@@ -22,6 +22,8 @@ use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIn
     file_worker_inc_manifest_encode_v2,
     file_worker_inc_manifest_parse_v1,
     file_worker_inc_manifest_v2_header_digests_v1,
+    file_worker_inc_manifest_selected_scope_digest_v2,
+    file_worker_inc_manifest_inventory_digest_v2,
     FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2,
     file_worker_inc_select_v1,
     file_worker_inc_link_objects_v1,
@@ -34,7 +36,8 @@ use compiler.driver.driver_build.native_file_worker_incremental_receipt_io.{
     file_worker_inc_read_reuse_receipt_v1}
 use compiler.driver.cache.macro_forward_transport_v1.{macro_forward_candidate_capture_v1}
 use compiler.driver.cache.macro_forward_transport_v1.{macro_forward_candidate_invalidation_v1}
-use compiler.driver.cache.macro_forward_candidate_contract_v1.{MacroForwardModuleCandidateV1}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{MacroForwardModuleCandidateV1,
+    MACRO_FORWARD_CANDIDATE_MAX_HEX_BYTES_V1}
 use compiler.driver.cache.aspect_tldr_section_writer_v1.{
     aspect_tldr_pointcut_changes_from_dir_v1,
     aspect_tldr_persist_pointcuts_v1}
@@ -78,13 +81,15 @@ pub fn file_worker_inc_producer_v1(scope: text, args: [text]) -> text:
         return ""
     sha256_text(scope + "\n" + args.join("\n"))
 
-# The identity a record is bound to: the source rows and everything outside them
-# that can change an object (unit_resume_producer_v1, and every setting that it
-# does not know). "" (no reuse) when one of them is unknown.
+# The identity a record is bound to: requires a verified inventory rows digest
+# to be present (fail-closed when unknown), and hashes the object producer
+# (compiler, runtime ABI, target, CPU, flags) and unlisted environment so an
+# edit to an unrelated row outside the build's compiled modules does not refuse
+# the whole record before per-module source digest checks run.
 pub fn file_worker_inc_reuse_digest_v1(rows_digest: text, object_producer: text, unlisted_environment: text) -> text:
     if rows_digest == "" or object_producer == "" or unlisted_environment == "":
         return ""
-    sha256_text("file-worker-reuse-v1\n{rows_digest}\n{object_producer}\n{unlisted_environment}")
+    sha256_text("file-worker-reuse-v2\n{object_producer}\n{unlisted_environment}")
 
 # One directory per (producer, output): another compiler, lane or option set
 # never sees this cache.
@@ -277,23 +282,29 @@ pub fn file_worker_inc_prepare_with_snapshot_v1(dir: text, producer: text, selec
     val committed = _record_of_v1(_manifest_path_v1(dir), producer, selected_scope_digest, selected_inventory_digest)
     var previous_text = committed.0
     if committed.1: counters.manifest_reads = counters.manifest_reads + 1
+    var prev: [FileWorkerIncRowV1] = if previous_text != "":
+        file_worker_inc_manifest_parse_v1(previous_text, producer).0
+    else:
+        []
     # A build that compiled every module and failed at the link leaves its
     # complete record as pending. It serves this start when it is of the same
     # compiler, scope and inventory; its objects are hashed below like any other.
+    # Skip truncated/corrupt pending files so an earlier interrupted build never
+    # shadows a complete pending record from a failed link.
     var unlinked = ""
-    if previous_text == "":
+    if prev.len() == 0:
+        previous_text = ""
         for path in _other_pending_v1(dir, ""):
             val record = _record_of_v1(path, producer, selected_scope_digest, selected_inventory_digest)
             if record.1: counters.manifest_reads = counters.manifest_reads + 1
             if record.0 != "":
-                previous_text = record.0
-                unlinked = path
-                break
-    if previous_text == "":
-        return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
-    val prev_parsed = file_worker_inc_manifest_parse_v1(previous_text, producer)
-    val prev = prev_parsed.0
-    if prev.len() == 0:
+                val cand_rows = file_worker_inc_manifest_parse_v1(record.0, producer).0
+                if cand_rows.len() > 0:
+                    previous_text = record.0
+                    prev = cand_rows
+                    unlinked = path
+                    break
+    if previous_text == "" or prev.len() == 0:
         return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
     if unlinked != "":
         # From here on it is the committed record: the finish step reads its
@@ -463,10 +474,6 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
     val pending_path = _pending_path_v1(dir, selected_inventory_digest)
     if file_exists(pending_path) and not file_delete(pending_path):
         return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
-    # Records of ended builds: what they wrote is older than this link.
-    for path in _other_pending_v1(dir, pending_path):
-        if not _pending_owner_runs_v1(path):
-            val _ended = file_delete(path)
     var prev: [FileWorkerIncRowV1] = []
     var prev_by_path: Dict<text, FileWorkerIncRowV1> = {}
     var prev_output = ""
@@ -611,6 +618,12 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
             selected_scope_digest, selected_inventory_digest)
         if encoded_cached == "" or not _publish_v1(pending_path, encoded_cached):
             return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+        # Retire dead pending records from earlier builds only after this build's
+        # own pending record is safely published, so a failed finish never erases
+        # a prior build's reusable objects.
+        for path in _other_pending_v1(dir, pending_path):
+            if not _pending_owner_runs_v1(path):
+                val _ended = file_delete(path)
         # The copy is checked, not only its source: another build can commit in between.
         if file_copy(cached_output, output) and
                 _bound_output_digest_v1(snapshot.link_identity, file_hash_sha256_or_empty(output)) == prev_output:
@@ -622,6 +635,10 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
         selected_scope_digest, selected_inventory_digest)
     if encoded_pending == "" or not _publish_v1(pending_path, encoded_pending):
         return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+    # Retire dead pending records only after the new pending record is published.
+    for path in _other_pending_v1(dir, pending_path):
+        if not _pending_owner_runs_v1(path):
+            val _ended = file_delete(path)
     # The previous record stays valid until this build commits.
     _sweep_objects_v1(dir, pending_path, [prev, rows])
     val _reuse_receipt_saved = file_worker_inc_write_reuse_receipt_v1(dir, producer, unit_receipts)

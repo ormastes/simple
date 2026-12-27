@@ -1,0 +1,194 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/70.backend/backend/llvm_capability.spl 40%
+# @cover src/compiler/70.backend/backend/runtime_compiler.spl 20%
+# @cover src/compiler/70.backend/backend/llvm_version.spl 50%
+# @cover src/compiler/70.backend/backend/runtime_object_cache_windows.spl 40%
+# @cover src/compiler/70.backend/linker/msvc.spl 30%
+# @cover src/compiler/80.driver/shb/shb_cache.spl 50%
+# @cover src/compiler/80.driver/cache/cache_validator.spl 40%
+# @cover src/compiler/80.driver/scv/warm_status.spl 50%
+"""
+# Same-size same-second edits invalidate all compiler driver and backend memos
+
+Reproducer for `native_build_other_memos_trust_size_and_mtime_seconds_2026-12-25`
+(items 2, 3, 4, 6, 9, 11, 12, and 13 under `src/compiler/**`): replaces each
+cached file with identical byte length and identical whole-second mtime via
+`touch -t 200001010000` and proves every upgraded memo detects the edit.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:cache
+
+use std.spec
+use std.io_runtime.{dir_create_all, file_write, file_exists, file_hash_sha256_or_empty, process_run, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable, env_set}
+use compiler.backend.llvm_capability.{detect_tool_version_cached_v1}
+use compiler.backend.llvm_version.{detect_tool_version_at}
+use compiler.backend.runtime_compiler.{c_driver_version_cached_v1}
+use compiler.backend.linker._LinkerWrapper.native_linking.{internal_elf_byte_input_read_cached_v1}
+use compiler.backend.runtime_object_cache_windows.{
+    runtime_windows_settled_sha256_v1,
+    runtime_windows_bundle_publish_v1,
+    runtime_windows_bundle_warm_lookup_v1}
+use compiler.backend.linker.msvc.{msvc_vswhere_memo_write_v2, msvc_vswhere_memo_read_v2}
+use compiler.driver.shb.shb_cache.{ShbCacheManager, ShbCacheConfig, SHB_CACHE_NEW, SHB_CACHE_INTERFACE}
+use compiler.driver.cache.cache_validator.{validate_shb}
+use compiler.driver.cache.cache_types.{CACHE_FRESH, CACHE_STALE}
+use compiler.driver.scv.warm_status.{scv_warm_index_build, scv_warm_status_reconcile, scv_warm_status_lines}
+use std.common.crypto.sha256.{sha256_text}
+
+fn _memo_tmp(tag: text) -> text:
+    val d = "build/test_tmp/memo_repro_{tag}_{getpid()}_{time_now_unix_micros()}"
+    expect(dir_create_all(d)).to_equal(true)
+    d
+
+fn _write_pinned(path: text, content: text, executable: bool):
+    expect(file_write(path, content)).to_equal(true)
+    if executable:
+        val (_o1, _e1, c1) = process_run("chmod", ["+x", path])
+        expect(c1).to_equal(0)
+    val (_o2, _e2, c2) = process_run("touch", ["-t", "200001010000", path])
+    expect(c2).to_equal(0)
+
+describe "compiler memos reject same-size same-second replacements":
+    it "item 2 & 6: invalidates llvm_capability and llvm_version tool-version memos":
+        val dir = _memo_tmp("llvm_ver")
+        val tool = dir + "/fake-llc"
+        val cache_dir = dir + "/cache"
+        val prev_cache = env_get_nullable("SIMPLE_TOOL_PROBE_CACHE_DIR")
+        val prev_nocache = env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE")
+        expect(env_set("SIMPLE_TOOL_PROBE_CACHE_DIR", cache_dir)).to_equal(true)
+        expect(env_set("SIMPLE_TOOL_PROBE_NOCACHE", "0")).to_equal(true)
+
+        val v1_script = "#!/bin/sh\necho 'LLVM version 18.1.1'\n"
+        val v2_script = "#!/bin/sh\necho 'LLVM version 18.1.2'\n"
+        expect(v1_script.byte_len()).to_equal(v2_script.byte_len())
+
+        _write_pinned(tool, v1_script, true)
+        expect(detect_tool_version_at(tool).to_text()).to_equal("18.1.1")
+        expect(detect_tool_version_cached_v1(tool).to_text()).to_equal("18.1.1")
+
+        _write_pinned(tool, v2_script, true)
+        expect(detect_tool_version_at(tool).to_text()).to_equal("18.1.2")
+        expect(detect_tool_version_cached_v1(tool).to_text()).to_equal("18.1.2")
+
+        val _r1 = env_set("SIMPLE_TOOL_PROBE_CACHE_DIR", prev_cache ?? "")
+        val _r2 = env_set("SIMPLE_TOOL_PROBE_NOCACHE", prev_nocache ?? "")
+
+    it "item 3: invalidates runtime_compiler c_driver_version_cached_v1 memo":
+        val dir = _memo_tmp("cc_banner")
+        val fake_cc = dir + "/fake-clang"
+        val prev_cache = env_get_nullable("SIMPLE_TOOL_PROBE_CACHE_DIR")
+        val prev_nocache = env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE")
+        expect(env_set("SIMPLE_TOOL_PROBE_CACHE_DIR", dir + "/cache")).to_equal(true)
+        expect(env_set("SIMPLE_TOOL_PROBE_NOCACHE", "0")).to_equal(true)
+
+        val b1 = "#!/bin/sh\necho 'clang version 18.1.1'\n"
+        val b2 = "#!/bin/sh\necho 'clang version 18.1.2'\n"
+        expect(b1.byte_len()).to_equal(b2.byte_len())
+
+        _write_pinned(fake_cc, b1, true)
+        expect(c_driver_version_cached_v1(fake_cc)).to_contain("18.1.1")
+
+        _write_pinned(fake_cc, b2, true)
+        expect(c_driver_version_cached_v1(fake_cc)).to_contain("18.1.2")
+
+        val _r1 = env_set("SIMPLE_TOOL_PROBE_CACHE_DIR", prev_cache ?? "")
+        val _r2 = env_set("SIMPLE_TOOL_PROBE_NOCACHE", prev_nocache ?? "")
+
+    it "item 4: invalidates internal ELF linker _InternalElfByteInputs process cache":
+        val dir = _memo_tmp("elf_bytes")
+        val obj = dir + "/input.o"
+        val s1 = "ELFDATA_11111111"
+        val s2 = "ELFDATA_22222222"
+        expect(s1.byte_len()).to_equal(s2.byte_len())
+
+        _write_pinned(obj, s1, false)
+        val r1 = internal_elf_byte_input_read_cached_v1(obj).unwrap()
+        expect(r1[8]).to_equal(49u8)
+
+        _write_pinned(obj, s2, false)
+        val r2 = internal_elf_byte_input_read_cached_v1(obj).unwrap()
+        expect(r2[8]).to_equal(50u8)
+
+    it "item 9: invalidates runtime_object_cache_windows settled SHA-256 and bundle lookup":
+        val dir = _memo_tmp("win_rt_cache")
+        expect(dir_create_all(dir + "/keys")).to_equal(true)
+        expect(dir_create_all(dir + "/objects")).to_equal(true)
+        val src = dir + "/runtime.c"
+        val c1 = "int rt_val(void) {{ return 1; }}\n"
+        val c2 = "int rt_val(void) {{ return 2; }}\n"
+        expect(c1.byte_len()).to_equal(c2.byte_len())
+
+        _write_pinned(src, c1, false)
+        val sha1 = runtime_windows_settled_sha256_v1(dir, src)
+        expect(sha1.len()).to_equal(64)
+
+        val obj_key = sha256_text("fake-obj-1")
+        val obj_digest = sha256_text("obj-bytes")
+        val bundle_key = sha256_text("fake-bundle-1")
+        expect(file_write(dir + "/objects/" + obj_digest, "obj-bytes")).to_equal(true)
+        expect(file_write(dir + "/keys/" + obj_key, "simple-runtime-object-index-v1\n{obj_key}\n{obj_digest}\n")).to_equal(true)
+        var dep_map: Dict<text, text> = {}
+        dep_map[src] = sha1
+        expect(runtime_windows_bundle_publish_v1(dir, bundle_key, ".o", [obj_key], dep_map) != "").to_equal(true)
+        expect(runtime_windows_bundle_warm_lookup_v1(dir, bundle_key, ".o", [src]).len()).to_equal(1)
+
+        _write_pinned(src, c2, false)
+        val sha2 = runtime_windows_settled_sha256_v1(dir, src)
+        expect(sha2).to_not_equal(sha1)
+        expect(runtime_windows_bundle_warm_lookup_v1(dir, bundle_key, ".o", [src]).len()).to_equal(0)
+
+    it "item 11: invalidates msvc vswhere v2 memo on same-size same-second replacement":
+        val dir = _memo_tmp("msvc_vsw")
+        val vs_install = dir + "/VS"
+        expect(dir_create_all(vs_install)).to_equal(true)
+        val fake_vsw = dir + "/vswhere.exe"
+        val memo_file = dir + "/vswhere.v2"
+        val d1 = "VSWHERE_BINARY_1"
+        val d2 = "VSWHERE_BINARY_2"
+        expect(d1.byte_len()).to_equal(d2.byte_len())
+
+        _write_pinned(fake_vsw, d1, false)
+        val sha1 = file_hash_sha256_or_empty(fake_vsw)
+        expect(msvc_vswhere_memo_write_v2(memo_file, fake_vsw, sha1, vs_install)).to_equal(true)
+        expect(msvc_vswhere_memo_read_v2(memo_file, fake_vsw, sha1)).to_equal(vs_install)
+
+        _write_pinned(fake_vsw, d2, false)
+        val sha2 = file_hash_sha256_or_empty(fake_vsw)
+        expect(sha2).to_not_equal(sha1)
+        expect(msvc_vswhere_memo_read_v2(memo_file, fake_vsw, sha2)).to_equal("")
+
+    it "item 12: invalidates shb_cache and cache_validator on same-size same-second edit":
+        val dir = _memo_tmp("shb_mtime")
+        val src = dir + "/mod.spl"
+        val cache = ShbCacheManager.create(ShbCacheConfig(cache_dir: dir + "/hdr", enabled: true))
+        val shb = cache.source_to_shb_path(src)
+        val s1 = "pub enum Color:\n    Red\n"
+        val s2 = "pub enum Color:\n    Tan\n"
+        expect(s1.byte_len()).to_equal(s2.byte_len())
+
+        _write_pinned(src, s1, false)
+        expect(cache.process_file(src).status).to_equal(SHB_CACHE_NEW)
+        expect(validate_shb(src, shb, \p: 0).status).to_equal(CACHE_FRESH)
+
+        _write_pinned(src, s2, false)
+        expect(validate_shb(src, shb, \p: 0).status).to_equal(CACHE_STALE)
+        expect(cache.process_file(src).status).to_equal(SHB_CACHE_INTERFACE)
+
+    it "item 13: detects same-size same-second edit in scv_warm_status_reconcile":
+        val dir = _memo_tmp("scv_warm")
+        expect(dir_create_all(dir + "/src")).to_equal(true)
+        val f = dir + "/src/a.spl"
+        val s1 = "alpha\n"
+        val s2 = "omega\n"
+        expect(s1.byte_len()).to_equal(s2.byte_len())
+
+        _write_pinned(f, s1, false)
+        val built = scv_warm_index_build(dir)
+        expect(scv_warm_status_lines(scv_warm_status_reconcile(dir, built.index))).to_equal("clean\n")
+
+        _write_pinned(f, s2, false)
+        val rec = scv_warm_status_reconcile(dir, built.index)
+        expect(scv_warm_status_lines(rec)).to_contain("M src/a.spl")

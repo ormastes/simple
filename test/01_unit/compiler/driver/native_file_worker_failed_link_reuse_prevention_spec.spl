@@ -1,0 +1,124 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_build/native_file_worker_incremental_io_v1.spl 70%
+"""
+# Failed-link object persistence survives unrelated edits, corrupt sibling pending records, and failed finishes
+
+Prevention spec for `native_build_failed_link_discards_compiled_objects_2026-12-23`:
+ensures that compiled `.o` objects saved before a failed link are preserved and
+reused on restart across unrelated inventory row changes, truncated stale
+pending siblings, failed subsequent finishes, and repaired link inputs.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:cache
+
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, dir_list_or_empty, file_exists, file_read, file_write, file_delete}
+use app.io.time_ops.{time_now_unix_micros}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{macro_forward_candidate_unknown_v1,
+    MACRO_FORWARD_CANDIDATE_MAX_HEX_BYTES_V1}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
+    file_worker_inc_prepare_v1, file_worker_inc_prepare_unified_v1,
+    file_worker_inc_finish_v1, file_worker_inc_source_digest_v1,
+    file_worker_inc_reuse_digest_v1, file_worker_inc_seed_link_ledger_v1,
+    FileWorkerIncSnapshotV1}
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_record_source_v1,
+    native_file_worker_deps_publish_v1}
+use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_link_inputs_v1}
+
+fn _fl_root(tag: text) -> text:
+    val root = "build/test_tmp/failed_link_prev_{tag}_{time_now_unix_micros()}"
+    val _made = dir_create_all(root + "/cache/obj")
+    root
+
+fn _unlinked_compile(root: text, source: text, body: text, obj_bytes: text, inv_digest: text) -> Dict<text, text>:
+    val queue = root + "/mir"
+    val module_name = "pkg.stable"
+    val _q = dir_create_all(queue)
+    val _s = dir_create_all(root + "/snapshot")
+    val _w = file_write(source, body)
+    val _o = file_write(root + "/compiled.o", obj_bytes)
+    val _i = file_write(queue + "/inventory", "inv-fp\n{module_name}\n")
+    val _side = file_write(queue + "/" + sha256_text(module_name) + ".object", "{root}/compiled.o\n1\n0\n\n")
+    val _rec = native_file_worker_record_source_v1(queue, module_name, source)
+    val _deps = native_file_worker_deps_publish_v1(queue, source, [])
+    var selected: Dict<text, text> = {}
+    selected[source] = file_worker_inc_source_digest_v1(source)
+    val _fin = file_worker_inc_finish_v1(root + "/cache", "producer", queue, queue,
+        root + "/linked", 0, "", selected, "selected-scope", inv_digest)
+    selected
+
+describe "failed-link compiled object persistence prevention":
+    it "reuses compiled objects after a failed link when only unrelated inventory rows change":
+        val root = _fl_root("unrelated_rows")
+        val source = root + "/snapshot/stable.spl"
+        val digest_before = file_worker_inc_reuse_digest_v1("inventory-rows-before", "obj-producer-1", "env-1")
+        val digest_after = file_worker_inc_reuse_digest_v1("inventory-rows-after-doc-edit", "obj-producer-1", "env-1")
+        expect(digest_before.len()).to_equal(64)
+        expect(digest_after).to_equal(digest_before)
+        # Fail-closed when any required identity is unknown or producer/env changes.
+        expect(file_worker_inc_reuse_digest_v1("", "obj-producer-1", "env-1")).to_equal("")
+        expect(file_worker_inc_reuse_digest_v1("inventory-rows-before", "obj-producer-2", "env-1")).to_not_equal(digest_before)
+        expect(file_worker_inc_reuse_digest_v1("inventory-rows-before", "obj-producer-1", "env-2")).to_not_equal(digest_before)
+
+        val selected = _unlinked_compile(root, source, "pub fn ok() -> i64: 1\n", "elf-bytes-v1", digest_before)
+        val prep = file_worker_inc_prepare_unified_v1(root + "/cache", "producer", [source], selected,
+            "selected-scope", digest_after, "", root + "/linked",
+            FileWorkerIncSnapshotV1(link_identity: "runtime-fixed"))
+        expect(prep.reused_paths.len()).to_equal(1)
+        expect(prep.dirty_paths.len()).to_equal(0)
+        expect(prep.cached_output_valid).to_equal(false)
+
+        val next_mir = root + "/next-mir"
+        val next_hir = root + "/next-hir"
+        expect(dir_create_all(next_mir)).to_equal(true)
+        expect(dir_create_all(next_hir)).to_equal(true)
+        expect(file_worker_inc_seed_link_ledger_v1(root + "/cache", "producer", "selected-scope",
+            digest_after, prep.prepare.reuse_path, next_mir, next_hir)).to_equal(true)
+        val inputs = native_mir_shard_link_inputs_v1(next_mir, "inv-fp").unwrap()
+        expect(inputs.modules).to_equal(["pkg.stable"])
+
+    it "skips a truncated stale pending record and still reuses a complete pending record":
+        val root = _fl_root("corrupt_sibling")
+        val source = root + "/snapshot/stable.spl"
+        val inv_digest = file_worker_inc_reuse_digest_v1("rows-1", "obj-producer-1", "env-1")
+        val selected = _unlinked_compile(root, source, "pub fn ok() -> i64: 1\n", "elf-bytes-v1", inv_digest)
+        # Plant a truncated pending file whose v2 header matches but whose row body is cut off.
+        val truncated_header = "file-worker-incremental-v2\tproducer\n\nselected-scope\n{inv_digest}\n1\ntruncated-bad-row\n"
+        expect(file_write(root + "/cache/pending.00000001.0000000000000000", truncated_header)).to_equal(true)
+        val (reuse_path, reused) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+            [source], selected, "selected-scope", inv_digest, "")
+        expect(reused).to_equal(1)
+        expect(reuse_path != "").to_equal(true)
+
+    it "preserves a prior dead pending record if a subsequent finish fails before publishing":
+        val root = _fl_root("failed_finish")
+        val source = root + "/snapshot/stable.spl"
+        val inv_digest = file_worker_inc_reuse_digest_v1("rows-1", "obj-producer-1", "env-1")
+        val selected = _unlinked_compile(root, source, "pub fn ok() -> i64: 1\n", "elf-bytes-v1", inv_digest)
+        # Move the valid pending record to a dead-PID filename as from an earlier failed-link process.
+        var orig_pending = ""
+        for name in dir_list_or_empty(root + "/cache") ?? []:
+            if name.starts_with("pending."):
+                orig_pending = root + "/cache/" + name
+        expect(orig_pending != "").to_equal(true)
+        val dead_pending = root + "/cache/pending.99999999.abcdef0123456789"
+        expect(file_write(dead_pending, file_read(orig_pending))).to_equal(true)
+        expect(file_delete(orig_pending)).to_equal(true)
+
+        # Trigger a failing finish (missing object file) on a broken queue.
+        val broken_q = root + "/broken-mir"
+        expect(dir_create_all(broken_q)).to_equal(true)
+        expect(file_write(broken_q + "/inventory", "inv-fp\npkg.stable\n")).to_equal(true)
+        expect(native_file_worker_record_source_v1(broken_q, "pkg.stable", source).is_ok()).to_equal(true)
+        expect(file_write(broken_q + "/" + sha256_text("pkg.stable") + ".object", root + "/does-not-exist.o\n1\n0\n\n")).to_equal(true)
+        val fin = file_worker_inc_finish_v1(root + "/cache", "producer", broken_q, broken_q,
+            root + "/linked", 0, "", selected, "selected-scope", inv_digest)
+        expect(fin.rebuilt).to_equal(0)
+        # Prior dead pending record MUST survive so the next start still reuses its objects.
+        expect(file_exists(dead_pending)).to_equal(true)
+        val (_reuse, reused) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+            [source], selected, "selected-scope", inv_digest, "")
+        expect(reused).to_equal(1)

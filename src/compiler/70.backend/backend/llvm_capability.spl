@@ -10,7 +10,7 @@
 use compiler.backend.io_compat.{backend_shell_tuple, backend_tool_on_path}
 use std.nogc_async_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
-use std.io_runtime.{host_arch, dir_create_all, file_size_raw, time_now_unix_micros}
+use std.io_runtime.{host_arch, dir_create_all, file_size_raw, file_hash_sha256_or_empty, time_now_unix_micros}
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_async_mut.io.env_ops.{host_os}
 use compiler.backend.llvm_version.{
@@ -358,7 +358,7 @@ fn detect_libllvm_available() -> bool:
 # Main Detection Entry Point
 # ============================================================================
 
-val _LLVM_TOOL_VERSION_CACHE_SCHEMA_V1 = "simple-llvm-tool-version-v1"
+val _LLVM_TOOL_VERSION_CACHE_SCHEMA_V2 = "simple-llvm-tool-version-v2"
 var _TOOL_VERSION_MEMO: Dict<text, LlvmVersionInfo> = {}
 
 fn _llvm_tool_meta_cache_dir_v1() -> text:
@@ -378,25 +378,23 @@ fn _llvm_tool_meta_cache_dir_v1() -> text:
         return home.replace("\\", "/") + "/.cache/simple/toolchain-meta-v1"
     ""
 
-fn _llvm_read_cached_tool_version_v1(cache_path: text, norm_path: text, size: i64, mtime_s: i64) -> LlvmVersionInfo?:
-    if not file_is_regular_no_follow(cache_path):
+fn _llvm_read_cached_tool_version_v2(cache_path: text, norm_path: text, content_sha: text) -> LlvmVersionInfo?:
+    if content_sha.len() != 64 or not file_is_regular_no_follow(cache_path):
         return None
     val read_res = file_read_regular_no_follow_bounded(cache_path, 4096)
     if not read_res.is_ok():
         return None
     val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
-    if lines.len() < 8 or lines[0] != _LLVM_TOOL_VERSION_CACHE_SCHEMA_V1:
+    if lines.len() < 7 or lines[0] != _LLVM_TOOL_VERSION_CACHE_SCHEMA_V2:
         return None
-    if lines[1] != norm_path:
+    if lines[1] != norm_path or lines[2] != content_sha:
         return None
-    val cached_size = lines[2].to_int() ?? -1
-    val cached_mtime = lines[3].to_int() ?? -1
-    val major = lines[4].to_int() ?? -1
-    val minor = lines[5].to_int() ?? -1
-    val patch = lines[6].to_int() ?? -1
-    if cached_size != size or cached_mtime != mtime_s or major <= 0 or minor < 0 or patch < 0:
+    val major = lines[3].to_int() ?? -1
+    val minor = lines[4].to_int() ?? -1
+    val patch = lines[5].to_int() ?? -1
+    if major <= 0 or minor < 0 or patch < 0:
         return None
-    val raw = lines[7]
+    val raw = lines[6]
     Some(LlvmVersionInfo(major: major, minor: minor, patch: patch, raw: raw))
 
 fn _detect_tool_version_cached_v1(path: text) -> LlvmVersionInfo:
@@ -405,34 +403,34 @@ fn _detect_tool_version_cached_v1(path: text) -> LlvmVersionInfo:
     if (env_get("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") == "1":
         return detect_tool_version_at(path)
     val norm_path = path.replace("\\", "/")
-    val size = file_size_raw(path)
-    val mtime_s = file_modified_time(path)
-    val now_s = time_now_unix_micros() / 1000000
-    # Ignore disk metadata if stat is unavailable or mtime falls inside a 3s settle window
-    # (guards tests/installers rewriting a binary right before probing).
-    val stat_settled = size > 0 and mtime_s > 0 and now_s > 0 and (now_s - mtime_s) >= 3
-    if stat_settled and _TOOL_VERSION_MEMO.contains_key(norm_path):
-        return _TOOL_VERSION_MEMO[norm_path]
+    val content_sha = file_hash_sha256_or_empty(path)
+    val has_digest = content_sha.len() == 64
+    val memo_key = if has_digest: "{norm_path}|{content_sha}" else: ""
+    if memo_key != "" and _TOOL_VERSION_MEMO.contains_key(memo_key):
+        return _TOOL_VERSION_MEMO[memo_key]
     val cache_dir = _llvm_tool_meta_cache_dir_v1()
-    val cache_path = if stat_settled and cache_dir != "":
-        "{cache_dir}/{sha256_text(norm_path)}.v1"
+    val cache_path = if has_digest and cache_dir != "":
+        "{cache_dir}/{sha256_text(norm_path)}.v2"
     else:
         ""
     if cache_path != "":
-        match _llvm_read_cached_tool_version_v1(cache_path, norm_path, size, mtime_s):
+        match _llvm_read_cached_tool_version_v2(cache_path, norm_path, content_sha):
             Some(ver):
-                _TOOL_VERSION_MEMO[norm_path] = ver
+                _TOOL_VERSION_MEMO[memo_key] = ver
                 return ver
             None:
                 ()
     val probed = detect_tool_version_at(path)
-    if stat_settled and probed.major > 0:
-        _TOOL_VERSION_MEMO[norm_path] = probed
+    if has_digest and probed.major > 0:
+        _TOOL_VERSION_MEMO[memo_key] = probed
         if cache_path != "" and dir_create_all(cache_dir):
             val single_raw = probed.raw.replace("\r", " ").replace("\n", " ")
-            val encoded = "{_LLVM_TOOL_VERSION_CACHE_SCHEMA_V1}\n{norm_path}\n{size}\n{mtime_s}\n{probed.major}\n{probed.minor}\n{probed.patch}\n{single_raw}\n"
+            val encoded = "{_LLVM_TOOL_VERSION_CACHE_SCHEMA_V2}\n{norm_path}\n{content_sha}\n{probed.major}\n{probed.minor}\n{probed.patch}\n{single_raw}\n"
             val _wrote = file_atomic_write(cache_path, encoded)
     probed
+
+pub fn detect_tool_version_cached_v1(path: text) -> LlvmVersionInfo:
+    _detect_tool_version_cached_v1(path)
 
 fn detect_llc_tool_status() -> LlvmToolStatus:
     val path = find_llc_portable()

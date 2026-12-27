@@ -58,12 +58,28 @@ fn mem_snapshot_spy_markers_v1(event: text, seq: i64, pid: i64) -> [u8]:
 # rt_mem_trace_append_array, so nothing is buffered on the heap the probe
 # measures and an abort loses no already-written marker. A refused claim
 # disables Spy markers (never the snapshot) and says so on stderr.
+# Exclusive open normalized across providers: the Rust providers of
+# rt_mem_snapshot_open answer -1 for every failure while the C runtime answers
+# -2 for an existing file. Every caller gets -2 when `path` already exists.
+# reason: raw rt_mem_snapshot_open C ABI descriptor/error code (-2 EEXIST / -1 unsafe)
+@allow(primitive_api)
+pub fn mem_snapshot_open_checked_v1(path: text) -> i64:
+    if path == "":
+        return -1
+    val fd = rt_mem_snapshot_open(path)
+    if fd < 0:
+        if file_exists(path):
+            return -2
+        return fd
+    fd
+
 fn _mem_spy_claim(spy_path: text):
     if spy_path == "":
         return
-    val claim_fd = rt_mem_snapshot_open(spy_path)
+    val claim_fd = mem_snapshot_open_checked_v1(spy_path)
     if claim_fd < 0:
-        eprint "SIMPLE_SPY_TRACE_FILE not claimed (exists, unsafe path or unavailable); Spy phase markers disabled: {spy_path}"
+        val detail = if claim_fd == -2: "already exists (O_EXCL)" else: "cannot open/unsafe path or unavailable"
+        eprint "SIMPLE_SPY_TRACE_FILE not claimed ({detail}); Spy phase markers disabled: {spy_path}"
         return
     _mem_spy_fd = claim_fd
 
@@ -193,11 +209,9 @@ fn _mem_snapshot_begin_at(path: text, claim_spy: bool, phase: text = "hir") -> i
     _mem_snapshot_seq = 0
     _mem_snapshot_last_error = ""
     _mem_spy_close()
-    _mem_snapshot_fd = rt_mem_snapshot_open(path)
+    _mem_snapshot_fd = mem_snapshot_open_checked_v1(path)
     if _mem_snapshot_fd < 0:
-        # The Rust providers answer -1 for every failure, the C runtime -2 for
-        # an existing file. Every caller gets -2 for it.
-        val open_rc = if file_exists(path): -2 else: _mem_snapshot_fd
+        val open_rc = _mem_snapshot_fd
         _mem_snapshot_fd = -1
         _mem_snapshot_failed = true
         _mem_snapshot_last_error = mem_snapshot_format_open_error(path, open_rc)
@@ -299,18 +313,27 @@ fn mem_snapshot_abort():
     _mem_snapshot_failed = true
     _mem_spy_close()
 
+fn _mem_snapshot_path_has_dotdot_v1(norm_path: text) -> bool:
+    for seg in norm_path.split("/"):
+        if seg == "..":
+            return true
+    false
+
 # "" when the owner will be able to claim SIMPLE_MEM_SNAPSHOT_FILE, otherwise
 # the reason. The owner of a sharded build is the link worker: without this
-# question at the start, a path that is taken fails the build after the compile.
-# Creates nothing.
+# question at the start, a path that is taken or unsafe fails the build after
+# the whole compile. Creates nothing.
 pub fn mem_snapshot_start_refusal_v1() -> text:
     val path = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
     if path == "":
         return ""
+    val norm = path.replace("\\", "/")
+    if norm.ends_with("/") or _mem_snapshot_path_has_dotdot_v1(norm) or dir_exists(path):
+        return mem_snapshot_format_open_error(path, -1)
     if file_exists(path):
         return mem_snapshot_format_open_error(path, -2) + "; move it away and start again with the same path (the path is part of the cache key)"
-    val slash = path.replace("\\", "/").last_index_of("/")
-    if slash > 0 and not dir_exists(path.substring(0, slash)):
+    val slash = norm.last_index_of("/")
+    if slash > 0 and not dir_exists(norm.substring(0, slash)):
         return mem_snapshot_format_open_error(path, -1)
     ""
 
@@ -332,3 +355,4 @@ export mem_snapshot_begin, mem_snapshot_record, mem_snapshot_finish
 export mem_snapshot_record_promotion, mem_snapshot_spy_markers_v1
 export mem_snapshot_finish_with_outcome, mem_snapshot_abort, mem_snapshot_link_outcome_v1
 export mem_snapshot_format_open_error, mem_snapshot_begin_error, mem_snapshot_start_refusal_v1
+export mem_snapshot_open_checked_v1

@@ -5,7 +5,7 @@
 
 use std.nogc_sync_mut.path.{normalize_path, join_path}
 use std.nogc_async_mut.io.env_ops.{host_os}
-use std.io_runtime.{process_run, file_exists, env_get_opt, file_write, dir_list_optional, dir_exists, file_size_raw, time_now_unix_micros, dir_create_all}
+use std.io_runtime.{process_run, file_exists, env_get_opt, file_write, dir_list_optional, dir_exists, file_size_raw, file_hash_sha256_or_empty, time_now_unix_micros, dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.backend.io_compat.{backend_tool_on_path}
@@ -364,11 +364,25 @@ fn _msvc_probe_cache_dir_v1() -> text:
             return local_data.replace("\\", "/") + "/Simple/cache/msvc-sdk-v1"
     ""
 
-fn _msvc_settled_stat_v1(path: text) -> (bool, i64, i64):
-    val size = file_size_raw(path)
-    val mtime_s = file_modified_time(path)
-    val now_s = time_now_unix_micros() / 1000000
-    (size > 0 and mtime_s > 0 and now_s > 0 and (now_s - mtime_s) >= 3, size, mtime_s)
+pub fn msvc_vswhere_memo_read_v2(cache_file: text, norm_vsw: text, vsw_sha: text) -> text:
+    if cache_file == "" or vsw_sha.len() != 64 or not file_is_regular_no_follow(cache_file):
+        return ""
+    val read_res = file_read_regular_no_follow_bounded(cache_file, 4096)
+    if not read_res.is_ok():
+        return ""
+    val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
+    if lines.len() >= 4 and lines[0] == "simple-vswhere-v2" and lines[1] == norm_vsw and lines[2] == vsw_sha:
+        val cached_vs = lines[3].trim()
+        if cached_vs != "" and dir_exists(cached_vs):
+            return cached_vs
+    ""
+
+# reason: boolean disk-memo write status matching file_atomic_write contract
+@allow(primitive_api)
+pub fn msvc_vswhere_memo_write_v2(cache_file: text, norm_vsw: text, vsw_sha: text, installed: text) -> bool:
+    if cache_file == "" or vsw_sha.len() != 64 or installed == "":
+        return false
+    file_atomic_write(cache_file, "simple-vswhere-v2\n{norm_vsw}\n{vsw_sha}\n{installed}\n")
 
 fn find_visual_studio() -> text?:
     if val vs_env = env_get_opt("VSINSTALLDIR"):
@@ -389,26 +403,21 @@ fn find_visual_studio() -> text?:
         return None
 
     val norm_vsw = vswhere.replace("\\", "/")
-    val (settled, vsw_size, vsw_mtime) = _msvc_settled_stat_v1(vswhere)
-    val memo_key = "{norm_vsw}|{vsw_size}|{vsw_mtime}"
-    if settled and _MSVC_VS_PATH_CACHE.contains_key(memo_key):
+    val vsw_sha = file_hash_sha256_or_empty(vswhere)
+    val has_digest = vsw_sha.len() == 64
+    val memo_key = if has_digest: "{norm_vsw}|{vsw_sha}" else: ""
+    if memo_key != "" and _MSVC_VS_PATH_CACHE.contains_key(memo_key):
         val cached_vs = _MSVC_VS_PATH_CACHE[memo_key]
         if cached_vs != "" and dir_exists(cached_vs):
             return Some(cached_vs)
 
-    val cache_dir = if settled: _msvc_probe_cache_dir_v1() else: ""
-    val cache_file = if cache_dir != "": "{cache_dir}/vswhere-{sha256_text(norm_vsw)}.v1" else: ""
-    if cache_file != "" and file_is_regular_no_follow(cache_file):
-        val read_res = file_read_regular_no_follow_bounded(cache_file, 4096)
-        if read_res.is_ok():
-            val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
-            if lines.len() >= 5 and lines[0] == "simple-vswhere-v1" and lines[1] == norm_vsw:
-                val c_size = lines[2].to_int() ?? -1
-                val c_mtime = lines[3].to_int() ?? -1
-                val cached_vs = lines[4].trim()
-                if c_size == vsw_size and c_mtime == vsw_mtime and cached_vs != "" and dir_exists(cached_vs):
-                    _MSVC_VS_PATH_CACHE[memo_key] = cached_vs
-                    return Some(cached_vs)
+    val cache_dir = if has_digest: _msvc_probe_cache_dir_v1() else: ""
+    val cache_file = if cache_dir != "": "{cache_dir}/vswhere-{sha256_text(norm_vsw)}.v2" else: ""
+    if cache_file != "":
+        val cached_vs = msvc_vswhere_memo_read_v2(cache_file, norm_vsw, vsw_sha)
+        if cached_vs != "":
+            _MSVC_VS_PATH_CACHE[memo_key] = cached_vs
+            return Some(cached_vs)
 
     # Query for latest Visual Studio installation
     val cmd = "\"{vswhere}\" -latest -property installationPath"
@@ -418,10 +427,10 @@ fn find_visual_studio() -> text?:
         return None
 
     val installed = result.stdout.trim()
-    if settled:
+    if has_digest:
         _MSVC_VS_PATH_CACHE[memo_key] = installed
         if cache_file != "" and dir_create_all(cache_dir):
-            val _wrote = file_atomic_write(cache_file, "simple-vswhere-v1\n{norm_vsw}\n{vsw_size}\n{vsw_mtime}\n{installed}\n")
+            val _wrote = msvc_vswhere_memo_write_v2(cache_file, norm_vsw, vsw_sha, installed)
     Some(installed)
 
 # The Windows COFF linker. Toolchain policy (2026-09-24) is clang/LLD only:

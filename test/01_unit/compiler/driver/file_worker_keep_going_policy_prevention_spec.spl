@@ -1,0 +1,115 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_build/native_file_unit_loop_v1.spl 70%
+"""
+# File-worker keep-going policy guardrails and fail-fast / abort boundaries
+
+Prevention spec for `file_worker_keep_going_blocks_remaining_modules_2026-12-26`:
+verifies fail-fast still stops at the first failure, zero-progress crashes and
+globally BLOCKED ledgers always abort immediately (preventing infinite loops),
+and the pure continuation predicate enforces every safety condition.
+"""
+
+# @tag:unit
+# @tag:compiler
+
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, file_exists, file_read, file_write}
+use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros, env_get_nullable, env_set}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal,
+    hir_shard_recovery_close_inventory, hir_shard_recovery_block}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_pick_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{CompileInvoker}
+use compiler.driver.driver_build.native_file_unit_loop_v1.{
+    native_file_unit_worker_loop_v1,
+    native_file_unit_round_continue_keep_going_v1}
+
+struct PolicyBoundaryInvoker:
+    hir_queue: text
+    mir_queue: text
+    mode: text
+    paths: [text]
+
+impl CompileInvoker for PolicyBoundaryInvoker:
+    fn run_unit(hir_owner: text, mir_owner: text) -> i64:
+        if self.mode == "zero_claim_crash":
+            return -1
+        if self.mode == "blocked_ledger":
+            val _c = hir_shard_recovery_claim(self.hir_queue, hir_owner, "a.spl", "k")
+            val _b = hir_shard_recovery_block(self.hir_queue, "fatal ledger corruption")
+            return 1
+        var order: [i64] = []
+        var i: i64 = 0
+        while i < self.paths.len():
+            order.push(i)
+            i = i + 1
+        val picked_res = worker_unit_pick_v1(self.hir_queue, hir_owner, self.paths, order, 1)
+        if picked_res.is_err():
+            return 1
+        val picked = picked_res.unwrap()
+        if picked.len() == 0:
+            return 0
+        val p = picked[0]
+        val _c = hir_shard_recovery_claim(self.hir_queue, hir_owner, p, "k")
+        if p == "fail_first.spl":
+            return 1
+        val _t = hir_shard_recovery_terminal(self.hir_queue, hir_owner, p, "PASS", true)
+        0
+
+fn _prev_ledgers(tag: text) -> (text, text):
+    val root = "build/test_tmp/kg_prev_{tag}_{getpid()}_{time_now_unix_micros()}"
+    expect(dir_create_all("{root}/hir")).to_equal(true)
+    expect(dir_create_all("{root}/mir")).to_equal(true)
+    ("{root}/hir", "{root}/mir")
+
+fn _term(queue: text, path: text) -> text:
+    val p = "{queue}/{sha256_text(path)}.terminal"
+    if not file_exists(p): "" else: file_read(p).split("\n")[0]
+
+describe "file-worker keep-going prevention invariants":
+    it "stops immediately on first failure when SIMPLE_COMPILE_FAIL_FAST=1":
+        val (hir, mir) = _prev_ledgers("ff")
+        val modules = ["fail_first.spl", "remaining.spl"]
+        expect(file_write("{hir}/inventory", "k\n" + modules.join("\n"))).to_equal(true)
+        val prev_ff = env_get_nullable("SIMPLE_COMPILE_FAIL_FAST")
+        expect(env_set("SIMPLE_COMPILE_FAIL_FAST", "1")).to_equal(true)
+        val code = native_file_unit_worker_loop_v1(
+            PolicyBoundaryInvoker(hir_queue: hir, mir_queue: mir, mode: "ff", paths: modules),
+            "0/1", mir, hir)
+        val _restore = env_set("SIMPLE_COMPILE_FAIL_FAST", prev_ff ?? "")
+
+        expect(code).to_equal(1)
+        expect(hir_shard_recovery_close_inventory(hir, true)).to_equal(1)
+        expect(_term(hir, "fail_first.spl")).to_equal("FAILED")
+        expect(_term(hir, "remaining.spl")).to_equal("SKIPPED")
+
+    it "aborts immediately on zero-claim crash even with keep-going enabled":
+        val (hir, mir) = _prev_ledgers("zero")
+        val prev_ff = env_get_nullable("SIMPLE_COMPILE_FAIL_FAST")
+        expect(env_set("SIMPLE_COMPILE_FAIL_FAST", "0")).to_equal(true)
+        val code = native_file_unit_worker_loop_v1(
+            PolicyBoundaryInvoker(hir_queue: hir, mir_queue: mir, mode: "zero_claim_crash", paths: ["a.spl"]),
+            "0/1", mir, hir)
+        val _restore = env_set("SIMPLE_COMPILE_FAIL_FAST", prev_ff ?? "")
+        expect(code).to_equal(1)
+
+    it "aborts immediately when the ledger is globally BLOCKED even with keep-going enabled":
+        val (hir, mir) = _prev_ledgers("blocked")
+        val prev_ff = env_get_nullable("SIMPLE_COMPILE_FAIL_FAST")
+        expect(env_set("SIMPLE_COMPILE_FAIL_FAST", "0")).to_equal(true)
+        val code = native_file_unit_worker_loop_v1(
+            PolicyBoundaryInvoker(hir_queue: hir, mir_queue: mir, mode: "blocked_ledger", paths: ["a.spl", "b.spl"]),
+            "0/1", mir, hir)
+        val _restore = env_set("SIMPLE_COMPILE_FAIL_FAST", prev_ff ?? "")
+        expect(code).to_equal(1)
+        expect(file_exists("{hir}/{sha256_text("b.spl")}.claim")).to_equal(false)
+
+    it "enforces all continuation boundary conditions in native_file_unit_round_continue_keep_going_v1":
+        expect(native_file_unit_round_continue_keep_going_v1(false, 1, 0, 1, 0, 0, false)).to_equal(true)
+        expect(native_file_unit_round_continue_keep_going_v1(false, 0, 1, 0, 1, 2, false)).to_equal(true)
+        expect(native_file_unit_round_continue_keep_going_v1(true, 1, 0, 1, 0, 0, false)).to_equal(false)
+        expect(native_file_unit_round_continue_keep_going_v1(false, 0, 0, 0, 0, 0, false)).to_equal(false)
+        expect(native_file_unit_round_continue_keep_going_v1(false, 1, 0, -1, 0, 0, false)).to_equal(false)
+        expect(native_file_unit_round_continue_keep_going_v1(false, 1, 0, 1, -1, 0, false)).to_equal(false)
+        expect(native_file_unit_round_continue_keep_going_v1(false, 1, 0, 1, 0, -1, false)).to_equal(false)
+        expect(native_file_unit_round_continue_keep_going_v1(false, 1, 0, 1, 0, 0, true)).to_equal(false)
