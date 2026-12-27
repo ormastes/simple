@@ -1681,6 +1681,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 );
             }
             Node::TypeAlias(t) => {
+                super::record_declared_type_alias(&t.name, &t.ty);
                 // Resolve type alias: if target is a known class, register alias as constructor
                 let target_name = match &t.ty {
                     Type::Simple(name) => Some(name.clone()),

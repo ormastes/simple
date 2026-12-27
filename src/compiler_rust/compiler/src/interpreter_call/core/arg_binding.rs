@@ -689,6 +689,8 @@ fn bind_args_impl(
     }
 
     let coerce_param = |value: Value, ty: Option<&Type>| -> Value {
+        let resolved_ty = ty.map(crate::interpreter::resolve_declared_type_alias);
+        let ty = resolved_ty.as_ref();
         // Unsigned-int coercion for u8..u64 parameter types.
         let value = match ty {
             Some(Type::Simple(type_name)) if matches!(type_name.as_str(), "u8" | "u16" | "u32" | "u64") => {
@@ -1101,6 +1103,8 @@ pub(crate) fn bind_args_with_values_named(
     }
 
     let coerce_param = |value: Value, ty: Option<&Type>| -> Value {
+        let resolved_ty = ty.map(crate::interpreter::resolve_declared_type_alias);
+        let ty = resolved_ty.as_ref();
         // Unsigned-int coercion for u8..u64 parameter types.
         let value = match ty {
             Some(Type::Simple(type_name)) if matches!(type_name.as_str(), "u8" | "u16" | "u32" | "u64") => {

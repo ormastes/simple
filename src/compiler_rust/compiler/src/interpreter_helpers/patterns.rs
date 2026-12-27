@@ -255,6 +255,7 @@ pub(crate) const ARRAY_MUTATING_METHODS: &[&str] = &[
     "insert",
     "remove",
     "extend",
+    "merge",
     "clear",
     "write_span",
     "fill_span",
@@ -264,7 +265,7 @@ pub(crate) const ARRAY_MUTATING_METHODS: &[&str] = &[
 /// Array mutating methods whose expression value is the receiver list itself
 /// (so chaining `a.push(2).push(3)` applies the second call to `a`).
 fn array_mutator_returns_receiver(method: &str) -> bool {
-    matches!(method, "push" | "append" | "insert" | "extend" | "clear")
+    matches!(method, "push" | "append" | "insert" | "extend" | "merge" | "clear")
 }
 
 /// If `expr` is a chain of one or more receiver-returning array mutators
@@ -358,7 +359,7 @@ fn apply_array_mutation_in_place(
             }
             Ok(Some(vec.remove(i)))
         }
-        "extend" => {
+        "extend" | "merge" => {
             match item {
                 Some(Value::Array(other)) => vec.extend(other.iter().cloned()),
                 // A `[u8]` that holds a wider integer is boxed; its operand arrives packed.
@@ -383,6 +384,106 @@ fn apply_array_mutation_in_place(
         }
         _ => Ok(None),
     }
+}
+
+/// Apply a non-span array mutating method to a packed `[u8]` (`&mut Vec<u8>`) in
+/// place. Integer values truncate modulo 256 into `u8`, matching compiled `[u8]`
+/// and `coerce_to_declared_unsigned` for `u8`; non-integer values widen to a
+/// boxed `Value::Array` so legacy dynamic paths keep working.
+///
+/// Returns `(element_result, widened_array)`:
+/// - `element_result`: `Some(v)` for `pop`/`remove`/`set`, `None` when the
+///   expression result is the mutated receiver itself.
+/// - `widened_array`: `Some(Value::Array(...))` only when a non-integer forced
+///   widening out of packed byte storage.
+fn apply_byte_array_mutation_in_place(
+    method: &str,
+    bytes: &mut Vec<u8>,
+    item: Option<Value>,
+    idx: Option<usize>,
+    second: Option<Value>,
+) -> Result<(Option<Value>, Option<Value>), CompileError> {
+    let byte_value = |value: &Value| match value {
+        Value::UInt { value, .. } => Some(*value as u8),
+        Value::Int(value) => Some(*value as u8),
+        _ => None,
+    };
+    let mut element_result = None;
+    let mut widened = None;
+    match method {
+        "push" | "append" => {
+            let value = item.unwrap_or(Value::Nil);
+            if let Some(byte) = byte_value(&value) {
+                bytes.push(byte);
+            } else {
+                let mut values = Value::byte_array_values(bytes);
+                values.push(value);
+                widened = Some(Value::array(values));
+            }
+        }
+        "pop" => {
+            element_result = Some(
+                bytes
+                    .pop()
+                    .map(|byte| Value::UInt {
+                        value: u64::from(byte),
+                        width: 8,
+                    })
+                    .unwrap_or(Value::Nil),
+            );
+        }
+        "insert" => {
+            let index = idx.unwrap_or(0);
+            let value = second.unwrap_or(Value::Nil);
+            if index > bytes.len() {
+                return Err(index_out_of_bounds(index as i64, bytes.len()));
+            }
+            if let Some(byte) = byte_value(&value) {
+                bytes.insert(index, byte);
+            } else {
+                let mut values = Value::byte_array_values(bytes);
+                values.insert(index, value);
+                widened = Some(Value::array(values));
+            }
+        }
+        "remove" => {
+            let index = idx.unwrap_or(0);
+            if index >= bytes.len() {
+                return Err(index_out_of_bounds(index as i64, bytes.len()));
+            }
+            element_result = Some(Value::UInt {
+                value: u64::from(bytes.remove(index)),
+                width: 8,
+            });
+        }
+        "set" => {
+            let raw = idx.unwrap_or(0) as i64;
+            let len = bytes.len() as i64;
+            let index = if raw < 0 { len + raw } else { raw };
+            let in_range = (0..len).contains(&index);
+            if in_range {
+                let value = second.unwrap_or(Value::Nil);
+                if let Some(byte) = byte_value(&value) {
+                    bytes[index as usize] = byte;
+                } else {
+                    let mut values = Value::byte_array_values(bytes);
+                    values[index as usize] = value;
+                    widened = Some(Value::array(values));
+                }
+            }
+            element_result = Some(Value::Bool(in_range));
+        }
+        "extend" | "merge" => {
+            widened = super::super::interpreter_method::collections::byte_array_extend(
+                bytes,
+                &item.unwrap_or(Value::Nil),
+            )?
+            .map(Value::array);
+        }
+        "clear" => bytes.clear(),
+        _ => {}
+    }
+    Ok((element_result, widened))
 }
 
 /// Dict methods that mutate the receiver and update its binding.
@@ -423,7 +524,7 @@ fn eval_array_mutator_args(
             enums,
             impl_methods,
         )?),
-        "extend" => {
+        "extend" | "merge" => {
             use crate::interpreter::numeric_array::NumericKind;
             let other = eval_arg(args, 0, Value::array(vec![]), env, functions, classes, enums, impl_methods)?;
             Some(match (super::super::interpreter_method::collections::generic_array_values(&other), other.byte_array_view()) {
@@ -473,13 +574,14 @@ fn eval_array_mutator_args(
         _ => (None, None),
     };
     if let Some(kind) = element {
+        let is_bulk = matches!(method, "extend" | "merge");
         let item = match item {
-            Some(Value::Array(values)) if method == "extend" => {
+            Some(Value::Array(values)) if is_bulk => {
                 let converted = values.iter().cloned().map(|value| kind.checked_element(value))
                     .collect::<Result<Vec<_>, _>>()?;
                 Some(Value::array(converted))
             }
-            Some(value) if method != "extend" => Some(kind.checked_element(value)?),
+            Some(value) if !is_bulk => Some(kind.checked_element(value)?),
             other => other,
         };
         let second = second.map(|value| kind.checked_element(value)).transpose()?;
@@ -488,10 +590,10 @@ fn eval_array_mutator_args(
     Ok((item, idx, second))
 }
 
-/// `extend` of a boxed `[u8]` field: the same refusal as a packed `[u8]`.
+/// `extend`/`merge` of a boxed `[u8]` field: the same refusal as a packed `[u8]`.
 fn check_byte_list_extend(method: &str, item: &Option<Value>) -> Result<(), CompileError> {
     match item {
-        Some(Value::Array(items)) if method == "extend" => {
+        Some(Value::Array(items)) if matches!(method, "extend" | "merge") => {
             super::super::interpreter_method::collections::check_integer_items(&items.to_vec())
         }
         _ => Ok(()),
@@ -697,12 +799,12 @@ pub(crate) fn try_field_array_mutation_in_place(
     // copy-on-write per call — O(n^2) accumulation into any class field).
     let class_instance = match env.get(obj_name) {
         Some(Value::Object { fields, .. }) => match fields.get(field) {
-            Some(Value::Array(_)) if is_array_method => None,
+            Some(Value::Array(_) | Value::ByteArray(_)) if is_array_method => None,
             _ => return Ok(None),
         },
         Some(Value::ClassInstance(instance)) => {
             let shape_ok = instance.field_mut(field, |v| match v {
-                Value::Array(_) => is_array_method,
+                Value::Array(_) | Value::ByteArray(_) => is_array_method,
                 Value::Dict(_) => is_dict_method,
                 _ => false,
             });
@@ -769,6 +871,20 @@ pub(crate) fn try_field_array_mutation_in_place(
                         .map(|popped| popped.unwrap_or_else(|| Value::Array(Arc::clone(arc)))),
                 )
             }
+            slot @ Value::ByteArray(_) => {
+                let Value::ByteArray(arc) = slot else { unreachable!() };
+                match apply_byte_array_mutation_in_place(method, Arc::make_mut(arc), item, idx, second) {
+                    Ok((elem_res, Some(widened))) => {
+                        *slot = widened;
+                        Some(Ok(elem_res.unwrap_or_else(|| slot.clone())))
+                    }
+                    Ok((elem_res, None)) => {
+                        let new_val = Value::ByteArray(Arc::clone(arc));
+                        Some(Ok(elem_res.unwrap_or(new_val)))
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            }
             _ => None,
         });
         return match mutated {
@@ -782,20 +898,32 @@ pub(crate) fn try_field_array_mutation_in_place(
     let Some(Value::Object { fields, .. }) = env.get_mut(obj_name) else {
         return Ok(None);
     };
-    let Some(Value::Array(arc)) = Arc::make_mut(fields).get_mut(field) else {
-        return Ok(None);
-    };
-    let popped = {
-        crate::perf_counters::bump(&crate::perf_counters::SELF_FIELD_ARR_MUT_CALLS, 1);
-        if Arc::strong_count(arc) > 1 {
-            crate::perf_counters::bump(&crate::perf_counters::SELF_FIELD_ARR_COW_CLONES, 1);
-            crate::perf_counters::bump(&crate::perf_counters::SELF_FIELD_ARR_COW_ELEMS_CLONED, arc.len() as u64);
+    match Arc::make_mut(fields).get_mut(field) {
+        Some(Value::Array(arc)) => {
+            let popped = {
+                crate::perf_counters::bump(&crate::perf_counters::SELF_FIELD_ARR_MUT_CALLS, 1);
+                if Arc::strong_count(arc) > 1 {
+                    crate::perf_counters::bump(&crate::perf_counters::SELF_FIELD_ARR_COW_CLONES, 1);
+                    crate::perf_counters::bump(&crate::perf_counters::SELF_FIELD_ARR_COW_ELEMS_CLONED, arc.len() as u64);
+                }
+                let vec = Arc::make_mut(arc);
+                apply_array_mutation_in_place(method, vec, item, idx, second)?
+            };
+            let new_array_val = Value::Array(Arc::clone(arc));
+            Ok(Some(popped.unwrap_or(new_array_val)))
         }
-        let vec = Arc::make_mut(arc);
-        apply_array_mutation_in_place(method, vec, item, idx, second)?
-    };
-    let new_array_val = Value::Array(Arc::clone(arc));
-    Ok(Some(popped.unwrap_or(new_array_val)))
+        Some(slot @ Value::ByteArray(_)) => {
+            let Value::ByteArray(arc) = slot else { unreachable!() };
+            let (elem_res, widened) = apply_byte_array_mutation_in_place(method, Arc::make_mut(arc), item, idx, second)?;
+            if let Some(widened) = widened {
+                *slot = widened;
+                return Ok(Some(elem_res.unwrap_or_else(|| slot.clone())));
+            }
+            let new_val = Value::ByteArray(Arc::clone(arc));
+            Ok(Some(elem_res.unwrap_or(new_val)))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Which in-place leaf mutation a place receiver resolves to.
@@ -808,8 +936,9 @@ enum PlaceMutation {
     /// `[T]` leaf reached by `fill_span(dst_off, count, value)`, the
     /// three-operand bulk volatile fill whose expression result is the COUNT.
     FillSpan,
-    /// Packed `[u8]` leaf reached by `push`/`append` (`self.buf.push(b)`).
-    BytePush,
+    /// Packed `[u8]` leaf reached by a non-span `ARRAY_MUTATING_METHODS` method
+    /// (`self.buf.push(b)`, `rows[0].push(b)`, `rows[0].extend(...)`).
+    ByteArray,
     /// `{K: V}` leaf reached by a `DICT_MUTATING_METHODS` method.
     Dict,
     /// Object leaf whose class (carried here) defines the method, together
@@ -902,7 +1031,7 @@ pub(crate) fn try_place_mutation_in_place(
     // literals) is rejected without touching `env`.
     if !matches!(
         receiver,
-        Expr::FieldAccess { .. } | Expr::Index { .. } | Expr::ForceUnwrap(_)
+        Expr::FieldAccess { .. } | Expr::Index { .. } | Expr::TupleIndex { .. } | Expr::ForceUnwrap(_)
     ) {
         return Ok(None);
     }
@@ -928,7 +1057,7 @@ pub(crate) fn try_place_mutation_in_place(
     // single-hop `try_field_array_mutation_in_place` does.
     if !is_span_mutator(method) && ARRAY_MUTATING_METHODS.contains(&method) {
         if let Some((instance, field)) = class_hop_leaf(env, &target) {
-            let is_array = instance.field_mut(&field, |v| matches!(v, Value::Array(_)));
+            let is_array = instance.field_mut(&field, |v| matches!(v, Value::Array(_) | Value::ByteArray(_)));
             if is_array == Some(true) {
                 let (item, idx, second) =
                     eval_array_mutator_args(method, args,
@@ -942,6 +1071,20 @@ pub(crate) fn try_place_mutation_in_place(
                             apply_array_mutation_in_place(method, vec, item, idx, second)
                                 .map(|popped| popped.unwrap_or_else(|| Value::Array(Arc::clone(arc)))),
                         )
+                    }
+                    slot @ Value::ByteArray(_) => {
+                        let Value::ByteArray(arc) = slot else { unreachable!() };
+                        match apply_byte_array_mutation_in_place(method, Arc::make_mut(arc), item, idx, second) {
+                            Ok((elem_res, Some(widened))) => {
+                                *slot = widened;
+                                Some(Ok(elem_res.unwrap_or_else(|| slot.clone())))
+                            }
+                            Ok((elem_res, None)) => {
+                                let new_val = Value::ByteArray(Arc::clone(arc));
+                                Some(Ok(elem_res.unwrap_or(new_val)))
+                            }
+                            Err(e) => Some(Err(e)),
+                        }
                     }
                     _ => None,
                 });
@@ -960,7 +1103,7 @@ pub(crate) fn try_place_mutation_in_place(
         // `fill_span` takes three operands and has its own path.
         Some(Value::Array(_) | Value::ByteArray(_)) if method == "fill_span" => PlaceMutation::FillSpan,
         Some(Value::Array(_)) if ARRAY_MUTATING_METHODS.contains(&method) => PlaceMutation::Array,
-        Some(Value::ByteArray(_)) if matches!(method, "push" | "append") => PlaceMutation::BytePush,
+        Some(Value::ByteArray(_)) if ARRAY_MUTATING_METHODS.contains(&method) => PlaceMutation::ByteArray,
         Some(Value::Dict(_)) if DICT_MUTATING_METHODS.contains(&method) => PlaceMutation::Dict,
         // The class name IS needed past the borrow here — the slot is re-read
         // after argument evaluation and must still hold an object of the same
@@ -1109,40 +1252,25 @@ pub(crate) fn try_place_mutation_in_place(
                 _ => return Ok(None),
             }
         }
-        PlaceMutation::BytePush => {
-            // `[u8]`-typed bindings are packed, so a builder stored in a field
-            // reaches this leaf. Without this arm every push widened the whole
-            // buffer to boxed values and repacked it: O(n) per push. Push in
-            // place (copy-on-write when shared); a value that is not a byte
-            // widens the leaf exactly as the functional path would.
-            let item = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+        PlaceMutation::ByteArray => {
+            // `[u8]`-typed bindings, fields and nested lists (`[[u8]]`) are
+            // packed. Mutate in place (copy-on-write when shared) and truncate
+            // integer operands modulo 256 into `u8`, matching compiled `[u8]`.
+            let (item, idx, second) =
+                eval_array_mutator_args(method, args, None, env, functions, classes, enums, impl_methods)?;
             let Some(slot @ Value::ByteArray(_)) = place::place_slot_mut(env, &target) else {
                 return Ok(None);
             };
-            let byte = match &item {
-                Value::UInt { value, .. } => u8::try_from(*value).ok(),
-                Value::Int(value) => u8::try_from(*value).ok(),
-                _ => None,
-            };
             let Value::ByteArray(arc) = slot else { unreachable!("matched ByteArray") };
             note_place_mutation(arc.len(), Arc::strong_count(arc));
-            match byte {
-                Some(byte) => {
-                    Arc::make_mut(arc).push(byte);
-                    Value::ByteArray(Arc::clone(arc))
-                }
-                None => {
-                    let mut values: Vec<Value> = arc
-                        .iter()
-                        .map(|b| Value::UInt {
-                            value: u64::from(*b),
-                            width: 8,
-                        })
-                        .collect();
-                    values.push(item);
-                    *slot = Value::array(values);
-                    slot.clone()
-                }
+            let (elem_res, widened) =
+                apply_byte_array_mutation_in_place(method, Arc::make_mut(arc), item, idx, second)?;
+            if let Some(widened) = widened {
+                *slot = widened;
+                elem_res.unwrap_or_else(|| slot.clone())
+            } else {
+                let new_val = Value::ByteArray(Arc::clone(arc));
+                elem_res.unwrap_or(new_val)
             }
         }
         PlaceMutation::Dict => {
@@ -1600,6 +1728,48 @@ fn handle_method_call_with_self_update_inner(
                 }
             }
 
+            if let Value::ClassInstance(instance) = &inner_result {
+                // Reference-semantics `class` returned by a method call
+                // (`p.ring().fill(b)`): dispatch on the REAL `env` (not the
+                // throwaway `working_env` clone below), so mutations written
+                // into array/dict/struct arguments persist in the caller.
+                let class_name = instance.class().to_string();
+                let mut self_fields = HashMap::new();
+                self_fields.insert("self".to_string(), inner_result.clone());
+                let self_fields = Arc::new(self_fields);
+                if let Some(outer_result) = crate::interpreter::find_and_exec_method(
+                    method,
+                    args,
+                    &class_name,
+                    &self_fields,
+                    env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )? {
+                    return Ok((outer_result, inner_update));
+                }
+                let global_impl: Option<Arc<FunctionDef>> = crate::interpreter::GLOBAL_IMPL_METHODS.with(|cell| {
+                    cell.borrow()
+                        .get(class_name.as_str())
+                        .and_then(|ms| ms.iter().find(|m| m.name == *method).cloned())
+                });
+                if let Some(method_def) = global_impl {
+                    let outer_result = crate::interpreter::interpreter_call::exec_function(
+                        method_def.as_ref(),
+                        args,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                        Some((class_name.as_str(), &self_fields)),
+                    )?;
+                    return Ok((outer_result, inner_update));
+                }
+            }
+
             // Fallback for non-Object receivers (e.g. a chain ending in a
             // string/array/dict method): evaluate into Values and call
             // through the plain (non-write-back) dispatcher. `working_env` is
@@ -1636,6 +1806,92 @@ fn handle_method_call_with_self_update_inner(
 
             // No user method was resolved, so only the inner update can apply.
             return Ok((outer_result, inner_update));
+        }
+
+        // Projection chain rooted at a call result (`k.held().r.bump()`,
+        // `k.held().rs[0].bump()`, `k.held().xs.push(4)`): a class instance
+        // returned by a call is a reference, so its fields and indexed elements
+        // are live places. Evaluate the call root ONCE, bind it to a unique
+        // hidden local, run the rewritten call through this dispatcher (which
+        // writes back into the shared ClassInstance cell in place), and remove
+        // the hidden local. For non-ClassInstance temporaries, the root is still
+        // evaluated once and any temporary mutation is discarded with the local.
+        if matches!(
+            receiver.as_ref(),
+            Expr::FieldAccess { .. } | Expr::Index { .. } | Expr::TupleIndex { .. } | Expr::ForceUnwrap(_)
+        ) {
+            fn call_root_of(expr: &Expr) -> &Expr {
+                match expr {
+                    Expr::FieldAccess { receiver, .. }
+                    | Expr::Index { receiver, .. }
+                    | Expr::TupleIndex { receiver, .. } => call_root_of(receiver),
+                    Expr::ForceUnwrap(inner) => call_root_of(inner),
+                    other => other,
+                }
+            }
+            fn replace_call_root(expr: &Expr, name: &str) -> Expr {
+                match expr {
+                    Expr::FieldAccess { receiver, field } => Expr::FieldAccess {
+                        receiver: Box::new(replace_call_root(receiver, name)),
+                        field: field.clone(),
+                    },
+                    Expr::Index { receiver, index } => Expr::Index {
+                        receiver: Box::new(replace_call_root(receiver, name)),
+                        index: index.clone(),
+                    },
+                    Expr::TupleIndex { receiver, index } => Expr::TupleIndex {
+                        receiver: Box::new(replace_call_root(receiver, name)),
+                        index: *index,
+                    },
+                    Expr::ForceUnwrap(inner) => Expr::ForceUnwrap(Box::new(replace_call_root(inner, name))),
+                    _ => Expr::Identifier(name.to_string()),
+                }
+            }
+            let root = call_root_of(receiver);
+            if matches!(root, Expr::Call { .. } | Expr::MethodCall { .. }) {
+                let (root_val, root_update) = if matches!(root, Expr::MethodCall { .. }) {
+                    let (val, upd) =
+                        handle_method_call_with_self_update(root, env, functions, classes, enums, impl_methods)?;
+                    if let Some((ref obj_name, ref new_self)) = upd {
+                        env.insert(obj_name.clone(), new_self.clone());
+                        if !env.is_local(obj_name) {
+                            crate::interpreter::place::sync_module_global(env, obj_name);
+                        }
+                    }
+                    (val, upd)
+                } else {
+                    (
+                        evaluate_expr(root, env, functions, classes, enums, impl_methods)?,
+                        None,
+                    )
+                };
+                thread_local! {
+                    static CALL_ROOT_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+                }
+                let seq = CALL_ROOT_SEQ.with(|c| {
+                    let id = c.get().wrapping_add(1);
+                    c.set(id);
+                    id
+                });
+                let tmp_name = format!("\u{0}call_root_{seq}");
+                env.insert(tmp_name.clone(), root_val);
+                let rewritten = Expr::MethodCall {
+                    receiver: Box::new(replace_call_root(receiver, &tmp_name)),
+                    method: method.clone(),
+                    args: args.clone(),
+                    generic_args: generic_args.clone(),
+                };
+                let call_res =
+                    handle_method_call_with_self_update(&rewritten, env, functions, classes, enums, impl_methods);
+                env.remove(&tmp_name);
+                let (result, inner_upd) = call_res?;
+                let final_upd = match inner_upd {
+                    Some((name, _)) if name == tmp_name => root_update,
+                    Some(other) => Some(other),
+                    None => root_update,
+                };
+                return Ok((result, final_upd));
+            }
         }
 
         // Ownership-gated in-place fast path for `obj.field.push(x)` &c.
@@ -2199,7 +2455,7 @@ fn handle_method_call_with_self_update_inner(
                     let (item, idx, second) = eval_array_mutator_args(
                         m, args, element, env, functions, classes, enums, impl_methods,
                     )?;
-                    let to_element = |value| crate::interpreter::coerce_to_named_list_element(env, obj_name, m == "extend", value);
+                    let to_element = |value| crate::interpreter::coerce_to_named_list_element(env, obj_name, matches!(m, "extend" | "merge"), value);
                     let (item, second) = (item.map(&to_element), second.map(&to_element));
 
                     // Ownership-gated IN-PLACE mutation — the durable fix for the O(N)-per-call
@@ -2401,7 +2657,7 @@ fn handle_method_call_with_self_update_inner(
                             enums,
                             impl_methods,
                         )?),
-                        "extend" => Some(eval_arg(
+                        "extend" | "merge" => Some(eval_arg(
                             args,
                             0,
                             Value::array(vec![]),
@@ -2448,94 +2704,11 @@ fn handle_method_call_with_self_update_inner(
                         _ => (None, None),
                     };
 
-                    let to_element = |value| crate::interpreter::coerce_to_named_list_element(env, obj_name, m == "extend", value);
+                    let to_element = |value| crate::interpreter::coerce_to_named_list_element(env, obj_name, matches!(m, "extend" | "merge"), value);
                     let (item, second) = (item.map(&to_element), second.map(&to_element));
                     if let Some(Value::ByteArray(arc)) = env.get_mut(obj_name) {
-                        let byte_value = |value: &Value| match value {
-                            Value::UInt { value, width: 8 } => u8::try_from(*value).ok(),
-                            _ => None,
-                        };
-                        let mut element_result = None;
-                        let mut widened = None;
-                        {
-                            let bytes = Arc::make_mut(arc);
-                            match m {
-                                "push" | "append" => {
-                                    let value = item.unwrap_or(Value::Nil);
-                                    if let Some(byte) = byte_value(&value) {
-                                        bytes.push(byte);
-                                    } else {
-                                        let mut values = Value::byte_array_values(bytes);
-                                        values.push(value);
-                                        widened = Some(Value::array(values));
-                                    }
-                                }
-                                "pop" => {
-                                    element_result = Some(
-                                        bytes
-                                            .pop()
-                                            .map(|byte| Value::UInt {
-                                                value: u64::from(byte),
-                                                width: 8,
-                                            })
-                                            .unwrap_or(Value::Nil),
-                                    );
-                                }
-                                "insert" => {
-                                    let index = idx.unwrap_or(0);
-                                    let value = second.unwrap_or(Value::Nil);
-                                    if index > bytes.len() {
-                                        return Err(index_out_of_bounds(index as i64, bytes.len()));
-                                    }
-                                    if let Some(byte) = byte_value(&value) {
-                                        bytes.insert(index, byte);
-                                    } else {
-                                        let mut values = Value::byte_array_values(bytes);
-                                        values.insert(index, value);
-                                        widened = Some(Value::array(values));
-                                    }
-                                }
-                                "remove" => {
-                                    let index = idx.unwrap_or(0);
-                                    if index >= bytes.len() {
-                                        return Err(index_out_of_bounds(index as i64, bytes.len()));
-                                    }
-                                    element_result = Some(Value::UInt {
-                                        value: u64::from(bytes.remove(index)),
-                                        width: 8,
-                                    });
-                                }
-                                // As in `apply_array_mutation_in_place`: a negative
-                                // index counts from the end, out of range is `false`.
-                                "set" => {
-                                    let raw = idx.unwrap_or(0) as i64;
-                                    let len = bytes.len() as i64;
-                                    let index = if raw < 0 { len + raw } else { raw };
-                                    let in_range = (0..len).contains(&index);
-                                    if in_range {
-                                        let value = second.unwrap_or(Value::Nil);
-                                        if let Some(byte) = byte_value(&value) {
-                                            bytes[index as usize] = byte;
-                                        } else {
-                                            let mut values = Value::byte_array_values(bytes);
-                                            values[index as usize] = value;
-                                            widened = Some(Value::array(values));
-                                        }
-                                    }
-                                    element_result = Some(Value::Bool(in_range));
-                                }
-                                "extend" => {
-                                    widened = super::super::interpreter_method::collections::byte_array_extend(
-                                        bytes,
-                                        &item.unwrap_or(Value::Nil),
-                                    )?
-                                    .map(Value::array);
-                                }
-                                "clear" => bytes.clear(),
-                                _ => {}
-                            }
-                        }
-
+                        let (element_result, widened) =
+                            apply_byte_array_mutation_in_place(m, Arc::make_mut(arc), item, idx, second)?;
                         if let Some(new_value) = widened {
                             let result = element_result.unwrap_or_else(|| new_value.clone());
                             return Ok((result, Some((obj_name.clone(), new_value))));
@@ -2809,14 +2982,14 @@ mod cow_alias_mechanism_tests {
                 payload: Some(Box::new(Value::ClassInstance(instance.clone()))) },
         ] {
             env.insert("item".into(), wrapped);
-            let place = Place { root: "item".into(),
+            let place = Place { root: "item".into(), root_instance: None,
                 projections: vec![Projection::Unwrap, Projection::Field("items".into())] };
             let (holder, field) = class_hop_leaf(&env, &place).expect("shared class field owner");
             assert!(Arc::ptr_eq(&holder, &instance));
             assert_eq!(field, "items");
         }
         env.insert("item".into(), Value::Nil);
-        let absent = Place { root: "item".into(),
+        let absent = Place { root: "item".into(), root_instance: None,
             projections: vec![Projection::Unwrap, Projection::Field("items".into())] };
         assert!(class_hop_leaf(&env, &absent).is_none());
     }

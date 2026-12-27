@@ -698,6 +698,7 @@ pub(super) fn register_definitions(
                 env.insert(t.name.clone(), trait_type);
             }
             Node::TypeAlias(t) => {
+                crate::interpreter::record_declared_type_alias(&t.name, &t.ty);
                 // Type aliases are a type-check-time feature, but the alias name still
                 // needs to exist so package re-exports don't warn spuriously.
                 exports.insert(t.name.clone(), Value::Nil);

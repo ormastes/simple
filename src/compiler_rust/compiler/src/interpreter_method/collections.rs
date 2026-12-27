@@ -392,8 +392,8 @@ pub(crate) fn check_integer_items(items: &[Value]) -> Result<(), CompileError> {
     }
 }
 
-/// `extend` on a packed `[u8]`. Packed bytes are appended in place; an integer
-/// that is no `u8` gives the boxed elements to store instead, as `push` does.
+/// `extend`/`merge` on a packed `[u8]`. Packed bytes are appended in place;
+/// integers truncate modulo 256 into `u8`, matching `push` and compiled `[u8]`.
 /// Anything that is no integer is a type error, as in compiled code.
 pub(crate) fn byte_array_extend(bytes: &mut Vec<u8>, other: &Value) -> Result<Option<Vec<Value>>, CompileError> {
     if let Value::ByteArray(more) | Value::FrozenByteArray(more) = other {
@@ -402,20 +402,14 @@ pub(crate) fn byte_array_extend(bytes: &mut Vec<u8>, other: &Value) -> Result<Op
     }
     let items = generic_array_values(other).ok_or_else(not_an_array_argument)?;
     check_integer_items(&items)?;
-    let packed: Option<Vec<u8>> = items
-        .iter()
-        .map(|item| match item {
-            Value::UInt { value, width: 8 } => u8::try_from(*value).ok(),
-            _ => None,
-        })
-        .collect();
-    if let Some(packed) = packed {
-        bytes.extend(packed);
-        return Ok(None);
+    for item in &items {
+        match item {
+            Value::UInt { value, .. } => bytes.push(*value as u8),
+            Value::Int(value) => bytes.push(*value as u8),
+            _ => unreachable!("check_integer_items verified every element is an integer"),
+        }
     }
-    let mut values = Value::byte_array_values(bytes);
-    values.extend(items);
-    Ok(Some(values))
+    Ok(None)
 }
 
 /// `concat` on a list of floats: another element is a runtime type error, never
@@ -1623,7 +1617,7 @@ pub fn handle_byte_array_methods(
     if frozen
         && matches!(
             method,
-            "push" | "append" | "pop" | "insert" | "remove" | "clear" | "reverse" | "sort" | "extend"
+            "push" | "append" | "pop" | "insert" | "remove" | "clear" | "reverse" | "sort" | "extend" | "merge"
         )
     {
         let ctx = ErrorContext::new()
@@ -1663,7 +1657,7 @@ pub fn handle_byte_array_methods(
             item == needle
         })));
     }
-    if method == "extend" {
+    if matches!(method, "extend" | "merge") {
         let other = eval_arg(args, 0, Value::array(vec![]), env, functions, classes, enums, impl_methods)?;
         let mut joined = bytes.to_vec();
         let widened = byte_array_extend(&mut joined, &other)?;
