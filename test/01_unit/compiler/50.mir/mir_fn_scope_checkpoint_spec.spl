@@ -14,6 +14,7 @@ while preserving every lowered MirFunction without error.
 # @tag:mir
 
 use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
 use std.nogc_async_mut.io.env_ops.{env_get_nullable, env_set, env_unset}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{ParserModule}
@@ -127,3 +128,36 @@ describe "MIR per-chunk transient scope checkpointing":
         expect(mod_cp.functions.len()).to_equal(24)
         expect(mod_cp.functions.len()).to_equal(mod_no_cp.functions.len())
         expect(cp_count).to_be_greater_than(4)
+
+    it "survives 40-function multi-checkpoint lowering without UAF or errors":
+        val saved = env_get_nullable("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+        step("lower 40 functions with checkpoint interval 4")
+        env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", "4")
+        mir_fn_scope_checkpoint_count_reset_v1()
+        val (res_cp, cp_errors) = lower_synthetic_module_with_errors(40)
+        val cp_count = mir_fn_scope_checkpoint_count_v1()
+
+        if val prev = saved:
+            env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", prev)
+        else:
+            env_unset("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+
+        expect(res_cp.is_ok()).to_equal(true)
+        expect(cp_errors).to_equal(0)
+        val mod_cp = res_cp.unwrap()
+        expect(mod_cp.functions.len()).to_equal(40)
+        expect(cp_count).to_be_greater_than(8)
+
+    it "keeps checkpointing structurally isolated from by-value HirModule frames":
+        val src = file_read("src/compiler/50.mir/_MirLowering/module_lowering.spl")
+        step("checkpoint loop method takes only scalar parameters (no by-value struct params)")
+        expect(src).to_contain("me lower_module_emit_checkpointed_v1(fn_values_count: i64,\n            bootstrap_trace: bool, trace_enabled: bool) -> bool:")
+        step("lower_module_transient_scoped finishes Phase 1 setup before Phase 2 checkpointed emit")
+        val scoped_body = src.split("me lower_module_transient_scoped(module: HirModule")[1].split("me record_exact_extern_declaration_v1(")[0]
+        expect(scoped_body).to_contain("self.lower_module_setup_for_emit_v1(")
+        expect(scoped_body).to_contain("self.lower_module_emit_checkpointed_v1(")
+        expect(scoped_body.split("self.lower_module_setup_for_emit_v1(")[1]).to_contain("self.lower_module_emit_checkpointed_v1(")
+        step("non-scoped lower_module_emit_all_v1 never triggers transient scope checkpoints")
+        val emit_all_body = src.split("me lower_module_emit_all_v1(module: HirModule")[1].split("me lower_module_emit_fn_v1(")[0]
+        expect(emit_all_body.contains("checkpoint_fn_transient_scope_v1")).to_equal(false)
+        expect(emit_all_body.contains("reopen_fn_transient_scope_v1")).to_equal(false)
