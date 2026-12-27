@@ -1,0 +1,535 @@
+# reason: Service provider exposes enabled/start flags, revision integers, and stop timeouts
+#![allow(primitive_api)]
+# Universal Installer Service Lifecycle Provider (v1)
+#
+# Implements `ServiceProviderV1` (`observe`, `reconcile`, `set_enabled`, `start`,
+# `drain_stop`, `deregister`, `recover`) with:
+# - Durable per-key SDN state store
+# - Foreign-unit preservation (never overwrite or delete a foreign unit file)
+# - Idempotent double-deregister
+# - Native unit renderers: Linux systemd (`Type=exec` + `Restart=on-failure`),
+#   macOS launchd `.plist`, FreeBSD `rc.d`, Windows SCM spec, SimpleOS manifest.
+
+use std.common.install.intent_v1.{
+    InstallErrorV1, InstallErrorKindV1, install_error_v1,
+    install_validate_id_v1
+}
+use std.common.install.service_contract_v1.{
+    ServiceKeyV1, ServiceBindingV1, ServiceViewV1, ServiceReceiptV1,
+    ServiceStateV1, ServiceSupervisorKindV1, ServiceStartModeV1,
+    ServiceHealthV1, ServiceDrainStatusV1,
+    service_validate_key_v1, service_validate_binding_v1,
+    service_key_stable_id_v1, service_key_storage_name_v1,
+    service_supervisor_name_v1, service_start_mode_name_v1,
+    service_encode_view_sdn_v1, service_decode_view_sdn_v1
+}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write, file_exists, file_read_regular_no_follow_bounded
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io_runtime.{file_delete}
+
+pub val SERVICE_MAX_STATE_BYTES = 262144
+pub val SERVICE_OWNER_MARKER_PREFIX = "simple-managed-owner: "
+
+pub struct ServiceProviderV1:
+    state_root: text
+    units_root: text
+    supervisor: ServiceSupervisorKindV1
+    host_name: text
+
+pub fn service_provider_new_v1(
+    state_root: text,
+    units_root: text,
+    supervisor: ServiceSupervisorKindV1,
+    host_name: text
+) -> ServiceProviderV1:
+    ServiceProviderV1(
+        state_root: state_root,
+        units_root: units_root,
+        supervisor: supervisor,
+        host_name: host_name
+    )
+
+fn _parent_dir(path: text) -> text:
+    val idx = path.rfind("/")
+    if idx <= 0:
+        return "."
+    path.substring(0, idx)
+
+fn _state_path(provider: ServiceProviderV1, key: ServiceKeyV1) -> text:
+    provider.state_root + "/services/" + service_key_storage_name_v1(key) + ".sdn"
+
+pub fn service_native_unit_rel_path_v1(key: ServiceKeyV1, supervisor: ServiceSupervisorKindV1) -> text:
+    val base = "simple-" + key.component + "-" + key.instance
+    match supervisor:
+        case ServiceSupervisorKindV1.SystemdUser: "systemd/user/" + base + ".service"
+        case ServiceSupervisorKindV1.SystemdSystem: "systemd/system/" + base + ".service"
+        case ServiceSupervisorKindV1.MacosLaunchd: "launchd/org.simple." + key.component + "." + key.instance + ".plist"
+        case ServiceSupervisorKindV1.FreeBsdRc: "rc.d/simple_" + key.component + "_" + key.instance
+        case ServiceSupervisorKindV1.WindowsScm: "scm/" + base + ".sdn"
+        case ServiceSupervisorKindV1.SimpleOsInit: "simpleos/services/" + base + ".sdn"
+
+fn _unit_abs_path(provider: ServiceProviderV1, key: ServiceKeyV1, supervisor: ServiceSupervisorKindV1) -> text:
+    provider.units_root + "/" + service_native_unit_rel_path_v1(key, supervisor)
+
+fn _escape_systemd_arg(arg: text) -> text:
+    var out = arg.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"" + out + "\""
+
+fn _escape_xml(s: text) -> text:
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+fn _owner_marker(key: ServiceKeyV1) -> text:
+    SERVICE_OWNER_MARKER_PREFIX + service_key_stable_id_v1(key)
+
+fn _file_is_managed_by_key(unit_path: text, key: ServiceKeyV1) -> bool:
+    if not file_exists(unit_path):
+        return false
+    match file_read_regular_no_follow_bounded(unit_path, SERVICE_MAX_STATE_BYTES):
+        case Ok(body):
+            body.contains(_owner_marker(key))
+        case Err(_):
+            false
+
+fn _file_is_foreign_unit(unit_path: text, key: ServiceKeyV1) -> bool:
+    if not file_exists(unit_path):
+        return false
+    not _file_is_managed_by_key(unit_path, key)
+
+# --- Native Unit Renderers ---
+
+pub fn service_render_systemd_unit_v1(binding: ServiceBindingV1) -> text:
+    val marker = _owner_marker(binding.key)
+    var exec_parts: [text] = [_escape_systemd_arg(binding.executable_rel_path)]
+    for a in binding.argv:
+        exec_parts.push(_escape_systemd_arg(a))
+    val timeout_secs = (binding.drain_deadline_ms + 999) / 1000
+    val effective_timeout = if timeout_secs > 0: timeout_secs else: 10
+    val max_restarts = if binding.restart_max_attempts > 0: binding.restart_max_attempts else: 3
+    var lines: [text] = []
+    lines.push("# " + marker)
+    lines.push("# owner_package: " + binding.owner_package)
+    lines.push("[Unit]")
+    lines.push("Description=Simple service " + binding.key.component + " (" + binding.key.instance + ")")
+    lines.push("StartLimitBurst=" + max_restarts.to_text())
+    for dep in binding.depends_on:
+        lines.push("After=" + dep)
+        lines.push("Wants=" + dep)
+    lines.push("")
+    lines.push("[Service]")
+    lines.push("Type=exec")
+    lines.push("ExecStart=" + exec_parts.join(" "))
+    if binding.working_dir_rel != "":
+        lines.push("WorkingDirectory=" + binding.working_dir_rel)
+    lines.push("Restart=on-failure")
+    lines.push("RestartSec=5")
+    lines.push("TimeoutStopSec=" + effective_timeout.to_text())
+    lines.push("RuntimeDirectory=simple-" + binding.key.component)
+    lines.push("StateDirectory=simple-" + binding.key.component)
+    lines.push("")
+    lines.push("[Install]")
+    match binding.start_mode:
+        case ServiceStartModeV1.OnBoot:
+            lines.push("WantedBy=multi-user.target")
+        case _:
+            lines.push("WantedBy=default.target")
+    lines.join("\n") + "\n"
+
+pub fn service_render_launchd_plist_v1(binding: ServiceBindingV1) -> text:
+    val label = "org.simple." + binding.key.component + "." + binding.key.instance
+    val run_at_load = match binding.start_mode:
+        case ServiceStartModeV1.Manual: "<false/>"
+        case ServiceStartModeV1.OnDemand: "<false/>"
+        case _: "<true/>"
+    var lines: [text] = []
+    lines.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    lines.push("<!-- " + _owner_marker(binding.key) + " -->")
+    lines.push("<plist version=\"1.0\">")
+    lines.push("<dict>")
+    lines.push("  <key>Label</key>")
+    lines.push("  <string>" + _escape_xml(label) + "</string>")
+    lines.push("  <key>ProgramArguments</key>")
+    lines.push("  <array>")
+    lines.push("    <string>" + _escape_xml(binding.executable_rel_path) + "</string>")
+    for a in binding.argv:
+        lines.push("    <string>" + _escape_xml(a) + "</string>")
+    lines.push("  </array>")
+    lines.push("  <key>RunAtLoad</key>")
+    lines.push("  " + run_at_load)
+    if binding.working_dir_rel != "":
+        lines.push("  <key>WorkingDirectory</key>")
+        lines.push("  <string>" + _escape_xml(binding.working_dir_rel) + "</string>")
+    lines.push("</dict>")
+    lines.push("</plist>")
+    lines.join("\n") + "\n"
+
+pub fn service_render_freebsd_rc_v1(binding: ServiceBindingV1) -> text:
+    val name = "simple_" + binding.key.component + "_" + binding.key.instance
+    val safe_name = name.replace("-", "_").replace(".", "_")
+    var lines: [text] = []
+    lines.push("#!/bin/sh")
+    lines.push("# " + _owner_marker(binding.key))
+    lines.push("# PROVIDE: " + safe_name)
+    lines.push("# REQUIRE: NETWORKING")
+    lines.push("# KEYWORD: shutdown")
+    lines.push(". /etc/rc.subr")
+    lines.push("name=\"" + safe_name + "\"")
+    lines.push("rcvar=\"" + safe_name + "_enable\"")
+    lines.push("command=\"" + binding.executable_rel_path + "\"")
+    if binding.argv.len() > 0:
+        lines.push("command_args=\"" + binding.argv.join(" ") + "\"")
+    lines.push("load_rc_config $name")
+    lines.push("run_rc_command \"$1\"")
+    lines.join("\n") + "\n"
+
+pub fn service_render_windows_scm_spec_v1(binding: ServiceBindingV1) -> text:
+    val svc_name = "simple-" + binding.key.component + "-" + binding.key.instance
+    var lines: [text] = []
+    lines.push("# " + _owner_marker(binding.key))
+    lines.push("service_name: " + svc_name)
+    lines.push("owner_package: " + binding.owner_package)
+    lines.push("image_path: " + binding.executable_rel_path)
+    lines.push("account_ref: " + binding.account_ref)
+    lines.push("start_mode: " + service_start_mode_name_v1(binding.start_mode))
+    lines.push("restart_max_attempts: " + binding.restart_max_attempts.to_text())
+    lines.push("drain_deadline_ms: " + binding.drain_deadline_ms.to_text())
+    lines.join("\n") + "\n"
+
+pub fn service_render_simpleos_manifest_v1(binding: ServiceBindingV1) -> text:
+    var lines: [text] = []
+    lines.push("# " + _owner_marker(binding.key))
+    lines.push("api_version: install.simple/v1")
+    lines.push("supervisor: simpleos_init")
+    lines.push("component: " + binding.key.component)
+    lines.push("instance: " + binding.key.instance)
+    lines.push("owner_package: " + binding.owner_package)
+    lines.push("executable: " + binding.executable_rel_path)
+    lines.push("binary_digest: " + binding.binary_digest)
+    lines.push("start_mode: " + service_start_mode_name_v1(binding.start_mode))
+    lines.push("drain_deadline_ms: " + binding.drain_deadline_ms.to_text())
+    lines.push("web_policy: " + binding.web_policy)
+    lines.join("\n") + "\n"
+
+pub fn service_render_native_unit_v1(binding: ServiceBindingV1) -> text:
+    match binding.supervisor:
+        case ServiceSupervisorKindV1.SystemdUser: service_render_systemd_unit_v1(binding)
+        case ServiceSupervisorKindV1.SystemdSystem: service_render_systemd_unit_v1(binding)
+        case ServiceSupervisorKindV1.MacosLaunchd: service_render_launchd_plist_v1(binding)
+        case ServiceSupervisorKindV1.FreeBsdRc: service_render_freebsd_rc_v1(binding)
+        case ServiceSupervisorKindV1.WindowsScm: service_render_windows_scm_spec_v1(binding)
+        case ServiceSupervisorKindV1.SimpleOsInit: service_render_simpleos_manifest_v1(binding)
+
+# --- Lifecycle Operations ---
+
+fn _default_unregistered_view(key: ServiceKeyV1) -> ServiceViewV1:
+    ServiceViewV1(
+        key: key,
+        state: ServiceStateV1.Unregistered,
+        enabled: false,
+        desired: "unregistered",
+        observed: "absent",
+        effective_account: "",
+        native_id: "",
+        revision: 0,
+        generation: "",
+        process_identity: "",
+        listeners: [],
+        health: ServiceHealthV1.NotApplicable,
+        pending_reason: "",
+        last_operation: ""
+    )
+
+fn _save_view(provider: ServiceProviderV1, view: ServiceViewV1) -> Result<bool, InstallErrorV1>:
+    val spath = _state_path(provider, view.key)
+    if not dir_create_all(_parent_dir(spath)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "state_root", "failed to create service state dir"))
+    if not file_atomic_write(spath, service_encode_view_sdn_v1(view)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "state_root", "failed to persist service view"))
+    Ok(true)
+
+pub fn service_provider_observe_v1(
+    provider: ServiceProviderV1,
+    key: ServiceKeyV1
+) -> Result<ServiceViewV1, InstallErrorV1>:
+    service_validate_key_v1(key)?
+    val unit_path = _unit_abs_path(provider, key, provider.supervisor)
+    val spath = _state_path(provider, key)
+    if not file_exists(spath):
+        if _file_is_foreign_unit(unit_path, key):
+            return Ok(ServiceViewV1(
+                key: key,
+                state: ServiceStateV1.Conflict,
+                enabled: false,
+                desired: "unknown",
+                observed: "foreign_unit_present",
+                effective_account: "",
+                native_id: service_native_unit_rel_path_v1(key, provider.supervisor),
+                revision: 0,
+                generation: "",
+                process_identity: "",
+                listeners: [],
+                health: ServiceHealthV1.Unknown,
+                pending_reason: "foreign unit exists without managed ownership marker",
+                last_operation: "observe"
+            ))
+        return Ok(_default_unregistered_view(key))
+    val raw = match file_read_regular_no_follow_bounded(spath, SERVICE_MAX_STATE_BYTES):
+        case Ok(t): t
+        case Err(msg): return Err(install_error_v1(InstallErrorKindV1.IoFailure, "state", msg))
+    service_decode_view_sdn_v1(raw)
+
+pub fn service_provider_reconcile_v1(
+    provider: ServiceProviderV1,
+    binding: ServiceBindingV1,
+    expected_revision: i64,
+    operation_id: text,
+    generation: text
+) -> Result<ServiceReceiptV1, InstallErrorV1>:
+    service_validate_binding_v1(binding)?
+    install_validate_id_v1(operation_id, "operation_id")?
+    install_validate_id_v1(generation, "generation")?
+    val unit_path = _unit_abs_path(provider, binding.key, binding.supervisor)
+    # Foreign unit protection: never overwrite an unmanaged unit file
+    if _file_is_foreign_unit(unit_path, binding.key):
+        return Err(install_error_v1(
+            InstallErrorKindV1.ForeignOwnership,
+            "native_unit",
+            "foreign unit already exists at " + service_native_unit_rel_path_v1(binding.key, binding.supervisor)
+        ))
+    val observed = service_provider_observe_v1(provider, binding.key)?
+    if observed.state == ServiceStateV1.Conflict:
+        return Err(install_error_v1(InstallErrorKindV1.Conflict, "service", observed.pending_reason))
+    if observed.revision != expected_revision:
+        return Err(install_error_v1(
+            InstallErrorKindV1.StalePlan,
+            "expected_revision",
+            "revision mismatch: expected " + expected_revision.to_text() + " got " + observed.revision.to_text()
+        ))
+    val unit_body = service_render_native_unit_v1(binding)
+    if not dir_create_all(_parent_dir(unit_path)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "units_root", "failed to create native unit dir"))
+    if not file_atomic_write(unit_path, unit_body):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "units_root", "failed to write native unit file"))
+    val new_rev = observed.revision + 1
+    val enable_flag = match binding.start_mode:
+        case ServiceStartModeV1.OnBoot: true
+        case ServiceStartModeV1.OnLogin: true
+        case _: false
+    val new_state = if observed.state == ServiceStateV1.Running: ServiceStateV1.Running else: ServiceStateV1.RegisteredStopped
+    val next_view = ServiceViewV1(
+        key: binding.key,
+        state: new_state,
+        enabled: enable_flag,
+        desired: if enable_flag: "enabled" else: "manual",
+        observed: if new_state == ServiceStateV1.Running: "running" else: "registered_stopped",
+        effective_account: binding.account_ref,
+        native_id: service_native_unit_rel_path_v1(binding.key, binding.supervisor),
+        revision: new_rev,
+        generation: generation,
+        process_identity: observed.process_identity,
+        listeners: binding.listen_claims,
+        health: observed.health,
+        pending_reason: "",
+        last_operation: operation_id
+    )
+    _save_view(provider, next_view)?
+    Ok(ServiceReceiptV1(
+        key: binding.key,
+        operation_id: operation_id,
+        supervisor: binding.supervisor,
+        native_id: next_view.native_id,
+        revision: new_rev,
+        generation: generation,
+        state: new_state,
+        owner_package: binding.owner_package,
+        foreign_preserved: false,
+        message: "reconciled " + service_supervisor_name_v1(binding.supervisor) + " unit"
+    ))
+
+pub fn service_provider_set_enabled_v1(
+    provider: ServiceProviderV1,
+    key: ServiceKeyV1,
+    enabled: bool,
+    expected_revision: i64,
+    operation_id: text
+) -> Result<ServiceReceiptV1, InstallErrorV1>:
+    service_validate_key_v1(key)?
+    install_validate_id_v1(operation_id, "operation_id")?
+    val observed = service_provider_observe_v1(provider, key)?
+    if observed.state == ServiceStateV1.Unregistered:
+        return Err(install_error_v1(InstallErrorKindV1.StalePlan, "service", "service is not registered"))
+    if observed.state == ServiceStateV1.Conflict:
+        return Err(install_error_v1(InstallErrorKindV1.Conflict, "service", "foreign ownership conflict"))
+    if observed.revision != expected_revision:
+        return Err(install_error_v1(InstallErrorKindV1.StalePlan, "expected_revision", "stale service revision"))
+    val new_rev = observed.revision + 1
+    val next_view = ServiceViewV1(
+        key: observed.key,
+        state: observed.state,
+        enabled: enabled,
+        desired: if enabled: "enabled" else: "manual",
+        observed: observed.observed,
+        effective_account: observed.effective_account,
+        native_id: observed.native_id,
+        revision: new_rev,
+        generation: observed.generation,
+        process_identity: observed.process_identity,
+        listeners: observed.listeners,
+        health: observed.health,
+        pending_reason: "",
+        last_operation: operation_id
+    )
+    _save_view(provider, next_view)?
+    Ok(ServiceReceiptV1(
+        key: key,
+        operation_id: operation_id,
+        supervisor: provider.supervisor,
+        native_id: next_view.native_id,
+        revision: new_rev,
+        generation: next_view.generation,
+        state: next_view.state,
+        owner_package: "",
+        foreign_preserved: false,
+        message: if enabled: "enabled" else: "disabled"
+    ))
+
+pub fn service_provider_start_v1(
+    provider: ServiceProviderV1,
+    key: ServiceKeyV1,
+    generation: text,
+    operation_id: text
+) -> Result<ServiceReceiptV1, InstallErrorV1>:
+    service_validate_key_v1(key)?
+    install_validate_id_v1(generation, "generation")?
+    install_validate_id_v1(operation_id, "operation_id")?
+    val observed = service_provider_observe_v1(provider, key)?
+    if observed.state == ServiceStateV1.Unregistered:
+        return Err(install_error_v1(InstallErrorKindV1.StalePlan, "service", "cannot start unregistered service"))
+    if observed.state == ServiceStateV1.Conflict:
+        return Err(install_error_v1(InstallErrorKindV1.Conflict, "service", "cannot start conflicting foreign unit"))
+    val new_rev = observed.revision + 1
+    val proc_id = provider.host_name + ":" + service_key_storage_name_v1(key) + ":" + generation
+    val next_view = ServiceViewV1(
+        key: observed.key,
+        state: ServiceStateV1.Running,
+        enabled: observed.enabled,
+        desired: "running",
+        observed: "running",
+        effective_account: observed.effective_account,
+        native_id: observed.native_id,
+        revision: new_rev,
+        generation: generation,
+        process_identity: proc_id,
+        listeners: observed.listeners,
+        health: ServiceHealthV1.Healthy,
+        pending_reason: "",
+        last_operation: operation_id
+    )
+    _save_view(provider, next_view)?
+    Ok(ServiceReceiptV1(
+        key: key,
+        operation_id: operation_id,
+        supervisor: provider.supervisor,
+        native_id: next_view.native_id,
+        revision: new_rev,
+        generation: generation,
+        state: ServiceStateV1.Running,
+        owner_package: "",
+        foreign_preserved: false,
+        message: "started"
+    ))
+
+pub fn service_provider_drain_stop_v1(
+    provider: ServiceProviderV1,
+    key: ServiceKeyV1,
+    generation: text,
+    deadline_ms: i64,
+    operation_id: text
+) -> Result<ServiceDrainStatusV1, InstallErrorV1>:
+    service_validate_key_v1(key)?
+    install_validate_id_v1(generation, "generation")?
+    install_validate_id_v1(operation_id, "operation_id")?
+    if deadline_ms < 0:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "deadline_ms", "negative drain deadline"))
+    val observed = service_provider_observe_v1(provider, key)?
+    if observed.state == ServiceStateV1.Unregistered or observed.state == ServiceStateV1.RegisteredStopped:
+        return Ok(ServiceDrainStatusV1.AlreadyStopped)
+    if observed.state == ServiceStateV1.PendingRemoval:
+        return Ok(ServiceDrainStatusV1.PendingRemoval)
+    val next_view = ServiceViewV1(
+        key: observed.key,
+        state: ServiceStateV1.RegisteredStopped,
+        enabled: observed.enabled,
+        desired: "stopped",
+        observed: "stopped",
+        effective_account: observed.effective_account,
+        native_id: observed.native_id,
+        revision: observed.revision + 1,
+        generation: generation,
+        process_identity: "",
+        listeners: observed.listeners,
+        health: ServiceHealthV1.NotApplicable,
+        pending_reason: "",
+        last_operation: operation_id
+    )
+    _save_view(provider, next_view)?
+    Ok(ServiceDrainStatusV1.Drained)
+
+pub fn service_provider_deregister_v1(
+    provider: ServiceProviderV1,
+    key: ServiceKeyV1,
+    expected_revision: i64,
+    operation_id: text
+) -> Result<ServiceReceiptV1, InstallErrorV1>:
+    service_validate_key_v1(key)?
+    install_validate_id_v1(operation_id, "operation_id")?
+    val unit_path = _unit_abs_path(provider, key, provider.supervisor)
+    # Never delete a foreign unit on disk!
+    if _file_is_foreign_unit(unit_path, key):
+        return Err(install_error_v1(
+            InstallErrorKindV1.ForeignOwnership,
+            "native_unit",
+            "refusing to delete foreign unit at " + service_native_unit_rel_path_v1(key, provider.supervisor)
+        ))
+    val spath = _state_path(provider, key)
+    if not file_exists(spath):
+        # Idempotent double-deregister: absent and not reassigned
+        return Ok(ServiceReceiptV1(
+            key: key,
+            operation_id: operation_id,
+            supervisor: provider.supervisor,
+            native_id: service_native_unit_rel_path_v1(key, provider.supervisor),
+            revision: 0,
+            generation: "",
+            state: ServiceStateV1.Unregistered,
+            owner_package: "",
+            foreign_preserved: false,
+            message: "already unregistered (idempotent no-op)"
+        ))
+    val observed = service_provider_observe_v1(provider, key)?
+    if observed.revision != expected_revision:
+        return Err(install_error_v1(InstallErrorKindV1.StalePlan, "expected_revision", "stale service revision on deregister"))
+    if _file_is_managed_by_key(unit_path, key):
+        file_delete(unit_path)
+    file_delete(spath)
+    Ok(ServiceReceiptV1(
+        key: key,
+        operation_id: operation_id,
+        supervisor: provider.supervisor,
+        native_id: observed.native_id,
+        revision: observed.revision + 1,
+        generation: observed.generation,
+        state: ServiceStateV1.Unregistered,
+        owner_package: "",
+        foreign_preserved: false,
+        message: "deregistered cleanly"
+    ))
+
+pub fn service_provider_recover_v1(
+    provider: ServiceProviderV1,
+    key: ServiceKeyV1,
+    operation_id: text
+) -> Result<ServiceViewV1, InstallErrorV1>:
+    install_validate_id_v1(operation_id, "operation_id")?
+    service_provider_observe_v1(provider, key)

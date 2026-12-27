@@ -1,0 +1,209 @@
+# reason: Web deploy engine exposes CAS revision integers and route snapshot counts
+#![allow(primitive_api)]
+# Universal Installer Web Deployment CAS Engine (v1)
+#
+# Implements Plan 1 §4.5 transaction engine over `WebDeploymentV1` and
+# `WebRouteSnapshotV1`:
+# 1. Stage hidden generation directory under `<root>/hosts/<host>/generations/<tenant>/<site>/<gen>/`
+# 2. Validate normalized host/prefix collisions & reserved `/management/`, `/boot/` guards
+# 3. Atomic CAS commit against `expected_route_revision`
+# 4. Rollback only if observed revision still matches caller's `expected_revision`
+# 5. Undeploy removing only target tenant+site, preserving shared server & other tenants
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.install.intent_v1.{
+    InstallErrorV1, InstallErrorKindV1, install_error_v1,
+    install_validate_id_v1, install_validate_relative_path_v1
+}
+use std.common.install.web_deploy_contract_v1.{
+    WebDeploymentV1, WebRouteEntryV1, WebRouteSnapshotV1,
+    web_normalize_hostname_v1, web_normalize_prefix_v1,
+    web_validate_deployment_v1, web_validate_snapshot_conflicts_v1,
+    web_encode_snapshot_sdn_v1, web_decode_snapshot_sdn_v1
+}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write, file_exists, file_read_regular_no_follow_bounded
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+
+pub val WEB_DEPLOY_MAX_SNAPSHOT_BYTES = 2097152
+pub val WEB_DEPLOY_MAX_ASSET_BYTES = 16777216
+
+pub struct WebDeployEngineV1:
+    root_dir: text
+    host_id: text
+
+pub fn web_deploy_engine_new_v1(root_dir: text, host_id: text) -> WebDeployEngineV1:
+    WebDeployEngineV1(root_dir: root_dir, host_id: host_id)
+
+fn _parent_dir(path: text) -> text:
+    val idx = path.rfind("/")
+    if idx <= 0:
+        return "."
+    path.substring(0, idx)
+
+fn _snapshot_path(engine: WebDeployEngineV1) -> text:
+    engine.root_dir + "/hosts/" + engine.host_id + "/snapshot.sdn"
+
+fn _gen_dir(engine: WebDeployEngineV1, tenant: text, site: text, generation: text) -> text:
+    engine.root_dir + "/hosts/" + engine.host_id + "/generations/" + tenant + "/" + site + "/" + generation
+
+fn _gen_meta_path(engine: WebDeployEngineV1, tenant: text, site: text, generation: text) -> text:
+    _gen_dir(engine, tenant, site, generation) + "/.meta.sdn"
+
+pub fn web_deploy_load_snapshot_v1(engine: WebDeployEngineV1) -> Result<WebRouteSnapshotV1, InstallErrorV1>:
+    install_validate_id_v1(engine.host_id, "host_id")?
+    val spath = _snapshot_path(engine)
+    if not file_exists(spath):
+        return Ok(WebRouteSnapshotV1(host_id: engine.host_id, revision: 0, routes: []))
+    val raw = match file_read_regular_no_follow_bounded(spath, WEB_DEPLOY_MAX_SNAPSHOT_BYTES):
+        case Ok(t): t
+        case Err(msg): return Err(install_error_v1(InstallErrorKindV1.IoFailure, "snapshot", msg))
+    web_decode_snapshot_sdn_v1(raw)
+
+fn _save_snapshot(engine: WebDeployEngineV1, snap: WebRouteSnapshotV1) -> Result<bool, InstallErrorV1>:
+    val spath = _snapshot_path(engine)
+    if not dir_create_all(_parent_dir(spath)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "snapshot", "failed to create host snapshot directory"))
+    if not file_atomic_write(spath, web_encode_snapshot_sdn_v1(snap)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "snapshot", "failed to atomically write snapshot"))
+    Ok(true)
+
+pub fn web_deploy_stage_and_commit_v1(
+    engine: WebDeployEngineV1,
+    deployment: WebDeploymentV1,
+    asset_rel_path: text,
+    asset_content: text
+) -> Result<WebRouteSnapshotV1, InstallErrorV1>:
+    web_validate_deployment_v1(deployment)?
+    if deployment.host_id != engine.host_id:
+        return Err(install_error_v1(InstallErrorKindV1.ForeignOwnership, "host_id", "deployment host_id does not match engine"))
+    install_validate_relative_path_v1(asset_rel_path, "asset_rel_path")?
+    if asset_content.byte_len() > WEB_DEPLOY_MAX_ASSET_BYTES:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "asset_content", "asset exceeds size limit"))
+    val actual_digest = sha256_text(asset_content)
+    if actual_digest != deployment.artifact_digest:
+        return Err(install_error_v1(InstallErrorKindV1.DigestMismatch, "artifact_digest", "staged asset SHA-256 mismatch"))
+    val norm_host = web_normalize_hostname_v1(deployment.hostname)?
+    val norm_prefix = web_normalize_prefix_v1(deployment.path_prefix)?
+    # Load snapshot and validate CAS revision + route conflicts before mutating
+    val current = web_deploy_load_snapshot_v1(engine)?
+    if current.revision != deployment.expected_route_revision:
+        return Err(install_error_v1(
+            InstallErrorKindV1.StalePlan,
+            "expected_route_revision",
+            "CAS mismatch: expected " + deployment.expected_route_revision.to_text() + " got " + current.revision.to_text()
+        ))
+    val entry = WebRouteEntryV1(
+        tenant: deployment.tenant,
+        site: deployment.site,
+        normalized_host: norm_host,
+        normalized_prefix: norm_prefix,
+        generation: deployment.generation,
+        component_kind: deployment.component_kind,
+        backend_handle: deployment.backend_handle,
+        artifact_digest: actual_digest,
+        active: true
+    )
+    web_validate_snapshot_conflicts_v1(current, entry)?
+    # Stage hidden generation directory
+    val dest = _gen_dir(engine, deployment.tenant, deployment.site, deployment.generation) + "/" + asset_rel_path
+    if not dir_create_all(_parent_dir(dest)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "stage", "failed to create generation dir"))
+    if not file_atomic_write(dest, asset_content):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "stage", "failed to write generation asset"))
+    val meta = "artifact_digest: " + actual_digest + "\n" + "asset_rel_path: " + asset_rel_path + "\n" + "generation: " + deployment.generation + "\n"
+    if not file_atomic_write(_gen_meta_path(engine, deployment.tenant, deployment.site, deployment.generation), meta):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "stage", "failed to write generation metadata"))
+    # Atomic CAS snapshot update replacing any prior entry for same tenant+site
+    var next_routes: [WebRouteEntryV1] = []
+    for r in current.routes:
+        if r.tenant == entry.tenant and r.site == entry.site:
+            continue
+        next_routes.push(r)
+    next_routes.push(entry)
+    val next_snap = WebRouteSnapshotV1(
+        host_id: engine.host_id,
+        revision: current.revision + 1,
+        routes: next_routes
+    )
+    _save_snapshot(engine, next_snap)?
+    Ok(next_snap)
+
+pub fn web_deploy_rollback_v1(
+    engine: WebDeployEngineV1,
+    tenant: text,
+    site: text,
+    expected_revision: i64,
+    target_generation: text
+) -> Result<WebRouteSnapshotV1, InstallErrorV1>:
+    install_validate_id_v1(tenant, "tenant")?
+    install_validate_id_v1(site, "site")?
+    install_validate_id_v1(target_generation, "target_generation")?
+    val current = web_deploy_load_snapshot_v1(engine)?
+    # Rollback ONLY if observed revision still matches ours
+    if current.revision != expected_revision:
+        return Err(install_error_v1(
+            InstallErrorKindV1.StalePlan,
+            "expected_revision",
+            "cannot rollback: observed revision " + current.revision.to_text() + " != expected " + expected_revision.to_text()
+        ))
+    val meta_path = _gen_meta_path(engine, tenant, site, target_generation)
+    if not file_exists(meta_path):
+        return Err(install_error_v1(InstallErrorKindV1.IncompleteRecovery, "target_generation", "rollback generation metadata missing"))
+    var found = false
+    var next_routes: [WebRouteEntryV1] = []
+    for r in current.routes:
+        if r.tenant == tenant and r.site == site:
+            found = true
+            next_routes.push(WebRouteEntryV1(
+                tenant: r.tenant,
+                site: r.site,
+                normalized_host: r.normalized_host,
+                normalized_prefix: r.normalized_prefix,
+                generation: target_generation,
+                component_kind: r.component_kind,
+                backend_handle: r.backend_handle,
+                artifact_digest: r.artifact_digest,
+                active: true
+            ))
+        else:
+            next_routes.push(r)
+    if not found:
+        return Err(install_error_v1(InstallErrorKindV1.StalePlan, "site", "site not found in snapshot"))
+    val next_snap = WebRouteSnapshotV1(
+        host_id: engine.host_id,
+        revision: current.revision + 1,
+        routes: next_routes
+    )
+    _save_snapshot(engine, next_snap)?
+    Ok(next_snap)
+
+pub fn web_deploy_undeploy_v1(
+    engine: WebDeployEngineV1,
+    tenant: text,
+    site: text,
+    expected_revision: i64
+) -> Result<WebRouteSnapshotV1, InstallErrorV1>:
+    install_validate_id_v1(tenant, "tenant")?
+    install_validate_id_v1(site, "site")?
+    val current = web_deploy_load_snapshot_v1(engine)?
+    if current.revision != expected_revision:
+        return Err(install_error_v1(
+            InstallErrorKindV1.StalePlan,
+            "expected_revision",
+            "cannot undeploy: observed revision " + current.revision.to_text() + " != expected " + expected_revision.to_text()
+        ))
+    var next_routes: [WebRouteEntryV1] = []
+    for r in current.routes:
+        if r.tenant == tenant and r.site == site:
+            continue
+        next_routes.push(r)
+    # Preserves shared server and all independent tenants
+    val next_snap = WebRouteSnapshotV1(
+        host_id: engine.host_id,
+        revision: current.revision + 1,
+        routes: next_routes
+    )
+    _save_snapshot(engine, next_snap)?
+    Ok(next_snap)

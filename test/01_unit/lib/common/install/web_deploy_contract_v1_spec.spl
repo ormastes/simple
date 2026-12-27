@@ -1,0 +1,118 @@
+# @req: REQ-UNI-INST-005
+# Unit tests for WebDeploymentV1, hostname/prefix normalization, reserved routes, and conflict checks.
+
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.install.web_deploy_contract_v1.{
+    WebDeploymentV1, WebRouteEntryV1, WebRouteSnapshotV1,
+    WebComponentKindV1, WebMigrationClassV1, WebRetentionPolicyV1,
+    web_normalize_hostname_v1, web_normalize_prefix_v1,
+    web_is_reserved_path_v1, web_routes_conflict_v1,
+    web_validate_deployment_v1, web_validate_snapshot_conflicts_v1,
+    web_encode_deployment_sdn_v1, web_decode_deployment_sdn_v1,
+    web_encode_snapshot_sdn_v1, web_decode_snapshot_sdn_v1
+}
+
+fn _sample_dep(host: text, prefix: text) -> WebDeploymentV1:
+    WebDeploymentV1(
+        host_id: "ws-1",
+        tenant: "team-a",
+        site: "docs",
+        release_lock: "lock-1",
+        generation: "gen-1",
+        expected_route_revision: 0,
+        hostname: host,
+        path_prefix: prefix,
+        component_kind: WebComponentKindV1.SwaBundle,
+        backend_handle: "local:static",
+        identity_policy: "public-read",
+        secret_refs: [],
+        health_path: "/health",
+        migration_class: WebMigrationClassV1.Stateless,
+        retention_policy: WebRetentionPolicyV1.KeepData,
+        artifact_digest: sha256_text("site-bundle"),
+        staging_rel_root: "stage/docs",
+        tls_cert_ref: ""
+    )
+
+describe "common.install.web_deploy_contract_v1":
+    it "normalizes hostnames and path prefixes deterministically":
+        step("Lowercase host, strip trailing dot, trim trailing slash on prefix")
+        expect web_normalize_hostname_v1("Docs.Example.COM.").unwrap() to_equal "docs.example.com"
+        expect web_normalize_hostname_v1("*.example.com").is_err() to_be true
+        expect web_normalize_hostname_v1("bad:8080").is_err() to_be true
+        expect web_normalize_prefix_v1("/docs/").unwrap() to_equal "/docs"
+        expect web_normalize_prefix_v1("/").unwrap() to_equal "/"
+        expect web_normalize_prefix_v1("/a/../b").is_err() to_be true
+        expect web_normalize_prefix_v1("/a%2fb").is_err() to_be true
+
+    it "guards reserved /management/ and /boot/ paths":
+        step("Verify reserved path rejection")
+        expect web_is_reserved_path_v1("/management") to_be true
+        expect web_is_reserved_path_v1("/management/v1/services") to_be true
+        expect web_is_reserved_path_v1("/boot") to_be true
+        expect web_is_reserved_path_v1("/boot/ipxe") to_be true
+        expect web_is_reserved_path_v1("/docs") to_be false
+        expect web_validate_deployment_v1(_sample_dep("example.com", "/management/v1")).is_err() to_be true
+        expect web_validate_deployment_v1(_sample_dep("example.com", "/boot/kernel")).is_err() to_be true
+
+    it "detects normalized host and prefix collisions across tenants":
+        step("Verify segment-boundary route conflict detection")
+        expect web_routes_conflict_v1("app.local", "/docs", "app.local", "/docs/api") to_be true
+        expect web_routes_conflict_v1("app.local", "/docs", "app.local", "/docs2") to_be false
+        expect web_routes_conflict_v1("app.local", "/", "app.local", "/blog") to_be true
+        expect web_routes_conflict_v1("a.local", "/docs", "b.local", "/docs") to_be false
+
+        val snap = WebRouteSnapshotV1(
+            host_id: "ws-1",
+            revision: 1,
+            routes: [
+                WebRouteEntryV1(
+                    tenant: "team-a",
+                    site: "docs",
+                    normalized_host: "app.local",
+                    normalized_prefix: "/docs",
+                    generation: "gen-1",
+                    component_kind: WebComponentKindV1.StaticSite,
+                    backend_handle: "local:static",
+                    artifact_digest: sha256_text("a"),
+                    active: true
+                )
+            ]
+        )
+        val same_owner = WebRouteEntryV1(
+            tenant: "team-a",
+            site: "docs",
+            normalized_host: "app.local",
+            normalized_prefix: "/docs",
+            generation: "gen-2",
+            component_kind: WebComponentKindV1.StaticSite,
+            backend_handle: "local:static",
+            artifact_digest: sha256_text("b"),
+            active: true
+        )
+        val other_owner = WebRouteEntryV1(
+            tenant: "team-b",
+            site: "other",
+            normalized_host: "app.local",
+            normalized_prefix: "/docs/v2",
+            generation: "gen-1",
+            component_kind: WebComponentKindV1.StaticSite,
+            backend_handle: "local:static",
+            artifact_digest: sha256_text("c"),
+            active: true
+        )
+        expect web_validate_snapshot_conflicts_v1(snap, same_owner).is_ok() to_be true
+        expect web_validate_snapshot_conflicts_v1(snap, other_owner).is_err() to_be true
+
+    it "round-trips WebDeploymentV1 and WebRouteSnapshotV1 via strict SDN":
+        step("Encode and decode deployment and snapshot")
+        val dep = _sample_dep("docs.local", "/docs")
+        val dec_dep = web_decode_deployment_sdn_v1(web_encode_deployment_sdn_v1(dep))
+        expect dec_dep.is_ok() to_be true
+        expect dec_dep.unwrap().site to_equal "docs"
+
+        val snap = WebRouteSnapshotV1(host_id: "ws-1", revision: 2, routes: [])
+        val dec_snap = web_decode_snapshot_sdn_v1(web_encode_snapshot_sdn_v1(snap))
+        expect dec_snap.is_ok() to_be true
+        expect dec_snap.unwrap().revision to_equal 2

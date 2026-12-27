@@ -1,0 +1,146 @@
+# @req: REQ-UNI-INST-008
+# Unit tests for UpdateCoordinatorV1 (Launch A/B/C, CAS claim, snooze, skip, opt-out, SemVer, CLI/GUI renderers)
+# and hardened desktop updater.spl.
+
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.install.update_contract_v1.{
+    UpdateCandidateV1, UpdateDecisionV1, UpdateSurfaceV1, UpdateCheckOutcomeV1
+}
+use std.nogc_sync_mut.install.update_coordinator_v1.{
+    UPDATE_DEFAULT_SNOOZE_MS,
+    update_coordinator_new_v1, update_coordinator_begin_launch_v1,
+    update_coordinator_is_check_due_v1,
+    update_coordinator_record_background_result_v1,
+    update_coordinator_claim_notice_v1,
+    update_coordinator_apply_decision_v1,
+    update_coordinator_observe_installed_v1,
+    update_render_cli_stderr_notice_v1,
+    update_build_gui_notice_model_v1
+}
+use std.nogc_sync_mut.desktop.updater.{suggest_update_from_feed, apply_update}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.{env_set, env_unset}
+
+fn _cand(inst_v: text, cand_v: text, build: text, channel: text, launch_id: text) -> UpdateCandidateV1:
+    UpdateCandidateV1(
+        installation_id: "inst-notes",
+        package_id: "@example/notes",
+        display_name: "Simple Notes",
+        owner: "spm",
+        channel: channel,
+        target: "aarch64-unknown-linux-gnu",
+        arch: "aarch64",
+        installed_version: inst_v,
+        candidate_version: cand_v,
+        candidate_build: build,
+        artifact_digest: sha256_text(cand_v),
+        metadata_ref: "rel-" + cand_v,
+        release_notes: "Fixes \u{001b}[31mbug\u{001b}[0m",
+        mandatory: false,
+        observed_at_ms: 1000,
+        expires_at_ms: 99999999999,
+        producing_launch_id: launch_id,
+        committed_revision: 0,
+        download_size_bytes: 2048
+    )
+
+describe "nogc_sync_mut.install.update_coordinator_v1":
+    it "enforces Launch A -> Launch B -> Launch C deferred update flow with single notice per launch":
+        val root = "/tmp/simple_lane_a_update_test_1"
+        dir_remove_all(root)
+        env_unset("SIMPLE_NO_UPDATE_NOTIFIER")
+        val coord = update_coordinator_new_v1(
+            root, "inst-notes", "yoon", "spm", "@example/notes",
+            "Simple Notes", "stable", "aarch64-unknown-linux-gnu", "aarch64", false
+        )
+
+        step("Launch A: no prior candidate, check is due, background result saved for next launch")
+        val snap_a = update_coordinator_begin_launch_v1(coord, "launch-A")
+        expect update_coordinator_is_check_due_v1(coord, snap_a, 1000) to_be true
+        val c1 = _cand("1.4.2", "1.5.0", "10", "stable", "launch-A")
+        val st_after_a = update_coordinator_record_background_result_v1(coord, "launch-A", 0, c1, 1000).unwrap()
+        expect st_after_a.has_candidate to_be true
+
+        # Delayed worker result from Launch A MUST NOT be shown in Launch A itself
+        val claim_a = update_coordinator_claim_notice_v1(coord, snap_a, "1.4.2", UpdateSurfaceV1.CliStderr, 1050)
+        expect claim_a.has_notice to_be false
+        expect claim_a.outcome to_equal UpdateCheckOutcomeV1.DeferredNextLaunch
+
+        step("Launch B: claims candidate committed before Launch B, at most once per launch")
+        val snap_b = update_coordinator_begin_launch_v1(coord, "launch-B")
+        val claim_b1 = update_coordinator_claim_notice_v1(coord, snap_b, "1.4.2", UpdateSurfaceV1.CliStderr, 2000)
+        expect claim_b1.has_notice to_be true
+        expect claim_b1.notice.candidate_version to_equal "1.5.0"
+
+        # Duplicate claim within Launch B is blocked
+        val claim_b2 = update_coordinator_claim_notice_v1(coord, snap_b, "1.4.2", UpdateSurfaceV1.CliStderr, 2100)
+        expect claim_b2.has_notice to_be false
+
+        step("Render interactive stderr notice only when interactive and unsuppressed")
+        val text_ok = update_render_cli_stderr_notice_v1(claim_b1.notice, true, false)
+        expect text_ok to_contain "Simple Notes 1.5.0 is available (installed 1.4.2)."
+        expect update_render_cli_stderr_notice_v1(claim_b1.notice, false, false) to_equal ""
+        expect update_render_cli_stderr_notice_v1(claim_b1.notice, true, true) to_equal ""
+
+        val gui = update_build_gui_notice_model_v1(claim_b1.notice)
+        expect gui.release_notes.contains("\u{001b}") to_be false
+        expect gui.action_label to_equal "Review update"
+
+        step("Later sets 7-day snooze; Launch C observes upgraded version and clears candidate")
+        val after_later = update_coordinator_apply_decision_v1(coord, claim_b1.state_revision, UpdateDecisionV1.Later, 3000).unwrap()
+        expect after_later.snooze_until_ms to_equal 3000 + UPDATE_DEFAULT_SNOOZE_MS
+        val snap_snoozed = update_coordinator_begin_launch_v1(coord, "launch-B2")
+        val claim_snoozed = update_coordinator_claim_notice_v1(coord, snap_snoozed, "1.4.2", UpdateSurfaceV1.CliStderr, 4000)
+        expect claim_snoozed.outcome to_equal UpdateCheckOutcomeV1.Snoozed
+
+        val after_upgrade = update_coordinator_observe_installed_v1(coord, "1.5.0").unwrap()
+        expect after_upgrade.has_candidate to_be false
+
+        dir_remove_all(root)
+
+    it "rejects older versions and respects SkipVersion scoped to version/build/channel and env opt-out":
+        val root = "/tmp/simple_lane_a_update_test_2"
+        dir_remove_all(root)
+        env_unset("SIMPLE_NO_UPDATE_NOTIFIER")
+        val coord = update_coordinator_new_v1(
+            root, "inst-notes", "yoon", "spm", "@example/notes",
+            "Simple Notes", "stable", "aarch64-unknown-linux-gnu", "aarch64", false
+        )
+
+        step("Older version is never recorded as a pending candidate")
+        val older = _cand("2.0.0", "1.9.9", "1", "stable", "launch-A")
+        val st_old = update_coordinator_record_background_result_v1(coord, "launch-A", 0, older, 1000).unwrap()
+        expect st_old.has_candidate to_be false
+
+        step("SkipVersion suppresses exact version+build+channel")
+        val c1 = _cand("1.4.2", "1.5.0", "10", "stable", "launch-A")
+        val st1 = update_coordinator_record_background_result_v1(coord, "launch-A", st_old.state_revision, c1, 2000).unwrap()
+        val snap_b = update_coordinator_begin_launch_v1(coord, "launch-B")
+        val cl = update_coordinator_claim_notice_v1(coord, snap_b, "1.4.2", UpdateSurfaceV1.DesktopDialog, 3000)
+        expect cl.has_notice to_be true
+        update_coordinator_apply_decision_v1(coord, cl.state_revision, UpdateDecisionV1.SkipVersion, 3500).unwrap()
+
+        val snap_c = update_coordinator_begin_launch_v1(coord, "launch-C")
+        val cl_skip = update_coordinator_claim_notice_v1(coord, snap_c, "1.4.2", UpdateSurfaceV1.DesktopDialog, 4000)
+        expect cl_skip.outcome to_equal UpdateCheckOutcomeV1.Skipped
+
+        step("SIMPLE_NO_UPDATE_NOTIFIER=1 suppresses checks and notices")
+        env_set("SIMPLE_NO_UPDATE_NOTIFIER", "1")
+        val snap_opt = update_coordinator_begin_launch_v1(coord, "launch-D")
+        expect snap_opt.opted_out to_be true
+        expect update_coordinator_is_check_due_v1(coord, snap_opt, 99999999) to_be false
+        val cl_opt = update_coordinator_claim_notice_v1(coord, snap_opt, "1.4.2", UpdateSurfaceV1.CliStderr, 5000)
+        expect cl_opt.outcome to_equal UpdateCheckOutcomeV1.OptedOut
+        env_unset("SIMPLE_NO_UPDATE_NOTIFIER")
+
+        dir_remove_all(root)
+
+    it "hardens legacy desktop updater against older versions and unsafe chmod apply":
+        step("suggest_update_from_feed uses strict SemVer ordering and apply_update fails closed")
+        val newer_feed = "version: 1.10.0\nurl: https://example.com/app\nnotes: Release\nmandatory: false\n"
+        val older_feed = "version: 1.2.0\nurl: https://example.com/app\nnotes: Old\nmandatory: false\n"
+        expect suggest_update_from_feed(newer_feed, "1.2.0").is_ok() to_be true
+        expect suggest_update_from_feed(older_feed, "1.10.0").is_err() to_be true
+        expect suggest_update_from_feed(older_feed, "1.2.0").is_err() to_be true
+        expect apply_update("/tmp/fake-bin").is_err() to_be true

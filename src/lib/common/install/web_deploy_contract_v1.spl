@@ -1,0 +1,356 @@
+# reason: Web deployment contract exposes ports, revisions, TLS/collision flags, and validation predicates
+#![allow(primitive_api)]
+# Universal Installer Web Deployment Contract (v1)
+#
+# Defines `WebDeploymentV1`, `WebRouteEntryV1`, `WebRouteSnapshotV1`,
+# `WebComponentKindV1`, normalized hostname/prefix conflict validation,
+# reserved `/management/` and `/boot/` path guards, and strict SDN codecs.
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse}
+use std.common.install.intent_v1.{
+    INSTALL_CONTRACT_VERSION_V1,
+    InstallErrorV1, InstallErrorKindV1, install_error_v1,
+    install_has_control_bytes_v1, install_validate_id_v1,
+    install_validate_relative_path_v1, install_validate_sha256_hex_v1,
+    install_validate_text_no_ctrl_v1,
+    install_sdn_parse_dict_v1, install_sdn_req_text_v1,
+    install_sdn_req_bool_v1, install_sdn_req_i64_v1, install_sdn_req_text_list_v1
+}
+
+pub enum WebComponentKindV1:
+    StaticSite
+    SwaBundle
+    SsrHandler
+    ReverseProxyBackend
+
+pub enum WebMigrationClassV1:
+    Stateless
+    ReversibleSchema
+    OneWayIrreversible
+
+pub enum WebRetentionPolicyV1:
+    KeepData
+    PurgeStagingOnly
+
+pub struct WebDeploymentV1:
+    host_id: text
+    tenant: text
+    site: text
+    release_lock: text
+    generation: text
+    expected_route_revision: i64
+    hostname: text
+    path_prefix: text
+    component_kind: WebComponentKindV1
+    backend_handle: text
+    identity_policy: text
+    secret_refs: [text]
+    health_path: text
+    migration_class: WebMigrationClassV1
+    retention_policy: WebRetentionPolicyV1
+    artifact_digest: text
+    staging_rel_root: text
+    tls_cert_ref: text
+
+pub struct WebRouteEntryV1:
+    tenant: text
+    site: text
+    normalized_host: text
+    normalized_prefix: text
+    generation: text
+    component_kind: WebComponentKindV1
+    backend_handle: text
+    artifact_digest: text
+    active: bool
+
+pub struct WebRouteSnapshotV1:
+    host_id: text
+    revision: i64
+    routes: [WebRouteEntryV1]
+
+pub fn web_component_kind_name_v1(kind: WebComponentKindV1) -> text:
+    match kind:
+        case WebComponentKindV1.StaticSite: "static_site"
+        case WebComponentKindV1.SwaBundle: "swa_bundle"
+        case WebComponentKindV1.SsrHandler: "ssr_handler"
+        case WebComponentKindV1.ReverseProxyBackend: "reverse_proxy_backend"
+
+pub fn web_component_kind_parse_v1(raw: text) -> Result<WebComponentKindV1, InstallErrorV1>:
+    match raw:
+        case "static_site": Ok(WebComponentKindV1.StaticSite)
+        case "swa_bundle": Ok(WebComponentKindV1.SwaBundle)
+        case "ssr_handler": Ok(WebComponentKindV1.SsrHandler)
+        case "reverse_proxy_backend": Ok(WebComponentKindV1.ReverseProxyBackend)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "component_kind", "unknown web component kind: " + raw))
+
+pub fn web_migration_class_name_v1(cls: WebMigrationClassV1) -> text:
+    match cls:
+        case WebMigrationClassV1.Stateless: "stateless"
+        case WebMigrationClassV1.ReversibleSchema: "reversible_schema"
+        case WebMigrationClassV1.OneWayIrreversible: "one_way_irreversible"
+
+pub fn web_migration_class_parse_v1(raw: text) -> Result<WebMigrationClassV1, InstallErrorV1>:
+    match raw:
+        case "stateless": Ok(WebMigrationClassV1.Stateless)
+        case "reversible_schema": Ok(WebMigrationClassV1.ReversibleSchema)
+        case "one_way_irreversible": Ok(WebMigrationClassV1.OneWayIrreversible)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "migration_class", "unknown migration class: " + raw))
+
+pub fn web_retention_policy_name_v1(p: WebRetentionPolicyV1) -> text:
+    match p:
+        case WebRetentionPolicyV1.KeepData: "keep_data"
+        case WebRetentionPolicyV1.PurgeStagingOnly: "purge_staging_only"
+
+pub fn web_retention_policy_parse_v1(raw: text) -> Result<WebRetentionPolicyV1, InstallErrorV1>:
+    match raw:
+        case "keep_data": Ok(WebRetentionPolicyV1.KeepData)
+        case "purge_staging_only": Ok(WebRetentionPolicyV1.PurgeStagingOnly)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "retention_policy", "unknown retention policy: " + raw))
+
+# --- Hostname & Prefix Normalization / Guards ---
+
+pub fn web_normalize_hostname_v1(raw: text) -> Result<text, InstallErrorV1>:
+    if raw == "":
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "hostname", "hostname must not be empty"))
+    if install_has_control_bytes_v1(raw):
+        return Err(install_error_v1(InstallErrorKindV1.ControlByte, "hostname", "control byte in hostname"))
+    var lower = raw.to_lower()
+    if lower.ends_with("."):
+        lower = lower.substring(0, lower.byte_len() - 1)
+    if lower == "" or lower.byte_len() > 253:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "hostname", "invalid hostname length"))
+    if lower.contains("/") or lower.contains("\\") or lower.contains(":") or lower.contains(" ") or lower.contains("*"):
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "hostname", "invalid character in hostname"))
+    val labels = lower.split(".")
+    for label in labels:
+        val ln = label.byte_len()
+        if ln == 0 or ln > 63:
+            return Err(install_error_v1(InstallErrorKindV1.SchemaError, "hostname", "invalid DNS label length"))
+        val first = label.byte_at(0)
+        val last = label.byte_at(ln - 1)
+        if first == 45 or last == 45:
+            return Err(install_error_v1(InstallErrorKindV1.SchemaError, "hostname", "DNS label cannot start or end with '-'"))
+        var i = 0
+        while i < ln:
+            val b = label.byte_at(i)
+            val ok = (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45
+            if not ok:
+                return Err(install_error_v1(InstallErrorKindV1.SchemaError, "hostname", "invalid character in DNS label"))
+            i = i + 1
+    Ok(lower)
+
+pub fn web_normalize_prefix_v1(raw: text) -> Result<text, InstallErrorV1>:
+    if raw == "":
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, "path_prefix", "path prefix must not be empty"))
+    if install_has_control_bytes_v1(raw):
+        return Err(install_error_v1(InstallErrorKindV1.ControlByte, "path_prefix", "control byte in path prefix"))
+    if not raw.starts_with("/"):
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, "path_prefix", "path prefix must start with '/'"))
+    if raw.contains("\\") or raw.contains("//") or raw.contains("?") or raw.contains("#") or raw.contains(" "):
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, "path_prefix", "forbidden character or '//' in path prefix"))
+    val lower = raw.to_lower()
+    if lower.contains("%2f") or lower.contains("%5c") or lower.contains("%2e"):
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, "path_prefix", "encoded path separator or dot segment rejected"))
+    if raw == "/":
+        return Ok("/")
+    var trimmed = raw
+    if trimmed.ends_with("/"):
+        trimmed = trimmed.substring(0, trimmed.byte_len() - 1)
+    val parts = trimmed.substring(1, trimmed.byte_len()).split("/")
+    for seg in parts:
+        if seg == "" or seg == "." or seg == "..":
+            return Err(install_error_v1(InstallErrorKindV1.PathTraversal, "path_prefix", "traversal or empty segment in path prefix"))
+    Ok(trimmed)
+
+pub fn web_is_reserved_path_v1(normalized_prefix: text) -> bool:
+    val p = normalized_prefix.to_lower()
+    p == "/management" or p.starts_with("/management/") or p == "/boot" or p.starts_with("/boot/")
+
+pub fn web_routes_conflict_v1(a_host: text, a_prefix: text, b_host: text, b_prefix: text) -> bool:
+    if a_host != b_host:
+        return false
+    if a_prefix == b_prefix:
+        return true
+    if a_prefix == "/" or b_prefix == "/":
+        return true
+    if a_prefix.starts_with(b_prefix + "/"):
+        return true
+    if b_prefix.starts_with(a_prefix + "/"):
+        return true
+    false
+
+pub fn web_validate_deployment_v1(dep: WebDeploymentV1) -> Result<bool, InstallErrorV1>:
+    install_validate_id_v1(dep.host_id, "host_id")?
+    install_validate_id_v1(dep.tenant, "tenant")?
+    install_validate_id_v1(dep.site, "site")?
+    install_validate_id_v1(dep.release_lock, "release_lock")?
+    install_validate_id_v1(dep.generation, "generation")?
+    if dep.expected_route_revision < 0:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "expected_route_revision", "revision must be non-negative"))
+    val norm_host = web_normalize_hostname_v1(dep.hostname)?
+    val norm_prefix = web_normalize_prefix_v1(dep.path_prefix)?
+    if web_is_reserved_path_v1(norm_prefix):
+        return Err(install_error_v1(InstallErrorKindV1.Denied, "path_prefix", "reserved path '/management/' or '/boot/' cannot be deployed as site route: " + norm_prefix))
+    install_validate_text_no_ctrl_v1(dep.backend_handle, "backend_handle", 256)?
+    install_validate_id_v1(dep.identity_policy, "identity_policy")?
+    for sr in dep.secret_refs:
+        install_validate_id_v1(sr, "secret_refs")?
+    web_normalize_prefix_v1(dep.health_path)?
+    install_validate_sha256_hex_v1(dep.artifact_digest, "artifact_digest")?
+    if dep.staging_rel_root != "":
+        install_validate_relative_path_v1(dep.staging_rel_root, "staging_rel_root")?
+    install_validate_text_no_ctrl_v1(dep.tls_cert_ref, "tls_cert_ref", 256)?
+    # Guard against empty host after normalization (already checked, keeps norm_host used)
+    if norm_host == "":
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "hostname", "normalized host empty"))
+    Ok(true)
+
+pub fn web_validate_snapshot_conflicts_v1(snapshot: WebRouteSnapshotV1, candidate: WebRouteEntryV1) -> Result<bool, InstallErrorV1>:
+    val norm_host = web_normalize_hostname_v1(candidate.normalized_host)?
+    val norm_prefix = web_normalize_prefix_v1(candidate.normalized_prefix)?
+    if web_is_reserved_path_v1(norm_prefix):
+        return Err(install_error_v1(InstallErrorKindV1.Denied, "path_prefix", "reserved path rejected: " + norm_prefix))
+    for existing in snapshot.routes:
+        if not existing.active:
+            continue
+        if existing.tenant == candidate.tenant and existing.site == candidate.site:
+            continue
+        if web_routes_conflict_v1(existing.normalized_host, existing.normalized_prefix, norm_host, norm_prefix):
+            return Err(install_error_v1(
+                InstallErrorKindV1.Conflict,
+                "route",
+                "route conflict on " + norm_host + norm_prefix + " with tenant " + existing.tenant + " site " + existing.site
+            ))
+    Ok(true)
+
+# --- SDN Codecs ---
+
+pub fn web_encode_deployment_sdn_v1(dep: WebDeploymentV1) -> text:
+    var d: Dict<text, SdnValue> = {}
+    d["api_version"] = SdnValue.String(INSTALL_CONTRACT_VERSION_V1)
+    d["host_id"] = SdnValue.String(dep.host_id)
+    d["tenant"] = SdnValue.String(dep.tenant)
+    d["site"] = SdnValue.String(dep.site)
+    d["release_lock"] = SdnValue.String(dep.release_lock)
+    d["generation"] = SdnValue.String(dep.generation)
+    d["expected_route_revision"] = SdnValue.Int(dep.expected_route_revision)
+    d["hostname"] = SdnValue.String(dep.hostname)
+    d["path_prefix"] = SdnValue.String(dep.path_prefix)
+    d["component_kind"] = SdnValue.String(web_component_kind_name_v1(dep.component_kind))
+    d["backend_handle"] = SdnValue.String(dep.backend_handle)
+    d["identity_policy"] = SdnValue.String(dep.identity_policy)
+    var srefs: [SdnValue] = []
+    for sr in dep.secret_refs:
+        srefs.push(SdnValue.String(sr))
+    d["secret_refs"] = SdnValue.Array(srefs)
+    d["health_path"] = SdnValue.String(dep.health_path)
+    d["migration_class"] = SdnValue.String(web_migration_class_name_v1(dep.migration_class))
+    d["retention_policy"] = SdnValue.String(web_retention_policy_name_v1(dep.retention_policy))
+    d["artifact_digest"] = SdnValue.String(dep.artifact_digest)
+    d["staging_rel_root"] = SdnValue.String(dep.staging_rel_root)
+    d["tls_cert_ref"] = SdnValue.String(dep.tls_cert_ref)
+    sdn_encode_canonical(SdnValue.Dict(d)) + "\n"
+
+pub fn web_decode_deployment_sdn_v1(source: text) -> Result<WebDeploymentV1, InstallErrorV1>:
+    val allowed = [
+        "api_version", "host_id", "tenant", "site", "release_lock", "generation",
+        "expected_route_revision", "hostname", "path_prefix", "component_kind",
+        "backend_handle", "identity_policy", "secret_refs", "health_path",
+        "migration_class", "retention_policy", "artifact_digest",
+        "staging_rel_root", "tls_cert_ref"
+    ]
+    val fields = install_sdn_parse_dict_v1(source, allowed)?
+    val api_ver = install_sdn_req_text_v1(fields, "api_version")?
+    if api_ver != INSTALL_CONTRACT_VERSION_V1:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "api_version", "unsupported api_version"))
+    val dep = WebDeploymentV1(
+        host_id: install_sdn_req_text_v1(fields, "host_id")?,
+        tenant: install_sdn_req_text_v1(fields, "tenant")?,
+        site: install_sdn_req_text_v1(fields, "site")?,
+        release_lock: install_sdn_req_text_v1(fields, "release_lock")?,
+        generation: install_sdn_req_text_v1(fields, "generation")?,
+        expected_route_revision: install_sdn_req_i64_v1(fields, "expected_route_revision")?,
+        hostname: install_sdn_req_text_v1(fields, "hostname")?,
+        path_prefix: install_sdn_req_text_v1(fields, "path_prefix")?,
+        component_kind: web_component_kind_parse_v1(install_sdn_req_text_v1(fields, "component_kind")?)?,
+        backend_handle: install_sdn_req_text_v1(fields, "backend_handle")?,
+        identity_policy: install_sdn_req_text_v1(fields, "identity_policy")?,
+        secret_refs: install_sdn_req_text_list_v1(fields, "secret_refs")?,
+        health_path: install_sdn_req_text_v1(fields, "health_path")?,
+        migration_class: web_migration_class_parse_v1(install_sdn_req_text_v1(fields, "migration_class")?)?,
+        retention_policy: web_retention_policy_parse_v1(install_sdn_req_text_v1(fields, "retention_policy")?)?,
+        artifact_digest: install_sdn_req_text_v1(fields, "artifact_digest")?,
+        staging_rel_root: install_sdn_req_text_v1(fields, "staging_rel_root")?,
+        tls_cert_ref: install_sdn_req_text_v1(fields, "tls_cert_ref")?
+    )
+    web_validate_deployment_v1(dep)?
+    Ok(dep)
+
+fn _encode_route_entry(r: WebRouteEntryV1) -> SdnValue:
+    var d: Dict<text, SdnValue> = {}
+    d["tenant"] = SdnValue.String(r.tenant)
+    d["site"] = SdnValue.String(r.site)
+    d["normalized_host"] = SdnValue.String(r.normalized_host)
+    d["normalized_prefix"] = SdnValue.String(r.normalized_prefix)
+    d["generation"] = SdnValue.String(r.generation)
+    d["component_kind"] = SdnValue.String(web_component_kind_name_v1(r.component_kind))
+    d["backend_handle"] = SdnValue.String(r.backend_handle)
+    d["artifact_digest"] = SdnValue.String(r.artifact_digest)
+    d["active"] = SdnValue.Bool(r.active)
+    SdnValue.Dict(d)
+
+pub fn web_encode_snapshot_sdn_v1(snap: WebRouteSnapshotV1) -> text:
+    var d: Dict<text, SdnValue> = {}
+    d["api_version"] = SdnValue.String(INSTALL_CONTRACT_VERSION_V1)
+    d["host_id"] = SdnValue.String(snap.host_id)
+    d["revision"] = SdnValue.Int(snap.revision)
+    var routes_arr: [SdnValue] = []
+    for r in snap.routes:
+        routes_arr.push(_encode_route_entry(r))
+    d["routes"] = SdnValue.Array(routes_arr)
+    sdn_encode_canonical(SdnValue.Dict(d)) + "\n"
+
+pub fn web_decode_snapshot_sdn_v1(source: text) -> Result<WebRouteSnapshotV1, InstallErrorV1>:
+    val allowed = ["api_version", "host_id", "revision", "routes"]
+    val fields = install_sdn_parse_dict_v1(source, allowed)?
+    val api_ver = install_sdn_req_text_v1(fields, "api_version")?
+    if api_ver != INSTALL_CONTRACT_VERSION_V1:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "api_version", "unsupported api_version"))
+    val host_id = install_sdn_req_text_v1(fields, "host_id")?
+    install_validate_id_v1(host_id, "host_id")?
+    val rev = install_sdn_req_i64_v1(fields, "revision")?
+    if rev < 0:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "revision", "revision must be non-negative"))
+    if not fields.contains_key("routes"):
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "routes", "missing routes array"))
+    var decoded_routes: [WebRouteEntryV1] = []
+    match fields["routes"]:
+        case SdnValue.Array(items):
+            for item in items:
+                match item:
+                    case SdnValue.Dict(rf):
+                        val entry = WebRouteEntryV1(
+                            tenant: install_sdn_req_text_v1(rf, "tenant")?,
+                            site: install_sdn_req_text_v1(rf, "site")?,
+                            normalized_host: web_normalize_hostname_v1(install_sdn_req_text_v1(rf, "normalized_host")?)?,
+                            normalized_prefix: web_normalize_prefix_v1(install_sdn_req_text_v1(rf, "normalized_prefix")?)?,
+                            generation: install_sdn_req_text_v1(rf, "generation")?,
+                            component_kind: web_component_kind_parse_v1(install_sdn_req_text_v1(rf, "component_kind")?)?,
+                            backend_handle: install_sdn_req_text_v1(rf, "backend_handle")?,
+                            artifact_digest: install_sdn_req_text_v1(rf, "artifact_digest")?,
+                            active: install_sdn_req_bool_v1(rf, "active")?
+                        )
+                        if web_is_reserved_path_v1(entry.normalized_prefix):
+                            return Err(install_error_v1(InstallErrorKindV1.Denied, "routes", "reserved path in snapshot"))
+                        install_validate_id_v1(entry.tenant, "tenant")?
+                        install_validate_id_v1(entry.site, "site")?
+                        install_validate_id_v1(entry.generation, "generation")?
+                        install_validate_sha256_hex_v1(entry.artifact_digest, "artifact_digest")?
+                        decoded_routes.push(entry)
+                    case _:
+                        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "routes", "route entry must be dict"))
+        case _:
+            return Err(install_error_v1(InstallErrorKindV1.SchemaError, "routes", "routes must be array"))
+    Ok(WebRouteSnapshotV1(host_id: host_id, revision: rev, routes: decoded_routes))
