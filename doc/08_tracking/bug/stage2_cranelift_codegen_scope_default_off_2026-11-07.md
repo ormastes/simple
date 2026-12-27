@@ -95,3 +95,12 @@ the script can give no verdict as written.
 
 Next step: add the option there, then run the script once. The run needs the approval of the user, because line 80 sets
 `SIMPLE_FILE_WORKERS=0`. The script was not edited. Details: `doc/08_tracking/evidence/vpclean_l1_checkclose_2026-12-24.md`.
+
+## 2026-12-27 W11-F update (linux_x86_64, `rc.87`)
+
+- `test/01_unit/compiler/backend/cranelift_codegen_module_scope_default_spec.spl`: **2/2 PASS**.
+- `scripts/bootstrap/tests/cranelift-codegen-scope-rss-test.shs` already includes `--runtime-bundle core-c-bootstrap` and `SIMPLE_FILE_WORKERS=1` (from commit `8294600190c`).
+- Running `sh scripts/bootstrap/tests/cranelift-codegen-scope-rss-test.shs /tmp/sq2-rc-bin/simple 40 5` exited `2` with:
+  `SCV-E-ADMISSION: source-inventory-root-empty: requested --source root 'src/main.spl' has no .spl/simple.sdn rows in the frozen snapshot`
+  because line 139 passes `SIMPLE_PROJECT_ROOT="$repo"` while `cwd` is `$proj`.
+- Kept **open** until the SCV root mismatch in `cranelift-codegen-scope-rss-test.shs` (outside W11-F owned paths) is repaired and re-run on Stage 4.

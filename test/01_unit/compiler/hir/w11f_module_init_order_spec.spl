@@ -1,0 +1,78 @@
+# @cover src/compiler/20.hir/module_initialization_order.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Module initialization order for method calls reading later values (W11-F)
+
+Checks `module_initializers_by_need` directly on the exact case-0 shape from
+`native_module_value_method_reads_later_value_2026-12-24`:
+  class Counter:
+      n: i64
+      fn total() -> i64: self.n + LATE.len()
+  val COUNTER = Counter(n: 1)
+  val TOTAL = COUNTER.total()
+  val LATE = [4, 5]
+
+`LATE` must initialize before `TOTAL` (fixed in `9d73d51b0af` by tracing
+method calls through `_referenced_symbols` / `_build_methods_by_name`).
+Also records that `module_initializer_cycle(items)` only inspects direct
+names (not function bodies), so case 2 (`val P = f(); val Q = P + 1`) is not
+detected by `module_initializer_cycle` alone.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.module_initialization_order.{hir_module_initializers_in_order, module_initializers_by_need, module_initializer_cycle}
+
+val CASE0_SRC = """
+class Counter:
+    n: i64
+    fn total() -> i64: self.n + LATE.len()
+
+val COUNTER = Counter(n: 1)
+val TOTAL = COUNTER.total()
+val LATE = [4, 5]
+"""
+
+val CASE2_SRC = """
+fn f() -> i64: Q
+val P = f()
+val Q = P + 1
+"""
+
+fn ordered_names(src: text, name: text) -> [text]:
+    val ast = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(ast)
+    val items = hir_module_initializers_in_order(hir)
+    val order = module_initializers_by_need(items, hir.functions.values())
+    var out: [text] = []
+    for pos in order.positions:
+        out.push(items[pos].name)
+    out
+
+fn index_of_name(names: [text], wanted: text) -> i64:
+    var i = 0
+    while i < names.len():
+        if names[i] == wanted:
+            return i
+        i = i + 1
+    -1
+
+describe "module initialization order (W11-F)":
+    it "orders LATE before TOTAL when COUNTER.total() reads LATE":
+        val names = ordered_names(CASE0_SRC, "w11f_modinit_case0")
+        val late_idx = index_of_name(names, "LATE")
+        val total_idx = index_of_name(names, "TOTAL")
+        expect(late_idx).to_be_greater_than(-1)
+        expect(total_idx).to_be_greater_than(-1)
+        expect(late_idx).to_be_less_than(total_idx)
+
+    it "documents that module_initializer_cycle does not follow function calls for case 2":
+        val ast = parse_full_frontend(CASE2_SRC, "w11f_modinit_case2.spl", "w11f_modinit_case2", Logger(level: 0))
+        var lowering = HirLowering.with_filename("w11f_modinit_case2.spl")
+        val hir = lowering.lower_module(ast)
+        val items = hir_module_initializers_in_order(hir)
+        expect(module_initializer_cycle(items)).to_be_nil()
