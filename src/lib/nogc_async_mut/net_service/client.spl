@@ -91,8 +91,9 @@ use std.nogc_async_mut.net_service.client_types.{
     NetStep, NetErrorKind, NetError, NetSecurity, NetTarget, NetClientLimits,
     net_client_limits_default, net_target_plain
 }
+use std.nogc_async_mut.net_service.tls.{MAX_FEED_BYTES, TlsEngine, TlsEngineConfig, TlsRead, TlsState, TlsWant}
 use std.nogc_sync_mut.io.udp.{UdpSocket}
-use std.nogc_sync_mut.sffi.tcp.{io_tcp_close, io_tcp_set_nodelay, io_tcp_set_nonblocking}
+use std.nogc_sync_mut.sffi.tcp.{io_tcp_close, io_tcp_set_nodelay, io_tcp_set_nonblocking, io_tcp_write}
 
 # Handles and connection ids are `serial * span + slot`; a serial is never
 # used twice, so an old one matches nothing.
@@ -128,11 +129,33 @@ class NetBytes:
         if self.buf.len() > 0: self.buf.fill_span(0, self.buf.len(), 0u8)
         self.buf.clear()
 
+    me wipe_secret():
+        if self.buf.len() > 0:
+            val _wiped = secure_zero_u8_slots(self.buf)
+        self.buf.clear()
+
     fn copy() -> [u8]:
         self.buf[0:self.buf.len()]
 
     fn shown() -> text:
         bytes_to_text(self.buf)
+
+fn _tls_append(dst: [u8], off: i64, more: [u8]) -> [u8]:
+    if more.len() == 0:
+        return if off == 0: dst else: dst[off:dst.len()]
+    var out: [u8] = if off == 0: dst else: dst[off:dst.len()]
+    for b in more:
+        out.push(b)
+    out
+
+fn _tls_feed_bounded(engine: TlsEngine, buf: [u8], off: i64) -> Result<i64, text>:
+    val avail = buf.len() - off
+    if avail <= 0:
+        return Ok(off)
+    val take = if avail > MAX_FEED_BYTES: MAX_FEED_BYTES else: avail
+    val chunk = if off == 0 and take == buf.len(): buf else: buf[off:off + take]
+    engine.feed(chunk)?
+    Ok(off + take)
 
 class NetOp:
     handle: i64
@@ -160,6 +183,9 @@ class NetOp:
     asked: i64
     query_id: i64
     udp_fd: i64
+    read_max: i64
+    tls_wanted: bool
+    tls_config: TlsEngineConfig?
 
 class NetSocket:
     # 0: free
@@ -168,6 +194,15 @@ class NetSocket:
     host: NetBytes
     address: i64
     port: i64
+    tls: TlsEngine
+    tls_config: TlsEngineConfig?
+    tls_active: bool
+    tls_handshaking: bool
+    tls_sending: bool
+    tls_in: [u8]
+    tls_in_off: i64
+    tls_out: [u8]
+    tls_out_off: i64
 
 pub class NetClient:
     driver: IoDriver
@@ -195,11 +230,6 @@ pub class NetClient:
     # ---- begin ----
 
     me begin_connect(target: NetTarget) -> Result<i64, NetError>:
-        val plain = match target.security:
-            case NetSecurity.Plain: true
-            case NetSecurity.Tls(_, _, _): false
-        if not plain:
-            return Err(NetError(kind: NetErrorKind.Tls, message: "TLS is not available in this client yet"))
         if target.port < 1 or target.port > 65535 or not _host_ok(target.host, target.timeout_ms):
             return Err(NetError(kind: NetErrorKind.Invalid, message: "not a target: {target.host}:{target.port}"))
         val wanted = target.host.bytes()
@@ -215,10 +245,31 @@ pub class NetClient:
                 if op.host.buf == wanted: same = same + 1
         if all >= self.limits.max_connections or same >= self.limits.max_connections_per_host:
             return Err(NetError(kind: NetErrorKind.Limit, message: "too many connections: {all}, {same} of them to {target.host}"))
-        val i = self._new_op(OP_CONNECT, 0, target.timeout_ms)?
-        self.ops[i].port = target.port
-        self._find(i, target.host)
-        Ok(self.ops[i].handle)
+        var tls_cfg: TlsEngineConfig? = None
+        var tls_wanted = false
+        match target.security:
+            case NetSecurity.Plain: pass_do_nothing
+            case NetSecurity.Tls(server_name, trust_path, alpn):
+                val sni = if server_name != "": server_name else: target.host
+                match TlsEngineConfig.client(trust_path, sni, alpn):
+                    case Err(msg):
+                        return Err(NetError(kind: NetErrorKind.Tls, message: msg))
+                    case Ok(cfg):
+                        tls_cfg = Some(cfg)
+                        tls_wanted = true
+        val allocated = self._new_op(OP_CONNECT, 0, target.timeout_ms)
+        match allocated:
+            case Err(error):
+                if val cfg = tls_cfg:
+                    var held = cfg
+                    held.release()
+                return Err(error)
+            case Ok(i):
+                self.ops[i].port = target.port
+                self.ops[i].tls_wanted = tls_wanted
+                self.ops[i].tls_config = tls_cfg
+                self._find(i, target.host)
+                Ok(self.ops[i].handle)
 
     # Only the addresses of a name.
     me begin_resolve(host: text, timeout_ms: i64) -> Result<i64, NetError>:
@@ -265,7 +316,12 @@ pub class NetClient:
             return Err(NetError(kind: NetErrorKind.Invalid, message: "a read of {max_bytes} bytes"))
         val i = self._new_op(OP_READ, conn, timeout_ms)?
         val size = if max_bytes > self.limits.max_read_bytes: self.limits.max_read_bytes else: max_bytes
-        self.ops[i].main_op = self.driver.submit_recv_raw(fd, size)
+        self.ops[i].read_max = size
+        val s = conn % NET_SLOT_SPAN
+        if self.sockets[s].tls_active:
+            self._tls_step_read(i, s)
+        else:
+            self.ops[i].main_op = self.driver.submit_recv_raw(fd, size)
         Ok(self.ops[i].handle)
 
     # Sends all of `data`, which is copied: the caller's list is free at once.
@@ -277,7 +333,11 @@ pub class NetClient:
             return Err(NetError(kind: NetErrorKind.Limit, message: "a write of {data.len()} bytes, at most {self.limits.max_write_bytes}"))
         val i = self._new_op(OP_WRITE, conn, timeout_ms)?
         self.ops[i].data.put(data)
-        self._send_next(i)
+        val s = conn % NET_SLOT_SPAN
+        if self.sockets[s].tls_active:
+            self._tls_step_write(i, s)
+        else:
+            self._send_next(i)
         Ok(self.ops[i].handle)
 
     # Like begin_write, for secrets: volatile-zeroes `data` before returning
@@ -306,7 +366,11 @@ pub class NetClient:
                 self.ops[i].secret = true
                 self.ops[i].data.put(data)
                 val _wiped = secure_zero_u8_slots(data)
-                self._send_next(i)
+                val s = conn % NET_SLOT_SPAN
+                if self.sockets[s].tls_active:
+                    self._tls_step_write(i, s)
+                else:
+                    self._send_next(i)
                 Ok(self.ops[i].handle)
 
     # ---- progress ----
@@ -356,6 +420,40 @@ pub class NetClient:
         val result = self.driver.poll_result(index)
         if op.udp_fd >= 0:
             self._answer(i, self.driver.poll_recv_bytes(index))
+        elif op.kind == OP_CONNECT and op.conn != 0:
+            val s = op.conn % NET_SLOT_SPAN
+            if result < 0:
+                self.close(op.conn)
+                self._fail(i, NetErrorKind.Tls, "TLS handshake connection reset")
+                return
+            if self.sockets[s].tls_sending:
+                if result == 0:
+                    val fd = self.sockets[s].fd
+                    val alive = if fd < 0: false else: match probe_tcp_peer(fd):
+                        case TcpPeerProbe.Closed: false
+                        case TcpPeerProbe.Unsupported: false
+                        case _: true
+                    if alive and op.deadline_ms > _now_ms():
+                        self._tls_submit_out(i, s)
+                    else:
+                        self.close(op.conn)
+                        self._fail(i, NetErrorKind.Tls, "TLS handshake failed during send")
+                    return
+                self.sockets[s].tls_out_off = self.sockets[s].tls_out_off + result
+                if self.sockets[s].tls_out_off >= self.sockets[s].tls_out.len():
+                    self.sockets[s].tls_out = []
+                    self.sockets[s].tls_out_off = 0
+                self._tls_step_handshake(i, s)
+            else:
+                val bytes = self.driver.poll_recv_bytes(index)
+                if bytes.len() == 0:
+                    val _end = self.sockets[s].tls.feed_end()
+                    self.close(op.conn)
+                    self._fail(i, NetErrorKind.Tls, "TLS handshake closed before completion")
+                    return
+                self.sockets[s].tls_in = _tls_append(self.sockets[s].tls_in, self.sockets[s].tls_in_off, bytes)
+                self.sockets[s].tls_in_off = 0
+                self._tls_step_handshake(i, s)
         elif op.kind == OP_CONNECT:
             if result >= 0:
                 self._connected(i, result)
@@ -367,6 +465,56 @@ pub class NetClient:
                 self._fail(i, NetErrorKind.Refused, "{op.host.shown()}:{op.port} refused the connection or cannot be reached")
         elif result < 0:
             self._fail(i, NetErrorKind.Closed, "the connection was reset")
+        elif op.conn != 0 and self.sockets[op.conn % NET_SLOT_SPAN].tls_active:
+            val s = op.conn % NET_SLOT_SPAN
+            if op.kind == OP_WRITE:
+                if result == 0:
+                    val fd = self.sockets[s].fd
+                    val alive = if fd < 0: false else: match probe_tcp_peer(fd):
+                        case TcpPeerProbe.Closed: false
+                        case TcpPeerProbe.Unsupported: false
+                        case _: true
+                    if alive and op.deadline_ms > _now_ms():
+                        self._tls_submit_out(i, s)
+                    elif not alive:
+                        self._fail(i, NetErrorKind.Closed, "the connection was reset")
+                    else:
+                        self._fail(i, NetErrorKind.Timeout, "the time was up")
+                    return
+                self.sockets[s].tls_out_off = self.sockets[s].tls_out_off + result
+                if self.sockets[s].tls_out_off >= self.sockets[s].tls_out.len():
+                    self.sockets[s].tls_out = []
+                    self.sockets[s].tls_out_off = 0
+                self._tls_step_write(i, s)
+            elif self.sockets[s].tls_sending:
+                if result == 0:
+                    val fd = self.sockets[s].fd
+                    val alive = if fd < 0: false else: match probe_tcp_peer(fd):
+                        case TcpPeerProbe.Closed: false
+                        case TcpPeerProbe.Unsupported: false
+                        case _: true
+                    if alive and op.deadline_ms > _now_ms():
+                        self._tls_submit_out(i, s)
+                    else:
+                        self._fail(i, NetErrorKind.Closed, "the connection was reset")
+                    return
+                self.sockets[s].tls_out_off = self.sockets[s].tls_out_off + result
+                if self.sockets[s].tls_out_off >= self.sockets[s].tls_out.len():
+                    self.sockets[s].tls_out = []
+                    self.sockets[s].tls_out_off = 0
+                self._tls_step_read(i, s)
+            else:
+                val bytes = self.driver.poll_recv_bytes(index)
+                if bytes.len() == 0:
+                    match self.sockets[s].tls.feed_end():
+                        case Err(_): self._fail(i, NetErrorKind.Tls, "TLS connection closed without close_notify")
+                        case Ok(_):
+                            op.data.wipe()
+                            op.state = NetStep.Done
+                    return
+                self.sockets[s].tls_in = _tls_append(self.sockets[s].tls_in, self.sockets[s].tls_in_off, bytes)
+                self.sockets[s].tls_in_off = 0
+                self._tls_step_read(i, s)
         elif op.kind == OP_WRITE and result == 0:
             val fd = self._fd_of(op.conn)
             val alive = if fd < 0: false else: match probe_tcp_peer(fd):
@@ -385,10 +533,109 @@ pub class NetClient:
         else:
             op.written = op.written + result
             if op.written >= op.data.buf.len():
-                op.data.wipe()
+                if op.secret: op.data.wipe_secret() else: op.data.wipe()
                 op.state = NetStep.Done
             else:
                 self._send_next(i)
+
+    me _tls_drain_out(s: i64):
+        val more = self.sockets[s].tls.take_cipher_out()
+        if more.len() > 0:
+            self.sockets[s].tls_out = _tls_append(self.sockets[s].tls_out, self.sockets[s].tls_out_off, more)
+            self.sockets[s].tls_out_off = 0
+
+    me _tls_submit_out(i: i64, s: i64):
+        val left = self.sockets[s].tls_out.len() - self.sockets[s].tls_out_off
+        val span = if left > NET_WRITE_SPAN_BYTES: NET_WRITE_SPAN_BYTES else: left
+        self.sockets[s].tls_sending = true
+        self.ops[i].main_op = self.driver.submit_send_span(self.sockets[s].fd, self.sockets[s].tls_out, self.sockets[s].tls_out_off, span)
+
+    me _tls_submit_in(i: i64, s: i64):
+        self.sockets[s].tls_sending = false
+        self.ops[i].main_op = self.driver.submit_recv_raw(self.sockets[s].fd, 16384)
+
+    me _tls_step_handshake(i: i64, s: i64):
+        while self.sockets[s].tls_in_off < self.sockets[s].tls_in.len():
+            match _tls_feed_bounded(self.sockets[s].tls, self.sockets[s].tls_in, self.sockets[s].tls_in_off):
+                case Err(msg):
+                    self.close(self.ops[i].conn)
+                    self._fail(i, NetErrorKind.Tls, "TLS handshake failed: {msg}")
+                    return
+                case Ok(next_off):
+                    self.sockets[s].tls_in_off = next_off
+        if self.sockets[s].tls_in_off >= self.sockets[s].tls_in.len():
+            self.sockets[s].tls_in = []
+            self.sockets[s].tls_in_off = 0
+        self._tls_drain_out(s)
+        if self.sockets[s].tls_out_off < self.sockets[s].tls_out.len():
+            self._tls_submit_out(i, s)
+            return
+        match self.sockets[s].tls.state():
+            case TlsState.Open:
+                self.sockets[s].tls_handshaking = false
+                self.sockets[s].tls_active = true
+                self.ops[i].state = NetStep.Done
+            case TlsState.Failed(_):
+                val reason = self.sockets[s].tls.failure()
+                self.close(self.ops[i].conn)
+                self._fail(i, NetErrorKind.Tls, "TLS handshake failed: {reason}")
+            case TlsState.Closed:
+                self.close(self.ops[i].conn)
+                self._fail(i, NetErrorKind.Tls, "TLS handshake closed")
+            case TlsState.Released:
+                self.close(self.ops[i].conn)
+                self._fail(i, NetErrorKind.Tls, "TLS engine released")
+            case _:
+                self._tls_submit_in(i, s)
+
+    me _tls_step_read(i: i64, s: i64):
+        while self.sockets[s].tls_in_off < self.sockets[s].tls_in.len():
+            match _tls_feed_bounded(self.sockets[s].tls, self.sockets[s].tls_in, self.sockets[s].tls_in_off):
+                case Err(msg):
+                    self._fail(i, NetErrorKind.Tls, "TLS read failed: {msg}")
+                    return
+                case Ok(next_off):
+                    self.sockets[s].tls_in_off = next_off
+        if self.sockets[s].tls_in_off >= self.sockets[s].tls_in.len():
+            self.sockets[s].tls_in = []
+            self.sockets[s].tls_in_off = 0
+        self._tls_drain_out(s)
+        if self.sockets[s].tls_out_off < self.sockets[s].tls_out.len():
+            self._tls_submit_out(i, s)
+            return
+        match self.sockets[s].tls.read_plain(self.ops[i].read_max):
+            case Err(msg):
+                self._fail(i, NetErrorKind.Tls, "TLS read failed: {msg}")
+            case Ok(TlsRead.CleanEnd):
+                self.ops[i].data.wipe()
+                self.ops[i].state = NetStep.Done
+            case Ok(TlsRead.Bytes(data)):
+                self.ops[i].data.put(data)
+                self.ops[i].state = NetStep.Done
+            case Ok(TlsRead.NoneNow):
+                self._tls_submit_in(i, s)
+
+    me _tls_step_write(i: i64, s: i64):
+        while self.ops[i].written < self.ops[i].data.buf.len():
+            val chunk = if self.ops[i].written == 0: self.ops[i].data.buf else: self.ops[i].data.buf[self.ops[i].written:self.ops[i].data.buf.len()]
+            match self.sockets[s].tls.write_plain(chunk):
+                case Err(msg):
+                    self._fail(i, NetErrorKind.Tls, "TLS write failed: {msg}")
+                    return
+                case Ok(accepted):
+                    if accepted == 0:
+                        break
+                    self.ops[i].written = self.ops[i].written + accepted
+        if self.ops[i].secret and self.ops[i].written >= self.ops[i].data.buf.len():
+            self.ops[i].data.wipe_secret()
+        self._tls_drain_out(s)
+        if self.sockets[s].tls_out_off < self.sockets[s].tls_out.len():
+            self._tls_submit_out(i, s)
+        elif self.ops[i].written >= self.ops[i].data.buf.len():
+            if self.ops[i].secret: self.ops[i].data.wipe_secret() else: self.ops[i].data.wipe()
+            self.ops[i].state = NetStep.Done
+        else:
+            self._fail(i, NetErrorKind.Tls, "TLS write stalled")
 
     me _send_next(i: i64):
         val op = self.ops[i]
@@ -414,13 +661,27 @@ pub class NetClient:
         while s < self.sockets.len() and self.sockets[s].conn != 0:
             s = s + 1
         if s == self.sockets.len():
-            self.sockets.push(NetSocket(conn: 0, fd: -1, host: NetBytes(buf: []), address: 0, port: 0))
+            self.sockets.push(NetSocket(conn: 0, fd: -1, host: NetBytes(buf: []), address: 0, port: 0,
+                tls: TlsEngine.unused(), tls_config: None, tls_active: false, tls_handshaking: false,
+                tls_sending: false, tls_in: [], tls_in_off: 0, tls_out: [], tls_out_off: 0))
         val id = self._next_id(s)
         self.sockets[s].conn = id
         self.sockets[s].fd = fd
         self.sockets[s].host.put(host_bytes)
         self.sockets[s].address = address
         self.sockets[s].port = port
+        self.sockets[s].tls.release()
+        if val cfg = self.sockets[s].tls_config:
+            var held = cfg
+            held.release()
+        self.sockets[s].tls_config = None
+        self.sockets[s].tls_active = false
+        self.sockets[s].tls_handshaking = false
+        self.sockets[s].tls_sending = false
+        self.sockets[s].tls_in = []
+        self.sockets[s].tls_in_off = 0
+        self.sockets[s].tls_out = []
+        self.sockets[s].tls_out_off = 0
         id
 
     me _connected(i: i64, fd: i64):
@@ -430,8 +691,26 @@ pub class NetClient:
             self._fail(i, NetErrorKind.Refused, "the new socket cannot be used")
             return
         io_tcp_set_nodelay(fd, true)
-        op.conn = self._install_socket(fd, op.host.buf, op.addresses[op.next_address - 1], op.port)
-        op.state = NetStep.Done
+        val conn = self._install_socket(fd, op.host.buf, op.addresses[op.next_address - 1], op.port)
+        op.conn = conn
+        if not op.tls_wanted:
+            op.state = NetStep.Done
+            return
+        val s = conn % NET_SLOT_SPAN
+        self.sockets[s].tls_config = op.tls_config
+        op.tls_config = None
+        match self.sockets[s].tls_config:
+            case Some(cfg):
+                match self.sockets[s].tls.renew(cfg):
+                    case Err(msg):
+                        self.close(conn)
+                        self._fail(i, NetErrorKind.Tls, "TLS init failed: {msg}")
+                    case Ok(_):
+                        self.sockets[s].tls_handshaking = true
+                        self._tls_step_handshake(i, s)
+            case None:
+                self.close(conn)
+                self._fail(i, NetErrorKind.Tls, "TLS configuration missing")
 
     # Asks the next name server, on a socket of its own: a new port and a new
     # id for each question, and only that server can answer.
@@ -499,20 +778,51 @@ pub class NetClient:
                 self._stop(i, NetErrorKind.Timeout, "the time was up")
             i = i + 1
 
+    me _release_op_tls(i: i64):
+        if val cfg = self.ops[i].tls_config:
+            var held = cfg
+            held.release()
+        self.ops[i].tls_config = None
+        self.ops[i].tls_wanted = false
+
+    me _release_socket_tls(s: i64, send_close_notify: bool):
+        if send_close_notify and self.sockets[s].tls_active and self.sockets[s].fd >= 0:
+            val _c = self.sockets[s].tls.close()
+            val alert = self.sockets[s].tls.take_cipher_out()
+            if alert.len() > 0:
+                val _sent = io_tcp_write(self.sockets[s].fd, alert)
+        self.sockets[s].tls.release()
+        if val cfg = self.sockets[s].tls_config:
+            var held = cfg
+            held.release()
+        self.sockets[s].tls_config = None
+        self.sockets[s].tls_active = false
+        self.sockets[s].tls_handshaking = false
+        self.sockets[s].tls_sending = false
+        self.sockets[s].tls_in = []
+        self.sockets[s].tls_in_off = 0
+        self.sockets[s].tls_out = []
+        self.sockets[s].tls_out_off = 0
+
     # Ends a pending operation, whatever it waits for.
     me _stop(i: i64, kind: NetErrorKind, message: text):
         self._end_lookup(i)
         if self.ops[i].main_op != 0:
             self.driver.cancel(self.ops[i].main_op)
             self.ops[i].main_op = 0
+        if self.ops[i].kind == OP_CONNECT and self.ops[i].conn != 0:
+            val conn = self.ops[i].conn
+            self.ops[i].conn = 0
+            self.close(conn)
         self._fail(i, kind, message)
 
     me _fail(i: i64, kind: NetErrorKind, message: text):
         self._end_lookup(i)
+        self._release_op_tls(i)
         self.ops[i].state = NetStep.Failed
         self.ops[i].error_kind = kind
         self.ops[i].message.put(message.bytes())
-        self.ops[i].data.wipe()
+        if self.ops[i].secret: self.ops[i].data.wipe_secret() else: self.ops[i].data.wipe()
 
     # ---- end ----
 
@@ -602,15 +912,20 @@ pub class NetClient:
     me _forget(conn: i64) -> i64:
         val fd = self._fd_of(conn)
         if fd < 0: return -1
+        val slot = conn % NET_SLOT_SPAN
         var i = 0
         while i < self.ops.len():
             if self.ops[i].kind != OP_FREE and self.ops[i].conn == conn and self.ops[i].state == NetStep.Pending:
-                self._stop(i, NetErrorKind.Closed, "the connection was closed")
+                val stop_op = i
+                if self.ops[stop_op].kind == OP_CONNECT:
+                    self.ops[stop_op].conn = 0
+                self._stop(stop_op, NetErrorKind.Closed, "the connection was closed")
             i = i + 1
+        self._release_socket_tls(slot, true)
         self.driver.cancel_fd(fd)
-        self.sockets[conn % NET_SLOT_SPAN].conn = 0
-        self.sockets[conn % NET_SLOT_SPAN].fd = -1
-        self.sockets[conn % NET_SLOT_SPAN].host.wipe()
+        self.sockets[slot].conn = 0
+        self.sockets[slot].fd = -1
+        self.sockets[slot].host.wipe()
         fd
 
     # ---- results ----
@@ -668,6 +983,22 @@ pub class NetClient:
 
     fn is_open(conn: i64) -> bool:
         self._fd_of(conn) >= 0
+
+    fn is_tls(conn: i64) -> bool:
+        if self._fd_of(conn) < 0: return false
+        self.sockets[conn % NET_SLOT_SPAN].tls_active
+
+    fn tls_version(conn: i64) -> i64:
+        if not self.is_tls(conn): return -1
+        self.sockets[conn % NET_SLOT_SPAN].tls.version()
+
+    fn tls_alpn(conn: i64) -> text:
+        if not self.is_tls(conn): return ""
+        self.sockets[conn % NET_SLOT_SPAN].tls.alpn()
+
+    fn tls_cipher(conn: i64) -> text:
+        if not self.is_tls(conn): return ""
+        self.sockets[conn % NET_SLOT_SPAN].tls.cipher()
 
     # Zero-wait non-consuming peer-readiness peek: never reads and never
     # submits a receive operation. Closed for an unknown or closed connection.
@@ -734,7 +1065,8 @@ pub class NetClient:
             row = self.ops.len()
             self.ops.push(NetOp(handle: 0, kind: OP_FREE, state: NetStep.Failed, error_kind: NetErrorKind.Invalid, message: NetBytes(buf: []),
                 deadline_ms: 0, conn: 0, main_op: 0, timer_op: 0, data: NetBytes(buf: []), written: 0, secret: false,
-                host: NetBytes(buf: []), port: 0, addresses: [], next_address: 0, servers: [], asked: 0, query_id: -1, udp_fd: -1))
+                host: NetBytes(buf: []), port: 0, addresses: [], next_address: 0, servers: [], asked: 0, query_id: -1, udp_fd: -1,
+                read_max: 0, tls_wanted: false, tls_config: None))
         if row < 0:
             i = 0
             while i < self.ops.len():
@@ -762,6 +1094,8 @@ pub class NetClient:
         op.servers.clear()
         op.asked = 0
         op.udp_fd = -1
+        op.read_max = 0
+        self._release_op_tls(row)
         Ok(row)
 
 fn _net_client_of(driver: IoDriver, limits: NetClientLimits, owns_driver: bool) -> NetClient:
