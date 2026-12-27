@@ -17,6 +17,29 @@ use super::tags;
 
 unsafe extern "C" {
     fn rt_struct_type_id(value: i64) -> i64;
+    fn rt_struct_alloc_typed(size: i64, type_id: i64) -> *mut u8;
+}
+
+/// Return the runtime type ID registered for `v` via `rt_struct_alloc_typed`,
+/// or `0` when `v` is not a typed compiled struct/class allocation.
+#[inline]
+pub fn rt_struct_type_id_of(v: RuntimeValue) -> i64 {
+    if v.tag() != tags::TAG_HEAP {
+        return 0;
+    }
+    unsafe { rt_struct_type_id(v.to_raw() as i64) }
+}
+
+/// Allocate a typed compiled struct/class block through `rt_struct_alloc_typed`
+/// and zero-initialize it.
+#[inline]
+pub unsafe fn alloc_typed_struct_raw(size: i64, type_id: i64) -> *mut u8 {
+    let alloc_size = size.max(8);
+    let ptr = rt_struct_alloc_typed(alloc_size, type_id);
+    if !ptr.is_null() {
+        std::ptr::write_bytes(ptr, 0, alloc_size as usize);
+    }
+    ptr
 }
 
 /// Storage encoding of one 8-byte (or 4-byte `F32`) value-struct field slot,
@@ -126,4 +149,19 @@ pub unsafe fn read_struct_i64(base: usize, byte_offset: u32) -> i64 {
 #[inline]
 pub unsafe fn read_struct_u32(base: usize, byte_offset: u32) -> u32 {
     std::ptr::read_unaligned((base + byte_offset as usize) as *const u32)
+}
+
+#[inline]
+pub unsafe fn write_struct_u64(base: usize, byte_offset: u32, value: u64) {
+    std::ptr::write_unaligned((base + byte_offset as usize) as *mut u64, value)
+}
+
+#[inline]
+pub unsafe fn write_struct_i64(base: usize, byte_offset: u32, value: i64) {
+    std::ptr::write_unaligned((base + byte_offset as usize) as *mut i64, value)
+}
+
+#[inline]
+pub unsafe fn write_struct_u32(base: usize, byte_offset: u32, value: u32) {
+    std::ptr::write_unaligned((base + byte_offset as usize) as *mut u32, value)
 }

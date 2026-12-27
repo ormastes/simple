@@ -1,0 +1,75 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/module_lowering/function.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: plain scalar slots reject unguarded optionals across push/append/insert/args while accepting guarded and unwrapped values
+
+Bug: seed_optional_accepted_in_plain_scalar_slot_2026-12-23
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+
+fn runner() -> text:
+    "SIMPLE_RUST_SEED_WARNING=0 \"" + (self_exe_path() ?? "missing") + "\""
+
+fn run_snippet(tag: text, mode: text, src: text) -> text:
+    val path = "build/test/opt_plain_scalar_" + tag + ".spl"
+    shell("mkdir -p build/test")
+    file_write(path, src)
+    shell(runner() + " run --mode=" + mode + " " + path + " 2>&1; echo \"exit=$?\"").stdout
+
+fn guarded_bind(o: i64?) -> i64:
+    if o.?:
+        val n: i64 = o
+        return n
+    -1
+
+fn unwrapped_push(o: i64?) -> i64:
+    var xs: [i64] = []
+    xs.push(o ?? 9)
+    xs[0]
+
+fn guarded_text(t: text?) -> text:
+    if t != nil:
+        val s: text = t
+        return s
+    "none"
+
+describe "plain scalar optional slot prevention":
+    it "accepts presence-guarded and coalesced optional scalars in both modes":
+        val a = guarded_bind(Some(7))
+        val b = guarded_bind(nil)
+        val c = unwrapped_push(Some(4))
+        val d = unwrapped_push(nil)
+        val e = guarded_text(Some("ok"))
+        val f = guarded_text(nil)
+        expect(a).to_equal(7)
+        expect(b).to_equal(-1)
+        expect(c).to_equal(4)
+        expect(d).to_equal(9)
+        expect(e).to_equal("ok")
+        expect(f).to_equal("none")
+
+    it "rejects unguarded optional passed to push, insert, index store, and plain arg":
+        val push_src = "fn f(o: i64?):\n    var xs: [i64] = []\n    xs.push(o)\nfn main():\n    f(Some(1))\n"
+        val out_push = run_snippet("push", "jit", push_src)
+        expect(out_push).to_contain("E-OPTION-UNGUARDED-ASSIGN")
+        expect(out_push).to_contain("exit=1")
+
+        val arg_src = "fn takes(x: f64) -> f64:\n    x\nfn call_it(o: f64?) -> f64:\n    takes(o)\nfn main():\n    print call_it(Some(1.5))\n"
+        val out_arg = run_snippet("arg", "jit", arg_src)
+        expect(out_arg).to_contain("error[E1003]")
+        expect(out_arg).to_contain("E-OPTION-ARG")
+        expect(out_arg).to_contain("exit=1")
+
+        val method_src = "struct Sink:\n    base: i64\n    fn take(x: i64) -> i64:\n        self.base + x\nfn feed(s: Sink, o: i64?) -> i64:\n    s.take(o)\nfn main():\n    print feed(Sink(base: 1), Some(2))\n"
+        val out_method = run_snippet("method", "jit", method_src)
+        expect(out_method).to_contain("error[E1003]")
+        expect(out_method).to_contain("E-OPTION-UNGUARDED-ASSIGN")
+        expect(out_method).to_contain("exit=1")
+
+        val idx_src = "fn put_at(o: text?):\n    var xs: [text] = [\"a\"]\n    xs[0] = o\nfn main():\n    put_at(Some(\"b\"))\n"
+        val out_idx = run_snippet("idx", "interpreter", idx_src)
+        expect(out_idx).to_contain("E-OPTION-UNGUARDED-ASSIGN")
+        expect(out_idx).to_contain("exit=1")

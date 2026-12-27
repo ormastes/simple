@@ -769,10 +769,15 @@ impl ExecCore {
         // definitions from it BEFORE any compiled code can reach a routed
         // call. Without this the bridge answered `function not found` (NIL).
         // doc/08_tracking/bug/smf_standalone_interp_fallback_functions_unavailable_2026-06-14.md
+        let _compiled_struct_guard = simple_compiler::runtime_bridge::CompiledStructLayoutGuard::new();
         if let Some(payload) = module.interp_snapshot.as_deref() {
             simple_compiler::interpreter_sffi::init_interpreter_handlers();
-            simple_compiler::pipeline::seed_interpreter_from_smf_snapshot(payload)
+            simple_compiler::pipeline::seed_interpreter_from_smf_snapshot_with_symbols(payload, |sym| {
+                module.get_symbol_addr(sym)
+            })
                 .map_err(|e| format!("cannot run {}: {e}", module.path.display()))?;
+        } else {
+            simple_compiler::runtime_bridge::clear_compiled_struct_layouts();
         }
         run_module_init(module)?;
         let exit = run_main(module)?;
@@ -2074,7 +2079,8 @@ fn reject_static_type_errors_in_interpreted_code(items: &[simple_parser::ast::No
             if matches!(e, simple_compiler::hir::LowerError::CallableResultMismatch(_))
                 || message.contains(simple_compiler::hir::OPTION_VS_BARE_EQ_MARKER)
                 || (message.contains(simple_compiler::hir::LOWERING_TYPE_ERROR_TAG)
-                    && message.contains("literal") && message.contains("out of range for"))
+                    && ((message.contains("literal") && message.contains("out of range for"))
+                        || message.contains("E-OPTION-UNGUARDED-ASSIGN")))
             {
                 Err(format!("HIR lowering error: {message} [in {}]", path.display()))
             } else {

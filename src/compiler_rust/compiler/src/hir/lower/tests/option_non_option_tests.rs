@@ -1030,3 +1030,58 @@ fn check(b: MyBox, x: i64?) -> bool:
     let hir_err = lower_err(src);
     assert!(hir_err.contains(diag), "HIR missing diag: {hir_err}");
 }
+
+#[test]
+fn hir_rejects_unguarded_option_into_plain_scalar_and_element_slots() {
+    let cases = [
+        (
+            "plain i64 binding",
+            "fn f(o: i64?) -> i64:\n    val n: i64 = o\n    n\n",
+        ),
+        (
+            "plain i64 assignment",
+            "fn f(o: i64?) -> i64:\n    var n: i64 = 0\n    n = o\n    n\n",
+        ),
+        (
+            "plain struct field literal",
+            "struct P:\n    x: i64\nfn f(o: i64?) -> i64:\n    P(x: o).x\n",
+        ),
+        (
+            "plain array literal element",
+            "fn f(o: i64?) -> i64:\n    val xs: [i64] = [o]\n    xs[0]\n",
+        ),
+        (
+            "plain array push element",
+            "fn f(o: i64?):\n    var xs: [i64] = []\n    xs.push(o)\n",
+        ),
+        (
+            "plain array index store",
+            "fn f(o: text?):\n    var xs: [text] = [\"a\"]\n    xs[0] = o\n",
+        ),
+        (
+            "plain method argument",
+            "struct Sink:\n    base: i64\n    fn take(x: i64) -> i64:\n        self.base + x\nfn f(s: Sink, o: i64?) -> i64:\n    s.take(o)\n",
+        ),
+    ];
+    for (label, src) in cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains("E-OPTION-UNGUARDED-ASSIGN") && msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG),
+            "{label}: expected E1003 E-OPTION-UNGUARDED-ASSIGN, got: {msg}"
+        );
+    }
+
+    let guarded = "\
+fn f(o: i64?, t: text?) -> i64:
+    if o.?:
+        val n: i64 = o
+        var xs: [i64] = []
+        xs.push(o)
+        if t != nil:
+            val s: text = t
+            return n + s.len()
+        return n
+    0
+";
+    parse_and_lower(guarded).expect("presence-guarded scalar optional slots must lower cleanly");
+}

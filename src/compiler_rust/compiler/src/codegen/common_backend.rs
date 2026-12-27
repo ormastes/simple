@@ -3365,9 +3365,18 @@ impl<M: Module> CodegenBackend<M> {
             eprintln!("[rust-jit] compile_all references start functions={}", functions.len());
         }
         let mut referenced_names = referenced_call_names(&functions);
-        if std::any::type_name::<M>().contains("JITModule")
+        let has_interp_call = functions.iter().any(|f| {
+            f.blocks
+                .iter()
+                .any(|b| b.instructions.iter().any(|i| matches!(i, MirInst::InterpCall { .. })))
+        });
+        if (std::any::type_name::<M>().contains("JITModule") || has_interp_call)
             && !self.target.is_baremetal()
-            && !mir.type_value_kinds.is_empty()
+            && (!mir.type_value_kinds.is_empty()
+                || mir
+                    .type_registry
+                    .iter()
+                    .any(|(_, t)| matches!(t, crate::hir::HirType::Struct { .. })))
         {
             referenced_names.insert("rt_struct_alloc_typed".to_string());
         }

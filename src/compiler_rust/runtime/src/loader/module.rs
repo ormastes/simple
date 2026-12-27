@@ -13,6 +13,10 @@ pub struct LoadedModule {
     pub got_mem: Option<ExecutableMemory>,
     pub symbols: SymbolTable,
     pub version: u32,
+    /// Base runtime address of each 1-based SMF section (index 0 unused),
+    /// populated by the loader when sections are mapped so data symbols such as
+    /// vtables can be resolved alongside code symbols.
+    pub section_bases: Vec<usize>,
     /// Raw payload of the `.interp_snapshot` section (`SectionType::InterpSnapshot`),
     /// when the SMF carries one: the entry source its interpreter-routed
     /// functions must be re-seeded from before `main` runs. `None` for an SMF
@@ -30,6 +34,18 @@ impl LoadedModule {
         }
 
         Some(unsafe { self.code_mem.get_fn(sym.value as usize) })
+    }
+
+    /// Resolve the runtime address of any defined local/global symbol in this
+    /// module (code or data, e.g. a compiled struct vtable).
+    pub fn get_symbol_addr(&self, name: &str) -> Option<usize> {
+        let sym = self.symbols.lookup(name)?;
+        let section_base = self.section_bases.get(sym.section_index() as usize).copied().unwrap_or(0);
+        if section_base == 0 {
+            return None;
+        }
+        let offset = usize::try_from(sym.value).ok()?;
+        section_base.checked_add(offset)
     }
 
     /// Get entry point (for executables)

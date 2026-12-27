@@ -464,6 +464,7 @@ impl ModuleLoader {
             got_mem,
             symbols,
             version: 1,
+            section_bases,
             interp_snapshot,
         })
     }

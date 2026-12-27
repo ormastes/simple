@@ -570,54 +570,105 @@ impl Lowerer {
         )))
     }
 
-    /// Census for seed_optional_accepted_in_plain_scalar_slot_2026-12-23, off
-    /// without `SIMPLE_DEBUG_OPTION_SLOT`: a `T?` in a place of type `T`
-    /// becomes an error (decision 34) when the sites in src are repaired.
-    /// `guarded`: a presence test holds here, so the value is opened instead.
-    pub(crate) fn census_option_slot(&self, expected: TypeId, value: &HirExpr, slot: &str, ctx: &FunctionContext) {
-        if std::env::var_os("SIMPLE_DEBUG_OPTION_SLOT").is_none() {
-            return;
-        }
-        if let (HirExprKind::Array(items), Some(HirType::Array { element, .. })) = (&value.kind, self.module.types.get(expected)) {
+    /// Reject an unguarded optional (`T?` / `Option<T>`) flowing into a declared
+    /// plain scalar slot (number, `bool`, `char`, `text`) or into an element of
+    /// an array of plain scalars (`seed_optional_accepted_in_plain_scalar_slot_2026-12-23`,
+    /// decision 34: `E1003 E-OPTION-UNGUARDED-ASSIGN`). Presence-guarded locals
+    /// (`if o.?:`, `if o != nil:`, early-return `if o.is_none(): return`) are
+    /// opened instead of rejected; `unsafe` blocks and `bool` existence tests
+    /// (`o.?`) are exempt. Non-scalar plain slots keep the optional
+    /// `SIMPLE_DEBUG_OPTION_SLOT=1` census logging.
+    pub(crate) fn census_option_slot(
+        &self,
+        expected: TypeId,
+        value: &HirExpr,
+        slot: &str,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        if let (HirExprKind::Array(items), Some(HirType::Array { element, .. })) =
+            (&value.kind, self.module.types.get(expected))
+        {
             for item in items {
-                self.census_option_slot(*element, item, &format!("element of {slot}"), ctx);
+                self.census_option_slot(*element, item, &format!("element of {slot}"), ctx)?;
             }
-            return;
+            return Ok(());
         }
         let plain = expected != TypeId::ANY && !self.is_option_type(expected);
-        let same = !self.suffix_guessed_return_types.contains(&value.ty) && self.option_payload(value.ty) == Some(expected);
+        let same =
+            !self.suffix_guessed_return_types.contains(&value.ty) && self.option_payload(value.ty) == Some(expected);
         if !plain || !(same || self.is_option_into_scalar(expected, value.ty)) {
-            return;
+            return Ok(());
         }
-        let state = match &value.kind {
-            HirExprKind::Local(index) if ctx.presence_guarded.contains(index) => "guarded",
-            HirExprKind::Local(_) => "unguarded",
-            _ => "expression",
-        };
-        eprintln!(
-            "[option-slot] {}:{} {}: {slot} is `{}` {state}",
-            self.body_diagnostic_file(),
-            self.current_function_line.unwrap_or(0),
-            self.current_function_name.as_deref().unwrap_or("<module>"),
-            self.signature_type_name(expected)
+        let guarded = matches!(
+            &value.kind,
+            HirExprKind::Local(index)
+                if ctx.presence_guarded.contains(index) || ctx.narrowed_view_payloads.contains_key(index)
         );
+        if std::env::var_os("SIMPLE_DEBUG_OPTION_SLOT").is_some() {
+            let state = match &value.kind {
+                HirExprKind::Local(_) if guarded => "guarded",
+                HirExprKind::Local(_) => "unguarded",
+                _ => "expression",
+            };
+            eprintln!(
+                "[option-slot] {}:{} {}: {slot} is `{}` {state}",
+                self.body_diagnostic_file(),
+                self.current_function_line.unwrap_or(0),
+                self.current_function_name.as_deref().unwrap_or("<module>"),
+                self.signature_type_name(expected)
+            );
+        }
+        let plain_scalar = matches!(
+            self.module.types.get(expected),
+            Some(HirType::Bool | HirType::Char | HirType::Int { .. } | HirType::Float { .. } | HirType::String)
+        );
+        if !plain_scalar
+            || guarded
+            || ctx.unsafe_depth != 0
+            || (expected == TypeId::BOOL && super::super::expr::control::hir_is_existence_test(value))
+        {
+            return Ok(());
+        }
+        let target_name = self.scalar_type_name(expected);
+        let val_name = self
+            .option_payload(value.ty)
+            .map(|p| format!("{}?", self.scalar_type_name(p)))
+            .unwrap_or_else(|| "any?".to_string());
+        let line = self.current_function_line.unwrap_or(0);
+        Err(LowerError::Unsupported(format!(
+            "{} E-OPTION-UNGUARDED-ASSIGN: optional value of type `{val_name}` assigned to the non-optional type `{target_name}` ({slot}) without a presence guard; check `!= nil` / `.is_none()` first or call `.unwrap()` / `?? <default>` ({}, line {line})",
+            super::super::error::LOWERING_TYPE_ERROR_TAG,
+            self.body_diagnostic_file(),
+        )))
     }
 
     /// [`Self::census_option_slot`] for the arguments of a user method.
-    pub(crate) fn census_option_method_args(&self, receiver: TypeId, method: &str, args: &[HirExpr], positional: bool, ctx: &FunctionContext) {
-        let Some(HirType::Struct { name: owner, .. }) = self.module.types.get(receiver) else { return };
-        if !positional || std::env::var_os("SIMPLE_DEBUG_OPTION_SLOT").is_none() {
-            return;
+    pub(crate) fn census_option_method_args(
+        &self,
+        receiver: TypeId,
+        method: &str,
+        args: &[HirExpr],
+        positional: bool,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let Some(HirType::Struct { name: owner, .. }) = self.module.types.get(receiver) else {
+            return Ok(());
+        };
+        if !positional {
+            return Ok(());
         }
         let key = format!("{}.{method}", owner.rsplit('.').next().unwrap_or(owner));
-        let Some(names) = self.method_param_type_names.get(&key) else { return };
+        let Some(names) = self.method_param_type_names.get(&key) else {
+            return Ok(());
+        };
         let optional = self.method_param_optional_slots.get(&key);
         for (i, (arg, name)) in args.iter().zip(names).enumerate() {
             let slot = name.as_deref().and_then(|name| self.module.types.lookup(name));
             if let (Some(slot), Some(false)) = (slot, optional.and_then(|row| row.get(i))) {
-                self.census_option_slot(slot, arg, &format!("argument {} of `{key}`", i + 1), ctx);
+                self.census_option_slot(slot, arg, &format!("argument {} of `{key}`", i + 1), ctx)?;
             }
         }
+        Ok(())
     }
 
     /// A `[u8]` array bound to a slot of another numeric element type (`[i64]`,
