@@ -21,7 +21,7 @@ It does not replace the context/ponytail mimic lane. That lane is tracked in
   `doc/04_architecture/app/spipe/` and `doc/05_design/app/spipe/`.
 - PyTorch wrapper and integration research/design already exists under
   `doc/01_research/ml/` and `doc/05_design/ml/`.
-- svLLM planning exists at `doc/05_design/ml/svllm/svllm_master_plan.md`.
+- slang planning exists at `doc/05_design/ml/slang/slang_master_plan.md`.
 - Runtime/source surfaces include `src/app/svllm_pack`, `src/app/llm_caret`,
   `src/compiler_rust/driver/src/cli/llm_tools.rs`,
   `src/compiler_rust/compiler/src/interpreter_extern/torch.rs`, and

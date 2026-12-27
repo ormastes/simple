@@ -18,8 +18,9 @@
 # completion.
 #
 # Usage:
-#   simple run src/app/slang_server/main.spl -- --plaintext-development \
-#       --models=<dir> [--host=127.0.0.1] [--port=8721] [--n-ctx=<tokens>]
+#   simple run src/app/slang_server/main.spl -- [serve] --plaintext-development \
+#       --models=<dir> --model=<id> [--host=127.0.0.1] [--port=8721] [--n-ctx=<tokens>]
+#   simple run src/app/slang_server/main.spl -- --help
 #
 # --n-ctx sets the per-request context window (engine default 4096). Agent
 # clients such as caret need far more: a tool-use system prompt plus one file
@@ -70,6 +71,33 @@ fn build_router() -> Router:
     router.set_not_found(_dispatch)
     router
 
+fn slang_server_usage() -> text:
+    var s = "slang — unified OpenAI-compatible LLM server for Simple / SimpleOS\n"
+    s = s + "\n"
+    s = s + "usage:\n"
+    s = s + "  slang [serve] --plaintext-development --models=<dir> --model=<id> [--host=127.0.0.1] [--port=8721] [--n-ctx=<tokens>]\n"
+    s = s + "  slang --help\n"
+    s = s + "\n"
+    s = s + "options:\n"
+    s = s + "  --plaintext-development  explicitly allow plaintext HTTP on a literal loopback --host\n"
+    s = s + "  --models=<dir>           model root directory (default: models)\n"
+    s = s + "  --model=<id>             model directory under --models to preload before accept\n"
+    s = s + "  --host=<ip>              loopback bind address (default: 127.0.0.1)\n"
+    s = s + "  --port=<1..65535>        TCP port (default: 8721)\n"
+    s = s + "  --n-ctx=<tokens>         per-request context window override\n"
+    s = s + "  --help, -h               show this help message and exit"
+    s
+
+fn slang_normalize_args(args: [text]) -> [text]:
+    if args.len() > 0 and args[0] == "serve":
+        var out: [text] = []
+        var i = 1
+        while i < args.len():
+            out.push(args[i])
+            i = i + 1
+        return out
+    args
+
 fn _arg_value(args: [text], prefix: text, fallback: text) -> text:
     for a in args:
         if a.starts_with(prefix):
@@ -98,10 +126,14 @@ fn slang_parse_port(raw: text) -> Result<i32, text>:
     Ok(value.to_i32())
 
 fn main():
+    val args = slang_normalize_args(get_args())
+    for a in args:
+        if a == "--help" or a == "-h":
+            print slang_server_usage()
+            return
     if privdrop_is_root_v1():
         print "Error: slang_server refuses to run as root"
         return
-    val args = get_args()
     var plaintext = false
     for a in args:
         if a == "--plaintext-development":
@@ -118,16 +150,16 @@ fn main():
         print "Error: --n-ctx must be a positive integer, got '{n_ctx}'"
         return
 
-    print "slang OpenAI-compatible server (phase A6 surface, ggml-backed engine)"
+    print "slang OpenAI-compatible server (unified slang/svllm entry point)"
     print "  model root: {SLANG_MODEL_ROOT}"
     if n_ctx != "":
         print "  context:    {n_ctx} tokens per request"
     print "  GET  /v1/models           -> every model slang recognises on disk"
     print "  POST /v1/completions      -> legacy text completion (raw prompt); stream=true -> SSE"
     print "  GET  /health              -> liveness"
-    print "  POST /v1/chat/completions -> real tokens for a GGUF model when the ggml"
-    print "                               backend is built; 503 model_not_runnable, with the"
-    print "                               reason, for anything else"
+    print "  POST /v1/chat/completions -> real tokens for GGUF (ggml backend) or supported"
+    print "                               safetensors Llama (pure-Simple runner); 503"
+    print "                               model_not_runnable, with the reason, otherwise"
 
     if not plaintext:
         print "Error: pass --plaintext-development explicitly; production startup requires TLS"

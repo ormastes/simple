@@ -6,9 +6,9 @@
 - **Last-updated:** 2026-04-18
 - **Companion docs:**
   - `./README.md` — index for this directory
-  - `./svllm_requirements.md` — parallel upfront contribution from the svllm track (load this first; this doc follows its schema)
-  - `../svllm/svllm_master_plan.md` — svllm master plan (context only)
-  - `../nvfs_design.md` — NVFS design that consumes both this file and `svllm_requirements.md`
+  - `./slang_requirements.md` — parallel upfront contribution from the slang track (load this first; this doc follows its schema)
+  - `../../ml/slang/slang_master_plan.md` — slang master plan (context only)
+  - `../nvfs_design.md` — NVFS design that consumes both this file and `slang_requirements.md`
   - `../simple_db_design.md` — Simple DB engine design that originates these requirements
 
 ---
@@ -17,13 +17,13 @@
 
 Per the memory note `feedback_svllm_drives_nvfs_design.md`, **upfront design contributions are the primary channel** through which upstream consumers steer NVFS. The post-hoc feature-request backlog at `doc/08_tracking/feature/nvfs_requests.md` is the **secondary** channel, for discoveries made during Phase 5+ implementation.
 
-This document is Simple DB's upfront contribution. It sits alongside `svllm_requirements.md` (same directory), so the NVFS designer can reconcile both in one pass.
+This document is Simple DB's upfront contribution. It sits alongside `slang_requirements.md` (same directory), so the NVFS designer can reconcile both in one pass.
 
 Simple DB commits to this contract in `../simple_db_design.md §11` ("NVFS interface assumptions") — every storage API call listed there maps to one of the S-entries below, and the engine milestones M1–M5 each depend on a named subset of the S-entries.
 
 ---
 
-## Companion to svllm_requirements.md
+## Companion to slang_requirements.md
 
 Simple DB and svllm make partially overlapping demands on NVFS. Where they align, NVFS should serve a single primitive; where they diverge, NVFS must serve both without forcing either track to degrade.
 
@@ -275,5 +275,5 @@ Simple DB never uses `gc_async_mut` or `nogc_async_mut_noalloc` against NVFS.
 6. **DB_TEMP drop-on-mount.** Simple DB needs this for hash-build / sort-spill — temp arenas MUST be discarded at every fresh mount. Confirm NVFS guarantees this in its recovery path.
 7. **Multi-drive mount.** If NVFS spans two NVMe drives, does Simple DB see one logical arena space or must it issue per-drive calls? Simple DB prefers single logical space; NVFS handles striping.
 8. **Capability-probe caching window.** Simple DB re-reads `FsCaps` at every checkpoint. Is that too infrequent (mid-mount hot-plug) or too frequent (wasted probe)? Propose a cadence.
-9. **Reconciliation with svllm_requirements.md.** Please produce a single NVFS design (§11 of `../nvfs_design.md`) that serves both without two API surfaces. Call out any conflict you find so Simple DB can negotiate.
+9. **Reconciliation with slang_requirements.md.** Please produce a single NVFS design (§11 of `../nvfs_design.md`) that serves both without two API surfaces. Call out any conflict you find so Simple DB can negotiate.
 10. **ZNS-only mode.** If NVFS is mounted on a pure-ZNS drive, does `GENERAL_MUTABLE` have meaningful semantics or does it degrade to copy-on-seal like `MODEL_IMMUTABLE`? Answer drives Simple DB's rel.main placement.
