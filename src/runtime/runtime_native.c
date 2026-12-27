@@ -829,6 +829,152 @@ bool rt_webgpu_compute_draw(int64_t handle, int32_t op_kind, int32_t x, int32_t 
 }
 #endif
 
+/* Optional-GPU backfill for Engine2D facade links on core-C hosts (e.g.
+ * Windows MSVC where sffi_cuda / sffi_intel / webgpu_sffi / oneapi_sffi /
+ * opengl_sffi are compiled into the Engine2D closure even when DirectX is the
+ * active backend). Uses private names + /alternatename on MSVC and weak
+ * symbols elsewhere so any real provider overrides cleanly regardless of link
+ * order. All 30 bodies are fail-closed constants matching each extern fn
+ * contract (bool -> false, counts/handles -> 0, text -> "", text? -> nil). */
+int64_t rt_value_nil(void);
+#if defined(_MSC_VER)
+int64_t rt_cuda_shutdown__core_c_backfill(void) { return 0; }
+int64_t rt_engine2d_pack_args_4__core_c_backfill(int64_t a, int64_t b, int64_t c, int64_t d) {
+    (void)a; (void)b; (void)c; (void)d; return 0;
+}
+int64_t rt_engine2d_pack_args_8__core_c_backfill(int64_t a, int64_t b, int64_t c, int64_t d,
+                                                 int64_t e, int64_t f, int64_t g, int64_t h) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return 0;
+}
+int64_t rt_engine2d_upload_pixels__core_c_backfill(int64_t dst, int64_t pixels, int64_t count) {
+    (void)dst; (void)pixels; (void)count; return 0;
+}
+int64_t rt_engine2d_download_pixels__core_c_backfill(int64_t src, int64_t pixels, int64_t byte_size) {
+    (void)src; (void)pixels; (void)byte_size; return 0;
+}
+int64_t rt_engine2d_upload_host_buf__core_c_backfill(int64_t dst, int64_t host_buf, int64_t byte_size) {
+    (void)dst; (void)host_buf; (void)byte_size; return 0;
+}
+bool rt_intel_init__core_c_backfill(void) { return false; }
+bool rt_intel_shutdown__core_c_backfill(void) { return false; }
+bool rt_intel_is_available__core_c_backfill(void) { return false; }
+int64_t rt_intel_driver_count__core_c_backfill(void) { return 0; }
+int64_t rt_intel_device_count__core_c_backfill(void) { return 0; }
+int64_t rt_intel_command_list_create__core_c_backfill(void) { return 0; }
+int64_t rt_intel_kernel_create__core_c_backfill(int64_t module, int64_t name) {
+    (void)module; (void)name; return 0;
+}
+bool rt_intel_launch_kernel__core_c_backfill(int64_t cmd, int64_t kernel, int64_t gx, int64_t gy, int64_t gz) {
+    (void)cmd; (void)kernel; (void)gx; (void)gy; (void)gz; return false;
+}
+int64_t rt_intel_mem_alloc__core_c_backfill(int64_t size) { (void)size; return 0; }
+bool rt_intel_mem_free__core_c_backfill(int64_t ptr) { (void)ptr; return false; }
+int64_t rt_oneapi_device_name__core_c_backfill(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
+int64_t rt_oneapi_device_type__core_c_backfill(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
+int64_t rt_oneapi_device_memory__core_c_backfill(int64_t device) { (void)device; return 0; }
+bool rt_oneapi_set_device__core_c_backfill(int64_t device) { (void)device; return false; }
+int64_t rt_oneapi_get_device__core_c_backfill(void) { return 0; }
+int64_t rt_oneapi_malloc_shared__core_c_backfill(int64_t size) { (void)size; return 0; }
+bool rt_oneapi_memcpy_d2h__core_c_backfill(int64_t dst_data, int64_t src, int64_t size) {
+    (void)dst_data; (void)src; (void)size; return false;
+}
+bool rt_oneapi_memcpy_h2d__core_c_backfill(int64_t dst, int64_t src_data, int64_t size) {
+    (void)dst; (void)src_data; (void)size; return false;
+}
+bool rt_oneapi_synchronize__core_c_backfill(void) { return false; }
+int64_t rt_oneapi_get_last_error__core_c_backfill(void) { return rt_string_new(NULL, 0); }
+int64_t rt_opengl_get_last_error__core_c_backfill(void) { return rt_value_nil(); }
+int64_t rt_webgpu_adapter_count__core_c_backfill(void) { return 0; }
+int64_t rt_webgpu_adapter_name__core_c_backfill(int64_t index) { (void)index; return rt_string_new(NULL, 0); }
+bool rt_webgpu_adapter_is_cpu__core_c_backfill(int64_t index) { (void)index; return false; }
+#if defined(_M_IX86)
+#define SPL_CORE_C_ALT(sym) __pragma(comment(linker, "/alternatename:_" #sym "=_" #sym "__core_c_backfill"))
+#else
+#define SPL_CORE_C_ALT(sym) __pragma(comment(linker, "/alternatename:" #sym "=" #sym "__core_c_backfill"))
+#endif
+SPL_CORE_C_ALT(rt_cuda_shutdown)
+SPL_CORE_C_ALT(rt_engine2d_pack_args_4)
+SPL_CORE_C_ALT(rt_engine2d_pack_args_8)
+SPL_CORE_C_ALT(rt_engine2d_upload_pixels)
+SPL_CORE_C_ALT(rt_engine2d_download_pixels)
+SPL_CORE_C_ALT(rt_engine2d_upload_host_buf)
+SPL_CORE_C_ALT(rt_intel_init)
+SPL_CORE_C_ALT(rt_intel_shutdown)
+SPL_CORE_C_ALT(rt_intel_is_available)
+SPL_CORE_C_ALT(rt_intel_driver_count)
+SPL_CORE_C_ALT(rt_intel_device_count)
+SPL_CORE_C_ALT(rt_intel_command_list_create)
+SPL_CORE_C_ALT(rt_intel_kernel_create)
+SPL_CORE_C_ALT(rt_intel_launch_kernel)
+SPL_CORE_C_ALT(rt_intel_mem_alloc)
+SPL_CORE_C_ALT(rt_intel_mem_free)
+SPL_CORE_C_ALT(rt_oneapi_device_name)
+SPL_CORE_C_ALT(rt_oneapi_device_type)
+SPL_CORE_C_ALT(rt_oneapi_device_memory)
+SPL_CORE_C_ALT(rt_oneapi_set_device)
+SPL_CORE_C_ALT(rt_oneapi_get_device)
+SPL_CORE_C_ALT(rt_oneapi_malloc_shared)
+SPL_CORE_C_ALT(rt_oneapi_memcpy_d2h)
+SPL_CORE_C_ALT(rt_oneapi_memcpy_h2d)
+SPL_CORE_C_ALT(rt_oneapi_synchronize)
+SPL_CORE_C_ALT(rt_oneapi_get_last_error)
+SPL_CORE_C_ALT(rt_opengl_get_last_error)
+SPL_CORE_C_ALT(rt_webgpu_adapter_count)
+SPL_CORE_C_ALT(rt_webgpu_adapter_name)
+SPL_CORE_C_ALT(rt_webgpu_adapter_is_cpu)
+#undef SPL_CORE_C_ALT
+#else
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_cuda_shutdown(void) { return 0; }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_engine2d_pack_args_4(int64_t a, int64_t b, int64_t c, int64_t d) {
+    (void)a; (void)b; (void)c; (void)d; return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_engine2d_pack_args_8(int64_t a, int64_t b, int64_t c, int64_t d,
+                                                            int64_t e, int64_t f, int64_t g, int64_t h) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_engine2d_upload_pixels(int64_t dst, int64_t pixels, int64_t count) {
+    (void)dst; (void)pixels; (void)count; return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_engine2d_download_pixels(int64_t src, int64_t pixels, int64_t byte_size) {
+    (void)src; (void)pixels; (void)byte_size; return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_engine2d_upload_host_buf(int64_t dst, int64_t host_buf, int64_t byte_size) {
+    (void)dst; (void)host_buf; (void)byte_size; return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_intel_init(void) { return false; }
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_intel_shutdown(void) { return false; }
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_intel_is_available(void) { return false; }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_intel_driver_count(void) { return 0; }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_intel_device_count(void) { return 0; }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_intel_command_list_create(void) { return 0; }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_intel_kernel_create(int64_t module, int64_t name) {
+    (void)module; (void)name; return 0;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_intel_launch_kernel(int64_t cmd, int64_t kernel, int64_t gx, int64_t gy, int64_t gz) {
+    (void)cmd; (void)kernel; (void)gx; (void)gy; (void)gz; return false;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_intel_mem_alloc(int64_t size) { (void)size; return 0; }
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_intel_mem_free(int64_t ptr) { (void)ptr; return false; }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_device_name(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_device_type(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_device_memory(int64_t device) { (void)device; return 0; }
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_oneapi_set_device(int64_t device) { (void)device; return false; }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_get_device(void) { return 0; }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_malloc_shared(int64_t size) { (void)size; return 0; }
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_oneapi_memcpy_d2h(int64_t dst_data, int64_t src, int64_t size) {
+    (void)dst_data; (void)src; (void)size; return false;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_oneapi_memcpy_h2d(int64_t dst, int64_t src_data, int64_t size) {
+    (void)dst; (void)src_data; (void)size; return false;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_oneapi_synchronize(void) { return false; }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_get_last_error(void) { return rt_string_new(NULL, 0); }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_opengl_get_last_error(void) { return rt_value_nil(); }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_webgpu_adapter_count(void) { return 0; }
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_webgpu_adapter_name(int64_t index) { (void)index; return rt_string_new(NULL, 0); }
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_webgpu_adapter_is_cpu(int64_t index) { (void)index; return false; }
+#endif
+
 /* Real POSIX fd helpers (mirror interpreter_extern/qmp_socket.rs semantics). */
 int64_t rt_fd_write(int64_t fd, const char* data, int64_t len) {
 #if defined(_WIN32)
