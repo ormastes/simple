@@ -29,7 +29,15 @@ llvm-objdump -dr --no-show-raw-insn --no-leading-addr "$work/crt0.o" > "$work/co
 part() { awk -v l="<$1>:" '$0 ~ /^[0-9a-f]* *<.*>:$/ { on = ($NF == l) ; next } on' "$work/code"; }
 case "$mode" in
 vectors)
-    count=$(part _fault_stubs | grep -c 'jmp.*<_fault_handler>')
+    # llvm-objdump -dr prints the relocation target on the line after jmp in
+    # relocatable crt0.o; accept either inline <_fault_handler> or PLT32 reloc.
+    count=$(part _fault_stubs | awk '
+        /jmp.*<_fault_handler>/ { n++; j=0; next }
+        /jmp/ { j=1; next }
+        j && /R_X86_64_(PLT32|PC32)[ \t]+_fault_handler(-0x4)?$/ { n++; j=0; next }
+        { j=0 }
+        END { print n + 0 }
+    ')
     [ "$count" -eq 256 ] || fail "$count of 256 vectors go to _fault_handler"
     # Exclude hardware IRQ stubs (_ps2_stubs spurious 0xFF and _ps2_interrupt); among
     # exception/fault labels only .harden_text_probe_fault may execute iretq.
