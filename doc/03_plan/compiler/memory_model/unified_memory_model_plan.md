@@ -1,6 +1,6 @@
 # Unified memory model plan
 
-- **Date:** 2026-11-14. **Status:** accepted (2026-12-27 via [ADR-009](../../../04_architecture/adr/ADR-009-owner-decisions-memory-model-unit-u64-2026-12-27.md); `OD1–OD11` owner-approved subject to independent Carbon robustness & perf review).
+- **Date:** 2026-11-14. **Status:** accepted (2026-12-27 via [ADR-009](../../../04_architecture/adr/ADR-009-owner-decisions-memory-model-unit-u64-2026-12-27.md); Carbon Robustness & Perf review **`PASS_WITH_SAFEGUARDS`** — enforce `[S1]`–`[S5]`).
 - **Evidence:** `doc/01_research/compiler/memory_model/engine_memory_model_study_2026-11-14.md`
   ("the study"). Section and P-numbers below refer to it.
 - **Supersedes:** the staging in `doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md`
