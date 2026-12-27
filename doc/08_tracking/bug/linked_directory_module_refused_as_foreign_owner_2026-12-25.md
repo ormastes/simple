@@ -1,6 +1,6 @@
 # A module imported through a linked directory is refused
 
-**Status:** verification_pending
+**Status:** CLOSED (2026-12-27, verified on admitted Stage-2 `058249da04f4` across SMF, run, and LLVM native-build)
 **Severity:** P1, a valid program does not compile
 **Found:** 2026-12-25, combined Stage 2 of source 7183100e1a6
 

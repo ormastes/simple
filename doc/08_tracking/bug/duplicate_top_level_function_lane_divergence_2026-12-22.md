@@ -1,8 +1,8 @@
 # Two top-level functions of one name in one file: the seed calls the first, Stage 2 the last
 
-Status: open
+Status: CLOSED
 
-Record: `doc/08_tracking/bug/db/duplicate_top_level_function_lane_divergence_2026-12-22.sdn`. Status: open.
+Record: `doc/08_tracking/bug/db/duplicate_top_level_function_lane_divergence_2026-12-22.sdn`. Status: closed.
 
 ## Reproduction
 

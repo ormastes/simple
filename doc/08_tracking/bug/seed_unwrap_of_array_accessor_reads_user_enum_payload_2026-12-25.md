@@ -1,6 +1,6 @@
 # Seed: `pop().unwrap()` on a list of a user enum gives the payload of the element
 
-- Status: open (fix written, Stage 2 check pending)
+- Status: verification_pending (`.unwrap()` fixed in `6e1d0252d044`; `.expect(msg)` on array accessors / user `Reply.Ok/Err` and Stage-2 Decision 21 `[Result].pop()` still pending)
 
 ```simple
 var work: [Node] = kids()      # enum Node: Expr(node: Leaf), Stmt(node: Leaf)
