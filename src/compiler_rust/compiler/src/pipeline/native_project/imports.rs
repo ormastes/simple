@@ -2630,8 +2630,8 @@ impl<'s, 'r> StrictImportScope<'s, 'r> {
 
 const FAMILY_ROOTS: [&str; 5] = [
     "common",
-    "nogc_sync_mut",
     "nogc_async_mut",
+    "nogc_sync_mut",
     "gc_async_mut",
     "nogc_async_mut_noalloc",
 ];

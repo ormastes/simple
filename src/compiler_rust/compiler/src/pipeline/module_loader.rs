@@ -6011,7 +6011,7 @@ fn auto_set_import_stmt() -> UseStmt {
         span: simple_parser::token::Span::new(0, 0, 0, 0),
         path: simple_parser::ast::ModulePath::new(vec![
             "std".to_string(),
-            "nogc_sync_mut".to_string(),
+            "nogc_async_mut".to_string(),
             "src".to_string(),
             "set".to_string(),
         ]),
