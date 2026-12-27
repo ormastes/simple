@@ -21,6 +21,7 @@ use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default}
 use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer}
 use std.nogc_async_mut.net_service.pump.{ServicePump}
 use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcDeadline, SvcPeer, SvcSession}
+use std.nogc_async_mut.net_service.tls.{TlsEngine, TlsEngineConfig, TlsRead, TlsState, MAX_FEED_BYTES}
 use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end_keep}
 use std.nogc_sync_mut.security.ssod.login_sessions_v1.{SsodLoginAskV1}
 use app.ssod.service.{
@@ -31,7 +32,13 @@ use app.ssod.service.{
 use app.ssod.trusted_front.{SsodTrustedFront, ssod_trusted_front_none, ssod_resolve_peer_v1}
 
 pub val SSOD_FRONT_MAX_FRAME_BYTES: i64 = 131072
+pub val SSOD_TLS_HANDSHAKE_MS: i64 = 10000
 val _DEFAULT_MAX_CONNS: i64 = 128
+val _TLS_OFF: i64 = 0
+val _TLS_HANDSHAKING: i64 = 1
+val _TLS_OPEN: i64 = 2
+val _TLS_CLOSING: i64 = 3
+val _TLS_READ_CHUNK_BYTES: i64 = 16384
 
 pub enum SsodSlotState:
     Idle
@@ -100,6 +107,11 @@ pub class SsodHttpSlotBox:
     received_bytes: i64
     pw_job: i64
     pw_answer: i64
+    tls: TlsEngine
+    tls_config: TlsEngineConfig?
+    tls_required: bool
+    tls_state: i64
+    tls_deadline: i64
 
     pub static fn new(slot: i64) -> SsodHttpSlotBox:
         SsodHttpSlotBox(
@@ -110,10 +122,18 @@ pub class SsodHttpSlotBox:
             state: SsodSlotState.Idle,
             received_bytes: 0,
             pw_job: 0,
-            pw_answer: 0
+            pw_answer: 0,
+            tls: TlsEngine.unused(),
+            tls_config: None,
+            tls_required: false,
+            tls_state: _TLS_OFF,
+            tls_deadline: 0
         )
 
     pub me reset_for_open(conn_id: i64, peer_addr: text):
+        self.tls.release()
+        self.tls_state = _TLS_OFF
+        self.tls_deadline = 0
         self.conn_id = conn_id
         self.peer_bytes.clear()
         for b in peer_addr.bytes():
@@ -125,6 +145,9 @@ pub class SsodHttpSlotBox:
         self.pw_answer = 0
 
     pub me reset_for_close():
+        self.tls.release()
+        self.tls_state = _TLS_OFF
+        self.tls_deadline = 0
         self.conn_id = 0
         self.peer_bytes.clear()
         self.parser.discard_received()
@@ -132,6 +155,64 @@ pub class SsodHttpSlotBox:
         self.received_bytes = 0
         self.pw_job = 0
         self.pw_answer = 0
+
+    pub fn tls_active() -> bool:
+        self.tls_state == _TLS_HANDSHAKING or self.tls_state == _TLS_OPEN
+
+    me _fail_tls(reason: text) -> [SvcAction]:
+        val alert = self.tls.take_cipher_out()
+        self.tls.release()
+        self.tls_state = _TLS_CLOSING
+        self.state = SsodSlotState.Closing
+        if alert.len() > 0:
+            return [SvcAction.Send(alert), SvcAction.Close(reason)]
+        [SvcAction.Close(reason)]
+
+    # Encrypts outgoing SvcAction.Send payloads and emits close_notify on Close
+    # when TLS is active on this slot. Plaintext slots pass actions through unchanged.
+    pub me wrap_out(actions: [SvcAction]) -> [SvcAction]:
+        if self.tls_state == _TLS_OFF:
+            return actions
+        if self.tls_state == _TLS_CLOSING:
+            return []
+        if self.tls_state != _TLS_OPEN:
+            return actions
+        var out: [SvcAction] = []
+        for action in actions:
+            match action:
+                case SvcAction.Send(data):
+                    var at: i64 = 0
+                    while at < data.len():
+                        val chunk = if at == 0: data else: data[at:data.len()]
+                        match self.tls.write_plain(chunk):
+                            case Err(_):
+                                self.tls.release()
+                                self.tls_state = _TLS_CLOSING
+                                self.state = SsodSlotState.Closing
+                                out.push(SvcAction.Abort("tls write failed"))
+                                return out
+                            case Ok(accepted):
+                                val cipher = self.tls.take_cipher_out()
+                                if cipher.len() > 0:
+                                    out.push(SvcAction.Send(cipher))
+                                if accepted <= 0:
+                                    self.tls.release()
+                                    self.tls_state = _TLS_CLOSING
+                                    self.state = SsodSlotState.Closing
+                                    out.push(SvcAction.Abort("tls write stalled"))
+                                    return out
+                                at = at + accepted
+                case SvcAction.Close(reason):
+                    val _c = self.tls.close()
+                    val alert = self.tls.take_cipher_out()
+                    if alert.len() > 0:
+                        out.push(SvcAction.Send(alert))
+                    self.tls.release()
+                    self.tls_state = _TLS_CLOSING
+                    out.push(SvcAction.Close(reason))
+                case _:
+                    out.push(action)
+        out
 
     pub fn peer_addr() -> text:
         text_from_bytes_pure(self.peer_bytes)
@@ -190,11 +271,27 @@ pub fn ssod_http_parse_error_response(err: HttpServerError) -> text:
         _: "invalid_request"
     ssod_http_error(status, code)
 
-fn _slot_on_open(box: SsodHttpSlotBox, peer: SvcPeer, _now: i64) -> [SvcAction]:
+fn _slot_on_open(box: SsodHttpSlotBox, peer: SvcPeer, now: i64) -> [SvcAction]:
     box.reset_for_open(peer.conn_id, peer.peer_addr)
-    []
+    match box.tls_config:
+        case None:
+            if box.tls_required:
+                box.tls_state = _TLS_CLOSING
+                box.state = SsodSlotState.Closing
+                return [SvcAction.Close("tls unavailable")]
+            []
+        case Some(cfg):
+            match box.tls.renew(cfg):
+                case Err(_):
+                    box.tls_state = _TLS_CLOSING
+                    box.state = SsodSlotState.Closing
+                    [SvcAction.Close("tls unavailable")]
+                case Ok(_):
+                    box.tls_state = _TLS_HANDSHAKING
+                    box.tls_deadline = now + SSOD_TLS_HANDSHAKE_MS
+                    [SvcAction.SetDeadline(box.tls_deadline)]
 
-fn _slot_on_bytes(box: SsodHttpSlotBox, pending: SsodPendingQueue, data: [u8], _now: i64) -> [SvcAction]:
+fn _slot_on_plain_bytes(box: SsodHttpSlotBox, pending: SsodPendingQueue, data: [u8], _now: i64) -> [SvcAction]:
     if box.state != SsodSlotState.Reading:
         return []
     box.received_bytes = box.received_bytes + (data.len() as i64)
@@ -224,23 +321,116 @@ fn _slot_on_bytes(box: SsodHttpSlotBox, pending: SsodPendingQueue, data: [u8], _
             pending.push(box.slot)
             [SvcAction.PauseRead(true)]
 
-fn _slot_on_deadline(box: SsodHttpSlotBox, why: SvcDeadline, _now: i64) -> [SvcAction]:
-    match why:
+fn _slot_on_bytes(box: SsodHttpSlotBox, pending: SsodPendingQueue, data: [u8], now: i64) -> [SvcAction]:
+    if box.tls_state == _TLS_OFF:
+        if box.tls_required:
+            return []
+        return _slot_on_plain_bytes(box, pending, data, now)
+    if box.tls_state == _TLS_CLOSING:
+        return []
+    var out: [SvcAction] = []
+    var at: i64 = 0
+    while at < data.len():
+        val take = if data.len() - at > MAX_FEED_BYTES: MAX_FEED_BYTES else: data.len() - at
+        val chunk = if at == 0 and take == data.len(): data else: data[at:at + take]
+        match box.tls.feed(chunk):
+            case Err(_):
+                val failed = box._fail_tls("tls error")
+                for a in failed:
+                    out.push(a)
+                return out
+            case Ok(_): pass_do_nothing
+        val cipher = box.tls.take_cipher_out()
+        if cipher.len() > 0:
+            out.push(SvcAction.Send(cipher))
+        at = at + take
+    if box.tls_state == _TLS_HANDSHAKING:
+        match box.tls.state():
+            case TlsState.Open:
+                box.tls_state = _TLS_OPEN
+                box.tls_deadline = 0
+                out.push(SvcAction.SetDeadline(0))
+            case TlsState.Failed(_):
+                val failed = box._fail_tls("tls handshake failed")
+                for a in failed:
+                    out.push(a)
+                return out
+            case TlsState.Closed:
+                val failed = box._fail_tls("tls closed")
+                for a in failed:
+                    out.push(a)
+                return out
+            case TlsState.Released:
+                box.tls_state = _TLS_CLOSING
+                box.state = SsodSlotState.Closing
+                out.push(SvcAction.Close("tls closed"))
+                return out
+            case _:
+                return out
+    if box.tls_state == _TLS_OPEN:
+        while true:
+            match box.tls.read_plain(_TLS_READ_CHUNK_BYTES):
+                case Ok(TlsRead.Bytes(plain)):
+                    val actions = box.wrap_out(_slot_on_plain_bytes(box, pending, plain, now))
+                    for a in actions:
+                        out.push(a)
+                    if box.state != SsodSlotState.Reading or box.tls_state != _TLS_OPEN:
+                        return out
+                case Ok(TlsRead.CleanEnd):
+                    if box.state == SsodSlotState.Reading:
+                        box.state = SsodSlotState.Closing
+                        val actions = box.wrap_out([
+                            SvcAction.Send(text_to_bytes(ssod_http_error(400, "invalid_request"))),
+                            SvcAction.Close("truncated_request")
+                        ])
+                        for a in actions:
+                            out.push(a)
+                    else:
+                        val actions = box.wrap_out([SvcAction.Close("peer_closed")])
+                        for a in actions:
+                            out.push(a)
+                    return out
+                case Ok(TlsRead.NoneNow):
+                    break
+                case Err(_):
+                    val failed = box._fail_tls("tls error")
+                    for a in failed:
+                        out.push(a)
+                    return out
+    out
+
+fn _slot_on_deadline(box: SsodHttpSlotBox, why: SvcDeadline, now: i64) -> [SvcAction]:
+    if box.tls_state == _TLS_HANDSHAKING:
+        match why:
+            case SvcDeadline.Own:
+                if now >= box.tls_deadline:
+                    return box._fail_tls("tls handshake timeout")
+                return []
+            case SvcDeadline.Drain:
+                return box._fail_tls("draining")
+            case _:
+                return box._fail_tls("tls closed")
+    if box.tls_state == _TLS_CLOSING:
+        return []
+    val raw_actions = match why:
         case SvcDeadline.Drain:
             # Wait cleanly for an in-flight password check to finish during drain.
             if box.state == SsodSlotState.Reading:
                 box.state = SsodSlotState.Closing
-                return [SvcAction.Close("draining")]
-            []
+                [SvcAction.Close("draining")]
+            else:
+                []
         case SvcDeadline.InputEnd:
             if box.state == SsodSlotState.Reading:
                 box.state = SsodSlotState.Closing
-                return [
+                [
                     SvcAction.Send(text_to_bytes(ssod_http_error(400, "invalid_request"))),
                     SvcAction.Close("truncated_request")
                 ]
-            []
+            else:
+                []
         case _: []
+    box.wrap_out(raw_actions)
 
 fn _slot_on_password(box: SsodHttpSlotBox, pending: SsodPendingQueue, job: i64, answer: PasswordAnswer, _now: i64) -> [SvcAction]:
     if box.state == SsodSlotState.WaitingPassword and box.pw_job == job:
@@ -285,6 +475,8 @@ pub class SsodHttpFront:
     late_discarded: i64
     use_password_pool: bool
     trusted_front: SsodTrustedFront
+    tls_config: TlsEngineConfig?
+    tls_required: bool
 
     pub static fn new(slot_count: i64) -> SsodHttpFront:
         var boxes: [SsodHttpSlotBox] = []
@@ -299,11 +491,43 @@ pub class SsodHttpFront:
             next_job: 1,
             late_discarded: 0,
             use_password_pool: true,
-            trusted_front: ssod_trusted_front_none()
+            trusted_front: ssod_trusted_front_none(),
+            tls_config: None,
+            tls_required: false
         )
 
     pub me set_trusted_front(front: SsodTrustedFront):
         self.trusted_front = front
+
+    pub me enable_tls(cfg: TlsEngineConfig, required: bool):
+        self.tls_config = Some(cfg)
+        self.tls_required = required
+        var i: i64 = 0
+        while i < self.boxes.len():
+            self.boxes[i].tls_config = Some(cfg)
+            self.boxes[i].tls_required = required
+            i = i + 1
+
+    pub me set_tls_required(required: bool):
+        self.tls_required = required
+        var i: i64 = 0
+        while i < self.boxes.len():
+            self.boxes[i].tls_required = required
+            i = i + 1
+
+    pub me release_tls():
+        var i: i64 = 0
+        while i < self.boxes.len():
+            self.boxes[i].tls.release()
+            self.boxes[i].tls_config = None
+            self.boxes[i].tls_state = _TLS_OFF
+            self.boxes[i].tls_deadline = 0
+            i = i + 1
+        match self.tls_config:
+            case Some(cfg):
+                cfg.release()
+            case None: pass_do_nothing
+        self.tls_config = None
 
     pub fn pending_count() -> i64:
         self.pending.len()
@@ -515,13 +739,13 @@ pub class SsodHttpFront:
             if box.conn_id != 0:
                 val conn_id = box.conn_id
                 if box.state == SsodSlotState.Pending:
-                    val actions = self.dispatch_slot(slot, service, now_pump, wall_ms)
+                    val actions = box.wrap_out(self.dispatch_slot(slot, service, now_pump, wall_ms))
                     pump.core.apply(conn_id, actions, now_pump)
                     pump.core.settle(conn_id, now_pump)
                     count = count + 1
                 elif box.state == SsodSlotState.PasswordDone:
                     val reply = self.finish_slot_password(slot, service, wall_ms)
-                    pump.core.apply(conn_id, _reply_actions(reply, "done"), now_pump)
+                    pump.core.apply(conn_id, box.wrap_out(_reply_actions(reply, "done")), now_pump)
                     pump.core.settle(conn_id, now_pump)
                     count = count + 1
             i = i + 1
@@ -559,5 +783,5 @@ pub class SsodHttpFront:
             store.lasting = false
 
 export SsodHttpFront, SsodHttpSlotBox, SsodPendingQueue, SsodSlotState, SsodInFlightLogin, SsodInFlightTable
-export SSOD_FRONT_MAX_FRAME_BYTES, ssod_front_limits_default, ssod_http_parse_error_response
+export SSOD_FRONT_MAX_FRAME_BYTES, SSOD_TLS_HANDSHAKE_MS, ssod_front_limits_default, ssod_http_parse_error_response
 export ssod_password_answer_code, ssod_password_answer_from_code

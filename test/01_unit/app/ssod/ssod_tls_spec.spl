@@ -1,0 +1,64 @@
+# Purpose and audience: unit tests for ssod native TLS config validation and
+# fail-closed SsodHttpFront TLS slot policy (Wave 29C). Full OpenSSL 3 TLS 1.3
+# handshake + HTTPS JWKS proof runs natively (OpenSSL is unavailable in the
+# interpreter seed).
+# @req REQ-SSOD-NATIVE-TLS
+
+use std.spec.{describe, it, expect}
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcDeadline, SvcPeer, SvcSocket}
+use app.ssod.config.{ssod_config_parse, ssod_config_validate, ssod_listen_allowed_with_tls}
+use app.ssod.http_front.{SsodHttpFront, SsodSlotState}
+
+val _BASE_CFG: text = "state_dir: \"/var/lib/ssod\"\nauth:\n  accounts: \"/etc/ssod/accounts.sdn\"\naudit:\n  path: \"/var/lib/ssod/audit.log\"\n"
+val _LOOPBACK_CFG: text = "listen: [\"127.0.0.1:8443\"]\n" + _BASE_CFG
+val _PUBLIC_CFG: text = "listen: [\"0.0.0.0:8443\"]\n" + _BASE_CFG
+
+fn _open_peer(conn_id: i64, addr: text) -> SvcPeer:
+    SvcPeer(conn_id: conn_id, parent_id: 0, listener_id: 1, kind: 0, peer_addr: addr, local_addr: "127.0.0.1:8443", opened_ms: 1000, socket: SvcSocket(fd: -1))
+
+fn _has_close(actions: [SvcAction]) -> bool:
+    for a in actions:
+        match a:
+            case SvcAction.Close(_): return true
+            case _: pass_do_nothing
+    false
+
+describe "ssod native TLS config validation":
+    it "accepts paired tls.cert and tls.key with tls.required on non-loopback listen":
+        val cfg = ssod_config_parse(_PUBLIC_CFG + "tls:\n  cert: \"/etc/ssod/cert.pem\"\n  key: \"/etc/ssod/key.pem\"\n  required: true\n").unwrap()
+        expect(cfg.svc.tls_required).to_equal(true)
+        expect(cfg.svc.tls_cert_path).to_equal("/etc/ssod/cert.pem")
+        expect(cfg.svc.tls_key_path).to_equal("/etc/ssod/key.pem")
+        expect(ssod_config_validate(cfg).is_ok()).to_equal(true)
+        expect(ssod_listen_allowed_with_tls("0.0.0.0:8443", false, true)).to_equal(true)
+        expect(ssod_listen_allowed_with_tls("0.0.0.0:8443", false, false)).to_equal(false)
+
+    it "accepts paired tls.cert and tls.key on loopback listen":
+        val cfg = ssod_config_parse(_LOOPBACK_CFG + "tls:\n  cert: \"/etc/ssod/cert.pem\"\n  key: \"/etc/ssod/key.pem\"\n").unwrap()
+        expect(ssod_config_validate(cfg).is_ok()).to_equal(true)
+
+    it "rejects unpaired tls.cert/tls.key and tls.required without cert/key":
+        expect(ssod_config_parse(_LOOPBACK_CFG + "tls:\n  cert: \"/etc/ssod/cert.pem\"\n").is_err()).to_equal(true)
+        expect(ssod_config_parse(_LOOPBACK_CFG + "tls:\n  key: \"/etc/ssod/key.pem\"\n").is_err()).to_equal(true)
+        expect(ssod_config_parse(_PUBLIC_CFG + "tls:\n  required: true\n").is_err()).to_equal(true)
+
+    it "fails closed on SsodHttpFront when tls_required is set without a loaded TlsEngineConfig":
+        var front = SsodHttpFront.new(2)
+        front.set_tls_required(true)
+        val session = front.session_for(0)
+        val on_open = session.on_open
+        val opened = on_open(_open_peer(65536, "127.0.0.1:41000"), 1000)
+        expect(_has_close(opened)).to_equal(true)
+        expect(front.boxes[0].state == SsodSlotState.Closing).to_equal(true)
+        expect(front.boxes[0].tls_active()).to_equal(false)
+        val on_bytes = session.on_bytes
+        val after = on_bytes(text_to_bytes("GET /.well-known/jwks.json HTTP/1.1\r\nHost: a\r\n\r\n"), 1001)
+        expect(front.pending_count()).to_equal(0)
+        expect(after.len()).to_equal(0)
+        val on_deadline = session.on_deadline
+        val _d = on_deadline(SvcDeadline.Drain, 1002)
+        val on_close = session.on_close
+        on_close("done", 1003)
+        expect(front.boxes[0].state == SsodSlotState.Idle).to_equal(true)
+        expect(front.boxes[0].tls_active()).to_equal(false)
