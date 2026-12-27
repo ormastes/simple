@@ -1,6 +1,6 @@
 # `todo_db.sdn` does not load: the blank line before `todo_work_claims` is missing
 
-Status: verification pending, repaired 2026-12-25. Found the same day on release `865e737ea64`.
+Status: FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 
 ## Observed
 

@@ -3,7 +3,7 @@
 - **Date:** 2026-08-09
 - **Lane:** `native-build` (AOT / MIR lowering). NOT reproducible via
   `bin/simple test` — the tree-walk interpreter resolves these receivers fine.
-- **Status:** VERIFICATION PENDING (P2; all 6/6 native probe shapes incl. `shape_e_array_element` pass on `28079f1b326`; awaiting rebuilt Stage-2 `check-native-trait-receiver-resolution.shs` run)
+- **Status:** FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 - **Repro fixture:** `test/fixtures/native_trait_receiver_resolution/main.spl`
 - **Blocking decision doc:** `doc/02_requirements/language/type_system/native_trait_object_dispatch_options.md`
 

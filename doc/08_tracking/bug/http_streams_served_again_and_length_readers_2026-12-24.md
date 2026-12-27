@@ -1,6 +1,6 @@
 # HTTP/2 and HTTP/3: ended or refused streams are served, the header table is not kept per connection, and three length readers accept unusable values
 
-**Status:** VERIFICATION_PENDING (P2, repaired in source)
+**Status:** FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 
 Follows `http_unusable_lengths_not_refused_2026-12-24`. All results were measured on the seed.
 

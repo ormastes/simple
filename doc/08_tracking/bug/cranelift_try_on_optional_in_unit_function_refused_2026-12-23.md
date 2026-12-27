@@ -1,6 +1,6 @@
 # Self-hosted Cranelift refuses `x?` on an optional in a function without a return type
 
-- Status: open
+- Status: FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 - Severity: P2
 - Fixture: `test/fixtures/repro/vpclean_l3/try_optional_in_unit_fn.spl`
 

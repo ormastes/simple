@@ -1,6 +1,6 @@
 # `sanitize_path` and `sanitize_url` gave different answers in different library families
 
-**Status:** VERIFICATION_PENDING (P2, repaired in source)
+**Status:** FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 
 `std.security.sanitize` had three copies. An import from an application, a spec
 or an asynchronous module found the loose one, a module of `nogc_sync_mut` the

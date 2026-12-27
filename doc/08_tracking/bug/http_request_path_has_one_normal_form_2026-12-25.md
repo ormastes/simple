@@ -1,6 +1,6 @@
 # HTTP servers: one normal form of the request path
 
-**Status:** VERIFICATION_PENDING (P2, repaired in source)
+**Status:** FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 
 Different stages of a server could read the same path differently; now all see one form. All results were measured on
 the seed.

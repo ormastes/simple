@@ -1,6 +1,6 @@
 # The self-hosted HIR interpreter prints a u64 above the i64 range as a negative number
 
-**Status:** VERIFICATION PENDING (P2; repaired on `release/1.0.0` by `#20114` / `7ba8e8d1d91`; awaiting rebuilt Stage-2 / native parity check).
+**Status:** FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 
 ## Symptom
 

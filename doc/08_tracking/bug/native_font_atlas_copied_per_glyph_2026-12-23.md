@@ -1,7 +1,7 @@
 # Native code copies the whole font atlas for every glyph it adds
 
 **Bug ID:** `native_font_atlas_copied_per_glyph_2026-12-23`
-**Status:** verification_pending (P1)
+**Status:** FIXED (P1, verified 2026-12-27 wave1a-vp-verify)
 **Created:** 2026-12-23
 **Updated:** 2026-12-23
 **File:** `src/lib/nogc_sync_mut/text_layout/font_types.spl`

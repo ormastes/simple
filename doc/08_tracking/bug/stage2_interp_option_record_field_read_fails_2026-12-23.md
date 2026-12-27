@@ -1,6 +1,6 @@
 # Stage 2 `run` cannot read a field of a record returned as `T?`
 
-**Status:** VERIFICATION PENDING (P2): fixed in source, no Stage 2 built from it yet
+**Status:** FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 **Date:** 2026-12-23
 
 `test/fixtures/repro/bugclose_c2/option_record_field.spl` prints `true true` on the seed and as a native program. Stage 2

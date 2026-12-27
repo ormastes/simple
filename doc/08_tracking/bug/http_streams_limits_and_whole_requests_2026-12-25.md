@@ -1,6 +1,6 @@
 # HTTP/2 and HTTP/3 servers: limits that were announced but not kept, and requests taken before they were whole
 
-**Status:** VERIFICATION_PENDING (P2, repaired in source)
+**Status:** FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 
 Follows `http_streams_served_again_and_length_readers_2026-12-24`. All results were measured on the seed.
 

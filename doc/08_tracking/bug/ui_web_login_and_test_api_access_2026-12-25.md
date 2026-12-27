@@ -1,6 +1,6 @@
 # ui.web and /api/test/: reachable from the network, the login secret in the page, and TLS mode without a login
 
-**Status:** VERIFICATION_PENDING (P1, repaired in source)
+**Status:** FIXED (P1, verified 2026-12-27 wave1a-vp-verify)
 
 All results were measured on the seed (interpreter), not on an admitted binary.
 
