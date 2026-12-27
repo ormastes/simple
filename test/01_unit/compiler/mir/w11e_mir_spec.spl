@@ -1,0 +1,90 @@
+# @cover src/compiler/50.mir/_MirLowering/generic_struct_spec_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/result_tuple_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+Wave 11 lane W11-E native LLVM regression specs for MIR specialized lowerers:
+- Bug 2 (native_generic_equality_forms_still_by_address_2026-12-24):
+  suffixed literal tuple equality (`(1u8, 2u8)`) and generic enum equality
+  (`fn same<T>(a: Box<T>, b: Box<T>) -> bool: a == b` with record payload `P`),
+  plus existing forms (2), (3), (4).
+- Bug 5 (native_list_element_untagged_twice_2026-12-23):
+  nested tuple projection `(1, (d[0], 2)).1.0`, generic tuple identity
+  `idt((d[0], 7)).0`, and whole-tuple interpolation `"{(d[0], 1)}"`.
+  Note: typed return `(d[0], d[1]) -> (i64, i64)` remains blocked by
+  `mir_lowering_stmts.spl:4620` (`tuple_needs_slot_types_v1`) outside W11-E.
+- Bug 6 (native_map_over_mixed_list_interpolates_wrong_2026-12-24):
+  `d.map(\x: "{x}!")`, `d.map(\x: x)`, and `g.push("q"); g.map(\x: "{x}!")`
+  over mixed `list` (`[any]`).
+"""
+use std.spec.*
+use test.helpers.native_program_run.{native_program_output}
+
+val B2_EQ_SRC = r"""fn eq<T>(a: T, b: T) -> bool: a == b
+fn pair_eq<T>(a: (T, i64), b: (T, i64)) -> bool: a == b
+fn rec_mem<T>(xs: [T], x: T, i: i64) -> bool:
+    if i >= xs.len(): false
+    elif xs[i] != x: rec_mem(xs, x, i + 1)
+    else: true
+
+struct P:
+    x: i64
+    name: text
+enum Box<T>:
+    One(T)
+    Items([T])
+    Empty
+fn same<T>(a: Box<T>, b: Box<T>) -> bool: a == b
+
+fn main():
+    val t: (u8, u8) = (1u8, 2u8)
+    print "c1:{eq(t, (1u8, 2u8))} {eq(t, (1u8, 3u8))}"
+    print "c2:{pair_eq((10, 2), (10, 2))}"
+    val xs = [(1, "a"), (2, "b"), (1, "a")]
+    print "c3:{xs.filter(\p: eq(p, (1, "a"))).len()}"
+    print "c4:{rec_mem([1, 2, 3], 2, 0)}"
+    val a: Box<P> = Box.One(P(x: 1, name: "a"))
+    val b: Box<P> = Box.One(P(x: 1, name: "a"))
+    val c: Box<P> = Box.One(P(x: 2, name: "a"))
+    print "c5:{same(a, b)} {same(a, c)} {same(a, a)}"
+"""
+
+val B5_TUPLE_SRC = r"""fn idt<T>(x: T) -> T: x
+
+fn nested(d: list) -> i64:
+    val t = (1, (d[0], 2))
+    t.1.0
+
+fn shown(d: list) -> text:
+    val t = (d[0], 1)
+    "{t}"
+
+fn generic(d: list) -> i64:
+    idt((d[0], 7)).0
+
+fn main():
+    val d = [200, 8, 48]
+    print "{nested(d)} {generic(d)} {shown(d)}"
+"""
+
+val B6_MIXED_MAP_SRC = r"""fn main():
+    val d: list = [1, "x", true, 2.5]
+    print "fmt:{d.map(\x: "{x}!")}"
+    print "id:{d.map(\x: x)}"
+    var g: list = [1]
+    g.push("q")
+    print "push:{g.map(\x: "{x}!")}"
+"""
+
+describe "W11-E MIR specialized lowerers native regressions":
+    it "Bug 2: compares suffixed tuple literals, generic containers, and generic enums by value":
+        val out = native_program_output(B2_EQ_SRC, "w11e_mir_b2")
+        expect(out).to_equal("c1:true false\nc2:true\nc3:2\nc4:true\nc5:true false true\n")
+
+    it "Bug 5: preserves tagged list elements through nested tuple projection, generic identity, and interpolation":
+        val out = native_program_output(B5_TUPLE_SRC, "w11e_mir_b5")
+        expect(out).to_equal("200 200 (200, 1)\n")
+
+    it "Bug 6: preserves tagged elements in map over mixed list":
+        val out = native_program_output(B6_MIXED_MAP_SRC, "w11e_mir_b6")
+        expect(out).to_equal("fmt:[1!, x!, true!, 2.5!]\nid:[1, x, true, 2.5]\npush:[1!, q!]\n")
