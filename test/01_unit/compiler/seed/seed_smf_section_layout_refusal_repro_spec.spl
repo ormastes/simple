@@ -1,0 +1,58 @@
+# @cover src/compiler_rust/runtime/src/loader/loader.rs
+# @cover src/compiler_rust/runtime/tests/smf_section_layout_refused.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: Rust seed SMF loader refuses 64-byte pure-Simple section entries on the host arch
+
+Reproducer spec for `seed_runs_pure_simple_smf_without_relocations_2026-12-25`:
+- Copies `src/compiler_rust/runtime/tests/fixtures/pure_simple_call_aarch64.smf` into a temp
+  directory and patches its header arch byte to the host architecture (x86_64=0, aarch64=1)
+  so the seed loader reaches section-table validation instead of stopping early on arch mismatch.
+- Verifies both the multi-section and single-section 64-byte layouts exit non-zero with empty
+  stdout and exact stderr diagnostic `section entries of 64 bytes, this loader reads 56`.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{file_exists, process_run_timeout, dir_create_all, dir_remove_all, getpid}
+
+val FIXTURE_SMF = "src/compiler_rust/runtime/tests/fixtures/pure_simple_call_aarch64.smf"
+
+fn patch_fixture_to_host_arch(dst_multi: text, dst_single: text) -> i64:
+    val py =
+        "import platform, sys\n" +
+        "m = platform.machine().lower()\n" +
+        "arch = 0 if m in ('x86_64', 'amd64') else 1\n" +
+        "b = bytearray(open(sys.argv[1], 'rb').read())\n" +
+        "hdr = len(b) - 96\n" +
+        "assert b[hdr:hdr+4] == b'SMF\\x00'\n" +
+        "b[hdr+7] = arch\n" +
+        "open(sys.argv[2], 'wb').write(b)\n" +
+        "b1 = bytearray(b)\n" +
+        "table = int.from_bytes(b1[hdr+24:hdr+32], 'little')\n" +
+        "b1[hdr+16:hdr+20] = (1).to_bytes(4, 'little')\n" +
+        "b1[hdr+32:hdr+40] = (table + 64).to_bytes(8, 'little')\n" +
+        "open(sys.argv[3], 'wb').write(b1)\n"
+    val (_, _, code) = process_run_timeout("python3", ["-c", py, FIXTURE_SMF, dst_multi, dst_single], 30000)
+    code
+
+describe "seed SMF 64-byte section layout refusal reproducer":
+    it "refuses host-arch-patched multi-section and single-section 64-byte SMF files with exact diagnostic":
+        expect(file_exists(FIXTURE_SMF)).to_equal(true)
+        val dir = "build/test/smf_64b_repro_{getpid()}"
+        dir_create_all(dir)
+        val multi = "{dir}/host_64b_multi.smf"
+        val single = "{dir}/host_64b_single.smf"
+        expect(patch_fixture_to_host_arch(multi, single)).to_equal(0)
+
+        val (out1, err1, code1) = process_run_timeout(simple_binary(), ["run", multi], 30000)
+        expect(code1 != 0).to_equal(true)
+        expect(out1.trim()).to_equal("")
+        expect(err1).to_contain("section entries of 64 bytes, this loader reads 56")
+
+        val (out2, err2, code2) = process_run_timeout(simple_binary(), ["run", single], 30000)
+        expect(code2 != 0).to_equal(true)
+        expect(out2.trim()).to_equal("")
+        expect(err2).to_contain("section entries of 64 bytes, this loader reads 56")
+
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)

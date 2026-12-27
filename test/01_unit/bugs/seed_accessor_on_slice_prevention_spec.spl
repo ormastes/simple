@@ -1,0 +1,60 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: slice accessor bindings keep non-empty values, tested defaults, and pure-expr bounds
+
+Prevention spec for `seed_accessor_on_a_slice_expression_does_not_stop_2026-12-25`:
+- Non-empty slices (`a[1..3].first()`, `.last()`, `.pop()`) return their real elements in both engines.
+- Tested bindings (`val p = a[1..1].first(); p ?? 99`) keep optional semantics and yield the default.
+- Untested bindings on empty slices with pure arithmetic bounds (`a[k..(k + 0)].first()`) stop with
+  `first on empty array` in both interpreter and JIT instead of returning nil's raw word.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid}
+
+fn run_prog(mode: text, path: text) -> (text, text, i64):
+    process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", path])
+
+describe "slice accessor binding prevention":
+    it "returns real elements on non-empty slices and default on tested empty slices in both engines":
+        val dir = "build/test/slice_acc_prev_{getpid()}"
+        dir_create_all(dir)
+        val ok_path = "{dir}/ok.spl"
+        val lb = "{"
+        val rb = "}"
+        val src =
+            "fn main():\n" +
+            "    val a: [i64] = [10, 20, 30, 40]\n" +
+            "    val f = a[1..3].first()\n" +
+            "    val l = a[1..3].last()\n" +
+            "    val p = a[1..3].pop()\n" +
+            "    val e = a[2..2].first()\n" +
+            "    val d = e ?? 99\n" +
+            "    print \"" + lb + "f" + rb + " " + lb + "l" + rb + " " + lb + "p" + rb + " " + lb + "d" + rb + "\"\n"
+        file_write(ok_path, src)
+        for mode in ["interpreter", "jit"]:
+            val (out, err, code) = run_prog(mode, ok_path)
+            expect(code).to_equal(0)
+            expect(out.trim()).to_equal("20 30 30 99")
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+
+    it "stops on empty slices with pure arithmetic bounds in both engines":
+        val dir = "build/test/slice_acc_arith_{getpid()}"
+        dir_create_all(dir)
+        val stop_path = "{dir}/stop_arith.spl"
+        val src =
+            "fn check(a: [i64], k: i64) -> i64:\n" +
+            "    val p = a[k..(k + 0)].first()\n" +
+            "    p + 5\n" +
+            "fn main():\n" +
+            "    print check([7, 8], 1)\n"
+        file_write(stop_path, src)
+        for mode in ["interpreter", "jit"]:
+            val (out, err, code) = run_prog(mode, stop_path)
+            expect(code != 0).to_equal(true)
+            expect(out.trim()).to_equal("")
+            expect(err).to_contain("first on empty array")
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)

@@ -1,0 +1,103 @@
+# @cover src/compiler_rust/runtime/src/value/aes.rs
+# @cover test/01_unit/runtime/mixed_link_packed_bytes_test.shs
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: AES-GCM runtime entry points match NIST SP 800-38D vectors on packed byte arrays
+
+Reproducer spec for `aes_gcm_misreads_byte_arrays_of_the_c_runtime_2026-12-24`:
+- Exercises `rt_tls13_aes128_gcm_encrypt` / `rt_tls13_aes128_gcm_decrypt` (GCM Test Case 4)
+  and `rt_tls13_aes256_gcm_encrypt` / `rt_tls13_aes256_gcm_decrypt` (GCM Test Case 16) live
+  on `[u8]` byte arrays and verifies exact 76-byte ciphertext+tag bytes and decrypted plaintext.
+- When `SIMPLE_RUST_RUNTIME_ARCHIVE` is set, additionally invokes
+  `test/01_unit/runtime/mixed_link_packed_bytes_test.shs` and requires `PASS - 7 mixed-link checks`.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, env_get, process_run_timeout}
+
+extern fn rt_tls13_aes128_gcm_encrypt(key: [u8], nonce: [u8], plaintext: [u8], aad: [u8]) -> [u8]
+extern fn rt_tls13_aes128_gcm_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8], tag: [u8]) -> [u8]
+extern fn rt_tls13_aes256_gcm_encrypt(key: [u8], nonce: [u8], plaintext: [u8], aad: [u8]) -> [u8]
+extern fn rt_tls13_aes256_gcm_decrypt(key: [u8], nonce: [u8], ciphertext: [u8], aad: [u8], tag: [u8]) -> [u8]
+
+fn gcm_nonce() -> [u8]:
+    [0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88]
+
+fn gcm_aad() -> [u8]:
+    [
+        0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef, 0xfe, 0xed,
+        0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef, 0xab, 0xad, 0xda, 0xd2
+    ]
+
+fn gcm_plain() -> [u8]:
+    [
+        0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5, 0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5, 0x26, 0x9a,
+        0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda, 0x2e, 0x4c, 0x30, 0x3d, 0x8a, 0x31, 0x8a, 0x72,
+        0x1c, 0x3c, 0x0c, 0x95, 0x95, 0x68, 0x09, 0x53, 0x2f, 0xcf, 0x0e, 0x24, 0x49, 0xa6, 0xb5, 0x25,
+        0xb1, 0x6a, 0xed, 0xf5, 0xaa, 0x0d, 0xe6, 0x57, 0xba, 0x63, 0x7b, 0x39
+    ]
+
+describe "mixed-link AES packed byte array reproducer":
+    it "encrypts and decrypts NIST GCM Test Case 4 (AES-128-GCM) with exact 76-byte output":
+        val key: [u8] = [
+            0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+            0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08
+        ]
+        val nonce = gcm_nonce()
+        val aad = gcm_aad()
+        val plain = gcm_plain()
+        val sealed = rt_tls13_aes128_gcm_encrypt(key, nonce, plain, aad)
+        expect(sealed.len()).to_equal(76)
+        # First 4 ciphertext bytes: 42831ec2 (pre-fix bug gave efa173f6)
+        expect(sealed[0]).to_equal(0x42)
+        expect(sealed[1]).to_equal(0x83)
+        expect(sealed[2]).to_equal(0x1e)
+        expect(sealed[3]).to_equal(0xc2)
+        # Final 4 tag bytes: e7121a47
+        expect(sealed[72]).to_equal(0xe7)
+        expect(sealed[73]).to_equal(0x12)
+        expect(sealed[74]).to_equal(0x1a)
+        expect(sealed[75]).to_equal(0x47)
+        val ct = sealed[0..60]
+        val tag = sealed[60..76]
+        val dec = rt_tls13_aes128_gcm_decrypt(key, nonce, ct, aad, tag)
+        expect(dec.len()).to_equal(61)
+        expect(dec[0]).to_equal(1)
+        expect(dec[1]).to_equal(0xd9)
+        expect(dec[60]).to_equal(0x39)
+
+    it "encrypts and decrypts NIST GCM Test Case 16 (AES-256-GCM) with exact 76-byte output":
+        val key: [u8] = [
+            0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+            0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08,
+            0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+            0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08
+        ]
+        val nonce = gcm_nonce()
+        val aad = gcm_aad()
+        val plain = gcm_plain()
+        val sealed = rt_tls13_aes256_gcm_encrypt(key, nonce, plain, aad)
+        expect(sealed.len()).to_equal(76)
+        expect(sealed[0]).to_equal(0x52)
+        expect(sealed[1]).to_equal(0x2d)
+        expect(sealed[2]).to_equal(0xc1)
+        expect(sealed[3]).to_equal(0xf0)
+        expect(sealed[72]).to_equal(0xbb)
+        expect(sealed[73]).to_equal(0x2d)
+        expect(sealed[74]).to_equal(0x55)
+        expect(sealed[75]).to_equal(0x1b)
+        val dec = rt_tls13_aes256_gcm_decrypt(key, nonce, sealed[0..60], aad, sealed[60..76])
+        expect(dec.len()).to_equal(61)
+        expect(dec[0]).to_equal(1)
+        expect(dec[1]).to_equal(0xd9)
+        expect(dec[60]).to_equal(0x39)
+        val archive = env_get("SIMPLE_RUST_RUNTIME_ARCHIVE")
+        if archive != "":
+            expect(file_exists(archive)).to_equal(true)
+            val (out, err, code) = process_run_timeout(
+                "sh",
+                ["test/01_unit/runtime/mixed_link_packed_bytes_test.shs", archive],
+                120000
+            )
+            expect(code).to_equal(0)
+            expect(out).to_contain("aes-128-gcm: ok (76 bytes)")
+            expect(out).to_contain("PASS - 7 mixed-link checks")

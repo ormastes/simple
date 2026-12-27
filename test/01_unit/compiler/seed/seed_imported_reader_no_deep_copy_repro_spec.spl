@@ -1,0 +1,65 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/readonly_params.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: seed native-build omits deep copy helpers for read-only imported struct readers
+
+Reproducer spec for `seed_struct_deep_copied_for_imported_reader_2026-12-26`:
+Compiles `test/fixtures/compiler/struct_hand_on/main.spl` with the seed binary, runs it
+to verify exact output `12`, and checks disassembly for zero `spl_copy_container_ty_`
+calls inside `main__name_to_import_copied`, `main__field_to_import_copied`, and
+`main__name_passed_on_copied`.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout, dir_create_all, dir_remove_all, getpid}
+
+fn find_objdump() -> text:
+    for tool in ["llvm-objdump", "objdump"]:
+        val (_, _, c) = process_run_timeout("sh", ["-c", "command -v {tool}"], 5000)
+        if c == 0:
+            return tool
+    ""
+
+fn fn_has_deep_copy(disasm: text, fn_sym: text) -> bool:
+    val marker = "<{fn_sym}>:"
+    val idx = disasm.index_of(marker)
+    if idx < 0:
+        return true
+    val rest = disasm.slice(idx + marker.len(), disasm.len())
+    val end_idx = rest.index_of("\n\n")
+    val body = if end_idx >= 0: rest.slice(0, end_idx) else: rest
+    body.contains("spl_copy_container_ty_")
+
+describe "seed imported read-only struct reader elides deep copy":
+    it "builds struct_hand_on cleanly, prints 12, and emits no copy helpers for imported readers":
+        val dir = "build/test/seed_hand_on_repro_{getpid()}"
+        dir_create_all(dir)
+        val bin = "{dir}/struct_hand_on"
+        val (bout, berr, bcode) = process_run_timeout(
+            "env",
+            [
+                "SIMPLE_NATIVE_BUILD_RUST=1",
+                simple_binary(),
+                "native-build",
+                "--backend", "cranelift",
+                "--source", "test/fixtures/compiler/struct_hand_on",
+                "--entry", "test/fixtures/compiler/struct_hand_on/main.spl",
+                "--cache-dir", "{dir}/cache",
+                "-o", bin,
+            ],
+            120000
+        )
+        expect(bcode).to_equal(0)
+        val (rout, _, rcode) = process_run_timeout(bin, [], 30000)
+        expect(rcode).to_equal(0)
+        expect(rout.trim()).to_equal("12")
+        val dumper = find_objdump()
+        expect(dumper != "").to_equal(true)
+        val (disasm, _, dcode) = process_run_timeout(dumper, ["-d", bin], 30000)
+        expect(dcode).to_equal(0)
+        expect(fn_has_deep_copy(disasm, "main__name_to_import_copied")).to_equal(false)
+        expect(fn_has_deep_copy(disasm, "main__field_to_import_copied")).to_equal(false)
+        expect(fn_has_deep_copy(disasm, "main__name_passed_on_copied")).to_equal(false)
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
