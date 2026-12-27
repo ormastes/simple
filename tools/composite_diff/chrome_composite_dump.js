@@ -94,51 +94,64 @@ function transformSummary(t) {
   return { matrix: t.map((v) => Math.round(v * 1000) / 1000), has_3d: has3d };
 }
 
-async function dumpFixture(cdp, page, fixture, args, tracker) {
+async function dumpFixture(context, fixture, args) {
   const url = 'file://' + path.resolve(fixture);
-  tracker.layers = [];
-  await page.goto(url, { waitUntil: 'load' });
-  // Let the compositor produce a frame, then wait for the layer tree that frame
-  // implies. LayerTree is enabled ONCE for the whole session (see main).
-  await page.evaluate(() => new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res))));
-  for (let i = 0; i < 60 && tracker.layers.length === 0; i++) {
-    await page.waitForTimeout(50);
-  }
-
-  const viewport = { w: args.width, h: args.height };
-  const out = [];
-  for (const l of tracker.layers) {
-    let reasons = [];
-    try {
-      const res = await cdp.send('LayerTree.compositingReasons', { layerId: l.layerId });
-      reasons = res.compositingReasonIds || [];
-    } catch (e) {
-      reasons = [];
+  const page = await context.newPage();
+  try {
+    await page.setViewportSize({ width: args.width + 1, height: args.height });
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('DOM.enable');
+    await page.goto(url, { waitUntil: 'load' });
+    const tracker = { layers: [] };
+    cdp.on('LayerTree.layerTreeDidChange', (e) => { if (e.layers) tracker.layers = e.layers; });
+    await cdp.send('LayerTree.enable');
+    tracker.layers = [];
+    // Force a deterministic compositor commit at the exact target viewport
+    // after LayerTree.enable (Chrome 161 RenderDocument swaps frames on goto
+    // and commits static documents before post-load LayerTree.enable arrives).
+    await page.setViewportSize({ width: args.width, height: args.height });
+    await page.evaluate(() => new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res))));
+    for (let i = 0; i < 60 && !tracker.layers.some((l) => l.width === args.width && l.height === args.height); i++) {
+      await page.waitForTimeout(50);
     }
-    const scroll = (l.scrollRects || []).map((s) => ({
-      type: s.type,
-      x: Math.round(s.rect.x), y: Math.round(s.rect.y),
-      w: Math.round(s.rect.width), h: Math.round(s.rect.height),
-    }));
-    out.push({
-      layer_id: String(l.layerId),
-      parent_id: l.parentLayerId === undefined || l.parentLayerId === null ? null : String(l.parentLayerId),
-      role: classifyLayer(l, reasons, viewport),
-      x: Math.round(l.offsetX || 0), y: Math.round(l.offsetY || 0),
-      w: Math.round(l.width), h: Math.round(l.height),
-      draws_content: !!l.drawsContent,
-      compositing_reasons: reasons,
-      transform: transformSummary(l.transform),
-      scroll_rects: scroll,
-      sticky: l.stickyPositionConstraint ? {
-        x: Math.round(l.stickyPositionConstraint.stickyBoxRect.x),
-        y: Math.round(l.stickyPositionConstraint.stickyBoxRect.y),
-        w: Math.round(l.stickyPositionConstraint.stickyBoxRect.width),
-        h: Math.round(l.stickyPositionConstraint.stickyBoxRect.height),
-      } : null,
-    });
+
+    const viewport = { w: args.width, h: args.height };
+    const out = [];
+    for (const l of tracker.layers) {
+      let reasons = [];
+      try {
+        const res = await cdp.send('LayerTree.compositingReasons', { layerId: l.layerId });
+        reasons = res.compositingReasonIds || [];
+      } catch (e) {
+        reasons = [];
+      }
+      const scroll = (l.scrollRects || []).map((s) => ({
+        type: s.type,
+        x: Math.round(s.rect.x), y: Math.round(s.rect.y),
+        w: Math.round(s.rect.width), h: Math.round(s.rect.height),
+      }));
+      out.push({
+        layer_id: String(l.layerId),
+        parent_id: l.parentLayerId === undefined || l.parentLayerId === null ? null : String(l.parentLayerId),
+        role: classifyLayer(l, reasons, viewport),
+        x: Math.round(l.offsetX || 0), y: Math.round(l.offsetY || 0),
+        w: Math.round(l.width), h: Math.round(l.height),
+        draws_content: !!l.drawsContent,
+        compositing_reasons: reasons,
+        transform: transformSummary(l.transform),
+        scroll_rects: scroll,
+        sticky: l.stickyPositionConstraint ? {
+          x: Math.round(l.stickyPositionConstraint.stickyBoxRect.x),
+          y: Math.round(l.stickyPositionConstraint.stickyBoxRect.y),
+          w: Math.round(l.stickyPositionConstraint.stickyBoxRect.width),
+          h: Math.round(l.stickyPositionConstraint.stickyBoxRect.height),
+        } : null,
+      });
+    }
+    return out;
+  } finally {
+    await page.close();
   }
-  return out;
 }
 
 async function main() {
@@ -171,23 +184,17 @@ async function main() {
       viewport: { width: args.width, height: args.height },
       deviceScaleFactor: 1,
     });
-    const page = await context.newPage();
-    const cdp = await context.newCDPSession(page);
-    const version = (await cdp.send('Browser.getVersion')).product;
+    const probePage = await context.newPage();
+    const probeCdp = await context.newCDPSession(probePage);
+    const version = (await probeCdp.send('Browser.getVersion')).product;
+    await probePage.close();
     console.log('chrome: ' + version);
-
-    // Enable LayerTree exactly once, after a first real paint.
-    const tracker = { layers: [] };
-    cdp.on('LayerTree.layerTreeDidChange', (e) => { if (e.layers) tracker.layers = e.layers; });
-    await page.goto('file://' + path.resolve(args.fixtures[0]), { waitUntil: 'load' });
-    await cdp.send('LayerTree.enable');
-    await page.waitForTimeout(500);
 
     for (const f of args.fixtures) {
       const base = path.basename(f, '.html');
       let layers;
       try {
-        layers = await dumpFixture(cdp, page, f, args, tracker);
+        layers = await dumpFixture(context, f, args);
       } catch (e) {
         console.error('FAIL ' + base + ': ' + e.message);
         failures++;
