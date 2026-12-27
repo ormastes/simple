@@ -24,15 +24,16 @@ use app.cli.native_build_output_plan.{
     native_build_parse_sharding_debug_admitted_v1
 }
 use app.cli.native_build_parse_closure_owner.{native_build_parse_closure_file_workers_default_v1}
+use app.cli.file_worker_pool_refusal.{file_worker_pool_explicit_single_admits_v1, file_worker_pool_refusal_v1}
 
 describe "native-build file -> obj default policy":
     it "admits default file -> obj, bin, and smf routes including --emit-smf":
         expect(native_build_phased_route_debug_gate_v1(
             ["--entry", "src/app/cli/main.spl", "-o", "build/app"], "", "", "", "")).to_equal("")
         expect(native_build_phased_route_debug_gate_v1(
-            ["--entry", "src/app/cli/main.spl", "--emit-object", "-o", "build/app.o"], "1", "0", "0", "")).to_equal("")
+            ["--entry", "src/app/cli/main.spl", "--emit-object", "-o", "build/app.o"], "1", "", "", "")).to_equal("")
         expect(native_build_phased_route_debug_gate_v1(
-            ["--entry", "src/app/cli/main.spl", "--emit-smf", "-o", "build/app"], "", "0", "0", "0")).to_equal("")
+            ["--entry", "src/app/cli/main.spl", "--emit-smf", "-o", "build/app"], "", "", "", "0")).to_equal("")
         expect(native_build_phased_route_debug_gate_v1(
             ["--entry", "src/app/cli/main.spl", "--mode", "dynload", "--emit-smf"], "1", "", "", "")).to_equal("")
         expect(native_build_phased_route_debug_gate_v1(
@@ -124,7 +125,13 @@ describe "native-build file -> obj default policy":
         expect(native_build_phased_route_debug_gate_v1(
             ["--entry", "main.spl"], "1", "0", "0", "0", "4")).to_contain("permanently disabled")
         expect(native_build_phased_route_debug_gate_v1(
-            ["--entry", "main.spl"], "1", "0", "0", "", "0")).to_equal("")
+            ["--entry", "main.spl"], "1", "0", "", "", "0")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "main.spl"], "1", "0", "0", "", "0")).to_contain("SIMPLE_MIR_SHARDING=0")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "main.spl"], "1", "", "", "", "", "1")).to_contain("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "main.spl"], "1", "", "", "1", "", "1")).to_contain("permanently disabled")
         expect(native_build_phased_route_debug_gate_v1(
             ["--entry", "main.spl"], "0", "1", "0", "")).to_contain("SIMPLE_HIR_SHARDING=1")
         expect(native_build_phased_route_debug_gate_v1(
@@ -231,19 +238,21 @@ describe "native-build file -> obj default policy":
         expect(native_build_parse_sharding_debug_admitted_v1(["--parse-sharding=true"], " 1 ")).to_equal(false)
         expect(native_build_parse_sharding_debug_admitted_v1(["--parse-sharding"], " 0 ")).to_equal(false)
 
-    it "sets and restores HIR/MIR sharding to 0 unconditionally for isolated library units":
+    it "uses file -> obj (SIMPLE_FILE_WORKERS=1) and unsets HIR/MIR sharding for isolated library units":
         val source = file_read("src/compiler/80.driver/driver_build/library_unit_dynlib_v1.spl")
-        val fw_marker = 'env_set("SIMPLE_FILE_WORKERS", "0")'
+        val fw_marker = 'env_set("SIMPLE_FILE_WORKERS", "1")'
         val fw_idx = source.index_of(fw_marker)
         expect(fw_idx).to_be_greater_than(-1)
         val set_window = source.substring(fw_idx, fw_idx + 450)
-        expect(set_window).to_contain('env_set("SIMPLE_MIR_SHARDING", "0")')
-        expect(set_window).to_contain('env_set("SIMPLE_HIR_SHARDING", "0")')
+        expect(set_window).to_contain('env_set("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY", "1")')
+        expect(set_window).to_contain('env_unset("SIMPLE_MIR_SHARDING")')
+        expect(set_window).to_contain('env_unset("SIMPLE_HIR_SHARDING")')
         expect(set_window.contains("if not is_entry_unit:")).to_equal(false)
         val restore_marker = 'env_unset("SIMPLE_FILE_WORKERS")'
         val restore_idx = source.index_of(restore_marker)
         expect(restore_idx).to_be_greater_than(-1)
-        val restore_window = source.substring(restore_idx, restore_idx + 400)
+        val restore_window = source.substring(restore_idx, restore_idx + 550)
+        expect(restore_window).to_contain('env_unset("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY")')
         expect(restore_window).to_contain('env_set("SIMPLE_HIR_SHARDING", prior_hir_sharding)')
         expect(restore_window).to_contain('env_set("SIMPLE_MIR_SHARDING", prior_sharding)')
         expect(restore_window.contains("if not is_entry_unit:")).to_equal(false)
@@ -259,3 +268,13 @@ describe "native-build file -> obj default policy":
         expect(target_exec).to_contain("cli_native_build_uses_coordinator_policy_v1")
         expect(target_exec).to_contain("run_native_build_worker")
         expect(target_exec).to_contain("_target_executor_in_simple_cli_v1")
+        val main_help = file_read("src/app/cli/_CliMain/main_and_help.spl")
+        expect(main_help).to_contain("cli_build_admission_roots_v1")
+
+    it "admits explicit --threads 1 on the 1-worker file -> obj pool":
+        expect(file_worker_pool_explicit_single_admits_v1(1, 1, "", 4_000_000, 1_000_000, 200_000)).to_equal(true)
+        expect(file_worker_pool_explicit_single_admits_v1(0, 1, "", 500_000, 1_000_000, 200_000)).to_equal(false)
+        expect(file_worker_pool_explicit_single_admits_v1(1, 2, "", 4_000_000, 1_000_000, 200_000)).to_equal(false)
+        expect(file_worker_pool_explicit_single_admits_v1(1, 1, "SIMPLE_HIR_CACHE=0", 4_000_000, 1_000_000, 200_000)).to_equal(false)
+        val ref_msg = file_worker_pool_refusal_v1(1, 1, 4_000_000, 1_000_000, 1_000_000, 1, "")
+        expect(ref_msg).to_contain("SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1")

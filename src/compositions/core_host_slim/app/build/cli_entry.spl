@@ -4,12 +4,12 @@
 # of core-host-slim CLI binaries while preserving help, lint, fmt, check,
 # subcommand forwarding, and ordinary `simple build` -> `native-build`.
 use app.io.cli_compile.{cli_native_build}
-use app.cli.native_build_main.{run_native_build_worker}
 use app.cli._CliMain.native_request_policy.{cli_native_build_uses_coordinator_policy_v1}
+use app.cli.native_build_main.{run_native_build_worker}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
-use app.io.env_ops.{env_get, env_set}
 use app.cli.optional_tool_dispatch_v1.{optional_tool_dispatch_v1}
 use app.cli.check.{run_check}
+use app.io.env_ops.{env_get, env_set}
 use app.io.file_ops.{file_exists}
 
 fn _slim_build_named_target(args: [text]) -> text:
@@ -34,6 +34,17 @@ fn _slim_build_explain_requested(args: [text]) -> bool:
             return true
     false
 
+fn _slim_build_run_native_coordinator_v1(native_args: [text]) -> i64:
+    val worker_args = native_args.slice(1, native_args.len())
+    if worker_args.len() == 0:
+        return cli_native_build(native_args)
+    val marker = "SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING"
+    val old_marker = native_build_env_saved_v1(marker)
+    val _ = env_set(marker, "1")
+    val result = run_native_build_worker(worker_args)
+    native_build_env_restore_v1(marker, old_marker)
+    result
+
 # reason: preserves app.build.cli_entry.handle_build -> i64 process exit contract
 @allow(primitive_api)
 pub fn handle_build(args: [text]) -> i64:
@@ -56,17 +67,16 @@ pub fn handle_build(args: [text]) -> i64:
     var native_args: [text] = ["native-build"]
     for a in args:
         native_args.push(a)
-    if cli_native_build_uses_coordinator_policy_v1(
-            native_args, env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "",
-            env_get("SIMPLE_PARSE_SHARD") ?? "", env_get("SIMPLE_HIR_SHARD") ?? "",
-            env_get("SIMPLE_MIR_SHARD") ?? "", env_get("SIMPLE_HIR_SHARDING") ?? "",
-            env_get("SIMPLE_MIR_SHARDING") ?? ""):
-        val marker = "SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING"
-        val old_marker = native_build_env_saved_v1(marker)
-        env_set(marker, "1")
-        val coord_rc = run_native_build_worker(args)
-        native_build_env_restore_v1(marker, old_marker)
-        return coord_rc
+    val use_coordinator = cli_native_build_uses_coordinator_policy_v1(
+        native_args,
+        env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "",
+        env_get("SIMPLE_PARSE_SHARD") ?? "",
+        env_get("SIMPLE_HIR_SHARD") ?? "",
+        env_get("SIMPLE_MIR_SHARD") ?? "",
+        env_get("SIMPLE_HIR_SHARDING") ?? "",
+        env_get("SIMPLE_MIR_SHARDING") ?? "")
+    if use_coordinator:
+        return _slim_build_run_native_coordinator_v1(native_args)
     cli_native_build(native_args)
 
 export handle_build

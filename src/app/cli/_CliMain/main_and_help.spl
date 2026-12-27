@@ -75,6 +75,7 @@ use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_w
 use app.cli.native_build_direct_warm_v1.{run_native_build_direct_warm_v1}
 use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
 use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_srcless_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
+use app.io._CliCompile.native_build_snapshot_roots.{native_build_entry_and_sources_v1, native_build_is_value_consuming_flag}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use app.cli.bootstrap_native_output_args.{bootstrap_native_build_output_mode, bootstrap_stage4_backend_shared_output_v1}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_arg_value}
@@ -182,6 +183,74 @@ pub fn cli_native_build_uses_coordinator_v1(args: [text], worker_env: text, pars
         hir_shard: text, mir_shard: text, hir_sharding: text, mir_sharding: text) -> bool:
     cli_native_build_uses_coordinator_policy_v1(args, worker_env, parse_shard,
         hir_shard, mir_shard, hir_sharding, mir_sharding)
+
+# reason: CLI argv inspection for build subcommand SCV snapshot admission
+@allow(primitive_api)
+fn _cli_build_is_subcommand_or_named_target_v1(build_args: [text]) -> bool:
+    if build_args.len() == 0:
+        return true
+    val subcmd = build_args[0]
+    if (subcmd == "" or subcmd == "help" or subcmd == "--help" or subcmd == "-h" or
+            subcmd == "lint" or subcmd == "fmt" or subcmd == "check" or
+            subcmd == "simpleos" or subcmd == "bootstrap" or subcmd == "doctor" or
+            subcmd == "units" or subcmd == "sources" or subcmd == "submodule-verify" or
+            subcmd == "explain"):
+        return true
+    var i = 0
+    while i < build_args.len():
+        val a = build_args[i]
+        if a == "--":
+            break
+        if a == "--explain":
+            return true
+        if a == "--profile" and i + 1 < build_args.len():
+            if build_args[i + 1] == "analytic":
+                return true
+            i = i + 2
+            continue
+        if a == "--profile=analytic":
+            return true
+        if a == "--target" and i + 1 < build_args.len():
+            val target_val = build_args[i + 1]
+            if target_val.len() > 0 and target_val.split("-").len() < 3:
+                return true
+            i = i + 2
+            continue
+        if a.starts_with("--target="):
+            val target_val = a.substring(9)
+            if target_val.len() > 0 and target_val.split("-").len() < 3:
+                return true
+            i = i + 1
+            continue
+        if native_build_is_value_consuming_flag(a) and i + 1 < build_args.len():
+            i = i + 2
+            continue
+        i = i + 1
+    false
+
+# reason: build SCV admission transports raw argv and canonical source selectors matching cli_native_build_admission_roots_v1
+@allow(primitive_api)
+pub fn cli_build_admission_roots_v1(args: [text], checkout_root: text,
+        profile_roots: [text]) -> Result<[text], text>:
+    """Compute SCV snapshot admission roots for `simple build ...`.
+
+    Read-only and named-target subcommands keep the default `["src"]` root.
+    Broad `simple build` invocations that forward to `native-build` reuse
+    `cli_native_build_admission_roots_v1` so entries and `--source` directories
+    outside `src/` receive full SCV snapshot admission.
+    """
+    val fallback = if profile_roots.len() > 0: profile_roots else: ["src"]
+    if args.len() <= 1 or not str_eq(args[0], "build"):
+        return Ok(fallback)
+    val build_args = _cli_args_from(args, 1)
+    if _cli_build_is_subcommand_or_named_target_v1(build_args):
+        return Ok(fallback)
+    if native_build_entry_and_sources_v1(build_args).len() == 0:
+        return Ok(fallback)
+    var nb_args: [text] = ["native-build"]
+    for a in build_args:
+        nb_args.push(a)
+    cli_native_build_admission_roots_v1(nb_args, checkout_root, profile_roots)
 
 fn run_native_build_coordinator_v1(args: [text]) -> i64:
     val worker_args = _cli_args_from(args, 1)
@@ -497,6 +566,13 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
         if str_eq(admission_command, "native-build"):
             val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
             match cli_native_build_admission_roots_v1(args, root, native_profile_roots):
+                case Ok(roots): admission_roots = roots
+                case Err(reason):
+                    _cli_eprint("SCV-E-ADMISSION: " + reason)
+                    return CLI_USAGE_ERROR_EXIT_CODE
+        elif str_eq(admission_command, "build"):
+            val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+            match cli_build_admission_roots_v1(args, root, native_profile_roots):
                 case Ok(roots): admission_roots = roots
                 case Err(reason):
                     _cli_eprint("SCV-E-ADMISSION: " + reason)

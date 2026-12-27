@@ -89,8 +89,8 @@ pub fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: tex
     # Refresh is an ordinary coordinator operation even for one worker. Reuse
     # the canonical value-flag predicate so an output value cannot request it.
     var has_entry_closure = false
+    var has_whole_source = false
     var wants_parallel_threads = false
-    var explicit_single_thread = false
     var explicit_no_file_workers = false
     var force_coordinator = false
     var scan_index = 1
@@ -112,6 +112,8 @@ pub fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: tex
             continue
         if arg == "--entry-closure":
             has_entry_closure = true
+        elif arg == "--whole-source":
+            has_whole_source = true
         elif arg == "--no-file-workers":
             explicit_no_file_workers = true
             force_coordinator = true
@@ -121,43 +123,41 @@ pub fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: tex
             val n_threads = args[scan_index + 1].to_int() ?? 0
             if n_threads > 1:
                 wants_parallel_threads = true
-            elif n_threads == 1:
-                explicit_single_thread = true
         elif arg.starts_with("--threads="):
             val n_threads = arg.substring(10).to_int() ?? 0
             if n_threads > 1:
                 wants_parallel_threads = true
-            elif n_threads == 1:
-                explicit_single_thread = true
         elif arg.starts_with("--jobs="):
             val n_threads = arg.substring(7).to_int() ?? 0
             if n_threads > 1:
                 wants_parallel_threads = true
-            elif n_threads == 1:
-                explicit_single_thread = true
         if native_build_is_value_consuming_flag(arg) and scan_index + 1 < args.len():
             scan_index = scan_index + 1
         scan_index = scan_index + 1
     val fw_env_raw = (env_get_nullable("SIMPLE_FILE_WORKERS") ?? "1").trim()
-    val single_unit_direct = fw_env_raw == "0" and hir_sharding == "0" and mir_sharding == "0"
-    val fw_requires_gate = (fw_env_raw != "" and fw_env_raw != "1") and not single_unit_direct
+    val fw_env = if fw_env_raw == "": "1" else: fw_env_raw
+    val hir_sharding_trim = hir_sharding.trim()
+    val mir_sharding_trim = mir_sharding.trim()
+    val single_unit_direct = fw_env == "0" and hir_sharding_trim == "0" and mir_sharding_trim == "0"
+    val fw_requires_gate = (fw_env != "1") and not single_unit_direct
+    val mir_zero_requires_gate = mir_sharding_trim == "0" and fw_env != "0"
     val mir_shard_count_raw = (env_get_nullable("SIMPLE_MIR_SHARD_COUNT") ?? "").trim()
     val mir_shard_count_explicit = mir_shard_count_raw != "" and mir_shard_count_raw != "0"
-    if hir_sharding == "1" or mir_sharding == "1" or fw_requires_gate or (mir_sharding == "0" and hir_sharding != "0") or mir_shard_count_explicit or force_coordinator:
+    val whole_prog_raw = (env_get_nullable("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM") ?? "").trim()
+    val whole_prog = whole_prog_raw != "" and whole_prog_raw != "0"
+    if hir_sharding_trim == "1" or mir_sharding_trim == "1" or fw_requires_gate or mir_zero_requires_gate or mir_shard_count_explicit or whole_prog or force_coordinator:
         return true
     if has_entry_closure or wants_parallel_threads:
         # Only a true single-file build (1 .spl -> 1 .o) runs directly in-process;
         # any multi-file closure (>= 2 files) routes through the per-file coordinator.
-        if _cli_native_build_is_small_direct_unit_v1(args, has_entry_closure):
+        if _cli_native_build_is_small_direct_unit_v1(args, has_entry_closure, has_whole_source):
             return false
         return true
     # Strict src -> .o per-file pipeline: route ALL multi-file native-build calls
     # (including --threads 1) through the unified per-file coordinator.
-    val fw_default = fw_env_raw == "1" or fw_env_raw == ""
-    val whole_prog = (env_get_nullable("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM") ?? "").trim() == "1"
-    val _unused_single_thread = explicit_single_thread
+    val fw_default = fw_env == "1"
     if fw_default and not whole_prog and not explicit_no_file_workers:
-        if _cli_native_build_has_existing_entry_v1(args) and not _cli_native_build_is_small_direct_unit_v1(args, false):
+        if _cli_native_build_has_existing_entry_v1(args) and not _cli_native_build_is_small_direct_unit_v1(args, false, has_whole_source):
             return true
     false
 
@@ -248,7 +248,7 @@ fn _cli_resolve_local_module_v1(mod_path: text, importer_dir: text, source_dirs:
             return init_cand
     ""
 
-fn _cli_native_build_is_small_direct_unit_v1(args: [text], has_entry_closure: bool) -> bool:
+fn _cli_native_build_is_small_direct_unit_v1(args: [text], has_entry_closure: bool, has_whole_source: bool = false) -> bool:
     # Only a single source file (1 .spl -> 1 .o) is already src -> obj in-process;
     # any multi-file build (>= 2 files) must go through the per-file coordinator.
     val small_max: i64 = 1
@@ -267,23 +267,11 @@ fn _cli_native_build_is_small_direct_unit_v1(args: [text], has_entry_closure: bo
     if entry == "" or not file_exists(entry):
         return false
     val source_dirs = picked.slice(1)
-    var whole_source = false
-    var w_idx = 0
-    while w_idx < sub_args.len():
-        val wa = sub_args[w_idx]
-        if wa == "--":
-            break
-        if wa == "--whole-source":
-            whole_source = true
-            break
-        if native_build_is_value_consuming_flag(wa) and w_idx + 1 < sub_args.len():
-            w_idx = w_idx + 1
-        w_idx = w_idx + 1
     # Match compile_targets.spl (`effective_entry_closure = not whole_source`):
     # only walk full source_dirs when --whole-source was requested or explicit
     # --source roots were supplied without --entry-closure. A plain single-file
     # `--entry foo.spl` in a multi-file directory walks foo.spl's import closure.
-    if whole_source or (not has_entry_closure and source_dirs.len() > 0):
+    if has_whole_source or (not has_entry_closure and source_dirs.len() > 0):
         var dirs = source_dirs
         if dirs.len() == 0:
             val parent = _cli_dir_of_path_v1(entry)

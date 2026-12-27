@@ -120,6 +120,7 @@ use app.cli.native_build_exit_status.{native_build_windows_status_label, native_
 use app.cli.file_worker_pool_refusal.{file_worker_pool_refusal_v1, file_worker_pool_addressable_budget_kb_v1,
     file_worker_pool_hir_budget_kb_v1, file_worker_pool_mir_budget_kb_v1, file_worker_pool_host_pointer_bits_v1,
     file_worker_pool_serial_memory_admits_v1,
+    file_worker_pool_explicit_single_admits_v1,
     file_worker_pool_live_unit_hir_budget_kb_v1, file_worker_pool_live_unit_mir_budget_kb_v1}
 use app.cli.shard_mem_clamp.{shard_default_threads, shard_parse_worker_budget_kb_for_v1, shard_host_worker_budget_kb,
     shard_live_threads_selected_v1}
@@ -4003,15 +4004,17 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val serial_low_memory = native_file_worker_single_unit_low_memory_admitted_from_env_v1(
         parallel, hir_disabled_by)
     val measured_parent_peak = process_peak_rss_kb()
-    val serial_memory = refusal != "" and not serial_low_memory and file_worker_pool_serial_memory_admits_v1(
+    val pool_budget_kb = if pool_hir_kb > pool_mir_kb: pool_hir_kb else: pool_mir_kb
+    val explicit_single = refusal != "" and not serial_low_memory and file_worker_pool_explicit_single_admits_v1(
+        hir_count, admit_requested, hir_disabled_by, admit_avail_kb, pool_budget_kb, measured_parent_peak)
+    val serial_memory = refusal != "" and not serial_low_memory and not explicit_single and file_worker_pool_serial_memory_admits_v1(
         hir_count, mir_parallel, admit_requested, hir_disabled_by,
-        admit_avail_kb, if pool_hir_kb > pool_mir_kb: pool_hir_kb else: pool_mir_kb,
-        measured_parent_peak)
+        admit_avail_kb, pool_budget_kb, measured_parent_peak)
     if serial_memory:
         print "[file-worker] WARNING: pool admits {parallel} worker(s) under the tree headroom (hir_workers={hir_count} mir_workers={mir_parallel}); raw free memory covers one worker + coordinator, degrading to 1 serial worker (RSS guard authoritative)"
-    if serial_low_memory or serial_memory:
+    if serial_low_memory or explicit_single or serial_memory:
         parallel = 1
-    if refusal != "" and not serial_low_memory and not serial_memory:
+    if refusal != "" and not serial_low_memory and not explicit_single and not serial_memory:
         val full_refusal = native_build_pool_refusal_message_v1(refusal, hir_disabled_by, args)
         eprint full_refusal
         _shard_aggregate_fail_reason_v1 = full_refusal
