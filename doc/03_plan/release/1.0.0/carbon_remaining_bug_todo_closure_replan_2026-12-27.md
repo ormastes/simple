@@ -62,3 +62,34 @@
 
 ## Honest External Boundaries
 Items requiring unavailable physical boards (KV260, StarFive VF2/JH7110, UP Squared, Cosmos+, Arduino UNO Q), missing external assets (`NotoSerifSC[wght].ttf`), off-host OS/GPU/X11/Xvfb environments, or unresolved compiler design Decisions remain honestly `blocked` or `verification_pending` with exact evidence receipts.
+
+## Wave 13–14 Execution Results (2026-12-27, Merged on `release/1.0.0`)
+
+### Wave 13 — Fresh Pure-Simple Phase 3a Compiler (`file -> obj` ONLY)
+- Fixed DictLit optional `value_type` lowering error: **PR `#21621`** (`f395e7ab1a4`).
+- Compiled all 1,764 modules cleanly (`file -> obj`, `failed=0`, 1,646 `.o` files) and linked `FRESH_SIMPLE=/tmp/carbon-selfhost-w13b/phase3-a/simple` (`sha256: e20aa7ff2f7a7c5149fe6e2a2561536ff281a491af5f98daeefe632f97c658cf`) with LLVM-23 XRay runtime + refreshed `async_*`, `runtime_native.o`, and `runtime_cranelift_bridge_stub.o`.
+- Smoke checks: `--version` (`Simple v1.0.0-rc.1`), `-c` (`w13-p3a-interp-ok`), `native-build --backend llvm` Hello World (`w13-p3a-hello-ok`).
+- Incremental `syscall_shim_init_keepalive` check on `FRESH_SIMPLE` (`KEEPALIVE_RC=1`, `failed_modules=245`) surfaced 6 concrete `src/os` HIR/typecheck errors queued for Wave 15.
+
+### Wave 14 — Parallel Verification & Closure Sweep
+| Lane | Merged PR | Result |
+|---|---|---|
+| `C14-Seed` | **`#21628`** | **46 closed**, 13 held honestly (`3 fixed`, `10 VP`) against fresh Rust seed |
+| `C14-A` | **`#21687`** | **1 closed** (`caret_cs_host_provider_exports_2026_10_11`), 3 held VP shards updated with Phase 3a receipts (`cli_unenforced_restriction_options` dropped due to upstream update) |
+| `C14-B` | **`#21695`** | **28 closed** P1s (8 dual-spec + 20 standalone `native-build --backend llvm` fixtures), 60 held honestly at `fixed` |
+| `C14-C` | **`#21683`** | 3 held SimpleOS P1 shards updated with Phase 3a verification logs (`simpleos_x86_64_self_hosted_kernel_link_refused_2026-12-23` verified closed on `FRESH_SIMPLE` and closed upstream in `#21670`; 4 other VP shards updated upstream in `#21679`) |
+| `C14-D` | (applied in `C14-Sync`) | TODO `585`: `verification_pending` → **`open`** (`sandboxed_jit_spec.spl` fails unbound `rt_jit_sandbox_create`); TODOs `1246`, `1367`, `1397` held with fresh Phase 3a receipts (`1246`/`1367` queued for live OVMF boot in Wave 15) |
+
+### Post-Wave-14 Live Tally (`release/1.0.0`, 4,647 shards, `UNPARSED=0`)
+| Status | Pre-`#21628` (`4,645` shards) | Post-Wave-14 (`4,647` shards) |
+|---|---:|---:|
+| `closed` | 3,288 | **3,437** (+149 incl. concurrent merges) |
+| `verification_pending` | 593 | **539** (-54; `VP_P01=212`) |
+| `fixed` | 333 | **273** (-60; `FIXED_P01=67`) |
+| `open` | 381 | **366** (-15; **`OPEN_P01=21`**, down from 58 replan start / 128 baseline) |
+| `blocked` | 42 | **26** (-16) |
+| `in_progress` | 6 | **5** |
+| `verification` | 1 | **1** |
+
+- **TODO DB (`1,344` rows after `C14-Sync`):** `886 closed`, `224 open` (+1 from `585`), `136 blocked`, `98 verification_pending` (-1 from `585`).
+- **Next:** Wave 15 QEMU fix & closure campaign across RISC-V, ARM, and x86 (using OVMF, AAVMF, and OpenSBI firmware verified present on `thor`).
