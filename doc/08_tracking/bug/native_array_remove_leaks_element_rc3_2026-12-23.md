@@ -1,6 +1,6 @@
 # Native: the element that `xs.remove(i)` returns is never released with SIMPLE_NATIVE_TEXT_RC=3
 
-**Status:** OPEN (P2)
+**Status:** FIXED (P2, verified 2026-12-27 on rc.86 LLVM `SIMPLE_NATIVE_TEXT_RC=3`: 100k rounds flat at 1388 KB peak RSS; `native_array_remove_rc3_spec.spl` 4/4 PASS, `native_array_remove_rc3_prevention_spec.spl` 2/2 PASS)
 **Date:** 2026-12-23
 
 200,000 rounds of a loop that fills a `[text]`, takes one element out and drops it, `SIMPLE_NATIVE_TEXT_RC=3`, this tree's lowering

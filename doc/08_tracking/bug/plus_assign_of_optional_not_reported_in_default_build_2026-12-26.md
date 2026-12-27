@@ -1,6 +1,6 @@
 # plus_assign_of_optional_not_reported_in_default_build_2026-12-26
 
-Status: open, P2. Lane: every compiled build with the default type check.
+Status: fixed (verified 2026-12-27 on origin/release/1.0.0; `mixed_sign_u64_spec.spl` 13/13 PASS, `plus_assign_optional_prevention_spec.spl` 2/2 PASS), P2. Lane: every compiled build with the default type check.
 
 ```
 fn oi() -> i64?: nil

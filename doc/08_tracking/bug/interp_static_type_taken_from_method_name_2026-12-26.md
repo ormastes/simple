@@ -1,6 +1,6 @@
 # interp_static_type_taken_from_method_name_2026-12-26
 
-Status: open until the repair lands, P2. Lane: self-hosted interpreter.
+Status: fixed (verified 2026-12-27 on origin/release/1.0.0 commit 226ffef4af; `interpreter_user_method_static_type_spec.spl` 7/7 PASS, `interpreter_user_method_static_type_prevention_spec.spl` 2/2 PASS), P2. Lane: self-hosted interpreter.
 
 `resolve_expr_hir_type` looked at the name of a method before it looked at the
 method. A user type with `fn to_u64() -> i64` got the type of the built-in
