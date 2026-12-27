@@ -115,6 +115,7 @@ fn mir_abort_reverse_reference_scope_v1(token: i64) -> bool:
     val ended = transient_array_scope_end_v1()
     # Drop any unpromoted transient entries written into cross-module global
     # dicts after the scope ends so replacement handles live outside the scope.
+    bootstrap_fn_registries_discard_delta_v1()
     mir_lambda_lift_counters_discard_if_dirty_v1()
     mir_no_mangle_leaf_owners_discard_if_dirty_v1()
     aborted and ended
@@ -3245,6 +3246,11 @@ impl MirLowering:
         val scoped_archive_symbols: [i64]? = None
         val scoped_archive_globals: MirModule? = None
         val scoped_archive_thunks: [MirFunction] = []
+        # A previous module that aborted after begin never promoted its
+        # registry journal/staging delta; discard defensively outside any
+        # active scope (`state == 0`) so replacement handles live outside
+        # any doomed arena and unscoped fallbacks never read stale staged rows.
+        bootstrap_fn_registries_discard_delta_v1()
         if not transient_array_scope_begin_v1():
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 0))
             # Loud, unconditional: an unscoped module retains its whole
@@ -3256,12 +3262,10 @@ impl MirLowering:
         scope_decisions = scope_decisions | 1
         # Stores into `rti` bump its epoch; read it once the scope is live.
         var rti_epoch_at_begin = self.rti.mutation_epoch
-        # A previous module that aborted after begin never promoted its
-        # registry journal; those rows died with its scope.
-        bootstrap_fn_registries_discard_delta_v1()
         var reverse_token = reverse_reference_module_begin_v1()
         if reverse_token < 0:
             val _ended = transient_array_scope_end_v1()
+            bootstrap_fn_registries_discard_delta_v1()
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 1))
             return Err("transient MIR scope reverse-reference owner unavailable for {module.name}")
         # Provider type copies relocated into this module's table during THIS
@@ -4977,6 +4981,7 @@ impl MirLowering:
             if emit_fn_values_persisted:
                 self.lower_emit_fn_values = borrowed_emit_fns
             val _aborted = reverse_reference_module_abort_v1(_mir_fn_checkpoint_reverse_token_v1)
+            bootstrap_fn_registries_discard_delta_v1()
             _mir_fn_checkpoint_failed_v1 = true
             return (persisted_fns, false)
         self.trait_impl_provider_modules = borrowed_trait_providers
