@@ -6262,7 +6262,45 @@ impl Lowerer {
         // without the canonical Some-wrap), in which case the subject type IS
         // already the payload type — keeping it preserves the struct-name
         // provenance a later `v.field` needs to resolve a field index.
+        //
+        // Raw scalars and `text` cannot stand bare for an `Option`/`Result`
+        // `.?` because the absent arm yields `RT_NIL` (`3`): a raw scalar slot
+        // would reinterpret `3` as `3` / `1.5e-323` / `true`, and bare
+        // `TypeId::STRING` causes `lower_fstring` to skip `rt_value_to_string`.
+        // Wrap those payload types as `T?` (`register_optional`) so absent
+        // stays tagged `nil` while present stays a tagged payload.
+        let is_result_subject = matches!(
+            self.module.types.get(subject_ty),
+            Some(HirType::Enum { name, .. }) if name == "Result"
+        );
+        let is_float_optional_subject = match self.module.types.get(subject_ty) {
+            Some(HirType::Pointer { inner, .. }) => matches!(*inner, TypeId::F32 | TypeId::F64),
+            Some(HirType::Enum { name, variants, .. }) if name == "Option" => variants
+                .iter()
+                .any(|(v, p)| v == "Some" && matches!(p.as_deref(), Some([TypeId::F32 | TypeId::F64]))),
+            _ => false,
+        };
         let payload_ty = match self.result_like_payload_type(subject_ty) {
+            Some(ty)
+                if matches!(
+                    ty,
+                    TypeId::I8
+                        | TypeId::I16
+                        | TypeId::I32
+                        | TypeId::I64
+                        | TypeId::U8
+                        | TypeId::U16
+                        | TypeId::U32
+                        | TypeId::U64
+                        | TypeId::F32
+                        | TypeId::F64
+                        | TypeId::BOOL
+                        | TypeId::CHAR
+                        | TypeId::STRING
+                ) || matches!(self.module.types.get(ty), Some(HirType::String)) =>
+            {
+                self.module.types.register_optional(ty)
+            }
             Some(ty) => ty,
             None if subject_ty == TypeId::NIL => TypeId::ANY,
             None => subject_ty,
@@ -6284,11 +6322,20 @@ impl Lowerer {
             },
             ty: TypeId::BOOL,
         };
-        // `rt_unwrap_or_self` handles both the wrapped enum form and the raw
-        // migration form, same helper `lower_null_coalesce` uses.
+        // `rt_unwrap_or_self` only strips `OPTION_ENUM_ID` (leaving `Result`
+        // wrapped) and returns raw IEEE-754 bits for explicit `Some(f64)`.
+        // Use `rt_enum_payload` for `Result` and `rt_option_float_tagged` for
+        // float optionals so the present arm always yields a tagged value.
+        let present_helper = if is_result_subject {
+            "rt_enum_payload"
+        } else if is_float_optional_subject {
+            "rt_option_float_tagged"
+        } else {
+            "rt_unwrap_or_self"
+        };
         let present = HirExpr {
             kind: HirExprKind::BuiltinCall {
-                name: "rt_unwrap_or_self".to_string(),
+                name: present_helper.to_string(),
                 args: vec![HirExpr {
                     kind: HirExprKind::Local(subject_idx),
                     ty: subject_ty,

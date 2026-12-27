@@ -705,6 +705,29 @@ impl<'a> MirLowerer<'a> {
         self.first_value_is_plain(expr) == Some(true)
     }
 
+    /// Recognizes the `If { condition: rt_is_present(Local(local_idx)), else_branch: Nil }`
+    /// body emitted by `lower_exists_check` (`x.?` in value position).
+    /// `x.?` yields the bare payload or `nil` (never `Option::Some(...)` / `Option::None`).
+    fn is_exists_check_body(local_idx: usize, body: &HirExpr) -> bool {
+        matches!(
+            &body.kind,
+            HirExprKind::If {
+                condition,
+                else_branch: Some(else_branch),
+                ..
+            } if else_branch.ty == TypeId::NIL
+                && matches!(
+                    &condition.kind,
+                    HirExprKind::BuiltinCall { name, args }
+                        if name == "rt_is_present"
+                            && matches!(
+                                args.as_slice(),
+                                [arg] if matches!(arg.kind, HirExprKind::Local(idx) if idx == local_idx)
+                            )
+                )
+        )
+    }
+
     /// `None`: `expr` gives only nil, or no value at all.
     fn first_value_is_plain(&self, expr: &HirExpr) -> Option<bool> {
         fn tail(this: &MirLowerer<'_>, stmts: &[HirStmt]) -> Option<bool> {
@@ -721,7 +744,12 @@ impl<'a> MirLowerer<'a> {
         match &expr.kind {
             HirExprKind::Local(index) if self.plain_join_locals.contains(index) => Some(true),
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => tail(self, stmts),
-            HirExprKind::LetIn { body, .. } => self.first_value_is_plain(body),
+            HirExprKind::LetIn { local_idx, body, .. } => {
+                if Self::is_exists_check_body(*local_idx, body) {
+                    return Some(true);
+                }
+                self.first_value_is_plain(body)
+            }
             HirExprKind::If {
                 then_branch,
                 else_branch: Some(else_branch),
