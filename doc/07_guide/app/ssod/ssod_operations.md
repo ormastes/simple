@@ -41,9 +41,10 @@ ssod reset-clock --state-dir DIR PASSPHRASE
 - `1`: runtime, store, audit, or reclaim failure (`SVC_EXIT_FAILED`)
 - `2`: usage error (`SVC_EXIT_USAGE`)
 - `3`: configuration or start-policy refusal (`SVC_EXIT_CONFIG`): root real or
-  effective uid, pre-existing stop file, TLS configured (unsupported), non-loopback
-  listen without `tls.allow_cleartext: true`, state directory not mode `0700`,
-  invalid `front.trusted`/`front.header`, unknown config key
+  effective uid, pre-existing stop file, unpaired `tls.cert`/`tls.key`,
+  `tls.required: true` without cert/key, non-loopback listen without
+  `tls.required: true` or `tls.allow_cleartext: true`, state directory not mode
+  `0700`, invalid `front.trusted`/`front.header`, unknown config key
 - `75`: `max_memory_mb` reached after warmup; state saved and folded for supervisor restart
 
 ## Configuration (`SvcConfig` SDN)
@@ -67,6 +68,9 @@ audit:
   path: "/var/lib/ssod/audit.log"
 tls:
   allow_cleartext: false
+  required: false
+  cert: ""
+  key: ""
 front:
   trusted: ["127.0.0.1", "::1"]
   header: "X-Forwarded-For"
@@ -100,8 +104,15 @@ Default: no front (`front.trusted` and `front.header` omitted). When configured:
 
 - State directory must have mode `0700` and be owned by the running non-root user.
 - `ssod serve` refuses real or effective uid `0`.
-- Plain HTTP listens on loopback only unless `tls.allow_cleartext: true`. TLS stays
-  outside `ssod` (L9); configuring `tls.cert`/`tls.key`/`tls.required` is refused.
+- Native TLS termination uses `std.nogc_async_mut.net_service.tls` (`TlsEngine`,
+  OpenSSL TLS 1.2/1.3 memory-BIO, ALPN `["http/1.1"]`, 10 s handshake deadline).
+  Configure `tls.cert` and `tls.key` together (unencrypted PEM, private key
+  mode `0600`, no trailing symlink). Set `tls.required: true` to permit
+  non-loopback binds without `tls.allow_cleartext: true`; every connection on a
+  TLS-configured listener starts in the TLS handshake state immediately, so
+  plain HTTP is rejected before `HttpRequestParser` runs.
+- Plain HTTP listens on loopback only unless `tls.allow_cleartext: true` (the
+  CLI `--state-dir` shorthand requires `--insecure-loopback`).
 - `authority.db`, `authority.db.wal`, `authority.db.clock`, and `keystore.sdn` must be
   backed up together while stopped. Rollback of the whole state directory is not detected.
 - Clock rollback beyond 120 seconds is refused with `503 clock_wrong`; use

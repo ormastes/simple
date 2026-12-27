@@ -9,6 +9,7 @@ use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.nogc_async_mut.net_service.audit.{SvcAuditEvent, svc_audit, svc_audit_open}
 use std.nogc_async_mut.net_service.config.{SvcConfig}
 use std.nogc_async_mut.net_service.password_pool.{PasswordPoolConfig, password_worker_if_asked}
+use std.nogc_async_mut.net_service.tls.{TlsEngineConfig}
 use std.nogc_async_mut.net_service.program.{
     SVC_EXIT_CONFIG, SVC_EXIT_FAILED, SVC_EXIT_USAGE,
     svc_failed, svc_folders_refused, svc_help_asked, svc_program_lifecycle,
@@ -408,8 +409,14 @@ fn _serve(options: Dict<text, text>) -> i64:
     var service = SsodServiceV1.prepared_v1(server, accounts)
     var front = SsodHttpFront.new(cfg.svc.limits.max_connections)
     front.set_trusted_front(cfg.front)
+    if cfg.svc.tls_cert_path != "" or cfg.svc.tls_required:
+        val tls_cfg = match TlsEngineConfig.server(cfg.svc.tls_cert_path, cfg.svc.tls_key_path, ["http/1.1"]):
+            case Ok(loaded): loaded
+            case Err(why): return svc_failed("ssod", why, SVC_EXIT_CONFIG)
+        front.enable_tls(tls_cfg, cfg.svc.tls_required)
     var pump = front.make_pump(service, cfg.svc.limits, svc_program_lifecycle("ssod", cfg.svc.limits))
     if not pump.reclaim.functional:
+        front.release_tls()
         return svc_failed("ssod", "this build cannot free the memory of a request", SVC_EXIT_FAILED)
     val pool_cfg = PasswordPoolConfig(
         workers: cfg.password_workers,
@@ -421,12 +428,16 @@ fn _serve(options: Dict<text, text>) -> i64:
     )
     match pump.check_passwords_with(pool_cfg, front.late_callback()):
         case Ok(_): pass_do_nothing
-        case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+        case Err(why):
+            front.release_tls()
+            return svc_failed("ssod", why, SVC_EXIT_FAILED)
     var listeners: [i64] = []
     for addr in cfg.svc.listen:
         match pump.listen(addr, 0):
             case Ok(lid): listeners.push(lid)
-            case Err(why): return svc_failed("ssod", why, SVC_EXIT_FAILED)
+            case Err(why):
+                front.release_tls()
+                return svc_failed("ssod", why, SVC_EXIT_FAILED)
     # Open DB and take over state after the port is bound and lock is held.
     pump.batch_began = event_begin(pump.reclaim)
     var db_ok = true
@@ -452,18 +463,23 @@ fn _serve(options: Dict<text, text>) -> i64:
                             case Ok(_): pass_do_nothing
     front._end_scope(pump, service)
     if not db_ok:
+        front.release_tls()
         return svc_failed("ssod", db_err, SVC_EXIT_FAILED)
     match service.load_failures_v1(db_path, current_time_ms()):
         case Ok(_): pass_do_nothing
-        case Err(_): return svc_failed("ssod", "the failed logins of the last run cannot be taken over", SVC_EXIT_FAILED)
+        case Err(_):
+            front.release_tls()
+            return svc_failed("ssod", "the failed logins of the last run cannot be taken over", SVC_EXIT_FAILED)
     _stop_asked = false
     if not signal_handler_install(15, _on_stop_signal) or not signal_handler_install(2, _on_stop_signal):
+        front.release_tls()
         return svc_failed("ssod", "signals cannot be handled", SVC_EXIT_FAILED)
     for lid in listeners:
         print "ssod listening on {pump.listener_addr(lid)}"
     val started_ms = time_now_monotonic_ms()
     val started_kb = process_rss_kb()
     if started_kb <= 0:
+        front.release_tls()
         return svc_failed("ssod", "this host does not tell how much memory is used", SVC_EXIT_FAILED)
     var accounts_read_ms: i64 = 0
     var accounts_mtime: i64 = file_modified_time(cfg.svc.account_store_path)
@@ -518,6 +534,7 @@ fn _serve(options: Dict<text, text>) -> i64:
         if trouble != "":
             svc_say_error("ssod", trouble)
     val _drained = front.drain_with_pump(pump, service, _DRAIN_TIMEOUT_MS, current_time_ms)
+    front.release_tls()
     if service.close_v1(current_time_ms()).is_err():
         return svc_failed("ssod", "the state could not be saved", SVC_EXIT_FAILED)
     if hit_memory_limit:
