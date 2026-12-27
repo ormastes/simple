@@ -1,0 +1,82 @@
+# @tag: unit, release, sdk
+# @cover scripts/release/assemble-sdk-spk.shs
+"""
+# Prevention: backend library source_revision must be verified and recorded
+
+Verifies end-to-end on real temp SDK assembly fixtures that
+scripts/release/assemble-sdk-spk.shs:
+- records backends_source_revision: <sha> when STATUS matches SDK source_revision
+- refuses mismatched source_revision in STATUS
+- refuses mixed declared + unknown/missing STATUS provenance
+
+Row: sdk_assemble_spk_unchecked_backend_source_revision_2026-12-26.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_read, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use app.io.process_ops.{process_run_timeout}
+
+describe "assemble-sdk-spk.shs backend provenance prevention":
+    it "records matching source_revision and rejects mismatch or mixed provenance":
+        val root = get_temp_dir() + "/w10a_sdk_rev_{getpid()}_{time_now_unix_micros()}"
+        val _ = dir_create_all(root + "/tools")
+        val _ = dir_create_all(root + "/stdlib")
+        val _ = dir_create_all(root + "/out")
+        val _ = dir_create_all(root + "/be_match/pkg")
+        val _ = dir_create_all(root + "/be_bad/pkg")
+        val _ = dir_create_all(root + "/be_mix/a")
+        val _ = dir_create_all(root + "/be_mix/b")
+        val _ = dir_create_all(root + "/inspect")
+        val sha = "0123456789abcdef0123456789abcdef01234567"
+        val bad_sha = "fedcba9876543210fedcba9876543210fedcba98"
+
+        val stub = "#!/bin/sh\nexit 0\n"
+        val _ = file_write(root + "/tools/simple", stub)
+        val _ = file_write(root + "/tools/PHASE", "4\n")
+        val _ = file_write(root + "/tools/simple_build_runner", stub)
+        val _ = file_write(root + "/tools/simple_test_runner", stub)
+        val _ = file_write(root + "/tools/simple_lint", stub)
+        val _ = file_write(root + "/tools/simple_doc_coverage", stub)
+        val _ = file_write(root + "/stdlib/mod.spl", "# stdlib\n")
+        val _ = file_write(root + "/be_match/pkg/libbackend_c-x86_64-unknown-linux-gnu-v1.so", "so\n")
+        val _ = file_write(root + "/be_match/pkg/STATUS", "source_revision={sha}\nbackend_c=ok\n")
+        val _ = file_write(root + "/be_bad/pkg/libbackend_c-x86_64-unknown-linux-gnu-v1.so", "so\n")
+        val _ = file_write(root + "/be_bad/pkg/STATUS", "source_revision={bad_sha}\nbackend_c=ok\n")
+        val _ = file_write(root + "/be_mix/a/libbackend_c-x86_64-unknown-linux-gnu-v1.so", "so\n")
+        val _ = file_write(root + "/be_mix/a/STATUS", "source_revision={sha}\nbackend_c=ok\n")
+        val _ = file_write(root + "/be_mix/b/STATUS", "backend_wasm=ok\n")
+        val _ = process_run_timeout("chmod", ["+x", root + "/tools/simple", root + "/tools/simple_build_runner", root + "/tools/simple_test_runner", root + "/tools/simple_lint", root + "/tools/simple_doc_coverage"], 10000)
+
+        val base_args = [
+            "scripts/release/assemble-sdk-spk.shs",
+            "--version", "1.0.0-rc.99",
+            "--platform", "linux-x86_64",
+            "--source-revision", sha,
+            "--compiler-dir", root + "/tools",
+            "--tools-dir", root + "/tools",
+            "--stdlib-dir", root + "/stdlib",
+            "--out-dir", root + "/out",
+            "--cap-spm", "embedded:simple-spm",
+            "--probe-mode", "metadata"
+        ]
+
+        val (m_out, m_err, m_rc) = process_run_timeout("sh", base_args + ["--backends-dir", root + "/be_match"], 60000)
+        if m_rc != 0:
+            print "match failed rc={m_rc} out={m_out} err={m_err}"
+        expect(m_rc).to_equal(0)
+
+        val (_, _, tar_rc) = process_run_timeout("tar", ["-xzf", root + "/out/simple-sdk-1.0.0-rc.99-linux-x86_64.spk", "-C", root + "/inspect"], 30000)
+        expect(tar_rc).to_equal(0)
+        val inv = file_read(root + "/inspect/simple-sdk-1.0.0-rc.99-linux-x86_64/SDK_INVENTORY.sdn")
+        expect(inv).to_contain("backends_source_revision: {sha}")
+
+        val (_, b_err, b_rc) = process_run_timeout("sh", base_args + ["--backends-dir", root + "/be_bad"], 60000)
+        expect(b_rc).to_be_greater_than(0)
+        expect(b_err).to_contain("source_revision mismatch")
+
+        val (_, x_err, x_rc) = process_run_timeout("sh", base_args + ["--backends-dir", root + "/be_mix"], 60000)
+        expect(x_rc).to_be_greater_than(0)
+        expect(x_err).to_contain("incomplete backend library provenance")
+
+        val _ = dir_remove_all(root)

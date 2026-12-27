@@ -1,6 +1,6 @@
 # Native: a nil element of a `list` prints as empty text
 
-**Status:** OPEN (P1)
+**Status:** VERIFICATION_PENDING (2026-12-27; fixed in 3c9aad8812a, awaiting rebuilt Stage-4 RC binary)
 **Date:** 2026-12-23
 
 ```
