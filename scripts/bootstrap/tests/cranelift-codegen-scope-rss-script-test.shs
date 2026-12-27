@@ -1,0 +1,255 @@
+#!/bin/sh
+# Regression test for scripts/bootstrap/tests/cranelift-codegen-scope-rss-test.shs
+# (bug stage2_cranelift_codegen_scope_default_off_2026-11-07).
+#
+# Verifies without needing a Stage-4 compiler binary that the RSS harness:
+#   1. Sets SIMPLE_PROJECT_ROOT=$proj (not $repo) with cwd=$proj and git-tracked
+#      src/main.spl + src/mod*.spl, while setting SIMPLE_LIB=$repo/src,
+#      SIMPLE_ASSET_ROOT=$repo, and SIMPLE_FILE_WORKERS=1.
+#   2. Clears inherited SIMPLE_SCV_* and SIMPLE_ALLOW_PHASED_DEBUG_BUILD env vars.
+#   3. Passes --backend=cranelift --runtime-bundle core-c-bootstrap on native-build.
+#   4. Resolves relative compiler paths before cd "$proj".
+#   5. Refuses removed --legacy-phased-debug (even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1).
+#   6. Sums process-tree RSS and computes PASS (low slope) and FAIL (high slope)
+#      cleanly on both Linux and macOS.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo=$(CDPATH= cd -- "$here/../../.." && pwd -P)
+target="$here/cranelift-codegen-scope-rss-test.shs"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/cl-scope-rss-script-test.XXXXXX")
+tmp=$(CDPATH= cd -- "$tmp" && pwd -P)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+assert_eq() {
+  label=$1
+  got=$2
+  want=$3
+  [ "$got" = "$want" ] || fail "$label: got '$got', want '$want'"
+}
+
+assert_ne() {
+  label=$1
+  got=$2
+  bad=$3
+  [ "$got" != "$bad" ] || fail "$label: unexpectedly equal to '$bad'"
+}
+
+# Build a reusable mock compiler that records its observed cwd, env, git state,
+# and argv, then emits synthetic aot-*.o objects in two batches.
+mock_bin="$tmp/mock-compiler.sh"
+cat >"$mock_bin" <<'EOF_MOCK'
+#!/bin/sh
+set -u
+record_file=${MOCK_RECORD_FILE:-}
+sync_dir=${MOCK_SYNC_DIR:-}
+exit_code=${MOCK_EXIT_CODE:-0}
+sleep_secs=${MOCK_SLEEP_SECS:-2}
+
+cache_dir=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--cache-dir" ]; then
+    cache_dir=$a
+    prev=""
+  else
+    case "$a" in
+      --cache-dir) prev="--cache-dir" ;;
+      --cache-dir=*) cache_dir=${a#--cache-dir=} ;;
+    esac
+  fi
+done
+
+if [ -n "$record_file" ]; then
+  cwd_now=$(pwd -P)
+  has_main=0; [ -f src/main.spl ] && has_main=1
+  has_mod1=0; [ -f src/mod1.spl ] && has_mod1=1
+  has_git=0; [ -d .git ] && has_git=1
+  tracked_main=$(git ls-files src/main.spl 2>/dev/null || true)
+  {
+    printf 'cwd=%s\n' "$cwd_now"
+    printf 'project_root=%s\n' "${SIMPLE_PROJECT_ROOT:-}"
+    printf 'simple_lib=%s\n' "${SIMPLE_LIB:-}"
+    printf 'asset_root=%s\n' "${SIMPLE_ASSET_ROOT:-}"
+    printf 'file_workers=%s\n' "${SIMPLE_FILE_WORKERS:-}"
+    printf 'cold_init=%s\n' "${SIMPLE_SCV_INVENTORY_COLD_INIT:-}"
+    printf 'scv_snap=%s\n' "${SIMPLE_SCV_SNAPSHOT_ROOT:-}"
+    printf 'allow_phased=%s\n' "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-}"
+    printf 'has_main=%s\n' "$has_main"
+    printf 'has_mod1=%s\n' "$has_mod1"
+    printf 'has_git=%s\n' "$has_git"
+    printf 'tracked_main=%s\n' "$tracked_main"
+    printf 'argv=%s\n' "$*"
+  } >"$record_file"
+fi
+
+if [ "$exit_code" -ne 0 ]; then
+  echo "mock native-build failure"
+  exit "$exit_code"
+fi
+
+wait_for_sample() {
+  phase=$1
+  if [ -n "$sync_dir" ]; then
+    printf '%s\n' "$phase" >"$sync_dir/phase"
+    waited=0
+    while [ ! -f "$sync_dir/sampled.$phase" ] && [ "$waited" -lt 150 ]; do
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+  else
+    sleep "$sleep_secs"
+  fi
+}
+
+if [ -n "$sync_dir" ]; then
+  printf '%s\n' "$$" >"$sync_dir/root.pid"
+fi
+
+i=1
+while [ "$i" -le 4 ]; do
+  : >"$cache_dir/aot-$i.o"
+  i=$((i + 1))
+done
+wait_for_sample 1
+
+i=5
+while [ "$i" -le 10 ]; do
+  : >"$cache_dir/aot-$i.o"
+  i=$((i + 1))
+done
+wait_for_sample 2
+exit 0
+EOF_MOCK
+chmod +x "$mock_bin"
+
+kv() {
+  file=$1
+  key=$2
+  sed -n "s/^${key}=//p" "$file" | head -n 1
+}
+
+# 1. Real host `ps` + poisoned inherited env + relative compiler path.
+rec1="$tmp/rec1.env"
+out1=$(
+  cd "$tmp" &&
+  MOCK_RECORD_FILE="$rec1" MOCK_SLEEP_SECS=2 \
+  SIMPLE_PROJECT_ROOT="$repo" \
+  SIMPLE_SCV_SNAPSHOT_ROOT="/poisoned/snap" \
+  SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 \
+  sh "$target" ./mock-compiler.sh 6 5
+) || fail "case 1 (real ps + relative compiler path) exited non-zero: $out1"
+
+[ -f "$rec1" ] || fail "case 1 did not invoke mock compiler"
+cwd1=$(kv "$rec1" cwd)
+pr1=$(kv "$rec1" project_root)
+assert_eq "case 1 SIMPLE_PROJECT_ROOT == cwd" "$pr1" "$cwd1"
+assert_ne "case 1 SIMPLE_PROJECT_ROOT != repo" "$pr1" "$repo"
+assert_eq "case 1 SIMPLE_LIB" "$(kv "$rec1" simple_lib)" "$repo/src"
+assert_eq "case 1 SIMPLE_ASSET_ROOT" "$(kv "$rec1" asset_root)" "$repo"
+assert_eq "case 1 SIMPLE_FILE_WORKERS" "$(kv "$rec1" file_workers)" "1"
+assert_eq "case 1 SIMPLE_SCV_INVENTORY_COLD_INIT" "$(kv "$rec1" cold_init)" "1"
+assert_eq "case 1 SIMPLE_SCV_SNAPSHOT_ROOT cleared" "$(kv "$rec1" scv_snap)" ""
+assert_eq "case 1 SIMPLE_ALLOW_PHASED_DEBUG_BUILD cleared" "$(kv "$rec1" allow_phased)" ""
+assert_eq "case 1 src/main.spl present" "$(kv "$rec1" has_main)" "1"
+assert_eq "case 1 src/mod1.spl present" "$(kv "$rec1" has_mod1)" "1"
+assert_eq "case 1 .git present" "$(kv "$rec1" has_git)" "1"
+assert_eq "case 1 src/main.spl tracked" "$(kv "$rec1" tracked_main)" "src/main.spl"
+argv1=$(kv "$rec1" argv)
+case "$argv1" in
+  *"native-build src/main.spl"*"--backend=cranelift"*"--runtime-bundle core-c-bootstrap"*"--low-memory"*"--threads 1"*) ;;
+  *) fail "case 1 unexpected argv: $argv1" ;;
+esac
+last1=$(printf '%s\n' "$out1" | tail -n 1)
+case "$last1" in
+  "PASS — 10 objects, slope "*" MiB/module <= 5") ;;
+  *) fail "case 1 unexpected verdict: $last1" ;;
+esac
+
+# Helper to build a deterministic process-tree `ps` shim for exact slope math.
+make_ps_shim() {
+  shim_dir=$1
+  sdir=$2
+  child_p1=$3
+  child_p2=$4
+  mkdir -p "$shim_dir"
+  cat >"$shim_dir/ps" <<EOF_PS
+#!/bin/sh
+root_pid=\$(cat "$sdir/root.pid" 2>/dev/null || echo "")
+phase=\$(cat "$sdir/phase" 2>/dev/null || echo "0")
+if [ -n "\$root_pid" ]; then
+  child_pid=\$((root_pid + 90000))
+  unrelated_pid=\$((root_pid + 90001))
+  case "\$phase" in
+    1)
+      child_rss=$child_p1
+      if [ -f "$sdir/seen.1" ]; then : >"$sdir/sampled.1"; else : >"$sdir/seen.1"; fi ;;
+    2)
+      child_rss=$child_p2
+      if [ -f "$sdir/seen.2" ]; then : >"$sdir/sampled.2"; else : >"$sdir/seen.2"; fi ;;
+    *) child_rss=$child_p1 ;;
+  esac
+  printf '%6d %6d %8d\n' "\$root_pid" 1 102400
+  printf '%6d %6d %8d\n' "\$child_pid" "\$root_pid" "\$child_rss"
+  printf '%6d %6d %8d\n' "\$unrelated_pid" 1 9999999
+fi
+EOF_PS
+  chmod +x "$shim_dir/ps"
+}
+
+# 2. Deterministic low-slope PASS across root + child worker:
+#    4 objs -> 102400 + 20480 = 122880 KiB (120 MiB)
+#   10 objs -> 102400 + 23552 = 125952 KiB (123 MiB) => 3 MiB / 6 = 0.5 MiB/module <= 5
+sync_pass="$tmp/sync-pass"
+mkdir -p "$sync_pass"
+make_ps_shim "$tmp/shim-pass" "$sync_pass" 20480 23552
+out_pass=$(
+  PATH="$tmp/shim-pass:$PATH" MOCK_SYNC_DIR="$sync_pass" \
+  sh "$target" "$mock_bin" 9 5
+) || fail "case 2 (low slope PASS) exited non-zero: $out_pass"
+last_pass=$(printf '%s\n' "$out_pass" | tail -n 1)
+assert_eq "case 2 PASS verdict" "$last_pass" "PASS — 10 objects, slope 0.5 MiB/module <= 5"
+
+# 3. Deterministic high-slope FAIL across root + child worker:
+#    4 objs -> 102400 + 20480 = 122880 KiB (120 MiB)
+#   10 objs -> 102400 + 112640 = 215040 KiB (210 MiB) => 90 MiB / 6 = 15.0 MiB/module > 5
+sync_fail="$tmp/sync-fail"
+mkdir -p "$sync_fail"
+make_ps_shim "$tmp/shim-fail" "$sync_fail" 20480 112640
+rc_fail=0
+out_fail=$(
+  PATH="$tmp/shim-fail:$PATH" MOCK_SYNC_DIR="$sync_fail" \
+  sh "$target" "$mock_bin" 9 5
+) || rc_fail=$?
+assert_eq "case 3 FAIL exit code" "$rc_fail" "1"
+last_fail=$(printf '%s\n' "$out_fail" | tail -n 1)
+assert_eq "case 3 FAIL verdict" "$last_fail" "FAIL — 10 objects, slope 15.0 MiB/module > 5"
+
+# 4. Removed --legacy-phased-debug refused with exit 2 (with or without env override).
+rec_legacy="$tmp/rec-legacy.env"
+rc_leg1=0
+out_leg1=$(MOCK_RECORD_FILE="$rec_legacy" sh "$target" --legacy-phased-debug "$mock_bin" 6 5) || rc_leg1=$?
+assert_eq "case 4a legacy flag exit" "$rc_leg1" "2"
+case "$out_leg1" in *"ERROR — nothing was checked (--legacy-phased-debug was removed"* ) ;; *) fail "case 4a unexpected output: $out_leg1" ;; esac
+[ ! -e "$rec_legacy" ] || fail "case 4a invoked compiler despite --legacy-phased-debug"
+
+rc_leg2=0
+out_leg2=$(SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 MOCK_RECORD_FILE="$rec_legacy" sh "$target" --legacy-phased-debug "$mock_bin" 6 5) || rc_leg2=$?
+assert_eq "case 4b legacy flag with env exit" "$rc_leg2" "2"
+case "$out_leg2" in *"ERROR — nothing was checked (--legacy-phased-debug was removed"* ) ;; *) fail "case 4b unexpected output: $out_leg2" ;; esac
+[ ! -e "$rec_legacy" ] || fail "case 4b invoked compiler despite --legacy-phased-debug"
+
+# 5. Non-zero compiler exit reports ERROR (exit 2).
+rc_err=0
+out_err=$(MOCK_EXIT_CODE=1 sh "$target" "$mock_bin" 6 5) || rc_err=$?
+assert_eq "case 5 compiler failure exit" "$rc_err" "2"
+last_err=$(printf '%s\n' "$out_err" | tail -n 1)
+assert_eq "case 5 compiler failure verdict" "$last_err" "ERROR — nothing was checked (native-build exit 1)"
+
+echo "PASS — cranelift-codegen-scope-rss-script-test (real ps, SCV root/env, PASS/FAIL slope, legacy refusal, error propagation)"

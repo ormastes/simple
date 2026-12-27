@@ -164,8 +164,8 @@ impl<'a> MirLowerer<'a> {
             let mut left_reg = self.lower_expr(left)?;
             let mut right_reg = self.lower_expr(right)?;
 
-            if matches!(op, BinOp::Eq | BinOp::NotEq) && left.ty == right.ty {
-                if let Some(result) = self.lower_struct_field_equality(op, left, left_reg, right_reg)? {
+            if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                if let Some(result) = self.lower_struct_field_equality(op, left.ty, right.ty, left_reg, right_reg)? {
                     return Ok(result);
                 }
             }
@@ -1633,22 +1633,426 @@ impl<'a> MirLowerer<'a> {
 }
 
 impl<'a> MirLowerer<'a> {
-    /// Structural `==` / `!=` for two operands of the same flat struct/class
-    /// type whose fields are all scalar or text.
+    fn has_binary_dunder_method(&self, fn_name: &str) -> bool {
+        if let Some(func) = self.hir_functions_by_name.get(fn_name) {
+            return func.params.first().is_some_and(|p| p.name == "self") && func.params.len() == 2;
+        }
+        (self.available_functions.contains(fn_name) || self.function_param_types.contains_key(fn_name))
+            && self.function_param_types.get(fn_name).map_or(true, |p| p.len() == 1)
+    }
+
+    fn optional_inner_type(&self, ty: TypeId) -> Option<TypeId> {
+        let tr = self.type_registry?;
+        if let Some(inner) = tr.optional_inner(ty) {
+            return Some(inner);
+        }
+        match tr.get(ty) {
+            Some(HirType::Enum {
+                name,
+                type_bindings,
+                variants,
+                ..
+            }) if name == "Option" => type_bindings.get("T").copied().or_else(|| {
+                variants
+                    .iter()
+                    .find(|(variant, _)| variant == "Some")
+                    .and_then(|(_, fields)| fields.as_deref()?.first().copied())
+            }),
+            _ => None,
+        }
+    }
+
+    fn user_eq_dunder_for_struct(&self, ty: TypeId, op: BinOp) -> Option<(String, bool)> {
+        let registry = self.type_registry?;
+        let HirType::Struct { name, .. } = registry.get(ty)? else {
+            return None;
+        };
+        let ne_fn = format!("{name}.__ne__");
+        if op == BinOp::NotEq && self.has_binary_dunder_method(&ne_fn) {
+            return Some((ne_fn, false));
+        }
+        let eq_fn = format!("{name}.__eq__");
+        if self.has_binary_dunder_method(&eq_fn) {
+            return Some((eq_fn, op == BinOp::NotEq));
+        }
+        None
+    }
+
+    pub(super) fn has_user_eq_method(&self, ty: TypeId) -> bool {
+        let inner = self.optional_inner_type(ty).unwrap_or(ty);
+        self.user_eq_dunder_for_struct(inner, BinOp::Eq).is_some()
+    }
+
+    fn emit_user_eq_call(
+        &mut self,
+        fn_name: &str,
+        negate: bool,
+        left_reg: VReg,
+        right_reg: VReg,
+    ) -> MirLowerResult<VReg> {
+        let raw_res = self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: crate::mir::CallTarget::from_name(fn_name),
+                args: vec![left_reg, right_reg],
+            });
+            dest
+        })?;
+        // Normalize `__eq__`/`__ne__` return value to a raw 0/1 bool.
+        // A method without an explicit `-> bool` annotation (or returning
+        // `any`) returns a tagged `RuntimeValue` where `FALSE` is `19`
+        // (non-zero!) and `NIL` is `3`.
+        let eq_res = if let Some(return_ty) = self.hir_functions_by_name.get(fn_name).map(|f| f.return_type) {
+            self.unbox_scalar_for_raw_slot(TypeId::BOOL, return_ty, raw_res)?
+        } else {
+            self.with_func(|func, current_block| {
+                let c_zero = func.new_vreg();
+                let c_false = func.new_vreg();
+                let c_nil = func.new_vreg();
+                let ne_zero = func.new_vreg();
+                let ne_false = func.new_vreg();
+                let ne_nil = func.new_vreg();
+                let t1 = func.new_vreg();
+                let normalized = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt { dest: c_zero, value: 0 });
+                block.instructions.push(MirInst::ConstInt { dest: c_false, value: 19 });
+                block.instructions.push(MirInst::ConstInt { dest: c_nil, value: 3 });
+                block.instructions.push(MirInst::BinOp {
+                    dest: ne_zero,
+                    op: BinOp::NotEq,
+                    left: raw_res,
+                    right: c_zero,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: ne_false,
+                    op: BinOp::NotEq,
+                    left: raw_res,
+                    right: c_false,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: ne_nil,
+                    op: BinOp::NotEq,
+                    left: raw_res,
+                    right: c_nil,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: t1,
+                    op: BinOp::BitAnd,
+                    left: ne_zero,
+                    right: ne_false,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: normalized,
+                    op: BinOp::BitAnd,
+                    left: t1,
+                    right: ne_nil,
+                });
+                normalized
+            })?
+        };
+        if !negate {
+            return Ok(eq_res);
+        }
+        let zero = self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block)
+                .unwrap()
+                .instructions
+                .push(MirInst::ConstInt { dest, value: 0 });
+            dest
+        })?;
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::BinOp {
+                dest,
+                op: BinOp::Eq,
+                left: eq_res,
+                right: zero,
+            });
+            dest
+        })
+    }
+
+    fn lower_optional_user_eq(
+        &mut self,
+        op: BinOp,
+        left_is_opt: bool,
+        right_is_opt: bool,
+        fn_name: &str,
+        negate: bool,
+        left_reg: VReg,
+        right_reg: VReg,
+    ) -> MirLowerResult<VReg> {
+        let (result_local, left_local, right_local) = self.with_func(|func, _| {
+            let base = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("__opt_eq_res_{}", base),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            func.locals.push(MirLocal {
+                name: format!("__opt_eq_lhs_{}", base + 1),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            func.locals.push(MirLocal {
+                name: format!("__opt_eq_rhs_{}", base + 2),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            (base, base + 1, base + 2)
+        })?;
+
+        let left_none = if left_is_opt {
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::CallTarget::from_name("rt_is_none"),
+                    args: vec![left_reg],
+                });
+                dest
+            })?
+        } else {
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block)
+                    .unwrap()
+                    .instructions
+                    .push(MirInst::ConstInt { dest, value: 0 });
+                dest
+            })?
+        };
+        let right_none = if right_is_opt {
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::CallTarget::from_name("rt_is_none"),
+                    args: vec![right_reg],
+                });
+                dest
+            })?
+        } else {
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block)
+                    .unwrap()
+                    .instructions
+                    .push(MirInst::ConstInt { dest, value: 0 });
+                dest
+            })?
+        };
+
+        let (both_some_block, merge_block) = self.with_func(|func, current_block| {
+            let either_none = func.new_vreg();
+            let both_none = func.new_vreg();
+            let res_addr = func.new_vreg();
+            let lhs_addr = func.new_vreg();
+            let rhs_addr = func.new_vreg();
+            let both_some_block = func.new_block();
+            let merge_block = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::BinOp {
+                dest: either_none,
+                op: BinOp::BitOr,
+                left: left_none,
+                right: right_none,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: both_none,
+                op: BinOp::Eq,
+                left: left_none,
+                right: right_none,
+            });
+            let default_res = if op == BinOp::NotEq {
+                let one = func.new_vreg();
+                let flipped = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+                block.instructions.push(MirInst::BinOp {
+                    dest: flipped,
+                    op: BinOp::BitXor,
+                    left: both_none,
+                    right: one,
+                });
+                flipped
+            } else {
+                both_none
+            };
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: res_addr,
+                local_index: result_local,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: res_addr,
+                value: default_res,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: lhs_addr,
+                local_index: left_local,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: lhs_addr,
+                value: left_reg,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: rhs_addr,
+                local_index: right_local,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: rhs_addr,
+                value: right_reg,
+                ty: TypeId::I64,
+            });
+            block.terminator = Terminator::Branch {
+                cond: either_none,
+                then_block: merge_block,
+                else_block: both_some_block,
+            };
+            (both_some_block, merge_block)
+        })?;
+
+        self.set_current_block(both_some_block)?;
+        let (l_val, r_val) = self.with_func(|func, current_block| {
+            let lhs_addr = func.new_vreg();
+            let rhs_addr = func.new_vreg();
+            let l_loaded = func.new_vreg();
+            let r_loaded = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: lhs_addr,
+                local_index: left_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: l_loaded,
+                addr: lhs_addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: rhs_addr,
+                local_index: right_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: r_loaded,
+                addr: rhs_addr,
+                ty: TypeId::I64,
+            });
+            (l_loaded, r_loaded)
+        })?;
+        let l_unwrapped = if left_is_opt {
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::CallTarget::from_name("rt_unwrap_or_self"),
+                    args: vec![l_val],
+                });
+                dest
+            })?
+        } else {
+            l_val
+        };
+        let r_unwrapped = if right_is_opt {
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::CallTarget::from_name("rt_unwrap_or_self"),
+                    args: vec![r_val],
+                });
+                dest
+            })?
+        } else {
+            r_val
+        };
+        let user_res = self.emit_user_eq_call(fn_name, negate, l_unwrapped, r_unwrapped)?;
+        self.with_func(|func, current_block| {
+            let res_addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: res_addr,
+                local_index: result_local,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: res_addr,
+                value: user_res,
+                ty: TypeId::I64,
+            });
+        })?;
+        self.finalize_block_jump(merge_block)?;
+
+        self.set_current_block(merge_block)?;
+        self.with_func(|func, current_block| {
+            let res_addr = func.new_vreg();
+            let result = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: res_addr,
+                local_index: result_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: result,
+                addr: res_addr,
+                ty: TypeId::I64,
+            });
+            result
+        })
+    }
+
+    /// Structural `==` / `!=` for two operands of the same flat value struct
+    /// type whose fields are all scalar or text, plus user-defined `__eq__` /
+    /// `__ne__` dispatch (including Option-wrapped operands) on classes/structs.
     ///
-    /// A class value is a raw `rt_alloc` block with the heap tag in bit 0 and
-    /// no runtime type header, so the generic `rt_native_eq` fallback can only
-    /// compare the two pointers (always false for two distinct allocations).
-    /// The tree-walk interpreter compares fields; expand to the same
-    /// field-wise comparison here so both engines agree.
+    /// Decision 38: reference `class` instances without custom `__eq__` compare
+    /// by identity (pointer equality) rather than field-by-field.
     /// doc/08_tracking/bug/jit_class_equality_false_and_invalid_heap_print_2026-11-06.md
     pub(super) fn lower_struct_field_equality(
         &mut self,
         op: BinOp,
-        operand: &HirExpr,
+        left_ty: TypeId,
+        right_ty: TypeId,
         left_reg: VReg,
         right_reg: VReg,
     ) -> MirLowerResult<Option<VReg>> {
+        let left_opt = self.optional_inner_type(left_ty);
+        let right_opt = self.optional_inner_type(right_ty);
+        if left_opt.is_some() || right_opt.is_some() {
+            let l_inner = left_opt.unwrap_or(left_ty);
+            let r_inner = right_opt.unwrap_or(right_ty);
+            if l_inner == r_inner {
+                if let Some((fn_name, negate)) = self.user_eq_dunder_for_struct(l_inner, op) {
+                    let result = self.lower_optional_user_eq(
+                        op,
+                        left_opt.is_some(),
+                        right_opt.is_some(),
+                        &fn_name,
+                        negate,
+                        left_reg,
+                        right_reg,
+                    )?;
+                    return Ok(Some(result));
+                }
+            }
+            return Ok(None);
+        }
+        if left_ty != right_ty {
+            return Ok(None);
+        }
+        // Dispatch user-defined `__ne__` / `__eq__` on classes and structs
+        // before falling back to field-wise struct equality or class identity.
+        if let Some((fn_name, negate)) = self.user_eq_dunder_for_struct(left_ty, op) {
+            let result = self.emit_user_eq_call(&fn_name, negate, left_reg, right_reg)?;
+            return Ok(Some(result));
+        }
         let Some(registry) = self.type_registry else {
             return Ok(None);
         };
@@ -1657,10 +2061,17 @@ impl<'a> MirLowerer<'a> {
             fields,
             is_generic_template,
             ..
-        }) = registry.get(operand.ty)
+        }) = registry.get(left_ty)
         else {
             return Ok(None);
         };
+        let name = name.clone();
+        // Decision 38: only value `struct`s compare field-by-field; reference
+        // `class` instances compare by identity (pointer equality) unless they
+        // define their own `__eq__`.
+        if self.type_value_kinds.get(name.as_str()) != Some(&true) {
+            return Ok(None);
+        }
         let scalar = |t: TypeId| {
             matches!(
                 t,
@@ -1679,7 +2090,6 @@ impl<'a> MirLowerer<'a> {
         if *is_generic_template || fields.is_empty() || !fields.iter().all(|(_, t)| scalar(*t)) {
             return Ok(None);
         }
-        let name = name.clone();
         let field_types: Vec<TypeId> = fields.iter().map(|(_, t)| *t).collect();
         let mut acc = self.with_func(|func, current_block| {
             let dest = func.new_vreg();

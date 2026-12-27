@@ -20,7 +20,9 @@ use app.cli.shard_worker_reap_v1.{shard_worker_kill_stopped_v1, shard_worker_rea
     shard_pool_poll_quantum_v1, shard_pool_headroom_probe_due_v1, shard_child_wait_bounded_v1, shard_child_wait_bounded_rss_v1,
     SHARD_CHILD_RSS_CAP_CODE_V1, shard_child_wait_verdict_v1, shard_exit_code_sign_restored_v1,
     shard_cgroup_used_kib_from_v1, shard_cgroup_used_kib_v1, shard_pool_breach_confirmed_v1,
-    shard_proc_start_from_stat_v1, shard_worker_kill_tree_v1, shard_proc_children_v1}
+    shard_proc_start_from_stat_v1, shard_worker_kill_tree_v1, shard_proc_children_v1,
+    shard_ps_pid_rss_kib_from_v1, shard_ps_descendants_from_v1, shard_ps_subtree_rss_kib_from_v1,
+    shard_ps_direct_children_max_rss_kib_from_v1, shard_ps_pool_rss_probe_v1, shard_proc_subtree_rss_kib_v1}
 use app.io.process_ops.{process_spawn_async, process_wait, process_kill, process_is_running}
 use std.io_runtime.{time_now_monotonic_ms, thread_sleep}
 use std.nogc_sync_mut.io.file_ops.{file_read}
@@ -334,3 +336,32 @@ describe "native-build pools probe children without blocking and pause once per 
         # 200 ms deadline + at most one adaptive pause (25 ms) + reap overhead;
         # 8 x 16 ms per round on top of that was the old shape.
         expect(elapsed < 1500).to_equal(true)
+
+describe "macOS/BSD ps snapshot subtree RSS sampling and enforced cap":
+    it "parses pid, descendants, subtree RSS, and max direct-child RSS from a single ps snapshot":
+        val snap = "  100    1   50000\n  200  100  200000\n  201  200  150000\n  202  201   50000\n  300  100  120000\n  999    1  800000\n"
+        expect(shard_ps_pid_rss_kib_from_v1(snap, 100)).to_equal(50000)
+        expect(shard_ps_pid_rss_kib_from_v1(snap, 777)).to_equal(0)
+        expect(shard_ps_descendants_from_v1(snap, 200)).to_equal([201, 202])
+        expect(shard_ps_subtree_rss_kib_from_v1(snap, 200)).to_equal(400000)
+        expect(shard_ps_subtree_rss_kib_from_v1(snap, 100)).to_equal(570000)
+        expect(shard_ps_direct_children_max_rss_kib_from_v1(snap, 100)).to_equal(400000)
+        val probe = shard_ps_pool_rss_probe_v1(snap, 100, [200, 300])
+        expect(probe.children_peak_kib).to_equal(400000)
+        expect(probe.total_tree_rss_kib).to_equal(570000)
+        expect(probe.heaviest_slot_pid).to_equal(200)
+        expect(probe.heaviest_slot_kib).to_equal(400000)
+        expect(shard_worker_kill_tree_v1(0)).to_equal(false)
+        expect(shard_worker_kill_tree_v1(1)).to_equal(false)
+
+    it "samples live subtree RSS and enforces RSS cap on macOS":
+        if host_os() == "macos":
+            val pid = process_spawn_async("sh", ["-c", "exec sleep 30"])
+            expect(pid).to_be_greater_than(0)
+            expect(shard_proc_subtree_rss_kib_v1(pid)).to_be_greater_than(0)
+            val started = time_now_monotonic_ms()
+            val code = shard_child_wait_bounded_rss_v1("spec-macos", pid, 15000, 10)
+            val elapsed = time_now_monotonic_ms() - started
+            expect(code).to_equal(SHARD_CHILD_RSS_CAP_CODE_V1)
+            expect(process_is_running(pid)).to_equal(false)
+            expect(elapsed < 10000).to_equal(true)

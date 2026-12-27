@@ -19,7 +19,13 @@
 #   21 (IpcRecv)       — receive IPC messages
 #   23 (IpcSend)       — send IPC reply
 
-use os.services.launcher.program_provider.{program_provider_runs}
+use os.services.launcher.program_provider.{
+    program_provider_runs,
+    program_provider_kill,
+    program_provider_has_programs,
+    program_provider_turn,
+    program_provider_last_status
+}
 use os.services.launcher.launcher_registry.{
     LAUNCHER_REGISTER, LAUNCHER_LAUNCH, LAUNCHER_LIST, LAUNCHER_SHORTCUT,
     SYS_IPC_SEND, SYS_IPC_RECV, SYS_IPC_CREATE_PORT, SYS_IPC_CONNECT, SIGTERM,
@@ -553,7 +559,8 @@ fn launcher_terminate(pid: u64) -> bool:
         app_launch_state[app_idx.to_u64()] = "terminating"
 
     if launcher_process_can_signal(pid):
-        val result = posix_kill(pid, SIGTERM)
+        val provided_kill = program_provider_kill(pid, SIGTERM)
+        val result = if provided_kill != -38: provided_kill else: posix_kill(pid, SIGTERM)
         if result != 0:
             log_raw_println("[launcher] posix_kill SIGTERM failed for PID {pid}: {result} (state kept as terminating)")
         else:
@@ -586,17 +593,20 @@ pub fn launcher_note_task_probe(pid: u64, alive: bool, exit_code: i32):
 fn launcher_poll_processes():
     """Sample every live tracked process and reap anything no longer running.
 
-    Uses `get_task_info` to resolve the current kernel state for each
-    tracked PID. Missing tasks and tasks reporting the Zombie state are
-    marked exited through `launcher_note_task_probe`. Real crash vs.
-    graceful-exit classification is deferred to
-    `launcher_mark_exited_with_code`, which inspects the previously
-    recorded state machine.
-
-    Must be called from a context that can issue syscalls (e.g. the
-    shell event loop). Unit tests should drive
-    `launcher_note_task_probe` directly instead.
+    First steps any host/provider-managed processes via `program_provider_turn()`
+    so Host WM child processes advance and reap without issuing raw kernel
+    syscalls. Remaining baremetal/kernel PIDs use `get_task_info`.
     """
+    var max_turns: i64 = 0
+    while program_provider_has_programs() and max_turns < 64:
+        val ended_pid = program_provider_turn()
+        max_turns = max_turns + 1
+        if ended_pid > 0u64:
+            val exit_st = program_provider_last_status().to_i32()
+            launcher_note_task_probe(ended_pid, false, exit_st)
+        else:
+            break
+
     var snapshot: [u64] = []
     var i: u64 = 0
     while i < MAX_PROCESSES:

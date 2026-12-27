@@ -1,0 +1,109 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+Prevention spec for `native_record_element_binding_shares_2026-12-23`.
+
+Verifies:
+1. `[S3]` Read-only `val b = ws[0]` and read-only `for x in ws: acc = acc + x.a`
+   emit zero `Aggregate(Struct)` copies in MIR (preserving O(1) read-only borrows).
+2. Reference-type `class` elements (`var c = cs[0]; c.a = 9`) keep reference
+   semantics (`cs[0].a == 9`) while `struct` elements (`var s = ss[0]; s.a = 9`)
+   isolate value mutations (`ss[0].a == 1`).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+val READONLY_BORROW_MIR_SOURCE = """
+struct Item:
+    a: i64
+    b: i64
+
+fn readonly_index_val(xs: [Item]) -> i64:
+    val v = xs[0]
+    v.a + v.b
+
+fn readonly_for_loop(xs: [Item]) -> i64:
+    var sum = 0
+    for x in xs:
+        sum = sum + x.a + x.b
+    sum
+
+fn mutable_index_var(xs: [Item]) -> i64:
+    var v = xs[0]
+    v.a = 99
+    v.a
+
+fn main() -> i64:
+    val xs = [Item(a: 1, b: 2)]
+    readonly_index_val(xs) + readonly_for_loop(xs) + mutable_index_var(xs)
+"""
+
+val CLASS_VS_STRUCT_ELEMENT_PROGRAM = """
+class CNode:
+    a: i64
+
+struct SNode:
+    a: i64
+
+fn main() -> i64:
+    val cs = [CNode(a: 1)]
+    var c = cs[0]
+    c.a = 42
+
+    val ss = [SNode(a: 1)]
+    var s = ss[0]
+    s.a = 42
+
+    print "{cs[0].a} {c.a} {ss[0].a} {s.a}"
+    0
+"""
+
+fn count_struct_aggs_in_fn(source: text, fn_name: text) -> i64:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var ml = MirLowering.new(hir.symbols)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    val mir = ml.lower_module(hir)
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var c = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, AggregateKind.Struct(_), _):
+                            c = c + 1
+                        case _: ()
+            return c
+    -1
+
+describe "record element binding read-only elision and class reference preservation":
+    it "emits zero struct copies on read-only val element bindings and read-only for loops ([S3])":
+        expect(count_struct_aggs_in_fn(READONLY_BORROW_MIR_SOURCE, "readonly_index_val")).to_equal(0)
+        expect(count_struct_aggs_in_fn(READONLY_BORROW_MIR_SOURCE, "readonly_for_loop")).to_equal(0)
+        expect(count_struct_aggs_in_fn(READONLY_BORROW_MIR_SOURCE, "mutable_index_var")).to_equal(1)
+
+    if host_os() == "linux":
+        it "preserves reference semantics for class elements while isolating struct elements":
+            val out = native_program_output(CLASS_VS_STRUCT_ELEMENT_PROGRAM, "m6_class_vs_struct_elem_prev")
+            expect(out).to_equal("42 42 1 42\n")

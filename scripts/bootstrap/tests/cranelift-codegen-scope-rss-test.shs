@@ -10,22 +10,15 @@
 # Stage 2 candidate), so RSS climbs linearly. With the default per-module scope
 # the slope is near zero.
 #
-# The legacy in-process serial route (SIMPLE_FILE_WORKERS=0
-# SIMPLE_NATIVE_STAGED_CODEGEN_BATCH=0) is disabled by default and requires
-# explicit opt-in via --legacy-phased-debug with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
-#
 # Run it under a memory cap, one at a time:
 #   systemd-run --user --scope -p MemoryMax=40G \
 #     sh scripts/bootstrap/tests/cranelift-codegen-scope-rss-test.shs <compiler> [N] [max_mib_per_module]
-#   SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 \
-#     sh scripts/bootstrap/tests/cranelift-codegen-scope-rss-test.shs --legacy-phased-debug <compiler> [N] [max_mib_per_module]
 #
 # Verdict (last line of stdout):
 #   PASS  — <n> objects, slope <s> MiB/module <= <max>        exit 0
 #   FAIL  — <n> objects, slope <s> MiB/module > <max>         exit 1
 #   ERROR — nothing was checked (<reason>)                    exit 2
 set -u
-legacy_phased_debug=0
 compiler=""
 modules=""
 max_slope=""
@@ -33,7 +26,8 @@ pos=0
 for arg in "$@"; do
   case "$arg" in
     --legacy-phased-debug)
-      legacy_phased_debug=1 ;;
+      echo "ERROR — nothing was checked (--legacy-phased-debug was removed; use the canonical file -> obj route)"
+      exit 2 ;;
     --*)
       echo "ERROR — nothing was checked (unknown option: '$arg')"
       exit 2 ;;
@@ -52,21 +46,47 @@ done
 modules=${modules:-40}
 max_slope=${max_slope:-5}
 functions=40
-repo=$(cd "$(dirname "$0")/../../.." && pwd)
-if [ "$legacy_phased_debug" = 1 ] && [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
-  echo "ERROR — nothing was checked (--legacy-phased-debug requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)"
+case "$modules" in
+  ''|*[!0-9]*)
+    echo "ERROR — nothing was checked (modules must be a positive integer: '$modules')"
+    exit 2 ;;
+esac
+if [ "$modules" -lt 1 ]; then
+  echo "ERROR — nothing was checked (modules must be a positive integer: '$modules')"
   exit 2
 fi
+if ! awk -v v="$max_slope" 'BEGIN { if (v !~ /^([0-9]+(\.[0-9]+)?|\.[0-9]+)$/) exit 1 }'; then
+  echo "ERROR — nothing was checked (max_mib_per_module must be a non-negative number: '$max_slope')"
+  exit 2
+fi
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P) || {
+  echo "ERROR — nothing was checked (cannot resolve repository root)"
+  exit 2
+}
 if [ -z "$compiler" ] || [ ! -x "$compiler" ]; then
   echo "ERROR — nothing was checked (compiler not executable: '$compiler')"
   exit 2
 fi
+case "$compiler" in
+  /*) ;;
+  *)
+    cdir=$(CDPATH= cd -- "$(dirname -- "$compiler")" && pwd -P) || {
+      echo "ERROR — nothing was checked (cannot resolve compiler path: '$compiler')"
+      exit 2
+    }
+    compiler="$cdir/$(basename -- "$compiler")" ;;
+esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/cl-scope-rss.XXXXXX") || {
   echo "ERROR — nothing was checked (no temp dir)"
   exit 2
 }
+work=$(CDPATH= cd -- "$work" && pwd -P) || {
+  rm -rf "$work"
+  echo "ERROR — nothing was checked (cannot resolve temp dir)"
+  exit 2
+}
 trap 'rm -rf "$work"' EXIT
-trap 'kill "${pid:-}" 2>/dev/null; exit 2' INT TERM
+trap '[ -n "${pid:-}" ] && kill "$pid" 2>/dev/null; exit 2' INT TERM
 proj=$work/proj
 mkdir -p "$proj/src" "$work/home" "$work/tmp" "$work/cache"
 i=1
@@ -108,12 +128,22 @@ done
   echo "main()"
 } >>"$proj/src/main.spl"
 
+if ! (
+  cd "$proj" &&
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT &&
+  HOME="$work/home" GIT_CONFIG_NOSYSTEM=1 \
+    git -c init.defaultBranch=main -c core.autocrlf=false init -q &&
+  HOME="$work/home" GIT_CONFIG_NOSYSTEM=1 git add src &&
+  HOME="$work/home" GIT_CONFIG_NOSYSTEM=1 \
+    git -c user.name=cl-scope-rss -c user.email=cl-scope-rss@local \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm init
+) >/dev/null 2>&1; then
+  echo "ERROR — nothing was checked (failed to initialize temp git repo)"
+  exit 2
+fi
+
 sample_rss_kib() {
   root_pid=$1
-  if [ "$legacy_phased_debug" = 1 ]; then
-    awk '/^VmRSS:/ {print $2}' "/proc/$root_pid/status" 2>/dev/null
-    return
-  fi
   ps -eo pid=,ppid=,rss= 2>/dev/null | awk -v root="$root_pid" '
     function add_tree(p,    n, i, kids) {
       if (seen[p]) return
@@ -121,12 +151,20 @@ sample_rss_kib() {
       total += rss[p]
       if (p in children) {
         n = split(children[p], kids, " ")
-        for (i = 1; i <= n; i++) add_tree(kids[i])
+        for (i = 1; i <= n; i++) {
+          if (kids[i] != "" && (kids[i] in rss)) add_tree(kids[i])
+        }
       }
     }
-    { rss[$1] = $3 + 0; children[$2] = children[$2] " " $1 }
+    NF >= 3 {
+      p = $1 + 0
+      pp = $2 + 0
+      rss[p] = $3 + 0
+      children[pp] = (pp in children ? children[pp] " " p : p)
+    }
     END {
-      if (root in rss) add_tree(root)
+      r = root + 0
+      if (r in rss) add_tree(r)
       if (total > 0) print total
     }
   '
@@ -134,25 +172,21 @@ sample_rss_kib() {
 
 (
   cd "$proj" || exit 125
-  if [ "$legacy_phased_debug" = 1 ]; then
-    HOME=$work/home TMPDIR=$work/tmp LC_ALL=C SIMPLE_NO_DEPRECATED_WARNINGS=1 \
-      SIMPLE_FILE_WORKERS=0 SIMPLE_NATIVE_STAGED_CODEGEN_BATCH=0 \
-      SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_PROJECT_ROOT="$repo" \
-      exec "$compiler" native-build src/main.spl --backend=cranelift \
-      --runtime-bundle core-c-bootstrap --low-memory \
-      --cache-dir "$work/cache" --threads 1 -o "$work/a.out" >"$work/log" 2>&1
-  else
-    HOME=$work/home TMPDIR=$work/tmp LC_ALL=C SIMPLE_NO_DEPRECATED_WARNINGS=1 \
-      SIMPLE_FILE_WORKERS=1 SIMPLE_PROJECT_ROOT="$repo" \
-      exec "$compiler" native-build src/main.spl --backend=cranelift \
-      --runtime-bundle core-c-bootstrap --low-memory \
-      --cache-dir "$work/cache" --threads 1 -o "$work/a.out" >"$work/log" 2>&1
-  fi
+  unset SIMPLE_SCV_SNAPSHOT_ROOT SIMPLE_SCV_REVISION_ID SIMPLE_SCV_COMMIT_ID \
+    SIMPLE_SCV_TREE_ID SIMPLE_SCV_INVENTORY_DIGEST SIMPLE_SCV_SOURCE_INVENTORY_DIGEST \
+    SIMPLE_SCV_INVENTORY_GENERATION SIMPLE_SCV_SOURCE_DRIFTED \
+    SIMPLE_ALLOW_PHASED_DEBUG_BUILD
+  HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C SIMPLE_NO_DEPRECATED_WARNINGS=1 \
+    SIMPLE_FILE_WORKERS=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 \
+    SIMPLE_PROJECT_ROOT="$proj" SIMPLE_LIB="$repo/src" SIMPLE_ASSET_ROOT="$repo" \
+    exec "$compiler" native-build src/main.spl --backend=cranelift \
+    --runtime-bundle core-c-bootstrap --low-memory \
+    --cache-dir "$work/cache" --threads 1 -o "$work/a.out" >"$work/log" 2>&1
 ) &
 pid=$!
 : >"$work/rss"
 while kill -0 "$pid" 2>/dev/null; do
-  objs=$(find "$work/cache" -name 'aot-*.o' 2>/dev/null | wc -l)
+  objs=$(find "$work/cache" -name 'aot-*.o' 2>/dev/null | wc -l | tr -d '[:space:]')
   kib=$(sample_rss_kib "$pid")
   [ -n "$kib" ] && printf '%s %s\n' "$objs" "$kib" >>"$work/rss"
   sleep 1
@@ -164,22 +198,21 @@ if [ "$rc" -ne 0 ]; then
   echo "ERROR — nothing was checked (native-build exit $rc)"
   exit 2
 fi
-# In legacy in-process debug mode only the top-level process is sampled, so
-# codegen must have run serially in it.
-if [ "$legacy_phased_debug" = 1 ] && ! grep -q 'concurrency=1 (serial lane in this process' "$work/log"; then
-  echo "ERROR — nothing was checked (codegen did not run serially in the sampled process)"
-  exit 2
-fi
 # Slope over the codegen pass: first sample with >= 3 objects to the first
 # sample that sees every object (later samples belong to the link step).
-total=$(find "$work/cache" -name 'aot-*.o' | wc -l)
+total=$(find "$work/cache" -name 'aot-*.o' | wc -l | tr -d '[:space:]')
 verdict=$(awk -v total="$total" -v max="$max_slope" '
-  $1 >= 3 && first == "" { first = $1; r0 = $2 }
-  $1 >= 3 && done == "" { last = $1; r1 = $2; if ($1 >= total) done = 1 }
+  BEGIN { t = total + 0; m = max + 0; have_first = 0; have_done = 0 }
+  {
+    n = $1 + 0
+    r = $2 + 0
+    if (n >= 3 && !have_first) { have_first = 1; first = n; r0 = r }
+    if (n >= 3 && !have_done) { last = n; r1 = r; if (n >= t) have_done = 1 }
+  }
   END {
-    if (first == "" || last <= first) { print "ERROR"; exit }
+    if (!have_first || last <= first) { print "ERROR"; exit }
     s = (r1 - r0) / 1024 / (last - first)
-    printf "%s %d %.1f %.0f %.0f\n", (s <= max ? "PASS" : "FAIL"), last - first, s, r0 / 1024, r1 / 1024
+    printf "%s %d %.1f %.0f %.0f\n", (s <= m ? "PASS" : "FAIL"), last - first, s, r0 / 1024, r1 / 1024
   }' "$work/rss")
 set -- $verdict
 case "${1:-ERROR}" in

@@ -7,13 +7,18 @@
 # Checks:
 #   1. Deleted-fork resurrection check:
 #      - Rejects simple_gui_hosted_wm.spl (retired in Wave C slice 1).
-#      - Rejects any new src/os/compositor/host_wm_*.spl or *_hosted_wm.spl file
-#        outside the Wave-C grandfathered list.
-#      - Under --strict-wave-c, rejects all 5 legacy host WM fork files.
+#      - Rejects host_wm_theme_bootstrap.spl and simpleos_wm_theme_bootstrap.spl
+#        (retired in Wave C slice 2).
+#      - Rejects any new src/os/compositor/host_wm_*.spl or *_hosted_wm.spl file.
+#      - Under --strict-wave-c, rejects remaining legacy host WM fork files.
 #   2. Zero direct OS / kernel / driver / toolkit / concrete-GPU leaks in
 #      unified WM core files and PR #21539 Layer 2 receipt owners.
 #   3. WmPlatformVariation declares <= 4 fields.
 #   4. src/os/desktop/wm_main.spl has <= 60 non-blank, non-comment code lines.
+#   5. src/app/liquid_showcase/wm_desktop_live.spl is a thin launcher (<= 80
+#      code lines, no mock WmState / GuiRenderer / rt_winit_ / fn _blend).
+#   6. Retained compatibility host_compositor_core.spl must not duplicate
+#      class HeadlessHostCompositorBackend: (owned by headless_host_backend.spl).
 #
 # Usage:
 #   sh scripts/audit/wm-single-codebase-guard.shs [--repo|--working|--staged|--strict-wave-c|--selftest] [--root DIR]
@@ -209,6 +214,48 @@ check_wm_main_lines() {
   ' "$_file"
 }
 
+check_wm_desktop_live() {
+  _file=$1
+  _rel=$2
+  awk -v rel="$_rel" '
+    BEGIN { in_doc = 0; count = 0; bad = 0 }
+    {
+      sub(/\r$/, "")
+      line = $0
+      t = line
+      gsub(/^[ \t]+|[ \t]+$/, "", t)
+      if (t == "" || substr(t, 1, 1) == "#") next
+      n = gsub(/"""/, "&", line)
+      if (in_doc) {
+        if (n % 2 == 1) in_doc = 0
+        next
+      }
+      if (n % 2 == 1) {
+        in_doc = 1
+        next
+      }
+      if (n > 0) {
+        tmp = t
+        gsub(/"""[^"]*"""/, "", tmp)
+        gsub(/^[ \t]+|[ \t]+$/, "", tmp)
+        if (tmp == "") next
+      }
+      if (line ~ /struct[ \t]+WmState|GuiRenderer|rt_winit_|fn[ \t]+_blend/) {
+        print rel ":" NR ": FORBIDDEN_MOCK_WM_CORE: " t
+        bad = 1
+      }
+      count++
+    }
+    END {
+      if (count > 80) {
+        print rel ": WM_DESKTOP_LIVE_TOO_LONG: " count " > 80 code lines"
+        bad = 1
+      }
+      exit bad
+    }
+  ' "$_file"
+}
+
 run_guard() {
   _root=$1
   _strict=$2
@@ -220,13 +267,20 @@ run_guard() {
     echo "src/os/compositor/simple_gui_hosted_wm.spl: FORBIDDEN_SEPARATE_WM_FILE (retired in Wave C slice 1)"
     _fail=1
   fi
+  for _retired_theme in \
+    src/os/compositor/host_wm_theme_bootstrap.spl \
+    src/os/compositor/simpleos_wm_theme_bootstrap.spl
+  do
+    if [ -e "$_root/$_retired_theme" ]; then
+      echo "$_retired_theme: FORBIDDEN_SEPARATE_WM_FILE (retired in Wave C slice 2)"
+      _fail=1
+    fi
+  done
 
   if [ "$_strict" -eq 1 ]; then
     for _legacy in \
       src/os/compositor/host_compositor_core.spl \
-      src/os/hosted/hosted_entry.spl \
-      src/os/compositor/host_wm_theme_bootstrap.spl \
-      src/os/compositor/simpleos_wm_theme_bootstrap.spl
+      src/os/hosted/hosted_entry.spl
     do
       if [ -e "$_root/$_legacy" ]; then
         echo "$_legacy: FORBIDDEN_SEPARATE_WM_FILE (strict Wave C)"
@@ -239,26 +293,19 @@ run_guard() {
     for _f in "$_root/src/os/compositor"/host_wm_*.spl "$_root/src/os/compositor"/*_hosted_wm.spl; do
       [ -e "$_f" ] || continue
       _base=$(basename -- "$_f")
-      case "$_base" in
-        host_wm_theme_bootstrap.spl)
-          if [ "$_strict" -eq 1 ]; then
-            echo "src/os/compositor/$_base: FORBIDDEN_SEPARATE_WM_FILE"
-            _fail=1
-          fi
-          ;;
-        *)
-          echo "src/os/compositor/$_base: FORBIDDEN_SEPARATE_WM_FILE (new separate host WM file)"
-          _fail=1
-          ;;
-      esac
+      echo "src/os/compositor/$_base: FORBIDDEN_SEPARATE_WM_FILE (new separate host WM file)"
+      _fail=1
     done
   fi
 
   # 2. Core leak scan
   for _rel in \
     src/os/compositor/compositor.spl \
+    src/os/compositor/headless_host_backend.spl \
     src/os/compositor/wm_platform_variation.spl \
     src/os/compositor/wm_theme_bootstrap.spl \
+    src/os/compositor/wm_display_transition.spl \
+    src/os/compositor/wm_external_content_slot.spl \
     src/os/desktop/shell.spl \
     src/os/desktop/_DesktopShell/shell_input_methods.spl \
     src/os/desktop/_DesktopShell/shell_runtime_methods.spl \
@@ -300,6 +347,19 @@ run_guard() {
   if ! check_wm_main_lines "$_root/src/os/desktop/wm_main.spl" "src/os/desktop/wm_main.spl"; then
     _fail=1
   fi
+  if [ -f "$_root/src/app/liquid_showcase/wm_desktop_live.spl" ]; then
+    if ! check_wm_desktop_live "$_root/src/app/liquid_showcase/wm_desktop_live.spl" "src/app/liquid_showcase/wm_desktop_live.spl"; then
+      _fail=1
+    fi
+  fi
+
+  # 6. No duplicated HeadlessHostCompositorBackend inside retained host_compositor_core.spl
+  if [ -f "$_root/src/os/compositor/host_compositor_core.spl" ]; then
+    if grep -q '^class[[:space:]]\{1,\}HeadlessHostCompositorBackend:' "$_root/src/os/compositor/host_compositor_core.spl"; then
+      echo "src/os/compositor/host_compositor_core.spl: DUPLICATE_HEADLESS_BACKEND (must re-export headless_host_backend.spl)"
+      _fail=1
+    fi
+  fi
 
   if [ "$_checked" -eq 0 ]; then
     echo "ERROR — 0 files scanned" >&2
@@ -315,10 +375,13 @@ run_guard() {
 
 make_valid_fixture() {
   _dir=$1
-  mkdir -p "$_dir/src/os/compositor" "$_dir/src/os/desktop/_DesktopShell" "$_dir/src/os/sosix" "$_dir/src/lib/nogc_async_mut/wm"
+  mkdir -p "$_dir/src/os/compositor" "$_dir/src/os/desktop/_DesktopShell" "$_dir/src/os/sosix" "$_dir/src/lib/nogc_async_mut/wm" "$_dir/src/app/liquid_showcase"
   printf 'use os.compositor.ps2_port_provider.{ps2_port_provider_read_byte}\n' > "$_dir/src/os/compositor/compositor.spl"
+  printf 'class HeadlessHostCompositorBackend:\n    w: i32\n' > "$_dir/src/os/compositor/headless_host_backend.spl"
   printf 'pub struct WmPlatformVariation:\n    outer_frame: WmOuterFrameMode\n    initial_2d_backend_hint: text\n    initial_theme_id: text\n    initial_scale_milli: WmScaleMilli\n' > "$_dir/src/os/compositor/wm_platform_variation.spl"
   printf 'pub fn wm_theme_default_id() -> text:\n    "liquid_light"\n' > "$_dir/src/os/compositor/wm_theme_bootstrap.spl"
+  printf 'use os.compositor.wm_platform_variation.{WmScaleMilli}\n' > "$_dir/src/os/compositor/wm_display_transition.spl"
+  printf 'use os.compositor.wm_display_transition.{WmPxExtent}\n' > "$_dir/src/os/compositor/wm_external_content_slot.spl"
   printf 'use os.desktop.shell_sosix_provider.{wm_shell_log_info}\n' > "$_dir/src/os/desktop/shell.spl"
   printf 'use os.desktop.shell.*\n' > "$_dir/src/os/desktop/_DesktopShell/shell_input_methods.spl"
   printf 'use os.desktop.shell.*\n' > "$_dir/src/os/desktop/_DesktopShell/shell_runtime_methods.spl"
@@ -329,6 +392,7 @@ make_valid_fixture() {
   printf 'use nogc_async_mut.wm.host.{WmHost2d}\n' > "$_dir/src/lib/nogc_async_mut/wm/sosix_wm_session.spl"
   printf 'use std.gc_async_mut.gpu.engine2d.web_facade.{VulkanFrameReceipt}\n' > "$_dir/src/os/compositor/compositor_engine2d.spl"
   printf 'use std.gc_async_mut.gpu.engine2d.web_facade.{VulkanFrameReceipt}\n' > "$_dir/src/os/compositor/compositor_gpu_surface_owner.spl"
+  printf 'use os.desktop.wm_main.{wm_unified_boot}\n' > "$_dir/src/app/liquid_showcase/wm_desktop_live.spl"
 }
 
 run_selftest() {
@@ -395,7 +459,42 @@ run_selftest() {
   _rc=0; run_guard "$_f9" 0 >/dev/null 2>&1 || _rc=$?
   [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: sosix share leak expected 1, got $_rc"; return 1; }
 
-  echo "PASS — selftest (9/9 fixtures)"
+  # 10. Resurrected host_wm_theme_bootstrap.spl -> FAIL (1)
+  _f10="$_tmp/host_theme_fork"
+  make_valid_fixture "$_f10"
+  printf '# resurrected\n' > "$_f10/src/os/compositor/host_wm_theme_bootstrap.spl"
+  _rc=0; run_guard "$_f10" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: resurrected host theme fork expected 1, got $_rc"; return 1; }
+
+  # 11. Resurrected simpleos_wm_theme_bootstrap.spl -> FAIL (1)
+  _f11="$_tmp/simpleos_theme_fork"
+  make_valid_fixture "$_f11"
+  printf '# resurrected\n' > "$_f11/src/os/compositor/simpleos_wm_theme_bootstrap.spl"
+  _rc=0; run_guard "$_f11" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: resurrected simpleos theme fork expected 1, got $_rc"; return 1; }
+
+  # 12. wm_desktop_live.spl > 80 code lines -> FAIL (1)
+  _f12="$_tmp/long_live"
+  make_valid_fixture "$_f12"
+  awk 'BEGIN { for (i = 1; i <= 85; i++) print "val x" i " = " i }' > "$_f12/src/app/liquid_showcase/wm_desktop_live.spl"
+  _rc=0; run_guard "$_f12" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: wm_desktop_live >80 lines expected 1, got $_rc"; return 1; }
+
+  # 13. wm_desktop_live.spl mock WmState core -> FAIL (1)
+  _f13="$_tmp/mock_live"
+  make_valid_fixture "$_f13"
+  printf 'struct WmState:\n    x: i64\n' > "$_f13/src/app/liquid_showcase/wm_desktop_live.spl"
+  _rc=0; run_guard "$_f13" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: mock WmState expected 1, got $_rc"; return 1; }
+
+  # 14. Duplicated HeadlessHostCompositorBackend in host_compositor_core.spl -> FAIL (1)
+  _f14="$_tmp/dup_headless"
+  make_valid_fixture "$_f14"
+  printf 'class HeadlessHostCompositorBackend:\n    w: i32\n' > "$_f14/src/os/compositor/host_compositor_core.spl"
+  _rc=0; run_guard "$_f14" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: duplicate headless backend expected 1, got $_rc"; return 1; }
+
+  echo "PASS — selftest (14/14 fixtures)"
   return 0
 }
 

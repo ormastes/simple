@@ -1435,7 +1435,7 @@ pub fn spl_transient_ptrmap_recorded_v1(value: i64) -> i64:
     if stored < 0 or (stored & RAW_PTRMAP_MARKER) == 0: return -1
     (stored >> 32) & 0x3fffffff
 
-fn raw_allocate(size: i64, stored: i64, extent: bool, type_id: i64) -> i64:
+fn raw_allocate_typed(size: i64, stored: i64, extent: bool, type_id: i64, layout: i64) -> i64:
     val state = transient_state_peek()
     val ptr = calloc(1, size)
     if ptr < 1: return 0
@@ -1451,10 +1451,13 @@ fn raw_allocate(size: i64, stored: i64, extent: bool, type_id: i64) -> i64:
         raw_release_owned(state, ptr, generation)
         return 0
     val persistent = transient_state_read(state, STATE_SCOPE_ACTIVE) < 1 or paused
-    if not raw_publish_fresh_metadata(ptr, stored, persistent, extent, type_id):
+    if not raw_publish_fresh_metadata(ptr, stored, persistent, extent, type_id, layout):
         raw_release_owned(state, ptr, generation)
         return 0
     ptr
+
+fn raw_allocate(size: i64, stored: i64, extent: bool, type_id: i64) -> i64:
+    raw_allocate_typed(size, stored, extent, type_id, 0)
 
 pub fn rt_alloc(size: i64) -> i64:
     if size < 0: return 0
@@ -1486,12 +1489,13 @@ fn raw_unregister_metadata(ptr: i64) -> bool:
 
 # Publish the complete set of records for a new allocation. The old block
 # in a resize is still owned by its caller until this transaction succeeds.
-fn raw_publish_fresh_metadata(ptr: i64, stored: i64, persistent: bool, extent: bool, type_id: i64) -> bool:
+fn raw_publish_fresh_metadata(ptr: i64, stored: i64, persistent: bool, extent: bool, type_id: i64, layout: i64) -> bool:
     if not persistent and not extent and type_id == 0: return true
     if not raw_metadata_enter(): return false
+    val block_bytes = raw_block_size(stored)
     val published = (not persistent or persistent_raw_register_locked(ptr, stored) > 0) and
-        (not extent or struct_table_register_locked(ptr, raw_block_size(stored)) > 0) and
-        (type_id == 0 or struct_type_register_locked(ptr, type_id) > 0)
+        (not extent or struct_table_register_locked(ptr, block_bytes) > 0) and
+        (type_id == 0 or struct_type_register_locked(ptr, type_id, block_bytes, layout) > 0)
     if not published: raw_unregister_metadata_locked(ptr)
     raw_metadata_leave()
     published
@@ -1572,7 +1576,7 @@ pub fn rt_realloc(ptr: i64, size: i64) -> i64:
         raw_release_owned(state, next, generation)
         transient_cancel_allocation(ptr, claim)
         return 0
-    if not raw_publish_fresh_metadata(next, size, owned == 0 or persistent, extent, 0):
+    if not raw_publish_fresh_metadata(next, size, owned == 0 or persistent, extent, 0, 0):
         raw_release_owned(state, next, generation)
         transient_cancel_allocation(ptr, claim)
         return 0
@@ -1605,32 +1609,87 @@ pub fn rt_struct_alloc(size: i64) -> i64:
 var struct_type_items: i64 = 0
 var struct_type_len: i64 = 0
 var struct_type_cap: i64 = 0
+var struct_nominal_layout_items: i64 = 0
+var struct_nominal_layout_len: i64 = 0
+var struct_nominal_layout_cap: i64 = 0
+var struct_value_ever_used: i64 = 0
 
-fn struct_type_find_locked(ptr: i64) -> i64:
+val RT_BASIC_NOMINAL_ID_MASK: i64 = 72057594037927935
+val RT_STRUCT_SIZE_HAS_LAYOUT_BIT: i64 = 4611686018427387904
+val RT_STRUCT_SIZE_BYTES_MASK: i64 = 1048575
+val RT_STRUCT_LAYOUT_MASK: i64 = 4398046511103
+
+fn struct_type_is_value_struct_flags(flags: i64) -> bool:
+    ((flags >> 56) & 15) == 1
+
+fn struct_nominal_layout_find_locked(nominal_id: i64) -> i64:
     var i = 0
-    while i < struct_type_len:
-        if spl_load_i64(struct_type_items, i * 16) == ptr:
+    while i < struct_nominal_layout_len:
+        if spl_load_i64(struct_nominal_layout_items, i * 16) == nominal_id:
             return i
         i = i + 1
     return -1
 
-fn struct_type_register_locked(ptr: i64, type_id: i64) -> i64:
+fn struct_nominal_layout_put_locked(nominal_id: i64, layout: i64):
+    if nominal_id == 0 or layout == 0:
+        return
+    val existing = struct_nominal_layout_find_locked(nominal_id)
+    if existing >= 0:
+        spl_store_i64(struct_nominal_layout_items, existing * 16 + 8, layout)
+        return
+    if struct_nominal_layout_len >= struct_nominal_layout_cap:
+        val next_cap = if struct_nominal_layout_cap < 1: 64 else: struct_nominal_layout_cap * 2
+        val next_items = realloc(struct_nominal_layout_items, next_cap * 16)
+        if next_items < 1:
+            return
+        struct_nominal_layout_items = next_items
+        struct_nominal_layout_cap = next_cap
+    spl_store_i64(struct_nominal_layout_items, struct_nominal_layout_len * 16, nominal_id)
+    spl_store_i64(struct_nominal_layout_items, struct_nominal_layout_len * 16 + 8, layout)
+    struct_nominal_layout_len = struct_nominal_layout_len + 1
+
+fn struct_type_find_locked(ptr: i64) -> i64:
+    var i = 0
+    while i < struct_type_len:
+        if spl_load_i64(struct_type_items, i * 32) == ptr:
+            return i
+        i = i + 1
+    return -1
+
+fn struct_type_register_locked(ptr: i64, type_id: i64, bytes: i64, supplied_layout: i64) -> i64:
     if ptr < 1 or type_id == 0:
         return 0
+    var layout = supplied_layout
+    val nominal_id = type_id & RT_BASIC_NOMINAL_ID_MASK
+    if struct_type_is_value_struct_flags(type_id) and nominal_id != 0:
+        if layout != 0:
+            struct_nominal_layout_put_locked(nominal_id, layout)
+        else:
+            val lrow = struct_nominal_layout_find_locked(nominal_id)
+            if lrow >= 0:
+                layout = spl_load_i64(struct_nominal_layout_items, lrow * 16 + 8)
     val existing = struct_type_find_locked(ptr)
     if existing >= 0:
-        spl_store_i64(struct_type_items, existing * 16 + 8, type_id)
+        spl_store_i64(struct_type_items, existing * 32 + 8, type_id)
+        spl_store_i64(struct_type_items, existing * 32 + 16, bytes)
+        spl_store_i64(struct_type_items, existing * 32 + 24, layout)
+        if struct_type_is_value_struct_flags(type_id) and bytes > 0:
+            struct_value_ever_used = 1
         return 1
     if struct_type_len >= struct_type_cap:
         val next_cap = if struct_type_cap < 1: 64 else: struct_type_cap * 2
-        val next_items = realloc(struct_type_items, next_cap * 16)
+        val next_items = realloc(struct_type_items, next_cap * 32)
         if next_items < 1:
             return 0
         struct_type_items = next_items
         struct_type_cap = next_cap
-    spl_store_i64(struct_type_items, struct_type_len * 16, ptr)
-    spl_store_i64(struct_type_items, struct_type_len * 16 + 8, type_id)
+    spl_store_i64(struct_type_items, struct_type_len * 32, ptr)
+    spl_store_i64(struct_type_items, struct_type_len * 32 + 8, type_id)
+    spl_store_i64(struct_type_items, struct_type_len * 32 + 16, bytes)
+    spl_store_i64(struct_type_items, struct_type_len * 32 + 24, layout)
     struct_type_len = struct_type_len + 1
+    if struct_type_is_value_struct_flags(type_id) and bytes > 0:
+        struct_value_ever_used = 1
     return 1
 
 fn struct_type_unregister_locked(ptr: i64):
@@ -1641,26 +1700,45 @@ fn struct_type_unregister_locked(ptr: i64):
         return
     val last = struct_type_len - 1
     if idx < last:
-        spl_store_i64(struct_type_items, idx * 16, spl_load_i64(struct_type_items, last * 16))
-        spl_store_i64(struct_type_items, idx * 16 + 8, spl_load_i64(struct_type_items, last * 16 + 8))
+        spl_store_i64(struct_type_items, idx * 32, spl_load_i64(struct_type_items, last * 32))
+        spl_store_i64(struct_type_items, idx * 32 + 8, spl_load_i64(struct_type_items, last * 32 + 8))
+        spl_store_i64(struct_type_items, idx * 32 + 16, spl_load_i64(struct_type_items, last * 32 + 16))
+        spl_store_i64(struct_type_items, idx * 32 + 24, spl_load_i64(struct_type_items, last * 32 + 24))
     struct_type_len = last
 
 pub fn rt_struct_alloc_typed(size: i64, type_id: i64) -> i64:
     if size <= 0: return 0
-    raw_allocate(size, size, false, type_id)
+    val has_layout = (size & RT_STRUCT_SIZE_HAS_LAYOUT_BIT) != 0
+    val actual_size = if has_layout: size & RT_STRUCT_SIZE_BYTES_MASK else: size
+    if actual_size <= 0: return 0
+    val layout = if has_layout: ((size >> 20) & RT_STRUCT_LAYOUT_MASK) | 1 else: 0
+    raw_allocate_typed(actual_size, actual_size, false, type_id, layout)
 
 # reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
 @allow(primitive_api)
 pub fn rt_struct_check_type(value: i64, expected_type_id: i64) -> i8:
-    if expected_type_id == 0: return 0
-    return if rt_struct_type_id(value) == expected_type_id: 1 else: 0
+    val expected_nominal = expected_type_id & RT_BASIC_NOMINAL_ID_MASK
+    if expected_nominal == 0: return 0
+    return if rt_struct_type_id(value) == expected_nominal: 1 else: 0
 
 pub fn rt_struct_type_id(value: i64) -> i64:
-    if (value & 7) != 1: return 0
+    val tag = value & 7
     val ptr = value & -8
-    if ptr < 4096 or not raw_metadata_enter(): return 0
+    if ptr < 4096: return 0
+    if tag == 5 or tag == 7:
+        if struct_value_ever_used == 0 or not raw_metadata_enter(): return 0
+        val row = struct_type_find_locked(ptr)
+        var out_val: i64 = 0
+        if row >= 0:
+            val flags = spl_load_i64(struct_type_items, row * 32 + 8)
+            val bytes = spl_load_i64(struct_type_items, row * 32 + 16)
+            if struct_type_is_value_struct_flags(flags) and bytes > 0:
+                out_val = if tag == 5: bytes else: spl_load_i64(struct_type_items, row * 32 + 24)
+        raw_metadata_leave()
+        return out_val
+    if tag != 1 or not raw_metadata_enter(): return 0
     val row = struct_type_find_locked(ptr)
-    val type_id = if row < 0: 0 else: spl_load_i64(struct_type_items, row * 16 + 8)
+    val type_id = if row < 0: 0 else: spl_load_i64(struct_type_items, row * 32 + 8) & RT_BASIC_NOMINAL_ID_MASK
     raw_metadata_leave()
     type_id
 

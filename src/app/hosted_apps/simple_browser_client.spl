@@ -1,5 +1,137 @@
+# Hosted Simple Browser Client — attaches to Host WM via remote_app_pump or
+# WindowClient, rendering real Simple Browser frames through Simple Web -> Simple 2D.
+
+use std.cli.cli_util.{get_cli_args}
+use std.io_runtime.{env_get, file_read, file_exists, thread_sleep}
+use std.common.web.html_escape.{html_escape_core}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BrowserRenderer}
+use std.gc_async_mut.web.simple_browser_page.{
+    SimpleBrowserHistory,
+    simple_browser_history_new,
+    simple_browser_history_navigate,
+    simple_browser_history_back,
+    simple_browser_history_forward,
+    simple_browser_anchor_href_at
+}
+use app.browser.navigation_controller.{
+    BROWSER_HOME_SHOWCASE_CSS,
+    BROWSER_HOME_BODY_HTML
+}
+use app.browser.page_loader.{
+    BrowserPageLoadStatus,
+    browser_load_page_with_headers
+}
+use app.play.wm_remote_app_client.{
+    wm_remote_app_open,
+    wm_remote_app_present,
+    wm_remote_app_poll_events,
+    wm_remote_app_resize,
+    wm_remote_app_close
+}
 use os.apps.simple_browser.simple_browser.{simple_browser_remote_main}
 
+fn _client_home_html() -> text:
+    "<!DOCTYPE html><html><head><title>Simple Browser</title><style>" +
+        "body { margin: 0; padding: 20px 24px; background: #F8FAFC; color: #0F172A; font-family: sans-serif; } " +
+        BROWSER_HOME_SHOWCASE_CSS +
+        "</style></head><body>" + BROWSER_HOME_BODY_HTML +
+        "<p style='margin-top:14px;font-size:13px'><a href='about:network'>Network &amp; Engine Status</a> | <a href='about:blank'>Blank Page</a></p>" +
+        "</body></html>"
+
+fn _client_html_for_url(url: text) -> text:
+    val u = url.trim()
+    if u == "" or u == "about:home" or u == "simple://home":
+        return _client_home_html()
+    if u == "about:blank":
+        return "<!DOCTYPE html><html><head><title>about:blank</title></head><body style='margin:0;background:#FFFFFF'></body></html>"
+    if u == "about:network":
+        return "<!DOCTYPE html><html><head><title>Simple Browser Network</title></head><body style='margin:0;padding:24px;background:#FFFFFF;color:#0F172A;font-family:sans-serif'><h1>Simple Web Network &amp; 2D Stack</h1><p>Active pipeline: <code>Simple Web -&gt; Simple 2D -&gt; Engine2D</code></p><p><a href='about:home'>Return to Simple Browser Home</a></p></body></html>"
+    if u.starts_with("file://"):
+        val fpath = u.slice(7, u.len())
+        if file_exists(fpath):
+            val raw = file_read(fpath)
+            if raw.trim() != "":
+                return raw
+        return "<!DOCTYPE html><html><head><title>File Not Found</title></head><body style='margin:0;padding:24px;background:#FFFFFF;color:#0F172A;font-family:sans-serif'><h1>File Not Found</h1><p>Could not read <code>" + html_escape_core(u) + "</code></p><p><a href='about:home'>Back to Home</a></p></body></html>"
+    if u.starts_with("http://") or u.starts_with("https://"):
+        val res = browser_load_page_with_headers(u, "")
+        match res.status:
+            case BrowserPageLoadStatus.Loaded:
+                return res.body
+            case _:
+                val why = if res.error != "": res.error else: "HTTP " + res.http_status_code
+                return "<!DOCTYPE html><html><head><title>Navigation Failed</title></head><body style='margin:0;padding:24px;background:#FFFFFF;color:#0F172A;font-family:sans-serif'><h1>Navigation Failed</h1><p>URL: <code>" + html_escape_core(u) + "</code></p><p>Reason: " + html_escape_core(why) + "</p><p><a href='about:home'>Return to Simple Browser Home</a></p></body></html>"
+    "<!DOCTYPE html><html><head><title>Unsupported URL</title></head><body style='margin:0;padding:24px;background:#FFFFFF;color:#0F172A;font-family:sans-serif'><h1>Unsupported URL Scheme</h1><p><code>" + html_escape_core(u) + "</code></p><p><a href='about:home'>Return to Home</a></p></body></html>"
+
+fn _render_client_pixels(html: text, w: i32, h: i32) -> [u32]:
+    val renderer = BrowserRenderer.create(w, h)
+    renderer.render_html_to_pixels(html).pixel_data
+
+fn _run_remote_surface_browser(initial_url: text) -> i64:
+    var w: i32 = 900
+    var h: i32 = 580
+    var win = wm_remote_app_open("Simple Browser", w, h)
+    if not win.ok:
+        return -1
+    var hist: SimpleBrowserHistory = simple_browser_history_new(initial_url)
+    var html = _client_html_for_url(hist.current)
+    var rev: i64 = 1
+    val _p0 = wm_remote_app_present(win, _render_client_pixels(html, win.width, win.height), rev)
+    var running = true
+    while running:
+        val events = wm_remote_app_poll_events(win)
+        var dirty = false
+        for ev in events:
+            val parts = ev.split("|")
+            if parts.len() >= 1:
+                val kind = parts[0]
+                if kind == "close":
+                    running = false
+                elif kind == "configure" and parts.len() >= 3:
+                    val nw = (parts[1].to_int() ?? win.width.to_i64()).to_i32()
+                    val nh = (parts[2].to_int() ?? win.height.to_i64()).to_i32()
+                    if nw > 64 and nh > 64:
+                        val resized = wm_remote_app_resize(win, nw, nh)
+                        if resized.ok:
+                            win = resized
+                            dirty = true
+                elif kind == "pointer_button" and parts.len() >= 5:
+                    val lx = (parts[1].to_int() ?? 0).to_i32()
+                    val ly = (parts[2].to_int() ?? 0).to_i32()
+                    val act = parts[4].to_int() ?? 0
+                    if act == 1:
+                        val href = simple_browser_anchor_href_at(html, hist.current, lx, ly, win.width, win.height)
+                        if href != "":
+                            hist = simple_browser_history_navigate(hist, href)
+                            html = _client_html_for_url(hist.current)
+                            dirty = true
+                elif kind == "key" and parts.len() >= 5:
+                    val k = parts[3].to_int() ?? 0
+                    val act = parts[4].to_int() ?? 0
+                    if act == 1 and k == 37:
+                        hist = simple_browser_history_back(hist)
+                        html = _client_html_for_url(hist.current)
+                        dirty = true
+                    elif act == 1 and k == 39:
+                        hist = simple_browser_history_forward(hist)
+                        html = _client_html_for_url(hist.current)
+                        dirty = true
+        if dirty and running:
+            rev = rev + 1
+            val _pr = wm_remote_app_present(win, _render_client_pixels(html, win.width, win.height), rev)
+        elif running:
+            thread_sleep(16)
+    val _cl = wm_remote_app_close(win)
+    0
+
 fn main() -> i64:
+    val args = get_cli_args()
+    var start_url = env_get("SIMPLE_BROWSER_URL") ?? "about:home"
+    if args.len() > 0 and not args[0].starts_with("-"):
+        start_url = args[0]
+    if (env_get("SIMPLE_HOSTED_WM_REMOTE_APPS") ?? "") == "1" or (env_get("SIMPLE_WM_DAEMON_DIR") ?? "") != "":
+        val rc = _run_remote_surface_browser(start_url)
+        if rc == 0:
+            return 0
     simple_browser_remote_main()
     return 0

@@ -1,0 +1,260 @@
+"""Pure-Simple LLVM and Cranelift value-struct runtime marker emission (todo #1221).
+
+Verifies that:
+- MirTypeDef(is_value_struct: true) emits rt_struct_alloc_typed with packed
+  out-of-band field layout + CRuby RBasic.flags-style RT_BASIC_STRUCT_HEADER on
+  hosted targets in both MirToLlvm and CraneliftCodegenAdapter.
+- Class definitions (is_value_struct: false) and bare-metal / unhosted targets
+  keep plain rt_alloc so class identity and bare-metal linking are preserved.
+- Portable MIR codec v1 round-trips is_value_struct and decodes 6/7-field rows
+  as false.
+"""
+
+use compiler.backend.mir_to_llvm.{MirToLlvm, llvm_value_struct_alloc_flags_v1}
+use compiler.backend.cranelift_codegen_adapter.{CraneliftCodegenAdapter, cranelift_value_struct_alloc_flags_v1}
+use compiler.backend.backend.backend_types.{CodegenTarget, compileoptions_default_options}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_types.{mir_value_struct_layout_desc_v1, mir_pack_value_struct_alloc_size_v1}
+use compiler.mir.portable_mir_declarations_codec_v1.{portable_mir_type_def_encode_v1, portable_mir_type_def_decode_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.spec.*
+
+extern fn rt_env_set(key: text, value: text) -> bool
+
+val PAIR_SYM = 910
+val CLASS_SYM = 911
+
+fn i64_ty() -> MirType:
+    MirType.i64()
+
+fn f64_ty() -> MirType:
+    MirType.f64()
+
+fn bool_ty() -> MirType:
+    MirType.bool()
+
+fn struct_ty(id: i64) -> MirType:
+    MirType(kind: MirTypeKind.Struct(SymbolId(id: id)))
+
+fn temp_local(id: i64, ty: MirType) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: Some("l{id}"), type_: ty, kind: LocalKind.Temp, is_ghost: false)
+
+fn int_op(v: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(v), i64_ty()))
+
+fn struct_agg(dest: i64, sym: i64, ops: [MirOperand]) -> MirInst:
+    MirInst(kind: MirInstKind.Aggregate(LocalId(id: dest), AggregateKind.Struct(SymbolId(id: sym)), ops), span: nil)
+
+fn build_module(instructions: [MirInst], locals: [MirLocal], types: Dict<SymbolId, MirTypeDef>) -> MirModule:
+    val main_fn = MirFunction(
+        symbol: SymbolId(id: 1),
+        name: "main",
+        signature: MirSignature(params: [], return_type: i64_ty(), is_variadic: false),
+        locals: locals,
+        blocks: [MirBlock(
+            id: BlockId.entry(),
+            label: Some("entry"),
+            instructions: instructions,
+            terminator: MirTerminator.Ret(Some(int_op(0)))
+        )],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+    var funcs: Dict<SymbolId, MirFunction> = {}
+    funcs[main_fn.symbol] = main_fn
+    MirModule(name: "test.backend.value_struct_marker", functions: funcs, statics: {}, constants: {}, types: types)
+
+fn bytes_contain_ascii(haystack: [u8], needle: text) -> bool:
+    val pat = text_to_utf8_bytes(needle)
+    if pat.len() == 0:
+        return true
+    if haystack.len() < pat.len():
+        return false
+    val limit = haystack.len() - pat.len()
+    var i = 0
+    while i <= limit:
+        var matched = true
+        var j = 0
+        while j < pat.len():
+            if haystack[i + j] != pat[j]:
+                matched = false
+                break
+            j = j + 1
+        if matched:
+            return true
+        i = i + 1
+    false
+
+describe "value-struct runtime marker encoding":
+    it "matches 64-bit RT_BASIC_STRUCT_HEADER and 56-bit nominal ID across LLVM and Cranelift":
+        val llvm_flags = llvm_value_struct_alloc_flags_v1("Pair")
+        val cl_flags = cranelift_value_struct_alloc_flags_v1("Pair")
+        expect(llvm_flags).to_equal(cl_flags)
+        val top_byte = ((llvm_flags as u64) >> 56) as i64
+        # 0x91 = FL_STRUCT_MARK (0x80) | FL_VALUE_EQ (0x10) | KIND_STRUCT (0x01)
+        expect(top_byte).to_equal(145)
+        val nominal = ((llvm_flags as u64) & (((1 as u64) << 56) - (1 as u64))) as i64
+        expect(nominal > 0).to_equal(true)
+
+    it "packs declared scalar field kinds only when scalar_word_mask proves scalar":
+        # Field 0: i64 (proven scalar, bit 0 = 1 -> RAW64 = 1)
+        # Field 1: text erased to i64 (bit 1 = 0 -> AUTO = 0)
+        # Field 2: f64 (proven scalar, bit 2 = 1 -> F64 = 3)
+        # Field 3: bool (proven scalar, bit 3 = 1 -> BOOL = 2)
+        val fields = [
+            MirFieldDef(name: "id", type_: i64_ty(), offset: 0, has_bits_attr: false, bits_width: 0),
+            MirFieldDef(name: "label", type_: i64_ty(), offset: 8, has_bits_attr: false, bits_width: 0),
+            MirFieldDef(name: "score", type_: f64_ty(), offset: 16, has_bits_attr: false, bits_width: 0),
+            MirFieldDef(name: "ok", type_: bool_ty(), offset: 24, has_bits_attr: false, bits_width: 0)
+        ]
+        val td = MirTypeDef(
+            symbol: SymbolId(id: PAIR_SYM),
+            name: "Row",
+            kind: MirTypeDefKind.Struct(fields),
+            is_export_c: false,
+            export_name: "",
+            alignment: 8,
+            scalar_word_mask: 1 + 4 + 8,
+            is_value_struct: true
+        )
+        val desc = mir_value_struct_layout_desc_v1(td)
+        expect(desc & 1).to_equal(1)
+        expect((desc >> 3) & 7).to_equal(1)
+        expect((desc >> 6) & 7).to_equal(0)
+        expect((desc >> 9) & 7).to_equal(3)
+        expect((desc >> 12) & 7).to_equal(2)
+        val packed = mir_pack_value_struct_alloc_size_v1(32, desc)
+        expect(packed > 32).to_equal(true)
+        expect(packed & 1048575).to_equal(32)
+
+    it "emits rt_struct_alloc_typed for value structs and rt_alloc for classes in MirToLlvm":
+        rt_env_set("SIMPLE_LLVM_STRUCT_PTRMAP", "")
+        val fields = [
+            MirFieldDef(name: "a", type_: i64_ty(), offset: 0, has_bits_attr: false, bits_width: 0),
+            MirFieldDef(name: "b", type_: i64_ty(), offset: 8, has_bits_attr: false, bits_width: 0)
+        ]
+        var types: Dict<SymbolId, MirTypeDef> = {}
+        types[SymbolId(id: PAIR_SYM)] = MirTypeDef(
+            symbol: SymbolId(id: PAIR_SYM),
+            name: "Pair",
+            kind: MirTypeDefKind.Struct(fields),
+            is_export_c: false,
+            export_name: "",
+            alignment: 8,
+            scalar_word_mask: 3,
+            is_value_struct: true
+        )
+        types[SymbolId(id: CLASS_SYM)] = MirTypeDef(
+            symbol: SymbolId(id: CLASS_SYM),
+            name: "HolderClass",
+            kind: MirTypeDefKind.Struct([MirFieldDef(name: "x", type_: i64_ty(), offset: 0, has_bits_attr: false, bits_width: 0)]),
+            is_export_c: false,
+            export_name: "",
+            alignment: 8,
+            scalar_word_mask: 1,
+            is_value_struct: false
+        )
+        val mod = build_module(
+            [struct_agg(1, PAIR_SYM, [int_op(10), int_op(20)]), struct_agg(2, CLASS_SYM, [int_op(99)])],
+            [temp_local(1, struct_ty(PAIR_SYM)), temp_local(2, struct_ty(CLASS_SYM))],
+            types
+        )
+        val ir = MirToLlvm.create_explicit_target(
+            "test.backend.value_struct_marker", CodegenTarget.X86_64,
+            "x86_64", "pc", "linux", "gnu", true, "", false
+        ).translate_module(mod)
+        val expected_flags = llvm_value_struct_alloc_flags_v1("Pair")
+        val expected_packed = mir_pack_value_struct_alloc_size_v1(16, mir_value_struct_layout_desc_v1(types[SymbolId(id: PAIR_SYM)]))
+        expect(ir).to_contain("call ptr @rt_struct_alloc_typed(i64 {expected_packed}, i64 {expected_flags})")
+        expect(ir).to_contain("declare ptr @rt_struct_alloc_typed(i64, i64)")
+        expect(ir).to_contain("call ptr @rt_alloc(i64 8)")
+
+        val bare_ir = MirToLlvm.create_explicit_target(
+            "test.backend.value_struct_marker", CodegenTarget.X86_64,
+            "x86_64", "pc", "linux", "gnu", true, "", true
+        ).translate_module(mod)
+        expect(bare_ir.contains("rt_struct_alloc_typed")).to_equal(false)
+        expect(bare_ir).to_contain("call ptr @rt_alloc(i64 16)")
+
+    it "emits rt_struct_alloc_typed in Cranelift AOT object for value structs and rt_alloc for classes":
+        val fields = [
+            MirFieldDef(name: "a", type_: i64_ty(), offset: 0, has_bits_attr: false, bits_width: 0),
+            MirFieldDef(name: "b", type_: i64_ty(), offset: 8, has_bits_attr: false, bits_width: 0)
+        ]
+        var struct_types: Dict<SymbolId, MirTypeDef> = {}
+        struct_types[SymbolId(id: PAIR_SYM)] = MirTypeDef(
+            symbol: SymbolId(id: PAIR_SYM),
+            name: "Pair",
+            kind: MirTypeDefKind.Struct(fields),
+            is_export_c: false,
+            export_name: "",
+            alignment: 8,
+            scalar_word_mask: 3,
+            is_value_struct: true
+        )
+        val struct_mod = build_module(
+            [struct_agg(1, PAIR_SYM, [int_op(10), int_op(20)])],
+            [temp_local(1, struct_ty(PAIR_SYM))],
+            struct_types
+        )
+        var opts = compileoptions_default_options()
+        opts.target = CodegenTarget.X86_64
+        val adapter = CraneliftCodegenAdapter(options: opts)
+        val struct_out = adapter.compile_module(struct_mod).unwrap()
+        expect(bytes_contain_ascii(struct_out.object_code, "rt_struct_alloc_typed")).to_equal(true)
+
+        var class_types: Dict<SymbolId, MirTypeDef> = {}
+        class_types[SymbolId(id: CLASS_SYM)] = MirTypeDef(
+            symbol: SymbolId(id: CLASS_SYM),
+            name: "HolderClass",
+            kind: MirTypeDefKind.Struct(fields),
+            is_export_c: false,
+            export_name: "",
+            alignment: 8,
+            scalar_word_mask: 3,
+            is_value_struct: false
+        )
+        val class_mod = build_module(
+            [struct_agg(1, CLASS_SYM, [int_op(10), int_op(20)])],
+            [temp_local(1, struct_ty(CLASS_SYM))],
+            class_types
+        )
+        val class_out = adapter.compile_module(class_mod).unwrap()
+        expect(bytes_contain_ascii(class_out.object_code, "rt_struct_alloc_typed")).to_equal(false)
+        expect(bytes_contain_ascii(class_out.object_code, "rt_alloc")).to_equal(true)
+
+    it "round-trips is_value_struct in portable MIR type definitions":
+        val td = MirTypeDef(
+            symbol: SymbolId(id: PAIR_SYM),
+            name: "Pair",
+            kind: MirTypeDefKind.Struct([MirFieldDef(name: "a", type_: i64_ty(), offset: 0, has_bits_attr: false, bits_width: 0)]),
+            is_export_c: false,
+            export_name: "",
+            alignment: 8,
+            scalar_word_mask: 1,
+            is_value_struct: true
+        )
+        val encoded = portable_mir_type_def_encode_v1(td).unwrap()
+        val decoded = portable_mir_type_def_decode_v1(encoded).unwrap()
+        expect(decoded.is_value_struct).to_equal(true)
+        expect(decoded.scalar_word_mask).to_equal(1)
+
+        val legacy7 = match encoded:
+            case SdnValue.Array(items): SdnValue.Array(items[0:7])
+            case _: encoded
+        expect(portable_mir_type_def_decode_v1(legacy7).unwrap().is_value_struct).to_equal(false)

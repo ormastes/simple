@@ -556,7 +556,7 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
         RuntimeArray *a = (RuntimeArray *)h;
         if (i < 0) i += (int64_t)a->len;
         if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
-        return a->items[i];
+        return array_elem_get_tagged(a, (uint32_t)i);
     }
     return NIL_VALUE;
 }
@@ -571,7 +571,7 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
         RuntimeArray *a = (RuntimeArray *)h;
         if (i < 0) i += (int64_t)a->len;
         if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
-        a->items[i] = val;
+        array_elem_set_tagged(a, (uint32_t)i, val);
         return val;
     }
     return NIL_VALUE;
@@ -938,6 +938,11 @@ RuntimeValue rt_array_pop(RuntimeValue arr)
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0) return NIL_VALUE;
     a->len--;
+    if (array_is_byte_packed(a)) {
+        uint8_t b = array_byte_items(a)[a->len];
+        array_byte_items(a)[a->len] = 0;
+        return ENCODE_INT((int64_t)b);
+    }
     RuntimeValue val = a->items[a->len];
     a->items[a->len] = NIL_VALUE;
     return val;
@@ -951,7 +956,7 @@ RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
     int64_t i = (int64_t)idx;
     if (i < 0) i += (int64_t)a->len;
     if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
-    return a->items[i];
+    return array_elem_get_tagged(a, (uint32_t)i);
 }
 
 RuntimeValue rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val)
@@ -962,7 +967,7 @@ RuntimeValue rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val)
     int64_t i = (int64_t)idx;
     if (i < 0) i += (int64_t)a->len;
     if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
-    a->items[i] = val;
+    array_elem_set_tagged(a, (uint32_t)i, val);
     return val;
 }
 
@@ -989,7 +994,7 @@ S2(rt_array_map) S2(rt_array_filter) S3(rt_array_reduce)
 S2(rt_array_for_each) S2(rt_array_find) S2(rt_array_find_index)
 S2(rt_array_every) S2(rt_array_some) S2(rt_array_join)
 S2(rt_array_concat) S1(rt_array_clear) S1(rt_array_flatten)
-S2(rt_array_fill) S1(rt_array_clone) S2(rt_array_zip)
+S2(rt_array_fill) S2(rt_array_zip)
 S1(rt_array_uniq) S1(rt_array_compact)
 
 S0(rt_map_new) S3(rt_map_set) S2(rt_map_get) S2(rt_map_has)
@@ -1577,6 +1582,7 @@ static uint32_t arm32_array_byte_at_raw_index(RuntimeValue arr, uint64_t idx)
 {
     RuntimeArray *a = arm32_array_of(arr);
     if (!a || idx >= a->len) return 0;
+    if (array_is_byte_packed(a)) return (uint32_t)array_byte_items_const(a)[idx];
     RuntimeValue v = a->items[idx];
     return IS_INT(v) ? (uint32_t)DECODE_INT(v) : (uint32_t)(uint8_t)v;
 }
@@ -1912,6 +1918,9 @@ RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end, 
     if (to < 0) to += a->len;
     if (from < 0) from = 0;
     if (to > a->len) to = a->len;
+    if (array_is_byte_packed(a)) {
+        return simpleos_array_slice(ENCODE_PTR(a), start, end, step);
+    }
     RuntimeValue out = rt_array_new_with_cap(ENCODE_INT(by == 1 && from < to ? (int64_t)(uint32_t)(to - from) : 0));
     if (IS_NIL(out)) return NIL_VALUE;
     while (from < to) {
@@ -2014,7 +2023,12 @@ RuntimeValue rt_tuple_set(RuntimeValue tuple, RuntimeValue index, RuntimeValue v
     return 1;
 }
 
-RuntimeValue rt_byte_array_new(RuntimeValue capacity) { return rt_array_new(capacity); }
+RuntimeValue rt_byte_array_new(RuntimeValue capacity)
+{
+    int64_t cap = (int64_t)ARRAY_CAPACITY(capacity);
+    if (cap < 0 || cap > 0x3FFFFFF0LL) rt_heap_exhausted((size_t)-1);
+    return ENCODE_PTR(byte_array_new_with_len(0u, cap < 64 ? 64u : (uint32_t)cap));
+}
 /* The typed pushes return the array, like rt_array_push. */
 RuntimeValue rt_typed_bytes_u8_push(RuntimeValue array, RuntimeValue value)
 {

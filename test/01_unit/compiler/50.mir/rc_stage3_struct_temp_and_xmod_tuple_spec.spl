@@ -1,0 +1,467 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Stage-3 RC (`SIMPLE_NATIVE_TEXT_RC=3`): struct temporaries, cross-module tuple callees, `[S5]` safeguards, and native RSS stability
+
+Bug: `caret_cs_jit_lane_never_frees_rss_growth_2026-11-14`.
+
+Verifies strictly inside `src/compiler/50.mir/array_move/rc_retain_v1.spl`:
+1. Local `Aggregate(Struct)` temporaries (including 1-level nested local struct/tuple
+   temporaries and multi-block `if/else` diamond projections) release RC-counted
+   fields and free their raw `rt_alloc` blocks, while keeping uncounted
+   `Optional`/`Result`/`Enum` projections and escaping structs safe.
+2. Cross-module tuple callees (`::` vs `.` method spellings, `-` vs `_` module
+   spellings, `MirCallOrigin.Unknown` imported call sites, erased `i64` call
+   destinations, and multi-block diamond destructuring) release RC slots and
+   free tuple blocks without leaking argument retains.
+3. Safeguard `[S5]`: `Move(dest, src)` transfers ownership without emitting
+   redundant `rt_rc_retain_value`, synchronous read-only borrowed parameters
+   elide entry retain + exit release, and every emitted `rt_rc_retain_value` at
+   stage 3 has a paired release.
+4. Native LLVM AOT execution (`MirToLlvm` + `clang` + C runtime) over 120,000
+   iterations of cross-module tuple destructuring + inline struct temporaries
+   keeps `rt_process_rss_kib()` flat under `SIMPLE_NATIVE_TEXT_RC=3` compared
+   to linear multi-MiB RSS growth under `SIMPLE_NATIVE_TEXT_RC=0`.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_write, file_exists, dir_create_all, process_run_timeout, getpid, time_now_unix_micros, host_arch}
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.array_move.rc_retain_v1.{rc_retain_v1, rc_text_release_v1}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.entry_point.{generate_entry_point_ir}
+use compiler.backend.runtime_compiler.{compile_runtime_objects}
+
+fn host_codegen_target() -> CodegenTarget:
+    val arch = host_arch()
+    if arch == "aarch64" or arch == "arm64":
+        CodegenTarget.AArch64
+    else:
+        CodegenTarget.X86_64
+
+fn dummy_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "", length: 0)
+
+fn str_type() -> MirType:
+    MirType(kind: MirTypeKind.Opaque("str"))
+
+fn copy_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn move_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Move(LocalId(id: id)))
+
+fn const_i64_op(v: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(v), MirType.i64()))
+
+fn call_op(name: text, origin: MirCallOrigin) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ),
+        call_origin: origin
+    )
+
+fn call_inst(dest_id: i64, name: text, origin: MirCallOrigin, args: [MirOperand]) -> MirInst:
+    val dest: LocalId? = if dest_id >= 0: Some(LocalId(id: dest_id)) else: None
+    MirInst(kind: MirInstKind.Call(dest, call_op(name, origin), args), span: nil)
+
+fn operand_local_id(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn count_fn_calls(func: MirFunction, target: text) -> i64:
+    var count = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(_, callee, _):
+                    match callee.kind:
+                        case Const(MirConstValue.Str(n), _):
+                            if n == target:
+                                count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+fn count_fn_rc_target(func: MirFunction, fn_name: text, local_id: i64) -> i64:
+    var count = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(_, callee, args):
+                    val ok = match callee.kind:
+                        case Const(MirConstValue.Str(n), _): n == fn_name
+                        case _: false
+                    if ok and args.len() > 0 and operand_local_id(args[0]) == local_id:
+                        count = count + 1
+                case _: ()
+    count
+
+fn make_blocks_fn(name: text, ret_ty: MirType, params: [MirType], locals: [MirLocal], blocks: [MirBlock]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: 970),
+        name: name,
+        signature: MirSignature(params: params, return_type: ret_ty, is_variadic: false),
+        locals: locals,
+        blocks: blocks,
+        entry_block: BlockId(id: 0),
+        span: dummy_span(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        cold: function_cold_attrs_v1(None, None, None, None),
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+val XMOD_TUPLE_LIB_SRC = """
+pub struct PairBox:
+    head: text
+    code: i64
+
+pub struct OuterBox:
+    inner: PairBox
+    extra: i64
+
+pub fn xmod_make_pair(prefix: text, n: i64) -> (text, i64):
+    (prefix + ":" + n.to_text(), n + 1)
+
+pub fn xmod_split_token(line: text, n: i64) -> (text, text, i64):
+    (line + "_L" + n.to_text(), line + "_R" + n.to_text(), n * 2)
+"""
+
+val XMOD_TUPLE_APP_SRC = """
+use app.tuple_lib.{PairBox, OuterBox, xmod_make_pair, xmod_split_token}
+
+extern fn rt_process_rss_kib() -> i64
+
+fn step_iter(seed: text, i: i64) -> i64:
+    val (lhs, rhs, n2) = xmod_split_token(seed, i)
+    val pair_tup = xmod_make_pair(lhs, n2)
+    val st_txt = if (i & 1) == 0:
+        pair_tup.0
+    else:
+        pair_tup.0
+    val st_n = pair_tup.1
+    val inline_len = PairBox(head: rhs + "!", code: st_n).head.len()
+    val nested_len = OuterBox(inner: PairBox(head: st_txt + "?", code: i), extra: 3).inner.head.len()
+    val branch_len = if (i & 1) == 0:
+        PairBox(head: lhs + "_e", code: 1).head.len()
+    else:
+        PairBox(head: rhs + "_o", code: 2).head.len()
+    inline_len + nested_len + branch_len + st_n
+
+fn run_loop(rounds: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < rounds:
+        acc = acc + step_iter("caret_frame_row_payload", i)
+        i = i + 1
+    acc
+
+fn main() -> i64:
+    val warm = run_loop(15000)
+    val rss_warm = rt_process_rss_kib()
+    val full = run_loop(120000)
+    val rss_end = rt_process_rss_kib()
+    val delta = rss_end - rss_warm
+    print "warm={warm} full={full} rss_warm={rss_warm} rss_end={rss_end} delta={delta}"
+    0
+"""
+
+struct LoweredPair:
+    lib_mir: MirModule
+    app_mir: MirModule
+
+fn lower_pair_with_rc(rc_level: text) -> LoweredPair:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    val _set_ok = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+
+    val lib_ast = parse_full_frontend(XMOD_TUPLE_LIB_SRC, "app/tuple_lib.spl", "app.tuple_lib", Logger(level: 0))
+    val app_ast = parse_full_frontend(XMOD_TUPLE_APP_SRC, "app/tuple_app.spl", "app.tuple_app", Logger(level: 0))
+    var parsed_mods: Dict<text, ParserModule> = {}
+    parsed_mods["app.tuple_lib"] = lib_ast
+    parsed_mods["app.tuple_app"] = app_ast
+    val sources = [
+        SourceFile(path: "app/tuple_lib.spl", content: XMOD_TUPLE_LIB_SRC, module_name: "app.tuple_lib"),
+        SourceFile(path: "app/tuple_app.spl", content: XMOD_TUPLE_APP_SRC, module_name: "app.tuple_app")
+    ]
+    val surfaces = module_surfaces_from_modules(parsed_mods, sources).unwrap()
+
+    var hl_lib = hirlowering_for_module("app.tuple_lib", surfaces)
+    val lib_hir = hl_lib.lower_module(lib_ast)
+    var hl_app = hirlowering_for_module("app.tuple_app", surfaces)
+    val app_hir = hl_app.lower_module(app_ast)
+
+    var hir_mods: Dict<text, HirModule> = {}
+    hir_mods["app.tuple_lib"] = lib_hir
+    hir_mods["app.tuple_app"] = app_hir
+
+    var ml = MirLowering.new(app_hir.symbols)
+    ml.free_returned_structs = true
+    ml.free_param_struct_copies = true
+    ml.prescan_module_struct_names(hir_mods, "app.tuple_lib")
+    ml.prescan_module_struct_names(hir_mods, "app.tuple_app")
+    ml.prescan_literal_lend_closure_v1(hir_mods)
+
+    # Lower caller (`app`) BEFORE callee (`lib`) to exercise entry-first cross-module ordering.
+    ml.symbols = app_hir.symbols
+    val app_mir = ml.lower_module(app_hir)
+    ml.symbols = lib_hir.symbols
+    val lib_mir = ml.lower_module(lib_hir)
+
+    if had:
+        val _r = env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    else:
+        val _r = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    LoweredPair(lib_mir: lib_mir, app_mir: app_mir)
+
+fn find_fn(mir: MirModule, suffix: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == suffix or f.name.ends_with(".{suffix}") or f.name.ends_with("__{suffix}"):
+            return Some(f)
+    nil
+
+fn parse_kv_int(line: text, key: text) -> i64:
+    val prefix = key + "="
+    for tok in line.trim().split(" "):
+        if tok.starts_with(prefix):
+            val digits = tok.substring(prefix.len(), tok.len())
+            var sign = 1
+            var idx = 0
+            if digits.len() > 0 and digits.byte_at(0) == 45:
+                sign = -1
+                idx = 1
+            var v = 0
+            while idx < digits.len():
+                val b = digits.byte_at(idx)
+                if b >= 48 and b <= 57:
+                    v = v * 10 + (b - 48)
+                idx = idx + 1
+            return sign * v
+    -999999
+
+describe "stage 3 RC struct temporaries, cross-module tuples, and [S5] safeguards":
+    it "drops erased cross-moduleUnknown-origin tuple calls across multi-block CFG diamonds without leaking arg retains":
+        # Block 0: t(1: i64 erased) = Call("my-mod.Owner.pair", Unknown, [arg_s(0)])
+        #          If(flag(4), Block 1, Block 2)
+        # Block 1: a(2: str) = GetField(t, 0); Goto(Block 3)
+        # Block 2: b(3: str) = GetField(t, 0); Goto(Block 3)
+        # Block 3: n(5: i64) = GetField(t, 1); Ret(n)
+        val f = make_blocks_fn(
+            "xmod_diamond_caller",
+            MirType.i64(),
+            [str_type(), MirType.bool()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("arg_s"), type_: str_type(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("t"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("a"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: Some("b"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: Some("flag"), type_: MirType.bool(), kind: LocalKind.Arg(1), is_ghost: false),
+                MirLocal(id: LocalId(id: 5), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+            ],
+            [
+                MirBlock(
+                    id: BlockId(id: 0),
+                    label: Some("entry"),
+                    instructions: [
+                        call_inst(1, "my_mod.Owner.pair", MirCallOrigin.Unknown, [copy_op(0)])
+                    ],
+                    terminator: MirTerminator.If(copy_op(4), BlockId(id: 1), BlockId(id: 2))
+                ),
+                MirBlock(
+                    id: BlockId(id: 1),
+                    label: Some("then_b"),
+                    instructions: [
+                        MirInst(kind: MirInstKind.GetField(LocalId(id: 2), copy_op(1), 0), span: nil)
+                    ],
+                    terminator: MirTerminator.Goto(BlockId(id: 3))
+                ),
+                MirBlock(
+                    id: BlockId(id: 2),
+                    label: Some("else_b"),
+                    instructions: [
+                        MirInst(kind: MirInstKind.GetField(LocalId(id: 3), copy_op(1), 0), span: nil)
+                    ],
+                    terminator: MirTerminator.Goto(BlockId(id: 3))
+                ),
+                MirBlock(
+                    id: BlockId(id: 3),
+                    label: Some("merge_b"),
+                    instructions: [
+                        MirInst(kind: MirInstKind.GetField(LocalId(id: 5), copy_op(1), 1), span: nil)
+                    ],
+                    terminator: MirTerminator.Ret(Some(copy_op(5)))
+                )
+            ]
+        )
+        var fresh_tuples: Dict<text, i64> = {}
+        fresh_tuples["my-mod::Owner::pair"] = 2
+        val out3 = rc_text_release_v1(f, 3, fresh_tuples, true)
+        # Tuple block `t` is freed in merge_b after GetField(t, 1), and slot 0 is released once!
+        expect(count_fn_calls(out3, "rt_free")).to_equal(1)
+        # `arg_s` is passed to a known fresh-tuple source callee: only 1 entry retain (paired with 1 exit release), NO escaping retain!
+        expect(count_fn_rc_target(out3, "rt_rc_retain_value", 0)).to_equal(1)
+        expect(count_fn_rc_target(out3, "rt_rc_release_value", 0)).to_equal(1)
+        # `t` itself must NOT be treated as an erased scalar RC holder.
+        expect(count_fn_rc_target(out3, "rt_rc_release_value", 1)).to_equal(0)
+
+    it "elides rt_rc_retain_value on Move and on synchronous read-only borrowed parameters ([S5])":
+        # Function takes read-only `p` (0), creates fresh `s1` (1), moves `s1` -> `s2` (2), reads len of `p` and `s2`, returns 0.
+        val f = make_blocks_fn(
+            "move_and_ro_borrow",
+            MirType.i64(),
+            [str_type(), MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("p"), type_: str_type(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("s1"), type_: str_type(), kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("s2"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(1), is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: Some("len_out"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+            ],
+            [
+                MirBlock(
+                    id: BlockId(id: 0),
+                    label: Some("entry"),
+                    instructions: [
+                        call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(3)]),
+                        call_inst(4, "rt_string_len", MirCallOrigin.Runtime, [copy_op(1)]),
+                        MirInst(kind: MirInstKind.Move(LocalId(id: 2), LocalId(id: 1)), span: nil),
+                        call_inst(4, "rt_string_len", MirCallOrigin.Runtime, [copy_op(0)]),
+                        call_inst(4, "rt_string_len", MirCallOrigin.Runtime, [copy_op(2)])
+                    ],
+                    terminator: MirTerminator.Ret(Some(const_i64_op(0)))
+                )
+            ]
+        )
+        val out3 = rc_text_release_v1(f, 3, {}, true)
+        # `p` (0) is synchronous read-only borrowed -> 0 retains, 0 releases.
+        expect(count_fn_rc_target(out3, "rt_rc_retain_value", 0)).to_equal(0)
+        expect(count_fn_rc_target(out3, "rt_rc_release_value", 0)).to_equal(0)
+        # `s1` (1) is shared once at birth, then moved into `s2` (2) with 0 retains on `s1` or `s2`!
+        expect(count_fn_calls(out3, "rt_rc_share_fresh_value")).to_equal(1)
+        expect(count_fn_rc_target(out3, "rt_rc_retain_value", 1)).to_equal(0)
+        expect(count_fn_rc_target(out3, "rt_rc_retain_value", 2)).to_equal(0)
+        expect(count_fn_calls(out3, "rt_rc_retain_value")).to_equal(0)
+        # Stage-1 `rc_retain_v1` also elides retain on `Move` and synchronous read-only `p` ([S5]).
+        val out1 = rc_retain_v1(f, 1)
+        expect(count_fn_calls(out1, "rt_rc_retain_value")).to_equal(0)
+
+    it "frees local struct temporaries, nested struct temporaries, and cross-module tuple results with flat native RSS at RC=3":
+        val pair3 = lower_pair_with_rc("3")
+        val step3 = find_fn(pair3.app_mir, "step_iter").unwrap()
+        # `step_iter` drops: xmod_split_token tuple + PairFactory.make_pair tuple + inline PairBox + OuterBox + inner PairBox + 2 branch PairBox = >= 6 rt_free sites!
+        expect(count_fn_calls(step3, "rt_free")).to_be_greater_than(5)
+
+        val pair0 = lower_pair_with_rc("0")
+
+        val clang_bin = if file_exists("/usr/lib/llvm-18/bin/clang"): "/usr/lib/llvm-18/bin/clang" else: "clang"
+        val rt_objs_res = compile_runtime_objects(false, 2, false, clang_bin)
+        expect(rt_objs_res.is_ok()).to_equal(true)
+        val rt_objs = rt_objs_res.unwrap()
+
+        val work_dir = "build/test/rc3_xmod_tuple_rss_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(work_dir)).to_equal(true)
+        val target = host_codegen_target()
+        val entry_ll = work_dir + "/entry.ll"
+        expect(file_write(entry_ll, generate_entry_point_ir("app.tuple_app"))).to_equal(true)
+
+        var tr_lib3 = MirToLlvm.create("app.tuple_lib", target, None)
+        val ir_lib3 = tr_lib3.translate_module_with_entry(pair3.lib_mir, false)
+        var tr_app3 = MirToLlvm.create("app.tuple_app", target, None)
+        val ir_app3 = tr_app3.translate_module_with_entry(pair3.app_mir, true)
+        val lib3_ll = work_dir + "/lib_rc3.ll"
+        val app3_ll = work_dir + "/app_rc3.ll"
+        val bin3 = work_dir + "/probe_rc3"
+        expect(file_write(lib3_ll, ir_lib3)).to_equal(true)
+        expect(file_write(app3_ll, ir_app3)).to_equal(true)
+
+        var link3: [text] = ["-O1", "-Wno-override-module", lib3_ll, app3_ll, entry_ll]
+        for obj in rt_objs:
+            link3.push(obj)
+        link3.push("-Wl,--allow-multiple-definition")
+        link3.push("-lm")
+        link3.push("-lpthread")
+        link3.push("-ldl")
+        link3.push("-o")
+        link3.push(bin3)
+        val (_c3o, c3e, c3c) = process_run_timeout(clang_bin, link3, 120000)
+        if c3c != 0:
+            print "clang rc3 link stderr: {c3e}"
+        expect(c3c).to_equal(0)
+
+        var tr_lib0 = MirToLlvm.create("app.tuple_lib", target, None)
+        val ir_lib0 = tr_lib0.translate_module_with_entry(pair0.lib_mir, false)
+        var tr_app0 = MirToLlvm.create("app.tuple_app", target, None)
+        val ir_app0 = tr_app0.translate_module_with_entry(pair0.app_mir, true)
+        val lib0_ll = work_dir + "/lib_rc0.ll"
+        val app0_ll = work_dir + "/app_rc0.ll"
+        val bin0 = work_dir + "/probe_rc0"
+        expect(file_write(lib0_ll, ir_lib0)).to_equal(true)
+        expect(file_write(app0_ll, ir_app0)).to_equal(true)
+
+        var link0: [text] = ["-O1", "-Wno-override-module", lib0_ll, app0_ll, entry_ll]
+        for obj in rt_objs:
+            link0.push(obj)
+        link0.push("-Wl,--allow-multiple-definition")
+        link0.push("-lm")
+        link0.push("-lpthread")
+        link0.push("-ldl")
+        link0.push("-o")
+        link0.push(bin0)
+        val (_c0o, c0e, c0c) = process_run_timeout(clang_bin, link0, 120000)
+        if c0c != 0:
+            print "clang rc0 link stderr: {c0e}"
+        expect(c0c).to_equal(0)
+
+        val (out3_run, _e3_run, code3_run) = process_run_timeout("./" + bin3, [], 60000)
+        expect(code3_run).to_equal(0)
+        val (out0_run, _e0_run, code0_run) = process_run_timeout("./" + bin0, [], 60000)
+        expect(code0_run).to_equal(0)
+
+        print "RC=3 native probe: {out3_run.trim()}"
+        print "RC=0 native probe: {out0_run.trim()}"
+
+        # Semantic equivalence across 15,000 and 120,000 iterations:
+        val full3 = parse_kv_int(out3_run, "full")
+        val full0 = parse_kv_int(out0_run, "full")
+        expect(full3).to_be_greater_than(0)
+        expect(full3).to_equal(full0)
+
+        # Memory / RSS regression gate:
+        # At RC=0, 105,000 post-warmup iterations of 2 tuples + 4 struct blocks + 8 fresh strings
+        # grow RSS by tens of MiB (> 16,384 KiB). At RC=3, post-warmup RSS delta stays flat (<= 2,048 KiB).
+        val delta3 = parse_kv_int(out3_run, "delta")
+        val delta0 = parse_kv_int(out0_run, "delta")
+        expect(delta0).to_be_greater_than(16384)
+        expect(delta3).to_be_less_than(2049)

@@ -1110,6 +1110,10 @@ impl Lowerer {
     fn preregister_imported_type_placeholder(&mut self, item: &Node) {
         match item {
             Node::Class(class_def) => {
+                self.module
+                    .type_value_kinds
+                    .entry(class_def.name.clone())
+                    .or_insert(class_def.is_value_type);
                 if self.module.types.lookup(&class_def.name).is_none() {
                     self.module.types.register_named(
                         class_def.name.clone(),
@@ -1125,6 +1129,10 @@ impl Lowerer {
                 }
             }
             Node::Struct(struct_def) => {
+                self.module
+                    .type_value_kinds
+                    .entry(struct_def.name.clone())
+                    .or_insert(true);
                 if self.module.types.lookup(&struct_def.name).is_none() {
                     self.module.types.register_named(
                         struct_def.name.clone(),
@@ -1695,6 +1703,41 @@ impl Lowerer {
                             &declared_aliases,
                         );
                         imported_count += 1;
+                    } else if !struct_def.is_generic_template {
+                        // Unimported value struct referenced by an imported function
+                        // signature (`use m.{pair}` without `Pair`): populate the
+                        // placeholder's field layout in `self.module.types` without
+                        // exposing `Pair` in `self.globals`, so MIR `copy_if_value_type`
+                        // knows its byte size and nested value fields.
+                        let is_empty_placeholder = self
+                            .module
+                            .types
+                            .lookup(&struct_def.name)
+                            .and_then(|tid| self.module.types.get(tid))
+                            .is_some_and(|t| matches!(t, HirType::Struct { fields, .. } if fields.is_empty()));
+                        if is_empty_placeholder {
+                            let mut scoped_fields = struct_def.fields.clone();
+                            if !declared_aliases.is_empty() {
+                                Self::expand_field_aliases(&mut scoped_fields, &declared_aliases);
+                            }
+                            let resolved_fields: Vec<(String, TypeId)> = scoped_fields
+                                .iter()
+                                .map(|f| (f.name.clone(), self.resolve_type(&f.ty).unwrap_or(TypeId::ANY)))
+                                .collect();
+                            if !resolved_fields.is_empty() {
+                                self.module.types.update_named(
+                                    struct_def.name.clone(),
+                                    HirType::Struct {
+                                        name: struct_def.name.clone(),
+                                        fields: resolved_fields,
+                                        has_snapshot: struct_def.attributes.iter().any(|a| a.name == "snapshot"),
+                                        generic_params: struct_def.generic_params.clone(),
+                                        is_generic_template: false,
+                                        type_bindings: std::collections::HashMap::new(),
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
                 Node::Bitfield(bitfield_def) => {

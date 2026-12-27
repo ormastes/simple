@@ -17,7 +17,7 @@ use compiler.backend.io_compat.{backend_shell_tuple}
 use std.nogc_sync_mut.io.file_ops.{file_delete, file_exists,
     file_is_regular_no_follow, file_size_raw, file_read_text, secure_temp_dir_raw}
 use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_read_bytes_at, file_write_bytes}
-use std.nogc_sync_mut.sffi.io.{file_write as llvm_native_write_text}
+use std.nogc_sync_mut.sffi.io.{file_write_text as llvm_native_write_text}
 use std.common.fs.host_path.{host_path_native}
 use std.common.text_bytes.{text_to_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
@@ -1146,9 +1146,15 @@ fn generate_wasm_runtime_declarations(target: CodegenTarget) -> text:
 
     # Array/Collection operations
     decls = decls + "declare ptr @rt_array_new({size_ty})\n"
+    decls = decls + "declare ptr @rt_byte_array_new(i64)\n"
+    decls = decls + "declare ptr @rt_byte_array_new_len(i64)\n"
+    decls = decls + "declare ptr @rt_array_clone(ptr)\n"
+    decls = decls + "declare ptr @rt_array_copy(ptr)\n"
+    decls = decls + "declare i64 @rt_array_is_byte_packed(ptr)\n"
     decls = decls + "declare {size_ty} @rt_array_len(ptr)\n"
     decls = decls + "declare ptr @rt_array_get(ptr, {size_ty})\n"
     decls = decls + "declare i64 @rt_bytes_u8_at(ptr, {size_ty})\n"
+    decls = decls + "declare i8 @rt_bytes_u8_set(ptr, {size_ty}, i64)\n"
     decls = decls + "declare i64 @rt_array_u8_index_checked(ptr, {size_ty})\n"
     decls = decls + "declare i64 @rt_typed_words_u32_at(ptr, i64)\n"
     decls = decls + "declare ptr @rt_array_new_with_cap_u64(i64)\n"
@@ -1233,6 +1239,8 @@ fn compile_ir_to_wasm(llvm_ir: text, config: LlvmTargetConfig, opt_level: Optimi
     val tmp_dir = _get_temp_dir()
     val ir_path = "{tmp_dir}/simple_wasm_{pid}_{ts}.ll"
     val obj_path = "{tmp_dir}/simple_wasm_{pid}_{ts}.o"
+    val rt_obj_path = "{tmp_dir}/simple_wasm_rt_{pid}_{ts}.o"
+    val wasm_rt_src = "src/plugins/backend_wasm/runtime/wasm_array_runtime.c"
 
     # Step 1: Write IR to temp file
     if not file_write_bytes(ir_path, text_to_bytes(llvm_ir)):
@@ -1250,6 +1258,14 @@ fn compile_ir_to_wasm(llvm_ir: text, config: LlvmTargetConfig, opt_level: Optimi
     if wasm_llc_code != 0:
         file_delete(obj_path)
         return Err("llc WASM compilation failed:\n{wasm_llc_out}")
+
+    var has_wasm_rt_obj = false
+    val clang_cmd = find_clang()
+    if clang_cmd != "" and file_exists(wasm_rt_src):
+        val rt_cc_cmd = "{clang_cmd} --target={triple} -ffreestanding -nostdlib -ffunction-sections -fdata-sections {opt_flag} -c -o {rt_obj_path} {wasm_rt_src} 2>&1"
+        val (_rt_out, _rt_err, rt_code) = backend_shell_tuple(rt_cc_cmd)
+        if rt_code == 0 and file_exists(rt_obj_path):
+            has_wasm_rt_obj = true
 
     # Step 3: Link with wasm-ld
     var ld_args = "{wasm_ld_cmd}"
@@ -1273,10 +1289,15 @@ fn compile_ir_to_wasm(llvm_ir: text, config: LlvmTargetConfig, opt_level: Optimi
         # Standalone mode without libc
         ld_args = ld_args + " --no-entry --export-all"
 
-    ld_args = ld_args + " -o {output_path} {obj_path} 2>&1"
+    ld_args = ld_args + " -o {output_path} {obj_path}"
+    if has_wasm_rt_obj:
+        ld_args = ld_args + " {rt_obj_path}"
+    ld_args = ld_args + " 2>&1"
 
     val (ld_out, ld_err, ld_code) = backend_shell_tuple(ld_args)
     file_delete(obj_path)
+    if has_wasm_rt_obj:
+        file_delete(rt_obj_path)
 
     if ld_code != 0:
         return Err("wasm-ld linking failed:\n{ld_out}")

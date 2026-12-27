@@ -1,0 +1,75 @@
+"""
+# Prevention spec for phase_ladder_linux_runner_lost_unseen_log_block_2026-12-16
+
+Pins the Linux cgroup v2 containment, 12 GiB shard tree memory budget,
+plain-text `[mem-pressure]` pre-annotation logging, fail-closed `mem-kill.txt`
+cache save exclusion, and YAML + `bash -n` syntax validity across
+`.github/workflows/phase-ladder-rung.yml` and `.github/workflows/phase-ladder.yml`.
+"""
+# @req phase_ladder_linux_runner_lost_unseen_log_block_2026-12-16
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+fn normalized_source(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "Phase Ladder Linux cgroup v2 containment and runner-survival prevention":
+    it "pins cgroup v2 memory bounds, ~1.8 GiB runner reserve, and 12 GiB shard tree budget":
+        step("Verify .github/workflows/phase-ladder-rung.yml sets Linux cgroup bounds and calibrated watchdog ceilings")
+        val rung = normalized_source(".github/workflows/phase-ladder-rung.yml")
+        expect(rung).to_contain(r"SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: ${{ matrix.os != 'macos-15' && '12582912' || '' }}")
+        expect(rung).to_contain(r"swap_ceiling_kb=${LADDER_SWAP_CEILING_KB:-8388608}")
+        expect(rung).to_contain(r"psi_full60_ceiling=${LADDER_MEM_PSI_FULL60_CEILING:-25}")
+        expect(rung).to_contain(r"psi_kill=${LADDER_MEM_PSI_KILL:-1}")
+        expect(rung).to_contain(r"cgroup_mem_high=${LADDER_CGROUP_MEM_HIGH:-12G}")
+        expect(rung).to_contain(r"cgroup_mem_max=${LADDER_CGROUP_MEM_MAX:-13800M}")
+        expect(rung).to_contain(r"cgroup_swap_max=${LADDER_CGROUP_SWAP_MAX:-10G}")
+        expect(rung).to_contain("systemd-run --user --scope --quiet")
+        expect(rung).to_contain(r"""sudo -n -E env "PATH=$PATH" "HOME=$HOME" systemd-run""")
+        expect(rung).to_contain("python3 scripts/bootstrap/phase-ladder-linux-deadline.py")
+
+    it "emits plain [mem-pressure] lines before GitHub workflow commands and blocks cache save on mem-kill.txt":
+        step("Verify uploaded 2 MiB log blocks retain [mem-pressure] evidence and mem-kill refuses cache publication")
+        val rung = normalized_source(".github/workflows/phase-ladder-rung.yml")
+        val plain_swap_at = rung.index_of(r"""echo "[mem-pressure] swap_used_kb=$swap_used""") ?? -1
+        val notice_swap_at = rung.index_of(r"""echo "::notice title=phase-ladder memory pressure::swap_used_kb=$swap_used""") ?? -1
+        val plain_psi_at = rung.index_of(r"""echo "[mem-pressure] memory pressure full avg60=${memp60}""") ?? -1
+        val warn_psi_at = rung.index_of(r"""echo "::warning title=phase-ladder memory pressure::memory pressure full avg60=${memp60}""") ?? -1
+        val kill_log_at = rung.index_of(r"""tee -a "$mem_log" build/ladder/evidence/mem-kill.txt""") ?? -1
+        val kill_warn_at = rung.index_of(r"""echo "::warning title=LADDER-MEM-KILL::$why""") ?? -1
+
+        expect(plain_swap_at).to_be_greater_than(-1)
+        expect(plain_swap_at).to_be_less_than(notice_swap_at)
+        expect(plain_psi_at).to_be_greater_than(-1)
+        expect(plain_psi_at).to_be_less_than(warn_psi_at)
+        expect(kill_log_at).to_be_greater_than(-1)
+        expect(kill_log_at).to_be_less_than(kill_warn_at)
+        expect(rung).to_contain("if [ -f build/ladder/evidence/mem-kill.txt ]; then\n                echo 'cache_save_safe=false' >> \"$GITHUB_OUTPUT\"")
+        expect(rung).to_contain("if [ -f build/ladder/evidence/mem-kill.txt ] || [ ! -d build/ladder/cache ]; then\n            echo 'ready=false' >> \"$GITHUB_OUTPUT\"")
+
+    it "validates YAML schema and bash -n syntax across phase-ladder-rung.yml and phase-ladder.yml":
+        step("Run python3 YAML parse + bash -n check on every embedded bash/sh step")
+        val py_script = r"""import pathlib, re, subprocess, yaml
+checked = 0
+for rel in [".github/workflows/phase-ladder-rung.yml", ".github/workflows/phase-ladder.yml"]:
+    doc = yaml.safe_load(pathlib.Path(rel).read_bytes())
+    assert isinstance(doc, dict) and "jobs" in doc, f"missing jobs in {rel}"
+    for jname, job in doc["jobs"].items():
+        default_sh = job.get("defaults", {}).get("run", {}).get("shell", "bash")
+        for idx, st in enumerate(job.get("steps", [])):
+            if "run" in st and st.get("shell", default_sh) in ("bash", "sh"):
+                scr = re.sub(r"\$\{\{.*?\}\}", "GH_EXPR_OK", st["run"], flags=re.S)
+                p = subprocess.run(["bash", "-n"], input=scr.encode(), capture_output=True)
+                if p.returncode != 0:
+                    raise SystemExit(f"bash -n failed in {rel}:{jname}:{st.get('name', idx)}: {p.stderr.decode()}")
+                checked += 1
+print(f"YAML_AND_BASH_SYNTAX_OK steps={checked}")
+"""
+        val (out, err, rc) = process_run_bounded("python3", ["-I", "-c", py_script], 60000, 1048576)
+        if rc != 0:
+            print("yaml/bash syntax check failed rc={rc}\n{out}\n{err}")
+        expect(rc).to_equal(0)
+        expect(out).to_contain("YAML_AND_BASH_SYNTAX_OK steps=31")

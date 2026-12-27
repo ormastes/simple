@@ -1257,6 +1257,7 @@ pub use value::{
     rt_cstring_to_text,
     rt_string_byte_at,
     rt_string_char_code_at,
+    rt_string_index_char,
     rt_string_concat,
     rt_string_data,
     rt_string_eq,

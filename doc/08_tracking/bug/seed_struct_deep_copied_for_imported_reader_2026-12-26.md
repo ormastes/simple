@@ -1,6 +1,6 @@
 # Seed: a struct handed to an imported function is copied with everything below it
 
-**Status:** FIXED (P1)
+**Status:** CLOSED (2026-12-27, verified on fresh release/1.0.0 Rust seed 05ac1480c927 at f6ed6be52b3)
 **Date:** 2026-12-26
 
 `val b: B = q[0]` followed by `stmt_count(b)` copies `b` with all its lists when `stmt_count` is in another file. Nobody writes

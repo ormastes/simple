@@ -12,7 +12,9 @@ use std.gc_async_mut.gpu.engine2d.engine.{
     engine2d_sfnt_resolve_path,
     engine2d_sfnt_text_advance_px,
     engine2d_sfnt_ascender_px,
-    engine2d_sfnt_descender_px
+    engine2d_sfnt_descender_px,
+    engine2d_sfnt_units_per_em,
+    engine2d_sfnt_rasterize_run
 }
 
 struct StudioFontPaths:
@@ -357,8 +359,9 @@ fn _studio_cp_adv_q16(cp: i64, font_path: text, size_px: i64) -> i64:
     if _studio_nonascii_adv_q16.has(key):
         return _studio_nonascii_adv_q16[key]
     val measured = _studio_measure_cp_q16(cp, font_path, size_px)
-    if _studio_nonascii_adv_q16.len() < 4096:
-        _studio_nonascii_adv_q16[key] = measured
+    if _studio_nonascii_adv_q16.len() >= 4096:
+        _studio_nonascii_adv_q16 = {}
+    _studio_nonascii_adv_q16[key] = measured
     measured
 
 fn studio_prefix_advances_px(txt: text, fonts: StudioMultiScriptFonts, size_px: i64) -> [i64]:
@@ -457,8 +460,28 @@ fn studio_resolve_fonts() -> StudioFontPaths:
     StudioFontPaths(ui_sans: ui, code_mono: mono)
 
 fn studio_text_width_px(txt: text, font_path: text, size_px: i64) -> i64:
-    if txt == "" or size_px <= 0:
+    val n_bytes = txt.byte_len()
+    if n_bytes == 0 or size_px <= 0:
         return 0
+    if font_path != "":
+        var all_ascii = true
+        var bi: i64 = 0
+        while bi < n_bytes:
+            if txt.byte_at(bi) >= 128:
+                all_ascii = false
+                break
+            bi = bi + 1
+        if all_ascii:
+            val slot_base = _studio_ascii_slot_base(font_path, size_px)
+            if slot_base >= 0:
+                var acc_q16: i64 = 0
+                var i: i64 = 0
+                while i < n_bytes:
+                    val cp = txt.byte_at(i) as i64
+                    acc_q16 = acc_q16 + _studio_ascii_adv_lookup(slot_base, font_path, size_px, cp)
+                    i = i + 1
+                if acc_q16 > 0:
+                    return (acc_q16 + 32768) / 65536
     val cache_key = "{font_path}|{size_px}|{txt}"
     if _studio_adv_cache.has(cache_key):
         return _studio_adv_cache[cache_key]
@@ -472,8 +495,9 @@ fn studio_text_width_px(txt: text, font_path: text, size_px: i64) -> i64:
             out_w = (txt.len() * size_px * 55) / 100
     else:
         out_w = (txt.len() * size_px * 55) / 100
-    if _studio_adv_cache.len() < 4096:
-        _studio_adv_cache[cache_key] = out_w
+    if _studio_adv_cache.len() >= 4096:
+        _studio_adv_cache = {}
+    _studio_adv_cache[cache_key] = out_w
     out_w
 
 fn studio_draw_text_centered(
@@ -677,7 +701,18 @@ fn _studio_draw_multiscript_text_impl(
             val (asc_i, desc_i) = _studio_cached_asc_desc(font_path, size_px)
             val baseline = box_y + (box_h + asc_i - desc_i) / 2 - 1
             if ephemeral:
-                eng.draw_text_sfnt_baseline_aa_ephemeral(pen_x.to_i32(), baseline.to_i32(), seg, color, size_px.to_f64(), font_path)
+                # Reuse bounded 256-slot SFNT run cache (with evicted u32 bitmap
+                # release & O(1) dx/dy offset reuse across cursor/scroll/redraws)
+                # without calling hint_image_key on GPU texture caches.
+                val rb = engine2d_sfnt_rasterize_run(
+                    pen_x.to_f64(), baseline.to_f64(), seg, color, size_px.to_f64(), font_path,
+                    false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0
+                )
+                if rb.width > 0 and rb.height > 0:
+                    eng.draw_image_blend(rb.x, rb.y, rb.width, rb.height, rb.pixels)
+                elif engine2d_sfnt_units_per_em(font_path) <= 0:
+                    val top_y = baseline - ((size_px * 4) / 5)
+                    eng.draw_text(pen_x.to_i32(), top_y.to_i32(), seg, color, size_px.to_i32())
             else:
                 eng.draw_text_sfnt_baseline_aa(pen_x.to_i32(), baseline.to_i32(), seg, color, size_px.to_f64(), font_path)
         else:

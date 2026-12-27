@@ -1,29 +1,69 @@
 # Caret Suite Native OS Window Host (Engine2D + GuiRenderer, zero Electron).
 #
 # Opens a real OS window via nogc_sync_mut.ui.gui_renderer.GuiRenderer,
-# renders Caret Suite frames via app.llm_caret.cs_gui.cs_render_gui_frame,
-# handles local mouse/key input, and exposes an optional --ui-access-port HTTP API.
+# renders Caret Suite frames via app.llm_caret.cs_gui.cs_render_gui_frame_with_composer,
+# handles multi-line StudioTextAreaState prompt editing, IME preedit/cursor-area,
+# 2D drag-selection, OS clipboard shortcuts, virtualized roster & dirty-generation
+# coalescing, distributed orchestrator remote panes, and optional --ui-access-port HTTP API.
 
 use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard, cs_dashboard_new}
 use app.llm_caret.cs_dashboard.{cs_handle_command, cs_apply_action, cs_refresh, cs_agent_smux_session}
 use app.llm_caret.pane_backend.{pane_list, pane_capture}
-use app.llm_caret.cs_gui.{CsGuiFrame, cs_render_gui_frame}
+use app.llm_caret.cs_gui.{
+    CsGuiFrame,
+    cs_render_gui_frame,
+    cs_render_gui_frame_with_composer,
+    cs_gui_composer_rect,
+    CS_GUI_COMP_PAD_X,
+    CS_GUI_COMP_PAD_Y,
+    CS_GUI_COMP_FONT_PX,
+    CS_GUI_COMP_LINE_H
+}
 use app.llm_caret.a2ui.cs_live_host.{cs_gui_roster_indices}
 use app.llm_caret.workbench.capability_checklist.{capability_probes_live, capability_rows, capability_lines}
+use std.nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts, studio_resolve_multiscript_fonts}
+use std.nogc_sync_mut.ui.studio_text_area.{StudioTextAreaState}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback_pixels_are_callers}
+use nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use nogc_sync_mut.ui.gui_renderer.{
     GuiRenderer,
+    GuiWindowEvent,
     GUI_EVT_NONE,
     GUI_EVT_CLOSE,
+    GUI_EVT_UNFOCUSED,
     GUI_EVT_KEYBOARD,
     GUI_EVT_TEXT_INPUT,
-    GUI_EVT_MOUSE_BUTTON
+    GUI_EVT_IME_PREEDIT,
+    GUI_EVT_MOUSE_BUTTON,
+    GUI_EVT_MOUSE_MOVED,
+    GUI_EVT_MOUSE_WHEEL,
+    GUI_EVT_INPUT_OVERFLOW,
+    GUI_IME_PURPOSE_NORMAL,
+    gui_ime_preedit_cp_range
 }
 use common.ui.key_code.{
     winit_keycode_to_canon,
     CANON_BACKSPACE,
     CANON_TAB,
     CANON_ENTER,
+    CANON_SHIFT,
+    CANON_CTRL,
+    CANON_META,
     CANON_ESCAPE,
+    CANON_END,
+    CANON_HOME,
+    CANON_LEFT,
+    CANON_UP,
+    CANON_RIGHT,
+    CANON_DOWN,
+    CANON_DELETE,
+    CANON_A,
+    CANON_C,
+    CANON_V,
+    CANON_X,
+    CANON_Y,
+    CANON_Z,
     CANON_F1,
     CANON_F2,
     CANON_F3,
@@ -32,7 +72,6 @@ use common.ui.key_code.{
     CANON_F11
 }
 use app.ui.native_gui_control.{
-    argb_u32_to_xrgb_i64,
     save_argb_png,
     native_http_read_request,
     native_http_write_json,
@@ -115,9 +154,64 @@ pub struct CsNativeState:
     capture_skip_count: i64
     remote_rows: [text] = []
     remote_notice: text = ""
+    composer: StudioTextAreaState = StudioTextAreaState.create("", "", true)
+    mfonts: StudioMultiScriptFonts = StudioMultiScriptFonts(ui_sans: "", code_mono: "", cjk_hangul: "", arabic: "", devanagari: "")
+    shift_held: bool = false
+    ctrl_held: bool = false
+    meta_held: bool = false
+    local_clip: text = ""
+    suppress_next_text: text = ""
+    mouse_x: i64 = 0
+    mouse_y: i64 = 0
+    ime_allowed_synced: bool = false
 
 fn _cs_rect_hit(x: i64, y: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool:
     x >= rx and x < rx + rw and y >= ry and y < ry + rh
+
+fn _cs_clamp_i64(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo: lo elif v > hi: hi else: v
+
+fn _cs_composer_viewport(state: CsNativeState) -> (i64, i64, i64, i64, i64, i64):
+    val rect = cs_gui_composer_rect(state.dash.pane_mode, CS_WIN_W, CS_WIN_H)
+    val vp_w = rect.2 - CS_GUI_COMP_PAD_X * 2
+    val vp_h = rect.3 - CS_GUI_COMP_PAD_Y * 2
+    (rect.0, rect.1, rect.2, rect.3, vp_w, vp_h)
+
+fn _cs_with_dash_input(d: CsDashboard, new_input: text) -> CsDashboard:
+    CsDashboard(
+        session: d.session,
+        manager_status: d.manager_status,
+        agents: d.agents,
+        selected: d.selected,
+        input: new_input,
+        log: d.log,
+        screen: d.screen,
+        pins: d.pins,
+        mru: d.mru,
+        pane_mode: d.pane_mode
+    )
+
+fn _cs_sync_dash_input(state: CsNativeState) -> CsNativeState:
+    var s = state
+    if s.dash.input != s.composer.text:
+        s.dash = _cs_with_dash_input(s.dash, s.composer.text)
+    s
+
+fn _cs_ensure_composer_synced(state: CsNativeState) -> CsNativeState:
+    var s = state
+    if s.composer.text != s.dash.input and s.composer.ime_preedit == "":
+        var ta = s.composer
+        ta.set_text(s.dash.input)
+        s.composer = ta
+    s
+
+fn _cs_reset_composer_input(state: CsNativeState) -> CsNativeState:
+    var s = state
+    var ta = s.composer
+    ta.set_text("")
+    s.composer = ta
+    s.dash = _cs_with_dash_input(s.dash, "")
+    s
 
 fn _cs_demo_dashboard(session: text, demo_roster: bool) -> CsDashboard:
     var d = cs_dashboard_new(session)
@@ -168,12 +262,15 @@ fn _cs_demo_dashboard(session: text, demo_roster: bool) -> CsDashboard:
 pub fn cs_native_state_new(session: text, backend: text, demo_roster: bool) -> CsNativeState:
     val bkd = if backend != "": backend else: "software"
     val d = _cs_demo_dashboard(session, demo_roster)
-    val frame = cs_render_gui_frame(d, CS_WIN_W, CS_WIN_H, bkd)
+    val mfonts = studio_resolve_multiscript_fonts()
+    var ta = StudioTextAreaState.create(d.input, "", true)
+    ta.focused = true
+    val rendered = cs_render_gui_frame_with_composer(d, ta, CS_WIN_W, CS_WIN_H, bkd, mfonts)
     CsNativeState(
         dash: d,
         backend: bkd,
         demo_roster: demo_roster,
-        last_frame: frame,
+        last_frame: rendered.0,
         running: true,
         last_hit: "",
         render_count: 1,
@@ -181,7 +278,9 @@ pub fn cs_native_state_new(session: text, backend: text, demo_roster: bool) -> C
         dirty_generation: 1,
         rendered_generation: 1,
         capture_count: 1,
-        capture_skip_count: 0
+        capture_skip_count: 0,
+        composer: rendered.1,
+        mfonts: mfonts
     )
 
 # reason: marks native host state dirty so next render updates the frame
@@ -198,6 +297,7 @@ pub fn cs_native_rerender_if_dirty(state: CsNativeState) -> CsNativeState:
     if s.dirty_generation == s.rendered_generation:
         s.capture_skip_count = s.capture_skip_count + 1
         return s
+    s = _cs_sync_dash_input(s)
     # Keep local capture intact so detach restores it without copying remote output into it.
     var shown = s.dash
     var title = ""
@@ -206,7 +306,9 @@ pub fn cs_native_rerender_if_dirty(state: CsNativeState) -> CsNativeState:
         shown.screen = s.remote_rows
         if s.remote_notice != "":
             shown.screen = [s.remote_notice] + shown.screen
-    s.last_frame = cs_render_gui_frame(shown, CS_WIN_W, CS_WIN_H, s.backend, title)
+    val rendered = cs_render_gui_frame_with_composer(shown, s.composer, CS_WIN_W, CS_WIN_H, s.backend, s.mfonts, title)
+    s.last_frame = rendered.0
+    s.composer = rendered.1
     s.render_count = s.render_count + 1
     s.capture_count = s.capture_count + 1
     s.rendered_generation = s.dirty_generation
@@ -268,7 +370,7 @@ pub fn cs_native_remote_frame(state: CsNativeState, rows: [text], reply: text) -
         return s
     if (s.remote_rows.len() == 0) != (visible.len() == 0):
         # Never redirect a draft between local and remote destinations.
-        s.dash.input = ""
+        s = _cs_reset_composer_input(s)
         s.remote_notice = ""
     s.remote_rows = visible
     if reply != "":
@@ -292,12 +394,15 @@ fn _cs_live_screen_for_agent(d: CsDashboard, a: CsAgent) -> [text]:
 # @allow(primitive_api)
 pub fn cs_native_state_from_dashboard(dash: CsDashboard, backend: text, demo_roster: bool) -> CsNativeState:
     val bkd = if backend != "": backend else: "software"
-    val frame = cs_render_gui_frame(dash, CS_WIN_W, CS_WIN_H, bkd)
+    val mfonts = studio_resolve_multiscript_fonts()
+    var ta = StudioTextAreaState.create(dash.input, "", true)
+    ta.focused = true
+    val rendered = cs_render_gui_frame_with_composer(dash, ta, CS_WIN_W, CS_WIN_H, bkd, mfonts)
     CsNativeState(
         dash: dash,
         backend: bkd,
         demo_roster: demo_roster,
-        last_frame: frame,
+        last_frame: rendered.0,
         running: true,
         last_hit: "",
         render_count: 1,
@@ -305,7 +410,9 @@ pub fn cs_native_state_from_dashboard(dash: CsDashboard, backend: text, demo_ros
         dirty_generation: 1,
         rendered_generation: 1,
         capture_count: 1,
-        capture_skip_count: 0
+        capture_skip_count: 0,
+        composer: rendered.1,
+        mfonts: mfonts
     )
 
 fn _cs_remote_locked(state: CsNativeState) -> CsNativeState:
@@ -351,12 +458,21 @@ fn _cs_exec_gui_command(state: CsNativeState, cmd_line: text) -> CsNativeState:
         mru: base_dash.mru,
         pane_mode: base_dash.pane_mode
     )
+    var ta = s.composer
+    ta.set_text("")
+    s.composer = ta
     _cs_rerender(s)
 
 fn _cs_submit_input(state: CsNativeState) -> CsNativeState:
-    var s = state
+    var s = _cs_ensure_composer_synced(state)
+    var ta = s.composer
+    val flushed = ta.flush_ime_preedit()
+    s.composer = ta
+    s = _cs_sync_dash_input(s)
     val trimmed = s.dash.input.trim()
     if trimmed == "":
+        if flushed:
+            return _cs_rerender(s)
         return s
     # Never fall through to a local agent when the displayed pane has lost its lease.
     if s.remote_rows.len() > 0 and not trimmed.starts_with("/"):
@@ -367,7 +483,7 @@ fn _cs_submit_input(state: CsNativeState) -> CsNativeState:
             case Err(reason): s.remote_notice = "Remote input unconfirmed: " + reason
             case Ok(_):
                 s.remote_notice = ""
-                s.dash.input = ""
+                s = _cs_reset_composer_input(s)
         return _cs_rerender(s)
     if trimmed == "/quit" or trimmed == "/exit":
         s.running = false
@@ -386,25 +502,41 @@ fn _cs_submit_input(state: CsNativeState) -> CsNativeState:
             mru: s.dash.mru,
             pane_mode: s.dash.pane_mode
         )
+        var ta_clr = s.composer
+        ta_clr.set_text("")
+        s.composer = ta_clr
         return _cs_rerender(s)
     _cs_exec_gui_command(s, trimmed)
 
-# reason: coordinate hit-test entrypoint used by host loop and system spec
+# reason: pointer press hit-test with Shift-extend and multi-click timestamp support
 @allow(primitive_api)
-pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, text):
-    var s = state
+pub fn cs_native_pointer_down(state: CsNativeState, x: i64, y: i64, shift_down: bool, now_ms: i64) -> (CsNativeState, text):
+    var s = _cs_ensure_composer_synced(state)
+    s.suppress_next_text = ""
+    s.mouse_x = x
+    s.mouse_y = y
     var hit = ""
 
     # Top-bar Minimize button (w - 384 = 576, y = 10, w = 54, h = 28 at 960x600)
     val min_x: i64 = (CS_WIN_W - 384) as i64
     val max_x: i64 = (CS_WIN_W - 324) as i64
     if _cs_rect_hit(x, y, min_x, 10, 54, 28):
+        var ta_m = s.composer
+        val _fl = ta_m.flush_ime_preedit()
+        ta_m.on_pointer_up()
+        s.composer = ta_m
+        s = _cs_sync_dash_input(s)
         s = _cs_exec_gui_command(s, "/min")
         s.last_hit = "minimize_button"
         return (s, s.last_hit)
 
     # Top-bar Maximize button (w - 324 = 636, y = 10, w = 54, h = 28 at 960x600)
     if _cs_rect_hit(x, y, max_x, 10, 54, 28):
+        var ta_x = s.composer
+        val _fl = ta_x.flush_ime_preedit()
+        ta_x.on_pointer_up()
+        s.composer = ta_x
+        s = _cs_sync_dash_input(s)
         s = _cs_exec_gui_command(s, "/max")
         s.last_hit = "maximize_button"
         return (s, s.last_hit)
@@ -419,6 +551,11 @@ pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, 
         while slot < win.visible_count:
             val card_y = CS_ROSTER_TOP_Y + slot * CS_ROSTER_CARD_STEP
             if _cs_rect_hit(x, y, 12, card_y, 252, CS_ROSTER_CARD_H):
+                var ta_r = s.composer
+                val _fl = ta_r.flush_ime_preedit()
+                ta_r.on_pointer_up()
+                s.composer = ta_r
+                s = _cs_sync_dash_input(s)
                 if s.remote_rows.len() > 0:
                     return (_cs_remote_locked(s), "remote_active")
                 val roster_idx = win.start_index + slot
@@ -441,14 +578,36 @@ pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, 
                 break
             slot = slot + 1
 
-    # Composer input (14..782 when maximized, 290..854 otherwise)
-    val inp_x: i64 = if s.dash.pane_mode == "maximized": 14 else: 290
-    val inp_w: i64 = if s.dash.pane_mode == "maximized": 840 else: 564
-    if hit == "" and _cs_rect_hit(x, y, inp_x, 528, inp_w, 34):
+    # Composer input (shared geometry with cs_gui.spl)
+    val vp = _cs_composer_viewport(s)
+    val inp_x = vp.0
+    val inp_y = vp.1
+    val inp_w = vp.2
+    val inp_h = vp.3
+    val vp_w = vp.4
+    val vp_h = vp.5
+    if hit == "" and _cs_rect_hit(x, y, inp_x, inp_y, inp_w, inp_h):
         hit = "composer_input"
+        var ta = s.composer
+        ta.focused = true
+        ta.on_pointer_down(
+            x - (inp_x + CS_GUI_COMP_PAD_X),
+            y - (inp_y + CS_GUI_COMP_PAD_Y),
+            shift_down,
+            now_ms,
+            s.mfonts,
+            CS_GUI_COMP_FONT_PX,
+            CS_GUI_COMP_LINE_H,
+            vp_w
+        )
+        ta.ensure_cursor_visible(vp_w, vp_h, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+        s.composer = ta
+        s = _cs_sync_dash_input(s)
+        state_changed = true
 
-    # Send button (864, 528, 82, 34)
-    if hit == "" and _cs_rect_hit(x, y, 864, 528, 82, 34):
+    # Send button (inp_x + inp_w + 10 = 864, inp_y, 82, inp_h)
+    val btn_x = inp_x + inp_w + 10
+    if hit == "" and _cs_rect_hit(x, y, btn_x, inp_y, 82, inp_h):
         hit = "send_button"
         s = _cs_submit_input(s)
         s.last_hit = hit
@@ -456,6 +615,16 @@ pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, 
 
     if hit == "":
         hit = "background"
+        var ta_b = s.composer
+        val had_drag = ta_b.is_dragging
+        val fl = ta_b.flush_ime_preedit()
+        ta_b.on_pointer_up()
+        ta_b.focused = false
+        s.composer = ta_b
+        s = _cs_sync_dash_input(s)
+        if fl or had_drag:
+            state_changed = true
+
     s.last_hit = hit
     if state_changed:
         s = _cs_rerender(s)
@@ -463,57 +632,117 @@ pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, 
         s = cs_native_rerender_if_dirty(s)
     (s, hit)
 
-fn _cs_drop_last(s: text) -> text:
-    if s.len() <= 0:
-        return ""
-    s[0:s.len() - 1]
+# reason: coordinate hit-test entrypoint used by host loop and system spec
+@allow(primitive_api)
+pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, text):
+    val now_ms = time_now_unix_micros() / 1000
+    cs_native_pointer_down(state, x, y, state.shift_held, now_ms)
+
+# reason: pointer drag handler extends 2D selection across wrapped/multi-line composer rows
+@allow(primitive_api)
+pub fn cs_native_pointer_drag(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, bool):
+    var s = state
+    s.mouse_x = x
+    s.mouse_y = y
+    if not s.composer.is_dragging:
+        return (s, false)
+    val vp = _cs_composer_viewport(s)
+    var ta = s.composer
+    val changed = ta.on_pointer_drag(
+        x - (vp.0 + CS_GUI_COMP_PAD_X),
+        y - (vp.1 + CS_GUI_COMP_PAD_Y),
+        vp.4,
+        vp.5,
+        s.mfonts,
+        CS_GUI_COMP_FONT_PX,
+        CS_GUI_COMP_LINE_H
+    )
+    s.composer = ta
+    if changed:
+        s = _cs_rerender(s)
+    (s, changed)
+
+# reason: pointer release ends active drag-selection cleanly
+@allow(primitive_api)
+pub fn cs_native_pointer_up(state: CsNativeState) -> (CsNativeState, bool):
+    var s = state
+    if not s.composer.is_dragging:
+        return (s, false)
+    var ta = s.composer
+    ta.on_pointer_up()
+    s.composer = ta
+    s = _cs_rerender(s)
+    (s, true)
+
+# reason: updates inline IME preedit string and active clause span from UTF-8 byte offsets
+@allow(primitive_api)
+pub fn cs_native_ime_preedit(state: CsNativeState, preedit: text, byte_start: i64, byte_end: i64) -> CsNativeState:
+    var s = _cs_ensure_composer_synced(state)
+    s.suppress_next_text = ""
+    val pre_rng = gui_ime_preedit_cp_range(preedit, byte_start, byte_end)
+    val vp = _cs_composer_viewport(s)
+    var ta = s.composer
+    ta.focused = true
+    ta.set_ime_preedit(preedit, pre_rng.0, pre_rng.1)
+    ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+    s.composer = ta
+    _cs_rerender(s)
+
+# reason: flushes active IME preedit, releases drag/modifiers on window blur or input overflow
+@allow(primitive_api)
+pub fn cs_native_unfocused(state: CsNativeState) -> CsNativeState:
+    var s = _cs_ensure_composer_synced(state)
+    s.shift_held = false
+    s.ctrl_held = false
+    s.meta_held = false
+    s.suppress_next_text = ""
+    var ta = s.composer
+    val had_drag = ta.is_dragging
+    val flushed = ta.flush_ime_preedit()
+    ta.on_pointer_up()
+    s.composer = ta
+    s = _cs_sync_dash_input(s)
+    if flushed or had_drag:
+        return _cs_rerender(s)
+    s
+
+# reason: computes IME candidate anchor rect in window pixel coordinates from caret_visual_pos
+@allow(primitive_api)
+pub fn cs_native_composer_caret_area(state: CsNativeState) -> (i64, i64, i64, i64):
+    val vp = _cs_composer_viewport(state)
+    var ta = state.composer
+    val cpos = ta.caret_visual_pos(vp.4, state.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+    val cx = _cs_clamp_i64(vp.0 + CS_GUI_COMP_PAD_X + cpos.0, vp.0 + CS_GUI_COMP_PAD_X, vp.0 + vp.2 - CS_GUI_COMP_PAD_X)
+    val cy = _cs_clamp_i64(vp.1 + CS_GUI_COMP_PAD_Y + cpos.1, vp.1 + CS_GUI_COMP_PAD_Y, vp.1 + vp.3 - CS_GUI_COMP_LINE_H)
+    (cx, cy, 2, CS_GUI_COMP_LINE_H)
 
 pub fn cs_native_type(state: CsNativeState, input_text: text) -> CsNativeState:
-    var s = state
+    var s = _cs_ensure_composer_synced(state)
+    s.suppress_next_text = ""
+    val vp = _cs_composer_viewport(s)
     if input_text == "enter":
         return _cs_submit_input(s)
     if input_text == "backspace":
-        s.dash = CsDashboard(
-            session: s.dash.session,
-            manager_status: s.dash.manager_status,
-            agents: s.dash.agents,
-            selected: s.dash.selected,
-            input: _cs_drop_last(s.dash.input),
-            log: s.dash.log,
-            screen: s.dash.screen,
-            pins: s.dash.pins,
-            mru: s.dash.mru,
-            pane_mode: s.dash.pane_mode
-        )
+        var ta = s.composer
+        ta.backspace()
+        ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+        s.composer = ta
+        s = _cs_sync_dash_input(s)
         return _cs_rerender(s)
     if input_text.ends_with("\n"):
-        val trimmed = input_text[0:input_text.len() - 1]
-        s.dash = CsDashboard(
-            session: s.dash.session,
-            manager_status: s.dash.manager_status,
-            agents: s.dash.agents,
-            selected: s.dash.selected,
-            input: s.dash.input + trimmed,
-            log: s.dash.log,
-            screen: s.dash.screen,
-            pins: s.dash.pins,
-            mru: s.dash.mru,
-            pane_mode: s.dash.pane_mode
-        )
+        val trimmed = input_text.slice(0, input_text.byte_len() - 1)
+        if trimmed != "":
+            var ta = s.composer
+            ta.insert_text(trimmed)
+            s.composer = ta
+            s = _cs_sync_dash_input(s)
         return _cs_submit_input(s)
     if input_text != "":
-        s.dash = CsDashboard(
-            session: s.dash.session,
-            manager_status: s.dash.manager_status,
-            agents: s.dash.agents,
-            selected: s.dash.selected,
-            input: s.dash.input + input_text,
-            log: s.dash.log,
-            screen: s.dash.screen,
-            pins: s.dash.pins,
-            mru: s.dash.mru,
-            pane_mode: s.dash.pane_mode
-        )
+        var ta = s.composer
+        ta.insert_text(input_text)
+        ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+        s.composer = ta
+        s = _cs_sync_dash_input(s)
         return _cs_rerender(s)
     s
 
@@ -549,9 +778,38 @@ pub fn cs_native_snapshot_json(state: CsNativeState) -> text:
     ]
     "{" + fields.join(",") + "}"
 
+fn _cs_release_state_pixels(resolved_backend: text, pixels: [u32]):
+    if engine2d_readback_pixels_are_callers(resolved_backend):
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(pixels)
+
 fn _cs_present(renderer: GuiRenderer, frame: CsGuiFrame) -> bool:
-    val xrgb = argb_u32_to_xrgb_i64(frame.pixels)
-    renderer.present_rgba(frame.width.to_i64(), frame.height.to_i64(), xrgb)
+    renderer.present_argb_u32(frame.width.to_i64(), frame.height.to_i64(), frame.pixels)
+
+pub fn cs_native_host_adopt(held: CsNativeState, next: CsNativeState) -> CsNativeState:
+    """Replace the state a host loop holds with the result of one input.
+
+    Once `next` carries a newer frame (`render_count` changed), nothing reads
+    `held.last_frame.pixels` again and its caller-owned `[u32]` buffer is
+    released immediately so compiled/JIT lanes do not leak ~2.38 MB/frame.
+    """
+    if next.render_count != held.render_count and engine2d_readback_pixels_are_callers(held.last_frame.resolved_backend):
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(held.last_frame.pixels)
+    next
+
+fn _cs_sync_ime(mut renderer: GuiRenderer, state: CsNativeState) -> CsNativeState:
+    var s = state
+    val now_allowed = s.composer.focused
+    if now_allowed != s.ime_allowed_synced:
+        _ = renderer.set_ime_allowed(now_allowed)
+        if now_allowed:
+            _ = renderer.set_ime_purpose(GUI_IME_PURPOSE_NORMAL)
+        s.ime_allowed_synced = now_allowed
+    if now_allowed:
+        val area = cs_native_composer_caret_area(s)
+        _ = renderer.set_ime_cursor_area(area.0, area.1, area.2, area.3)
+    s
 
 fn _cs_handle_http(fd: i64, state: CsNativeState, renderer: GuiRenderer) -> CsNativeState:
     var s = state
@@ -572,14 +830,14 @@ fn _cs_handle_http(fd: i64, state: CsNativeState, renderer: GuiRenderer) -> CsNa
         val x = json_field_int(req.body, "x", -1)
         val y = json_field_int(req.body, "y", -1)
         val res = cs_native_click(s, x, y)
-        s = res.0
+        s = cs_native_host_adopt(s, res.0)
         _ = _cs_present(renderer, s.last_frame)
         native_http_write_json(fd, 200, cs_native_snapshot_json(s))
         return s
 
     if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/type"):
         val typed = json_field_text(req.body, "text")
-        s = cs_native_type(s, typed)
+        s = cs_native_host_adopt(s, cs_native_type(s, typed))
         _ = _cs_present(renderer, s.last_frame)
         native_http_write_json(fd, 200, cs_native_snapshot_json(s))
         return s
@@ -606,51 +864,297 @@ fn _cs_handle_http(fd: i64, state: CsNativeState, renderer: GuiRenderer) -> CsNa
     native_http_write_json(fd, 404, "{" + json_kv_str("error", "not_found") + "}")
     s
 
+# reason: local keyboard handler with modifier support, multi-line Shift+Enter, navigation, and clipboard shortcuts
+@allow(primitive_api)
+pub fn cs_native_handle_key_mods(state: CsNativeState, keycode: i64, mods: i64, os_clipboard: text) -> (CsNativeState, bool, text):
+    var s = _cs_ensure_composer_synced(state)
+    val canon = winit_keycode_to_canon(keycode)
+    val effective = if canon != 0: canon else: keycode
+    val shift_down = s.shift_held or ((mods & 1) != 0)
+    val primary_accel = s.ctrl_held or s.meta_held or ((mods & 2) != 0) or ((mods & 8) != 0)
+    val vp = _cs_composer_viewport(s)
+
+    if s.composer.focused:
+        if effective == CANON_ENTER or keycode == 13:
+            if shift_down:
+                var ta = s.composer
+                ta.focused = true
+                ta.insert_newline()
+                ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+                s.composer = ta
+                s.suppress_next_text = "\n"
+                s = _cs_sync_dash_input(s)
+                return (_cs_rerender(s), true, "")
+            return (_cs_submit_input(s), true, "")
+
+        if effective == CANON_BACKSPACE or keycode == 8:
+            var ta = s.composer
+            if primary_accel:
+                ta.delete_word_back()
+            else:
+                ta.backspace()
+            ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+            s.composer = ta
+            s = _cs_sync_dash_input(s)
+            return (_cs_rerender(s), true, "")
+
+        if effective == CANON_DELETE:
+            var ta = s.composer
+            ta.delete_forward()
+            ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+            s.composer = ta
+            s = _cs_sync_dash_input(s)
+            return (_cs_rerender(s), true, "")
+
+        if effective == CANON_LEFT:
+            var ta = s.composer
+            ta.move_visual_left(shift_down, s.mfonts, CS_GUI_COMP_FONT_PX)
+            ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+            s.composer = ta
+            s = _cs_sync_dash_input(s)
+            return (_cs_rerender(s), true, "")
+
+        if effective == CANON_RIGHT:
+            var ta = s.composer
+            ta.move_visual_right(shift_down, s.mfonts, CS_GUI_COMP_FONT_PX)
+            ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+            s.composer = ta
+            s = _cs_sync_dash_input(s)
+            return (_cs_rerender(s), true, "")
+
+        if effective == CANON_UP:
+            var ta = s.composer
+            ta.move_up(shift_down, s.mfonts, CS_GUI_COMP_FONT_PX)
+            ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+            s.composer = ta
+            s = _cs_sync_dash_input(s)
+            return (_cs_rerender(s), true, "")
+
+        if effective == CANON_DOWN:
+            var ta = s.composer
+            ta.move_down(shift_down, s.mfonts, CS_GUI_COMP_FONT_PX)
+            ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+            s.composer = ta
+            s = _cs_sync_dash_input(s)
+            return (_cs_rerender(s), true, "")
+
+        if effective == CANON_HOME:
+            var ta = s.composer
+            ta.move_home(shift_down)
+            ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+            s.composer = ta
+            s = _cs_sync_dash_input(s)
+            return (_cs_rerender(s), true, "")
+
+        if effective == CANON_END:
+            var ta = s.composer
+            ta.move_end(shift_down)
+            ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+            s.composer = ta
+            s = _cs_sync_dash_input(s)
+            return (_cs_rerender(s), true, "")
+
+        if primary_accel:
+            if effective == CANON_A:
+                var ta = s.composer
+                ta.select_all()
+                s.composer = ta
+                s.suppress_next_text = "a"
+                s = _cs_sync_dash_input(s)
+                return (_cs_rerender(s), true, "")
+            if effective == CANON_C:
+                val copied = s.composer.copy_selection()
+                s.suppress_next_text = "c"
+                if copied != "":
+                    s.local_clip = copied
+                return (s, true, copied)
+            if effective == CANON_X:
+                var ta = s.composer
+                val cut = ta.cut_selection()
+                ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+                s.composer = ta
+                s.suppress_next_text = "x"
+                if cut != "":
+                    s.local_clip = cut
+                    s = _cs_sync_dash_input(s)
+                    return (_cs_rerender(s), true, cut)
+                return (s, true, "")
+            if effective == CANON_V:
+                val clip = if os_clipboard != "": os_clipboard else: s.local_clip
+                s.suppress_next_text = "v"
+                if clip != "":
+                    var ta = s.composer
+                    ta.paste_text(clip)
+                    ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+                    s.composer = ta
+                    s = _cs_sync_dash_input(s)
+                    return (_cs_rerender(s), true, "")
+                return (s, true, "")
+            if effective == CANON_Z:
+                var ta = s.composer
+                val changed = if shift_down: ta.redo() else: ta.undo()
+                s.suppress_next_text = "z"
+                if changed:
+                    ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+                    s.composer = ta
+                    s = _cs_sync_dash_input(s)
+                    return (_cs_rerender(s), true, "")
+                return (s, true, "")
+            if effective == CANON_Y:
+                var ta = s.composer
+                val changed = ta.redo()
+                s.suppress_next_text = "y"
+                if changed:
+                    ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+                    s.composer = ta
+                    s = _cs_sync_dash_input(s)
+                    return (_cs_rerender(s), true, "")
+                return (s, true, "")
+
+    if effective == CANON_F9:
+        return (_cs_exec_gui_command(s, "/min"), true, "")
+    if effective == CANON_F11:
+        return (_cs_exec_gui_command(s, "/max"), true, "")
+    if effective == CANON_ESCAPE:
+        if s.dash.pane_mode != "split" and s.remote_rows.len() == 0:
+            return (_cs_exec_gui_command(s, "/restore"), true, "")
+        if s.composer.focused and (s.dash.input != "" or s.composer.ime_preedit != ""):
+            s = _cs_reset_composer_input(s)
+            return (_cs_rerender(s), true, "")
+    if effective >= CANON_F1 and effective <= CANON_F4:
+        val slot = (effective - CANON_F1 + 1).to_text()
+        return (_cs_exec_gui_command(s, "/switch " + slot), true, "")
+    if effective == CANON_TAB:
+        if not s.composer.focused:
+            var ta_f = s.composer
+            ta_f.focused = true
+            s.composer = ta_f
+            return (_cs_rerender(s), true, "")
+        if s.dash.input == "" and s.composer.ime_preedit == "" and s.dash.agents.len() > 0:
+            val ordered = cs_gui_roster_indices(s.dash)
+            var pos: i64 = 0
+            while pos < ordered.len():
+                if ordered[pos] == s.dash.selected:
+                    break
+                pos = pos + 1
+            val next_slot = ((pos + 1) % ordered.len()) + 1
+            val target_id = s.dash.agents[ordered[next_slot - 1]].agent_id
+            return (_cs_exec_gui_command(s, "/switch " + target_id), true, "")
+    (s, false, "")
+
 # reason: local keyboard handler converts canonical VK codes to Caret input actions
 @allow(primitive_api)
 pub fn cs_native_handle_key(state: CsNativeState, keycode: i64) -> (CsNativeState, bool):
-    val canon = winit_keycode_to_canon(keycode)
-    val effective = if canon != 0: canon else: keycode
-    if effective == CANON_ENTER or keycode == 13:
-        return (cs_native_type(state, "enter"), true)
-    if effective == CANON_BACKSPACE or keycode == 8:
-        return (cs_native_type(state, "backspace"), true)
-    if effective == CANON_F9:
-        return (_cs_exec_gui_command(state, "/min"), true)
-    if effective == CANON_F11:
-        return (_cs_exec_gui_command(state, "/max"), true)
-    if effective == CANON_ESCAPE:
-        if state.dash.pane_mode != "split" and state.remote_rows.len() == 0:
-            return (_cs_exec_gui_command(state, "/restore"), true)
-        if state.dash.input != "":
-            var s = state
-            s.dash = CsDashboard(
-                session: s.dash.session,
-                manager_status: s.dash.manager_status,
-                agents: s.dash.agents,
-                selected: s.dash.selected,
-                input: "",
-                log: s.dash.log,
-                screen: s.dash.screen,
-                pins: s.dash.pins,
-                mru: s.dash.mru,
-                pane_mode: s.dash.pane_mode
-            )
+    val res = cs_native_handle_key_mods(state, keycode, 0, "")
+    (res.0, res.1)
+
+# reason: unified GuiWindowEvent pump handler shared by live OS host and headless unit specs
+@allow(primitive_api)
+pub fn cs_native_apply_window_event(mut renderer: GuiRenderer, state: CsNativeState, ev: GuiWindowEvent, live_gui: bool) -> (CsNativeState, bool):
+    var s = state
+    if ev.kind == GUI_EVT_CLOSE:
+        s.running = false
+        return (s, false)
+
+    if ev.kind == GUI_EVT_UNFOCUSED or ev.kind == GUI_EVT_INPUT_OVERFLOW:
+        val prev_rc = s.render_count
+        s = cs_native_unfocused(s)
+        return (s, s.render_count != prev_rc)
+
+    if ev.kind == GUI_EVT_IME_PREEDIT:
+        s.suppress_next_text = ""
+        if not s.composer.focused:
+            return (s, false)
+        s = cs_native_ime_preedit(s, ev.text_ch, ev.ime_cursor_start, ev.ime_cursor_end)
+        return (s, true)
+
+    if ev.kind == GUI_EVT_MOUSE_MOVED:
+        val lx = gui_coord_to_i64(ev.x)
+        val ly = gui_coord_to_i64(ev.y)
+        return cs_native_pointer_drag(s, lx, ly)
+
+    if ev.kind == GUI_EVT_MOUSE_WHEEL:
+        val vp = _cs_composer_viewport(s)
+        if _cs_rect_hit(s.mouse_x, s.mouse_y, vp.0, vp.1, vp.2, vp.3) or (s.composer.focused and s.mouse_x >= vp.0):
+            var ta = s.composer
+            val dy_px: i64 = (0.0 - ev.y * 24.0) as i64
+            ta.scroll_by(dy_px, vp.5, CS_GUI_COMP_LINE_H)
+            s.composer = ta
             return (_cs_rerender(s), true)
-    if effective >= CANON_F1 and effective <= CANON_F4:
-        val slot = (effective - CANON_F1 + 1).to_text()
-        return (_cs_exec_gui_command(state, "/switch " + slot), true)
-    if effective == CANON_TAB and state.dash.input == "" and state.dash.agents.len() > 0:
-        val ordered = cs_gui_roster_indices(state.dash)
-        var pos: i64 = 0
-        while pos < ordered.len():
-            if ordered[pos] == state.dash.selected:
-                break
-            pos = pos + 1
-        val next_slot = ((pos + 1) % ordered.len()) + 1
-        val target_id = state.dash.agents[ordered[next_slot - 1]].agent_id
-        return (_cs_exec_gui_command(state, "/switch " + target_id), true)
-    (state, false)
+        if s.dash.pane_mode != "maximized" and s.mouse_x < 276:
+            val delta: i64 = if ev.y < 0.0: 1 elif ev.y > 0.0: -1 else: 0
+            if delta != 0:
+                val before = s.scroll_offset
+                s = cs_native_scroll_roster(s, delta)
+                return (s, s.scroll_offset != before)
+        if s.composer.focused:
+            var ta = s.composer
+            val dy_px: i64 = (0.0 - ev.y * 24.0) as i64
+            ta.scroll_by(dy_px, vp.5, CS_GUI_COMP_LINE_H)
+            s.composer = ta
+            return (_cs_rerender(s), true)
+        return (s, false)
+
+    if ev.kind == GUI_EVT_MOUSE_BUTTON:
+        if ev.pressed:
+            s.suppress_next_text = ""
+        if ev.btn != 0:
+            return (s, false)
+        if not ev.pressed:
+            return cs_native_pointer_up(s)
+        val lx = gui_coord_to_i64(ev.x)
+        val ly = gui_coord_to_i64(ev.y)
+        val shift_down = s.shift_held or ((ev.mods & 1) != 0)
+        val now_ms = time_now_unix_micros() / 1000
+        val click_res = cs_native_pointer_down(s, lx, ly, shift_down, now_ms)
+        return (click_res.0, true)
+
+    if ev.kind == GUI_EVT_TEXT_INPUT:
+        val primary_accel = s.ctrl_held or s.meta_held or ((ev.mods & 2) != 0) or ((ev.mods & 8) != 0)
+        if s.suppress_next_text != "":
+            val suppressed = s.suppress_next_text
+            s.suppress_next_text = ""
+            if ev.text_ch == suppressed or ev.text_ch.to_lower() == suppressed.to_lower():
+                return (s, false)
+        if primary_accel or ev.text_ch == "" or not s.composer.focused:
+            return (s, false)
+        val vp = _cs_composer_viewport(s)
+        var ta = s.composer
+        ta.insert_text(ev.text_ch)
+        ta.ensure_cursor_visible(vp.4, vp.5, s.mfonts, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H)
+        s.composer = ta
+        s = _cs_sync_dash_input(s)
+        return (_cs_rerender(s), true)
+
+    if ev.kind == GUI_EVT_KEYBOARD:
+        val canon = winit_keycode_to_canon(ev.keycode)
+        val effective = if canon != 0: canon else: ev.keycode
+        if not ev.pressed:
+            s.suppress_next_text = ""
+        if effective == CANON_SHIFT:
+            s.shift_held = ev.pressed
+            return (s, false)
+        if effective == CANON_CTRL:
+            s.ctrl_held = ev.pressed
+            return (s, false)
+        if effective == CANON_META:
+            s.meta_held = ev.pressed
+            return (s, false)
+        if not ev.pressed:
+            return (s, false)
+        s.suppress_next_text = ""
+        val primary_accel = s.ctrl_held or s.meta_held or ((ev.mods & 2) != 0) or ((ev.mods & 8) != 0)
+        val os_clip = if live_gui and primary_accel and effective == CANON_V:
+            renderer.clipboard_get_text()
+        else:
+            ""
+        val key_res = cs_native_handle_key_mods(s, ev.keycode, ev.mods, os_clip)
+        s = key_res.0
+        if live_gui and key_res.2 != "":
+            _ = renderer.clipboard_set_text(key_res.2)
+        return (s, key_res.1)
+
+    (s, false)
 
 # reason: CLI/GUI entrypoint returns POSIX i64 exit code with port/demo flags
 @allow(primitive_api)
@@ -661,8 +1165,10 @@ pub fn run_cs_native_gui(session: text, backend: text, demo_roster: bool, access
         return 1
     var renderer = created.unwrap()
     var state = cs_native_state_new(session, backend, demo_roster)
+    state = _cs_sync_ime(renderer, state)
     if not _cs_present(renderer, state.last_frame):
         print "Error: failed to present initial Caret Suite frame"
+        _cs_release_state_pixels(state.last_frame.resolved_backend, state.last_frame.pixels)
         _ = renderer.close()
         return 1
 
@@ -675,6 +1181,7 @@ pub fn run_cs_native_gui(session: text, backend: text, demo_roster: bool, access
         listener_fd = tcp_listener_bind_fd(addr)
         if listener_fd < 0:
             print "Error: Caret UI access bind failed: {addr}"
+            _cs_release_state_pixels(state.last_frame.resolved_backend, state.last_frame.pixels)
             _ = renderer.close()
             return 1
         print "[caret] UI access ready on http://{addr}/api/test/ready"
@@ -684,23 +1191,12 @@ pub fn run_cs_native_gui(session: text, backend: text, demo_roster: bool, access
         var dirty = false
         var ev = renderer.poll_event()
         while ev.kind != GUI_EVT_NONE:
-            if ev.kind == GUI_EVT_CLOSE:
-                state.running = false
+            val ev_res = cs_native_apply_window_event(renderer, state, ev, true)
+            state = cs_native_host_adopt(state, ev_res.0)
+            if ev_res.1:
+                dirty = true
+            if not state.running:
                 break
-            elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.pressed and ev.btn == 0:
-                val lx = gui_coord_to_i64(ev.x)
-                val ly = gui_coord_to_i64(ev.y)
-                val click_res = cs_native_click(state, lx, ly)
-                state = click_res.0
-                dirty = true
-            elif ev.kind == GUI_EVT_TEXT_INPUT and ev.text_ch != "":
-                state = cs_native_type(state, ev.text_ch)
-                dirty = true
-            elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
-                val key_res = cs_native_handle_key(state, ev.keycode)
-                if key_res.1:
-                    state = key_res.0
-                    dirty = true
             ev = renderer.poll_event()
 
         val now = time_now_monotonic_ms()
@@ -708,10 +1204,11 @@ pub fn run_cs_native_gui(session: text, backend: text, demo_roster: bool, access
             last_poll = now
             val before = state.render_count
             val reply = cs_orchestrator_ui_poll_v1(session, now)
-            state = cs_native_remote_frame(state, cs_orchestrator_pane_surface_v1(session) ?? [], reply)
+            state = cs_native_host_adopt(state, cs_native_remote_frame(state, cs_orchestrator_pane_surface_v1(session) ?? [], reply))
             dirty = dirty or state.render_count != before
 
         if dirty and state.running:
+            state = _cs_sync_ime(renderer, state)
             _ = _cs_present(renderer, state.last_frame)
 
         if not state.running:
@@ -722,12 +1219,14 @@ pub fn run_cs_native_gui(session: text, backend: text, demo_roster: bool, access
             if client_fd >= 0:
                 tcp_fd_set_read_timeout(client_fd, 1000)
                 state = _cs_handle_http(client_fd, state, renderer)
+                state = _cs_sync_ime(renderer, state)
                 _ = tcp_fd_close(client_fd)
         else:
             thread_sleep(16)
 
     if listener_fd >= 0:
         _ = tcp_fd_close(listener_fd)
+    _cs_release_state_pixels(state.last_frame.resolved_backend, state.last_frame.pixels)
     _ = renderer.close()
     val cleanup = cs_orchestrator_remote_close_v1(session)
     if cleanup != "":

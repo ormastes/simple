@@ -1,0 +1,57 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/element_equality_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_payload_structural_eq_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Copied `[T?]` lists inside lists, structs, enums, dicts, tuples, and comprehensions (repro, native)
+
+Reproducer for `native_optional_list_copy_unequal_inside_containers_2026-12-23`:
+1. `test/fixtures/repro/bugclose_o1/optional_list_copy_in_containers.spl` prints
+   `true true / true / true / true / true true` natively (including tuple-inside-tuple `==`).
+2. Unannotated list comprehension `comp = [x for x in a]` over `a: [i64?]` retains its
+   `[i64?]` element type for `contains`, `index_of`, `==`, and container nesting.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val COMPREHENSION_OPT_LIST_REPRO = r"""enum Msg:
+    Data(items: [i64?])
+    Stop
+
+struct Row:
+    items: [i64?]
+
+fn main() -> i64:
+    val a: [i64?] = [3, None, 7]
+    var c: [i64?] = []
+    for x in a:
+        c.push(x)
+    val comp = [x for x in a]
+    print "eq {comp == a} {comp == c}"
+    print "search {comp.contains(3)} {comp.contains(None)} {comp.contains(9)} {comp.index_of(3)} {comp.index_of(7)}"
+    print "nest {[comp] == [a]} {[a].contains(comp)} {Row(items: comp) == Row(items: c)} {Msg.Data(items: comp) == Msg.Data(items: a)}"
+    print "tuple {(1, ("t", comp)) == (1, ("t", a))} {(1, ("t", comp)) == (1, ("t", [3, None]))}"
+    0
+"""
+
+describe "Copied [T?] list inside containers and comprehensions (repro, native)":
+    if host_os() != "linux":
+        skip("compares copied [T?] lists inside containers by value", "the link line uses Linux linker flags")
+    else:
+        it "prints true on every line of optional_list_copy_in_containers.spl":
+            step("Compile and run optional_list_copy_in_containers.spl natively")
+            val src = file_read("test/fixtures/repro/bugclose_o1/optional_list_copy_in_containers.spl")
+            val expected = "true true\ntrue\ntrue\ntrue\ntrue true\n"
+            expect(native_program_output(src, "opt_list_copy_in_containers_repro")).to_equal(expected)
+
+        it "retains [T?] element type on unannotated comprehensions for search and container equality":
+            step("Compile and run unannotated [T?] comprehension repro natively")
+            val expected = "eq true true\n" +
+                "search true true false 0 2\n" +
+                "nest true true true true\n" +
+                "tuple true false\n"
+            expect(native_program_output(COMPREHENSION_OPT_LIST_REPRO, "opt_list_comp_repro")).to_equal(expected)

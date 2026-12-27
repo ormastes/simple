@@ -1,0 +1,203 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/array_move/text_accum_release_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native fold list & text accumulator memory parity with hand-written loops
+
+Reproducer for `native_fold_list_accumulator_memory_2026-12-24`:
+200,000 folds building a list of three texts with `a + [x + "!"]` previously
+peaked at ~185-209 MB because each fold step allocated a singleton array and a
+fresh `rt_array_concat` without freeing the replaced accumulator or returned
+list, and text-accumulator folds skipped `text_accum_release_v1`.
+
+Now `a + [x + "!"]` pushes directly onto the uniquely-owned fold accumulator,
+fresh fold list results are released by `returned_struct_free_v1`, and text
+accumulators seeded from string literals release replaced prefixes via
+`text_accum_release_v1`, matching hand-written loop RSS.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn compile_fold_rsf_ir(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    for error in hl.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    var ml = MirLowering.new(hir.symbols)
+    ml.free_returned_structs = true
+    val mir = ml.lower_module(hir)
+    for error in ml.errors:
+        if error.message.contains("(warning under profile"): continue
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    ir
+
+fn run_with_rss_kb(source: text, name: text) -> (text, i64):
+    val ir = compile_fold_rsf_ir(source, name)
+    if ir.starts_with("parse:") or ir.starts_with("hir:") or ir.starts_with("mir:") or ir.starts_with("llvm:"):
+        return (ir, -1)
+    val root = cwd_process()
+    val dir = root + "/build/test/native_fold_accum_mem/" + name
+    if not dir_create_all(dir):
+        return ("cannot create " + dir, -1)
+    val shim = r"""#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+long long __simple_main(void);
+long long __simple_intrinsic_bounds_check(long long i, long long n) { (void)i; (void)n; exit(97); }
+int main(void) {
+    long long r = __simple_main();
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    fprintf(stderr, "MAXRSS_KB=%ld\n", ru.ru_maxrss);
+    return (int)r;
+}
+"""
+    if not file_write(dir + "/main.ll", ir) or not file_write(dir + "/shim.c", shim):
+        return ("cannot write to " + dir, -1)
+    var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
+        "-ffunction-sections", "-fdata-sections", dir + "/main.ll", dir + "/shim.c"]
+    for unit in ["runtime_native", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db", "runtime_privdrop_v1"]:
+        args.push(root + "/src/runtime/" + unit + ".c")
+    args = args + ["-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", dir + "/main.exe"]
+    val (_, cerr, crc) = process_run_timeout("clang", args, 150000)
+    if crc != 0:
+        return ("clang: " + cerr, -1)
+    val (out, err, rc) = process_run_timeout(dir + "/main.exe", [], 60000)
+    if rc != 0:
+        return ("exit " + rc.to_text() + ": " + out + err, -1)
+    var rss: i64 = -1
+    val marker = "MAXRSS_KB="
+    val err_len = err.byte_len()
+    val mlen = marker.byte_len()
+    var i: i64 = 0
+    while i <= err_len - mlen:
+        if err.substring(i, i + mlen) == marker:
+            var acc: i64 = 0
+            var j = i + mlen
+            while j < err_len:
+                val b = err.byte_at(j) as i64
+                if b >= 48 and b <= 57:
+                    acc = acc * 10 + (b - 48)
+                    j = j + 1
+                else:
+                    break
+            rss = acc
+            break
+        i = i + 1
+    (out, rss)
+
+val LIST_FOLD_SRC = r"""
+fn step(xs: [text]) -> [text]:
+    xs.fold([], \a, x: a + [x + "!"])
+
+fn main() -> i64:
+    val xs: [text] = ["aa", "bb", "cc"]
+    var i = 0
+    var n = 0
+    while i < 200000:
+        val ys = step(xs)
+        n = n + ys.len()
+        i = i + 1
+    print "{n}"
+    0
+"""
+
+val LIST_LOOP_SRC = r"""
+fn step(xs: [text]) -> [text]:
+    var a: [text] = []
+    for x in xs:
+        a = a + [x + "!"]
+    a
+
+fn main() -> i64:
+    val xs: [text] = ["aa", "bb", "cc"]
+    var i = 0
+    var n = 0
+    while i < 200000:
+        val ys = step(xs)
+        n = n + ys.len()
+        i = i + 1
+    print "{n}"
+    0
+"""
+
+val TEXT_FOLD_SRC = r"""
+fn main() -> i64:
+    val xs: [text] = ["aa", "bb", "cc"]
+    var i = 0
+    var n = 0
+    while i < 200000:
+        val s = xs.fold("", \a, x: a + x)
+        n = n + s.len()
+        i = i + 1
+    print "{n}"
+    0
+"""
+
+val TEXT_LOOP_SRC = r"""
+fn main() -> i64:
+    val xs: [text] = ["aa", "bb", "cc"]
+    var i = 0
+    var n = 0
+    while i < 200000:
+        var s = ""
+        for x in xs:
+            s = s + x
+        n = n + s.len()
+        i = i + 1
+    print "{n}"
+    0
+"""
+
+describe "Native fold list & text accumulator memory (repro)":
+    it "lowers list-accumulator fold to in-place push + rt_array_free and text fold to rt_string_free":
+        step("Verify LLVM IR eliminates rt_array_concat and emits rt_array_free / rt_string_free")
+        val list_ir = compile_fold_rsf_ir(LIST_FOLD_SRC, "fold_list_ir")
+        expect(list_ir.contains("@rt_array_concat")).to_equal(false)
+        expect(list_ir).to_contain("@rt_array_push")
+        expect(list_ir).to_contain("@rt_array_free")
+        val text_ir = compile_fold_rsf_ir(TEXT_FOLD_SRC, "fold_text_ir")
+        expect(text_ir).to_contain("@rt_string_free")
+
+    if host_os() != "linux":
+        skip("matches hand-written loop peak RSS for 200,000 list and text folds", "the link line uses Linux linker flags")
+    else:
+        it "matches hand-written loop peak RSS for 200,000 list and text folds":
+            step("Run 200k list and text fold vs loop natively and compare getrusage ru_maxrss")
+            val (list_fold_out, list_fold_rss) = run_with_rss_kb(LIST_FOLD_SRC, "list_fold_200k")
+            val (list_loop_out, list_loop_rss) = run_with_rss_kb(LIST_LOOP_SRC, "list_loop_200k")
+            expect(list_fold_out).to_equal("600000\n")
+            expect(list_loop_out).to_equal("600000\n")
+            expect(list_fold_rss > 0).to_equal(true)
+            expect(list_loop_rss > 0).to_equal(true)
+            # Fold peak RSS must track hand-loop peak RSS closely (within 1.5x, down from ~6.3x).
+            expect(list_fold_rss * 2 <= list_loop_rss * 3).to_equal(true)
+
+            val (text_fold_out, text_fold_rss) = run_with_rss_kb(TEXT_FOLD_SRC, "text_fold_200k")
+            val (text_loop_out, text_loop_rss) = run_with_rss_kb(TEXT_LOOP_SRC, "text_loop_200k")
+            expect(text_fold_out).to_equal("1200000\n")
+            expect(text_loop_out).to_equal("1200000\n")
+            expect(text_fold_rss > 0).to_equal(true)
+            expect(text_loop_rss > 0).to_equal(true)
+            expect(text_fold_rss * 2 <= text_loop_rss * 3).to_equal(true)

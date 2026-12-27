@@ -8,12 +8,15 @@ use std.nogc_sync_mut.sffi.process_memory.{macos_vm_available_from_vm_stat_v1,
     physmem_total_from_bytes_field_v1, host_commit_avail_kib, host_physmem_total_kib}
 use app.cli.shard_mem_clamp.{shard_standalone_host_cap_v1, SHARD_HIR_WORKER_KB_V1,
     shard_commit_spawn_admit_v1, shard_tree_headroom_kib_v1,
-    shard_tree_headroom_kib_for_v1, build_host_memory_total_kib}
+    shard_tree_headroom_kib_for_v1, build_host_memory_total_kib,
+    shard_pool_live_headroom_kib_v1, shard_pool_live_window_target_v1}
+use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_compile_workers_for_v1}
 use std.nogc_sync_mut.host_limits.{host_limit_mem_reserve_free_kib}
 use app.cli.file_worker_pool_refusal.{FILE_WORKER_UNIT_TLDR_FLOOR_KB_V1,
     FILE_WORKER_UNIT_SMALL_CLOSURE_FLOOR_KB_V1,
     FileWorkerUnitPriceV1, FileWorkerUnitScaleBoundsV1, BinaryPointerWidthV1,
     file_worker_pool_unit_floor_kb_v1,
+    file_worker_pool_unit_floor_clamp_kb_v1,
     file_worker_pool_unit_price_v1,
     file_worker_pool_unit_admission_usable_kb_v1,
     file_worker_pool_unit_scaled_price_v1,
@@ -90,6 +93,11 @@ describe "Pillar 1: parallel worker admission on 24 GiB Apple Silicon & calibrat
         expect(file_worker_pool_refusal_v1(2, 2, 14 * GIB, scaled.budget_kb, scaled.budget_kb, 2)).to_equal("")
         expect(file_worker_pool_unit_floor_kb_v1(120)).to_equal(FILE_WORKER_UNIT_SMALL_CLOSURE_FLOOR_KB_V1)
         expect(file_worker_pool_unit_floor_kb_v1(4231)).to_equal(FILE_WORKER_UNIT_TLDR_FLOOR_KB_V1)
+        # Low host worker_mem_mib (e.g. 1200 MiB) is clamped up to the closure floor,
+        # while explicit SIMPLE_*_SHARD_WORKER_KB overrides remain honored verbatim.
+        expect(file_worker_pool_unit_floor_clamp_kb_v1("", 1228800, 4231)).to_equal(FILE_WORKER_UNIT_TLDR_FLOOR_KB_V1)
+        expect(file_worker_pool_unit_floor_clamp_kb_v1("", 3584000, 4231)).to_equal(3584000)
+        expect(file_worker_pool_unit_floor_clamp_kb_v1("1228800", 1228800, 4231)).to_equal(1228800)
 
     it "decodes macOS vm_stat + thin/fat Mach-O width and scales codegen commit floor on 24 GiB hosts":
         val sample = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 500000.\nPages active: 300000.\nPages inactive: 400000.\n"
@@ -100,8 +108,12 @@ describe "Pillar 1: parallel worker admission on 24 GiB Apple Silicon & calibrat
         val pm_ok = physmem_total_from_bytes_field_v1("25769803776\n")
         expect(pm_ok.valid).to_equal(true)
         expect(pm_ok.kib).to_equal(24 * GIB)
-        expect(host_commit_avail_kib() > 0).to_equal(true)
+        expect(host_commit_avail_kib() >= 0).to_equal(true)
         expect(host_physmem_total_kib() > 0).to_equal(true)
+        # Swap-clamped zero headroom (0 KiB) must clamp concurrency to 1, never fall back to unknown (-1).
+        expect(shard_pool_live_headroom_kib_v1(0, -1, 8 * GIB)).to_equal(0)
+        expect(shard_pool_live_window_target_v1(8, 8, 8, 8, 1, 0, -1, 8 * GIB, 3 * GIB)).to_equal(1)
+        expect(runtime_c_compile_workers_for_v1(8, 8, 8, 0, 6 * GIB)).to_equal(1)
         expect(file_worker_pool_pointer_width_from_macho_header_v1(" 207 250 237 254 12")).to_equal(BinaryPointerWidthV1.Bits64)
         expect(file_worker_pool_pointer_width_from_macho_header_v1(" 206 250 237 254 7")).to_equal(BinaryPointerWidthV1.Bits32)
         expect(file_worker_pool_pointer_width_from_macho_header_v1(" 202 254 186 191 0")).to_equal(BinaryPointerWidthV1.Bits64)

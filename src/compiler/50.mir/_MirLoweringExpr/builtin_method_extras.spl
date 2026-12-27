@@ -2527,13 +2527,20 @@ impl MirLowering:
                 # Same element-struct handling as lower_for_array_indexed.
                 val elem_struct_name = self.array_element_struct_syms.get(collection_local.id) ?? ""
                 val has_struct_name = elem_struct_name != "" and elem_struct_name != "__runtime_array__"
-                val decode_type = if has_struct_name: MirType(kind: MirTypeKind.Opaque(elem_struct_name)) else: elem_type
-                if has_struct_name:
-                    self.mark_runtime_value_local(elem_tagged.id)
+                val iter_elem_hir = self.builtin_array_elem_hir_type(iter_expr, collection_local)
+                var iter_elem_is_optional = false
+                if val ieh = iter_elem_hir:
+                    match ieh.kind:
+                        case HirTypeKind.Optional(_): iter_elem_is_optional = true
+                        case _: ()
                 val optional_element = self.scalar_optional_element_type(collection_local)
+                val effective_elem_type = if optional_element.is_some() or iter_elem_is_optional: MirType.i64() else: elem_type
+                val decode_type = if has_struct_name: MirType(kind: MirTypeKind.Opaque(elem_struct_name)) else: effective_elem_type
+                if has_struct_name or iter_elem_is_optional:
+                    self.mark_runtime_value_local(elem_tagged.id)
                 val decoded = if val element = optional_element: self.optional_slot_value_v1(elem_tagged, element) else: self.decode_runtime_value(elem_tagged, decode_type)
                 var b_var = self.builder
-                val elem_var = b_var.new_local(None, elem_type, LocalKind.Var)
+                val elem_var = b_var.new_local(None, effective_elem_type, LocalKind.Var)
                 b_var.emit_copy(elem_var, decoded)
                 self.builder = b_var
                 self.bind_local(loop_symbol, elem_var)
@@ -2541,13 +2548,26 @@ impl MirLowering:
                     self.option_value_locals[elem_var.id] = true
                     self.mark_runtime_value_local(elem_var.id)
                     self.remember_local_hir_type(elem_var.id, element, 2, 0)
-                elif val element_hir = self.builtin_array_elem_hir_type(iter_expr, collection_local):
+                elif val element_hir = iter_elem_hir:
                     # An element of a `[T?]` is an option, not the record that
                     # `struct_value_syms` names, as in lower_for_array_indexed.
                     match element_hir.kind:
-                        case HirTypeKind.Optional(_): self.remember_local_hir_type(elem_var.id, element_hir, 0, 0)
-                        case _: ()
-                if has_struct_name:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.TypeParam(_, _): ()
+                        case HirTypeKind.Optional(_):
+                            self.option_value_locals[elem_var.id] = true
+                            self.mark_runtime_value_local(elem_var.id)
+                            self.remember_local_hir_type(elem_var.id, element_hir, 0, 0)
+                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                            self.runtime_array_locals[elem_var.id] = true
+                            self.mark_runtime_value_local(elem_var.id)
+                            self.remember_local_hir_type(elem_var.id, element_hir, 0, 0)
+                        case HirTypeKind.Dict(_, _):
+                            self.runtime_dict_locals[elem_var.id] = true
+                            self.mark_runtime_value_local(elem_var.id)
+                            self.remember_local_hir_type(elem_var.id, element_hir, 0, 0)
+                        case _:
+                            self.remember_local_hir_type(elem_var.id, element_hir, 0, 0)
+                if has_struct_name and not iter_elem_is_optional:
                     self.struct_value_syms[elem_var.id] = elem_struct_name
 
         var cond_index = 0
@@ -2580,9 +2600,23 @@ impl MirLowering:
         self.local_symbol_index_slots = saved_index_slots
 
         var value_array_hir: HirType? = None
-        if val value_hir = self.option_map_value_hir_type(value_local, span):
+        var comp_elem_hir = self.option_map_value_hir_type(value_local, span)
+        if comp_elem_hir == None:
+            comp_elem_hir = self.receiver_declared_or_result_type(value_expr, value_local)
+        if comp_elem_hir == None:
+            comp_elem_hir = self.generic_spec_static_type_v1(value_expr)
+        if val value_hir = comp_elem_hir:
             val declared_value: HirType = value_hir
-            value_array_hir = Some(HirType(kind: HirTypeKind.Array(declared_value, None), span: span))
+            match declared_value.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.Unit | HirTypeKind.TypeParam(_, _):
+                    ()
+                case HirTypeKind.Optional(_):
+                    value_type = MirType.i64()
+                    value_array_hir = Some(HirType(kind: HirTypeKind.Array(declared_value, None), span: span))
+                case _:
+                    value_array_hir = Some(HirType(kind: HirTypeKind.Array(declared_value, None), span: span))
+        if self.option_value_locals.contains(value_local.id):
+            value_type = MirType.i64()
         self.builtin_mark_array_result(result_arr, Some(value_type), value_array_hir, result_arr)
 
     me lower_for_range_stepped(var_symbol_id: i64, start: HirExpr?, end: HirExpr, inclusive: bool, step: HirExpr, body: HirBlock, source_span: Span) -> LocalId:

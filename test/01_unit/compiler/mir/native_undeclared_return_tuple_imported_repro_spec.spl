@@ -1,0 +1,302 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native Reproducer: Imported Undeclared Tuple Return Without Pointer Shift
+
+Reproduces and verifies closure of bug `native_undeclared_return_tuple_shifted_2026-12-24`:
+1. Compiles and runs the exact unmodified `test/03_system/net_service/dns_native_main.spl`
+   natively against `730b925063f:src/lib/nogc_async_mut/dns/types.spl` (where
+   `dns_create_header`, `dns_create_question`, `dns_create_rr`, `dns_create_message`,
+   and `dns_decode_flags` all omit `-> (...)`).
+2. Compiles and runs `730b925063f` `dns/types.spl` callers under strict per-file
+   surface-only MIR lowering (`file -> obj`, each module lowered with only `[hirs[index]]`).
+3. Verifies cross-module imported undeclared tuple returns with `text`, `i64`, `f64`,
+   `bool`, `u64` above `i64::MAX`, nested tuples, imported struct members, and optionals
+   across direct indexing, tuple destructuring, and list push/index round-trips (no
+   `rt_value_int_wide` `<< 3` pointer shift).
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_ir_output, native_program_options}
+use test.helpers.native_modules_run.{native_modules_output}
+
+# Per-file unit lowering (`file -> obj` / `SIMPLE_FILE_WORKERS=1` model):
+# each module lowers to MIR seeing ONLY its own `HirModule` (`[hirs[index]]`),
+# never a foreign `HirModule`, so cross-module callable signatures come
+# exclusively from `ModuleSurfacesByName`.
+fn native_unit_modules_output(names: [text], sources: [text], name: text) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for index in 0..names.len():
+        val path = names[index].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[index], path, names[index], Logger(level: 0))
+        if parser_has_errors():
+            return "parse: " + parser_get_errors().join("; ")
+        modules[names[index]] = if index + 1 < names.len(): imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: sources[index], module_name: names[index]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for module in names:
+        var lowering = hirlowering_for_module(module, surfaces)
+        val hir = lowering.lower_module(modules[module])
+        for error in lowering.errors:
+            if error.message.starts_with("[W-"): continue
+            return "hir " + module + ": " + error.message
+        hirs.push(hir)
+        prescan[module] = hir
+    var irs: [text] = []
+    for index in 0..names.len():
+        var lowering = MirLowering.new(hirs[index].symbols)
+        lowering.trait_impl_closure_complete = true
+        lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+        for module in names:
+            lowering.prescan_module_struct_names(prescan, module)
+        val mir = lowering.lower_module(hirs[index], [hirs[index]], index + 1 == names.len())
+        for error in lowering.errors:
+            if error.message.contains("(warning under profile"): continue
+            return "mir " + names[index] + ": " + error.message
+        var llvm = MirToLlvm.create(names[index], CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0:
+            return "llvm " + names[index] + ": " + llvm.codegen_errors[0]
+    native_ir_output(irs, name)
+
+val STRING_CORE_SHIM = """extern fn rt_bytes_to_text(bytes: [u8]) -> text?
+
+pub fn char_from_code(code: i64) -> text:
+    if code < 0 or code > 127:
+        return ""
+    var byte_arr: [u8] = []
+    byte_arr.push(code as u8)
+    rt_bytes_to_text(byte_arr) ?? ""
+"""
+
+val UTF8_SHIM = """extern fn rt_bytes_to_text(bytes: [u8]) -> text?
+
+pub fn char_from_codepoint(cp: i64) -> text:
+    if cp < 0 or cp > 127:
+        return ""
+    var byte_arr: [u8] = []
+    byte_arr.push(cp as u8)
+    rt_bytes_to_text(byte_arr) ?? ""
+"""
+
+# Exact untyped `src/lib/nogc_async_mut/dns/types.spl` from commit 730b925063f
+# (the bug shard's explicit closing condition).
+val DNS_TYPES_730B925063F = """@allow(unnamed_duplicate_typed_args)
+val DNS_TYPE_A = 1
+val DNS_TYPE_NS = 2
+val DNS_TYPE_CNAME = 5
+val DNS_TYPE_SOA = 6
+val DNS_TYPE_PTR = 12
+val DNS_TYPE_MX = 15
+val DNS_TYPE_TXT = 16
+val DNS_TYPE_AAAA = 28
+val DNS_TYPE_SRV = 33
+
+val DNS_CLASS_IN = 1
+val DNS_CLASS_CH = 3
+val DNS_CLASS_HS = 4
+
+val DNS_RCODE_NOERROR = 0
+val DNS_RCODE_FORMERR = 1
+val DNS_RCODE_SERVFAIL = 2
+val DNS_RCODE_NXDOMAIN = 3
+val DNS_RCODE_NOTIMP = 4
+val DNS_RCODE_REFUSED = 5
+
+val DNS_FLAG_QR_QUERY = 0
+val DNS_FLAG_QR_RESPONSE = 1
+val DNS_FLAG_OPCODE_QUERY = 0
+val DNS_FLAG_OPCODE_IQUERY = 1
+val DNS_FLAG_OPCODE_STATUS = 2
+
+fn dns_create_header(id: i64, qr: i64, opcode: i64, aa: i64, tc: i64, rd: i64, ra: i64, rcode: i64, qd_count: i64, an_count: i64, ns_count: i64, ar_count: i64):
+    val flags = dns_encode_flags(qr, opcode, aa, tc, rd, ra, rcode)
+    (id, flags, qd_count, an_count, ns_count, ar_count)
+
+fn dns_create_question(name: text, qtype: i64, qclass: i64):
+    (name, qtype, qclass)
+
+fn dns_create_rr(name: text, rtype: i64, rclass: i64, ttl: i64, data: text):
+    (name, rtype, rclass, ttl, data)
+
+fn dns_create_message(header, questions, answers, authority, additional):
+    (header, questions, answers, authority, additional)
+
+fn dns_encode_flags(qr: i64, opcode: i64, aa: i64, tc: i64, rd: i64, ra: i64, rcode: i64) -> i64:
+    var result = 0
+    result = result + (qr * 32768)
+    result = result + (opcode * 2048)
+    result = result + (aa * 1024)
+    result = result + (tc * 512)
+    result = result + (rd * 256)
+    result = result + (ra * 128)
+    result = result + rcode
+    result
+
+fn dns_decode_flags(flags: i64):
+    val qr = (flags / 32768) % 2
+    val opcode = (flags / 2048) % 16
+    val aa = (flags / 1024) % 2
+    val tc = (flags / 512) % 2
+    val rd = (flags / 256) % 2
+    val ra = (flags / 128) % 2
+    val rcode = flags % 16
+    (qr, opcode, aa, tc, rd, ra, rcode)
+"""
+
+val DNS_MAIN_EXPECTED = "ok   a query has the bytes of RFC 1035 (28 bytes)\nok   an answer is read back (id 4660)\nok   with its question (plain.test)\nok   with answer code 0 (0)\nok   an answer is read back (id 4660)\nok   with its question (plain.test)\nok   with answer code 3 (3)\nok   nogc_sync_mut reads a query (id 4660, 1 question(s))\nPASS\n"
+
+val DNS_UNIT_APP = """use std.nogc_async_mut.dns.types.{dns_create_header, dns_create_question, dns_create_rr, dns_create_message, dns_decode_flags}
+
+fn inspect_message(msg: ((i64, i64, i64, i64, i64, i64), [(text, i64, i64)], [(text, i64, i64, i64, text)], [(text, i64, i64, i64, text)], [(text, i64, i64, i64, text)])) -> text:
+    val hdr = msg.0
+    val decoded = dns_decode_flags(hdr.1)
+    val q0 = msg.1[0]
+    val r0 = msg.2[0]
+    "{hdr.0} qr={decoded.0} rcode={decoded.6} q={q0.0}:{q0.1}:{q0.2} rr={r0.0}:{r0.3}:{r0.4}"
+
+fn main():
+    var qs = []
+    qs.push(dns_create_question("plain.test", 1, 1))
+    var rrs = []
+    rrs.push(dns_create_rr("plain.test", 1, 1, 60, "127.0.0.2"))
+    val hdr = dns_create_header(4660, 1, 0, 1, 0, 1, 1, 3, 1, 1, 0, 0)
+    val empty_rrs: [(text, i64, i64, i64, text)] = []
+    val msg = dns_create_message(hdr, qs, rrs, empty_rrs, empty_rrs)
+    print inspect_message(msg)
+"""
+
+val MIXED_LIB = """pub struct Endpoint:
+    host: text
+    port: i64
+
+pub fn mk_question(name: text, qtype: i64, qclass: i64):
+    (name, qtype, qclass)
+
+pub fn mk_mixed(name: text, n: i64, rate: f64, ok: bool):
+    (name, n, rate, ok)
+
+pub fn mk_wide(u: u64, small: i8):
+    (u, small)
+
+pub fn mk_endpoint(tag: text, host: text, port: i64):
+    val ep = Endpoint(host: host, port: port)
+    (tag, ep)
+
+pub fn mk_nested(a: i64, label: text):
+    ((a, label), 2.5, true)
+
+pub fn mk_optional(n: i64?, label: text?):
+    (n, label)
+"""
+
+val MIXED_APP = """use pkg.types.{mk_question, mk_mixed, mk_wide, mk_endpoint, mk_nested, mk_optional}
+
+fn main():
+    val q = mk_question("d.e", 5, 6)
+    print "direct {q.0} {q.1} {q.2}"
+    var qs = []
+    qs.push(mk_question("a.b", 1, 2))
+    val q0 = qs[0]
+    print "listed {q0.0} {q0.1} {q0.2}"
+
+    val m = mk_mixed("alpha", 7, 1.5, true)
+    val (m_name, m_n, m_rate, m_ok) = mk_mixed("beta", 8, 0.5, false)
+    print "mixed {m.0} {m.1} {m.2} {m.3} | {m_name} {m_n} {m_rate} {m_ok}"
+
+    var ms = []
+    ms.push(mk_mixed("gamma", 9, 3.5, true))
+    val ms0 = ms[0]
+    print "mlist {ms0.0} {ms0.1} {ms0.2} {ms0.3}"
+
+    val hi: u64 = 18446744073709551615
+    val w = mk_wide(hi, 5 as i8)
+    print "wide {w.0} {w.1}"
+
+    val ep = mk_endpoint("dns", "127.0.0.1", 53)
+    var eps = []
+    eps.push(ep)
+    val ep0 = eps[0]
+    print "rec {ep0.0} {ep0.1.host} {ep0.1.port}"
+
+    val nes = mk_nested(42, "inner")
+    print "nested {nes.0.0} {nes.0.1} {nes.1} {nes.2}"
+
+    val none_text = "none"
+    val o1 = mk_optional(Some(4), None)
+    val (on2, os2) = mk_optional(Some(9), Some("txt"))
+    val o1_s = o1.1 ?? none_text
+    val os2_s = os2 ?? none_text
+    print "opt {o1.0 ?? -1} {o1_s} | {on2 ?? -1} {os2_s}"
+"""
+
+val MIXED_EXPECTED = "direct d.e 5 6\nlisted a.b 1 2\nmixed alpha 7 1.5 true | beta 8 0.5 false\nmlist gamma 9 3.5 true\nwide 18446744073709551615 5\nrec dns 127.0.0.1 53\nnested 42 inner 2.5 true\nopt 4 none | 9 txt\n"
+
+describe "Native imported undeclared tuple return reproducer":
+    if host_os() != "linux":
+        skip("compiles and runs multi-module native binaries", "the link line uses Linux linker flags")
+    else:
+        it "passes unmodified test/03_system/net_service/dns_native_main.spl natively against 730b925063f untyped dns/types.spl":
+            step("Compile and run dns_native_main.spl against untyped 730b925063f dns/types.spl")
+            val names = [
+                "std.common.string_core",
+                "std.common.encoding.utf8",
+                "std.nogc_async_mut.dns.types",
+                "std.nogc_async_mut.dns.resolve",
+                "std.nogc_async_mut.dns.query",
+                "std.nogc_async_mut.dns.wire",
+                "std.nogc_async_mut.dns.build",
+                "std.nogc_async_mut.dns.parse",
+                "std.nogc_sync_mut.dns.types",
+                "std.nogc_sync_mut.dns.query",
+                "std.nogc_sync_mut.dns.wire",
+                "app.dns_native_main"
+            ]
+            val sources = [
+                STRING_CORE_SHIM,
+                UTF8_SHIM,
+                DNS_TYPES_730B925063F,
+                file_read("src/lib/nogc_async_mut/dns/resolve.spl"),
+                file_read("src/lib/nogc_async_mut/dns/query.spl"),
+                file_read("src/lib/nogc_async_mut/dns/wire.spl"),
+                file_read("src/lib/nogc_async_mut/dns/build.spl"),
+                file_read("src/lib/nogc_async_mut/dns/parse.spl"),
+                DNS_TYPES_730B925063F,
+                file_read("src/lib/nogc_sync_mut/dns/query.spl"),
+                file_read("src/lib/nogc_sync_mut/dns/wire.spl"),
+                file_read("test/03_system/net_service/dns_native_main.spl")
+            ]
+            expect(native_modules_output(names, sources, "dns_730b925063f_full_repro")).to_equal(DNS_MAIN_EXPECTED)
+
+        it "propagates all five untyped 730b925063f dns/types.spl tuple builders under per-file surface-only MIR isolation":
+            step("Compile 730b925063f dns/types.spl and caller with [hirs[index]] per-file MIR isolation")
+            expect(native_unit_modules_output(["std.nogc_async_mut.dns.types", "app.dns_unit"], [DNS_TYPES_730B925063F, DNS_UNIT_APP], "dns_730b925063f_unit_repro")).to_equal("4660 qr=1 rcode=3 q=plain.test:1:1 rr=plain.test:60:127.0.0.2\n")
+
+        it "reads text, float, bool, u64, struct, optional, and nested members of imported undeclared tuples directly and from lists":
+            step("Compile and run pkg.types + pkg.app with per-file unit MIR isolation")
+            expect(native_unit_modules_output(["pkg.types", "pkg.app"], [MIXED_LIB, MIXED_APP], "imported_undeclared_tuple_mixed_repro")).to_equal(MIXED_EXPECTED)

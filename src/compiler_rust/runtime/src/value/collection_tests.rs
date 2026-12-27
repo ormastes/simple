@@ -5740,3 +5740,40 @@ fn typed_u8_and_u32_readers_decode_boxed_wide_integers() {
     let want_le64 = u64::from_le_bytes([0xFF, 0xFF, 0x78, 0xE0, 0xFF, 0xFF, 0x78, 0xE0]) as i64;
     assert_eq!(super::rt_bytes_u64_le_at(arr, 0), want_le64);
 }
+
+#[test]
+fn transient_untrack_pops_trailing_nil_tombstones_without_indexing_tail() {
+    super::rt_transient_array_scope_begin();
+    // Seed > TRANSIENT_UNTRACK_WINDOW live arrays so window_start > 0.
+    let mut kept = Vec::new();
+    for _ in 0..80 {
+        kept.push(super::rt_array_new(2));
+    }
+    let baseline_len = super::TRANSIENT_HEAP_SCOPE
+        .with(|slot| slot.borrow().as_ref().map(|s| s.objects.len()).unwrap_or(0));
+    assert!(baseline_len >= 80);
+
+    // Allocate and immediately free 200 temporary arrays; trailing NILs must
+    // pop back to baseline_len and leave the live tail unindexed.
+    for _ in 0..200 {
+        let tmp = super::rt_array_new(2);
+        super::rt_array_free(tmp);
+    }
+    let (after_len, indexed_after) = super::TRANSIENT_HEAP_SCOPE.with(|slot| {
+        let b = slot.borrow();
+        let s = b.as_ref().expect("open transient scope");
+        (s.objects.len(), s.indexed)
+    });
+    assert_eq!(after_len, baseline_len);
+    assert!(indexed_after <= baseline_len - super::TRANSIENT_UNTRACK_WINDOW + 1);
+
+    // Freeing an older entry below window_start still clears it safely.
+    super::rt_array_free(kept[0]);
+    let older_cleared = super::TRANSIENT_HEAP_SCOPE.with(|slot| {
+        let b = slot.borrow();
+        let s = b.as_ref().expect("open transient scope");
+        s.objects[0] == RuntimeValue::NIL
+    });
+    assert!(older_cleared);
+    super::rt_transient_array_scope_end();
+}

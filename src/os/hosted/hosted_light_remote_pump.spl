@@ -1,0 +1,356 @@
+#![allow(primitive_api)]
+# Lightweight Remote Application Surface Pump for Engine2D Host WM (`wm_desktop_live.spl`)
+#
+# Speaks the exact same `wm_daemon_config()` / `wm_daemon_surface_dir()` /
+# `WMD_SURFACE_OPEN` / `WMD_SURFACE_PRESENT` / `WMD_SURFACE_EVENTS` /
+# `WMD_SURFACE_RESIZE` / `WMD_WINDOW_CLOSE` wire protocol and `.argb32`
+# `wm_remote_surface` slot format as `os.hosted.hosted_remote_app_pump` +
+# `app.play.wm_remote_app_host`, while storing presented `[u32]` ARGB pixel
+# frames directly per surface row instead of pulling in the 4,479-line
+# `HostCompositor` (`os.compositor.host_compositor_core`) module graph.
+
+use std.daemon_sdk.daemon.{daemon_runner_start}
+use std.daemon_sdk.lock.{DaemonLockReceiptV1, release_daemon_lock_owned}
+use std.daemon_sdk.types.{DaemonConfig, DaemonRequest, DaemonResponse, daemon_config_new, daemon_response_new}
+use std.daemon_sdk.protocol.{read_daemon_requests, write_daemon_response, clear_processed_requests}
+use std.io_runtime.{home}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_exists}
+use std.nogc_sync_mut.io_runtime.{mkdir_p}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.ui.wm_remote_surface.{
+    wm_remote_surface_byte_len,
+    wm_remote_surface_create,
+    wm_remote_surface_read,
+    wm_remote_surface_remove
+}
+
+val WMD_WINDOW_CLOSE: i64 = 3
+val WMD_SURFACE_OPEN: i64 = 6
+val WMD_SURFACE_PRESENT: i64 = 7
+val WMD_SURFACE_EVENTS: i64 = 8
+val WMD_SURFACE_RESIZE: i64 = 11
+
+fn _light_daemon_base_dir() -> text:
+    val override_dir = env_get("SIMPLE_WM_DAEMON_DIR")
+    if override_dir != "":
+        return override_dir
+    "{home()}/.simple/cache/wm_daemon"
+
+fn _light_daemon_surface_dir() -> text:
+    val runtime_dir = env_get("XDG_RUNTIME_DIR")
+    if env_get("SIMPLE_WM_DAEMON_DIR") == "" and runtime_dir != "":
+        return "{runtime_dir}/simple-wm/surfaces"
+    "{_light_daemon_base_dir()}/surfaces"
+
+fn _light_daemon_config() -> DaemonConfig:
+    val base = _light_daemon_base_dir()
+    daemon_config_new("{base}/daemon.lock", "{base}/requests", "{base}/responses")
+
+val LIGHT_REMOTE_POLL_MICROS: i64 = 16000
+val LIGHT_REMOTE_REAP_MICROS: i64 = 500000
+val LIGHT_REMOTE_EVENT_MAX: i64 = 64
+
+pub struct HostedLightSurfaceRow:
+    window_id: i64
+    title: text
+    slot_path: text
+    width: i32
+    height: i32
+    client_pid: i64
+    last_revision: i64
+    pixels: [u32]
+    events: [text]
+    dropped_events: i64
+
+pub struct HostedLightRemotePump:
+    enabled: bool
+    config: DaemonConfig
+    lock: DaemonLockReceiptV1
+    surface_dir: text
+    instance_dir: text
+    next_window_id: i64
+    rows: [HostedLightSurfaceRow]
+    next_poll_micros: i64
+    next_reap_micros: i64
+
+pub struct HostedLightPumpOutcome:
+    pump: HostedLightRemotePump
+    handled: i64
+
+fn _empty_lock(config: DaemonConfig) -> DaemonLockReceiptV1:
+    DaemonLockReceiptV1(path: config.lock_path, pid: -1, record: "", acquired: false)
+
+pub fn hosted_light_remote_pump_open(enabled: bool) -> HostedLightRemotePump:
+    val config = _light_daemon_config()
+    val sdir = _light_daemon_surface_dir()
+    if not enabled:
+        return HostedLightRemotePump(
+            enabled: false,
+            config: config,
+            lock: _empty_lock(config),
+            surface_dir: sdir,
+            instance_dir: "",
+            next_window_id: 100,
+            rows: [],
+            next_poll_micros: 0,
+            next_reap_micros: 0
+        )
+    val runner = daemon_runner_start(config)
+    if not runner.is_running():
+        return HostedLightRemotePump(
+            enabled: false,
+            config: config,
+            lock: _empty_lock(config),
+            surface_dir: sdir,
+            instance_dir: "",
+            next_window_id: 100,
+            rows: [],
+            next_poll_micros: 0,
+            next_reap_micros: 0
+        )
+    HostedLightRemotePump(
+        enabled: true,
+        config: config,
+        lock: runner.lock_receipt,
+        surface_dir: sdir,
+        instance_dir: "",
+        next_window_id: 100,
+        rows: [],
+        next_poll_micros: 0,
+        next_reap_micros: 0
+    )
+
+extern fn rt_text_to_bytes(value: text) -> [u8]
+
+fn _req_i64(req: DaemonRequest, key: text, fallback: i64) -> i64:
+    val s = req.get_field(key).trim()
+    if s == "":
+        return fallback
+    val raw = rt_text_to_bytes(s)
+    if raw.len() == 0:
+        return fallback
+    var idx: i64 = 0
+    var neg = false
+    if raw[0] == 45u8:
+        neg = true
+        idx = 1
+    if idx >= raw.len():
+        return fallback
+    var acc: i64 = 0
+    while idx < raw.len():
+        val d = (raw[idx] as i64) - 48
+        if d < 0 or d > 9:
+            return fallback
+        acc = acc * 10 + d
+        idx = idx + 1
+    if neg: 0 - acc else: acc
+
+fn _refuse(req: DaemonRequest, reason: text) -> DaemonResponse:
+    var resp = daemon_response_new(req.id, 1)
+    resp.set_field("accepted", "false")
+    resp.set_field("reason", reason)
+    resp
+
+fn _find_row(rows: [HostedLightSurfaceRow], wid: i64) -> i64:
+    var i: i64 = 0
+    while i < rows.len():
+        if rows[i].window_id == wid:
+            return i
+        i = i + 1
+    -1
+
+fn _route_one(mut pump: HostedLightRemotePump, req: DaemonRequest) -> (HostedLightRemotePump, DaemonResponse):
+    if req.kind == WMD_SURFACE_OPEN:
+        val w = _req_i64(req, "w", 0).to_i32()
+        val h = _req_i64(req, "h", 0).to_i32()
+        val pid = _req_i64(req, "pid", 0)
+        if pid <= 1 or not process_exists(pid):
+            return (pump, _refuse(req, "bad-pid"))
+        if wm_remote_surface_byte_len(w, h) == 0 or pump.rows.len() >= 32:
+            return (pump, _refuse(req, "bad-geometry"))
+        if pump.instance_dir == "":
+            if not mkdir_p(pump.surface_dir):
+                return (pump, _refuse(req, "surface-dir"))
+            val made = secure_temp_dir(pump.surface_dir, "inst-")
+            if made.is_err():
+                return (pump, _refuse(req, "surface-dir"))
+            pump.instance_dir = made.unwrap()
+        val id = pump.next_window_id
+        pump.next_window_id = id + 1
+        val slot = "{pump.instance_dir}/window_{id}.argb32"
+        if not wm_remote_surface_create(slot, w, h):
+            return (pump, _refuse(req, "slot-unwritable"))
+        pump.rows.push(HostedLightSurfaceRow(
+            window_id: id,
+            title: req.get_field("title"),
+            slot_path: slot,
+            width: w,
+            height: h,
+            client_pid: pid,
+            last_revision: 0,
+            pixels: [],
+            events: [],
+            dropped_events: 0
+        ))
+        var resp = daemon_response_new(req.id, 0)
+        resp.set_field("window_id", "{id}")
+        resp.set_field("slot", slot)
+        resp.set_field("w", "{w}")
+        resp.set_field("h", "{h}")
+        resp.set_field("content_x", "44")
+        resp.set_field("content_y", "92")
+        return (pump, resp)
+
+    if req.kind == WMD_SURFACE_PRESENT:
+        val id = _req_i64(req, "id", 0)
+        val idx = _find_row(pump.rows, id)
+        if idx < 0:
+            return (pump, _refuse(req, "unknown-window"))
+        var row = pump.rows[idx]
+        if _req_i64(req, "pid", 0) != row.client_pid:
+            return (pump, _refuse(req, "not-owner"))
+        if _req_i64(req, "w", 0) != row.width.to_i64() or _req_i64(req, "h", 0) != row.height.to_i64():
+            var mm = _refuse(req, "size-mismatch")
+            mm.set_field("w", "{row.width}")
+            mm.set_field("h", "{row.height}")
+            return (pump, mm)
+        val rev = _req_i64(req, "rev", 0)
+        if rev <= row.last_revision:
+            return (pump, _refuse(req, "stale-revision"))
+        if req.get_field("written") != "true":
+            return (pump, _refuse(req, "slot-not-written"))
+        val snap = "{pump.instance_dir}/.read_{id}"
+        val px = wm_remote_surface_read(row.slot_path, snap, row.width, row.height)
+        if px.len() != (row.width.to_i64() * row.height.to_i64()):
+            return (pump, _refuse(req, "slot-unreadable"))
+        row.pixels = px
+        row.last_revision = rev
+        pump.rows[idx] = row
+        var resp = daemon_response_new(req.id, 0)
+        resp.set_field("accepted", "true")
+        resp.set_field("rev", "{rev}")
+        return (pump, resp)
+
+    if req.kind == WMD_SURFACE_EVENTS:
+        val idx = _find_row(pump.rows, _req_i64(req, "id", 0))
+        if idx < 0:
+            return (pump, _refuse(req, "unknown-window"))
+        var row = pump.rows[idx]
+        if _req_i64(req, "pid", 0) != row.client_pid:
+            return (pump, _refuse(req, "not-owner"))
+        var resp = daemon_response_new(req.id, 0)
+        resp.set_field("count", "{row.events.len()}")
+        resp.set_field("dropped", "{row.dropped_events}")
+        var ei: i64 = 0
+        while ei < row.events.len():
+            resp.set_field("ev{ei}", row.events[ei])
+            ei = ei + 1
+        row.events = []
+        row.dropped_events = 0
+        pump.rows[idx] = row
+        return (pump, resp)
+
+    if req.kind == WMD_SURFACE_RESIZE:
+        val id = _req_i64(req, "id", 0)
+        val idx = _find_row(pump.rows, id)
+        if idx < 0:
+            return (pump, _refuse(req, "unknown-window"))
+        var row = pump.rows[idx]
+        if _req_i64(req, "pid", 0) != row.client_pid:
+            return (pump, _refuse(req, "not-owner"))
+        val nw = _req_i64(req, "w", 0).to_i32()
+        val nh = _req_i64(req, "h", 0).to_i32()
+        if wm_remote_surface_byte_len(nw, nh) == 0 or not wm_remote_surface_create(row.slot_path, nw, nh):
+            return (pump, _refuse(req, "bad-geometry"))
+        row.width = nw
+        row.height = nh
+        pump.rows[idx] = row
+        var resp = daemon_response_new(req.id, 0)
+        resp.set_field("window_id", "{id}")
+        resp.set_field("slot", row.slot_path)
+        resp.set_field("w", "{nw}")
+        resp.set_field("h", "{nh}")
+        return (pump, resp)
+
+    if req.kind == WMD_WINDOW_CLOSE:
+        val id = _req_i64(req, "id", 0)
+        val idx = _find_row(pump.rows, id)
+        if idx >= 0:
+            wm_remote_surface_remove(pump.rows[idx].slot_path)
+            var kept: [HostedLightSurfaceRow] = []
+            var ki: i64 = 0
+            while ki < pump.rows.len():
+                if ki != idx:
+                    kept.push(pump.rows[ki])
+                ki = ki + 1
+            pump.rows = kept
+        var resp = daemon_response_new(req.id, 0)
+        resp.set_field("closed", "true")
+        return (pump, resp)
+
+    (pump, _refuse(req, "unknown-kind"))
+
+pub fn hosted_light_remote_pump_step(pump_in: HostedLightRemotePump, now_micros: i64) -> HostedLightPumpOutcome:
+    if not pump_in.enabled or now_micros < pump_in.next_poll_micros:
+        return HostedLightPumpOutcome(pump: pump_in, handled: 0)
+    var pump = pump_in
+    pump.next_poll_micros = now_micros + LIGHT_REMOTE_POLL_MICROS
+    var processed: [text] = []
+    for req in read_daemon_requests(pump.config.request_dir):
+        val (next_p, resp) = _route_one(pump, req)
+        pump = next_p
+        write_daemon_response(resp, pump.config.response_dir)
+        processed.push(req.id)
+    var handled = processed.len().to_i64()
+    if handled > 0:
+        clear_processed_requests(pump.config.request_dir, processed)
+    if pump.rows.len() > 0 and now_micros >= pump.next_reap_micros:
+        pump.next_reap_micros = now_micros + LIGHT_REMOTE_REAP_MICROS
+        var alive: [HostedLightSurfaceRow] = []
+        for r in pump.rows:
+            if process_exists(r.client_pid):
+                alive.push(r)
+            else:
+                wm_remote_surface_remove(r.slot_path)
+                handled = handled + 1
+        pump.rows = alive
+    HostedLightPumpOutcome(pump: pump, handled: handled)
+
+pub fn hosted_light_remote_pump_enqueue_event(mut pump: HostedLightRemotePump, client_pid: i64, ev: text) -> HostedLightRemotePump:
+    var i: i64 = 0
+    while i < pump.rows.len():
+        var row = pump.rows[i]
+        if row.client_pid == client_pid:
+            if row.events.len() < LIGHT_REMOTE_EVENT_MAX:
+                row.events.push(ev)
+            else:
+                row.dropped_events = row.dropped_events + 1
+            pump.rows[i] = row
+        i = i + 1
+    pump
+
+pub fn hosted_light_remote_pump_pixels_for_pid(pump: HostedLightRemotePump, client_pid: i64, want_w: i32, want_h: i32) -> [u32]:
+    for row in pump.rows:
+        if row.client_pid == client_pid and row.width == want_w and row.height == want_h:
+            if row.pixels.len() == (want_w.to_i64() * want_h.to_i64()):
+                return row.pixels
+    []
+
+pub fn hosted_light_remote_pump_close(pump: HostedLightRemotePump) -> HostedLightRemotePump:
+    if not pump.enabled:
+        return pump
+    for row in pump.rows:
+        wm_remote_surface_remove(row.slot_path)
+    release_daemon_lock_owned(pump.lock)
+    HostedLightRemotePump(
+        enabled: false,
+        config: pump.config,
+        lock: _empty_lock(pump.config),
+        surface_dir: pump.surface_dir,
+        instance_dir: "",
+        next_window_id: pump.next_window_id,
+        rows: [],
+        next_poll_micros: 0,
+        next_reap_micros: 0
+    )

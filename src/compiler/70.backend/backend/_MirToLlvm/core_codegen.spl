@@ -192,9 +192,9 @@ extern fn rt_tuple_get<T>(tuple: i64, index: i64) -> T?
 @unsafe(reason: "raw runtime-value integer projection ABI; contract: total unbox of a numeric runtime value", capabilities: [ffi])
 extern fn rt_value_as_int(value: i64) -> i64
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_env_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _llvm_codegen_sffi_env_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
-fn _sffi_env_get(key: text) -> text?:
+fn _llvm_codegen_sffi_env_get(key: text) -> text?:
     unsafe(capabilities: [ffi]):
         rt_env_get(key)
 
@@ -525,7 +525,7 @@ fn llvm_paths_match_physical_entry(span_path: text, entry_path: text) -> bool:
     false
 
 fn llvm_module_is_native_entry(module_name: text) -> bool:
-    val native_entry = _sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
+    val native_entry = _llvm_codegen_sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
     if native_entry == "":
         return true
     # Exact, or one side is the canonical fold of the other (a repository tier
@@ -547,7 +547,7 @@ fn llvm_module_is_native_entry(module_name: text) -> bool:
 fn llvm_module_is_native_entry_for_module(module: MirModule) -> bool:
     if llvm_module_is_native_entry(module.name):
         return true
-    val native_entry = _sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
+    val native_entry = _llvm_codegen_sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
     if native_entry == "":
         return true
     for fn_ in mir_module_functions_sorted(module):
@@ -809,6 +809,12 @@ impl MirTextCodegen for MirToLlvm:
                         self.builder.emit("{g_name} = external global {g_ty}")
                         declared_external_globals[g_name] = true
                     continue
+                if not static_.is_mutable and static_.init.?:
+                    val const_init: MirConstant = static_.init.unwrap()
+                    val const_table_decl = self.format_const_word_tuple_static_v1(g_name, static_.alignment, const_init)
+                    if const_table_decl != "":
+                        self.builder.emit(const_table_decl)
+                        continue
                 var g_init = "zeroinitializer"
                 if static_.init.?:
                     val init_const: MirConstant = static_.init.unwrap()
@@ -1023,9 +1029,12 @@ impl MirTextCodegen for MirToLlvm:
                     g_init = "ptrtoint (ptr {g_init} to i64)"
             if not emitted_names.contains(g_name):
                 val g_alignment = bootstrap_mir_static_alignment_at(index)
-                val g_linkage = bootstrap_llvm_static_linkage(
-                    bootstrap_mir_static_visibility_at(index))
-                val line = "{g_name} = {g_linkage}global {g_ty} {g_init}, align {g_alignment}"
+                val line = if init_kind == 3:
+                    "{g_name} = internal constant {init_payload}, align {g_alignment}"
+                else:
+                    val g_linkage = bootstrap_llvm_static_linkage(
+                        bootstrap_mir_static_visibility_at(index))
+                    "{g_name} = {g_linkage}global {g_ty} {g_init}, align {g_alignment}"
                 val newline = "\n"
                 _sffi_string_builder_push(ir_handle, newline)
                 _sffi_string_builder_push(ir_handle, line)
@@ -3782,6 +3791,52 @@ impl MirTextCodegen for MirToLlvm:
         if is_integer_type(llvm_ty) or llvm_ty == "i1": return "{word}"
         self.codegen_error("E-BACKEND-LLVM-CONST-TYPE: integer constant cannot initialize {llvm_ty}; use an explicit MIR Cast for numeric conversion")
         "0"
+
+    me format_const_word_tuple_static_v1(g_name: text, alignment: i64, init_const: MirConstant) -> text:
+        """Emit an immutable module-level word table (e.g. a native trait vtable)
+        as a read-only LLVM `[N x i64]` constant global so conversions take its
+        address with GlobalAddr instead of heap-allocating a copy per conversion."""
+        var slot_types: [MirType] = []
+        match init_const.type_.kind:
+            case MirTypeKind.Tuple(types): slot_types = types
+            case _: return ""
+        var elements: [MirConstValue] = []
+        match init_const.value:
+            case MirConstValue.Tuple(items): elements = items
+            case _: return ""
+        val count = elements.len()
+        if count == 0 or count != slot_types.len():
+            return ""
+        val slot = AGGREGATE_SLOT_TYPE
+        var parts: [text] = []
+        var i = 0
+        while i < count:
+            val elem = elements[i]
+            val slot_ty = slot_types[i]
+            var is_func_ptr = false
+            match slot_ty.kind:
+                case MirTypeKind.FuncPtr(_): is_func_ptr = true
+                case _: ()
+            var word_text = ""
+            match elem:
+                case MirConstValue.Str(name):
+                    if is_func_ptr:
+                        val fn_sym = self.llvm_function_symbol_name(name)
+                        word_text = "{slot} ptrtoint (ptr @{fn_sym} to {slot})"
+                    else:
+                        return ""
+                case MirConstValue.Bool(b):
+                    word_text = if b: "{slot} 1" else: "{slot} 0"
+                case MirConstValue.Int(v):
+                    word_text = "{slot} {v}"
+                case MirConstValue.Zero:
+                    word_text = "{slot} 0"
+                case _:
+                    return ""
+            parts.push(word_text)
+            i = i + 1
+        val g_align = if alignment > 0: alignment else: 8
+        "{g_name} = internal constant [{count} x {slot}] [" + parts.join(", ") + "], align {g_align}"
 
     me translate_const_value(value: MirConstValue) -> text:
         """Translate an untyped LLVM constant.

@@ -1,4 +1,10 @@
+#![allow(primitive_api)]  # reason: backend process launcher boundaries use integer ports, process exit codes, and CLI strings
 use app.ui.detect.{detect_gui_backend}
+use common.crypto.hmac.{hmac_sha256_bytes}
+use common.crypto.types.{bytes_to_hex}
+use common.crypto.constant_time.{constant_time_compare}
+use common.text_bytes.{text_to_bytes}
+use common.ui.native_scalar_text.{ui_native_i64_text}
 use std.nogc_async_mut.io.env_ops.{env_get}
 use std.nogc_async_mut.io.file_ops.{file_exists}
 use std.nogc_async_mut.io.process_ops.{process_run}
@@ -112,3 +118,214 @@ pub fn run_ui_render_dyn(render_args: [text]) -> i64:
     val result = process_run(simple_bin, args)
     _print_child_output(result.0, result.1)
     result.2
+
+# =========================================================================
+# UI-03 Process-Based Launcher Handoff Contract (Section 5)
+# =========================================================================
+
+pub val HANDOFF_MODE_IN_PROCESS_LIVE: text = "in_process_live"
+pub val HANDOFF_MODE_AUTHENTICATED_IPC: text = "authenticated_ipc"
+pub val HANDOFF_MODE_RESTART_WITH_RESTORE: text = "restart_with_restore"
+
+@allow(primitive_api)  # reason: process handoff descriptor carries port, generation, and single-command-owner flags
+pub struct HandoffDescriptor:
+    mode: text
+    source_backend: text
+    target_backend: text
+    session_id: text
+    generation: i64
+    session_token: text
+    command_owner_id: text
+    single_command_owner: bool
+    file_path: text
+    port: i32
+    access_db_path: text
+    restore_focus_id: text
+    restore_scroll_anchor: text
+
+fn _handoff_token_payload(
+    session_id: text,
+    command_owner_id: text,
+    generation: i64,
+    target_backend: text
+) -> text:
+    session_id + "|" + command_owner_id + "|" + ui_native_i64_text(generation) + "|" + target_backend
+
+fn _parse_nonneg_i64(raw: text) -> i64:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return -1
+    var acc: i64 = 0
+    var i = 0
+    while i < trimmed.byte_len():
+        val ch = trimmed.slice(i, i + 1)
+        var digit: i64 = -1
+        if ch == "0": digit = 0
+        elif ch == "1": digit = 1
+        elif ch == "2": digit = 2
+        elif ch == "3": digit = 3
+        elif ch == "4": digit = 4
+        elif ch == "5": digit = 5
+        elif ch == "6": digit = 6
+        elif ch == "7": digit = 7
+        elif ch == "8": digit = 8
+        elif ch == "9": digit = 9
+        if digit < 0:
+            return -1
+        acc = acc * 10 + digit
+        i = i + 1
+    acc
+
+@allow(primitive_api)  # reason: mints an HMAC-SHA256 authenticated local session handoff token
+pub fn mint_handoff_session_token(
+    session_id: text,
+    command_owner_id: text,
+    generation: i64,
+    target_backend: text,
+    secret: text
+) -> text:
+    """Mint an authenticated local session token for process-launcher handoff.
+    Returns empty string if session_id, command_owner_id, target_backend, secret, or generation is invalid."""
+    val sid = session_id.trim()
+    val owner = command_owner_id.trim()
+    val target = target_backend.trim()
+    if sid == "" or owner == "" or target == "" or secret == "" or generation <= 0:
+        return ""
+    if sid.contains(".") or owner.contains(".") or target.contains("."):
+        return ""
+    val payload = _handoff_token_payload(sid, owner, generation, target)
+    val sig = bytes_to_hex(hmac_sha256_bytes(text_to_bytes(secret), text_to_bytes(payload)))
+    sid + "." + owner + "." + ui_native_i64_text(generation) + "." + target + "." + sig
+
+@allow(primitive_api)  # reason: verifies HMAC-SHA256 local session token in constant time
+pub fn verify_handoff_session_token(
+    token: text,
+    expected_session_id: text,
+    expected_command_owner_id: text,
+    min_generation: i64,
+    expected_target_backend: text,
+    secret: text
+) -> bool:
+    """Verify a local handoff token against session identity, single command owner,
+    minimum generation, target backend, and HMAC-SHA256 signature."""
+    if token == "" or secret == "" or min_generation <= 0:
+        return false
+    val parts = token.split(".")
+    if parts.len() != 5:
+        return false
+    val sid = parts.get(0) ?? ""
+    val owner = parts.get(1) ?? ""
+    val gen_val = _parse_nonneg_i64(parts.get(2) ?? "")
+    val target = parts.get(3) ?? ""
+    val sig = parts.get(4) ?? ""
+    if gen_val < min_generation:
+        return false
+    if sid != expected_session_id or owner != expected_command_owner_id or target != expected_target_backend:
+        return false
+    val payload = _handoff_token_payload(sid, owner, gen_val, target)
+    val expected_sig = bytes_to_hex(hmac_sha256_bytes(text_to_bytes(secret), text_to_bytes(payload)))
+    constant_time_compare(expected_sig, sig)
+
+@allow(primitive_api)  # reason: authorizes exactly one command owner on a HandoffDescriptor
+pub fn authorize_handoff_command_owner(
+    desc: HandoffDescriptor,
+    requester_owner_id: text,
+    secret: text
+) -> bool:
+    """Enforce single-command-owner authority: only the descriptor's designated
+    command_owner_id with a valid authenticated session token may dispatch commands."""
+    if not desc.single_command_owner or desc.command_owner_id == "" or requester_owner_id != desc.command_owner_id:
+        return false
+    verify_handoff_session_token(
+        desc.session_token,
+        desc.session_id,
+        desc.command_owner_id,
+        desc.generation,
+        desc.target_backend,
+        secret
+    )
+
+@allow(primitive_api)  # reason: typed request bundle for process launcher handoff planning
+pub struct HandoffPlanRequest:
+    source_backend: text
+    target_backend: text
+    session_id: text
+    generation: i64
+    command_owner_id: text
+    file_path: text
+    port: i32
+    access_db_path: text
+    restore_focus_id: text
+    restore_scroll_anchor: text
+    live_in_process_available: bool
+    live_ipc_available: bool
+    secret: text
+
+@allow(primitive_api)  # reason: constructs a typed HandoffDescriptor with explicit restart_with_restore labeling
+pub fn plan_backend_handoff(req: HandoffPlanRequest) -> HandoffDescriptor:
+    """Build a typed HandoffDescriptor for switching backends.
+    - Uses 'in_process_live' only when in-process live attachment is genuinely available.
+    - Uses 'authenticated_ipc' only when a live authenticated local IPC channel + access store exist.
+    - Explicitly labels process-spawned launches 'restart_with_restore' whenever live attach is unavailable."""
+    val resolved_target = if req.target_backend == "gui" or req.target_backend == "desktop" or req.target_backend == "auto":
+        detect_gui_backend()
+    else:
+        req.target_backend
+    val owner = if req.command_owner_id.trim() != "": req.command_owner_id.trim() else: "owner-" + resolved_target
+    val effective_secret = if req.secret != "": req.secret else: (env_get("SIMPLE_UI_HANDOFF_SECRET") ?? "local-ephemeral-handoff-key")
+    val token = mint_handoff_session_token(req.session_id, owner, req.generation, resolved_target, effective_secret)
+    val single_owner = owner != "" and token != ""
+
+    val mode = if req.live_in_process_available:
+        HANDOFF_MODE_IN_PROCESS_LIVE
+    elif req.live_ipc_available and req.access_db_path != "" and single_owner:
+        HANDOFF_MODE_AUTHENTICATED_IPC
+    else:
+        HANDOFF_MODE_RESTART_WITH_RESTORE
+
+    HandoffDescriptor(
+        mode: mode,
+        source_backend: req.source_backend,
+        target_backend: resolved_target,
+        session_id: req.session_id,
+        generation: req.generation,
+        session_token: token,
+        command_owner_id: owner,
+        single_command_owner: single_owner,
+        file_path: req.file_path,
+        port: req.port,
+        access_db_path: req.access_db_path,
+        restore_focus_id: req.restore_focus_id,
+        restore_scroll_anchor: req.restore_scroll_anchor
+    )
+
+@allow(primitive_api)  # reason: builds CLI argv for a verified HandoffDescriptor child launch
+pub fn build_handoff_child_args(desc: HandoffDescriptor) -> [text]:
+    val entry_path = _backend_entry_path(desc.target_backend)
+    var args: [text] = [
+        "run", entry_path,
+        "--file", desc.file_path,
+        "--port", "{desc.port}",
+        "--ui-access-db", desc.access_db_path
+    ]
+    if desc.restore_focus_id != "":
+        args = args.push("--")
+        args = args.push("--handoff-mode=" + desc.mode)
+        args = args.push("--handoff-owner=" + desc.command_owner_id)
+        args = args.push("--restore-focus=" + desc.restore_focus_id)
+        if desc.restore_scroll_anchor != "":
+            args = args.push("--restore-scroll=" + desc.restore_scroll_anchor)
+    args
+
+@allow(primitive_api)  # reason: validates HandoffDescriptor token/owner and executes child backend launch
+pub fn run_ui_backend_handoff(desc: HandoffDescriptor, secret: text) -> Result<i64, text>:
+    """Validate single-command-owner authentication on `desc`, then launch the target backend."""
+    if not authorize_handoff_command_owner(desc, desc.command_owner_id, secret):
+        return Err("UnauthorizedHandoffDescriptor")
+    if desc.file_path == "" or not file_exists(desc.file_path):
+        return Err("MissingUiFile")
+    val simple_bin = _simple_binary()
+    val args = build_handoff_child_args(desc)
+    val result = process_run(simple_bin, args)
+    _print_child_output(result.0, result.1)
+    Ok(result.2)

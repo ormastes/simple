@@ -1,0 +1,429 @@
+# IDE Native Host & Editor GUI Shell — IME Preedit, Drag Selection & Clipboard Spec
+#
+# Verifies Carbon Plan §7 rollout for simple-ide:
+# - GUI_EVT_IME_PREEDIT lifecycle (set, update, UTF-8 byte->cp range, cursor area tracking)
+# - Atomic IME preedit flush on click, blur (GUI_EVT_UNFOCUSED), overflow (GUI_EVT_INPUT_OVERFLOW),
+#   Enter, and focus/tab switch across Korean Hangul, CJK, and Arabic RTL text
+# - Mouse drag selection (down -> move -> up), type-to-replace, Delete/Backspace region deletion
+# - OS clipboard R/W wiring for Cmd/Ctrl+C/X/V with paired KEYBOARD+TEXT_INPUT deduplication
+# - Editor GUI shell preedit underline HTML rendering and drag/clipboard event handling
+
+use std.spec.{describe, it, expect}
+use std.editor.core.session.{EditSession}
+use app.ide.gui_native_host.{
+    IdeNativeState,
+    ide_native_state_new,
+    ide_native_apply_event,
+    ide_native_ime_cursor_area,
+    ide_native_selected_text,
+    ide_native_flush_ime_preedit
+}
+use app.editor.gui_shell.{
+    gui_shell_new,
+    gui_shell_handle_event,
+    gui_shell_render_frame,
+    gui_shell_selected_text,
+    gui_shell_ime_cursor_area
+}
+use app.editor.ide_gui_frame.{_ide_fit_text}
+use nogc_sync_mut.ui.studio_text_buffer.{stb_cp_len}
+use nogc_sync_mut.ui.gui_renderer.{
+    GuiWindowEvent,
+    GUI_EVT_UNFOCUSED,
+    GUI_EVT_KEYBOARD,
+    GUI_EVT_TEXT_INPUT,
+    GUI_EVT_IME_PREEDIT,
+    GUI_EVT_MOUSE_BUTTON,
+    GUI_EVT_MOUSE_MOVED,
+    GUI_EVT_INPUT_OVERFLOW,
+    GUI_IME_PURPOSE_NORMAL
+}
+use common.ui.key_code.{
+    CANON_BACKSPACE,
+    CANON_DELETE,
+    CANON_ENTER,
+    CANON_TAB,
+    CANON_A,
+    CANON_C,
+    CANON_V,
+    CANON_X,
+    CANON_Y,
+    CANON_Z
+}
+
+fn _make_ide_state(initial_text: text) -> IdeNativeState:
+    var sess = EditSession.new()
+    _ = sess.open_empty()
+    var buf = sess.active_buffer()
+    buf.replace_content(initial_text)
+    buf.cursor_row = 0
+    buf.cursor_col = 0
+    sess.update_active_buffer(buf)
+    ide_native_state_new(sess, "editor", "software")
+
+fn _evt_ime(preedit: text, b_start: i64, b_end: i64) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 1,
+        kind: GUI_EVT_IME_PREEDIT,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: false,
+        x: 0.0,
+        y: 0.0,
+        text_ch: preedit,
+        ime_cursor_start: b_start,
+        ime_cursor_end: b_end
+    )
+
+fn _evt_text(s: text, mods: i64 = 0) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 2,
+        kind: GUI_EVT_TEXT_INPUT,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: true,
+        x: 0.0,
+        y: 0.0,
+        mods: mods,
+        text_ch: s
+    )
+
+fn _evt_key(keycode: i64, mods: i64 = 0, pressed: bool = true) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 3,
+        kind: GUI_EVT_KEYBOARD,
+        scancode: 0,
+        keycode: keycode,
+        btn: 0,
+        pressed: pressed,
+        x: 0.0,
+        y: 0.0,
+        mods: mods
+    )
+
+fn _evt_mouse(x: f64, y: f64, pressed: bool) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 4,
+        kind: GUI_EVT_MOUSE_BUTTON,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: pressed,
+        x: x,
+        y: y
+    )
+
+fn _evt_move(x: f64, y: f64) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 5,
+        kind: GUI_EVT_MOUSE_MOVED,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: false,
+        x: x,
+        y: y
+    )
+
+describe "IDE native host: IME preedit lifecycle & multilingual scripts":
+
+    it "tracks inline Korean Hangul preedit, byte->cp range, cursor area, and flushes atomically on Enter":
+        var st = _make_ide_state("hello ")
+        val base_area = ide_native_ime_cursor_area(st)
+        expect(st.ime_allowed).to_equal(true)
+        expect(st.ime_purpose).to_equal(GUI_IME_PURPOSE_NORMAL)
+
+        # Move cursor to end of line ("hello " -> col 6)
+        val dn = ide_native_apply_event(st, _evt_mouse(368.0, 56.0, true), "")
+        st = dn.0
+        val up = ide_native_apply_event(st, _evt_mouse(368.0, 56.0, false), "")
+        st = up.0
+
+        # Preedit "한글" (6 UTF-8 bytes, 2 codepoints); byte range 0..3 -> cp 0..1
+        val r1 = ide_native_apply_event(st, _evt_ime("한글", 0, 3), "")
+        st = r1.0
+        expect(r1.1).to_equal(true)
+        expect(st.ime_preedit).to_equal("한글")
+        expect(st.ime_cursor_start).to_equal(0)
+        expect(st.ime_cursor_end).to_equal(1)
+
+        val pre_area = ide_native_ime_cursor_area(st)
+        expect(pre_area.0 > base_area.0).to_equal(true)
+        expect(pre_area.3 > 0).to_equal(true)
+
+        # Enter commits preedit atomically without inserting an extra newline
+        val r2 = ide_native_apply_event(st, _evt_key(CANON_ENTER), "")
+        st = r2.0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.session.active_buffer().line_at(0)).to_equal("hello 한글")
+
+    it "flushes CJK and Arabic RTL preedit cleanly on blur (UNFOCUSED), overflow, and click":
+        var st = _make_ide_state("")
+        # CJK preedit flushed on GUI_EVT_UNFOCUSED
+        st = ide_native_apply_event(st, _evt_ime("日本語", 0, 9), "").0
+        expect(st.ime_preedit).to_equal("日本語")
+        expect(st.ime_cursor_end).to_equal(3)
+
+        val unfocused = GuiWindowEvent(native_id: 6, kind: GUI_EVT_UNFOCUSED, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
+        st = ide_native_apply_event(st, unfocused, "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.session.active_buffer().line_at(0)).to_equal("日本語")
+
+        # Arabic RTL preedit flushed on GUI_EVT_INPUT_OVERFLOW
+        st = ide_native_apply_event(st, _evt_ime(" العربية", 0, 15), "").0
+        expect(st.ime_preedit).to_equal(" العربية")
+        val overflow = GuiWindowEvent(native_id: 7, kind: GUI_EVT_INPUT_OVERFLOW, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
+        st = ide_native_apply_event(st, overflow, "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.session.active_buffer().line_at(0)).to_equal("日本語 العربية")
+
+        # Chinese preedit flushed on mouse click into search bar
+        st = ide_native_apply_event(st, _evt_ime("中文", 0, 6), "").0
+        expect(st.ime_preedit).to_equal("中文")
+        st = ide_native_apply_event(st, _evt_mouse(20.0, 60.0, true), "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.focused_target).to_equal("search")
+        expect(st.session.active_buffer().line_at(0)).to_equal("日本語 العربية中文")
+
+describe "IDE native host: mouse drag selection, replace, delete & OS clipboard":
+
+    it "supports down -> move -> up drag selection, type-to-replace, and Delete/Backspace":
+        var st = _make_ide_state("alpha beta gamma")
+        # Editor canvas text starts at x = 254 + 52 + 14 = 320, char width = 8, line 0 y = 52
+        # Drag from col 6 (x = 368) to col 10 (x = 400) -> selects "beta"
+        st = ide_native_apply_event(st, _evt_mouse(368.0, 52.0, true), "").0
+        expect(st.editor_dragging).to_equal(true)
+        st = ide_native_apply_event(st, _evt_move(400.0, 52.0), "").0
+        expect(ide_native_selected_text(st)).to_equal("beta")
+        st = ide_native_apply_event(st, _evt_mouse(400.0, 52.0, false), "").0
+        expect(st.editor_dragging).to_equal(false)
+        expect(ide_native_selected_text(st)).to_equal("beta")
+
+        # Type-to-replace selection
+        st = ide_native_apply_event(st, _evt_text("한글"), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("alpha 한글 gamma")
+        expect(ide_native_selected_text(st)).to_equal("")
+
+        # Drag-select "한글" (cols 6..8 -> x = 368..384) and delete with Backspace
+        st = ide_native_apply_event(st, _evt_mouse(368.0, 52.0, true), "").0
+        st = ide_native_apply_event(st, _evt_move(384.0, 52.0), "").0
+        st = ide_native_apply_event(st, _evt_mouse(384.0, 52.0, false), "").0
+        expect(ide_native_selected_text(st)).to_equal("한글")
+        st = ide_native_apply_event(st, _evt_key(CANON_BACKSPACE), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("alpha  gamma")
+
+        # Delete forward removes the extra space
+        st = ide_native_apply_event(st, _evt_key(CANON_DELETE), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("alpha gamma")
+
+    it "wires Cmd/Ctrl+C/X/V clipboard R/W and suppresses paired TEXT_INPUT":
+        var st = _make_ide_state("hello world")
+        # Cmd+A selects all
+        val sel_res = ide_native_apply_event(st, _evt_key(CANON_A, 8), "")
+        st = sel_res.0
+        expect(ide_native_selected_text(st)).to_equal("hello world")
+        # Paired TEXT_INPUT "a" must be suppressed so selection is not overwritten
+        st = ide_native_apply_event(st, _evt_text("a"), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("hello world")
+
+        # Cmd+C returns clipboard payload for host OS clipboard_set_text
+        val copy_res = ide_native_apply_event(st, _evt_key(CANON_C, 8), "")
+        st = copy_res.0
+        expect(copy_res.2).to_equal("hello world")
+        st = ide_native_apply_event(st, _evt_text("c"), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("hello world")
+
+        # Cmd+X cuts selection and returns cut text for OS clipboard
+        val cut_res = ide_native_apply_event(st, _evt_key(CANON_X, 8), "")
+        st = cut_res.0
+        expect(cut_res.2).to_equal("hello world")
+        expect(st.session.active_buffer().line_at(0)).to_equal("")
+
+        # Cmd+V pastes OS clipboard text provided by host clipboard_get_text
+        val paste_res = ide_native_apply_event(st, _evt_key(CANON_V, 8), "OS_한글_clip")
+        st = paste_res.0
+        expect(st.session.active_buffer().line_at(0)).to_equal("OS_한글_clip")
+        # Paired TEXT_INPUT "v" must be suppressed
+        st = ide_native_apply_event(st, _evt_text("v"), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("OS_한글_clip")
+
+    it "supports search bar IME preedit, drag selection, and clipboard paste":
+        var st = _make_ide_state("fn main(): 0")
+        # Click Search activity button (8, 50, 30, 28)
+        st = ide_native_apply_event(st, _evt_mouse(20.0, 60.0, true), "").0
+        st = ide_native_apply_event(st, _evt_mouse(20.0, 60.0, false), "").0
+        expect(st.focused_target).to_equal("search")
+
+        st = ide_native_apply_event(st, _evt_ime("검색", 0, 6), "").0
+        expect(st.ime_preedit).to_equal("검색")
+        val s_area = ide_native_ime_cursor_area(st)
+        expect(s_area.0 >= 60).to_equal(true)
+        expect(s_area.1 >= 44).to_equal(true)
+
+        st = ide_native_apply_event(st, _evt_key(CANON_ENTER), "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.search_query).to_equal("검색")
+
+        # Paste into search field (single-line sanitized)
+        st = ide_native_apply_event(st, _evt_key(CANON_V, 2), " foo\nbar").0
+        expect(st.search_query).to_equal("검색 foo bar")
+
+describe "Editor GUI shell: IME preedit underline, drag selection & clipboard":
+
+    it "renders preedit underline span and flushes on blur/overflow":
+        var sess = EditSession.new()
+        _ = sess.open_empty()
+        var buf = sess.active_buffer()
+        buf.replace_content("abc def")
+        sess.update_active_buffer(buf)
+        var sh = gui_shell_new(sess)
+
+        sh = gui_shell_handle_event(sh, "ime-preedit", "가나|0|3")
+        expect(sh.ime_preedit).to_equal("가나")
+        expect(sh.ime_cursor_start).to_equal(0)
+        expect(sh.ime_cursor_end).to_equal(1)
+        val frame = gui_shell_render_frame(sh)
+        expect(frame.editor_html).to_contain("class=\"ime-preedit\"")
+        expect(frame.editor_html).to_contain("가나")
+        val area = gui_shell_ime_cursor_area(sh)
+        expect(area.0 > 320).to_equal(true)
+
+        # Blur flushes preedit atomically
+        sh = gui_shell_handle_event(sh, "blur", "")
+        expect(sh.ime_preedit).to_equal("")
+        expect(sh.ctrl.session.active_buffer().line_at(0)).to_equal("가나abc def")
+
+        # Drag-select "abc" (cols 2..5) and replace via text event
+        sh = gui_shell_handle_event(sh, "editor-mouse-down", "0,2")
+        sh = gui_shell_handle_event(sh, "editor-mouse-move", "0,5")
+        sh = gui_shell_handle_event(sh, "editor-mouse-up", "")
+        expect(gui_shell_selected_text(sh)).to_equal("abc")
+        sh = gui_shell_handle_event(sh, "text", "XYZ")
+        expect(sh.ctrl.session.active_buffer().line_at(0)).to_equal("가나XYZ def")
+
+        # Undo & Redo in gui_shell (Cmd+Z / Cmd+Shift+Z / Ctrl+Y)
+        sh = gui_shell_handle_event(sh, "key", "Cmd+Z")
+        expect(sh.ctrl.session.active_buffer().line_at(0)).to_equal("가나abc def")
+        sh = gui_shell_handle_event(sh, "key", "Cmd+Shift+Z")
+        expect(sh.ctrl.session.active_buffer().line_at(0)).to_equal("가나XYZ def")
+        sh = gui_shell_handle_event(sh, "key", "Ctrl+Z")
+        expect(sh.ctrl.session.active_buffer().line_at(0)).to_equal("가나abc def")
+        sh = gui_shell_handle_event(sh, "key", "Ctrl+Y")
+        expect(sh.ctrl.session.active_buffer().line_at(0)).to_equal("가나XYZ def")
+
+        # Active ime_preedit "한" followed directly by "text" "!" flushes -> "한!"
+        sh = gui_shell_handle_event(sh, "editor-mouse-down", "0,9")
+        sh = gui_shell_handle_event(sh, "editor-mouse-up", "")
+        sh = gui_shell_handle_event(sh, "ime-preedit", "한|0|3")
+        sh = gui_shell_handle_event(sh, "text", "!")
+        expect(sh.ime_preedit).to_equal("")
+        expect(sh.ctrl.session.active_buffer().line_at(0)).to_equal("가나XYZ def한!")
+
+describe "IDE native host: Carbon review regressions (undo/redo, IME flush, Tab, UTF-8 fit, focus & suppress)":
+
+    it "supports Cmd/Ctrl+Z undo and Shift+Cmd/Ctrl+Z / Cmd+Y redo in editor and search":
+        var st = _make_ide_state("base")
+        st = ide_native_apply_event(st, _evt_mouse(352.0, 52.0, true), "").0
+        st = ide_native_apply_event(st, _evt_mouse(352.0, 52.0, false), "").0
+        st = ide_native_apply_event(st, _evt_text(" one"), "").0
+        st = ide_native_apply_event(st, _evt_text(" two"), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("base one two")
+
+        # Cmd+Z undoes " two" and suppresses paired TEXT_INPUT "z"
+        st = ide_native_apply_event(st, _evt_key(CANON_Z, 8), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("base one")
+        st = ide_native_apply_event(st, _evt_text("z"), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("base one")
+
+        # Second Cmd+Z undoes " one"
+        st = ide_native_apply_event(st, _evt_key(CANON_Z, 8), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("base")
+
+        # Shift+Cmd+Z (mods = 1 | 8 = 9) redoes " one"
+        st = ide_native_apply_event(st, _evt_key(CANON_Z, 9), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("base one")
+
+        # Ctrl+Y (mods = 2) redoes " two" and suppresses paired TEXT_INPUT "y"
+        st = ide_native_apply_event(st, _evt_key(CANON_Y, 2), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("base one two")
+        st = ide_native_apply_event(st, _evt_text("y"), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("base one two")
+
+        # Search bar undo & redo
+        st = ide_native_apply_event(st, _evt_mouse(20.0, 60.0, true), "").0
+        st = ide_native_apply_event(st, _evt_mouse(20.0, 60.0, false), "").0
+        expect(st.focused_target).to_equal("search")
+        st = ide_native_apply_event(st, _evt_text("한글"), "").0
+        st = ide_native_apply_event(st, _evt_text("검색"), "").0
+        expect(st.search_query).to_equal("한글검색")
+        st = ide_native_apply_event(st, _evt_key(CANON_Z, 2), "").0
+        expect(st.search_query).to_equal("한글")
+        st = ide_native_apply_event(st, _evt_key(CANON_Z, 3), "").0
+        expect(st.search_query).to_equal("한글검색")
+
+    it "flushes non-empty ime_preedit before TEXT_INPUT instead of dropping Korean syllables":
+        var st = _make_ide_state("")
+        st = ide_native_apply_event(st, _evt_ime("한", 0, 3), "").0
+        expect(st.ime_preedit).to_equal("한")
+        st = ide_native_apply_event(st, _evt_text("!"), "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.session.active_buffer().line_at(0)).to_equal("한!")
+
+    it "handles CANON_TAB in IDE editor (flushes IME + indents) and search (flushes IME + focuses editor)":
+        var st = _make_ide_state("")
+        st = ide_native_apply_event(st, _evt_ime("한", 0, 3), "").0
+        st = ide_native_apply_event(st, _evt_key(CANON_TAB), "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.session.active_buffer().line_at(0)).to_equal("한    ")
+        # Paired TEXT_INPUT "\t" must be suppressed
+        st = ide_native_apply_event(st, _evt_text("\t"), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("한    ")
+
+        # In search, CANON_TAB flushes IME preedit and switches focus back to editor
+        st = ide_native_apply_event(st, _evt_mouse(20.0, 60.0, true), "").0
+        st = ide_native_apply_event(st, _evt_mouse(20.0, 60.0, false), "").0
+        expect(st.focused_target).to_equal("search")
+        st = ide_native_apply_event(st, _evt_ime("검색", 0, 6), "").0
+        st = ide_native_apply_event(st, _evt_key(CANON_TAB), "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.search_query).to_equal("검색")
+        expect(st.focused_target).to_equal("editor")
+
+    it "truncates long Hangul text cleanly in _ide_fit_text without UTF-8 corruption":
+        val long_kr = "가나다라마바사아자차카타파하가나다라마바사아자차카"
+        val fitted = _ide_fit_text(long_kr, 20)
+        expect(stb_cp_len(fitted)).to_equal(20)
+        expect(fitted).to_equal("가나다라마바사아자차카타파하가나다...")
+        expect(_ide_fit_text("가나다라", 3)).to_equal("가나다")
+        expect(_ide_fit_text("가나다라", 2)).to_equal("가나")
+        expect(_ide_fit_text("가나다라", 0)).to_equal("")
+        expect(_ide_fit_text("가나다라", 4)).to_equal("가나다라")
+
+    it "sets focused_target to none on non-input chrome clicks and clears suppress_next_text on KeyUp":
+        var st = _make_ide_state("hello")
+        # Cmd+C sets suppress_next_text = "c"
+        val cp = ide_native_apply_event(st, _evt_key(CANON_C, 8, true), "")
+        st = cp.0
+        expect(cp.2).to_equal("hello")
+        # KeyUp clears suppress_next_text so a subsequent direct TEXT_INPUT("c") is NOT swallowed
+        st = ide_native_apply_event(st, _evt_key(CANON_C, 0, false), "").0
+        expect(st.suppress_next_text).to_equal("")
+        st = ide_native_apply_event(st, _evt_text("c"), "").0
+        expect(st.session.active_buffer().line_at(0)).to_equal("chello")
+
+        # Clicking non-input chrome (activity_caret: x=20, y=100) flushes IME and sets focused_target = "none"
+        st = ide_native_apply_event(st, _evt_ime("한", 0, 3), "").0
+        st = ide_native_apply_event(st, _evt_mouse(20.0, 100.0, true), "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.focused_target).to_equal("none")
+        expect(st.ime_allowed).to_equal(false)
+
+        # Re-focus editor then click background status bar (x=500, y=590) -> focused_target = "none"
+        st = ide_native_apply_event(st, _evt_mouse(320.0, 52.0, true), "").0
+        expect(st.focused_target).to_equal("editor")
+        expect(st.ime_allowed).to_equal(true)
+        st = ide_native_apply_event(st, _evt_mouse(500.0, 590.0, true), "").0
+        expect(st.focused_target).to_equal("none")
+        expect(st.ime_allowed).to_equal(false)

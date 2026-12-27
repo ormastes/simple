@@ -34,6 +34,7 @@ use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLowering.native_trait_conversion.*
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir.array_move.rc_retain_v1.{native_text_rc_v1}
+use compiler.mir.array_move.mir_m6_ownership_v1.{m6_callee_is_pointer_identity_v1}
 use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.generic_struct_spec_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
@@ -118,7 +119,7 @@ use std.io_runtime.{env_get_opt}
 extern fn rt_enum_discriminant<T>(value: T) -> i64
 
 @always_inline
-fn _sffi_env_get(key: text) -> text?:
+fn _mir_expr_sffi_env_get(key: text) -> text?:
     env_get_opt(key)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_enum_discriminant", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -2964,7 +2965,7 @@ impl MirLowering:
         val lookup_key = if owner_proven: owned_key else: callee_name
         val maybe_params = if owner_proven: owned_params else: bootstrap_fn_param_defaults_lookup(callee_name)
         if not maybe_params.?:
-            if (_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
+            if (_mir_expr_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
                 eprint("[mir-default-pad-miss] case=lookup_none callee={callee_name} given={args_in.len()}\n")
             return args_in
         val params = maybe_params ?? []
@@ -2973,7 +2974,7 @@ impl MirLowering:
         var probe = args_in.len()
         while probe < params.len():
             if not params[probe].has_default:
-                if (_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
+                if (_mir_expr_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
                     eprint("[mir-default-pad-miss] case=no_default callee={callee_name} given={args_in.len()} arity={params.len()} missing_slot={probe}\n")
                 if owner_proven and func.call_origin == MirCallOrigin.Source and not self.direct_call_is_variadic_v1(func):
                     self.error_fatal("MIR lowering error: call to '{callee_name}' omits required parameter '{params[probe].name}' at slot {probe} (given {args_in.len()}, expected {params.len()})", None)
@@ -2990,7 +2991,7 @@ impl MirLowering:
                 case _: ()
             result = result.push(mir_operand_copy(default_local))
             i = i + 1
-        if (_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
+        if (_mir_expr_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
             eprint("[mir-default-pad] callee={callee_name} given={args_in.len()} arity={params.len()}\n")
         result
 
@@ -4139,7 +4140,7 @@ impl MirLowering:
                     match consumer_type.kind:
                         case HirTypeKind.Function(_, ret, _): return self.lower_type(ret)
                         case _: ()
-        if (_sffi_env_get("SIMPLE_BOOTSTRAP") ?? "") != "1":
+        if (_mir_expr_sffi_env_get("SIMPLE_BOOTSTRAP") ?? "") != "1":
             # Name-keyed prescan registry: covers callees whose symbol id is
             # invalid at this call site (wildcard imports), where
             # resolved_call_return_type would default to i64 and rv32 callers
@@ -4967,13 +4968,16 @@ impl MirLowering:
                     if val first_t = self.static_arg_type_for_generic_receiver_v1(elements[0], depth + 1):
                         return Some(HirType(kind: HirTypeKind.Array(first_t, None), span: arg.span))
                 return Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: arg.span), None), span: arg.span))
-            case HirExprKind.DictLit(entries, key_t, val_t):
+            case HirExprKind.DictLit(entries, key_t, val_t_opt):
                 var rk = key_t
-                var rv = val_t
+                var rv = HirType(kind: HirTypeKind.Any, span: arg.span)
+                var v_unknown = true
+                if val vt = val_t_opt:
+                    rv = vt
+                    v_unknown = match vt.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
+                        case _: false
                 val k_unknown = match rk.kind:
-                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
-                    case _: false
-                val v_unknown = match rv.kind:
                     case HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
                     case _: false
                 if (k_unknown or v_unknown) and entries.len() > 0:
@@ -5455,7 +5459,7 @@ impl MirLowering:
                                 match self.rti.bind(term, self.symbols):
                                     case Ok(hir_type):
                                         self.rti_last_error = ""
-                                        if (_sffi_env_get("SIMPLE_RTI_DIAGNOSTICS") ?? "") == "1":
+                                        if (_mir_expr_sffi_env_get("SIMPLE_RTI_DIAGNOSTICS") ?? "") == "1":
                                             val resolved_key = rti_term_canonical_text(term)
                                             val bound_key = result_err_field_type_key(hir_type, self.symbols)
                                             val resolved_hint = if resolved_key.byte_len() > 200: resolved_key.substring(0, 200) + "..." else: resolved_key
@@ -5480,7 +5484,7 @@ impl MirLowering:
                                 # fallback (module_fn_declared_returns) runs.
                                 # SIMPLE_RTI_STRICT keeps it fatal.
                                 if err.code == "E-RTI-003":
-                                    if (_sffi_env_get("SIMPLE_RTI_STRICT") ?? "") == "1":
+                                    if (_mir_expr_sffi_env_get("SIMPLE_RTI_STRICT") ?? "") == "1":
                                         self.error_fatal(err.message, Some(expr.span))
                                         return (true, None)
                                     return (false, None)
@@ -5493,7 +5497,7 @@ impl MirLowering:
             case Err(err):
                 if err.code == "E-RTI-001":
                     self.rti_last_error = err.message
-                    if (_sffi_env_get("SIMPLE_RTI_STRICT") ?? "") == "1":
+                    if (_mir_expr_sffi_env_get("SIMPLE_RTI_STRICT") ?? "") == "1":
                         self.error_fatal(err.message, Some(expr.span))
                         return (true, None)
                     return (false, None)
@@ -5716,7 +5720,7 @@ impl MirLowering:
                                     return expression_type
                                 if instantiated != None and hir_type_instantiates_to(instantiated, retained) and not self.function_signature_ownership_proof(retained, self.symbols).contains("!unknown"):
                                     return Some(retained)
-                            if (_sffi_env_get("SIMPLE_RTI_DIAGNOSTICS") ?? "") == "1":
+                            if (_mir_expr_sffi_env_get("SIMPLE_RTI_DIAGNOSTICS") ?? "") == "1":
                                 # Preserve the rejecting boundary while retaining
                                 # enough semantic evidence to locate a lost owner.
                                 # Proofs contain declaration identities only;
@@ -5755,7 +5759,7 @@ impl MirLowering:
                                     # keys distinguish an erased call signature
                                     # from a genuinely conflicting declaration;
                                     # no source text or runtime values are read.
-                                    if (_sffi_env_get("SIMPLE_RTI_DIAGNOSTICS") ?? "") == "1":
+                                    if (_mir_expr_sffi_env_get("SIMPLE_RTI_DIAGNOSTICS") ?? "") == "1":
                                         val expression_hint = if expression_key.byte_len() > 512: expression_key.substring(0, 512) + "..." else: expression_key
                                         val retained_hint = if retained_key.byte_len() > 512: retained_key.substring(0, 512) + "..." else: retained_key
                                         val rti_context = if self.rti_last_error.byte_len() > 512: self.rti_last_error.substring(0, 512) + "..." else: self.rti_last_error
@@ -7465,7 +7469,7 @@ impl MirLowering:
                         # wrong table and is not reported.
                         # SIMPLE_BARE_VARIANT_WARN=0 silences it.
                         if scrut_enum_lookup != "" and (self.enum_variant_index_q.has(scrut_enum_lookup) or not self.enum_bare_name_collisions.has(scrut_enum_lookup)):
-                            if (_sffi_env_get("SIMPLE_BARE_VARIANT_WARN") ?? "") != "0":
+                            if (_mir_expr_sffi_env_get("SIMPLE_BARE_VARIANT_WARN") ?? "") != "0":
                                 eprint("[mir-lower] WARNING: enum match: '{scrut_enum_name}' has no variant '{variant}'; the arm is resolved against another enum that declares it (module {self.current_module_id}; SIMPLE_BARE_VARIANT_WARN=0 silences)")
                         # Bare pattern (`case Circle(r)` — no qualifier survived
                         # to HIR) with no enum established yet, so the
@@ -8677,7 +8681,7 @@ impl MirLowering:
         # in-tree today, so `error_fatal` here would fail the build at 286
         # sites. See doc/08_tracking/bug/match_enum_fallthrough_silent_2026-08-01.md
         # for the enumeration and the promotion plan.
-        val coverage_profile = _sffi_env_get("SIMPLE_SAFETY_PROFILE") ?? ""
+        val coverage_profile = _mir_expr_sffi_env_get("SIMPLE_SAFETY_PROFILE") ?? ""
         # Borrow existing arrays until coverage is needed; ordinary default
         # matches do not allocate new coverage buffers.
         var covering_variants: [text] = enum_variants
@@ -9935,6 +9939,11 @@ impl MirLowering:
             if val contextual_inner = expected_option_inner:
                 val lowered_ctx = self.lower_declared_enum_payload_expression(contextual_inner, arg0_value)
                 payload_local = self.decode_scalar_call_arm_v1(lowered_ctx, [], None, true)
+                if self.m6_value_ownership_enabled_v1():
+                    if self.local_is_runtime_array(payload_local):
+                        payload_local = self.m6_materialize_stored_array_v1(arg0_value, payload_local, None)
+                    else:
+                        payload_local = self.m6_materialize_stored_record_v1(arg0_value, payload_local)
             else:
                 val maybe_payload_local = self.lower_enum_constructor_slot_v1(metadata_key, 0, typed_slots, untyped_owner, arg0_value, arg0_span, metadata_key)
                 if maybe_payload_local == None:
@@ -10770,6 +10779,11 @@ impl MirLowering:
                         if val site_f_copy = self.maybe_copy_struct_value(v, Some(site_f_layout), true):
                             v = site_f_copy
                             site_f_copied = true
+                if not site_f_copied and not chosen_moves and self.m6_value_ownership_enabled_v1() and self.local_is_runtime_array(v):
+                    val maybe_copied_arr = self.m6_materialize_stored_array_v1(chosen, v, self.local_mir_type_of(v))
+                    if maybe_copied_arr.id != v.id:
+                        v = maybe_copied_arr
+                        site_f_copied = true
                 val field_operand = if chosen_moves and not site_f_copied: mir_operand_move(v) else: mir_operand_copy(v)
                 if self.free_literal_object_locals and field_nested_dest >= 0 and v.id == field_nested_dest and fi < field_hir_types.len():
                     if self.rsf_object_type_symbol_v1(field_hir_types[fi]) >= 0:
@@ -10814,7 +10828,34 @@ impl MirLowering:
             self.struct_field_type_name[struct_name] = merged
         val canonical_symbol = self.canonical_mir_type_symbol(symbol)
         val struct_ty = MirType(kind: MirTypeKind.Struct(canonical_symbol))
+        # Keep declaration identity before MIR canonicalization/trait erasure.
+        # A class layout key is module-qualified and need not be a lexical
+        # symbol-table binding. Re-looking it up later loses constructor owner
+        # identity, while canonical_symbol belongs to the MIR-only ID domain.
+        val optional_declaration: HirSymbol? = self.symbols.get_symbol_raw(symbol.id)
+        var is_proven_value_struct = false
+        if optional_declaration != None:
+            if val present_decl_check = optional_declaration:
+                val decl_check: HirSymbol = present_decl_check
+                if decl_check.kind == SymbolKind.Struct and not self.class_type_names.contains(struct_name):
+                    is_proven_value_struct = true
         var b = self.builder
+        if is_proven_value_struct and struct_name != "":
+            var b_mod = b.module
+            var b_types = b_mod.types
+            if not b_types.has(canonical_symbol):
+                b_types[canonical_symbol] = MirTypeDef(
+                    symbol: canonical_symbol,
+                    name: struct_name,
+                    kind: MirTypeDefKind.Struct([]),
+                    is_export_c: false,
+                    export_name: "",
+                    alignment: 8,
+                    scalar_word_mask: 0,
+                    is_value_struct: true
+                )
+                b_mod.types = b_types
+                b.module = b_mod
         val dest = b.emit_aggregate(AggregateKind.Struct(canonical_symbol), ops,
             struct_ty)
         self.builder = b
@@ -10827,11 +10868,6 @@ impl MirLowering:
         # Track dest local -> struct NAME so a later `p.x` field read can recover
         # the field ordering (the pipeline has no expr type-inference).
         self.struct_value_syms[dest.id] = struct_name
-        # Keep declaration identity before MIR canonicalization/trait erasure.
-        # A class layout key is module-qualified and need not be a lexical
-        # symbol-table binding. Re-looking it up later loses constructor owner
-        # identity, while canonical_symbol belongs to the MIR-only ID domain.
-        val optional_declaration: HirSymbol? = self.symbols.get_symbol_raw(symbol.id)
         if optional_declaration != None:
             if val present_declaration = optional_declaration:
                 val declaration: HirSymbol = present_declaration
@@ -11149,12 +11185,21 @@ impl MirLowering:
                         if self.symbol_is_reassignable(fsid) and self.struct_value_syms.contains(live_local.id):
                             if val own_record = self.maybe_copy_struct_value(live_local, Some(self.struct_value_syms[live_local.id]), true):
                                 live_local = own_record
+                        elif self.m6_value_ownership_enabled_v1() and self.symbol_is_reassignable(fsid) and self.local_is_runtime_array(live_local):
+                            val live_arr_ty = self.lookup_local_type(live_local)
+                            if val own_array = self.maybe_copy_array_value(live_local, live_arr_ty, true):
+                                self.m6_copied_array_locals[own_array.id] = true
+                                live_local = own_array
                         val ty = self.lookup_local_type(live_local)
                         var b = self.builder
                         val frozen = b.new_temp(ty)
                         b.emit_copy(frozen, live_local)
                         self.builder = b
                         self.copy_local_hir_type_metadata(live_local.id, frozen.id)
+                        if self.runtime_array_locals.contains(live_local.id):
+                            self.runtime_array_locals[frozen.id] = true
+                        if self.array_element_struct_syms.contains(live_local.id):
+                            self.array_element_struct_syms[frozen.id] = self.array_element_struct_syms[live_local.id]
                         # The copy of a record is a record: `r.s` finds its field.
                         if self.struct_value_syms.contains(live_local.id):
                             self.struct_value_syms[frozen.id] = self.struct_value_syms[live_local.id]
@@ -12107,7 +12152,7 @@ impl MirLowering:
         Conflicting evidence drops the binder."""
         var bindings: Dict<text, text> = {}
         var conflicted: [text] = []
-        val trace = (_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1"
+        val trace = (_mir_expr_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1"
         var index = 0
         while index < args.len() and index < call_param_types.len():
             val call_arg: HirCallArg = args[index]
@@ -12368,7 +12413,7 @@ impl MirLowering:
         erased body; nothing is duplicated or renamed (generics = one erased
         body, 2026-11-01)."""
         val declared_return: HirType? = self.resolved_call_hir_return_type(callee)
-        val trace = (_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1"
+        val trace = (_mir_expr_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1"
         if val return_hir = declared_return:
             if not self.hir_type_mentions_type_param(return_hir, self.symbols): return
             # Before the record gate: another binder of the same call may be
@@ -12937,7 +12982,7 @@ impl MirLowering:
                         if self.result_try_tuple_payload_type(ok_payload) == None: return
                     case _: ()
             case _: ()
-        if (_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
+        if (_mir_expr_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
             print "[erased-result-instance] result={result.id} params={names.len()} bound={bound_args.len()}"
         self.remember_local_hir_type(result.id, instance, 0, 0)
         if array_result:
@@ -14556,6 +14601,7 @@ impl MirLowering:
                 lw.native_trait_cast_id_first = self.native_trait_cast_id_first
                 lw.native_trait_cast_id_second = self.native_trait_cast_id_second
                 lw.native_trait_thunks = self.native_trait_thunks
+                lw.native_trait_tables = self.native_trait_tables
                 lw.current_function_names = self.current_function_names
                 lw.current_function_symbols = self.current_function_symbols
                 lw.exact_extern_signatures = self.exact_extern_signatures
@@ -14803,7 +14849,7 @@ impl MirLowering:
                                                 case _: ()
                                 if not decoded_concrete_scalar and not recovered_tuple_param:
                                     lw.mark_runtime_value_local(argument_local.id)
-                                if (_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
+                                if (_mir_expr_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
                                     print "[erased-callback-lift] param={qi} binder={binder_name} bound={self.erased_callback_record_bindings.contains(binder_name)} decoded={decoded_concrete_scalar}"
                             else:
                                 match mir_hir_type_at_v1(declared_params, qi).kind:
@@ -15059,6 +15105,7 @@ impl MirLowering:
                     self.struct_method_return_is_optional = lw.struct_method_return_is_optional
                     self.provider_layout_demand_symbols_since_v1(layout_symbol_mark)
                 self.native_trait_thunks = lw.native_trait_thunks
+                self.native_trait_tables = lw.native_trait_tables
                 if self.declaration_repository != None:
                     # Defaults first demanded inside the lift can add genuine
                     # global bindings. Preserve their owner/projection tables
@@ -15582,7 +15629,12 @@ impl MirLowering:
         true
 
     me lower_call(callee: HirExpr, args: [HirCallArg], call_type_args: [HirType] = []) -> LocalId:
+        val is_ptr_id = m6_callee_is_pointer_identity_v1(callee, self.symbols)
+        if is_ptr_id:
+            self.m6_pointer_identity_depth = self.m6_pointer_identity_depth + 1
         val call_result = self.lower_call_with_value(callee, args, None, call_type_args)
+        if is_ptr_id:
+            self.m6_pointer_identity_depth = self.m6_pointer_identity_depth - 1
         if self.object_lend_expected.len() > 0:
             self.confirm_object_lends_after_call_v1(callee, args, call_result)
         call_result
@@ -16419,7 +16471,7 @@ impl MirLowering:
                 # existing valid aliasing (the same object passed twice) as
                 # a borrow conflict. Opt-in until the checker models
                 # shared-mutation semantics.
-                if (_sffi_env_get("SIMPLE_BORROW_REF_CALL_ARGS") ?? "") == "1":
+                if (_mir_expr_sffi_env_get("SIMPLE_BORROW_REF_CALL_ARGS") ?? "") == "1":
                     match declared_param_type.kind:
                         case HirTypeKind.Named(cls_sym, _):
                             # Presence alone (.?:) does not unwrap HirSymbol?:

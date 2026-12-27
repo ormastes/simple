@@ -30,6 +30,48 @@ pub fn rt_struct_type_id_of(v: RuntimeValue) -> i64 {
     unsafe { rt_struct_type_id(v.to_raw() as i64) }
 }
 
+pub const RT_STRUCT_VALUE_BYTES_QUERY_TAG: u64 = 0x5;
+pub const RT_STRUCT_VALUE_LAYOUT_QUERY_TAG: u64 = 0x7;
+pub const RT_STRUCT_LAYOUT_PRESENT_BIT: u64 = 0x1;
+pub const RT_STRUCT_LAYOUT_HAS_VTABLE_BIT: u64 = 0x2;
+pub const RT_STRUCT_LAYOUT_MAX_FIELDS: usize = 13;
+
+pub const RT_SFIELD_AUTO: u32 = 0;
+pub const RT_SFIELD_RAW64: u32 = 1;
+pub const RT_SFIELD_BOOL: u32 = 2;
+pub const RT_SFIELD_F64: u32 = 3;
+pub const RT_SFIELD_F32: u32 = 4;
+pub const RT_SFIELD_TAGGED: u32 = 5;
+
+#[inline]
+pub fn unpack_struct_layout_field_kind(layout_desc: u64, field_index: usize) -> u32 {
+    if (layout_desc & RT_STRUCT_LAYOUT_PRESENT_BIT) == 0 || field_index >= RT_STRUCT_LAYOUT_MAX_FIELDS {
+        return RT_SFIELD_AUTO;
+    }
+    ((layout_desc >> (3 + 3 * field_index)) & 0x7) as u32
+}
+
+/// Look up `(untagged_base_ptr, byte_size, layout_desc)` if `v` is a `TAG_HEAP`
+/// allocation registered with `RT_BASIC_KIND_STRUCT` in the out-of-band
+/// `struct_type_registry` (used in AOT builds where `VALUE_STRUCT_LAYOUTS` is
+/// empty, or for unnamed struct copy blocks). Returns `None` for classes.
+#[inline]
+pub fn lookup_raw_value_struct_info(v: RuntimeValue) -> Option<(usize, usize, u64)> {
+    if v.tag() != tags::TAG_HEAP {
+        return None;
+    }
+    let base = (v.to_raw() as usize) & !7usize;
+    if base < 4096 {
+        return None;
+    }
+    let bytes = unsafe { rt_struct_type_id(((base as u64) | RT_STRUCT_VALUE_BYTES_QUERY_TAG) as i64) };
+    if bytes <= 0 {
+        return None;
+    }
+    let layout = unsafe { rt_struct_type_id(((base as u64) | RT_STRUCT_VALUE_LAYOUT_QUERY_TAG) as i64) };
+    Some((base, bytes as usize, if layout > 0 { layout as u64 } else { 0 }))
+}
+
 /// Allocate a typed compiled struct/class block through `rt_struct_alloc_typed`
 /// and zero-initialize it.
 #[inline]

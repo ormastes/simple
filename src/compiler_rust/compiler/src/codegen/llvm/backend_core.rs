@@ -97,6 +97,12 @@ pub struct LlvmBackend {
     /// for split-unit builds (`impl Trait2 for S` in another compilation unit).
     pub(super) global_vtable_trait_redirects:
         std::sync::Arc<std::collections::BTreeMap<String, Vec<(String, String)>>>,
+    /// Declaration kind per named aggregate (`true` = value `struct`, `false` = `class`).
+    pub(super) type_value_kinds: RefCell<std::collections::HashMap<String, bool>>,
+    /// Snapshot of the MIR module's HIR type registry for value-struct field layout packing.
+    pub(super) type_registry: RefCell<crate::hir::TypeRegistry>,
+    /// True when the current module explicitly tests runtime struct/class type IDs.
+    pub(super) module_tests_struct_types: std::cell::Cell<bool>,
 }
 
 // M4 (LLVM mem-infra lane): `SIMPLE_MEM_ASAN=1` gate for AddressSanitizer
@@ -394,6 +400,9 @@ impl LlvmBackend {
                 module_prefix: None,
                 vtable_trait_redirects: RefCell::new(std::collections::BTreeMap::new()),
                 global_vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
+                type_value_kinds: RefCell::new(std::collections::HashMap::new()),
+                type_registry: RefCell::new(crate::hir::TypeRegistry::new()),
+                module_tests_struct_types: std::cell::Cell::new(false),
             })
         }
     }
@@ -1298,8 +1307,8 @@ impl LlvmBackend {
                     .entry(struct_name.as_str())
                     .or_insert(symbol.as_str());
             }
-            let module_tests_struct_types = m.get_function("rt_struct_check_type").is_some()
-                || m.get_function("rt_struct_alloc_typed").is_some();
+            let module_tests_struct_types = self.module_tests_struct_types.get()
+                || m.get_function("rt_struct_check_type").is_some();
             let alloc = get_rt("rt_alloc", 1);
             for (global_name, init) in sorted_structs {
                 let vtable_symbol = init
@@ -1308,9 +1317,16 @@ impl LlvmBackend {
                     .and_then(|n| first_vtable_by_struct.get(n).copied());
                 let header_bytes: u64 = if vtable_symbol.is_some() { 8 } else { 0 };
                 let size = ((init.fields.len() * 8) as u64 + header_bytes).max(8);
-                let struct_pi = if let (Some(name), true) = (init.struct_name.as_deref(), module_tests_struct_types) {
+                let is_val_struct = init.struct_name.as_deref().is_some_and(|n| {
+                    crate::codegen::shared::is_value_struct_name(&self.type_value_kinds.borrow(), n)
+                });
+                let emit_typed = !self.target.is_baremetal() && (is_val_struct || module_tests_struct_types);
+                let struct_pi = if let (Some(name), true) = (init.struct_name.as_deref(), emit_typed) {
                     let alloc_typed = get_rt("rt_struct_alloc_typed", 2);
-                    let tid = i64_type.const_int(crate::codegen::shared::struct_runtime_type_id(name) as u64, false);
+                    let tid = i64_type.const_int(
+                        crate::codegen::shared::struct_alloc_flags(Some(name), is_val_struct) as u64,
+                        false,
+                    );
                     let cs = builder
                         .build_call(
                             alloc_typed,
@@ -2455,6 +2471,12 @@ impl NativeBackend for LlvmBackend {
 
         #[cfg(feature = "llvm")]
         self.declare_system_abi_externs(module)?;
+        *self.type_value_kinds.borrow_mut() = module.type_value_kinds.clone();
+        *self.type_registry.borrow_mut() = module.type_registry.clone();
+        self.module_tests_struct_types.set(
+            referenced_function_names.contains("rt_struct_check_type")
+                || referenced_function_names.contains("rt_struct_type_id"),
+        );
         #[cfg(feature = "llvm")]
         self.declare_globals(module);
         #[cfg(feature = "llvm")]

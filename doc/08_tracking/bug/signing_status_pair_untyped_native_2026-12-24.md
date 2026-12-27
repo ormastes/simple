@@ -1,6 +1,6 @@
 # Signing through the runtime: untyped result, and no RSA in the C runtime
 
-- Status: VERIFICATION_PENDING (2026-12-26, `w1-sdk-corelib`). Typed `(i64, [u8])` unpacking fixed in `src/lib/common/crypto/signature_sffi.spl` and verified natively for Ed25519/ECDSA P-256 via `sffi_crypto_v2_c_runtime_spec.spl`; RSA remains absent from the C runtime (no C code added) and native fixed-byte RFC 6979 JWT ES256 replay is still pending.
+- Status: CLOSED (2026-12-27, `wave4k`). Typed `(i64, [u8])` unpacking fixed in `src/lib/common/crypto/signature_sffi.spl`; honest status-4 missing-provider descriptors added for `rt_rsa_sha256_sign_checked` / `rt_rsa_sha512_sign_checked` in core-C runtime (`src/runtime/runtime_crypto_sffi_v2_impl.h`, no C RSA signing code added); native fixed-byte RFC 8032 TEST 1 Ed25519, native deterministic RFC 6979 low-S JWT ES256, damaged-key + non-zero status refusals, and native missing-RSA `Err` verified in `test/02_integration/runtime/sffi_crypto_v2_c_runtime_spec.spl` (3/3 PASS).
 - Severity: P1. **Do not build a native program on these functions until this is closed.**
 - Found: 2026-12-24, release `e476f608be1`, while searching for functions without a
   declared return type (rc.78 reads the tuple or list such a function returns as a number).

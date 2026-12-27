@@ -40,6 +40,7 @@ use compiler.hir.hir_types.*
 use compiler.frontend.parser_types_expr.{TRY_EXITS_METHOD, DEFER_CLEANUP_BEGIN_METHOD, DEFER_CLEANUP_END_METHOD}
 use compiler.hir.hir_kind_carrier.{hir_type_kind_discriminant}
 use compiler.hir.hir_definitions.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of}
 use compiler.hir.hir_literal_constant_v1.{HirLiteralConstantV1, hir_fold_literal_constant_v1}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.hir.ownership_types.{hir_type_requires_move, hir_type_ownership_is_known}
@@ -2020,7 +2021,7 @@ impl MirLowering:
                     ()
                 elif unwrap_is_text:
                     some_val_uw = self.option_text_value(receiver_local, unwrap_result_type)
-                elif not is_erased_type_param_unwrap and self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
+                elif not is_erased_type_param_unwrap and not self.mir_type_is_integer(unwrap_result_type) and self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
                     some_val_uw = self.decode_runtime_value(receiver_local, unwrap_result_type)
                 elif unwrap_is_bool:
                     var uw_already_bool = false
@@ -2635,21 +2636,27 @@ impl MirLowering:
             source above 2^20 elements, so a write to the copy would reach it;
           - read and write packed bytes in rt_bytes_u8_at, rt_array_set and
             rt_array_push.
-        x86_64 baremetal/none kernels link baremetal_stubs.c (`rt_array_clone`).
+        Freestanding baremetal/none kernels (`x86_64`, `aarch64`/`arm64`,
+        `riscv64`, `arm`/`arm32`, `riscv32`, `x86`/`x86_32`) and WebAssembly
+        targets (`wasm32`, `wasm64`) link packed-byte-preserving
+        `rt_array_clone` + growable `rt_byte_array_new_len`.
         64-bit SimpleOS userspace targets (`x86_64`, `aarch64`, `riscv64` with
         target_os == "simpleos") link `runtime_native.c` (and optional
         `simple_core/core_array_ops.spl`), both of which define packed-byte
         preserving `rt_array_copy`, growable `rt_byte_array_new_len`, and
         packed-byte `rt_bytes_u8_at`/`rt_array_set`/`rt_array_push` without a
         2^20 cap. 32-bit SimpleOS userspace sysroots (`simpleos-sysroot-32.shs`)
-        do not cross-compile `runtime_native.c` yet. No other baremetal or wasm
-        runtime has a real packed byte copy: arm32 and x86 baremetal have a stub
-        that stops, riscv64, riscv32 and wasm none, arm64 copies slot by slot."""
+        do not cross-compile a Simple runtime yet and stay on the loop."""
         val target_os = self.get_target_os()
         val target_arch = self.get_target_arch()
-        if target_arch == "x86_64" and (target_os == "baremetal" or target_os == "none"):
+        if target_arch.starts_with("wasm"):
             "rt_array_clone"
-        elif target_os == "simpleos" and (target_arch == "x86_64" or target_arch == "aarch64" or target_arch == "riscv64"):
+        elif (target_os == "baremetal" or target_os == "none") and (
+                target_arch == "x86_64" or target_arch == "aarch64" or target_arch == "arm64" or
+                target_arch == "riscv64" or target_arch == "arm" or target_arch == "arm32" or
+                target_arch == "riscv32" or target_arch == "x86" or target_arch == "x86_32"):
+            "rt_array_clone"
+        elif target_os == "simpleos" and (target_arch == "x86_64" or target_arch == "aarch64" or target_arch == "arm64" or target_arch == "riscv64"):
             "rt_array_copy"
         else:
             ""
@@ -2860,6 +2867,11 @@ impl MirLowering:
             self.builder = b_f64_push
             self.emit_method_writeback(wb_kind, actual_wb_base, wb_index, wb_field_idx, actual_recv)
             return actual_recv
+        if self.m6_value_ownership_enabled_v1():
+            if self.local_is_runtime_array(push_val_raw):
+                push_val_raw = self.m6_materialize_stored_array_v1(push_value, push_val_raw, None)
+            else:
+                push_val_raw = self.m6_materialize_stored_record_v1(push_value, push_val_raw)
         val push_val_tagged = self.stored_element_word_v1(push_val_raw)
         val push_op = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_array_push"),
@@ -2925,6 +2937,11 @@ impl MirLowering:
             var b_u64_cast = self.builder
             u64_raw_bits = b_u64_cast.emit_cast(mir_operand_copy(u64_raw_bits), MirType.i64())
             self.builder = b_u64_cast
+        if not insert_is_u64 and self.m6_value_ownership_enabled_v1():
+            if self.local_is_runtime_array(raw_value):
+                raw_value = self.m6_materialize_stored_array_v1(args[1].value, raw_value, None)
+            else:
+                raw_value = self.m6_materialize_stored_record_v1(args[1].value, raw_value)
         val value_operand = if insert_is_u64:
             mir_operand_copy(u64_raw_bits)
         else:
@@ -8341,6 +8358,56 @@ impl MirLowering:
                     self.builder = b_char_ord
                     self.remember_local_hir_type(ord_val.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 2, 0)
                     return ord_val
+                if method == "to_digit" and args.len() == 0 and self.local_is_char_v1(unresolved_receiver_local):
+                    val opt_enum_id = self.enum_runtime_id("Option")
+                    var b_cd = self.builder
+                    val cp_word = b_cd.emit_cast(mir_operand_copy(unresolved_receiver_local), MirType.i64())
+                    val c48 = b_cd.emit_const_int(48)
+                    val c57 = b_cd.emit_const_int(57)
+                    val ge0 = b_cd.emit_binop(MirBinOp.Ge, mir_operand_copy(cp_word), mir_operand_copy(c48), MirType.bool())
+                    val le9 = b_cd.emit_binop(MirBinOp.Le, mir_operand_copy(cp_word), mir_operand_copy(c57), MirType.bool())
+                    val is_dec = b_cd.emit_binop(MirBinOp.BitAnd, mir_operand_copy(ge0), mir_operand_copy(le9), MirType.bool())
+                    val some_blk = b_cd.new_block(Some("char_to_digit_some"))
+                    val none_blk = b_cd.new_block(Some("char_to_digit_none"))
+                    val done_blk = b_cd.new_block(Some("char_to_digit_done"))
+                    val out_opt = b_cd.new_local(None, MirType.i64(), LocalKind.Var)
+                    val eid_ty = MirType(kind: MirTypeKind.I32)
+                    val some_op = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_enum_new"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [eid_ty, eid_ty, MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    val none_op = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_enum_new_none"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [eid_ty, eid_ty, MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    b_cd.terminate_if(mir_operand_copy(is_dec), some_blk, none_blk)
+                    b_cd.switch_to_block(some_blk)
+                    val digit_val = b_cd.emit_binop(MirBinOp.Sub, mir_operand_copy(cp_word), mir_operand_copy(c48), MirType.i64())
+                    val some_box = b_cd.emit_call_value(some_op, [
+                        MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(opt_enum_id), eid_ty)),
+                        MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), eid_ty)),
+                        mir_operand_copy(digit_val)
+                    ], MirType.i64())
+                    b_cd.emit_copy(out_opt, some_box)
+                    b_cd.terminate_goto(done_blk)
+                    b_cd.switch_to_block(none_blk)
+                    val nil_word = b_cd.emit_const_int(3)
+                    val none_box = b_cd.emit_call_value(none_op, [
+                        MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(opt_enum_id), eid_ty)),
+                        MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), eid_ty)),
+                        mir_operand_copy(nil_word)
+                    ], MirType.i64())
+                    b_cd.emit_copy(out_opt, none_box)
+                    b_cd.terminate_goto(done_blk)
+                    b_cd.switch_to_block(done_blk)
+                    self.builder = b_cd
+                    self.mark_runtime_value_local(out_opt.id)
+                    self.option_value_locals[out_opt.id] = true
+                    self.remember_local_hir_type(out_opt.id, HirType(
+                        kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Int(64, true), span: receiver.span)),
+                        span: receiver.span
+                    ), 2, 0)
+                    return out_opt
                 if (method == "char_code_at" and args.len() == 1) or (method == "ord" and args.len() == 0):
                     var char_code_receiver_is_text = declared_text_receiver
                     if not char_code_receiver_is_text:
@@ -8988,7 +9055,11 @@ impl MirLowering:
                                 return self.builtin_extra_fail_closed("unsupported in stage2: array.fold() with a `return` or `?` in the callback and a start value with text or a dictionary; write the loop", Some(args[1].value.span))
                         if self.fold_needs_types_v1(unresolved_receiver_local, fold_init_raw, fold_elem_type):
                             if self.hof_callback_in_place_v1(args[1].value, 2):
-                                return self.lower_array_fold(unresolved_receiver_local, fold_elem_type, fold_init_raw, self.optional_element_callback_v1(unresolved_receiver_local, args[1].value), None)
+                                val fold_fresh_arr = self.fold_start_is_fresh_generic_array_v1(args[0].value, fold_init_raw)
+                                val fold_str_lit = match args[0].value.kind:
+                                    case HirExprKind.StringLit(_, None): true
+                                    case _: false
+                                return self.lower_array_fold(unresolved_receiver_local, fold_elem_type, fold_init_raw, self.optional_element_callback_v1(unresolved_receiver_local, args[1].value), None, fold_fresh_arr, fold_str_lit)
                             if not self.fold_word_call_right_v1(receiver, unresolved_receiver_local, fold_init_raw, fold_elem_type):
                                 return self.hof_return_refused_v1(method, args[1].value)
                         val fold_start = if self.array_receiver_is_u64_v1(unresolved_receiver_local) and self.builtin_numeric_expr_kind(args[0].value) == 2: "u64" else: self.struct_value_syms.get(fold_init_raw.id) ?? ""
@@ -10193,27 +10264,28 @@ impl MirLowering:
         ""
 
     me warn_join_literal_non_text_v1(receiver: HirExpr, elem_expr: HirExpr, elem_local: LocalId, already_warned: bool) -> bool:
-        """W-JOIN-NON-TEXT (decision 39, step b) for a literal receiver
-        `[e0, e1].join(sep)`: warn at most once on the first element whose
-        known type is a number, a bool, a char or an option."""
+        """E-JOIN-NON-TEXT (decision 39, step c) for a literal receiver
+        `[e0, e1].join(sep)`: report a fatal compile error at most once on the
+        first element whose known type is a number, a bool, a char or an option."""
         if already_warned:
             return true
         val kind = self.join_literal_element_non_text_kind_v1(elem_expr, elem_local)
         if kind != "":
-            self.advisory("W-JOIN-NON-TEXT", "join takes text elements only and this list holds {kind} elements: the program stops here. Write `xs.map(\\x: \"\{x\}\").join(sep)`. A later release refuses it", Some(receiver.span))
+            self.error_fatal("E-JOIN-NON-TEXT: join takes text elements only and this list holds {kind} elements; write `xs.map(\\x: \"\{x\}\").join(sep)`", Some(receiver.span))
             return true
         false
 
     me warn_join_non_text_v1(receiver: HirExpr, arr: LocalId):
-        """W-JOIN-NON-TEXT (decision 39, step b): `xs.join(sep)` on a list whose
-        declared element type is a number, a bool, a char or an option. The
-        program stops there (emit_join_array_check_v1); a later release refuses
-        it. Silent when the element type is text or unknown (`list`, a record)."""
+        """E-JOIN-NON-TEXT (decision 39, step c): `xs.join(sep)` on a list whose
+        declared element type is a number, a bool, a char or an option is
+        refused at compile time. Silent when the element type is text or
+        unknown (`list`, a type parameter, or an untyped dynamic receiver),
+        where `emit_join_array_check_v1` enforces the text-only rule at runtime."""
         var kind = ""
         if val elem = self.builtin_array_elem_hir_type(receiver, arr):
             kind = self.join_non_text_hir_kind_v1(elem)
         if kind != "":
-            self.advisory("W-JOIN-NON-TEXT", "join takes text elements only and this list holds {kind} elements: the program stops here. Write `xs.map(\\x: \"\{x\}\").join(sep)`. A later release refuses it", Some(receiver.span))
+            self.error_fatal("E-JOIN-NON-TEXT: join takes text elements only and this list holds {kind} elements; write `xs.map(\\x: \"\{x\}\").join(sep)`", Some(receiver.span))
 
     me lower_array_lit(elements: [HirExpr], element_context: HirType? = None, slot_element: HirType? = None) -> LocalId:
         """Lower array literal. `slot_element` is the element type of the
@@ -10342,6 +10414,8 @@ impl MirLowering:
                 val elem_moves_entry = self.array_literal_elem_moves_v1(elements, elem_index)
                 val elem_is_dup = self.array_literal_elem_is_dup_v1(elements, elem_index)
                 local = self.copy_array_literal_place_element_v1(elem, local, elem_moves_entry, elem_is_dup)
+                if not elem_moves_entry and self.m6_value_ownership_enabled_v1() and self.local_is_runtime_array(local):
+                    local = self.m6_materialize_stored_array_v1(elem, local, None)
                 # The array alone holds the block when it is a snapshot, a moved entry copy, a struct literal or a
                 # plain fresh-struct call result (`array_lit_owned`, read by the fresh-array release).
                 if not (trait_elem_owned or elem_moves_entry or local.id != elem_before_copy.id or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.is_plain_fresh_struct_call_v1(elem, local)):
@@ -10802,6 +10876,11 @@ impl MirLowering:
                 # would hand back a different local id.
                 if value_struct_name == "":
                     value_struct_name = self.struct_value_syms.get(value_local.id) ?? ""
+                if self.m6_value_ownership_enabled_v1():
+                    if self.local_is_runtime_array(value_local):
+                        value_local = self.m6_materialize_stored_array_v1(value_expr, value_local, None)
+                    else:
+                        value_local = self.m6_materialize_stored_record_v1(value_expr, value_local)
                 val boxed_value = self.box_runtime_value(value_local)
                 val set_op = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str("rt_dict_set"),
@@ -12423,10 +12502,165 @@ impl MirLowering:
         val init_class = self.builtin_mir_value_class(self.local_mir_type_of(init) ?? MirType.i64())
         init_class == 1 or init_class == 4
 
-    me lower_fold_step_in_place_v1(callback: HirExpr, acc: LocalId, elem_raw: LocalId):
+    fn fold_expr_is_var_sym_v1(expr: HirExpr, sym_id: i64) -> bool:
+        match expr.kind:
+            case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _): s.id == sym_id
+            case _: false
+
+    fn fold_expr_mentions_sym_v1(expr: HirExpr, sym_id: i64) -> bool:
+        var work: [HirNode] = [HirNode.Expr(expr)]
+        var idx = 0
+        while idx < work.len():
+            val node: HirNode = work[idx]
+            idx = idx + 1
+            match node:
+                case HirNode.Expr(e):
+                    match e.kind:
+                        case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+                            if s.id == sym_id:
+                                return true
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        false
+
+    fn fold_unwrap_single_block_v1(expr: HirExpr) -> HirExpr:
+        var cur = expr
+        var guard = 0
+        while guard < 16:
+            guard = guard + 1
+            match cur.kind:
+                case HirExprKind.Block(blk):
+                    if blk.stmts.len() == 0 and blk.has:
+                        cur = blk.value
+                    else:
+                        return cur
+                case _:
+                    return cur
+        cur
+
+    fn fold_expr_append_lit_elems_v1(expr: HirExpr, acc_sym: i64) -> [HirExpr]?:
+        """Return `elems` when `expr` is `acc + [e1, ..., ek]` with an
+        untyped literal (`elem_ty == None`) and no element mentioning `acc_sym`,
+        else None."""
+        val inner = self.fold_unwrap_single_block_v1(expr)
+        match inner.kind:
+            case HirExprKind.Binary(HirBinOp.Add, left, right):
+                if not self.fold_expr_is_var_sym_v1(left, acc_sym):
+                    return None
+                match right.kind:
+                    case HirExprKind.ArrayLit(elems, elem_ty):
+                        if elem_ty.?:
+                            return None
+                        for el in elems:
+                            if self.fold_expr_mentions_sym_v1(el, acc_sym):
+                                return None
+                        return Some(elems)
+                    case _: None
+            case _: None
+
+    me fold_start_is_fresh_generic_array_v1(start_expr: HirExpr, start_local: LocalId) -> bool:
+        """True when `start_expr` freshly allocated a generic boxed `RtCoreArray`
+        owned solely by this `fold` loop (safe to extend in place or release on
+        concat overwrite)."""
+        val is_fresh_lit = match start_expr.kind:
+            case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _): true
+            case _: false
+        if not is_fresh_lit or not self.local_is_runtime_array(start_local):
+            return false
+        if self.array_receiver_is_u64_v1(start_local) or self.array_local_float_name_v1(start_local, None) != "":
+            return false
+        if val elem_ty = self.runtime_elem_value_type.get(start_local.id):
+            match elem_ty.kind:
+                case MirTypeKind.U8 | MirTypeKind.F64 | MirTypeKind.U64:
+                    return false
+                case _: ()
+        true
+
+    me fold_push_array_lit_in_place_v1(acc: LocalId, elem_param: HirParam, elem_raw: LocalId, elems: [HirExpr]):
+        """Push each element of `[e1, ..., ek]` directly onto uniquely-owned
+        `acc` instead of allocating a singleton array and calling `rt_array_concat`.
+        Preserves `copy_array_literal_place_element_v1` value-struct snapshotting
+        for repeated places (`a + [p, p]`)."""
+        var el_idx = 0
+        while el_idx < elems.len():
+            val el = elems[el_idx]
+            var el_local = self.lower_inline_lambda_with_locals([elem_param], el, [elem_raw])
+            val is_dup = self.array_literal_elem_is_dup_v1(elems, el_idx)
+            el_local = self.copy_array_literal_place_element_v1(el, el_local, false, is_dup)
+            val boxed = self.box_runtime_value(el_local)
+            var b_push = self.builder
+            _ = b_push.emit_call(self.rt_array_push_operand(), [mir_operand_copy(acc), mir_operand_copy(boxed)], MirType(kind: MirTypeKind.I8))
+            self.builder = b_push
+            el_idx = el_idx + 1
+
+    me fold_emit_free_replaced_array_v1(old_acc: LocalId, new_acc: LocalId):
+        """Free `old_acc` when `new_acc` is a distinct array handle."""
+        var b = self.builder
+        val old_word = b.emit_bitcast(mir_operand_copy(old_acc), MirType.i64())
+        val new_word = b.emit_bitcast(mir_operand_copy(new_acc), MirType.i64())
+        val distinct = b.emit_binop(MirBinOp.Ne, mir_operand_copy(old_word), mir_operand_copy(new_word), MirType.bool())
+        val free_block = b.new_block(Some("fold_free_old_acc"))
+        val keep_block = b.new_block(Some("fold_keep_acc"))
+        b.terminate_if(mir_operand_copy(distinct), free_block, keep_block)
+        b.switch_to_block(free_block)
+        val free_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_free"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+        ), call_origin: MirCallOrigin.Runtime)
+        _ = b.emit_call(free_fn, [mir_operand_copy(old_acc)], MirType.unit())
+        b.terminate_goto(keep_block)
+        b.switch_to_block(keep_block)
+        self.builder = b
+
+    me lower_fold_step_in_place_v1(callback: HirExpr, acc: LocalId, elem_raw: LocalId, acc_is_fresh_array: bool = false):
         """`acc = callback(acc, elem)` with the callback lowered here."""
         match callback.kind:
             case HirExprKind.Lambda(params, body, _):
+                var free_replaced_acc = false
+                if acc_is_fresh_array and params.len() == 2 and params[0].symbol.id != params[1].symbol.id:
+                    val acc_sym = params[0].symbol.id
+                    val unwrapped = self.fold_unwrap_single_block_v1(body)
+                    if val lit_elems = self.fold_expr_append_lit_elems_v1(unwrapped, acc_sym):
+                        self.fold_push_array_lit_in_place_v1(acc, params[1], elem_raw, lit_elems)
+                        return
+                    match unwrapped.kind:
+                        case HirExprKind.If(cond, then_blk, Some(else_blk)):
+                            if then_blk.stmts.len() == 0 and then_blk.has and else_blk.stmts.len() == 0 and else_blk.has and not self.fold_expr_mentions_sym_v1(cond, acc_sym):
+                                val then_same = self.fold_expr_is_var_sym_v1(self.fold_unwrap_single_block_v1(then_blk.value), acc_sym)
+                                val else_same = self.fold_expr_is_var_sym_v1(self.fold_unwrap_single_block_v1(else_blk.value), acc_sym)
+                                val then_elems = self.fold_expr_append_lit_elems_v1(then_blk.value, acc_sym)
+                                val else_elems = self.fold_expr_append_lit_elems_v1(else_blk.value, acc_sym)
+                                if (then_same or then_elems.is_some()) and (else_same or else_elems.is_some()):
+                                    val cond_val = self.lower_inline_predicate_with_locals(params, cond, [acc, elem_raw])
+                                    var b_if = self.builder
+                                    val then_b = b_if.new_block(Some("fold_push_then"))
+                                    val else_b = b_if.new_block(Some("fold_push_else"))
+                                    val merge_b = b_if.new_block(Some("fold_push_merge"))
+                                    b_if.terminate_if(mir_operand_copy(cond_val), then_b, else_b)
+                                    b_if.switch_to_block(then_b)
+                                    self.builder = b_if
+                                    if val te = then_elems:
+                                        self.fold_push_array_lit_in_place_v1(acc, params[1], elem_raw, te)
+                                    var b_t = self.builder
+                                    if not b_t.current_block_has_explicit_terminator():
+                                        b_t.terminate_goto(merge_b)
+                                    b_t.switch_to_block(else_b)
+                                    self.builder = b_t
+                                    if val ee = else_elems:
+                                        self.fold_push_array_lit_in_place_v1(acc, params[1], elem_raw, ee)
+                                    var b_e = self.builder
+                                    if not b_e.current_block_has_explicit_terminator():
+                                        b_e.terminate_goto(merge_b)
+                                    b_e.switch_to_block(merge_b)
+                                    self.builder = b_e
+                                    return
+                        case HirExprKind.Binary(HirBinOp.Add, left, right):
+                            if self.fold_expr_is_var_sym_v1(left, acc_sym) and not self.fold_expr_mentions_sym_v1(right, acc_sym):
+                                free_replaced_acc = true
+                        case _: ()
                 var next_acc = self.lower_inline_lambda_with_locals(params, body, [acc, elem_raw])
                 val acc_type = self.local_mir_type_of(acc) ?? MirType.i64()
                 if self.local_is_str(acc):
@@ -12442,6 +12676,8 @@ impl MirLowering:
                         val start_hint = if next_class == 3: "0.0" else: "a value of that type"
                         self.builtin_extra_fail_closed("array.fold(): the callback gives another type than the start value; start with {start_hint} or write the loop", Some(callback.span))
                         return
+                if free_replaced_acc:
+                    self.fold_emit_free_replaced_array_v1(acc, next_acc)
                 var b = self.builder
                 b.emit_copy(acc, next_acc)
                 self.builder = b
@@ -12549,7 +12785,7 @@ impl MirLowering:
                 folded
             case _: start
 
-    me lower_array_fold(arr: LocalId, elem_type: MirType, start: LocalId, callback: HirExpr, lifted: MirOperand?) -> LocalId:
+    me lower_array_fold(arr: LocalId, elem_type: MirType, start: LocalId, callback: HirExpr, lifted: MirOperand?, start_is_fresh_array: bool = false, start_is_str_lit: bool = false) -> LocalId:
         """Lower `arr.fold(init, \\acc, x: expr)` for a runtime `[i64]` array.
 
         Same counted-loop shape as `lower_array_map`/`lower_array_filter`, but
@@ -12570,8 +12806,11 @@ impl MirLowering:
         else:
             acc_type = self.local_mir_type_of(start) ?? loop_ty
             if self.local_is_str(start):
-                # A literal start is raw, a joined text is tagged: keep one form.
-                init = self.ensure_tagged_str(start)
+                # A plain string literal lowers to rt_string_new_literal
+                # (already tagged); keeping its Const(Str) directly lets
+                # text_accum_release_v1 free replaced accumulator prefixes.
+                if not start_is_str_lit:
+                    init = self.ensure_tagged_str(start)
                 acc_type = self.bootstrap_text_type()
 
         var b_len = self.builder
@@ -12625,7 +12864,7 @@ impl MirLowering:
             b_call.emit_copy(acc, new_acc)
             self.builder = b_call
         else:
-            self.lower_fold_step_in_place_v1(callback, acc, self.hof_inline_element_v1(arr, counter, elem_type))
+            self.lower_fold_step_in_place_v1(callback, acc, self.hof_inline_element_v1(arr, counter, elem_type), start_is_fresh_array)
 
         var b_body_end = self.builder
         if not b_body_end.current_block_has_explicit_terminator():
@@ -12650,6 +12889,8 @@ impl MirLowering:
             elif self.local_is_bool(init):
                 folded = b_exit.emit_binop(MirBinOp.Ne, mir_operand_copy(acc), mir_operand_copy(zero), MirType.bool())
         self.builder = b_exit
+        if lifted.is_none() and start_is_fresh_array:
+            self.fresh_fold_array_locals[folded.id] = true
         folded
 
     me array_declares_any_elements_v1(receiver: HirExpr, arr: LocalId) -> bool:
@@ -12967,6 +13208,11 @@ impl MirLowering:
                     self.remember_local_hir_type(decoded_scalar.id, erased_scalar, 0, 0)
                     hir_elements_have_decoded_erased = true
                     local = decoded_scalar
+            if self.m6_value_ownership_enabled_v1():
+                if self.local_is_runtime_array(local):
+                    local = self.m6_materialize_stored_array_v1(elem, local, None)
+                else:
+                    local = self.m6_materialize_stored_record_v1(elem, local)
             operands = operands.push(self.aggregate_literal_operand(elem, local, local))
             if hir_elements_complete:
                 if val elem_hir = self.find_local_hir_type(local.id):

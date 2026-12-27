@@ -1348,16 +1348,28 @@ pub(crate) fn compile_struct_init<M: Module>(
     vtable_data_id: Option<cranelift_module::DataId>,
     struct_name: Option<&str>,
 ) {
-    let ptr = if let (false, Some(name), true) = (
-        ctx.baremetal,
-        struct_name,
-        ctx.runtime_funcs.contains_key("rt_struct_alloc_typed"),
-    ) {
-        let alloc_size = struct_size.max(8) as i64;
-        let size_val = builder.ins().iconst(types::I64, alloc_size);
+    let is_val_struct = struct_name
+        .is_some_and(|name| crate::codegen::shared::is_value_struct_name(ctx.type_value_kinds, name));
+    let emit_typed = !ctx.baremetal
+        && ctx.runtime_funcs.contains_key("rt_struct_alloc_typed")
+        && (is_val_struct
+            || (struct_name.is_some() && (ctx.jit_runtime_errors || ctx.module_tests_struct_types)));
+    let ptr = if emit_typed {
+        let alloc_size = struct_size.max(8) as u64;
+        let packed_size = if is_val_struct {
+            crate::codegen::shared::pack_value_struct_alloc_size(
+                alloc_size,
+                vtable_data_id.is_some(),
+                field_types,
+                Some(ctx.type_registry),
+            )
+        } else {
+            alloc_size as i64
+        };
+        let size_val = builder.ins().iconst(types::I64, packed_size);
         let type_id_val = builder
             .ins()
-            .iconst(types::I64, crate::codegen::shared::struct_runtime_type_id(name));
+            .iconst(types::I64, crate::codegen::shared::struct_alloc_flags(struct_name, is_val_struct));
         call_runtime_2(ctx, builder, "rt_struct_alloc_typed", size_val, type_id_val)
     } else {
         let size_val = builder.ins().iconst(types::I64, struct_size as i64);
@@ -1475,14 +1487,22 @@ fn emit_aggregate_block_copy<M: Module>(
     let alloc_bytes = i64::from(words) * 8;
 
     let size_val = builder.ins().iconst(types::I64, alloc_bytes);
-    let new_ptr = if let (false, Some(name), true) = (
-        ctx.baremetal,
-        type_name,
-        ctx.runtime_funcs.contains_key("rt_struct_alloc_typed"),
-    ) {
-        let type_id_val = builder
-            .ins()
-            .iconst(types::I64, crate::codegen::shared::struct_runtime_type_id(name));
+    let new_ptr = if !ctx.baremetal && ctx.runtime_funcs.contains_key("rt_struct_alloc_typed") {
+        let type_id_val = if let Some(name) = type_name {
+            builder
+                .ins()
+                .iconst(types::I64, crate::codegen::shared::struct_alloc_flags(Some(name), true))
+        } else if ctx.runtime_funcs.contains_key("rt_struct_type_id") {
+            let src_nominal = call_runtime_1(ctx, builder, "rt_struct_type_id", src_tagged);
+            let hdr = builder
+                .ins()
+                .iconst(types::I64, crate::codegen::shared::RT_BASIC_STRUCT_HEADER as i64);
+            builder.ins().bor(src_nominal, hdr)
+        } else {
+            builder
+                .ins()
+                .iconst(types::I64, crate::codegen::shared::RT_BASIC_STRUCT_HEADER as i64)
+        };
         call_runtime_2(ctx, builder, "rt_struct_alloc_typed", size_val, type_id_val)
     } else {
         call_runtime_1(ctx, builder, "rt_alloc", size_val)

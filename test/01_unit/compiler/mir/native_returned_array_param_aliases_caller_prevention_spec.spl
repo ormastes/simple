@@ -1,0 +1,110 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+Prevention spec for `native_returned_array_param_aliases_caller_2026-12-23`.
+
+Verifies:
+1. Fresh push-built returns (`var out: [u8] = []; out.push(...); out`) and
+   forwarded call returns (`through(x): same(x)`) emit zero redundant return
+   copies (`rt_array_copy == 0` in `build_fresh` and `through`).
+2. Explicit `mut` array parameters (`fn pass_mut(mut x: [u8]) -> [u8]: x`) do
+   not copy.
+3. Callers overwriting or dropping `same(x)` emit paired `rt_array_free` drops
+   on overwrite AND scope exit, executing 2,000 rounds with zero UAF/double-free.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+val RETURN_COPY_AND_DROP_SOURCE = """
+fn same_bytes(x: [u8]) -> [u8]:
+    x
+
+fn through_bytes(x: [u8]) -> [u8]:
+    same_bytes(x)
+
+fn build_fresh(n: i64) -> [u8]:
+    var out: [u8] = []
+    out.push((n % 251).to_u8())
+    out
+
+fn pass_mut_bytes(mut x: [u8]) -> [u8]:
+    x[0] = 77u8
+    x
+
+fn caller_overwrite_and_drop(seed: [u8]) -> i64:
+    var cur: [u8] = [1u8, 2u8]
+    cur = same_bytes(seed)
+    cur.len()
+
+fn main() -> i64:
+    val base: [u8] = [5u8, 6u8, 7u8]
+    var acc = 0
+    var i = 0
+    while i < 500:
+        acc = acc + caller_overwrite_and_drop(base) + same_bytes(base).len() + through_bytes(base).len() + build_fresh(i).len()
+        i = i + 1
+    var m: [u8] = [1u8, 2u8]
+    val r = pass_mut_bytes(m)
+    print "{base[0] as i64} {m[0] as i64} {r[0] as i64} {acc}"
+    0
+"""
+
+fn lower_ret_mir() -> MirModule:
+    val ast = parse_full_frontend(RETURN_COPY_AND_DROP_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: RETURN_COPY_AND_DROP_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var ml = MirLowering.new(hir.symbols)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn fn_rt_calls(mir: MirModule, fn_name: text, rt_name: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var c = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, cop, _):
+                            match cop.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(s), _):
+                                    if s == rt_name: c = c + 1
+                                case _: ()
+                        case _: ()
+            return c
+    -1
+
+describe "returned array parameter callee-copy elision and paired caller drop prevention":
+    it "copies only in same_bytes, elides redundant copies in build_fresh / through_bytes / pass_mut_bytes, and emits 2 drops in caller_overwrite_and_drop":
+        val mir = lower_ret_mir()
+        expect(fn_rt_calls(mir, "same_bytes", "rt_array_copy")).to_equal(1)
+        expect(fn_rt_calls(mir, "through_bytes", "rt_array_copy")).to_equal(0)
+        expect(fn_rt_calls(mir, "build_fresh", "rt_array_copy")).to_equal(0)
+        expect(fn_rt_calls(mir, "pass_mut_bytes", "rt_array_copy")).to_equal(0)
+        expect(fn_rt_calls(mir, "caller_overwrite_and_drop", "rt_array_free")).to_equal(2)
+
+    if host_os() == "linux":
+        it "executes 500 overwrite+drop rounds and mut-param pass-through cleanly":
+            val out = native_program_output(RETURN_COPY_AND_DROP_SOURCE, "m6_ret_array_param_prev")
+            expect(out).to_equal("5 77 77 5000\n")

@@ -1,6 +1,6 @@
 # A bound [u8] is unpacked on freestanding and wasm targets
 
-**Status:** BLOCKED (P1); repaired for the x86_64 kernel target (`typed_u8_array_copy_lowering_spec.spl` 6/6 PASS), blocked on packed-byte copy support in remaining freestanding/wasm runtimes (`arm64`/`riscv64`/`arm32`/`riscv32`/`x86`/`wasm`) and `x86_64-unknown-simpleos` user runtime verification
+**Status:** FIXED (2026-12-27, P1) — packed-byte-preserving `rt_array_clone` and growable `rt_byte_array_new_len` implemented across freestanding (`x86_64`, `arm64`/`aarch64`, `riscv64`, `arm32`, `riscv32`, `x86_32`) and WebAssembly (`wasm32`, `wasm64`) runtimes and enabled in `freestanding_byte_copy_fn_v1` (`typed_u8_array_copy_lowering_spec.spl` 7/7 PASS, `freestanding_wasm_u8_packed_clone_regression_spec.spl` 4/4 PASS)
 **Date:** 2026-12-25
 
 `packed_f64_lane_target_v1` is false for `baremetal`, `simpleos`, `none` and `wasm*`. There `val s = x[a..b]`, or any other

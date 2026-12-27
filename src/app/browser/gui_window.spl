@@ -1,3 +1,5 @@
+# reason: Native GuiRenderer/winit IME cursor-area and pixel-surface event translation use bare i64/bool ABI scalars
+#![allow(primitive_api)]
 # Simple Browser — real GUI window launch.
 #
 # Renders the page through the same real engine used by render_adapter.spl's
@@ -14,10 +16,11 @@
 # container providing one), same as app.ui.browser.
 
 use nogc_sync_mut.ui.gui_renderer.{
-    GuiRenderer, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_RESIZED,
+    GuiRenderer, GuiWindowEvent, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_RESIZED,
     GUI_EVT_MOVED, GUI_EVT_FOCUSED, GUI_EVT_UNFOCUSED, GUI_EVT_SCALE_CHANGED,
-    GUI_EVT_KEYBOARD, GUI_EVT_TEXT_INPUT,
-    GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_WHEEL
+    GUI_EVT_KEYBOARD, GUI_EVT_TEXT_INPUT, GUI_EVT_IME_PREEDIT,
+    GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_WHEEL,
+    GUI_EVT_INPUT_OVERFLOW, GUI_IME_PURPOSE_NORMAL, gui_ime_preedit_cp_range
 }
 use nogc_sync_mut.io.time_ops.{sleep_ms}
 use app.browser.browser_types.{
@@ -269,9 +272,45 @@ pub fn browser_window_try_edge_resize(
             return BrowserFlag.On
     BrowserFlag.Off
 
+pub fn browser_window_clipboard_get_text(g: GuiRenderer) -> text:
+    """Read UTF-8 text from the OS clipboard via GuiRenderer."""
+    var renderer = g
+    renderer.clipboard_get_text()
+
+pub fn browser_window_clipboard_set_text(g: GuiRenderer, content: text) -> bool:
+    """Write UTF-8 text to the OS clipboard via GuiRenderer."""
+    var renderer = g
+    renderer.clipboard_set_text(content)
+
+pub fn browser_window_set_ime_allowed(g: GuiRenderer, allowed: bool) -> bool:
+    """Enable or disable OS IME composition on the live browser window."""
+    var renderer = g
+    renderer.set_ime_allowed(allowed)
+
+pub fn browser_window_set_ime_purpose_normal(g: GuiRenderer) -> bool:
+    """Set OS IME input purpose to GUI_IME_PURPOSE_NORMAL on the live browser window."""
+    var renderer = g
+    renderer.set_ime_purpose(GUI_IME_PURPOSE_NORMAL)
+
+# reason: physical pixel IME cursor anchor rect matching GuiRenderer.set_ime_cursor_area API
+# @allow(primitive_api)
+pub fn browser_window_set_ime_cursor_area(g: GuiRenderer, x: i64, y: i64, w: i64, h: i64) -> bool:
+    """Position the OS IME candidate popup anchor in physical window pixels."""
+    var renderer = g
+    renderer.set_ime_cursor_area(x, y, w, h)
+
 pub fn browser_window_poll_event(g: GuiRenderer) -> BrowserWindowEvent:
     """Poll one raw OS window event from GuiRenderer.poll_event() as a nominal BrowserWindowEvent."""
     val ev = g.poll_event()
+    _gui_event_to_browser_event(g, ev, 0, 0, false)
+
+# reason: headless translation helper for testing GuiWindowEvent -> BrowserWindowEvent mapping
+# @allow(primitive_api)
+pub fn browser_translate_gui_event(g: GuiRenderer, ev: GuiWindowEvent, surf_w: i64, surf_h: i64, scale_ptrs: bool) -> BrowserWindowEvent:
+    """Translate a GuiWindowEvent into a nominal BrowserWindowEvent."""
+    _gui_event_to_browser_event(g, ev, surf_w, surf_h, scale_ptrs)
+
+fn _gui_event_to_browser_event(g: GuiRenderer, ev: GuiWindowEvent, surf_w: i64, surf_h: i64, scale_ptrs: bool) -> BrowserWindowEvent:
     if ev.kind == GUI_EVT_NONE:
         return BrowserWindowEvent.none()
     if ev.kind == GUI_EVT_CLOSE:
@@ -342,6 +381,8 @@ pub fn browser_window_poll_event(g: GuiRenderer) -> BrowserWindowEvent:
         var out = BrowserWindowEvent.none()
         out.kind = BrowserWindowEventKind.Unfocused
         return out
+    if ev.kind == GUI_EVT_INPUT_OVERFLOW:
+        return BrowserWindowEvent.input_overflow()
     if ev.kind == GUI_EVT_KEYBOARD:
         val kind = if ev.pressed: BrowserWindowEventKind.KeyDown else: BrowserWindowEventKind.KeyUp
         return BrowserWindowEvent(
@@ -373,12 +414,26 @@ pub fn browser_window_poll_event(g: GuiRenderer) -> BrowserWindowEvent:
             text_ch: ev.text_ch,
             modifiers: _mods_from_raw(ev.mods)
         )
+    if ev.kind == GUI_EVT_IME_PREEDIT:
+        val pre_rng = gui_ime_preedit_cp_range(ev.text_ch, ev.ime_cursor_start, ev.ime_cursor_end)
+        return BrowserWindowEvent.ime_preedit(
+            ev.text_ch,
+            BrowserCoord(value: pre_rng.0.to_i32()),
+            BrowserCoord(value: pre_rng.1.to_i32())
+        )
     if ev.kind == GUI_EVT_MOUSE_BUTTON:
         val kind = if ev.pressed: BrowserWindowEventKind.MouseDown else: BrowserWindowEventKind.MouseUp
+        var px_i32 = _coord_f64_to_i32(ev.x)
+        var py_i32 = _coord_f64_to_i32(ev.y)
+        if scale_ptrs and surf_w > 0 and surf_h > 0:
+            val scaled = g.scale_pointer_to_surface(ev.x, ev.y, surf_w, surf_h)
+            if scaled.len() >= 2:
+                px_i32 = scaled[0].to_i32()
+                py_i32 = scaled[1].to_i32()
         return BrowserWindowEvent(
             kind: kind,
-            x: BrowserCoord(value: _coord_f64_to_i32(ev.x)),
-            y: BrowserCoord(value: _coord_f64_to_i32(ev.y)),
+            x: BrowserCoord(value: px_i32),
+            y: BrowserCoord(value: py_i32),
             width: BrowserPixelSize(value: 0),
             height: BrowserPixelSize(value: 0),
             wheel_x: BrowserWheelDelta(value: 0),
@@ -387,13 +442,20 @@ pub fn browser_window_poll_event(g: GuiRenderer) -> BrowserWindowEvent:
             keycode: BrowserKeyCode(value: 0),
             scancode: BrowserScanCode(value: 0),
             text_ch: "",
-            modifiers: BrowserModifiers.none()
+            modifiers: _mods_from_raw(ev.mods)
         )
     if ev.kind == GUI_EVT_MOUSE_MOVED:
+        var px_i32 = _coord_f64_to_i32(ev.x)
+        var py_i32 = _coord_f64_to_i32(ev.y)
+        if scale_ptrs and surf_w > 0 and surf_h > 0:
+            val scaled = g.scale_pointer_to_surface(ev.x, ev.y, surf_w, surf_h)
+            if scaled.len() >= 2:
+                px_i32 = scaled[0].to_i32()
+                py_i32 = scaled[1].to_i32()
         return BrowserWindowEvent(
             kind: BrowserWindowEventKind.MouseMove,
-            x: BrowserCoord(value: _coord_f64_to_i32(ev.x)),
-            y: BrowserCoord(value: _coord_f64_to_i32(ev.y)),
+            x: BrowserCoord(value: px_i32),
+            y: BrowserCoord(value: py_i32),
             width: BrowserPixelSize(value: 0),
             height: BrowserPixelSize(value: 0),
             wheel_x: BrowserWheelDelta(value: 0),
@@ -402,7 +464,7 @@ pub fn browser_window_poll_event(g: GuiRenderer) -> BrowserWindowEvent:
             keycode: BrowserKeyCode(value: 0),
             scancode: BrowserScanCode(value: 0),
             text_ch: "",
-            modifiers: BrowserModifiers.none()
+            modifiers: _mods_from_raw(ev.mods)
         )
     if ev.kind == GUI_EVT_MOUSE_WHEEL:
         val wy = 0 - _wheel_step(ev.y)

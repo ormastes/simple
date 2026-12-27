@@ -664,6 +664,7 @@ int64_t  __simple_rt_string_char_code_at(int64_t string, int64_t index);
 int64_t  rt_string_byte_at(int64_t string, int64_t index);
 int64_t  __simple_rt_string_byte_at(int64_t string, int64_t index);
 int64_t  rt_string_char_at(int64_t string, int64_t index);
+int64_t  rt_string_index_char(int64_t string, int64_t index);
 int64_t  rt_string_concat(int64_t left, int64_t right);
 
 /* Optional hosted OpenSSL provider; absent from the core runtime link set. */
@@ -814,8 +815,10 @@ int64_t  rt_rsa_pss_sha512_verify(int64_t pubkey, int64_t message, int64_t signa
 int64_t  rt_rsa_pss_sha512_verify_checked(int64_t pubkey, int64_t message, int64_t signature);
 int64_t  rt_rsa_sha256_verify(int64_t pubkey, int64_t message, int64_t signature);
 int64_t  rt_rsa_sha256_verify_checked(int64_t pubkey, int64_t message, int64_t signature);
+int64_t  rt_rsa_sha256_sign_checked(int64_t pkcs8, int64_t message);
 int64_t  rt_rsa_sha512_verify(int64_t pubkey, int64_t message, int64_t signature);
 int64_t  rt_rsa_sha512_verify_checked(int64_t pubkey, int64_t message, int64_t signature);
+int64_t  rt_rsa_sha512_sign_checked(int64_t pkcs8, int64_t message);
 int64_t  rt_array_len(SplArray* array);
 int64_t  rt_array_len_safe(int64_t value);
 int64_t  rt_array_get(SplArray* array, int64_t idx);

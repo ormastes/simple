@@ -139,6 +139,19 @@ fn _rv32_decimal(value: i64) -> i64:
     ptr | 1
 
 @cfg(riscv32)
+fn _rv32_packed_byte_addr(array: i64, index: i64) -> i64:
+    """Byte address for byte-packed `array[index]` (`hdr.size == 25`), else 0."""
+    val obj: i64 = _rv32_heap_obj(array, 2)
+    if obj == 0:
+        return 0
+    if _rv32_ld32(obj + 4) != 25:
+        return 0
+    val idx: i64 = rv32_rt_normalize_index(index, _rv32_ld32(obj + 8))
+    if idx < 0:
+        return 0
+    _rv32_ld32(obj + 16) + idx
+
+@cfg(riscv32)
 fn _rv32_array_slot(array: i64, index: i64) -> i64:
     """Element address for `array[index]`, or 0 when not an array / out of bounds."""
     val obj: i64 = _rv32_heap_obj(array, 2)
@@ -152,6 +165,13 @@ fn _rv32_array_slot(array: i64, index: i64) -> i64:
 @cfg(riscv32)
 fn _rv32_array_set(array: i64, index: i64, value: i64) -> i64:
     """1 when stored, 0 when not an array / out of bounds."""
+    val byte_addr: i64 = _rv32_packed_byte_addr(array, index)
+    if byte_addr != 0:
+        var raw_b: i64 = value
+        if (value & 7) == 0:
+            raw_b = value >> 3
+        _rv32_st8(byte_addr, raw_b & 255)
+        return 1
     val slot: i64 = _rv32_array_slot(array, index)
     if slot == 0:
         return 0
@@ -272,6 +292,9 @@ fn rt_string_concat(left: i64, right: i64) -> i64:
 @when(riscv32):
 @no_mangle
 fn rt_array_get(array: i64, index: i64) -> i64:
+    val byte_addr: i64 = _rv32_packed_byte_addr(array, index)
+    if byte_addr != 0:
+        return _rv32_ld8(byte_addr) << 3
     val slot: i64 = _rv32_array_slot(array, index)
     if slot == 0:
         return 3
@@ -318,6 +341,9 @@ fn rt_value_u64(bits: i64) -> i64:
 @no_mangle
 fn rt_bytes_u8_at(array: u32, index: i64) -> i64:
     # Compiled code reads a [u8] with this. Outside the array the answer is 0.
+    val byte_addr: i64 = _rv32_packed_byte_addr(array as i64, index)
+    if byte_addr != 0:
+        return _rv32_ld8(byte_addr)
     _rv32_words_at(array as i64, index) & 255
 @end
 

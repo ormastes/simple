@@ -133,11 +133,11 @@ examples are compiled mode. None of this is enforced in default builds yet
 
 **One function per name.** A module has one top-level function per name,
 whatever the parameters: there are no overloads. Use a default parameter, a
-second name or a generic instead. The self-hosted compiler warns about a second
-one and names both places (`file:line`), because a native build would run one
-of them for every call; with `SIMPLE_DUPLICATE_FUNCTION_CHECK=error` it refuses
-the module. The seed still picks one by the argument types. `@when` / `@cfg`
-variants, a forward declaration and an `extern fn` beside a definition are fine.
+second name or a generic instead. Both the self-hosted compiler and the seed
+refuse a second top-level function of the same name by default and name both
+places (`file:line` / line numbers); `SIMPLE_DUPLICATE_FUNCTION_CHECK=warning`
+warns instead and `off` suppresses the check. `@when` / `@cfg` variants, a
+forward declaration and an `extern fn` beside a definition are fine.
 
 **One name from two star imports.** When `use a.*` and `use b.*` both define a
 name, the file may import both, but has to say which one it means as soon as it

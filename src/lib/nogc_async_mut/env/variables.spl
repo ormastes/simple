@@ -1,27 +1,16 @@
+#![allow(primitive_api)] # pre-existing std.env variable surface consolidated into single async owner (ADR-007)
 # Environment Variable Operations
 #
 # Core operations for getting, setting, and managing environment variables.
 
-use std.env.types.{rt_env_get, rt_env_set, rt_env_remove}
-use std.sffi.system_env_core.{env_vars_nilable}
+use std.sffi.system_env_core.{env_get_nilable, env_vars_nilable}
+export use std.sffi.system_env_core.{env_get, env_get_i64}
+export use std.nogc_sync_mut.io_runtime.{env_get_or, env_set}
+export use std.nogc_async_mut.io.env_ops.{env_unset}
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _async_env_get_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
 fn _async_env_get_raw(key: text) -> text?:
-    unsafe(capabilities: [ffi]):
-        rt_env_get(key)
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _async_env_set_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-@always_inline
-fn _async_env_set_raw(key: text, value: text) -> bool:
-    unsafe(capabilities: [ffi]):
-        rt_env_set(key, value)
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _async_env_remove_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-@always_inline
-fn _async_env_remove_raw(key: text) -> bool:
-    unsafe(capabilities: [ffi]):
-        rt_env_remove(key)
+    env_get_nilable(key)
 
 @always_inline
 fn _async_env_vars_raw() -> [(text, text)]?:
@@ -31,44 +20,7 @@ fn _async_env_vars_raw() -> [(text, text)]?:
 # Core Environment Variable Operations
 # ============================================================================
 
-pub fn env_get(key: text) -> text:
-    """Get environment variable value. Returns empty string if not set.
-
-    Example:
-        env_get("HOME")  # "/home/user"
-        env_get("NONEXISTENT")  # ""
-    """
-    _async_env_get_raw(key) ?? ""
-
-fn env_get_or(key: text, default: text) -> text:
-    """Get environment variable or return default if not set.
-
-    Example:
-        env_get_or("EDITOR", "vim")  # "vim" if EDITOR not set
-    """
-    val value = env_get(key)
-    if value == "":
-        default
-    else:
-        value
-
-fn env_set(key: text, value: text) -> bool:
-    """Set environment variable.
-
-    Example:
-        env_set("MY_VAR", "hello")  # true
-    """
-    _async_env_set_raw(key, value)
-
-fn env_unset(key: text) -> bool:
-    """Remove environment variable.
-
-    Example:
-        env_unset("MY_VAR")  # true
-    """
-    _async_env_remove_raw(key)
-
-fn env_has(key: text) -> bool:
+pub fn env_has(key: text) -> bool:
     """Check if environment variable exists.
 
     Example:
@@ -82,7 +34,7 @@ fn env_has(key: text) -> bool:
         (value ?? "") != ""
 
 @unsafe(reason: "legacy environment-list API collapses snapshot allocation failure to an empty list", capabilities: [ffi])
-fn env_list() -> [(text, text)]:
+pub fn env_list() -> [(text, text)]:
     """Get all environment variables as list of (name, value) tuples.
 
     Example:
@@ -97,14 +49,14 @@ pub fn env_list_checked() -> Result<[(text, text)], text>:
         case Some(values): Ok(values)
         case None: Err("rt_env_vars failed to allocate an environment snapshot")
 
-fn env_clear() -> ():
+pub fn env_clear() -> ():
     """Clear all environment variables (dangerous, use with caution)."""
     val vars = env_list()
     for pair in vars:
         val (name, value) = pair
         env_unset(name)
 
-fn env_keys() -> [text]:
+pub fn env_keys() -> [text]:
     """Get list of all environment variable names.
 
     Example:
@@ -117,7 +69,7 @@ fn env_keys() -> [text]:
         keys.push(name)
     keys
 
-fn env_values() -> [text]:
+pub fn env_values() -> [text]:
     """Get list of all environment variable values.
 
     Example:
@@ -130,7 +82,7 @@ fn env_values() -> [text]:
         values.push(value)
     values
 
-fn env_size() -> i64:
+pub fn env_size() -> i64:
     """Get number of environment variables.
 
     Example:
@@ -139,7 +91,7 @@ fn env_size() -> i64:
     val vars = env_list()
     vars.len()
 
-fn env_snapshot() -> [(text, text)]:
+pub fn env_snapshot() -> [(text, text)]:
     """Take snapshot of current environment.
 
     Example:
@@ -147,7 +99,7 @@ fn env_snapshot() -> [(text, text)]:
     """
     env_list()
 
-fn env_restore(snapshot: [(text, text)]) -> ():
+pub fn env_restore(snapshot: [(text, text)]) -> ():
     """Restore environment from snapshot.
 
     Example:
@@ -159,9 +111,9 @@ fn env_restore(snapshot: [(text, text)]) -> ():
     # Restore snapshot
     for pair in snapshot:
         val (name, value) = pair
-        env_set(key: name, value: value)
+        env_set(name, value)
 
-fn env_diff(before: [(text, text)], after: [(text, text)]) -> [(text, text, text)]:
+pub fn env_diff(before: [(text, text)], after: [(text, text)]) -> [(text, text, text)]:
     """Compare two environment snapshots.
 
     Returns list of (name, before_value, after_value) tuples for changes.
@@ -208,7 +160,7 @@ fn env_diff(before: [(text, text)], after: [(text, text)]) -> [(text, text, text
 
     changes
 
-fn env_has_prefix(prefix: text) -> bool:
+pub fn env_has_prefix(prefix: text) -> bool:
     """Check if any environment variable starts with prefix.
 
     Example:
@@ -223,7 +175,7 @@ fn env_has_prefix(prefix: text) -> bool:
 
     false
 
-fn env_count_prefix(prefix: text) -> i64:
+pub fn env_count_prefix(prefix: text) -> i64:
     """Count environment variables with prefix.
 
     Example:
@@ -239,7 +191,7 @@ fn env_count_prefix(prefix: text) -> i64:
 
     count
 
-fn env_find(pattern: text) -> [(text, text)]:
+pub fn env_find(pattern: text) -> [(text, text)]:
     """Find environment variables matching pattern (simple contains).
 
     Example:
@@ -255,7 +207,7 @@ fn env_find(pattern: text) -> [(text, text)]:
 
     results
 
-fn env_sort_by_name(vars: [(text, text)]) -> [(text, text)]:
+pub fn env_sort_by_name(vars: [(text, text)]) -> [(text, text)]:
     """Sort environment variables by name.
 
     Example:
@@ -283,7 +235,7 @@ fn env_sort_by_name(vars: [(text, text)]) -> [(text, text)]:
 
     result
 
-fn merge_env(base: [(text, text)], overrides: [(text, text)]) -> [(text, text)]:
+pub fn merge_env(base: [(text, text)], overrides: [(text, text)]) -> [(text, text)]:
     """Merge two environment variable lists, with overrides taking precedence.
 
     Example:
@@ -311,7 +263,7 @@ fn merge_env(base: [(text, text)], overrides: [(text, text)]) -> [(text, text)]:
 
     result
 
-fn filter_env(vars: [(text, text)], prefix: text) -> [(text, text)]:
+pub fn filter_env(vars: [(text, text)], prefix: text) -> [(text, text)]:
     """Filter environment variables by prefix.
 
     Example:
@@ -326,7 +278,7 @@ fn filter_env(vars: [(text, text)], prefix: text) -> [(text, text)]:
 
     result
 
-fn exclude_env(vars: [(text, text)], keys: [text]) -> [(text, text)]:
+pub fn exclude_env(vars: [(text, text)], keys: [text]) -> [(text, text)]:
     """Exclude specific environment variables.
 
     Example:
@@ -346,7 +298,7 @@ fn exclude_env(vars: [(text, text)], keys: [text]) -> [(text, text)]:
 
     result
 
-fn include_env(vars: [(text, text)], keys: [text]) -> [(text, text)]:
+pub fn include_env(vars: [(text, text)], keys: [text]) -> [(text, text)]:
     """Include only specific environment variables.
 
     Example:
@@ -363,7 +315,7 @@ fn include_env(vars: [(text, text)], keys: [text]) -> [(text, text)]:
 
     result
 
-fn expand_var(text: text) -> text:
+pub fn expand_var(text: text) -> text:
     """Expand environment variables in text.
 
     Supports:
@@ -413,38 +365,34 @@ fn expand_var(text: text) -> text:
 
     result
 
-fn expand_var_expr(expr: text) -> text:
+pub fn expand_var_expr(expr: text) -> text:
     """Expand variable expression like VAR, VAR:-default, VAR:=default.
 
     Internal helper for expand_var.
     """
     # Check for :- (use default)
-    val sep_idx = expr.find(":-")
-    if sep_idx >= 0:
-        val var_name = expr.substring(0, sep_idx)
-        val default_val = expr.substring(sep_idx + 2)
-        return env_get_or(key: var_name, default: default_val)
-    else:
-        pass_do_nothing("no default separator")
+    val default_sep = expr.find(":-")
+    if default_sep >= 0:
+        val var_name = expr.substring(0, default_sep)
+        val default_val = expr.substring(default_sep + 2)
+        return env_get_or(var_name, default_val)
 
     # Check for := (set default)
-    val sep_idx = expr.find(":=")
-    if sep_idx >= 0:
-        val var_name = expr.substring(0, sep_idx)
-        val default_val = expr.substring(sep_idx + 2)
+    val set_sep = expr.find(":=")
+    if set_sep >= 0:
+        val var_name = expr.substring(0, set_sep)
+        val default_val = expr.substring(set_sep + 2)
 
         if not env_has(var_name):
-            env_set(key: var_name, value: default_val)
+            env_set(var_name, default_val)
             return default_val
         else:
             return env_get(var_name)
-    else:
-        pass_do_nothing("no set-default separator")
 
     # Simple variable
     env_get(expr)
 
-fn substitute_vars(text: text, vars: [(text, text)]) -> text:
+pub fn substitute_vars(text: text, vars: [(text, text)]) -> text:
     """Substitute variables in text from given list.
 
     Example:

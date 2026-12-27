@@ -1,0 +1,197 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/array_move/text_accum_release_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+Reproducer spec for `native_dropped_array_never_freed_rc78_2026-12-23`.
+
+Verifies that compiled native LLVM code deterministically drops and reclaims
+non-escaping heap arrays (push-built bytes, slices, nested `[[u8]]`, text
+splits, byte concats), text accumulators and `.lower().trim().slice()` chains,
+`Dict` locals, non-escaping `class` object literals with owned fields,
+beta-inlined and heap closures, and `Option<[u8]>` boxes with flat RSS and
+zero double-free / use-after-free under `M_PERTURB=165`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, file_read, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val CLI_ARGS_SHIM_MODULE = """
+extern fn native_program_case() -> i64
+
+pub fn cli_get_args() -> [text]:
+    val c = native_program_case()
+    if c == 1:
+        return ["rc78", "drop"]
+    if c == 2:
+        return ["rc78", "bind"]
+    if c == 3:
+        return ["rc78", "argument"]
+    if c == 4:
+        return ["rc78", "direct"]
+    if c == 5:
+        return ["rc78", "fnarray", "field"]
+    if c == 6:
+        return ["rc78", "fnarray", "store"]
+    ["rc78", "none"]
+"""
+
+fn parse_time_max_rss_kb(stderr_text: text) -> i64:
+    val marker = "Maximum resident set size (kbytes):"
+    if not stderr_text.contains(marker):
+        return -1
+    val tail = stderr_text.split(marker)[1].split("\n")[0].trim()
+    tail.to_int() ?? -1
+
+val RECLAIM_ALL_KINDS_PROGRAM = """
+extern fn rt_file_read_text(path: text) -> text?
+
+fn rss_kb() -> i64:
+    val s = rt_file_read_text("/proc/self/status") ?? ""
+    if not s.contains("VmRSS:"):
+        return 0
+    val part = s.split("VmRSS:")[1].split("kB")[0].trim()
+    part.to_int() ?? 0
+
+fn pushed(n: i64, seed: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(((seed + i) % 251).to_u8())
+        i = i + 1
+    out
+
+class Sess:
+    id: i64
+    line: [u8]
+    items: [[u8]]
+    name: text
+    tags: Dict<text, [u8]>
+    ring: [u8]
+    hook: fn(i64) -> i64
+
+class Counter:
+    name: text
+    items: [i64]
+    fn count(i: i64) -> i64:
+        self.name.len() + i
+
+fn churn_once(n: i64) -> i64:
+    val a1 = pushed(32768, n).len()
+    val b = pushed(16384, n)
+    val part = b[0:16384]
+    val a2 = part.len()
+
+    var s = ""
+    var ti = 0
+    while ti < 80:
+        s = s + "event {n} chunk {ti} padding-padding;"
+        ti = ti + 1
+    val a3 = s.len() + "Some Words".lower().trim().slice(1, 5).len() + "a longer b c".split(" ")[1].len()
+
+    var bytes_acc: [u8] = "ab".bytes()
+    bytes_acc = bytes_acc + "cd".bytes()
+    val a3b = bytes_acc.len()
+
+    var rows: [[u8]] = []
+    var ri = 0
+    while ri < 8:
+        rows.push(pushed(2048, n + ri))
+        ri = ri + 1
+    val a4 = rows.len()
+
+    var d: Dict<text, [u8]> = {}
+    var di = 0
+    while di < 8:
+        d["k{di}"] = pushed(2048, n + di)
+        di = di + 1
+    var d_lit: Dict<text, text> = {}
+    d_lit["one"] = "a"
+    val a5 = d.len() + d_lit.len()
+
+    val sess = Sess(id: n, line: pushed(16384, n), items: [pushed(16384, n)], name: "s{n}", tags: {}, ring: [], hook: \x: x + 1)
+    val ctr = Counter(name: "abc", items: [])
+    val a6 = sess.line.len() + ctr.count(1)
+
+    val data = pushed(16384, n)
+    val f = \x: x + data.len()
+    val a7 = f(1)
+
+    val o: [u8]? = Some(pushed(16384, n))
+    var a8 = 0
+    if val got = o:
+        a8 = got.len()
+
+    a1 + a2 + a3 + a3b + a4 + a5 + a6 + a7 + a8
+
+fn main() -> i64:
+    var warm = 0
+    var i = 100
+    while i < 140:
+        warm = warm + churn_once(i)
+        i = i + 1
+    val rss_after_warm = rss_kb()
+    var sum1 = 0
+    while i < 340:
+        sum1 = sum1 + churn_once(i)
+        i = i + 1
+    val rss_mid = rss_kb()
+    var sum2 = 0
+    while i < 540:
+        sum2 = sum2 + churn_once(i)
+        i = i + 1
+    val rss_end = rss_kb()
+    val growth = rss_end - rss_mid
+    val bounded = if growth < 8192: "flat" else: "leaked:{growth}"
+    print "warm={warm > 0} sum_eq={sum1 == sum2} rss={bounded}"
+    0
+"""
+
+describe "native dropped container, text, object, and closure reclaim (rc78 repro)":
+    if host_os() == "linux":
+        it "reclaims dropped arrays, slices, texts, dicts, objects, closures, and options with flat RSS":
+            val out = native_program_output(RECLAIM_ALL_KINDS_PROGRAM, "m6_rc78_reclaim_repro")
+            expect(out).to_equal("warm=true sum_eq=true rss=flat\n")
+
+        it "reclaims rc78_array_repro_main drop and keeps bind/argument zero-copy with 0 quarantine hits ([S2], [S3])":
+            val repro_src = file_read("test/03_system/native_reclaim/rc78_array_repro_main.spl")
+            val none_out = native_modules_output(["std.sffi.cli_args", "rc78_array_repro_main"], [CLI_ARGS_SHIM_MODULE, repro_src], "m6_rc78_array_repro_main")
+            expect(none_out).to_equal("case=none total=0\n")
+
+            val exe = cwd_process() + "/build/test/native_program_run/m6_rc78_array_repro_main/main.exe"
+            val (n_out, n_err, n_rc) = process_run_timeout("/usr/bin/env", ["SIMPLE_MEM_HARDEN=1", "SIMPLE_ARRAY_FREE_QUARANTINE=1", "/usr/bin/time", "-v", exe, "0"], 30000)
+            expect(n_rc).to_equal(0)
+            expect(n_out).to_equal("case=none total=0\n")
+            val none_rss = parse_time_max_rss_kb(n_err)
+            expect(none_rss).to_be_greater_than(0)
+
+            val (d_out, d_err, d_rc) = process_run_timeout("/usr/bin/env", ["SIMPLE_MEM_HARDEN=1", "SIMPLE_ARRAY_FREE_QUARANTINE=1", "/usr/bin/time", "-v", exe, "1"], 30000)
+            expect(d_rc).to_equal(0)
+            expect(d_out).to_equal("case=drop total=65536000\n")
+            val drop_rss = parse_time_max_rss_kb(d_err)
+            expect(drop_rss - none_rss).to_be_less_than(8192)
+
+            val (b_out, b_err, b_rc) = process_run_timeout("/usr/bin/env", ["SIMPLE_MEM_HARDEN=1", "SIMPLE_ARRAY_FREE_QUARANTINE=1", "/usr/bin/time", "-v", exe, "2"], 30000)
+            expect(b_rc).to_equal(0)
+            expect(b_out).to_equal("case=bind total=65656000\n")
+            val bind_rss = parse_time_max_rss_kb(b_err)
+            expect(bind_rss - none_rss).to_be_less_than(8192)
+
+            val (a_out, a_err, a_rc) = process_run_timeout("/usr/bin/env", ["SIMPLE_MEM_HARDEN=1", "SIMPLE_ARRAY_FREE_QUARANTINE=1", "/usr/bin/time", "-v", exe, "3"], 30000)
+            expect(a_rc).to_equal(0)
+            expect(a_out).to_equal("case=argument total=65656000\n")
+            val arg_rss = parse_time_max_rss_kb(a_err)
+            expect(arg_rss - none_rss).to_be_less_than(8192)
+
+            val (ff_out, _, ff_rc) = process_run_timeout("/usr/bin/env", ["SIMPLE_MEM_HARDEN=1", "SIMPLE_ARRAY_FREE_QUARANTINE=1", exe, "5"], 30000)
+            expect(ff_rc).to_equal(0)
+            expect(ff_out).to_equal("fnarray field sum=9\n")
+
+            val (fs_out, _, fs_rc) = process_run_timeout("/usr/bin/env", ["SIMPLE_MEM_HARDEN=1", "SIMPLE_ARRAY_FREE_QUARANTINE=1", exe, "6"], 30000)
+            expect(fs_rc).to_equal(0)
+            expect(fs_out).to_equal("fnarray store sum=9\n")
+    else:
+        it "skips Linux /proc VmRSS native check on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)

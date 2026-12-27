@@ -1,9 +1,11 @@
+# reason: Native GUI window host event/IME/pixel coordinates match GuiRenderer SFFI scalar ABI
+#![allow(primitive_api)]
 # Simple Office Native OS Window Host (Engine2D + GuiRenderer, zero Electron).
 #
 # Opens a real OS window via nogc_sync_mut.ui.gui_renderer.GuiRenderer,
 # renders Simple Office (Launcher, Sheets, Counter, Slides, Word, Mail, Planner)
-# via Engine2D, handles local mouse/key input, and exposes an optional
-# --ui-access-port HTTP/JSON control server.
+# via Engine2D, handles local mouse/key/IME/drag/clipboard input, and exposes
+# an optional --ui-access-port HTTP/JSON control server.
 
 use app.office.counter.{CounterApp, counter_apply_action}
 use app.office.word.word_app.{WordApp}
@@ -17,21 +19,52 @@ use app.office.gui.{SheetGuiSession, session_new, session_select, session_edit}
 use common.office.file_ops.{RecentFileStore}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D, engine2d_sfnt_resolve_path}
 use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use nogc_sync_mut.ui.studio_text_buffer.{
+    StudioTextBuffer,
+    stb_clamp,
+    stb_cp_len,
+    stb_sanitize_single_line,
+    stb_normalize_newlines
+}
 use nogc_sync_mut.ui.gui_renderer.{
     GuiRenderer,
+    GuiWindowEvent,
     GUI_EVT_NONE,
     GUI_EVT_CLOSE,
+    GUI_EVT_UNFOCUSED,
     GUI_EVT_KEYBOARD,
     GUI_EVT_TEXT_INPUT,
-    GUI_EVT_MOUSE_BUTTON
+    GUI_EVT_IME_PREEDIT,
+    GUI_EVT_MOUSE_BUTTON,
+    GUI_EVT_MOUSE_MOVED,
+    GUI_EVT_INPUT_OVERFLOW,
+    GUI_IME_PURPOSE_NORMAL,
+    gui_ime_preedit_cp_range
 }
 use common.ui.key_code.{
     winit_keycode_to_canon,
     CANON_BACKSPACE,
-    CANON_ENTER
+    CANON_TAB,
+    CANON_ENTER,
+    CANON_SHIFT,
+    CANON_CTRL,
+    CANON_META,
+    CANON_ESCAPE,
+    CANON_END,
+    CANON_HOME,
+    CANON_LEFT,
+    CANON_UP,
+    CANON_RIGHT,
+    CANON_DOWN,
+    CANON_DELETE,
+    CANON_A,
+    CANON_C,
+    CANON_V,
+    CANON_X,
+    CANON_Y,
+    CANON_Z
 }
 use app.ui.native_gui_control.{
-    argb_u32_to_xrgb_i64,
     save_argb_png,
     native_http_read_request,
     native_http_write_json,
@@ -56,6 +89,31 @@ use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback_pixels_are_callers}
 
 val OFFICE_WIN_W: i32 = 960
 val OFFICE_WIN_H: i32 = 600
+val OFFICE_CHAR_W: i64 = 8
+val OFFICE_WORD_LINE_H: i64 = 24
+val OFFICE_BODY_X: i64 = 18
+val OFFICE_BODY_Y: i64 = 94
+val OFFICE_WORD_TEXT_X: i64 = 278
+val OFFICE_WORD_TEXT_Y: i64 = 184
+val OFFICE_SLIDE_STAGE_X: i64 = 224
+val OFFICE_SLIDE_TEXT_X: i64 = 260
+val OFFICE_SLIDE_TITLE_Y: i64 = 150
+val OFFICE_SLIDE_BODY_Y: i64 = 198
+val OFFICE_FBAR_TEXT_X: i64 = 102
+val OFFICE_UNDO_MAX: i64 = 64
+
+struct OfficeUndoSnapshot:
+    app: text
+    word_text: text
+    sheet_selected_ref: text
+    sheet_pending_input: text
+    sheet_cell_raw: text
+    sheet_cell_committed: bool
+    slide_index: i64
+    slide_focus_field: text
+    slide_text: text
+    cursor_cp: i64
+    sel_anchor_cp: i64
 
 # reason: native Office rendered frame buffer shared with host and spec
 @allow(primitive_api)
@@ -82,6 +140,26 @@ pub struct OfficeNativeState:
     running: bool
     last_hit: text
     render_count: i64
+    text_cursor_cp: i64 = 0
+    text_sel_anchor_cp: i64 = 0
+    text_dragging: bool = false
+    slide_focus_field: text = "title"
+    ime_preedit: text = ""
+    ime_cursor_start: i64 = 0
+    ime_cursor_end: i64 = 0
+    ime_allowed: bool = false
+    ime_purpose: i64 = GUI_IME_PURPOSE_NORMAL
+    ime_cursor_x: i64 = 0
+    ime_cursor_y: i64 = 0
+    ime_cursor_w: i64 = 2
+    ime_cursor_h: i64 = 20
+    shift_held: bool = false
+    ctrl_held: bool = false
+    meta_held: bool = false
+    suppress_next_text: text = ""
+    clipboard_cache: text = ""
+    undo_stack: [OfficeUndoSnapshot] = []
+    redo_stack: [OfficeUndoSnapshot] = []
 
 fn _office_rect_hit(x: i64, y: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool:
     x >= rx and x < rx + rw and y >= ry and y < ry + rh
@@ -122,11 +200,13 @@ fn _office_accent(canonical: text) -> u32:
 fn _office_fit(s: text, max_chars: i64) -> text:
     if max_chars <= 0:
         return ""
-    if s.len() <= max_chars:
+    val stb = StudioTextBuffer.create(s)
+    val total = stb.codepoint_len()
+    if total <= max_chars:
         return s
     if max_chars <= 3:
-        return s[0:max_chars]
-    s[0:max_chars - 3] + "..."
+        return stb.slice_cp(0, max_chars)
+    stb.slice_cp(0, max_chars - 3) + "..."
 
 fn _office_draw_text(eng: Engine2D, sfnt_path: text, x: i32, y: i32, txt: text, color: u32, size_px: i32):
     if txt == "":
@@ -136,6 +216,41 @@ fn _office_draw_text(eng: Engine2D, sfnt_path: text, x: i32, y: i32, txt: text, 
         eng.draw_text_sfnt_baseline_aa(x, baseline_y, txt, color, size_px as f64, sfnt_path)
     else:
         eng.draw_text(x, y, txt, color, size_px)
+
+fn _office_draw_inline_preedit(
+    eng: Engine2D,
+    sfnt_path: text,
+    x: i32,
+    y: i32,
+    base_txt: text,
+    cursor_cp: i64,
+    preedit: text,
+    pre_start: i64,
+    pre_end: i64,
+    color: u32,
+    accent: u32,
+    size_px: i32
+):
+    val stb = StudioTextBuffer.create(base_txt)
+    val total = stb.codepoint_len()
+    val cur = stb_clamp(cursor_cp, 0, total)
+    val before = stb.slice_cp(0, cur)
+    val after = stb.slice_cp(cur, total)
+    val pre_cps = stb_cp_len(preedit)
+    val pre_x: i32 = x + (cur as i32) * (OFFICE_CHAR_W as i32)
+    val pre_w: i32 = (pre_cps as i32) * (OFFICE_CHAR_W as i32)
+    _office_draw_text(eng, sfnt_path, x, y, before, color, size_px)
+    _office_draw_text(eng, sfnt_path, pre_x, y, preedit, color, size_px)
+    if pre_w > 0:
+        val ul_y: i32 = y + size_px + 3
+        eng.draw_rect_blend(pre_x, ul_y, pre_w, 1, rgba(100, 116, 139, 180))
+        val cs = stb_clamp(pre_start, 0, pre_cps)
+        val ce = stb_clamp(pre_end, cs, pre_cps)
+        if ce > cs:
+            eng.draw_rect_filled(pre_x + (cs as i32) * (OFFICE_CHAR_W as i32), ul_y - 1, ((ce - cs) as i32) * (OFFICE_CHAR_W as i32), 2, accent)
+        else:
+            eng.draw_rect_filled(pre_x, ul_y - 1, pre_w, 2, accent)
+    _office_draw_text(eng, sfnt_path, pre_x + pre_w, y, after, color, size_px)
 
 fn _office_demo_sheet_session() -> SheetGuiSession:
     var sheet = Sheet.new("Budget")
@@ -171,6 +286,353 @@ fn _office_word_count(txt: text) -> i64:
     val app = WordApp.open("draft.md", txt)
     app.word_count().to_i64()
 
+pub fn office_native_ime_allowed(state: OfficeNativeState) -> bool:
+    val canon = _office_canonical(state.active_app)
+    canon == "word" or canon == "sheets" or canon == "slides"
+
+fn _office_active_text(state: OfficeNativeState) -> text:
+    val canon = _office_canonical(state.active_app)
+    if canon == "word":
+        return state.word_text
+    if canon == "sheets":
+        return state.sheet_session.pending_input
+    if canon == "slides":
+        val idx = stb_clamp(state.slide_index, 0, state.slide_titles.len() - 1)
+        if state.slide_focus_field == "body":
+            if idx < state.slide_bodies.len():
+                return state.slide_bodies[idx]
+            return ""
+        if idx < state.slide_titles.len():
+            return state.slide_titles[idx]
+        return ""
+    ""
+
+fn _office_set_active_text(state: OfficeNativeState, new_text: text) -> OfficeNativeState:
+    var s = state
+    val canon = _office_canonical(s.active_app)
+    if canon == "word":
+        s.word_text = stb_normalize_newlines(new_text)
+        return s
+    if canon == "sheets":
+        val sess = s.sheet_session
+        s.sheet_session = SheetGuiSession(
+            sheet: sess.sheet,
+            selected_ref: sess.selected_ref,
+            pending_input: stb_sanitize_single_line(new_text),
+            view_top_row: sess.view_top_row,
+            view_left_col: sess.view_left_col
+        )
+        return s
+    if canon == "slides":
+        val idx = stb_clamp(s.slide_index, 0, s.slide_titles.len() - 1)
+        val clean = stb_sanitize_single_line(new_text)
+        if s.slide_focus_field == "body":
+            var bodies = s.slide_bodies
+            if idx < bodies.len():
+                bodies[idx] = clean
+                s.slide_bodies = bodies
+        else:
+            var titles = s.slide_titles
+            if idx < titles.len():
+                titles[idx] = clean
+                s.slide_titles = titles
+        return s
+    s
+
+fn _office_sel_range(state: OfficeNativeState) -> (i64, i64):
+    val total = stb_cp_len(_office_active_text(state))
+    val a = stb_clamp(state.text_sel_anchor_cp, 0, total)
+    val b = stb_clamp(state.text_cursor_cp, 0, total)
+    if a <= b: (a, b) else: (b, a)
+
+pub fn office_native_selected_text(state: OfficeNativeState) -> text:
+    if not office_native_ime_allowed(state):
+        return ""
+    val rng = _office_sel_range(state)
+    if rng.1 <= rng.0:
+        return ""
+    val stb = StudioTextBuffer.create(_office_active_text(state))
+    stb.slice_cp(rng.0, rng.1)
+
+fn _office_trim_undo_stack(stack: [OfficeUndoSnapshot]) -> [OfficeUndoSnapshot]:
+    val n = stack.len()
+    if n < OFFICE_UNDO_MAX:
+        return stack
+    val drop = n - OFFICE_UNDO_MAX + 1
+    var out: [OfficeUndoSnapshot] = []
+    var i = drop
+    while i < n:
+        out.push(stack[i])
+        i = i + 1
+    out
+
+fn _office_remove_undo_at(stack: [OfficeUndoSnapshot], idx: i64) -> [OfficeUndoSnapshot]:
+    var out: [OfficeUndoSnapshot] = []
+    var i: i64 = 0
+    while i < stack.len():
+        if i != idx:
+            out.push(stack[i])
+        i = i + 1
+    out
+
+fn _office_find_last_undo(stack: [OfficeUndoSnapshot], app: text) -> i64:
+    var i = stack.len() - 1
+    while i >= 0:
+        if stack[i].app == app:
+            return i
+        i = i - 1
+    -1
+
+fn _office_capture_snapshot(state: OfficeNativeState, committed_cell: bool, cell_ref_override: text) -> OfficeUndoSnapshot:
+    val canon = _office_canonical(state.active_app)
+    val ref_str = if cell_ref_override != "": cell_ref_override else: state.sheet_session.selected_ref
+    val cell_raw = if canon == "sheets": _office_sheet_raw_text(state.sheet_session.sheet, ref_str) else: ""
+    val pending = if committed_cell: "" else: state.sheet_session.pending_input
+    val slide_txt = if canon == "slides": _office_active_text(state) else: ""
+    OfficeUndoSnapshot(
+        app: canon,
+        word_text: if canon == "word": state.word_text else: "",
+        sheet_selected_ref: ref_str,
+        sheet_pending_input: pending,
+        sheet_cell_raw: cell_raw,
+        sheet_cell_committed: committed_cell,
+        slide_index: state.slide_index,
+        slide_focus_field: state.slide_focus_field,
+        slide_text: slide_txt,
+        cursor_cp: if committed_cell: 0 else: state.text_cursor_cp,
+        sel_anchor_cp: if committed_cell: 0 else: state.text_sel_anchor_cp
+    )
+
+fn _office_push_undo(state: OfficeNativeState, committed_cell: bool) -> OfficeNativeState:
+    var s = state
+    if not office_native_ime_allowed(s):
+        return s
+    var ustack = _office_trim_undo_stack(s.undo_stack)
+    ustack.push(_office_capture_snapshot(s, committed_cell, ""))
+    s.undo_stack = ustack
+    s.redo_stack = []
+    s
+
+fn _office_apply_snapshot(state: OfficeNativeState, snap: OfficeUndoSnapshot) -> OfficeNativeState:
+    var s = state
+    if snap.app == "word":
+        s.word_text = snap.word_text
+        val total = stb_cp_len(s.word_text)
+        s.text_cursor_cp = stb_clamp(snap.cursor_cp, 0, total)
+        s.text_sel_anchor_cp = stb_clamp(snap.sel_anchor_cp, 0, total)
+        return s
+    if snap.app == "sheets":
+        var sess = s.sheet_session
+        if snap.sheet_cell_committed:
+            sess = session_edit(sess, snap.sheet_selected_ref, snap.sheet_cell_raw)
+        sess = session_select(sess, snap.sheet_selected_ref, 6, 5)
+        sess = SheetGuiSession(
+            sheet: sess.sheet,
+            selected_ref: sess.selected_ref,
+            pending_input: snap.sheet_pending_input,
+            view_top_row: sess.view_top_row,
+            view_left_col: sess.view_left_col
+        )
+        s.sheet_session = sess
+        val total = stb_cp_len(sess.pending_input)
+        s.text_cursor_cp = stb_clamp(snap.cursor_cp, 0, total)
+        s.text_sel_anchor_cp = stb_clamp(snap.sel_anchor_cp, 0, total)
+        return s
+    if snap.app == "slides":
+        val idx = stb_clamp(snap.slide_index, 0, s.slide_titles.len() - 1)
+        s.slide_index = idx
+        s.slide_focus_field = snap.slide_focus_field
+        if snap.slide_focus_field == "body":
+            var bodies = s.slide_bodies
+            if idx < bodies.len():
+                bodies[idx] = snap.slide_text
+                s.slide_bodies = bodies
+        else:
+            var titles = s.slide_titles
+            if idx < titles.len():
+                titles[idx] = snap.slide_text
+                s.slide_titles = titles
+        val total = stb_cp_len(snap.slide_text)
+        s.text_cursor_cp = stb_clamp(snap.cursor_cp, 0, total)
+        s.text_sel_anchor_cp = stb_clamp(snap.sel_anchor_cp, 0, total)
+        return s
+    s
+
+fn _office_undo(state: OfficeNativeState) -> (OfficeNativeState, bool):
+    var s = state
+    val canon = _office_canonical(s.active_app)
+    val idx = _office_find_last_undo(s.undo_stack, canon)
+    if idx < 0:
+        return (s, false)
+    val entry = s.undo_stack[idx]
+    s.undo_stack = _office_remove_undo_at(s.undo_stack, idx)
+    var rstack = _office_trim_undo_stack(s.redo_stack)
+    val ref_ovr = if entry.sheet_cell_committed: entry.sheet_selected_ref else: ""
+    rstack.push(_office_capture_snapshot(s, entry.sheet_cell_committed, ref_ovr))
+    s.redo_stack = rstack
+    s = _office_apply_snapshot(s, entry)
+    (s, true)
+
+fn _office_redo(state: OfficeNativeState) -> (OfficeNativeState, bool):
+    var s = state
+    val canon = _office_canonical(s.active_app)
+    val idx = _office_find_last_undo(s.redo_stack, canon)
+    if idx < 0:
+        return (s, false)
+    val entry = s.redo_stack[idx]
+    s.redo_stack = _office_remove_undo_at(s.redo_stack, idx)
+    var ustack = _office_trim_undo_stack(s.undo_stack)
+    val ref_ovr = if entry.sheet_cell_committed: entry.sheet_selected_ref else: ""
+    ustack.push(_office_capture_snapshot(s, entry.sheet_cell_committed, ref_ovr))
+    s.undo_stack = ustack
+    s = _office_apply_snapshot(s, entry)
+    (s, true)
+
+fn _office_replace_active_selection_or_insert(state: OfficeNativeState, replacement: text) -> OfficeNativeState:
+    var s = state
+    if not office_native_ime_allowed(s):
+        return s
+    s = _office_push_undo(s, false)
+    val canon = _office_canonical(s.active_app)
+    val rep = if canon == "word": stb_normalize_newlines(replacement) else: stb_sanitize_single_line(replacement)
+    var stb = StudioTextBuffer.create(_office_active_text(s))
+    val rng = _office_sel_range(s)
+    val after_cp = stb.replace_cp_range(rng.0, rng.1, rep)
+    s = _office_set_active_text(s, stb.text)
+    s.text_cursor_cp = after_cp
+    s.text_sel_anchor_cp = after_cp
+    s
+
+fn _office_delete_active_region_or_char(state: OfficeNativeState, forward: bool) -> OfficeNativeState:
+    var s = state
+    if not office_native_ime_allowed(s):
+        return s
+    var stb = StudioTextBuffer.create(_office_active_text(s))
+    val rng = _office_sel_range(s)
+    var d0 = rng.0
+    var d1 = rng.1
+    if d1 <= d0:
+        val cur = stb_clamp(s.text_cursor_cp, 0, stb.codepoint_len())
+        if forward:
+            d0 = cur
+            d1 = stb.next_grapheme_cp(cur)
+        else:
+            d0 = stb.prev_grapheme_cp(cur)
+            d1 = cur
+    if d1 <= d0:
+        return s
+    s = _office_push_undo(s, false)
+    val after_cp = stb.replace_cp_range(d0, d1, "")
+    s = _office_set_active_text(s, stb.text)
+    s.text_cursor_cp = after_cp
+    s.text_sel_anchor_cp = after_cp
+    s
+
+fn _office_reset_cursor_to_end(state: OfficeNativeState) -> OfficeNativeState:
+    var s = state
+    val n = stb_cp_len(_office_active_text(s))
+    s.text_cursor_cp = n
+    s.text_sel_anchor_cp = n
+    s.text_dragging = false
+    s
+
+fn _office_commit_sheet_pending(state: OfficeNativeState) -> OfficeNativeState:
+    var s = state
+    if _office_canonical(s.active_app) != "sheets":
+        return s
+    var sess = s.sheet_session
+    if sess.pending_input == "":
+        return s
+    s = _office_push_undo(s, true)
+    sess = session_edit(sess, sess.selected_ref, sess.pending_input)
+    sess = SheetGuiSession(
+        sheet: sess.sheet,
+        selected_ref: sess.selected_ref,
+        pending_input: "",
+        view_top_row: sess.view_top_row,
+        view_left_col: sess.view_left_col
+    )
+    s.sheet_session = sess
+    s.text_cursor_cp = 0
+    s.text_sel_anchor_cp = 0
+    s
+
+fn _office_sheet_offset_row(ref_str: text, delta: i64) -> text:
+    val cols: [text] = ["A", "B", "C", "D", "E"]
+    var ci: i64 = 0
+    var ri: i64 = 1
+    if ref_str.len() >= 2:
+        val first = ref_str.slice(0, 1)
+        var k: i64 = 0
+        while k < cols.len():
+            if cols[k] == first:
+                ci = k
+            k = k + 1
+        val parsed_r = ref_str.slice(1, ref_str.byte_len()).to_i64()
+        if parsed_r >= 1 and parsed_r <= 5:
+            ri = parsed_r
+    val next_r = stb_clamp(ri + delta, 1, 5)
+    cols[ci] + next_r.to_text()
+
+fn _office_sheet_next_cell(ref_str: text, reverse: bool) -> text:
+    val cols: [text] = ["A", "B", "C", "D", "E"]
+    var ci: i64 = 0
+    var ri: i64 = 1
+    if ref_str.len() >= 2:
+        val first = ref_str.slice(0, 1)
+        var k: i64 = 0
+        while k < cols.len():
+            if cols[k] == first:
+                ci = k
+            k = k + 1
+        val parsed_r = ref_str.slice(1, ref_str.byte_len()).to_i64()
+        if parsed_r >= 1 and parsed_r <= 5:
+            ri = parsed_r
+    var idx = (ri - 1) * 5 + ci
+    idx = if reverse: (idx + 24) % 25 else: (idx + 1) % 25
+    val next_r = (idx / 5) + 1
+    val next_c = idx % 5
+    cols[next_c] + next_r.to_text()
+
+# reason: computes exact physical-pixel IME cursor anchor rect (x, y, w, h) for active Office input
+@allow(primitive_api)
+pub fn office_native_ime_cursor_area(state: OfficeNativeState) -> (i64, i64, i64, i64):
+    val canon = _office_canonical(state.active_app)
+    val pre_adv = if state.ime_preedit != "":
+        val pc = stb_cp_len(state.ime_preedit)
+        val ce = if state.ime_cursor_end > 0: stb_clamp(state.ime_cursor_end, 0, pc) else: pc
+        ce * OFFICE_CHAR_W
+    else:
+        0
+    if canon == "word":
+        val stb = StudioTextBuffer.create(state.word_text)
+        val cur = stb_clamp(state.text_cursor_cp, 0, stb.codepoint_len())
+        val lc = stb.line_col_for_cp(cur)
+        val cx = stb_clamp(OFFICE_WORD_TEXT_X + lc.1 * OFFICE_CHAR_W + pre_adv, OFFICE_WORD_TEXT_X, 900)
+        val cy = stb_clamp(OFFICE_WORD_TEXT_Y + lc.0 * OFFICE_WORD_LINE_H, OFFICE_WORD_TEXT_Y, 540)
+        return (cx, cy, 2, OFFICE_WORD_LINE_H)
+    if canon == "sheets":
+        val cx = stb_clamp(OFFICE_FBAR_TEXT_X + state.text_cursor_cp * OFFICE_CHAR_W + pre_adv, OFFICE_FBAR_TEXT_X, 920)
+        return (cx, OFFICE_BODY_Y + 6, 2, 22)
+    if canon == "slides":
+        val is_body = state.slide_focus_field == "body"
+        val cy = if is_body: OFFICE_SLIDE_BODY_Y else: OFFICE_SLIDE_TITLE_Y
+        val ch = if is_body: 20 else: 26
+        val cx = stb_clamp(OFFICE_SLIDE_TEXT_X + state.text_cursor_cp * OFFICE_CHAR_W + pre_adv, OFFICE_SLIDE_TEXT_X, 920)
+        return (cx, cy, 2, ch)
+    (0, 0, 0, 0)
+
+fn _office_with_ime_state(state: OfficeNativeState) -> OfficeNativeState:
+    var s = state
+    s.ime_allowed = office_native_ime_allowed(s)
+    s.ime_purpose = GUI_IME_PURPOSE_NORMAL
+    val area = office_native_ime_cursor_area(s)
+    s.ime_cursor_x = area.0
+    s.ime_cursor_y = area.1
+    s.ime_cursor_w = area.2
+    s.ime_cursor_h = area.3
+    s
+
 fn _office_render_state(state: OfficeNativeState) -> OfficeNativeFrame:
     val rw = OFFICE_WIN_W
     val rh = OFFICE_WIN_H
@@ -203,6 +665,9 @@ fn _office_render_state(state: OfficeNativeState) -> OfficeNativeFrame:
     val body_w: i32 = rw - 36
     val body_h: i32 = rh - body_y - stat_h - 10
     eng.set_clip(body_x, body_y, body_w, body_h)
+
+    val sel_rng = _office_sel_range(state)
+    val has_preedit = state.ime_preedit != ""
 
     if canonical == "launcher":
         val recent = RecentFileStore.new(20).get_recent(6)
@@ -239,10 +704,21 @@ fn _office_render_state(state: OfficeNativeState) -> OfficeNativeFrame:
     elif canonical == "sheets":
         val sess = state.sheet_session
         val fbar_h: i32 = 34
-        val sel_val = if sess.pending_input != "": sess.pending_input else: _office_sheet_raw_text(sess.sheet, sess.selected_ref)
+        val sel_val = if sess.pending_input != "" or has_preedit: sess.pending_input else: _office_sheet_raw_text(sess.sheet, sess.selected_ref)
         eng.draw_rounded_rect(body_x, body_y, body_w, fbar_h, 6, rgb(255, 255, 255))
         eng.draw_rounded_rect_outline(body_x, body_y, body_w, fbar_h, 6, rgb(203, 213, 225), 1)
-        _office_draw_text(eng, sfnt_path, body_x + 12, body_y + 9, sess.selected_ref + "   fx   " + sel_val, rgb(15, 23, 42), 13)
+        _office_draw_text(eng, sfnt_path, body_x + 12, body_y + 9, sess.selected_ref + "   fx", rgb(71, 85, 105), 13)
+        val fbar_tx: i32 = OFFICE_FBAR_TEXT_X as i32
+        if sel_rng.1 > sel_rng.0 and not has_preedit and sess.pending_input != "":
+            eng.draw_rect_blend(fbar_tx + (sel_rng.0 as i32) * 8, body_y + 6, ((sel_rng.1 - sel_rng.0) as i32) * 8, 22, rgba(22, 163, 74, 70))
+        if has_preedit:
+            _office_draw_inline_preedit(
+                eng, sfnt_path, fbar_tx, body_y + 9, sess.pending_input,
+                state.text_cursor_cp, state.ime_preedit, state.ime_cursor_start, state.ime_cursor_end,
+                rgb(15, 23, 42), accent, 13
+            )
+        else:
+            _office_draw_text(eng, sfnt_path, fbar_tx, body_y + 9, sel_val, rgb(15, 23, 42), 13)
 
         val grid_y: i32 = body_y + fbar_h + 10
         val grid_h: i32 = body_h - fbar_h - 20
@@ -272,8 +748,15 @@ fn _office_render_state(state: OfficeNativeState) -> OfficeNativeFrame:
                 val ref_str = col_titles[cc] + ri.to_text()
                 val disp = _office_sheet_cell_text(sess.sheet, ref_str)
                 val cx = body_x + row_hdr_w + cc * cell_w
-                if ref_str == sess.selected_ref and sess.pending_input != "":
-                    _office_draw_text(eng, sfnt_path, cx + 12, ry + 9, sess.pending_input + "_", rgb(22, 163, 74), 12)
+                if ref_str == sess.selected_ref and (sess.pending_input != "" or has_preedit):
+                    if has_preedit:
+                        _office_draw_inline_preedit(
+                            eng, sfnt_path, cx + 12, ry + 9, sess.pending_input,
+                            state.text_cursor_cp, state.ime_preedit, state.ime_cursor_start, state.ime_cursor_end,
+                            rgb(22, 163, 74), accent, 12
+                        )
+                    else:
+                        _office_draw_text(eng, sfnt_path, cx + 12, ry + 9, sess.pending_input + "_", rgb(22, 163, 74), 12)
                 elif disp != "":
                     val tc = if cc == 3 and ri >= 2: rgb(22, 163, 74) else: rgb(15, 23, 42)
                     _office_draw_text(eng, sfnt_path, cx + 12, ry + 9, _office_fit(disp, 18), tc, 12)
@@ -314,8 +797,32 @@ fn _office_render_state(state: OfficeNativeState) -> OfficeNativeFrame:
         eng.draw_rounded_rect(stage_x, body_y, stage_w, canvas_h, 8, rgb(255, 255, 255))
         eng.draw_rounded_rect_outline(stage_x, body_y, stage_w, canvas_h, 8, rgb(203, 213, 225), 1)
         eng.draw_rect_filled(stage_x + 36, body_y + 38, 64, 5, rgb(217, 119, 6))
-        _office_draw_text(eng, sfnt_path, stage_x + 36, body_y + 56, _office_fit(state.slide_titles[cur_idx], 34), rgb(15, 23, 42), 22)
-        _office_draw_text(eng, sfnt_path, stage_x + 36, body_y + 104, _office_fit(state.slide_bodies[cur_idx], 56), rgb(100, 116, 139), 14)
+        if state.slide_focus_field == "title":
+            if sel_rng.1 > sel_rng.0 and not has_preedit:
+                eng.draw_rect_blend(stage_x + 36 + (sel_rng.0 as i32) * 8, body_y + 54, ((sel_rng.1 - sel_rng.0) as i32) * 8, 28, rgba(217, 119, 6, 70))
+            if has_preedit:
+                _office_draw_inline_preedit(
+                    eng, sfnt_path, stage_x + 36, body_y + 56, state.slide_titles[cur_idx],
+                    state.text_cursor_cp, state.ime_preedit, state.ime_cursor_start, state.ime_cursor_end,
+                    rgb(15, 23, 42), accent, 22
+                )
+            else:
+                _office_draw_text(eng, sfnt_path, stage_x + 36, body_y + 56, _office_fit(state.slide_titles[cur_idx], 34), rgb(15, 23, 42), 22)
+        else:
+            _office_draw_text(eng, sfnt_path, stage_x + 36, body_y + 56, _office_fit(state.slide_titles[cur_idx], 34), rgb(15, 23, 42), 22)
+        if state.slide_focus_field == "body":
+            if sel_rng.1 > sel_rng.0 and not has_preedit:
+                eng.draw_rect_blend(stage_x + 36 + (sel_rng.0 as i32) * 8, body_y + 102, ((sel_rng.1 - sel_rng.0) as i32) * 8, 20, rgba(217, 119, 6, 70))
+            if has_preedit:
+                _office_draw_inline_preedit(
+                    eng, sfnt_path, stage_x + 36, body_y + 104, state.slide_bodies[cur_idx],
+                    state.text_cursor_cp, state.ime_preedit, state.ime_cursor_start, state.ime_cursor_end,
+                    rgb(100, 116, 139), accent, 14
+                )
+            else:
+                _office_draw_text(eng, sfnt_path, stage_x + 36, body_y + 104, _office_fit(state.slide_bodies[cur_idx], 56), rgb(100, 116, 139), 14)
+        else:
+            _office_draw_text(eng, sfnt_path, stage_x + 36, body_y + 104, _office_fit(state.slide_bodies[cur_idx], 56), rgb(100, 116, 139), 14)
         val notes_y: i32 = body_y + canvas_h + 10
         eng.draw_rounded_rect(stage_x, notes_y, stage_w, notes_h, 6, rgb(255, 255, 255))
         eng.draw_rounded_rect_outline(stage_x, notes_y, stage_w, notes_h, 6, rgb(203, 213, 225), 1)
@@ -334,10 +841,37 @@ fn _office_render_state(state: OfficeNativeState) -> OfficeNativeFrame:
         eng.draw_rounded_rect_outline(page_x, body_y, page_w, body_h - 10, 6, rgb(203, 213, 225), 1)
         _office_draw_text(eng, sfnt_path, page_x + 36, body_y + 34, "Quarterly Architecture Report", rgb(15, 23, 42), 20)
         eng.draw_rect_filled(page_x + 36, body_y + 70, page_w - 72, 1, rgb(226, 232, 240))
-        val lines = state.word_text.split("\n")
+        val wbuf = StudioTextBuffer.create(state.word_text)
+        val cur_lc = wbuf.line_col_for_cp(stb_clamp(state.text_cursor_cp, 0, wbuf.codepoint_len()))
+        val s0_lc = wbuf.line_col_for_cp(sel_rng.0)
+        val s1_lc = wbuf.line_col_for_cp(sel_rng.1)
+        val lc_n = wbuf.line_count()
         var li: i64 = 0
-        while li < lines.len() and li < 10:
-            _office_draw_text(eng, sfnt_path, page_x + 36, body_y + 90 + (li as i32) * 24, _office_fit(lines[li], 64), rgb(51, 65, 85), 13)
+        while li < lc_n and li < 10:
+            val ly: i32 = body_y + 90 + (li as i32) * 24
+            val ltxt = wbuf.line_text(li)
+            if sel_rng.1 > sel_rng.0 and not has_preedit and li >= s0_lc.0 and li <= s1_lc.0:
+                val l_cps = stb_cp_len(ltxt)
+                val sc = if li == s0_lc.0: s0_lc.1 else: 0
+                val ec = if li == s1_lc.0: s1_lc.1 else: l_cps
+                if ec > sc:
+                    eng.draw_rect_blend(page_x + 36 + (sc as i32) * 8, ly - 2, ((ec - sc) as i32) * 8, 20, rgba(37, 99, 235, 76))
+            if li == cur_lc.0 and has_preedit:
+                _office_draw_inline_preedit(
+                    eng, sfnt_path, page_x + 36, ly, ltxt,
+                    cur_lc.1, state.ime_preedit, state.ime_cursor_start, state.ime_cursor_end,
+                    rgb(51, 65, 85), accent, 13
+                )
+            else:
+                _office_draw_text(eng, sfnt_path, page_x + 36, ly, _office_fit(ltxt, 64), rgb(51, 65, 85), 13)
+            if li == cur_lc.0:
+                val pre_adv: i32 = if has_preedit:
+                    val pc = stb_cp_len(state.ime_preedit)
+                    val ce = if state.ime_cursor_end > 0: stb_clamp(state.ime_cursor_end, 0, pc) else: pc
+                    (ce as i32) * 8i32
+                else:
+                    0i32
+                eng.draw_rect_filled(page_x + 36 + (cur_lc.1 as i32) * 8 + pre_adv, ly - 1, 2, 18, accent)
             li = li + 1
         _office_draw_text(eng, sfnt_path, page_x + 36, body_y + body_h - 46, "Words: " + _office_word_count(state.word_text).to_text() + " | Mode: Page View | Theme: Light", rgb(100, 116, 139), 12)
     elif canonical == "mail":
@@ -426,23 +960,74 @@ pub fn office_native_state_new(initial_app: text, backend: text) -> OfficeNative
         last_hit: "",
         render_count: 1
     )
+    s = _office_reset_cursor_to_end(s)
+    s = _office_with_ime_state(s)
     s.last_frame = _office_render_state(s)
     s
 
 fn _office_rerender(state: OfficeNativeState) -> OfficeNativeState:
-    var s = state
+    var s = _office_with_ime_state(state)
     s.last_frame = _office_render_state(s)
     s.render_count = s.render_count + 1
     s
 
-# reason: coordinate hit-test entrypoint used by host loop and system spec
-@allow(primitive_api)
-pub fn office_native_click(state: OfficeNativeState, x: i64, y: i64) -> (OfficeNativeState, text):
+fn _office_flush_ime_no_render(state: OfficeNativeState) -> (OfficeNativeState, bool):
+    if state.ime_preedit == "":
+        return (state, false)
     var s = state
+    val committed = s.ime_preedit
+    s.ime_preedit = ""
+    s.ime_cursor_start = 0
+    s.ime_cursor_end = 0
+    s = _office_replace_active_selection_or_insert(s, committed)
+    (_office_with_ime_state(s), true)
+
+# reason: updates inline IME preedit string & codepoint range and refreshes frame
+@allow(primitive_api)
+pub fn office_native_set_ime_preedit(state: OfficeNativeState, preedit: text, byte_start: i64, byte_end: i64) -> OfficeNativeState:
+    if not office_native_ime_allowed(state):
+        return state
+    var s = state
+    s.suppress_next_text = ""
+    val cp_rng = gui_ime_preedit_cp_range(preedit, byte_start, byte_end)
+    val plen = stb_cp_len(preedit)
+    val cs = if cp_rng.0 < 0: 0 else: stb_clamp(cp_rng.0, 0, plen)
+    val ce = if cp_rng.1 < 0: plen else: stb_clamp(cp_rng.1, cs, plen)
+    s.ime_preedit = preedit
+    s.ime_cursor_start = cs
+    s.ime_cursor_end = ce
+    _office_rerender(s)
+
+pub fn office_native_flush_ime_preedit(state: OfficeNativeState) -> (OfficeNativeState, bool):
+    val res = _office_flush_ime_no_render(state)
+    if not res.1:
+        return (state, false)
+    (_office_rerender(res.0), true)
+
+fn _office_word_cp_for_xy(txt: text, x: i64, y: i64) -> i64:
+    val stb = StudioTextBuffer.create(txt)
+    val max_r = if stb.line_count() > 0: stb.line_count() - 1 else: 0
+    val row = stb_clamp((y - OFFICE_WORD_TEXT_Y) / OFFICE_WORD_LINE_H, 0, max_r)
+    val col = stb_clamp((x - OFFICE_WORD_TEXT_X + OFFICE_CHAR_W / 2) / OFFICE_CHAR_W, 0, stb_cp_len(stb.line_text(row)))
+    stb.cp_for_line_col(row, col)
+
+fn _office_linear_cp_for_x(txt: text, x: i64, base_x: i64) -> i64:
+    val total = stb_cp_len(txt)
+    stb_clamp((x - base_x + OFFICE_CHAR_W / 2) / OFFICE_CHAR_W, 0, total)
+
+# reason: coordinate hit-test entrypoint with IME flush & drag-selection support
+@allow(primitive_api)
+pub fn office_native_mouse_down(state: OfficeNativeState, x: i64, y: i64, shift_down: bool) -> (OfficeNativeState, text):
+    val flushed = _office_flush_ime_no_render(state)
+    var s = flushed.0
+    s.suppress_next_text = ""
+    s.text_dragging = false
     var hit = ""
 
     if s.active_app != "launcher" and _office_rect_hit(x, y, 784, 9, 158, 28):
+        s = _office_commit_sheet_pending(s)
         s.active_app = "launcher"
+        s = _office_reset_cursor_to_end(s)
         hit = "nav_launcher"
     elif s.active_app == "launcher":
         val app_ids: [text] = ["word", "sheets", "slides", "mail", "planner", "counter"]
@@ -457,28 +1042,43 @@ pub fn office_native_click(state: OfficeNativeState, x: i64, y: i64) -> (OfficeN
             val cy = 126 + r * (card_h + gap)
             if _office_rect_hit(x, y, cx, cy, card_w, card_h):
                 s.active_app = app_ids[i]
+                s = _office_reset_cursor_to_end(s)
                 hit = "launcher_" + app_ids[i]
                 break
             i = i + 1
     elif s.active_app == "sheets":
-        val grid_y: i64 = 138
-        val row_hdr_w: i64 = 52
-        val cell_w: i64 = 174
-        val row_h: i64 = 34
-        val col_titles: [text] = ["A", "B", "C", "D", "E"]
-        var r: i64 = 1
-        while r < 6 and hit == "":
-            var c: i64 = 0
-            while c < 5:
-                val cx = 18 + row_hdr_w + c * cell_w
-                val ry = grid_y + r * row_h
-                if _office_rect_hit(x, y, cx, ry, cell_w, row_h):
-                    val ref_str = col_titles[c] + r.to_text()
-                    s.sheet_session = session_select(s.sheet_session, ref_str, 6, 5)
-                    hit = "cell_" + ref_str
-                    break
-                c = c + 1
-            r = r + 1
+        if _office_rect_hit(x, y, OFFICE_BODY_X, OFFICE_BODY_Y, 924, 34):
+            if s.sheet_session.pending_input == "":
+                val raw = _office_sheet_raw_text(s.sheet_session.sheet, s.sheet_session.selected_ref)
+                s = _office_set_active_text(s, raw)
+            val cp = _office_linear_cp_for_x(s.sheet_session.pending_input, x, OFFICE_FBAR_TEXT_X)
+            s.text_cursor_cp = cp
+            if not shift_down:
+                s.text_sel_anchor_cp = cp
+            s.text_dragging = true
+            hit = "formula_bar"
+        else:
+            val grid_y: i64 = 138
+            val row_hdr_w: i64 = 52
+            val cell_w: i64 = 174
+            val row_h: i64 = 34
+            val col_titles: [text] = ["A", "B", "C", "D", "E"]
+            var r: i64 = 1
+            while r < 6 and hit == "":
+                var c: i64 = 0
+                while c < 5:
+                    val cx = 18 + row_hdr_w + c * cell_w
+                    val ry = grid_y + r * row_h
+                    if _office_rect_hit(x, y, cx, ry, cell_w, row_h):
+                        val ref_str = col_titles[c] + r.to_text()
+                        if ref_str != s.sheet_session.selected_ref:
+                            s = _office_commit_sheet_pending(s)
+                        s.sheet_session = session_select(s.sheet_session, ref_str, 6, 5)
+                        s = _office_reset_cursor_to_end(s)
+                        hit = "cell_" + ref_str
+                        break
+                    c = c + 1
+                r = r + 1
     elif s.active_app == "counter":
         if _office_rect_hit(x, y, 328, 335, 90, 38):
             val tr = counter_apply_action(s.counter_value, "counter_increment")
@@ -494,9 +1094,29 @@ pub fn office_native_click(state: OfficeNativeState, x: i64, y: i64) -> (OfficeN
             val ty = 108 + si * 94
             if _office_rect_hit(x, y, 32, ty, 158, 80):
                 s.slide_index = si
+                s = _office_reset_cursor_to_end(s)
                 hit = "slide_thumb_" + si.to_text()
                 break
             si = si + 1
+        if hit == "" and _office_rect_hit(x, y, OFFICE_SLIDE_STAGE_X, OFFICE_BODY_Y, 718, 380):
+            if y < OFFICE_SLIDE_BODY_Y - 6:
+                s.slide_focus_field = "title"
+            else:
+                s.slide_focus_field = "body"
+            val cp = _office_linear_cp_for_x(_office_active_text(s), x, OFFICE_SLIDE_TEXT_X)
+            s.text_cursor_cp = cp
+            if not shift_down:
+                s.text_sel_anchor_cp = cp
+            s.text_dragging = true
+            hit = "slide_" + s.slide_focus_field
+    elif s.active_app == "word":
+        if _office_rect_hit(x, y, 242, OFFICE_BODY_Y, 676, 460):
+            val cp = _office_word_cp_for_xy(s.word_text, x, y)
+            s.text_cursor_cp = cp
+            if not shift_down:
+                s.text_sel_anchor_cp = cp
+            s.text_dragging = true
+            hit = "word_canvas"
     elif s.active_app == "mail":
         val mail_count = MailApp.new().filtered_emails().len()
         val max_mail = if mail_count < 4: mail_count else: 4
@@ -515,61 +1135,366 @@ pub fn office_native_click(state: OfficeNativeState, x: i64, y: i64) -> (OfficeN
     s = _office_rerender(s)
     (s, hit)
 
-fn _office_drop_last(s: text) -> text:
-    if s.len() <= 0:
-        return ""
-    s[0:s.len() - 1]
+# reason: coordinate hit-test entrypoint used by host loop and system spec
+@allow(primitive_api)
+pub fn office_native_click(state: OfficeNativeState, x: i64, y: i64) -> (OfficeNativeState, text):
+    val res = office_native_mouse_down(state, x, y, false)
+    var s = res.0
+    s.text_dragging = false
+    (s, res.1)
+
+# reason: extends drag selection while left pointer button is held
+@allow(primitive_api)
+pub fn office_native_mouse_move(state: OfficeNativeState, x: i64, y: i64) -> (OfficeNativeState, bool):
+    if not state.text_dragging:
+        return (state, false)
+    var s = state
+    val canon = _office_canonical(s.active_app)
+    var next_cp = s.text_cursor_cp
+    if canon == "word":
+        next_cp = _office_word_cp_for_xy(s.word_text, x, y)
+    elif canon == "sheets":
+        next_cp = _office_linear_cp_for_x(s.sheet_session.pending_input, x, OFFICE_FBAR_TEXT_X)
+    elif canon == "slides":
+        next_cp = _office_linear_cp_for_x(_office_active_text(s), x, OFFICE_SLIDE_TEXT_X)
+    if next_cp == s.text_cursor_cp:
+        return (s, false)
+    s.text_cursor_cp = next_cp
+    (_office_rerender(s), true)
+
+pub fn office_native_mouse_up(state: OfficeNativeState) -> (OfficeNativeState, bool):
+    if not state.text_dragging:
+        return (state, false)
+    var s = state
+    s.text_dragging = false
+    (s, true)
+
+pub fn office_native_blur(state: OfficeNativeState) -> OfficeNativeState:
+    val flushed = _office_flush_ime_no_render(state)
+    var s = flushed.0
+    s.shift_held = false
+    s.ctrl_held = false
+    s.meta_held = false
+    s.suppress_next_text = ""
+    s.text_dragging = false
+    if flushed.1:
+        return _office_rerender(s)
+    _office_with_ime_state(s)
 
 pub fn office_native_type(state: OfficeNativeState, input_text: text) -> OfficeNativeState:
     var s = state
-    if s.active_app == "sheets":
-        var sess = s.sheet_session
+    val canon = _office_canonical(s.active_app)
+    if canon == "sheets":
         if input_text == "enter":
-            if sess.pending_input != "":
-                sess = session_edit(sess, sess.selected_ref, sess.pending_input)
-                sess = SheetGuiSession(
-                    sheet: sess.sheet,
-                    selected_ref: sess.selected_ref,
-                    pending_input: "",
-                    view_top_row: sess.view_top_row,
-                    view_left_col: sess.view_left_col
-                )
+            val fl = _office_flush_ime_no_render(s)
+            s = fl.0
+            s = _office_commit_sheet_pending(s)
+            return _office_rerender(s)
+        elif input_text == "tab":
+            val fl = _office_flush_ime_no_render(s)
+            s = fl.0
+            s = _office_commit_sheet_pending(s)
+            val next_ref = _office_sheet_next_cell(s.sheet_session.selected_ref, false)
+            s.sheet_session = session_select(s.sheet_session, next_ref, 6, 5)
+            s = _office_reset_cursor_to_end(s)
+            return _office_rerender(s)
         elif input_text == "backspace":
-            sess = SheetGuiSession(
-                sheet: sess.sheet,
-                selected_ref: sess.selected_ref,
-                pending_input: _office_drop_last(sess.pending_input),
-                view_top_row: sess.view_top_row,
-                view_left_col: sess.view_left_col
-            )
+            val fl = _office_flush_ime_no_render(s)
+            s = _office_delete_active_region_or_char(fl.0, false)
+            return _office_rerender(s)
+        elif input_text == "delete":
+            val fl = _office_flush_ime_no_render(s)
+            s = _office_delete_active_region_or_char(fl.0, true)
+            return _office_rerender(s)
         elif input_text.ends_with("\n"):
-            val trimmed = input_text[0:input_text.len() - 1]
-            val commit_val = sess.pending_input + trimmed
-            sess = session_edit(sess, sess.selected_ref, commit_val)
-            sess = SheetGuiSession(
-                sheet: sess.sheet,
-                selected_ref: sess.selected_ref,
-                pending_input: "",
-                view_top_row: sess.view_top_row,
-                view_left_col: sess.view_left_col
-            )
+            val fl = _office_flush_ime_no_render(s)
+            s = fl.0
+            val trimmed = input_text.slice(0, input_text.byte_len() - 1)
+            if trimmed != "":
+                s = _office_replace_active_selection_or_insert(s, trimmed)
+            s = _office_commit_sheet_pending(s)
+            return _office_rerender(s)
         elif input_text != "":
-            sess = SheetGuiSession(
-                sheet: sess.sheet,
-                selected_ref: sess.selected_ref,
-                pending_input: sess.pending_input + input_text,
-                view_top_row: sess.view_top_row,
-                view_left_col: sess.view_left_col
-            )
-        s.sheet_session = sess
-    elif s.active_app == "word":
+            val fl = _office_flush_ime_no_render(s)
+            s = fl.0
+            s = _office_replace_active_selection_or_insert(s, input_text)
+            return _office_rerender(s)
+    elif canon == "word":
         if input_text == "enter":
-            s.word_text = s.word_text + "\n"
+            val fl = _office_flush_ime_no_render(s)
+            s = fl.0
+            if fl.1:
+                return _office_rerender(s)
+            s = _office_replace_active_selection_or_insert(s, "\n")
+            return _office_rerender(s)
+        elif input_text == "tab":
+            val fl = _office_flush_ime_no_render(s)
+            s = _office_replace_active_selection_or_insert(fl.0, "    ")
+            return _office_rerender(s)
         elif input_text == "backspace":
-            s.word_text = _office_drop_last(s.word_text)
+            val fl = _office_flush_ime_no_render(s)
+            s = _office_delete_active_region_or_char(fl.0, false)
+            return _office_rerender(s)
+        elif input_text == "delete":
+            val fl = _office_flush_ime_no_render(s)
+            s = _office_delete_active_region_or_char(fl.0, true)
+            return _office_rerender(s)
         elif input_text != "":
-            s.word_text = s.word_text + input_text
+            val fl = _office_flush_ime_no_render(s)
+            s = fl.0
+            s = _office_replace_active_selection_or_insert(s, input_text)
+            return _office_rerender(s)
+    elif canon == "slides":
+        if input_text == "enter":
+            val fl = _office_flush_ime_no_render(s)
+            s = fl.0
+            return _office_rerender(s)
+        elif input_text == "tab":
+            val fl = _office_flush_ime_no_render(s)
+            s = fl.0
+            s.slide_focus_field = if s.slide_focus_field == "title": "body" else: "title"
+            s = _office_reset_cursor_to_end(s)
+            return _office_rerender(s)
+        elif input_text == "backspace":
+            val fl = _office_flush_ime_no_render(s)
+            s = _office_delete_active_region_or_char(fl.0, false)
+            return _office_rerender(s)
+        elif input_text == "delete":
+            val fl = _office_flush_ime_no_render(s)
+            s = _office_delete_active_region_or_char(fl.0, true)
+            return _office_rerender(s)
+        elif input_text != "":
+            val fl = _office_flush_ime_no_render(s)
+            s = fl.0
+            s = _office_replace_active_selection_or_insert(s, input_text)
+            return _office_rerender(s)
     _office_rerender(s)
+
+# reason: local keyboard handler converts canonical VK codes + modifiers to Office actions & clipboard output
+@allow(primitive_api)
+pub fn office_native_handle_key_with_mods(state: OfficeNativeState, keycode: i64, mods: i64, pressed: bool, os_clip_in: text) -> (OfficeNativeState, bool, text):
+    var s = state
+    val canon = winit_keycode_to_canon(keycode)
+    if canon == CANON_SHIFT:
+        s.shift_held = pressed
+        return (s, false, "")
+    if canon == CANON_CTRL:
+        s.ctrl_held = pressed
+        return (s, false, "")
+    if canon == CANON_META:
+        s.meta_held = pressed
+        return (s, false, "")
+    if not pressed:
+        s.suppress_next_text = ""
+        return (s, false, "")
+
+    s.suppress_next_text = ""
+    if not office_native_ime_allowed(s):
+        return (s, false, "")
+
+    val shift_down = s.shift_held or ((mods & 1) != 0)
+    val primary_accel = s.ctrl_held or s.meta_held or ((mods & 2) != 0) or ((mods & 8) != 0)
+
+    if primary_accel and canon == CANON_Z:
+        val fl = _office_flush_ime_no_render(s)
+        s = fl.0
+        s.suppress_next_text = "z"
+        val res = if shift_down: _office_redo(s) else: _office_undo(s)
+        s = res.0
+        if res.1 or fl.1:
+            return (_office_rerender(s), true, "")
+        return (s, false, "")
+
+    if primary_accel and canon == CANON_Y:
+        val fl = _office_flush_ime_no_render(s)
+        s = fl.0
+        s.suppress_next_text = "y"
+        val res = _office_redo(s)
+        s = res.0
+        if res.1 or fl.1:
+            return (_office_rerender(s), true, "")
+        return (s, false, "")
+
+    if primary_accel and canon == CANON_A:
+        val fl = _office_flush_ime_no_render(s)
+        s = fl.0
+        s.suppress_next_text = "a"
+        val total = stb_cp_len(_office_active_text(s))
+        s.text_sel_anchor_cp = 0
+        s.text_cursor_cp = total
+        return (_office_rerender(s), true, "")
+
+    if primary_accel and canon == CANON_C:
+        s.suppress_next_text = "c"
+        var copied = office_native_selected_text(s)
+        if copied == "" and _office_canonical(s.active_app) == "sheets":
+            copied = if s.sheet_session.pending_input != "": s.sheet_session.pending_input else: _office_sheet_raw_text(s.sheet_session.sheet, s.sheet_session.selected_ref)
+        if copied != "":
+            s.clipboard_cache = copied
+            return (s, false, copied)
+        return (s, false, "")
+
+    if primary_accel and canon == CANON_X:
+        val fl = _office_flush_ime_no_render(s)
+        s = fl.0
+        s.suppress_next_text = "x"
+        val cut = office_native_selected_text(s)
+        if cut == "":
+            return (s, false, "")
+        s.clipboard_cache = cut
+        s = _office_replace_active_selection_or_insert(s, "")
+        return (_office_rerender(s), true, cut)
+
+    if primary_accel and canon == CANON_V:
+        val fl = _office_flush_ime_no_render(s)
+        s = fl.0
+        s.suppress_next_text = "v"
+        val clip = if os_clip_in != "": os_clip_in else: s.clipboard_cache
+        if clip == "":
+            return (s, false, "")
+        s.clipboard_cache = clip
+        s = _office_replace_active_selection_or_insert(s, clip)
+        return (_office_rerender(s), true, "")
+
+    if canon == CANON_ENTER or keycode == 13:
+        s.suppress_next_text = "\r"
+        return (office_native_type(s, "enter"), true, "")
+    if canon == CANON_TAB or keycode == 9:
+        s.suppress_next_text = "\t"
+        if _office_canonical(s.active_app) == "sheets" and shift_down:
+            val fl = _office_flush_ime_no_render(s)
+            s = _office_commit_sheet_pending(fl.0)
+            val prev_ref = _office_sheet_next_cell(s.sheet_session.selected_ref, true)
+            s.sheet_session = session_select(s.sheet_session, prev_ref, 6, 5)
+            s = _office_reset_cursor_to_end(s)
+            return (_office_rerender(s), true, "")
+        return (office_native_type(s, "tab"), true, "")
+    if canon == CANON_BACKSPACE or keycode == 8:
+        return (office_native_type(s, "backspace"), true, "")
+    if canon == CANON_DELETE or keycode == 46 or keycode == 127:
+        return (office_native_type(s, "delete"), true, "")
+    if canon == CANON_ESCAPE:
+        if s.ime_preedit != "":
+            s.ime_preedit = ""
+            s.ime_cursor_start = 0
+            s.ime_cursor_end = 0
+            return (_office_rerender(s), true, "")
+        s.text_sel_anchor_cp = s.text_cursor_cp
+        return (_office_rerender(s), true, "")
+    if canon == CANON_LEFT or keycode == 37:
+        val fl = _office_flush_ime_no_render(s)
+        s = fl.0
+        val stb = StudioTextBuffer.create(_office_active_text(s))
+        val cur = stb_clamp(s.text_cursor_cp, 0, stb.codepoint_len())
+        s.text_cursor_cp = stb.prev_grapheme_cp(cur)
+        if not shift_down:
+            s.text_sel_anchor_cp = s.text_cursor_cp
+        return (_office_rerender(s), true, "")
+    if canon == CANON_RIGHT or keycode == 39:
+        val fl = _office_flush_ime_no_render(s)
+        s = fl.0
+        val stb = StudioTextBuffer.create(_office_active_text(s))
+        val cur = stb_clamp(s.text_cursor_cp, 0, stb.codepoint_len())
+        s.text_cursor_cp = stb.next_grapheme_cp(cur)
+        if not shift_down:
+            s.text_sel_anchor_cp = s.text_cursor_cp
+        return (_office_rerender(s), true, "")
+    if canon == CANON_UP or keycode == 38 or canon == CANON_DOWN or keycode == 40:
+        val delta: i64 = if canon == CANON_UP or keycode == 38: -1 else: 1
+        val fl = _office_flush_ime_no_render(s)
+        s = fl.0
+        val canon_app = _office_canonical(s.active_app)
+        if canon_app == "sheets":
+            s = _office_commit_sheet_pending(s)
+            val next_ref = _office_sheet_offset_row(s.sheet_session.selected_ref, delta)
+            s.sheet_session = session_select(s.sheet_session, next_ref, 6, 5)
+            s = _office_reset_cursor_to_end(s)
+            return (_office_rerender(s), true, "")
+        val stb = StudioTextBuffer.create(_office_active_text(s))
+        val cur = stb_clamp(s.text_cursor_cp, 0, stb.codepoint_len())
+        val lc = stb.line_col_for_cp(cur)
+        val max_line = if stb.line_count() > 0: stb.line_count() - 1 else: 0
+        val target_line = stb_clamp(lc.0 + delta, 0, max_line)
+        s.text_cursor_cp = stb.cp_for_line_col(target_line, lc.1)
+        if not shift_down:
+            s.text_sel_anchor_cp = s.text_cursor_cp
+        return (_office_rerender(s), true, "")
+    if canon == CANON_HOME:
+        val fl = _office_flush_ime_no_render(s)
+        s = fl.0
+        s.text_cursor_cp = 0
+        if not shift_down:
+            s.text_sel_anchor_cp = 0
+        return (_office_rerender(s), true, "")
+    if canon == CANON_END:
+        val fl = _office_flush_ime_no_render(s)
+        s = fl.0
+        val total = stb_cp_len(_office_active_text(s))
+        s.text_cursor_cp = total
+        if not shift_down:
+            s.text_sel_anchor_cp = total
+        return (_office_rerender(s), true, "")
+    (s, false, "")
+
+# reason: unified winit event dispatcher (IME, drag, release, blur, overflow, keyboard, clipboard)
+@allow(primitive_api)
+pub fn office_native_apply_event(state: OfficeNativeState, ev: GuiWindowEvent, os_clip_in: text) -> (OfficeNativeState, bool, text):
+    var s = state
+    if ev.kind == GUI_EVT_CLOSE:
+        s.running = false
+        return (s, false, "")
+    if ev.kind == GUI_EVT_UNFOCUSED or ev.kind == GUI_EVT_INPUT_OVERFLOW:
+        val had_pre = s.ime_preedit != ""
+        s = office_native_blur(s)
+        return (s, had_pre, "")
+    if ev.kind == GUI_EVT_IME_PREEDIT:
+        s.suppress_next_text = ""
+        if not office_native_ime_allowed(s):
+            return (s, false, "")
+        s = office_native_set_ime_preedit(s, ev.text_ch, ev.ime_cursor_start, ev.ime_cursor_end)
+        return (s, true, "")
+    if ev.kind == GUI_EVT_MOUSE_MOVED:
+        val mx = gui_coord_to_i64(ev.x)
+        val my = gui_coord_to_i64(ev.y)
+        val mv = office_native_mouse_move(s, mx, my)
+        return (mv.0, mv.1, "")
+    if ev.kind == GUI_EVT_MOUSE_BUTTON:
+        if ev.pressed:
+            s.suppress_next_text = ""
+        if ev.btn == 0:
+            if not ev.pressed:
+                val up = office_native_mouse_up(s)
+                return (up.0, up.1, "")
+            val lx = gui_coord_to_i64(ev.x)
+            val ly = gui_coord_to_i64(ev.y)
+            val shift_down = s.shift_held or ((ev.mods & 1) != 0)
+            val dn = office_native_mouse_down(s, lx, ly, shift_down)
+            return (dn.0, true, "")
+        return (s, false, "")
+    if ev.kind == GUI_EVT_TEXT_INPUT:
+        val primary_accel = s.ctrl_held or s.meta_held or ((ev.mods & 2) != 0) or ((ev.mods & 8) != 0)
+        if s.suppress_next_text != "":
+            val suppressed = s.suppress_next_text
+            s.suppress_next_text = ""
+            if ev.text_ch.lower() == suppressed.lower():
+                return (s, false, "")
+        if primary_accel or ev.text_ch == "" or not office_native_ime_allowed(s):
+            return (s, false, "")
+        return (office_native_type(s, ev.text_ch), true, "")
+    if ev.kind == GUI_EVT_KEYBOARD:
+        return office_native_handle_key_with_mods(s, ev.keycode, ev.mods, ev.pressed, os_clip_in)
+    (s, false, "")
+
+pub fn office_native_sync_ime(mut renderer: GuiRenderer, state: OfficeNativeState, last_allowed: bool) -> bool:
+    val now_allowed = office_native_ime_allowed(state)
+    if now_allowed != last_allowed:
+        val _ok = renderer.set_ime_allowed(now_allowed)
+        if now_allowed:
+            val _p = renderer.set_ime_purpose(GUI_IME_PURPOSE_NORMAL)
+    if now_allowed:
+        val area = office_native_ime_cursor_area(state)
+        val _c = renderer.set_ime_cursor_area(area.0, area.1, area.2, area.3)
+    now_allowed
 
 pub fn office_native_snapshot_json(state: OfficeNativeState) -> text:
     val sheet = state.sheet_session.sheet
@@ -579,6 +1504,10 @@ pub fn office_native_snapshot_json(state: OfficeNativeState) -> text:
         json_kv_str("active_app", state.active_app),
         json_kv_str("selected_cell", state.sheet_session.selected_ref),
         json_kv_str("pending_input", state.sheet_session.pending_input),
+        json_kv_str("ime_preedit", state.ime_preedit),
+        json_kv_int("ime_cursor_start", state.ime_cursor_start),
+        json_kv_int("ime_cursor_end", state.ime_cursor_end),
+        json_kv_bool("ime_allowed", state.ime_allowed),
         json_kv_str("b2_value", _office_sheet_cell_text(sheet, "B2")),
         json_kv_str("d2_value", _office_sheet_cell_text(sheet, "D2")),
         json_kv_str("d3_value", _office_sheet_cell_text(sheet, "D3")),
@@ -596,9 +1525,13 @@ pub fn office_native_snapshot_json(state: OfficeNativeState) -> text:
     ]
     "{" + fields.join(",") + "}"
 
+fn _office_release_state_pixels(resolved_backend: text, pixels: [u32]):
+    if engine2d_readback_pixels_are_callers(resolved_backend):
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(pixels)
+
 fn _office_present(renderer: GuiRenderer, frame: OfficeNativeFrame) -> bool:
-    val xrgb = argb_u32_to_xrgb_i64(frame.pixels)
-    renderer.present_rgba(frame.width.to_i64(), frame.height.to_i64(), xrgb)
+    renderer.present_argb_u32(frame.width.to_i64(), frame.height.to_i64(), frame.pixels)
 
 pub fn office_native_host_adopt(held: OfficeNativeState, next: OfficeNativeState) -> OfficeNativeState:
     """Replace the state a host loop holds with the result of one input.
@@ -649,7 +1582,7 @@ fn _office_handle_http(fd: i64, state: OfficeNativeState, renderer: GuiRenderer)
     if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/capture"):
         val out_path = json_field_text(req.body, "path")
         val ok = save_argb_png(out_path, s.last_frame.pixels, s.last_frame.width, s.last_frame.height)
-        val status: i32 = if ok: 200 else: 400
+        val status: i32 = if ok: 200i32 else: 400i32
         val body = "{" + [
             json_kv_bool("ok", ok),
             json_kv_str("path", out_path),
@@ -722,8 +1655,12 @@ pub fn run_office_native_gui(initial_app: text, args: [text]) -> i32:
     var state = office_native_state_new(initial_app, backend)
     if not _office_present(renderer, state.last_frame):
         print "Error: failed to present initial Office frame"
+        _office_release_state_pixels(state.last_frame.resolved_backend, state.last_frame.pixels)
         _ = renderer.close()
         return 1
+
+    var last_ime_allowed = false
+    last_ime_allowed = office_native_sync_ime(renderer, state, last_ime_allowed)
 
     if capture_png != "":
         _ = save_argb_png(capture_png, state.last_frame.pixels, state.last_frame.width, state.last_frame.height)
@@ -734,6 +1671,7 @@ pub fn run_office_native_gui(initial_app: text, args: [text]) -> i32:
         listener_fd = tcp_listener_bind_fd(addr)
         if listener_fd < 0:
             print "Error: Office UI access bind failed: {addr}"
+            _office_release_state_pixels(state.last_frame.resolved_backend, state.last_frame.pixels)
             _ = renderer.close()
             return 1
         print "[office] UI access ready on http://{addr}/api/test/ready"
@@ -742,29 +1680,24 @@ pub fn run_office_native_gui(initial_app: text, args: [text]) -> i32:
         var dirty = false
         var ev = renderer.poll_event()
         while ev.kind != GUI_EVT_NONE:
-            if ev.kind == GUI_EVT_CLOSE:
-                state.running = false
-                break
-            elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.pressed and ev.btn == 0:
-                val lx = gui_coord_to_i64(ev.x)
-                val ly = gui_coord_to_i64(ev.y)
-                val click_res = office_native_click(state, lx, ly)
-                state = office_native_host_adopt(state, click_res.0)
-                dirty = true
-            elif ev.kind == GUI_EVT_TEXT_INPUT and ev.text_ch != "":
-                state = office_native_host_adopt(state, office_native_type(state, ev.text_ch))
-                dirty = true
-            elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+            var os_clip_in = ""
+            if ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
                 val canon = winit_keycode_to_canon(ev.keycode)
-                if canon == CANON_ENTER or ev.keycode == 13:
-                    state = office_native_host_adopt(state, office_native_type(state, "enter"))
-                    dirty = true
-                elif canon == CANON_BACKSPACE or ev.keycode == 8:
-                    state = office_native_host_adopt(state, office_native_type(state, "backspace"))
-                    dirty = true
+                val primary_accel = state.ctrl_held or state.meta_held or ((ev.mods & 2) != 0) or ((ev.mods & 8) != 0)
+                if canon == CANON_V and primary_accel:
+                    os_clip_in = renderer.clipboard_get_text()
+            val res = office_native_apply_event(state, ev, os_clip_in)
+            state = office_native_host_adopt(state, res.0)
+            if res.2 != "":
+                val _cok = renderer.clipboard_set_text(res.2)
+            if res.1:
+                dirty = true
+            if not state.running:
+                break
             ev = renderer.poll_event()
 
         if dirty and state.running:
+            last_ime_allowed = office_native_sync_ime(renderer, state, last_ime_allowed)
             _ = _office_present(renderer, state.last_frame)
 
         if not state.running:
@@ -781,5 +1714,6 @@ pub fn run_office_native_gui(initial_app: text, args: [text]) -> i32:
 
     if listener_fd >= 0:
         _ = tcp_fd_close(listener_fd)
+    _office_release_state_pixels(state.last_frame.resolved_backend, state.last_frame.pixels)
     _ = renderer.close()
     0

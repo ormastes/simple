@@ -191,7 +191,15 @@ pub fn resolve_dependency_closure(
 
     var visited: [text] = []
     var unresolved: [text] = []
-    var queue: [text] = [entry_module]
+    var declarative_extra_assets: [text] = []
+    var queue: [text] = []
+
+    if entry_module.trim().ends_with(".ui.sdn"):
+        declarative_extra_assets.push(entry_module.trim())
+        queue.push("src/lib/common/ui/parse/sdn_tree.spl")
+        queue.push("src/lib/nogc_sync_mut/ui/session.spl")
+    else:
+        queue.push(entry_module)
 
     while not queue.is_empty():
         val current = queue[0]
@@ -225,6 +233,9 @@ pub fn resolve_dependency_closure(
 
     val backend_mods = _selected_backend_modules(platform, gui_backend)
     var assets: [text] = []
+    for dasset in declarative_extra_assets:
+        if not _list_contains(assets, dasset):
+            assets.push(dasset)
     for asset in extra_assets:
         if not _list_contains(assets, asset):
             assets.push(asset)
@@ -456,3 +467,86 @@ fn _list_contains(items: [text], target: text) -> bool:
         if item == target:
             return true
     false
+
+pub fn generate_declarative_mobile_entry(manifest: MobilePackageManifest, ui_sdn_path: text) -> text:
+    """Generate a minimal static Simple AOT entry point for a declarative-only
+    `.ui.sdn` application, loading its bundled UI tree into UISession and binding
+    existing declarative widget actions without platform-specific UI code."""
+    val raw_ui = if ui_sdn_path.trim() != "":
+        ui_sdn_path.trim()
+    elif manifest.application.entry.trim().ends_with(".ui.sdn"):
+        manifest.application.entry.trim()
+    else:
+        "app.ui.sdn"
+    val app_id = manifest.application.id.trim()
+    val app_name = manifest.application.name.trim()
+    val app_ver = manifest.application.version.trim()
+
+    var lines: [text] = []
+    lines.push("# Auto-generated declarative mobile static entry for {app_id} ({app_ver})")
+    lines.push(r"use common.ui.parse.sdn_tree.{build_tree_from_source}")
+    lines.push(r"use common.ui.widget.{UIEvent}")
+    lines.push(r"use std.io_runtime.{file_read}")
+    lines.push(r"use std.nogc_sync_mut.ui.session.{UISession}")
+    lines.push("")
+    lines.push("pub val BUNDLED_APP_ID: text = \"{app_id}\"")
+    lines.push("pub val BUNDLED_APP_NAME: text = \"{app_name}\"")
+    lines.push("pub val BUNDLED_APP_VERSION: text = \"{app_ver}\"")
+    lines.push("pub val BUNDLED_UI_SDN_PATH: text = \"{raw_ui}\"")
+    lines.push("")
+    lines.push("pub fn bundled_ui_sdn_path() -> text:")
+    lines.push("    BUNDLED_UI_SDN_PATH")
+    lines.push("")
+    lines.push("pub fn load_declarative_session() -> Result<UISession, text>:")
+    lines.push("    val source = file_read(BUNDLED_UI_SDN_PATH)")
+    lines.push("    if source.trim() == \"\":")
+    lines.push("        return Err(\"empty or missing bundled declarative UI: \" + BUNDLED_UI_SDN_PATH)")
+    lines.push("    val tree_res = build_tree_from_source(source)")
+    lines.push("    match tree_res:")
+    lines.push("        case Ok(tree):")
+    lines.push("            var session = UISession.new(tree.with_title(BUNDLED_APP_NAME))")
+    lines.push("            Ok(session)")
+    lines.push("        case Err(err):")
+    lines.push("            Err(err)")
+    lines.push("")
+    lines.push("pub fn dispatch_declarative_action(session: UISession, action_name: text) -> bool:")
+    lines.push("    val clean = action_name.trim()")
+    lines.push("    if clean == \"\":")
+    lines.push("        return false")
+    lines.push("    session.dispatch(UIEvent.Action(name: clean))")
+    lines.push("    true")
+    lines.push("")
+    lines.push("pub fn main() -> i64:")
+    lines.push("    match load_declarative_session():")
+    lines.push("        case Ok(_): 0")
+    lines.push("        case Err(_): 1")
+    lines.join("\n") + "\n"
+
+fn _classify_tui_forbidden_dependency(normalized_path: text) -> text:
+    if normalized_path.contains("vulkan") or normalized_path.ends_with(".spv") or normalized_path.contains("spirv"):
+        return "vulkan"
+    if normalized_path.contains("metal") or normalized_path.ends_with(".metallib") or normalized_path.contains("moltenvk"):
+        return "metal"
+    if normalized_path.contains("tauri") or normalized_path.contains("ui.tauri"):
+        return "tauri"
+    if normalized_path.contains("webview") or normalized_path.contains("electron") or normalized_path.contains("ui.browser") or normalized_path.contains("ui.web"):
+        return "webview"
+    if normalized_path.contains("/gpu/") or normalized_path.starts_with("gpu/") or normalized_path.contains("engine2d") or normalized_path.contains("spl_winit") or normalized_path.contains("winit"):
+        return "gpu"
+    ""
+
+pub fn validate_tui_only_dependency_closure(files: [text]) -> [text]:
+    """Verify Section 10 minimal build boundary: a TUI-only dependency closure
+    must not pull in any GPU, Engine2D, Vulkan, Metal, WebView, Winit, or Tauri
+    modules or shader artifacts. Returns an empty list when clean."""
+    var violations: [text] = []
+    for raw_file in files:
+        val norm = raw_file.trim().to_lower().replace("\\", "/")
+        if norm == "":
+            continue
+        val category = _classify_tui_forbidden_dependency(norm)
+        if category != "":
+            val diag = "tui-forbidden-dependency[{category}]: {raw_file.trim()}"
+            if not _list_contains(violations, diag):
+                violations.push(diag)
+    violations

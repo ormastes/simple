@@ -1,5 +1,5 @@
 use std.spec
-use std.nogc_sync_mut.sffi.process_memory.{proc_status_kib, host_commit_avail_kib, host_commit_avail_kib_from_meminfo, host_commit_avail_kib_from_bytes, freebsd_vm_available_kib_from_sysctl}
+use std.nogc_sync_mut.sffi.process_memory.{proc_status_kib, host_commit_avail_kib, host_commit_avail_kib_from_meminfo, host_commit_avail_kib_from_bytes, freebsd_vm_available_kib_from_sysctl, macos_vm_available_with_swap_from_v1}
 
 # Pure decoders behind host_commit_avail_kib, compiled on every platform so a
 # Linux host covers the FreeBSD and Windows branches. Unknown is -1: the shard
@@ -58,5 +58,25 @@ describe "process memory commit headroom decoders":
         # pages * page_size would overflow i64.
         expect(freebsd_vm_available_kib_from_sysctl("hw.pagesize: 4611686018427387904\nvm.stats.vm.v_free_count: 4\nvm.stats.vm.v_inactive_count: 0\n")).to_equal(-1)
 
+    it "deducts active macOS swap usage from vm_stat reclaimable headroom and clamps to zero":
+        val vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 100000.\nPages inactive: 100000.\n"
+        # 200000 * 16 KiB = 3,200,000 KiB
+        val no_swap = macos_vm_available_with_swap_from_v1(vm, "")
+        expect(no_swap.valid).to_equal(true)
+        expect(no_swap.kib).to_equal(3200000)
+        val partial = macos_vm_available_with_swap_from_v1(vm, "vm.swapusage: total = 2048.00M  used = 1000.00M  free = 1048.00M  (encrypted)\n")
+        expect(partial.valid).to_equal(true)
+        expect(partial.kib).to_equal(3200000 - 1024000)
+        val heavy = macos_vm_available_with_swap_from_v1(vm, "vm.swapusage: total = 48128.00M  used = 43832.56M  free = 4295.44M  (encrypted)\n")
+        expect(heavy.valid).to_equal(true)
+        expect(heavy.kib).to_equal(0)
+        val gig = macos_vm_available_with_swap_from_v1(vm, "vm.swapusage: total = 4.00G  used = 1.50G  free = 2.50G\n")
+        expect(gig.valid).to_equal(true)
+        expect(gig.kib).to_equal(3200000 - 1572864)
+        val locale_comma = macos_vm_available_with_swap_from_v1(vm, "vm.swapusage: total = 2048,00M  used = 1000,00M  free = 1048,00M  (encrypted)\n")
+        expect(locale_comma.valid).to_equal(true)
+        expect(locale_comma.kib).to_equal(3200000 - 1024000)
+        expect(macos_vm_available_with_swap_from_v1("garbage", "vm.swapusage: used = 10.00M").valid).to_equal(false)
+
     it "reads real commit headroom on this host":
-        expect(host_commit_avail_kib() > 0).to_be_true()
+        expect(host_commit_avail_kib() >= 0).to_be_true()

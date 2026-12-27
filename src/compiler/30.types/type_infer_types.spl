@@ -107,12 +107,70 @@ impl Substitution:
         """Insert a substitution."""
         self.map[id] = ty
 
-    me apply(ty: HirType) -> HirType:
-        """Apply substitution to a type, with path compression for O(1) amortized lookups."""
+    fn _has_bound_var(ty: HirType) -> bool:
+        """Read-only check whether `ty` contains any type variable bound in `self.map`."""
+        match ty.kind:
+            case Infer(id, _):
+                self.map.contains_key(id)
+            case Function(params, ret, effects):
+                for p in params:
+                    if self._has_bound_var(p):
+                        return true
+                if self._has_bound_var(ret):
+                    return true
+                for effect in effects:
+                    match effect.kind:
+                        case Throws(thrown):
+                            if self._has_bound_var(thrown):
+                                return true
+                        case _: ()
+                false
+            case Tuple(elements):
+                for e in elements:
+                    if self._has_bound_var(e):
+                        return true
+                false
+            case Union(members):
+                for m in members:
+                    if self._has_bound_var(m):
+                        return true
+                false
+            case Isolated(inner):
+                self._has_bound_var(inner)
+            case Projection(base, _):
+                self._has_bound_var(base)
+            case TypeParam(_, bounds):
+                for b in bounds:
+                    if self._has_bound_var(b):
+                        return true
+                false
+            case Array(element, _) | Slice(element):
+                self._has_bound_var(element)
+            case Dict(key, value):
+                self._has_bound_var(key) or self._has_bound_var(value)
+            case Optional(inner) | Ref(inner, _) | Ptr(inner, _) | Unique(inner) | Shared(inner) | Weak(inner):
+                self._has_bound_var(inner)
+            case Result(ok, err):
+                self._has_bound_var(ok) or self._has_bound_var(err)
+            case Named(_, args):
+                for a in args:
+                    if self._has_bound_var(a):
+                        return true
+                false
+            case Tensor(element, _, _):
+                self._has_bound_var(element)
+            case _:
+                false
+
+    me _apply_inner(ty: HirType) -> HirType:
+        """Apply substitution knowing `self.map` is non-empty and `ty` may contain bound vars."""
         match ty.kind:
             case Infer(id, level):
-                if self.map[id].?:
-                    val resolved = self.apply(self.map[id])
+                if self.map.contains_key(id):
+                    val mapped = self.map[id]
+                    if not self._has_bound_var(mapped):
+                        return mapped
+                    val resolved = self._apply_inner(mapped)
                     # Path compression: cache resolved type for future lookups
                     self.map[id] = resolved
                     resolved
@@ -123,71 +181,95 @@ impl Substitution:
                 # parameter (instantiate_type already does), else a variable
                 # bound only through a thrown type stays unresolved
                 # (generics plan packet E2, F05).
-                var new_effects: [Effect] = []
-                for effect in effects:
-                    val applied_kind = match effect.kind:
-                        case Throws(thrown): EffectKind.Throws(self.apply(thrown))
-                        case _: effect.kind
-                    new_effects = new_effects.push(Effect(kind: applied_kind, span: effect.span))
-                var new_params: [HirType] = []
-                for p in params:
-                    new_params = new_params.push(self.apply(p))
+                val new_effects = if effects.is_empty():
+                    effects
+                else:
+                    var eff_out: [Effect] = []
+                    for effect in effects:
+                        val applied_kind = match effect.kind:
+                            case Throws(thrown): EffectKind.Throws(self._apply_inner(thrown))
+                            case _: effect.kind
+                        eff_out = eff_out.push(Effect(kind: applied_kind, span: effect.span))
+                    eff_out
+                val new_params = if params.is_empty():
+                    params
+                else:
+                    var params_out: [HirType] = []
+                    for p in params:
+                        params_out = params_out.push(self._apply_inner(p))
+                    params_out
                 HirType(
-                    kind: HirTypeKind.Function(new_params, self.apply(ret), new_effects),
+                    kind: HirTypeKind.Function(new_params, self._apply_inner(ret), new_effects),
                     span: ty.span
                 )
             case Tuple(elements):
+                if elements.is_empty():
+                    return ty
                 var new_elements: [HirType] = []
                 for e in elements:
-                    new_elements = new_elements.push(self.apply(e))
+                    new_elements = new_elements.push(self._apply_inner(e))
                 HirType(kind: HirTypeKind.Tuple(new_elements), span: ty.span)
             case Union(members):
+                if members.is_empty():
+                    return ty
                 var new_members: [HirType] = []
                 for m in members:
-                    new_members = new_members.push(self.apply(m))
+                    new_members = new_members.push(self._apply_inner(m))
                 HirType(kind: HirTypeKind.Union(new_members), span: ty.span)
             case Isolated(inner):
-                HirType(kind: HirTypeKind.Isolated(self.apply(inner)), span: ty.span)
+                HirType(kind: HirTypeKind.Isolated(self._apply_inner(inner)), span: ty.span)
             case Projection(base, assoc_name):
-                HirType(kind: HirTypeKind.Projection(self.apply(base), assoc_name), span: ty.span)
+                HirType(kind: HirTypeKind.Projection(self._apply_inner(base), assoc_name), span: ty.span)
             case TypeParam(name, bounds):
                 # The binder itself is not a variable, but its bounds are
                 # ordinary types that may mention one.
+                if bounds.is_empty():
+                    return ty
                 var new_bounds: [HirType] = []
                 for b in bounds:
-                    new_bounds = new_bounds.push(self.apply(b))
+                    new_bounds = new_bounds.push(self._apply_inner(b))
                 HirType(kind: HirTypeKind.TypeParam(name, new_bounds), span: ty.span)
             case Array(element, size):
-                HirType(kind: HirTypeKind.Array(self.apply(element), size), span: ty.span)
+                HirType(kind: HirTypeKind.Array(self._apply_inner(element), size), span: ty.span)
             case Slice(element):
-                HirType(kind: HirTypeKind.Slice(self.apply(element)), span: ty.span)
+                HirType(kind: HirTypeKind.Slice(self._apply_inner(element)), span: ty.span)
             case Dict(key, value):
-                HirType(kind: HirTypeKind.Dict(self.apply(key), self.apply(value)), span: ty.span)
+                HirType(kind: HirTypeKind.Dict(self._apply_inner(key), self._apply_inner(value)), span: ty.span)
             case Optional(inner):
-                HirType(kind: HirTypeKind.Optional(self.apply(inner)), span: ty.span)
+                HirType(kind: HirTypeKind.Optional(self._apply_inner(inner)), span: ty.span)
             case Result(ok, err):
-                HirType(kind: HirTypeKind.Result(self.apply(ok), self.apply(err)), span: ty.span)
+                HirType(kind: HirTypeKind.Result(self._apply_inner(ok), self._apply_inner(err)), span: ty.span)
             case Ref(inner, mutable):
-                HirType(kind: HirTypeKind.Ref(self.apply(inner), mutable), span: ty.span)
+                HirType(kind: HirTypeKind.Ref(self._apply_inner(inner), mutable), span: ty.span)
             case Ptr(inner, mutable):
-                HirType(kind: HirTypeKind.Ptr(self.apply(inner), mutable), span: ty.span)
+                HirType(kind: HirTypeKind.Ptr(self._apply_inner(inner), mutable), span: ty.span)
             case Unique(inner):
-                HirType(kind: HirTypeKind.Unique(self.apply(inner)), span: ty.span)
+                HirType(kind: HirTypeKind.Unique(self._apply_inner(inner)), span: ty.span)
             case Shared(inner):
-                HirType(kind: HirTypeKind.Shared(self.apply(inner)), span: ty.span)
+                HirType(kind: HirTypeKind.Shared(self._apply_inner(inner)), span: ty.span)
             case Weak(inner):
-                HirType(kind: HirTypeKind.Weak(self.apply(inner)), span: ty.span)
+                HirType(kind: HirTypeKind.Weak(self._apply_inner(inner)), span: ty.span)
             case Named(symbol, args):
+                if args.is_empty():
+                    return ty
                 var new_args: [HirType] = []
                 for a in args:
-                    new_args = new_args.push(self.apply(a))
+                    new_args = new_args.push(self._apply_inner(a))
                 HirType(kind: HirTypeKind.Named(symbol, new_args), span: ty.span)
             case Tensor(element, dims, device):
-                HirType(kind: HirTypeKind.Tensor(self.apply(element), dims, device), span: ty.span)
+                HirType(kind: HirTypeKind.Tensor(self._apply_inner(element), dims, device), span: ty.span)
             case Layer(input, output):
                 HirType(kind: HirTypeKind.Layer(input, output), span: ty.span)
             case _:
                 ty
+
+    me apply(ty: HirType) -> HirType:
+        """Apply substitution to a type, with path compression for O(1) amortized lookups."""
+        if self.map.is_empty():
+            return ty
+        if not self._has_bound_var(ty):
+            return ty
+        self._apply_inner(ty)
 
 # ============================================================================
 # Type Inference Errors

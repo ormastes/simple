@@ -719,34 +719,50 @@ uint8_t* rt_struct_alloc(int64_t size) {
 }
 
 uint8_t* rt_struct_alloc_typed(int64_t size, int64_t type_id) {
-    if (size == 0) return NULL;
-    uint8_t* ptr = rt_alloc(size);
-    if (type_id != 0 && !rt_struct_type_register_ptr(ptr, (uint64_t)type_id)) {
-        rt_oom_panic("object registry", (uint64_t)size);
+    if (size <= 0) return NULL;
+    size_t actual_bytes = spl_struct_unpack_size((uint64_t)size);
+    if (actual_bytes == 0) return NULL;
+    uint64_t layout = spl_struct_unpack_layout((uint64_t)size);
+    uint8_t* ptr = rt_alloc((int64_t)actual_bytes);
+    if (type_id != 0 && !rt_struct_type_register_ptr_full(ptr, (uint64_t)type_id, actual_bytes, layout)) {
+        rt_oom_panic("object registry", (uint64_t)actual_bytes);
     }
     return ptr;
 }
 
 int8_t rt_struct_check_type(int64_t value, int64_t expected_type_id) {
-    if (expected_type_id == 0) return 0;
+    uint64_t expected_nominal = RT_BASIC_NOMINAL_ID((uint64_t)expected_type_id);
+    if (expected_nominal == 0) return 0;
     if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
     uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
     if (ptr < 4096) return 0;
-    uint64_t actual_type_id = 0;
-    if (!rt_struct_type_lookup_ptr((void*)ptr, &actual_type_id)) return 0;
-    return actual_type_id == (uint64_t)expected_type_id ? 1 : 0;
+    uint64_t actual_flags = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &actual_flags)) return 0;
+    return RT_BASIC_NOMINAL_ID(actual_flags) == expected_nominal ? 1 : 0;
 }
 
-/* The runtime type id a typed allocation registered for `value`, or 0 when
- * it is not a typed struct. An erased-receiver method call reads it once and
- * compares it with each candidate owner inline. */
+/* The nominal runtime type id (56-bit) a typed allocation registered for `value`
+ * (tag 1), or 0 when untyped/anonymous. Internal tag-5 queries return positive
+ * byte size iff `ptr` was registered with RT_BASIC_KIND_STRUCT; tag-7 queries
+ * return its packed field-kind layout descriptor (0 when unmapped/non-struct). */
 int64_t rt_struct_type_id(int64_t value) {
-    if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
+    uintptr_t tag = ((uintptr_t)value) & (uintptr_t)7;
     uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
     if (ptr < 4096) return 0;
-    uint64_t type_id = 0;
-    if (!rt_struct_type_lookup_ptr((void*)ptr, &type_id)) return 0;
-    return (int64_t)type_id;
+    if (tag == (uintptr_t)RT_STRUCT_VALUE_BYTES_QUERY_TAG) {
+        size_t bytes = 0;
+        if (!rt_struct_value_lookup_info((void*)ptr, &bytes, NULL)) return 0;
+        return (int64_t)bytes;
+    }
+    if (tag == (uintptr_t)RT_STRUCT_VALUE_LAYOUT_QUERY_TAG) {
+        uint64_t layout = 0;
+        if (!rt_struct_value_lookup_info((void*)ptr, NULL, &layout)) return 0;
+        return (int64_t)layout;
+    }
+    if (tag != 1) return 0;
+    uint64_t flags = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &flags)) return 0;
+    return (int64_t)RT_BASIC_NOMINAL_ID(flags);
 }
 
 int8_t rt_struct_receiver_valid(

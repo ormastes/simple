@@ -33,7 +33,8 @@ use std.nogc_sync_mut.gpu.native_session_owner_v1.{NativeSessionOwnerV1,
     native_session_owner_is_live_v1, native_session_owner_claim_destroy_v1,
     native_session_owner_finish_destroy_v1}
 use std.diag.{dbg_stage, dbg_event_hop, dbg_events_on}
-use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64, raw_read_u8}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64, raw_read_i32, raw_read_u8}
+use std.common.ui.chrome_layout.{ChromeLayout, WindowFrameMode, window_frame_mode_from_wire, resolve_window_frame_mode}
 
 @unsafe(reason: "raw function address and dynamic integer ABI remain caller-owned", capabilities: [ffi, raw_ptr])
 extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
@@ -54,7 +55,6 @@ use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.nogc_sync_mut.concurrent.mutex.{Mutex, mutex_new_gate, mutex_lock_gate, mutex_unlock}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.text_bytes.{text_to_bytes}
-use std.common.ui.chrome_layout.{ChromeLayout, WindowFrameMode, resolve_window_frame_mode}
 use std.nogc_sync_mut.io.metal_sffi.{metal_sffi_is_available, metal_sffi_init, metal_sffi_device_count}
 
 val GUI_COMMITTED_TEXT_MAX_BYTES: i64 = 4096
@@ -427,6 +427,10 @@ class GuiRenderer:
     fp_set_maximized: i64 = 0
     fp_is_maximized: i64 = 0
     fp_stage_blit_rect: i64 = 0
+    fp_query_frame_caps: i64 = 0
+    fp_apply_frame_mode: i64 = 0
+    fp_set_chrome_hit_rects: i64 = 0
+    fp_hit_test_chrome: i64 = 0
     # Optional DirectX HWND swapchain attachment (spl_directx.dll).
     base_engine: text = ""
     dx_library: DynLib? = None
@@ -701,6 +705,10 @@ impl GuiRenderer:
         val fp_set_maximized = _gui_renderer_resolve_opt(l, "spl_winit_window_set_maximized")
         val fp_is_maximized = _gui_renderer_resolve_opt(l, "spl_winit_window_is_maximized")
         val fp_stage_blit_rect = _gui_renderer_resolve_opt(l, "spl_winit_window_stage_blit_rect")
+        val fp_query_frame_caps = _gui_renderer_resolve_opt(l, "spl_winit_query_frame_capabilities")
+        val fp_apply_frame_mode = _gui_renderer_resolve_opt(l, "spl_winit_apply_frame_mode")
+        val fp_set_chrome_hit_rects = _gui_renderer_resolve_opt(l, "spl_winit_set_chrome_hit_rects")
+        val fp_hit_test_chrome = _gui_renderer_resolve_opt(l, "spl_winit_hit_test_chrome")
         dbg_stage("gui", "winit_event_loop_create_start")
         # One retained mapping use keeps both native objects' destructors
         # callable even if a copied DynLib alias retires the mapping.
@@ -811,6 +819,10 @@ impl GuiRenderer:
             fp_set_maximized: fp_set_maximized,
             fp_is_maximized: fp_is_maximized,
             fp_stage_blit_rect: fp_stage_blit_rect,
+            fp_query_frame_caps: fp_query_frame_caps,
+            fp_apply_frame_mode: fp_apply_frame_mode,
+            fp_set_chrome_hit_rects: fp_set_chrome_hit_rects,
+            fp_hit_test_chrome: fp_hit_test_chrome,
             base_engine: resolved_engine,
             dx_library: None,
             dx_dev: 0,
@@ -1675,9 +1687,59 @@ impl GuiRenderer:
             return 4
         0
 
+    @unsafe(reason: "queries versioned host frame capabilities through a pinned 8-i32 buffer when spl_winit exports it", capabilities: [ffi, raw_ptr])
     fn query_host_frame_capabilities(requested: WindowFrameMode = WindowFrameMode.Auto, has_header_controls: bool = false) -> GuiHostFrameCapabilities:
         """Query versioned host frame capabilities, native reserved rectangles, and confirmed mode
-        behind the GuiRenderer boundary without requiring newer cdylib symbols."""
+        behind the GuiRenderer boundary, delegating to spl_winit_query_frame_capabilities when
+        present and falling back cleanly for older providers or unopened renderers."""
+        val req_code: i64 = match requested:
+            case WindowFrameMode.Auto: 0
+            case WindowFrameMode.Native: 1
+            case WindowFrameMode.Integrated: 2
+            case WindowFrameMode.Client: 3
+            case WindowFrameMode.None: 4
+        if self.win > 0 and self.fp_query_frame_caps != 0:
+            val lease_opt = _gui_begin_call(self)
+            if lease_opt.is_some():
+                val lease = lease_opt.unwrap()
+                val buf = raw_alloc(32)
+                if buf > 0:
+                    raw_write_i64(buf, 0, 0)
+                    raw_write_i64(buf, 8, 0)
+                    raw_write_i64(buf, 16, 0)
+                    raw_write_i64(buf, 24, 0)
+                    val ctrl_arg: i64 = if has_header_controls: 1 else: 0
+                    val ok = spl_wffi_call_i64(self.fp_query_frame_caps, [self.win, req_code, ctrl_arg, buf, 8], 5)
+                    var api_ver: i32 = 1
+                    var flags: i32 = 0
+                    var mode_code: i32 = 0
+                    var left_px: i32 = 0
+                    var right_px: i32 = 0
+                    var top_px: i32 = 0
+                    if ok == 1:
+                        api_ver = raw_read_i32(buf, 0)
+                        flags = raw_read_i32(buf, 4)
+                        mode_code = raw_read_i32(buf, 8)
+                        left_px = raw_read_i32(buf, 12)
+                        right_px = raw_read_i32(buf, 16)
+                        top_px = raw_read_i32(buf, 20)
+                    raw_free(buf, 32)
+                    _gui_end_call(lease)
+                    if ok == 1:
+                        val confirmed = _gui_frame_mode_from_code(mode_code.to_i64())
+                        return GuiHostFrameCapabilities(
+                            api_version: api_ver,
+                            supports_integrated_titlebar: (flags & 1) != 0,
+                            supports_native_drag: (flags & 2) != 0,
+                            supports_native_resize: (flags & 4) != 0,
+                            requires_client_decorations: (flags & 8) != 0,
+                            confirmed_frame_mode: confirmed,
+                            left_reserved_px: left_px,
+                            right_reserved_px: right_px,
+                            top_reserved_px: top_px
+                        )
+                else:
+                    _gui_end_call(lease)
         val env_csd = env_get("SIMPLE_GUI_CSD") ?? ""
         val surf = self.native_surface_kind()
         val supports_drag = self.fp_drag != 0
@@ -1686,8 +1748,9 @@ impl GuiRenderer:
         val is_win32 = surf == GUI_SURFACE_WIN32
         val supports_integrated = is_macos or is_win32
         val resolved = resolve_window_frame_mode(requested, has_header_controls, supports_integrated, false, env_csd)
-        val left_res = if is_macos and resolved != WindowFrameMode.None: 80 else: 0
-        val right_res = if is_win32 and resolved != WindowFrameMode.None: 138 else: 0
+        val host_owns = (resolved == WindowFrameMode.Native or resolved == WindowFrameMode.Integrated)
+        val left_res = if is_macos and host_owns: 80 else: 0
+        val right_res = if is_win32 and host_owns: 138 else: 0
         GuiHostFrameCapabilities(
             api_version: 1,
             supports_integrated_titlebar: supports_integrated,
@@ -1700,21 +1763,62 @@ impl GuiRenderer:
             top_reserved_px: 0
         )
 
+    @unsafe(reason: "publishes packed ChromeHitMap rectangles and frame mode across the pinned winit ABI", capabilities: [ffi, raw_ptr])
     me publish_chrome_geometry(layout: ChromeLayout) -> bool:
-        """Publish an immutable ChromeLayout revision to the renderer boundary and
-        synchronize native decoration mode when the host cdylib supports it."""
+        """Publish an immutable ChromeLayout revision and its deterministic hit-map
+        rectangles to the renderer boundary, synchronizing native decoration mode."""
         if layout.revision < self.published_chrome_revision:
             return false
         self.published_chrome_revision = layout.revision
         self.confirmed_frame_mode = layout.frame_mode.to_wire()
+        val mode_code = _gui_frame_mode_to_code(layout.frame_mode)
         val want_native_decorations = (layout.frame_mode == WindowFrameMode.Native or layout.frame_mode == WindowFrameMode.Integrated)
-        if self.win > 0 and self.fp_set_decorations != 0:
-            val lease = _gui_begin_call(self)
-            if lease.is_some():
-                val dec_arg: i64 = if want_native_decorations: 1 else: 0
-                val _ = spl_wffi_call_i64(self.fp_set_decorations, [self.win, dec_arg], 2)
-                _gui_end_call(lease.unwrap())
+        if self.win > 0:
+            val lease_opt = _gui_begin_call(self)
+            if lease_opt.is_some():
+                val lease = lease_opt.unwrap()
+                if self.fp_set_chrome_hit_rects != 0:
+                    val packed = gui_pack_chrome_hit_rects(layout)
+                    val rect_count = packed.len().to_i64() / 5
+                    if rect_count == 0:
+                        val _ = spl_wffi_call_i64(self.fp_set_chrome_hit_rects, [self.win, layout.revision, mode_code, 0, 0], 5)
+                    else:
+                        val total_i32 = packed.len().to_i64()
+                        val word_count = (total_i32 + 1) / 2
+                        val byte_len = word_count * 8
+                        val rbuf = raw_alloc(byte_len)
+                        if rbuf > 0:
+                            var wi: i64 = 0
+                            while wi < word_count:
+                                val idx0 = wi * 2
+                                val idx1 = idx0 + 1
+                                val lo = packed[idx0.to_i32()].to_i64() & 0xFFFFFFFF
+                                val hi = if idx1 < total_i32: (packed[idx1.to_i32()].to_i64() & 0xFFFFFFFF) else: 0
+                                raw_write_i64(rbuf, wi * 8, lo | (hi << 32))
+                                wi = wi + 1
+                            val _ = spl_wffi_call_i64(self.fp_set_chrome_hit_rects, [self.win, layout.revision, mode_code, rbuf, rect_count], 5)
+                            raw_free(rbuf, byte_len)
+                if self.fp_apply_frame_mode != 0:
+                    val has_ctrl: i64 = if layout.placed_items.len() > 0: 1 else: 0
+                    val confirmed_code = spl_wffi_call_i64(self.fp_apply_frame_mode, [self.win, mode_code, has_ctrl], 3)
+                    if confirmed_code > 0:
+                        self.confirmed_frame_mode = _gui_frame_mode_from_code(confirmed_code).to_wire()
+                elif self.fp_set_decorations != 0:
+                    val dec_arg: i64 = if want_native_decorations: 1 else: 0
+                    val _ = spl_wffi_call_i64(self.fp_set_decorations, [self.win, dec_arg], 2)
+                _gui_end_call(lease)
         true
+
+    @unsafe(reason: "queries the native ChromeHitMap zone at (px, py) on the pinned window handle", capabilities: [ffi, raw_ptr])
+    fn hit_test_native_chrome(px: i32, py: i32) -> i64:
+        if self.win <= 0 or self.fp_hit_test_chrome == 0:
+            return -1
+        val lease_opt = _gui_begin_call(self)
+        if lease_opt.is_none():
+            return -1
+        val zone = spl_wffi_call_i64(self.fp_hit_test_chrome, [self.win, px.to_i64(), py.to_i64()], 3)
+        _gui_end_call(lease_opt.unwrap())
+        zone
 
     # A busy call or a retained alias refuses teardown. A failed native free
     # leaves the session quarantined and its mapping pin held for safety.
@@ -1783,4 +1887,71 @@ export gui_renderer_filter_keyboard_text_bytes
 export gui_renderer_truncate_utf8_boundary
 export gui_renderer_clamp_dirty_rect
 export gui_ime_preedit_cp_range
+export gui_pack_chrome_hit_rects
 export GuiHostFrameCapabilities
+
+fn _gui_frame_mode_to_code(mode: WindowFrameMode) -> i64:
+    match mode:
+        case WindowFrameMode.Auto: 0
+        case WindowFrameMode.Native: 1
+        case WindowFrameMode.Integrated: 2
+        case WindowFrameMode.Client: 3
+        case WindowFrameMode.None: 4
+
+fn _gui_frame_mode_from_code(code: i64) -> WindowFrameMode:
+    if code == 1:
+        return WindowFrameMode.Native
+    if code == 2:
+        return WindowFrameMode.Integrated
+    if code == 3:
+        return WindowFrameMode.Client
+    if code == 4:
+        return WindowFrameMode.None
+    window_frame_mode_from_wire("auto")
+
+fn _gui_resize_edge_to_zone_code(edge: text) -> i32:
+    if edge == "n": return 101
+    if edge == "s": return 102
+    if edge == "e": return 103
+    if edge == "w": return 104
+    if edge == "ne": return 105
+    if edge == "nw": return 106
+    if edge == "se": return 107
+    if edge == "sw": return 108
+    0
+
+# Pack a ChromeLayout into flat 5-i32 hit records [zone_code, x, y, width, height]
+# matching spl_winit_set_chrome_hit_rects (2=Close, 3=Minimize, 4=Maximize,
+# 5=InteractiveWidget, 101..108=ResizeEdge, 1=Caption drag).
+@allow(primitive_api)  # reason: flat C-ABI i32 tuple encoding for spl_winit_set_chrome_hit_rects
+pub fn gui_pack_chrome_hit_rects(layout: ChromeLayout) -> [i32]:
+    var out: [i32] = []
+    for btn in layout.caption_buttons:
+        val zc: i32 = if btn.kind == "close": 2 elif btn.kind == "minimize": 3 else: 4
+        out.push(zc)
+        out.push(btn.hit_rect.x)
+        out.push(btn.hit_rect.y)
+        out.push(btn.hit_rect.width)
+        out.push(btn.hit_rect.height)
+    if not layout.controls_in_client_row:
+        for item in layout.placed_items:
+            out.push(5)
+            out.push(item.rect.x)
+            out.push(item.rect.y)
+            out.push(item.rect.width)
+            out.push(item.rect.height)
+    for rr in layout.resize_regions:
+        val rc = _gui_resize_edge_to_zone_code(rr.edge)
+        if rc > 0:
+            out.push(rc)
+            out.push(rr.rect.x)
+            out.push(rr.rect.y)
+            out.push(rr.rect.width)
+            out.push(rr.rect.height)
+    for dr in layout.drag_rects:
+        out.push(1)
+        out.push(dr.x)
+        out.push(dr.y)
+        out.push(dr.width)
+        out.push(dr.height)
+    out

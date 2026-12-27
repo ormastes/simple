@@ -3500,6 +3500,7 @@ impl Lowerer {
         // Absence keeps codegen's existing builtin inference available; ANY
         // placeholders are not authoritative result-type declarations.
         self.method_return_types.retain(|_, ty| *ty != TypeId::ANY);
+        self.backfill_unimported_value_struct_metadata();
         self.judge_pending_uninferred_uses()?;
         self.judge_pending_fn_result_checks()?;
         super::super::lenient_global_diag::record_batch_for_link_diagnostics(&self.lenient_globals);
@@ -3749,6 +3750,7 @@ impl Lowerer {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
+        self.backfill_unimported_value_struct_metadata();
         self.judge_pending_uninferred_uses()?;
         self.judge_pending_fn_result_checks()?;
 
@@ -4365,6 +4367,61 @@ fn select_implicit_struct_trait<'a>(
         return candidates.first().copied();
     }
     None
+}
+
+impl super::super::Lowerer {
+    /// Backfill `type_value_kinds` and empty placeholder struct field layouts
+    /// for value structs reached transitively without an explicit `use` of the
+    /// struct type itself (`seed_native_struct_copy_lost_when_type_not_imported_2026-12-25`).
+    fn backfill_unimported_value_struct_metadata(&mut self) {
+        if let Some(project) = self.project_borrowed_params.as_ref() {
+            for (name, &is_value) in &project.value_kinds {
+                self.module
+                    .type_value_kinds
+                    .entry(name.clone())
+                    .or_insert(is_value);
+            }
+        }
+        let empty_value_structs: Vec<String> = self
+            .module
+            .types
+            .iter()
+            .filter_map(|(_, hir_ty)| match hir_ty {
+                HirType::Struct {
+                    name,
+                    fields,
+                    is_generic_template: false,
+                    ..
+                } if fields.is_empty() && self.module.type_value_kinds.get(name) == Some(&true) => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for struct_name in empty_value_structs {
+            let Some(ast_fields) = self.global_struct_fields_for_name(&struct_name).cloned() else {
+                continue;
+            };
+            if ast_fields.is_empty() {
+                continue;
+            }
+            let resolved_fields: Vec<(String, TypeId)> = ast_fields
+                .iter()
+                .map(|(fname, fty)| (fname.clone(), self.resolve_type(fty).unwrap_or(TypeId::ANY)))
+                .collect();
+            self.module.types.update_named(
+                struct_name.clone(),
+                HirType::Struct {
+                    name: struct_name,
+                    fields: resolved_fields,
+                    has_snapshot: false,
+                    generic_params: Vec::new(),
+                    is_generic_template: false,
+                    type_bindings: HashMap::new(),
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]
