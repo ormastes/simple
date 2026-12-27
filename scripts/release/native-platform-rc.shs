@@ -40,7 +40,7 @@ Options:
   --skip-bin                 Do not build the simple binary (dynlibs only)
   --skip-dynlibs             Do not build backend dynlibs (binary only)
   --threads <N>              Build worker threads (default: 2)
-  --file-workers <0|1>       Per-file workers: 1 (per-file file -> obj default on all platforms) | 0 (phased debug-only; requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
+  --file-workers <1>         Per-file workers: only 1 (file -> obj) is allowed on all platforms
   --library-units            Enable static library-unit archive/cache linking
   --no-library-units         Use flat src -> .o per-file linking (default)
   --stream-log               Tee compiler output live to stdout while writing logs
@@ -211,9 +211,13 @@ run_selftest() {
   printf '%s\n' "$_dry_mac" | grep -Fq 'DYNLIB_ARTIFACT=libbackend_c-aarch64-apple-darwin-v1.dylib' || { echo "SELFTEST FAIL: missing darwin-arm64 dylib" >&2; exit 1; }
   _dry_fw0_err=0
   sh "$0" --platform darwin-arm64 --compiler "$_st_true" --out "$_st_tmp/fw0-refused" --backends none --file-workers=0 --dry-run >/dev/null 2>&1 || _dry_fw0_err=$?
-  [ "$_dry_fw0_err" -ne 0 ] || { echo "SELFTEST FAIL: --file-workers=0 must be refused without SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2; exit 1; }
-  _dry_fw0=$(SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh "$0" --platform darwin-arm64 --compiler "$_st_true" --out "$_st_tmp/fw0" --backends none --file-workers=0 --dry-run)
-  printf '%s\n' "$_dry_fw0" | grep -Fq 'FILE_WORKERS=0' || { echo "SELFTEST FAIL: expected FILE_WORKERS=0 with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 --file-workers=0" >&2; exit 1; }
+  [ "$_dry_fw0_err" -ne 0 ] || { echo "SELFTEST FAIL: --file-workers=0 must be refused" >&2; exit 1; }
+  _dry_fw0_dbg_err=0
+  SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh "$0" --platform darwin-arm64 --compiler "$_st_true" --out "$_st_tmp/fw0-dbg-refused" --backends none --file-workers=0 --dry-run >/dev/null 2>&1 || _dry_fw0_dbg_err=$?
+  [ "$_dry_fw0_dbg_err" -ne 0 ] || { echo "SELFTEST FAIL: --file-workers=0 must be refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2; exit 1; }
+  _dry_wp_err=0
+  SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 sh "$0" --platform darwin-arm64 --compiler "$_st_true" --out "$_st_tmp/wp-refused" --backends none --dry-run >/dev/null 2>&1 || _dry_wp_err=$?
+  [ "$_dry_wp_err" -ne 0 ] || { echo "SELFTEST FAIL: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 must be refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2; exit 1; }
   _dry_msvc=$(sh "$0" --platform windows-x86_64-msvc --compiler "$_st_true" --out "$_st_tmp/msvc" --variant debug --backends none --dry-run)
   printf '%s\n' "$_dry_msvc" | grep -Fq 'TARGET_TRIPLE=x86_64-pc-windows-msvc' || { echo "SELFTEST FAIL: missing msvc triple" >&2; exit 1; }
   printf '%s\n' "$_dry_msvc" | grep -Fq 'FILE_WORKERS=1' || { echo "SELFTEST FAIL: msvc must default FILE_WORKERS=1" >&2; exit 1; }
@@ -469,18 +473,21 @@ if [ -z "$FILE_WORKERS" ] || [ "$FILE_WORKERS" = "auto" ]; then
   FILE_WORKERS="1"
 fi
 case "$FILE_WORKERS" in
-  0|1) ;;
-  *) echo "native-platform-rc: invalid file-workers '$FILE_WORKERS' (expected 0 or 1)" >&2; exit 2 ;;
+  1) ;;
+  0) echo "native-platform-rc: --file-workers=0 (phased HIR/MIR) is disabled; only file -> obj build mode is allowed" >&2; exit 2 ;;
+  *) echo "native-platform-rc: invalid file-workers '$FILE_WORKERS' (expected 1)" >&2; exit 2 ;;
 esac
-if [ "$FILE_WORKERS" = "0" ] && [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
-  echo "native-platform-rc: --file-workers=0 selects phased HIR/MIR, which is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug" >&2
+if [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ]; then
+  echo "native-platform-rc: SIMPLE_HIR_SHARDING=1 / SIMPLE_MIR_SHARDING=1 are disabled; only file -> obj build mode is allowed" >&2
   exit 2
 fi
-if { [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ]; } &&
-   [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
-  echo "native-platform-rc: SIMPLE_HIR_SHARDING=1 / SIMPLE_MIR_SHARDING=1 select phased HIR/MIR, which is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug" >&2
-  exit 2
-fi
+case "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" in
+  ""|0) ;;
+  *)
+    echo "native-platform-rc: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM is disabled; only file -> obj build mode is allowed" >&2
+    exit 2
+    ;;
+esac
 case "$LIBRARY_UNITS" in
   1|true) LIBRARY_UNITS="1"; LIBRARY_UNITS_FLAG="--library-units" ;;
   0|false) LIBRARY_UNITS="0"; LIBRARY_UNITS_FLAG="" ;;
@@ -612,29 +619,14 @@ run_native_build() {
   fi
   _eff_fw="$FILE_WORKERS"
   _single_low_mem=""
-  if [ "$THREADS" -le 1 ] && [ "${_eff_fw:-0}" -eq 1 ]; then
+  if [ "$THREADS" -le 1 ]; then
     _single_low_mem="SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
   fi
-  _mir_shards="${SIMPLE_MIR_SHARD_COUNT:-}"
-  if [ -z "$_mir_shards" ]; then
-    if [ "$THREADS" -le 2 ]; then
-      _mir_shards="8"
-    else
-      _mir_shards="64"
-    fi
+  _msvc_mode_env="SIMPLE_FILE_WORKERS=1 SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH:-64}"
+  if [ "${SIMPLE_HIR_SHARDING:-}" = "0" ]; then
+    _msvc_mode_env="$_msvc_mode_env SIMPLE_HIR_SHARDING=0"
   fi
-  if [ "${_eff_fw:-0}" -eq 1 ]; then
-    _msvc_mode_env="SIMPLE_FILE_WORKERS=1 SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH:-64}"
-    if [ "${SIMPLE_HIR_SHARDING:-}" = "0" ]; then
-      _msvc_mode_env="$_msvc_mode_env SIMPLE_HIR_SHARDING=0"
-    elif [ "${SIMPLE_HIR_SHARDING:-}" = "1" ]; then
-      _msvc_mode_env="$_msvc_mode_env SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_HIR_SHARDING=1"
-    fi
-    _posix_mode_env="$_msvc_mode_env"
-  else
-    _msvc_mode_env="SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING:-0} SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING:-1} SIMPLE_MIR_SHARD_COUNT=$_mir_shards SIMPLE_MIR_SHARD_INTERFACE_HIR=1"
-    _posix_mode_env="SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING:-1} SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING:-1} SIMPLE_MIR_SHARD_COUNT=$_mir_shards SIMPLE_MIR_SHARD_INTERFACE_HIR=1"
-  fi
+  _posix_mode_env="$_msvc_mode_env"
   _rc_file="$OUT_DIR/tmp/$_label.rc"
   rm -f "$_rc_file"
   _exec_body() {
