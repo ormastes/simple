@@ -1,0 +1,60 @@
+"""
+Reproducer for the generic record field copy residual in
+`native_record_element_binding_shares_2026-12-23`:
+copying a generic value struct `Gen<In>` (local bind `var h = g` and by-value
+parameter `fn chg(g: Gen<In>)`) must recursively copy the bare type-parameter
+field `v: T` when instantiated with a value struct `In`, matching the
+interpreter (`5 50 75 5` instead of `50 50 140 70`).
+"""
+# @bug native_record_element_binding_shares_2026-12-23
+# @req REQ-COMPILER-MIR
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.common.config.{Logger}
+
+fn count_struct_aggregates_in_fn(src: text, fn_name: text) -> i64:
+    val ast = parse_full_frontend(src, "gen_field_repro.spl", "gen_field_repro", Logger(level: 0))
+    var hl = HirLowering.with_filename("gen_field_repro.spl")
+    val hir = hl.lower_module(ast)
+    val ctx = driver_mir_target_context(driver_core_compile_options_default())
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    val mir = ml.lower_module(hir)
+    for err in ml.errors:
+        if err.fatal:
+            print "FATAL: {err.message}"
+            return -1
+    for fn_val in mir.functions.values():
+        if fn_val.name == fn_name or fn_val.name.ends_with("::" + fn_name) or fn_val.name.ends_with("." + fn_name):
+            var count = 0
+            for blk in fn_val.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, kind, _):
+                            match kind:
+                                case AggregateKind.Struct(_):
+                                    count = count + 1
+                                case _: ()
+                        case _: ()
+            return count
+    -1
+
+describe "MIR lowering: generic record field copy reproducer":
+    it "emits nested value-struct copies for Gen<In> param entry and local bind":
+        step("Lower test/fixtures/compiler/record_element_binding/generic_field.spl to MIR")
+        val src = file_read("test/fixtures/compiler/record_element_binding/generic_field.spl")
+        # `chg(g: Gen<In>)` performs an entry copy (Gen + In = 2) and `var l = g` (Gen + In = 2).
+        expect(count_struct_aggregates_in_fn(src, "chg")).to_equal(4)
+
+    it "isolates generic type-parameter struct field natively on generic_field.spl":
+        if host_os() == "linux":
+            step("Compile and execute generic_field.spl natively with AOT LLVM release passes")
+            val src = file_read("test/fixtures/compiler/record_element_binding/generic_field.spl")
+            expect(native_program_output(src, "native_generic_record_field_copy_repro")).to_equal("5 50 75 5\n")

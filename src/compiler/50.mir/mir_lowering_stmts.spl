@@ -1343,6 +1343,9 @@ impl MirLowering:
         val nested_names = self.struct_field_type_name.get(effective_struct_name) ?? []
         val nested_ownership_keys = self.struct_field_type_ownership_key.get(effective_struct_name) ?? []
         val declared_field_types = self.struct_field_hir_type.get(effective_struct_name) ?? []
+        var generic_owner_key = effective_struct_name
+        if not self.struct_field_type_param.has(generic_owner_key) and self.struct_field_type_param.has(struct_type_name):
+            generic_owner_key = struct_type_name
         var copy_ops: [MirOperand] = []
         var copied_inner_tree: [i64] = []
         var cfi = 0
@@ -1352,9 +1355,12 @@ impl MirLowering:
             var nested_symbol = SymbolId(id: -1)
             var copy_nested = false
             var copy_trait = false
+            var trait_field_hir: HirType? = None
+            var nested_concrete_hir: HirType? = None
             if cfi < declared_field_types.len():
                 copy_trait = self.native_trait_value_type(declared_field_types[cfi])
             if copy_trait:
+                trait_field_hir = Some(declared_field_types[cfi])
                 field_type = self.lower_type(declared_field_types[cfi])
             if cfi < nested_names.len():
                 nested_name = nested_names[cfi]
@@ -1406,6 +1412,61 @@ impl MirLowering:
                         nested_symbol = self.canonical_mir_type_symbol(valid_nested_sym)
                         field_type = MirType(kind: MirTypeKind.Struct(nested_symbol))
                         copy_nested = true
+                        if self.generic_field_is_over_param(generic_owner_key, cfi):
+                            nested_concrete_hir = self.generic_instance_field_substituted(generic_owner_key, init_local, cfi)
+            elif not copy_trait and cfi < declared_field_types.len() and self.hir_type_is_bare_type_param(declared_field_types[cfi]):
+                # Generic record field (`v: T` on `struct Gen<T>`): the template
+                # leaves `struct_field_type_name` empty so scalar instantiations
+                # (`Gen<i64>`) never mis-copy, while concrete value-struct
+                # instances (`Gen<In>`) resolve per-local here so `var h = g`
+                # and by-value params deep-copy `v` instead of aliasing it.
+                # Bug: native_record_element_binding_shares_2026-12-23 (generic_field.spl)
+                val generic_field_hir = self.generic_instance_field_hir_arg(generic_owner_key, init_local, cfi)
+                if val concrete_hir = generic_field_hir:
+                    if self.native_trait_value_type(concrete_hir):
+                        copy_trait = true
+                        trait_field_hir = Some(concrete_hir)
+                        field_type = self.lower_type(concrete_hir)
+                    elif declared_field_holds_record_v1([concrete_hir], 0) and not self.hir_type_is_bare_type_param(concrete_hir):
+                        val unwrapped_concrete = match concrete_hir.kind:
+                            case HirTypeKind.Isolated(inner): inner
+                            case _: concrete_hir
+                        match unwrapped_concrete.kind:
+                            case HirTypeKind.Named(arg_sym, arg_type_args):
+                                if val arg_info = self.symbols.get_symbol_raw(arg_sym.id):
+                                    if arg_info.kind == SymbolKind.Struct:
+                                        val inst_layout = self.struct_value_layout_key(arg_info)
+                                        val chain_safe = (arg_type_args.len() > 0 and copy_chain.len() < 8) or (not copy_chain.contains(inst_layout))
+                                        if inst_layout != "" and chain_safe and not self.class_type_names.contains(inst_layout) and not self.class_type_names.contains(arg_info.name) and not custom_primitive_bound_or_key_v1(self.symbols, arg_sym.id, inst_layout) and not self.layout_is_unit_v1(inst_layout) and not self.mir_layout_or_runtime_key_is_enum(inst_layout) and self.struct_field_order.contains(inst_layout):
+                                            val resolved_inst_sym = self.struct_symbol_for_layout_key(inst_layout) ?? arg_sym
+                                            nested_layout = inst_layout
+                                            nested_symbol = self.canonical_mir_type_symbol(resolved_inst_sym)
+                                            field_type = MirType(kind: MirTypeKind.Struct(nested_symbol))
+                                            copy_nested = true
+                                            nested_concrete_hir = Some(unwrapped_concrete)
+                            case _: ()
+                elif self.generic_instance_field_types.has(init_local.id) and self.generic_instance_field_struct_names.has(init_local.id):
+                    val inst_types = self.generic_instance_field_types[init_local.id]
+                    val inst_names = self.generic_instance_field_struct_names[init_local.id]
+                    if cfi < inst_types.len() and cfi < inst_names.len():
+                        match inst_types[cfi].kind:
+                            case MirTypeKind.Struct(_):
+                                val inst_name: text = inst_names[cfi]
+                                if inst_name != "" and not copy_chain.contains(inst_name) and not self.class_type_names.contains(inst_name) and not self.mir_layout_or_runtime_key_is_enum(inst_name) and not self.layout_is_unit_v1(inst_name) and self.struct_field_order.contains(inst_name):
+                                    var resolved_inst_sym: SymbolId? = self.struct_symbol_for_layout_key(inst_name)
+                                    if resolved_inst_sym == None:
+                                        val bare_inst = self.symbols.lookup_or_invalid(inst_name)
+                                        if bare_inst.is_valid():
+                                            if val inst_info = self.symbols.get_symbol_raw(bare_inst.id):
+                                                if inst_info.kind == SymbolKind.Struct:
+                                                    resolved_inst_sym = Some(bare_inst)
+                                    if val valid_inst_sym = resolved_inst_sym:
+                                        if not custom_primitive_bound_or_key_v1(self.symbols, valid_inst_sym.id, inst_name):
+                                            nested_layout = inst_name
+                                            nested_symbol = self.canonical_mir_type_symbol(valid_inst_sym)
+                                            field_type = MirType(kind: MirTypeKind.Struct(nested_symbol))
+                                            copy_nested = true
+                            case _: ()
 
             var field_bldr = self.builder
             val field_val = field_bldr.emit_get_field(mir_operand_copy(init_local), cfi, field_type)
@@ -1415,9 +1476,11 @@ impl MirLowering:
             if copy_trait:
                 # Erasure does not turn an owned value-struct field into a
                 # reference. Its vtable retains the concrete copy policy.
-                copied_field = self.copy_native_trait_value(field_val, declared_field_types[cfi])
+                copied_field = self.copy_native_trait_value(field_val, trait_field_hir ?? declared_field_types[cfi])
             elif copy_nested:
                 # The recursive owner guards both runtime nil and native null.
+                if val n_hir = nested_concrete_hir:
+                    self.remember_local_hir_type(field_val.id, n_hir, 2, 0)
                 var nested_chain: [text] = []
                 for seen_name in copy_chain:
                     nested_chain.push(seen_name)
@@ -1524,6 +1587,11 @@ impl MirLowering:
                                 var b_cast = self.builder
                                 copy_source = b_cast.emit_cast(mir_operand_copy(init_local), record_ty)
                                 self.builder = b_cast
+                                self.copy_local_hir_type_metadata(init_local.id, copy_source.id)
+                                if self.generic_instance_field_types.has(init_local.id):
+                                    self.generic_instance_field_types[copy_source.id] = self.generic_instance_field_types[init_local.id]
+                                if self.generic_instance_field_struct_names.has(init_local.id):
+                                    self.generic_instance_field_struct_names[copy_source.id] = self.generic_instance_field_struct_names[init_local.id]
             case _: ()
         if val type_symbol = verified_struct_symbol:
             val copied = self.copy_struct_value_recursive(copy_source, struct_type_name, type_symbol, [struct_type_name])
