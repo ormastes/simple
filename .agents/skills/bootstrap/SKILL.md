@@ -87,7 +87,7 @@ canonical cross-platform workflow:
   without seed fallback.
 - **Compile mode (`file` default via `simple_build_runner`, `shard` debug-only):**
   `--compile-mode=file` (`file -> obj` via `simple_build_runner`, `SIMPLE_FILE_WORKERS=1`) is **DEFAULT** in `bootstrap.shs`, `phase4.shs`, `build-phase3-phase4.shs`, and CI (`build-next-phase-ci.shs`, `phase-ladder-step.shs`).
-  Never use `--compile-mode=shard`, `--build-mode=phased`, `--parse-sharding`, `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, or `SIMPLE_MIR_SHARDING=1` unless diagnosing a phased-only bug and explicitly setting `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+  Never use `--compile-mode=shard`, `--build-mode=phased`, `--parse-sharding`, `--hir-shards`, `--mir-parallel`, `--no-file-workers`, `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`, or non-boolean `SIMPLE_FILE_WORKERS` (like `=2`) unless the user explicitly allows it (`SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`; non-boolean `SIMPLE_FILE_WORKERS` is always rejected).
   `SIMPLE_PARSE_SHARDING` env control was removed (`--parse-sharding=1` is deprecated CLI-only).
   To install prebuilt pure-Simple `simple`, `simple_build_runner`, and `simple_test_runner` from GH RC into `bin/release/<triple>/` without rebuilding from scratch, run `sh scripts/release/deploy-gh-rc-local.shs` (see `/gh-rc-local-deploy`).
   `scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}` enforces the mandatory

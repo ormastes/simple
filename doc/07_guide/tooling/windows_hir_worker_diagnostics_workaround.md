@@ -1,5 +1,8 @@
 # Opt-in Windows HIR worker diagnostic workaround
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 Use only when an admitted compiler's optional HIR warmup fails before publishing a child diagnostic. Track [BUG-WIN-HIR-WORKER-DIAGNOSTICS-20261010](../../08_tracking/bug/windows_hir_worker_diagnostics_2026-10-10.md); it remains open. This option is not a compiler fix or a default build setting.
 
 In a POSIX-compatible shell, source the helper and enable it in a subshell around the same already-admitted command:

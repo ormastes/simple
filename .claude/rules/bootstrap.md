@@ -118,7 +118,7 @@ than silently leaving a freshly-copied seed masquerading as `bin/simple`.
 
 ## Default build mode: `file -> obj` via `simple_build_runner`
 - **All bootstrap, CI, and local native builds MUST default to `file -> obj` (`--build-mode=file` / `--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`).**
-- **Never run phased or shard builds unless absolutely needed:** Do not pass `--build-mode=phased`, `--compile-mode=shard`, `--parse-sharding`, `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, or `SIMPLE_MIR_SHARDING=1` unless diagnosing a phased-only bug and explicitly setting `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+- **Never run phased or shard builds unless the user explicitly allows it:** Do not pass `--build-mode=phased`, `--compile-mode=shard`, `--parse-sharding`, `--hir-shards`, `--mir-parallel`, `--no-file-workers`, `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`, or non-boolean `SIMPLE_FILE_WORKERS` (like `=2`) unless the user explicitly allows it (`SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`; non-boolean `SIMPLE_FILE_WORKERS` is always rejected).
 - **`SIMPLE_PARSE_SHARDING` env removed:** Parse sharding is strictly behind the deprecated `--parse-sharding=1` CLI option.
 
 ## Default tooling runs on pure-Simple, NOT the Rust seed
