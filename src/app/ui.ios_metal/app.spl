@@ -27,11 +27,16 @@ use common.ui.ios.types.{
 }
 use common.ui.ios.lifecycle.{IosLifecycleEvent}
 use common.ui.ios.insets.{
+    IosDeviceCutoutKind,
     IosSafeViewport,
     compute_safe_viewport,
-    ios_form_factor
+    ios_form_factor,
+    ios_safe_area_insets_for_device
 }
 use common.ui.ios.input.{IosGestureKind}
+use common.image.ppm_decode.{encode_ppm_p6}
+use std.nogc_sync_mut.sffi.io.{file_write_bytes}
+use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
 use std.nogc_sync_mut.ui.session.{UISession}
 use std.gc_async_mut.gpu.engine2d.ios_metal_surface.{IosMetalFrameReceipt}
 use app.ui.ios_metal.backend.{IosMetalBackend}
@@ -40,6 +45,102 @@ use app.ui.ios_metal.native_bridge.{
     IosNativeEvent,
     ios_default_demo_script
 }
+
+# ============================================================================
+# Canonical iPhone & iPad Device Presets
+# ============================================================================
+
+pub struct IosDevicePreset:
+    name: text
+    width_pt: i64
+    height_pt: i64
+    scale_factor: i64
+    refresh_hz: i64
+    cutout: IosDeviceCutoutKind
+    landscape: bool
+
+pub fn ios_device_preset(device_name: text, landscape: bool = false) -> IosDevicePreset:
+    """Resolve a canonical iPhone or iPad device preset (portrait or landscape)."""
+    val key = device_name.trim().lower().replace("-", "_")
+    var base_w: i64 = 390
+    var base_h: i64 = 844
+    var scale: i64 = 3
+    var hz: i64 = 120
+    var cutout = IosDeviceCutoutKind.DynamicIsland
+    var canon_name = "iphone"
+
+    if key == "iphone_se" or key == "se":
+        canon_name = "iphone_se"
+        base_w = 375
+        base_h = 667
+        scale = 2
+        hz = 60
+        cutout = IosDeviceCutoutKind.None
+    elif key == "iphone_pro_max" or key == "iphone_max" or key == "pro_max":
+        canon_name = "iphone_pro_max"
+        base_w = 430
+        base_h = 932
+        scale = 3
+        hz = 120
+        cutout = IosDeviceCutoutKind.DynamicIsland
+    elif key == "ipad_mini":
+        canon_name = "ipad_mini"
+        base_w = 744
+        base_h = 1133
+        scale = 2
+        hz = 60
+        cutout = IosDeviceCutoutKind.HomeIndicatorOnly
+    elif key == "ipad" or key == "ipad_air" or key == "tablet":
+        canon_name = "ipad"
+        base_w = 820
+        base_h = 1180
+        scale = 2
+        hz = 60
+        cutout = IosDeviceCutoutKind.HomeIndicatorOnly
+    elif key == "ipad_pro" or key == "ipad_pro_11":
+        canon_name = "ipad_pro_11"
+        base_w = 834
+        base_h = 1194
+        scale = 2
+        hz = 120
+        cutout = IosDeviceCutoutKind.HomeIndicatorOnly
+    elif key == "ipad_pro_13" or key == "ipad_pro_12":
+        canon_name = "ipad_pro_13"
+        base_w = 1024
+        base_h = 1366
+        scale = 2
+        hz = 120
+        cutout = IosDeviceCutoutKind.HomeIndicatorOnly
+    elif key == "ipad_split_half" or key == "ipad_split":
+        canon_name = "ipad_split_half"
+        base_w = 507
+        base_h = 1024
+        scale = 2
+        hz = 60
+        cutout = IosDeviceCutoutKind.HomeIndicatorOnly
+    else:
+        canon_name = "iphone"
+        base_w = 390
+        base_h = 844
+        scale = 3
+        hz = 120
+        cutout = IosDeviceCutoutKind.DynamicIsland
+
+    val final_w = if landscape: base_h else: base_w
+    val final_h = if landscape: base_w else: base_h
+    IosDevicePreset(
+        name: canon_name,
+        width_pt: final_w,
+        height_pt: final_h,
+        scale_factor: scale,
+        refresh_hz: hz,
+        cutout: cutout,
+        landscape: landscape
+    )
+
+pub fn ios_device_preset_insets(preset: IosDevicePreset, keyboard_bottom_pt: i64 = 0) -> IosSafeAreaInsets:
+    """Return canonical UIKit safe-area insets for an IosDevicePreset."""
+    ios_safe_area_insets_for_device(preset.cutout, preset.landscape, keyboard_bottom_pt)
 
 # ============================================================================
 # Responsive UI Tree Builder (iPhone / iPad / Desktop via adaptive_nav_scaffold)
@@ -152,6 +253,9 @@ pub class IosMetalApp:
     bridge: IosNativeBridge
     session: UISession
     title: text
+    theme: text
+    loaded_file_path: text
+    custom_content: WidgetNode?
     active_tab: text
     input_text: text
     ime_marked_text: text
@@ -197,6 +301,9 @@ pub class IosMetalApp:
             bridge: bridge,
             session: sess,
             title: title,
+            theme: "glass_dark",
+            loaded_file_path: "",
+            custom_content: None,
             active_tab: "home",
             input_text: "",
             ime_marked_text: "",
@@ -212,25 +319,90 @@ pub class IosMetalApp:
             events_processed: 0
         ))
 
+    static fn create_for_preset(
+        preset: IosDevicePreset,
+        allow_software_fallback: bool = true,
+        title: text = "Simple iOS Metal App",
+        render_scale: i64 = 1
+    ) -> Result<IosMetalApp, text>:
+        """Create an IosMetalApp configured with a canonical iPhone or iPad preset."""
+        val safe_scale = if render_scale > 0: render_scale else: 1
+        val w_px = (preset.width_pt * safe_scale).to_i32()
+        val h_px = (preset.height_pt * safe_scale).to_i32()
+        var app = IosMetalApp.create(w_px, h_px, allow_software_fallback, title, safe_scale)?
+        val metrics = IosDisplayMetrics(
+            width_pt: preset.width_pt,
+            height_pt: preset.height_pt,
+            scale_factor: safe_scale,
+            refresh_hz: preset.refresh_hz
+        )
+        val insets = ios_device_preset_insets(preset, 0)
+        app.bridge.last_metrics = metrics
+        app.bridge.last_insets = insets
+        app.backend.set_display_metrics(metrics)
+        app.backend.set_insets(insets)
+        app.rebuild_responsive_tree("preset:{preset.name}")
+        Ok(app)
+
+    static fn from_ui_file(
+        file_path: text,
+        preset: IosDevicePreset,
+        allow_software_fallback: bool = true,
+        render_scale: i64 = 1
+    ) -> Result<IosMetalApp, text>:
+        """Load any declarative `.ui.sdn` application into IosMetalApp for iPhone or iPad."""
+        val parsed_tree = parse_ui_to_tree(file_path)?
+        val app_title = if parsed_tree.title_text() != "": parsed_tree.title_text() else: "Simple iOS App"
+        val app_theme = if parsed_tree.theme_name() != "": parsed_tree.theme_name() else: "glass_dark"
+        var app = IosMetalApp.create_for_preset(preset, allow_software_fallback, app_title, render_scale)?
+        app.theme = app_theme
+        app.loaded_file_path = file_path
+        app.custom_content = Some(parsed_tree.root_node())
+        app.rebuild_responsive_tree("loaded:{file_path}")
+        Ok(app)
+
     static fn create_headless_demo(width: i32 = 390, height: i32 = 844) -> Result<IosMetalApp, text>:
         """Create a headless-friendly IosMetalApp for Linux CI self-checks."""
         IosMetalApp.create(width, height, true, "Simple iOS Metal Demo", 1)
 
     me rebuild_responsive_tree(status: text = "active"):
         """Rebuild the widget tree via adaptive_nav_scaffold for current metrics and insets."""
-        val tree = build_ios_responsive_tree(
-            self.title,
-            status,
-            self.bridge.last_metrics,
-            self.bridge.last_insets,
-            self.active_tab,
-            self.input_text,
-            self.ime_marked_text
-        )
+        val ff = ios_form_factor(self.bridge.last_metrics)
+        val tree = if val Some(user_root) = self.custom_content:
+            val scaffold = adaptive_nav_scaffold(
+                "ios-app-scaffold",
+                ios_default_nav_items(),
+                with_flex(user_root, 1),
+                ff
+            )
+            UITree.new(scaffold).with_title(self.title).with_theme(self.theme)
+        else:
+            build_ios_responsive_tree(
+                self.title,
+                status,
+                self.bridge.last_metrics,
+                self.bridge.last_insets,
+                self.active_tab,
+                self.input_text,
+                self.ime_marked_text,
+                self.theme
+            )
         self.last_nav_pattern = tree.root_node().get_prop("nav_pattern")
-        self.last_device_class = ios_form_factor(self.bridge.last_metrics).device
+        self.last_device_class = ff.device
         self.session.update_tree(tree)
         self.backend.gui_host.mark_full_damage()
+
+    fn export_last_frame_ppm(path: text) -> bool:
+        """Encode the last rendered iOS Metal/CPU frame as a binary P6 PPM image."""
+        if path.trim() == "":
+            return false
+        val pixels = self.backend.read_pixels()
+        val w = self.backend.viewport_width()
+        val h = self.backend.viewport_height()
+        if w <= 0 or h <= 0 or pixels.len() < (w * h):
+            return false
+        val bytes = encode_ppm_p6(w.to_u32(), h.to_u32(), pixels)
+        file_write_bytes(path, bytes)
 
     me _apply_ime_state(ime_ev: IosImeEvent):
         match ime_ev:

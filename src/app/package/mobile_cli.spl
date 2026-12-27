@@ -14,7 +14,8 @@ use common.ui.embedded_runtime.{
     mobile_platform_target_label,
     mobile_gui_backend_label
 }
-use std.io_runtime.{dir_create_all, file_exists, file_write, process_run}
+use std.io_runtime.{dir_create_all, file_exists, file_read, file_write, process_run}
+use app.io.cli_ops.{cli_get_args}
 use std.nogc_sync_mut.package.mobile.manifest.{
     MobilePackageManifest,
     default_mobile_manifest,
@@ -28,7 +29,8 @@ use std.nogc_sync_mut.package.mobile.planner.{
     default_mobile_build_request,
     parse_gui_choice,
     parse_gpu_choice,
-    build_mobile_package_plan
+    build_mobile_package_plan,
+    generate_declarative_mobile_entry
 }
 use std.nogc_sync_mut.package.mobile.android_adapter.{
     plan_android_package,
@@ -38,7 +40,10 @@ use std.nogc_sync_mut.package.mobile.android_adapter.{
 use std.nogc_sync_mut.package.mobile.ios_adapter.{
     plan_ios_package,
     render_ios_project_yml,
-    render_ios_bridge_spec
+    render_ios_bridge_spec,
+    render_ios_bridge_header,
+    render_ios_app_delegate_swift,
+    render_ios_metal_view_controller_swift
 }
 use std.nogc_sync_mut.package.mobile.validator.{validate_mobile_package_plan}
 
@@ -51,17 +56,27 @@ struct MobileCliResult:
     execution_label: text
     output_artifact: text
     generated_files: [text]
+    staged_source_files: [text]
     commands: [text]
     errors: [text]
     warnings: [text]
     summary: text
+
+struct _MobileCliOverrides:
+    entry_override: text
+    id_override: text
+    name_override: text
+    version_override: text
+    device_family_override: text
+    stage_only: bool
+    show_help: bool
 
 pub fn parse_mobile_package_args(args: [text]) -> Result<MobileBuildRequest, text>:
     match _parse_mobile_package_args(args, false):
         Ok(parsed): Ok(parsed.0)
         Err(reason): Err(reason)
 
-fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBuildRequest, text), text>:
+fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBuildRequest, text, _MobileCliOverrides), text>:
     """Parse CLI arguments for unified mobile packaging into a MobileBuildRequest."""
     var target_set = false
     var target = MobilePlatformTarget.Android
@@ -71,20 +86,35 @@ fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBui
     var gpu_explicit = false
     var release = false
     var dry_run = false
+    var stage_only = false
+    var show_help = false
     var format = ""
     var manifest_path = "mobile.sdn"
     var out_dir = "build/mobile"
     var allow_unsigned_dev = false
+    var entry_override = ""
+    var id_override = ""
+    var name_override = ""
+    var version_override = ""
+    var device_family_override = ""
 
     var i = 0
     while i < args.len():
         val arg = args[i]
+        if arg == "--help" or arg == "-h":
+            show_help = true
+            i = i + 1
+            continue
         if arg == "--release":
             release = true
             i = i + 1
             continue
         if arg == "--dry-run":
             dry_run = true
+            i = i + 1
+            continue
+        if arg == "--stage-only":
+            stage_only = true
             i = i + 1
             continue
         if arg == "--allow-unsigned-dev":
@@ -146,8 +176,34 @@ fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBui
             manifest_path = flag_val
         elif flag_name == "--out-dir":
             out_dir = flag_val
+        elif flag_name == "--entry":
+            entry_override = flag_val
+        elif flag_name == "--id":
+            id_override = flag_val
+        elif flag_name == "--name":
+            name_override = flag_val
+        elif flag_name == "--version":
+            version_override = flag_val
+        elif flag_name == "--device-family":
+            val fam = flag_val.trim().lower()
+            if fam != "phone" and fam != "tablet" and fam != "universal" and fam != "iphone" and fam != "ipad":
+                return Err("Unsupported --device-family '{flag_val}'; expected 'phone', 'tablet', or 'universal'")
+            device_family_override = if fam == "iphone" then "phone" elif fam == "ipad" then "tablet" else fam
         else:
             return Err("Unknown mobile package option: {flag_name}")
+
+    if show_help:
+        val help_req = default_mobile_build_request(target)
+        val help_ov = _MobileCliOverrides(
+            entry_override: entry_override,
+            id_override: id_override,
+            name_override: name_override,
+            version_override: version_override,
+            device_family_override: device_family_override,
+            stage_only: stage_only,
+            show_help: true
+        )
+        return Ok((help_req, format, help_ov))
 
     if not target_set:
         return Err("Missing required --target <android|ios> flag")
@@ -176,15 +232,68 @@ fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBui
     req.manifest_path = manifest_path
     req.out_dir = out_dir
     req.allow_unsigned_dev = allow_unsigned_dev
-    Ok((req, format))
+    val overrides = _MobileCliOverrides(
+        entry_override: entry_override,
+        id_override: id_override,
+        name_override: name_override,
+        version_override: version_override,
+        device_family_override: device_family_override,
+        stage_only: stage_only,
+        show_help: false
+    )
+    Ok((req, format, overrides))
+
+pub fn mobile_package_usage() -> text:
+    """Return CLI usage text for `simple package`."""
+    """Simple Mobile Application Packager (iOS iPhone/iPad + Android)
+
+Usage:
+  simple package --target <ios|android> [options]
+
+Options:
+  --target <ios|android>             Target mobile platform (required)
+  --gui <native|tauri>               GUI backend (default: native)
+  --gpu <auto|metal|vulkan|software> GPU backend (default: auto)
+  --device-family <phone|tablet|universal>
+                                     iOS device family (default: universal = iPhone + iPad)
+  --entry <path.spl|path.ui.sdn>     Override app entry file (auto-generates static entry for .ui.sdn)
+  --id <bundle.id>                   Override application bundle identifier
+  --name <App Name>                  Override application display name
+  --version <X.Y.Z>                  Override application version
+  --manifest <path.sdn>              Mobile manifest SDN path (default: mobile.sdn)
+  --out-dir <dir>                    Staging/output directory (default: build/mobile)
+  --release                          Build signed store release (requires signing or --allow-unsigned-dev)
+  --allow-unsigned-dev               Allow unsigned release planning/staging for local dev
+  --stage-only                       Write generated Xcode/Gradle project & Swift/C bridge files without running xcodebuild/gradle
+  --dry-run                          Validate & print plan without writing files
+  -h, --help                         Show this help
+"""
 
 pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCliResult:
-    """Execute or dry-run mobile packaging from CLI arguments."""
+    """Execute, stage, or dry-run mobile packaging from CLI arguments."""
     val parsed = match _parse_mobile_package_args(args, spm_plan):
         Ok(v): v
         Err(e): return _err_result(false, [e])
     val req = parsed.0
     val format = parsed.1
+    val ov = parsed.2
+
+    if ov.show_help:
+        return MobileCliResult(
+            exit_code: 0,
+            ok: true,
+            dry_run: true,
+            platform_label: "",
+            backend_label: "",
+            execution_label: "",
+            output_artifact: "",
+            generated_files: [],
+            staged_source_files: [],
+            commands: [],
+            errors: [],
+            warnings: [],
+            summary: mobile_package_usage()
+        )
 
     val manifest_res = _load_manifest_for_request(req, spm_plan)
     if manifest_res.is_err():
@@ -195,6 +304,23 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
     var manifest = match manifest_res:
         Ok(v): v
         Err(e): return _err_result(req.dry_run, [e])
+
+    if ov.entry_override != "" or ov.id_override != "" or ov.name_override != "" or ov.version_override != "":
+        var app_spec = manifest.application
+        if ov.entry_override != "":
+            app_spec.entry = ov.entry_override
+        if ov.id_override != "":
+            app_spec.id = ov.id_override
+        if ov.name_override != "":
+            app_spec.name = ov.name_override
+        if ov.version_override != "":
+            app_spec.version = ov.version_override
+        manifest.application = app_spec
+
+    if ov.device_family_override != "":
+        var ios_spec = manifest.ios
+        ios_spec.device_family = ov.device_family_override
+        manifest.ios = ios_spec
 
     if format != "":
         if req.target == MobilePlatformTarget.Android:
@@ -234,6 +360,7 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
             execution_label: exec_lbl,
             output_artifact: plan.output_artifact,
             generated_files: [],
+            staged_source_files: [],
             commands: [],
             errors: validation.errors,
             warnings: validation.warnings,
@@ -241,12 +368,14 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
         )
 
     var planned_files: [text] = []
+    var staged_sources: [text] = []
+    var staged_source_bodies: [text] = []
     var planned_cmds: [text] = []
     var config_name = ""
     var config_body = ""
     var bridge_name = ""
     var bridge_body = ""
-    var stage_dir = "{req.out_dir}/{plat_lbl}"
+    val stage_dir = "{req.out_dir}/{plat_lbl}"
 
     match plan.platform:
         case MobilePlatformTarget.Android:
@@ -265,8 +394,25 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
             bridge_body = render_ios_bridge_spec(i_plan)
             planned_files = [config_name, bridge_name]
             planned_cmds = i_plan.commands
+            staged_sources.push("{stage_dir}/Sources/simple_ios_bridge.h")
+            staged_source_bodies.push(render_ios_bridge_header(i_plan))
+            staged_sources.push("{stage_dir}/Sources/SimpleAppDelegate.swift")
+            staged_source_bodies.push(render_ios_app_delegate_swift(i_plan))
+            if i_plan.use_metal_kit_view:
+                staged_sources.push("{stage_dir}/Sources/SimpleMetalViewController.swift")
+                staged_source_bodies.push(render_ios_metal_view_controller_swift(i_plan))
         case _:
             return _err_result(req.dry_run, ["Unsupported mobile target: {plat_lbl}"])
+
+    if manifest.application.entry.trim().ends_with(".ui.sdn"):
+        val entry_sdn = manifest.application.entry.trim()
+        val decl_src = generate_declarative_mobile_entry(manifest, entry_sdn)
+        staged_sources.push("{stage_dir}/Sources/simple_declarative_entry.spl")
+        staged_source_bodies.push(decl_src)
+        if file_exists(entry_sdn):
+            val base_name = _basename(entry_sdn)
+            staged_sources.push("{stage_dir}/Resources/{base_name}")
+            staged_source_bodies.push(file_read(entry_sdn))
 
     val summary = _format_summary(plan, planned_files, planned_cmds)
     if req.dry_run:
@@ -279,6 +425,7 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
             execution_label: exec_lbl,
             output_artifact: plan.output_artifact,
             generated_files: planned_files,
+            staged_source_files: staged_sources,
             commands: planned_cmds,
             errors: [],
             warnings: validation.warnings,
@@ -292,6 +439,34 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
     if not file_write(bridge_name, bridge_body):
         return _err_result(false, ["Failed to write generated bridge spec: {bridge_name}"])
 
+    var si = 0
+    while si < staged_sources.len():
+        val spath = staged_sources[si]
+        val sdir = _dirname(spath)
+        if sdir != "" and not dir_create_all(sdir):
+            return _err_result(false, ["Failed to create staged source directory: {sdir}"])
+        if not file_write(spath, staged_source_bodies[si]):
+            return _err_result(false, ["Failed to write staged source file: {spath}"])
+        si = si + 1
+
+    if ov.stage_only:
+        val stage_summary = "{summary} staged_sources={staged_sources.len()} mode=stage-only"
+        return MobileCliResult(
+            exit_code: 0,
+            ok: true,
+            dry_run: false,
+            platform_label: plat_lbl,
+            backend_label: backend_lbl,
+            execution_label: exec_lbl,
+            output_artifact: plan.output_artifact,
+            generated_files: planned_files,
+            staged_source_files: staged_sources,
+            commands: planned_cmds,
+            errors: [],
+            warnings: validation.warnings,
+            summary: stage_summary
+        )
+
     val exec_err = _execute_platform_build(plan.platform, stage_dir, planned_cmds)
     if exec_err != "":
         return MobileCliResult(
@@ -303,6 +478,7 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
             execution_label: exec_lbl,
             output_artifact: plan.output_artifact,
             generated_files: planned_files,
+            staged_source_files: staged_sources,
             commands: planned_cmds,
             errors: [exec_err],
             warnings: validation.warnings,
@@ -318,6 +494,7 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
         execution_label: exec_lbl,
         output_artifact: plan.output_artifact,
         generated_files: planned_files,
+        staged_source_files: staged_sources,
         commands: planned_cmds,
         errors: [],
         warnings: validation.warnings,
@@ -358,7 +535,11 @@ fn _format_summary(plan: MobilePackagePlan, files: [text], cmds: [text]) -> text
 
 fn _consume_kv_flag(args: [text], idx: i64) -> (bool, text, text, i64):
     val arg = args[idx]
-    val known = ["--target", "--gui", "--renderer", "--format", "--gpu", "--manifest", "--out-dir"]
+    val known = [
+        "--target", "--gui", "--renderer", "--format", "--gpu",
+        "--manifest", "--out-dir", "--entry", "--id", "--name",
+        "--version", "--device-family"
+    ]
     for prefix in known:
         if arg == prefix:
             if idx + 1 >= args.len():
@@ -370,6 +551,25 @@ fn _consume_kv_flag(args: [text], idx: i64) -> (bool, text, text, i64):
             return (true, prefix, val_part, idx + 1)
     (false, "", "", idx)
 
+fn _basename(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    val parts = norm.split("/")
+    if parts.len() == 0:
+        return norm
+    parts[parts.len() - 1]
+
+fn _dirname(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    val parts = norm.split("/")
+    if parts.len() <= 1:
+        return ""
+    var head: [text] = []
+    var i = 0
+    while i < parts.len() - 1:
+        head.push(parts[i])
+        i = i + 1
+    head.join("/")
+
 fn _err_result(dry_run: bool, errors: [text]) -> MobileCliResult:
     MobileCliResult(
         exit_code: 1,
@@ -380,8 +580,46 @@ fn _err_result(dry_run: bool, errors: [text]) -> MobileCliResult:
         execution_label: "",
         output_artifact: "",
         generated_files: [],
+        staged_source_files: [],
         commands: [],
         errors: errors,
         warnings: [],
         summary: errors.join("; ")
     )
+
+fn _extract_cli_package_args(raw_args: [text]) -> [text]:
+    var found_pkg = false
+    var pkg_args: [text] = []
+    for arg in raw_args:
+        if found_pkg:
+            pkg_args.push(arg)
+        elif arg == "package":
+            found_pkg = true
+    if found_pkg:
+        return pkg_args
+
+    var direct_args: [text] = []
+    var skip_until_script = true
+    for arg in raw_args:
+        if skip_until_script:
+            if arg.ends_with(".spl") or arg.ends_with(".simple") or arg.ends_with(".sscript") or arg.ends_with(".shs"):
+                skip_until_script = false
+        else:
+            direct_args.push(arg)
+    if direct_args.len() > 0:
+        return direct_args
+    raw_args
+
+pub fn main() -> i64:
+    val args = _extract_cli_package_args(cli_get_args())
+    if args.len() == 0:
+        print mobile_package_usage()
+        return 1
+    val res = run_mobile_package_cli(args)
+    if res.summary != "":
+        print res.summary
+    for warn in res.warnings:
+        print "warning: {warn}"
+    for err in res.errors:
+        print "error: {err}"
+    res.exit_code

@@ -24,11 +24,23 @@ struct IosPackagingPlan:
     code_signing_required: bool
     development_team: text
     signing_identity: text
+    device_family: text
+    targeted_device_family: text
+    supports_ipad: bool
+    supports_iphone: bool
     use_tauri_shell: bool
     use_metal_kit_view: bool
     bridge_files: [text]
     output_artifact: text
     commands: [text]
+
+fn _targeted_device_family_code(device_family: text) -> text:
+    val fam = device_family.trim().lower()
+    if fam == "phone" or fam == "iphone":
+        return "1"
+    if fam == "tablet" or fam == "ipad":
+        return "2"
+    "1,2"
 
 pub fn plan_ios_package(plan: MobilePackagePlan) -> IosPackagingPlan:
     """Construct an iOS Xcode 26+ packaging plan from a MobilePackagePlan."""
@@ -37,6 +49,10 @@ pub fn plan_ios_package(plan: MobilePackagePlan) -> IosPackagingPlan:
     val use_mtk = not use_tauri
     val signed = plan.request.release and not plan.request.allow_unsigned_dev
     val sdk = if plan.request.release then "iphoneos" else "iphonesimulator"
+    val fam = if ios.device_family.trim() == "" then "universal" else ios.device_family.trim().lower()
+    val tdf = _targeted_device_family_code(fam)
+    val supports_iphone = tdf == "1" or tdf == "1,2"
+    val supports_ipad = tdf == "2" or tdf == "1,2"
 
     var format = "app"
     if plan.request.release:
@@ -50,6 +66,7 @@ pub fn plan_ios_package(plan: MobilePackagePlan) -> IosPackagingPlan:
     else:
         bridge_files.push("tools/tauri-shell/src-tauri/gen/apple/project.yml")
         bridge_files.push("Sources/SimpleTauriSceneDelegate.swift")
+        bridge_files.push("Sources/simple_ios_bridge.h")
 
     val scheme_name = _sanitize_scheme(plan.manifest.application.name)
     var commands: [text] = []
@@ -75,6 +92,10 @@ pub fn plan_ios_package(plan: MobilePackagePlan) -> IosPackagingPlan:
         code_signing_required: signed,
         development_team: ios.development_team,
         signing_identity: ios.signing_identity,
+        device_family: fam,
+        targeted_device_family: tdf,
+        supports_ipad: supports_ipad,
+        supports_iphone: supports_iphone,
         use_tauri_shell: use_tauri,
         use_metal_kit_view: use_mtk,
         bridge_files: bridge_files,
@@ -83,7 +104,8 @@ pub fn plan_ios_package(plan: MobilePackagePlan) -> IosPackagingPlan:
     )
 
 pub fn render_ios_project_yml(ios_plan: IosPackagingPlan) -> text:
-    """Render XcodeGen project.yml targeting Xcode 26+ with signed device vs unsigned simulator split."""
+    """Render XcodeGen project.yml targeting Xcode 26+ with Universal iPhone/iPad
+    support and signed device vs unsigned simulator split."""
     val scheme_name = _sanitize_scheme(ios_plan.product_name)
     val arch_list = ios_plan.architectures.join(", ")
     val sign_allowed = if ios_plan.code_signing_allowed then "YES" else "NO"
@@ -105,17 +127,34 @@ pub fn render_ios_project_yml(ios_plan: IosPackagingPlan) -> text:
     lines.push("    platform: iOS")
     lines.push("    sources:")
     lines.push("      - path: Sources")
+    lines.push("      - path: Resources")
+    lines.push("        optional: true")
+    lines.push("        buildPhase: resources")
     lines.push("    info:")
     lines.push("      path: Info.plist")
     lines.push("      properties:")
     lines.push("        LSRequiresIPhoneOS: true")
+    lines.push(r"        UILaunchScreen: {}")
     lines.push("        UIRequiredDeviceCapabilities: [arm64, metal]")
+    if ios_plan.supports_iphone:
+        lines.push("        UISupportedInterfaceOrientations:")
+        lines.push("          - UIInterfaceOrientationPortrait")
+        lines.push("          - UIInterfaceOrientationLandscapeLeft")
+        lines.push("          - UIInterfaceOrientationLandscapeRight")
+    if ios_plan.supports_ipad:
+        lines.push("        UIRequiresFullScreen: false")
+        lines.push("        UISupportedInterfaceOrientations~ipad:")
+        lines.push("          - UIInterfaceOrientationPortrait")
+        lines.push("          - UIInterfaceOrientationPortraitUpsideDown")
+        lines.push("          - UIInterfaceOrientationLandscapeLeft")
+        lines.push("          - UIInterfaceOrientationLandscapeRight")
     lines.push("        CFBundleShortVersionString: \"{ios_plan.version}\"")
     lines.push("        CFBundleVersion: \"{ios_plan.version}\"")
     lines.push("    settings:")
     lines.push("      base:")
     lines.push("        PRODUCT_NAME: \"{ios_plan.product_name}\"")
     lines.push("        PRODUCT_BUNDLE_IDENTIFIER: \"{ios_plan.bundle_id}\"")
+    lines.push("        TARGETED_DEVICE_FAMILY: \"{ios_plan.targeted_device_family}\"")
     lines.push("        ARCHS: [{arch_list}]")
     lines.push("        VALID_ARCHS: \"{ios_plan.architectures.join(\" \")}\"")
     lines.push("        CODE_SIGNING_ALLOWED: {sign_allowed}")
@@ -123,6 +162,7 @@ pub fn render_ios_project_yml(ios_plan: IosPackagingPlan) -> text:
     lines.push("        CODE_SIGN_IDENTITY: \"{sign_identity}\"")
     if ios_plan.development_team != "":
         lines.push("        DEVELOPMENT_TEAM: \"{ios_plan.development_team}\"")
+    lines.push("        SWIFT_OBJC_BRIDGING_HEADER: \"Sources/simple_ios_bridge.h\"")
     lines.push("        ENABLE_BITCODE: false")
     lines.push("    dependencies:")
     lines.push("      - framework: libsimple_embedded_app.a")
@@ -140,6 +180,7 @@ pub fn render_ios_bridge_spec(ios_plan: IosPackagingPlan) -> text:
     if ios_plan.use_tauri_shell:
         return """# iOS Tauri 2 In-Process Bridge Spec
 bundle_id: {ios_plan.bundle_id}
+device_family: {ios_plan.device_family} (TARGETED_DEVICE_FAMILY={ios_plan.targeted_device_family})
 host: WKWebView (Tauri 2)
 runtime_link: libsimple_embedded_app.a (static in-process embedded_app_abi v1; no subprocess)
 xcode_major_min: {ios_plan.xcode_major}
@@ -148,7 +189,8 @@ sdk: {ios_plan.sdk}
 """
 
     """# iOS Pure Simple Swift + UIKit + MTKView Bridge Spec
-# Bundle: {ios_plan.bundle_id} | Xcode {ios_plan.xcode_major}+ | Deployment Target: iOS {ios_plan.deployment_target}
+# Bundle: {ios_plan.bundle_id} | Family: {ios_plan.device_family} (TARGETED_DEVICE_FAMILY={ios_plan.targeted_device_family})
+# Xcode {ios_plan.xcode_major}+ | Deployment Target: iOS {ios_plan.deployment_target}
 #
 # Swift UIViewController / MTKViewDelegate host (SimpleMetalViewController.swift):
 #   final class SimpleMetalViewController: UIViewController, MTKViewDelegate {{
@@ -158,6 +200,220 @@ sdk: {ios_plan.sdk}
 #       // Forwards UITouch began/moved/ended/cancelled and UIWindow.safeAreaInsets.
 #   }}
 """
+
+pub fn render_ios_bridge_header(ios_plan: IosPackagingPlan) -> text:
+    """Render the C bridging header connecting UIKit/MTKView to Simple's embedded runtime ABI v1."""
+    var lines: [text] = []
+    lines.push("/* Auto-generated by Simple iOS Packager for {ios_plan.bundle_id} */")
+    lines.push(r"#ifndef SIMPLE_IOS_BRIDGE_H")
+    lines.push(r"#define SIMPLE_IOS_BRIDGE_H")
+    lines.push("")
+    lines.push(r"#include <stdint.h>")
+    lines.push(r"#include <stdbool.h>")
+    lines.push("")
+    lines.push(r"#define SIMPLE_EMBEDDED_RUNTIME_ABI_VERSION 1")
+    lines.push(r"#define SIMPLE_IOS_EXTERNAL_SURFACE_KIND 3")
+    lines.push("")
+    lines.push(r"#ifdef __cplusplus")
+    lines.push('extern "C" {')
+    lines.push(r"#endif")
+    lines.push("")
+    lines.push(r"uint32_t simple_ios_embedded_abi_version(void);")
+    lines.push(r"uint64_t simple_ios_embedded_init(const char *app_id, int32_t width_pt, int32_t height_pt, int32_t scale_factor);")
+    lines.push(r"void simple_ios_attach_metal_layer(uint64_t session_id, void *ca_metal_layer, int32_t width_px, int32_t height_px, int32_t scale_factor);")
+    lines.push(r"void simple_ios_resize_surface(uint64_t session_id, int32_t width_pt, int32_t height_pt, int32_t width_px, int32_t height_px, int32_t scale_factor);")
+    lines.push(r"void simple_ios_set_safe_area_insets(uint64_t session_id, int32_t top_pt, int32_t bottom_pt, int32_t left_pt, int32_t right_pt, int32_t keyboard_bottom_pt);")
+    lines.push(r"void simple_ios_dispatch_touch(uint64_t session_id, int64_t touch_id, int32_t phase, double x_pt, double y_pt, int64_t timestamp_ms);")
+    lines.push(r"void simple_ios_dispatch_ime_text(uint64_t session_id, const char *utf8_text, bool is_marked);")
+    lines.push(r"void simple_ios_render_tick(uint64_t session_id, int64_t frame_time_ns);")
+    lines.push(r"void simple_ios_suspend(uint64_t session_id);")
+    lines.push(r"void simple_ios_resume(uint64_t session_id);")
+    lines.push(r"void simple_ios_memory_warning(uint64_t session_id, int32_t level);")
+    lines.push(r"void simple_ios_shutdown(uint64_t session_id);")
+    lines.push("")
+    lines.push(r"#ifdef __cplusplus")
+    lines.push(r"}")
+    lines.push(r"#endif")
+    lines.push("")
+    lines.push(r"#endif /* SIMPLE_IOS_BRIDGE_H */")
+    lines.join("\n") + "\n"
+
+pub fn render_ios_app_delegate_swift(ios_plan: IosPackagingPlan) -> text:
+    """Render UIApplicationDelegate supporting Universal iPhone + iPad window & lifecycle events."""
+    var lines: [text] = []
+    lines.push("// Auto-generated by Simple iOS Packager for {ios_plan.product_name} ({ios_plan.bundle_id})")
+    lines.push(r"import UIKit")
+    lines.push("")
+    lines.push(r"@main")
+    lines.push(r"final class SimpleAppDelegate: UIResponder, UIApplicationDelegate {")
+    lines.push(r"    var window: UIWindow?")
+    lines.push(r"    private var rootController: SimpleMetalViewController?")
+    lines.push("")
+    lines.push(r"    func application(")
+    lines.push(r"        _ application: UIApplication,")
+    lines.push(r"        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?")
+    lines.push(r"    ) -> Bool {")
+    lines.push(r"        let win = UIWindow(frame: UIScreen.main.bounds)")
+    lines.push("        let vc = SimpleMetalViewController(bundleId: \"{ios_plan.bundle_id}\")")
+    lines.push(r"        win.rootViewController = vc")
+    lines.push(r"        win.makeKeyAndVisible()")
+    lines.push(r"        self.window = win")
+    lines.push(r"        self.rootController = vc")
+    lines.push(r"        return true")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    func applicationWillResignActive(_ application: UIApplication) {")
+    lines.push(r"        rootController?.handleSuspend()")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    func applicationDidBecomeActive(_ application: UIApplication) {")
+    lines.push(r"        rootController?.handleResume()")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {")
+    lines.push(r"        rootController?.handleMemoryWarning()")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    func applicationWillTerminate(_ application: UIApplication) {")
+    lines.push(r"        rootController?.handleShutdown()")
+    lines.push(r"    }")
+    lines.push(r"}")
+    lines.join("\n") + "\n"
+
+pub fn render_ios_metal_view_controller_swift(ios_plan: IosPackagingPlan) -> text:
+    """Render UIViewController + MTKViewDelegate hosting CAMetalLayer across iPhone & iPad multitasking."""
+    var lines: [text] = []
+    lines.push("// Auto-generated by Simple iOS Packager for {ios_plan.product_name} ({ios_plan.bundle_id})")
+    lines.push(r"import UIKit")
+    lines.push(r"import Metal")
+    lines.push(r"import MetalKit")
+    lines.push("")
+    lines.push(r"final class SimpleMetalViewController: UIViewController, MTKViewDelegate {")
+    lines.push(r"    private let bundleId: String")
+    lines.push(r"    private var metalView: MTKView!")
+    lines.push(r"    private var sessionId: UInt64 = 0")
+    lines.push(r"    private var keyboardBottomPt: Int32 = 0")
+    lines.push("")
+    lines.push(r"    init(bundleId: String) {")
+    lines.push(r"        self.bundleId = bundleId")
+    lines.push(r"        super.init(nibName: nil, bundle: nil)")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    required init?(coder: NSCoder) {")
+    lines.push("        self.bundleId = \"{ios_plan.bundle_id}\"")
+    lines.push(r"        super.init(coder: coder)")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    override func viewDidLoad() {")
+    lines.push(r"        super.viewDidLoad()")
+    lines.push(r"        let device = MTLCreateSystemDefaultDevice()")
+    lines.push(r"        let mtk = MTKView(frame: view.bounds, device: device)")
+    lines.push(r"        mtk.autoresizingMask = [.flexibleWidth, .flexibleHeight]")
+    lines.push(r"        mtk.colorPixelFormat = .bgra8Unorm")
+    lines.push(r"        mtk.framebufferOnly = true")
+    lines.push(r"        mtk.isMultipleTouchEnabled = true")
+    lines.push(r"        mtk.delegate = self")
+    lines.push(r"        view.addSubview(mtk)")
+    lines.push(r"        self.metalView = mtk")
+    lines.push("")
+    lines.push(r"        let scale = max(Int32(UIScreen.main.scale), 1)")
+    lines.push(r"        let wPt = max(Int32(view.bounds.width), 1)")
+    lines.push(r"        let hPt = max(Int32(view.bounds.height), 1)")
+    lines.push(r"        self.sessionId = bundleId.withCString { cstr in")
+    lines.push(r"            simple_ios_embedded_init(cstr, wPt, hPt, scale)")
+    lines.push(r"        }")
+    lines.push(r"        if let caLayer = mtk.layer as? CAMetalLayer {")
+    lines.push(r"            let ptr = Unmanaged.passUnretained(caLayer).toOpaque()")
+    lines.push(r"            simple_ios_attach_metal_layer(sessionId, ptr, wPt * scale, hPt * scale, scale)")
+    lines.push(r"        }")
+    lines.push(r"        registerKeyboardObservers()")
+    lines.push(r"        pushSafeAreaInsets()")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    override func viewSafeAreaInsetsDidChange() {")
+    lines.push(r"        super.viewSafeAreaInsetsDidChange()")
+    lines.push(r"        pushSafeAreaInsets()")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {")
+    lines.push(r"        super.viewWillTransition(to: size, with: coordinator)")
+    lines.push(r"        coordinator.animate(alongsideTransition: nil) { [weak self] _ in")
+    lines.push(r"            guard let self = self else { return }")
+    lines.push(r"            let scale = max(Int32(self.metalView.contentScaleFactor), 1)")
+    lines.push(r"            let wPt = max(Int32(size.width), 1)")
+    lines.push(r"            let hPt = max(Int32(size.height), 1)")
+    lines.push(r"            simple_ios_resize_surface(self.sessionId, wPt, hPt, wPt * scale, hPt * scale, scale)")
+    lines.push(r"            self.pushSafeAreaInsets()")
+    lines.push(r"        }")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {")
+    lines.push(r"        guard sessionId != 0 else { return }")
+    lines.push(r"        let scale = max(Int32(view.contentScaleFactor), 1)")
+    lines.push(r"        let wPt = max(Int32(view.bounds.width), 1)")
+    lines.push(r"        let hPt = max(Int32(view.bounds.height), 1)")
+    lines.push(r"        simple_ios_resize_surface(sessionId, wPt, hPt, max(Int32(size.width), 1), max(Int32(size.height), 1), scale)")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    func draw(in view: MTKView) {")
+    lines.push(r"        guard sessionId != 0 else { return }")
+    lines.push(r"        let nowNs = Int64(CACurrentMediaTime() * 1_000_000_000.0)")
+    lines.push(r"        simple_ios_render_tick(sessionId, nowNs)")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {")
+    lines.push(r"        forwardTouches(touches, phase: 0)")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {")
+    lines.push(r"        forwardTouches(touches, phase: 1)")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {")
+    lines.push(r"        forwardTouches(touches, phase: 3)")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {")
+    lines.push(r"        forwardTouches(touches, phase: 4)")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    private func forwardTouches(_ touches: Set<UITouch>, phase: Int32) {")
+    lines.push(r"        guard sessionId != 0 else { return }")
+    lines.push(r"        for t in touches {")
+    lines.push(r"            let loc = t.location(in: metalView)")
+    lines.push(r"            let tid = Int64(bitPattern: UInt64(UInt(bitPattern: ObjectIdentifier(t))))")
+    lines.push(r"            let tsMs = Int64(t.timestamp * 1000.0)")
+    lines.push(r"            simple_ios_dispatch_touch(sessionId, tid, phase, Double(loc.x), Double(loc.y), tsMs)")
+    lines.push(r"        }")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    private func registerKeyboardObservers() {")
+    lines.push(r"        NotificationCenter.default.addObserver(")
+    lines.push(r"            self, selector: #selector(onKeyboardChange(_:)),")
+    lines.push(r"            name: UIResponder.keyboardWillChangeFrameNotification, object: nil")
+    lines.push(r"        )")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    @objc private func onKeyboardChange(_ note: Notification) {")
+    lines.push(r"        guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }")
+    lines.push(r"        let localFrame = view.convert(frame, from: nil)")
+    lines.push(r"        let overlap = max(0.0, view.bounds.maxY - localFrame.minY)")
+    lines.push(r"        self.keyboardBottomPt = Int32(overlap)")
+    lines.push(r"        pushSafeAreaInsets()")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    private func pushSafeAreaInsets() {")
+    lines.push(r"        guard sessionId != 0 else { return }")
+    lines.push(r"        let ins = view.safeAreaInsets")
+    lines.push(r"        simple_ios_set_safe_area_insets(sessionId, Int32(ins.top), Int32(ins.bottom), Int32(ins.left), Int32(ins.right), keyboardBottomPt)")
+    lines.push(r"    }")
+    lines.push("")
+    lines.push(r"    func handleSuspend() { if sessionId != 0 { simple_ios_suspend(sessionId) } }")
+    lines.push(r"    func handleResume() { if sessionId != 0 { simple_ios_resume(sessionId) } }")
+    lines.push(r"    func handleMemoryWarning() { if sessionId != 0 { simple_ios_memory_warning(sessionId, 1) } }")
+    lines.push(r"    func handleShutdown() { if sessionId != 0 { simple_ios_shutdown(sessionId); sessionId = 0 } }")
+    lines.push(r"}")
+    lines.join("\n") + "\n"
 
 fn _sanitize_scheme(name: text) -> text:
     var out = ""

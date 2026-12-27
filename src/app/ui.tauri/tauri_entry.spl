@@ -1,13 +1,15 @@
-# Minimal Tauri Entry Point
+# Minimal Tauri Entry Point (Desktop, iOS iPhone & iPad, Android)
 #
-# Parses .ui.sdn and outputs JSON IPC render message to stdout.
+# Parses .ui.sdn and outputs JSON IPC render message to stdout (or writes
+# standalone preview HTML when --html-out <path> is passed).
 
 use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
 use common.ui.state.{init_state}
 use app.ui.render.html_widgets.{render_html_tree}
-use app.ui.web.html.{generate_css}
+use app.ui.web.html.{generate_css, wm_root_data_attrs}
 use common.ui.web_render_api.{WEB_RENDER_TARGET_TAURI, WebRenderRequest, web_render_to_artifact}
 use std.sffi.cli.{cli_get_args}
+use std.io_runtime.{file_write}
 
 fn get_args() -> [text]:
     cli_get_args()
@@ -28,42 +30,152 @@ fn find_sdn_file(args: [text]) -> text:
             return arg
     return ""
 
-fn emit_render(html: text):
-    val req = WebRenderRequest.html(WEB_RENDER_TARGET_TAURI, "", html, "", "", 1280, 720).with_surface("main")
+fn _flag_val(args: [text], name: text, default_v: text) -> text:
+    var i = 0
+    val count = args_len(args)
+    while i < count:
+        val a = args[i]
+        if a == name and i + 1 < count:
+            return args[i + 1]
+        val pfx = name + "="
+        if a.starts_with(pfx):
+            return a[pfx.len():]
+        i = i + 1
+    default_v
+
+fn _resolve_viewport_for_device(device: text, orientation: text, explicit_w: i32, explicit_h: i32) -> (i32, i32):
+    if explicit_w > 0 and explicit_h > 0:
+        return (explicit_w, explicit_h)
+    val d = device.trim().lower().replace("-", "_")
+    val landscape = orientation.trim().lower() == "landscape"
+    var bw: i32 = 1280
+    var bh: i32 = 720
+    if d == "iphone_se" or d == "se":
+        bw = 375
+        bh = 667
+    elif d == "iphone" or d == "iphone_pro" or d == "phone":
+        bw = 390
+        bh = 844
+    elif d == "iphone_pro_max":
+        bw = 430
+        bh = 932
+    elif d == "ipad_mini":
+        bw = 744
+        bh = 1133
+    elif d == "ipad" or d == "ipad_air" or d == "tablet":
+        bw = 820
+        bh = 1180
+    elif d == "ipad_pro_11" or d == "ipad_pro":
+        bw = 834
+        bh = 1194
+    elif d == "ipad_pro_13":
+        bw = 1024
+        bh = 1366
+    elif d == "ipad_split_half" or d == "ipad_split":
+        bw = 507
+        bh = 1024
+    else:
+        return (1280, 720)
+    if landscape:
+        return (bh, bw)
+    (bw, bh)
+
+fn emit_render(html: text, width: i32 = 1280, height: i32 = 720):
+    val req = WebRenderRequest.html(WEB_RENDER_TARGET_TAURI, "", html, "", "", width, height).with_surface("main")
     print web_render_to_artifact(req).ipc_json
 
 fn emit_error(msg: text):
-    emit_render("<div style=\"padding:24px;color:#ff6b6b\"><h2>Error</h2><pre>{msg}</pre></div>")
+    emit_render("<div style=\"padding:24px;color:#ff6b6b\"><h2>Error</h2><pre>{msg}</pre></div>", 1280, 720)
 
-fn tauri_render_fragment(file_path: text) -> Result<text, text>:
+fn tauri_render_fragment_with_theme(file_path: text, theme_override: text = "") -> Result<(text, text), text>:
     val tree_result = parse_ui_to_tree(file_path)
     match tree_result:
         Err(e):
             return Err(e)
         Ok(tree):
-            val state = init_state(tree)
-            val css = generate_css(state.tree.theme_name())
+            val effective_tree = if theme_override != "": tree.with_theme(theme_override) else: tree
+            val state = init_state(effective_tree)
+            val theme = state.tree.theme_name()
+            val css = generate_css(theme)
             val body_html = render_html_tree(state.tree.root_node(), state)
-            return Ok("<style>{css}</style><div class=\"tauri-app-root\">{body_html}</div>")
+            return Ok(("<style>{css}</style><div class=\"tauri-app-root\">{body_html}</div>", theme))
 
-pub fn tauri_entry_render_ipc(file_path: text) -> Result<text, text>:
-    val fragment = tauri_render_fragment(file_path)
-    match fragment:
+fn tauri_render_fragment(file_path: text) -> Result<text, text>:
+    match tauri_render_fragment_with_theme(file_path, ""):
+        Ok((frag, _)): Ok(frag)
+        Err(e): Err(e)
+
+@allow(primitive_api)  # reason: viewport pixel width/height dimensions for Tauri IPC render
+pub fn tauri_entry_render_ipc(
+    file_path: text,
+    width: i32 = 1280,
+    height: i32 = 720,
+    theme_override: text = ""
+) -> Result<text, text>:
+    match tauri_render_fragment_with_theme(file_path, theme_override):
         Err(e):
             return Err(e)
-        Ok(html):
-            val req = WebRenderRequest.html(WEB_RENDER_TARGET_TAURI, "", html, "", "", 1280, 720).with_surface("main")
+        Ok((html, theme)):
+            val req = WebRenderRequest.html(WEB_RENDER_TARGET_TAURI, "", html, "", "", width, height)
+                .with_surface("main")
+                .with_root_attrs(wm_root_data_attrs(theme))
             return Ok(web_render_to_artifact(req).ipc_json)
+
+@allow(primitive_api)  # reason: viewport pixel width/height dimensions for standalone mobile document render
+pub fn tauri_entry_render_document(
+    file_path: text,
+    width: i32 = 390,
+    height: i32 = 844,
+    theme_override: text = "",
+    device_label: text = "iphone",
+    orientation: text = "portrait"
+) -> Result<text, text>:
+    val tree_result = parse_ui_to_tree(file_path)
+    match tree_result:
+        Err(e):
+            return Err(e)
+        Ok(tree):
+            val effective_tree = if theme_override != "": tree.with_theme(theme_override) else: tree
+            val state = init_state(effective_tree)
+            val theme = state.tree.theme_name()
+            val css = generate_css(theme)
+            val body_html = render_html_tree(state.tree.root_node(), state)
+            val root_attrs = wm_root_data_attrs(theme) + " data-ios-device=\"{device_label}\" data-orientation=\"{orientation}\""
+            val req = WebRenderRequest.html(WEB_RENDER_TARGET_TAURI, "", body_html, css, "", width, height)
+                .with_surface("main")
+                .with_root_attrs(root_attrs)
+            return Ok(web_render_to_artifact(req).html)
 
 fn main() -> i64:
     val args = get_args()
     val file_path = find_sdn_file(args)
 
     if file_path == "":
-        emit_render("<div style=\"padding:24px\"><h2>No .ui.sdn file specified</h2></div>")
+        emit_render("<div style=\"padding:24px\"><h2>No .ui.sdn file specified</h2></div>", 1280, 720)
         return 1
 
-    val result = tauri_entry_render_ipc(file_path)
+    val device = _flag_val(args, "--device", "")
+    val orientation = _flag_val(args, "--orientation", "portrait")
+    val theme_override = _flag_val(args, "--theme", "")
+    val html_out = _flag_val(args, "--html-out", "")
+    val explicit_w = (_flag_val(args, "--width", "0").to_i64()).to_i32()
+    val explicit_h = (_flag_val(args, "--height", "0").to_i64()).to_i32()
+    val (vp_w, vp_h) = _resolve_viewport_for_device(device, orientation, explicit_w, explicit_h)
+
+    if html_out != "":
+        val dev_lbl = if device != "": device else: "desktop"
+        match tauri_entry_render_document(file_path, vp_w, vp_h, theme_override, dev_lbl, orientation):
+            case Ok(doc_html):
+                if file_write(html_out, doc_html):
+                    print "wrote {html_out} ({vp_w}x{vp_h} device={dev_lbl} orientation={orientation})"
+                    return 0
+                print "error: failed to write {html_out}"
+                return 1
+            case Err(e):
+                print "error: {e}"
+                return 1
+
+    val result = tauri_entry_render_ipc(file_path, vp_w, vp_h, theme_override)
     match result:
         case Ok(ipc_json):
             print ipc_json
