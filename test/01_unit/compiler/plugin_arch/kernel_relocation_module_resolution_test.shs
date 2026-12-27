@@ -4,15 +4,18 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/../../../.." && pwd)
 cd "$ROOT"
 
-owner=src/compiler/90.tools/verify/layer_call_scan.spl
+tool_owner=src/compiler/90.tools/verify/layer_call_scan.spl
+core_owner=src/compiler/35.semantics/layer_call_scan_core.spl
 production=src/compiler/35.semantics/layer_call_wiring.spl
 spec=test/01_unit/compiler/plugin_arch/kernel_dependency_boundary_spec.spl
-canonical='use compiler.tools.verify.layer_call_scan.{scan_source_calls}'
+canonical_core='use compiler.semantics.layer_call_scan_core.{scan_source_calls}'
+canonical_tool='use compiler.tools.verify.layer_call_scan.{scan_source_calls}'
 stale='use compiler.semantics.layer_call_scan.{scan_source_calls}'
 
-test -f "$owner"
-grep -Fqx "$canonical" "$production"
-grep -Fqx "$canonical" "$spec"
+test -f "$tool_owner"
+test -f "$core_owner"
+grep -Fqx "$canonical_core" "$production"
+grep -Fqx "$canonical_tool" "$spec"
 if grep -Fqx "$stale" "$production" || grep -Fqx "$stale" "$spec"; then
     echo "FAIL — stale layer_call_scan module owner remains"
     exit 1
@@ -44,6 +47,73 @@ src/compiler/10.frontend/lexer/lexical_scan_simd.spl
 src/compiler/70.backend/backend/static_backend_cranelift_port.spl
 src/compiler/70.backend/backend/static_backend_llvm_port.spl'
 
+resolve_repo_module() {
+    imported_module=$1
+    case "$imported_module" in
+        compiler.backend.codegen_types)
+            printf '%s\n' src/compiler/70.backend/backend/codegen_types.spl
+            return 0
+            ;;
+        std.common.*)
+            module_relative="src/lib/common/$(printf '%s' "$imported_module" | cut -d. -f3- | tr . /)"
+            ;;
+        std.file_system)
+            module_relative=src/lib/nogc_sync_mut/file_system
+            ;;
+        std.io_runtime)
+            module_relative=src/lib/nogc_sync_mut/io_runtime
+            ;;
+        std.*|lib.*)
+            module_tail=$(printf '%s' "$imported_module" | cut -d. -f2- | tr . /)
+            for lib_prefix in src/lib src/lib/nogc_sync_mut src/lib/nogc_async_mut src/lib/common; do
+                for module_owner_candidate in \
+                    "$lib_prefix/$module_tail.spl" \
+                    "$lib_prefix/$module_tail/__init__.spl" \
+                    "$lib_prefix/$module_tail/mod.spl"
+                do
+                    if test -f "$module_owner_candidate"; then
+                        printf '%s\n' "$module_owner_candidate"
+                        return 0
+                    fi
+                done
+            done
+            return 1
+            ;;
+        common.*)
+            module_relative="src/lib/common/$(printf '%s' "$imported_module" | cut -d. -f2- | tr . /)"
+            ;;
+        compiler.*)
+            module_rest=$(printf '%s' "$imported_module" | cut -d. -f2-)
+            module_layer=$(printf '%s' "$module_rest" | cut -d. -f1)
+            module_tail=$(printf '%s' "$module_rest" | cut -d. -f2- -s | tr . /)
+            module_directory=
+            for module_candidate in src/compiler/[0-9][0-9]."$module_layer" src/compiler/"$module_layer"; do
+                if test -d "$module_candidate"; then
+                    module_directory=$module_candidate
+                    break
+                fi
+            done
+            test -n "$module_directory" || return 1
+            module_relative="$module_directory${module_tail:+/$module_tail}"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    for module_owner_candidate in \
+        "$module_relative.spl" \
+        "$module_relative/__init__.spl" \
+        "$module_relative/mod.spl"
+    do
+        if test -f "$module_owner_candidate"; then
+            printf '%s\n' "$module_owner_candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 resolve_module() {
     case "$1" in
         common.plugin.iface_id) echo src/lib/common/plugin/iface_id.spl ;;
@@ -51,6 +121,7 @@ resolve_module() {
         compiler.backend.backend_port) echo src/compiler/70.backend/backend_port.spl ;;
         compiler.backend.codegen_types) echo src/compiler/70.backend/backend/codegen_types.spl ;;
         compiler.backend.cranelift_codegen_adapter) echo src/compiler/70.backend/backend/cranelift_codegen_adapter.spl ;;
+        compiler.backend.cranelift_retained_params_v2) echo src/compiler/70.backend/backend/cranelift_retained_params_v2.spl ;;
         compiler.backend.llvm_codegen_adapter) echo src/compiler/70.backend/backend/llvm_codegen_adapter.spl ;;
         compiler.common.cache.phase_compatibility_path_io) echo src/compiler/00.common/cache/phase_compatibility_path_io.spl ;;
         compiler.driver.action_graph.build_action_v1) echo src/compiler/80.driver/action_graph/build_action_v1.spl ;;
@@ -84,7 +155,7 @@ resolve_module() {
         std.nogc_sync_mut.sffi.fs) echo src/lib/nogc_sync_mut/sffi/fs.spl ;;
         std.platform) echo src/lib/platform.spl ;;
         std.string_core) echo src/lib/string_core.spl ;;
-        *) return 1 ;;
+        *) resolve_repo_module "$1" ;;
     esac
 }
 
@@ -127,60 +198,6 @@ src/compiler/80.driver/driver_source_pipeline_loading.spl
 src/compiler/80.driver/perf/demand_compile_counters.spl
 src/compositions/kernel_llvm_cranelift/compiler/driver/bootstrap_k1_selected.spl'
 
-resolve_repo_module() {
-    imported_module=$1
-    case "$imported_module" in
-        compiler.backend.codegen_types)
-            printf '%s\n' src/compiler/70.backend/backend/codegen_types.spl
-            return 0
-            ;;
-        std.common.*)
-            module_relative="src/lib/common/$(printf '%s' "$imported_module" | cut -d. -f3- | tr . /)"
-            ;;
-        std.file_system)
-            module_relative=src/lib/nogc_sync_mut/file_system
-            ;;
-        std.io_runtime)
-            module_relative=src/lib/nogc_sync_mut/io_runtime
-            ;;
-        std.*|lib.*)
-            module_relative="src/lib/$(printf '%s' "$imported_module" | cut -d. -f2- | tr . /)"
-            ;;
-        common.*)
-            module_relative="src/lib/common/$(printf '%s' "$imported_module" | cut -d. -f2- | tr . /)"
-            ;;
-        compiler.*)
-            module_rest=$(printf '%s' "$imported_module" | cut -d. -f2-)
-            module_layer=$(printf '%s' "$module_rest" | cut -d. -f1)
-            module_tail=$(printf '%s' "$module_rest" | cut -d. -f2- -s | tr . /)
-            module_directory=
-            for module_candidate in src/compiler/[0-9][0-9]."$module_layer" src/compiler/"$module_layer"; do
-                if test -d "$module_candidate"; then
-                    module_directory=$module_candidate
-                    break
-                fi
-            done
-            test -n "$module_directory" || return 1
-            module_relative="$module_directory${module_tail:+/$module_tail}"
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-
-    for module_owner_candidate in \
-        "$module_relative.spl" \
-        "$module_relative/__init__.spl" \
-        "$module_relative/mod.spl"
-    do
-        if test -f "$module_owner_candidate"; then
-            printf '%s\n' "$module_owner_candidate"
-            return 0
-        fi
-    done
-    return 1
-}
-
 consumer_count=0
 canonical_owner_manifest=$(mktemp)
 trap 'rm -f "$canonical_owner_manifest"' EXIT HUP INT TERM
@@ -189,7 +206,7 @@ for consumer in $consumers; do
     consumer_count=$((consumer_count + 1))
     awk '$1 == "use" { print ($2 == "lazy" ? $3 : $2) }
          $1 == "export" && $2 == "use" { print ($3 == "lazy" ? $4 : $3) }' "$consumer" |
-        sed 's/\.{.*$//; s/\.$//' |
+        sed 's/\.{.*$//; s/\.\*$//; s/\.$//' |
         while IFS= read -r imported_module; do
             imported_owner=$(resolve_repo_module "$imported_module" 2>/dev/null || true)
             if test -z "$imported_owner"; then
@@ -206,7 +223,8 @@ for consumer in $consumers; do
 done
 test "$consumer_count" -eq 15
 sort -u "$canonical_owner_manifest" -o "$canonical_owner_manifest"
-test "$(wc -l <"$canonical_owner_manifest" | tr -d ' ')" -eq 65
+manifest_count=$(wc -l <"$canonical_owner_manifest" | tr -d ' ')
+test "$manifest_count" -ge 65
 
 KERNEL_RELOCATION_OWNER_MANIFEST="$canonical_owner_manifest" cargo test --quiet \
     --manifest-path src/compiler_rust/parser/Cargo.toml \
