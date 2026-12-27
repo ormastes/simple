@@ -6285,6 +6285,12 @@ pub extern "C" fn rt_string_char_count(string: RuntimeValue) -> i64 {
 /// never a silent 0.
 #[no_mangle]
 pub extern "C" fn rt_string_to_digit(string: RuntimeValue) -> RuntimeValue {
+    if let Some(ch) = string.as_char() {
+        return match ch.to_digit(10) {
+            Some(d) => rt_option_some(RuntimeValue::from_int(d as i64)),
+            None => rt_option_none(),
+        };
+    }
     let Some(s) = string_as_str(string) else {
         return rt_option_none();
     };
@@ -12567,6 +12573,53 @@ pub(crate) fn string_index_checked(string: RuntimeValue, index: i64) -> Option<R
     let mut buf = [0u8; 4];
     let cs = c.encode_utf8(&mut buf);
     Some(rt_string_new(cs.as_ptr(), cs.len() as u64))
+}
+
+/// `s[i]` code-point lookup returning a `char` without heap allocation (ADR-005).
+pub(crate) fn string_index_char_checked(string: RuntimeValue, index: i64) -> Option<char> {
+    let len = rt_string_len(string);
+    if len <= 0 {
+        return None;
+    }
+    let data = rt_string_data(string);
+    if data.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    if text_is_ascii_memo(string, bytes) {
+        let want = if index < 0 { len + index } else { index };
+        if want < 0 || want >= len {
+            return None;
+        }
+        return Some(bytes[want as usize] as char);
+    }
+    let s = String::from_utf8_lossy(bytes);
+    if index >= 0 {
+        s.chars().nth(index as usize)
+    } else {
+        let adjusted = s.chars().count() as i64 + index;
+        if adjusted < 0 {
+            return None;
+        }
+        s.chars().nth(adjusted as usize)
+    }
+}
+
+/// ADR-005 / Decision 2026-12-23: dedicated per-code-point text indexing entry
+/// returning a `TAG_SPECIAL` char box (`RuntimeValue::from_char`). Negative
+/// indices count from the end in code points; out-of-range indices raise the
+/// same runtime index-out-of-bounds panic as `rt_index_get`.
+#[no_mangle]
+pub extern "C" fn rt_string_index_char(string: RuntimeValue, index: i64) -> RuntimeValue {
+    match string_index_char_checked(string, index) {
+        Some(ch) => RuntimeValue::from_char(ch),
+        None => {
+            let msg = format!("error: string index {index} out of bounds");
+            unsafe { super::sffi::contracts::rt_panic(msg.as_ptr(), msg.len() as u64) };
+            crate::sandbox_exit::before_fatal();
+            std::process::abort();
+        }
+    }
 }
 
 /// ADR-005 item 5 on the native/JIT lane: user-facing text length, slicing and

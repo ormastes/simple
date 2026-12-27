@@ -958,3 +958,30 @@ it. Peak RSS in KiB at 200,000 and 2,000,000 iterations:
 Level 3 frees the plain array. It does not free an Option that a function returns, and with it these loops need more
 memory than without it. Options were not in the list of classes above. The seed has its own row for Options:
 `seed_array_option_local_memory_growth_2026-12-11`.
+
+### 2026-12-27 (`T2-L9`): Local struct temporaries, cross-module/multi-block tuple callees, and Safeguard `[S5]` (`SIMPLE_NATIVE_TEXT_RC=3`)
+
+Fixed strictly in `src/compiler/50.mir/array_move/rc_retain_v1.spl`:
+
+1. **Local `Aggregate(Struct)` & 1-level nested `Aggregate` temporaries (`rcs_tuple_drops`):**
+   - Drops non-escaping local `AggregateKind.Struct(_)` temporaries (disjoint from `returned_struct_free_v1`'s `Bitcast`-probed/freed bindings) and 1-level nested local `Aggregate` (`Struct` or `Tuple`) temporaries stored solely into an admitted outer local `Aggregate` (never one passed to a `Call`).
+   - Releases RC-retained slots unless a slot is projected into an uncounted local (`Optional`/`Result`/`Enum`), preventing UAF while still freeing the raw `rt_alloc` block via `rt_free`.
+2. **Cross-module & multi-block tuple callees (`rcs_normalize_fresh_tuples`, `rcs_fresh_tuple_call_arity`, `rcs_find_drop_pos`):**
+   - Normalizes `fresh_tuples` across `::` vs `.` and `-` vs `_` link spellings (`symbol_to_operand` rewrites).
+   - Recognizes `MirCallOrigin.Unknown` cross-module direct calls to verified `fresh_tuples` callees without emitting leaked escaping argument retains, and excludes erased `i64` fresh-tuple destinations from scalar `erased_word` `text_local` marking.
+   - Extends `rcs_tuple_drops` from birth-block-only `rb == bi` to CFG post-dominator placement (`"after:b:i"` and `"entry:b"`), dropping multi-block `if/else` diamond destructures once per birth.
+3. **Carbon Robustness & Perf Review Safeguard `[S5]`:**
+   - Elides `rt_rc_retain_value` on `Move(dest, src)` (ownership transfer + source zeroing in `rc_text_release_v1`; excluded from `rcr_def_holder` in `rc_retain_v1`).
+   - Elides entry `rt_rc_retain_value` (and paired exit `rt_rc_release_value`) on synchronous read-only borrowed parameters (`rcs_sync_readonly_borrowed_args`).
+   - Adds integer-argument fresh constructors (`rt_raw_i64_to_string`, `rt_raw_u64_to_string`, `rt_i64_to_hex`, `rt_array_new`, `rt_byte_array_new`, `rt_char_from_code`) to `RCS_BORROWING_FNS` and counts non-freed `moved` locals so every stage-3 retain has a paired release.
+4. **Native AOT LLVM + C-runtime RSS measurement (`linux_aarch64`, `clang-18`, `test/01_unit/compiler/50.mir/rc_stage3_struct_temp_and_xmod_tuple_spec.spl` 3/3 PASS):**
+   - Two-module native probe (`app.tuple_lib` + `app.tuple_app`, caller lowered before callee; 15,000 warmup iterations + 120,000 measured iterations = 105,000 post-warmup iterations of 2 cross-module tuple destructures including multi-block `if/else` diamond + inline `PairBox` + nested `OuterBox(inner: PairBox(...))` + branch `PairBox` temporaries):
+
+| `SIMPLE_NATIVE_TEXT_RC` | `rss_warm` (KiB) | `rss_end` (KiB) | Post-warmup `delta` (KiB) | Output (`warm` / `full`) |
+|---|---|---|---|---|
+| `3` | `2,088` | `2,152` | **`+64` KiB** (~0.6 B/iter, flat) | `226461115` / `14412091115` |
+| `0` | `13,820` | `127,204` | **`+113,384` KiB** (~1,106 B/iter, linear) | `226461115` / `14412091115` |
+
+5. **Honest remaining boundary & required runtime follow-up (`[S5]`):**
+   - Final live `cs_main.spl` dashboard loop RSS re-measurement still awaits a rebuilt qualified Stage-2 pure-Simple compiler binary containing this `rc_retain_v1.spl` change, so the bug row remains `blocked` until Stage-2 redeploy + live `cs_main` re-measurement.
+   - Required runtime follow-up before enabling default `class`/`text` RC roots broadly: move `rt_core_rc_table` off the global spinlock `rt_core_heap_lifecycle_lock` (`src/runtime/runtime_native.c:12668`) to an inline non-atomic `uint32_t` refcount header word (with `UINT32_MAX` sentinel for immortal `.rodata` string literals).

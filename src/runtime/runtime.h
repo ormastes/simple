@@ -664,6 +664,7 @@ int64_t  __simple_rt_string_char_code_at(int64_t string, int64_t index);
 int64_t  rt_string_byte_at(int64_t string, int64_t index);
 int64_t  __simple_rt_string_byte_at(int64_t string, int64_t index);
 int64_t  rt_string_char_at(int64_t string, int64_t index);
+int64_t  rt_string_index_char(int64_t string, int64_t index);
 int64_t  rt_string_concat(int64_t left, int64_t right);
 
 /* Optional hosted OpenSSL provider; absent from the core runtime link set. */

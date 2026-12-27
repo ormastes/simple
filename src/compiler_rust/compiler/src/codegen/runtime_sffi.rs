@@ -710,6 +710,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_string_len", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_data", &[I64], &[I64]), // RuntimeValue string -> raw ptr
     RuntimeFuncSpec::new("rt_string_char_at", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_string_index_char", &[I64, I64], &[I64]),
     // Receiver-dispatching `at`. Arrays get a real `Option`; text keeps the
     // historical raw-character result. Mapping `at` straight to
     // `rt_string_char_at` made `arr.at(i)` silently `nil` at every index.

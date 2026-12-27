@@ -618,6 +618,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_string_data",
     "rt_cstring_to_text",
     "rt_string_char_at",
+    "rt_string_index_char",
     "rt_string_split",
     "rt_string_split_limit",
     "rt_string_bytes",
