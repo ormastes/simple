@@ -1308,7 +1308,7 @@ pub(crate) fn exec_ufcs_function_with_values(
         return exec_function_with_values(func, args, outer_env, functions, classes, enums, impl_methods)
             .map(|v| (v, None));
     };
-    let writes_back = param_writes_back(func, first, SelfMode::IncludeSelf);
+    let writes_back = param_writes_back(func, first, SelfMode::IncludeSelf) || param_is_borrow_mut(first);
     let mut receiver_out = None;
     let result = with_effect_check!(func, {
         exec_function_with_values_inner(
@@ -1326,7 +1326,7 @@ pub(crate) fn exec_ufcs_function_with_values(
         return Ok((result, None));
     };
     if writes_back {
-        return Ok((result, Some(final_recv)));
+        return Ok((result, Some(peel_borrow_mut(&final_recv))));
     }
     let publish = match args.first() {
         Some(caller) if is_value_type_struct(caller, classes) || matches!(caller, Value::Enum { .. }) => {
@@ -1556,7 +1556,7 @@ pub(crate) fn exec_function_with_captured_env(
         drop(pre_global_args);
         restore_parked_arguments(&parked, outer_env, &local_env);
         if result.is_ok() {
-            write_back_borrow_arguments(func, args, outer_env, &local_env, functions, classes, enums, impl_methods, self_mode)?;
+            write_back_borrow_arguments(func, args, Some(&arg_places), outer_env, &local_env, functions, classes, enums, impl_methods, self_mode)?;
         }
         result
     })
@@ -2074,6 +2074,7 @@ fn open_param_replacement_frame(
             continue;
         }
         let writes_back = p.mutability.is_mutable()
+            || is_exclusive_capability(p.ty.as_ref())
             || (!method_receiver_bound && func.is_me_method && !func.is_static && idx == 0);
         roots.push((p.name.clone(), writes_back));
     }
@@ -3207,30 +3208,42 @@ fn unwrap_aggregate_borrow(value: Value) -> Value {
     }
 }
 
-/// True when `param` is declared `&mut T`.
+/// True when `param` is declared `&mut T` or `mut T` (exclusive capability).
+/// Both forms pass the caller's place by mutable reference and write back
+/// reassigned values (including scalars into variables, fields, and list
+/// elements) — matching HIR `borrowed_param_of_type`.
 fn param_is_borrow_mut(param: &simple_parser::ast::Parameter) -> bool {
     matches!(
         &param.ty,
-        Some(Type::Pointer {
-            kind: simple_parser::ast::PointerKind::BorrowMut,
-            ..
-        })
+        Some(
+            Type::Pointer {
+                kind: simple_parser::ast::PointerKind::BorrowMut,
+                ..
+            } | Type::Capability {
+                capability: simple_parser::ast::ReferenceCapability::Exclusive,
+                ..
+            }
+        )
     )
 }
 
-/// Store a callee's final `&mut` parameter value into the place the caller
-/// borrowed: `f(&mut x)`, `f(&mut a.b[i])`, or a bare `f(x)` against a parameter
-/// declared `&mut T`.
+/// Store a callee's final `&mut` / `mut T` parameter value into the place the caller
+/// borrowed: `f(&mut x)`, `f(&mut a.b[i])`, or a bare `f(x)` / `f(xs[1])` against a
+/// parameter declared `&mut T` or `mut T`.
 ///
 /// The interpreter copies values into a callee (copy-on-write `Arc`s), so a
 /// borrow is modelled as copy-in/copy-out. Unlike the by-value write-back below,
 /// this one deliberately ignores the task #91 value-type exclusion: an explicit
-/// `&mut` is what opts a `struct` out of value semantics. A throwing callee
-/// publishes nothing, matching the by-value write-back's contract.
+/// `&mut` / `mut T` is what opts a `struct` out of value semantics. A throwing
+/// callee publishes nothing, matching the by-value write-back's contract.
+/// When `arg_places` is supplied (captured once at argument evaluation time),
+/// pre-resolved places are reused so indexed places like `xs[next_idx()]` are
+/// never evaluated a second time on write-back.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_back_borrow_arguments(
     func: &FunctionDef,
     args: &[Argument],
+    arg_places: Option<&[Option<crate::interpreter::place::Place>]>,
     outer_env: &mut Env,
     local_env: &Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -3256,14 +3269,18 @@ pub(crate) fn write_back_borrow_arguments(
         .iter()
         .filter(|p| !(self_mode == SelfMode::SkipSelf && p.name == METHOD_SELF))
         .collect();
+    let named_params: HashSet<&str> = args.iter().filter_map(|a| a.name.as_deref()).collect();
     let mut positional_idx = 0usize;
-    for arg in args {
+    for (arg_idx, arg) in args.iter().enumerate() {
         if matches!(&arg.value, Expr::Spread(_)) {
             return Ok(());
         }
         let param = match &arg.name {
             Some(name) => params.iter().find(|p| p.name == name.as_str()),
             None => {
+                while positional_idx < params.len() && named_params.contains(params[positional_idx].name.as_str()) {
+                    positional_idx += 1;
+                }
                 positional_idx += 1;
                 params.get(positional_idx - 1)
             }
@@ -3321,10 +3338,29 @@ pub(crate) fn write_back_borrow_arguments(
                 continue;
             }
         }
+        // Reuse the place captured once at argument-evaluation time so index
+        // expressions like `xs[next_idx()]` are never evaluated twice.
+        if let Some(place) = arg_places.and_then(|places| places.get(arg_idx)).and_then(|p| p.as_ref()) {
+            if !place.root.is_empty()
+                && !outer_env.is_local(&place.root)
+                && !outer_env.contains_key(&place.root)
+            {
+                crate::interpreter::place::refresh_module_global_root(outer_env, &place.root);
+            }
+            if crate::interpreter::place::write_place(outer_env, place, new_val.clone()) {
+                continue;
+            }
+        }
         match crate::interpreter::place::resolve_place(
             place_expr, outer_env, functions, classes, enums, impl_methods,
         )? {
             Some(place) => {
+                if !place.root.is_empty()
+                    && !outer_env.is_local(&place.root)
+                    && !outer_env.contains_key(&place.root)
+                {
+                    crate::interpreter::place::refresh_module_global_root(outer_env, &place.root);
+                }
                 crate::interpreter::place::write_place(outer_env, &place, new_val);
             }
             // Not a place (a call result, say): the borrow was of a temporary,
@@ -4747,7 +4783,7 @@ fn exec_function_inner(
     drop(pre_global_args);
     restore_parked_arguments(&parked, outer_env, &local_env);
     if result.is_ok() {
-        write_back_borrow_arguments(func, args, outer_env, &local_env, functions, classes, enums, impl_methods, self_mode)?;
+        write_back_borrow_arguments(func, args, Some(&arg_places), outer_env, &local_env, functions, classes, enums, impl_methods, self_mode)?;
     }
 
     // Runtime profiler return hook
@@ -4864,7 +4900,7 @@ fn exec_function_with_values_and_writeback_inner(
     phase_end(&pc::OWNED_NS_RESTORE, t);
     let t = phase_start();
     if result.is_ok() {
-        write_back_borrow_arguments(func, original_args, outer_env, &local_env, functions, classes, enums, impl_methods, self_mode)?;
+        write_back_borrow_arguments(func, original_args, Some(&arg_places), outer_env, &local_env, functions, classes, enums, impl_methods, self_mode)?;
     }
     phase_end(&pc::OWNED_NS_BORROW_WB, t);
 

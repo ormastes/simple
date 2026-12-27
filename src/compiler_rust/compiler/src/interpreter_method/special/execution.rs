@@ -307,7 +307,7 @@ pub fn exec_function_with_self_return(
     }
 
     write_back_borrow_arguments(
-        func, args, outer_env, &local_env, functions, classes, enums, impl_methods, self_mode,
+        func, args, None, outer_env, &local_env, functions, classes, enums, impl_methods, self_mode,
     )?;
 
     // Extract the potentially modified self (remove avoids an extra Arc clone)
@@ -536,6 +536,7 @@ pub fn exec_function_with_self_return_values(
     write_back_borrow_arguments(
         func,
         arg_exprs,
+        None,
         outer_env,
         &local_env,
         functions,

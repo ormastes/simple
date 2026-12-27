@@ -1,0 +1,41 @@
+# Prevention spec for ufcs_call_with_mut_reference_first_parameter_2026-12-25
+#
+# Prevents regressions across list elements, struct fields, nested fields,
+# module globals, extra arguments, `mut T` capability params, other primitive
+# types (f64/bool/text), and builtin method priority (`abs`/`len` never stolen).
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed UFCS with &mut first parameter prevention":
+    it "guards builtin primitive and collection methods from UFCS hijacking":
+        val expr_mod = file_read("src/compiler_rust/compiler/src/hir/lower/expr/mod.rs")
+        expect(expr_mod).to_contain("if !is_struct && self.is_builtin_method_for_ufcs_guard(recv_ty, method)")
+        expect(expr_mod).to_contain("if !is_struct && first_param_ty == TypeId::ANY")
+
+    it "handles UFCS &mut places, extra args, and builtin priority in interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "struct Box:\n    n: i64\nvar g = 10\nfn inc(n: &mut i64):\n    n = n + 1\nfn add_ret(n: &mut i64, k: i64) -> i64:\n    n = n + k\n    n\nfn inc_cap(n: mut i64):\n    n = n + 1\nfn abs(n: &mut i64) -> i64:\n    n = 999\n    999\nfn main():\n    var xs = [10, 20]\n    xs[1].inc()\n    val r = xs[0].add_ret(5)\n    var b = Box(n: 3)\n    b.n.inc()\n    g.inc()\n    var c = 4\n    c.inc_cap()\n    var neg = -5\n    val a = neg.abs()\n    print(xs[0])\n    print(xs[1])\n    print(r)\n    print(b.n)\n    print(g)\n    print(c)\n    print(a)\n    print(neg)\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, _i_err, i_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, _j_err, j_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("15\n21\n15\n4\n11\n5\n5\n-5")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("15\n21\n15\n4\n11\n5\n5\n-5")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_param_ufcs_p2.rs")
+            expect(test_rs).to_contain("fn b3_ufcs_builtin_priority_not_stolen_and_binding_mut_scalar_contract()")

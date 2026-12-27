@@ -901,6 +901,21 @@ pub(crate) fn evaluate_method_call(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
+    evaluate_method_call_inner(receiver, method, args, env, functions, classes, enums, impl_methods, None)
+}
+
+#[allow(clippy::borrowed_box, clippy::too_many_arguments)]
+fn evaluate_method_call_inner(
+    receiver: &Box<Expr>,
+    method: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+    ufcs_updated_recv: Option<&mut Option<Value>>,
+) -> Result<Value, CompileError> {
     if std::env::var("SIMPLE_DEBUG_WBMA").is_ok() {
         eprintln!("[eval-method-call] method={} argc={}", method, args.len());
     }
@@ -2255,10 +2270,16 @@ pub(crate) fn evaluate_method_call(
     }
 
     // UFCS Fallback: Try to find a free function with the method name
-    // This allows both len(x) and x.len() syntax to work
-    // This path has no receiver place to publish a written-back receiver to;
-    // the place-aware twin is `evaluate_method_call_with_self_update`.
-    if let Some((result, _)) = try_exec_ufcs_method(&recv_val, method, args, env, functions, classes, enums, impl_methods)? {
+    // This allows both len(x) and x.len() syntax to work.
+    // When called from `evaluate_method_call_with_self_update`, hand back any
+    // receiver update from a `&mut` / `mut` / `me` first parameter so UFCS on
+    // non-object places (e.g. `n.inc()` for `fn inc(n: &mut i64)`) writes back.
+    if let Some((result, updated_recv)) =
+        try_exec_ufcs_method(&recv_val, method, args, env, functions, classes, enums, impl_methods)?
+    {
+        if let Some(slot) = ufcs_updated_recv {
+            *slot = updated_recv;
+        }
         return Ok(result);
     }
 
@@ -2643,21 +2664,36 @@ pub(crate) fn evaluate_method_call_with_self_update(
         bail_unknown_method!(method, class.as_str(), available_methods);
     }
 
-    // For non-objects (Array, Dict, String, etc.), check if the method returns a mutated value
-    let result =
-        evaluate_method_call(receiver, method, args, env, functions, classes, enums, impl_methods).map_err(|e| {
-            // Env-gated: names the receiver EXPRESSION (not just its value) so a
-            // "method not found on i64" can be traced to the .spl source site.
-            if std::env::var("SIMPLE_INTERP_OOB_DEBUG").is_ok() {
-                let recv_dbg = format!("{:?}", receiver);
-                eprintln!(
-                    "[mnf-expr] method={} recv_expr={}",
-                    method,
-                    &recv_dbg[..recv_dbg.len().min(400)]
-                );
-            }
-            e
-        })?;
+    // For non-objects (Array, Dict, String, i64, etc.), check if UFCS or a
+    // builtin mutating method returned an updated receiver value.
+    let mut ufcs_updated_recv = None;
+    let result = evaluate_method_call_inner(
+        receiver,
+        method,
+        args,
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+        Some(&mut ufcs_updated_recv),
+    )
+    .map_err(|e| {
+        // Env-gated: names the receiver EXPRESSION (not just its value) so a
+        // "method not found on i64" can be traced to the .spl source site.
+        if std::env::var("SIMPLE_INTERP_OOB_DEBUG").is_ok() {
+            let recv_dbg = format!("{:?}", receiver);
+            eprintln!(
+                "[mnf-expr] method={} recv_expr={}",
+                method,
+                &recv_dbg[..recv_dbg.len().min(400)]
+            );
+        }
+        e
+    })?;
+    if ufcs_updated_recv.is_some() {
+        return Ok((result, ufcs_updated_recv));
+    }
 
     // Only propagate self-update for an allow-list of known in-place mutating methods.
     // Previously this used a type-discriminant heuristic ("same type in/out = mutating"),
