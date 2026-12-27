@@ -1,6 +1,6 @@
 # Seed interpreter: a class object returned by a method call loses what its method writes into an argument
 
-**Status:** FIXED (2026-12-27 wave2c1; verified in both interpreter and Cranelift JIT modes)
+**Status:** CLOSED (2026-12-27, verified on fresh release/1.0.0 Rust seed 05ac1480c927 at f6ed6be52b3)
 
 ```simple
 class Ring:

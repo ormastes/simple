@@ -1,6 +1,6 @@
 # Seed: `xs.ptr()` gives an eighth of the address in compiled code
 
-**Status:** fixed (verified 2026-12-27 on fresh release/1.0.0 Rust seed `56ea32a848154b8415e23cb4816768670732678cb59658c3c09a35753506146c` built from `959e2cf6a355ad76b41f25e94aefca69e78cbe93`). **Severity:** P1 (wrong addresses reach the kernel)
+**Status:** CLOSED (2026-12-27, verified on fresh release/1.0.0 Rust seed 05ac1480c927 at f6ed6be52b3)
 
 ## Symptom
 
