@@ -27,6 +27,9 @@
 #      host_process_launch_adapter.spl <= 150 code lines.
 #   5. Retained compatibility host_compositor_core.spl must not duplicate
 #      class HeadlessHostCompositorBackend: (owned by headless_host_backend.spl).
+#   7. Retained compatibility host_compositor_core.spl must delegate display
+#      transitions to os.compositor.wm_display_transition and external content
+#      theme admission to os.compositor.wm_external_content_slot.
 #
 # Usage:
 #   sh scripts/audit/wm-single-codebase-guard.shs [--repo|--working|--staged|--strict-wave-c|--selftest] [--root DIR]
@@ -488,9 +491,18 @@ run_guard() {
   fi
 
   # 6. No duplicated HeadlessHostCompositorBackend inside retained host_compositor_core.spl
+  # 7. Retained host_compositor_core.spl must delegate display transitions and content theme gate
   if [ -f "$_root/src/os/compositor/host_compositor_core.spl" ]; then
     if grep -q '^class[[:space:]]\{1,\}HeadlessHostCompositorBackend:' "$_root/src/os/compositor/host_compositor_core.spl"; then
       echo "src/os/compositor/host_compositor_core.spl: DUPLICATE_HEADLESS_BACKEND (must re-export headless_host_backend.spl)"
+      _fail=1
+    fi
+    if ! grep -q 'use[[:space:]]\{1,\}os[.]compositor[.]wm_display_transition' "$_root/src/os/compositor/host_compositor_core.spl"; then
+      echo "src/os/compositor/host_compositor_core.spl: UNDELEGATED_HOST_DISPLAY_TRANSITION (must delegate to os.compositor.wm_display_transition)"
+      _fail=1
+    fi
+    if ! grep -q 'use[[:space:]]\{1,\}os[.]compositor[.]wm_external_content_slot' "$_root/src/os/compositor/host_compositor_core.spl"; then
+      echo "src/os/compositor/host_compositor_core.spl: UNDELEGATED_HOST_CONTENT_THEME_GATE (must delegate to os.compositor.wm_external_content_slot)"
       _fail=1
     fi
   fi
@@ -541,6 +553,7 @@ make_valid_fixture() {
   printf 'use std.gc_async_mut.gpu.engine2d.web_facade.{VulkanFrameReceipt}\n' > "$_dir/src/os/compositor/compositor_engine2d.spl"
   printf 'use std.gc_async_mut.gpu.engine2d.web_facade.{VulkanFrameReceipt}\n' > "$_dir/src/os/compositor/compositor_gpu_surface_owner.spl"
   printf 'use os.desktop.wm_main.{wm_unified_boot}\n' > "$_dir/src/app/liquid_showcase/wm_desktop_live.spl"
+  printf 'use os.compositor.wm_display_transition.{wm_host_request_display_mode}\nuse os.compositor.wm_external_content_slot.{wm_external_content_theme_admitted}\n' > "$_dir/src/os/compositor/host_compositor_core.spl"
 }
 
 run_selftest() {
@@ -638,7 +651,7 @@ run_selftest() {
   # 14. Duplicated HeadlessHostCompositorBackend in host_compositor_core.spl -> FAIL (1)
   _f14="$_tmp/dup_headless"
   make_valid_fixture "$_f14"
-  printf 'class HeadlessHostCompositorBackend:\n    w: i32\n' > "$_f14/src/os/compositor/host_compositor_core.spl"
+  printf 'use os.compositor.wm_display_transition.{wm_host_request_display_mode}\nuse os.compositor.wm_external_content_slot.{wm_external_content_theme_admitted}\nclass HeadlessHostCompositorBackend:\n    w: i32\n' > "$_f14/src/os/compositor/host_compositor_core.spl"
   _rc=0; run_guard "$_f14" 0 >/dev/null 2>&1 || _rc=$?
   [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: duplicate headless backend expected 1, got $_rc"; return 1; }
 
@@ -677,7 +690,14 @@ run_selftest() {
   _rc=0; run_guard "$_f19" 0 >/dev/null 2>&1 || _rc=$?
   [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: host adapter >150 lines expected 1, got $_rc"; return 1; }
 
-  echo "PASS — selftest (19/19 fixtures)"
+  # 20. Undelegated display transition in host_compositor_core.spl -> FAIL (1)
+  _f20="$_tmp/undelegated_host_transition"
+  make_valid_fixture "$_f20"
+  printf 'use os.compositor.wm_external_content_slot.{wm_external_content_theme_admitted}\n' > "$_f20/src/os/compositor/host_compositor_core.spl"
+  _rc=0; run_guard "$_f20" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: undelegated host display transition expected 1, got $_rc"; return 1; }
+
+  echo "PASS — selftest (20/20 fixtures)"
   return 0
 }
 
