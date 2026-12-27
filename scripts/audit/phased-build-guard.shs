@@ -98,6 +98,7 @@ is_allowlisted_path() {
 in_scan_scope() {
   case "$1" in
     .github/workflows/*.yml|.github/workflows/*.yaml) return 0 ;;
+    bin/*) return 0 ;;
     scripts/*) return 0 ;;
     src/*) return 0 ;;
   esac
@@ -636,6 +637,10 @@ fi'
   expect_fail "env_get_nullable(SIMPLE_FILE_WORKERS) ?? \"0\" in src/" "src/compiler/bad_fw.spl" \
     '    if (env_get_nullable("SIMPLE_FILE_WORKERS") ?? "0") == "1":'
 
+  expect_fail "phased build in bin/ wrapper" "bin/bad_wrapper" \
+    '#!/bin/sh
+SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 simple native-build --entry src/app/cli/main.spl'
+
   # Fail-closed ERROR checks (missing dir / 0 files)
   mkdir -p "$_tmp/empty-root/src" "$_tmp/empty-root/scripts" "$_tmp/empty-root/.github/workflows"
   _err_rc=0
@@ -694,31 +699,55 @@ trap 'rm -f "$_tmp_list" "${_tmp_list}.hits"' EXIT
 if [ "$MODE" = "repo" ]; then
   if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     _wf_count=$(git ls-files -t -- '.github/workflows/*.yml' '.github/workflows/*.yaml' | grep -vc '^S ' || true)
+    _bn_count=0
+    if [ -d bin ]; then
+      _bn_count=$(git ls-files -t -- 'bin/' | grep -vc '^S ' || true)
+    fi
     _sc_count=$(git ls-files -t -- 'scripts/' | grep -vc '^S ' || true)
     _sr_count=$(git ls-files -t -- 'src/' | grep -vc '^S ' || true)
-    _total_files=$((_wf_count + _sc_count + _sr_count))
+    _total_files=$((_wf_count + _bn_count + _sc_count + _sr_count))
     if [ "$_total_files" -eq 0 ] || [ "$_wf_count" -eq 0 ] || [ "$_sc_count" -eq 0 ] || [ "$_sr_count" -eq 0 ]; then
-      echo "ERROR — nothing was checked (materialised counts: workflows=$_wf_count scripts=$_sc_count src=$_sr_count)"
+      echo "ERROR — nothing was checked (materialised counts: workflows=$_wf_count bin=$_bn_count scripts=$_sc_count src=$_sr_count)"
       exit 2
     fi
-    if command -v rg >/dev/null 2>&1; then
-      rg -l --no-messages -g '!src/compiler_rust/vendor/**' -g '!src/runtime/vendor/**' "$PREFILTER_RE" .github/workflows scripts src > "$_tmp_list" 2>/dev/null || true
+    if [ -d bin ]; then
+      if command -v rg >/dev/null 2>&1; then
+        rg -l --no-messages -g '!src/compiler_rust/vendor/**' -g '!src/runtime/vendor/**' "$PREFILTER_RE" .github/workflows bin scripts src > "$_tmp_list" 2>/dev/null || true
+      else
+        git grep -l -E "$PREFILTER_RE" -- '.github/workflows/*.yml' '.github/workflows/*.yaml' 'bin/' 'scripts/' 'src/' > "$_tmp_list" 2>/dev/null || true
+      fi
     else
-      git grep -l -E "$PREFILTER_RE" -- '.github/workflows/*.yml' '.github/workflows/*.yaml' 'scripts/' 'src/' > "$_tmp_list" 2>/dev/null || true
+      if command -v rg >/dev/null 2>&1; then
+        rg -l --no-messages -g '!src/compiler_rust/vendor/**' -g '!src/runtime/vendor/**' "$PREFILTER_RE" .github/workflows scripts src > "$_tmp_list" 2>/dev/null || true
+      else
+        git grep -l -E "$PREFILTER_RE" -- '.github/workflows/*.yml' '.github/workflows/*.yaml' 'scripts/' 'src/' > "$_tmp_list" 2>/dev/null || true
+      fi
     fi
   else
     _wf_count=$(find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) | wc -l | tr -d ' ')
+    _bn_count=0
+    if [ -d bin ]; then
+      _bn_count=$(find bin -type f | wc -l | tr -d ' ')
+    fi
     _sc_count=$(find scripts -type f | wc -l | tr -d ' ')
     _sr_count=$(find src -type f | wc -l | tr -d ' ')
-    _total_files=$((_wf_count + _sc_count + _sr_count))
+    _total_files=$((_wf_count + _bn_count + _sc_count + _sr_count))
     if [ "$_total_files" -eq 0 ] || [ "$_wf_count" -eq 0 ] || [ "$_sc_count" -eq 0 ] || [ "$_sr_count" -eq 0 ]; then
-      echo "ERROR — nothing was checked (file counts: workflows=$_wf_count scripts=$_sc_count src=$_sr_count)"
+      echo "ERROR — nothing was checked (file counts: workflows=$_wf_count bin=$_bn_count scripts=$_sc_count src=$_sr_count)"
       exit 2
     fi
-    if command -v rg >/dev/null 2>&1; then
-      rg -l --no-messages -g '!src/compiler_rust/vendor/**' -g '!src/runtime/vendor/**' "$PREFILTER_RE" .github/workflows scripts src > "$_tmp_list" 2>/dev/null || true
+    if [ -d bin ]; then
+      if command -v rg >/dev/null 2>&1; then
+        rg -l --no-messages -g '!src/compiler_rust/vendor/**' -g '!src/runtime/vendor/**' "$PREFILTER_RE" .github/workflows bin scripts src > "$_tmp_list" 2>/dev/null || true
+      else
+        grep -rlE "$PREFILTER_RE" .github/workflows bin scripts src > "$_tmp_list" 2>/dev/null || true
+      fi
     else
-      grep -rlE "$PREFILTER_RE" .github/workflows scripts src > "$_tmp_list" 2>/dev/null || true
+      if command -v rg >/dev/null 2>&1; then
+        rg -l --no-messages -g '!src/compiler_rust/vendor/**' -g '!src/runtime/vendor/**' "$PREFILTER_RE" .github/workflows scripts src > "$_tmp_list" 2>/dev/null || true
+      else
+        grep -rlE "$PREFILTER_RE" .github/workflows scripts src > "$_tmp_list" 2>/dev/null || true
+      fi
     fi
   fi
 elif [ "$MODE" = "working" ]; then
