@@ -11,12 +11,22 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{S
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{LayoutResult}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{_css_transform_number}
 use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
-    simple_web_paint_transforms_build, simple_web_transform_rect, simple_web_transform_round,
+    SimpleWebPaintTransforms, simple_web_paint_transforms_none,
+    simple_web_paint_transforms_build, simple_web_paint_transforms_has_general_affine,
+    simple_web_transform_is_axis_aligned, simple_web_transform_rect, simple_web_transform_round,
     simple_web_transform_snapped_size}
 
 class SimpleWebRasterLayout:
     styles: [Style]
     boxes: LayoutResult
+
+var _wpr_active_affine: SimpleWebPaintTransforms = simple_web_paint_transforms_none()
+
+fn simple_web_raster_active_affine() -> SimpleWebPaintTransforms:
+    _wpr_active_affine
+
+fn simple_web_raster_clear_affine():
+    _wpr_active_affine = simple_web_paint_transforms_none()
 
 fn _wpr_abs(v: f64) -> f64:
     if v < 0.0: 0.0 - v else: v
@@ -83,11 +93,15 @@ fn _wpr_style(st: Style, sx: f64, sy: f64) -> Style:
     out
 
 # The styles and boxes the raster lane paints; both come back as they are on
-# a page without a transform.
+# a page without a transform. Non-axis-aligned nodes stay in laid-out coords
+# and are painted via offscreen affine resample in `paint()`.
 fn simple_web_raster_layout(nodes: [HNode], styles: [Style], boxes: LayoutResult) -> SimpleWebRasterLayout:
-    val xf = simple_web_paint_transforms_build(nodes, styles, boxes, true)
+    val xf = simple_web_paint_transforms_build(nodes, styles, boxes, false)
     if not xf.active:
+        _wpr_active_affine = simple_web_paint_transforms_none()
         return SimpleWebRasterLayout(styles: styles, boxes: boxes)
+    val has_general = simple_web_paint_transforms_has_general_affine(xf)
+    _wpr_active_affine = if has_general: xf else: simple_web_paint_transforms_none()
     var out_styles: [Style] = []
     var bx: [i32] = []
     var by: [i32] = []
@@ -98,10 +112,11 @@ fn simple_web_raster_layout(nodes: [HNode], styles: [Style], boxes: LayoutResult
     var i = 0
     while i < nodes.len():  # cpu-lane-loop-ok: one visit per node, only on a page with a transform
         val m = xf.m[i]
+        val axis_on = xf.is_on[i] and simple_web_transform_is_axis_aligned(m)
         val sx = _wpr_abs(m[0]) + _wpr_abs(m[1])
         val sy = _wpr_abs(m[2]) + _wpr_abs(m[3])
-        val scaled = xf.is_on[i] and (sx != 1.0 or sy != 1.0)
-        if xf.is_on[i]:
+        val scaled = axis_on and (sx != 1.0 or sy != 1.0)
+        if axis_on:
             val size = simple_web_transform_snapped_size(styles[i], boxes.bw[i], boxes.bh[i])
             val r = simple_web_transform_rect(m, boxes.bx[i] as f64, boxes.by[i] as f64,
                 (boxes.bx[i] + size[0]) as f64, (boxes.by[i] + size[1]) as f64)
@@ -138,3 +153,4 @@ fn simple_web_raster_layout(nodes: [HNode], styles: [Style], boxes: LayoutResult
             line_y_steps: boxes.line_y_steps))
 
 export SimpleWebRasterLayout, simple_web_raster_layout
+export simple_web_raster_active_affine, simple_web_raster_clear_affine

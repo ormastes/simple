@@ -55,6 +55,13 @@ use common.ui.draw_ir.{
 }
 use std.gc_async_mut.gpu.browser_engine.containment.{contain_value_contains_paint}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_composite_into, css_opacity_group_alpha8, css_opacity_group_composite_pixel}
+use std.gc_async_mut.gpu.engine2d.css_affine_resample.{css_affine_resample_pixels}
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
+    SimpleWebPaintTransforms, simple_web_paint_transform_on,
+    simple_web_paint_transforms_has_general_affine, simple_web_transform_is_axis_aligned,
+    simple_web_transform_matrices_equal, simple_web_transform_inverse, simple_web_transform_rect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform_raster.{
+    simple_web_raster_active_affine, simple_web_raster_clear_affine}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_backdrop_blur_pixels}
 use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{engine2d_mix256, engine2d_backdrop_color_matrices, engine2d_backdrop_color_filter_pixels}
@@ -1348,13 +1355,374 @@ fn _raster_layer_passes(nodes: [HNode], styles: [Style], bx: [i32], by: [i32], b
         i = i + 1
     out
 
+fn _raster_clips_equal(a: ClipRect, b: ClipRect) -> bool:
+    a.x0 == b.x0 and a.y0 == b.y0 and a.x1 == b.x1 and a.y1 == b.y1
+
+fn _raster_affine_opens_context(st: Style) -> bool:
+    st.position_absolute or st.position_fixed or st.position_relative or st.position_sticky
+
+fn _raster_emit_paint_order_ctx(
+    ctx_id: i32,
+    styles: [Style],
+    ctx_blocks: [[i32]],
+    ctx_floats: [[i32]],
+    ctx_children: [[i32]],
+    mut out: [i32]
+) -> [i32]:
+    if ctx_id > 0:
+        out.push(ctx_id - 1)
+    val children = ctx_children[ctx_id]
+    # Negative z-index child contexts sorted ascending (ties in tree order).
+    var neg_used: [bool] = [false; children.len()]
+    var emitted = true
+    while emitted:  # cpu-lane-loop-ok: selection-sort over negative-z child contexts of one stacking context
+        emitted = false
+        var best_idx: i32 = -1
+        var best_z: i32 = 0
+        var ci: i32 = 0
+        while ci < children.len():  # cpu-lane-loop-ok: scans child contexts of one stacking context
+            val cnode = children[ci]
+            val z = styles[cnode].z_index
+            if not neg_used[ci] and z < 0:
+                if best_idx < 0 or z < best_z:
+                    best_idx = ci
+                    best_z = z
+            ci = ci + 1
+        if best_idx >= 0:
+            neg_used[best_idx] = true
+            emitted = true
+            out = _raster_emit_paint_order_ctx(
+                children[best_idx] + 1, styles, ctx_blocks, ctx_floats, ctx_children, out)
+    # Normal-flow blocks then floats inside this context.
+    for b in ctx_blocks[ctx_id]:  # cpu-lane-loop-ok: normal-flow nodes of this context
+        out.push(b)
+    for f in ctx_floats[ctx_id]:  # cpu-lane-loop-ok: float nodes of this context
+        out.push(f)
+    # z == 0 positioned/transformed child contexts in tree order.
+    for cnode in children:  # cpu-lane-loop-ok: zero-z child contexts of this context
+        if styles[cnode].z_index == 0:
+            out = _raster_emit_paint_order_ctx(
+                cnode + 1, styles, ctx_blocks, ctx_floats, ctx_children, out)
+    # Positive z-index child contexts sorted ascending (ties in tree order).
+    var pos_used: [bool] = [false; children.len()]
+    emitted = true
+    while emitted:  # cpu-lane-loop-ok: selection-sort over positive-z child contexts of one stacking context
+        emitted = false
+        var best_idx: i32 = -1
+        var best_z: i32 = 0
+        var ci: i32 = 0
+        while ci < children.len():  # cpu-lane-loop-ok: scans child contexts of one stacking context
+            val cnode = children[ci]
+            val z = styles[cnode].z_index
+            if not pos_used[ci] and z > 0:
+                if best_idx < 0 or z < best_z:
+                    best_idx = ci
+                    best_z = z
+            ci = ci + 1
+        if best_idx >= 0:
+            pos_used[best_idx] = true
+            emitted = true
+            out = _raster_emit_paint_order_ctx(
+                children[best_idx] + 1, styles, ctx_blocks, ctx_floats, ctx_children, out)
+    out
+
+fn _raster_paint_order(nodes: [HNode], styles: [Style]) -> [i32]:
+    val n = nodes.len()
+    val gen_start = html_generated_start(nodes)
+    val has_gen = gen_start >= 0
+    val tree_order: [i32] = if has_gen: html_tree_order(nodes, build_child_index(nodes)) else: []
+    val visit_count: i32 = if has_gen: tree_order.len() as i32 else: n as i32
+    var node_ctx: [i32] = [0; n]
+    var node_float: [bool] = [false; n]
+    var ctx_blocks: [[i32]] = []
+    var ctx_floats: [[i32]] = []
+    var ctx_children: [[i32]] = []
+    var init_i = 0
+    while init_i <= n:  # cpu-lane-loop-ok: allocates per-context lists once (n + 1 slots)
+        ctx_blocks.push([])
+        ctx_floats.push([])
+        ctx_children.push([])
+        init_i = init_i + 1
+    var v: i32 = 0
+    while v < visit_count:  # cpu-lane-loop-ok: single preorder pass assigning nodes to stacking contexts
+        val i = if has_gen: tree_order[v] else: v
+        v = v + 1
+        val parent = nodes[i].parent as i32
+        val parent_valid = parent >= 0 and (parent < i or has_gen)
+        val pctx = if parent_valid: node_ctx[parent] else: 0
+        val st = styles[i]
+        if _raster_affine_opens_context(st):
+            node_ctx[i] = i + 1
+            ctx_children[pctx].push(i)
+        else:
+            node_ctx[i] = pctx
+            val is_float = st.float_mode != 0 or (parent_valid and node_ctx[parent] == pctx and node_float[parent])
+            node_float[i] = is_float
+            if is_float:
+                ctx_floats[pctx].push(i)
+            else:
+                ctx_blocks[pctx].push(i)
+    _raster_emit_paint_order_ctx(0, styles, ctx_blocks, ctx_floats, ctx_children, [])
+
+fn _raster_affine_dst_clip(
+    node: i32, nodes: [HNode], styles: [Style], xf: SimpleWebPaintTransforms,
+    sources: [i32], bx: [i32], by: [i32], bw: [i32], bh: [i32], fbw: i32, fbh: i32
+) -> ClipRect:
+    var clip = ClipRect(x0: 0, y0: 0, x1: fbw, y1: fbh)
+    val m = xf.m[node]
+    var cur = if node >= 0 and node < sources.len(): sources[node] else: -1
+    var guard: i32 = 0
+    while cur >= 0 and cur < nodes.len() and guard < nodes.len():  # cpu-lane-loop-ok: walks containing-block clip chain up to root
+        guard = guard + 1
+        val sst = styles[cur]
+        if _clips_children(nodes[cur], sst):
+            val same_mat = simple_web_paint_transform_on(xf, cur) and simple_web_transform_matrices_equal(xf.m[cur], m)
+            if not same_mat:
+                val x0 = bx[cur] + sst.border_l
+                val y0 = by[cur] + sst.border_t
+                val x1 = bx[cur] + bw[cur] - sst.border_r
+                val y1 = by[cur] + bh[cur] - sst.border_b
+                if simple_web_paint_transform_on(xf, cur) and not simple_web_transform_is_axis_aligned(xf.m[cur]):
+                    val r = simple_web_transform_rect(xf.m[cur], x0 as f64, y0 as f64, x1 as f64, y1 as f64)
+                    clip = clip_intersect(clip, r[0].floor() as i32, r[1].floor() as i32, r[2].ceil() as i32, r[3].ceil() as i32)
+                else:
+                    clip = clip_intersect(clip, x0, y0, x1, y1)
+        cur = if cur < sources.len(): sources[cur] else: -1
+    clip
+
+fn _raster_node_effective_opacity_pct(node: i32, nodes: [HNode], styles: [Style]) -> i32:
+    var pct: i32 = 100
+    var cur = node
+    var guard: i32 = 0
+    while cur >= 0 and cur < nodes.len() and guard < nodes.len():  # cpu-lane-loop-ok: ancestor walk computing effective opacity product
+        guard = guard + 1
+        val op = styles[cur].opacity_pct
+        if op <= 0:
+            return 0
+        if op < 100:
+            pct = (pct * op + 50) / 100
+        cur = nodes[cur].parent as i32
+    pct
+
+# Paints one non-axis-aligned affine segment into its local transparent buffer:
+# hides outside nodes, suppresses clipping on non-same-matrix ancestors (which
+# clip in destination space instead), and clears opacity_pct on segment nodes
+# so group opacity is applied once during resample restore.
+fn _raster_paint_affine_local(
+    nodes: [HNode], styles: [Style], xf: SimpleWebPaintTransforms, m: [f64],
+    outside: [bool], bx: [i32], by: [i32], bw: [i32], bh: [i32],
+    wrap_cache: TextWrapCache, mut out: [u32], fbw: i32, fbh: i32, widget_mode: bool
+) -> [u32]:
+    var work = styles
+    val n = styles.len() as i32
+    var prev_hidden: [bool] = [false; n]
+    var prev_ov_h: [bool] = [false; n]
+    var prev_ov_a: [bool] = [false; n]
+    var prev_ov_s: [bool] = [false; n]
+    var prev_op: [i32] = [100; n]
+    var i: i32 = 0
+    while i < n:  # cpu-lane-loop-ok: saves and adjusts visibility, non-same-matrix overflow clips, and opacity for local affine paint
+        var st = work[i]
+        prev_hidden[i] = st.visibility_hidden
+        prev_ov_h[i] = st.overflow_hidden
+        prev_ov_a[i] = st.overflow_auto_y
+        prev_ov_s[i] = st.overflow_scroll_y
+        prev_op[i] = st.opacity_pct
+        var changed = false
+        if outside[i]:
+            if not st.visibility_hidden:
+                st.visibility_hidden = true
+                changed = true
+            val same_mat = simple_web_paint_transform_on(xf, i) and simple_web_transform_matrices_equal(xf.m[i], m)
+            if not same_mat and (st.overflow_hidden or st.overflow_auto_y or st.overflow_scroll_y):
+                st.overflow_hidden = false
+                st.overflow_auto_y = false
+                st.overflow_scroll_y = false
+                changed = true
+        else:
+            if st.opacity_pct != 100:
+                st.opacity_pct = 100
+                changed = true
+        if changed:
+            work[i] = st
+        i = i + 1
+    out = _paint_passes(nodes, work, bx, by, bw, bh, wrap_cache, out, fbw, fbh, widget_mode)
+    i = 0
+    while i < n:  # cpu-lane-loop-ok: restores every adjusted style field
+        var st = work[i]
+        if (st.visibility_hidden != prev_hidden[i] or st.overflow_hidden != prev_ov_h[i] or
+                st.overflow_auto_y != prev_ov_a[i] or st.overflow_scroll_y != prev_ov_s[i] or
+                st.opacity_pct != prev_op[i]):
+            st.visibility_hidden = prev_hidden[i]
+            st.overflow_hidden = prev_ov_h[i]
+            st.overflow_auto_y = prev_ov_a[i]
+            st.overflow_scroll_y = prev_ov_s[i]
+            st.opacity_pct = prev_op[i]
+            work[i] = st
+        i = i + 1
+    out
+
+fn _raster_paint_ordered_with_affine(
+    nodes: [HNode], styles: [Style], affine_xf: SimpleWebPaintTransforms,
+    groups: [_RasterOpacityGroup],
+    bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_cache: TextWrapCache,
+    mut out: [u32], fbw: i32, fbh: i32, widget_mode: bool
+) -> [u32]:
+    val n = nodes.len() as i32
+    val order = _raster_paint_order(nodes, styles)
+    val sources = clip_source_chain(nodes, styles)
+    val total = order.len() as i32
+    var is_aff: [bool] = [false; n]
+    var dst_clips: [ClipRect] = [ClipRect(x0: 0, y0: 0, x1: fbw, y1: fbh); n]
+    var eff_alpha8: [i32] = [255; n]
+    var k: i32 = 0
+    while k < n:  # cpu-lane-loop-ok: precomputes affine flags, destination clips, and effective layer alpha once per node
+        if simple_web_paint_transform_on(affine_xf, k) and not simple_web_transform_is_axis_aligned(affine_xf.m[k]):
+            is_aff[k] = true
+            dst_clips[k] = _raster_affine_dst_clip(k, nodes, styles, affine_xf, sources, bx, by, bw, bh, fbw, fbh)
+            eff_alpha8[k] = css_opacity_group_alpha8(_raster_node_effective_opacity_pct(k, nodes, styles))
+        k = k + 1
+    var pos: i32 = 0
+    while pos < total:  # cpu-lane-loop-ok: interleaves upright and affine segments in exact CSS paint order
+        val first = order[pos]
+        if not is_aff[first]:
+            var end = pos + 1
+            while end < total and not is_aff[order[end]]:  # cpu-lane-loop-ok: extends contiguous upright segment
+                end = end + 1
+            var in_seg: [bool] = [false; n]
+            var si = pos
+            while si < end:  # cpu-lane-loop-ok: marks nodes belonging to this upright segment
+                in_seg[order[si]] = true
+                si = si + 1
+            var in_grp: [bool] = [false; n]
+            var seg_groups: [_RasterOpacityGroup] = []
+            for grp in groups:  # cpu-lane-loop-ok: selects opacity groups rooted in this upright segment
+                if grp.root >= 0 and grp.root < n and in_seg[grp.root] and not is_aff[grp.root]:
+                    seg_groups.push(grp)
+                    var mi: i32 = 0
+                    while mi < n:  # cpu-lane-loop-ok: hides group members from plain pass
+                        if grp.members[mi]:
+                            in_grp[mi] = true
+                        mi = mi + 1
+            var hide: [bool] = [true; n]
+            var hi: i32 = 0
+            while hi < n:  # cpu-lane-loop-ok: unhides plain nodes of this upright segment
+                if in_seg[hi] and not in_grp[hi]:
+                    hide[hi] = false
+                hi = hi + 1
+            out = _raster_paint_hiding(nodes, styles, hide, -1, bx, by, bw, bh, wrap_cache, out, fbw, fbh, widget_mode, false)
+            for grp in seg_groups:  # cpu-lane-loop-ok: restores opacity groups of this upright segment
+                out = _raster_restore_group(nodes, styles, grp, bx, by, bw, bh, wrap_cache, out, fbw, fbh, widget_mode)
+            pos = end
+            continue
+        val m = affine_xf.m[first]
+        val dc = dst_clips[first]
+        val alpha8 = eff_alpha8[first]
+        var end = pos + 1
+        while end < total:  # cpu-lane-loop-ok: extends contiguous affine segment sharing matrix, destination clip, and layer opacity
+            val nxt = order[end]
+            if not is_aff[nxt] or not simple_web_transform_matrices_equal(affine_xf.m[nxt], m) or not _raster_clips_equal(dst_clips[nxt], dc) or eff_alpha8[nxt] != alpha8:
+                break
+            end = end + 1
+        val inv = simple_web_transform_inverse(m)
+        if alpha8 > 0 and inv.len() == 6 and dc.x1 > dc.x0 and dc.y1 > dc.y0:
+            var outside: [bool] = [true; n]
+            var have = false
+            var min_x: i32 = 0
+            var min_y: i32 = 0
+            var max_x: i32 = 0
+            var max_y: i32 = 0
+            var max_halo: i32 = 0
+            var si = pos
+            while si < end:  # cpu-lane-loop-ok: computes local bounding box of this affine segment
+                val j = order[si]
+                outside[j] = false
+                val st = styles[j]
+                val sh: [i32] = if _raster_group_has_shadow(st): _raster_group_shadow_extent(st) else: [0, 0, 0, 0]
+                val opad = if st.outline_w > 0: st.outline_w + _tile_abs_i32(st.outline_offset_px) else: 0
+                val pl = (if sh[0] > opad: sh[0] else: opad) + 1
+                val pt = (if sh[1] > opad: sh[1] else: opad) + 1
+                val pr = (if sh[2] > opad: sh[2] else: opad) + 1
+                val pb = (if sh[3] > opad: sh[3] else: opad) + 1
+                if pl > max_halo: max_halo = pl
+                if pt > max_halo: max_halo = pt
+                if pr > max_halo: max_halo = pr
+                if pb > max_halo: max_halo = pb
+                if bw[j] > 0 and bh[j] > 0:
+                    val x0 = bx[j] - pl
+                    val y0 = by[j] - pt
+                    val x1 = bx[j] + bw[j] + pr
+                    val y1 = by[j] + bh[j] + pb
+                    if not have:
+                        min_x = x0
+                        min_y = y0
+                        max_x = x1
+                        max_y = y1
+                        have = true
+                    else:
+                        if x0 < min_x: min_x = x0
+                        if y0 < min_y: min_y = y0
+                        if x1 > max_x: max_x = x1
+                        if y1 > max_y: max_y = y1
+                si = si + 1
+            if have:
+                val ir = simple_web_transform_rect(inv, dc.x0 as f64, dc.y0 as f64, dc.x1 as f64, dc.y1 as f64)
+                val bx0 = (ir[0].floor() as i32) - max_halo - 2
+                val by0 = (ir[1].floor() as i32) - max_halo - 2
+                val bx1 = (ir[2].ceil() as i32) + max_halo + 2
+                val by1 = (ir[3].ceil() as i32) + max_halo + 2
+                if min_x < bx0: min_x = bx0
+                if min_y < by0: min_y = by0
+                if max_x > bx1: max_x = bx1
+                if max_y > by1: max_y = by1
+                val src_w = max_x - min_x
+                val src_h = max_y - min_y
+                if src_w > 0 and src_h > 0 and src_w <= 4096 and src_h <= 4096:
+                    val lbx = _raster_shifted(bx, min_x)
+                    val lby = _raster_shifted(by, min_y)
+                    var scratch: [u32] = [0u32; (src_w as i64) * (src_h as i64)]
+                    val painted_src = _raster_paint_affine_local(
+                        nodes, styles, affine_xf, m, outside, lbx, lby, bw, bh, wrap_cache,
+                        scratch, src_w, src_h, widget_mode)
+                    val tx = m[0] * (min_x as f64) + m[2] * (min_y as f64) + m[4]
+                    val ty = m[1] * (min_x as f64) + m[3] * (min_y as f64) + m[5]
+                    val dr = simple_web_transform_rect(
+                        [m[0], m[1], m[2], m[3], tx, ty], 0.0, 0.0, src_w as f64, src_h as f64)
+                    var dx0 = dr[0].floor() as i32
+                    var dy0 = dr[1].floor() as i32
+                    var dx1 = dr[2].ceil() as i32
+                    var dy1 = dr[3].ceil() as i32
+                    if dx0 < dc.x0: dx0 = dc.x0
+                    if dy0 < dc.y0: dy0 = dc.y0
+                    if dx1 > dc.x1: dx1 = dc.x1
+                    if dy1 > dc.y1: dy1 = dc.y1
+                    val dst_w = dx1 - dx0
+                    val dst_h = dy1 - dy0
+                    if dst_w > 0 and dst_h > 0:
+                        val resampled = css_affine_resample_pixels(
+                            painted_src, src_w, src_h,
+                            m[0], m[1], m[2], m[3], tx, ty,
+                            dx0, dy0, dst_w, dst_h)
+                        out = css_opacity_group_composite_into(
+                            out, fbw, fbh, resampled, dst_w, dst_h, dx0, dy0, alpha8)
+        pos = end
+    out
+
 fn paint(nodes: [HNode], authored_styles: [Style], bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_cache: TextWrapCache, fb: [u32], fbw: i32, fbh: i32, widget_mode: bool) -> [u32]:
+    # Consume active affine transform state unconditionally so stale state
+    # never leaks across paint() calls (even on widget_mode or early returns).
+    val affine_xf = simple_web_raster_active_affine()
+    simple_web_raster_clear_affine()
     # Content-box readers below need the percent padding layout used.
     val styles = web_styles_with_painted_percent_padding(nodes, authored_styles, bx, bw)
     var out = fb
     if widget_mode:
         return _paint_passes(nodes, styles, bx, by, bw, bh, wrap_cache, out, fbw, fbh, widget_mode)
+    val has_affine = simple_web_paint_transforms_has_general_affine(affine_xf) and affine_xf.is_on.len() == nodes.len()
     val groups = _raster_opacity_groups(nodes, styles, bx, by, bw, bh, fbw, fbh, false)
+    if has_affine:
+        return _raster_paint_ordered_with_affine(
+            nodes, styles, affine_xf, groups, bx, by, bw, bh, wrap_cache, out, fbw, fbh, widget_mode)
     if groups.len() == 0:
         return _paint_passes(nodes, styles, bx, by, bw, bh, wrap_cache, out, fbw, fbh, widget_mode)
     val n = nodes.len() as i32
@@ -2590,7 +2958,9 @@ fn paint_tiled(
 ) -> [u32]:
     # Widget chrome framebuffers are tiny (< one tile) and use unclipped
     # chrome overdraw; tiling buys nothing there — keep the classic painter.
-    if widget_mode:
+    # General-affine transforms can paint outside untransformed layout bounds,
+    # so bypass tile culling and delegate to paint() when active.
+    if widget_mode or simple_web_paint_transforms_has_general_affine(simple_web_raster_active_affine()):
         return paint(nodes, styles, bx, by, bw, bh, wrap_cache, fb, fbw, fbh, widget_mode)
     val need_widget_text = false
     val widget_flags = compute_widget_paint_flags(nodes, false, need_widget_text)

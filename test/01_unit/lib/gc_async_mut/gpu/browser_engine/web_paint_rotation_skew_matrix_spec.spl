@@ -1,0 +1,218 @@
+"""
+## Purpose and audience
+Purpose: Regression and prevention spec for
+`web_paint_ignores_rotation_skew_and_matrix_2026-12-23`.
+Verifies that CSS free rotation (`rotate(45deg)`, `@keyframes` spin at
+non-quarter-turn angles), `skewX`/`skewY`, and general `matrix(a,b,c,d,tx,ty)`
+paint transformed pixels across `BrowserRenderer.render_html_to_pixels_at_time`,
+device-scaled Engine2D, and the software raster lane.
+"""
+# @req REQ-WEB-003
+# @tag: unit, browser_engine, transform
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_paint_transform.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_paint_transform_commands.spl 70%
+# @cover src/lib/gc_async_mut/gpu/engine2d/css_affine_resample.spl 85%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BrowserRenderer}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_software_pixels
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+use std.gc_async_mut.gpu.engine2d.css_affine_resample.{css_affine_resample_pixels}
+
+val W: i32 = 200
+val H: i32 = 200
+val RED: u32 = 0xFFFF0000u32
+val BLUE: u32 = 0xFF0000FFu32
+val WHITE: u32 = 0xFFFFFFFFu32
+
+fn _chan(c: u32, s: u32) -> i32:
+    ((c >> s) & 0xFFu32) as i32
+
+fn _near_px(px: [u32], w: i32, x: i32, y: i32, want: u32, tol: i32) -> text:
+    val got = px[(y as i64) * (w as i64) + (x as i64)]
+    for s in [0u32, 8u32, 16u32]:
+        val d = _chan(got, s) - _chan(want, s)
+        if d > tol or d < 0 - tol:
+            return "({x},{y}) r={_chan(got, 16u32)} g={_chan(got, 8u32)} b={_chan(got, 0u32)}"
+    "ok"
+
+fn _render_at(css: text, at_ms: i64) -> [u32]:
+    var renderer = BrowserRenderer.create(W, H)
+    val html = "<style>" + css + "</style><body style='margin:0;background:#fff'><div id='a' style='position:absolute;left:50px;top:50px;width:40px;height:20px;background:#ff0000'></div></body>"
+    renderer.render_html_to_pixels_at_time(html, at_ms).pixel_data
+
+fn _red_bounds(px: [u32], w: i32, h: i32) -> text:
+    var x0 = w
+    var x1 = -1
+    var y0 = h
+    var y1 = -1
+    var y = 0
+    while y < h:
+        var x = 0
+        while x < w:
+            val c = px[(y as i64) * (w as i64) + (x as i64)]
+            val r = _chan(c, 16u32)
+            val g = _chan(c, 8u32)
+            val b = _chan(c, 0u32)
+            if r > 200 and g < 100 and b < 100:
+                if x < x0: x0 = x
+                if x > x1: x1 = x
+                if y < y0: y0 = y
+                if y > y1: y1 = y
+            x = x + 1
+        y = y + 1
+    if x1 < 0: "none" else: "{x0}..{x1} {y0}..{y1}"
+
+describe "Web paint honors rotation, skew, and general matrix()":
+    it "paints a 40x20 box rotated 45deg outside the upright bounds":
+        # 40x20 at (50, 50), centre (70, 60), rotated 45deg:
+        # corners at (62.9, 38.8), (91.2, 67.1), (77.1, 81.2), (48.8, 52.9).
+        val px = _render_at(r"#a { transform: rotate(45deg) }", 0)
+        expect(_near_px(px, W, 70, 60, RED, 0)).to_equal("ok")
+        expect(_near_px(px, W, 63, 42, RED, 0)).to_equal("ok")
+        expect(_near_px(px, W, 75, 76, RED, 0)).to_equal("ok")
+        # Upright top-right corner (85, 52) and bottom-left (55, 68) are now uncovered.
+        expect(_near_px(px, W, 85, 52, WHITE, 0)).to_equal("ok")
+        expect(_near_px(px, W, 55, 68, WHITE, 0)).to_equal("ok")
+
+    it "paints skewX(30deg) and skewY(30deg) sheared about the box centre":
+        val px_x = _render_at(r"#a { transform: skewX(30deg) }", 0)
+        expect(_near_px(px_x, W, 70, 60, RED, 0)).to_equal("ok")
+        expect(_near_px(px_x, W, 46, 52, RED, 0)).to_equal("ok")
+        expect(_near_px(px_x, W, 93, 68, RED, 0)).to_equal("ok")
+        expect(_near_px(px_x, W, 87, 52, WHITE, 0)).to_equal("ok")
+        expect(_near_px(px_x, W, 52, 68, WHITE, 0)).to_equal("ok")
+
+        val px_y = _render_at(r"#a { transform: skewY(30deg) }", 0)
+        # x=50 (dx=-20) shifts up by ~11.5 -> y in [38.5, 58.5]; x=90 shifts down -> [61.5, 81.5].
+        expect(_near_px(px_y, W, 70, 60, RED, 0)).to_equal("ok")
+        expect(_near_px(px_y, W, 53, 44, RED, 0)).to_equal("ok")
+        expect(_near_px(px_y, W, 86, 76, RED, 0)).to_equal("ok")
+        expect(_near_px(px_y, W, 53, 67, WHITE, 0)).to_equal("ok")
+        expect(_near_px(px_y, W, 86, 52, WHITE, 0)).to_equal("ok")
+
+    it "paints translation and rotation matrix() transforms":
+        val px_t = _render_at(r"#a { transform: matrix(1, 0, 0, 1, 30, 0) }", 0)
+        expect(_red_bounds(px_t, W, H)).to_equal("80..119 50..69")
+
+        # 45deg rotation + translate(20, 10): centre moves to (90, 70).
+        val px_r = _render_at(r"#a { transform: matrix(0.707107, 0.707107, -0.707107, 0.707107, 20, 10) }", 0)
+        expect(_near_px(px_r, W, 90, 70, RED, 0)).to_equal("ok")
+        expect(_near_px(px_r, W, 83, 52, RED, 0)).to_equal("ok")
+        expect(_near_px(px_r, W, 95, 86, RED, 0)).to_equal("ok")
+        expect(_near_px(px_r, W, 70, 60, WHITE, 0)).to_equal("ok")
+
+    it "animates a spinning @keyframes loader at non-quarter-turn angles":
+        val css = r"@keyframes spin { from { transform: rotate(0deg) } to { transform: rotate(360deg) } } #a { animation: spin 100ms linear }"
+        val px0 = _render_at(css, 0)
+        val px45 = _render_at(css, 12)
+        val px90 = _render_at(css, 25)
+        val px135 = _render_at(css, 37)
+        # 0deg: upright 50..89 50..69
+        expect(_red_bounds(px0, W, H)).to_equal("50..89 50..69")
+        # 45deg (~43.2deg at 12ms): upper-left diagonal tip is red, upright top-right (85,52) is white
+        expect(_near_px(px45, W, 63, 44, RED, 0)).to_equal("ok")
+        expect(_near_px(px45, W, 85, 52, WHITE, 0)).to_equal("ok")
+        # 90deg: vertical 60..79 40..79
+        expect(_red_bounds(px90, W, H)).to_equal("60..79 40..79")
+        # 135deg (~133.2deg at 37ms): upper-right diagonal tip (77,44) is red, upper-left (63,44) is white
+        expect(_near_px(px135, W, 77, 44, RED, 0)).to_equal("ok")
+        expect(_near_px(px135, W, 63, 44, WHITE, 0)).to_equal("ok")
+
+    it "rotates a subtree with children together and supports device scale 2":
+        val html = r"<!doctype html><html><head><style>*{box-sizing:border-box}html,body{margin:0;background:#ffffff}.p{position:absolute;left:50px;top:50px;width:40px;height:20px;background:#ff0000;transform:rotate(45deg)}.c{position:absolute;left:0;top:0;width:16px;height:20px;background:#0000ff}</style></head><body><div class='p'><div class='c'></div></div></body></html>"
+        # Child occupies left half (-20..-4, -10..10) about (70, 60); under rotate(45deg),
+        # (-12, 0) maps to (70 - 8.5, 60 - 8.5) = (61.5, 51.5) -> BLUE.
+        # Right half (12, 0) maps to (78.5, 68.5) -> RED.
+        val px1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(html, W, H, 1, "cpu_simd")
+        expect(_near_px(px1, W, 61, 51, BLUE, 0)).to_equal("ok")
+        expect(_near_px(px1, W, 78, 68, RED, 0)).to_equal("ok")
+        expect(_near_px(px1, W, 85, 52, WHITE, 0)).to_equal("ok")
+
+        # Device scale 2: coordinates double to (122, 102) and (156, 136) in a 400x400 target.
+        val px2 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(html, W, H, 2, "cpu_simd")
+        expect(px2.len()).to_equal(400 * 400)
+        expect(_near_px(px2, 400, 122, 102, BLUE, 0)).to_equal("ok")
+        expect(_near_px(px2, 400, 156, 136, RED, 0)).to_equal("ok")
+        expect(_near_px(px2, 400, 170, 104, WHITE, 0)).to_equal("ok")
+
+    it "paints rotate(45deg) and skewX(30deg) on the software raster lane too":
+        val html_rot = "<body style='margin:0;background:#fff'><div style='position:absolute;left:50px;top:50px;width:40px;height:20px;background:#ff0000;transform:rotate(45deg)'></div></body>"
+        val rpx = simple_web_layout_render_html_software_pixels(html_rot, W, H)
+        expect(_near_px(rpx, W, 70, 60, RED, 0)).to_equal("ok")
+        expect(_near_px(rpx, W, 63, 42, RED, 0)).to_equal("ok")
+        expect(_near_px(rpx, W, 75, 76, RED, 0)).to_equal("ok")
+        expect(_near_px(rpx, W, 85, 52, WHITE, 0)).to_equal("ok")
+
+        val html_skew = "<body style='margin:0;background:#fff'><div style='position:absolute;left:50px;top:50px;width:40px;height:20px;background:#ff0000;transform:skewX(30deg)'></div></body>"
+        val spx = simple_web_layout_render_html_software_pixels(html_skew, W, H)
+        expect(_near_px(spx, W, 46, 52, RED, 0)).to_equal("ok")
+        expect(_near_px(spx, W, 93, 68, RED, 0)).to_equal("ok")
+        expect(_near_px(spx, W, 87, 52, WHITE, 0)).to_equal("ok")
+
+    it "paints nothing for a singular non-axis-aligned matrix":
+        val px = _render_at(r"#a { transform: scale(0) rotate(45deg) }", 0)
+        expect(_red_bounds(px, W, H)).to_equal("none")
+
+    it "clips a rotated child to an untransformed overflow:hidden ancestor on both lanes":
+        # Outer clip: 50..90 x 50..70. Inner 40x20 box rotated 45deg has tips at
+        # (63, 42) and (75, 76) outside the clip; those must stay white while
+        # the clipped interior (70, 60) is red and uncovered corner (85, 52) is white.
+        val html = r"<!doctype html><html><head><style>*{box-sizing:border-box}html,body{margin:0;background:#ffffff}.clip{position:absolute;left:50px;top:50px;width:40px;height:20px;overflow:hidden}.rot{width:40px;height:20px;background:#ff0000;transform:rotate(45deg)}</style></head><body><div class='clip'><div class='rot'></div></div></body></html>"
+        val px_e2d = simple_web_layout_render_html_pixels_engine2d_at_device_scale(html, W, H, 1, "cpu_simd")
+        val px_sw = simple_web_layout_render_html_software_pixels(html, W, H)
+        for px in [px_e2d, px_sw]:
+            expect(_near_px(px, W, 70, 60, RED, 0)).to_equal("ok")
+            expect(_near_px(px, W, 63, 42, WHITE, 0)).to_equal("ok")
+            expect(_near_px(px, W, 75, 76, WHITE, 0)).to_equal("ok")
+            expect(_near_px(px, W, 85, 52, WHITE, 0)).to_equal("ok")
+        # Child laid out outside the clip (left:-50px) then translated+rotated into it
+        # must NOT be prematurely clipped in pre-transform coordinates.
+        val html_moved = r"<!doctype html><html><head><style>*{box-sizing:border-box}html,body{margin:0;background:#ffffff}.clip{position:absolute;left:50px;top:50px;width:40px;height:20px;overflow:hidden}.rot{position:absolute;left:-50px;top:0;width:40px;height:20px;background:#ff0000;transform:translateX(50px) rotate(45deg)}</style></head><body><div class='clip'><div class='rot'></div></div></body></html>"
+        val moved_e2d = simple_web_layout_render_html_pixels_engine2d_at_device_scale(html_moved, W, H, 1, "cpu_simd")
+        val moved_sw = simple_web_layout_render_html_software_pixels(html_moved, W, H)
+        for px in [moved_e2d, moved_sw]:
+            expect(_near_px(px, W, 70, 60, RED, 0)).to_equal("ok")
+            expect(_near_px(px, W, 63, 42, WHITE, 0)).to_equal("ok")
+
+    it "paints a later overlapping non-rotated sibling on top of a rotated box on both lanes":
+        val html = r"<!doctype html><html><head><style>*{box-sizing:border-box}html,body{margin:0;background:#ffffff}.rot{position:absolute;left:50px;top:50px;width:40px;height:20px;background:#ff0000;transform:rotate(45deg)}.top{position:absolute;left:60px;top:50px;width:30px;height:30px;background:#0000ff}</style></head><body><div class='rot'></div><div class='top'></div></body></html>"
+        val px_e2d = simple_web_layout_render_html_pixels_engine2d_at_device_scale(html, W, H, 1, "cpu_simd")
+        val px_sw = simple_web_layout_render_html_software_pixels(html, W, H)
+        for px in [px_e2d, px_sw]:
+            # Overlap centre (70, 60) must be blue (later sibling on top).
+            expect(_near_px(px, W, 70, 60, BLUE, 0)).to_equal("ok")
+            # Exposed rotated tip (63, 42) above the blue sibling must remain red.
+            expect(_near_px(px, W, 63, 42, RED, 0)).to_equal("ok")
+
+    it "honors opacity on a rotated box on the software raster lane":
+        val html = r"<!doctype html><html><head><style>*{box-sizing:border-box}html,body{margin:0;background:#ffffff}.rot{position:absolute;left:50px;top:50px;width:40px;height:20px;background:#ff0000;opacity:0.5;transform:rotate(45deg)}</style></head><body><div class='rot'></div></body></html>"
+        val px_sw = simple_web_layout_render_html_software_pixels(html, W, H)
+        # 50% red over white blends to (255, 127..128, 127..128).
+        expect(_near_px(px_sw, W, 70, 60, 0xFFFF7F7Fu32, 2)).to_equal("ok")
+        expect(_near_px(px_sw, W, 85, 52, WHITE, 0)).to_equal("ok")
+
+    it "returns transparent pixels for NaN and guards near-singular anisotropic matrices":
+        val src: [u32] = [RED; 16]
+        val nan_val = 0.0 / 0.0
+        val out_nan = css_affine_resample_pixels(src, 4, 4, nan_val, 0.0, 0.0, 1.0, 0.0, 0.0, 0, 0, 8, 8)
+        expect(out_nan.len()).to_equal(64)
+        var non_zero_nan = 0
+        for p in out_nan:
+            if p != 0u32:
+                non_zero_nan = non_zero_nan + 1
+        expect(non_zero_nan).to_equal(0)
+
+        # Near-singular anisotropic matrix: det = 1e-6 (above 1e-9), ia = 1e12,
+        # so pixels away from tx=0 map to sx > 1e12 (outside i32 range) and must
+        # be rejected cleanly before f64->i32 conversion.
+        val out_aniso = css_affine_resample_pixels(src, 4, 4, 0.000000000001, 0.0, 0.0, 1000000.0, 0.0, 0.0, 10, 0, 8, 8)
+        expect(out_aniso.len()).to_equal(64)
+        var non_zero_aniso = 0
+        for p in out_aniso:
+            if p != 0u32:
+                non_zero_aniso = non_zero_aniso + 1
+        expect(non_zero_aniso).to_equal(0)

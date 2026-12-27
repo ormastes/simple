@@ -44,6 +44,7 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_transformed_box.{
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{gradient_tile_spans}
 use std.gc_async_mut.gpu.engine2d.gradient_layer_list.{gradient_layer_list_round_image}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_surface, css_opacity_group_surface_id}
+use std.gc_async_mut.gpu.engine2d.css_affine_resample.{css_affine_resample_pixels}
 use std.gc_async_mut.gpu.engine2d.draw_ir_target.{
     DrawIrTargetFontEvidence
 }
@@ -4160,6 +4161,124 @@ class _Engine2dDrawIrLoopState:
             self.occluded
         )
 
+fn _engine2d_draw_ir_strip_affine_layer(style: [DrawIrStyleProp]) -> [DrawIrStyleProp]:
+    var out: [DrawIrStyleProp] = []
+    for prop in style:  # cpu-lane-loop-ok: strips paint-affine-layer from one command's style props
+        if prop.key != "paint-affine-layer":
+            out.push(prop)
+    out
+
+fn _engine2d_draw_ir_affine_run_bounds(
+    src_w: i32, src_h: i32,
+    a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64
+) -> [i32]:
+    val fw = src_w as f64
+    val fh = src_h as f64
+    val x00 = tx
+    val y00 = ty
+    val x10 = a * fw + tx
+    val y10 = b * fw + ty
+    val x01 = c * fh + tx
+    val y01 = d * fh + ty
+    val x11 = a * fw + c * fh + tx
+    val y11 = b * fw + d * fh + ty
+    var min_x = x00
+    var min_y = y00
+    var max_x = x00
+    var max_y = y00
+    if x10 < min_x: min_x = x10
+    if x01 < min_x: min_x = x01
+    if x11 < min_x: min_x = x11
+    if y10 < min_y: min_y = y10
+    if y01 < min_y: min_y = y01
+    if y11 < min_y: min_y = y11
+    if x10 > max_x: max_x = x10
+    if x01 > max_x: max_x = x01
+    if x11 > max_x: max_x = x11
+    if y10 > max_y: max_y = y10
+    if y01 > max_y: max_y = y01
+    if y11 > max_y: max_y = y11
+    [floor_f64(min_x) as i32, floor_f64(min_y) as i32, ceil_f64(max_x) as i32, ceil_f64(max_y) as i32]
+
+fn _engine2d_draw_ir_execute_affine_run(
+    engine: Engine2D,
+    run: [DrawIrCommand],
+    affine_meta: text,
+    offset_x: i32,
+    offset_y: i32,
+    images: [Engine2dResolvedDrawIrImage],
+    active_clip: DrawIrRect,
+    css_background_pixel_work_budget: i64
+) -> (Engine2D, i64):
+    var eng = engine
+    val fields = affine_meta.split(",")
+    if fields.len() != 13:
+        return (eng, css_background_pixel_work_budget)
+    val src_w = _engine2d_draw_ir_nth_int(fields[1], 0, 0) as i32
+    val src_h = _engine2d_draw_ir_nth_int(fields[2], 0, 0) as i32
+    if src_w <= 0 or src_h <= 0 or src_w > 4096 or src_h > 4096:
+        return (eng, css_background_pixel_work_budget)
+    val clip_x0 = (_engine2d_draw_ir_nth_int(fields[3], 0, 0) as i32) + offset_x
+    val clip_y0 = (_engine2d_draw_ir_nth_int(fields[4], 0, 0) as i32) + offset_y
+    val clip_x1 = (_engine2d_draw_ir_nth_int(fields[5], 0, 0) as i32) + offset_x
+    val clip_y1 = (_engine2d_draw_ir_nth_int(fields[6], 0, 0) as i32) + offset_y
+    val a = (_engine2d_draw_ir_nth_int(fields[7], 0, 1000000) as f64) / 1000000.0
+    val b = (_engine2d_draw_ir_nth_int(fields[8], 0, 0) as f64) / 1000000.0
+    val c = (_engine2d_draw_ir_nth_int(fields[9], 0, 0) as f64) / 1000000.0
+    val d = (_engine2d_draw_ir_nth_int(fields[10], 0, 1000000) as f64) / 1000000.0
+    val tx = (_engine2d_draw_ir_nth_int(fields[11], 0, 0) as f64) / 1000000.0 + (offset_x as f64)
+    val ty = (_engine2d_draw_ir_nth_int(fields[12], 0, 0) as f64) / 1000000.0 + (offset_y as f64)
+    val bounds = _engine2d_draw_ir_affine_run_bounds(src_w, src_h, a, b, c, d, tx, ty)
+    var dx0 = bounds[0]
+    var dy0 = bounds[1]
+    var dx1 = bounds[2]
+    var dy1 = bounds[3]
+    if clip_x0 > dx0: dx0 = clip_x0
+    if clip_y0 > dy0: dy0 = clip_y0
+    if clip_x1 < dx1: dx1 = clip_x1
+    if clip_y1 < dy1: dy1 = clip_y1
+    if active_clip.present:
+        if active_clip.x > dx0: dx0 = active_clip.x
+        if active_clip.y > dy0: dy0 = active_clip.y
+        if active_clip.x + active_clip.width < dx1: dx1 = active_clip.x + active_clip.width
+        if active_clip.y + active_clip.height < dy1: dy1 = active_clip.y + active_clip.height
+    if dx0 < 0: dx0 = 0
+    if dy0 < 0: dy0 = 0
+    if dx1 > eng.width(): dx1 = eng.width()
+    if dy1 > eng.height(): dy1 = eng.height()
+    val dst_w = dx1 - dx0
+    val dst_h = dy1 - dy0
+    if dst_w <= 0 or dst_h <= 0:
+        return (eng, css_background_pixel_work_budget)
+    var stripped: [DrawIrCommand] = []
+    for cmd in run:  # cpu-lane-loop-ok: strips paint-affine-layer from one affine run
+        var sc = cmd
+        sc.computed_style = _engine2d_draw_ir_strip_affine_layer(cmd.computed_style)
+        stripped.push(sc)
+    var off = Engine2D.create_with_backend(src_w, src_h, "cpu")
+    off.clear(0u32)
+    val bname = eng.backend_name()
+    val share_fonts = bname == "cpu" or bname == "cpu_simd" or bname == "software" or bname == "baremetal"
+    if share_fonts:
+        eng.ensure_font_renderer()
+        off.adopt_font_owner(eng.font_owner)
+    val inner = _engine2d_draw_ir_render_commands(
+        off, stripped, 0, 0, images, true, false, draw_ir_no_rect(),
+        css_background_pixel_work_budget)
+    off = inner.engine
+    val src_pixels = off.read_pixels()
+    if share_fonts:
+        val _lent = off.take_font_owner()
+    off.shutdown()
+    val dst_pixels = css_affine_resample_pixels(
+        src_pixels, src_w, src_h, a, b, c, d, tx, ty, dx0, dy0, dst_w, dst_h)
+    eng.draw_image_blend(dx0, dy0, dst_w, dst_h, dst_pixels)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_u32_array(src_pixels)
+        heap_release_sole_u32_array(dst_pixels)
+    val rem_budget = if inner.css_background_pixel_work_remaining >= 0: inner.css_background_pixel_work_remaining else: css_background_pixel_work_budget
+    (eng, rem_budget)
+
 fn _engine2d_draw_ir_render_command_plan(engine: Engine2D, command_plan: Engine2dDrawIrCommandPlan, offset_x: i32, offset_y: i32, images: [Engine2dResolvedDrawIrImage], blend_images: bool, metal_device_glass_required: bool, active_clip: DrawIrRect, css_background_pixel_work_budget: i64, prove_occlusion: bool = true) -> Engine2dDrawIrRenderOutcome:
     val lcd_enabled = engine2d_draw_ir_lcd_text_enabled()
     var eng = engine
@@ -4170,15 +4289,40 @@ fn _engine2d_draw_ir_render_command_plan(engine: Engine2D, command_plan: Engine2
     else:
         []
     var next_occluder: i64 = 0
+    val total_commands: i64 = command_plan.commands.len()
     var command_index: i64 = 0
-    for command in command_plan.commands:
+    while command_index < total_commands:  # cpu-lane-loop-ok: walks one command plan, grouping contiguous paint-affine-layer runs
         val current_index = command_index
+        val command = command_plan.commands[current_index]
         next_occluder = _engine2d_draw_ir_next_occluder(
             occluders, next_occluder, current_index)
         val command_weight = if command_plan.logical_weights.len() == 0:
             1
         else:
-            command_plan.logical_weights[command_index]
+            command_plan.logical_weights[current_index]
+        val affine_meta = if command.? != None:
+            _engine2d_draw_ir_style_value(command.computed_style, "paint-affine-layer")
+        else:
+            ""
+        if affine_meta != "":
+            var run: [DrawIrCommand] = [command]
+            var run_weight = command_weight
+            var j = current_index + 1
+            while j < total_commands:  # cpu-lane-loop-ok: extends the same paint-affine-layer run; each command visited once
+                val next_cmd = command_plan.commands[j]
+                if next_cmd.? == None or _engine2d_draw_ir_style_value(next_cmd.computed_style, "paint-affine-layer") != affine_meta:
+                    break
+                run.push(next_cmd)
+                run_weight = run_weight + (if command_plan.logical_weights.len() == 0: 1 else: command_plan.logical_weights[j])
+                j = j + 1
+            val (next_eng, next_budget) = _engine2d_draw_ir_execute_affine_run(
+                state.engine, run, affine_meta, offset_x, offset_y, images,
+                active_clip, state.css_background_pixel_work_remaining)
+            state.engine = next_eng
+            state.css_background_pixel_work_remaining = next_budget
+            state.rendered = state.rendered + run_weight
+            command_index = j
+            continue
         command_index = command_index + 1
         if state.skip_if_invalid(command, command_weight):
             continue
@@ -4262,6 +4406,29 @@ fn _engine2d_draw_ir_render_commands_indexed(
     var pos = start_pos
     while pos < end_pos:
         val command = commands[tile_items[pos]]
+        val affine_meta = if command.? != None:
+            _engine2d_draw_ir_style_value(command.computed_style, "paint-affine-layer")
+        else:
+            ""
+        if affine_meta != "":
+            var run: [DrawIrCommand] = [command]
+            var run_count: i32 = 1
+            var j = pos + 1
+            while j < end_pos:  # cpu-lane-loop-ok: groups contiguous paint-affine-layer entries in one tile replay slice
+                val next_cmd = commands[tile_items[j]]
+                if next_cmd.? == None or _engine2d_draw_ir_style_value(next_cmd.computed_style, "paint-affine-layer") != affine_meta:
+                    break
+                run.push(next_cmd)
+                run_count = run_count + 1
+                j = j + 1
+            val (next_eng, next_budget) = _engine2d_draw_ir_execute_affine_run(
+                state.engine, run, affine_meta, offset_x, offset_y, images,
+                active_clip, state.css_background_pixel_work_remaining)
+            state.engine = next_eng
+            state.css_background_pixel_work_remaining = next_budget
+            state.rendered = state.rendered + run_count
+            pos = j
+            continue
         if state.skip_if_invalid(command, 1):
             pos = pos + 1
             continue

@@ -1,0 +1,102 @@
+# Premultiplied bilinear 2D affine resampling for CSS transformed subtrees.
+#
+# Shared by Engine2D (`draw_ir_adv.spl`, composited onto every backend via
+# `draw_image_blend`) and the software raster lane (`paint_raster.spl`).
+# Source pixels are straight-alpha 0xAARRGGBB on a transparent (0x00000000)
+# surface; coordinates outside [0..src_w, 0..src_h) sample as transparent.
+# Premultiplied interpolation avoids dark fringes along rotated/skewed edges.
+
+fn _car_clamp_u8(v: i32) -> i32:
+    if v < 0: 0 elif v > 255: 255 else: v
+
+fn _car_sample(src: [u32], src_w: i32, src_h: i32, ix: i32, iy: i32) -> u32:
+    if ix < 0 or ix >= src_w or iy < 0 or iy >= src_h:
+        return 0u32
+    src[((iy as i64) * (src_w as i64)) + (ix as i64)]
+
+# Resample `src` (src_w x src_h) mapped by forward 2D affine
+#   dx = a * sx + c * sy + tx
+#   dy = b * sx + d * sy + ty
+# into a straight-alpha 0xAARRGGBB buffer covering destination rect
+# [dst_x0, dst_x0 + dst_w) x [dst_y0, dst_y0 + dst_h).
+fn css_affine_resample_pixels(
+    src: [u32], src_w: i32, src_h: i32,
+    a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64,
+    dst_x0: i32, dst_y0: i32, dst_w: i32, dst_h: i32
+) -> [u32]:
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
+        return []
+    val dst_total: i64 = (dst_w as i64) * (dst_h as i64)
+    if src.len() < (src_w as i64) * (src_h as i64):
+        return [0u32; dst_total]
+    var out: [u32] = [0u32; dst_total]
+    val det = a * d - b * c
+    if not (det <= -0.000000001 or det >= 0.000000001):
+        return out
+    val ia = d / det
+    val ib = (0.0 - b) / det
+    val ic = (0.0 - c) / det
+    val id = a / det
+    val src_wf = src_w as f64
+    val src_hf = src_h as f64
+    val ux_base = (dst_x0 as f64) + 0.5 - tx
+    var ry: i32 = 0
+    while ry < dst_h:  # cpu-lane-loop-ok: per-pixel bilinear affine resample bounded by the clipped destination rect of one transformed subtree
+        val uy = ((dst_y0 + ry) as f64) + 0.5 - ty
+        var sx = ia * ux_base + ic * uy - 0.5
+        var sy = ib * ux_base + id * uy - 0.5
+        val row_off: i64 = (ry as i64) * (dst_w as i64)
+        var rx: i32 = 0
+        while rx < dst_w:  # cpu-lane-loop-ok: inner scanline of the same clipped destination rect
+            if sx > -1.0 and sx < src_wf and sy > -1.0 and sy < src_hf:
+                val ix0 = sx.floor() as i32
+                val iy0 = sy.floor() as i32
+                val p00 = _car_sample(src, src_w, src_h, ix0, iy0)
+                val p10 = _car_sample(src, src_w, src_h, ix0 + 1, iy0)
+                val p01 = _car_sample(src, src_w, src_h, ix0, iy0 + 1)
+                val p11 = _car_sample(src, src_w, src_h, ix0 + 1, iy0 + 1)
+                if p00 == p10 and p00 == p01 and p00 == p11:
+                    if p00 != 0u32:
+                        out[row_off + (rx as i64)] = p00
+                elif p00 != 0u32 or p10 != 0u32 or p01 != 0u32 or p11 != 0u32:
+                    val wx = sx - (ix0 as f64)
+                    val wy = sy - (iy0 as f64)
+                    val w00 = (1.0 - wx) * (1.0 - wy)
+                    val w10 = wx * (1.0 - wy)
+                    val w01 = (1.0 - wx) * wy
+                    val w11 = wx * wy
+                    val a00 = ((p00 >> 24u32) & 255u32) as f64
+                    val a10 = ((p10 >> 24u32) & 255u32) as f64
+                    val a01 = ((p01 >> 24u32) & 255u32) as f64
+                    val a11 = ((p11 >> 24u32) & 255u32) as f64
+                    val wa00 = a00 * w00
+                    val wa10 = a10 * w10
+                    val wa01 = a01 * w01
+                    val wa11 = a11 * w11
+                    val pa = wa00 + wa10 + wa01 + wa11
+                    if pa >= 0.5:
+                        val pr = (((p00 >> 16u32) & 255u32) as f64) * wa00 +
+                            (((p10 >> 16u32) & 255u32) as f64) * wa10 +
+                            (((p01 >> 16u32) & 255u32) as f64) * wa01 +
+                            (((p11 >> 16u32) & 255u32) as f64) * wa11
+                        val pg = (((p00 >> 8u32) & 255u32) as f64) * wa00 +
+                            (((p10 >> 8u32) & 255u32) as f64) * wa10 +
+                            (((p01 >> 8u32) & 255u32) as f64) * wa01 +
+                            (((p11 >> 8u32) & 255u32) as f64) * wa11
+                        val pb = ((p00 & 255u32) as f64) * wa00 +
+                            ((p10 & 255u32) as f64) * wa10 +
+                            ((p01 & 255u32) as f64) * wa01 +
+                            ((p11 & 255u32) as f64) * wa11
+                        val oa = _car_clamp_u8((pa + 0.5).floor() as i32)
+                        val or_ = _car_clamp_u8((pr / pa + 0.5).floor() as i32)
+                        val og = _car_clamp_u8((pg / pa + 0.5).floor() as i32)
+                        val ob = _car_clamp_u8((pb / pa + 0.5).floor() as i32)
+                        out[row_off + (rx as i64)] = ((oa as u32) << 24u32) |
+                            ((or_ as u32) << 16u32) | ((og as u32) << 8u32) | (ob as u32)
+            sx = sx + ia
+            sy = sy + ib
+            rx = rx + 1
+        ry = ry + 1
+    out
+
+export css_affine_resample_pixels

@@ -33,6 +33,38 @@ fn simple_web_paint_transforms_none() -> SimpleWebPaintTransforms:
 fn simple_web_paint_transform_on(xf: SimpleWebPaintTransforms, i: i32) -> bool:
     xf.active and i >= 0 and i < xf.is_on.len() and xf.is_on[i]
 
+fn _wpt_near(a: f64, b: f64, eps: f64) -> bool:
+    val d = a - b
+    d < eps and d > (0.0 - eps)
+
+fn simple_web_transform_is_axis_aligned(m: [f64]) -> bool:
+    if m.len() != 6:
+        return true
+    val b0 = _wpt_near(m[1], 0.0, 0.0000001)
+    val c0 = _wpt_near(m[2], 0.0, 0.0000001)
+    if b0 and c0:
+        return true
+    val a0 = _wpt_near(m[0], 0.0, 0.0000001)
+    val d0 = _wpt_near(m[3], 0.0, 0.0000001)
+    a0 and d0
+
+fn simple_web_transform_matrices_equal(a: [f64], b: [f64]) -> bool:
+    if a.len() != 6 or b.len() != 6:
+        return false
+    _wpt_near(a[0], b[0], 0.00000001) and _wpt_near(a[1], b[1], 0.00000001) and
+        _wpt_near(a[2], b[2], 0.00000001) and _wpt_near(a[3], b[3], 0.00000001) and
+        _wpt_near(a[4], b[4], 0.00000001) and _wpt_near(a[5], b[5], 0.00000001)
+
+fn simple_web_paint_transforms_has_general_affine(xf: SimpleWebPaintTransforms) -> bool:
+    if not xf.active:
+        return false
+    var i = 0
+    while i < xf.is_on.len():  # cpu-lane-loop-ok: stops at first general affine node, only on transformed pages
+        if xf.is_on[i] and not simple_web_transform_is_axis_aligned(xf.m[i]):
+            return true
+        i = i + 1
+    false
+
 fn _wpt_style_set(st: Style) -> bool:
     css_transform_set(st.transform_raw) or css_transform_set(st.translate_raw) or
         css_transform_set(st.scale_raw) or css_transform_set(st.rotate_raw)
@@ -220,12 +252,15 @@ fn simple_web_transform_clips(
     val kf = k as f64
     var painted: [ClipRect] = [ClipRect(x0: view.x0 * k, y0: view.y0 * k, x1: view.x1 * k, y1: view.y1 * k); n]
     var laid: [ClipRect] = [view; n]
+    val huge_local = ClipRect(x0: 0 - (_WPT_FAR as i32), y0: 0 - (_WPT_FAR as i32), x1: _WPT_FAR as i32, y1: _WPT_FAR as i32)
+    var local_same: [ClipRect] = [huge_local; n]
     var i = 0
     while i < n:  # cpu-lane-loop-ok: one forward pass, each clip from its source's
         val src = sources[i]
         if src >= 0 and src < i:
             var pc = painted[src]
             var lc = laid[src]
+            var sm = if xf.is_on[i] and xf.is_on[src] and simple_web_transform_matrices_equal(xf.m[i], xf.m[src]): local_same[src] else: huge_local
             if _wpt_clips(nodes[src], styles[src]):
                 val sst = styles[src]
                 val x0 = boxes.bx[src] + sst.border_l
@@ -243,8 +278,11 @@ fn simple_web_transform_clips(
                     simple_web_transform_round(r[0] * kf), simple_web_transform_round(r[1] * kf),
                     simple_web_transform_round(r[2] * kf), simple_web_transform_round(r[3] * kf))
                 lc = clip_intersect(lc, x0, y0, x1, y1)
+                if xf.is_on[i] and xf.is_on[src] and simple_web_transform_matrices_equal(xf.m[i], xf.m[src]):
+                    sm = clip_intersect(sm, x0, y0, x1, y1)
             painted[i] = pc
             laid[i] = lc
+            local_same[i] = sm
         if xf.is_on[i]:
             val inv = simple_web_transform_inverse(xf.m[i])
             val pc = painted[i]
@@ -252,7 +290,10 @@ fn simple_web_transform_clips(
                 laid[i] = ClipRect(x0: 0, y0: 0, x1: 0, y1: 0)
             else:
                 val r = simple_web_transform_rect(inv, (pc.x0 as f64) / kf, (pc.y0 as f64) / kf, (pc.x1 as f64) / kf, (pc.y1 as f64) / kf)
-                laid[i] = ClipRect(x0: _wpt_floor(r[0]), y0: _wpt_floor(r[1]), x1: _wpt_ceil(r[2]), y1: _wpt_ceil(r[3]))
+                var mapped = ClipRect(x0: _wpt_floor(r[0]), y0: _wpt_floor(r[1]), x1: _wpt_ceil(r[2]), y1: _wpt_ceil(r[3]))
+                if not simple_web_transform_is_axis_aligned(xf.m[i]):
+                    mapped = clip_intersect(mapped, local_same[i].x0, local_same[i].y0, local_same[i].x1, local_same[i].y1)
+                laid[i] = mapped
         i = i + 1
     SimpleWebTransformClips(
         cache: PaintClipCache(has_node_clips: true, default_clip: def, clips: laid, sources: sources, transformed: true),
@@ -260,6 +301,8 @@ fn simple_web_transform_clips(
 
 export SimpleWebPaintTransforms, SimpleWebTransformClips
 export simple_web_paint_transforms_none, simple_web_paint_transform_on
+export simple_web_transform_is_axis_aligned, simple_web_transform_matrices_equal
+export simple_web_paint_transforms_has_general_affine
 export simple_web_transform_snapped_size, simple_web_transform_clip_size
 export simple_web_paint_transforms_build
 export simple_web_transform_round, simple_web_transform_point, simple_web_transform_rect
