@@ -3,8 +3,10 @@
 #
 # Checks:
 #   1. Neither platform-wide-rc.yml nor platform-wide-tools-rc.yml hardcodes `--file-workers 0`
-#   2. Both workflows expose `file_workers` (default `auto`) and `library_units` (default `0`)
-#   3. platform-wide-rc.yml forwards `build_threads`, `file_workers`, `library_units` to tools workflow
+#      or exposes removed phased/shard/whole-program inputs (`file_workers`, `mir_sharding`,
+#      `whole_program`, `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM`)
+#   2. Both workflows expose `library_units` (default `0`)
+#   3. platform-wide-rc.yml forwards `build_threads` and `library_units` to tools workflow
 #   4. Runs `--selftest` on release/manifest scripts when `--root` is the repo
 #   5. Validates YAML syntax of both workflow files when PyYAML is available
 #
@@ -31,13 +33,13 @@ check_repo_contracts() {
       echo "FAIL — $_wf hardcodes --file-workers 0" >&2
       return 1
     fi
-    grep -Fq 'file_workers:' "$_wf" || { echo "FAIL — $_wf missing file_workers input" >&2; return 1; }
+    for _removed in 'file_workers:' 'mir_sharding:' 'whole_program:' 'SIMPLE_BOOTSTRAP_WHOLE_PROGRAM'; do
+      if grep -Fq "$_removed" "$_wf"; then
+        echo "FAIL — $_wf must not contain removed phased/whole-program setting $_removed" >&2
+        return 1
+      fi
+    done
     grep -Fq 'library_units:' "$_wf" || { echo "FAIL — $_wf missing library_units input" >&2; return 1; }
-    grep -Fq "default: 'auto'" "$_wf" || { echo "FAIL — $_wf missing default: 'auto'" >&2; return 1; }
-    grep -Fq 'if [ "$FILE_WORKERS" != "auto" ]; then' "$_wf" || {
-      echo "FAIL — $_wf missing conditional FILE_WORKERS != auto guard" >&2
-      return 1
-    }
     grep -Fq 'if [ "$LIBRARY_UNITS" = "1" ]; then' "$_wf" || {
       echo "FAIL — $_wf missing conditional LIBRARY_UNITS = 1 guard" >&2
       return 1
@@ -46,10 +48,6 @@ check_repo_contracts() {
 
   grep -Fq -- '-f "build_threads=' "$_rc_yml" || {
     echo "FAIL — $_rc_yml does not forward build_threads to platform-wide-tools-rc.yml" >&2
-    return 1
-  }
-  grep -Fq -- '-f "file_workers=' "$_rc_yml" || {
-    echo "FAIL — $_rc_yml does not forward file_workers to platform-wide-tools-rc.yml" >&2
     return 1
   }
   grep -Fq -- '-f "library_units=' "$_rc_yml" || {
@@ -166,8 +164,6 @@ run_self_tests() {
 on:
   workflow_dispatch:
     inputs:
-      file_workers:
-        default: 'auto'
       library_units:
         default: '0'
 jobs:
@@ -176,9 +172,8 @@ jobs:
     steps:
       - if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
         run: |
-          if [ "$FILE_WORKERS" != "auto" ]; then set -- "$@" --file-workers "$FILE_WORKERS"; fi
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
-          gh workflow run platform-wide-tools-rc.yml -f "build_threads=2" -f "file_workers=auto" -f "library_units=0"
+          gh workflow run platform-wide-tools-rc.yml -f "build_threads=2" -f "library_units=0"
   linux-phase3-build:
     steps:
       - with:
@@ -199,15 +194,12 @@ on:
     inputs:
       tools:
         description: "Tool set: all, core, mcp, caret, devhub, caret_devhub (Wave 1: caret, cs, devhub), or comma-separated tool names"
-      file_workers:
-        default: 'auto'
       library_units:
         default: '0'
 jobs:
   build:
     steps:
       - run: |
-          if [ "$FILE_WORKERS" != "auto" ]; then set -- "$@" --file-workers "$FILE_WORKERS"; fi
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
 EOF
   for _sf in cross-compile-platform-rc.shs native-platform-rc.shs cross-compile-platform-tools.shs; do

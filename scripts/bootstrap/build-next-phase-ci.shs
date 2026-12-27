@@ -83,9 +83,9 @@ case $threads in
     ;;
 esac
 # CI checkouts are fresh: SCV needs its one-time cold init.
-# Default CI mode is file -> obj per-file build runner for performance. Pass
-# --build-mode=phased or --parse-sharding=1 (with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
-# only when debugging phase-based HIR/MIR build issues. --threads stays authoritative.
+# CI mode is strictly file -> obj per-file build runner only; phased/shard/whole-program
+# modes are rejected even if SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is set.
+# --threads stays authoritative.
 # Default SIMPLE_CACHE_MAX_BYTES to 16 GiB so older RC binaries without the
 # disk_bound .tmp.* exclusion do not sweep live temp files mid-build.
 ci_build_mode=file
@@ -93,17 +93,25 @@ ci_extra_args=
 shift 2 || true
 for ci_opt in "$@"; do
   case "$ci_opt" in
-    --build-mode=phased|--compile-mode=shard)
-      ci_build_mode=phased ;;
+    --build-mode=phased|--compile-mode=shard|--parse-sharding|--parse-sharding=1)
+      echo "build-next-phase-ci: only file -> obj build mode is allowed; phased/shard mode is removed" >&2
+      exit 64 ;;
     --build-mode=file|--compile-mode=file)
       ci_build_mode=file ;;
-    --parse-sharding|--parse-sharding=1)
-      ci_build_mode=phased
-      ci_extra_args="$ci_extra_args $ci_opt" ;;
     *)
       ci_extra_args="$ci_extra_args $ci_opt" ;;
   esac
 done
+if [ "${SIMPLE_FILE_WORKERS:-}" = "0" ] || [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ]; then
+  echo "build-next-phase-ci: only file -> obj build mode is allowed; phased/shard env override is removed" >&2
+  exit 64
+fi
+case "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" in
+  ""|0) ;;
+  *)
+    echo "build-next-phase-ci: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM is disabled; only file -> obj build mode is allowed" >&2
+    exit 64 ;;
+esac
 set --
 case $platform in
   x86_64-pc-windows-msvc|windows-msvc|windows-x86_64-msvc)
@@ -131,22 +139,9 @@ set -- "$@" --runtime-bundle "$SIMPLE_NATIVE_RUNTIME_BUNDLE"
 for ci_opt in $ci_extra_args; do
   set -- "$@" "$ci_opt"
 done
-if [ "$ci_build_mode" = phased ]; then
-  if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
-    echo "build-next-phase-ci: phased/shard mode is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 if absolutely needed" >&2
-    exit 64
-  fi
-  export SIMPLE_FILE_WORKERS=0
-  case " $* " in
-    *" --parse-sharding"*) ;;
-    *) set -- "$@" --parse-sharding=1 ;;
-  esac
-  echo "[bootstrap] build-mode=phased (diagnostic phase-based build enabled via explicit option)" >&2
-else
-  unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null || :
-  export SIMPLE_FILE_WORKERS=1
-  echo "[bootstrap] build-mode=file (default file -> obj build runner for performance; pass --build-mode=phased with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only for debug troubleshooting)" >&2
-fi
+unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_BOOTSTRAP_WHOLE_PROGRAM 2>/dev/null || :
+export SIMPLE_FILE_WORKERS=1
+echo "[bootstrap] build-mode=file (file -> obj build runner only)" >&2
 if [ "${SIMPLE_BOOTSTRAP_COMPOSITION:-core-host-slim}" = "default" ]; then
   source_args="--source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled --source src/compiler --source src/app --source src/lib --source src/os --source src/plugins --source src/package_ownership --source src/compositions"
 else

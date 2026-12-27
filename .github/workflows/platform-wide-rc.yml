@@ -70,23 +70,10 @@ on:
         type: choice
         options: ['1', '2', '4']
         default: '2'
-      file_workers:
-        description: "Per-file workers for hosted file-to-object builds"
-        type: choice
-        options: ['auto', '1']
-        default: 'auto'
       library_units:
         description: "Enable static library-unit archive/cache linking (--library-units)"
         type: choice
         options: ['0', '1']
-        default: '0'
-      mir_sharding:
-        description: "Legacy fresh-host MIR sharding option. Hosted RC accepts only 0."
-        type: string
-        default: '0'
-      whole_program:
-        description: "Legacy fresh-host whole-program option. Hosted RC accepts only 0."
-        type: string
         default: '0'
       publish:
         description: "Publish qualified platform release+debug SPKs and backend dynlibs as the next numbered RC"
@@ -145,19 +132,8 @@ jobs:
           INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
           INPUT_VARIANTS: ${{ inputs.variants || 'both' }}
           INPUT_INCLUDE_PHASE3: ${{ inputs.include_phase3 }}
-          INPUT_FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
-          INPUT_MIR_SHARDING: ${{ inputs.mir_sharding || '0' }}
-          INPUT_WHOLE_PROGRAM: ${{ inputs.whole_program || '0' }}
         run: |
           set -euo pipefail
-          case "$INPUT_FILE_WORKERS:$INPUT_MIR_SHARDING:$INPUT_WHOLE_PROGRAM" in
-            auto:0:0|1:0:0) ;;
-            *)
-              echo "Hosted RC requires file_workers=auto or 1, mir_sharding=0, and whole_program=0" >&2
-              echo "For phased-only diagnosis, run locally: SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/build-phase3-phase4.shs --compile-mode=shard" >&2
-              exit 2
-              ;;
-          esac
           if [ -n "$INPUT_COMMIT" ]; then
             TARGET_COMMIT=$(git rev-parse --verify "${INPUT_COMMIT}^{commit}")
           elif [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] && git rev-parse --verify "origin/release/1.0.0^{commit}" >/dev/null 2>&1; then
@@ -435,10 +411,7 @@ jobs:
         if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false) && steps.producer.outputs.cold_start != 'true'
         timeout-minutes: 300
         env:
-          # The file worker pool expects the legacy sharding overrides unset.
-          # Validated above to remain '0' (default file -> obj build).
-          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM: ${{ inputs.whole_program || '0' }}
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          # Hosted RC always uses the default file -> obj build mode.
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
           TMPDIR: ${{ runner.temp }}/platform-rc-host-build
@@ -459,9 +432,6 @@ jobs:
             --runtime-path src/compiler_rust/target/aarch64-unknown-linux-gnu/bootstrap \
             --stream-log \
             --verify
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else
@@ -486,7 +456,7 @@ jobs:
           mkdir -p build/platform-rc/hello-smoke "$RUNNER_TEMP/hello-smoke"
           printf 'fn main():\n    print "platform-wide-rc-host-ok"\n' > build/platform-rc/hello-smoke/hello.spl
           build/platform-rc/host-compiler --version
-          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_SCV_FREEZE_FALLBACK=1 \
+          SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_SCV_FREEZE_FALLBACK=1 \
             build/platform-rc/host-compiler native-build \
             --target aarch64-unknown-linux-gnu --backend llvm --runtime-bundle core-c-bootstrap \
             --cache-dir "$RUNNER_TEMP/hello-smoke/cache" \
@@ -706,7 +676,6 @@ jobs:
           HOST_COLD_START: ${{ needs.host-compiler.outputs.cold_start || 'false' }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
           BACKFILL_ARCHIVE_BUILT: ${{ steps.backfill_archive.outcome == 'success' }}
@@ -727,9 +696,6 @@ jobs:
             --threads "$BUILD_THREADS" \
             --stream-log \
             --verify
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else
@@ -978,7 +944,6 @@ jobs:
           # producers already carry the HIR shard-pool fix (26393ba3b19).
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
           TMPDIR: ${{ runner.temp }}/platform-rc-linux-x64-${{ matrix.variant }}
@@ -998,9 +963,6 @@ jobs:
             --runtime-path src/compiler_rust/target/x86_64-unknown-linux-gnu/bootstrap \
             --stream-log \
             --verify
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else
@@ -1220,7 +1182,6 @@ jobs:
           COLD_START: ${{ steps.producer.outputs.cold_start || 'false' }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: 1
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
           TMPDIR: ${{ runner.temp }}/platform-rc-darwin-${{ matrix.platform }}-${{ matrix.variant }}
@@ -1243,9 +1204,6 @@ jobs:
             --threads "$BUILD_THREADS" \
             --stream-log \
             --verify
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else
@@ -1798,7 +1756,6 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           VARIANT: ${{ matrix.variant }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
           TMPDIR: ${{ runner.temp }}/platform-rc-p3-${{ matrix.platform }}-${{ matrix.variant }}
@@ -1825,9 +1782,6 @@ jobs:
             --runtime-path "src/compiler_rust/target/$triple/bootstrap" \
             --stream-log \
             --verify
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else
@@ -2168,6 +2122,5 @@ jobs:
             -f "tools=all" \
             -f "variant=release" \
             -f "build_threads=${{ inputs.build_threads || '2' }}" \
-            -f "file_workers=${{ inputs.file_workers || 'auto' }}" \
             -f "library_units=${{ inputs.library_units || '0' }}" \
             -f "publish=true"
