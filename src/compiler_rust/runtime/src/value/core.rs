@@ -400,6 +400,22 @@ impl RuntimeValue {
         if let Some(ptr) = self.as_heap_float_ptr() {
             return unsafe { (*ptr).value };
         }
+        let mut cur = self;
+        for _ in 0..32 {
+            let Some((uid, inner)) = cur.as_heap_unit() else {
+                break;
+            };
+            if (uid & super::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 {
+                break;
+            }
+            cur = inner;
+            if cur.tag() == tags::TAG_FLOAT {
+                return f64::from_bits(cur.payload() << 3);
+            }
+            if let Some(ptr) = cur.as_heap_float_ptr() {
+                return unsafe { (*ptr).value };
+            }
+        }
         // Defensive: not a float. Preserve the old inline interpretation.
         f64::from_bits(self.payload() << 3)
     }
@@ -424,6 +440,30 @@ impl RuntimeValue {
     pub fn as_heap_u64(self) -> Option<u64> {
         if matches!(self.heap_type(), Some(HeapObjectType::UInt)) {
             Some(unsafe { (*(self.as_heap_ptr() as *const super::heap::HeapUInt)).value })
+        } else {
+            None
+        }
+    }
+
+    pub fn from_unit(unit_type_id: u64, inner_tagged_val: Self) -> Self {
+        let size = std::mem::size_of::<super::heap::HeapUnit>();
+        let Ok(layout) = std::alloc::Layout::from_size_align(size, 8) else {
+            return Self::NIL;
+        };
+        unsafe {
+            let ptr = crate::oom::alloc("boxed unit", layout) as *mut super::heap::HeapUnit;
+            (*ptr).header = HeapHeader::new(HeapObjectType::Unit, size as u32);
+            (*ptr).unit_type_id = unit_type_id;
+            (*ptr).inner_tagged_val = inner_tagged_val;
+            super::collections::track_transient_heap(Self::from_heap_ptr(ptr as *mut HeapHeader))
+        }
+    }
+
+    #[inline]
+    pub fn as_heap_unit(self) -> Option<(u64, Self)> {
+        if matches!(self.heap_type(), Some(HeapObjectType::Unit)) {
+            let ptr = self.as_heap_ptr() as *const super::heap::HeapUnit;
+            Some(unsafe { ((*ptr).unit_type_id, (*ptr).inner_tagged_val) })
         } else {
             None
         }
@@ -622,6 +662,9 @@ impl RuntimeValue {
         if let Some(value) = self.as_heap_u64() {
             return value != 0;
         }
+        if let Some(value) = self.as_heap_i64() {
+            return value != 0;
+        }
         match self.tag() {
             tags::TAG_INT => self.as_int() != 0,
             tags::TAG_FLOAT => self.as_float() != 0.0,
@@ -629,6 +672,12 @@ impl RuntimeValue {
             tags::TAG_HEAP => {
                 if self.heap_type() == Some(HeapObjectType::String) {
                     return super::collections::rt_string_len(self) > 0;
+                }
+                if let Some((uid, inner)) = self.as_heap_unit() {
+                    if (uid & super::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 {
+                        return true;
+                    }
+                    return inner.truthy();
                 }
                 // Heap objects are truthy if they exist
                 !self.as_heap_ptr().is_null()
@@ -720,6 +769,11 @@ impl RuntimeValue {
                     |ptr| unsafe { (*ptr).value },
                 )
                 .map(RuntimeValue::from_int),
+                Some(HeapObjectType::Unit) => {
+                    let (uid, inner) = self.as_heap_unit()?;
+                    let cloned_inner = inner.clone_for_isolated_thread_depth(depth + 1, created)?;
+                    Some(RuntimeValue::from_unit(uid, cloned_inner))
+                }
                 // Class/struct instances: a fresh object with the same class
                 // identity and every field independently cloned. A field that
                 // cannot be cloned (mutable container, cycle past the depth
@@ -833,6 +887,7 @@ impl RuntimeValue {
                 Some(HeapObjectType::Float) => "float",
                 Some(HeapObjectType::UInt) => "int",
                 Some(HeapObjectType::Int) => "int",
+                Some(HeapObjectType::Unit) => "unit",
                 None => "null",
             },
             _ => "unknown",
@@ -892,6 +947,7 @@ impl RuntimeValue {
                 Some(HeapObjectType::Float) => ValueKind::Float,
                 Some(HeapObjectType::UInt) => ValueKind::Int,
                 Some(HeapObjectType::Int) => ValueKind::Int,
+                Some(HeapObjectType::Unit) => ValueKind::Object,
                 None => ValueKind::Nil,
             },
             _ => ValueKind::Nil,

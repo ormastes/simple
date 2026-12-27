@@ -49,6 +49,8 @@ pub enum HeapObjectType {
     /// Deliberately NOT `UInt`: that variant formats via `u64::to_string`, which
     /// would print every wide NEGATIVE i64 as a huge positive number.
     Int = 0x1E,
+    /// [S6] Heap-boxed unit/newtype wrapper at dynamic `Any` boundaries (24B).
+    Unit = 0x1F,
 }
 
 /// Header for all heap-allocated objects
@@ -110,6 +112,19 @@ pub struct HeapUInt {
 pub struct HeapInt {
     pub header: HeapHeader,
     pub value: i64,
+}
+
+/// Bit 62 of `HeapUnit::unit_type_id`: set when the unit wraps a non-scalar
+/// underlying type so dynamic numeric `as` casts reject cleanly.
+pub const UNIT_TYPE_ID_NONSCALAR_BIT: u64 = 1u64 << 62;
+
+/// [S6] 24-byte boxed unit/newtype wrapper for dynamic `Any` boundaries,
+/// mirroring C `RtCoreUnit` (`RT_VALUE_HEAP_UNIT = 0x554E5431U`).
+#[repr(C)]
+pub struct HeapUnit {
+    pub header: HeapHeader,
+    pub unit_type_id: u64,
+    pub inner_tagged_val: crate::value::core::RuntimeValue,
 }
 
 /// GC flag bits stored in HeapHeader::gc_flags
@@ -1198,6 +1213,7 @@ impl From<HeapObjectType> for ValueKind {
             // Heap-boxed float presents as a plain float to the value system.
             HeapObjectType::Float => ValueKind::Float,
             HeapObjectType::UInt | HeapObjectType::Int => ValueKind::Int,
+            HeapObjectType::Unit => ValueKind::Object,
         }
     }
 }

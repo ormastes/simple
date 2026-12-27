@@ -802,6 +802,12 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // =========================================================================
     RuntimeFuncSpec::new("rt_value_int", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_value_u64", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_value_u64_compact", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_value_is_u64", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_value_unit", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_value_is_unit", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_unit_type_id", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_unit_inner", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_value_float", &[F64], &[I64]),
     RuntimeFuncSpec::new("rt_value_bool", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_value_nil", &[], &[I64]),

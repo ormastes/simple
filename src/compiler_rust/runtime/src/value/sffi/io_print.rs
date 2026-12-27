@@ -1051,6 +1051,17 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
         HeapObjectType::Int => v
             .as_heap_i64()
             .map_or_else(|| format!("<heap@{ptr:p}>"), |value| value.to_string()),
+        HeapObjectType::Unit => {
+            let mut cur = v;
+            for _ in 0..32 {
+                if let Some((_, inner)) = cur.as_heap_unit() {
+                    cur = inner;
+                } else {
+                    return value_to_display_string(cur);
+                }
+            }
+            "<unit>".to_string()
+        }
         _ => format!("<heap@{ptr:p}>"),
     }
 }
