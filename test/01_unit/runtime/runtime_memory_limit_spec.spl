@@ -1,0 +1,57 @@
+# @platform: linux
+# @req REQ-SSPEC-RUNTIME
+# @cover src/runtime/platform/runtime_memory_limit.h
+# @cover src/runtime/runtime_native.c
+# Tracks: simple_memory_limit_mb_only_logged_by_self_hosted_2026-12-24
+# @tag:unix
+
+use std.spec.*
+use std.io_runtime.{process_run, getpid, file_delete}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+describe "SIMPLE_MEMORY_LIMIT_MB enforcement in runtime_native.c":
+    it "enforces startup, rt_alloc burst, raw malloc watchdog, and legacy fallback limits":
+        val bin = "{get_temp_dir()}/rt_memory_limit_selfcheck_{getpid()}"
+        val (_b_out, b_err, b_rc) = process_run("/bin/sh", [
+            "-c",
+            "clang -O0 -std=gnu11 -w -ffunction-sections -fdata-sections -Isrc/runtime -Isrc/runtime/platform src/runtime/test/rt_memory_limit_selfcheck.c src/runtime/runtime_native.c -Wl,--gc-sections -lpthread -ldl -lm -o " + bin
+        ])
+        expect(b_err.contains("error:")).to_equal(false)
+        expect(b_rc).to_equal(0)
+
+        # 1. Unset -> disabled, exits 0
+        val (_o1, e1, rc1) = process_run("/bin/sh", ["-c", "unset SIMPLE_MEMORY_LIMIT_MB SIMPLE_TEST_MEMORY_LIMIT_MB; " + bin + " noop"])
+        expect(rc1).to_equal(0)
+        expect(e1.contains("aborted")).to_equal(false)
+
+        # 2. Zero -> disabled, exits 0
+        val (_o2, e2, rc2) = process_run("/bin/sh", ["-c", "SIMPLE_MEMORY_LIMIT_MB=0 " + bin + " noop"])
+        expect(rc2).to_equal(0)
+        expect(e2.contains("aborted")).to_equal(false)
+
+        # 3. Generous limit -> exits 0
+        val (_o3, e3, rc3) = process_run("/bin/sh", ["-c", "SIMPLE_MEMORY_LIMIT_MB=4096 " + bin + " noop"])
+        expect(rc3).to_equal(0)
+        expect(e3.contains("aborted")).to_equal(false)
+
+        # 4. Tiny limit exceeded at startup -> exits 137 with diagnostic
+        val (_o4, e4, rc4) = process_run("/bin/sh", ["-c", "SIMPLE_MEMORY_LIMIT_MB=1 " + bin + " noop"])
+        expect(rc4).to_equal(137)
+        expect(e4.contains("exceeds SIMPLE_MEMORY_LIMIT_MB=1MB")).to_equal(true)
+
+        # 5. rt_alloc burst exceeding 24 MiB -> exits 137
+        val (_o5, e5, rc5) = process_run("/bin/sh", ["-c", "SIMPLE_MEMORY_LIMIT_MB=24 " + bin + " rt_alloc_burst"])
+        expect(rc5).to_equal(137)
+        expect(e5.contains("exceeds SIMPLE_MEMORY_LIMIT_MB=24MB")).to_equal(true)
+
+        # 6. Raw malloc growth caught by background RSS watchdog -> exits 137
+        val (_o6, e6, rc6) = process_run("/bin/sh", ["-c", "SIMPLE_MEMORY_LIMIT_MB=24 " + bin + " malloc_watchdog"])
+        expect(rc6).to_equal(137)
+        expect(e6.contains("exceeds SIMPLE_MEMORY_LIMIT_MB=24MB")).to_equal(true)
+
+        # 7. Legacy SIMPLE_TEST_MEMORY_LIMIT_MB fallback when SIMPLE_MEMORY_LIMIT_MB is unset -> exits 137
+        val (_o7, e7, rc7) = process_run("/bin/sh", ["-c", "unset SIMPLE_MEMORY_LIMIT_MB; SIMPLE_TEST_MEMORY_LIMIT_MB=1 " + bin + " noop"])
+        expect(rc7).to_equal(137)
+        expect(e7.contains("exceeds SIMPLE_MEMORY_LIMIT_MB=1MB")).to_equal(true)
+
+        val _ = file_delete(bin)

@@ -585,6 +585,29 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             unit_scope_record_use(decl_get_name(use_idx), decl_get_imports(use_idx))
         usi = usi + 1
 
+    # Pre-scan mixin declarations so `class/struct ... with Mixin` and body
+    # `use Mixin` resolve regardless of declaration order in the file.
+    var mixin_decls: Dict<text, i64> = {}
+    var mi_scan = 0
+    while mi_scan < decl_count:
+        val m_idx = module_decl_at(mi_scan)
+        if flat_decl_tag_text(m_idx) == "3" and decl_get_is_mixin(m_idx) != 0:
+            val m_name = decl_get_name(m_idx)
+            val m_flat_span = decl_get_span(m_idx)
+            val m_line = if span_is_valid(m_flat_span): span_line(m_flat_span) else: span.line
+            val m_col = if span_is_valid(m_flat_span): span_col(m_flat_span) else: span.col
+            val m_dup_key = "mixin:" + m_name
+            if dup_first_lines.contains(m_dup_key):
+                parser_error_at(m_line, m_col, "duplicate mixin `" + m_name + "`: defined at line " + dup_first_lines[m_dup_key].to_text() + " and again at line " + m_line.to_text())
+            else:
+                dup_first_lines[m_dup_key] = m_line
+                mixin_decls[m_name] = m_idx
+        mi_scan = mi_scan + 1
+    var pending_mixin_methods: Dict<text, Dict<text, ParserFunction>> = {}
+    var pending_mixin_type_params: Dict<text, [ParserTypeParam]> = {}
+    var pending_mixin_owners: [text] = []
+    var merged_mixin_owners: Dict<text, bool> = {}
+
     var di = 0
     while di < decl_count:
         val idx = module_decl_at(di)
@@ -686,6 +709,9 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                     doc_comment: "",
                     span: span
                 )
+                di = di + 1
+                continue
+            if decl_get_is_mixin(idx) != 0:
                 di = di + 1
                 continue
             val f_names = decl_get_fields(idx)
@@ -798,6 +824,21 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                     val s_start = span_start(s_flat_span)
                     val s_end = span_end(s_flat_span)
                     s_span = flat_bridge_apply_span_origin(Span(start: s_start, end: s_end, line: span_line(s_flat_span), col: span_col(s_flat_span), file: path, length: s_end - s_start))
+                val applied_mixin_refs = decl_get_mixins(idx)
+                if applied_mixin_refs.len() > 0:
+                    var expanded_fields: [ParserField] = fields
+                    var expanded_methods: Dict<text, ParserFunction> = {}
+                    var visited_mixins: Dict<text, bool> = {}
+                    val expanded = collect_mixin_members_v1(
+                        applied_mixin_refs, mixin_decls, s_name, s_type_params, s_span,
+                        expanded_fields, expanded_methods, visited_mixins
+                    )
+                    fields = expanded.0
+                    expanded_methods = expanded.1
+                    if expanded_methods.len() > 0:
+                        pending_mixin_methods[s_name] = expanded_methods
+                        pending_mixin_type_params[s_name] = s_type_params
+                        pending_mixin_owners.push(s_name)
                 if decl_get_is_value_type(idx) == 0:
                     # `class` decl (parse_struct_decl(is_class: true) ->
                     # decl_set_is_value_type(struct_d, 0)) -- route into the
@@ -1025,7 +1066,13 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             val impl_has_trait = impl_trait_name != ""
             # `class X with Trait:` candidate (decl_set_impl_with_trait).
             val impl_with_trait_name = decl_get_impl_with_trait(idx)
-            val impl_with_candidate = impl_with_trait_name != ""
+            val impl_with_candidate = impl_with_trait_name != "" and not mixin_decls.contains(impl_with_trait_name)
+            if not impl_has_trait and pending_mixin_methods.contains(target_name) and not merged_mixin_owners.contains(target_name):
+                val mixin_map = pending_mixin_methods[target_name]
+                for mx_m_name in mixin_map.keys():
+                    if not methods.contains(mx_m_name):
+                        methods[mx_m_name] = mixin_map[mx_m_name]
+                merged_mixin_owners[target_name] = true
             val impl_target_tag = decl_get_ret_type(idx)
             val impl_target_type = if impl_target_tag >= 0:
                 convert_flat_type(impl_target_tag)
@@ -1691,6 +1738,26 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             module: "app.io.env_access_host",
             items: [], is_lazy: false, span: make_span()
         ))
+    # Synthesize inherent impl blocks for classes/structs that received methods
+    # exclusively from mixins (no direct methods in their own bodies).
+    for mx_owner in pending_mixin_owners:
+        if not merged_mixin_owners.contains(mx_owner):
+            val mx_span = make_span()
+            val mx_tparams = if pending_mixin_type_params.contains(mx_owner):
+                pending_mixin_type_params[mx_owner]
+            else:
+                []
+            impls.push(Impl(
+                type_: Type(kind: TypeKind.Named(mx_owner, []), span: mx_span),
+                has_trait_: false,
+                trait_: Type(kind: TypeKind.Infer, span: mx_span),
+                with_trait_candidate: false,
+                type_params: mx_tparams,
+                where_clause: [],
+                methods: pending_mixin_methods[mx_owner],
+                assoc_types: [],
+                span: mx_span
+            ))
     # `class X with T:` plus an explicit `impl T for X:` -- the explicit block
     # is the implementation, so the candidate stays an inherent impl (the
     # seed's #3981 rule); otherwise two trait impls of (T, X) would each
@@ -2587,3 +2654,203 @@ fn bridge_node_tree_attributes(spellings: [text], span: Span) -> [Attribute]:
         elif val async_attr = bridge_scalar_or_call_attr(spelling, "support_async_immutable", span):
             out.push(async_attr)
     out
+
+fn substitute_mixin_type_list_v1(types: [Type], subst: Dict<text, Type>) -> [Type]:
+    var out: [Type] = []
+    for t in types:
+        out.push(substitute_mixin_type_v1(t, subst))
+    out
+
+fn substitute_mixin_type_v1(ty: Type, subst: Dict<text, Type>) -> Type:
+    if subst.len() == 0:
+        return ty
+    match ty.kind:
+        case TypeKind.Named(name, args):
+            if args.len() == 0 and subst.contains(name):
+                return subst[name]
+            if args.len() == 0:
+                return ty
+            Type(kind: TypeKind.Named(name, substitute_mixin_type_list_v1(args, subst)), span: ty.span)
+        case TypeKind.Tuple(elems):
+            Type(kind: TypeKind.Tuple(substitute_mixin_type_list_v1(elems, subst)), span: ty.span)
+        case TypeKind.Array(elem, size_opt):
+            Type(kind: TypeKind.Array(substitute_mixin_type_v1(elem, subst), size_opt), span: ty.span)
+        case TypeKind.Function(params, ret):
+            Type(kind: TypeKind.Function(substitute_mixin_type_list_v1(params, subst), substitute_mixin_type_v1(ret, subst)), span: ty.span)
+        case TypeKind.Optional(inner):
+            Type(kind: TypeKind.Optional(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Reference(inner, is_mut):
+            Type(kind: TypeKind.Reference(substitute_mixin_type_v1(inner, subst), is_mut), span: ty.span)
+        case TypeKind.Pointer(inner, is_mut):
+            Type(kind: TypeKind.Pointer(substitute_mixin_type_v1(inner, subst), is_mut), span: ty.span)
+        case TypeKind.Atomic(inner):
+            Type(kind: TypeKind.Atomic(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Isolated(inner):
+            Type(kind: TypeKind.Isolated(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Weak(inner):
+            Type(kind: TypeKind.Weak(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Unique(inner):
+            Type(kind: TypeKind.Unique(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Shared(inner):
+            Type(kind: TypeKind.Shared(substitute_mixin_type_v1(inner, subst)), span: ty.span)
+        case TypeKind.Union(members):
+            Type(kind: TypeKind.Union(substitute_mixin_type_list_v1(members, subst)), span: ty.span)
+        case TypeKind.Projection(base, member):
+            Type(kind: TypeKind.Projection(substitute_mixin_type_v1(base, subst), member), span: ty.span)
+        case _:
+            ty
+
+fn adapt_mixin_method_for_target_v1(
+    method_fn: ParserFunction,
+    target_name: text,
+    target_type_params: [ParserTypeParam],
+    subst: Dict<text, Type>
+) -> ParserFunction:
+    var target_type_args: [Type] = []
+    for tp in target_type_params:
+        target_type_args.push(Type(kind: TypeKind.Named(tp.name, []), span: method_fn.span))
+    var new_params: [Param] = []
+    var pi = 0
+    while pi < method_fn.params.len():
+        val p = method_fn.params[pi]
+        var p_type = p.type_
+        var p_has_type = p.has_type_
+        if pi == 0 and not method_fn.is_static and (p.name == "self" or p.name == "me"):
+            p_type = Type(kind: TypeKind.Named(target_name, target_type_args), span: p.span)
+            p_has_type = true
+        elif p_has_type and subst.len() > 0:
+            p_type = substitute_mixin_type_v1(p_type, subst)
+        new_params.push(Param(
+            name: p.name,
+            has_type_: p_has_type,
+            type_: p_type,
+            has_default: p.has_default,
+            default: p.default,
+            span: p.span,
+            is_mutable: p.is_mutable
+        ))
+        pi = pi + 1
+    val new_ret = if method_fn.has_return_type and subst.len() > 0:
+        substitute_mixin_type_v1(method_fn.return_type, subst)
+    else:
+        method_fn.return_type
+    parser_function_new(
+        method_fn.name,
+        method_fn.type_params,
+        new_params,
+        method_fn.has_return_type,
+        new_ret,
+        method_fn.body,
+        method_fn.visibility,
+        method_fn.is_async,
+        method_fn.is_static,
+        method_fn.is_public,
+        method_fn.is_method,
+        method_fn.is_mutable,
+        method_fn.is_const,
+        method_fn.is_kernel,
+        method_fn.is_extern,
+        method_fn.attributes,
+        method_fn.has_doc_comment,
+        method_fn.doc_comment,
+        method_fn.contract,
+        method_fn.span
+    )
+
+fn parse_mixin_ref_v1(raw_ref: text) -> (text, text, [i64]):
+    var origin = "with"
+    var rest = raw_ref
+    if raw_ref.starts_with("use:"):
+        origin = "use"
+        rest = raw_ref.substring(4, raw_ref.byte_len())
+    elif raw_ref.starts_with("with:"):
+        origin = "with"
+        rest = raw_ref.substring(5, raw_ref.byte_len())
+    val hash_pos = rest.find("#")
+    if hash_pos < 0:
+        return (origin, rest, [])
+    val m_name = rest.substring(0, hash_pos)
+    val tags_raw = rest.substring(hash_pos + 1, rest.byte_len())
+    val arg_tags = if tags_raw == "": [] else: ast_i64_list_split(tags_raw)
+    (origin, m_name, arg_tags)
+
+fn field_list_has_name_v1(fields: [ParserField], name: text) -> bool:
+    for f in fields:
+        if f.name == name:
+            return true
+    false
+
+fn collect_mixin_members_v1(
+    refs: [text],
+    mixin_decls: Dict<text, i64>,
+    target_name: text,
+    target_type_params: [ParserTypeParam],
+    target_span: Span,
+    fields_in: [ParserField],
+    methods_in: Dict<text, ParserFunction>,
+    visited_in: Dict<text, bool>
+) -> ([ParserField], Dict<text, ParserFunction>):
+    var fields = fields_in
+    var methods = methods_in
+    var visited = visited_in
+    for raw_ref in refs:
+        val parsed = parse_mixin_ref_v1(raw_ref)
+        val origin = parsed.0
+        val m_name = parsed.1
+        val arg_tags = parsed.2
+        if not mixin_decls.contains(m_name):
+            if origin == "use":
+                parser_error_at(target_span.line, target_span.col, "unknown mixin `" + m_name + "` used by `" + target_name + "`")
+            continue
+        if visited.contains(m_name):
+            continue
+        visited[m_name] = true
+        val m_idx = mixin_decls[m_name]
+        # Build generic parameter substitution map: mixin Box<T> + use Box<i64> -> {T: i64}
+        var subst: Dict<text, Type> = {}
+        val m_type_params = decl_get_type_params(m_idx)
+        var tpi = 0
+        while tpi < m_type_params.len() and tpi < arg_tags.len():
+            subst[m_type_params[tpi]] = convert_flat_type(arg_tags[tpi])
+            tpi = tpi + 1
+        # Expand any nested/transitive mixins first
+        val nested_refs = decl_get_mixins(m_idx)
+        if nested_refs.len() > 0:
+            val nested = collect_mixin_members_v1(
+                nested_refs, mixin_decls, target_name, target_type_params, target_span,
+                fields, methods, visited
+            )
+            fields = nested.0
+            methods = nested.1
+        # Append non-conflicting mixin fields
+        val mf_names = decl_get_fields(m_idx)
+        val mf_types = decl_get_field_types(m_idx)
+        val mf_bits = decl_get_field_bits(m_idx)
+        val mf_defaults = decl_get_field_defaults(m_idx)
+        val mf_vis = decl_get_field_visibility(m_idx)
+        val mf_sizes = decl_get_field_array_sizes(m_idx)
+        var fi = 0
+        while fi < mf_names.len():
+            val fname = mf_names[fi]
+            if not field_list_has_name_v1(fields, fname):
+                val fd_id = if fi < mf_defaults.len(): mf_defaults[fi] else: -1
+                val fb = if fi < mf_bits.len(): mf_bits[fi] else: -1
+                val ftype_node = if fi < mf_types.len(): mf_types[fi] else: -1
+                val fsize = if fi < mf_sizes.len(): mf_sizes[fi] else: -1
+                var mf = flat_parser_field_from_nodes(
+                    fname, fi < mf_types.len(), ftype_node, fd_id, fb, field_vis_text_at(mf_vis, fi), fsize
+                )
+                if subst.len() > 0:
+                    mf.type_ = substitute_mixin_type_v1(mf.type_, subst)
+                fields.push(mf)
+            fi = fi + 1
+        # Collect non-abstract mixin methods adapted to target_name
+        for m_method_id in decl_get_body(m_idx):
+            val raw_method = convert_decl_method_fn(m_method_id, m_name)
+            if raw_method.body.stmts.len() == 0:
+                continue
+            if not methods.contains(raw_method.name):
+                methods[raw_method.name] = adapt_mixin_method_for_target_v1(
+                    raw_method, target_name, target_type_params, subst
+                )
+    (fields, methods)

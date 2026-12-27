@@ -226,6 +226,7 @@ static int rt_msvc_clock_gettime(int clock_id, struct timespec* ts) {
 #include <linux/openat2.h>
 #endif
 #endif
+#include "platform/runtime_memory_limit.h"
 
 /* Isolate subsystem static storage, read-only tables, and cold helpers into
  * dedicated ELF sections so LLVM/Clang's GlobalMerge pass does not co-locate
@@ -11192,6 +11193,7 @@ static void* rt_core_alloc_registered(int64_t size, uint64_t ptrmap) {
     }
     void* ptr = rt_oom_calloc("allocation", 1, (size_t)size);
     if (!rt_core_raw_register_alloc(ptr, stored)) rt_oom_panic("allocation registry", (uint64_t)size);
+    spl_mem_limit_on_alloc((size_t)size);
     return ptr;
 }
 
@@ -28402,6 +28404,7 @@ int32_t rt_cuda_sm_version(int32_t device) {
 
 SPL_TEXT_SECTION("spl_runtime_init")
 void __simple_runtime_init(void) {
+    spl_mem_limit_init();
 }
 
 /* ----------------------------------------------------------------
@@ -28614,6 +28617,7 @@ int __simple_startup_before_main(int argc, char **argv) {
 
 SPL_TEXT_SECTION("spl_runtime_shutdown")
 void __simple_runtime_shutdown(void) {
+    spl_mem_limit_shutdown();
     fflush(stdout);
     fflush(stderr);
     /* A compiled spec has no harness that turns a failed example into an exit
