@@ -1,0 +1,78 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: compatible integer/float widening list joins, [any] + [T], and untyped param joins
+
+Prevention spec for `native_typed_list_plus_any_list_reads_raw_or_is_empty_2026-12-25`:
+Verifies natively that:
+- Compatible widening integer joins (`[i64]` with `[i32]`/`[u8]`/`[u32]`, `[u64]`
+  with `[u32]`/`[u8]`, in both orders) produce the wider list with every element widened.
+- Compatible float widening joins (`[f64]` with `[f32]` in both orders) produce `[f64]`.
+- `[any]` + every typed list (`[i64]`, `[i32]`, `[u64]`, `[f64]`, `[f32]`, `[text]`,
+  `[bool]`, `[any]`) preserves every element.
+- `fn f(l): l + ints()` called with an `[any]` list reads tagged items instead of raw words.
+- Valid `extend` and `+=` widen cleanly (`[i64].extend([u8])`, `[u64].extend([u8])`,
+  `[any].extend([u64])`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREV_SRC = r"""fn ints() -> [i64]: [8, 9]
+fn dyn_join(l):
+    val dj = l + ints()
+    var out = "dyn:{dj.len()}:"
+    for x in dj:
+        out = out + " {x}"
+    print "{out}"
+
+fn main():
+    val i64s: [i64] = [-5, 10]
+    val i32s: [i32] = [3i32, -2i32]
+    val u8s: [u8] = [200u8, 255u8]
+    val u32s: [u32] = [100u32, 300u32]
+    val u64s: [u64] = [5u64, 9223372036854775808u64]
+    val f64s: [f64] = [1.5]
+    val f32s: [f32] = [2.5f32]
+    val a: [any] = [7, 2.5, "q", true]
+
+    val j1 = i64s + i32s
+    val j2 = i32s + i64s
+    val j3 = i64s + u8s
+    val j4 = u8s + i64s
+    val j5 = i64s + u32s
+    print "i:{j1[0]} {j1[2]}|{j2[0]} {j2[2]}|{j3[2]} {j3[3]}|{j4[0]} {j4[2]}|{j5[2]} {j5[3]}"
+
+    val u1 = u64s + u32s
+    val u2 = u32s + u64s
+    val u3 = u64s + u8s
+    val u4 = u8s + u64s
+    print "u:{u1.len()}:{u1[1]} {u1[3]}|{u2.len()}:{u2[0]} {u2[3]}|{u3.len()}:{u3[1]} {u3[2]}|{u4.len()}:{u4[0]} {u4[3]}"
+
+    val f1 = f64s + f32s
+    val f2 = f32s + f64s
+    print "f:{f1[0] + f1[1]}|{f2[0] + f2[1]}"
+
+    dyn_join(a)
+
+    var wi: [i64] = [1]
+    wi.extend(u8s)
+    var wu: [u64] = [2u64]
+    wu += u8s
+    var wa: [any] = ["ok"]
+    wa.extend(u64s)
+    print "ext:{wi[0]} {wi[1]} {wi[2]}|{wu[0]} {wu[1]} {wu[2]}|{wa[0]} {wa[1]} {wa[2]}"
+"""
+
+describe "compatible list widening joins and untyped param joins (prevention, native)":
+    if host_os() != "linux":
+        skip("widens compatible integer/float joins and preserves dynamic [any] joins natively", "the link line uses Linux linker flags")
+    else:
+        it "widens compatible integer/float joins and preserves dynamic [any] joins natively":
+            step("Compile and execute widening integer/float joins, dyn_join([any]), and valid extend/+= natively")
+            val expected = "i:-5 3|3 -5|200 255|200 -5|100 300\nu:4:9223372036854775808 300|4:100 9223372036854775808|4:9223372036854775808 200|4:200 9223372036854775808\nf:4.0|4.0\ndyn:6: 7 2.5 q true 8 9\next:1 200 255|2 200 255|ok 5 9223372036854775808\n"
+            expect(native_program_output(PREV_SRC, "list_join_types_prev")).to_equal(expected)

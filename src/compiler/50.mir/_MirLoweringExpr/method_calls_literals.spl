@@ -3444,6 +3444,188 @@ impl MirLowering:
         self.builder = builder
         copied
 
+    me lower_packed_array_join_v1(alloc_fn_name: text, left: LocalId, right: LocalId, result_type: MirType) -> LocalId?:
+        """Allocate a fresh packed array (`rt_array_new_with_cap_u64` or
+        `rt_array_new_with_cap_f64`) and append both operands via
+        `rt_array_extend_i64` so compatible widening joins (e.g. `[u8] + [u64]`,
+        `[u32] + [u64]`, `[f32] + [f64]`) produce the wider packed layout."""
+        val alloc_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(alloc_fn_name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: result_type, is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val append_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_extend_i64"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [result_type, result_type, MirType.i64()],
+                return_type: MirType(kind: MirTypeKind.I8),
+                is_variadic: false
+            )))
+        ), call_origin: MirCallOrigin.Runtime)
+        var builder = self.builder
+        val zero_cap = builder.emit_const_int(0)
+        val fresh = builder.emit_call(alloc_op, [mir_operand_copy(zero_cap)], result_type)
+        if val joined = fresh:
+            val all_elements = builder.emit_const_int(-1)
+            builder.emit_call(append_op, [mir_operand_copy(joined), mir_operand_copy(left), mir_operand_copy(all_elements)], MirType(kind: MirTypeKind.I8))
+            builder.emit_call(append_op, [mir_operand_copy(joined), mir_operand_copy(right), mir_operand_copy(all_elements)], MirType(kind: MirTypeKind.I8))
+        self.builder = builder
+        fresh
+
+    fn int_elem_holds_all_values_v1(wide: HirType, narrow: HirType) -> bool:
+        """2026-12-25 list-join widening rule: one integer or float element type
+        holds every value of the other (i8/i16/i32 -> i64; u8/u16/u32 -> u64 or
+        wider signed; f32 -> f64). Signed never widens into unsigned."""
+        match (wide.kind, narrow.kind):
+            case (HirTypeKind.Int(wb, ws), HirTypeKind.Int(nb, ns)):
+                if ws and ns: return wb >= nb
+                if not ws and not ns: return wb >= nb
+                if ws and not ns: return wb > nb
+                false
+            case (HirTypeKind.Float(wb), HirTypeKind.Float(nb)):
+                wb >= nb
+            case _: false
+
+    fn list_elem_is_concrete_scalar_or_text_v1(elem: HirType) -> bool:
+        match elem.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str: true
+            case _: false
+
+    me effective_list_join_element_v1(expr: HirExpr, local: LocalId) -> HirType?:
+        """Element HIR type for list-join compatibility checks. Declared `list` /
+        `[any]` variables always report `Any` even before their first mixed
+        push; empty literals report `None`."""
+        if self.array_concat_is_empty_literal_v1(expr) or self.empty_array_lit_locals.contains(local.id):
+            return None
+        if self.place_is_list_v1(expr) or self.local_is_untyped_list_v1(local.id):
+            return Some(HirType(kind: HirTypeKind.Any, span: expr.span))
+        if val auth = self.array_concat_element_authority_v1(expr, local):
+            return Some(auth)
+        if val noted = self.noted_runtime_elem_type(local):
+            match noted.kind:
+                case MirTypeKind.I8: return Some(HirType(kind: HirTypeKind.Int(8, true), span: expr.span))
+                case MirTypeKind.I16: return Some(HirType(kind: HirTypeKind.Int(16, true), span: expr.span))
+                case MirTypeKind.I32: return Some(HirType(kind: HirTypeKind.Int(32, true), span: expr.span))
+                case MirTypeKind.I64:
+                    if not self.local_hir_type_is_any(local):
+                        return Some(HirType(kind: HirTypeKind.Int(64, true), span: expr.span))
+                case MirTypeKind.U8: return Some(HirType(kind: HirTypeKind.Int(8, false), span: expr.span))
+                case MirTypeKind.U16: return Some(HirType(kind: HirTypeKind.Int(16, false), span: expr.span))
+                case MirTypeKind.U32: return Some(HirType(kind: HirTypeKind.Int(32, false), span: expr.span))
+                case MirTypeKind.U64: return Some(HirType(kind: HirTypeKind.Int(64, false), span: expr.span))
+                case MirTypeKind.F32: return Some(HirType(kind: HirTypeKind.Float(32), span: expr.span))
+                case MirTypeKind.F64: return Some(HirType(kind: HirTypeKind.Float(64), span: expr.span))
+                case MirTypeKind.Bool: return Some(HirType(kind: HirTypeKind.Bool, span: expr.span))
+                case MirTypeKind.Char: return Some(HirType(kind: HirTypeKind.Char, span: expr.span))
+                case MirTypeKind.Opaque(op_name):
+                    if op_name == "str":
+                        return Some(HirType(kind: HirTypeKind.Str, span: expr.span))
+                case _: ()
+        None
+
+    me list_join_wider_element_v1(left_elem: HirType, right_elem: HirType) -> HirType?:
+        """Result element type for `[left_elem] + [right_elem]` (or `concat`),
+        or `None` when the pair is forbidden by the 2026-12-25 list-join rules."""
+        if left_elem.kind == HirTypeKind.Any:
+            return Some(left_elem)
+        if right_elem.kind == HirTypeKind.Any:
+            return None
+        if enum_payload_types_alias_equal(left_elem, right_elem, self.symbols):
+            return Some(left_elem)
+        if self.int_elem_holds_all_values_v1(left_elem, right_elem):
+            return Some(left_elem)
+        if self.int_elem_holds_all_values_v1(right_elem, left_elem):
+            return Some(right_elem)
+        None
+
+    me list_extend_element_compatible_v1(dst_elem: HirType, src_elem: HirType) -> bool:
+        """True when `[dst_elem].extend([src_elem])` / `+=` is allowed."""
+        if dst_elem.kind == HirTypeKind.Any:
+            return true
+        if src_elem.kind == HirTypeKind.Any:
+            return false
+        if enum_payload_types_alias_equal(dst_elem, src_elem, self.symbols):
+            return true
+        self.int_elem_holds_all_values_v1(dst_elem, src_elem)
+
+    me check_list_extend_types_v1(dst_expr: HirExpr, dst_local: LocalId, src_expr: HirExpr, src_local: LocalId, span: Span) -> bool:
+        """Validate `dst.extend(src)` and `dst += src` element types; emits a
+        fatal compile error and returns false for `[typed].extend([any])`
+        (`E-LIST-TO-TYPED-LIST`) or incompatible primitive/typed list pairs."""
+        val dst_opt = self.effective_list_join_element_v1(dst_expr, dst_local)
+        val src_opt = self.effective_list_join_element_v1(src_expr, src_local)
+        if val dst_elem = dst_opt:
+            if val src_elem = src_opt:
+                if dst_elem.kind == HirTypeKind.Any:
+                    if val decl_local = self.declared_list_target_v1(dst_expr):
+                        var matches_current = false
+                        if src_elem.kind != HirTypeKind.Any:
+                            if val cur_hir = self.find_local_hir_type(decl_local.id):
+                                match cur_hir.kind:
+                                    case HirTypeKind.Array(cur_elem, _):
+                                        matches_current = cur_elem.kind != HirTypeKind.Any and enum_payload_types_alias_equal(cur_elem, src_elem, self.symbols)
+                                    case _: ()
+                        if not matches_current:
+                            self.read_as_list_of_any_v1(decl_local)
+                    return true
+                match dst_elem.kind:
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.TypeParam(_, _): return true
+                    case _: ()
+                match src_elem.kind:
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.TypeParam(_, _) | HirTypeKind.Nil: return true
+                    case HirTypeKind.Any:
+                        self.error_fatal("E-LIST-TO-TYPED-LIST: cannot extend a typed list with a `list`/`[any]` without an explicit conversion", Some(span))
+                        return false
+                    case _: ()
+                if not self.list_extend_element_compatible_v1(dst_elem, src_elem):
+                    if self.list_elem_is_concrete_scalar_or_text_v1(dst_elem) or self.list_elem_is_concrete_scalar_or_text_v1(src_elem):
+                        self.error_fatal("array extend element type mismatch", Some(span))
+                        return false
+        true
+
+    me lower_checked_binary_array_concat_v1(left_expr: HirExpr, left_local: LocalId, right_expr: HirExpr, right_local: LocalId, span: Span) -> LocalId:
+        """Validate `[A] + [B]` per the 2026-12-25 list-join rules before
+        emitting the concatenation:
+        - `[any] + [T]` -> `[any]` (including packed `[u64]`),
+        - `[T] + [any]` -> `E-LIST-TO-TYPED-LIST` compile error (emitting
+          `W-ANY-TO-FLOAT` first when `[T]` is `[f64]`/`[f32]`),
+        - compatible integer/float widening -> wider element type,
+        - incompatible typed pairs (e.g. `[u64] + [i64]`, `[f64] + [i64]`,
+          `[bool] + [i64]`, `[text] + [i64]`) -> compile error,
+        - untyped parameter `fn f(l): l + ints()` -> dynamic `[any]` result."""
+        val left_elem_opt = self.effective_list_join_element_v1(left_expr, left_local)
+        val right_elem_opt = self.effective_list_join_element_v1(right_expr, right_local)
+        if left_elem_opt == None and self.local_hir_type_is_any(left_local) and not self.array_concat_is_empty_literal_v1(left_expr) and not self.empty_array_lit_locals.contains(left_local.id):
+            val any_elem = HirType(kind: HirTypeKind.Any, span: span)
+            return self.lower_unresolved_array_concat_v1(left_local, right_local, Some(left_local), Some(any_elem))
+        if val left_elem = left_elem_opt:
+            if val right_elem = right_elem_opt:
+                if left_elem.kind == HirTypeKind.Any:
+                    return self.lower_unresolved_array_concat_v1(left_local, right_local, Some(left_local), Some(left_elem))
+                var skip_check = false
+                match left_elem.kind:
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.TypeParam(_, _): skip_check = true
+                    case _: ()
+                match right_elem.kind:
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.TypeParam(_, _) | HirTypeKind.Nil: skip_check = true
+                    case _: ()
+                if not skip_check:
+                    if right_elem.kind == HirTypeKind.Any:
+                        val left_float_name = self.array_local_float_name_v1(left_local, Some(left_elem))
+                        if left_float_name != "":
+                            self.warn_any_to_float_v1(left_float_name, Some(span))
+                        self.error_fatal("E-LIST-TO-TYPED-LIST: cannot join a `list`/`[any]` into a typed list without an explicit conversion", Some(span))
+                        return left_local
+                    if val wider = self.list_join_wider_element_v1(left_elem, right_elem):
+                        val auth_local = if enum_payload_types_alias_equal(wider, right_elem, self.symbols) and not enum_payload_types_alias_equal(wider, left_elem, self.symbols):
+                            right_local
+                        else:
+                            left_local
+                        return self.lower_unresolved_array_concat_v1(left_local, right_local, Some(auth_local), Some(wider))
+                    if self.list_elem_is_concrete_scalar_or_text_v1(left_elem) or self.list_elem_is_concrete_scalar_or_text_v1(right_elem):
+                        self.error_fatal("array concat element type mismatch", Some(span))
+                        return left_local
+        self.lower_unresolved_array_concat_v1(left_local, right_local, None)
+
     fn local_list_holds_any_v1(list: LocalId) -> bool:
         """Whether the source type of `list` is `[any]`, whose items are tagged words."""
         if val raw_type = self.find_local_hir_type(list.id):
@@ -3575,11 +3757,25 @@ impl MirLowering:
             )))
         ), call_origin: MirCallOrigin.Runtime)
         var array_cat_res: LocalId? = None
-        if self.array_receiver_is_u64_v1(concat_right) and (right_decides or self.array_receiver_is_u64_v1(concat_left)):
+        var resolved_is_u64 = false
+        var resolved_is_f64 = false
+        var resolved_is_any = false
+        if val res_elem_hir = resolved_element:
+            match res_elem_hir.kind:
+                case HirTypeKind.Int(64, false): resolved_is_u64 = true
+                case HirTypeKind.Float(64): resolved_is_f64 = true
+                case HirTypeKind.Any: resolved_is_any = true
+                case _: ()
+        if not resolved_is_any and (resolved_is_u64 or (self.array_receiver_is_u64_v1(concat_right) and (right_decides or self.array_receiver_is_u64_v1(concat_left)))):
             # A `[u64]` is packed or, from a branch, a dict or an outer list,
-            # tagged. rt_array_concat gives an empty list for one of each; the
-            # copy keeps the form of the left list and the append converts.
-            array_cat_res = self.lower_u64_array_join_v1(concat_left, concat_right, array_result_type)
+            # tagged. Widening `[u8/u16/u32] + [u64]` or `[u64] + [u8/u16/u32]`
+            # builds a fresh packed `[u64]` when on the packed lane.
+            if self.packed_f64_lane_target_v1() and (resolved_is_u64 or not self.array_receiver_is_u64_v1(concat_left)):
+                array_cat_res = self.lower_packed_array_join_v1("rt_array_new_with_cap_u64", concat_left, concat_right, array_result_type)
+            else:
+                array_cat_res = self.lower_u64_array_join_v1(concat_left, concat_right, array_result_type)
+        elif not resolved_is_any and resolved_is_f64 and self.packed_f64_lane_target_v1() and (self.array_local_float_name_v1(concat_left, None) != "f64" or self.array_local_float_name_v1(concat_right, None) != "f64"):
+            array_cat_res = self.lower_packed_array_join_v1("rt_array_new_with_cap_f64", concat_left, concat_right, array_result_type)
         elif check_float_concat and self.packed_f64_lane_target_v1():
             val checked_cat_func = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_array_concat_checked"),
@@ -3625,7 +3821,14 @@ impl MirLowering:
                         array_cat_local.id,
                         HirType(kind: HirTypeKind.Array(elem_hir, None), span: elem_hir.span),
                         0, 0)
-            if val concat_element = self.noted_runtime_elem_type(metadata_source):
+            elif resolved_is_any:
+                self.remember_local_hir_type(
+                    array_cat_local.id,
+                    HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()),
+                    0, 0)
+            if resolved_is_any:
+                self.runtime_elem_value_type = mir_type_map_without(self.runtime_elem_value_type, array_cat_local.id)
+            elif val concat_element = self.noted_runtime_elem_type(metadata_source):
                 self.runtime_elem_value_type[array_cat_local.id] = concat_element
             elif not self.local_list_holds_any_v1(array_cat_local):
                 # `[any]` has the slot type i64 too, and so has `[] + []`. Noted
@@ -3780,6 +3983,8 @@ impl MirLowering:
             b_mg_add.emit_copy(mg_recv, mg_sum)
             self.builder = b_mg_add
             self.emit_method_writeback(wb_kind, actual_wb_base, wb_index, wb_field_idx, mg_recv)
+            return mg_recv
+        if not self.check_list_extend_types_v1(receiver, mg_recv, mg_src, mg_other, mg_src.span):
             return mg_recv
         val mg_op = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_array_extend_i64"),
@@ -8912,8 +9117,16 @@ impl MirLowering:
                         if val actual = right_element:
                             # A list of any takes typed items: each is a tagged word
                             # (including packed [u64], boxed via rt_array_concat).
-                            val takes_all = expected.kind == HirTypeKind.Any
-                            if not takes_all and not enum_payload_types_alias_equal(expected, actual, self.symbols):
+                            # Typed lists refuse [any] (`E-LIST-TO-TYPED-LIST`) and
+                            # widen compatible integer/float pairs cleanly.
+                            if expected.kind != HirTypeKind.Any and actual.kind == HirTypeKind.Any:
+                                self.error_fatal("E-LIST-TO-TYPED-LIST: array concat element type mismatch (cannot concat list/[any] into typed list)", Some(args[0].value.span))
+                                return unresolved_receiver_local
+                            if val wider_elem = self.list_join_wider_element_v1(expected, actual):
+                                resolved_element = Some(wider_elem)
+                                if enum_payload_types_alias_equal(wider_elem, actual, self.symbols) and not enum_payload_types_alias_equal(wider_elem, expected, self.symbols):
+                                    metadata_source = concat_other
+                            else:
                                 self.error_fatal("array concat element type mismatch", Some(args[0].value.span))
                                 return unresolved_receiver_local
                         elif not self.array_concat_is_empty_literal_v1(args[0].value):
