@@ -216,6 +216,42 @@ impl<'a> MirLowerer<'a> {
                     return self.lower_u8_array_repeat_expr(first, &count_expr);
                 }
             }
+            // Large constant `[u8]` literals (e.g. embedded SPIR-V / font tables)
+            // emit a single static hex string + `rt_byte_array_from_hex` call
+            // instead of 2 MIR instructions per byte in one giant basic block,
+            // avoiding quadratic Cranelift compile time & memory blowup.
+            if !self.array_push_returns_header
+                && self.signed_word_lane
+                && elements.len() >= 64
+                && elements
+                    .iter()
+                    .all(|elem| matches!(elem.kind, HirExprKind::Integer(v) if (0..=255).contains(&v)))
+            {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut hex = String::with_capacity(elements.len() * 2);
+                for elem in elements {
+                    if let HirExprKind::Integer(v) = elem.kind {
+                        let b = v as u8;
+                        hex.push(HEX[(b >> 4) as usize] as char);
+                        hex.push(HEX[(b & 0x0f) as usize] as char);
+                    }
+                }
+                return self.with_func(|func, current_block| {
+                    let hex_reg = func.new_vreg();
+                    let dest = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::ConstString {
+                        dest: hex_reg,
+                        value: hex,
+                    });
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: CallTarget::from_name("rt_byte_array_from_hex"),
+                        args: vec![hex_reg],
+                    });
+                    dest
+                });
+            }
             let capacity = elements.len() as i64;
             let capacity_reg = self.with_func(|func, current_block| {
                 let reg = func.new_vreg();
@@ -519,6 +555,65 @@ impl<'a> MirLowerer<'a> {
         }
 
         let outer_elem_ty = self.type_registry.and_then(|tr| tr.get_array_element(outer_ty));
+        // Large constant integer-byte array literals (e.g. embedded SPIR-V shaders
+        // returned from `fn () -> [u8]` where the literal's HIR type is `[i64]`):
+        // emit 2 MIR instructions (`ConstString` + `rt_array_from_hex_bytes`)
+        // instead of 2*N per-element `ConstInt` + `BoxInt` + `ArrayLit` operands.
+        if !self.array_push_returns_header
+            && self.signed_word_lane
+            && elements.len() >= 64
+            && outer_elem_ty.is_none_or(|et| {
+                matches!(
+                    et,
+                    TypeId::I8
+                        | TypeId::I16
+                        | TypeId::I32
+                        | TypeId::I64
+                        | TypeId::U8
+                        | TypeId::U16
+                        | TypeId::U32
+                        | TypeId::ANY
+                )
+            })
+            && elements.iter().all(|elem| {
+                matches!(elem.kind, HirExprKind::Integer(v) if (0..=255).contains(&v))
+                    && matches!(
+                        elem.ty,
+                        TypeId::I8
+                            | TypeId::I16
+                            | TypeId::I32
+                            | TypeId::I64
+                            | TypeId::U8
+                            | TypeId::U16
+                            | TypeId::U32
+                    )
+            })
+        {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut hex = String::with_capacity(elements.len() * 2);
+            for elem in elements {
+                if let HirExprKind::Integer(v) = elem.kind {
+                    let b = v as u8;
+                    hex.push(HEX[(b >> 4) as usize] as char);
+                    hex.push(HEX[(b & 0x0f) as usize] as char);
+                }
+            }
+            return self.with_func(|func, current_block| {
+                let hex_reg = func.new_vreg();
+                let dest = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstString {
+                    dest: hex_reg,
+                    value: hex,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: CallTarget::from_name("rt_array_from_hex_bytes"),
+                    args: vec![hex_reg],
+                });
+                dest
+            });
+        }
         let outer_elem_is_array = outer_elem_ty
             .and_then(|et| self.type_registry.and_then(|tr| tr.get_array_element(et)))
             .is_some();

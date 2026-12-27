@@ -2728,7 +2728,9 @@ impl<M: Module> CodegenBackend<M> {
         let env_usize = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
         // Test knob: discard every Nth worker translation as if stale.
         let stale_every = env_usize("SIMPLE_JIT_XLATE_STALE_EVERY").unwrap_or(0);
-        let window = env_usize("SIMPLE_JIT_XLATE_WINDOW").filter(|&w| w > 0).unwrap_or(128);
+        let window = env_usize("SIMPLE_JIT_XLATE_WINDOW")
+            .filter(|&w| w > 0)
+            .unwrap_or((workers * 4).clamp(16, 48));
         let snapshot_every = env_usize("SIMPLE_JIT_XLATE_SNAPSHOT_EVERY").filter(|&n| n > 0).unwrap_or(512);
         let isa = self.codegen_isa.clone().expect("parallel translation needs codegen_isa");
         let isa_ref: &dyn cranelift_codegen::isa::TargetIsa = &*isa;
@@ -2988,7 +2990,14 @@ impl<M: Module> CodegenBackend<M> {
                         }
                     }
                     module.clear_context(&mut ctx);
-                    spare.push(ctx);
+                    // Cranelift Context::clear retains high-water Vec capacities
+                    // (egraphs, regalloc2, DFG). Keeping 128 contexts or reusing
+                    // contexts inflated by giant functions pinned multi-GB RSS
+                    // across compile_all; drop oversized contexts and cap spare.
+                    let func_insts: usize = func.blocks.iter().map(|b| b.instructions.len()).sum();
+                    if func_insts <= 1024 && spare.len() < workers * 2 {
+                        spare.push(ctx);
+                    }
                     if touched_since_snapshot && (barrier > snapshot.epoch || next_define - snapshot.epoch >= snapshot_every)
                     {
                         snapshot = take_snapshot(module, func_ids, next_define, stats);

@@ -1,0 +1,91 @@
+"""Prevention spec for winit_input_overflow_event_has_no_consumer_2026-12-23.
+
+Verifies that std.nogc_sync_mut.io.window_winit exports EVT_INPUT_OVERFLOW (23)
+and that WinitHeldInput resynchronises held mouse buttons (off-window at -1, -1)
+and held keys when an input overflow occurs, without emitting duplicate releases
+or releasing input that was already up.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.window_winit.{EVT_INPUT_OVERFLOW, WinitHeldInput}
+use std.nogc_sync_mut.io.window_winit_input_event.{WinitInputEvent}
+
+val KIND_KEYBOARD: i64 = 10
+val KIND_MOUSE_BUTTON: i64 = 20
+
+describe "window_winit input overflow resynchronisation":
+    it "exports EVT_INPUT_OVERFLOW with the spl_winit wire kind 23":
+        expect(EVT_INPUT_OVERFLOW).to_equal(23)
+
+    it "emits synthetic off-window button releases and key releases once on overflow":
+        var held = WinitHeldInput.empty()
+        held.note_key(65, true)
+        held.note_key(66, true)
+        held.note_button(1, true)
+        var events: [WinitInputEvent] = []
+        var kinds: [i64] = []
+        var click_buttons: [i64] = []
+        var click_pressed: [bool] = []
+        var click_x: [f64] = []
+        var click_y: [f64] = []
+
+        held.drain_overflow_into(events, kinds, click_buttons, click_pressed, click_x, click_y)
+
+        expect(events.len()).to_equal(3)
+        expect(kinds).to_equal([KIND_MOUSE_BUTTON, KIND_KEYBOARD, KIND_KEYBOARD])
+        expect(click_buttons).to_equal([1])
+        expect(click_pressed).to_equal([false])
+        expect(click_x).to_equal([-1.0])
+        expect(click_y).to_equal([-1.0])
+        expect(events[0].kind).to_equal(KIND_MOUSE_BUTTON)
+        expect(events[0].pressed).to_equal(false)
+        expect(events[1].kind).to_equal(KIND_KEYBOARD)
+        expect(events[1].keycode).to_equal(66)
+        expect(events[1].pressed).to_equal(false)
+        expect(events[2].kind).to_equal(KIND_KEYBOARD)
+        expect(events[2].keycode).to_equal(65)
+        expect(events[2].pressed).to_equal(false)
+
+        # Second overflow with nothing held owes no synthetic release.
+        var events2: [WinitInputEvent] = []
+        var kinds2: [i64] = []
+        var cb2: [i64] = []
+        var cp2: [bool] = []
+        var cx2: [f64] = []
+        var cy2: [f64] = []
+        held.drain_overflow_into(events2, kinds2, cb2, cp2, cx2, cy2)
+        expect(events2.len()).to_equal(0)
+        expect(cb2.len()).to_equal(0)
+
+    it "does not synthesize releases for keys or buttons already released":
+        var held = WinitHeldInput.empty()
+        held.note_key(70, true)
+        held.note_key(70, false)
+        held.note_button(2, true)
+        held.note_button(2, false)
+        var events: [WinitInputEvent] = []
+        var kinds: [i64] = []
+        var cb: [i64] = []
+        var cp: [bool] = []
+        var cx: [f64] = []
+        var cy: [f64] = []
+        held.drain_overflow_into(events, kinds, cb, cp, cx, cy)
+        expect(events.len()).to_equal(0)
+        expect(kinds.len()).to_equal(0)
+        expect(cb.len()).to_equal(0)
+
+    it "keeps independent held state per tracker instance":
+        var first = WinitHeldInput.empty()
+        var second = WinitHeldInput.empty()
+        first.note_key(90, true)
+        var events: [WinitInputEvent] = []
+        var kinds: [i64] = []
+        var cb: [i64] = []
+        var cp: [bool] = []
+        var cx: [f64] = []
+        var cy: [f64] = []
+        second.drain_overflow_into(events, kinds, cb, cp, cx, cy)
+        expect(events.len()).to_equal(0)
+        first.drain_overflow_into(events, kinds, cb, cp, cx, cy)
+        expect(events.len()).to_equal(1)
+        expect(events[0].keycode).to_equal(90)

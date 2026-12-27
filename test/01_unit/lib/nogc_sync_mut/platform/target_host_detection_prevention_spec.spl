@@ -1,0 +1,44 @@
+"""Prevention spec for target_host_functions_return_constants_2026-12-23.
+
+Verifies that host target architecture and OS detection come from runtime
+host probes (`get_host_target_code`, `compiled_host_arch_v1`, `host_os`) rather
+than hardcoded X86_64/Linux constants, and that all three platform library tiers
+(nogc_sync_mut, nogc_async_mut, gc_async_mut) agree on host_config().
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.target.{TargetArch, TargetOS, target_arch_from_host_name, target_os_from_host_name}
+use std.nogc_sync_mut.sffi.host_target_code.{get_host_target_code, compiled_host_arch_v1}
+use std.nogc_sync_mut.rt_path_prims.{host_os}
+use std.nogc_sync_mut.platform.config.{host_config as sync_host_config, host_config_from}
+use std.nogc_async_mut.platform.config.{host_config as async_host_config}
+use std.gc_async_mut.platform.config.{host_config as gc_host_config}
+
+describe "host target detection prevention":
+    it "maps get_host_target_code consistently into compiled_host_arch_v1":
+        val code = get_host_target_code()
+        val arch = compiled_host_arch_v1()
+        if code == 0:
+            expect(arch ?? "").to_equal("x86_64")
+        elif code == 1:
+            expect(arch ?? "").to_equal("aarch64")
+        elif code == 2:
+            expect(arch ?? "").to_equal("riscv64")
+        else:
+            expect(arch.is_none()).to_equal(true)
+
+    it "agrees across nogc_sync_mut, nogc_async_mut, and gc_async_mut platform configs":
+        val expected = host_config_from(compiled_host_arch_v1() ?? "", host_os()).unwrap().to_text()
+        expect(sync_host_config().to_text()).to_equal(expected)
+        expect(async_host_config().to_text()).to_equal(expected)
+        expect(gc_host_config().to_text()).to_equal(expected)
+
+    it "never defaults unknown architectures or OSes to x86_64 or linux":
+        expect(target_arch_from_host_name("mips64").is_none()).to_equal(true)
+        expect(target_arch_from_host_name("host").is_none()).to_equal(true)
+        expect(target_os_from_host_name("haiku")).to_equal(TargetOS.Unknown)
+        expect(host_config_from("mips64", "linux").is_err()).to_equal(true)
+        val aarch64_win = host_config_from("aarch64", "windows").unwrap()
+        expect(aarch64_win.arch).to_equal(TargetArch.Aarch64)
+        expect(aarch64_win.os).to_equal(TargetOS.Windows)
+        expect(aarch64_win.newline).to_equal("\r\n")

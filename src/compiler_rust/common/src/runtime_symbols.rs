@@ -142,6 +142,8 @@ pub const CORE_REQUIRED_RUNTIME_SYMBOLS: &[&str] = &[
     "rt_transient_array_scope_end",
     "rt_byte_array_new",
     "rt_byte_array_new_len",
+    "rt_byte_array_from_hex",
+    "rt_array_from_hex_bytes",
     "rt_array_get",
     "rt_array_get_text",
     "rt_array_last",
@@ -273,6 +275,7 @@ pub fn symbol_tier_of(name: &str) -> RuntimeSymbolTier {
         || name.starts_with("rt_set_env")
         || name.starts_with("rt_get_args")
         || name.starts_with("rt_platform_name")
+        || name == "rt_get_host_target_code"
         || name.starts_with("rt_term_enable_ansi")
         || name.starts_with("rt_term_get_size")
         || name.starts_with("rt_exit")
@@ -458,6 +461,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_array_new",
     "rt_byte_array_new",
     "rt_byte_array_new_len",
+    "rt_byte_array_from_hex",
+    "rt_array_from_hex_bytes",
     "rt_array_push",
     "rt_array_get",
     "rt_array_get_text",
@@ -852,6 +857,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_pool_state_destroy_v1",
     "rt_thread_join",
     "rt_thread_is_done",
+    "rt_thread_error",
     "rt_thread_id",
     "rt_thread_free",
     "rt_thread_available_parallelism",
@@ -874,6 +880,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_thread_get_violation_type",
     "rt_thread_get_violation_value",
     "rt_thread_is_done_limited",
+    "rt_thread_error_limited",
     "rt_thread_id_limited",
     "rt_thread_free_limited",
     "rt_volatile_read_u8",
@@ -1124,6 +1131,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_tls_client_close",
     "rt_tls_get_protocol_version",
     "rt_platform_name",
+    "rt_get_host_target_code",
     "rt_term_enable_ansi",
     "rt_term_get_size",
     "rt_terminal_get_size",

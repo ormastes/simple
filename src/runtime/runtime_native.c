@@ -14031,6 +14031,51 @@ SplArray* rt_byte_array_new_len(uint64_t len) {
     return a;
 }
 
+static inline uint8_t rt_hex_nibble_byte(uint8_t c) {
+    if (c >= '0' && c <= '9') return (uint8_t)(c - '0');
+    if (c >= 'a' && c <= 'f') return (uint8_t)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (uint8_t)(c - 'A' + 10);
+    return 0;
+}
+
+SplArray* rt_byte_array_from_hex(int64_t hex_text) {
+    const char* data = NULL;
+    size_t len = 0;
+    if (!rt_string_bytes_fast(hex_text, &data, &len) || !data) {
+        return rt_byte_array_new_len(0);
+    }
+    const size_t byte_len = len / 2;
+    SplArray* a = rt_byte_array_new_len((uint64_t)byte_len);
+    RtCoreArray* array = rt_core_array_ptr(a);
+    if (!array || byte_len == 0) return a;
+    uint8_t* dst = (uint8_t*)array->data;
+    const uint8_t* src = (const uint8_t*)data;
+    for (size_t i = 0; i < byte_len; ++i) {
+        dst[i] = (uint8_t)((rt_hex_nibble_byte(src[i * 2]) << 4) | rt_hex_nibble_byte(src[i * 2 + 1]));
+    }
+    return a;
+}
+
+SplArray* rt_array_from_hex_bytes(int64_t hex_text) {
+    const char* data = NULL;
+    size_t len = 0;
+    if (!rt_string_bytes_fast(hex_text, &data, &len) || !data) {
+        return rt_array_new(0);
+    }
+    const size_t byte_len = len / 2;
+    SplArray* a = rt_array_new((uint64_t)byte_len);
+    RtCoreArray* array = rt_core_array_ptr(a);
+    if (!array || byte_len == 0) return a;
+    int64_t* dst = (int64_t*)array->data;
+    const uint8_t* src = (const uint8_t*)data;
+    for (size_t i = 0; i < byte_len; ++i) {
+        uint8_t b = (uint8_t)((rt_hex_nibble_byte(src[i * 2]) << 4) | rt_hex_nibble_byte(src[i * 2 + 1]));
+        dst[i] = ((int64_t)b) << 3;
+    }
+    array->len = (int64_t)byte_len;
+    return a;
+}
+
 /* The [u8] SFFI boundary returns a packed byte array. Entropy failure is
  * reported as NIL, never as a zero-filled buffer that looks random. */
 int64_t rt_random_bytes_c(uint64_t count) {

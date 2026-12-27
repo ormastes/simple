@@ -871,6 +871,8 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("__rt_btreeset_union", collections::__rt_btreeset_union);
     insert_simple!("rt_byte_array_new", sffi_array::rt_byte_array_new_fn);
     insert_simple!("rt_byte_array_new_len", sffi_array::rt_byte_array_new_len_fn);
+    insert_simple!("rt_byte_array_from_hex", sffi_array::rt_byte_array_from_hex_fn);
+    insert_simple!("rt_array_from_hex_bytes", sffi_array::rt_array_from_hex_bytes_fn);
     insert_simple!("rt_byte_char", conversion::rt_byte_char_fn);
     insert_simple!("rt_tls_wire_from_bytes", conversion::rt_tls_wire_from_bytes_fn);
     insert_simple!("rt_char_from_code", conversion::rt_char_from_code_fn);
@@ -2903,6 +2905,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_thread_free", concurrency::rt_thread_free);
     insert_simple!("rt_thread_id", concurrency::rt_thread_id);
     insert_simple!("rt_thread_is_done", concurrency::rt_thread_is_done);
+    insert_simple!("rt_thread_error", concurrency::rt_thread_error);
     insert_simple!("rt_thread_join", concurrency::rt_thread_join);
     insert_simple!("rt_thread_local_free", concurrency::rt_thread_local_free);
     insert_simple!("rt_thread_local_get", concurrency::rt_thread_local_get);

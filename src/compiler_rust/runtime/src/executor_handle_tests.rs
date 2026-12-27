@@ -142,6 +142,7 @@ fn panicked_worker(message: &'static str) -> u64 {
     let thread = ThreadHandle {
         worker: Mutex::new(Some((worker, Arc::new(WorkerInputs(Vec::new()))))),
         done: Arc::default(),
+        error: Arc::new(Mutex::new(None)),
         limits: Some(LimitState {
             cpu_time_limit: Some(3),
             memory_limit: Some(4096),
