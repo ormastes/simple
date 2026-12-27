@@ -43,6 +43,46 @@ use std.nogc_sync_mut.sffi.system.{sleep_ms}
 val WM_DAEMON_IDLE_SLEEP_MS: i64 = 16
 # Client-liveness sweep period while remote surfaces exist (~0.5 s).
 val WM_DAEMON_REAP_CYCLES: i64 = 32
+val WM_DAEMON_MAX_DIM: i64 = 16384
+
+fn _wm_hex_nibble(v: i64) -> text:
+    "0123456789abcdef".slice(v, v + 1)
+
+fn _wm_escape_json(s: text) -> text:
+    val n = s.byte_len()
+    var out: [text] = []
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        var esc = ""
+        if b == 34:
+            esc = "\\\""
+        elif b == 92:
+            esc = "\\\\"
+        elif b == 8:
+            esc = "\\b"
+        elif b == 12:
+            esc = "\\f"
+        elif b == 10:
+            esc = "\\n"
+        elif b == 13:
+            esc = "\\r"
+        elif b == 9:
+            esc = "\\t"
+        elif b < 32 or b == 127:
+            esc = "\\u00" + _wm_hex_nibble((b >> 4) & 15) + _wm_hex_nibble(b & 15)
+        if esc != "":
+            if i > start:
+                out.push(s.slice(start, i))
+            out.push(esc)
+            start = i + 1
+        i = i + 1
+    if start == 0:
+        return s
+    if start < n:
+        out.push(s.slice(start, n))
+    out.join("")
 
 # ============================================================================
 # Compositor lifecycle + request routing
@@ -108,10 +148,14 @@ pub fn wm_daemon_route(comp_in: HostCompositor, req: DaemonRequest) -> WmRouteOu
         return WmRouteOutcome(resp: resp, comp: comp)
     if kind == WMD_WINDOW_OPEN:
         val title = req.get_field("title")
-        val w = (req.get_field("w").to_int() ?? 640).to_i32()
-        val h = (req.get_field("h").to_int() ?? 480).to_i32()
+        val w = req.get_field("w").to_int() ?? 640
+        val h = req.get_field("h").to_int() ?? 480
+        if w < 1 or w > WM_DAEMON_MAX_DIM or h < 1 or h > WM_DAEMON_MAX_DIM:
+            var bad = daemon_response_new(req.id, 1)
+            bad.set_field("error", "window dimensions must be between 1 and {WM_DAEMON_MAX_DIM}")
+            return WmRouteOutcome(resp: bad, comp: comp)
         val assigned = comp.next_window_id
-        comp.apply_bridge_request(0, 0, COMP_CREATE_WINDOW.to_i64(), assigned, title, 40, 60, w, h, "", 0, "wm-daemon")
+        comp.apply_bridge_request(0, 0, COMP_CREATE_WINDOW.to_i64(), assigned, title, 40, 60, w.to_i32(), h.to_i32(), "", 0, "wm-daemon")
         var resp = daemon_response_new(req.id, 0)
         resp.set_field("window_id", "{assigned}")
         resp.set_field("count", "{comp.windows.len()}")
@@ -269,7 +313,7 @@ fn _print_response(resp: DaemonResponse, keys: [text], as_json: bool):
     if as_json:
         var parts: [text] = []
         for k in keys:
-            parts = parts.push("\"" + k + "\":\"" + resp.get_field(k) + "\"")
+            parts = parts.push("\"" + _wm_escape_json(k) + "\":\"" + _wm_escape_json(resp.get_field(k)) + "\"")
         print "{" + parts.join(",") + "}"
     else:
         for k in keys:
@@ -306,7 +350,7 @@ pub fn wm_daemon_dispatch(args: [text], as_json: bool) -> i64:
         # path, only when this verb is invoked explicitly.
         val marker = wm_daemon_ensure_healthy()
         if as_json:
-            print "{\"command\":\"daemon\",\"action\":\"health\",\"result\":\"" + marker + "\"}"
+            print "{\"command\":\"daemon\",\"action\":\"health\",\"result\":\"" + _wm_escape_json(marker) + "\"}"
         else:
             print "[wm-daemon] health-check result={marker}"
         return if marker == "healthy" or marker.ends_with("relaunched"): 0 else: 1
