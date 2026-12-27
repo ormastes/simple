@@ -81,11 +81,14 @@ impl HmInferContext:
             check(42, text)                  => Err (type mismatch)
         """
         val span = expr.span
-        if hir_kind_has_arms_v1(expr.kind):
+        val is_bare_exists = not expr.implicit_option_binding and match expr.kind:
+            case HirExprKind.ExistsCheck(_): true
+            case _: false
+        if hir_kind_has_arms_v1(expr.kind) or is_bare_exists:
             match self.resolve(expected).kind:
                 case HirTypeKind.Bool:
-                    # Each arm in a bool place is a bool place: `x.?` asks there
-                    # whether x is present, whatever its payload.
+                    # Decision 40: in a place declared `bool`, `x.?` (bare or as an
+                    # arm) asks whether x is present, whatever its payload.
                     if val read_arms = exists_arms_typed_v1(expr, HirType(kind: HirTypeKind.Bool, span: span)):
                         return self.check_expr(read_arms, expected)
                 case _: pass
@@ -433,19 +436,40 @@ impl HmInferContext:
                 if self.float_literal_takes_declared(expr, expected): Ok(()) else: self._subsume_fallback(expr, expected)
 
             # `val d: {text: f32} = {"k": 0.5}`: the same for the values of a
-            # dict literal. Any other dict literal goes the old way.
+            # dict literal; also propagate declared `bool` value slots so `x.?`
+            # asks for presence (Decision 40) while plain `x: bool?` still fails.
             case DictLit(entries, _, _):
                 match self.resolve(expected).kind:
                     case Dict(key_ty, val_ty):
                         var all_literal = entries.len() > 0
+                        var has_bool_exists = false
+                        val resolved_val_ty = self.resolve(val_ty)
+                        val val_is_bool = resolved_val_ty.kind == HirTypeKind.Bool
                         for entry in entries:
                             val (_, entry_value) = entry
                             if not self.float_literal_takes_declared(entry_value, val_ty):
                                 all_literal = false
+                            if val_is_bool and not entry_value.implicit_option_binding:
+                                match entry_value.kind:
+                                    case HirExprKind.ExistsCheck(_): has_bool_exists = true
+                                    case _:
+                                        if hir_kind_has_arms_v1(entry_value.kind) and exists_arms_typed_v1(entry_value, resolved_val_ty).is_some():
+                                            has_bool_exists = true
                         if all_literal:
                             for entry in entries:
                                 val (entry_key, _) = entry
                                 match self.check_expr(entry_key, key_ty):
+                                    case Err(e): return Err(e)
+                                    case _: pass
+                            return Ok(())
+                        if has_bool_exists:
+                            for entry in entries:
+                                val (entry_key, entry_value) = entry
+                                match self.check_expr(entry_key, key_ty):
+                                    case Err(e): return Err(e)
+                                    case _: pass
+                                self.array_cross_site = "element"
+                                match self.check_expr(entry_value, val_ty):
                                     case Err(e): return Err(e)
                                     case _: pass
                             return Ok(())
@@ -948,6 +972,28 @@ impl HmInferContext:
             case _: pass
         val target: HirType = self.resolve(declared)
         if not self._option_assign_is_non_optional_target(target): return
+        # Decision 40: in a place declared `bool`, `x.?` (bare or as an arm)
+        # asks whether x is present (`bool`), not an unopened `bool?`. This
+        # also guards synthesized-arg callers (method calls, imported record
+        # constructors) while still rejecting plain optional arms (`if c: a else: false`).
+        if target.kind == HirTypeKind.Bool:
+            val is_bare_exists = not value.implicit_option_binding and match value.kind:
+                case HirExprKind.ExistsCheck(_): true
+                case _: false
+            if is_bare_exists: return
+            if hir_kind_has_arms_v1(value.kind):
+                if val read_arms = exists_arms_typed_v1(value, target):
+                    val mark = self.errors.len()
+                    val narrowed = self.narrowing.scopes.len()
+                    val counting = self.counting_only
+                    self.counting_only = true
+                    self.narrowing.push_scope()
+                    val _ = self.check_expr(read_arms, target)
+                    self.counting_only = counting
+                    while self.narrowing.scopes.len() > narrowed:
+                        self.narrowing.pop_scope()
+                    self.keep_census_since_v1(mark)
+                    return
         val inner = self.optional_key_inner(given)
         if inner.is_none(): return
         val payload: HirType = inner.unwrap()
