@@ -16,17 +16,65 @@ fn stop(what: &str, bytes: usize) -> ! {
     let _ = writeln!(rest, "panic: out of memory: {what}: {bytes} bytes");
     let left = rest.len();
     let message = &message[..message.len() - left];
-    // write() and _exit(): exit() hangs while another thread is blocked in a
-    // stdio read, and is undefined when two threads stop at once.
+    // Write directly to fd 2 and exit without atexit/stdio teardown:
+    // std::process::exit() / C exit() hangs while another thread is blocked
+    // in a stdio read, and is undefined when two threads stop at once.
+    // Never call Rust's blocking std::io::stdout().flush() here: it acquires
+    // Rust's ReentrantLock (deadlocking if another thread holds stdout().lock())
+    // and can lazily allocate LineWriter's buffer on first use.
+    // Flush C stdout non-blockingly on Unix (matching rt_oom_stop in
+    // src/runtime/runtime_oom_private.h) so text printed just before the OOM
+    // stop is not lost.
     #[cfg(unix)]
     unsafe {
-        libc::write(2, message.as_ptr().cast(), message.len());
+        let _ = libc::write(2, message.as_ptr().cast(), message.len());
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            extern "C" {
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "dragonfly"
+                ))]
+                #[link_name = "__stdoutp"]
+                static c_stdout: *mut libc::FILE;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                #[link_name = "stdout"]
+                static c_stdout: *mut libc::FILE;
+                fn ftrylockfile(stream: *mut libc::FILE) -> libc::c_int;
+                fn funlockfile(stream: *mut libc::FILE);
+            }
+            if ftrylockfile(c_stdout) == 0 {
+                libc::fflush(c_stdout);
+                funlockfile(c_stdout);
+            }
+        }
         libc::_exit(1)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    unsafe {
+        extern "C" {
+            fn _write(fd: i32, buf: *const core::ffi::c_void, count: u32) -> i32;
+            fn __acrt_iob_func(idx: u32) -> *mut core::ffi::c_void;
+            fn fflush(stream: *mut core::ffi::c_void) -> i32;
+            fn _exit(status: i32) -> !;
+        }
+        let _ = _write(2, message.as_ptr().cast(), message.len() as u32);
+        let _ = fflush(__acrt_iob_func(1));
+        _exit(1)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = std::io::stderr().write_all(message);
-        std::process::exit(1)
+        std::process::abort()
     }
 }
 

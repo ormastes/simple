@@ -1508,6 +1508,7 @@ pub(crate) fn exec_function_with_captured_env(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
+    super::reject_accessor_args(&func.name, &func.params, args, outer_env, classes, enums)?;
     with_effect_check!(func, {
         publish_and_repoint(outer_env);
         let mut local_env = captured_env_with_live_globals(func, captured_env);

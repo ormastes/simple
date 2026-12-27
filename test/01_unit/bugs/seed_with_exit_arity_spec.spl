@@ -1,0 +1,52 @@
+# @cover src/compiler_rust/compiler/src/interpreter_control.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Rust seed `with` statement `__exit__` 1-arg and 3-arg dispatch
+
+Regression spec for `seed_exit_method_gets_one_argument_2026-12-25`:
+`with` must dispatch cleanly to both 1-parameter `__exit__(exc)` and 3-parameter
+`__exit__(exc_type, exc_val, exc_tb)` context managers in both interpreter and
+JIT modes without throwing E1020 on 3-parameter definitions.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete}
+
+fn run_with_probe(mode: text, src: text) -> (i64, text, text):
+    val path = "/tmp/seed_with_exit_{mode}.spl"
+    file_write(path, src)
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", path])
+    file_delete(path)
+    (code, out.trim(), err.trim())
+
+describe "Rust seed with-statement __exit__ dispatch (bug 2026-12-25)":
+    it "dispatches 1-arg and 3-arg __exit__ cleanly in both interpreter and JIT":
+        val src =
+            "var log: [text] = []\n" +
+            "class OneArg:\n" +
+            "    tag: text\n" +
+            "    fn __enter__() -> text:\n" +
+            "        log.push(\"enter1:\" + self.tag)\n" +
+            "        self.tag\n" +
+            "    fn __exit__(exc):\n" +
+            "        log.push(\"exit1:\" + self.tag)\n" +
+            "class ThreeArg:\n" +
+            "    tag: text\n" +
+            "    fn __enter__() -> text:\n" +
+            "        log.push(\"enter3:\" + self.tag)\n" +
+            "        self.tag\n" +
+            "    fn __exit__(exc_type, exc_val, exc_tb):\n" +
+            "        if exc_type == nil and exc_val == nil and exc_tb == nil:\n" +
+            "            log.push(\"exit3-nil:\" + self.tag)\n" +
+            "        else:\n" +
+            "            log.push(\"exit3-other:\" + self.tag)\n" +
+            "fn main():\n" +
+            "    with OneArg(tag: \"a\") as a:\n" +
+            "        log.push(\"body1:\" + a)\n" +
+            "    with ThreeArg(tag: \"b\") as b:\n" +
+            "        log.push(\"body3:\" + b)\n" +
+            "    print log.join(\",\")\n"
+        for mode in ["interpreter", "jit"]:
+            val (code, out, err) = run_with_probe(mode, src)
+            expect(code).to_equal(0)
+            expect(out).to_equal("enter1:a,body1:a,exit1:a,enter3:b,body3:b,exit3-nil:b")

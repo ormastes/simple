@@ -101,6 +101,20 @@ pub(crate) fn call_method_on_value_with_args(
 ) -> Result<Value, CompileError> {
     let recv_val = recv_val.deref_pointer();
 
+    if _env.nonlocal_overlay_len() != 0
+        && _args.iter().any(|val| {
+            matches!(
+                val,
+                Value::Lambda { .. }
+                    | Value::BlockClosure { .. }
+                    | Value::Function { .. }
+                    | Value::NativeFunction(_)
+            )
+        })
+    {
+        crate::interpreter::interpreter_call::publish_before_block_clone(_env);
+    }
+
     // Packed `[u8]` in chained position (e.g. `result.unwrap().len()`): answer
     // the metadata ops without widening, and give every other method the same
     // boxed `u8` elements the Array arms below handle. Before `[u8]` bindings

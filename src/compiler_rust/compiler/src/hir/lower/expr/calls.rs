@@ -1961,10 +1961,12 @@ impl Lowerer {
                     });
                     if let Some(names) = names {
                         let has_spread = args.iter().any(|a| matches!(a.value, Expr::Spread(_)));
-                        Self::check_positional_call_arity(
+                        let inject_flags = self.fn_inject_params.get(symbol).map(|v| v.as_slice());
+                        Self::check_positional_call_arity_with_inject(
                             symbol,
                             names,
                             Some(&params),
+                            inject_flags,
                             args_hir.len(),
                             has_spread,
                         )?;
@@ -2695,6 +2697,17 @@ impl Lowerer {
         provided_len: usize,
         has_spread: bool,
     ) -> LowerResult<()> {
+        Self::check_positional_call_arity_with_inject(callee, names, defaults, None, provided_len, has_spread)
+    }
+
+    pub(super) fn check_positional_call_arity_with_inject(
+        callee: &str,
+        names: &[String],
+        defaults: Option<&[Option<Expr>]>,
+        inject_flags: Option<&[bool]>,
+        provided_len: usize,
+        has_spread: bool,
+    ) -> LowerResult<()> {
         if has_spread {
             return Ok(());
         }
@@ -2715,7 +2728,11 @@ impl Lowerer {
                 let has_default = defaults
                     .and_then(|d| d.get(idx))
                     .is_some_and(Option::is_some);
-                if !has_default {
+                let is_injected = inject_flags
+                    .and_then(|flags| flags.get(idx))
+                    .copied()
+                    .unwrap_or(false);
+                if !has_default && !is_injected {
                     missing.push(name.as_str());
                 }
             }

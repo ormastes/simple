@@ -1972,9 +1972,27 @@ fn handle_method_call_with_self_update_inner(
             // Now call the outer method on the inner result
             // Evaluate the arguments first
             let mut eval_args = Vec::new();
+            let mut has_callable = false;
             for arg in args {
                 let val = evaluate_expr(&arg.value, &mut working_env, functions, classes, enums, impl_methods)?;
+                if matches!(
+                    val,
+                    Value::Lambda { .. }
+                        | Value::BlockClosure { .. }
+                        | Value::Function { .. }
+                        | Value::NativeFunction(_)
+                ) {
+                    has_callable = true;
+                }
                 eval_args.push(val);
+            }
+            if has_callable {
+                if env.nonlocal_overlay_len() != 0 {
+                    crate::interpreter::interpreter_call::publish_before_block_clone(env);
+                }
+                if working_env.nonlocal_overlay_len() != 0 {
+                    crate::interpreter::interpreter_call::publish_before_block_clone(&mut working_env);
+                }
             }
 
             // Call the method on the inner_result value
