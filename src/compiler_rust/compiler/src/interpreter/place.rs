@@ -49,12 +49,16 @@ pub(crate) enum Projection {
     Unwrap,
 }
 
-/// A resolved lvalue: a variable slot in `env` plus the projections that lead
-/// from it to the target storage.
+/// A resolved lvalue: a variable slot in `env` (or a shared `ClassInstance`
+/// returned by a call) plus the projections that lead from it to the target
+/// storage.
 #[derive(Debug, Clone)]
 pub(crate) struct Place {
-    /// Name of the root variable in the environment.
+    /// Name of the root variable in the environment (empty when `root_instance` is `Some`).
     pub root: String,
+    /// Shared reference-semantics class instance root (e.g., `k.held().r`,
+    /// `k.held().rs[0]`). Reads and writes target the shared instance directly.
+    pub root_instance: Option<Arc<crate::value::ClassInstance>>,
     /// Projections applied to the root, outermost first.
     pub projections: Vec<Projection>,
 }
@@ -71,7 +75,7 @@ pub(crate) fn borrow_param_marker(name: &str) -> String {
 pub(crate) fn place_has_index(expr: &Expr) -> bool {
     match expr {
         Expr::Index { .. } => true,
-        Expr::FieldAccess { receiver, .. } => place_has_index(receiver),
+        Expr::FieldAccess { receiver, .. } | Expr::TupleIndex { receiver, .. } => place_has_index(receiver),
         Expr::ForceUnwrap(inner) => place_has_index(inner),
         _ => false,
     }
@@ -102,6 +106,7 @@ pub(crate) fn resolve_place(
             if env.contains_key(name) {
                 Ok(Some(Place {
                     root: name.clone(),
+                    root_instance: None,
                     projections: Vec::new(),
                 }))
             } else {
@@ -124,6 +129,15 @@ pub(crate) fn resolve_place(
                 Some(mut place) => {
                     let index_val = evaluate_expr(index, env, functions, classes, enums, impl_methods)?;
                     place.projections.push(Projection::Index(index_val));
+                    Ok(Some(place))
+                }
+                None => Ok(None),
+            }
+        }
+        Expr::TupleIndex { receiver, index } => {
+            match resolve_place(receiver, env, functions, classes, enums, impl_methods)? {
+                Some(mut place) => {
+                    place.projections.push(Projection::Index(Value::Int(*index as i64)));
                     Ok(Some(place))
                 }
                 None => Ok(None),
@@ -219,7 +233,9 @@ pub(crate) fn bind_call_root(
 ) -> Result<Option<(Expr, CallRootBinding)>, CompileError> {
     fn root_of(expr: &Expr) -> &Expr {
         match expr {
-            Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } => root_of(receiver),
+            Expr::FieldAccess { receiver, .. }
+            | Expr::Index { receiver, .. }
+            | Expr::TupleIndex { receiver, .. } => root_of(receiver),
             Expr::ForceUnwrap(inner) => root_of(inner),
             other => other,
         }
@@ -234,11 +250,15 @@ pub(crate) fn bind_call_root(
                 receiver: Box::new(replace_root(receiver, name)),
                 index: index.clone(),
             },
+            Expr::TupleIndex { receiver, index } => Expr::TupleIndex {
+                receiver: Box::new(replace_root(receiver, name)),
+                index: *index,
+            },
             Expr::ForceUnwrap(inner) => Expr::ForceUnwrap(Box::new(replace_root(inner, name))),
             _ => Expr::Identifier(name.to_string()),
         }
     }
-    if !matches!(expr, Expr::FieldAccess { .. } | Expr::Index { .. }) {
+    if !matches!(expr, Expr::FieldAccess { .. } | Expr::Index { .. } | Expr::TupleIndex { .. }) {
         return Ok(None);
     }
     let root = root_of(expr);
@@ -282,8 +302,8 @@ fn normalize_index(len: usize, index: &Value) -> Option<usize> {
 
 fn value_as_u8(value: &Value) -> Option<u8> {
     match value {
-        Value::UInt { value, .. } => u8::try_from(*value).ok(),
-        Value::Int(value) => u8::try_from(*value).ok(),
+        Value::UInt { value, .. } => Some(*value as u8),
+        Value::Int(value) => Some(*value as u8),
         _ => None,
     }
 }
@@ -410,10 +430,21 @@ fn project_mut<'a>(root: &'a mut Value, projections: &[Projection]) -> Option<&'
 /// shared-container carry (see `merge_shared_collection_fields`); scalar
 /// fields keep value semantics. Returns true when the root changed.
 pub(crate) fn merge_place_containers(root: &mut Value, projections: &[Projection], binding: &Value) -> bool {
-    let Some(leaf) = project_mut(root, projections) else {
-        return false;
+    let Some((head, rest)) = projections.split_first() else {
+        return crate::interpreter::interpreter_call::merge_shared_collection_fields(root, binding);
     };
-    crate::interpreter::interpreter_call::merge_shared_collection_fields(leaf, binding)
+    if let (Value::ClassInstance(instance), Projection::Field(name)) = (&*root, head) {
+        let Some(mut inner) = instance.replace_field(name, Value::Nil) else {
+            return false;
+        };
+        let merged = merge_place_containers(&mut inner, rest, binding);
+        instance.replace_field(name, inner);
+        return merged;
+    }
+    match step_mut(root, head) {
+        Some(next) => merge_place_containers(next, rest, binding),
+        None => false,
+    }
 }
 
 /// Write `value` at the end of `projections`, starting from `slot`.
@@ -539,7 +570,10 @@ pub(crate) fn find_unit_field_write_target(env: &Env, place: &Place) -> Option<(
     let Projection::Field(field) = last else {
         return None;
     };
-    let mut current = env.get(&place.root)?.clone();
+    let mut current = match &place.root_instance {
+        Some(instance) => Value::ClassInstance(Arc::clone(instance)),
+        None => env.get(&place.root)?.clone(),
+    };
     for projection in prefix {
         current = match (&current, projection) {
             (Value::ClassInstance(instance), Projection::Field(name)) => instance.field(name)?,
@@ -576,6 +610,13 @@ pub(crate) fn find_unit_field_write_target(env: &Env, place: &Place) -> Option<(
 /// place after all" and fall back to their previous behavior rather than
 /// erroring, so this never turns a previously-working program into a failure.
 pub(crate) fn write_place(env: &mut Env, place: &Place, value: Value) -> bool {
+    if let Some(instance) = &place.root_instance {
+        if place.projections.is_empty() {
+            return false;
+        }
+        let mut root_slot = Value::ClassInstance(Arc::clone(instance));
+        return write_through(&mut root_slot, &place.projections, value);
+    }
     if place.projections.is_empty() {
         // No projections: a bare variable write.
         env.insert(place.root.clone(), value);
@@ -617,6 +658,15 @@ pub(crate) fn sync_module_global(env: &mut Env, root: &str) {
         if foreign {
             return;
         }
+    } else if env.scope().is_none() {
+        let owner = crate::interpreter::CURRENT_EXEC_MODULE
+            .with(|cell| cell.borrow().clone())
+            .unwrap_or_else(|| std::sync::Arc::from("<entry>"));
+        if crate::interpreter::owned_global_present(&owner, root) {
+            if let Some(value) = env.get(root).cloned() {
+                crate::interpreter::set_owned_global(&owner, root, value, false);
+            }
+        }
     }
     if let Some(updated) = env.get(root).cloned() {
         super::interpreter_helpers::sync_flat_global(root, &updated);
@@ -631,7 +681,10 @@ pub(crate) fn sync_module_global(env: &mut Env, root: &str) {
 /// their caller to apply. This gives them the same arbitrary-depth write-through
 /// in that shape.
 pub(crate) fn updated_root(env: &Env, place: &Place, value: Value) -> Option<Value> {
-    let mut root = env.get(&place.root)?.clone();
+    let mut root = match &place.root_instance {
+        Some(instance) => Value::ClassInstance(Arc::clone(instance)),
+        None => env.get(&place.root)?.clone(),
+    };
     if place.projections.is_empty() {
         return None;
     }
@@ -700,7 +753,10 @@ pub(crate) fn refresh_module_global_root(env: &mut Env, root: &str) {
 /// also reads packed array elements and `ClassInstance` fields (neither has a
 /// `&Value` to lend). Used by `place op= rhs`, which needs the old value once.
 pub(crate) fn place_read(env: &Env, place: &Place) -> Option<Value> {
-    let mut current = env.get(&place.root)?.clone();
+    let mut current = match &place.root_instance {
+        Some(instance) => Value::ClassInstance(Arc::clone(instance)),
+        None => env.get(&place.root)?.clone(),
+    };
     for projection in &place.projections {
         current = match (&current, projection) {
             (Value::ClassInstance(instance), Projection::Field(name)) => instance.field(name)?,
@@ -747,6 +803,12 @@ pub(crate) fn step_ref<'a>(slot: &'a Value, projection: &Projection) -> Option<&
 /// Deliberately read-only: it must not promote the root out of the shared
 /// environment base just to answer a question.
 pub(crate) fn place_is_live(env: &Env, place: &Place) -> bool {
+    if let Some(instance) = &place.root_instance {
+        if place.projections.is_empty() {
+            return true;
+        }
+        return projections_live(&Value::ClassInstance(Arc::clone(instance)), &place.projections);
+    }
     let Some(slot) = env.get(&place.root) else {
         return false;
     };
@@ -897,13 +959,13 @@ mod tests {
             let mut env = Env::new();
             env.insert("item".into(), wrapped.clone());
             env.insert("alias".into(), wrapped);
-            let place = Place { root: "item".into(),
+            let place = Place { root: "item".into(), root_instance: None,
                 projections: vec![Projection::Unwrap, Projection::Field("n".into())] };
             assert!(place_is_live(&env, &place));
             assert_eq!(place_read(&env, &place), Some(Value::Int(5)));
             assert!(write_place(&mut env, &place, Value::Int(7)));
             assert_eq!(place_read(&env, &place), Some(Value::Int(7)));
-            let alias = Place { root: "alias".into(), projections: place.projections.clone() };
+            let alias = Place { root: "alias".into(), root_instance: None, projections: place.projections.clone() };
             assert_eq!(place_read(&env, &alias), Some(Value::Int(5)));
             assert!(matches!(env.get("item"), Some(Value::Enum { enum_name, variant: actual, .. })
                 if enum_name == owner && actual == variant));
@@ -921,11 +983,11 @@ mod tests {
         ] {
             let mut env = Env::new();
             env.insert("item".into(), original.clone());
-            let place = Place { root: "item".into(), projections: vec![Projection::Unwrap] };
+            let place = Place { root: "item".into(), root_instance: None, projections: vec![Projection::Unwrap] };
             assert!(!place_is_live(&env, &place));
             assert_eq!(place_read(&env, &place), None);
             assert!(!write_place(&mut env, &place, Value::Int(7)));
-            let field = Place { root: "item".into(),
+            let field = Place { root: "item".into(), root_instance: None,
                 projections: vec![Projection::Unwrap, Projection::Field("n".into())] };
             assert!(!write_place(&mut env, &field, Value::Int(7)));
             assert_eq!(env.get("item"), Some(&original));
@@ -950,7 +1012,7 @@ mod tests {
         let mut env = Env::new();
         env.insert("item".into(), p1_enum_opt_wrapped("Option", "Some",
             Some(p1_enum_opt_wrapped("Result", "Ok", Some(Value::Int(5))))));
-        let place = Place { root: "item".into(),
+        let place = Place { root: "item".into(), root_instance: None,
             projections: vec![Projection::Unwrap, Projection::Unwrap] };
         assert!(write_place(&mut env, &place, Value::Int(7)));
         assert_eq!(env.get("item"), Some(&p1_enum_opt_wrapped("Option", "Some",
@@ -965,7 +1027,7 @@ mod tests {
         let mut env = Env::new();
         env.insert("item".into(), p1_enum_opt_wrapped("Option", "Some",
             Some(Value::ClassInstance(instance.clone()))));
-        let place = Place { root: "item".into(),
+        let place = Place { root: "item".into(), root_instance: None,
             projections: vec![Projection::Unwrap, Projection::Field("n".into())] };
         assert!(write_place(&mut env, &place, Value::Int(7)));
         assert_eq!(instance.field("n"), Some(Value::Int(7)));
@@ -1025,6 +1087,7 @@ mod tests {
 
         let place = Place {
             root: "root".into(),
+            root_instance: None,
             projections: vec![
                 Projection::Field("mid".into()),
                 Projection::Field("inner".into()),
@@ -1050,6 +1113,7 @@ mod tests {
 
         let place = Place {
             root: "root".into(),
+            root_instance: None,
             projections: vec![
                 Projection::Field("mid".into()),
                 Projection::Field("inner".into()),
@@ -1072,6 +1136,7 @@ mod tests {
 
         let place = Place {
             root: "h".into(),
+            root_instance: None,
             projections: vec![
                 Projection::Field("items".into()),
                 Projection::Index(Value::Int(0)),
@@ -1113,6 +1178,7 @@ mod tests {
 
         let place = Place {
             root: "d".into(),
+            root_instance: None,
             projections: vec![Projection::Index(Value::text("k")), Projection::Field("v".into())],
         };
         assert!(place_is_live(&env, &place), "an existing class field is a live leaf");
@@ -1138,6 +1204,7 @@ mod tests {
 
         let place = Place {
             root: "h".into(),
+            root_instance: None,
             projections: vec![
                 Projection::Field("items".into()),
                 Projection::Index(Value::Int(0)),
@@ -1165,6 +1232,7 @@ mod tests {
 
         let place = Place {
             root: "a".into(),
+            root_instance: None,
             projections: vec![Projection::Field("me".into()), Projection::Field("v".into())],
         };
         // Holding `a`'s write lock across the nested hop would block here forever.
@@ -1184,6 +1252,7 @@ mod tests {
 
         let place = Place {
             root: "root".into(),
+            root_instance: None,
             projections: vec![Projection::Field("mid".into()), Projection::Field("inner".into())],
         };
         assert!(!place_is_live(&env, &place));
@@ -1198,6 +1267,7 @@ mod tests {
 
         let place = Place {
             root: "h".into(),
+            root_instance: None,
             projections: vec![Projection::Field("items".into()), Projection::Index(Value::Int(5))],
         };
         assert!(!place_is_live(&env, &place));
@@ -1210,6 +1280,7 @@ mod tests {
         env.insert("alias".into(), env.get("bytes").unwrap().clone());
         let first = Place {
             root: "bytes".into(),
+            root_instance: None,
             projections: vec![Projection::Index(Value::Int(0))],
         };
         assert!(write_place(&mut env, &first, Value::UInt { value: 9, width: 8 }));
@@ -1218,6 +1289,7 @@ mod tests {
 
         let second = Place {
             root: "bytes".into(),
+            root_instance: None,
             projections: vec![Projection::Index(Value::Int(1))],
         };
         assert!(write_place(&mut env, &second, Value::text("not a byte")));

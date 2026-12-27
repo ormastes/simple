@@ -996,22 +996,25 @@ pub(crate) fn execute_function_body(
         } else {
             None
         };
+        let resolved_param_ty = param
+            .ty
+            .as_ref()
+            .map(crate::interpreter::resolve_declared_type_alias);
         // `fn f(x: i32)`: the parameter's declared narrow width is its static
         // receiver type for `x.m()` trait dispatch (see `CowEnv::declared_int_widths`).
         let width = if local_env.track_array_provenance {
-            Env::declared_binding_mark_of(param.ty.as_ref())
+            Env::declared_binding_mark_of(resolved_param_ty.as_ref())
         } else {
-            Env::declared_scalar_mark_of(param.ty.as_ref())
+            Env::declared_scalar_mark_of(resolved_param_ty.as_ref())
         }.or(implicit_self_width);
-        let narrow_slot_ty = param
-            .ty
+        let narrow_slot_ty = resolved_param_ty
             .as_ref()
             .filter(|ty| crate::interpreter::should_record_declared_slot_type(ty))
             .cloned();
         local_env.mark_local_with_width(param.name.as_str(), width);
         local_env.set_declared_slot_type(param.name.as_str(), narrow_slot_ty);
         if local_env.track_array_provenance && width.is_none() {
-            let owner = match param.ty.as_ref() {
+            let owner = match resolved_param_ty.as_ref() {
                 Some(Type::Simple(name)) => classes.get(name),
                 None if param.name == "self" && is_method_with_self => local_env
                     .get("self").and_then(Value::aggregate_class).and_then(|name| classes.get(name)),
@@ -1522,6 +1525,7 @@ pub(crate) fn exec_function_with_captured_env(
         ).map_err(|e| name_callee(e, func))?;
 
         let parked = park_written_back_arguments(func, args, outer_env, classes, self_mode);
+        let pre_global_args = snapshot_nonlocal_container_args(func, args, outer_env, self_mode);
         outer_env.release_scope();
         let result = execute_function_body(
             func,
@@ -1538,8 +1542,18 @@ pub(crate) fn exec_function_with_captured_env(
         local_env.release_scope();
         sync_owned_captured_globals(func, &local_env, outer_env);
         if result.is_ok() {
-            write_back_mutable_arguments(func, args, &arg_places, outer_env, &local_env, classes, self_mode);
+            write_back_mutable_arguments(
+                func,
+                args,
+                &arg_places,
+                &pre_global_args,
+                outer_env,
+                &local_env,
+                classes,
+                self_mode,
+            );
         }
+        drop(pre_global_args);
         restore_parked_arguments(&parked, outer_env, &local_env);
         if result.is_ok() {
             write_back_borrow_arguments(func, args, outer_env, &local_env, functions, classes, enums, impl_methods, self_mode)?;
@@ -3634,8 +3648,113 @@ pub(crate) fn place_indices_side_effect_free(expr: &Expr, env: &Env) -> bool {
     }
     match expr {
         Expr::Index { receiver, index } => pure(index, env) && place_indices_side_effect_free(receiver, env),
-        Expr::FieldAccess { receiver, .. } | Expr::ForceUnwrap(receiver) => place_indices_side_effect_free(receiver, env),
+        Expr::FieldAccess { receiver, .. } | Expr::TupleIndex { receiver, .. } | Expr::ForceUnwrap(receiver) => {
+            place_indices_side_effect_free(receiver, env)
+        }
         _ => true,
+    }
+}
+
+/// Snapshot the pre-call handles of non-local (module-global) container
+/// identifier arguments so `write_back_mutable_arguments` can skip writing
+/// back a stale unmutated parameter over a direct global mutation performed by
+/// the callee (e.g. `f(SHARED)` doing `a = a + [7]; SHARED.push(3)`).
+///
+/// Holding this snapshot across `execute_function_body` pins the pre-call
+/// container `Arc` at `strong_count >= 2`, which guarantees any in-place
+/// mutation through the parameter MUST COW-fork a distinct `Arc`. Therefore
+/// `same_container_handle(callee_val, pre_val)` at write-back time proves the
+/// parameter was never mutated in place.
+fn read_nonlocal_global(env: &Env, name: &str) -> Option<Value> {
+    if let Some(val) = env.get(name) {
+        return Some(val.clone());
+    }
+    if let Some((owner, source_name)) = env.global_binding(name) {
+        if let Some(val) = crate::interpreter::owned_global(&owner, &source_name) {
+            return Some(val);
+        }
+    }
+    if env.scope().is_none() {
+        let owner = crate::interpreter::CURRENT_EXEC_MODULE
+            .with(|cell| cell.borrow().clone())
+            .unwrap_or_else(|| std::sync::Arc::from("<entry>"));
+        if let Some(val) = crate::interpreter::owned_global(&owner, name) {
+            return Some(val);
+        }
+    }
+    MODULE_GLOBALS.with(|cell| cell.borrow().get(name).cloned())
+}
+
+fn caller_binding_exists(env: &Env, name: &str) -> bool {
+    if env.contains_key(name) {
+        return true;
+    }
+    if env.is_local(name) {
+        return false;
+    }
+    read_nonlocal_global(env, name).is_some()
+}
+
+fn read_caller_binding(env: &Env, name: &str) -> Option<Value> {
+    if env.is_local(name) {
+        env.get(name).cloned()
+    } else {
+        read_nonlocal_global(env, name)
+    }
+}
+
+fn snapshot_nonlocal_container_args(
+    func: &FunctionDef,
+    args: &[Argument],
+    outer_env: &Env,
+    self_mode: SelfMode,
+) -> Vec<(String, Value)> {
+    if args.is_empty() || !func_has_writeback_candidates(func, self_mode) {
+        return Vec::new();
+    }
+    let has_nonlocal_ident = args.iter().any(|arg| match &arg.value {
+        Expr::Identifier(caller) => {
+            !(caller == METHOD_SELF && self_mode == SelfMode::SkipSelf) && !outer_env.is_local(caller.as_str())
+        }
+        _ => false,
+    });
+    if !has_nonlocal_ident {
+        return Vec::new();
+    }
+    let Some(bindings) = identifier_arg_bindings(func, args, self_mode) else {
+        return Vec::new();
+    };
+    let mut snapshots = Vec::new();
+    for (caller_name, _) in bindings {
+        if outer_env.is_local(caller_name.as_str()) || snapshots.iter().any(|(n, _)| *n == caller_name) {
+            continue;
+        }
+        if let Some(val) = read_nonlocal_global(outer_env, caller_name.as_str()) {
+            if matches!(
+                val,
+                Value::Array(_)
+                    | Value::ByteArray(_)
+                    | Value::Dict(_)
+                    | Value::Object { .. }
+                    | Value::Tuple(_)
+            ) {
+                snapshots.push((caller_name, val));
+            }
+        }
+    }
+    snapshots
+}
+
+fn same_container_handle(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => Arc::ptr_eq(x, y),
+        (Value::ByteArray(x), Value::ByteArray(y)) => Arc::ptr_eq(x, y),
+        (Value::Dict(x), Value::Dict(y)) => Arc::ptr_eq(x, y),
+        (Value::Object { class: ca, fields: fa }, Value::Object { class: cb, fields: fb }) => {
+            ca == cb && Arc::ptr_eq(fa, fb)
+        }
+        (Value::Tuple(x), Value::Tuple(y)) => x == y,
+        _ => false,
     }
 }
 
@@ -3660,7 +3779,93 @@ pub(crate) fn evaluate_argument_with_place(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<(Value, Option<crate::interpreter::place::Place>), CompileError> {
-    use crate::interpreter::place::{resolve_place, Projection};
+    use crate::interpreter::place::{resolve_place, Place, Projection};
+    // Projection chain rooted at a call (`raise(k.held().r)`,
+    // `raise(k.held().rs[0])`, `grow(k.held().xs)`): when the call returns a
+    // reference-semantics `ClassInstance`, the projected slot is a live place
+    // whose root is that shared instance. Evaluate the call root ONCE so side
+    // effects never repeat.
+    if matches!(
+        expr,
+        Expr::FieldAccess { .. } | Expr::Index { .. } | Expr::TupleIndex { .. } | Expr::ForceUnwrap(_)
+    ) {
+        fn call_root_of(e: &Expr) -> &Expr {
+            match e {
+                Expr::FieldAccess { receiver, .. }
+                | Expr::Index { receiver, .. }
+                | Expr::TupleIndex { receiver, .. } => call_root_of(receiver),
+                Expr::ForceUnwrap(inner) => call_root_of(inner),
+                other => other,
+            }
+        }
+        fn replace_call_root(e: &Expr, name: &str) -> Expr {
+            match e {
+                Expr::FieldAccess { receiver, field } => Expr::FieldAccess {
+                    receiver: Box::new(replace_call_root(receiver, name)),
+                    field: field.clone(),
+                },
+                Expr::Index { receiver, index } => Expr::Index {
+                    receiver: Box::new(replace_call_root(receiver, name)),
+                    index: index.clone(),
+                },
+                Expr::TupleIndex { receiver, index } => Expr::TupleIndex {
+                    receiver: Box::new(replace_call_root(receiver, name)),
+                    index: *index,
+                },
+                Expr::ForceUnwrap(inner) => Expr::ForceUnwrap(Box::new(replace_call_root(inner, name))),
+                _ => Expr::Identifier(name.to_string()),
+            }
+        }
+        let root = call_root_of(expr);
+        if matches!(root, Expr::Call { .. } | Expr::MethodCall { .. }) {
+            let root_val = if matches!(root, Expr::MethodCall { .. }) {
+                let (val, upd) = crate::interpreter::interpreter_helpers::handle_method_call_with_self_update(
+                    root,
+                    env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?;
+                if let Some((obj_name, new_self)) = upd {
+                    env.insert(obj_name.clone(), new_self);
+                    if !env.is_local(&obj_name) {
+                        crate::interpreter::place::sync_module_global(env, &obj_name);
+                    }
+                }
+                val
+            } else {
+                evaluate_expr(root, env, functions, classes, enums, impl_methods)?
+            };
+            thread_local! {
+                static ARG_CALL_ROOT_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+            }
+            let seq = ARG_CALL_ROOT_SEQ.with(|c| {
+                let id = c.get().wrapping_add(1);
+                c.set(id);
+                id
+            });
+            let tmp_name = format!("\u{0}arg_call_root_{seq}");
+            let class_inst = match &root_val {
+                Value::ClassInstance(inst) => Some(Arc::clone(inst)),
+                _ => None,
+            };
+            env.insert(tmp_name.clone(), root_val);
+            let rewritten = replace_call_root(expr, &tmp_name);
+            let res = evaluate_argument_with_place(&rewritten, env, functions, classes, enums, impl_methods);
+            env.remove(&tmp_name);
+            let (value, place) = res?;
+            let final_place = match (class_inst, place) {
+                (Some(inst), Some(p)) if !p.projections.is_empty() => Some(Place {
+                    root: String::new(),
+                    root_instance: Some(inst),
+                    projections: p.projections,
+                }),
+                _ => None,
+            };
+            return Ok((value, final_place));
+        }
+    }
     if place_indices_side_effect_free(expr, env) {
         let place = resolve_place(expr, env, functions, classes, enums, impl_methods).unwrap_or(None);
         let value = evaluate_expr(expr, env, functions, classes, enums, impl_methods)?;
@@ -3681,6 +3886,9 @@ pub(crate) fn evaluate_argument_with_place(
             }
             Expr::FieldAccess { receiver, field } => {
                 Expr::FieldAccess { receiver: Box::new(bind_indices(receiver, names)), field: field.clone() }
+            }
+            Expr::TupleIndex { receiver, index } => {
+                Expr::TupleIndex { receiver: Box::new(bind_indices(receiver, names)), index: *index }
             }
             Expr::ForceUnwrap(inner) => Expr::ForceUnwrap(Box::new(bind_indices(inner, names))),
             other => other.clone(),
@@ -3752,6 +3960,7 @@ fn write_back_mutable_arguments(
     func: &FunctionDef,
     args: &[Argument],
     arg_places: &[Option<crate::interpreter::place::Place>],
+    pre_global_args: &[(String, Value)],
     outer_env: &mut Env,
     local_env: &Env,
     classes: &HashMap<String, Arc<ClassDef>>,
@@ -4061,8 +4270,23 @@ fn write_back_mutable_arguments(
                             callee_val,
                             Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
                         )
-                        && outer_env.contains_key(&caller_name)
+                        && caller_binding_exists(outer_env, &caller_name)
                     {
+                        // A module-level binding passed as an argument whose
+                        // parameter handle is still identical to its pre-call
+                        // snapshot was never mutated via the parameter (or was
+                        // replaced and restored to its unmutated pre-call
+                        // handle). Skip writing it back so any direct mutation
+                        // performed on the global by its own name during the
+                        // call (`f(SHARED)` doing `a = a + [7]; SHARED.push(3)`)
+                        // is not clobbered by the stale snapshot.
+                        if !outer_env.is_local(&caller_name)
+                            && pre_global_args
+                                .iter()
+                                .any(|(name, pre)| name == &caller_name && same_container_handle(callee_val, pre))
+                        {
+                            continue;
+                        }
                         let new_val = callee_val.clone();
                         trap_self_write("write_back_ident", &func.name, &caller_name, &new_val);
                         if param_is_mut {
@@ -4099,9 +4323,18 @@ fn write_back_mutable_arguments(
                         // no-change path restores it exactly.
                         let taken = outer_env.take_frame_owned(&caller_name);
                         let took = taken.is_some();
-                        if let Some(mut caller_val) = taken.or_else(|| outer_env.get(&caller_name).cloned()) {
+                        if let Some(mut caller_val) = taken.or_else(|| {
+                            if outer_env.is_local(&caller_name) {
+                                outer_env.get(&caller_name).cloned()
+                            } else {
+                                read_nonlocal_global(outer_env, &caller_name)
+                            }
+                        }) {
                             if merge_shared_collection_fields(&mut caller_val, callee_val) {
-                                outer_env.insert(caller_name, caller_val);
+                                outer_env.insert(caller_name.clone(), caller_val);
+                                if !outer_env.is_local(&caller_name) {
+                                    crate::interpreter::place::sync_module_global(outer_env, &caller_name);
+                                }
                             } else if took {
                                 outer_env.restore_frame_owned(caller_name, caller_val);
                             }
@@ -4140,7 +4373,7 @@ fn write_back_mutable_arguments(
                                 callee_val,
                                 Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_) | Value::Enum { .. }
                             ) {
-                                if let Some(mut root) = outer_env.get(&obj_name).cloned() {
+                                if let Some(mut root) = read_caller_binding(outer_env, &obj_name) {
                                     let mut steps = path.clone();
                                     steps.push(FieldStep::Field(field_name.clone()));
                                     let prefix: Option<Vec<String>> = steps
@@ -4159,7 +4392,10 @@ fn write_back_mutable_arguments(
                                     if set_nested_path(&mut root, &steps, callee_val) {
                                         mut_field_written
                                             .insert((obj_name.clone(), render_field_steps(&steps)));
-                                        outer_env.insert(obj_name, root);
+                                        outer_env.insert(obj_name.clone(), root);
+                                        if !outer_env.is_local(&obj_name) {
+                                            crate::interpreter::place::sync_module_global(outer_env, &obj_name);
+                                        }
                                     }
                                 }
                             }
@@ -4170,10 +4406,34 @@ fn write_back_mutable_arguments(
                         continue;
                     }
                     if let Some(callee_val) = callee_val {
-                        if matches!(callee_val, Value::Object { .. } | Value::Enum { .. }) {
+                        if matches!(
+                            callee_val,
+                            Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Tuple(_)
+                        ) {
+                            let mut steps = path.clone();
+                            steps.push(FieldStep::Field(field_name.clone()));
+                            let key = render_field_steps(&steps);
+                            if mut_field_written.iter().any(|(o, f)| {
+                                *o == obj_name && (*f == key || f.starts_with(&format!("{key}.")))
+                            }) {
+                                continue;
+                            }
                             let taken = outer_env.take_frame_owned(&obj_name);
                             let took = taken.is_some();
-                            if let Some(mut root) = taken.or_else(|| outer_env.get(&obj_name).cloned()) {
+                            if let Some(mut root) = taken.or_else(|| read_caller_binding(outer_env, &obj_name)) {
+                                if set_nested_path(&mut root, &steps, callee_val) {
+                                    outer_env.insert(obj_name.clone(), root);
+                                    if !outer_env.is_local(&obj_name) {
+                                        crate::interpreter::place::sync_module_global(outer_env, &obj_name);
+                                    }
+                                } else if took {
+                                    outer_env.restore_frame_owned(obj_name, root);
+                                }
+                            }
+                        } else if matches!(callee_val, Value::Object { .. } | Value::Enum { .. }) {
+                            let taken = outer_env.take_frame_owned(&obj_name);
+                            let took = taken.is_some();
+                            if let Some(mut root) = taken.or_else(|| read_caller_binding(outer_env, &obj_name)) {
                                 let mut steps: Vec<crate::interpreter::place::SubjectStep> = path
                                     .iter()
                                     .map(|step| match step {
@@ -4185,7 +4445,10 @@ fn write_back_mutable_arguments(
                                     .collect();
                                 steps.push(crate::interpreter::place::SubjectStep::Field(field_name.clone()));
                                 if crate::interpreter::place::merge_subject_step(&mut root, &steps, &callee_val) {
-                                    outer_env.insert(obj_name, root);
+                                    outer_env.insert(obj_name.clone(), root);
+                                    if !outer_env.is_local(&obj_name) {
+                                        crate::interpreter::place::sync_module_global(outer_env, &obj_name);
+                                    }
                                 } else if took {
                                     outer_env.restore_frame_owned(obj_name, root);
                                 }
@@ -4220,7 +4483,7 @@ fn write_back_mutable_arguments(
                         // write-back. Take it when this frame owns it outright.
                         let taken = outer_env.take_frame_owned(&obj_name);
                         let took = taken.is_some();
-                        if let Some(obj_val) = taken.or_else(|| outer_env.get(&obj_name).cloned()) {
+                        if let Some(obj_val) = taken.or_else(|| read_caller_binding(outer_env, &obj_name)) {
                             match obj_val {
                                 Value::Object { class, mut fields } => {
                                     if crate::perf_counters::enabled() {
@@ -4277,7 +4540,7 @@ fn write_back_mutable_arguments(
                         // silently dropped.
                         let taken = outer_env.take_frame_owned(&obj_name);
                         let took = taken.is_some();
-                        if let Some(mut obj_val) = taken.or_else(|| outer_env.get(&obj_name).cloned()) {
+                        if let Some(mut obj_val) = taken.or_else(|| read_caller_binding(outer_env, &obj_name)) {
                             let merged = match &mut obj_val {
                                 Value::Object { fields, .. } if fields.contains_key(&field_name) => {
                                     let field = Arc::make_mut(fields)
@@ -4288,7 +4551,10 @@ fn write_back_mutable_arguments(
                                 _ => false,
                             };
                             if merged {
-                                outer_env.insert(obj_name, obj_val);
+                                outer_env.insert(obj_name.clone(), obj_val);
+                                if !outer_env.is_local(&obj_name) {
+                                    crate::interpreter::place::sync_module_global(outer_env, &obj_name);
+                                }
                             } else if took {
                                 outer_env.restore_frame_owned(obj_name, obj_val);
                             }
@@ -4315,6 +4581,7 @@ fn write_back_mutable_arguments(
                     .map(|p| param_writes_back(func, p, self_mode))
                     .unwrap_or(false);
                 if !param_is_mut
+                    && !place.root.is_empty()
                     && (mut_written.contains(&place.root)
                         || mut_field_written.iter().any(|(o, _)| *o == place.root))
                 {
@@ -4326,22 +4593,43 @@ fn write_back_mutable_arguments(
                             callee_val,
                             Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_) | Value::Enum { .. }
                         ) {
-                            mut_field_written.insert((place.root.clone(), format!("@{}", place.root)));
+                            if !place.root.is_empty() {
+                                mut_field_written.insert((place.root.clone(), format!("@{}", place.root)));
+                                if !outer_env.is_local(&place.root) && !outer_env.contains_key(&place.root) {
+                                    crate::interpreter::place::refresh_module_global_root(outer_env, &place.root);
+                                }
+                            }
                             crate::interpreter::place::write_place(outer_env, &place, callee_val);
                         }
                         continue;
                     }
-                    if matches!(callee_val, Value::Object { .. } | Value::Enum { .. }) {
-                        let taken = outer_env.take_frame_owned(&place.root);
-                        let took = taken.is_some();
-                        if let Some(mut root) = taken.or_else(|| outer_env.get(&place.root).cloned()) {
-                            if crate::interpreter::place::merge_place_containers(&mut root, &place.projections, &callee_val) {
-                                outer_env.insert(place.root.clone(), root);
-                                if !outer_env.is_local(&place.root) {
-                                    crate::interpreter::place::sync_module_global(outer_env, &place.root);
+                    if matches!(
+                        callee_val,
+                        Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Tuple(_)
+                    ) {
+                        if !place.root.is_empty()
+                            && !outer_env.is_local(&place.root)
+                            && !outer_env.contains_key(&place.root)
+                        {
+                            crate::interpreter::place::refresh_module_global_root(outer_env, &place.root);
+                        }
+                        crate::interpreter::place::write_place(outer_env, &place, callee_val);
+                    } else if matches!(callee_val, Value::Object { .. } | Value::Enum { .. }) {
+                        if let Some(instance) = &place.root_instance {
+                            let mut root = Value::ClassInstance(Arc::clone(instance));
+                            crate::interpreter::place::merge_place_containers(&mut root, &place.projections, &callee_val);
+                        } else {
+                            let taken = outer_env.take_frame_owned(&place.root);
+                            let took = taken.is_some();
+                            if let Some(mut root) = taken.or_else(|| read_caller_binding(outer_env, &place.root)) {
+                                if crate::interpreter::place::merge_place_containers(&mut root, &place.projections, &callee_val) {
+                                    outer_env.insert(place.root.clone(), root);
+                                    if !outer_env.is_local(&place.root) {
+                                        crate::interpreter::place::sync_module_global(outer_env, &place.root);
+                                    }
+                                } else if took {
+                                    outer_env.restore_frame_owned(place.root.clone(), root);
                                 }
-                            } else if took {
-                                outer_env.restore_frame_owned(place.root.clone(), root);
                             }
                         }
                     }
@@ -4427,6 +4715,7 @@ fn exec_function_inner(
     crate::layout_recorder::record_function_return();
 
     let parked = park_written_back_arguments(func, args, outer_env, classes, self_mode);
+    let pre_global_args = snapshot_nonlocal_container_args(func, args, outer_env, self_mode);
     outer_env.release_scope();
     let result = execute_function_body(
         func,
@@ -4444,8 +4733,18 @@ fn exec_function_inner(
     sync_owned_captured_globals(func, &local_env, outer_env);
 
     if result.is_ok() {
-        write_back_mutable_arguments(func, args, &arg_places, outer_env, &local_env, classes, self_mode);
+        write_back_mutable_arguments(
+            func,
+            args,
+            &arg_places,
+            &pre_global_args,
+            outer_env,
+            &local_env,
+            classes,
+            self_mode,
+        );
     }
+    drop(pre_global_args);
     restore_parked_arguments(&parked, outer_env, &local_env);
     if result.is_ok() {
         write_back_borrow_arguments(func, args, outer_env, &local_env, functions, classes, enums, impl_methods, self_mode)?;
@@ -4521,6 +4820,7 @@ fn exec_function_with_values_and_writeback_inner(
 
     let t = phase_start();
     let parked = park_written_back_arguments(func, original_args, outer_env, classes, self_mode);
+    let pre_global_args = snapshot_nonlocal_container_args(func, original_args, outer_env, self_mode);
     outer_env.release_scope();
     phase_end(&pc::OWNED_NS_PARK, t);
     let t = phase_start();
@@ -4546,8 +4846,18 @@ fn exec_function_with_values_and_writeback_inner(
 
     let t = phase_start();
     if result.is_ok() {
-        write_back_mutable_arguments(func, original_args, &arg_places, outer_env, &local_env, classes, self_mode);
+        write_back_mutable_arguments(
+            func,
+            original_args,
+            &arg_places,
+            &pre_global_args,
+            outer_env,
+            &local_env,
+            classes,
+            self_mode,
+        );
     }
+    drop(pre_global_args);
     phase_end(&pc::OWNED_NS_WRITEBACK, t);
     let t = phase_start();
     restore_parked_arguments(&parked, outer_env, &local_env);

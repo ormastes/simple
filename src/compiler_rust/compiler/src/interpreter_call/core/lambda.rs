@@ -180,17 +180,27 @@ fn exec_lambda_impl(
                             if let Some(mut caller_val) = taken.or_else(|| call_env.get(caller_name).cloned()) {
                                 if merge_shared_collection_fields(&mut caller_val, callee_val) {
                                     call_env.insert(caller_name.clone(), caller_val);
+                                    if !call_env.is_local(caller_name) {
+                                        crate::interpreter::place::sync_module_global(call_env, caller_name);
+                                    }
                                 } else if took {
                                     call_env.restore_frame_owned(caller_name.clone(), caller_val);
                                 }
                             }
                         } else if matches!(
                             callee_val,
-                            Value::Array(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
+                            Value::Array(_)
+                                | Value::ByteArray(_)
+                                | Value::Dict(_)
+                                | Value::Object { .. }
+                                | Value::Tuple(_)
                         ) && call_env.contains_key(caller_name)
                         {
                             let new_val = callee_val.clone();
                             call_env.insert(caller_name.clone(), new_val);
+                            if !call_env.is_local(caller_name) {
+                                crate::interpreter::place::sync_module_global(call_env, caller_name);
+                            }
                         }
                     }
                 }
@@ -224,6 +234,9 @@ fn exec_lambda_impl(
                                         };
                                         if merged {
                                             call_env.insert(obj_name.clone(), obj_val);
+                                            if !call_env.is_local(obj_name) {
+                                                crate::interpreter::place::sync_module_global(call_env, obj_name);
+                                            }
                                         } else if took {
                                             call_env.restore_frame_owned(obj_name.clone(), obj_val);
                                         }
@@ -232,7 +245,11 @@ fn exec_lambda_impl(
                                 }
                             } else if matches!(
                                 callee_val,
-                                Value::Array(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
+                                Value::Array(_)
+                                    | Value::ByteArray(_)
+                                    | Value::Dict(_)
+                                    | Value::Object { .. }
+                                    | Value::Tuple(_)
                             ) {
                                 // Same dead-alias copy-on-write the named-fn
                                 // write-back had (function_exec.rs): with
@@ -246,6 +263,18 @@ fn exec_lambda_impl(
                                     Some(Value::Object { class, mut fields }) => {
                                         Arc::make_mut(&mut fields).insert(field.clone(), callee_val);
                                         call_env.insert(obj_name.clone(), Value::Object { class, fields });
+                                        if !call_env.is_local(obj_name) {
+                                            crate::interpreter::place::sync_module_global(call_env, obj_name);
+                                        }
+                                    }
+                                    Some(Value::ClassInstance(instance)) => {
+                                        instance.set_field(field.clone(), callee_val);
+                                        if took {
+                                            call_env.restore_frame_owned(
+                                                obj_name.clone(),
+                                                Value::ClassInstance(instance),
+                                            );
+                                        }
                                     }
                                     Some(other) if took => {
                                         call_env.restore_frame_owned(obj_name.clone(), other);

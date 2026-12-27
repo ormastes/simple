@@ -1879,6 +1879,21 @@ pub(crate) fn evaluate_method_call(
             // Not found — fall through to the shared error/UFCS path below.
         }
         Value::Object { class, fields } => {
+            if class == "__range__" {
+                if let Some(result) = try_eval_range_method(
+                    &recv_val,
+                    fields,
+                    method,
+                    args,
+                    env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )? {
+                    return Ok(result);
+                }
+            }
             // Try to find and execute the method
             if let Some(result) = find_and_exec_method(
                 method,
@@ -2506,6 +2521,21 @@ pub(crate) fn evaluate_method_call_with_self_update(
 
     // Only handle Object methods with self mutation
     if let Value::Object { ref class, ref fields } = recv_val {
+        if class == "__range__" {
+            if let Some(result) = try_eval_range_method(
+                &recv_val,
+                fields,
+                method,
+                args,
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )? {
+                return Ok((result, None));
+            }
+        }
         // Try to find and execute the method
         if let Some((result, updated_self)) = special::find_and_exec_method_with_self(
             method,
@@ -2897,6 +2927,125 @@ pub(crate) fn evaluate_method_call_with_self_update(
     Ok((result, updated_self))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_eval_range_method(
+    recv_val: &Value,
+    fields: &HashMap<String, Value>,
+    method: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<Value>, CompileError> {
+    // Bounded integer ranges (`0..3`, `0..=3`): preserve `__range__` on
+    // `clone`/`copy`, answer O(1) queries (`len`, `is_empty`, `contains`)
+    // without allocating, and materialize only for explicit collection/iterator
+    // methods under a safety cap before falling through to
+    // `try_bare_some_option_method`.
+    if matches!(method, "clone" | "copy") && args.is_empty() {
+        return Ok(Some(recv_val.clone()));
+    }
+    let (Some(Value::Int(start)), Some(Value::Int(end))) = (fields.get("start"), fields.get("end")) else {
+        return Ok(None);
+    };
+    let inclusive = fields.get("inclusive").map(|v| v.truthy()).unwrap_or(false);
+    let step = fields.get("step").and_then(|v| v.as_int().ok()).unwrap_or(1);
+    let count = range_element_count(*start, *end, inclusive, step);
+    if matches!(method, "len" | "length") && args.is_empty() {
+        return Ok(Some(Value::Int(i64::try_from(count).unwrap_or(i64::MAX))));
+    }
+    if method == "is_empty" && args.is_empty() {
+        return Ok(Some(Value::Bool(count == 0)));
+    }
+    if matches!(method, "contains" | "has") && args.len() == 1 {
+        let needle = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
+        let found = match needle {
+            Value::Int(n) => range_contains_int(*start, *end, inclusive, step, n),
+            Value::UInt { value, .. } => i64::try_from(value)
+                .map(|n| range_contains_int(*start, *end, inclusive, step, n))
+                .unwrap_or(false),
+            _ => false,
+        };
+        return Ok(Some(Value::Bool(found)));
+    }
+    const RANGE_COLLECTION_METHODS: &[&str] = &[
+        "to_list", "collect", "map", "filter", "fold", "reduce", "any", "all",
+        "find", "for_each", "each", "enumerate", "zip", "take", "skip",
+        "rev", "reverse", "first", "last", "sum", "join", "flat_map",
+        "count", "slice", "chunks", "windows", "sort", "min", "max",
+        "index_of", "last_index_of", "take_while", "drop_while", "partition",
+    ];
+    const MAX_RANGE_MATERIALIZE: u128 = 10_000_000;
+    if RANGE_COLLECTION_METHODS.contains(&method) {
+        if count > MAX_RANGE_MATERIALIZE {
+            let ctx = ErrorContext::new()
+                .with_code(codes::INVALID_OPERATION)
+                .with_help("iterate with a `for` loop or slice to a smaller bound before materializing");
+            return Err(CompileError::semantic_with_context(
+                format!(
+                    "range has {count} elements, exceeding materialization limit of {MAX_RANGE_MATERIALIZE} for `{method}()`"
+                ),
+                ctx,
+            ));
+        }
+        let items = crate::interpreter::interpreter_helpers::range_object_values(*start, *end, inclusive, step);
+        if matches!(method, "to_list" | "collect") && args.is_empty() {
+            return Ok(Some(Value::array(items)));
+        }
+        return collections::handle_array_methods(&items, method, args, env, functions, classes, enums, impl_methods);
+    }
+    Ok(None)
+}
+
+fn range_element_count(start: i64, end: i64, inclusive: bool, step: i64) -> u128 {
+    if step == 0 {
+        return 0;
+    }
+    let (s, e, st) = (i128::from(start), i128::from(end), i128::from(step));
+    if st > 0 {
+        if inclusive {
+            if s > e {
+                0
+            } else {
+                ((e - s) / st + 1) as u128
+            }
+        } else if s >= e {
+            0
+        } else {
+            ((e - s - 1) / st + 1) as u128
+        }
+    } else {
+        let abs_st = -st;
+        if inclusive {
+            if s < e {
+                0
+            } else {
+                ((s - e) / abs_st + 1) as u128
+            }
+        } else if s <= e {
+            0
+        } else {
+            ((s - e - 1) / abs_st + 1) as u128
+        }
+    }
+}
+
+fn range_contains_int(start: i64, end: i64, inclusive: bool, step: i64, needle: i64) -> bool {
+    if step == 0 {
+        return false;
+    }
+    let (s, e, st, n) = (i128::from(start), i128::from(end), i128::from(step), i128::from(needle));
+    if st > 0 {
+        let in_bounds = if inclusive { n >= s && n <= e } else { n >= s && n < e };
+        in_bounds && (n - s) % st == 0
+    } else {
+        let in_bounds = if inclusive { n <= s && n >= e } else { n <= s && n > e };
+        in_bounds && (s - n) % (-st) == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3207,5 +3356,41 @@ mod ufcs_receiver_type_gate_tests {
         let module_bad = Parser::new("fn main() -> bool:\n    val x: i64? = nil\n    if false:\n        return x.is_nil()\n    false\n").parse().expect("parse");
         let err = evaluate_module(&module_bad.items).expect_err("dead-branch is_nil must fail");
         assert!(format!("{err:?}").contains(diag), "unexpected err: {err:?}");
+    }
+
+    #[test]
+    fn range_o1_queries_and_materialization_cap_on_huge_ranges() {
+        let src = "\
+fn main() -> i64:
+    val big = 0..1000000000
+    val inc = 1..=1000000000
+    val empty = 5..5
+    if big.len() == 1000000000 and not big.is_empty() and big.contains(5) and not big.contains(1000000000) and inc.len() == 1000000000 and inc.contains(1000000000) and empty.is_empty() and empty.len() == 0 and not empty.contains(5):
+        return 1
+    0
+";
+        let module = Parser::new(src).parse().expect("parse");
+        assert_eq!(evaluate_module(&module.items).expect("eval huge range queries"), 1);
+
+        let cap_src = "fn main() -> i64:\n    val xs = (0..1000000000).to_list()\n    xs.len()\n";
+        let cap_mod = Parser::new(cap_src).parse().expect("parse");
+        let err = evaluate_module(&cap_mod.items).expect_err("huge range materialization must error instead of OOM");
+        assert!(
+            format!("{err:?}").contains("exceeding materialization limit"),
+            "unexpected err: {err:?}"
+        );
+    }
+
+    #[test]
+    fn range_clone_preserves_range_object() {
+        let src = "\
+fn main() -> i64:
+    val r = (0..5).clone()
+    if r.start == 0 and r.end == 5 and r.len() == 5 and r.contains(4) and not r.contains(5):
+        return 1
+    0
+";
+        let module = Parser::new(src).parse().expect("parse");
+        assert_eq!(evaluate_module(&module.items).expect("eval range clone"), 1);
     }
 }

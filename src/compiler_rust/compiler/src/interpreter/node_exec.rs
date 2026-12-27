@@ -94,6 +94,8 @@ fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
 }
 
 pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value {
+    let resolved_ty = ty.map(super::resolve_declared_type_alias);
+    let ty = resolved_ty.as_ref();
     let value = open_present_option(value, ty);
     match ty {
         // A `bool`-declared binding: absent (`Value::Nil`) is false and an
@@ -139,19 +141,19 @@ pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value 
 /// True when `ty` (or a value nested inside `Option`, `Array`, or capability)
 /// requires runtime value coercion on assignment or array element stores.
 pub(crate) fn has_coercible_slot_type(ty: &Type) -> bool {
-    match ty {
-        Type::Capability { inner, .. } | Type::Optional(inner) | Type::Array { element: inner, .. } => {
-            has_coercible_slot_type(inner)
+    fn check(ty: &Type) -> bool {
+        match ty {
+            Type::Capability { inner, .. } | Type::Optional(inner) | Type::Array { element: inner, .. } => check(inner),
+            Type::Generic { name, args } if name == "Option" && args.len() == 1 => check(&args[0]),
+            Type::Simple(name) => matches!(
+                name.as_str(),
+                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
+            ),
+            _ => false,
         }
-        Type::Generic { name, args } if name == "Option" && args.len() == 1 => {
-            has_coercible_slot_type(&args[0])
-        }
-        Type::Simple(name) => matches!(
-            name.as_str(),
-            "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
-        ),
-        _ => false,
     }
+    let resolved = super::resolve_declared_type_alias(ty);
+    check(&resolved)
 }
 
 /// True when a declared binding/parameter/global slot type must be retained
@@ -319,6 +321,8 @@ fn record_let_binding(
             _ => None,
         },
     };
+    let resolved_annotation = annotation.map(super::resolve_declared_type_alias);
+    let annotation = resolved_annotation.as_ref();
     // Unannotated: the initializer's static width (`val w = x as i32`,
     // `val n = m + 1` with `m: i32`), so later arithmetic on `w`/`n` wraps
     // at the same width the pure-Simple compiler types it with.
@@ -541,6 +545,8 @@ fn float_to_declared_unsigned(f: f64, width: u8) -> Value {
 /// and non-`bool` / `Option<...>` fields intact. When `init` is `None`,
 /// omitted undefaulted `class` fields preserve `Value::Nil`.
 fn coerce_field_value(value: Value, ty: &Type, init: Option<&Expr>) -> Value {
+    let resolved = super::resolve_declared_type_alias(ty);
+    let ty = &resolved;
     let value = open_present_option(value, Some(ty));
     if init.is_some() {
         if matches!(init, Some(Expr::ExistsCheck(_))) {
@@ -556,8 +562,18 @@ fn coerce_field_value(value: Value, ty: &Type, init: Option<&Expr>) -> Value {
             };
         }
     }
-    let value = coerce_to_declared_unsigned(value, Some(ty));
-    coerce_to_declared_float(value, Some(ty))
+    match ty {
+        Type::Array { element, size: None } if matches!(element.as_ref(), Type::Simple(name) if name == "u8") => {
+            pack_u8_array(value)
+        }
+        Type::Array { element, .. } if has_coercible_slot_type(element) => {
+            coerce_to_declared_array(value, element)
+        }
+        _ => {
+            let value = coerce_to_declared_unsigned(value, Some(ty));
+            coerce_to_declared_float(value, Some(ty))
+        }
+    }
 }
 
 pub(crate) fn coerce_to_declared_field_init(
@@ -639,6 +655,7 @@ fn coerce_store_at_field_place_init(
     };
     let owner = super::place::Place {
         root: field_place.root.clone(),
+        root_instance: field_place.root_instance.clone(),
         projections: owner_projs.to_vec(),
     };
     let Some(class_name) = owner_class_name(env, &owner) else {
@@ -798,10 +815,27 @@ fn pack_u8_array(value: Value) -> Value {
     let mut bytes = Vec::with_capacity(data.len());
     for element in data.iter() {
         match element {
-            // Same domain as the packed-array repack after a mutation
-            // (`repack_byte_result`): any integer that fits a byte.
-            Value::UInt { value: byte, .. } if *byte <= 0xFF => bytes.push(*byte as u8),
-            Value::Int(byte) if (0..=0xFF).contains(byte) => bytes.push(*byte as u8),
+            // Truncate numeric elements to u8 (modulo 256), matching
+            // `coerce_to_declared_unsigned` for scalar `u8` and `[u16]`/`[u32]`
+            // element-by-element coercion. Non-numeric values bail out unchanged.
+            Value::UInt { value: byte, .. } => bytes.push(*byte as u8),
+            Value::Int(byte) => bytes.push(*byte as u8),
+            Value::Float(f) => {
+                let crate::semantics::CastNumericResult::Int(v) =
+                    crate::semantics::cast_float_to_numeric(*f, crate::semantics::NumericType::U8)
+                else {
+                    return value;
+                };
+                bytes.push(v as u8);
+            }
+            Value::Float32(f) => {
+                let crate::semantics::CastNumericResult::Int(v) =
+                    crate::semantics::cast_float_to_numeric(*f as f64, crate::semantics::NumericType::U8)
+                else {
+                    return value;
+                };
+                bytes.push(v as u8);
+            }
             _ => return value,
         }
     }
@@ -2714,6 +2748,7 @@ pub(crate) fn exec_assignment(
                     if env.contains_key(array_name) {
                         let place = super::place::Place {
                             root: array_name.clone(),
+                            root_instance: None,
                             projections: vec![
                                 super::place::Projection::Index(index_value),
                                 super::place::Projection::Field(field.clone()),

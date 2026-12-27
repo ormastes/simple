@@ -838,9 +838,10 @@ pub(crate) fn current_fn_return_type() -> Option<Type> {
 
 pub(crate) fn record_global_declared_slot_type(owner: Option<&str>, name: &str, ty: Option<&Type>) {
     let key = (owner.map(str::to_owned), name.to_owned());
+    let resolved = ty.map(resolve_declared_type_alias);
     GLOBAL_DECLARED_SLOT_TYPES.with(|cell| {
         let mut map = cell.borrow_mut();
-        match ty.filter(|t| crate::interpreter::should_record_declared_slot_type(t)) {
+        match resolved.as_ref().filter(|t| crate::interpreter::should_record_declared_slot_type(t)) {
             Some(narrow) => {
                 map.insert(key, narrow.clone());
             }
@@ -849,6 +850,50 @@ pub(crate) fn record_global_declared_slot_type(owner: Option<&str>, name: &str, 
             }
         }
     });
+}
+
+pub(crate) fn record_declared_type_alias(name: &str, ty: &Type) {
+    DECLARED_TYPE_ALIASES.with(|cell| {
+        cell.borrow_mut().insert(name.to_owned(), ty.clone());
+    });
+}
+
+pub(crate) fn resolve_declared_type_alias(ty: &Type) -> Type {
+    fn resolve_inner(ty: &Type, aliases: &HashMap<String, Type>, depth: u8) -> Type {
+        if depth == 0 {
+            return ty.clone();
+        }
+        match ty {
+            Type::Simple(name) => match aliases.get(name) {
+                Some(target) => resolve_inner(target, aliases, depth - 1),
+                None => ty.clone(),
+            },
+            Type::Array { element, size } => Type::Array {
+                element: Box::new(resolve_inner(element, aliases, depth - 1)),
+                size: size.clone(),
+            },
+            Type::Optional(inner) => Type::Optional(Box::new(resolve_inner(inner, aliases, depth - 1))),
+            Type::Capability { capability, inner } => Type::Capability {
+                capability: *capability,
+                inner: Box::new(resolve_inner(inner, aliases, depth - 1)),
+            },
+            Type::Generic { name, args } => Type::Generic {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| resolve_inner(arg, aliases, depth - 1))
+                    .collect(),
+            },
+            _ => ty.clone(),
+        }
+    }
+    DECLARED_TYPE_ALIASES.with(|cell| {
+        let aliases = cell.borrow();
+        if aliases.is_empty() {
+            return ty.clone();
+        }
+        resolve_inner(ty, &aliases, 8)
+    })
 }
 
 pub(crate) fn global_declared_slot_type(env: &crate::value::Env, name: &str) -> Option<Type> {
@@ -1202,6 +1247,10 @@ thread_local! {
     /// integer payloads (`i8`/`i16`/`i32`/`u8`/`u16`/`u32`, or `T?`/`[T]`/`fn -> T`).
     /// Keyed by `(owner_module, source_name)` (`None` for flat/entry globals).
     pub(crate) static GLOBAL_DECLARED_SLOT_TYPES: RefCell<HashMap<(Option<String>, String), Type>> = RefCell::new(HashMap::new());
+    /// Non-generic type aliases (`type Bytes = [u8]`) recorded during module
+    /// evaluation so runtime coercion and element-width tracking see the
+    /// underlying type behind an alias.
+    pub(crate) static DECLARED_TYPE_ALIASES: RefCell<HashMap<String, Type>> = RefCell::new(HashMap::new());
     /// Live globals keyed by their defining module.
     pub(crate) static MODULE_GLOBALS_BY_OWNER: RefCell<OwnedGlobals> = RefCell::new(Arc::new(HashMap::new()));
     /// Every imported module whose globals or top-level statements the loader
@@ -1978,6 +2027,7 @@ pub fn clear_interpreter_state() {
     // module names on the same thread (bug: reentrant test order-dependence).
     MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
     GLOBAL_DECLARED_SLOT_TYPES.with(|cell| cell.borrow_mut().clear());
+    DECLARED_TYPE_ALIASES.with(|cell| cell.borrow_mut().clear());
     crate::interpreter::interpreter_module::clear_lazy_imports();
     MODULE_GLOBALS_BY_OWNER.with(|cell| *cell.borrow_mut() = Arc::new(HashMap::new()));
     FLATTENED_OWNERS.with(|cell| cell.borrow_mut().clear());

@@ -1162,19 +1162,27 @@ pub(super) fn eval_op_expr(
                         joined.extend_from_slice(b);
                         Ok(Value::ByteArray(Arc::new(joined)))
                     }
-                    (Value::Array(a), Value::ByteArray(b) | Value::FrozenByteArray(b))
-                        if a.iter().all(|v| matches!(v.as_int(), Ok(0..=255))) =>
-                    {
-                        let mut joined: Vec<u8> = a.iter().map(|v| v.as_int().unwrap_or(0) as u8).collect();
-                        joined.extend_from_slice(b);
-                        Ok(Value::ByteArray(Arc::new(joined)))
+                    (Value::Array(a), Value::ByteArray(b) | Value::FrozenByteArray(b)) => {
+                        if a.iter().all(|v| matches!(v.as_int(), Ok(0..=255))) {
+                            let mut joined: Vec<u8> = a.iter().map(|v| v.as_int().unwrap_or(0) as u8).collect();
+                            joined.extend_from_slice(b);
+                            Ok(Value::ByteArray(Arc::new(joined)))
+                        } else {
+                            let mut joined = a.to_vec();
+                            joined.extend(Value::byte_array_values(b));
+                            Ok(Value::array(joined))
+                        }
                     }
-                    (Value::ByteArray(a) | Value::FrozenByteArray(a), Value::Array(b))
-                        if b.iter().all(|v| matches!(v.as_int(), Ok(0..=255))) =>
-                    {
-                        let mut joined = a.as_ref().clone();
-                        joined.extend(b.iter().map(|v| v.as_int().unwrap_or(0) as u8));
-                        Ok(Value::ByteArray(Arc::new(joined)))
+                    (Value::ByteArray(a) | Value::FrozenByteArray(a), Value::Array(b)) => {
+                        if b.iter().all(|v| matches!(v.as_int(), Ok(0..=255))) {
+                            let mut joined = a.as_ref().clone();
+                            joined.extend(b.iter().map(|v| v.as_int().unwrap_or(0) as u8));
+                            Ok(Value::ByteArray(Arc::new(joined)))
+                        } else {
+                            let mut joined = Value::byte_array_values(a);
+                            joined.extend(b.iter().cloned());
+                            Ok(Value::array(joined))
+                        }
                     }
                     _ if use_f32 => Ok(Value::Float32(as_f32(&left_val)? + as_f32(&right_val)?)),
                     _ if use_float => Ok(Value::Float(left_val.as_float()? + right_val.as_float()?)),

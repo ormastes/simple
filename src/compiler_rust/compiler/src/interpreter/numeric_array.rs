@@ -30,19 +30,23 @@ impl NumericKind {
     }
 
     pub(crate) fn from_type(ty: &Type) -> Option<Self> {
-        match ty {
-            Type::Simple(name) => match name.as_str() {
-                "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => Some(Self::INTEGER),
-                "f32" => Some(Self::F32),
-                "f64" => Some(Self::F64),
+        fn from_resolved(ty: &Type) -> Option<NumericKind> {
+            match ty {
+                Type::Simple(name) => match name.as_str() {
+                    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => Some(NumericKind::INTEGER),
+                    "f32" => Some(NumericKind::F32),
+                    "f64" => Some(NumericKind::F64),
+                    _ => None,
+                },
+                Type::Array { element, .. } if matches!(element.as_ref(), Type::Simple(ty) if ty == "any") => {
+                    Some(NumericKind::ERASED_ARRAY)
+                }
+                Type::Array { element, .. } => from_resolved(element)?.array(),
                 _ => None,
-            },
-            Type::Array { element, .. } if matches!(element.as_ref(), Type::Simple(ty) if ty == "any") => {
-                Some(Self::ERASED_ARRAY)
             }
-            Type::Array { element, .. } => Self::from_type(element)?.array(),
-            _ => None,
         }
+        let resolved = super::resolve_declared_type_alias(ty);
+        from_resolved(&resolved)
     }
 
     pub(crate) fn array(self) -> Option<Self> {
@@ -150,7 +154,8 @@ pub(crate) fn is_byte_list_field(
 }
 
 pub(crate) fn is_byte_list(ty: &Type) -> bool {
-    matches!(ty, Type::Array { element, .. } if matches!(element.as_ref(), Type::Simple(name) if name == "u8"))
+    let resolved = super::resolve_declared_type_alias(ty);
+    matches!(resolved, Type::Array { element, .. } if matches!(element.as_ref(), Type::Simple(name) if name == "u8"))
 }
 
 /// Resolve a declared receiver class without consulting its current runtime
@@ -400,5 +405,48 @@ mod tests {
         env.exit_block_local("y");
         env.exit_block_local("x");
         assert!(!env.is_local("x"));
+    }
+
+    #[test]
+    fn cyclic_wrapper_type_aliases_do_not_stack_overflow() {
+        use simple_parser::ast::Type;
+        crate::interpreter::clear_interpreter_state();
+        crate::interpreter::record_declared_type_alias(
+            "CyclicArr",
+            &Type::Array {
+                element: Box::new(Type::Simple("CyclicArr".into())),
+                size: None,
+            },
+        );
+        crate::interpreter::record_declared_type_alias(
+            "CyclicOpt",
+            &Type::Optional(Box::new(Type::Simple("CyclicOpt".into()))),
+        );
+        crate::interpreter::record_declared_type_alias(
+            "CyclicGenOpt",
+            &Type::Generic {
+                name: "Option".into(),
+                args: vec![Type::Simple("CyclicGenOpt".into())],
+            },
+        );
+        crate::interpreter::record_declared_type_alias(
+            "ByteSliceAlias",
+            &Type::Array {
+                element: Box::new(Type::Simple("u8".into())),
+                size: None,
+            },
+        );
+
+        assert!(!crate::interpreter::has_coercible_slot_type(&Type::Simple("CyclicArr".into())));
+        assert!(!crate::interpreter::has_coercible_slot_type(&Type::Simple("CyclicOpt".into())));
+        assert!(!crate::interpreter::has_coercible_slot_type(&Type::Simple("CyclicGenOpt".into())));
+        assert_eq!(NumericKind::from_type(&Type::Simple("CyclicArr".into())), None);
+
+        let opt_bytes = Type::Generic {
+            name: "Option".into(),
+            args: vec![Type::Simple("ByteSliceAlias".into())],
+        };
+        assert!(crate::interpreter::has_coercible_slot_type(&opt_bytes));
+        crate::interpreter::clear_interpreter_state();
     }
 }

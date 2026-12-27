@@ -1,6 +1,6 @@
 # Seed interpreter: a class object returned by a method call loses what its method writes into an argument
 
-**Status:** OPEN (P1; a plain call gives a wrong answer without an error)
+**Status:** FIXED (2026-12-27 wave2c1; verified in both interpreter and Cranelift JIT modes)
 
 ```simple
 class Ring:
@@ -72,3 +72,9 @@ unchanged, in a spec run by the interpreter. The code there names the object fir
 
 2026-12-24, linux aarch64: seed bin/local/simple, build-commit 380c1296513, 58,280,120 bytes, 2026-12-16. All forms
 above were run in both modes. A seed built from today's source was not run; the branch quoted is the same there.
+
+## Resolution (2026-12-27)
+
+Added a `Value::ClassInstance` branch next to `Value::Object` in `handle_method_call_with_self_update` (`src/compiler_rust/compiler/src/interpreter_helpers/patterns.rs`) that dispatches through `find_and_exec_method` / `GLOBAL_IMPL_METHODS` directly on the caller's live `env`.
+- Reproducer: `test/01_unit/compiler/95.interp/interpreter/class_from_method_call_arg_write_repro_spec.spl` (PASS in interpreter & Cranelift JIT)
+- Prevention: `test/01_unit/compiler/95.interp/interpreter/class_from_method_call_arg_write_prevention_spec.spl` (PASS in interpreter & Cranelift JIT)
