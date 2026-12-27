@@ -83,7 +83,7 @@ See [tracking_db.md](../05_design/infra/tracking/tracking_db.md) for the authori
   - **Never renumber or delete** numeric TODO IDs or feature IDs (preserves commit-log and `plan12` integrity).
 - **Root-cause ownership rule (§6) & satellite repos:**
   - Compiler, toolchain, bootstrap seed, runtime, shared `src/lib/` stdlib, and `ormastes/simple`-owned P5 CI bugs/TODOs/features **stay in `ormastes/simple`** (with cross-links to product repos).
-  - Product-only records belong in their canonical satellite repo's `doc/08_tracking/` (`ormastes/simple-os`, `ormastes/simple-ide`, `ormastes/simple-browser`, `ormastes/simple-caret-suite`, `ormastes/simple-spostgre`, `ormastes/svllm`, `ormastes/simple-erp`, `ormastes/simple-payment`, `ormastes/simple-restaurant`, `ormastes/simple.nvim`).
+  - Product-only records belong in their canonical satellite repo's `doc/08_tracking/` (`ormastes/simple-os`, `ormastes/simple-ide`, `ormastes/simple-browser`, `ormastes/simple-caret-suite`, `ormastes/simple-spostgre`, `ormastes/slang`, `ormastes/simple-erp`, `ormastes/simple-payment`, `ormastes/simple-restaurant`, `ormastes/simple.nvim`).
 - **Split-repo migration CLI & `superseded` closures:**
   - Command:
     ```bash

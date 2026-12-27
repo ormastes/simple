@@ -96,7 +96,7 @@ Larger products and sample projects live in their own repositories. Several are 
 | [simple-payment](https://github.com/ormastes/simple-payment) | Payment library |
 | [simple_registry](https://github.com/ormastes/simple_registry) | Package registry index |
 | [Spipe](https://github.com/ormastes/Spipe) | SPipe development pipeline toolchain |
-| [svllm](https://github.com/ormastes/svllm) | LLM inference in Simple |
+| [slang](https://github.com/ormastes/slang) | LLM inference server in Simple |
 | [trace32_tools](https://github.com/ormastes/trace32_tools) | TRACE32 debugger tooling |
 | [simple-baremetal](https://github.com/ormastes/simple-baremetal), [simple-qemu](https://github.com/ormastes/simple-qemu), [simple-riscv](https://github.com/ormastes/simple-riscv), [simple-mllvm-qemu-rtl](https://github.com/ormastes/simple-mllvm-qemu-rtl) | Embedded, QEMU and RISC-V/RTL examples |
 | [simple-spostgre](https://github.com/ormastes/simple-spostgre), [simple_cuda_example](https://github.com/ormastes/simple_cuda_example), [simple_deeplearning_study](https://github.com/ormastes/simple_deeplearning_study) | Database, CUDA and deep-learning examples |

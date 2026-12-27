@@ -1,46 +1,37 @@
+<p align="center"><img src="https://raw.githubusercontent.com/ormastes/simple/release/1.0.0/assets/brand/simple-iceman.svg" width="72" alt="Simple"></p>
+
 # slang
 
-vLLM-like LLM serving engine for Simple / SimpleOS.
+> In-tree copy of [ormastes/slang](https://github.com/ormastes/slang); the standalone repository is the source of truth.
 
-This repository is the **product** wrapping of slang — the service binary,
-deployment configs, and integration tests. The reusable library logic
-lives in the main [`simple`](https://github.com/ormastes/simple) repo
-under `src/lib/gc_async_mut/slang/` and is pulled in when this repo is
-checked out as a submodule at `examples/slang/` in the main tree.
+OpenAI-compatible LLM serving engine (pure-Simple and ggml backends) for Simple and SimpleOS.
+
+Renamed from `ormastes/svllm` and unified with `slang` into one LLM server.
+
+Part of the [Simple](https://github.com/ormastes/simple) ecosystem; see also [simply](https://github.com/ormastes/simply).
+
+This directory holds the standalone service entry point and status notes. The reusable engine library (`src/lib/gc_async_mut/slang/`), packer CLI (`src/app/slang_pack/`), in-tree server (`src/app/slang_server/`), and test suite live in [`ormastes/simple`](https://github.com/ormastes/simple).
 
 ## Status
 
-**Resident serial engine through S3 request ownership.** The reusable engine can
-hold one model, generate through separately owned request contexts, and reuse a
-bounded set of exact-token prefix snapshots. Request handles are generation
-checked and teardown refuses active requests. Execution is still advanced by
-one serial owner: paged KV, continuous batching, spill/transport, and parallel
-request advancement are not implemented.
+**Unified OpenAI-compatible server through Phase A6** (with resident serial engine, exact/tree prefix caching, pure-Simple Llama runner, and ggml backend). See [`doc/STATUS.md`](doc/STATUS.md).
+
+## Quick start
+
+```sh
+simple run src/bin/slang.spl -- --help
+simple run src/bin/slang.spl -- serve --plaintext-development \
+    --models=<dir> --model=<id> --host=127.0.0.1 --port=8721
+```
 
 ## Layout
 
 ```
-src/bin/slang.spl      # product service entry point
-test/02_integration/      # TTFT / throughput benchmarks (A6+)
-doc/                   # runbooks, deployment notes
-```
-
-## Design docs
-
-Canonical design lives in the main `simple` repo:
-
-- `doc/05_design/slang/slang_master_plan.md` — phased roadmap
-- `doc/05_design/nvfs/slang_requirements.md` — filesystem contract slang asks for
-
-## Build & run
-
-From the main `simple` repo, once this is checked out as a submodule:
-
-```sh
-cd examples/slang
-bin/simple run src/bin/slang.spl
+src/bin/slang.spl         # unified service entry point
+doc/STATUS.md             # phase status
+doc/08_tracking/README.md # tracking provenance (in standalone repo)
 ```
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
