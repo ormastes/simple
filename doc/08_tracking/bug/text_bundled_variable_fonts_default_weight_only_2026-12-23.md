@@ -1,9 +1,9 @@
 # Bundled variable fonts other than Nunito draw one weight only
 
 **Bug ID:** `text_bundled_variable_fonts_default_weight_only_2026-12-23`
-**Status:** open (P2)
+**Status:** closed (P2)
 **Created:** 2026-12-23
-**Updated:** 2026-12-23
+**Updated:** 2026-12-27
 **File:** `src/lib/common/encoding/font_registry.spl`
 **Reproducible by:** html text in Caveat, Roboto Slab or Noto Sans SC at font-weight 400 and 700
 **Shard:** `doc/08_tracking/bug/db/text_bundled_variable_fonts_default_weight_only_2026-12-23.sdn`
