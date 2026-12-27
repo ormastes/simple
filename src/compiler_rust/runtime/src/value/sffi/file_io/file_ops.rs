@@ -349,6 +349,13 @@ pub extern "C" fn rt_file_read_regular_no_follow_last_failure() -> i64 {
 /// the content (the text caller does). Returns the arm code (`READ_NF_OK` on
 /// success) plus the raw bytes; an allocated empty `Vec` remains a successful
 /// empty-file result.
+fn zeroize_vec(buf: &mut Vec<u8>) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 unsafe fn rt_read_regular_no_follow_buffer(
     path_ptr: *const u8,
     path_len: u64,
@@ -395,12 +402,17 @@ unsafe fn rt_read_regular_no_follow_buffer(
         Some(limit) => limit,
         None => return (READ_NF_TOO_LARGE, Vec::new()),
     };
-    let mut raw = Vec::new();
+    let initial_cap = (metadata.len() as usize)
+        .saturating_add(1)
+        .min(read_limit as usize);
+    let mut raw = Vec::with_capacity(initial_cap);
     let mut bounded = file.take(read_limit);
     if bounded.read_to_end(&mut raw).is_err() {
+        zeroize_vec(&mut raw);
         return (READ_NF_READ, Vec::new());
     }
     if raw.len() as i64 > max_bytes {
+        zeroize_vec(&mut raw);
         return (READ_NF_TOO_LARGE, Vec::new());
     }
     (READ_NF_OK, raw)
@@ -469,11 +481,13 @@ pub unsafe extern "C" fn rt_file_read_regular_no_follow_bounded_bytes(
     if !runtime_capability_allowed(READ_FILE_CAPABILITY_ID) {
         return read_no_follow_fail(READ_NF_CAPABILITY);
     }
-    let (code, raw) = rt_read_regular_no_follow_buffer(path_ptr, path_len, max_bytes);
+    let (code, mut raw) = rt_read_regular_no_follow_buffer(path_ptr, path_len, max_bytes);
     if code != READ_NF_OK {
+        zeroize_vec(&mut raw);
         return read_no_follow_fail(code);
     }
     let value = bytes_to_runtime_array(&raw);
+    zeroize_vec(&mut raw);
     READ_NO_FOLLOW_LAST_FAILURE.with(|cell| cell.set(READ_NF_OK));
     value
 }
@@ -1529,8 +1543,9 @@ pub unsafe extern "C" fn rt_file_read_under_root_bytes(
         return read_no_follow_fail(READ_NF_BAD_UTF8_PATH);
     };
     match super::under_root::read_under_root(root, rel, max_bytes) {
-        Ok(raw) => {
+        Ok(mut raw) => {
             let value = bytes_to_runtime_array(&raw);
+            zeroize_vec(&mut raw);
             READ_NO_FOLLOW_LAST_FAILURE.with(|cell| cell.set(READ_NF_OK));
             value
         }
@@ -1624,8 +1639,9 @@ pub extern "C" fn rt_file_read_root_owned_no_follow_bounded_tagged_v1(
         return read_no_follow_fail(READ_NF_BAD_UTF8_PATH);
     };
     match super::under_root::read_root_owned_no_follow(path_str, max_bytes) {
-        Ok(raw) => {
+        Ok(mut raw) => {
             let value = unsafe { bytes_to_runtime_array(&raw) };
+            zeroize_vec(&mut raw);
             READ_NO_FOLLOW_LAST_FAILURE.with(|cell| cell.set(READ_NF_OK));
             value
         }
