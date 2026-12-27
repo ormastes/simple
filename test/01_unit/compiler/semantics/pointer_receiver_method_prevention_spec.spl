@@ -1,0 +1,183 @@
+# @cover src/compiler/35.semantics/resolve.spl
+# @cover src/compiler/35.semantics/resolve_strategies.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec: pointer/reference receiver resolution and trait/impl me-method flags
+
+Prevention coverage for:
+`native_method_call_through_pointer_param_unresolved_2026-12-24`
+
+Covers:
+1. Trait impl methods through `*C` resolve to `MethodResolution.InstanceMethod`.
+2. Missing methods on `*C` still fail closed and format the receiver type as
+   `*C` rather than `<unknown type>`.
+3. Trait `me` methods and inherited default `me` methods carry
+   `HirSymbol.is_mutable == true`, while `fn` and `static fn` methods carry
+   `HirSymbol.is_mutable == false`.
+4. `TypeChecker.is_compatible` enforces pointer/reference/shared mutability and
+   rejects plain values passed to pointer/shared parameters.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_definitions.{HirBlock, HirExpr, HirExprKind, HirStmtKind}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, MethodResolution}
+use compiler.semantics.resolve.{TypeChecker, resolve_methods, resolve_methods_module_owner}
+
+fn lower_and_resolve_prev(src: text, name: text) -> (HirModule, [text]):
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(parsed)
+    val (_, resolve_errors) = resolve_methods(hir)
+    val resolved: HirModule = resolve_methods_module_owner ?? hir
+    var errs: [text] = []
+    for re in resolve_errors:
+        errs.push(re.message)
+    (resolved, errs)
+
+fn find_method_tag_in_block(block: HirBlock, target_method: text) -> text:
+    for stmt in block.stmts:
+        match stmt.kind:
+            case HirStmtKind.Expr(e):
+                val got = find_method_tag_in_expr(e, target_method)
+                if got != "absent":
+                    return got
+            case _: ()
+    if block.has:
+        val got = find_method_tag_in_expr(block.value, target_method)
+        if got != "absent":
+            return got
+    "absent"
+
+fn find_method_tag_in_expr(e: HirExpr, target_method: text) -> text:
+    if e == nil:
+        return "absent"
+    match e.kind:
+        case HirExprKind.MethodCall(_, m, _, res):
+            if m == target_method:
+                return match res:
+                    case MethodResolution.InstanceMethod(_, _): "instance"
+                    case MethodResolution.TraitMethod(_, _): "trait"
+                    case MethodResolution.Unresolved: "unresolved"
+                    case _: "other"
+            "absent"
+        case _: "absent"
+
+val TRAIT_PTR_SRC = "trait Counter:\n" +
+    "    me bump()\n" +
+    "    fn value() -> i64\n" +
+    "    me bump_default():\n" +
+    "        self.bump()\n" +
+    "\n" +
+    "class BoxCounter:\n" +
+    "    n: i64\n" +
+    "\n" +
+    "impl Counter for BoxCounter:\n" +
+    "    me bump():\n" +
+    "        self.n = self.n + 1\n" +
+    "    fn value() -> i64:\n" +
+    "        self.n\n" +
+    "\n" +
+    "impl BoxCounter:\n" +
+    "    static fn zero() -> BoxCounter:\n" +
+    "        BoxCounter(n: 0)\n" +
+    "\n" +
+    "fn call_via_ptr(c: *BoxCounter) -> i64:\n" +
+    "    c.bump()\n" +
+    "    c.value()\n"
+
+val UNKNOWN_PTR_METHOD_SRC = "class Item:\n" +
+    "    n: i64\n" +
+    "impl Item:\n" +
+    "    fn get() -> i64:\n" +
+    "        self.n\n" +
+    "\n" +
+    "fn bad_ptr_call(it: *Item) -> i64:\n" +
+    "    it.missing_method()\n"
+
+describe "pointer receiver resolution prevention":
+    it "resolves trait methods through *C and marks trait/default me-method symbols mutable":
+        step("Lower and resolve trait impl with me, fn, default me, and static fn")
+        val (resolved, errs) = lower_and_resolve_prev(TRAIT_PTR_SRC, "trait_ptr_prev")
+        expect(errs.len()).to_equal(0)
+
+        val counter_sym = resolved.symbols.lookup("Counter")
+        val box_sym = resolved.symbols.lookup("BoxCounter")
+        expect(counter_sym.is_some()).to_equal(true)
+        expect(box_sym.is_some()).to_equal(true)
+        val trait_bump = resolved.symbols.lookup_trait_method_raw(counter_sym.unwrap().id, "bump")
+        val trait_val = resolved.symbols.lookup_trait_method_raw(counter_sym.unwrap().id, "value")
+        val impl_bump = resolved.symbols.lookup_method_in_type_raw(box_sym.unwrap().id, "bump")
+        val impl_val = resolved.symbols.lookup_method_in_type_raw(box_sym.unwrap().id, "value")
+        val impl_default = resolved.symbols.lookup_method_in_type_raw(box_sym.unwrap().id, "bump_default")
+        val static_zero = resolved.symbols.lookup_static_method_raw(box_sym.unwrap().id, "zero")
+
+        expect(trait_bump.is_some()).to_equal(true)
+        expect(trait_val.is_some()).to_equal(true)
+        expect(impl_bump.is_some()).to_equal(true)
+        expect(impl_val.is_some()).to_equal(true)
+        expect(impl_default.is_some()).to_equal(true)
+        expect(static_zero.is_some()).to_equal(true)
+
+        expect(resolved.symbols.get_symbol_raw(trait_bump.unwrap().id).unwrap().is_mutable).to_equal(true)
+        expect(resolved.symbols.get_symbol_raw(trait_val.unwrap().id).unwrap().is_mutable).to_equal(false)
+        expect(resolved.symbols.get_symbol_raw(impl_bump.unwrap().id).unwrap().is_mutable).to_equal(true)
+        expect(resolved.symbols.get_symbol_raw(impl_val.unwrap().id).unwrap().is_mutable).to_equal(false)
+        expect(resolved.symbols.get_symbol_raw(impl_default.unwrap().id).unwrap().is_mutable).to_equal(true)
+        expect(resolved.symbols.get_symbol_raw(static_zero.unwrap().id).unwrap().is_mutable).to_equal(false)
+
+        var bump_tag = "absent"
+        var value_tag = "absent"
+        for f in resolved.functions.values():
+            if f.name == "call_via_ptr":
+                bump_tag = find_method_tag_in_block(f.body, "bump")
+                value_tag = find_method_tag_in_block(f.body, "value")
+        expect(bump_tag).to_equal("instance")
+        expect(value_tag).to_equal("instance")
+
+    it "fails closed for missing methods on *Item and formats *Item in diagnostics":
+        val (_, errs) = lower_and_resolve_prev(UNKNOWN_PTR_METHOD_SRC, "unknown_ptr_method")
+        expect(errs.len()).to_equal(1)
+        expect(errs[0]).to_contain("no method 'missing_method' found for type '*Item'")
+
+    it "enforces pointer/reference/shared mutability and rejects plain values for pointer params in TypeChecker.is_compatible":
+        val sp = Span.empty()
+        val tc = TypeChecker()
+        val ty_a = HirType(kind: HirTypeKind.Named(SymbolId(id: 10), []), span: sp)
+        val ty_b = HirType(kind: HirTypeKind.Named(SymbolId(id: 20), []), span: sp)
+        val ptr_a = HirType(kind: HirTypeKind.Ptr(ty_a, false), span: sp)
+        val ptr_mut_a = HirType(kind: HirTypeKind.Ptr(ty_a, true), span: sp)
+        val ptr_b = HirType(kind: HirTypeKind.Ptr(ty_b, false), span: sp)
+        val ref_a = HirType(kind: HirTypeKind.Ref(ty_a, false), span: sp)
+        val ref_mut_a = HirType(kind: HirTypeKind.Ref(ty_a, true), span: sp)
+        val shared_a = HirType(kind: HirTypeKind.Shared(ty_a), span: sp)
+
+        # Negative soundness checks: never widen immut -> mut or plain value -> pointer/shared
+        expect(tc.is_compatible(ptr_a, ptr_mut_a)).to_equal(false)
+        expect(tc.is_compatible(ref_a, ref_mut_a)).to_equal(false)
+        expect(tc.is_compatible(ptr_a, ref_mut_a)).to_equal(false)
+        expect(tc.is_compatible(ref_a, ptr_mut_a)).to_equal(false)
+        expect(tc.is_compatible(shared_a, ptr_mut_a)).to_equal(false)
+        expect(tc.is_compatible(shared_a, ref_mut_a)).to_equal(false)
+        expect(tc.is_compatible(ty_a, ptr_a)).to_equal(false)
+        expect(tc.is_compatible(ty_a, ptr_mut_a)).to_equal(false)
+        expect(tc.is_compatible(ty_a, shared_a)).to_equal(false)
+        expect(tc.is_compatible(ptr_a, ptr_b)).to_equal(false)
+
+        # Positive checks: mut -> immut narrowing, receiver auto-deref, and shared -> immut
+        expect(tc.is_compatible(ptr_mut_a, ptr_a)).to_equal(true)
+        expect(tc.is_compatible(ptr_mut_a, ptr_mut_a)).to_equal(true)
+        expect(tc.is_compatible(ref_mut_a, ref_a)).to_equal(true)
+        expect(tc.is_compatible(ptr_a, ptr_a)).to_equal(true)
+        expect(tc.is_compatible(shared_a, shared_a)).to_equal(true)
+        expect(tc.is_compatible(shared_a, ptr_a)).to_equal(true)
+        expect(tc.is_compatible(shared_a, ref_a)).to_equal(true)
+        expect(tc.is_compatible(ptr_a, shared_a)).to_equal(true)
+        expect(tc.is_compatible(ptr_a, ty_a)).to_equal(true)
+        expect(tc.is_compatible(shared_a, ty_a)).to_equal(true)
+        expect(tc.is_compatible(ref_a, ty_a)).to_equal(true)
+        expect(tc.is_compatible(ty_a, ref_a)).to_equal(true)

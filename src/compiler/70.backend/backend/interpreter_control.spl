@@ -2882,9 +2882,38 @@ impl InterpreterBackendImpl:
                 case _: ()
         false
 
-    fn interp_ufcs_scalar_value_matches_type_v1(v: Value, param_type: HirType) -> bool:
+    fn interp_ufcs_named_value_matches_v1(v: Value, sym_id: SymbolId, target_ctx: EvalContext, ctx: EvalContext) -> bool:
+        var param_sym_opt = target_ctx.module.symbols.get_symbol_raw(sym_id.id)
+        if not param_sym_opt.?:
+            param_sym_opt = ctx.module.symbols.get_symbol_raw(sym_id.id)
+        if not param_sym_opt.?:
+            return false
+        val param_sym = param_sym_opt.unwrap()
+        val expected_name = param_sym.name
+        val expected_owner = hir_symbol_owner_module(param_sym.defining_module ?? "")
+        var actual_identity = ""
+        match v:
+            case Value.Struct(stype, _):
+                actual_identity = stype
+            case Value.Object(ov):
+                val stored = ctx.env.store.class_name_of(ov.handle)
+                actual_identity = if stored != "": stored else: ov.class_name
+            case Value.Enum(eid, _, _):
+                actual_identity = eid
+            case _:
+                return false
+        val parts = actual_identity.split("\u001f")
+        if parts[0] != expected_name:
+            return false
+        if parts.len() > 1 and expected_owner != "" and parts[1] != "" and parts[1] != expected_owner:
+            return false
+        true
+
+    fn interp_ufcs_value_matches_type_v1(v: Value, param_type: HirType, target_ctx: EvalContext, ctx: EvalContext) -> bool:
         match param_type.kind:
             case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any | HirTypeKind.Infer(_, _): return true
+            case HirTypeKind.Ref(inner_ty, _) | HirTypeKind.Ptr(inner_ty, _) | HirTypeKind.Shared(inner_ty) | HirTypeKind.Unique(inner_ty) | HirTypeKind.Isolated(inner_ty):
+                return self.interp_ufcs_value_matches_type_v1(v, inner_ty, target_ctx, ctx)
             case HirTypeKind.Int(_, _):
                 match v:
                     case Value.Int(_): return true
@@ -2905,18 +2934,54 @@ impl InterpreterBackendImpl:
                 match v:
                     case Value.String(_) | Value.Int(_): return true
                     case _: return false
+            case HirTypeKind.Named(sym_id, _):
+                return self.interp_ufcs_named_value_matches_v1(v, sym_id, target_ctx, ctx)
+            case HirTypeKind.Array(elem_ty, _) | HirTypeKind.Slice(elem_ty):
+                match v:
+                    case Value.Array(elems):
+                        for el in elems:
+                            if not self.interp_ufcs_value_matches_type_v1(el, elem_ty, target_ctx, ctx):
+                                return false
+                        return true
+                    case _: return false
+            case HirTypeKind.Dict(_, _):
+                match v:
+                    case Value.Dict(_): return true
+                    case _: return false
+            case HirTypeKind.Tuple(elem_tys):
+                match v:
+                    case Value.Tuple(elems):
+                        if elems.len() != elem_tys.len():
+                            return false
+                        var ti = 0
+                        while ti < elems.len():
+                            if not self.interp_ufcs_value_matches_type_v1(elems[ti], elem_tys[ti], target_ctx, ctx):
+                                return false
+                            ti = ti + 1
+                        return true
+                    case _: return false
+            case HirTypeKind.Result(ok_ty, err_ty):
+                match v:
+                    case Value.Result(ok_opt, err_opt):
+                        if val ok_v = ok_opt:
+                            return self.interp_ufcs_value_matches_type_v1(ok_v, ok_ty, target_ctx, ctx)
+                        if val err_v = err_opt:
+                            return self.interp_ufcs_value_matches_type_v1(err_v, err_ty, target_ctx, ctx)
+                        return true
+                    case _: return false
             case HirTypeKind.Optional(inner_ty):
                 match v:
                     case Value.Option(opt_inner):
                         if val present_v = opt_inner:
-                            return self.interp_ufcs_scalar_value_matches_type_v1(present_v, inner_ty)
+                            return self.interp_ufcs_value_matches_type_v1(present_v, inner_ty, target_ctx, ctx)
                         return true
                     case _: return false
             case _: false
 
     fn try_eval_unresolved_ufcs_free_fn_v1(receiver: HirExpr, recv: Value, method_name: text, um_args: [HirCallArg], a: [Value], um_pin: HirExpr?, um_kept: [text], ctx: EvalContext, span: Span) -> Result<Value, BackendError>?:
-        """UFCS fallback on scalar, text, and Optional receivers AFTER all
-        builtin methods have had first chance (free_function_as_method_of_scalar_unresolved_2026-12-25)."""
+        """UFCS fallback on unresolved method calls AFTER all builtin and
+        instance methods have had first chance (covers scalar, text, Optional,
+        struct, class, enum, array, dict, tuple, and Result receivers)."""
         val found_opt = self.lookup_ufcs_free_fn_v1(method_name, ctx)
         if not found_opt.?:
             return None
@@ -2927,8 +2992,8 @@ impl InterpreterBackendImpl:
         var recv_arg = recv
         var matches = false
         match recv:
-            case Value.Int(_) | Value.Float(_) | Value.Bool(_) | Value.String(_) | Value.Option(_):
-                matches = self.interp_ufcs_scalar_value_matches_type_v1(recv, param0_type)
+            case Value.Int(_) | Value.Float(_) | Value.Bool(_) | Value.String(_) | Value.Option(_) | Value.Struct(_, _) | Value.Object(_) | Value.Enum(_, _, _) | Value.Array(_) | Value.Dict(_) | Value.Tuple(_) | Value.Result(_, _):
+                matches = self.interp_ufcs_value_matches_type_v1(recv, param0_type, target_ctx, ctx)
             case Value.Nil:
                 if interp_receiver_statically_optional(receiver, ctx):
                     match param0_type.kind:

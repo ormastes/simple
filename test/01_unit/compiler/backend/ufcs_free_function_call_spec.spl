@@ -1,0 +1,106 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Self-hosted HIR interpreter UFCS free-function resolution
+
+Reproducer spec for:
+`ufcs_free_function_call_unresolved_run_2026-12-23`
+
+Verifies in the pure-Simple HIR interpreter (`InterpreterBackendImpl`):
+1. The exact `Box` / `addto` reproducer (`b.addto(1)` -> `2`) resolves instead
+   of failing with `unresolved method call: addto (receiver kind Box)`.
+2. A `me` free function (`me addto(b: Box, v: i64)`) mutates both a local
+   variable (`b.addto(1)`) and a struct field (`h.b.addto(1)`) via copy-out.
+3. Plain values (`i64`, `text`, `i64?`, and `[i64]` list) resolve free-function
+   UFCS calls cleanly.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_interp(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(ast)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+val REPRO_STRUCT_UFCS_SRC = "struct Box:\n" +
+    "    n: i64\n" +
+    "\n" +
+    "fn addto(b: Box, v: i64) -> i64:\n" +
+    "    b.n + v\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    var b = Box(n: 1)\n" +
+    "    \"r=\" + b.addto(1).to_text()\n"
+
+val REPRO_ME_LOCAL_AND_FIELD_SRC = "struct Box:\n" +
+    "    n: i64\n" +
+    "\n" +
+    "struct Holder:\n" +
+    "    b: Box\n" +
+    "\n" +
+    "me addto(b: Box, v: i64) -> i64:\n" +
+    "    b.n = b.n + v\n" +
+    "    b.n\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    var b = Box(n: 1)\n" +
+    "    val r1 = b.addto(1)\n" +
+    "    var h = Holder(b: Box(n: 1))\n" +
+    "    val r2 = h.b.addto(1)\n" +
+    "    \"local=\" + r1.to_text() + \",\" + b.n.to_text() + \" field=\" + r2.to_text() + \",\" + h.b.n.to_text()\n"
+
+val REPRO_PLAIN_VALUES_SRC = "fn show_int(x: i64) -> text:\n" +
+    "    \"I\" + x.to_text()\n" +
+    "\n" +
+    "fn show_text(s: text) -> text:\n" +
+    "    \"T[\" + s + \"]\"\n" +
+    "\n" +
+    "fn show_opt(x: i64?) -> text:\n" +
+    "    match x:\n" +
+    "        case Some(v): \"S\" + v.to_text()\n" +
+    "        case None: \"N\"\n" +
+    "\n" +
+    "fn sum_list(xs: [i64]) -> i64:\n" +
+    "    var acc = 0\n" +
+    "    for x in xs:\n" +
+    "        acc = acc + x\n" +
+    "    acc\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    val n: i64 = 5\n" +
+    "    val s: text = \"hi\"\n" +
+    "    val o1: i64? = Some(5)\n" +
+    "    val o2: i64? = None\n" +
+    "    val xs: [i64] = [1, 2, 3]\n" +
+    "    n.show_int() + \" \" + s.show_text() + \" \" + o1.show_opt() + \" \" + o2.show_opt() + \" \" + xs.sum_list().to_text()\n"
+
+describe "HIR interpreter UFCS free-function calls":
+    it "resolves b.addto(1) on struct Box":
+        step("Run the exact Box.addto(1) reproducer in InterpreterBackendImpl")
+        expect(run_hir_interp(REPRO_STRUCT_UFCS_SRC, "ufcs_box_repro")).to_equal("r=2")
+
+    it "resolves me free-function UFCS on both a local and a struct field with writeback":
+        step("Run me addto(b: Box, v: i64) on local b and field h.b")
+        expect(run_hir_interp(REPRO_ME_LOCAL_AND_FIELD_SRC, "ufcs_me_field_repro")).to_equal("local=2,2 field=2,2")
+
+    it "resolves free-function UFCS on i64, text, i64?, and [i64] values":
+        step("Verify plain scalar, text, optional, and list receivers")
+        expect(run_hir_interp(REPRO_PLAIN_VALUES_SRC, "ufcs_plain_values_repro")).to_equal("I5 T[hi] S5 N 6")
