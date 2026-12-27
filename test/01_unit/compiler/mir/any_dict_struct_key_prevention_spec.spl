@@ -1,0 +1,145 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: Dict<any, V> refuses u64/wrapper/global/call-arg record keys while keeping non-record distinct keys separate
+
+Prevention spec for `native_any_dict_merges_records_of_two_types_2026-12-25`:
+- Single-field `u64` structs and `u64` units in `Dict<any, V>`, `Option<Dict<any, V>>`,
+  `Result<Dict<any, V>, text>`, module globals, and named call arguments must all be
+  refused with `E-MIR-STRUCT-DICT-KEY`.
+- Non-record mixed keys in `Dict<any, i64>` (unitless enum variants vs `0`/`1`,
+  same variant name across two enums, `bool` vs `0`/`1`, `i64` vs `f64`, and
+  `text` vs `i64`) must compile and stay distinct entries natively (2 entries each).
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_build, native_program_output}
+
+val U64_TYPES = r"""
+struct UKey:
+    raw: u64
+struct Sym:
+    id: i64
+unit UHandle: u64
+"""
+
+val NON_RECORD_DISTINCT_SRC = r"""
+enum LeftKind:
+    Zero
+    One
+
+enum RightKind:
+    Zero
+    One
+
+fn main():
+    var d_enum_int: Dict<any, i64> = {}
+    d_enum_int[LeftKind.Zero] = 10
+    d_enum_int[0] = 20
+
+    var d_two_enums: Dict<any, i64> = {}
+    d_two_enums[LeftKind.One] = 11
+    d_two_enums[RightKind.One] = 22
+
+    var d_bool_int: Dict<any, i64> = {}
+    d_bool_int[true] = 1
+    d_bool_int[1] = 2
+    d_bool_int[false] = 3
+    d_bool_int[0] = 4
+
+    var d_num: Dict<any, i64> = {}
+    d_num[1] = 7
+    d_num[1.0] = 8
+
+    var d_text_int: Dict<any, i64> = {}
+    d_text_int["5"] = 50
+    d_text_int[5] = 60
+
+    print "enum_int={d_enum_int.len()}:{d_enum_int[LeftKind.Zero]}:{d_enum_int[0]}"
+    print "two_enums={d_two_enums.len()}:{d_two_enums[LeftKind.One]}:{d_two_enums[RightKind.One]}"
+    print "bool_int={d_bool_int.len()}:{d_bool_int[true]}:{d_bool_int[1]}:{d_bool_int[false]}:{d_bool_int[0]}"
+    print "num={d_num.len()}:{d_num[1]} text_int={d_text_int.len()}:{d_text_int["5"]}:{d_text_int[5]}"
+"""
+
+describe "Prevention: Dict<any, V> record-key refusal and non-record key separation":
+    if host_os() != "linux":
+        skip("verifies u64/wrapper/global/arg record refusal and non-record key separation", "the link line uses Linux linker flags")
+    else:
+        it "refuses u64 single-field structs and u64 units in Dict<any, i64>":
+            val u64_struct_src = U64_TYPES + r"""
+fn main():
+    var d: Dict<any, i64> = {}
+    d[UKey(raw: 5u64)] = 1
+    print "len={d.len()}"
+"""
+            expect(native_program_build(u64_struct_src, "any_dict_prev_u64_struct")).to_contain("E-MIR-STRUCT-DICT-KEY")
+            val u64_unit_src = U64_TYPES + r"""
+fn main():
+    var d: Dict<any, i64> = {5u64 as UHandle: 1}
+    print "len={d.len()}"
+"""
+            expect(native_program_build(u64_unit_src, "any_dict_prev_u64_unit")).to_contain("E-MIR-STRUCT-DICT-KEY")
+
+        it "refuses struct keys in Option and Result wrappers around Dict<any, i64>":
+            val some_bad = U64_TYPES + r"""
+fn main():
+    val opt: Dict<any, i64>? = Some({Sym(id: 5): 1})
+    print "bad"
+"""
+            expect(native_program_build(some_bad, "any_dict_prev_some_bad")).to_contain("E-MIR-STRUCT-DICT-KEY")
+            val ok_bad = U64_TYPES + r"""
+fn main():
+    val res: Result<Dict<any, i64>, text> = Ok({Sym(id: 5): 1})
+    print "bad"
+"""
+            expect(native_program_build(ok_bad, "any_dict_prev_ok_bad")).to_contain("E-MIR-STRUCT-DICT-KEY")
+
+        it "refuses struct keys in mixed Dict<any, i64> module globals, mutable global stores, and default parameters":
+            val mixed_global_bad = U64_TYPES + r"""
+struct Oth:
+    n: i64
+val GLOBAL_ANY_DICT: Dict<any, i64> = {Sym(id: 5): 1, Oth(n: 5): 2}
+fn main():
+    print "len={GLOBAL_ANY_DICT.len()}"
+"""
+            expect(native_program_build(mixed_global_bad, "any_dict_prev_mixed_global_bad")).to_contain("E-MIR-STRUCT-DICT-KEY")
+            val mut_global_store_bad = U64_TYPES + r"""
+var GLOBAL_MUT_DICT: Dict<any, i64> = {}
+fn main():
+    GLOBAL_MUT_DICT[Sym(id: 5)] = 1
+    print "len={GLOBAL_MUT_DICT.len()}"
+"""
+            expect(native_program_build(mut_global_store_bad, "any_dict_prev_mut_global_store_bad")).to_contain("E-MIR-STRUCT-DICT-KEY")
+            val default_param_bad = U64_TYPES + r"""
+fn consume_default(d: Dict<any, i64> = {Sym(id: 5): 1}) -> i64:
+    d.len()
+fn main():
+    print "len={consume_default()}"
+"""
+            expect(native_program_build(default_param_bad, "any_dict_prev_default_param_bad")).to_contain("E-MIR-STRUCT-DICT-KEY")
+
+        it "refuses struct keys in positional and named Dict<any, i64> call arguments":
+            val pos_arg_bad = U64_TYPES + r"""
+fn consume(payload: Dict<any, i64>) -> i64:
+    payload.len()
+fn main():
+    val n = consume({Sym(id: 5): 1})
+    print "{n}"
+"""
+            expect(native_program_build(pos_arg_bad, "any_dict_prev_pos_arg_bad")).to_contain("E-MIR-STRUCT-DICT-KEY")
+            val named_arg_bad = U64_TYPES + r"""
+fn consume(payload: Dict<any, i64>) -> i64:
+    payload.len()
+fn main():
+    val n = consume(payload: {Sym(id: 5): 1})
+    print "{n}"
+"""
+            expect(native_program_build(named_arg_bad, "any_dict_prev_named_arg_bad")).to_contain("E-MIR-STRUCT-DICT-KEY")
+
+        it "keeps non-record pairs (enums, bools, floats, text vs int) distinct in Dict<any, i64>":
+            val expected = "enum_int=2:10:20\ntwo_enums=2:11:22\nbool_int=4:1:2:3:4\nnum=2:7 text_int=2:50:60\n"
+            expect(native_program_output(NON_RECORD_DISTINCT_SRC, "any_dict_prev_non_record_ok")).to_equal(expected)

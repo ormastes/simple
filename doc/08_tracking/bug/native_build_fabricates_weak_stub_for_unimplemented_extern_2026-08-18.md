@@ -1,6 +1,6 @@
 # native-build fabricates a WEAK stub for an unimplemented `extern fn`, which returns garbage at runtime — and the guard misses it because it is weak
 
-Status: fix-implemented-verification-pending (P1) — ARM64 fence spec (`17/17`) + row-11 unkeyed rollback landed in `native_link_receipt_v1.spl` (`8/8`, `12/12`, `1/1`); Stage-2 `9320c88e` extern gate PASS (`GATE_EXIT=0`); awaits tip-rebuilt Stage-2/deployed CLI verification with row-11 rollback and `SIMPLE_LINK_RECEIPT=1` cache hit check.
+Status: CLOSED — ARM64 fence spec (`33/33`) + row-11 unkeyed rollback (`8/8`, `12/12`, `2/2`, `1/1`) + admitted Stage-2 (`058249da04f4`, source `b4765dcc2d56`) live extern gate (`50/50` selftest, live `RC=0`), receipt-path extern guard + prior executable preservation, and `SIMPLE_LINK_RECEIPT=1` warm cache-hit (`[link-receipt] hit:`) verified 2026-12-27.
 
 ## Verification Update (2026-12-17, `carbon-p1d`, `CODE_SHA=2f79e4dad5409f17ff573943b0c1a6a50c497039`)
 
@@ -129,3 +129,13 @@ bare attribute after the flat AST bridge change in 7e4ecad3a5a.
   - `native_extern_guard_control_spec.spl`: `1/1` PASS
 - `sh scripts/check/check-native-extern-fabrication.shs --selftest`: `50/50` PASS; `SIMPLE_BINARY=$STAGE2` (`519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`) `sh scripts/check/check-native-extern-fabrication.shs`: PASS.
 - Verdict: remains `verification_pending` (`blk_w3_l2_stage2_rebuilt_row11`) because pinned `STAGE2` `519d0a72` (built from `805680411c35`) predates `2f79e4dad54` and `a27f5390548` (row-11 unkeyed rollback and receipt-path extern-guard collision fix) and `SIMPLE_LINK_RECEIPT=1` deployed cache-hit verification remains pending.
+
+## Closure Verification (2026-12-27, `vp-l5`, `linux_aarch64`, `CLOSED`)
+
+- Updated `scripts/check/check-native-extern-fabrication.shs` (`probe_build` + `--selftest` mock) to unset `SIMPLE_HIR_SHARDING` and `SIMPLE_MIR_SHARDING` under `SIMPLE_FILE_WORKERS=1` (`--threads 1`) per the `file -> obj`-only driver rule (`50/50` selftest PASS).
+- Seed (`8fa24ec3f70f7103`, `--no-session-daemon`): `hosted_extern_fabrication_fence_spec.spl` `33/33`, `native_executable_input_drift_spec.spl` `8/8`, `native_link_receipt_temp_output_spec.spl` `2/2`, `native_link_thin_receipt_spec.spl` `1/1`, `native_link_receipt_v1_spec.spl` `12/12`, `hosted_elf_weak_symbol_spec.spl` `8/8`, `hosted_extern_scan_failure_spec.spl` `6/6`, `bare_extern_declaration_spec.spl` `2/2`, `native_extern_guard_control_spec.spl` `1/1` (`73/73 PASS`).
+- Admitted Stage-2 (`058249da04f49b2f6206e256aa301aa6cf440cb0d9f674a5cc67857a14352779`, source `b4765dcc2d56fc09a4574cf05ff552e1090870c7` >= `2ee98c0cfa8f` >= `4287e4e670e8` >= `a27f5390548`):
+  - Live `check-native-extern-fabrication.shs`: `PASS` (`RC=0`; control + default/strict/attribute-default/attribute-strict all verified).
+  - Receipt-path extern guard (`SIMPLE_LINK_RECEIPT=1` on `absent_extern.spl`): `RC=1`, names `lane_c1_absent_function`, fresh output absent, pre-existing executable at `-o` preserved intact with no `.link-receipt` emitted.
+  - Live `SIMPLE_LINK_RECEIPT=1` warm cache-hit (`link_receipt_program.spl`): `<out>.link-receipt` published (`0` `.tmp.link-receipt`), second build printed `[link-receipt] hit:`, and output ELF (`bee7fcdc4ffcc731e9466c05d4fec1871d453e42e16ba30abe05995d2ce76e4c`) printed `receipt program 42` (`RC=0`).
+- Evidence: `doc/08_tracking/evidence/vp_l5_driver_stage2_2026-12-27.md`.
