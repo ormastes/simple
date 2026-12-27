@@ -19,12 +19,15 @@
 #   21 (IpcRecv)       — receive IPC messages
 #   23 (IpcSend)       — send IPC reply
 
-use os.services.launcher.program_provider.{
-    program_provider_runs,
-    program_provider_kill,
-    program_provider_has_programs,
-    program_provider_turn,
-    program_provider_last_status
+use os.sosix.process_launch_runtime_v1.{
+    SOSIX_SIGTERM_V1,
+    sosix_process_signal_v1,
+    sosix_process_probe_v1,
+    sosix_process_step_turns_v1,
+    sosix_process_provider_manages_pid_v1,
+    sosix_executable_prefetch_v1,
+    sosix_launcher_ipc_create_port_v1,
+    sosix_launcher_ipc_recv_v1
 }
 use os.services.launcher.launcher_registry.{
     LAUNCHER_REGISTER, LAUNCHER_LAUNCH, LAUNCHER_LIST, LAUNCHER_SHORTCUT,
@@ -54,11 +57,6 @@ use os.services.launcher.launcher_registry.{
     launcher_reset_scoped_capability_policy_v1
 }
 use os.services.launcher.launcher_catalog_projection.{launcher_reset_composition_policy_v1}
-use os.userlib.syscall_raw.{syscall}
-use os.kernel.process_compat.{posix_spawn_with_args, posix_kill}
-use os.userlib.process.{spawn, get_task_info}
-use os.kernel.loader.app_registry.{app_registry_cached_bytes, app_registry_cache_bytes}
-use os.services.vfs.vfs_init.{g_vfs_read_executable_bytes}
 
 var launcher_prefetch_requests: i64 = 0
 var launcher_last_prefetch_path: text = ""
@@ -259,22 +257,12 @@ fn launcher_prefetch_last_cache_hit() -> bool:
     launcher_last_prefetch_cache_hit
 
 fn launcher_prefetch_app_path(path: text) -> bool:
-    """Best-effort executable prefetch for WM hover.
-
-    Hover prefetch is a cache/read-ahead hint only. It must not spawn the app,
-    call into dynlibs, or map process-callable executable code.
-    """
+    """Best-effort executable prefetch for WM hover via SOSIX."""
     if path == "":
         return false
     launcher_prefetch_requests = launcher_prefetch_requests + 1
     launcher_last_prefetch_path = path
-    var cached = app_registry_cached_bytes(path)
-    if cached.len() == 0:
-        val warmed = g_vfs_read_executable_bytes(path)
-        if warmed.len() > 0:
-            app_registry_cache_bytes(path, warmed)
-            cached = warmed
-    launcher_last_prefetch_cache_hit = cached.len() > 0
+    launcher_last_prefetch_cache_hit = sosix_executable_prefetch_v1(path)
     launcher_last_prefetch_cache_hit
 
 fn launcher_prefetch_app_index(idx: u64) -> bool:
@@ -405,7 +393,8 @@ fn launcher_get_app_count() -> i64:
     """Return total number of registered (active) apps."""
     return app_count.to_i64()
 
-fn launcher_get_running_app_count() -> i64:
+@allow(primitive_api)  # reason: launcher running app count query returns raw integer slot count
+pub fn launcher_get_running_app_count() -> i64:
     var count: i64 = 0
     var i: u64 = 0
     while i < app_count:
@@ -426,13 +415,15 @@ fn launcher_get_app_icon(idx: u64) -> text:
         return ""
     _app_icon(idx)
 
-fn launcher_get_app_path(idx: u64) -> text:
+@allow(primitive_api)  # reason: launcher app registry indexes slots by raw u64
+pub fn launcher_get_app_path(idx: u64) -> text:
     """Return app binary path at given index, or empty string if invalid."""
     if idx >= app_count:
         return ""
     _app_path(idx)
 
-fn launcher_get_app_identity(idx: u64) -> text:
+@allow(primitive_api)  # reason: launcher app registry indexes slots by raw u64
+pub fn launcher_get_app_identity(idx: u64) -> text:
     """Return the stable launcher-owned app identity for a registry slot."""
     if idx >= app_count:
         return ""
@@ -459,7 +450,8 @@ fn launcher_get_app_launch_state(idx: u64) -> text:
         return ""
     app_launch_state[idx]
 
-fn launcher_get_app_window_count(idx: u64) -> u64:
+@allow(primitive_api)  # reason: launcher app window count query takes raw u64 slot index and returns window count
+pub fn launcher_get_app_window_count(idx: u64) -> u64:
     if idx >= app_count:
         return 0
     app_window_count[idx]
@@ -559,10 +551,9 @@ fn launcher_terminate(pid: u64) -> bool:
         app_launch_state[app_idx.to_u64()] = "terminating"
 
     if launcher_process_can_signal(pid):
-        val provided_kill = program_provider_kill(pid, SIGTERM)
-        val result = if provided_kill != -38: provided_kill else: posix_kill(pid, SIGTERM)
+        val result = sosix_process_signal_v1(pid, SOSIX_SIGTERM_V1)
         if result != 0:
-            log_raw_println("[launcher] posix_kill SIGTERM failed for PID {pid}: {result} (state kept as terminating)")
+            log_raw_println("[launcher] SOSIX SIGTERM failed for PID {pid}: {result} (state kept as terminating)")
         else:
             log_raw_println("[launcher] Terminate sent to PID {pid}")
     else:
@@ -591,38 +582,27 @@ pub fn launcher_note_task_probe(pid: u64, alive: bool, exit_code: i32):
     launcher_mark_exited_with_code(pid, exit_code)
 
 fn launcher_poll_processes():
-    """Sample every live tracked process and reap anything no longer running.
-
-    First steps any host/provider-managed processes via `program_provider_turn()`
-    so Host WM child processes advance and reap without issuing raw kernel
-    syscalls. Remaining baremetal/kernel PIDs use `get_task_info`.
-    """
-    var max_turns: i64 = 0
-    while program_provider_has_programs() and max_turns < 64:
-        val ended_pid = program_provider_turn()
-        max_turns = max_turns + 1
-        if ended_pid > 0u64:
-            val exit_st = program_provider_last_status().to_i32()
+    """Sample every live tracked process and reap anything no longer running via SOSIX."""
+    sosix_process_step_turns_v1(
+        64,
+        fn(ended_pid: u64, exit_st: i32):
             launcher_note_task_probe(ended_pid, false, exit_st)
-        else:
-            break
+    )
 
     var snapshot: [u64] = []
     var i: u64 = 0
     while i < MAX_PROCESSES:
         if (_is_running_state(process_state[i]) and _is_process_backed_record(process_pid[i], process_state[i]) and
-            not program_provider_runs(process_pid[i])):
+            not sosix_process_provider_manages_pid_v1(process_pid[i])):
             snapshot = snapshot.push(process_pid[i])
         i = i + 1
     for pid in snapshot:
-        match get_task_info(pid):
-            case Ok(entry):
-                if entry.state == 3:
-                    launcher_note_task_probe(pid, false, -1)
-            case Err(_):
-                launcher_note_task_probe(pid, false, -1)
+        val probe = sosix_process_probe_v1(pid)
+        if probe.known and not probe.alive:
+            launcher_note_task_probe(pid, false, probe.exit_code)
 
-fn launcher_find_by_name(name: text) -> i64:
+@allow(primitive_api)  # reason: launcher registry slot lookup returns raw i64 index (-1 when absent)
+pub fn launcher_find_by_name(name: text) -> i64:
     """Find app index by name. Returns -1 if not found."""
     _app_index_by_name(name)
 
@@ -775,7 +755,7 @@ fn launcher_start():
     """Start launcher IPC service: init registry, create port, enter loop."""
     launcher_init()
 
-    val port_result = syscall(SYS_IPC_CREATE_PORT, 0, 0, 0, 0, 0)
+    val port_result = sosix_launcher_ipc_create_port_v1()
     if port_result < 0:
         log_raw_println("[launcher] FATAL: Failed to create IPC port (error {port_result})")
         return
@@ -801,7 +781,7 @@ fn launcher_service_loop(port_handle: u64):
     log_raw_println("[launcher] Entering service loop...")
 
     while true:
-        val msg_result = syscall(SYS_IPC_RECV, port_handle, 0, 0, 0, 0)
+        val msg_result = sosix_launcher_ipc_recv_v1(port_handle)
         if msg_result < 0:
             log_raw_println("[launcher] IPC recv error: {msg_result}")
             continue
