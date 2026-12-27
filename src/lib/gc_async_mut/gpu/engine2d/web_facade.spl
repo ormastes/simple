@@ -1,0 +1,368 @@
+# Simple 2D Web Facade — Backend-Agnostic Entry for Simple Web
+#
+# Architectural mandate:
+#   Simple Web depends ONLY on Simple 2D (`std.gc_async_mut.gpu.engine2d.*`).
+#   Simple 2D depends on the canonical core 4-backend set:
+#     1. vulkan
+#     2. metal
+#     3. cpu (software)
+#     4. simd (cpu_simd)
+#
+# All concrete GPU backend imports, resident surface inspection, draw/readback
+# census counters, timing tables, device identity queries, and interim Metal
+# compute sublane hooks used by Simple Web are routed through this facade so
+# Simple Web modules never import concrete GPU backends or raw SFFI modules.
+
+use std.gc_async_mut.gpu.engine2d.engine.{
+    Engine2D, ENGINE2D_CORE_BACKENDS, engine2d_is_core_backend
+}
+use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback}
+use std.gc_async_mut.gpu.engine2d.helpers_availability.{backend_canonical_name}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{
+    vulkan_draw_census_line,
+    vulkan_draw_census_reset,
+    vulkan_readback_census_line,
+    vulkan_readback_census_reset,
+    vulkan_timing_table,
+    vulkan_timing_reset
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_selected_device_type,
+    vulkan_sffi_selected_device_driver_identity,
+    vulkan_sffi_accepted_compute_submit_count,
+    vulkan_sffi_last_error
+}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.gpu.engine2d.backend_metal_runtime_ops.{
+    metal_buffer_download_ptr,
+    metal_buffer_upload_ptr,
+    metal_set_bytes_ptr
+}
+use std.gc_async_mut.gpu.engine2d.metal_resident_2d.{
+    metal_encode_finish_and_destroy,
+    metal_raw_alloc,
+    metal_raw_free,
+    metal_raw_read_i32,
+    metal_raw_write_i32,
+    metal_raw_write_u32s,
+    metal_wait_or_quarantine
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_metal.{
+    metal_sublane_alloc_buffer,
+    metal_sublane_commit_command_buffer,
+    metal_sublane_compile_shader,
+    metal_sublane_create_command_buffer,
+    metal_sublane_create_compute_encoder,
+    metal_sublane_create_compute_pipeline,
+    metal_sublane_destroy_command_buffer,
+    metal_sublane_destroy_pipeline,
+    metal_sublane_destroy_shader,
+    metal_sublane_dispatch_compute,
+    metal_sublane_free_buffer,
+    metal_sublane_is_available,
+    metal_sublane_release_uncommitted_submission,
+    metal_sublane_set_buffer
+}
+
+export use std.gc_async_mut.gpu.engine2d.metal_session.{MetalSession}
+
+# ============================================================================
+# Canonical Core 4-Backend Set
+# ============================================================================
+
+# Canonical Simple 2D core backends for Simple Web: vulkan, metal, cpu, simd.
+pub val WEB_2D_CORE_BACKENDS: [text] = ["vulkan", "metal", "cpu", "simd"]
+
+pub fn web_2d_core_backends() -> [text]:
+    """Return the canonical core Simple 2D backend set (vulkan, metal, cpu, simd)."""
+    ENGINE2D_CORE_BACKENDS
+
+pub fn web_2d_canonical_backend_name(backend_name: text) -> text:
+    """Resolve a backend key or alias to its canonical Simple 2D name."""
+    backend_canonical_name(backend_name)
+
+# @allow(primitive_api): boolean predicate checking canonical core 4-backend membership
+pub fn web_2d_is_core_backend(backend_name: text) -> bool:
+    """True when `backend_name` resolves to one of {vulkan, metal, cpu/software, simd/cpu_simd}."""
+    engine2d_is_core_backend(backend_name)
+
+# ============================================================================
+# Engine Creation & Pixel Upload
+# ============================================================================
+
+# @allow(primitive_api): mirrors Engine2D.create_requested_backend(width, height, backend_name)
+pub fn web_engine2d_create(width: i32, height: i32, backend_name: text) -> Result<Engine2D, text>:
+    """Create a Simple 2D engine for the requested backend without silent fallback."""
+    Engine2D.create_requested_backend(width, height, backend_name)
+
+# @allow(primitive_api): mirrors signed i32 viewport extents for pixel upload diagnostics
+pub fn web_engine2d_upload_pixels(
+    pixels: [u32],
+    width: i32,
+    height: i32,
+    backend_name: text
+) -> Result<Engine2DReadback, text>:
+    """Upload a composed ARGB frame through Engine2D and return its honest readback."""
+    val created = Engine2D.create_requested_backend(width, height, backend_name)
+    match created:
+        Err(reason):
+            Err(reason)
+        Ok(engine_val):
+            var engine = engine_val
+            engine.draw_image(0, 0, width, height, pixels)
+            val readback = engine.read_pixels_with_source()
+            engine.shutdown()
+            Ok(readback)
+
+# ============================================================================
+# Backend-Agnostic Draw/Readback Census & Timing Telemetry
+# ============================================================================
+
+pub fn web_2d_draw_census_line() -> text:
+    """One-line summary of draw dispatch counters recorded by the active GPU 2D lane."""
+    vulkan_draw_census_line()
+
+pub fn web_2d_draw_census_reset():
+    """Reset draw dispatch counters before measuring a new frame."""
+    vulkan_draw_census_reset()
+
+pub fn web_2d_readback_census_line() -> text:
+    """One-line summary of framebuffer readback counters recorded by the active GPU 2D lane."""
+    vulkan_readback_census_line()
+
+pub fn web_2d_readback_census_reset():
+    """Reset framebuffer readback counters before measuring a new frame."""
+    vulkan_readback_census_reset()
+
+pub fn web_2d_timing_table() -> text:
+    """Per-operation wall-clock timing attribution table for the frame just rendered."""
+    vulkan_timing_table()
+
+pub fn web_2d_timing_reset():
+    """Reset per-operation timing counters before measuring a new frame."""
+    vulkan_timing_reset()
+
+# ============================================================================
+# Device Identity & Delivery Telemetry
+# ============================================================================
+
+# @allow(primitive_api): opaque device handle mapped to opaque i64 identity
+pub fn web_2d_device_identity(device_handle: i64) -> i64:
+    """Resolve an opaque GPU device handle to its stable numeric identity."""
+    cuda_device_identity(device_handle)
+
+pub fn web_2d_selected_device_type() -> text:
+    """Return the selected GPU device type label reported by Simple 2D."""
+    unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_type()
+
+pub fn web_2d_selected_device_driver_identity() -> text:
+    """Return the selected GPU device driver identity string reported by Simple 2D."""
+    unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_driver_identity()
+
+# @allow(primitive_api): monotonic compute submission counter from active GPU 2D lane
+pub fn web_2d_accepted_compute_submit_count() -> i64:
+    """Return total accepted compute submissions observed by the active GPU 2D lane."""
+    unsafe(capabilities: [ffi]):
+        vulkan_sffi_accepted_compute_submit_count()
+
+pub fn web_2d_last_error() -> text:
+    """Return the most recent device error string reported by the active GPU 2D lane."""
+    unsafe(capabilities: [ffi]):
+        vulkan_sffi_last_error()
+
+@allow(primitive_api)  # Backend-agnostic delivery telemetry snapshot for Simple Web
+pub struct Web2DDeliveryTelemetry:
+    backend_name: text
+    device_type: text
+    driver_identity: text
+    accepted_submits: i64
+    draw_census: text
+    readback_census: text
+    last_error: text
+
+pub fn web_2d_delivery_telemetry(backend_name: text) -> Web2DDeliveryTelemetry:
+    """Capture a backend-agnostic delivery telemetry snapshot for `backend_name`."""
+    val canonical = backend_canonical_name(backend_name)
+    if canonical == "vulkan":
+        return Web2DDeliveryTelemetry(
+            backend_name: canonical,
+            device_type: web_2d_selected_device_type(),
+            driver_identity: web_2d_selected_device_driver_identity(),
+            accepted_submits: web_2d_accepted_compute_submit_count(),
+            draw_census: web_2d_draw_census_line(),
+            readback_census: web_2d_readback_census_line(),
+            last_error: web_2d_last_error()
+        )
+    Web2DDeliveryTelemetry(
+        backend_name: canonical,
+        device_type: if canonical == "cpu" or canonical == "software" or canonical == "cpu_simd": "host" else: canonical,
+        driver_identity: canonical,
+        accepted_submits: 0,
+        draw_census: "",
+        readback_census: "",
+        last_error: ""
+    )
+
+# ============================================================================
+# Resident Surface Owner Inspection (keeps concrete backend structs in engine2d)
+# ============================================================================
+
+fn _web_2d_cuda_vulkan_owner_surface(cv: CudaVulkanBackend) -> i64:
+    """Exported surface a cuda_vulkan readback names, or 0 when unvouched."""
+    if not cv.initialized or cv.frame_poisoned or not cv.vk.initialized or not cv.cuda.initialized:
+        return 0
+    if (cv.vk.cpu_fallback_used or cv.vk.completion_unknown or
+        cv.cuda.cpu_fallback_used or cv.cuda.completion_unknown or
+        cv.cuda.session.completion_unknown):
+        return 0
+    if cv.vk_ext_fb <= 0 or cv.vk.d_framebuffer != cv.vk_ext_fb:
+        return 0
+    cv.vk_ext_fb
+
+# @allow(primitive_api): returns opaque (owner_surface_handle, owner_device_identity) tuple
+pub fn web_2d_owner_surface_and_device(engine: Engine2D, backend_name: text) -> (i64, i64):
+    """Return `(surface_handle, device_identity)` owned by `engine` for `backend_name`.
+
+    Returns `(0, 0)` when the backend is absent, uninitialized, poisoned, or unvouched.
+    """
+    val canonical = backend_canonical_name(backend_name)
+    if canonical == "vulkan":
+        return (engine.vulkan_framebuffer_handle(), engine.vulkan_device_identity())
+    if canonical == "cuda_vulkan":
+        if val Some(cv) = engine.cuda_vulkan_backend:
+            return (_web_2d_cuda_vulkan_owner_surface(cv), cv.vk.session.device)
+        return (0, 0)
+    if canonical == "cuda":
+        if val Some(cuda) = engine.cuda_backend:
+            if cuda.initialized:
+                return (cuda.d_framebuffer, cuda_device_identity(cuda.session.device))
+        return (0, 0)
+    if canonical == "metal":
+        if val Some(metal) = engine.metal_backend:
+            if metal.initialized:
+                return (metal.d_framebuffer, metal.device_identity)
+        return (0, 0)
+    if canonical == "directx":
+        if val Some(dx) = engine.directx_backend:
+            if dx.initialized:
+                return (dx.d_framebuffer, dx.device_identity)
+        return (0, 0)
+    (0, 0)
+
+# ============================================================================
+# Interim Metal Sublane Compute Helpers (routed inside Simple 2D)
+#
+# These preserve exact ownership/quarantine semantics for Simple Web's Metal
+# layout and line-break compute offload modules while eliminating their direct
+# imports of `backend_metal_runtime_ops`, `metal_resident_2d`, `metal_session`,
+# and `sffi_metal`. They should be replaced once Simple 2D exposes a unified
+# backend-agnostic resident compute surface across Vulkan and Metal.
+# ============================================================================
+
+# @allow(primitive_api): boolean availability probe for Simple 2D Metal sublane
+pub fn web_2d_metal_is_available() -> bool:
+    metal_sublane_is_available()
+
+# @allow(primitive_api): opaque raw host buffer allocation inside Simple 2D Metal sublane
+pub fn web_2d_metal_raw_alloc(size: i64) -> i64:
+    metal_raw_alloc(size)
+
+# @allow(primitive_api): opaque raw host buffer release inside Simple 2D Metal sublane
+pub fn web_2d_metal_raw_free(ptr: i64):
+    metal_raw_free(ptr)
+
+# @allow(primitive_api): raw host buffer i32 read inside Simple 2D Metal sublane
+pub fn web_2d_metal_raw_read_i32(addr: i64, offset: i64) -> i32:
+    metal_raw_read_i32(addr, offset)
+
+# @allow(primitive_api): raw host buffer i32 write inside Simple 2D Metal sublane
+pub fn web_2d_metal_raw_write_i32(addr: i64, offset: i64, value: i32):
+    metal_raw_write_i32(addr, offset, value)
+
+# @allow(primitive_api): raw host buffer u32 bulk write inside Simple 2D Metal sublane
+pub fn web_2d_metal_raw_write_u32s(addr: i64, values: [u32]) -> i64:
+    metal_raw_write_u32s(addr, values)
+
+# @allow(primitive_api): raw device buffer upload inside Simple 2D Metal sublane
+pub fn web_2d_metal_buffer_upload_ptr(buffer: i64, data_ptr: i64, size: i64) -> i64:
+    metal_buffer_upload_ptr(buffer, data_ptr, size)
+
+# @allow(primitive_api): raw device buffer download inside Simple 2D Metal sublane
+pub fn web_2d_metal_buffer_download_ptr(data_ptr: i64, buffer: i64, size: i64) -> i64:
+    metal_buffer_download_ptr(data_ptr, buffer, size)
+
+# @allow(primitive_api): raw inline encoder bytes binding inside Simple 2D Metal sublane
+pub fn web_2d_metal_set_bytes_ptr(encoder: i64, data_ptr: i64, length: i64, index: i64) -> i64:
+    metal_set_bytes_ptr(encoder, data_ptr, length, index)
+
+# @allow(primitive_api): compute encoder finalize/destroy inside Simple 2D Metal sublane
+pub fn web_2d_metal_encode_finish_and_destroy(encoder: i64, ok_so_far: bool) -> bool:
+    metal_encode_finish_and_destroy(encoder, ok_so_far)
+
+# @allow(primitive_api): command buffer wait or quarantine inside Simple 2D Metal sublane
+pub fn web_2d_metal_wait_or_quarantine(cmd: i64, encoder: i64, buf0: i64, buf1: i64) -> (bool, bool):
+    metal_wait_or_quarantine(cmd, encoder, buf0, buf1)
+
+# @allow(primitive_api): opaque device buffer allocation inside Simple 2D Metal sublane
+pub fn web_2d_metal_alloc_buffer(device: i64, size: i64) -> i64:
+    metal_sublane_alloc_buffer(device, size)
+
+# @allow(primitive_api): opaque device buffer free inside Simple 2D Metal sublane
+pub fn web_2d_metal_free_buffer(buffer: i64) -> bool:
+    metal_sublane_free_buffer(buffer)
+
+# @allow(primitive_api): shader compilation inside Simple 2D Metal sublane
+pub fn web_2d_metal_compile_shader(device: i64, source: text) -> i64:
+    metal_sublane_compile_shader(device, source)
+
+# @allow(primitive_api): shader destruction inside Simple 2D Metal sublane
+pub fn web_2d_metal_destroy_shader(shader: i64) -> bool:
+    metal_sublane_destroy_shader(shader)
+
+# @allow(primitive_api): compute pipeline creation inside Simple 2D Metal sublane
+pub fn web_2d_metal_create_compute_pipeline(device: i64, shader: i64, entry: text) -> i64:
+    metal_sublane_create_compute_pipeline(device, shader, entry)
+
+# @allow(primitive_api): compute pipeline destruction inside Simple 2D Metal sublane
+pub fn web_2d_metal_destroy_pipeline(pipeline: i64) -> bool:
+    metal_sublane_destroy_pipeline(pipeline)
+
+# @allow(primitive_api): command buffer creation inside Simple 2D Metal sublane
+pub fn web_2d_metal_create_command_buffer(queue: i64) -> i64:
+    metal_sublane_create_command_buffer(queue)
+
+# @allow(primitive_api): command buffer destruction inside Simple 2D Metal sublane
+pub fn web_2d_metal_destroy_command_buffer(cmd_buffer: i64) -> bool:
+    metal_sublane_destroy_command_buffer(cmd_buffer)
+
+# @allow(primitive_api): command buffer commit inside Simple 2D Metal sublane
+pub fn web_2d_metal_commit_command_buffer(cmd_buffer: i64) -> bool:
+    metal_sublane_commit_command_buffer(cmd_buffer)
+
+# @allow(primitive_api): compute encoder creation inside Simple 2D Metal sublane
+pub fn web_2d_metal_create_compute_encoder(cmd_buffer: i64) -> i64:
+    metal_sublane_create_compute_encoder(cmd_buffer)
+
+# @allow(primitive_api): compute encoder buffer binding inside Simple 2D Metal sublane
+pub fn web_2d_metal_set_buffer(encoder: i64, buffer: i64, offset: i64, index: i64) -> bool:
+    metal_sublane_set_buffer(encoder, buffer, offset, index)
+
+# @allow(primitive_api): compute dispatch inside Simple 2D Metal sublane
+pub fn web_2d_metal_dispatch_compute(
+    encoder: i64,
+    pipeline: i64,
+    grid_x: i64,
+    grid_y: i64,
+    grid_z: i64,
+    block_x: i64,
+    block_y: i64,
+    block_z: i64
+) -> bool:
+    metal_sublane_dispatch_compute(encoder, pipeline, grid_x, grid_y, grid_z, block_x, block_y, block_z)
+
+# @allow(primitive_api): uncommitted submission release inside Simple 2D Metal sublane
+pub fn web_2d_metal_release_uncommitted_submission(command: i64, encoder: i64, source: i64):
+    metal_sublane_release_uncommitted_submission(command, encoder, source)

@@ -4,6 +4,11 @@
 # High-level entry point that auto-selects the best available rendering
 # backend and delegates all drawing operations to it.
 #
+# Canonical core 4-backend set for Simple 2D (used by Simple Web):
+#   vulkan, metal, cpu (software), simd (cpu_simd)
+# Extended/non-core backends remain registered below for existing callers and
+# tests (cuda, rocm/hip, qualcomm, directx, opencl, opengl, intel, webgpu,
+# baremetal, virtio_gpu).
 # Backend priority: metal > cuda > rocm/hip > qualcomm > vulkan > directx > opencl > opengl > intel > webgpu > cpu_simd > software > cpu
 #
 # Usage:
@@ -37,14 +42,7 @@ use std.gpu.engine2d.backend_emu.{
     emu_draw_image_transform,
     emu_draw_rect_blend_mode
 }
-use std.gpu.engine2d.backend_baremetal.{BaremetalBackend}
-use std.gpu.engine2d.backend_virtio_gpu.{VirtioGpuBackend}
-use std.gpu.engine2d.backend_cpu.{CpuBackend}
-use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session, cuda_shared_session_with_retry, cuda_shared_session_error}
-use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d, probe_cuda_vulkan_2d_with_retry}
-use std.gc_async_mut.gpu.engine2d.backend_cuda_ext
-use std.gpu.engine2d.backend_cuda_font_ptx.{FONT_ATLAS_COMPOSITE_CUDA_PTX_SHA256, FONT_ATLAS_COMPOSITE_CUDA_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_CUDA_SEMANTICS_VERSION, cuda_font_atlas_composite_ptx, cuda_font_atlas_composite_ptx_trusted}
-use std.gc_async_mut.gpu.engine2d.cuda_session.{CUDA_FONT_PTX_MAX_BYTES}
+# --- Core 4-backend set: vulkan, metal, cpu/software, simd/cpu_simd ---
 use std.gpu.engine2d.backend_vulkan.{VulkanBackend, VulkanFrameReceipt, vulkan_submitted_framebuffer_handle, vulkan_submitted_device_identity, vulkan_submitted_generation, vulkan_accepted_compute_submits, vulkan_framebuffer_ownership_handle, vulkan_cancel_submitted_present_source}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{vulkan_rect_upload_last_mode, vulkan_rect_upload_last_reason,
     vulkan_image_upload_last_mode, vulkan_image_upload_last_reason,
@@ -52,16 +50,25 @@ use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{vulkan_rect_upload_las
 use std.gpu.engine2d.backend_vulkan_font
 use std.gpu.engine2d.backend_vulkan_font_types.{VulkanFontCompositeEvidence}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{vulkan_font_promote_flushed_batch_for}
-use std.gpu.engine2d.helpers_text.{text_aa_blit_buffer}
 use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession, vulkan_shared_session, vulkan_shared_session_with_retry}
-use std.gpu.engine2d.backend_directx.{DirectXBackend, DirectXFrameReceipt}
-use std.gpu.engine2d.backend_opencl.{OpenClBackend}
-use std.gpu.engine2d.backend_opengl.{OpenGLBackend}
+use std.gpu.engine2d.backend_metal.{MetalBackend, probe_metal}
+use std.nogc_sync_mut.env.platform.{is_apple_metal_platform}
+use std.gpu.engine2d.backend_cpu.{CpuBackend}
 use std.gpu.engine2d.backend_software.{SoftwareBackend, TILE_SIZE}
 use std.gpu.engine2d.simd_kernels.{native_pixel_rows_enabled, active_arch_text, active_feature_text}
 use std.nogc_sync_mut.gpu.engine2d.simd_native_rows.{engine2d_simd_native_hits}
-use std.gpu.engine2d.backend_metal.{MetalBackend, probe_metal}
-use std.nogc_sync_mut.env.platform.{is_apple_metal_platform}
+use std.gpu.engine2d.helpers_text.{text_aa_blit_buffer}
+# --- Extended / non-core backends (retained for existing callers and tests) ---
+use std.gpu.engine2d.backend_baremetal.{BaremetalBackend}
+use std.gpu.engine2d.backend_virtio_gpu.{VirtioGpuBackend}
+use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session, cuda_shared_session_with_retry, cuda_shared_session_error}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d, probe_cuda_vulkan_2d_with_retry}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_ext
+use std.gpu.engine2d.backend_cuda_font_ptx.{FONT_ATLAS_COMPOSITE_CUDA_PTX_SHA256, FONT_ATLAS_COMPOSITE_CUDA_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_CUDA_SEMANTICS_VERSION, cuda_font_atlas_composite_ptx, cuda_font_atlas_composite_ptx_trusted}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CUDA_FONT_PTX_MAX_BYTES}
+use std.gpu.engine2d.backend_directx.{DirectXBackend, DirectXFrameReceipt}
+use std.gpu.engine2d.backend_opencl.{OpenClBackend}
+use std.gpu.engine2d.backend_opengl.{OpenGLBackend}
 use std.gpu.engine2d.backend_rocm.{RocmBackend}
 use std.gpu.engine2d.backend_intel.{IntelBackend}
 use std.gpu.engine2d.backend_webgpu.{WebGpuBackend}
@@ -171,6 +178,17 @@ pub fn engine2d_vulkan_font_batch_admits(status: text, quad_count: i64,
         return quad_count == batch_quads
     (status == "executed" or status == "recorded" or status == "promoted") and
         quad_count == batch_quads and dispatch_count > 0
+
+# Canonical core 4-backend set for Simple 2D: vulkan, metal, cpu (software), simd (cpu_simd).
+pub val ENGINE2D_CORE_BACKENDS: [text] = ["vulkan", "metal", "cpu", "simd"]
+
+# @allow(primitive_api): boolean predicate checking canonical core 4-backend membership
+pub fn engine2d_is_core_backend(backend_name: text) -> bool:
+    """True when `backend_name` resolves to one of the core 4 backends: vulkan, metal, cpu/software, simd/cpu_simd."""
+    val canonical = backend_canonical_name(backend_name)
+    (canonical == "vulkan" or canonical == "metal" or
+        canonical == "cpu" or canonical == "software" or
+        canonical == "cpu_simd" or canonical == "simd")
 
 pub fn engine2d_env_backend_override() -> text:
     """Config/environment override for the auto-selected 2D backend.

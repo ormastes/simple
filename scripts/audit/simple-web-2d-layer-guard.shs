@@ -1,0 +1,409 @@
+#!/bin/sh
+# simple-web-2d-layer-guard.shs — Fail-closed guard enforcing Simple Web -> Simple 2D layering.
+#
+# Architectural mandate:
+#   Simple Web depends ONLY on Simple 2D (`std.gc_async_mut.gpu.engine2d.*`).
+#   Simple 2D depends on the canonical core 4-backend set:
+#     vulkan, metal, cpu (software), simd (cpu_simd).
+#
+# Checks:
+#   1. Zero direct `use` / `export use` imports of concrete GPU backends inside
+#      Simple Web (`src/lib/gc_async_mut/gpu/browser_engine/**`,
+#      `src/app/browser/**`, `src/os/compositor/simple_web_*`).
+#   2. `src/lib/gc_async_mut/gpu/engine2d/web_facade.spl` defines the canonical
+#      core 4-backend set (`vulkan`, `metal`, `cpu`, `simd`).
+#
+# Usage:
+#   sh scripts/audit/simple-web-2d-layer-guard.shs [--repo|--all|--working|--staged|--selftest] [--root DIR]
+#
+# Exit codes:
+#   0  PASS  — no Simple Web concrete GPU backend imports found; core set present
+#   1  FAIL  — one or more violations found
+#   2  ERROR — invalid invocation, missing required path, or 0 files scanned
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
+MODE="repo"
+ROOT=""
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/audit/simple-web-2d-layer-guard.shs [--repo|--all|--working|--staged|--selftest] [--root DIR]
+
+Modes:
+  --repo, --all  Scan Simple Web trees and verify engine2d/web_facade.spl (default)
+  --working      Scan modified/untracked working-tree files in scope
+  --staged       Scan staged files in scope
+  --selftest     Run isolated temporary fixture self-tests
+  --root DIR     Repository root to scan (default: repo containing this script)
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo|--all)
+      MODE="repo"
+      shift
+      ;;
+    --working)
+      MODE="working"
+      shift
+      ;;
+    --staged)
+      MODE="staged"
+      shift
+      ;;
+    --selftest)
+      MODE="selftest"
+      shift
+      ;;
+    --root)
+      ROOT=${2:?--root requires a directory}
+      shift 2
+      ;;
+    --root=*)
+      ROOT=${1#*=}
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR — unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -z "$ROOT" ]; then
+  ROOT=$(CDPATH= cd -- "$HERE/../.." 2>/dev/null && pwd -P)
+fi
+
+FORBIDDEN_RE='(backend_vulkan|backend_metal|backend_cuda|backend_directx|backend_opencl|backend_opengl|backend_rocm|backend_intel|backend_webgpu|backend_qualcomm|sffi_vulkan|sffi_metal|metal_session|metal_resident_2d|gpu_ffi)'
+
+in_scan_scope() {
+  case "$1" in
+    src/lib/gc_async_mut/gpu/browser_engine/*.spl|src/lib/gc_async_mut/gpu/browser_engine/*/*.spl|src/lib/gc_async_mut/gpu/browser_engine/*/*/*.spl|src/lib/gc_async_mut/gpu/browser_engine/*/*/*/*.spl|src/lib/gc_async_mut/gpu/browser_engine/*/*/*/*/*.spl)
+      return 0
+      ;;
+    src/app/browser/*.spl|src/app/browser/*/*.spl|src/app/browser/*/*/*.spl)
+      return 0
+      ;;
+    src/os/compositor/simple_web_*.spl)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Scan a single Simple source file for concrete GPU backend imports.
+# Prints "<logical_path>:<line>: CONCRETE_GPU_BACKEND_IMPORT: <excerpt>" on hits.
+scan_file() {
+  _logical="$1"
+  _fpath="$2"
+  [ -f "$_fpath" ] || return 0
+  awk -v fpath="$_logical" -v fre="$FORBIDDEN_RE" '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    BEGIN {
+      violations = 0
+      in_doc = 0
+    }
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+      t = trim(raw)
+
+      # Track triple-quoted docstrings so prose references are ignored.
+      if (t ~ /^"""/) {
+        rest = substr(t, 4)
+        if (rest !~ /"""/) {
+          in_doc = !in_doc
+        }
+        next
+      }
+      if (in_doc) {
+        if (t ~ /"""/) in_doc = 0
+        next
+      }
+      if (t == "" || t ~ /^#/) next
+
+      if (t ~ /^(export[[:space:]]+)?use[[:space:]]+/) {
+        # Strip inline comment if present.
+        code = t
+        sub(/[[:space:]]+#.*$/, "", code)
+        if (code ~ ("(^|[^A-Za-z0-9_])" fre "([^A-Za-z0-9]|$)")) {
+          printf "%s:%d: CONCRETE_GPU_BACKEND_IMPORT: %s\n", fpath, NR, code
+          violations++
+        }
+      }
+    }
+    END {
+      if (violations > 0) exit 1
+      exit 0
+    }
+  ' "$_fpath"
+}
+
+check_web_facade() {
+  _root_dir="$1"
+  _facade="$_root_dir/src/lib/gc_async_mut/gpu/engine2d/web_facade.spl"
+  if [ ! -f "$_facade" ]; then
+    echo "src/lib/gc_async_mut/gpu/engine2d/web_facade.spl:1: MISSING_WEB_FACADE: engine2d/web_facade.spl not found"
+    return 1
+  fi
+  _core_line=$(grep -E '^pub val WEB_2D_CORE_BACKENDS: \[text\] =' "$_facade" | head -n 1 || true)
+  if [ -z "$_core_line" ]; then
+    echo "src/lib/gc_async_mut/gpu/engine2d/web_facade.spl:1: MISSING_CORE_BACKENDS: WEB_2D_CORE_BACKENDS not defined"
+    return 1
+  fi
+  _missing=""
+  for _b in vulkan metal cpu simd; do
+    case "$_core_line" in
+      *"\"$_b\""*) ;;
+      *) _missing="$_missing $_b" ;;
+    esac
+  done
+  if [ -n "$_missing" ]; then
+    echo "src/lib/gc_async_mut/gpu/engine2d/web_facade.spl:1: INCOMPLETE_CORE_BACKENDS: missing:$_missing"
+    return 1
+  fi
+  return 0
+}
+
+run_selftest() {
+  _tmp="${TMPDIR:-/tmp}/simple-web-2d-layer-guard-selftest.$$"
+  rm -rf "$_tmp"
+  mkdir -p "$_tmp"
+  trap 'rm -rf "$_tmp"' EXIT
+
+  _st_pass=0
+  _st_fail=0
+
+  expect_pass() {
+    _label="$1"
+    _rel="$2"
+    _content="$3"
+    _full="$_tmp/$_rel"
+    mkdir -p "$(dirname -- "$_full")"
+    printf '%s\n' "$_content" > "$_full"
+    if _out=$(scan_file "$_rel" "$_full" 2>&1); then
+      _st_pass=$((_st_pass + 1))
+    else
+      echo "selftest FAIL (expected PASS): $_label" >&2
+      echo "  $_out" >&2
+      _st_fail=$((_st_fail + 1))
+    fi
+  }
+
+  expect_fail() {
+    _label="$1"
+    _rel="$2"
+    _content="$3"
+    _full="$_tmp/$_rel"
+    mkdir -p "$(dirname -- "$_full")"
+    printf '%s\n' "$_content" > "$_full"
+    if _out=$(scan_file "$_rel" "$_full" 2>&1); then
+      echo "selftest FAIL (expected FAIL): $_label" >&2
+      _st_fail=$((_st_fail + 1))
+    else
+      _st_pass=$((_st_pass + 1))
+    fi
+  }
+
+  # Positive (allowed) cases
+  expect_pass "clean web_facade import" "src/lib/gc_async_mut/gpu/browser_engine/ok.spl" \
+    'use std.gc_async_mut.gpu.engine2d.web_facade.{web_engine2d_create, web_2d_draw_census_line}'
+
+  expect_pass "clean engine import" "src/app/browser/ok.spl" \
+    'use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}'
+
+  expect_pass "comment mentioning backend_vulkan ignored" "src/app/browser/comment.spl" \
+    '# Previously imported backend_vulkan.{VulkanBackend}'
+
+  expect_pass "docstring mentioning sffi_vulkan ignored" "src/lib/gc_async_mut/gpu/browser_engine/doc.spl" \
+    'fn foo():
+    """
+    Mirrors sffi_vulkan.spl:1015
+    """
+    return 0'
+
+  # Negative (must fail) cases
+  expect_fail "direct backend_vulkan import" "src/lib/gc_async_mut/gpu/browser_engine/bad_vk.spl" \
+    'use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}'
+
+  expect_fail "direct backend_metal_runtime_ops import" "src/lib/gc_async_mut/gpu/browser_engine/bad_mtl.spl" \
+    'use std.gc_async_mut.gpu.engine2d.backend_metal_runtime_ops.{metal_buffer_upload_ptr}'
+
+  expect_fail "direct backend_cuda_vulkan import" "src/lib/gc_async_mut/gpu/browser_engine/bad_cv.spl" \
+    'use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend}'
+
+  expect_fail "direct sffi_vulkan import" "src/lib/gc_async_mut/gpu/browser_engine/bad_svk.spl" \
+    'use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_last_error}'
+
+  expect_fail "direct sffi_metal import" "src/lib/gc_async_mut/gpu/browser_engine/bad_smtl.spl" \
+    'use std.nogc_sync_mut.gpu.engine2d.sffi_metal.{metal_sublane_is_available}'
+
+  expect_fail "direct metal_session import" "src/lib/gc_async_mut/gpu/browser_engine/bad_ms.spl" \
+    'use std.gc_async_mut.gpu.engine2d.metal_session.{MetalSession}'
+
+  expect_fail "direct metal_resident_2d import" "src/lib/gc_async_mut/gpu/browser_engine/bad_mr.spl" \
+    'use std.gc_async_mut.gpu.engine2d.metal_resident_2d.{engine2d_metal_is_available}'
+
+  expect_fail "direct gpu_ffi import" "src/lib/gc_async_mut/gpu/browser_engine/bad_gff.spl" \
+    'use std.gc_async_mut.gpu_ffi.{cuda_device_identity}'
+
+  expect_fail "export use backend_directx" "src/os/compositor/simple_web_bad.spl" \
+    'export use std.gc_async_mut.gpu.engine2d.backend_directx.{DirectXBackend}'
+
+  # Core 4-backend check on valid and invalid facades
+  _good_root="$_tmp/good_root"
+  mkdir -p "$_good_root/src/lib/gc_async_mut/gpu/engine2d"
+  printf 'pub val WEB_2D_CORE_BACKENDS: [text] = ["vulkan", "metal", "cpu", "simd"]\n' \
+    > "$_good_root/src/lib/gc_async_mut/gpu/engine2d/web_facade.spl"
+  if check_web_facade "$_good_root" >/dev/null 2>&1; then
+    _st_pass=$((_st_pass + 1))
+  else
+    echo "selftest FAIL: valid web_facade rejected" >&2
+    _st_fail=$((_st_fail + 1))
+  fi
+
+  _bad_root="$_tmp/bad_root"
+  mkdir -p "$_bad_root/src/lib/gc_async_mut/gpu/engine2d"
+  printf 'pub val WEB_2D_CORE_BACKENDS: [text] = ["vulkan", "cpu"]\n' \
+    > "$_bad_root/src/lib/gc_async_mut/gpu/engine2d/web_facade.spl"
+  if check_web_facade "$_bad_root" >/dev/null 2>&1; then
+    echo "selftest FAIL: incomplete web_facade accepted" >&2
+    _st_fail=$((_st_fail + 1))
+  else
+    _st_pass=$((_st_pass + 1))
+  fi
+
+  # Fail-closed ERROR checks
+  _err_rc=0
+  sh "$0" --root "$_tmp/missing-root" --repo >/dev/null 2>&1 || _err_rc=$?
+  if [ "$_err_rc" -eq 2 ]; then
+    _st_pass=$((_st_pass + 1))
+  else
+    echo "selftest FAIL: missing dir expected exit 2, got $_err_rc" >&2
+    _st_fail=$((_st_fail + 1))
+  fi
+
+  rm -rf "$_tmp"
+  trap - EXIT
+
+  if [ "$_st_fail" -ne 0 ]; then
+    echo "FAIL — simple-web-2d-layer-guard selftest: $_st_pass passed, $_st_fail failed"
+    exit 1
+  fi
+  echo "PASS — simple-web-2d-layer-guard selftest: $_st_pass fixture(s) verified, 0 failed"
+  exit 0
+}
+
+if [ "$MODE" = "selftest" ]; then
+  run_selftest
+fi
+
+if [ ! -d "$ROOT" ]; then
+  echo "ERROR — nothing was checked (root directory missing: $ROOT)"
+  exit 2
+fi
+cd "$ROOT"
+
+for _req in src/lib/gc_async_mut/gpu/browser_engine src/app/browser src/os/compositor; do
+  if [ ! -d "$_req" ]; then
+    echo "ERROR — nothing was checked ($_req/ missing under $ROOT)"
+    exit 2
+  fi
+done
+
+_tmp_list="${TMPDIR:-/tmp}/simple-web-2d-layer-guard.$$"
+rm -f "$_tmp_list" "${_tmp_list}.hits" "${_tmp_list}.all"
+trap 'rm -f "$_tmp_list" "${_tmp_list}.hits" "${_tmp_list}.all"' EXIT
+
+_total_files=0
+_violations=0
+
+if [ "$MODE" = "repo" ]; then
+  find src/lib/gc_async_mut/gpu/browser_engine src/app/browser -type f -name '*.spl' | sort > "$_tmp_list"
+  find src/os/compositor -maxdepth 1 -type f -name 'simple_web_*.spl' | sort >> "$_tmp_list"
+  _total_files=$(wc -l < "$_tmp_list" | tr -d ' ')
+  if [ "$_total_files" -eq 0 ]; then
+    echo "ERROR — nothing was checked (0 Simple Web .spl files found)"
+    exit 2
+  fi
+  if ! check_web_facade "$ROOT" >> "${_tmp_list}.hits"; then
+    _violations=$((_violations + 1))
+  fi
+elif [ "$MODE" = "working" ]; then
+  if ! git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "ERROR — --working requires a git work tree ($ROOT)"
+    exit 2
+  fi
+  {
+    git diff --name-only --diff-filter=ACMR HEAD 2>/dev/null || true
+    git ls-files --others --exclude-standard 2>/dev/null || true
+  } | sort -u > "${_tmp_list}.all"
+  _check_facade=0
+  while IFS= read -r _p; do
+    [ -n "$_p" ] || continue
+    if [ "$_p" = "src/lib/gc_async_mut/gpu/engine2d/web_facade.spl" ]; then
+      _check_facade=1
+    fi
+    if in_scan_scope "$_p" && [ -f "$_p" ]; then
+      _total_files=$((_total_files + 1))
+      printf '%s\n' "$_p" >> "$_tmp_list"
+    fi
+  done < "${_tmp_list}.all"
+  if [ "$_check_facade" -eq 1 ]; then
+    if ! check_web_facade "$ROOT" >> "${_tmp_list}.hits"; then
+      _violations=$((_violations + 1))
+    fi
+  fi
+elif [ "$MODE" = "staged" ]; then
+  if ! git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "ERROR — --staged requires a git work tree ($ROOT)"
+    exit 2
+  fi
+  git diff --cached --name-only --diff-filter=ACMR 2>/dev/null | sort -u > "${_tmp_list}.all"
+  _check_facade=0
+  while IFS= read -r _p; do
+    [ -n "$_p" ] || continue
+    if [ "$_p" = "src/lib/gc_async_mut/gpu/engine2d/web_facade.spl" ]; then
+      _check_facade=1
+    fi
+    if in_scan_scope "$_p" && [ -f "$_p" ]; then
+      _total_files=$((_total_files + 1))
+      printf '%s\n' "$_p" >> "$_tmp_list"
+    fi
+  done < "${_tmp_list}.all"
+  if [ "$_check_facade" -eq 1 ]; then
+    if ! check_web_facade "$ROOT" >> "${_tmp_list}.hits"; then
+      _violations=$((_violations + 1))
+    fi
+  fi
+fi
+
+if [ -f "$_tmp_list" ]; then
+  while IFS= read -r _rel; do
+    [ -n "$_rel" ] || continue
+    if ! scan_file "$_rel" "$_rel" >> "${_tmp_list}.hits"; then
+      _violations=$((_violations + 1))
+    fi
+  done < "$_tmp_list"
+fi
+
+if [ -s "${_tmp_list}.hits" ]; then
+  cat "${_tmp_list}.hits" >&2
+  _hit_lines=$(wc -l < "${_tmp_list}.hits" | tr -d ' ')
+  echo "FAIL — $_hit_lines Simple Web 2D layering violation(s) across $_violations file(s) ($_total_files file(s) in scope)"
+  exit 1
+fi
+
+echo "PASS — $_total_files file(s) scanned, 0 Simple Web 2D layering violations"
+exit 0
