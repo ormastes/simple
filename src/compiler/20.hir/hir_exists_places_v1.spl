@@ -37,15 +37,62 @@ pub fn hir_kind_has_arms_v1(kind: HirExprKind) -> bool:
 
 # `x.?` in a place declared bool asks whether x is present, also when x is a
 # `bool?`. The type of the node tells it from the binder of `if val v = x.?`.
-pub fn exists_in_bool_place_v1(value: HirExpr, declared: HirType) -> HirExpr:
+fn exists_expr_changed_v1(before: HirExpr, after: HirExpr) -> bool:
+    (after.has_type_ != before.has_type_) or
+    (after.implicit_option_binding != before.implicit_option_binding) or
+    (after.has_type_ and not hir_types_equal(before.type_, after.type_)) or
+    (match before.kind:
+        case HirExprKind.ArrayLit(_, _): true
+        case HirExprKind.ArrayRepeat(_, _, _): true
+        case HirExprKind.Lambda(_, _, _): true
+        case _: false)
+
+fn exists_in_seq_place_v1(value: HirExpr, elem: HirType) -> HirExpr:
     match value.kind:
-        case HirExprKind.ExistsCheck(_):
-            match declared.kind:
-                case HirTypeKind.Bool:
+        case HirExprKind.ArrayLit(elements, elem_type):
+            var changed = false
+            var out_elems: [HirExpr] = []
+            for el in elements:
+                val next_el = exists_in_bool_place_v1(el, elem)
+                if exists_expr_changed_v1(el, next_el):
+                    changed = true
+                out_elems.push(next_el)
+            if changed:
+                var out = value
+                out.kind = HirExprKind.ArrayLit(out_elems, elem_type)
+                return out
+        case HirExprKind.ArrayRepeat(repeat_val, count, elem_type):
+            val next_val = exists_in_bool_place_v1(repeat_val, elem)
+            if exists_expr_changed_v1(repeat_val, next_val):
+                var out = value
+                out.kind = HirExprKind.ArrayRepeat(next_val, count, elem_type)
+                return out
+        case _: ()
+    value
+
+pub fn exists_in_bool_place_v1(value: HirExpr, declared: HirType) -> HirExpr:
+    match declared.kind:
+        case HirTypeKind.Bool:
+            match value.kind:
+                case HirExprKind.ExistsCheck(_):
                     var presence = value
                     presence.has_type_ = true
                     presence.type_ = declared
+                    presence.implicit_option_binding = false
                     return presence
+                case _: ()
+        case HirTypeKind.Array(elem, _):
+            return exists_in_seq_place_v1(value, elem)
+        case HirTypeKind.Slice(elem):
+            return exists_in_seq_place_v1(value, elem)
+        case HirTypeKind.Function(_, result, _):
+            match value.kind:
+                case HirExprKind.Lambda(params, body, captures):
+                    val next_body = exists_result_typed_v1(body, result)
+                    if exists_expr_changed_v1(body, next_body):
+                        var out = value
+                        out.kind = HirExprKind.Lambda(params, next_body, captures)
+                        return out
                 case _: ()
         case _: ()
     value
