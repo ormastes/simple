@@ -25,10 +25,14 @@ and [`bootstrap_options.md`](../../../07_guide/tooling/bootstrap_options.md):
    `--cold-bootstrap` (or `--full-bootstrap` in CI) ONLY when intentionally rebuilding
    Phase 1 & Phase 2 from the Rust seed; pass `--skip-seed` to require an existing
    Phase 3+ compiler without seed fallback.
-3. **Compile Mode (`shard` Default, `file` Optional) & `native_host_match` Unit Link:**
-   `--compile-mode=shard` is **DEFAULT** in `build-phase3-phase4.sh`
-   (`SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`);
-   `--compile-mode=file` (`SIMPLE_FILE_WORKERS=1`) is optional.
+3. **Compile Mode (`file -> obj` Mandatory Default; Phased/Shard Forbidden Without User Approval) & `native_host_match` Unit Link:**
+   `--compile-mode=file` (`src -> obj`, `SIMPLE_FILE_WORKERS=1`) is **DEFAULT and mandatory**
+   everywhere (pure-Simple AND Rust seed via `seed_phased_route_debug_gate`).
+   Phased HIR/MIR/OBJ (`--build-mode=phased`, `--compile-mode=shard`, `SIMPLE_HIR_SHARDING=1`,
+   `SIMPLE_MIR_SHARDING=1`, `SIMPLE_MIR_SHARD_COUNT`, or unguarded `SIMPLE_FILE_WORKERS=0`) is
+   **debug-only and refused** unless explicitly approved by the user with
+   `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. Direct single-unit `cc1` compiles require all three
+   set explicitly to `0` (`SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0`).
    `scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}` enforces mandatory
    **`native_host_match` tag check** (`target (platform, cpu) == host (os, arch)`),
    minimizing `simple` to link **only** thin entry + `(platform, cpu)` static primitive
@@ -1012,7 +1016,7 @@ environment fingerprint. See `doc/00_llm_process/feature_expert/host_config/skil
 - 2026-10-25 (later): Per-file src to obj is the DEFAULT (#4525 compiler, #4542 guide, scripts PR 2026-10-25): each module lowers to its own `aot-<hash>.o` in the per-module object cache under `SIMPLE_NATIVE_BUILD_CACHE_DIR`, codegen fans out over `SIMPLE_NATIVE_BUILD_THREADS` (scripts: host.sdn `max_build_jobs`), then all objects link into one binary. Stage 3 scripts pass `SIMPLE_BOOTSTRAP=` empty so the bootstrap_fixed shortcut is not forced; `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` opts back into the whole-program lane (hashed into the Stage 3 args). First-object proof: 9-module closure, 9 objects, first at 160 s, last at 174 s, binary runs.
 
 - Default build mode (user policy 2026-11-04): unset `SIMPLE_FILE_WORKERS` resolves to `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1 = "1"` (`native_file_worker_v1.spl`): file-based src → obj, one process per file (parse → HIR → MIR → obj), then link. Supersedes the 2026-10-26 opt-in. Opt-outs are per invocation only: `SIMPLE_FILE_WORKERS=0` (two-pass shard route), `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` (whole-program route), `SIMPLE_MIR_SHARDING=0`. Never flip a shared default (config, script-global env, constant) to suit one build; pass the option at the call site with a why-comment. Gap: per-package library archives are not yet the default link input. Runtime proof pending a stage3 binary: `sh scripts/check/check-per-file-overlap-receipt.shs <receipt dir>`. See `doc/07_guide/tooling/bootstrap_options.md` § Default build mode.
-- 2026-11-22 reconciliation: for Phase 3/4 bootstrap scripts (`scripts/bootstrap/build-phase3-phase4.sh`, `config/bootstrap.sdn` `stage3_file_workers: 0`), **`--compile-mode=shard` (`SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`) is the script DEFAULT** and `--compile-mode=file` (`SIMPLE_FILE_WORKERS=1`) is optional; old standalone `p3-*.shs` scripts (`p3-selfbuild-stage3.shs`, `p3-manual-link-stage3.shs`, `p3-smoke-stage3.shs`, `p3-targeted-stage2-build.shs`, `p3-entry-groups.shs`) are deprecated migration stubs delegating to `build-phase3-phase4.sh`.
+- 2026-12-27 update (supersedes the 2026-11-22 reconciliation): for Phase 3/4 bootstrap scripts (`scripts/bootstrap/build-phase3-phase4.sh`, `config/bootstrap.sdn` `stage3_file_workers: 1`), **`--compile-mode=file` (`src -> obj`, `SIMPLE_FILE_WORKERS=1`) is the mandatory DEFAULT everywhere (pure-Simple AND Rust seed via `seed_phased_route_debug_gate`)**; phased HIR/MIR/OBJ (`--compile-mode=shard`, `--build-mode=phased`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`, `SIMPLE_MIR_SHARD_COUNT`, or unguarded `SIMPLE_FILE_WORKERS=0`) is **forbidden unless explicitly approved by the user** with `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. Old standalone `p3-*.shs` scripts (`p3-selfbuild-stage3.shs`, `p3-manual-link-stage3.shs`, `p3-smoke-stage3.shs`, `p3-targeted-stage2-build.shs`, `p3-entry-groups.shs`) are deprecated migration stubs delegating to `build-phase3-phase4.sh`.
 
 ## BuildRunner collection identity (2026-10-29)
 
