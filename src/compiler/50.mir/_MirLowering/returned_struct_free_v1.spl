@@ -4312,8 +4312,25 @@ impl MirLowering:
                 case HirExprKind.ArrayRepeat(_, _, _):
                     if not rsf_buffer_only_layout_v1(layout):
                         return false
-                case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+                case HirExprKind.Var(leaf_sym) | HirExprKind.NamedVar(leaf_sym, _):
                     if not self.rsf_pushed_leaf_local_ok_v1(fn_def, rsf_bare_symbol_v1(leaf), layout):
+                        if self.m6_release_drops_enabled and not self.nogc_strict and rsf_buffer_only_layout_v1(layout):
+                            # Under M6 callee-copy, returning a non-`mut` primitive-array parameter,
+                            # a module global, or a local `val`/`var` bound from one materializes a
+                            # fresh private buffer on return, so callers own and drop the result.
+                            var is_mut_param = false
+                            for p in fn_def.params:
+                                if p.symbol.id == leaf_sym.id and p.is_mutable:
+                                    is_mut_param = true
+                            if is_mut_param:
+                                return false
+                        else:
+                            return false
+                case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _):
+                    if not (self.m6_release_drops_enabled and not self.nogc_strict and rsf_buffer_only_layout_v1(layout)):
+                        return false
+                case HirExprKind.Call(_, _, _):
+                    if not (self.m6_release_drops_enabled and not self.nogc_strict and rsf_buffer_only_layout_v1(layout) and self.rsf_expr_call_link_static_v1(leaf, true) != ""):
                         return false
                 case HirExprKind.MethodCall(fold_recv, _, _, _):
                     if not rsf_buffer_only_layout_v1(layout) or not rsf_expr_is_fresh_fold_array_v1(leaf) or not self.rsf_receiver_is_array_v1(fn_def, fold_recv):
@@ -5505,7 +5522,8 @@ impl MirLowering:
             return
         val call_link = self.rsf_prim_array_call_link_v1(value_kind)
         val fresh_call = call_link != "" and self.last_plain_struct_call_local == value_local.id and self.last_plain_struct_call_name == call_link
-        if not self.array_lit_owned.has(value_local.id) and not fresh_call:
+        val m6_fresh_copy = self.m6_release_drops_enabled and self.m6_copied_array_locals.has(value_local.id)
+        if not self.array_lit_owned.has(value_local.id) and not fresh_call and not m6_fresh_copy:
             self.revoke_object_release_v1(symbol_id, "array overwrite value is not its literal's aggregate or fresh call result")
             return
         self.object_release_emitted_syms[symbol_id] = true
@@ -5651,7 +5669,7 @@ impl MirLowering:
                 if self.rsf_is_field_of_sym_v1(target, sid, field_name):
                     if not allow_overwrites or op.?:
                         return (false, 0)
-                    if not self.rsf_expr_is_fresh_buffer_array_v1(fn_, value, true):
+                    if not self.rsf_expr_is_fresh_buffer_array_v1(fn_, value, true) and not (self.m6_release_drops_enabled and not self.nogc_strict):
                         return (false, 0)
                     val (vok, vov) = self.rsf_check_array_field_expr_v1(fn_, value, sid, field_name, false, false)
                     if not vok or vov != 0:
@@ -5839,7 +5857,7 @@ impl MirLowering:
         val fresh_call = call_link != "" and (
             (eff_call_id == rhs_value.id and eff_call_name.replace("::", ".") == call_link.replace("::", ".")) or
             (eff_call_id == store_value.id and eff_call_name.replace("::", ".") == call_link.replace("::", ".")))
-        val fresh_lit = self.array_lit_owned.has(rhs_value.id) or self.array_lit_owned.has(store_value.id)
+        val fresh_lit = self.array_lit_owned.has(rhs_value.id) or self.array_lit_owned.has(store_value.id) or (self.m6_release_drops_enabled and self.m6_copied_array_locals.has(store_value.id))
         val fresh_repeat = match value_kind:
             case HirExprKind.ArrayRepeat(_, _, _): true
             case _: false
@@ -6957,7 +6975,7 @@ impl MirLowering:
         self.fresh_object_method_links = {}
         self.object_borrow_params = {}
         self.object_borrow_proof_lends = {}
-        if not self.free_literal_object_locals or self.literal_object_release_blocked:
+        if (not self.free_literal_object_locals and not self.m6_release_drops_enabled) or self.literal_object_release_blocked:
             return
         val fn_values: [HirFunction] = module.functions.values()
         var bad_names: Dict<text, bool> = {}
@@ -7065,6 +7083,9 @@ impl MirLowering:
                 self.object_borrow_proof_lends[link_name] = proof
             ki = ki + 1
         self.object_borrow_params = final_borrows
+        if not self.free_literal_object_locals:
+            self.object_borrow_proof_lends = {}
+            return
         # Least fixpoint: literal/conditional factories first, then forwarding factories.
         var grew = true
         while grew:
