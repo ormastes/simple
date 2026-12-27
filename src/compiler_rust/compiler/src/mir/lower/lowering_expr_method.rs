@@ -1215,6 +1215,140 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
+        // `Option<T>.expect(msg)` / `(T?).expect(msg)` / `Result<T, E>.expect(msg)`
+        // lowered directly in MIR using only core runtime primitives
+        // (`rt_is_some` / `rt_enum_check_variant` + `rt_unwrap_or_self` /
+        // `rt_enum_payload` + `rt_panic`). `rt_expect_or_trap` does not exist in
+        // the C runtime (`runtime_native.c`), so Cranelift AOT failed to link
+        // `rt_expect_or_trap` and LLVM AOT failed with undefined symbol `expect`
+        // (seed_aot_optional_unwrap_or_and_expect_wrong_2026-12-24).
+        if method == "expect" && args.len() == 1 {
+            let effective_ty = receiver_local_ty.unwrap_or(receiver.ty);
+            let is_result = self.enum_has_variant_for_method_receiver(receiver.ty, "Ok")
+                || self.enum_has_variant_for_method_receiver(effective_ty, "Ok")
+                || self.type_registry.is_some_and(|registry| {
+                    registry.get_type_name(receiver.ty) == Some("Result")
+                        || registry.get_type_name(effective_ty) == Some("Result")
+                });
+            let is_explicit_option = self.enum_has_variant_for_method_receiver(receiver.ty, "Some")
+                || self.enum_has_variant_for_method_receiver(effective_ty, "Some")
+                || self.receiver_is_source_optional(receiver.ty, effective_ty)
+                || self.type_registry.is_some_and(|registry| {
+                    registry.get_type_name(receiver.ty) == Some("Option")
+                        || registry.get_type_name(effective_ty) == Some("Option")
+                });
+            let is_option = is_explicit_option
+                || (!is_result && self.receiver_is_builtin_result_or_option(receiver.ty, Some(effective_ty)));
+            if is_result || is_option {
+                let recv_reg = self.lower_expr(receiver)?;
+                let msg_reg = self.lower_expr(&args[0])?;
+                let slot_ty = TypeId::ANY;
+                let (present, is_res_flag) = if is_result && !is_explicit_option {
+                    let owned = self.type_registry.and_then(|registry| {
+                        registry
+                            .owned_variant_discriminant(receiver.ty, None, "Ok")
+                            .or_else(|| registry.owned_variant_discriminant(effective_ty, None, "Ok"))
+                    });
+                    let disc = owned.unwrap_or_else(|| Self::enum_variant_discriminant("Ok"));
+                    let ok = self.with_func(|func, current_block| {
+                        let eid = func.new_vreg();
+                        let exp = func.new_vreg();
+                        let cond = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::ConstInt { dest: eid, value: 0 });
+                        block.instructions.push(MirInst::ConstInt { dest: exp, value: disc });
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(cond),
+                            target: crate::mir::effects::CallTarget::from_name("rt_enum_check_variant"),
+                            args: vec![recv_reg, eid, exp],
+                        });
+                        cond
+                    })?;
+                    (ok, true)
+                } else {
+                    let ok = self.with_func(|func, current_block| {
+                        let cond = func.new_vreg();
+                        func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                            dest: Some(cond),
+                            target: crate::mir::effects::CallTarget::from_name("rt_is_some"),
+                            args: vec![recv_reg],
+                        });
+                        cond
+                    })?;
+                    (ok, false)
+                };
+                let (slot_addr, hit_id, miss_id, merge_id) = self.with_func(|func, current_block| {
+                    let idx = func.params.len() + func.locals.len();
+                    func.locals.push(MirLocal {
+                        name: format!("$expect_val_{idx}"),
+                        ty: slot_ty,
+                        kind: LocalKind::Local,
+                        is_ghost: false,
+                    });
+                    let addr = func.new_vreg();
+                    let hit_id = func.new_block();
+                    let miss_id = func.new_block();
+                    let merge_id = func.new_block();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::LocalAddr {
+                        dest: addr,
+                        local_index: idx,
+                    });
+                    block.terminator = Terminator::Branch {
+                        cond: present,
+                        then_block: hit_id,
+                        else_block: miss_id,
+                    };
+                    (addr, hit_id, miss_id, merge_id)
+                })?;
+                self.set_current_block(hit_id)?;
+                let helper = if is_res_flag { "rt_enum_payload" } else { "rt_unwrap_or_self" };
+                self.with_func(|func, current_block| {
+                    let payload = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(payload),
+                        target: crate::mir::effects::CallTarget::from_name(helper),
+                        args: vec![recv_reg],
+                    });
+                    block.instructions.push(MirInst::Store {
+                        addr: slot_addr,
+                        value: payload,
+                        ty: slot_ty,
+                    });
+                })?;
+                self.finalize_block_jump(merge_id)?;
+
+                self.set_current_block(miss_id)?;
+                self.with_func(|func, current_block| {
+                    let panic_res = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(panic_res),
+                        target: crate::mir::effects::CallTarget::from_name("rt_panic"),
+                        args: vec![msg_reg],
+                    });
+                    block.instructions.push(MirInst::Store {
+                        addr: slot_addr,
+                        value: panic_res,
+                        ty: slot_ty,
+                    });
+                })?;
+                self.finalize_block_jump(merge_id)?;
+
+                self.set_current_block(merge_id)?;
+                return self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Load {
+                        dest,
+                        addr: slot_addr,
+                        ty: slot_ty,
+                    });
+                    dest
+                });
+            }
+        }
+
         // `Option<T>.map(f)` / `(T?).map(f)` lowered directly in MIR so the
         // payload is decoded according to the callback's parameter type (raw
         // float/bool/int vs tagged text/struct) and the mapped result is
@@ -3131,9 +3265,13 @@ impl<'a> MirLowerer<'a> {
         // pattern as an int and `[i64].reduce(10, ..)` started from a
         // different word; the codegen arg table boxes no reduce argument. See
         // doc/08_tracking/bug/array_reduce_f64_returns_box_bits_native_2026-12-01.md
+        let receiver_is_range = matches!(
+            &receiver.kind,
+            HirExprKind::BuiltinCall { name, .. } if name == "rt_range" || name == "rt_range_inclusive"
+        );
         if matches!(method, "reduce" | "fold")
             && args.len() == 2
-            && self.receiver_is_array(receiver, receiver_local_ty)
+            && (self.receiver_is_array(receiver, receiver_local_ty) || receiver_is_range)
         {
             arg_regs[0] = self.box_arg_for_any_param(arg_regs[0], &args[0])?;
         }

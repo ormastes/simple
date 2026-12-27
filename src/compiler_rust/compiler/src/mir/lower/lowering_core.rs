@@ -590,6 +590,11 @@ pub struct MirLowerer<'a> {
     pub(super) object_token_addresses: std::collections::BTreeMap<usize, Vec<VReg>>,
     /// Locals first set to a join of plain scalars (`is_plain_scalar_join`).
     pub(super) plain_join_locals: std::collections::HashSet<usize>,
+    /// `A?` (optional `ANY`) locals currently proven present by an enclosing
+    /// `if x.?:` guard (`rt_is_present(x)`). Returning `x` into `-> A` (`ANY`)
+    /// unwraps one Option layer (`rt_unwrap_or_self`) per Decision 34 rule 0 (ii)
+    /// (seed_guarded_option_returned_as_type_parameter_2026-12-24).
+    pub(super) guarded_optional_locals: std::collections::HashSet<usize>,
     /// Locals initialized from an element of an array of optional scalars
     /// (`val held = o[0]`, `for x in o`). Array slots already carry their
     /// exact runtime representation (bare scalar / `nil` vs `Option::Some` / `Option::None`).
@@ -882,6 +887,7 @@ impl<'a> MirLowerer<'a> {
             last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
             plain_join_locals: Default::default(),
+            guarded_optional_locals: Default::default(),
             array_elem_option_locals: Default::default(),
             accessor_option_locals: HashMap::new(),
             closure_owned_results: HashMap::new(),
@@ -1024,6 +1030,7 @@ impl<'a> MirLowerer<'a> {
             last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
             plain_join_locals: Default::default(),
+            guarded_optional_locals: Default::default(),
             array_elem_option_locals: Default::default(),
             accessor_option_locals: HashMap::new(),
             closure_owned_results: HashMap::new(),
@@ -2896,7 +2903,7 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    fn body_assigns_local(body: &[HirStmt], local_idx: usize) -> bool {
+    pub(super) fn body_assigns_local(body: &[HirStmt], local_idx: usize) -> bool {
         body.iter().any(|stmt| {
             let direct_assign = matches!(
                 stmt,
@@ -4586,9 +4593,19 @@ impl<'a> MirLowerer<'a> {
 
 
     fn is_declared_value_type(&self, ty: TypeId) -> bool {
-        self.type_registry
-            .and_then(|r| r.get_type_name(ty))
-            .is_some_and(|name| self.type_value_kinds.get(name) == Some(&true))
+        // `is_declared_value_type` must NOT strip `HirType::Pointer` via
+        // `get_type_name`: an optional value-struct field `opt: Sub?` is a
+        // pointer word that `AggregateCopy` does NOT deep-copy, matching
+        // `copies_as_value_struct` and `struct_deep_fields`. Treating `Sub?`
+        // as a value type forced `site_j_keeps_entry_copy` to copy the entire
+        // struct (and leak its nested structs) whenever a callee inspected an
+        // optional field with `is_some()` or `match`
+        // (seed_struct_argument_copied_when_optional_field_read_2026-12-24).
+        self.type_registry.is_some_and(|r| {
+            matches!(r.get(ty), Some(crate::hir::HirType::Struct { .. }))
+                && r.get_type_name(ty)
+                    .is_some_and(|name| self.type_value_kinds.get(name) == Some(&true))
+        })
     }
 
     /// Primitive scalar (not `any`), text, or array: no operator on it can
@@ -6862,6 +6879,7 @@ impl<'a> MirLowerer<'a> {
         self.last_fresh_scalar_option_match = None;
         self.object_token_addresses.clear();
         self.plain_join_locals.clear();
+        self.guarded_optional_locals.clear();
         self.array_elem_option_locals.clear();
         self.accessor_option_locals = func
             .locals

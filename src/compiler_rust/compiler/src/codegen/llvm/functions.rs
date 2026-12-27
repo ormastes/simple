@@ -879,6 +879,22 @@ impl LlvmBackend {
     ) -> Result<inkwell::values::FloatValue<'static>, CompileError> {
         let rv_type = self.runtime_int_type();
         let f64_type = self.context_ref().f64_type();
+        let f32_type = self.context_ref().f32_type();
+
+        // Mirror Cranelift's `MirInst::UnboxFloat` (`codegen/instr/mod.rs`):
+        // preserve already-unboxed floats directly, and carry the tagged nil
+        // word (3) through as `f64::from_bits(3)` instead of letting
+        // `rt_value_as_float(NIL)` collapse it to `0.0` (which made empty
+        // `[f64].first() ?? 7.0` yield `0.0` and `if val x = [].last()` take
+        // the present branch; seed_llvm_empty_float_accessor_present_2026-12-24).
+        if let inkwell::values::BasicValueEnum::FloatValue(fv) = val {
+            if fv.get_type() == f32_type {
+                return builder
+                    .build_float_ext(fv, f64_type, "unbox_fext")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("unbox float ext", &e));
+            }
+            return Ok(fv);
+        }
 
         let int_val = self
             .coerce_value_to_type(val, Some(rv_type.into()), builder)?
@@ -893,10 +909,19 @@ impl LlvmBackend {
         let call = builder
             .build_call(func, &[int_val.into()], "rt_value_as_float")
             .map_err(|e| crate::error::factory::llvm_build_failed("call rt_value_as_float", &e))?;
-        Ok(call
+        let unboxed = call
             .try_as_basic_value()
             .basic()
             .ok_or_else(|| CompileError::semantic("rt_value_as_float returned no value".to_string()))?
+            .into_float_value();
+        let nil_i = rv_type.const_int(3, false);
+        let is_nil = builder
+            .build_int_compare(inkwell::IntPredicate::EQ, int_val, nil_i, "unbox_f_is_nil")
+            .map_err(|e| crate::error::factory::llvm_build_failed("icmp unbox float nil", &e))?;
+        let nil_f = f64_type.const_float(f64::from_bits(3));
+        Ok(builder
+            .build_select(is_nil, nil_f, unboxed, "unbox_f_nil_keep")
+            .map_err(|e| crate::error::factory::llvm_build_failed("select unbox float nil", &e))?
             .into_float_value())
     }
 
@@ -2899,10 +2924,22 @@ impl LlvmBackend {
                 if direct_func.is_some()
                     && (func_name.contains('.') || func_name.contains("_dot_") || func_name == "set")
                 {
-                    let mut all_args = vec![*receiver];
-                    all_args.extend_from_slice(args);
                     let func = direct_func.unwrap();
                     let declared_param_types = func.get_type().get_param_types();
+                    // Mirror Cranelift (`closures_structs.rs`): omit `receiver`
+                    // when the lowered callee dropped its unused `self` param
+                    // (e.g. generic instance methods `S.pick<A>(x: A)` /
+                    // `S.same<A>(x: A)`); passing `self` shifted the struct
+                    // pointer into `x` and printed `<value:0x...>`
+                    // (seed_llvm_generic_instance_method_prints_address_2026-12-24).
+                    let mut all_args = if declared_param_types.len() == args.len() {
+                        Vec::with_capacity(args.len())
+                    } else {
+                        let mut v = Vec::with_capacity(args.len() + 1);
+                        v.push(*receiver);
+                        v
+                    };
+                    all_args.extend_from_slice(args);
                     let mut arg_vals: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
                     for (i, arg) in all_args.iter().enumerate() {
                         let val = self.get_vreg(arg, vreg_map)?;

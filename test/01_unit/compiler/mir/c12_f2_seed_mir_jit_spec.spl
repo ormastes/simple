@@ -1,0 +1,142 @@
+# @jit_spec_entry
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_ops.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @cover src/compiler_rust/compiler/src/codegen/instr/body.rs
+# @req REQ-SSPEC-UNIT
+"""Regression spec for Wave 12 Lane C12-F2 Rust-seed MIR/JIT fixes.
+
+Covers:
+- seed_aot_optional_unwrap_or_and_expect_wrong_2026-12-24
+- seed_guarded_option_returned_as_type_parameter_2026-12-24
+- seed_jit_fold_on_range_loses_start_value_2026-12-25
+- seed_jit_generic_tuple_optional_element_keeps_nil_2026-12-24
+- seed_jit_own_len_after_own_trim_gives_minus_one_2026-12-26
+- seed_struct_argument_copied_when_optional_field_read_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+fn c12f2_ut(a: [i64]) -> i64:
+    a.last().unwrap_or(7)
+
+fn c12f2_narrowed<A>(x: A?, d: A) -> A:
+    if x.?: return x
+    d
+
+fn c12f2_half(i: i64) -> f64?: Some(0.5 + i)
+fn c12f2_three() -> i64?: Some(3)
+
+fn c12f2_pair<A, B>(a: A, b: B) -> (A, B): (a, b)
+fn c12f2_opt(b: bool) -> i64?:
+    if b: Some(4) else: None
+
+class C12F2Word:
+    s: text
+
+impl C12F2Word:
+    fn len() -> i64:
+        100
+
+    fn trim() -> C12F2Word:
+        C12F2Word(s: "trimmed")
+
+fn c12f2_id<T>(a: T) -> T:
+    a
+
+struct C12F2Sub:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+    e: i64
+
+struct C12F2Big:
+    s: text
+    n: i64
+    sub1: C12F2Sub
+    sub2: C12F2Sub
+    sub3: C12F2Sub
+    sub4: C12F2Sub
+    opt: C12F2Sub?
+
+fn c12f2_read_is_some(b: C12F2Big) -> bool:
+    b.opt.is_some()
+
+fn c12f2_read_match(b: C12F2Big) -> bool:
+    match b.opt:
+        Some(_): true
+        None: false
+
+fn c12f2_rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+describe "C12-F2 Rust-seed MIR/JIT fixes":
+    it "handles unwrap_or and expect on Option and Result scalars":
+        val e: [i64] = []
+        val b: [bool] = []
+        val o: i64? = e.last()
+        val k: i64? = 5
+        val f: bool? = false
+        val ok_r: Result<i64, text> = Ok(9)
+        expect(o.unwrap_or(7)).to_equal(7)
+        expect(c12f2_ut(e)).to_equal(7)
+        expect(k.expect("m")).to_equal(5)
+        expect(b.last().unwrap_or(true)).to_equal(true)
+        expect(f.expect("m")).to_equal(false)
+        expect(ok_r.expect("m")).to_equal(9)
+
+    it "unwraps guarded optional type parameter returned from if x.?":
+        val y: any = c12f2_narrowed(c12f2_half(1), 9.0)
+        expect("{y}").to_equal("1.5")
+        expect("{c12f2_narrowed(c12f2_three(), 9)}").to_equal("3")
+        expect("{c12f2_narrowed(c12f2_opt(false), 9)}").to_equal("9")
+
+    it "preserves start value for fold and reduce on ranges":
+        expect("{((1..4).fold(10, \a, i: a + i))}").to_equal("16")
+        expect("{((1..4).reduce(20, \a, i: a + i))}").to_equal("26")
+        expect("{((1..=3).fold(10, \a, i: a + i))}").to_equal("16")
+        expect("{((0..1).fold(1.5, \a, i: a))}").to_equal("1.5")
+
+    it "coalesces optional element returned inside a generic tuple":
+        val (p, q) = c12f2_pair(1, c12f2_opt(false))
+        val t = c12f2_pair(1, c12f2_opt(false))
+        val (p2, q2) = c12f2_pair(1, c12f2_opt(true))
+        val n: i64 = q ?? 9
+        expect(p).to_equal(1)
+        expect(q ?? 9).to_equal(9)
+        expect(t.1 ?? 9).to_equal(9)
+        expect(n + 1).to_equal(10)
+        expect(p2).to_equal(1)
+        expect(q2 ?? 9).to_equal(4)
+
+    it "dispatches len after user trim method without forcing text type":
+        val w = C12F2Word(s: "abc")
+        val s_num = "  42  "
+        expect(c12f2_id(w).trim().len()).to_equal(100)
+        expect(w.trim().len()).to_equal(100)
+        expect(s_num.trim().to_i64()).to_equal(42)
+
+    it "does not copy or leak a value struct when reading an optional field":
+        val b = C12F2Big(
+            s: "x", n: 1,
+            sub1: C12F2Sub(a: 1, b: 2, c: 3, d: 4, e: 5),
+            sub2: C12F2Sub(a: 1, b: 2, c: 3, d: 4, e: 5),
+            sub3: C12F2Sub(a: 1, b: 2, c: 3, d: 4, e: 5),
+            sub4: C12F2Sub(a: 1, b: 2, c: 3, d: 4, e: 5),
+            opt: None
+        )
+        val r0 = c12f2_rss_kb()
+        var i = 0
+        var hits = 0
+        while i < 50000:
+            if c12f2_read_is_some(b): hits = hits + 1
+            if c12f2_read_match(b): hits = hits + 1
+            i = i + 1
+        val r1 = c12f2_rss_kb()
+        expect(hits).to_equal(0)
+        expect(r1 - r0 < 1024).to_equal(true)
