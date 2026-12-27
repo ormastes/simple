@@ -212,6 +212,7 @@ pub(crate) fn should_record_declared_slot_type(ty: &Type) -> bool {
         || crate::impl_duplicate_check::has_narrow_integer_payload(&resolved)
         || crate::hir::lower::is_optional_ast_type(&resolved)
         || crate::hir::lower::collection_element_is_optional_ast_type(&resolved)
+        || matches!(&resolved, Type::Tuple(elems) if elems.iter().any(|e| Env::narrow_signed_width_of(Some(e)).is_some()))
 }
 
 fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {
@@ -462,7 +463,11 @@ fn record_let_binding(
     let width = match annotation {
         Some(_) if !env.track_array_provenance => Env::declared_scalar_mark_of(annotation),
         Some(_) => Env::declared_binding_mark_of(annotation),
-        None => match let_stmt.value.as_ref().map(|v| super::expr::static_int_width(v, env)) {
+        None => match let_stmt
+            .value
+            .as_ref()
+            .map(|v| super::expr::static_int_width_with_fns(v, env, Some(functions)))
+        {
             Some(super::expr::StaticIntWidth::Narrow(w)) => Some(w),
             _ if !env.track_array_provenance => None,
             _ => let_stmt.value.as_ref().and_then(|v| super::numeric_array::static_kind(v, env, functions, classes)).map(|kind| kind.mark()),
@@ -478,7 +483,32 @@ fn record_let_binding(
     };
     let slot_type = annotation
         .filter(|ty| should_record_declared_slot_type(ty))
-        .cloned();
+        .cloned()
+        .or_else(|| {
+            if annotation.is_some() {
+                return None;
+            }
+            let Some(Expr::Tuple(elems)) = let_stmt.value.as_ref() else {
+                return None;
+            };
+            let widths: Vec<super::expr::StaticIntWidth> = elems
+                .iter()
+                .map(|e| super::expr::static_int_width_with_fns(e, env, Some(functions)))
+                .collect();
+            if !widths.iter().any(|w| matches!(w, super::expr::StaticIntWidth::Narrow(_))) {
+                return None;
+            }
+            let elem_tys = widths
+                .into_iter()
+                .map(|w| match w {
+                    super::expr::StaticIntWidth::Narrow(8) => Type::Simple("i8".to_string()),
+                    super::expr::StaticIntWidth::Narrow(16) => Type::Simple("i16".to_string()),
+                    super::expr::StaticIntWidth::Narrow(32) => Type::Simple("i32".to_string()),
+                    _ => Type::Simple("i64".to_string()),
+                })
+                .collect();
+            Some(Type::Tuple(elem_tys))
+        });
     store(env, name, width);
     env.set_declared_slot_type(name, slot_type);
     if let Some(class) = nominal { env.record_binding_class(name, &class); }
@@ -2015,6 +2045,10 @@ pub(crate) fn exec_node(
                     if let Value::Function { def, .. } = &value {
                         functions.insert(name.clone(), Arc::clone(def));
                     }
+                    // Mark as a frame-local binding so `interpreter_call`
+                    // Priority 3.9 dispatches directly to the imported callable
+                    // instead of treating a co-compiled duplicate as ambiguous.
+                    env.mark_local(name.clone());
                     env.insert(name.clone(), value.clone());
                     MODULE_GLOBALS.with(|cell| {
                         cell.borrow_mut().insert(name, value);

@@ -1,0 +1,52 @@
+# @cover src/compiler_rust/compiler/src/interpreter_method/mod.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: self-named module and package __init__ statics keep working while aliased non-matching modules stay refused
+
+Bug: seed_module_bound_to_a_class_name_reaches_its_static_2026-12-23
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout, dir_create, file_write}
+
+fn run_file(mode: text, path: text) -> (text, text, i64):
+    val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+    process_run_timeout(
+        "env",
+        ["SIMPLE_EXECUTION_MODE={mode}", "SIMPLE_JIT_STRICT=1", compiler, "run", "--mode={mode}", path],
+        120000,
+    )
+
+describe "module bound as class name static call prevention":
+    it "allows statics on a self-named module (named.Foo and alias F) in both lanes":
+        val (out_i, _, code_i) = run_file("interpreter", "test/fixtures/compiler/static_owner/module_leaf/named_own.spl")
+        expect(code_i).to_equal(0)
+        expect(out_i).to_equal("own 7 8\n")
+        val (out_j, _, code_j) = run_file("jit", "test/fixtures/compiler/static_owner/module_leaf/named_own.spl")
+        expect(code_j).to_equal(0)
+        expect(out_j).to_equal("own 7 8\n")
+
+    it "refuses statics of a non-matching class through a self-named module alias":
+        val (out_i, _, code_i) = run_file("interpreter", "test/fixtures/compiler/static_owner/module_leaf/named_foreign.spl")
+        expect(code_i != 0).to_equal(true)
+        expect(out_i.contains("foreign")).to_equal(false)
+        val (out_j, _, code_j) = run_file("jit", "test/fixtures/compiler/static_owner/module_leaf/named_foreign.spl")
+        expect(code_j != 0).to_equal(true)
+        expect(out_j.contains("foreign")).to_equal(false)
+
+    it "allows statics on a package __init__.spl whose directory matches the class name":
+        val base = "/tmp/simple_pkg_static_prev_20261227"
+        val pkg_dir = "{base}/BoxPkg"
+        dir_create(pkg_dir, true)
+        val init_src = "pub struct BoxPkg:\n    n: i64\n    static fn val7() -> i64: 77\n"
+        val main_alias_src = "use BoxPkg as B\nfn main():\n    val v = B.val7()\n    print v\n"
+        val main_braced_src = r"use BoxPkg.{BoxPkg}" + "\nfn main():\n    val v = BoxPkg.val7()\n    print v\n"
+        file_write("{pkg_dir}/__init__.spl", init_src)
+        file_write("{base}/main_alias.spl", main_alias_src)
+        file_write("{base}/main_braced.spl", main_braced_src)
+        val (out_i, _, code_i) = run_file("interpreter", "{base}/main_alias.spl")
+        expect(code_i).to_equal(0)
+        expect(out_i).to_equal("77\n")
+        val (out_j, _, code_j) = run_file("jit", "{base}/main_braced.spl")
+        expect(code_j).to_equal(0)
+        expect(out_j).to_equal("77\n")

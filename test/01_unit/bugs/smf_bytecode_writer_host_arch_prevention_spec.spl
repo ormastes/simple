@@ -1,0 +1,59 @@
+# @cover src/compiler_rust/runtime/src/loader/smf/bytecode_writer.rs
+# @cover src/compiler_rust/loader/src/smf/bytecode_writer.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: runtime SmfBytecodeWriter suite and compiled SMF headers stamp host arch
+
+Bug: smf_bytecode_writer_always_stamps_x86_64_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout, dir_create, file_write, file_delete}
+
+fn expected_host_arch_hex() -> text:
+    val (arch_out, _, code) = process_run_timeout("uname", ["-m"], 10000)
+    expect(code).to_equal(0)
+    val machine = arch_out.trim()
+    if machine == "x86_64" or machine == "amd64":
+        "00"
+    elif machine == "aarch64" or machine == "arm64":
+        "01"
+    elif machine == "riscv64":
+        "04"
+    else:
+        "00"
+
+describe "SmfBytecodeWriter host arch prevention":
+    it "passes the full simple-runtime loader::smf Rust test suite including Aarch64 and Riscv64 arch overrides":
+        val (out, _, code) = process_run_timeout(
+            "cargo",
+            [
+                "test",
+                "--manifest-path", "src/compiler_rust/Cargo.toml",
+                "-p", "simple-runtime",
+                "--lib", "loader::smf",
+                "--jobs", "4",
+            ],
+            180000,
+        )
+        expect(code).to_equal(0)
+        expect(out.len() > 0).to_equal(true)
+        expect(out).to_contain("test loader::smf::bytecode_writer::tests::test_write_stamps_host_arch_and_respects_with_arch ... ok")
+        expect(out).to_contain("test result: ok.")
+        expect(out).to_contain("0 failed")
+
+    it "emits a compiled SMF header whose magic and arch byte match the host architecture":
+        val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+        val base = "/tmp/simple_smf_arch_prev_20261227"
+        dir_create(base, true)
+        val src = "{base}/probe.spl"
+        val smf = "{base}/probe.smf"
+        file_write(src, "fn main():\n    print 42\n")
+        val (_, _, c_code) = process_run_timeout(compiler, ["compile", src, "-o", smf], 120000)
+        expect(c_code).to_equal(0)
+        val (hex_out, _, od_code) = process_run_timeout("od", ["-An", "-tx1", "-N", "8", smf], 10000)
+        file_delete(smf)
+        file_delete(src)
+        expect(od_code).to_equal(0)
+        val want_arch = expected_host_arch_hex()
+        expect(hex_out.trim()).to_start_with("53 4d 46 00")
+        expect(hex_out.trim()).to_end_with(want_arch)

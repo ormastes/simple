@@ -2478,6 +2478,18 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                             &value,
                             selected_binding_claims_module_name,
                         ) {
+                            // Explicit whole-module bindings (`use m`, `use m as alias`)
+                            // must be visible in `<entry>`'s `GlobalScope` inside
+                            // function bodies even when the alias shares a name with
+                            // a class declared in the imported module
+                            // (`use shapes3 as Counter`). Without this, `local_env`
+                            // misses the binding and `literals.rs` falls through to
+                            // `classes.contains_key("Counter")`, turning the module
+                            // namespace into a class constructor.
+                            if matches!(use_stmt.target, ImportTarget::Single(_) | ImportTarget::Aliased { .. }) {
+                                let entry_owner: Arc<str> = Arc::from("<entry>");
+                                crate::interpreter::set_owned_global(&entry_owner, &binding_name, value.clone(), true);
+                            }
                             // Sync module binding to MODULE_GLOBALS so functions can access it
                             MODULE_GLOBALS.with(|cell| {
                                 cell.borrow_mut().insert(binding_name.clone(), value);

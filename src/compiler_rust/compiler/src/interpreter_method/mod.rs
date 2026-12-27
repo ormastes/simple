@@ -1137,46 +1137,48 @@ fn evaluate_method_call_inner(
                 );
             }
         }
-        // Self-named module: `use a.b.Foo` binds the *module* `Foo`, and
-        // `Foo.static_method(..)` means the class `Foo` inside it. Only the
-        // class with the module's name, or with the name it is bound to, is
-        // taken; a static of any other class is not a function of the module.
+        // Self-named module: `use a.b.Foo` (or `use a.b.Foo as F`) binds the
+        // *module* `Foo`, and `Foo.static_method(..)` / `F.static_method(..)`
+        // means the class `Foo` inside it. Only the class with the module's
+        // own name (the file stem, or the package directory name when the file
+        // is `__init__.spl`) is taken — never the alias the module happens to
+        // be bound to, so `use shapes3 as Counter; Counter.only()` is refused.
         {
             let owner = crate::interpreter::module_cache::module_exports_owner(&recv_val);
-            let module_name = owner
-                .as_deref()
-                .and_then(|path| std::path::Path::new(path).file_stem())
-                .and_then(|stem| stem.to_str());
-            let bound_name = match receiver_base {
-                Expr::Identifier(name) | Expr::FieldAccess { field: name, .. } => Some(name.as_str()),
-                _ => None,
-            };
-            for class_key in [bound_name, module_name].into_iter().flatten() {
-                let Some(Value::Constructor { class_name }) = lookup(class_key) else {
-                    continue;
-                };
-                if let Some(Value::Function { def, captured_env, .. }) = lookup(&format!("{class_name}__{method}")) {
-                    let mut captured_env_clone = Env::clone(&captured_env);
-                    return crate::interpreter::interpreter_call::run_with_aop(
-                        &def,
-                        env,
-                        functions,
-                        classes,
-                        enums,
-                        impl_methods,
-                        |env, functions, classes| {
-                            exec_function_with_captured_env(
-                                &def,
-                                args,
-                                env,
-                                &mut captured_env_clone,
-                                functions,
-                                classes,
-                                enums,
-                                impl_methods,
-                            )
-                        },
-                    );
+            let module_name = owner.as_deref().and_then(|path| {
+                let p = std::path::Path::new(path);
+                let stem = p.file_stem().and_then(|s| s.to_str())?;
+                if stem == "__init__" {
+                    p.parent().and_then(|dir| dir.file_name()).and_then(|s| s.to_str())
+                } else {
+                    Some(stem)
+                }
+            });
+            if let Some(class_key) = module_name {
+                if let Some(Value::Constructor { class_name }) = lookup(class_key) {
+                    if let Some(Value::Function { def, captured_env, .. }) = lookup(&format!("{class_name}__{method}")) {
+                        let mut captured_env_clone = Env::clone(&captured_env);
+                        return crate::interpreter::interpreter_call::run_with_aop(
+                            &def,
+                            env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                            |env, functions, classes| {
+                                exec_function_with_captured_env(
+                                    &def,
+                                    args,
+                                    env,
+                                    &mut captured_env_clone,
+                                    functions,
+                                    classes,
+                                    enums,
+                                    impl_methods,
+                                )
+                            },
+                        );
+                    }
                 }
             }
         }

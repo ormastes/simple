@@ -190,6 +190,119 @@ pub(crate) enum StaticIntWidth {
 }
 
 pub(crate) fn static_int_width(expr: &Expr, env: &Env) -> StaticIntWidth {
+    static_int_width_with_fns(expr, env, None)
+}
+
+fn optional_inner_narrow_width(ty: &simple_parser::ast::Type) -> Option<u8> {
+    use simple_parser::ast::Type;
+    let resolved = crate::interpreter::resolve_generic_type_in_scope(ty);
+    match &resolved {
+        Type::Optional(inner) => Env::narrow_signed_width_of(Some(inner)),
+        Type::Generic { name, args } if name == "Option" || name == "Result" => {
+            args.first().and_then(|inner| Env::narrow_signed_width_of(Some(inner)))
+        }
+        Type::Capability { inner, .. } => optional_inner_narrow_width(inner),
+        _ => None,
+    }
+}
+
+fn call_return_narrow_width(
+    callee: &Expr,
+    args: &[simple_parser::ast::Argument],
+    env: &Env,
+    functions: Option<&HashMap<String, Arc<FunctionDef>>>,
+    unwrap_optional: bool,
+) -> StaticIntWidth {
+    use simple_parser::ast::Type;
+    let Some(functions) = functions else {
+        return StaticIntWidth::Wide;
+    };
+    let Expr::Identifier(fn_name) = callee else {
+        return StaticIntWidth::Wide;
+    };
+    let Some(func) = functions.get(fn_name) else {
+        return StaticIntWidth::Wide;
+    };
+    let Some(ret_ty) = func.return_type.as_ref() else {
+        return StaticIntWidth::Wide;
+    };
+    if unwrap_optional {
+        if let Some(w) = optional_inner_narrow_width(ret_ty) {
+            return StaticIntWidth::Narrow(w);
+        }
+    } else if let Some(w) = Env::narrow_signed_width_of(Some(ret_ty)) {
+        return StaticIntWidth::Narrow(w);
+    }
+    // Generic function whose return type is a type parameter `T` (or `T?` when
+    // unwrapping): infer width from the matching argument's static width.
+    let target_tp = if unwrap_optional {
+        match ret_ty {
+            Type::Optional(inner) => match inner.as_ref() {
+                Type::Simple(tp) if func.generic_params.iter().any(|gp| gp == tp) => Some(tp.as_str()),
+                _ => None,
+            },
+            Type::Generic { name, args: targs } if name == "Option" || name == "Result" => {
+                targs.first().and_then(|inner| match inner {
+                    Type::Simple(tp) if func.generic_params.iter().any(|gp| gp == tp) => Some(tp.as_str()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    } else {
+        match ret_ty {
+            Type::Simple(tp) if func.generic_params.iter().any(|gp| gp == tp) => Some(tp.as_str()),
+            _ => None,
+        }
+    };
+    let Some(tp) = target_tp else {
+        return StaticIntWidth::Wide;
+    };
+    for (idx, param) in func.params.iter().enumerate() {
+        let param_matches = matches!(param.ty.as_ref(), Some(Type::Simple(pt)) if pt == tp);
+        if !param_matches {
+            continue;
+        }
+        let arg_expr = args
+            .iter()
+            .find(|a| a.name.as_deref() == Some(param.name.as_str()))
+            .or_else(|| args.get(idx))
+            .map(|a| &a.value);
+        if let Some(arg_expr) = arg_expr {
+            let w = static_int_width_with_fns(arg_expr, env, Some(functions));
+            if matches!(w, StaticIntWidth::Narrow(_)) {
+                return w;
+            }
+        }
+    }
+    StaticIntWidth::Wide
+}
+
+fn tuple_slot_narrow_width(
+    receiver: &Expr,
+    index: usize,
+    env: &Env,
+    functions: Option<&HashMap<String, Arc<FunctionDef>>>,
+) -> StaticIntWidth {
+    use simple_parser::ast::Type;
+    match receiver {
+        Expr::Tuple(elems) => elems
+            .get(index)
+            .map_or(StaticIntWidth::Wide, |e| static_int_width_with_fns(e, env, functions)),
+        Expr::Identifier(name) => match env.declared_slot_type(name) {
+            Some(Type::Tuple(elem_tys)) => Env::narrow_signed_width_of(elem_tys.get(index))
+                .map_or(StaticIntWidth::Wide, StaticIntWidth::Narrow),
+            _ => StaticIntWidth::Wide,
+        },
+        _ => StaticIntWidth::Wide,
+    }
+}
+
+pub(crate) fn static_int_width_with_fns(
+    expr: &Expr,
+    env: &Env,
+    functions: Option<&HashMap<String, Arc<FunctionDef>>>,
+) -> StaticIntWidth {
     use simple_parser::NumericSuffix;
     match expr {
         Expr::Integer(_) => StaticIntWidth::Literal,
@@ -203,16 +316,64 @@ pub(crate) fn static_int_width(expr: &Expr, env: &Env) -> StaticIntWidth {
             let resolved = crate::interpreter::resolve_generic_type_in_scope(target_type);
             Env::narrow_signed_width_of(Some(&resolved)).map_or(StaticIntWidth::Wide, StaticIntWidth::Narrow)
         }
+        Expr::UnwrapOrReturn { expr: inner, .. }
+        | Expr::Coalesce { expr: inner, .. }
+        | Expr::UnwrapOr { expr: inner, .. }
+        | Expr::UnwrapElse { expr: inner, .. } => {
+            let unwrapped = match inner.as_ref() {
+                Expr::Identifier(name) => env
+                    .declared_slot_type(name)
+                    .and_then(optional_inner_narrow_width)
+                    .map_or(StaticIntWidth::Wide, StaticIntWidth::Narrow),
+                Expr::Call { callee, args } => call_return_narrow_width(callee, args, env, functions, true),
+                other => static_int_width_with_fns(other, env, functions),
+            };
+            if matches!(unwrapped, StaticIntWidth::Narrow(_)) {
+                unwrapped
+            } else if let Expr::Coalesce { default, .. } | Expr::UnwrapOr { default, .. } = expr {
+                let default_width = static_int_width_with_fns(default, env, functions);
+                if matches!(default_width, StaticIntWidth::Narrow(_)) || matches!(inner.as_ref(), Expr::Nil) {
+                    default_width
+                } else {
+                    StaticIntWidth::Wide
+                }
+            } else {
+                StaticIntWidth::Wide
+            }
+        }
+        Expr::Call { callee, args } => call_return_narrow_width(callee, args, env, functions, false),
+        Expr::TupleIndex { receiver, index } => tuple_slot_narrow_width(receiver, *index, env, functions),
+        Expr::FieldAccess { receiver, field } => field
+            .parse::<usize>()
+            .ok()
+            .map_or(StaticIntWidth::Wide, |idx| tuple_slot_narrow_width(receiver, idx, env, functions)),
+        Expr::If {
+            then_branch,
+            else_branch: Some(else_branch),
+            ..
+        } => match (
+            static_int_width_with_fns(then_branch, env, functions),
+            static_int_width_with_fns(else_branch, env, functions),
+        ) {
+            (StaticIntWidth::Narrow(w), StaticIntWidth::Literal)
+            | (StaticIntWidth::Literal, StaticIntWidth::Narrow(w)) => StaticIntWidth::Narrow(w),
+            (StaticIntWidth::Narrow(a), StaticIntWidth::Narrow(b)) if a == b => StaticIntWidth::Narrow(a),
+            _ => StaticIntWidth::Wide,
+        },
+        Expr::DoBlock(stmts) => match stmts.last() {
+            Some(simple_parser::ast::Node::Expression(e)) => static_int_width_with_fns(e, env, functions),
+            _ => StaticIntWidth::Wide,
+        },
         Expr::Unary {
             op: UnaryOp::Neg | UnaryOp::BitNot,
             operand,
-        } => static_int_width(operand, env),
+        } => static_int_width_with_fns(operand, env, functions),
         // A shift has the type of its left operand.
         Expr::Binary {
             op: BinOp::ShiftLeft | BinOp::ShiftRight,
             left,
             ..
-        } => static_int_width(left, env),
+        } => static_int_width_with_fns(left, env, functions),
         Expr::Binary {
             op:
                 BinOp::Add
@@ -226,7 +387,10 @@ pub(crate) fn static_int_width(expr: &Expr, env: &Env) -> StaticIntWidth {
                 | BinOp::BitXor,
             left,
             right,
-        } => match (static_int_width(left, env), static_int_width(right, env)) {
+        } => match (
+            static_int_width_with_fns(left, env, functions),
+            static_int_width_with_fns(right, env, functions),
+        ) {
             (StaticIntWidth::Literal, StaticIntWidth::Literal) => StaticIntWidth::Literal,
             (StaticIntWidth::Narrow(w), StaticIntWidth::Literal)
             | (StaticIntWidth::Literal, StaticIntWidth::Narrow(w)) => StaticIntWidth::Narrow(w),
@@ -1138,7 +1302,9 @@ pub(super) fn eval_op_expr(
                         // the static width walk runs only off the hot small-int path.
                         if let Value::Int(r) = value {
                             if !(i8::MIN as i64..=i8::MAX as i64).contains(&r) {
-                                if let StaticIntWidth::Narrow(w) = static_int_width(expr, env) {
+                                if let StaticIntWidth::Narrow(w) =
+                                    static_int_width_with_fns(expr, env, Some(functions))
+                                {
                                     return Ok(Some(Value::Int(wrap_signed(r, w))));
                                 }
                             }
@@ -1390,28 +1556,15 @@ pub(super) fn eval_op_expr(
                 }
                 BinOp::Mod => {
                     if use_f32 {
-                        let r = as_f32(&right_val)?;
-                        if r == 0.0 {
-                            let ctx = ErrorContext::new()
-                                .with_code(codes::DIVISION_BY_ZERO)
-                                .with_help("cannot perform modulo by zero")
-                                .with_note("check that the divisor is not zero before modulo operation");
-                            Err(CompileError::semantic_with_context("modulo by zero".to_string(), ctx))
-                        } else {
-                            Ok(Value::Float32(as_f32(&left_val)? % r))
-                        }
+                        // IEEE 754: float remainder by zero yields NaN (not an
+                        // error), matching float division and the JIT/self-hosted
+                        // compiler. Only integer modulo by zero raises.
+                        Ok(Value::Float32(as_f32(&left_val)? % as_f32(&right_val)?))
                     } else if use_float {
-                        let r = right_val.as_float()?;
-                        if r == 0.0 {
-                            // E3001 - Division By Zero (includes modulo)
-                            let ctx = ErrorContext::new()
-                                .with_code(codes::DIVISION_BY_ZERO)
-                                .with_help("cannot perform modulo by zero")
-                                .with_note("check that the divisor is not zero before modulo operation");
-                            Err(CompileError::semantic_with_context("modulo by zero".to_string(), ctx))
-                        } else {
-                            Ok(Value::Float(left_val.as_float()? % r))
-                        }
+                        // IEEE 754: float remainder by zero yields NaN (not an
+                        // error), matching float division and the JIT/self-hosted
+                        // compiler. Only integer modulo by zero raises.
+                        Ok(Value::Float(left_val.as_float()? % right_val.as_float()?))
                     } else if let Some(result) = try_object_binop_method(
                         "__mod__",
                         &left_val,
@@ -2145,7 +2298,7 @@ pub(super) fn eval_op_expr(
                         // instead of raising "integer negation overflow".
                         let int_value = val.as_int()?;
                         let negated = int_value.wrapping_neg();
-                        Value::Int(match static_int_width(operand, env) {
+                        Value::Int(match static_int_width_with_fns(operand, env, Some(functions)) {
                             StaticIntWidth::Narrow(width) => wrap_signed(negated, width),
                             _ => negated,
                         })
@@ -2166,7 +2319,7 @@ pub(super) fn eval_op_expr(
                     },
                     _ => {
                         let inverted = !val.as_int()?;
-                        Value::Int(match static_int_width(operand, env) {
+                        Value::Int(match static_int_width_with_fns(operand, env, Some(functions)) {
                             StaticIntWidth::Narrow(width) => wrap_signed(inverted, width),
                             _ => inverted,
                         })

@@ -2447,6 +2447,50 @@ impl Lowerer {
                     self.gate_private_namespace_ref(recv_name, method);
                     return self.lower_resolved_constructor(&type_name, struct_ty, args, ctx);
                 }
+                // `recv_name` is a whole-module namespace (`use shapes3 as Counter`,
+                // `use named.Foo as F`) with no module function or type named
+                // `method`. Only a self-named class (matching the module's file
+                // stem, or its parent directory when the file is `__init__.spl`)
+                // may answer static calls through the module binding; never fall
+                // through to `self.module.types.lookup(recv_name)` when `recv_name`
+                // is an alias that happens to match a class declared inside the
+                // module (`use shapes3 as Counter; Counter.only()`).
+                if let Some(source_owner) = self.flatten_namespace_owner(recv_name).map(str::to_string) {
+                    let importer = self.current_function_owner.as_deref().unwrap_or("<entry>");
+                    let explicitly_imported = self.local_fn_import_bindings.contains_key(recv_name)
+                        || self
+                            .flatten_owner_import_bindings
+                            .get(importer)
+                            .is_some_and(|b| b.contains_key(recv_name));
+                    let own_type = self.own_declared_type_names.contains(recv_name);
+                    if !explicitly_imported && !own_type {
+                        let module_stem = {
+                            let p = std::path::Path::new(&source_owner);
+                            p.file_stem().and_then(|s| s.to_str()).and_then(|stem| {
+                                if stem == "__init__" {
+                                    p.parent()
+                                        .and_then(|dir| dir.file_name())
+                                        .and_then(|s| s.to_str())
+                                } else {
+                                    Some(stem)
+                                }
+                            })
+                        };
+                        if let Some(stem) = module_stem {
+                            if let Some((type_name, _)) = self.resolve_flatten_namespace_type(recv_name, stem) {
+                                let has_static = self.resolve_static_member_name(&type_name, method).is_some()
+                                    || self.static_enum_variant_type(&type_name, method).is_some();
+                                if has_static {
+                                    self.gate_private_namespace_ref(recv_name, stem);
+                                    return self.lower_static_member_call_with_sugar(&type_name, method, args, ctx);
+                                }
+                            }
+                        }
+                        return Err(LowerError::Unsupported(format!(
+                            "module `{recv_name}` has no function `{method}`"
+                        )));
+                    }
+                }
             }
             // this.* intrinsics
             if recv_name == "this" {

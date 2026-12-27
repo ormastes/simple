@@ -262,24 +262,26 @@ impl<'a> Parser<'a> {
 
         // Check for list comprehension with for-first syntax: [for pattern in iterable [if cond]: expr]
         if self.check(&TokenKind::For) {
-            self.advance(); // consume 'for'
-            let (pattern, iterable, condition) = self.parse_comprehension_clause()?;
-            self.expect(&TokenKind::Colon)?;
-            // Skip whitespace after colon
-            while self.check(&TokenKind::Newline) || self.check(&TokenKind::Indent) || self.check(&TokenKind::Dedent) {
-                self.advance();
-            }
-            let expr = self.parse_expression()?;
-            // Skip whitespace before closing bracket
-            while self.check(&TokenKind::Newline) || self.check(&TokenKind::Indent) || self.check(&TokenKind::Dedent) {
-                self.advance();
-            }
-            self.expect(&TokenKind::RBracket)?;
-            return Ok(Expr::ListComprehension {
-                expr: Box::new(expr),
-                pattern,
-                iterable: Box::new(iterable),
-                condition,
+            return self.in_name_scope(|p| {
+                p.advance(); // consume 'for'
+                let (pattern, iterable, condition) = p.parse_comprehension_clause()?;
+                p.expect(&TokenKind::Colon)?;
+                // Skip whitespace after colon
+                while p.check(&TokenKind::Newline) || p.check(&TokenKind::Indent) || p.check(&TokenKind::Dedent) {
+                    p.advance();
+                }
+                let expr = p.parse_expression()?;
+                // Skip whitespace before closing bracket
+                while p.check(&TokenKind::Newline) || p.check(&TokenKind::Indent) || p.check(&TokenKind::Dedent) {
+                    p.advance();
+                }
+                p.expect(&TokenKind::RBracket)?;
+                Ok(Expr::ListComprehension {
+                    expr: Box::new(expr),
+                    pattern,
+                    iterable: Box::new(iterable),
+                    condition,
+                })
             });
         }
 
@@ -298,14 +300,16 @@ impl<'a> Parser<'a> {
 
         // Check for list comprehension: [expr for pattern in iterable]
         if self.check(&TokenKind::For) {
-            self.advance();
-            let (pattern, iterable, condition) = self.parse_comprehension_clause()?;
-            self.expect(&TokenKind::RBracket)?;
-            return Ok(Expr::ListComprehension {
-                expr: Box::new(first),
-                pattern,
-                iterable: Box::new(iterable),
-                condition,
+            return self.in_name_scope(|p| {
+                p.advance();
+                let (pattern, iterable, condition) = p.parse_comprehension_clause()?;
+                p.expect(&TokenKind::RBracket)?;
+                Ok(Expr::ListComprehension {
+                    expr: Box::new(first),
+                    pattern,
+                    iterable: Box::new(iterable),
+                    condition,
+                })
             });
         }
 
@@ -435,30 +439,32 @@ impl<'a> Parser<'a> {
 
         // Check for dict comprehension with for-first syntax: {for pattern in iterable [if cond]: (key, value)}
         if self.check(&TokenKind::For) {
-            self.advance(); // consume 'for'
-            let (pattern, iterable, condition) = self.parse_comprehension_clause()?;
-            self.expect(&TokenKind::Colon)?;
-            // Skip whitespace after colon
-            while self.check(&TokenKind::Newline) || self.check(&TokenKind::Indent) || self.check(&TokenKind::Dedent) {
-                self.advance();
-            }
-            // Parse the key-value tuple: (key, value)
-            self.expect(&TokenKind::LParen)?;
-            let key = self.parse_expression()?;
-            self.expect(&TokenKind::Comma)?;
-            let value = self.parse_expression()?;
-            self.expect(&TokenKind::RParen)?;
-            // Skip whitespace before closing brace
-            while self.check(&TokenKind::Newline) || self.check(&TokenKind::Indent) || self.check(&TokenKind::Dedent) {
-                self.advance();
-            }
-            self.expect(&TokenKind::RBrace)?;
-            return Ok(Expr::DictComprehension {
-                key: Box::new(key),
-                value: Box::new(value),
-                pattern,
-                iterable: Box::new(iterable),
-                condition,
+            return self.in_name_scope(|p| {
+                p.advance(); // consume 'for'
+                let (pattern, iterable, condition) = p.parse_comprehension_clause()?;
+                p.expect(&TokenKind::Colon)?;
+                // Skip whitespace after colon
+                while p.check(&TokenKind::Newline) || p.check(&TokenKind::Indent) || p.check(&TokenKind::Dedent) {
+                    p.advance();
+                }
+                // Parse the key-value tuple: (key, value)
+                p.expect(&TokenKind::LParen)?;
+                let key = p.parse_expression()?;
+                p.expect(&TokenKind::Comma)?;
+                let value = p.parse_expression()?;
+                p.expect(&TokenKind::RParen)?;
+                // Skip whitespace before closing brace
+                while p.check(&TokenKind::Newline) || p.check(&TokenKind::Indent) || p.check(&TokenKind::Dedent) {
+                    p.advance();
+                }
+                p.expect(&TokenKind::RBrace)?;
+                Ok(Expr::DictComprehension {
+                    key: Box::new(key),
+                    value: Box::new(value),
+                    pattern,
+                    iterable: Box::new(iterable),
+                    condition,
+                })
             });
         }
 
@@ -486,15 +492,17 @@ impl<'a> Parser<'a> {
 
         // Check for dict comprehension: {k: v for pattern in iterable}
         if self.check(&TokenKind::For) {
-            self.advance();
-            let (pattern, iterable, condition) = self.parse_comprehension_clause()?;
-            self.expect(&TokenKind::RBrace)?;
-            return Ok(Expr::DictComprehension {
-                key: Box::new(key),
-                value: Box::new(value),
-                pattern,
-                iterable: Box::new(iterable),
-                condition,
+            return self.in_name_scope(|p| {
+                p.advance();
+                let (pattern, iterable, condition) = p.parse_comprehension_clause()?;
+                p.expect(&TokenKind::RBrace)?;
+                Ok(Expr::DictComprehension {
+                    key: Box::new(key),
+                    value: Box::new(value),
+                    pattern,
+                    iterable: Box::new(iterable),
+                    condition,
+                })
             });
         }
 

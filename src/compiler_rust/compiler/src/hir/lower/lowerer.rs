@@ -477,6 +477,13 @@ pub struct Lowerer {
     /// owner, decoded from every `__simple_flatten_module_namespace__` marker
     /// (`use a.b` / `use a.b as m`). Consumed by `resolve_flatten_namespace_*`.
     pub(super) flatten_owner_module_namespaces: HashMap<String, HashMap<String, String>>,
+    /// Function-body `use` imports active while lowering the current function.
+    /// Saved/cleared/restored per function in `lower_function` so a local `use`
+    /// inside `fn f()` settles co-compiled name collisions in `f`'s body without
+    /// leaking to sibling functions.
+    pub(super) local_fn_import_bindings: HashMap<String, (String, String)>,
+    pub(super) local_fn_glob_sources: Vec<String>,
+    pub(super) local_fn_module_namespaces: HashMap<String, String>,
     /// Flatten owner of the function whose body is being lowered.
     pub(super) current_function_owner: Option<String>,
     /// Flattened unit only: module-global name declared by two or more
@@ -789,6 +796,9 @@ impl Lowerer {
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
+            local_fn_import_bindings: HashMap::new(),
+            local_fn_glob_sources: Vec::new(),
+            local_fn_module_namespaces: HashMap::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
             flatten_all_global_owners: HashMap::new(),
@@ -950,6 +960,9 @@ impl Lowerer {
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
+            local_fn_import_bindings: HashMap::new(),
+            local_fn_glob_sources: Vec::new(),
+            local_fn_module_namespaces: HashMap::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
             flatten_all_global_owners: HashMap::new(),
@@ -1134,6 +1147,9 @@ impl Lowerer {
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
+            local_fn_import_bindings: HashMap::new(),
+            local_fn_glob_sources: Vec::new(),
+            local_fn_module_namespaces: HashMap::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
             flatten_all_global_owners: HashMap::new(),
@@ -2241,7 +2257,11 @@ impl Lowerer {
 
     fn flatten_glob_declarers(&self, importer: &str, name: &str) -> Vec<(String, String)> {
         let mut declarers: Vec<(String, String)> = Vec::new();
-        for glob_owner in self.flatten_owner_glob_sources.get(importer).into_iter().flatten() {
+        for glob_owner in self
+            .local_fn_glob_sources
+            .iter()
+            .chain(self.flatten_owner_glob_sources.get(importer).into_iter().flatten())
+        {
             if let Some(declarer) = self.flatten_reexport_definer(importer, glob_owner, name) {
                 if self.flatten_glob_declarer_visible(importer, &declarer.0, &declarer.1)
                     && !declarers.contains(&declarer)
@@ -2277,6 +2297,15 @@ impl Lowerer {
         // `<entry>` importer, exactly like `resolve_flatten_owned_global`.
         let importer = current.unwrap_or("<entry>");
         let needs_owner = self.flatten_is_collision(name) || self.runtime_link_symbols.contains(name);
+        if let Some((source_owner, source_name)) = self
+            .local_fn_import_bindings
+            .get(name)
+            .and_then(|(source_owner, source_name)| {
+                self.flatten_reexport_definer(importer, source_owner, source_name)
+            })
+        {
+            return FlattenCallable::Resolved(self.flatten_emitted_symbol(Some(&source_owner), &source_name));
+        }
         if needs_owner && self.flatten_owner_defines(current, name) {
             return FlattenCallable::Resolved(self.flatten_emitted_symbol(current, name));
         }
@@ -2468,12 +2497,98 @@ impl Lowerer {
 
     /// Source owner of namespace `ns` (`use a.b` / `use a.b as ns`) as imported
     /// by the module whose function is being lowered. Flattened unit only.
-    fn flatten_namespace_owner(&self, ns: &str) -> Option<&str> {
+    pub(super) fn flatten_namespace_owner(&self, ns: &str) -> Option<&str> {
+        if let Some(owner) = self.local_fn_module_namespaces.get(ns) {
+            return Some(owner.as_str());
+        }
         let importer = self.current_function_owner.as_deref().unwrap_or("<entry>");
         self.flatten_owner_module_namespaces
             .get(importer)?
             .get(ns)
             .map(String::as_str)
+    }
+
+    /// Record function-body `use` bindings so co-compiled callable/namespace
+    /// resolution sees imports declared inside the enclosing function.
+    pub(super) fn record_local_fn_use_bindings(
+        &mut self,
+        module_path: &simple_parser::ast::ModulePath,
+        target: &simple_parser::ast::ImportTarget,
+    ) {
+        use simple_parser::ast::ImportTarget;
+        let Some(resolver) = self.module_resolver.as_ref() else {
+            return;
+        };
+        let current_file_buf: Option<PathBuf> = self
+            .current_function_owner
+            .as_deref()
+            .filter(|o| *o != "<entry>")
+            .map(PathBuf::from)
+            .or_else(|| self.current_file.clone());
+        let Some(current_file) = current_file_buf.as_deref() else {
+            return;
+        };
+        let Ok(resolved) = self.resolve_imported_module_path(resolver, current_file, module_path, target) else {
+            return;
+        };
+        let source_owner = crate::interpreter::normalize_path_key(&resolved.path)
+            .to_string_lossy()
+            .into_owned();
+        let module_stem = resolved
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|stem| {
+                if stem == "__init__" {
+                    resolved.path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str())
+                } else {
+                    Some(stem)
+                }
+            })
+            .map(str::to_string);
+        fn record_target(
+            target: &ImportTarget,
+            source_owner: &str,
+            module_stem: Option<&str>,
+            bindings: &mut HashMap<String, (String, String)>,
+            globs: &mut Vec<String>,
+            namespaces: &mut HashMap<String, String>,
+        ) {
+            match target {
+                ImportTarget::Group(items) => {
+                    for item in items {
+                        record_target(item, source_owner, None, bindings, globs, namespaces);
+                    }
+                }
+                ImportTarget::Single(name) => {
+                    if module_stem == Some(name.as_str()) {
+                        namespaces.insert(name.clone(), source_owner.to_string());
+                    } else {
+                        bindings.insert(name.clone(), (source_owner.to_string(), name.clone()));
+                    }
+                }
+                ImportTarget::Aliased { name, alias } => {
+                    if module_stem == Some(name.as_str()) {
+                        namespaces.insert(alias.clone(), source_owner.to_string());
+                    } else {
+                        bindings.insert(alias.clone(), (source_owner.to_string(), name.clone()));
+                    }
+                }
+                ImportTarget::Glob => {
+                    if !globs.iter().any(|g| g == source_owner) {
+                        globs.push(source_owner.to_string());
+                    }
+                }
+            }
+        }
+        record_target(
+            target,
+            &source_owner,
+            module_stem.as_deref(),
+            &mut self.local_fn_import_bindings,
+            &mut self.local_fn_glob_sources,
+            &mut self.local_fn_module_namespaces,
+        );
     }
 
     /// `(owner, name)` of the free function a bare `name`, referenced from the
@@ -2484,10 +2599,15 @@ impl Lowerer {
     /// `None` for the caller's own definition and for anything ambiguous.
     fn flatten_foreign_callable_definer(&self, name: &str) -> Option<(String, String)> {
         let current = self.current_function_owner.as_deref();
+        let importer = current.unwrap_or("<entry>");
+        if let Some((source_owner, source_name)) = self.local_fn_import_bindings.get(name) {
+            if let Some(definer) = self.flatten_reexport_definer(importer, source_owner, source_name) {
+                return Some(definer);
+            }
+        }
         if self.flatten_owner_defines(current, name) {
             return None;
         }
-        let importer = current.unwrap_or("<entry>");
         if let Some((source_owner, source_name)) = self
             .flatten_owner_import_bindings
             .get(importer)
