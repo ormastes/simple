@@ -1,0 +1,126 @@
+# @req REQ-ORCH-NETBOOT-009
+# @cover src/lib/nogc_sync_mut/orchestration/netboot_command_v1.spl
+# @cover src/app/cli/orchestrator_entry_v1.spl
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.time_ops.current_time_unix
+use std.common.text_bytes.text_to_utf8_bytes
+use std.common.contracts.orchestration.netboot_profile_v1.{OsImageV1, NetbootArchV1}
+use std.common.contracts.orchestration.netboot_ipxe_http_v1.netboot_sha256_bytes_hex_v1
+use std.nogc_sync_mut.orchestration.netboot_store_v1.netboot_store_image_stage_v1
+use std.nogc_sync_mut.orchestration.netboot_command_v1.orchestrator_netboot_command_v1
+
+describe "Simple Orchestrator network boot CLI workflow":
+    it "runs init, host-bind, profile-add, plan, ipxe-script, wol dry-run, volume lease/fence, cache-inspect, and autoinstall-render":
+        val root = "/tmp/simple-netboot-sys-{current_time_unix()}"
+        dir_remove_all(root)
+        dir_create_all(root)
+
+        val help = orchestrator_netboot_command_v1(["netboot-help"])
+        expect(help.exit_code).to_equal(0)
+        expect(help.output).to_contain("netboot-plan")
+
+        val init_r = orchestrator_netboot_command_v1(["netboot-init", "--root=" + root])
+        expect(init_r.exit_code).to_equal(0)
+        expect(init_r.output).to_contain("NetbootInitResult")
+
+        # Stage a real SHA-256 verified image
+        val payload = text_to_utf8_bytes("LAB-IMAGE-BYTES-1234")
+        val img_digest = netboot_sha256_bytes_hex_v1(payload)
+        val img = OsImageV1(
+            image_id: "lab-linux-r1",
+            os_family: "ubuntu",
+            release: "24.04",
+            arch: NetbootArchV1.X86_64Uefi,
+            digest_sha256: img_digest,
+            byte_length: payload.len() as i64,
+            installer_type: "squashfs",
+            chunk_size: payload.len() as i64,
+            chunk_count: 1,
+            license_policy: "mit",
+            signed_manifest_ref: "manifests/lab-linux-r1.sdn"
+        )
+        netboot_store_image_stage_v1(root, img, payload).unwrap()
+
+        val bind_r = orchestrator_netboot_command_v1([
+            "netboot-host-bind", "--root=" + root,
+            "--host-id=lab-guest-a", "--label=xeon-64",
+            "--arch=x86_64_uefi", "--mac=52:54:00:12:34:56",
+            "--ip=192.0.2.21", "--uefi=true"
+        ])
+        expect(bind_r.exit_code).to_equal(0)
+        expect(bind_r.output).to_contain("NetbootHostBound")
+
+        val prof_r = orchestrator_netboot_command_v1([
+            "netboot-profile-add", "--root=" + root,
+            "--name=lab-diskless-a", "--mode=diskless_image",
+            "--image=lab-linux-r1", "--server=lab-boot",
+            "--state-vol=state-a", "--policy=deny_all_local_writes"
+        ])
+        expect(prof_r.exit_code).to_equal(0)
+        expect(prof_r.output).to_contain("NetbootProfileAdded")
+
+        val plan_r = orchestrator_netboot_command_v1([
+            "netboot-plan", "--root=" + root,
+            "--host-id=lab-guest-a", "--profile=lab-diskless-a"
+        ])
+        expect(plan_r.exit_code).to_equal(0)
+        expect(plan_r.output).to_contain("NetbootPlanResult")
+        expect(plan_r.output).to_contain("network_state")
+
+        val ipxe_r = orchestrator_netboot_command_v1([
+            "netboot-ipxe-script", "--root=" + root,
+            "--profile=lab-diskless-a",
+            "--base-url=https://192.0.2.10/boot",
+            "--kernel=linux/vmlinuz", "--initrd=linux/initrd"
+        ])
+        expect(ipxe_r.exit_code).to_equal(0)
+        expect(ipxe_r.output).to_contain("#!ipxe")
+
+        val wol_r = orchestrator_netboot_command_v1([
+            "netboot-wol", "--mac=52:54:00:12:34:56", "--dry-run=true"
+        ])
+        expect(wol_r.exit_code).to_equal(0)
+        expect(wol_r.output).to_contain("102")
+
+        val lease_r = orchestrator_netboot_command_v1([
+            "netboot-volume-lease", "--root=" + root,
+            "--volume-id=state-a", "--host-id=lab-guest-a", "--epoch=1"
+        ])
+        expect(lease_r.exit_code).to_equal(0)
+        val conflict_r = orchestrator_netboot_command_v1([
+            "netboot-volume-lease", "--root=" + root,
+            "--volume-id=state-a", "--host-id=lab-guest-b", "--epoch=2"
+        ])
+        expect(conflict_r.exit_code).to_equal(1)
+        expect(conflict_r.output).to_contain("LEASE_CONFLICT")
+        val fence_r = orchestrator_netboot_command_v1([
+            "netboot-volume-lease", "--root=" + root,
+            "--volume-id=state-a", "--host-id=lab-guest-a", "--epoch=1", "--action=fence"
+        ])
+        expect(fence_r.exit_code).to_equal(0)
+
+        val cache_r = orchestrator_netboot_command_v1([
+            "netboot-cache-inspect", "--root=" + root, "--cache-id=cache-b"
+        ])
+        expect(cache_r.exit_code).to_equal(0)
+        expect(cache_r.output).to_contain("NetbootCacheInspect")
+
+        val auto_r = orchestrator_netboot_command_v1([
+            "netboot-autoinstall-render", "--os=ubuntu",
+            "--instance-id=inst-1", "--hostname=lab-c",
+            "--disk=wwn-0x5000c50011223344",
+            "--enroll-url=https://192.0.2.10/enroll"
+        ])
+        expect(auto_r.exit_code).to_equal(0)
+        expect(auto_r.output).to_contain("#cloud-config")
+
+        val fbsd_r = orchestrator_netboot_command_v1([
+            "netboot-autoinstall-render", "--os=freebsd",
+            "--hostname=fbsd-c", "--disk=serial:DISK-01",
+            "--fs=zfs", "--enroll-url=https://192.0.2.10/enroll"
+        ])
+        expect(fbsd_r.exit_code).to_equal(0)
+        expect(fbsd_r.output).to_contain("ZFSBOOT_DISKS")
+
+        dir_remove_all(root)

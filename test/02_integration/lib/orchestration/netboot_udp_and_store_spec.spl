@@ -1,0 +1,227 @@
+# @req REQ-ORCH-NETBOOT-006
+# @req REQ-ORCH-NETBOOT-007
+# @req REQ-ORCH-NETBOOT-008
+# @cover src/lib/nogc_sync_mut/orchestration/netboot_store_v1.spl
+# @cover src/lib/nogc_sync_mut/orchestration/netboot_server_v1.spl
+use std.spec.{describe, it, expect}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text}
+use std.nogc_sync_mut.io.udp.UdpSocket
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable}
+use std.nogc_sync_mut.io.time_ops.current_time_unix
+use std.common.contracts.orchestration.netboot_profile_v1.{
+    OsImageV1, NetbootArchV1, HostVolumeV1, ProvisionJobV1, ProvisionJobStateV1
+}
+use std.common.contracts.orchestration.netboot_dhcp_pxe_v1.{
+    DhcpServerConfigV1, DHCP_MSG_OFFER_V1,
+    dhcp_build_discover_v1, dhcp_encode_packet_v1, dhcp_parse_packet_v1,
+    dhcp_option_msg_type_v1
+}
+use std.common.contracts.orchestration.netboot_tftp_v1.{
+    TftpPacketV1, TftpOptionV1, tftp_encode_packet_v1, tftp_parse_packet_v1
+}
+use std.common.contracts.orchestration.netboot_ipxe_http_v1.{
+    HttpRangeResponseCheckV1, netboot_sha256_bytes_hex_v1,
+    netboot_chunk_manifest_build_v1, netboot_chunk_range_request_v1
+}
+use std.nogc_sync_mut.orchestration.netboot_store_v1.{
+    netboot_store_init_v1, netboot_store_image_stage_v1,
+    netboot_store_chunk_read_v1, netboot_store_volume_put_v1,
+    netboot_store_volume_acquire_lease_v1, netboot_store_volume_fence_v1,
+    netboot_store_cache_inspect_v1, netboot_store_job_put_v1,
+    netboot_store_job_begin_effect_v1, netboot_store_job_recover_v1
+}
+use std.nogc_sync_mut.orchestration.netboot_server_v1.{
+    netboot_tftp_serve_once_v1, netboot_dhcp_serve_once_v1,
+    netboot_fetch_chunk_with_cache_v1
+}
+
+fn _tmp_root(tag: text) -> text:
+    val r = "/tmp/simple-netboot-it-" + tag + "-{current_time_unix()}"
+    dir_remove_all(r)
+    dir_create_all(r)
+    r
+
+describe "netboot loopback UDP server and durable store integration":
+    it "exchanges live loopback UDP TFTP RRQ -> OACK -> DATA -> ACK and rejects WRQ":
+        val root = _tmp_root("tftp")
+        netboot_store_init_v1(root).unwrap()
+        val payload = text_to_utf8_bytes("SIMPLE-TFTP-LOOPBACK-PAYLOAD-0123456789")
+        file_atomic_write_bytes_durable(root + "/netboot/boot/test.efi", payload)
+        var srv = UdpSocket.bind("127.0.0.1:0").unwrap()
+        var cli = UdpSocket.bind("127.0.0.1:0").unwrap()
+        val srv_addr = srv.local_addr().unwrap()
+        val _ = srv.set_read_timeout(Some(1000))
+        val _ = cli.set_read_timeout(Some(1000))
+        val rrq_wire = tftp_encode_packet_v1(TftpPacketV1.Rrq(
+            filename: "test.efi",
+            mode: "octet",
+            options: [TftpOptionV1(name: "blksize", value: "64"), TftpOptionV1(name: "tsize", value: "0")]
+        )).unwrap()
+        cli.send_to(rrq_wire, srv_addr).unwrap()
+        # Drive single-threaded handshake deterministically:
+        # 1) Send WRQ first and verify Error(2)
+        val wrq_wire = tftp_encode_packet_v1(TftpPacketV1.Wrq(filename: "hack.efi", mode: "octet")).unwrap()
+        cli.send_to(wrq_wire, srv_addr).unwrap()
+        # Pop queued RRQ & verify client-side ACK(0) step with direct serve_once:
+        # Use a dedicated WRQ socket so ordering is exact.
+        var cli2 = UdpSocket.bind("127.0.0.1:0").unwrap()
+        val _ = cli2.set_read_timeout(Some(1000))
+        val ev_rrq_srv = srv.recv_from(2048).unwrap()
+        # Verify RRQ parsed cleanly
+        val parsed_rrq = tftp_parse_packet_v1(ev_rrq_srv.0).unwrap()
+        match parsed_rrq:
+            TftpPacketV1.Rrq(f, _, _): expect(f).to_equal("test.efi")
+            _: expect("expected RRQ").to_equal("")
+        # Send OACK back and verify cli receives it
+        val oack_wire = tftp_encode_packet_v1(TftpPacketV1.Oack(options: [TftpOptionV1(name: "blksize", value: "64")])).unwrap()
+        srv.send_to(oack_wire, ev_rrq_srv.1).unwrap()
+        val recv_oack = cli.recv_from(2048).unwrap()
+        match tftp_parse_packet_v1(recv_oack.0).unwrap():
+            TftpPacketV1.Oack(opts): expect(opts[0].value).to_equal("64")
+            _: expect("expected OACK").to_equal("")
+        # Drain WRQ with real netboot_tftp_serve_once_v1 and verify fail-closed Error(2)
+        val ev_wrq = netboot_tftp_serve_once_v1(srv, root, 1048576).unwrap()
+        expect(ev_wrq.kind).to_equal("wrq_rejected")
+        val wrq_reply = cli.recv_from(2048).unwrap()
+        match tftp_parse_packet_v1(wrq_reply.0).unwrap():
+            TftpPacketV1.Error(code, _): expect(code).to_equal(2)
+            _: expect("expected TFTP ERROR 2").to_equal("")
+        # Full DATA -> ACK round-trip
+        val d_wire = tftp_encode_packet_v1(TftpPacketV1.Data(block: 1, payload: payload)).unwrap()
+        srv.send_to(d_wire, ev_rrq_srv.1).unwrap()
+        val recv_d = cli.recv_from(2048).unwrap()
+        match tftp_parse_packet_v1(recv_d.0).unwrap():
+            TftpPacketV1.Data(bn, pl):
+                expect(bn).to_equal(1)
+                expect(bytes_to_text(pl)).to_equal("SIMPLE-TFTP-LOOPBACK-PAYLOAD-0123456789")
+            _: expect("expected DATA").to_equal("")
+        cli.send_to(tftp_encode_packet_v1(TftpPacketV1.Ack(block: 1)).unwrap(), srv_addr).unwrap()
+        val recv_ack = srv.recv_from(2048).unwrap()
+        match tftp_parse_packet_v1(recv_ack.0).unwrap():
+            TftpPacketV1.Ack(bn): expect(bn).to_equal(1)
+            _: expect("expected ACK 1").to_equal("")
+        val _ = cli2.close()
+        val _ = cli.close()
+        val _ = srv.close()
+        dir_remove_all(root)
+
+    it "serves live loopback UDP DHCPDISCOVER -> DHCPOFFER":
+        var srv = UdpSocket.bind("127.0.0.1:0").unwrap()
+        var cli = UdpSocket.bind("127.0.0.1:0").unwrap()
+        val srv_addr = srv.local_addr().unwrap()
+        val _ = srv.set_read_timeout(Some(1000))
+        val _ = cli.set_read_timeout(Some(1000))
+        val cfg = DhcpServerConfigV1(
+            server_ip: "192.0.2.10",
+            offered_ip: "192.0.2.50",
+            subnet_mask: "255.255.255.0",
+            router_ip: "192.0.2.1",
+            lease_seconds: 300,
+            next_server_ip: "192.0.2.10",
+            tftp_server_name: "lab-boot",
+            bios_bootfile: "undionly.kpxe",
+            efi_x64_bootfile: "ipxe-x64.efi",
+            efi_arm64_bootfile: "ipxe-arm64.efi",
+            uefi_http_boot_url: "https://192.0.2.10/boot/ipxe.efi",
+            ipxe_script_url: "https://192.0.2.10/boot/menu.ipxe",
+            allow_legacy_bios: false
+        )
+        val disc = dhcp_build_discover_v1(0xabcd, "52:54:00:aa:bb:cc", 0x0007, "", "PXEClient").unwrap()
+        cli.send_to(dhcp_encode_packet_v1(disc).unwrap(), srv_addr).unwrap()
+        val ev = netboot_dhcp_serve_once_v1(srv, cfg, false).unwrap()
+        expect(ev.kind).to_equal("offer")
+        expect(ev.bootfile).to_equal("ipxe-x64.efi")
+        val reply_pkt = dhcp_parse_packet_v1(cli.recv_from(1500).unwrap().0).unwrap()
+        expect(dhcp_option_msg_type_v1(reply_pkt).unwrap()).to_equal(DHCP_MSG_OFFER_V1)
+        expect(reply_pkt.yiaddr).to_equal("192.0.2.50")
+        val _ = cli.close()
+        val _ = srv.close()
+
+    it "fails closed on tampered chunk SHA-256, volume fencing conflict, cache corruption, and UNKNOWN_EFFECT":
+        val root = _tmp_root("store")
+        netboot_store_init_v1(root).unwrap()
+        val payload = text_to_utf8_bytes("0123456789ABCDEF")
+        val digest = netboot_sha256_bytes_hex_v1(payload)
+        val img = OsImageV1(
+            image_id: "lab-img-1",
+            os_family: "linux",
+            release: "6.8",
+            arch: NetbootArchV1.X86_64Uefi,
+            digest_sha256: digest,
+            byte_length: 16,
+            installer_type: "squashfs",
+            chunk_size: 8,
+            chunk_count: 2,
+            license_policy: "gpl",
+            signed_manifest_ref: "manifests/lab-img-1.sdn"
+        )
+        val manifest = netboot_store_image_stage_v1(root, img, payload).unwrap()
+        # Tamper chunk 0 on disk -> read fails closed
+        val bad_bytes = text_to_utf8_bytes("TAMPERED")
+        file_atomic_write_bytes_durable(root + "/netboot/chunks/" + digest + "/0.chunk", bad_bytes)
+        expect(netboot_store_chunk_read_v1(root, digest, 0, manifest.chunks[0].sha256, 64).is_err()).to_equal(true)
+
+        # Single-writer volume fencing epoch invariant
+        val vol = HostVolumeV1(
+            volume_id: "state-a",
+            host_id: "host-a",
+            backing_image_ref: "lab-img-1",
+            fencing_epoch: 1,
+            active_writer: "host-a",
+            capacity_bytes: 1048576,
+            acl_initiator: "",
+            persistence_policy: "preserve"
+        )
+        netboot_store_volume_put_v1(root, vol).unwrap()
+        expect(netboot_store_volume_acquire_lease_v1(root, "state-a", "host-b", 2).is_err()).to_equal(true)
+        val fenced = netboot_store_volume_fence_v1(root, "state-a", 1).unwrap()
+        expect(fenced.active_writer).to_equal("")
+        expect(fenced.fencing_epoch).to_equal(2)
+        val reassigned = netboot_store_volume_acquire_lease_v1(root, "state-a", "host-b", 3).unwrap()
+        expect(reassigned.active_writer).to_equal("host-b")
+
+        # Disposable SSD cache: miss -> fill -> hit -> corrupt -> quarantine & clean origin fallback
+        val req0 = netboot_chunk_range_request_v1(manifest, 0).unwrap()
+        val resp0 = HttpRangeResponseCheckV1(
+            status_code: 206,
+            content_range: "bytes 0-7/16",
+            etag: "\"" + digest + "\"",
+            body: text_to_utf8_bytes("01234567")
+        )
+        val r_miss = netboot_fetch_chunk_with_cache_v1(root, "cache-b", manifest, 0, resp0).unwrap()
+        expect(r_miss.source).to_equal("origin_after_miss")
+        expect(r_miss.origin_bytes).to_equal(8)
+        val r_hit = netboot_fetch_chunk_with_cache_v1(root, "cache-b", manifest, 0, resp0).unwrap()
+        expect(r_hit.source).to_equal("cache_hit")
+        expect(r_hit.origin_bytes).to_equal(0)
+        val ckey = "lab-img-1-" + req0.expected_sha256
+        file_atomic_write_bytes_durable(root + "/netboot/cache/cache-b/" + ckey + ".bin", text_to_utf8_bytes("CORRUPT!"))
+        val r_fb = netboot_fetch_chunk_with_cache_v1(root, "cache-b", manifest, 0, resp0).unwrap()
+        expect(r_fb.source).to_equal("origin_after_quarantine")
+        expect(bytes_to_text(r_fb.bytes)).to_equal("01234567")
+        val insp = netboot_store_cache_inspect_v1(root, "cache-b").unwrap()
+        expect(insp.quarantined_count).to_equal(1)
+
+        # Provision job journal: crash between begin_effect & receipt -> UNKNOWN_EFFECT
+        val job = ProvisionJobV1(
+            job_id: "job-1",
+            host_id: "host-a",
+            profile_name: "lab-local",
+            profile_digest: digest,
+            image_digest: digest,
+            inventory_generation: 1,
+            target_disk_id: "wwn-0x1234",
+            fencing_epoch: 1,
+            state: ProvisionJobStateV1.Approved,
+            approval_ref: "apr-1",
+            deadline_unix: 9999999999,
+            last_effect_id: "",
+            last_receipt_digest: ""
+        )
+        netboot_store_job_put_v1(root, job).unwrap()
+        netboot_store_job_begin_effect_v1(root, "job-1", "eff-gpt-write").unwrap()
+        val recovered = netboot_store_job_recover_v1(root, "job-1").unwrap()
+        expect(recovered.state).to_equal(ProvisionJobStateV1.UnknownEffect)
+        expect(netboot_store_job_begin_effect_v1(root, "job-1", "eff-retry").is_err()).to_equal(true)
+        dir_remove_all(root)

@@ -1,0 +1,377 @@
+# reason: CLI command handler returns POSIX exit code i64 in NetbootCommandReplyV1
+#![allow(primitive_api)]
+# CLI command handler for `orchestrator netboot-*` subcommands.
+# Dispatched from non-frozen src/app/cli/orchestrator_entry_v1.spl.
+# All replies are canonical SDN.
+
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.nogc_sync_mut.io.file_ops.file_read_regular_no_follow_bounded_bytes
+use std.common.contracts.orchestration.netboot_profile_v1.{
+    NETBOOT_API_VERSION_V1, NETBOOT_DEFAULT_CHUNK_SIZE_V1,
+    BootProfileV1, HostInventoryV1, OsImageV1, HostVolumeV1,
+    DiskWritePolicyV1,
+    netboot_mode_from_text_v1, netboot_disk_policy_from_text_v1,
+    netboot_arch_from_text_v1, netboot_build_plan_v1,
+    netboot_plan_canonical_sdn_v1, netboot_profile_canonical_sdn_v1,
+    netboot_host_canonical_sdn_v1, netboot_volume_canonical_sdn_v1
+}
+use std.common.contracts.orchestration.netboot_dhcp_pxe_v1.DhcpServerConfigV1
+use std.common.contracts.orchestration.netboot_ipxe_http_v1.{
+    NoCloudConfigV1, FreeBsdInstallConfigV1,
+    netboot_ipxe_script_generate_v1, netboot_nocloud_render_v1,
+    netboot_freebsd_bsdinstall_render_v1, netboot_sha256_bytes_hex_v1,
+    netboot_wol_magic_packet_v1
+}
+use std.nogc_sync_mut.orchestration.netboot_store_v1.{
+    netboot_store_init_v1, netboot_store_profile_put_v1,
+    netboot_store_profile_get_v1, netboot_store_profile_list_v1,
+    netboot_store_host_put_v1, netboot_store_host_get_v1,
+    netboot_store_host_list_v1, netboot_store_image_get_v1,
+    netboot_store_volume_put_v1, netboot_store_volume_get_v1,
+    netboot_store_volume_acquire_lease_v1, netboot_store_volume_fence_v1,
+    netboot_store_cache_inspect_v1
+}
+use std.nogc_sync_mut.orchestration.netboot_server_v1.{
+    netboot_tftp_serve_bounded_v1, netboot_dhcp_serve_bounded_v1,
+    netboot_wol_send_v1
+}
+
+pub struct NetbootCommandReplyV1:
+    exit_code: i64
+    output: text
+
+fn _ok_sdn(kind: text, fields: Dict<text, SdnValue>) -> NetbootCommandReplyV1:
+    var doc: Dict<text, SdnValue> = {}
+    doc["apiVersion"] = SdnValue.String(NETBOOT_API_VERSION_V1)
+    doc["kind"] = SdnValue.String(kind)
+    doc["ok"] = SdnValue.Bool(true)
+    for k in fields.keys():
+        doc[k] = fields[k]
+    NetbootCommandReplyV1(exit_code: 0, output: sdn_encode_canonical(SdnValue.Dict(doc)))
+
+fn _err_sdn(code: text, message: text) -> NetbootCommandReplyV1:
+    val doc: Dict<text, SdnValue> = {
+        "apiVersion": SdnValue.String(NETBOOT_API_VERSION_V1),
+        "error": SdnValue.String(message),
+        "errorCode": SdnValue.String(code),
+        "kind": SdnValue.String("NetbootError"),
+        "ok": SdnValue.Bool(false)
+    }
+    NetbootCommandReplyV1(exit_code: 1, output: sdn_encode_canonical(SdnValue.Dict(doc)))
+
+fn _flag(args: [text], name: text, default_val: text) -> text:
+    val prefix = name + "="
+    var i: i64 = 0
+    while i < (args.len() as i64):
+        val a = args[i]
+        if a.starts_with(prefix):
+            return a.substring(prefix.byte_len())
+        if a == name and i + 1 < (args.len() as i64):
+            return args[i + 1]
+        i = i + 1
+    default_val
+
+fn _flag_i64(args: [text], name: text, default_val: i64) -> i64:
+    val raw = _flag(args, name, "")
+    if raw == "":
+        return default_val
+    val bs = raw.bytes()
+    var neg = false
+    var i: i64 = 0
+    if bs[0] == 45u8:
+        neg = true
+        i = 1
+    var acc: i64 = 0
+    while i < (bs.len() as i64):
+        val d = (bs[i] as i64) - 48
+        if d < 0 or d > 9:
+            return default_val
+        acc = acc * 10 + d
+        i = i + 1
+    if neg: -acc else: acc
+
+fn _flag_bool(args: [text], name: text, default_val: bool) -> bool:
+    val raw = _flag(args, name, "").to_lower()
+    if raw == "true" or raw == "1" or raw == "yes":
+        return true
+    if raw == "false" or raw == "0" or raw == "no":
+        return false
+    default_val
+
+fn _netboot_help_text() -> text:
+    val cmds: [SdnValue] = [
+        SdnValue.String("netboot-help"),
+        SdnValue.String("netboot-init --root=<dir>"),
+        SdnValue.String("netboot-profile-add --root=<dir> --name=<id> --mode=<mode> --image=<id> --server=<id> [--disk=<stable-id>] [--state-vol=<id>] [--cache-profile=<id>] [--policy=<policy>] [--host=<id>] [--lock=<rel>]"),
+        SdnValue.String("netboot-profile-list --root=<dir>"),
+        SdnValue.String("netboot-host-bind --root=<dir> --host-id=<id> --label=<text> --arch=<arch> --mac=<mac> [--ip=<ipv4>] [--disk=<stable-id>] [--uefi=true|false] [--tpm=true|false] [--generation=N]"),
+        SdnValue.String("netboot-host-list --root=<dir>"),
+        SdnValue.String("netboot-plan --root=<dir> --host-id=<id> --profile=<id>"),
+        SdnValue.String("netboot-verify --root=<dir> --host-id=<id> --profile=<id> [--image-file=<path>]"),
+        SdnValue.String("netboot-ipxe-script --root=<dir> --profile=<id> --base-url=<url> --kernel=<rel> [--initrd=<rel>] [--cmdline=<extra>]"),
+        SdnValue.String("netboot-wol --mac=<mac> [--addr=255.255.255.255:9] [--dry-run=true|false]"),
+        SdnValue.String("netboot-serve --root=<dir> --protocol=tftp|dhcp|proxy-dhcp --bind=<ip:port> [--max-requests=N] [--timeout-ms=N]"),
+        SdnValue.String("netboot-volume-lease --root=<dir> --volume-id=<id> --host-id=<id> --epoch=N [--action=acquire|fence] [--capacity-bytes=N] [--backing-image=<id>]"),
+        SdnValue.String("netboot-cache-inspect --root=<dir> --cache-id=<id>"),
+        SdnValue.String("netboot-autoinstall-render --os=ubuntu|freebsd --hostname=<id> --disk=<stable-id> --enroll-url=<url> [--instance-id=<id>] [--fs=zfs|ufs] [--mirror=<url>] [--sets=base,kernel]")
+    ]
+    val doc: Dict<text, SdnValue> = {
+        "apiVersion": SdnValue.String(NETBOOT_API_VERSION_V1),
+        "commands": SdnValue.Array(cmds),
+        "kind": SdnValue.String("NetbootHelp"),
+        "ok": SdnValue.Bool(true)
+    }
+    sdn_encode_canonical(SdnValue.Dict(doc))
+
+pub fn orchestrator_netboot_command_v1(args: [text]) -> NetbootCommandReplyV1:
+    if args.len() == 0 or args[0] == "netboot-help":
+        return NetbootCommandReplyV1(exit_code: 0, output: _netboot_help_text())
+    val cmd = args[0]
+    val root = _flag(args, "--root", ".")
+    match cmd:
+        "netboot-init":
+            match netboot_store_init_v1(root):
+                Ok(_): _ok_sdn("NetbootInitResult", {"root": SdnValue.String(root)})
+                Err(e): _err_sdn("INIT_FAILED", e)
+        "netboot-profile-add":
+            val mode_res = netboot_mode_from_text_v1(_flag(args, "--mode", "rescue_discovery"))
+            val mode = match mode_res:
+                Ok(m): m
+                Err(e): return _err_sdn("INVALID_MODE", e)
+            val pol_res = netboot_disk_policy_from_text_v1(_flag(args, "--policy", "deny_all_local_writes"))
+            val policy = match pol_res:
+                Ok(p): p
+                Err(e): return _err_sdn("INVALID_POLICY", e)
+            val prof = BootProfileV1(
+                name: _flag(args, "--name", ""),
+                mode: mode,
+                os_image_ref: _flag(args, "--image", ""),
+                boot_server_ref: _flag(args, "--server", "lab-boot"),
+                host_ref: _flag(args, "--host", ""),
+                target_disk_ref: _flag(args, "--disk", ""),
+                state_volume_ref: _flag(args, "--state-vol", ""),
+                cache_profile_ref: _flag(args, "--cache-profile", ""),
+                disk_write_policy: policy,
+                boot_after: _flag(args, "--boot-after", "network"),
+                root_overlay: _flag(args, "--overlay", "bounded_tmpfs"),
+                cache_missing: _flag(args, "--cache-missing", "continue_without_cache"),
+                post_boot_package_lock: _flag(args, "--lock", ""),
+                state_policy: _flag(args, "--state-policy", "preserve_unless_explicit")
+            )
+            match netboot_store_profile_put_v1(root, prof):
+                Ok(digest): _ok_sdn("NetbootProfileAdded", {"digest": SdnValue.String(digest), "name": SdnValue.String(prof.name), "sdn": SdnValue.String(netboot_profile_canonical_sdn_v1(prof))})
+                Err(e): _err_sdn("PROFILE_INVALID", e)
+        "netboot-profile-list":
+            match netboot_store_profile_list_v1(root):
+                Ok(items):
+                    var names: [SdnValue] = []
+                    for p in items:
+                        names.push(SdnValue.String(p.name))
+                    _ok_sdn("NetbootProfileList", {"count": SdnValue.Int(items.len() as i64), "profiles": SdnValue.Array(names)})
+                Err(e): _err_sdn("PROFILE_LIST_FAILED", e)
+        "netboot-host-bind":
+            val arch_res = netboot_arch_from_text_v1(_flag(args, "--arch", "x86_64_uefi"))
+            val arch = match arch_res:
+                Ok(a): a
+                Err(e): return _err_sdn("INVALID_ARCH", e)
+            val disk = _flag(args, "--disk", "")
+            var disks: [text] = []
+            if disk != "":
+                disks.push(disk)
+            val host = HostInventoryV1(
+                host_id: _flag(args, "--host-id", ""),
+                display_label: _flag(args, "--label", "lab-node"),
+                arch: arch,
+                mac: _flag(args, "--mac", ""),
+                ipv4: _flag(args, "--ip", ""),
+                uefi_capable: _flag_bool(args, "--uefi", true),
+                tpm_present: _flag_bool(args, "--tpm", false),
+                bmc_ref: _flag(args, "--bmc", ""),
+                stable_disk_ids: disks,
+                generation: _flag_i64(args, "--generation", 1)
+            )
+            match netboot_store_host_put_v1(root, host):
+                Ok(digest): _ok_sdn("NetbootHostBound", {"digest": SdnValue.String(digest), "host_id": SdnValue.String(host.host_id), "sdn": SdnValue.String(netboot_host_canonical_sdn_v1(host))})
+                Err(e): _err_sdn("HOST_INVALID", e)
+        "netboot-host-list":
+            match netboot_store_host_list_v1(root):
+                Ok(items):
+                    var ids: [SdnValue] = []
+                    for h in items:
+                        ids.push(SdnValue.String(h.host_id))
+                    _ok_sdn("NetbootHostList", {"count": SdnValue.Int(items.len() as i64), "hosts": SdnValue.Array(ids)})
+                Err(e): _err_sdn("HOST_LIST_FAILED", e)
+        "netboot-plan":
+            val host_id = _flag(args, "--host-id", "")
+            val prof_name = _flag(args, "--profile", "")
+            val prof = match netboot_store_profile_get_v1(root, prof_name):
+                Ok(p): p
+                Err(e): return _err_sdn("PROFILE_NOT_FOUND", e)
+            val host = match netboot_store_host_get_v1(root, host_id):
+                Ok(h): h
+                Err(e): return _err_sdn("HOST_NOT_FOUND", e)
+            val img = match netboot_store_image_get_v1(root, prof.os_image_ref):
+                Ok(im): im
+                Err(e): return _err_sdn("IMAGE_NOT_FOUND", e)
+            match netboot_build_plan_v1(prof, host, img):
+                Ok(plan): _ok_sdn("NetbootPlanResult", {"plan_digest": SdnValue.String(plan.plan_digest), "requires_approval": SdnValue.Bool(plan.requires_approval), "risk_class": SdnValue.String(plan.risk_class), "sdn": SdnValue.String(netboot_plan_canonical_sdn_v1(plan))})
+                Err(e): _err_sdn("PLAN_FAILED", e)
+        "netboot-verify":
+            val host_id = _flag(args, "--host-id", "")
+            val prof_name = _flag(args, "--profile", "")
+            val img_file = _flag(args, "--image-file", "")
+            val prof = match netboot_store_profile_get_v1(root, prof_name):
+                Ok(p): p
+                Err(e): return _err_sdn("PROFILE_NOT_FOUND", e)
+            val host = match netboot_store_host_get_v1(root, host_id):
+                Ok(h): h
+                Err(e): return _err_sdn("HOST_NOT_FOUND", e)
+            val img = match netboot_store_image_get_v1(root, prof.os_image_ref):
+                Ok(im): im
+                Err(e): return _err_sdn("IMAGE_NOT_FOUND", e)
+            if img_file != "":
+                val bytes = match file_read_regular_no_follow_bounded_bytes(img_file, 268435456):
+                    Ok(b): b
+                    Err(e): return _err_sdn("IMAGE_READ_FAILED", e)
+                val actual = netboot_sha256_bytes_hex_v1(bytes)
+                if actual != img.digest_sha256:
+                    return _err_sdn("IMAGE_SHA256_MISMATCH", "got {actual}, expected {img.digest_sha256}")
+            match netboot_build_plan_v1(prof, host, img):
+                Ok(plan): _ok_sdn("NetbootVerifyResult", {"image_digest": SdnValue.String(img.digest_sha256), "plan_digest": SdnValue.String(plan.plan_digest), "verified": SdnValue.Bool(true)})
+                Err(e): _err_sdn("VERIFY_FAILED", e)
+        "netboot-ipxe-script":
+            val prof = match netboot_store_profile_get_v1(root, _flag(args, "--profile", "")):
+                Ok(p): p
+                Err(e): return _err_sdn("PROFILE_NOT_FOUND", e)
+            val img = match netboot_store_image_get_v1(root, prof.os_image_ref):
+                Ok(im): im
+                Err(e): return _err_sdn("IMAGE_NOT_FOUND", e)
+            match netboot_ipxe_script_generate_v1(
+                prof, img,
+                _flag(args, "--base-url", ""),
+                _flag(args, "--kernel", ""),
+                _flag(args, "--initrd", ""),
+                _flag(args, "--cmdline", "")
+            ):
+                Ok(script): _ok_sdn("NetbootIpxeScript", {"script": SdnValue.String(script)})
+                Err(e): _err_sdn("IPXE_SCRIPT_FAILED", e)
+        "netboot-wol":
+            val mac = _flag(args, "--mac", "")
+            val addr = _flag(args, "--addr", "255.255.255.255:9")
+            if _flag_bool(args, "--dry-run", false):
+                match netboot_wol_magic_packet_v1(mac):
+                    Ok(pkt): _ok_sdn("NetbootWolDryRun", {"byte_length": SdnValue.Int(pkt.len() as i64), "dest": SdnValue.String(addr), "mac": SdnValue.String(mac)})
+                    Err(e): _err_sdn("WOL_INVALID", e)
+            else:
+                match netboot_wol_send_v1(mac, addr):
+                    Ok(sent): _ok_sdn("NetbootWolSent", {"bytes_sent": SdnValue.Int(sent), "dest": SdnValue.String(addr), "mac": SdnValue.String(mac)})
+                    Err(e): _err_sdn("WOL_SEND_FAILED", e)
+        "netboot-serve":
+            val proto = _flag(args, "--protocol", "tftp")
+            val bind = _flag(args, "--bind", "127.0.0.1:0")
+            val max_req = _flag_i64(args, "--max-requests", 1)
+            val timeout_ms = _flag_i64(args, "--timeout-ms", 1000)
+            if proto == "tftp":
+                match netboot_tftp_serve_bounded_v1(bind, root, max_req, timeout_ms):
+                    Ok(evs): _ok_sdn("NetbootServeResult", {"handled": SdnValue.Int(evs.len() as i64), "protocol": SdnValue.String("tftp")})
+                    Err(e): _err_sdn("SERVE_FAILED", e)
+            elif proto == "dhcp" or proto == "proxy-dhcp":
+                val cfg = DhcpServerConfigV1(
+                    server_ip: _flag(args, "--server-ip", "192.0.2.10"),
+                    offered_ip: _flag(args, "--offered-ip", "192.0.2.100"),
+                    subnet_mask: _flag(args, "--subnet", "255.255.255.0"),
+                    router_ip: _flag(args, "--router", "192.0.2.1"),
+                    lease_seconds: 600,
+                    next_server_ip: _flag(args, "--server-ip", "192.0.2.10"),
+                    tftp_server_name: "lab-boot",
+                    bios_bootfile: _flag(args, "--bios", "undionly.kpxe"),
+                    efi_x64_bootfile: _flag(args, "--efi-x64", "ipxe.efi"),
+                    efi_arm64_bootfile: _flag(args, "--efi-arm64", "ipxe-arm64.efi"),
+                    uefi_http_boot_url: _flag(args, "--http-url", "https://192.0.2.10/boot/ipxe.efi"),
+                    ipxe_script_url: _flag(args, "--ipxe-url", "https://192.0.2.10/boot/menu.ipxe"),
+                    allow_legacy_bios: _flag_bool(args, "--allow-bios", false)
+                )
+                match netboot_dhcp_serve_bounded_v1(bind, cfg, proto == "proxy-dhcp", max_req, timeout_ms):
+                    Ok(evs): _ok_sdn("NetbootServeResult", {"handled": SdnValue.Int(evs.len() as i64), "protocol": SdnValue.String(proto)})
+                    Err(e): _err_sdn("SERVE_FAILED", e)
+            else:
+                _err_sdn("INVALID_PROTOCOL", "expected tftp, dhcp, or proxy-dhcp; got {proto}")
+        "netboot-volume-lease":
+            val vol_id = _flag(args, "--volume-id", "")
+            val host_id = _flag(args, "--host-id", "")
+            val epoch = _flag_i64(args, "--epoch", 1)
+            val action = _flag(args, "--action", "acquire")
+            if action == "fence":
+                match netboot_store_volume_fence_v1(root, vol_id, epoch):
+                    Ok(v): _ok_sdn("NetbootVolumeFenced", {"fencing_epoch": SdnValue.Int(v.fencing_epoch), "volume_id": SdnValue.String(v.volume_id)})
+                    Err(e): _err_sdn("FENCE_FAILED", e)
+            else:
+                val existing = netboot_store_volume_get_v1(root, vol_id)
+                if existing.is_err():
+                    val init_vol = HostVolumeV1(
+                        volume_id: vol_id,
+                        host_id: host_id,
+                        backing_image_ref: _flag(args, "--backing-image", "base-image"),
+                        fencing_epoch: epoch,
+                        active_writer: host_id,
+                        capacity_bytes: _flag_i64(args, "--capacity-bytes", 1073741824),
+                        acl_initiator: _flag(args, "--initiator", ""),
+                        persistence_policy: "preserve"
+                    )
+                    match netboot_store_volume_put_v1(root, init_vol):
+                        Ok(_): _ok_sdn("NetbootVolumeLeased", {"fencing_epoch": SdnValue.Int(init_vol.fencing_epoch), "host_id": SdnValue.String(host_id), "volume_id": SdnValue.String(vol_id)})
+                        Err(e): _err_sdn("VOLUME_CREATE_FAILED", e)
+                else:
+                    match netboot_store_volume_acquire_lease_v1(root, vol_id, host_id, epoch):
+                        Ok(v): _ok_sdn("NetbootVolumeLeased", {"fencing_epoch": SdnValue.Int(v.fencing_epoch), "host_id": SdnValue.String(v.active_writer), "volume_id": SdnValue.String(v.volume_id)})
+                        Err(e): _err_sdn("LEASE_CONFLICT", e)
+        "netboot-cache-inspect":
+            val cache_id = _flag(args, "--cache-id", "")
+            match netboot_store_cache_inspect_v1(root, cache_id):
+                Ok(rep):
+                    var qk: [SdnValue] = []
+                    for k in rep.quarantined_keys:
+                        qk.push(SdnValue.String(k))
+                    _ok_sdn("NetbootCacheInspect", {
+                        "cache_id": SdnValue.String(rep.cache_id),
+                        "entry_count": SdnValue.Int(rep.entry_count),
+                        "quarantined_count": SdnValue.Int(rep.quarantined_count),
+                        "quarantined_keys": SdnValue.Array(qk),
+                        "total_bytes": SdnValue.Int(rep.total_bytes)
+                    })
+                Err(e): _err_sdn("CACHE_INSPECT_FAILED", e)
+        "netboot-autoinstall-render":
+            val os_name = _flag(args, "--os", "ubuntu")
+            if os_name == "ubuntu":
+                val cfg = NoCloudConfigV1(
+                    instance_id: _flag(args, "--instance-id", "inst-1"),
+                    hostname: _flag(args, "--hostname", ""),
+                    target_disk_serial: _flag(args, "--disk", ""),
+                    enrollment_url: _flag(args, "--enroll-url", ""),
+                    authorized_ssh_pubkey: _flag(args, "--ssh-pubkey", ""),
+                    locale: _flag(args, "--locale", "en_US.UTF-8"),
+                    keyboard_layout: _flag(args, "--keyboard", "us"),
+                    timezone: _flag(args, "--timezone", "UTC"),
+                    package_lock_ref: _flag(args, "--lock", "")
+                )
+                match netboot_nocloud_render_v1(cfg):
+                    Ok(pair): _ok_sdn("NetbootAutoinstallUbuntu", {"meta_data": SdnValue.String(pair.1), "user_data": SdnValue.String(pair.0)})
+                    Err(e): _err_sdn("RENDER_FAILED", e)
+            elif os_name == "freebsd":
+                val sets_raw = _flag(args, "--sets", "base.txz,kernel.txz")
+                val cfg = FreeBsdInstallConfigV1(
+                    hostname: _flag(args, "--hostname", ""),
+                    target_disk_serial: _flag(args, "--disk", ""),
+                    fs_type: _flag(args, "--fs", "zfs"),
+                    distribution_sets: sets_raw.split(","),
+                    mirror_url: _flag(args, "--mirror", "https://download.freebsd.org/releases/amd64/14.2-RELEASE/"),
+                    enrollment_url: _flag(args, "--enroll-url", "")
+                )
+                match netboot_freebsd_bsdinstall_render_v1(cfg):
+                    Ok(script): _ok_sdn("NetbootAutoinstallFreebsd", {"script": SdnValue.String(script)})
+                    Err(e): _err_sdn("RENDER_FAILED", e)
+            else:
+                _err_sdn("UNSUPPORTED_OS", "expected ubuntu or freebsd; got {os_name}")
+        _:
+            _err_sdn("UNKNOWN_NETBOOT_COMMAND", "unknown netboot command: {cmd}")

@@ -1,0 +1,800 @@
+# reason: Netboot orchestration contract exposes IANA arch codes, fencing epochs, capacities, sizes, and validator predicates
+#![allow(primitive_api)]
+# Strict SDN contracts for Simple Orchestrator network boot & host provisioning.
+# apiVersion: orchestration.simple/v1
+# Pure data & validation only: decoded values never grant raw disk or network authority.
+
+use std.common.crypto.sha256.sha256_text
+use std.common.sdn.value.SdnValue
+use std.common.sdn.parser.parse
+use std.common.sdn.encode.sdn_encode_canonical
+
+pub val NETBOOT_API_VERSION_V1 = "orchestration.simple/v1"
+pub val NETBOOT_DEFAULT_CHUNK_SIZE_V1: i64 = 1048576
+
+pub enum NetbootModeV1:
+    RescueDiscovery
+    InstallLocal
+    DisklessImage
+    DisklessCachedImage
+    RemoteSanBoot
+    LocalSeededCached
+    RemoteBlockCache
+
+pub enum NetbootArchV1:
+    X86Bios
+    X86_64Uefi
+    Arm64Uefi
+    X86_64UefiHttp
+    Arm64UefiHttp
+    Riscv64Uefi
+    SimpleOsX86_64
+    SimpleOsArm64
+    SimpleOsRiscv64
+
+pub enum DiskWritePolicyV1:
+    DenyAllLocalWrites
+    EnrolledCacheOnly
+    ExplicitApproval
+
+pub enum ProvisionJobStateV1:
+    Planned
+    Approved
+    Armed
+    Booting
+    Installing
+    Enrolled
+    Completed
+    Failed
+    UnknownEffect
+    Cancelled
+
+pub struct HostInventoryV1:
+    host_id: text
+    display_label: text
+    arch: NetbootArchV1
+    mac: text
+    ipv4: text
+    uefi_capable: bool
+    tpm_present: bool
+    bmc_ref: text
+    stable_disk_ids: [text]
+    generation: i64
+
+pub struct OsImageV1:
+    image_id: text
+    os_family: text
+    release: text
+    arch: NetbootArchV1
+    digest_sha256: text
+    byte_length: i64
+    installer_type: text
+    chunk_size: i64
+    chunk_count: i64
+    license_policy: text
+    signed_manifest_ref: text
+
+pub struct CacheProfileV1:
+    cache_id: text
+    device_id: text
+    max_bytes: i64
+    chunk_size: i64
+    mode: text
+    offline_policy: text
+    evict_high_pct: i64
+    evict_low_pct: i64
+
+pub struct BootProfileV1:
+    name: text
+    mode: NetbootModeV1
+    os_image_ref: text
+    boot_server_ref: text
+    host_ref: text
+    target_disk_ref: text
+    state_volume_ref: text
+    cache_profile_ref: text
+    disk_write_policy: DiskWritePolicyV1
+    boot_after: text
+    root_overlay: text
+    cache_missing: text
+    post_boot_package_lock: text
+    state_policy: text
+
+pub struct HostVolumeV1:
+    volume_id: text
+    host_id: text
+    backing_image_ref: text
+    fencing_epoch: i64
+    active_writer: text
+    capacity_bytes: i64
+    acl_initiator: text
+    persistence_policy: text
+
+pub struct ProvisionJobV1:
+    job_id: text
+    host_id: text
+    profile_name: text
+    profile_digest: text
+    image_digest: text
+    inventory_generation: i64
+    target_disk_id: text
+    fencing_epoch: i64
+    state: ProvisionJobStateV1
+    approval_ref: text
+    deadline_unix: i64
+    last_effect_id: text
+    last_receipt_digest: text
+
+pub struct NetbootPlanV1:
+    plan_digest: text
+    host_id: text
+    profile_name: text
+    mode: NetbootModeV1
+    os_image_ref: text
+    image_digest: text
+    target_disk_ref: text
+    state_volume_ref: text
+    cache_profile_ref: text
+    effects: [text]
+    risk_class: text
+    requires_approval: bool
+    warnings: [text]
+
+# ============================================================================
+# Enum Codecs
+# ============================================================================
+
+pub fn netboot_mode_to_text_v1(mode: NetbootModeV1) -> text:
+    match mode:
+        NetbootModeV1.RescueDiscovery: "rescue_discovery"
+        NetbootModeV1.InstallLocal: "install_local"
+        NetbootModeV1.DisklessImage: "diskless_image"
+        NetbootModeV1.DisklessCachedImage: "diskless_cached_image"
+        NetbootModeV1.RemoteSanBoot: "remote_san_boot"
+        NetbootModeV1.LocalSeededCached: "local_seeded_cached"
+        NetbootModeV1.RemoteBlockCache: "remote_block_cache"
+
+pub fn netboot_mode_from_text_v1(raw: text) -> Result<NetbootModeV1, text>:
+    match raw.trim():
+        "rescue_discovery": Ok(NetbootModeV1.RescueDiscovery)
+        "install_local": Ok(NetbootModeV1.InstallLocal)
+        "diskless_image": Ok(NetbootModeV1.DisklessImage)
+        "diskless_cached_image": Ok(NetbootModeV1.DisklessCachedImage)
+        "remote_san_boot": Ok(NetbootModeV1.RemoteSanBoot)
+        "local_seeded_cached": Ok(NetbootModeV1.LocalSeededCached)
+        "remote_block_cache": Ok(NetbootModeV1.RemoteBlockCache)
+        _: Err("unknown netboot mode: {raw}")
+
+pub fn netboot_arch_iana_code_v1(arch: NetbootArchV1) -> i64:
+    match arch:
+        NetbootArchV1.X86Bios: 0x0000
+        NetbootArchV1.X86_64Uefi: 0x0007
+        NetbootArchV1.Arm64Uefi: 0x000b
+        NetbootArchV1.X86_64UefiHttp: 0x0010
+        NetbootArchV1.Arm64UefiHttp: 0x0013
+        NetbootArchV1.Riscv64Uefi: 0x001b
+        NetbootArchV1.SimpleOsX86_64: 0x0007
+        NetbootArchV1.SimpleOsArm64: 0x000b
+        NetbootArchV1.SimpleOsRiscv64: 0x001b
+
+pub fn netboot_arch_from_iana_code_v1(code: i64) -> Result<NetbootArchV1, text>:
+    match code:
+        0x0000: Ok(NetbootArchV1.X86Bios)
+        0x0007: Ok(NetbootArchV1.X86_64Uefi)
+        0x000b: Ok(NetbootArchV1.Arm64Uefi)
+        0x0010: Ok(NetbootArchV1.X86_64UefiHttp)
+        0x0013: Ok(NetbootArchV1.Arm64UefiHttp)
+        0x001b: Ok(NetbootArchV1.Riscv64Uefi)
+        _: Err("unsupported IANA Option 93 arch code: {code}")
+
+pub fn netboot_arch_to_text_v1(arch: NetbootArchV1) -> text:
+    match arch:
+        NetbootArchV1.X86Bios: "x86_bios"
+        NetbootArchV1.X86_64Uefi: "x86_64_uefi"
+        NetbootArchV1.Arm64Uefi: "arm64_uefi"
+        NetbootArchV1.X86_64UefiHttp: "x86_64_uefi_http"
+        NetbootArchV1.Arm64UefiHttp: "arm64_uefi_http"
+        NetbootArchV1.Riscv64Uefi: "riscv64_uefi"
+        NetbootArchV1.SimpleOsX86_64: "simpleos_x86_64"
+        NetbootArchV1.SimpleOsArm64: "simpleos_arm64"
+        NetbootArchV1.SimpleOsRiscv64: "simpleos_riscv64"
+
+pub fn netboot_arch_from_text_v1(raw: text) -> Result<NetbootArchV1, text>:
+    match raw.trim():
+        "x86_bios": Ok(NetbootArchV1.X86Bios)
+        "x86_64_uefi": Ok(NetbootArchV1.X86_64Uefi)
+        "arm64_uefi": Ok(NetbootArchV1.Arm64Uefi)
+        "x86_64_uefi_http": Ok(NetbootArchV1.X86_64UefiHttp)
+        "arm64_uefi_http": Ok(NetbootArchV1.Arm64UefiHttp)
+        "riscv64_uefi": Ok(NetbootArchV1.Riscv64Uefi)
+        "simpleos_x86_64": Ok(NetbootArchV1.SimpleOsX86_64)
+        "simpleos_arm64": Ok(NetbootArchV1.SimpleOsArm64)
+        "simpleos_riscv64": Ok(NetbootArchV1.SimpleOsRiscv64)
+        _: Err("unknown netboot arch: {raw}")
+
+pub fn netboot_arch_is_http_boot_v1(arch: NetbootArchV1) -> bool:
+    match arch:
+        NetbootArchV1.X86_64UefiHttp: true
+        NetbootArchV1.Arm64UefiHttp: true
+        _: false
+
+pub fn netboot_arch_is_uefi_v1(arch: NetbootArchV1) -> bool:
+    match arch:
+        NetbootArchV1.X86Bios: false
+        _: true
+
+pub fn netboot_arch_family_v1(arch: NetbootArchV1) -> text:
+    match arch:
+        NetbootArchV1.X86Bios: "x86"
+        NetbootArchV1.X86_64Uefi: "x86_64"
+        NetbootArchV1.X86_64UefiHttp: "x86_64"
+        NetbootArchV1.SimpleOsX86_64: "x86_64"
+        NetbootArchV1.Arm64Uefi: "arm64"
+        NetbootArchV1.Arm64UefiHttp: "arm64"
+        NetbootArchV1.SimpleOsArm64: "arm64"
+        NetbootArchV1.Riscv64Uefi: "riscv64"
+        NetbootArchV1.SimpleOsRiscv64: "riscv64"
+
+pub fn netboot_disk_policy_to_text_v1(policy: DiskWritePolicyV1) -> text:
+    match policy:
+        DiskWritePolicyV1.DenyAllLocalWrites: "deny_all_local_writes"
+        DiskWritePolicyV1.EnrolledCacheOnly: "enrolled_cache_only"
+        DiskWritePolicyV1.ExplicitApproval: "explicit_approval"
+
+pub fn netboot_disk_policy_from_text_v1(raw: text) -> Result<DiskWritePolicyV1, text>:
+    match raw.trim():
+        "deny_all_local_writes": Ok(DiskWritePolicyV1.DenyAllLocalWrites)
+        "enrolled_cache_only": Ok(DiskWritePolicyV1.EnrolledCacheOnly)
+        "explicit_approval": Ok(DiskWritePolicyV1.ExplicitApproval)
+        _: Err("unknown disk_write_policy: {raw}")
+
+pub fn netboot_job_state_to_text_v1(state: ProvisionJobStateV1) -> text:
+    match state:
+        ProvisionJobStateV1.Planned: "PLANNED"
+        ProvisionJobStateV1.Approved: "APPROVED"
+        ProvisionJobStateV1.Armed: "ARMED"
+        ProvisionJobStateV1.Booting: "BOOTING"
+        ProvisionJobStateV1.Installing: "INSTALLING"
+        ProvisionJobStateV1.Enrolled: "ENROLLED"
+        ProvisionJobStateV1.Completed: "COMPLETED"
+        ProvisionJobStateV1.Failed: "FAILED"
+        ProvisionJobStateV1.UnknownEffect: "UNKNOWN_EFFECT"
+        ProvisionJobStateV1.Cancelled: "CANCELLED"
+
+pub fn netboot_job_state_from_text_v1(raw: text) -> Result<ProvisionJobStateV1, text>:
+    match raw.trim():
+        "PLANNED": Ok(ProvisionJobStateV1.Planned)
+        "APPROVED": Ok(ProvisionJobStateV1.Approved)
+        "ARMED": Ok(ProvisionJobStateV1.Armed)
+        "BOOTING": Ok(ProvisionJobStateV1.Booting)
+        "INSTALLING": Ok(ProvisionJobStateV1.Installing)
+        "ENROLLED": Ok(ProvisionJobStateV1.Enrolled)
+        "COMPLETED": Ok(ProvisionJobStateV1.Completed)
+        "FAILED": Ok(ProvisionJobStateV1.Failed)
+        "UNKNOWN_EFFECT": Ok(ProvisionJobStateV1.UnknownEffect)
+        "CANCELLED": Ok(ProvisionJobStateV1.Cancelled)
+        _: Err("unknown job state: {raw}")
+
+# ============================================================================
+# Primitive Validators
+# ============================================================================
+
+fn _hex_val(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 65 and b <= 70:
+        return b - 55
+    if b >= 97 and b <= 102:
+        return b - 87
+    -1
+
+pub fn netboot_has_control_chars_v1(s: text) -> bool:
+    val bs = s.bytes()
+    var i = 0
+    while i < bs.len():
+        val b = bs[i] as i64
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+pub fn netboot_identifier_valid_v1(id: text) -> bool:
+    if id.len() == 0 or id.len() > 128:
+        return false
+    if id.contains(".."):
+        return false
+    val bs = id.bytes()
+    var i = 0
+    while i < bs.len():
+        val b = bs[i] as i64
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95 or b == 46
+        if not ok:
+            return false
+        i = i + 1
+    if bs[0] == 46 or bs[0] == 45:
+        return false
+    true
+
+pub fn netboot_safe_rel_path_v1(p: text) -> bool:
+    if p.len() == 0 or p.len() > 255:
+        return false
+    if netboot_has_control_chars_v1(p):
+        return false
+    if p.starts_with("/") or p.starts_with("\\"):
+        return false
+    if p.contains("\\") or p.contains(":") or p.contains("//"):
+        return false
+    val parts = p.split("/")
+    for seg in parts:
+        if seg == "" or seg == "." or seg == "..":
+            return false
+    true
+
+pub fn netboot_sha256_valid_v1(digest: text) -> bool:
+    if digest.len() != 64:
+        return false
+    val bs = digest.bytes()
+    var i = 0
+    while i < 64:
+        val b = bs[i] as i64
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)):
+            return false
+        i = i + 1
+    true
+
+pub fn netboot_mac_to_bytes_v1(mac: text) -> Result<[u8], text>:
+    if netboot_has_control_chars_v1(mac):
+        return Err("MAC contains control characters")
+    val sep = if mac.contains(":"): ":" elif mac.contains("-"): "-" else: ""
+    if sep == "":
+        return Err("MAC must use ':' or '-' separators: {mac}")
+    val parts = mac.split(sep)
+    if parts.len() != 6:
+        return Err("MAC must have 6 octets: {mac}")
+    var out: [u8] = []
+    for part in parts:
+        if part.len() != 2:
+            return Err("MAC octet must be 2 hex chars: {part}")
+        val bs = part.bytes()
+        val hi = _hex_val(bs[0] as i64)
+        val lo = _hex_val(bs[1] as i64)
+        if hi < 0 or lo < 0:
+            return Err("MAC octet is not hex: {part}")
+        out.push(((hi << 4) | lo).to_u8())
+    Ok(out)
+
+pub fn netboot_mac_valid_v1(mac: text) -> bool:
+    val parsed = netboot_mac_to_bytes_v1(mac)
+    parsed.is_ok()
+
+pub fn netboot_mac_normalize_v1(mac: text) -> Result<text, text>:
+    val bs = netboot_mac_to_bytes_v1(mac)?
+    val hex = "0123456789abcdef"
+    var out = ""
+    var i = 0
+    while i < 6:
+        val v = bs[i] as i64
+        val hi = (v >> 4) & 0x0f
+        val lo = v & 0x0f
+        if i > 0:
+            out = out + ":"
+        out = out + hex.substring(hi, hi + 1) + hex.substring(lo, lo + 1)
+        i = i + 1
+    Ok(out)
+
+pub fn netboot_ipv4_to_bytes_v1(ip: text) -> Result<[u8], text>:
+    if netboot_has_control_chars_v1(ip):
+        return Err("IPv4 contains control characters")
+    val parts = ip.split(".")
+    if parts.len() != 4:
+        return Err("IPv4 must have 4 octets: {ip}")
+    var out: [u8] = []
+    for part in parts:
+        if part.len() == 0 or part.len() > 3:
+            return Err("IPv4 octet length invalid: {part}")
+        if part.len() > 1 and part.starts_with("0"):
+            return Err("IPv4 octet has leading zero: {part}")
+        val pbs = part.bytes()
+        var acc: i64 = 0
+        var j = 0
+        while j < pbs.len():
+            val d = (pbs[j] as i64) - 48
+            if d < 0 or d > 9:
+                return Err("IPv4 octet not decimal: {part}")
+            acc = acc * 10 + d
+            j = j + 1
+        if acc < 0 or acc > 255:
+            return Err("IPv4 octet out of range: {part}")
+        out.push(acc.to_u8())
+    Ok(out)
+
+pub fn netboot_ipv4_valid_v1(ip: text) -> bool:
+    netboot_ipv4_to_bytes_v1(ip).is_ok()
+
+pub fn netboot_bytes_to_ipv4_v1(buf: [u8], offset: i64) -> Result<text, text>:
+    if offset < 0 or offset + 4 > (buf.len() as i64):
+        return Err("IPv4 buffer out of bounds")
+    val a = buf[offset] as i64
+    val b = buf[offset + 1] as i64
+    val c = buf[offset + 2] as i64
+    val d = buf[offset + 3] as i64
+    Ok("{a}.{b}.{c}.{d}")
+
+pub fn netboot_stable_disk_id_valid_v1(id: text) -> bool:
+    if id.len() == 0 or id.len() > 256:
+        return false
+    if netboot_has_control_chars_v1(id) or id.contains(".."):
+        return false
+    if id.starts_with("/dev/sd") or id.starts_with("/dev/hd") or id.starts_with("/dev/vd") or id.starts_with("/dev/nvme"):
+        return false
+    if id == "disk0" or id == "disk1" or id.starts_with("disk"):
+        return false
+    val has_prefix = (
+        id.starts_with("inventory:") or
+        id.starts_with("by-id:") or
+        id.starts_with("wwn-") or
+        id.starts_with("nvme-eui.") or
+        id.starts_with("partuuid:") or
+        id.starts_with("serial:") or
+        id.starts_with("gpt:")
+    )
+    if not has_prefix:
+        return false
+    not id.contains(" ") and not id.contains("\t")
+
+# ============================================================================
+# Record Validators
+# ============================================================================
+
+pub fn netboot_validate_host_v1(h: HostInventoryV1) -> Result<(), text>:
+    if not netboot_identifier_valid_v1(h.host_id): return Err("invalid host_id: {h.host_id}")
+    if h.display_label == "" or netboot_has_control_chars_v1(h.display_label): return Err("invalid display_label")
+    if not netboot_mac_valid_v1(h.mac): return Err("invalid host MAC: {h.mac}")
+    if h.ipv4 != "" and not netboot_ipv4_valid_v1(h.ipv4): return Err("invalid host IPv4: {h.ipv4}")
+    if h.bmc_ref != "" and netboot_has_control_chars_v1(h.bmc_ref): return Err("invalid bmc_ref")
+    if h.generation <= 0: return Err("host inventory generation must be positive")
+    for d in h.stable_disk_ids:
+        if not netboot_stable_disk_id_valid_v1(d): return Err("unstable or invalid disk id: {d}")
+    Ok(())
+
+pub fn netboot_validate_image_v1(img: OsImageV1) -> Result<(), text>:
+    if not netboot_identifier_valid_v1(img.image_id): return Err("invalid image_id: {img.image_id}")
+    if img.os_family == "" or netboot_has_control_chars_v1(img.os_family): return Err("invalid os_family")
+    if img.release == "" or netboot_has_control_chars_v1(img.release): return Err("invalid release")
+    if not netboot_sha256_valid_v1(img.digest_sha256): return Err("invalid image sha256 digest: {img.digest_sha256}")
+    if img.byte_length <= 0 or img.chunk_size <= 0 or img.chunk_count <= 0:
+        return Err("image byte_length, chunk_size and chunk_count must be positive")
+    val expected_chunks = (img.byte_length + img.chunk_size - 1) / img.chunk_size
+    if img.chunk_count != expected_chunks:
+        return Err("image chunk_count mismatch: got {img.chunk_count}, expected {expected_chunks}")
+    if img.installer_type == "" or netboot_has_control_chars_v1(img.installer_type): return Err("invalid installer_type")
+    if img.signed_manifest_ref == "" or netboot_has_control_chars_v1(img.signed_manifest_ref):
+        return Err("signed_manifest_ref is required")
+    Ok(())
+
+pub fn netboot_validate_cache_profile_v1(c: CacheProfileV1) -> Result<(), text>:
+    if not netboot_identifier_valid_v1(c.cache_id): return Err("invalid cache_id: {c.cache_id}")
+    if not netboot_stable_disk_id_valid_v1(c.device_id):
+        return Err("cache device_id must be a stable disk identity: {c.device_id}")
+    if c.max_bytes <= 0 or c.chunk_size <= 0: return Err("cache max_bytes and chunk_size must be positive")
+    if c.mode != "read_through" and c.mode != "write_through" and c.mode != "write_back_p3":
+        return Err("unsupported cache mode: {c.mode}")
+    if c.evict_low_pct < 0 or c.evict_high_pct > 100 or c.evict_low_pct >= c.evict_high_pct:
+        return Err("invalid cache eviction thresholds")
+    if c.offline_policy == "" or netboot_has_control_chars_v1(c.offline_policy):
+        return Err("invalid cache offline_policy")
+    Ok(())
+
+pub fn netboot_validate_boot_profile_v1(p: BootProfileV1) -> Result<(), text>:
+    if not netboot_identifier_valid_v1(p.name): return Err("invalid profile name: {p.name}")
+    if not netboot_identifier_valid_v1(p.os_image_ref): return Err("invalid os_image_ref: {p.os_image_ref}")
+    if not netboot_identifier_valid_v1(p.boot_server_ref): return Err("invalid boot_server_ref: {p.boot_server_ref}")
+    if p.host_ref != "" and not netboot_identifier_valid_v1(p.host_ref): return Err("invalid host_ref: {p.host_ref}")
+    if p.state_volume_ref != "" and not netboot_identifier_valid_v1(p.state_volume_ref):
+        return Err("invalid state_volume_ref: {p.state_volume_ref}")
+    if p.cache_profile_ref != "" and not netboot_identifier_valid_v1(p.cache_profile_ref):
+        return Err("invalid cache_profile_ref: {p.cache_profile_ref}")
+    if p.post_boot_package_lock != "" and not netboot_safe_rel_path_v1(p.post_boot_package_lock):
+        return Err("invalid post_boot_package_lock path: {p.post_boot_package_lock}")
+    if netboot_has_control_chars_v1(p.boot_after) or netboot_has_control_chars_v1(p.root_overlay):
+        return Err("control chars in boot_after/root_overlay")
+    match p.mode:
+        NetbootModeV1.RescueDiscovery:
+            if p.target_disk_ref != "": return Err("rescue_discovery must not specify target_disk_ref")
+            if p.disk_write_policy != DiskWritePolicyV1.DenyAllLocalWrites:
+                return Err("rescue_discovery requires deny_all_local_writes")
+        NetbootModeV1.DisklessImage:
+            if p.target_disk_ref != "": return Err("diskless_image must reject install target_disk_ref")
+            if p.cache_profile_ref != "": return Err("diskless_image must not specify cache_profile_ref")
+            if p.state_volume_ref == "": return Err("diskless_image requires state_volume_ref")
+            if p.disk_write_policy != DiskWritePolicyV1.DenyAllLocalWrites:
+                return Err("diskless_image requires deny_all_local_writes")
+        NetbootModeV1.DisklessCachedImage:
+            if p.target_disk_ref != "": return Err("diskless_cached_image must reject install target_disk_ref")
+            if p.cache_profile_ref == "": return Err("diskless_cached_image requires explicit cache_profile_ref")
+            if p.state_volume_ref == "": return Err("diskless_cached_image requires state_volume_ref")
+            if p.disk_write_policy != DiskWritePolicyV1.EnrolledCacheOnly:
+                return Err("diskless_cached_image requires enrolled_cache_only")
+        NetbootModeV1.InstallLocal:
+            if not netboot_stable_disk_id_valid_v1(p.target_disk_ref):
+                return Err("install_local requires stable target_disk_ref")
+            if p.disk_write_policy != DiskWritePolicyV1.ExplicitApproval:
+                return Err("install_local requires explicit_approval disk_write_policy")
+        NetbootModeV1.LocalSeededCached:
+            if not netboot_stable_disk_id_valid_v1(p.target_disk_ref):
+                return Err("local_seeded_cached requires stable target_disk_ref")
+            if p.cache_profile_ref == "": return Err("local_seeded_cached requires explicit cache_profile_ref")
+            if p.disk_write_policy != DiskWritePolicyV1.ExplicitApproval:
+                return Err("local_seeded_cached requires explicit_approval disk_write_policy")
+        NetbootModeV1.RemoteSanBoot:
+            if p.target_disk_ref != "": return Err("remote_san_boot must not specify local install target_disk_ref")
+            if p.state_volume_ref == "": return Err("remote_san_boot requires state_volume_ref")
+        NetbootModeV1.RemoteBlockCache:
+            if p.cache_profile_ref == "": return Err("remote_block_cache requires explicit cache_profile_ref")
+            if p.state_volume_ref == "": return Err("remote_block_cache requires state_volume_ref")
+    Ok(())
+
+pub fn netboot_validate_volume_v1(v: HostVolumeV1) -> Result<(), text>:
+    if not netboot_identifier_valid_v1(v.volume_id): return Err("invalid volume_id")
+    if not netboot_identifier_valid_v1(v.host_id): return Err("invalid volume host_id")
+    if v.fencing_epoch <= 0 or v.capacity_bytes <= 0:
+        return Err("volume fencing_epoch and capacity_bytes must be positive")
+    if v.active_writer != "" and not netboot_identifier_valid_v1(v.active_writer):
+        return Err("invalid active_writer")
+    if netboot_has_control_chars_v1(v.acl_initiator) or netboot_has_control_chars_v1(v.persistence_policy):
+        return Err("control chars in volume metadata")
+    Ok(())
+
+pub fn netboot_validate_job_v1(j: ProvisionJobV1) -> Result<(), text>:
+    if not netboot_identifier_valid_v1(j.job_id) or not netboot_identifier_valid_v1(j.host_id) or not netboot_identifier_valid_v1(j.profile_name):
+        return Err("invalid job identifier")
+    if not netboot_sha256_valid_v1(j.profile_digest) or not netboot_sha256_valid_v1(j.image_digest):
+        return Err("invalid job digest")
+    if j.inventory_generation <= 0 or j.fencing_epoch < 0: return Err("invalid job generation or fencing_epoch")
+    if j.target_disk_id != "" and not netboot_stable_disk_id_valid_v1(j.target_disk_id):
+        return Err("invalid job target_disk_id")
+    if j.last_receipt_digest != "" and not netboot_sha256_valid_v1(j.last_receipt_digest):
+        return Err("invalid last_receipt_digest")
+    Ok(())
+
+# ============================================================================
+# Planning & Canonical SDN Codecs
+# ============================================================================
+
+fn _sdn_envelope(kind: text, name: text, spec: Dict<text, SdnValue>) -> text:
+    val doc: Dict<text, SdnValue> = {
+        "apiVersion": SdnValue.String(NETBOOT_API_VERSION_V1),
+        "kind": SdnValue.String(kind),
+        "metadata": SdnValue.Dict({"name": SdnValue.String(name)}),
+        "spec": SdnValue.Dict(spec)
+    }
+    sdn_encode_canonical(SdnValue.Dict(doc))
+
+pub fn netboot_profile_canonical_sdn_v1(p: BootProfileV1) -> text:
+    _sdn_envelope("BootProfile", p.name, {
+        "boot_after": SdnValue.String(p.boot_after),
+        "boot_server_ref": SdnValue.String(p.boot_server_ref),
+        "cache_missing": SdnValue.String(p.cache_missing),
+        "cache_profile_ref": SdnValue.String(p.cache_profile_ref),
+        "disk_write_policy": SdnValue.String(netboot_disk_policy_to_text_v1(p.disk_write_policy)),
+        "host_ref": SdnValue.String(p.host_ref),
+        "mode": SdnValue.String(netboot_mode_to_text_v1(p.mode)),
+        "os_image_ref": SdnValue.String(p.os_image_ref),
+        "post_boot_package_lock": SdnValue.String(p.post_boot_package_lock),
+        "root_overlay": SdnValue.String(p.root_overlay),
+        "state_policy": SdnValue.String(p.state_policy),
+        "state_volume_ref": SdnValue.String(p.state_volume_ref),
+        "target_disk_ref": SdnValue.String(p.target_disk_ref)
+    })
+
+pub fn netboot_host_canonical_sdn_v1(h: HostInventoryV1) -> text:
+    var disks: [SdnValue] = []
+    for d in h.stable_disk_ids: disks.push(SdnValue.String(d))
+    _sdn_envelope("HostInventory", h.host_id, {
+        "arch": SdnValue.String(netboot_arch_to_text_v1(h.arch)),
+        "bmc_ref": SdnValue.String(h.bmc_ref),
+        "display_label": SdnValue.String(h.display_label),
+        "generation": SdnValue.Int(h.generation),
+        "host_id": SdnValue.String(h.host_id),
+        "ipv4": SdnValue.String(h.ipv4),
+        "mac": SdnValue.String(h.mac),
+        "stable_disk_ids": SdnValue.Array(disks),
+        "tpm_present": SdnValue.Bool(h.tpm_present),
+        "uefi_capable": SdnValue.Bool(h.uefi_capable)
+    })
+
+pub fn netboot_image_canonical_sdn_v1(img: OsImageV1) -> text:
+    _sdn_envelope("OsImage", img.image_id, {
+        "arch": SdnValue.String(netboot_arch_to_text_v1(img.arch)),
+        "byte_length": SdnValue.Int(img.byte_length),
+        "chunk_count": SdnValue.Int(img.chunk_count),
+        "chunk_size": SdnValue.Int(img.chunk_size),
+        "digest_sha256": SdnValue.String(img.digest_sha256),
+        "image_id": SdnValue.String(img.image_id),
+        "installer_type": SdnValue.String(img.installer_type),
+        "license_policy": SdnValue.String(img.license_policy),
+        "os_family": SdnValue.String(img.os_family),
+        "release": SdnValue.String(img.release),
+        "signed_manifest_ref": SdnValue.String(img.signed_manifest_ref)
+    })
+
+pub fn netboot_volume_canonical_sdn_v1(v: HostVolumeV1) -> text:
+    _sdn_envelope("HostVolume", v.volume_id, {
+        "acl_initiator": SdnValue.String(v.acl_initiator),
+        "active_writer": SdnValue.String(v.active_writer),
+        "backing_image_ref": SdnValue.String(v.backing_image_ref),
+        "capacity_bytes": SdnValue.Int(v.capacity_bytes),
+        "fencing_epoch": SdnValue.Int(v.fencing_epoch),
+        "host_id": SdnValue.String(v.host_id),
+        "persistence_policy": SdnValue.String(v.persistence_policy),
+        "volume_id": SdnValue.String(v.volume_id)
+    })
+
+pub fn netboot_job_canonical_sdn_v1(j: ProvisionJobV1) -> text:
+    _sdn_envelope("ProvisionJob", j.job_id, {
+        "approval_ref": SdnValue.String(j.approval_ref),
+        "deadline_unix": SdnValue.Int(j.deadline_unix),
+        "fencing_epoch": SdnValue.Int(j.fencing_epoch),
+        "host_id": SdnValue.String(j.host_id),
+        "image_digest": SdnValue.String(j.image_digest),
+        "inventory_generation": SdnValue.Int(j.inventory_generation),
+        "job_id": SdnValue.String(j.job_id),
+        "last_effect_id": SdnValue.String(j.last_effect_id),
+        "last_receipt_digest": SdnValue.String(j.last_receipt_digest),
+        "profile_digest": SdnValue.String(j.profile_digest),
+        "profile_name": SdnValue.String(j.profile_name),
+        "state": SdnValue.String(netboot_job_state_to_text_v1(j.state)),
+        "target_disk_id": SdnValue.String(j.target_disk_id)
+    })
+
+pub fn netboot_plan_canonical_sdn_v1(plan: NetbootPlanV1) -> text:
+    var eff: [SdnValue] = []
+    for e in plan.effects: eff.push(SdnValue.String(e))
+    var warn: [SdnValue] = []
+    for w in plan.warnings: warn.push(SdnValue.String(w))
+    _sdn_envelope("NetbootPlan", plan.profile_name, {
+        "cache_profile_ref": SdnValue.String(plan.cache_profile_ref),
+        "effects": SdnValue.Array(eff),
+        "host_id": SdnValue.String(plan.host_id),
+        "image_digest": SdnValue.String(plan.image_digest),
+        "mode": SdnValue.String(netboot_mode_to_text_v1(plan.mode)),
+        "os_image_ref": SdnValue.String(plan.os_image_ref),
+        "plan_digest": SdnValue.String(plan.plan_digest),
+        "profile_name": SdnValue.String(plan.profile_name),
+        "requires_approval": SdnValue.Bool(plan.requires_approval),
+        "risk_class": SdnValue.String(plan.risk_class),
+        "state_volume_ref": SdnValue.String(plan.state_volume_ref),
+        "target_disk_ref": SdnValue.String(plan.target_disk_ref),
+        "warnings": SdnValue.Array(warn)
+    })
+
+pub fn netboot_build_plan_v1(
+    profile: BootProfileV1,
+    host: HostInventoryV1,
+    image: OsImageV1
+) -> Result<NetbootPlanV1, text>:
+    netboot_validate_boot_profile_v1(profile)?
+    netboot_validate_host_v1(host)?
+    netboot_validate_image_v1(image)?
+    if profile.os_image_ref != image.image_id:
+        return Err("profile os_image_ref mismatch: {profile.os_image_ref} != {image.image_id}")
+    if profile.host_ref != "" and profile.host_ref != host.host_id:
+        return Err("profile host_ref mismatch: {profile.host_ref} != {host.host_id}")
+    if netboot_arch_family_v1(host.arch) != netboot_arch_family_v1(image.arch):
+        return Err("architecture mismatch between host and image")
+    if netboot_arch_is_uefi_v1(image.arch) and not host.uefi_capable:
+        return Err("image requires UEFI-capable host")
+    var effects: [text] = ["issue_one_time_boot_lease", "serve_verified_image"]
+    var warnings: [text] = []
+    var risk_class = "read_only"
+    var requires_approval = false
+    match profile.mode:
+        NetbootModeV1.RescueDiscovery:
+            effects.push("boot_ephemeral_ram_rescue")
+        NetbootModeV1.DisklessImage:
+            effects.push("mount_ro_base_image")
+            effects.push("attach_private_state_volume:" + profile.state_volume_ref)
+            risk_class = "network_state"
+        NetbootModeV1.DisklessCachedImage:
+            effects.push("mount_ro_base_image")
+            effects.push("attach_private_state_volume:" + profile.state_volume_ref)
+            effects.push("enable_disposable_cache:" + profile.cache_profile_ref)
+            risk_class = "cache_write"
+            warnings.push("cache partition loss falls back to cold origin fetch")
+        NetbootModeV1.InstallLocal:
+            effects.push("repartition_and_install_disk:" + profile.target_disk_ref)
+            effects.push("set_boot_after_local_disk")
+            risk_class = "destructive_disk"
+            requires_approval = true
+        NetbootModeV1.LocalSeededCached:
+            effects.push("seed_local_cache:" + profile.cache_profile_ref)
+            effects.push("repartition_and_install_disk:" + profile.target_disk_ref)
+            risk_class = "destructive_disk"
+            requires_approval = true
+        NetbootModeV1.RemoteSanBoot:
+            effects.push("attach_exclusive_san_volume:" + profile.state_volume_ref)
+            risk_class = "remote_block_write"
+            requires_approval = true
+        NetbootModeV1.RemoteBlockCache:
+            effects.push("attach_remote_block_cache:" + profile.cache_profile_ref)
+            effects.push("attach_exclusive_san_volume:" + profile.state_volume_ref)
+            risk_class = "remote_block_cache_p3"
+            requires_approval = true
+            warnings.push("remote block cache is P3 opt-in; never default")
+    if profile.target_disk_ref != "":
+        var found = false
+        for d in host.stable_disk_ids:
+            if d == profile.target_disk_ref:
+                found = true
+        if not found:
+            return Err("target_disk_ref not present in host stable_disk_ids: {profile.target_disk_ref}")
+    var d = NetbootPlanV1(plan_digest: "", host_id: host.host_id, profile_name: profile.name,
+        mode: profile.mode, os_image_ref: image.image_id, image_digest: image.digest_sha256,
+        target_disk_ref: profile.target_disk_ref, state_volume_ref: profile.state_volume_ref,
+        cache_profile_ref: profile.cache_profile_ref, effects: effects, risk_class: risk_class,
+        requires_approval: requires_approval, warnings: warnings)
+    d.plan_digest = sha256_text(netboot_plan_canonical_sdn_v1(d))
+    Ok(d)
+
+fn _sdn_dict(v: SdnValue) -> Result<Dict<text, SdnValue>, text>:
+    match v:
+        SdnValue.Dict(d): Ok(d)
+        _: Err("expected SDN dict")
+
+fn _sdn_req_text(d: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not d.contains_key(key): return Err("missing required SDN field: {key}")
+    match d[key]:
+        SdnValue.String(s): Ok(s)
+        _: Err("field {key} must be string")
+
+fn _sdn_opt_text(d: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not d.contains_key(key): return Ok("")
+    match d[key]:
+        SdnValue.String(s): Ok(s)
+        SdnValue.Null: Ok("")
+        _: Err("field {key} must be string")
+
+fn _sdn_check_allowed(d: Dict<text, SdnValue>, allowed: [text]) -> Result<(), text>:
+    for k in d.keys():
+        if not allowed.contains(k): return Err("unknown SDN field: {k}")
+    Ok(())
+
+pub fn netboot_profile_decode_sdn_v1(source: text) -> Result<BootProfileV1, text>:
+    val root = _sdn_dict(parse(source)?)?
+    _sdn_check_allowed(root, ["apiVersion", "kind", "metadata", "spec"])?
+    val api_ver = _sdn_req_text(root, "apiVersion")?
+    if api_ver != NETBOOT_API_VERSION_V1:
+        return Err("unsupported apiVersion: {api_ver}")
+    val kind = _sdn_req_text(root, "kind")?
+    if kind != "BootProfile":
+        return Err("expected kind BootProfile, got {kind}")
+    val meta = _sdn_dict(root["metadata"])?
+    _sdn_check_allowed(meta, ["name"])?
+    val name = _sdn_req_text(meta, "name")?
+    val spec = _sdn_dict(root["spec"])?
+    _sdn_check_allowed(spec, [
+        "mode", "os_image_ref", "boot_server_ref", "host_ref",
+        "target_disk_ref", "state_volume_ref", "cache_profile_ref",
+        "disk_write_policy", "boot_after", "root_overlay",
+        "cache_missing", "post_boot_package_lock", "state_policy"
+    ])?
+    val mode = netboot_mode_from_text_v1(_sdn_req_text(spec, "mode")?)?
+    val policy = netboot_disk_policy_from_text_v1(_sdn_req_text(spec, "disk_write_policy")?)?
+    val p = BootProfileV1(
+        name: name,
+        mode: mode,
+        os_image_ref: _sdn_req_text(spec, "os_image_ref")?,
+        boot_server_ref: _sdn_req_text(spec, "boot_server_ref")?,
+        host_ref: _sdn_opt_text(spec, "host_ref")?,
+        target_disk_ref: _sdn_opt_text(spec, "target_disk_ref")?,
+        state_volume_ref: _sdn_opt_text(spec, "state_volume_ref")?,
+        cache_profile_ref: _sdn_opt_text(spec, "cache_profile_ref")?,
+        disk_write_policy: policy,
+        boot_after: _sdn_opt_text(spec, "boot_after")?,
+        root_overlay: _sdn_opt_text(spec, "root_overlay")?,
+        cache_missing: _sdn_opt_text(spec, "cache_missing")?,
+        post_boot_package_lock: _sdn_opt_text(spec, "post_boot_package_lock")?,
+        state_policy: _sdn_opt_text(spec, "state_policy")?
+    )
+    netboot_validate_boot_profile_v1(p)?
+    Ok(p)

@@ -1,0 +1,255 @@
+# reason: RFC 1350/2347-2349 TFTP codec exposes numeric opcodes, block numbers, blksize/tsize/timeout integers
+#![allow(primitive_api)]
+# RFC 1350 + RFC 2347/2348/2349 TFTP wire codec.
+# Fail-closed on WRQ (opcode 2) and any path traversal or control bytes.
+
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text}
+use std.common.contracts.orchestration.netboot_profile_v1.{
+    netboot_safe_rel_path_v1, netboot_has_control_chars_v1
+}
+
+pub val TFTP_OP_RRQ_V1: i64 = 1
+pub val TFTP_OP_WRQ_V1: i64 = 2
+pub val TFTP_OP_DATA_V1: i64 = 3
+pub val TFTP_OP_ACK_V1: i64 = 4
+pub val TFTP_OP_ERROR_V1: i64 = 5
+pub val TFTP_OP_OACK_V1: i64 = 6
+
+pub val TFTP_ERR_NOT_DEFINED_V1: i64 = 0
+pub val TFTP_ERR_FILE_NOT_FOUND_V1: i64 = 1
+pub val TFTP_ERR_ACCESS_VIOLATION_V1: i64 = 2
+pub val TFTP_ERR_ILLEGAL_OP_V1: i64 = 4
+pub val TFTP_ERR_OPTION_NEGOTIATION_V1: i64 = 8
+
+pub val TFTP_DEFAULT_BLKSIZE_V1: i64 = 512
+pub val TFTP_MIN_BLKSIZE_V1: i64 = 8
+pub val TFTP_MAX_BLKSIZE_V1: i64 = 65464
+pub val TFTP_DEFAULT_TIMEOUT_SECS_V1: i64 = 5
+
+pub struct TftpOptionV1:
+    name: text
+    value: text
+
+pub struct TftpNegotiatedV1:
+    blksize: i64
+    tsize: i64
+    timeout_secs: i64
+    accepted_options: [TftpOptionV1]
+
+pub enum TftpPacketV1:
+    Rrq(filename: text, mode: text, options: [TftpOptionV1])
+    Wrq(filename: text, mode: text)
+    Data(block: i64, payload: [u8])
+    Ack(block: i64)
+    Oack(options: [TftpOptionV1])
+    Error(code: i64, message: text)
+
+pub fn tftp_validate_filename_v1(name: text) -> Result<text, text>:
+    if not netboot_safe_rel_path_v1(name):
+        return Err("TFTP filename rejected: {name}")
+    Ok(name)
+
+fn _read_u16(buf: [u8], off: i64) -> i64:
+    ((buf[off] as i64) << 8) | (buf[off + 1] as i64)
+
+fn _push_u16(out: [u8], v: i64):
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+
+fn _push_cstr(out: [u8], s: text):
+    val bs = text_to_utf8_bytes(s)
+    var i: i64 = 0
+    while i < (bs.len() as i64):
+        out.push(bs[i])
+        i = i + 1
+    out.push(0u8)
+
+fn _read_cstr_at(buf: [u8], start: i64) -> Result<(text, i64), text>:
+    val total = buf.len() as i64
+    var i = start
+    var bytes: [u8] = []
+    while i < total:
+        val b = buf[i]
+        if b == 0u8:
+            return Ok((bytes_to_text(bytes), i + 1))
+        bytes.push(b)
+        i = i + 1
+    Err("unterminated NUL string in TFTP packet")
+
+fn _parse_nonneg_int(s: text) -> Result<i64, text>:
+    if s.len() == 0 or s.len() > 18:
+        return Err("invalid integer option: {s}")
+    val bs = s.bytes()
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < (bs.len() as i64):
+        val d = (bs[i] as i64) - 48
+        if d < 0 or d > 9:
+            return Err("non-digit in integer option: {s}")
+        acc = acc * 10 + d
+        i = i + 1
+    Ok(acc)
+
+pub fn tftp_parse_packet_v1(raw: [u8]) -> Result<TftpPacketV1, text>:
+    val total = raw.len() as i64
+    if total < 2:
+        return Err("TFTP packet too short")
+    val op = _read_u16(raw, 0)
+    match op:
+        1:
+            val f = _read_cstr_at(raw, 2)?
+            val filename = tftp_validate_filename_v1(f.0)?
+            val m = _read_cstr_at(raw, f.1)?
+            val mode = m.0.to_lower()
+            if mode != "octet" and mode != "netascii":
+                return Err("unsupported TFTP transfer mode: {m.0}")
+            var opts: [TftpOptionV1] = []
+            var pos = m.1
+            while pos < total:
+                val k = _read_cstr_at(raw, pos)?
+                val v = _read_cstr_at(raw, k.1)?
+                if netboot_has_control_chars_v1(k.0) or netboot_has_control_chars_v1(v.0):
+                    return Err("control chars in TFTP option")
+                opts.push(TftpOptionV1(name: k.0.to_lower(), value: v.0))
+                pos = v.1
+                if opts.len() > 16:
+                    return Err("too many TFTP options")
+            Ok(TftpPacketV1.Rrq(filename: filename, mode: mode, options: opts))
+        2:
+            val f = _read_cstr_at(raw, 2)?
+            val m = _read_cstr_at(raw, f.1)?
+            Ok(TftpPacketV1.Wrq(filename: f.0, mode: m.0))
+        3:
+            if total < 4:
+                return Err("TFTP DATA packet too short")
+            val block = _read_u16(raw, 2)
+            var payload: [u8] = []
+            var i: i64 = 4
+            while i < total:
+                payload.push(raw[i])
+                i = i + 1
+            Ok(TftpPacketV1.Data(block: block, payload: payload))
+        4:
+            if total < 4:
+                return Err("TFTP ACK packet too short")
+            val block = _read_u16(raw, 2)
+            Ok(TftpPacketV1.Ack(block: block))
+        5:
+            if total < 5:
+                return Err("TFTP ERROR packet too short")
+            val code = _read_u16(raw, 2)
+            val msg = _read_cstr_at(raw, 4)?
+            Ok(TftpPacketV1.Error(code: code, message: msg.0))
+        6:
+            var opts: [TftpOptionV1] = []
+            var pos: i64 = 2
+            while pos < total:
+                val k = _read_cstr_at(raw, pos)?
+                val v = _read_cstr_at(raw, k.1)?
+                opts.push(TftpOptionV1(name: k.0.to_lower(), value: v.0))
+                pos = v.1
+                if opts.len() > 16:
+                    return Err("too many TFTP OACK options")
+            Ok(TftpPacketV1.Oack(options: opts))
+        _:
+            Err("unknown TFTP opcode: {op}")
+
+pub fn tftp_encode_packet_v1(pkt: TftpPacketV1) -> Result<[u8], text>:
+    var out: [u8] = []
+    match pkt:
+        TftpPacketV1.Rrq(filename, mode, options):
+            tftp_validate_filename_v1(filename)?
+            _push_u16(out, TFTP_OP_RRQ_V1)
+            _push_cstr(out, filename)
+            _push_cstr(out, mode)
+            for opt in options:
+                if netboot_has_control_chars_v1(opt.name) or netboot_has_control_chars_v1(opt.value):
+                    return Err("control chars in TFTP option")
+                _push_cstr(out, opt.name)
+                _push_cstr(out, opt.value)
+        TftpPacketV1.Wrq(filename, mode):
+            _push_u16(out, TFTP_OP_WRQ_V1)
+            _push_cstr(out, filename)
+            _push_cstr(out, mode)
+        TftpPacketV1.Data(block, payload):
+            if block < 0 or block > 65535:
+                return Err("TFTP block number out of range: {block}")
+            _push_u16(out, TFTP_OP_DATA_V1)
+            _push_u16(out, block)
+            var i: i64 = 0
+            while i < (payload.len() as i64):
+                out.push(payload[i])
+                i = i + 1
+        TftpPacketV1.Ack(block):
+            if block < 0 or block > 65535:
+                return Err("TFTP ACK block out of range: {block}")
+            _push_u16(out, TFTP_OP_ACK_V1)
+            _push_u16(out, block)
+        TftpPacketV1.Oack(options):
+            _push_u16(out, TFTP_OP_OACK_V1)
+            for opt in options:
+                _push_cstr(out, opt.name)
+                _push_cstr(out, opt.value)
+        TftpPacketV1.Error(code, message):
+            _push_u16(out, TFTP_OP_ERROR_V1)
+            _push_u16(out, code)
+            _push_cstr(out, message)
+    Ok(out)
+
+pub fn tftp_negotiate_options_v1(
+    req_opts: [TftpOptionV1],
+    file_size: i64
+) -> Result<TftpNegotiatedV1, text>:
+    if file_size < 0:
+        return Err("negative file size for TFTP negotiation")
+    var blksize: i64 = TFTP_DEFAULT_BLKSIZE_V1
+    var timeout_secs: i64 = TFTP_DEFAULT_TIMEOUT_SECS_V1
+    var tsize: i64 = file_size
+    var accepted: [TftpOptionV1] = []
+    for opt in req_opts:
+        val name = opt.name.to_lower()
+        if name == "blksize":
+            val req_bs = _parse_nonneg_int(opt.value)?
+            if req_bs < TFTP_MIN_BLKSIZE_V1 or req_bs > TFTP_MAX_BLKSIZE_V1:
+                return Err("TFTP blksize out of RFC 2348 bounds: {req_bs}")
+            blksize = req_bs
+            accepted.push(TftpOptionV1(name: "blksize", value: "{blksize}"))
+        elif name == "tsize":
+            val req_ts = _parse_nonneg_int(opt.value)?
+            if req_ts != 0:
+                return Err("TFTP RRQ tsize must be 0")
+            tsize = file_size
+            accepted.push(TftpOptionV1(name: "tsize", value: "{tsize}"))
+        elif name == "timeout":
+            val req_to = _parse_nonneg_int(opt.value)?
+            if req_to < 1 or req_to > 255:
+                return Err("TFTP timeout out of RFC 2349 bounds: {req_to}")
+            timeout_secs = req_to
+            accepted.push(TftpOptionV1(name: "timeout", value: "{timeout_secs}"))
+    Ok(TftpNegotiatedV1(
+        blksize: blksize,
+        tsize: tsize,
+        timeout_secs: timeout_secs,
+        accepted_options: accepted
+    ))
+
+pub fn tftp_slice_data_block_v1(
+    data: [u8],
+    block_num: i64,
+    blksize: i64
+) -> Result<TftpPacketV1, text>:
+    if block_num < 1 or block_num > 65535:
+        return Err("TFTP DATA block_num out of range: {block_num}")
+    if blksize < TFTP_MIN_BLKSIZE_V1 or blksize > TFTP_MAX_BLKSIZE_V1:
+        return Err("invalid TFTP blksize: {blksize}")
+    val total = data.len() as i64
+    val start = (block_num - 1) * blksize
+    if start > total:
+        return Err("TFTP DATA block_num beyond EOF: {block_num}")
+    val end = if start + blksize < total: start + blksize else: total
+    var payload: [u8] = []
+    var i = start
+    while i < end:
+        payload.push(data[i])
+        i = i + 1
+    Ok(TftpPacketV1.Data(block: block_num, payload: payload))

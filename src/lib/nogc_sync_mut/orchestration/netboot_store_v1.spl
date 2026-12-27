@@ -1,0 +1,564 @@
+# reason: Netboot store exposes fencing epochs, chunk sizes, byte offsets, and verification predicates
+#![allow(primitive_api)]
+# Durable SDN store for orchestrator netboot profiles, hosts, images, chunks,
+# single-writer host volumes (fencing epochs), disposable client SSD cache
+# with checksum quarantine, and provision job journal (UNKNOWN_EFFECT recovery).
+
+use std.common.crypto.sha256.sha256_text
+use std.common.sdn.value.SdnValue
+use std.common.sdn.parser.parse
+use std.common.sdn.encode.sdn_encode_canonical
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list, is_dir}
+use std.nogc_sync_mut.io.file_ops.{
+    file_exists, file_read_text, file_atomic_write_text_durable,
+    file_atomic_write_bytes_durable, file_read_regular_no_follow_bounded_bytes,
+    file_delete, file_size
+}
+use std.common.contracts.orchestration.netboot_profile_v1.{
+    NETBOOT_API_VERSION_V1, BootProfileV1, HostInventoryV1, OsImageV1,
+    HostVolumeV1, ProvisionJobV1, ProvisionJobStateV1,
+    netboot_identifier_valid_v1, netboot_sha256_valid_v1,
+    netboot_validate_boot_profile_v1, netboot_validate_host_v1,
+    netboot_validate_image_v1, netboot_validate_volume_v1,
+    netboot_validate_job_v1, netboot_profile_canonical_sdn_v1,
+    netboot_profile_decode_sdn_v1, netboot_host_canonical_sdn_v1,
+    netboot_image_canonical_sdn_v1, netboot_volume_canonical_sdn_v1,
+    netboot_job_canonical_sdn_v1, netboot_arch_from_text_v1,
+    netboot_job_state_from_text_v1, netboot_job_state_to_text_v1
+}
+use std.common.contracts.orchestration.netboot_ipxe_http_v1.{
+    ChunkManifestV1, netboot_sha256_bytes_hex_v1, netboot_chunk_manifest_build_v1
+}
+
+pub enum CacheLookupV1:
+    Hit(bytes: [u8])
+    Miss
+    Quarantined(reason: text)
+
+pub struct CacheInspectReportV1:
+    cache_id: text
+    entry_count: i64
+    quarantined_count: i64
+    total_bytes: i64
+    quarantined_keys: [text]
+
+fn _base_dir(root: text) -> text:
+    root + "/netboot"
+
+fn _write_sdn_file(path: text, content: text) -> Result<(), text>:
+    match file_atomic_write_text_durable(path, content + "\n"):
+        Ok(_): Ok(())
+        Err(e): Err("durable SDN write failed ({path}): {e}")
+
+fn _sdn_dict(v: SdnValue) -> Result<Dict<text, SdnValue>, text>:
+    match v:
+        SdnValue.Dict(d): Ok(d)
+        _: Err("expected SDN dict")
+
+fn _sdn_str(d: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not d.contains_key(key):
+        return Err("missing SDN field: {key}")
+    match d[key]:
+        SdnValue.String(s): Ok(s)
+        _: Err("SDN field {key} must be string")
+
+fn _sdn_i64(d: Dict<text, SdnValue>, key: text) -> Result<i64, text>:
+    if not d.contains_key(key):
+        return Err("missing SDN field: {key}")
+    match d[key]:
+        SdnValue.Int(n): Ok(n)
+        _: Err("SDN field {key} must be int")
+
+fn _sdn_bool(d: Dict<text, SdnValue>, key: text) -> Result<bool, text>:
+    if not d.contains_key(key):
+        return Err("missing SDN field: {key}")
+    match d[key]:
+        SdnValue.Bool(b): Ok(b)
+        _: Err("SDN field {key} must be bool")
+
+pub fn netboot_store_init_v1(root: text) -> Result<(), text>:
+    if root == "":
+        return Err("netboot store root cannot be empty")
+    val base = _base_dir(root)
+    val subdirs: [text] = [
+        base + "/profiles",
+        base + "/hosts",
+        base + "/images",
+        base + "/chunks",
+        base + "/volumes",
+        base + "/cache",
+        base + "/cache_quarantine",
+        base + "/jobs",
+        base + "/receipts",
+        base + "/boot"
+    ]
+    for d in subdirs:
+        if not dir_create_all(d):
+            return Err("failed to create netboot store dir: {d}")
+    Ok(())
+
+# ============================================================================
+# Profiles & Hosts
+# ============================================================================
+
+pub fn netboot_store_profile_put_v1(root: text, profile: BootProfileV1) -> Result<text, text>:
+    netboot_validate_boot_profile_v1(profile)?
+    netboot_store_init_v1(root)?
+    val sdn = netboot_profile_canonical_sdn_v1(profile)
+    val path = _base_dir(root) + "/profiles/" + profile.name + ".sdn"
+    _write_sdn_file(path, sdn)?
+    Ok(sha256_text(sdn))
+
+pub fn netboot_store_profile_get_v1(root: text, name: text) -> Result<BootProfileV1, text>:
+    if not netboot_identifier_valid_v1(name):
+        return Err("invalid profile name: {name}")
+    val path = _base_dir(root) + "/profiles/" + name + ".sdn"
+    if not file_exists(path):
+        return Err("profile not found: {name}")
+    netboot_profile_decode_sdn_v1(file_read_text(path))
+
+pub fn netboot_store_profile_list_v1(root: text) -> Result<[BootProfileV1], text>:
+    val dir = _base_dir(root) + "/profiles"
+    if not is_dir(dir):
+        return Ok([])
+    val entries = dir_list(dir)
+    var out: [BootProfileV1] = []
+    for entry in entries:
+        if entry.ends_with(".sdn"):
+            val p = netboot_profile_decode_sdn_v1(file_read_text(dir + "/" + entry))?
+            out.push(p)
+    Ok(out)
+
+pub fn netboot_store_host_put_v1(root: text, host: HostInventoryV1) -> Result<text, text>:
+    netboot_validate_host_v1(host)?
+    netboot_store_init_v1(root)?
+    val sdn = netboot_host_canonical_sdn_v1(host)
+    val path = _base_dir(root) + "/hosts/" + host.host_id + ".sdn"
+    _write_sdn_file(path, sdn)?
+    Ok(sha256_text(sdn))
+
+fn _decode_host_sdn(raw: text) -> Result<HostInventoryV1, text>:
+    val root = _sdn_dict(parse(raw)?)?
+    val spec = _sdn_dict(root["spec"])?
+    val arch = netboot_arch_from_text_v1(_sdn_str(spec, "arch")?)?
+    var disks: [text] = []
+    match spec["stable_disk_ids"]:
+        SdnValue.Array(items):
+            for item in items:
+                match item:
+                    SdnValue.String(s): disks.push(s)
+                    _: return Err("stable_disk_ids entry must be string")
+        _: return Err("stable_disk_ids must be array")
+    val h = HostInventoryV1(
+        host_id: _sdn_str(spec, "host_id")?,
+        display_label: _sdn_str(spec, "display_label")?,
+        arch: arch,
+        mac: _sdn_str(spec, "mac")?,
+        ipv4: _sdn_str(spec, "ipv4")?,
+        uefi_capable: _sdn_bool(spec, "uefi_capable")?,
+        tpm_present: _sdn_bool(spec, "tpm_present")?,
+        bmc_ref: _sdn_str(spec, "bmc_ref")?,
+        stable_disk_ids: disks,
+        generation: _sdn_i64(spec, "generation")?
+    )
+    netboot_validate_host_v1(h)?
+    Ok(h)
+
+pub fn netboot_store_host_get_v1(root: text, host_id: text) -> Result<HostInventoryV1, text>:
+    if not netboot_identifier_valid_v1(host_id):
+        return Err("invalid host_id: {host_id}")
+    val path = _base_dir(root) + "/hosts/" + host_id + ".sdn"
+    if not file_exists(path):
+        return Err("host not found: {host_id}")
+    _decode_host_sdn(file_read_text(path))
+
+pub fn netboot_store_host_list_v1(root: text) -> Result<[HostInventoryV1], text>:
+    val dir = _base_dir(root) + "/hosts"
+    if not is_dir(dir):
+        return Ok([])
+    var out: [HostInventoryV1] = []
+    for entry in dir_list(dir):
+        if entry.ends_with(".sdn"):
+            out.push(_decode_host_sdn(file_read_text(dir + "/" + entry))?)
+    Ok(out)
+
+# ============================================================================
+# Images & Chunks (SHA-256 Verified Staging)
+# ============================================================================
+
+pub fn netboot_store_image_stage_v1(
+    root: text,
+    img: OsImageV1,
+    payload: [u8]
+) -> Result<ChunkManifestV1, text>:
+    netboot_validate_image_v1(img)?
+    if (payload.len() as i64) != img.byte_length:
+        return Err("staged image byte_length mismatch: got {payload.len()}, expected {img.byte_length}")
+    val actual_sha = netboot_sha256_bytes_hex_v1(payload)
+    if actual_sha != img.digest_sha256:
+        return Err("staged image SHA-256 mismatch: got {actual_sha}, expected {img.digest_sha256}")
+    netboot_store_init_v1(root)?
+    val manifest = netboot_chunk_manifest_build_v1(img.image_id, payload, img.chunk_size, "\"" + img.digest_sha256 + "\"")?
+    val chunk_dir = _base_dir(root) + "/chunks/" + img.digest_sha256
+    if not dir_create_all(chunk_dir):
+        return Err("failed to create chunk directory: {chunk_dir}")
+    for c in manifest.chunks:
+        var slice: [u8] = []
+        var i: i64 = 0
+        while i < c.length:
+            slice.push(payload[c.offset + i])
+            i = i + 1
+        val cpath = chunk_dir + "/{c.index}.chunk"
+        if not file_atomic_write_bytes_durable(cpath, slice):
+            return Err("failed to write chunk: {cpath}")
+    _write_sdn_file(_base_dir(root) + "/images/" + img.image_id + ".sdn", netboot_image_canonical_sdn_v1(img))?
+    Ok(manifest)
+
+pub fn netboot_store_image_get_v1(root: text, image_id: text) -> Result<OsImageV1, text>:
+    if not netboot_identifier_valid_v1(image_id):
+        return Err("invalid image_id: {image_id}")
+    val path = _base_dir(root) + "/images/" + image_id + ".sdn"
+    if not file_exists(path):
+        return Err("image not found: {image_id}")
+    val doc = _sdn_dict(parse(file_read_text(path))?)?
+    val spec = _sdn_dict(doc["spec"])?
+    val img = OsImageV1(
+        image_id: _sdn_str(spec, "image_id")?,
+        os_family: _sdn_str(spec, "os_family")?,
+        release: _sdn_str(spec, "release")?,
+        arch: netboot_arch_from_text_v1(_sdn_str(spec, "arch")?)?,
+        digest_sha256: _sdn_str(spec, "digest_sha256")?,
+        byte_length: _sdn_i64(spec, "byte_length")?,
+        installer_type: _sdn_str(spec, "installer_type")?,
+        chunk_size: _sdn_i64(spec, "chunk_size")?,
+        chunk_count: _sdn_i64(spec, "chunk_count")?,
+        license_policy: _sdn_str(spec, "license_policy")?,
+        signed_manifest_ref: _sdn_str(spec, "signed_manifest_ref")?
+    )
+    netboot_validate_image_v1(img)?
+    Ok(img)
+
+pub fn netboot_store_chunk_read_v1(
+    root: text,
+    image_digest: text,
+    chunk_index: i64,
+    expected_sha256: text,
+    max_bytes: i64
+) -> Result<[u8], text>:
+    if not netboot_sha256_valid_v1(image_digest) or not netboot_sha256_valid_v1(expected_sha256):
+        return Err("invalid SHA-256 digest for chunk read")
+    if chunk_index < 0:
+        return Err("negative chunk_index")
+    val cpath = _base_dir(root) + "/chunks/" + image_digest + "/{chunk_index}.chunk"
+    val data = file_read_regular_no_follow_bounded_bytes(cpath, max_bytes)?
+    val actual = netboot_sha256_bytes_hex_v1(data)
+    if actual != expected_sha256:
+        return Err("chunk integrity mismatch at index {chunk_index}: got {actual}")
+    Ok(data)
+
+# ============================================================================
+# Host Volumes & Single-Writer Fencing Epochs (Plan 3 §14.2)
+# ============================================================================
+
+pub fn netboot_store_volume_put_v1(root: text, vol: HostVolumeV1) -> Result<(), text>:
+    netboot_validate_volume_v1(vol)?
+    netboot_store_init_v1(root)?
+    _write_sdn_file(_base_dir(root) + "/volumes/" + vol.volume_id + ".sdn", netboot_volume_canonical_sdn_v1(vol))
+
+pub fn netboot_store_volume_get_v1(root: text, volume_id: text) -> Result<HostVolumeV1, text>:
+    if not netboot_identifier_valid_v1(volume_id):
+        return Err("invalid volume_id: {volume_id}")
+    val path = _base_dir(root) + "/volumes/" + volume_id + ".sdn"
+    if not file_exists(path):
+        return Err("volume not found: {volume_id}")
+    val doc = _sdn_dict(parse(file_read_text(path))?)?
+    val spec = _sdn_dict(doc["spec"])?
+    val v = HostVolumeV1(
+        volume_id: _sdn_str(spec, "volume_id")?,
+        host_id: _sdn_str(spec, "host_id")?,
+        backing_image_ref: _sdn_str(spec, "backing_image_ref")?,
+        fencing_epoch: _sdn_i64(spec, "fencing_epoch")?,
+        active_writer: _sdn_str(spec, "active_writer")?,
+        capacity_bytes: _sdn_i64(spec, "capacity_bytes")?,
+        acl_initiator: _sdn_str(spec, "acl_initiator")?,
+        persistence_policy: _sdn_str(spec, "persistence_policy")?
+    )
+    netboot_validate_volume_v1(v)?
+    Ok(v)
+
+pub fn netboot_store_volume_acquire_lease_v1(
+    root: text,
+    volume_id: text,
+    host_id: text,
+    next_epoch: i64
+) -> Result<HostVolumeV1, text>:
+    if not netboot_identifier_valid_v1(host_id):
+        return Err("invalid host_id for volume lease")
+    val existing = netboot_store_volume_get_v1(root, volume_id)?
+    if existing.active_writer != "" and existing.active_writer != host_id:
+        return Err("volume-fencing-conflict: volume {volume_id} is held by {existing.active_writer} at epoch {existing.fencing_epoch}; fence before reassignment")
+    if next_epoch <= existing.fencing_epoch:
+        return Err("fencing-epoch-stale: requested {next_epoch} <= current {existing.fencing_epoch}")
+    val updated = HostVolumeV1(
+        volume_id: existing.volume_id,
+        host_id: host_id,
+        backing_image_ref: existing.backing_image_ref,
+        fencing_epoch: next_epoch,
+        active_writer: host_id,
+        capacity_bytes: existing.capacity_bytes,
+        acl_initiator: existing.acl_initiator,
+        persistence_policy: existing.persistence_policy
+    )
+    netboot_store_volume_put_v1(root, updated)?
+    netboot_store_write_receipt_v1(root, "vol-lease-" + volume_id + "-{next_epoch}", "volume_lease_acquired", host_id, sha256_text(netboot_volume_canonical_sdn_v1(updated)))?
+    Ok(updated)
+
+pub fn netboot_store_volume_fence_v1(
+    root: text,
+    volume_id: text,
+    expected_epoch: i64
+) -> Result<HostVolumeV1, text>:
+    val existing = netboot_store_volume_get_v1(root, volume_id)?
+    if existing.fencing_epoch != expected_epoch:
+        return Err("fencing-epoch-mismatch: expected {expected_epoch}, observed {existing.fencing_epoch}")
+    val fenced = HostVolumeV1(
+        volume_id: existing.volume_id,
+        host_id: existing.host_id,
+        backing_image_ref: existing.backing_image_ref,
+        fencing_epoch: existing.fencing_epoch + 1,
+        active_writer: "",
+        capacity_bytes: existing.capacity_bytes,
+        acl_initiator: existing.acl_initiator,
+        persistence_policy: existing.persistence_policy
+    )
+    netboot_store_volume_put_v1(root, fenced)?
+    netboot_store_write_receipt_v1(root, "vol-fence-" + volume_id + "-{fenced.fencing_epoch}", "volume_fenced", existing.active_writer, sha256_text(netboot_volume_canonical_sdn_v1(fenced)))?
+    Ok(fenced)
+
+# ============================================================================
+# Disposable Client SSD Cache with Checksum Quarantine
+# ============================================================================
+
+pub fn netboot_store_cache_put_v1(
+    root: text,
+    cache_id: text,
+    chunk_key: text,
+    data: [u8],
+    expected_sha256: text
+) -> Result<(), text>:
+    if not netboot_identifier_valid_v1(cache_id) or not netboot_identifier_valid_v1(chunk_key):
+        return Err("invalid cache_id or chunk_key")
+    if not netboot_sha256_valid_v1(expected_sha256):
+        return Err("invalid expected_sha256 for cache fill")
+    val actual = netboot_sha256_bytes_hex_v1(data)
+    if actual != expected_sha256:
+        return Err("refusing to cache corrupted chunk: got {actual}, expected {expected_sha256}")
+    val cdir = _base_dir(root) + "/cache/" + cache_id
+    if not dir_create_all(cdir):
+        return Err("failed to create cache dir: {cdir}")
+    val cpath = cdir + "/" + chunk_key + ".bin"
+    if not file_atomic_write_bytes_durable(cpath, data):
+        return Err("failed to persist cache chunk: {cpath}")
+    Ok(())
+
+pub fn netboot_store_cache_read_verified_v1(
+    root: text,
+    cache_id: text,
+    chunk_key: text,
+    expected_sha256: text,
+    max_bytes: i64
+) -> Result<CacheLookupV1, text>:
+    if not netboot_identifier_valid_v1(cache_id) or not netboot_identifier_valid_v1(chunk_key):
+        return Err("invalid cache_id or chunk_key")
+    if not netboot_sha256_valid_v1(expected_sha256):
+        return Err("invalid expected_sha256 for cache lookup")
+    val cpath = _base_dir(root) + "/cache/" + cache_id + "/" + chunk_key + ".bin"
+    if not file_exists(cpath):
+        return Ok(CacheLookupV1.Miss)
+    val bytes_res = file_read_regular_no_follow_bounded_bytes(cpath, max_bytes)
+    match bytes_res:
+        Err(e):
+            _quarantine_cache_entry(root, cache_id, chunk_key, "read_error:" + e)
+            Ok(CacheLookupV1.Quarantined(reason: "read_error:" + e))
+        Ok(data):
+            val actual = netboot_sha256_bytes_hex_v1(data)
+            if actual != expected_sha256:
+                _quarantine_cache_entry(root, cache_id, chunk_key, "sha256_mismatch:" + actual)
+                file_delete(cpath)
+                return Ok(CacheLookupV1.Quarantined(reason: "sha256_mismatch:" + actual))
+            Ok(CacheLookupV1.Hit(bytes: data))
+
+fn _quarantine_cache_entry(root: text, cache_id: text, chunk_key: text, reason: text):
+    val qdir = _base_dir(root) + "/cache_quarantine/" + cache_id
+    dir_create_all(qdir)
+    val rec: Dict<text, SdnValue> = {
+        "apiVersion": SdnValue.String(NETBOOT_API_VERSION_V1),
+        "cache_id": SdnValue.String(cache_id),
+        "chunk_key": SdnValue.String(chunk_key),
+        "kind": SdnValue.String("CacheQuarantineRecord"),
+        "reason": SdnValue.String(reason)
+    }
+    file_atomic_write_text_durable(qdir + "/" + chunk_key + ".sdn", sdn_encode_canonical(SdnValue.Dict(rec)) + "\n")
+
+pub fn netboot_store_cache_inspect_v1(root: text, cache_id: text) -> Result<CacheInspectReportV1, text>:
+    if not netboot_identifier_valid_v1(cache_id):
+        return Err("invalid cache_id: {cache_id}")
+    val cdir = _base_dir(root) + "/cache/" + cache_id
+    var entry_count: i64 = 0
+    var total_bytes: i64 = 0
+    if is_dir(cdir):
+        for entry in dir_list(cdir):
+            if entry.ends_with(".bin"):
+                entry_count = entry_count + 1
+                val sz = file_size(cdir + "/" + entry)
+                if sz > 0:
+                    total_bytes = total_bytes + sz
+    val qdir = _base_dir(root) + "/cache_quarantine/" + cache_id
+    var q_keys: [text] = []
+    if is_dir(qdir):
+        for entry in dir_list(qdir):
+            if entry.ends_with(".sdn"):
+                q_keys.push(entry.substring(0, entry.byte_len() - 4))
+    Ok(CacheInspectReportV1(
+        cache_id: cache_id,
+        entry_count: entry_count,
+        quarantined_count: q_keys.len() as i64,
+        total_bytes: total_bytes,
+        quarantined_keys: q_keys
+    ))
+
+# ============================================================================
+# Provision Job Journal (UNKNOWN_EFFECT Fail-Closed Recovery)
+# ============================================================================
+
+pub fn netboot_store_job_put_v1(root: text, job: ProvisionJobV1) -> Result<(), text>:
+    netboot_validate_job_v1(job)?
+    netboot_store_init_v1(root)?
+    _write_sdn_file(_base_dir(root) + "/jobs/" + job.job_id + ".sdn", netboot_job_canonical_sdn_v1(job))
+
+pub fn netboot_store_job_get_v1(root: text, job_id: text) -> Result<ProvisionJobV1, text>:
+    if not netboot_identifier_valid_v1(job_id):
+        return Err("invalid job_id: {job_id}")
+    val path = _base_dir(root) + "/jobs/" + job_id + ".sdn"
+    if not file_exists(path):
+        return Err("job not found: {job_id}")
+    val doc = _sdn_dict(parse(file_read_text(path))?)?
+    val spec = _sdn_dict(doc["spec"])?
+    val j = ProvisionJobV1(
+        job_id: _sdn_str(spec, "job_id")?,
+        host_id: _sdn_str(spec, "host_id")?,
+        profile_name: _sdn_str(spec, "profile_name")?,
+        profile_digest: _sdn_str(spec, "profile_digest")?,
+        image_digest: _sdn_str(spec, "image_digest")?,
+        inventory_generation: _sdn_i64(spec, "inventory_generation")?,
+        target_disk_id: _sdn_str(spec, "target_disk_id")?,
+        fencing_epoch: _sdn_i64(spec, "fencing_epoch")?,
+        state: netboot_job_state_from_text_v1(_sdn_str(spec, "state")?)?,
+        approval_ref: _sdn_str(spec, "approval_ref")?,
+        deadline_unix: _sdn_i64(spec, "deadline_unix")?,
+        last_effect_id: _sdn_str(spec, "last_effect_id")?,
+        last_receipt_digest: _sdn_str(spec, "last_receipt_digest")?
+    )
+    netboot_validate_job_v1(j)?
+    Ok(j)
+
+pub fn netboot_store_job_begin_effect_v1(
+    root: text,
+    job_id: text,
+    effect_id: text
+) -> Result<ProvisionJobV1, text>:
+    if not netboot_identifier_valid_v1(effect_id):
+        return Err("invalid effect_id: {effect_id}")
+    val j = netboot_store_job_get_v1(root, job_id)?
+    if j.state == ProvisionJobStateV1.UnknownEffect:
+        return Err("job {job_id} is frozen in UNKNOWN_EFFECT; reconcile before mutation")
+    if j.state == ProvisionJobStateV1.Cancelled:
+        return Err("job {job_id} is CANCELLED; refusing new effect")
+    val updated = ProvisionJobV1(
+        job_id: j.job_id,
+        host_id: j.host_id,
+        profile_name: j.profile_name,
+        profile_digest: j.profile_digest,
+        image_digest: j.image_digest,
+        inventory_generation: j.inventory_generation,
+        target_disk_id: j.target_disk_id,
+        fencing_epoch: j.fencing_epoch,
+        state: j.state,
+        approval_ref: j.approval_ref,
+        deadline_unix: j.deadline_unix,
+        last_effect_id: effect_id,
+        last_receipt_digest: ""
+    )
+    netboot_store_job_put_v1(root, updated)?
+    Ok(updated)
+
+pub fn netboot_store_job_record_receipt_v1(
+    root: text,
+    job_id: text,
+    effect_id: text,
+    receipt_digest: text,
+    next_state: ProvisionJobStateV1
+) -> Result<ProvisionJobV1, text>:
+    if not netboot_sha256_valid_v1(receipt_digest):
+        return Err("invalid receipt_digest")
+    val j = netboot_store_job_get_v1(root, job_id)?
+    if j.last_effect_id != effect_id:
+        return Err("effect_id mismatch: expected {j.last_effect_id}, got {effect_id}")
+    val updated = ProvisionJobV1(
+        job_id: j.job_id,
+        host_id: j.host_id,
+        profile_name: j.profile_name,
+        profile_digest: j.profile_digest,
+        image_digest: j.image_digest,
+        inventory_generation: j.inventory_generation,
+        target_disk_id: j.target_disk_id,
+        fencing_epoch: j.fencing_epoch,
+        state: next_state,
+        approval_ref: j.approval_ref,
+        deadline_unix: j.deadline_unix,
+        last_effect_id: effect_id,
+        last_receipt_digest: receipt_digest
+    )
+    netboot_store_job_put_v1(root, updated)?
+    netboot_store_write_receipt_v1(root, job_id + "-" + effect_id, netboot_job_state_to_text_v1(next_state), effect_id, receipt_digest)?
+    Ok(updated)
+
+pub fn netboot_store_job_recover_v1(root: text, job_id: text) -> Result<ProvisionJobV1, text>:
+    val j = netboot_store_job_get_v1(root, job_id)?
+    if j.last_effect_id != "" and j.last_receipt_digest == "":
+        val frozen = ProvisionJobV1(
+            job_id: j.job_id,
+            host_id: j.host_id,
+            profile_name: j.profile_name,
+            profile_digest: j.profile_digest,
+            image_digest: j.image_digest,
+            inventory_generation: j.inventory_generation,
+            target_disk_id: j.target_disk_id,
+            fencing_epoch: j.fencing_epoch,
+            state: ProvisionJobStateV1.UnknownEffect,
+            approval_ref: j.approval_ref,
+            deadline_unix: j.deadline_unix,
+            last_effect_id: j.last_effect_id,
+            last_receipt_digest: ""
+        )
+        netboot_store_job_put_v1(root, frozen)?
+        return Ok(frozen)
+    Ok(j)
+
+pub fn netboot_store_write_receipt_v1(
+    root: text,
+    receipt_id: text,
+    kind: text,
+    summary: text,
+    digest: text
+) -> Result<(), text>:
+    if not netboot_identifier_valid_v1(receipt_id):
+        return Err("invalid receipt_id: {receipt_id}")
+    val rec: Dict<text, SdnValue> = {
+        "apiVersion": SdnValue.String(NETBOOT_API_VERSION_V1),
+        "digest": SdnValue.String(digest),
+        "kind": SdnValue.String(kind),
+        "receipt_id": SdnValue.String(receipt_id),
+        "summary": SdnValue.String(summary)
+    }
+    _write_sdn_file(_base_dir(root) + "/receipts/" + receipt_id + ".sdn", sdn_encode_canonical(SdnValue.Dict(rec)))
