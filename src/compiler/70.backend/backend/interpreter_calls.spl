@@ -1494,6 +1494,153 @@ pub fn interp_guest_tuple_len(value: Value) -> Result<Value, BackendError>:
         case Value.Array(items): Ok(Value.Int(items.len()))
         case _: Ok(Value.Int(-1))
 
+pub fn interp_subst_hir_type(ty: HirType, bindings: Dict<text, HirType>) -> HirType:
+    if not rt_heap_ref_wellformed(ty) or bindings.len() == 0:
+        return ty
+    match ty.kind:
+        case HirTypeKind.TypeParam(name, _):
+            if val bound = bindings.get(name):
+                return bound
+            ty
+        case HirTypeKind.Array(elem, sz):
+            HirType(kind: HirTypeKind.Array(interp_subst_hir_type(elem, bindings), sz), span: ty.span)
+        case HirTypeKind.Slice(elem):
+            HirType(kind: HirTypeKind.Slice(interp_subst_hir_type(elem, bindings)), span: ty.span)
+        case HirTypeKind.Optional(inner):
+            HirType(kind: HirTypeKind.Optional(interp_subst_hir_type(inner, bindings)), span: ty.span)
+        case HirTypeKind.Result(ok_ty, err_ty):
+            HirType(kind: HirTypeKind.Result(interp_subst_hir_type(ok_ty, bindings), interp_subst_hir_type(err_ty, bindings)), span: ty.span)
+        case HirTypeKind.Tuple(elems):
+            var out: [HirType] = []
+            for e in elems:
+                out.push(interp_subst_hir_type(e, bindings))
+            HirType(kind: HirTypeKind.Tuple(out), span: ty.span)
+        case HirTypeKind.Dict(k_ty, v_ty):
+            HirType(kind: HirTypeKind.Dict(interp_subst_hir_type(k_ty, bindings), interp_subst_hir_type(v_ty, bindings)), span: ty.span)
+        case HirTypeKind.Named(sym, targs):
+            if targs.len() == 0:
+                return ty
+            var out: [HirType] = []
+            for ta in targs:
+                out.push(interp_subst_hir_type(ta, bindings))
+            HirType(kind: HirTypeKind.Named(sym, out), span: ty.span)
+        case HirTypeKind.Ref(inner, is_mut):
+            HirType(kind: HirTypeKind.Ref(interp_subst_hir_type(inner, bindings), is_mut), span: ty.span)
+        case HirTypeKind.Ptr(inner, is_mut):
+            HirType(kind: HirTypeKind.Ptr(interp_subst_hir_type(inner, bindings), is_mut), span: ty.span)
+        case _: ty
+
+pub fn interp_subst_env_type(ty: HirType, ctx: EvalContext) -> HirType:
+    if not rt_heap_ref_wellformed(ty):
+        return ty
+    if val tp = ctx.env.current_type_params():
+        return interp_subst_hir_type(ty, tp)
+    ty
+
+fn interp_type_is_concrete_for_tp(ty: HirType) -> bool:
+    if not rt_heap_ref_wellformed(ty):
+        return false
+    match ty.kind:
+        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _): false
+        case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner) | HirTypeKind.Optional(inner) | HirTypeKind.Ref(inner, _) | HirTypeKind.Ptr(inner, _):
+            interp_type_is_concrete_for_tp(inner)
+        case HirTypeKind.Dict(k, v) | HirTypeKind.Result(k, v):
+            interp_type_is_concrete_for_tp(k) and interp_type_is_concrete_for_tp(v)
+        case HirTypeKind.Tuple(elems):
+            for el in elems:
+                if not interp_type_is_concrete_for_tp(el):
+                    return false
+            true
+        case HirTypeKind.Named(_, targs):
+            for ta in targs:
+                if not interp_type_is_concrete_for_tp(ta):
+                    return false
+            true
+        case _: true
+
+pub fn interp_unify_type_params(template: HirType, actual: HirType, bindings: Dict<text, HirType>) -> Dict<text, HirType>:
+    var out: Dict<text, HirType> = bindings
+    if not rt_heap_ref_wellformed(template) or not rt_heap_ref_wellformed(actual):
+        return out
+    match template.kind:
+        case HirTypeKind.TypeParam(name, _):
+            if interp_type_is_concrete_for_tp(actual) and not out.has(name):
+                out[name] = actual
+            return out
+        case HirTypeKind.Ref(t_inner, _) | HirTypeKind.Ptr(t_inner, _):
+            match actual.kind:
+                case HirTypeKind.Ref(a_inner, _) | HirTypeKind.Ptr(a_inner, _):
+                    return interp_unify_type_params(t_inner, a_inner, out)
+                case _:
+                    return interp_unify_type_params(t_inner, actual, out)
+        case HirTypeKind.Array(t_elem, _) | HirTypeKind.Slice(t_elem):
+            match actual.kind:
+                case HirTypeKind.Array(a_elem, _) | HirTypeKind.Slice(a_elem):
+                    return interp_unify_type_params(t_elem, a_elem, out)
+                case _: ()
+        case HirTypeKind.Optional(t_inner):
+            match actual.kind:
+                case HirTypeKind.Optional(a_inner):
+                    return interp_unify_type_params(t_inner, a_inner, out)
+                case _:
+                    return interp_unify_type_params(t_inner, actual, out)
+        case HirTypeKind.Result(t_ok, t_err):
+            match actual.kind:
+                case HirTypeKind.Result(a_ok, a_err):
+                    out = interp_unify_type_params(t_ok, a_ok, out)
+                    return interp_unify_type_params(t_err, a_err, out)
+                case _: ()
+        case HirTypeKind.Tuple(t_elems):
+            match actual.kind:
+                case HirTypeKind.Tuple(a_elems):
+                    if t_elems.len() == a_elems.len():
+                        var ti = 0
+                        while ti < t_elems.len():
+                            out = interp_unify_type_params(t_elems[ti], a_elems[ti], out)
+                            ti = ti + 1
+                case _: ()
+        case HirTypeKind.Dict(t_k, t_v):
+            match actual.kind:
+                case HirTypeKind.Dict(a_k, a_v):
+                    out = interp_unify_type_params(t_k, a_k, out)
+                    return interp_unify_type_params(t_v, a_v, out)
+                case _: ()
+        case HirTypeKind.Named(_, t_args):
+            match actual.kind:
+                case HirTypeKind.Named(_, a_args):
+                    if t_args.len() == a_args.len():
+                        var ni = 0
+                        while ni < t_args.len():
+                            out = interp_unify_type_params(t_args[ni], a_args[ni], out)
+                            ni = ni + 1
+                case _: ()
+        case _: ()
+    out
+
+pub fn interp_build_type_bindings_from_args(type_params: [HirTypeParam], type_args: [HirType]) -> Dict<text, HirType>:
+    var out: Dict<text, HirType> = {}
+    var i = 0
+    while i < type_params.len() and i < type_args.len():
+        val tp: HirTypeParam = type_params[i]
+        val ta: HirType = type_args[i]
+        if interp_type_is_concrete_for_tp(ta):
+            out[tp.name] = ta
+        i = i + 1
+    out
+
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter narrow-generic gate
+pub fn interp_bindings_have_narrow(bindings: Dict<text, HirType>) -> bool:
+    for v_ in bindings.values():
+        val ty: HirType = v_
+        if interp_admits_narrow_int_slot(ty) or hir_type_is_u64(ty):
+            return true
+        match ty.kind:
+            case HirTypeKind.Named(_, targs):
+                if targs.len() > 0:
+                    return true
+            case _: ()
+    false
+
 # `Value.Int` has no width, so a result that HIR typed narrow is wrapped here.
 # `code` is `hir_narrow_int_code` of that type; 0 leaves the value alone.
 @allow(primitive_api)
@@ -2099,9 +2246,84 @@ impl InterpreterBackendImpl:
             return self.dispatch_hir_call_by_names(fn_, hir_args, param_offset, args, caller_ctx, callee_ctx)
         self.dispatch_hir_call(fn_, args, callee_ctx)
 
+    fn infer_call_type_params(fn_: HirFunction, call_type_args: [HirType], hir_args: [HirCallArg], param_offset: i64, receiver_ty: HirType?, args: [Value], caller_ctx: EvalContext) -> Dict<text, HirType>:
+        var bindings: Dict<text, HirType> = {}
+        if call_type_args.len() > 0 and fn_.type_params.len() > 0:
+            var ti = 0
+            while ti < fn_.type_params.len() and ti < call_type_args.len():
+                val tp: HirTypeParam = fn_.type_params[ti]
+                val resolved_ta = interp_subst_env_type(call_type_args[ti], caller_ctx)
+                if interp_type_is_concrete_for_tp(resolved_ta):
+                    bindings[tp.name] = resolved_ta
+                ti = ti + 1
+        if param_offset == 1 and fn_.params.len() > 0:
+            val self_param: HirParam = fn_.params[0]
+            if val rty = receiver_ty:
+                bindings = interp_unify_type_params(self_param.type_, interp_subst_env_type(rty, caller_ctx), bindings)
+            elif args.len() > 0:
+                match args[0]:
+                    case Value.Object(objv):
+                        val ov: ObjectValue = objv
+                        val oargs = caller_ctx.env.lookup_object_type_args(ov.handle)
+                        if oargs.len() > 0:
+                            match self_param.type_.kind:
+                                case HirTypeKind.Named(_, p_targs):
+                                    var oi = 0
+                                    while oi < p_targs.len() and oi < oargs.len():
+                                        bindings = interp_unify_type_params(p_targs[oi], oargs[oi], bindings)
+                                        oi = oi + 1
+                                case _: ()
+                    case _: ()
+        val n_args = hir_args.len()
+        val n_params = fn_.params.len()
+        var claimed: Dict<text, bool> = {}
+        var ci = 0
+        while ci < n_args:
+            val ca: HirCallArg = hir_args[ci]
+            if ca.has_name and ca.name != "":
+                claimed[ca.name] = true
+            ci = ci + 1
+        var pos_p = param_offset
+        var ai = 0
+        while ai < n_args:
+            val harg: HirCallArg = hir_args[ai]
+            var target_p = -1
+            if harg.has_name and harg.name != "":
+                var pk = param_offset
+                while pk < n_params:
+                    val cand: HirParam = fn_.params[pk]
+                    if cand.name == harg.name:
+                        target_p = pk
+                        break
+                    pk = pk + 1
+            else:
+                while pos_p < n_params:
+                    val cand: HirParam = fn_.params[pos_p]
+                    if not claimed.has(cand.name):
+                        break
+                    pos_p = pos_p + 1
+                if pos_p < n_params:
+                    target_p = pos_p
+                pos_p = pos_p + 1
+            if target_p >= 0 and target_p < n_params:
+                val p_decl: HirParam = fn_.params[target_p]
+                if val arg_ty = self.resolve_expr_hir_type(harg.value, caller_ctx):
+                    val resolved_arg_ty = interp_subst_env_type(arg_ty, caller_ctx)
+                    bindings = interp_unify_type_params(p_decl.type_, resolved_arg_ty, bindings)
+            ai = ai + 1
+        bindings
+
     fn dispatch_hir_call_by_names(fn_: HirFunction, hir_args: [HirCallArg], param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
         """dispatch_hir_call for arguments in written order: a call that names
         an argument is bound by name first. One bool scan otherwise."""
+        val call_type_args = caller_ctx.env.take_pending_call_type_args()
+        val call_recv_ty = caller_ctx.env.take_pending_receiver_type()
+        if fn_.type_params.len() > 0 or fn_.is_generic_template:
+            val tp_bindings = self.infer_call_type_params(fn_, call_type_args, hir_args, param_offset, call_recv_ty, args, caller_ctx)
+            if tp_bindings.len() > 0:
+                callee_ctx.env.set_pending_type_params(tp_bindings)
+                if interp_bindings_have_narrow(tp_bindings):
+                    callee_ctx.env.has_generic_narrow_types = true
         for raw_arg in hir_args:
             val arg: HirCallArg = raw_arg
             if arg.has_name and arg.name != "":
@@ -2291,6 +2513,8 @@ impl InterpreterBackendImpl:
     fn call_hir_function(fn_: HirFunction, args: [Value], mut ctx: EvalContext) -> Result<Value, BackendError>:
         # First: params whose caller handed over its owned array (call
         # ownership transfer); taken before advice or defaults can call.
+        val active_tp_opt = ctx.env.take_pending_type_params()
+        val has_active_tp = active_tp_opt.is_some()
         var xfer_idx: [i64] = _interp_empty_i64
         var cs_names: [text] = _interp_empty_text
         var hole_idx: [i64] = _interp_empty_i64
@@ -2367,6 +2591,8 @@ impl InterpreterBackendImpl:
         # advice for interpreted calls. See interpreter_aop_weave.spl.
         val frame_depth = ctx.env.scope_depth()
         val caller_base = ctx.env.enter_frame()
+        if has_active_tp or ctx.env.type_param_stack.len() > 0:
+            ctx.env.push_type_params(frame_depth, active_tp_opt)
         ctx.env.set_running_module(ctx.module.name)
         val prev_spy_fn = ctx.env.spy_active_fn
         ctx.env.spy_active_fn = fn_.name
@@ -2431,6 +2657,7 @@ impl InterpreterBackendImpl:
             # Env is name-keyed (iteration 21, target (a)); HirParam.name is
             # reliable while param.symbol is a corrupt looked-up handle.
             val param_type_wellformed = rt_heap_ref_wellformed(param.type_)
+            val eff_param_type: HirType = if has_active_tp and param_type_wellformed: interp_subst_hir_type(param.type_, active_tp_opt.unwrap()) else: param.type_
             var bound = value
             if param_has_decl and param_type_wellformed and (interp_is_option(bound) or interp_absent(bound)):
                 val opened_param = interp_open_into(bound, param.type_, ctx, fn_.span)
@@ -2489,10 +2716,12 @@ impl InterpreterBackendImpl:
                         bound = stopped.unwrap()
                     if bits == 32:
                         bound = interp_narrow_to_slot(bound, param.type_)
-                case _: ()
+                case _:
+                    if has_active_tp and interp_admits_narrow_int_slot(eff_param_type):
+                        bound = interp_narrow_to_slot(bound, eff_param_type)
             ctx.env.define(param.name, bound)
             if param_has_decl and param_type_wellformed:
-                ctx.env.set_declared_type(param.name, Some(param.type_))
+                ctx.env.set_declared_type(param.name, Some(eff_param_type))
             # Same answer as interp_copyout_param_eligible, read inline (no
             # HirParam entry copy), and only when a transfer or a shared group
             # names this position.
@@ -2844,7 +3073,8 @@ impl InterpreterBackendImpl:
             decrement_recursion_depth()
             return Err(tail_chk.unwrap_err())
         val has_return_type = rt_heap_ref_wellformed(fn_.return_type)
-        val active_ret_ty: HirType? = if has_return_type and (interp_admits_narrow_int_slot(fn_.return_type) or interp_takes_one_level_v1(fn_.return_type)): Some(fn_.return_type) else: None
+        val eff_ret_type: HirType = if has_active_tp and has_return_type: interp_subst_hir_type(fn_.return_type, active_tp_opt.unwrap()) else: fn_.return_type
+        val active_ret_ty: HirType? = if has_return_type and (interp_admits_narrow_int_slot(eff_ret_type) or interp_takes_one_level_v1(eff_ret_type)): Some(eff_ret_type) else: None
         val pushed_ret_ty = active_ret_ty.is_some() or ctx.env.return_type_stack.len() > 0
         if pushed_ret_ty:
             ctx.env.push_return_type(active_ret_ty)
@@ -2882,7 +3112,7 @@ impl InterpreterBackendImpl:
 
         if active_ret_ty.is_some():
             val tail_expr = interp_block_tail_expr(fn_.body)
-            result = if tail_expr.is_some(): interp_narrow_init(tail_expr.unwrap(), result, fn_.return_type) else: interp_narrow_to_slot(result, fn_.return_type)
+            result = if tail_expr.is_some(): interp_narrow_init(tail_expr.unwrap(), result, eff_ret_type) else: interp_narrow_to_slot(result, eff_ret_type)
 
         if has_return_type:
             match fn_.return_type.kind:
@@ -3974,13 +4204,17 @@ impl InterpreterBackendImpl:
                     case HirTypeKind.Float(bits):
                         if bits == 32:
                             return interp_round_f32_result(Ok(checked))
-                    case _: ()
+                    case _:
+                        val dcode = hir_narrow_int_code(declared)
+                        if dcode != 0:
+                            return interp_wrap_narrow_result(Ok(checked), dcode)
                 return Ok(checked)
             return Ok(combined_v)
-        val checked_target = interp_check_scalar_place_v1(combined_v, target.type_, "assignment target", span)?
-        match target.type_.kind:
+        val eff_target_ty = if ctx.env.has_active_type_params(): interp_subst_env_type(target.type_, ctx) else: target.type_
+        val checked_target = interp_check_scalar_place_v1(combined_v, eff_target_ty, "assignment target", span)?
+        match eff_target_ty.kind:
             case HirTypeKind.Float(bits): (if bits == 32: interp_round_f32_result(Ok(checked_target)) else: Ok(checked_target))
-            case _: interp_wrap_narrow_result(Ok(checked_target), hir_narrow_int_code(target.type_))
+            case _: interp_wrap_narrow_result(Ok(checked_target), hir_narrow_int_code(eff_target_ty))
 
     fn eval_fn_body(fn_: HirFunction, has_return_type: bool, ctx: EvalContext) -> Result<Value, BackendError>:
         """The value of the body or of its `return`. An option opens for a declared

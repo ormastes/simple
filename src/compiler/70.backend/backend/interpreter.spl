@@ -8,7 +8,7 @@
 use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order, initializer_is_statement, module_initializers_by_need}
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirModule, HirSymbol, HirType, HirTypeKind, SymbolId}
-use compiler.hir.hir_definitions.{hir_contextual_integer_literal_value, hir_contextual_integer_fits}
+use compiler.hir.hir_definitions.{hir_contextual_integer_literal_value, hir_contextual_integer_fits, hir_narrow_int_code, hir_type_is_u64}
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state, hir_local_fn_calls_itself}
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
@@ -768,19 +768,21 @@ impl InterpreterBackendImpl:
         match stmt.kind:
             case HirStmtKind.Let(symbol, let_type, init):
                 val has_declared_slot = interp_local_annotation_state(ctx.module, symbol) != 0
-                val narrow_slot = has_declared_slot and self.check_narrow_slot(init, let_type, ctx)?
+                val eff_let_type: HirType = if has_declared_slot and rt_heap_ref_wellformed(let_type) and ctx.env.has_active_type_params(): interp_subst_env_type(let_type, ctx) else: let_type
+                val narrow_slot = has_declared_slot and self.check_narrow_slot(init, eff_let_type, ctx)?
                 if ctx.env.lent_array != "":
                     ctx.env.take_lent_array()
-                var value = self.eval_let_init(symbol.id, let_type, init, has_declared_slot, ctx)?
-                val has_slot_type = has_declared_slot and rt_heap_ref_wellformed(let_type)
+                var value = self.eval_let_init(symbol.id, eff_let_type, init, has_declared_slot, ctx)?
+                val has_slot_type = has_declared_slot and rt_heap_ref_wellformed(eff_let_type)
                 if has_slot_type:
                     if not interp_is_uninit_marker_init(init):
-                        value = interp_open_into(value, let_type, ctx, init.span)?
-                        value = interp_check_scalar_place_v1(value, let_type, "binding '{resolve_sym_name(symbol, ctx)}'", init.span)?
+                        value = interp_open_into(value, eff_let_type, ctx, init.span)?
+                        value = interp_check_scalar_place_v1(value, eff_let_type, "binding '{resolve_sym_name(symbol, ctx)}'", init.span)?
                     if interp_builds_wide_elements(init):
-                        value = self.built_list_for_slot(init, value, let_type, ctx)?
+                        value = self.built_list_for_slot(init, value, eff_let_type, ctx)?
+                    value = self.narrow_annotated_generic_struct_v1(value, eff_let_type, ctx)
                 if narrow_slot:
-                    value = interp_narrow_init(init, value, let_type)
+                    value = interp_narrow_init(init, value, eff_let_type)
                 # Env is name-keyed (iteration 21, target (a)). The Let's `symbol`
                 # is define-fresh (readable `.id`); resolve to its name.
                 val let_name = resolve_sym_name(symbol, ctx)
@@ -810,7 +812,9 @@ impl InterpreterBackendImpl:
                         ctx.env.reown_pushed_array(let_lent)
                     else:
                         ctx.env.forget_owned_array(let_lent)
-                val tracked_type: HirType? = if has_slot_type: Some(let_type) else: interp_inferred_scalar_slot_type_v1(init, value)
+                var tracked_type: HirType? = if has_slot_type: Some(eff_let_type) else: interp_inferred_scalar_slot_type_v1(init, value)
+                if not has_slot_type and tracked_type.is_none():
+                    tracked_type = self.infer_generic_slot_type_v1(init, value, ctx)
                 # A script main's replay of a top-level binding writes the module
                 # global (env.spl script_main_base). One int compare otherwise.
                 # The replay sits directly in main's body scope (frame_base + 1
@@ -978,6 +982,83 @@ impl InterpreterBackendImpl:
             Value.Nil
 
         Ok(result)
+
+    fn infer_generic_slot_type_v1(init: HirExpr, value: Value, ctx: EvalContext) -> HirType?:
+        """Track the concrete HIR type of an untyped binding when it holds a
+        generic struct/class instance (or list of them) or a narrow generic result."""
+        val is_generic_holder = match value:
+            case Value.Struct(_, _) | Value.Object(_): true
+            case Value.Array(_): ctx.env.has_generic_narrow_types or ctx.env.has_active_type_params()
+            case Value.Int(_) | Value.Float(_): ctx.env.has_generic_narrow_types or ctx.env.has_active_type_params()
+            case _: false
+        if not is_generic_holder:
+            return None
+        if val resolved = self.resolve_expr_hir_type(init, ctx):
+            val eff = interp_subst_env_type(resolved, ctx)
+            match eff.kind:
+                case HirTypeKind.Named(_, targs):
+                    if targs.len() > 0:
+                        return Some(eff)
+                case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                    match elem.kind:
+                        case HirTypeKind.Named(_, targs):
+                            if targs.len() > 0:
+                                return Some(eff)
+                        case _: ()
+                case HirTypeKind.Int(bits, signed):
+                    if bits < 64 or not signed:
+                        return Some(eff)
+                case HirTypeKind.Float(bits):
+                    if bits == 32:
+                        return Some(eff)
+                case _: ()
+        None
+
+    fn narrow_annotated_generic_struct_v1(value: Value, slot: HirType, ctx: EvalContext) -> Value:
+        """When an explicitly annotated binding like `val c: Box<u8> = Box(v: n)`
+        receives a generic struct/class, narrow its fields against `slot`'s type
+        arguments and record object type arguments for classes."""
+        match slot.kind:
+            case HirTypeKind.Named(sym, targs):
+                if targs.len() == 0:
+                    return value
+                val owner_name = interp_symbol_type_identity(resolve_sym_name(sym, ctx), sym, ctx)
+                val decl_tps = self.resolve_decl_type_params_for_type(owner_name, ctx)
+                if decl_tps.len() == 0:
+                    return value
+                val tp_map = interp_build_type_bindings_from_args(decl_tps, targs)
+                if tp_map.len() == 0:
+                    return value
+                if interp_bindings_have_narrow(tp_map):
+                    ctx.env.has_generic_narrow_types = true
+                val decl_fields = self.resolve_decl_fields_for_type(owner_name, ctx)
+                match value:
+                    case Value.Object(objv):
+                        val ov: ObjectValue = objv
+                        ctx.env.record_object_type_args(ov.handle, targs)
+                        for df_ in decl_fields:
+                            val df: HirField = df_
+                            val eff_f = interp_subst_hir_type(df.type_, tp_map)
+                            if interp_admits_narrow_int_slot(eff_f):
+                                if val cur_v = ctx.env.store.get_field(ov.handle, df.name):
+                                    ctx.env.store.set_field(ov.handle, df.name, interp_narrow_to_slot(cur_v, eff_f))
+                        return value
+                    case Value.Struct(stype, sfields):
+                        val sf: Dict<text, Value> = sfields
+                        var out: Dict<text, Value> = {}
+                        var changed = false
+                        for k in sf.keys():
+                            val key: text = k
+                            out[key] = sf[key]
+                        for df_ in decl_fields:
+                            val df: HirField = df_
+                            val eff_f = interp_subst_hir_type(df.type_, tp_map)
+                            if interp_admits_narrow_int_slot(eff_f) and out.has(df.name):
+                                out[df.name] = interp_narrow_to_slot(out[df.name], eff_f)
+                                changed = true
+                        return if changed: Value.Struct(stype, out) else: value
+                    case _: return value
+            case _: return value
 
     fn validate_contextual_integer_tail(block: HirBlock, declared: HirType, ctx: EvalContext) -> Result<(), BackendError>:
         if not rt_heap_ref_wellformed(block) or not interp_admits_narrow_int_slot(declared):

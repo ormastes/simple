@@ -1,0 +1,285 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/env.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter: generic call results, generic struct field stores, and narrow array ops
+
+Prevention spec for:
+- `selfhosted_interp_generic_narrow_result_keeps_wide_2026-12-24`
+- `selfhosted_interp_generic_struct_field_store_keeps_wide_2026-12-24`
+- `selfhosted_interp_array_set_fill_span_keep_wide_value_2026-12-25`
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn gn_run(source: text) -> text:
+    """Interpret `source` with a `fn report() -> text:` entry and return its text or error."""
+    val full = source + "\nfn main() -> text:\n    report()\n"
+    val module = parse_full_frontend(full, "generic_narrow.spl", "generic_narrow", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("generic_narrow.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "HIR interpreter: generic narrow results and generic struct field stores":
+    it "narrows generic function results on the exact generic_narrow_sum fixture":
+        step("Run all 7 cases of test/fixtures/repro/vpclean_r2d/generic_narrow_sum.spl")
+        val prog = r"""fn sum8<T>(a: T, b: T) -> T:
+    a + b
+
+fn idt<T>(a: T) -> T:
+    a
+
+pub fn answer(k: i64) -> i64:
+    if k == 0:
+        val r: u8 = sum8(200u8, 100u8)
+        return r as i64
+    if k == 1: return sum8(200u8, 100u8) as i64
+    if k == 2:
+        val r: i8 = sum8(100i8, 100i8)
+        return r as i64
+    if k == 3:
+        val a: u8 = 200
+        val b: u8 = 100
+        val r = sum8(a, b)
+        return r as i64
+    if k == 4:
+        val r: u16 = sum8(65000u16, 1000u16)
+        return r as i64
+    if k == 5: return idt(200u8) as i64
+    if k == 6:
+        val r: u8 = idt(200u8) + idt(100u8)
+        return r as i64
+    0
+
+fn report() -> text:
+    "{answer(0)} {answer(1)} {answer(2)} {answer(3)} {answer(4)} {answer(5)} {answer(6)}"
+"""
+        expect(gn_run(prog)).to_equal("44 44 -56 44 464 200 44")
+
+    it "narrows generic results in comparisons, casts, chained calls, explicit type args, and all widths":
+        step("Run the NARROW shape of selfhosted_vpclean_shapes_prevention_spec on the interpreter")
+        val narrow_shape = r"""fn add<T>(a: T, b: T) -> T:
+    a + b
+
+fn report() -> text:
+    val a: u16 = 65000
+    val b: u16 = 1000
+    val same = add(200u8, 100u8) == 44u8
+    "{add(a, b) as i64} {add(100i8, 100i8) as i64} {same} {(add(200u8, 100u8) as i64) + 1}"
+"""
+        expect(gn_run(narrow_shape)).to_equal("464 -56 true 45")
+
+        step("Verify u8/i8/u16/i16/u32/i32 wrap while i64 stays wide across chained, explicit, and return forms")
+        val all_widths = r"""fn add<T>(a: T, b: T) -> T:
+    a + b
+
+fn relay<T>(a: T, b: T) -> T:
+    return add(a, b)
+
+fn idt<T>(a: T) -> T:
+    a
+
+fn tri<T>(a: T, b: T) -> T:
+    val x = a + b
+    x + b
+
+fn report() -> text:
+    val r_u8 = relay(200u8, 100u8) as i64
+    val r_i8 = relay(100i8, 100i8) as i64
+    val r_u16 = add(65000u16, 1000u16) as i64
+    val r_i16 = add(20000i16, 20000i16) as i64
+    val r_u32 = add(4294967290u32, 10u32) as i64
+    val r_i32 = add(2147483647i32, 1i32) as i64
+    val r_i64 = add(3000000000, 2000000000)
+    val r_exp = add<u8>(200, 100) as i64
+    val r_idt = (idt(200u8) + idt(100u8)) as i64
+    val r_tri = tri(200u8, 100u8) as i64
+    "{r_u8} {r_i8} {r_u16} {r_i16} {r_u32} {r_i32} {r_i64} {r_exp} {r_idt} {r_tri}"
+"""
+        expect(gn_run(all_widths)).to_equal("44 -56 464 -25536 4 -2147483648 5000000000 44 44 144")
+
+    it "narrows stores into a generic struct field across all integer widths and control i64":
+        step("Run Box<T> field stores for u8, i8, u16, i16, u32, i32, and wide i64 control")
+        val prog = r"""struct Box<T>:
+    v: T
+
+fn u8f(a: u8) -> i64:
+    var c = Box(v: a)
+    c.v = c.v + a
+    c.v as i64
+
+fn i8f(a: i8) -> i64:
+    var c = Box(v: a)
+    c.v = c.v + a
+    c.v as i64
+
+fn u16f(a: u16, b: u16) -> i64:
+    var c = Box(v: a)
+    c.v = c.v + b
+    c.v as i64
+
+fn i16f(a: i16) -> i64:
+    var c = Box(v: a)
+    c.v = c.v + a
+    c.v as i64
+
+fn u32f(a: u32, b: u32) -> i64:
+    var c = Box(v: a)
+    c.v = c.v + b
+    c.v as i64
+
+fn i32f(a: i32, b: i32) -> i64:
+    var c = Box(v: a)
+    c.v = c.v + b
+    c.v as i64
+
+fn i64f(a: i64) -> i64:
+    var c = Box(v: a)
+    c.v = c.v + a
+    c.v
+
+fn report() -> text:
+    "{u8f(200u8)} {i8f(100i8)} {u16f(65000u16, 1000u16)} {i16f(20000i16)} {u32f(4294967290u32, 10u32)} {i32f(2147483647i32, 1i32)} {i64f(3000000000)}"
+"""
+        expect(gn_run(prog)).to_equal("144 -56 464 -25536 4 -2147483648 6000000000")
+
+    it "narrows generic struct/class field stores through compound assign, classes, nesting, arrays, and methods":
+        step("Verify direct wide store, +=, class CBox<T>, nested Outer<T>, array element, explicit Box<u8>, and method")
+        val prog = r"""fn id(x: i64) -> i64:
+    x
+
+struct Box<T>:
+    v: T
+
+impl Box<T>:
+    me add(x: T):
+        self.v = self.v + x
+
+    fn plus(x: T) -> T:
+        self.v + x
+
+struct Outer<T>:
+    inner: Box<T>
+
+class CBox<T>:
+    v: T
+
+fn report() -> text:
+    val a: u8 = 200
+    var c1 = Box(v: a)
+    c1.v = id(300)
+    var c2 = Box(v: a)
+    c2.v += a
+    val cb = CBox(v: a)
+    cb.v = cb.v + a
+    var o = Outer(inner: Box(v: a))
+    o.inner.v = o.inner.v + a
+    var arr = [Box(v: a)]
+    arr[0].v = arr[0].v + a
+    val c_exp = Box<u8>(v: id(300))
+    val c_ann: Box<u8> = Box(v: id(300))
+    var cm = Box(v: a)
+    cm.add(a)
+    val cm_p = cm.plus(200u8) as i64
+    "{c1.v as i64} {c2.v as i64} {cb.v as i64} {o.inner.v as i64} {arr[0].v as i64} {c_exp.v as i64} {c_ann.v as i64} {cm.v as i64} {cm_p}"
+"""
+        expect(gn_run(prog)).to_equal("44 144 144 144 144 44 44 144 88")
+
+    it "narrows nested [[u8]] push and validates generic enum payload literals":
+        step("Verify xs.push([n]) on [[u8]] narrows the inner element")
+        val nested_push = r"""fn id(x: i64) -> i64:
+    x
+
+fn report() -> text:
+    val n = id(300)
+    var xs: [[u8]] = []
+    xs.push([n])
+    "{xs[0][0] as i64}"
+"""
+        expect(gn_run(nested_push)).to_equal("44")
+
+        step("Verify G.V(\"a\", 256) and G.V(200u8, 256) refuse out-of-range literals while G.V(\"a\", n) narrows")
+        val enum_ok = r"""enum G<T>:
+    V(T, u8)
+    W
+
+fn id(x: i64) -> i64:
+    x
+
+fn report() -> text:
+    val n = id(300)
+    val g: G<text> = G.V("a", n)
+    match g:
+        case G.V(_, v): "{v as i64}"
+        case G.W: "0"
+"""
+        expect(gn_run(enum_ok)).to_equal("44")
+
+        val enum_bad = r"""enum G<T>:
+    V(T, u8)
+    W
+
+fn report() -> text:
+    val g: G<text> = G.V("a", 256)
+    match g:
+        case G.V(_, v): "{v as i64}"
+        case G.W: "0"
+"""
+        expect(gn_run(enum_bad)).to_contain("out of range")
+
+        val enum_tp_bad = r"""enum Pair<T>:
+    V(T, T)
+    W
+
+fn report() -> text:
+    val a: u8 = 200
+    val g: Pair<u8> = Pair.V(a, 256)
+    match g:
+        case Pair.V(_, v): "{v as i64}"
+        case Pair.W: "0"
+"""
+        expect(gn_run(enum_tp_bad)).to_contain("out of range")
+
+    it "narrows set, fill_span, write_span, and index store on [u8] matching narrow_array_set fixture":
+        step("Run the exact narrow_array_set.spl fixture shape plus write_span")
+        val prog = r"""fn report() -> text:
+    val n: i64 = 300
+    var a: [u8] = [1, 2]
+    a.set(0, n)
+    val x = a[0] as i64
+    var b: [u8] = [1, 2]
+    b.fill_span(0, 1, n)
+    val y = b[0] as i64
+    var c: [u8] = [1, 2]
+    c[0] = n
+    val z = c[0] as i64
+    var d: [u8] = [1, 2]
+    val src: [i64] = [300, 301]
+    d.write_span(src, 0, 0, 2)
+    val w0 = d[0] as i64
+    val w1 = d[1] as i64
+    "set {x} / fill_span {y} / store {z} / write_span {w0},{w1}"
+"""
+        expect(gn_run(prog)).to_equal("set 44 / fill_span 44 / store 44 / write_span 44,45")
