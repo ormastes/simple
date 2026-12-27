@@ -4210,14 +4210,9 @@ pub(super) fn array_literal_param_moves(
         return moves;
     }
     fn count(e: &HirExpr, i: usize, n: &mut usize) {
-        if matches!(e.kind, HirExprKind::Local(idx) if idx == i) {
-            *n += 1;
-        }
-        let mut children = Vec::new();
-        expr_children(e, &mut children);
-        for c in children {
-            count(c, i, n);
-        }
+        let mut uses = Vec::new();
+        super::array_move::collect_local_uses_expr(e, &mut uses);
+        *n += uses.into_iter().filter(|&idx| idx == i).count();
     }
     for leaf in leaves {
         let HirExprKind::Array(elems) = &leaf.kind else {
