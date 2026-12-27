@@ -1,160 +1,386 @@
-# Terminal WebSocket Handler: sends the content of a tmux pane to the browser and
-# forwards keystrokes to the pane.
-#
-# No server routes it yet. What the wiring needs first:
-# dashboard_terminal_and_tasks_pages_have_no_server_routes_2026-12-26.
+#![allow(REQC004)]
+# Terminal WebSocket Handler: sends the content of a tmux pane to the browser
+# and forwards keystrokes to the pane using checked std.tmux operations and
+# strict JSON parsing.
 
-use std.nogc_async_mut.io.tcp.{TcpStream}
-use std.tmux.{
-    tmux_capture_pane, tmux_send_keys, tmux_send_text, tmux_send_enter,
-    tmux_server_running, tmux_list_sessions, tmux_list_panes
+use std.io.tcp.{TcpStream}
+use std.tmux.mod.{
+    tmux_probe_checked, tmux_list_sessions_checked, tmux_capture_checked,
+    tmux_send_checked, tmux_send_command_checked,
+    TmuxSession, TmuxCaptureResult
 }
-use app.ui.web.ws_handler.{extract_ws_key, compute_ws_accept, send_ws_text, escape_json_string}
-use std.text.{to_int_or}
+use app.ui.web.ws_handler.{extract_ws_key, compute_ws_accept}
+use app.llm_dashboard.http_auth_boundary.{dashboard_header}
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_get}
+use std.common.text_advanced.{escape_json}
+use std.common.text_bytes.{text_to_bytes}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.binary_inspect.{percent_hex_decode_pair}
+use std.convert.{try_parse_int}
 
-# =========================================================================
-# Terminal WebSocket Session
-# =========================================================================
+val MAX_TERMINAL_WS_QUERY_BYTES: i64 = 4096
+val MAX_TERMINAL_WS_FRAME_BYTES: i64 = 16384
 
 struct TerminalTarget:
     session: text
     window_index: i64
     pane_index: i64
 
-fn handle_terminal_ws(stream: TcpStream, headers: text, query: text):
-    val key = extract_ws_key(headers)
-    if key == "":
-        return
-
-    val accept = compute_ws_accept(key)
-
-    # Send upgrade response
-    var response = "HTTP/1.1 101 Switching Protocols\r\n"
-    response = "{response}Upgrade: websocket\r\n"
-    response = "{response}Connection: Upgrade\r\n"
-    response = "{response}Sec-WebSocket-Accept: {accept}\r\n"
-    response = "{response}\r\n"
-    stream.write_all(response)
-
-    # Parse target from query string: ?session=X&window=Y&pane=Z
-    val target = parse_terminal_query(query)
-
-    if not tmux_server_running():
-        val err_msg = "{\"type\": \"error\", \"message\": \"tmux server not running\"}"
-        send_ws_text(stream, err_msg)
-        return
-
-    # Send initial capture
-    val initial = tmux_capture_pane(session: target.session, window_index: target.window_index, pane_index: target.pane_index)
-    val escaped = escape_json_string(initial.content)
-    val init_msg = "{\"type\": \"output\", \"content\": \"{escaped}\", \"rows\": {initial.rows}}"
-    send_ws_text(stream, init_msg)
-
-    # Send session info
-    val info_msg = "{\"type\": \"info\", \"session\": \"{target.session}\", \"window\": {target.window_index}, \"pane\": {target.pane_index}}"
-    send_ws_text(stream, info_msg)
-
-    # Read loop: receive keystrokes from browser, send to tmux
-    var last_content = initial.content
-    loop:
-        match stream.read_ws_frame():
-            Ok(frame_data):
-                if frame_data == "":
-                    break
-                val msg_type = _extract_field(json: frame_data, field: "type")
-
-                if msg_type == "key":
-                    val key_val = _extract_field(json: frame_data, field: "key")
-                    if key_val != "":
-                        tmux_send_keys(session: target.session, window_index: target.window_index, pane_index: target.pane_index, keys: key_val)
-
-                elif msg_type == "text":
-                    val text_val = _extract_field(json: frame_data, field: "text")
-                    if text_val != "":
-                        tmux_send_text(session: target.session, window_index: target.window_index, pane_index: target.pane_index, text_input: text_val)
-
-                elif msg_type == "enter":
-                    tmux_send_enter(target.session, target.window_index, target.pane_index)
-
-                elif msg_type == "refresh":
-                    pass_dn
-
-                # After any input, capture and send updated content
-                val updated = tmux_capture_pane(session: target.session, window_index: target.window_index, pane_index: target.pane_index)
-                if updated.content != last_content:
-                    last_content = updated.content
-                    val esc = escape_json_string(updated.content)
-                    val update_msg = "{\"type\": \"output\", \"content\": \"{esc}\", \"rows\": {updated.rows}}"
-                    send_ws_text(stream, update_msg)
-
-            Err(_):
-                break
+struct TerminalWsMessage:
+    msg_type: text
+    key: text
+    text_input: text
+    command: text
 
 # =========================================================================
-# Query Parsing
+# Strict Query & Message Validation
 # =========================================================================
 
-fn parse_terminal_query(query: text) -> TerminalTarget:
+fn _tws_is_upgrade_request(headers: text) -> bool:
+    val upgrade = (dashboard_header(headers, "upgrade") ?? "").lower()
+    if upgrade != "websocket":
+        return false
+    val conn = (dashboard_header(headers, "connection") ?? "").lower()
+    for part in conn.split(","):
+        if part.trim() == "upgrade":
+            return true
+    false
+
+fn _tws_hex_digit(byte: u8) -> bool:
+    (byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 70) or (byte >= 97 and byte <= 102)
+
+fn _tws_query_decode(value: text) -> Result<text, text>:
+    val bytes = text_to_bytes(value)
+    var decoded: [u8] = []
+    var index = 0
+    while index < bytes.len():
+        if bytes[index] == 37:
+            if index + 2 >= bytes.len():
+                return Err("incomplete percent escape")
+            if not _tws_hex_digit(bytes[index + 1]) or not _tws_hex_digit(bytes[index + 2]):
+                return Err("invalid percent escape")
+            decoded.push(percent_hex_decode_pair((bytes[index + 1] as i64).chr(), (bytes[index + 2] as i64).chr()) as u8)
+            index = index + 3
+        else:
+            decoded.push(if bytes[index] == 43: 32 else: bytes[index])
+            index = index + 1
+    validated_utf8_bytes_to_text_linear(decoded)
+
+fn _tws_valid_session_name(value: text) -> bool:
+    val bytes = text_to_bytes(value)
+    if bytes.len() == 0 or bytes.len() > 256 or value.contains(":") or value.contains("."):
+        return false
+    for index in 0..bytes.len():
+        if bytes[index] < 32 or bytes[index] == 127:
+            return false
+        if bytes[index] == 194 and index + 1 < bytes.len():
+            if bytes[index + 1] >= 128 and bytes[index + 1] <= 159:
+                return false
+    true
+
+fn _tws_parse_non_negative_index(raw: text, name: text) -> Result<i64, text>:
+    if raw.len() == 0 or raw.len() > 9:
+        return Err("invalid " + name)
+    val parsed = try_parse_int(raw)
+    if parsed.is_none():
+        return Err("invalid " + name)
+    val number = parsed.unwrap()
+    if number < 0 or number > 100000:
+        return Err("out of range " + name)
+    Ok(number)
+
+fn _tws_parse_query_checked(query: text) -> Result<TerminalTarget, text>:
+    if text_to_bytes(query).len() > MAX_TERMINAL_WS_QUERY_BYTES:
+        return Err("query too large")
+    val q = if query.starts_with("?"): query[1:] else: query
     var session = ""
     var window_index: i64 = 0
     var pane_index: i64 = 0
+    var seen_keys: [text] = []
+    if q != "":
+        for pair in q.split("&"):
+            val at = pair.find("=")
+            if at < 0:
+                return Err("query field requires a value")
+            val key = _tws_query_decode(pair[0:at])?
+            val raw_val = _tws_query_decode(pair[at + 1:])?
+            if raw_val.contains("\0"):
+                return Err("NUL is not allowed in query")
+            if seen_keys.contains(key):
+                return Err("duplicate query field")
+            seen_keys.push(key)
+            if key == "session":
+                if raw_val != "" and not _tws_valid_session_name(raw_val):
+                    return Err("invalid session name")
+                session = raw_val
+            elif key == "window":
+                window_index = _tws_parse_non_negative_index(raw_val, "window")?
+            elif key == "pane":
+                pane_index = _tws_parse_non_negative_index(raw_val, "pane")?
+            else:
+                return Err("unknown query field")
+    Ok(TerminalTarget(session: session, window_index: window_index, pane_index: pane_index))
 
-    # Strip leading ?
-    val q = if query.starts_with("?"): query[1:] else: query
+fn _tws_parse_flat_json_object(body: text) -> Result<JsonValue, text>:
+    if text_to_bytes(body).len() > MAX_TERMINAL_WS_FRAME_BYTES:
+        return Err("message too large")
+    if body.trim() == "":
+        return Err("empty message")
+    var depth = 0
+    var quoted = false
+    var escaped = false
+    for byte in text_to_bytes(body):
+        if quoted:
+            if escaped: escaped = false
+            elif byte == 92: escaped = true
+            elif byte == 34: quoted = false
+        elif byte == 34: quoted = true
+        elif byte == 91 or byte == 93: return Err("nested JSON is not supported")
+        elif byte == 123:
+            depth = depth + 1
+            if depth > 1: return Err("nested JSON is not supported")
+        elif byte == 125: depth = depth - 1
+    json_parse_value_strict(body)
 
-    val pairs = q.split("&")
-    for pair in pairs:
-        val kv = pair.split("=")
-        if kv.len() >= 2:
-            match kv[0]:
-                "session" => session = kv[1]
-                "window" => window_index = to_int_or(kv[1], 0)
-                "pane" => pane_index = to_int_or(kv[1], 0)
-                _ => pass_dn
+fn _tws_json_string_field(obj: JsonValue, name: text) -> Result<text, text>:
+    match json_value_get(obj, name):
+        case None: Ok("")
+        case Some(value):
+            match value:
+                case JsonValue.Str(content):
+                    if content.contains("\0"):
+                        return Err("NUL is not allowed in " + name)
+                    if validated_utf8_bytes_to_text_linear(text_to_bytes(content)).is_err():
+                        return Err("invalid UTF8 in " + name)
+                    Ok(content)
+                case _: Err(name + " must be a string")
 
-    # Default to first available session
-    if session == "":
-        val sessions = tmux_list_sessions()
-        if sessions.len() > 0:
-            session = sessions[0].name
+fn _tws_parse_ws_message(frame_data: text) -> Result<TerminalWsMessage, text>:
+    val value = _tws_parse_flat_json_object(frame_data)?
+    match value:
+        case JsonValue.Object(keys, _):
+            if keys.len() > 4:
+                return Err("too many message fields")
+            for key in keys:
+                if not ["type", "key", "text", "command"].contains(key):
+                    return Err("unknown message field")
+        case _:
+            return Err("JSON object required")
+    val msg_type = _tws_json_string_field(value, "type")?
+    val key_val = _tws_json_string_field(value, "key")?
+    val text_val = _tws_json_string_field(value, "text")?
+    val command_val = _tws_json_string_field(value, "command")?
+    if msg_type == "key":
+        if key_val == "" or text_val != "" or command_val != "":
+            return Err("key message requires only key")
+    elif msg_type == "text":
+        if text_val == "" or key_val != "" or command_val != "":
+            return Err("text message requires only text")
+    elif msg_type == "command":
+        if command_val == "" or key_val != "" or text_val != "":
+            return Err("command message requires only command")
+    elif msg_type == "enter" or msg_type == "refresh":
+        if key_val != "" or text_val != "" or command_val != "":
+            return Err(msg_type + " message accepts no payload fields")
+    else:
+        return Err("unsupported terminal message type")
+    Ok(TerminalWsMessage(msg_type: msg_type, key: key_val, text_input: text_val, command: command_val))
 
-    TerminalTarget(
-        session: session,
-        window_index: window_index,
-        pane_index: pane_index
-    )
+pub fn validate_terminal_ws_request(headers: text, query: text) -> Result<text, text>:
+    if not _tws_is_upgrade_request(headers):
+        return Err("WebSocket upgrade headers required")
+    val key = extract_ws_key(headers)
+    if key == "" or key.len() > 128:
+        return Err("Sec-WebSocket-Key header required")
+    val _ = _tws_parse_query_checked(query)?
+    Ok(key)
+
+pub fn terminal_ws_handshake_response(ws_key: text) -> text:
+    val accept = compute_ws_accept(ws_key)
+    var response = "HTTP/1.1 101 Switching Protocols\r\n"
+    response = response + "Upgrade: websocket\r\n"
+    response = response + "Connection: Upgrade\r\n"
+    response = response + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
+    response
+
+pub fn terminal_ws_parse_message_summary(frame_data: text) -> Result<text, text>:
+    val parsed = _tws_parse_ws_message(frame_data)?
+    Ok(parsed.msg_type + ":" + parsed.key + parsed.text_input + parsed.command)
 
 # =========================================================================
-# JSON Field Extraction
+# RFC 6455 Framing on TcpStream
 # =========================================================================
 
-fn _extract_field(json: text, field: text) -> text:
-    val search = "\"{field}\""
-    val idx = json.find(search)
-    if idx < 0:
-        return ""
+fn _tws_send_frame(stream: TcpStream, opcode: u8, payload: [u8]) -> bool:
+    val n = payload.len()
+    var frame: [u8] = [(0x80u8 | (opcode & 0x0Fu8)) as u8]
+    if n < 126:
+        frame.push(n.to_u8())
+    elif n < 65536:
+        frame.push(126u8)
+        frame.push(((n / 256) & 0xFF).to_u8())
+        frame.push((n & 0xFF).to_u8())
+    else:
+        return false
+    for b in payload:
+        frame.push(b)
+    stream.write_all(frame).is_ok()
 
-    var pos = idx + search.byte_len()
-    while pos < json.len() and json[pos] != ":":
-        pos = pos + 1
-    pos = pos + 1
+fn _tws_send_text_frame(stream: TcpStream, message: text) -> bool:
+    _tws_send_frame(stream, 0x01u8, text_to_bytes(message))
 
-    while pos < json.len() and (json[pos] == " " or json[pos] == "\t"):
-        pos = pos + 1
+fn _tws_send_error(stream: TcpStream, message: text):
+    val _ = _tws_send_text_frame(stream, "{\"type\":\"error\",\"message\":\"" + escape_json(message) + "\"}")
 
-    if pos >= json.len() or json[pos] != "\"":
-        return ""
-    pos = pos + 1
+fn _tws_read_exact(stream: TcpStream, count: i64) -> Result<[u8], text>:
+    var buf: [u8] = []
+    while buf.len() < count:
+        match stream.read(count - buf.len()):
+            case Ok(chunk):
+                if chunk.len() == 0:
+                    return Err("EOF")
+                for b in chunk:
+                    buf.push(b)
+            case Err(_):
+                return Err("read failed")
+    Ok(buf)
 
-    var value = ""
-    while pos < json.len() and json[pos] != "\"":
-        val ch = json[pos]
-        if ch == "\\":
-            pos = pos + 1
-            if pos < json.len():
-                value = "{value}{json[pos]}"
+fn _tws_read_client_text(stream: TcpStream) -> text?:
+    loop:
+        val hdr = match _tws_read_exact(stream, 2):
+            case Ok(b): b
+            case Err(_): return None
+        val opcode = (hdr[0] & 0x0Fu8) as i64
+        val masked = (hdr[1] & 0x80u8) != 0u8
+        if not masked:
+            val _ = _tws_send_frame(stream, 0x08u8, [])
+            return None
+        var payload_len: i64 = (hdr[1] & 0x7Fu8) as i64
+        if payload_len == 126:
+            val ext = match _tws_read_exact(stream, 2):
+                case Ok(b): b
+                case Err(_): return None
+            payload_len = (ext[0] as i64) * 256 + (ext[1] as i64)
+        elif payload_len == 127:
+            val _ = _tws_send_frame(stream, 0x08u8, [])
+            return None
+        if payload_len > MAX_TERMINAL_WS_FRAME_BYTES:
+            val _ = _tws_send_frame(stream, 0x08u8, [])
+            return None
+        val mask_key = match _tws_read_exact(stream, 4):
+            case Ok(b): b
+            case Err(_): return None
+        val raw = if payload_len > 0:
+            match _tws_read_exact(stream, payload_len):
+                case Ok(b): b
+                case Err(_): return None
         else:
-            value = "{value}{ch}"
-        pos = pos + 1
+            []
+        var decoded: [u8] = []
+        var i: i64 = 0
+        while i < raw.len():
+            decoded.push((raw[i] ^ mask_key[i % 4]) as u8)
+            i = i + 1
+        if opcode == 0x08:
+            val _ = _tws_send_frame(stream, 0x08u8, [])
+            return None
+        if opcode == 0x09:
+            val _ = _tws_send_frame(stream, 0x0Au8, decoded)
+            continue
+        if opcode == 0x0A:
+            continue
+        if opcode == 0x01:
+            match validated_utf8_bytes_to_text_linear(decoded):
+                case Ok(s): return Some(s)
+                case Err(_):
+                    val _ = _tws_send_frame(stream, 0x08u8, [])
+                    return None
+        val _ = _tws_send_frame(stream, 0x08u8, [])
+        return None
 
-    return value
+# =========================================================================
+# Terminal WebSocket Session
+# =========================================================================
+
+fn _tws_resolve_live_target(parsed: TerminalTarget) -> Result<TerminalTarget, text>:
+    if parsed.session != "":
+        return Ok(parsed)
+    val sessions: [TmuxSession] = tmux_list_sessions_checked()?
+    if sessions.len() == 0:
+        return Err("no tmux sessions available")
+    Ok(TerminalTarget(
+        session: sessions[0].name,
+        window_index: parsed.window_index,
+        pane_index: parsed.pane_index
+    ))
+
+fn _tws_dispatch_message(target: TerminalTarget, msg: TerminalWsMessage) -> Result<text, text>:
+    if msg.msg_type == "key":
+        return tmux_send_checked(target.session, target.window_index, target.pane_index, msg.key, false)
+    if msg.msg_type == "text":
+        return tmux_send_checked(target.session, target.window_index, target.pane_index, msg.text_input, true)
+    if msg.msg_type == "command":
+        return tmux_send_command_checked(target.session, target.window_index, target.pane_index, msg.command)
+    if msg.msg_type == "enter":
+        return tmux_send_checked(target.session, target.window_index, target.pane_index, "Enter", false)
+    Ok("refreshed")
+
+pub fn handle_terminal_ws(stream: TcpStream, headers: text, query: text):
+    val ws_key = match validate_terminal_ws_request(headers, query):
+        case Ok(k): k
+        case Err(_): return
+    val parsed_target = match _tws_parse_query_checked(query):
+        case Ok(t): t
+        case Err(_): return
+
+    if stream.write_text(terminal_ws_handshake_response(ws_key)).is_err():
+        return
+
+    val probe = tmux_probe_checked()
+    if probe.is_err():
+        _tws_send_error(stream, "tmux unavailable: " + probe.unwrap_err())
+        return
+
+    val target = match _tws_resolve_live_target(parsed_target):
+        case Ok(t): t
+        case Err(e):
+            _tws_send_error(stream, e)
+            return
+
+    val initial_res = tmux_capture_checked(target.session, target.window_index, target.pane_index, None)
+    if initial_res.is_err():
+        _tws_send_error(stream, initial_res.unwrap_err())
+        return
+    val initial: TmuxCaptureResult = initial_res.unwrap()
+    val init_msg = "{\"type\":\"output\",\"content\":\"" + escape_json(initial.content) + "\",\"rows\":" + str(initial.rows) + "}"
+    if not _tws_send_text_frame(stream, init_msg):
+        return
+
+    val info_msg = "{\"type\":\"info\",\"session\":\"" + escape_json(target.session) + "\",\"window\":" + str(target.window_index) + ",\"pane\":" + str(target.pane_index) + "}"
+    if not _tws_send_text_frame(stream, info_msg):
+        return
+
+    var last_content = initial.content
+    loop:
+        val frame_opt = _tws_read_client_text(stream)
+        if frame_opt.is_none():
+            break
+        val frame_data = frame_opt.unwrap()
+        val parsed_msg = _tws_parse_ws_message(frame_data)
+        if parsed_msg.is_err():
+            _tws_send_error(stream, parsed_msg.unwrap_err())
+            continue
+        val exec_res = _tws_dispatch_message(target, parsed_msg.unwrap())
+        if exec_res.is_err():
+            _tws_send_error(stream, exec_res.unwrap_err())
+            continue
+        val updated_res = tmux_capture_checked(target.session, target.window_index, target.pane_index, None)
+        if updated_res.is_err():
+            _tws_send_error(stream, updated_res.unwrap_err())
+            continue
+        val updated: TmuxCaptureResult = updated_res.unwrap()
+        if updated.content != last_content:
+            last_content = updated.content
+            val update_msg = "{\"type\":\"output\",\"content\":\"" + escape_json(updated.content) + "\",\"rows\":" + str(updated.rows) + "}"
+            if not _tws_send_text_frame(stream, update_msg):
+                break

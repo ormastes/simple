@@ -1,6 +1,8 @@
 #![allow(REQC004)]
 use app.web_dashboard.dashboard_html.{generate_full_dashboard_html_with_diagnostics_and_tooling}
 use app.web_dashboard.tmux_api.{handle_tmux_api}
+use app.web_dashboard.tasks_api.{handle_tasks_api_http}
+use app.web_dashboard.terminal_ws.{handle_terminal_ws, validate_terminal_ws_request, terminal_ws_handshake_response}
 use app.llm_dashboard.http_auth_boundary.{dashboard_header, dashboard_local_origin}
 use std.common.text_bytes.{text_to_bytes}
 use std.convert.{try_parse_int}
@@ -45,6 +47,7 @@ fn _dash_auth_enabled() -> bool:
 
 fn _status_text(status: i64) -> text:
     match status:
+        case 101: "Switching Protocols"
         case 200:
             "OK"
         case 201: "Created"
@@ -53,6 +56,7 @@ fn _status_text(status: i64) -> text:
         case 404: "Not Found"
         case 405: "Method Not Allowed"
         case 413: "Payload Too Large"
+        case 429: "Too Many Requests"
         case 431: "Request Header Fields Too Large"
         case 502: "Bad Gateway"
         case 503: "Service Unavailable"
@@ -195,6 +199,15 @@ pub struct DashboardServer:
                             val _ = stream.close()
                             return
 
+                if _clean_path(path) == "/ws/terminal":
+                    val ws_precheck = self.dash_route_request(method, path, body, headers)
+                    if ws_precheck.starts_with("HTTP/1.1 101 "):
+                        handle_terminal_ws(stream, headers, _path_query(path))
+                    else:
+                        val _ = stream.write_text(ws_precheck)
+                    val _ = stream.close()
+                    return
+
                 val response = self.dash_route_request(method, path, body, headers)
                 val _ = stream.write_text(response)
                 val _ = stream.close()
@@ -220,7 +233,18 @@ pub struct DashboardServer:
                 val active: DashboardAuthSession = session!
                 auth_delete_session(active.session_id)
             return http_redirect_with_headers("/login", [auth_clear_cookie_header()])
-        if clean_path.starts_with("/api/tmux"):
+        if clean_path == "/ws/terminal":
+            if not dashboard_local_origin(headers, self.port, true):
+                return http_error(403, "Same-origin operator request required")
+            if session.is_none():
+                return http_error(403, "Authenticated operator session required")
+            if method != "GET":
+                return http_error(405, "Method not supported")
+            val ws_check = validate_terminal_ws_request(headers, _path_query(path))
+            if ws_check.is_err():
+                return http_error(400, ws_check.unwrap_err())
+            return terminal_ws_handshake_response(ws_check.unwrap())
+        if clean_path.starts_with("/api/tmux") or _is_tasks_api_path(clean_path):
             if not dashboard_local_origin(headers, self.port, method == "POST" or method == "DELETE"):
                 return http_error(403, "Same-origin operator request required")
             if session.is_some():
@@ -265,9 +289,21 @@ pub struct DashboardServer:
 
     fn route_http(method: text, path: text, body: text, session: text?) -> text:
         val clean_path = _clean_path(path)
+        if clean_path == "/ws/terminal":
+            if auth_session_lookup(session ?? "").is_none():
+                return http_error(403, "Authenticated operator session required")
+            if method != "GET":
+                return http_error(405, "Method not supported")
+            return http_error(400, "WebSocket upgrade headers required")
         if clean_path.starts_with("/api/tmux"):
             if auth_session_lookup(session ?? "").is_none():
                 return http_error(403, "Authenticated operator session required")
+        if _is_tasks_api_path(clean_path):
+            val verified = auth_session_lookup(session ?? "")
+            if verified.is_none():
+                return http_error(403, "Authenticated operator session required")
+            val active: DashboardAuthSession = verified!
+            return handle_tasks_api_http(method, path, body, active.username)
         if not _session_authenticated(session):
             if _is_agents_path(clean_path):
                 return http_redirect("/login")
@@ -368,6 +404,15 @@ fn _clean_path(path: text) -> text:
     if parts.len() == 0:
         return path
     parts[0]
+
+fn _path_query(path: text) -> text:
+    val at = path.find("?")
+    if at < 0:
+        return ""
+    path[at + 1:]
+
+fn _is_tasks_api_path(path: text) -> bool:
+    path == "/api/tasks" or path.starts_with("/api/tasks/")
 
 fn _is_agents_path(path: text) -> bool:
     path == "/agents" or path.starts_with("/agents/")
