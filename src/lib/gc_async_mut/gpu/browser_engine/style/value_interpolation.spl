@@ -13,6 +13,8 @@ use std.common.math.math.{math_sqrt, math_sin, math_cos, MATH_PI}
 use std.common.math.special.{atan2_f64}
 use std.common.animation.timing.{TimingFunction, evaluate_timing}
 use std.gc_async_mut.gpu.browser_engine.dom_color.{parse_color_value_checked}
+use std.gc_async_mut.gpu.browser_engine.style.transform_interpolation.{
+    TransformPart, interpolate_transform_parts, parse_transform_parts, transform_parts_text}
 
 pub val WEB_ANIM_DISCRETE: i32 = 0
 pub val WEB_ANIM_NUMBER: i32 = 1
@@ -42,9 +44,13 @@ pub class WebAnimValue:
     rgba: [f64]
     shadows: [WebAnimShadow]
     fns: [WebAnimTransformFn]
+    parts3d: [TransformPart] = []
 
 fn _wav(kind: i32, raw: text, num: f64, unit: text, rgba: [f64], shadows: [WebAnimShadow], fns: [WebAnimTransformFn]) -> WebAnimValue:
-    WebAnimValue(kind: kind, raw: raw, num: num, unit: unit, rgba: rgba, shadows: shadows, fns: fns)
+    WebAnimValue(kind: kind, raw: raw, num: num, unit: unit, rgba: rgba, shadows: shadows, fns: fns, parts3d: [])
+
+fn _wav_transform_3d(parts: [TransformPart]) -> WebAnimValue:
+    WebAnimValue(kind: WEB_ANIM_TRANSFORM, raw: "", num: 0.0, unit: "", rgba: [], shadows: [], fns: [], parts3d: parts)
 
 pub fn web_anim_discrete(raw: text) -> WebAnimValue:
     _wav(WEB_ANIM_DISCRETE, raw, 0.0, "", [], [], [])
@@ -277,11 +283,20 @@ fn _wav_transform_fn(name: text, args: [text]) -> WebAnimTransformFn:
         return WebAnimTransformFn(kind: "m", args: [nums[0], nums[1], nums[4], nums[5], nums[12], nums[13]])
     none
 
+fn _wav_raw_needs_3d(t: text) -> bool:
+    (t.contains("rotatex(") or t.contains("rotatey(") or t.contains("rotate3d(") or
+     t.contains("perspective(") or t.contains("translate3d(") or t.contains("translatez(") or
+     t.contains("scale3d(") or t.contains("scalez(") or t.contains("matrix3d("))
+
 fn _wav_parse_transform(raw: text) -> WebAnimValue:
     val t = raw.trim().lower()
     var fns: [WebAnimTransformFn] = []
     if t == "" or t == "none":
         return _wav(WEB_ANIM_TRANSFORM, "none", 0.0, "", [], [], fns)
+    if _wav_raw_needs_3d(t):
+        if val Some(parts) = parse_transform_parts(t):
+            return _wav_transform_3d(parts)
+        return web_anim_discrete(raw)
     # `a(..)b(..)` needs no space between functions, so split at each ")".
     var depth = 0
     var start: i64 = 0
@@ -357,8 +372,11 @@ fn _wav_same_numbers(a: [f64], b: [f64]) -> bool:
 pub fn web_anim_value_equal(a: WebAnimValue, b: WebAnimValue) -> bool:
     if a.kind != b.kind or a.raw != b.raw or a.num != b.num or a.unit != b.unit:
         return false
-    if not _wav_same_numbers(a.rgba, b.rgba) or a.shadows.len() != b.shadows.len() or a.fns.len() != b.fns.len():
+    if not _wav_same_numbers(a.rgba, b.rgba) or a.shadows.len() != b.shadows.len() or a.fns.len() != b.fns.len() or a.parts3d.len() != b.parts3d.len():
         return false
+    if a.parts3d.len() > 0:
+        if transform_parts_text(a.parts3d) != transform_parts_text(b.parts3d):
+            return false
     var i = 0
     while i < a.shadows.len():
         if a.shadows[i].inset != b.shadows[i].inset or not _wav_same_numbers(a.shadows[i].lengths, b.shadows[i].lengths) or not _wav_same_numbers(a.shadows[i].rgba, b.shadows[i].rgba):
@@ -390,6 +408,13 @@ pub fn web_anim_interpolable(a: WebAnimValue, b: WebAnimValue) -> bool:
             i = i + 1
         return true
     if a.kind == WEB_ANIM_TRANSFORM:
+        if a.parts3d.len() > 0 or b.parts3d.len() > 0:
+            val pa_opt = if a.parts3d.len() > 0: Some(a.parts3d) else: parse_transform_parts(web_anim_value_text(a))
+            val pb_opt = if b.parts3d.len() > 0: Some(b.parts3d) else: parse_transform_parts(web_anim_value_text(b))
+            if val Some(pa) = pa_opt:
+                if val Some(pb) = pb_opt:
+                    return interpolate_transform_parts(pa, pb, 0.5).is_some()
+            return false
         val split = _wav_transform_match(a.fns, b.fns)
         if split < 0:
             return true
@@ -598,6 +623,14 @@ pub fn web_anim_value_at(a: WebAnimValue, b: WebAnimValue, t: f64) -> WebAnimVal
         if a.shadows.len() == 0 and b.shadows.len() == 0:
             return a
         return _wav(WEB_ANIM_SHADOW, "", 0.0, "", [], _wav_mix_shadows(a.shadows, b.shadows, t), [])
+    if a.parts3d.len() > 0 or b.parts3d.len() > 0:
+        val pa_opt = if a.parts3d.len() > 0: Some(a.parts3d) else: parse_transform_parts(web_anim_value_text(a))
+        val pb_opt = if b.parts3d.len() > 0: Some(b.parts3d) else: parse_transform_parts(web_anim_value_text(b))
+        if val Some(pa) = pa_opt:
+            if val Some(pb) = pb_opt:
+                if val Some(mixed) = interpolate_transform_parts(pa, pb, t):
+                    return _wav_transform_3d(mixed)
+        return if t < 0.5: a else: b
     if a.fns.len() == 0 and b.fns.len() == 0:
         return a
     _wav(WEB_ANIM_TRANSFORM, "", 0.0, "", [], [], _wav_mix_transform(a.fns, b.fns, t))
@@ -690,4 +723,6 @@ pub fn web_anim_value_text(v: WebAnimValue, for_paint: bool = false) -> text:
         return web_anim_rgba_text(v.rgba)
     if v.kind == WEB_ANIM_SHADOW:
         return _wav_shadow_text(v.shadows, for_paint)
+    if v.parts3d.len() > 0:
+        return transform_parts_text(v.parts3d)
     _wav_transform_text(v.fns)

@@ -40,7 +40,7 @@ use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{
     _pack_clear_pc, _pack_rect_pc, _pack_affine_coverage_pc, _pack_circle_pc, _pack_line_pc,
     _pack_triangle_pc, _pack_gradient_pc, _pack_image_composite_pc,
     _pack_glass_material_pc, _pack_blur_rect_pc, _pack_shadow_rect_pc,
-    _pack_css_group_restore_pc,
+    _pack_css_group_restore_pc, _pack_round_clip_pc,
     _pack_gradient_layer_pc,
     vulkan_dispatch_region_kernel_checked,
     _pixels_to_bytes, _bytes_to_pixel_array, _i64, _i32_to_u32, _u32_to_u8,
@@ -535,6 +535,8 @@ class VulkanBackend:
     pending_compute_descriptors: [i64] # parallel to pipelines
     pending_compute_sources: [i64]     # image source buffer per slot; zero for framebuffer-only work
     pending_compute_count: i64         # live entries in the two arrays above
+    pending_image_composite_count: i64 = 0 # all pending 2-binding dispatches (including borrowed) so each gets a distinct VkDescriptorSet
+    active_round_clip_sources: [i64] = [] # pinned scratch buffers held live across round_clip_begin_device..round_clip_end_device
     # Batched image composites retain their source buffers until the frame
     # fence.  Reuse completed per-surface buffers instead of allocating and
     # freeing one Vulkan storage buffer for every web image draw.
@@ -1212,6 +1214,8 @@ impl RenderBackend for VulkanBackend:
         self.pending_compute_descriptors = []
         self.pending_compute_sources = []
         self.pending_compute_count = 0
+        self.pending_image_composite_count = 0
+        self.active_round_clip_sources = []
         self.image_source_pool = []
         self.image_source_pool_capacity = []
         self.image_source_pool_key = []
@@ -4188,6 +4192,164 @@ impl RenderBackend for VulkanBackend:
         if produced == VK_DISPATCH_COMPLETED_INELIGIBLE:
             self.mark_cpu_fallback("css-group-restore-cleanup-ineligible")
         vulkan_stat_note_device_css_group_restore()
+        true
+
+    # reason: device-side rounded overflow clip save pass; blocks is flat [x,y,w,h,...] and cover_words is 0..255 per pixel across all blocks
+    # @allow(primitive_api)
+    me round_clip_begin_device(blocks: [i32], cover_words: [u32]) -> i64:
+        """Save pre-draw corner pixels on the device before a round-clipped draw.
+
+        Returns an opaque device scratch buffer handle (> 0) that must be passed
+        to `round_clip_end_device`, or 0 when the device kernel is unavailable
+        (leaving the framebuffer untouched so the caller may fall back).
+        """
+        if self.completion_unknown or not self.initialized or self.d_framebuffer <= 0:
+            return 0
+        if self.session.pipe_round_clip <= 0:
+            self.session.ensure_round_clip_pipeline()
+        if self.session.pipe_round_clip <= 0 or self.cpu_fallback_used or self.cpu_fallback_host_surface:
+            return 0
+        val count = blocks.len() / 4
+        if count <= 0:
+            return 0
+        var total_px: i64 = 0
+        var b = 0
+        while b < count:
+            val bw = _i64(blocks[b * 4 + 2])
+            val bh = _i64(blocks[b * 4 + 3])
+            if bw <= 0 or bh <= 0:
+                return 0
+            total_px = total_px + bw * bh
+            b = b + 1
+        if total_px <= 0 or total_px != cover_words.len().to_i64() or total_px > 268435455:
+            return 0
+        val total_bytes = total_px * 2 * 4
+        var d_aux = self._acquire_image_source(total_bytes)
+        if d_aux <= 0 and self._image_source_pool_is_fully_pending():
+            val retried = self._flush_pending_compute_at("round-clip-retry")
+            if retried < 0:
+                self.completion_unknown = true
+                return 0
+            if retried > 0:
+                d_aux = self._acquire_image_source(total_bytes)
+        if d_aux <= 0:
+            return 0
+        # Clear any stale keyed image identity on this reused pool slot and pin
+        # it so no inner command between begin and end can reuse or evict it.
+        self._record_image_source_key(d_aux, 0)
+        self._pin_round_clip_source(d_aux)
+        val cover_byte_off = total_px * 4
+        var uploaded = vulkan_sffi_copy_to_buffer_u32(d_aux, cover_words, cover_byte_off)
+        if not uploaded:
+            val cover_bytes = _pixels_to_bytes(cover_words, total_px)
+            uploaded = cover_bytes.len().to_i64() == total_px * 4 and
+                vulkan_sffi_copy_to_buffer(d_aux, cover_bytes, cover_byte_off)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(cover_bytes)
+        if not uploaded:
+            self._unpin_round_clip_source(d_aux)
+            return 0
+        var off: i64 = 0
+        b = 0
+        while b < count:
+            val bx = blocks[b * 4]
+            val by = blocks[b * 4 + 1]
+            val bw = blocks[b * 4 + 2]
+            val bh = blocks[b * 4 + 3]
+            val pc = _pack_round_clip_pc(
+                bx, by, bw, bh, self.w, self.h,
+                off as u32, (total_px + off) as u32, 0u32, 0)
+            val gx = (_i64(bw) + 15) / 16
+            val gy = (_i64(bh) + 15) / 16
+            val produced = if self.frame_batching_enabled:
+                self._enqueue_image_composite_borrowed(
+                    self.session.pipe_round_clip, d_aux, pc, gx, gy, 1)
+            else:
+                vulkan_dispatch_region_kernel_checked(
+                    self.d_framebuffer, self.session.pipe_round_clip, d_aux, pc, gx, gy, 1)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(pc)
+            if produced <= 0:
+                self._unpin_round_clip_source(d_aux)
+                if produced < 0:
+                    self.completion_unknown = true
+                return 0
+            off = off + _i64(bw) * _i64(bh)
+            b = b + 1
+        d_aux
+
+    # reason: unpin a round-clip scratch buffer if the caller aborts before round_clip_end_device
+    # @allow(primitive_api)
+    me round_clip_abort_device(d_aux: i64):
+        if d_aux <= 0:
+            return
+        self._unpin_round_clip_source(d_aux)
+
+    # reason: device-side rounded overflow clip apply pass matching round_clip_begin_device
+    # @allow(primitive_api)
+    me round_clip_end_device(d_aux: i64, blocks: [i32], color: u32) -> bool:
+        """Apply rounded overflow clip coverage on the device after a round-clipped draw."""
+        if d_aux <= 0:
+            return false
+        if (self.completion_unknown or not self.initialized or self.d_framebuffer <= 0 or
+            self.session.pipe_round_clip <= 0 or self.cpu_fallback_used or self.cpu_fallback_host_surface):
+            self._unpin_round_clip_source(d_aux)
+            return false
+        val count = blocks.len() / 4
+        if count <= 0:
+            self._unpin_round_clip_source(d_aux)
+            return false
+        var total_px: i64 = 0
+        var b = 0
+        while b < count:
+            val bw = _i64(blocks[b * 4 + 2])
+            val bh = _i64(blocks[b * 4 + 3])
+            if bw <= 0 or bh <= 0:
+                self._unpin_round_clip_source(d_aux)
+                return false
+            total_px = total_px + bw * bh
+            b = b + 1
+        if total_px <= 0 or total_px > 268435455:
+            self._unpin_round_clip_source(d_aux)
+            return false
+        var off: i64 = 0
+        b = 0
+        while b < count:
+            val bx = blocks[b * 4]
+            val by = blocks[b * 4 + 1]
+            val bw = blocks[b * 4 + 2]
+            val bh = blocks[b * 4 + 3]
+            val is_last = b == count - 1
+            val pc = _pack_round_clip_pc(
+                bx, by, bw, bh, self.w, self.h,
+                off as u32, (total_px + off) as u32, color, 1)
+            val gx = (_i64(bw) + 15) / 16
+            val gy = (_i64(bh) + 15) / 16
+            val produced = if self.frame_batching_enabled:
+                if is_last:
+                    self._enqueue_image_composite(
+                        self.session.pipe_round_clip, d_aux, pc, gx, gy, 1)
+                else:
+                    self._enqueue_image_composite_borrowed(
+                        self.session.pipe_round_clip, d_aux, pc, gx, gy, 1)
+            else:
+                vulkan_dispatch_region_kernel_checked(
+                    self.d_framebuffer, self.session.pipe_round_clip, d_aux, pc, gx, gy, 1)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(pc)
+            if produced <= 0:
+                self._unpin_round_clip_source(d_aux)
+                if produced < 0:
+                    self.completion_unknown = true
+                return false
+            self.hint_damage(_i64(bx), _i64(by), _i64(bw), _i64(bh))
+            self.consume_damage_hint()
+            off = off + _i64(bw) * _i64(bh)
+            b = b + 1
+        self._unpin_round_clip_source(d_aux)
+        self.dirty = true
+        self.host_mirror_frame_fresh = false
+        self.mark_device_content_changed()
         true
 
     me acquire_embed_scratch_fb(w: i32, h: i32) -> i64:

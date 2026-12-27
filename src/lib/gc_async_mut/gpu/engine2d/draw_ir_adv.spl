@@ -2666,7 +2666,7 @@ fn _engine2d_draw_ir_blurred_text_shadow(eng: Engine2D, x: i32, y: i32, command:
 pub val ENGINE2D_ROUND_CLIP_NOT_APPLIED: text = "round-clip not applied"
 
 fn _engine2d_draw_ir_cuts_round_clip(backend: text) -> bool:
-    backend == "cpu" or backend == "cpu_simd" or backend == "software"
+    backend == "cpu" or backend == "cpu_simd" or backend == "software" or backend == "vulkan" or backend == "cuda_vulkan"
 
 # ENGINE2D_ROUND_CLIP_NOT_APPLIED when `backend` draws a command of these
 # batches with square corners, else "". Read from the commands and not noted
@@ -3875,6 +3875,35 @@ class _Engine2dDrawIrLoopState:
         val blocks = engine2d_round_clip_blocks(
             clips, [area.x, area.y, area.x + area.width, area.y + area.height])
         val count = blocks.len() / 4
+        if count == 0:
+            self.execute_valid_command(
+                inner, command_weight, offset_x, offset_y, images, blend_images,
+                metal_device_glass_required, active_clip, lcd_enabled)
+            return
+        if self.round_clip_clips != clips:
+            self.round_clip_clips = clips
+            self.round_clip_tables = engine2d_round_clip_tables(clips)
+        val color = if command.kind == DRAW_IR_COMMAND_RECT: command.color else: 0u32
+        val backend = self.engine.selected_backend_name
+        if backend == "vulkan" or backend == "cuda_vulkan":
+            var cover_words: [u32] = []
+            var cb = 0
+            while cb < count:
+                val cover = engine2d_round_clip_coverage(clips, self.round_clip_tables, blocks, cb)
+                for cv in cover:
+                    cover_words.push(cv as u32)
+                cb = cb + 1
+            var eng_dev = self.engine
+            val handle = eng_dev.round_clip_begin_device(blocks, cover_words)
+            self.engine = eng_dev
+            if handle > 0:
+                self.execute_valid_command(
+                    inner, command_weight, offset_x, offset_y, images, blend_images,
+                    metal_device_glass_required, active_clip, lcd_enabled)
+                var eng_end = self.engine
+                val _applied = eng_end.round_clip_end_device(handle, blocks, color)
+                self.engine = eng_end
+                return
         var before: [[u32]] = []
         var b = 0
         while b < count:
@@ -3884,12 +3913,6 @@ class _Engine2dDrawIrLoopState:
         self.execute_valid_command(
             inner, command_weight, offset_x, offset_y, images, blend_images,
             metal_device_glass_required, active_clip, lcd_enabled)
-        if count == 0:
-            return
-        if self.round_clip_clips != clips:
-            self.round_clip_clips = clips
-            self.round_clip_tables = engine2d_round_clip_tables(clips)
-        val color = if command.kind == DRAW_IR_COMMAND_RECT: command.color else: 0u32
         var eng = self.engine
         b = 0
         while b < count:

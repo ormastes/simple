@@ -1,0 +1,188 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 50%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl 50%
+# @tag: unit, engine2d, vulkan, clip, border-radius
+"""# Vulkan device rounded overflow clip (save/apply compute kernel)
+
+Verifies bug `vulkan_rounded_overflow_clip_not_applied_2026-12-23` on live
+Vulkan hardware:
+1. Rounded `overflow: hidden` content is cut at the curve on Vulkan via the
+   device `round_clip.comp` compute shader (zero CPU pixel fallback,
+   `readback_source == "device_readback"`).
+2. `not_applied` is empty for `"vulkan"` and `"cuda_vulkan"`, while unproven
+   non-Linux device backends (`"metal"`, `"directx"`) honestly report
+   `"round-clip not applied"`.
+3. Vulkan pixels match CPU pixels byte-for-byte on single rounded clips,
+   striped row lists, nested rounded clips, asymmetric border-radius,
+   translucent overlays, and damaged repaints.
+"""
+use std.spec.{describe, it, expect}
+use std.common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU, draw_ir_batch, draw_ir_composition,
+    draw_ir_embedding_config, draw_ir_image_command, draw_ir_rect}
+use std.common.ui.draw_ir_round_clip.{draw_ir_round_clip_with}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_draw_ir}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    ENGINE2D_ROUND_CLIP_NOT_APPLIED,
+    engine2d_draw_ir_adv_composition,
+    engine2d_draw_ir_adv_composition_with_images,
+    engine2d_draw_ir_not_applied,
+    engine2d_draw_ir_render_composition_damaged,
+    engine2d_resolved_draw_ir_image}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+val VRC_W: i32 = 320
+val VRC_H: i32 = 220
+
+fn vrc_html(body: text) -> text:
+    r"<!DOCTYPE html><html><head><style>html,body{margin:0;padding:0;background:#24507a}div{position:absolute;box-sizing:border-box}</style></head><body>" + body + "</body></html>"
+
+fn vrc_window(radius: text, content: text) -> text:
+    "<div style='left:40px;top:30px;width:200px;height:140px;overflow:hidden;border-radius:" + radius + "'>" + content + "</div>"
+
+fn vrc_fill() -> text:
+    "<div style='left:0;top:0;width:200px;height:140px;background:#f4f4f4'></div>"
+
+fn vrc_rows() -> text:
+    var out = ""
+    var i = 0
+    while i < 14:
+        val color = if i % 2 == 0: "#ffffff" else: "#dfe9f7"
+        out = out + "<div style='left:0;top:{i * 10}px;width:200px;height:10px;background:" + color + "'></div>"
+        i = i + 1
+    out
+
+fn vrc_diff_count(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() != (VRC_W * VRC_H) as i64:
+        return -1
+    var n: i64 = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+describe "Vulkan device rounded overflow clip":
+    it "reports round-clip applied on vulkan and still unapplied on metal/directx":
+        val comp = simple_web_layout_render_html_draw_ir(
+            vrc_html(vrc_window("24px", vrc_rows())), VRC_W, VRC_H)
+        expect(engine2d_draw_ir_not_applied(comp.batches, "vulkan")).to_equal("")
+        expect(engine2d_draw_ir_not_applied(comp.batches, "cuda_vulkan")).to_equal("")
+        expect(engine2d_draw_ir_not_applied(comp.batches, "cpu")).to_equal("")
+        expect(engine2d_draw_ir_not_applied(comp.batches, "metal")).to_equal(ENGINE2D_ROUND_CLIP_NOT_APPLIED)
+        expect(engine2d_draw_ir_not_applied(comp.batches, "directx")).to_equal(ENGINE2D_ROUND_CLIP_NOT_APPLIED)
+
+    it "cuts rounded overflow corners on live Vulkan device matching CPU byte-for-byte":
+        val html = vrc_html(vrc_window("24px", vrc_fill()))
+        val comp = simple_web_layout_render_html_draw_ir(html, VRC_W, VRC_H)
+        val cpu_res = engine2d_draw_ir_adv_composition(Engine2D.create_with_backend(VRC_W, VRC_H, "cpu"), comp, false)
+        val vk_eng = Engine2D.create_with_backend(VRC_W, VRC_H, "vulkan")
+        expect(vk_eng.backend_name()).to_equal("vulkan")
+        val vk_res = engine2d_draw_ir_adv_composition(vk_eng, comp, true)
+        expect(vk_res.readback_source).to_equal("device_readback")
+        expect(vk_res.not_applied).to_equal("")
+        # Corner tips stay background blue (not square white), interior stays white.
+        expect(vk_res.pixels[30 * 320 + 40]).to_equal(0xFF24507Au32)
+        expect(vk_res.pixels[169 * 320 + 239]).to_equal(0xFF24507Au32)
+        expect(vk_res.pixels[100 * 320 + 140]).to_equal(0xFFF4F4F4u32)
+        expect(vrc_diff_count(vk_res.pixels, cpu_res.pixels)).to_equal(0)
+
+    it "matches CPU byte-for-byte on striped rows, nested clips, and translucent overlays on Vulkan":
+        val inner = "<div style='left:0;top:0;width:120px;height:90px;overflow:hidden;border-radius:40px'><div style='left:0;top:0;width:120px;height:90px;background:#30a050'></div></div>"
+        val html = vrc_html(vrc_window("24px", vrc_rows() + inner))
+        val comp = simple_web_layout_render_html_draw_ir(html, VRC_W, VRC_H)
+        val cpu_res = engine2d_draw_ir_adv_composition(Engine2D.create_with_backend(VRC_W, VRC_H, "cpu"), comp, false)
+        val vk_res = engine2d_draw_ir_adv_composition(Engine2D.create_with_backend(VRC_W, VRC_H, "vulkan"), comp, true)
+        expect(vk_res.readback_source).to_equal("device_readback")
+        expect(vk_res.not_applied).to_equal("")
+        expect(vrc_diff_count(vk_res.pixels, cpu_res.pixels)).to_equal(0)
+
+        # Translucent overlay clipped by rounded corner (exercises premultiplied mix branch).
+        val bg = draw_ir_rect("bg", 0, 0, VRC_W, VRC_H, 0xFF24507Au32)
+        var child = draw_ir_rect("child", 40, 30, 80, 80, 0xFFC82020u32)
+        child.computed_style = draw_ir_round_clip_with([], "1,40,30,200,140,24,24,24,24")
+        var overlay = draw_ir_rect("overlay", 40, 30, 80, 80, 0x8020C820u32)
+        overlay.computed_style = draw_ir_round_clip_with([], "1,40,30,200,140,24,24,24,24")
+        val emb = draw_ir_embedding_config("surface", "root", 0, 0, VRC_W, VRC_H, 0, 1000, false)
+        val comp2 = draw_ir_composition("vk-rc-blend", "vk-rc", DRAW_IR_BACKEND_CPU, [draw_ir_batch("b0", DRAW_IR_BACKEND_CPU, emb, [bg, child, overlay])])
+        val cpu2 = engine2d_draw_ir_adv_composition(Engine2D.create_with_backend(VRC_W, VRC_H, "cpu"), comp2, false)
+        val vk2 = engine2d_draw_ir_adv_composition(Engine2D.create_with_backend(VRC_W, VRC_H, "vulkan"), comp2, true)
+        expect(vk2.readback_source).to_equal("device_readback")
+        expect(vrc_diff_count(vk2.pixels, cpu2.pixels)).to_equal(0)
+
+    it "repaints damaged corner regions on Vulkan identically to full frame":
+        val empty_comp = simple_web_layout_render_html_draw_ir(vrc_html(""), VRC_W, VRC_H)
+        val page_comp = simple_web_layout_render_html_draw_ir(vrc_html(vrc_window("24px", vrc_rows())), VRC_W, VRC_H)
+        val full_vk = engine2d_draw_ir_adv_composition(Engine2D.create_with_backend(VRC_W, VRC_H, "vulkan"), page_comp, true)
+        val eng = Engine2D.create_with_backend(VRC_W, VRC_H, "vulkan")
+        val _seed = engine2d_draw_ir_adv_composition(eng, empty_comp, true)
+        val damaged = engine2d_draw_ir_render_composition_damaged(eng, page_comp, [40, 30, 60, 60], true)
+        expect(damaged.unsupported_kinds).to_equal("none")
+        expect(damaged.readback.source).to_equal("device_readback")
+        var mismatch = 0
+        var y = 30
+        while y < 90:
+            var x = 40
+            while x < 100:
+                val idx = (y * VRC_W + x).to_i64()
+                if damaged.readback.pixels[idx] != full_vk.pixels[idx]:
+                    mismatch = mismatch + 1
+                x = x + 1
+            y = y + 1
+        expect(mismatch).to_equal(0)
+
+    it "handles 2-binding inner draws (linear-gradient and draw_image) inside round-clip without descriptor aliasing or keyed image cache poisoning":
+        # 1. CSS linear-gradient inside rounded overflow:hidden (exercises 2-binding gradient_layer inside round_clip begin/end).
+        val grad_html = vrc_html(vrc_window(
+            "24px",
+            "<div style='left:0;top:0;width:200px;height:140px;background:linear-gradient(90deg, #ff3040 0%, #2080ff 100%)'></div>"
+        ))
+        val grad_comp = simple_web_layout_render_html_draw_ir(grad_html, VRC_W, VRC_H)
+        val grad_cpu = engine2d_draw_ir_adv_composition(Engine2D.create_with_backend(VRC_W, VRC_H, "cpu"), grad_comp, false)
+        val grad_vk = engine2d_draw_ir_adv_composition(Engine2D.create_with_backend(VRC_W, VRC_H, "vulkan"), grad_comp, true)
+        expect(grad_vk.readback_source).to_equal("device_readback")
+        expect(grad_vk.not_applied).to_equal("")
+        expect(vrc_diff_count(grad_vk.pixels, grad_cpu.pixels)).to_equal(0)
+
+        # 2. Keyed image draw -> round-clipped 2-binding image draw (uses d_aux + image source) -> repeat keyed image draw on same Vulkan engine.
+        val img_w: i32 = 48
+        val img_h: i32 = 48
+        var img_a: [u32] = []
+        var img_b: [u32] = []
+        var py: i32 = 0
+        while py < img_h:
+            var px: i32 = 0
+            while px < img_w:
+                val ca = if ((px / 8) + (py / 8)) % 2 == 0: 0xFFE84030u32 else: 0xFF20A050u32
+                val cb = if ((px / 6) + (py / 6)) % 2 == 0: 0xFF3060F0u32 else: 0xFFF0C020u32
+                img_a.push(ca)
+                img_b.push(cb)
+                px = px + 1
+            py = py + 1
+        val resolved_imgs = [
+            engine2d_resolved_draw_ir_image("mem://keyed-a", img_w, img_h, img_a),
+            engine2d_resolved_draw_ir_image("mem://clipped-b", img_w, img_h, img_b)
+        ]
+        val emb = draw_ir_embedding_config("surface", "root", 0, 0, VRC_W, VRC_H, 0, 1000, false)
+        val bg = draw_ir_rect("bg", 0, 0, VRC_W, VRC_H, 0xFF24507Au32)
+        val keyed_first = draw_ir_image_command("img-a1", 8, 8, img_w, img_h, "mem://keyed-a", [])
+        val clipped_img = draw_ir_image_command(
+            "img-b", 40, 30, img_w, img_h, "mem://clipped-b",
+            draw_ir_round_clip_with([], "1,40,30,200,140,24,24,24,24"))
+        val keyed_second = draw_ir_image_command("img-a2", 256, 8, img_w, img_h, "mem://keyed-a", [])
+        val img_comp = draw_ir_composition(
+            "vk-rc-img", "vk-rc-img", DRAW_IR_BACKEND_CPU,
+            [draw_ir_batch("b0", DRAW_IR_BACKEND_CPU, emb, [bg, keyed_first, clipped_img, keyed_second])]
+        )
+        val img_cpu = engine2d_draw_ir_adv_composition_with_images(
+            Engine2D.create_with_backend(VRC_W, VRC_H, "cpu"), img_comp, false, resolved_imgs)
+        val vk_eng = Engine2D.create_with_backend(VRC_W, VRC_H, "vulkan")
+        val img_vk1 = engine2d_draw_ir_adv_composition_with_images(vk_eng, img_comp, true, resolved_imgs)
+        expect(img_vk1.readback_source).to_equal("device_readback")
+        expect(img_vk1.not_applied).to_equal("")
+        expect(vrc_diff_count(img_vk1.pixels, img_cpu.pixels)).to_equal(0)
+        # Re-render on the same retained engine so keyed pool slots are reused across frames.
+        val img_vk2 = engine2d_draw_ir_adv_composition_with_images(vk_eng, img_comp, true, resolved_imgs)
+        expect(img_vk2.readback_source).to_equal("device_readback")
+        expect(vrc_diff_count(img_vk2.pixels, img_cpu.pixels)).to_equal(0)
