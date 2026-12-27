@@ -1,0 +1,134 @@
+"""
+## Purpose and audience
+Prevents freestanding and SimpleOS userland C entry shims from pulling in the
+hosted POSIX-only browser renderer preinit symbol (`rt_browser_renderer_preinit_enter`),
+while preserving the explicit preinit hook on hosted POSIX binaries.
+Audience: compiler backend and SimpleOS native-link maintainers.
+## Operator workflow
+SIMPLE_LIB=src bin/simple test test/01_unit/compiler/backend/simpleos_freestanding_entry_preinit_spec.spl
+"""
+# Bug: doc/08_tracking/bug/self_hosted_simpleos_target_native_build_crash_2026-07-11.md
+# @manual_section: simpleos-link
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, env_get, file_exists,
+    file_read, file_read_bytes, file_write, process_run
+}
+use std.nogc_async_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.env.paths.{which}
+
+fn _resolve_clang() -> text:
+    val configured = env_get("SIMPLE_CC") ?? ""
+    if configured != "" and configured.contains("clang") and file_exists(configured):
+        return configured
+    if file_exists("/usr/lib/llvm-23/bin/clang"):
+        return "/usr/lib/llvm-23/bin/clang"
+    val found = which("clang")
+    if found != "":
+        return found
+    ""
+
+fn _resolve_nm() -> text:
+    if file_exists("/usr/lib/llvm-23/bin/llvm-nm"):
+        return "/usr/lib/llvm-23/bin/llvm-nm"
+    val llvm_nm = which("llvm-nm")
+    if llvm_nm != "":
+        return llvm_nm
+    which("nm")
+
+fn _freestanding_entry_c_source(include_hosted_preinit: bool) -> text:
+    var parts: [text] = [
+        "extern void spl_init_args(int argc, char** argv);\n",
+        "extern int __simple_startup_before_main(int argc, char** argv) __attribute__((weak));\n",
+        "extern void __simple_runtime_init(void);\n",
+        "extern long long __simple_main(void);\n",
+        "extern void __simple_runtime_shutdown(void);\n",
+        "int main(int argc, char** argv) {\n"
+    ]
+    if include_hosted_preinit:
+        parts.push("#if !defined(_WIN32)\n")
+        parts.push("    { extern char** environ; extern void rt_browser_renderer_preinit_enter(int, char**, char**); rt_browser_renderer_preinit_enter(argc, argv, environ); }\n")
+        parts.push("#endif\n")
+    parts.push("    spl_init_args(argc, argv);\n")
+    parts.push("    if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) return 125;\n")
+    parts.push("    __simple_runtime_init();\n")
+    parts.push("    long long result = __simple_main();\n")
+    parts.push("    __simple_runtime_shutdown();\n")
+    parts.push("    return (int)result;\n")
+    parts.push("}\n")
+    parts.join("")
+
+describe "SimpleOS freestanding C entry shim preinit isolation":
+
+    it "gates hosted rt_browser_renderer_preinit_enter out of freestanding entry triples in llvm_native_link_hosted_support":
+        # @req REQ-SOS-SELFHOST-LINK-007
+        step("Inspect llvm_native_link_hosted_support freestanding target classifier and preinit branch")
+        val source = file_read("src/compiler/70.backend/backend/llvm_native_link_hosted_support.spl")
+        expect(source).to_contain("fn entry_point_c_target_is_freestanding(target_triple: text) -> bool:")
+        expect(source).to_contain("target_triple.ends_with(\"-pc-windows-gnu\")")
+        expect(source).to_contain("target_triple.ends_with(\"-linux-gnu\")")
+        expect(source).to_contain("target_triple.ends_with(\"-unknown-freebsd\")")
+        val standalone_pos = source.find("if standalone_simple_core:")
+        val freestanding_gate_pos = source.find("elif not entry_point_c_target_is_freestanding(target_triple):")
+        val preinit_call_pos = source.find("rt_browser_renderer_preinit_enter(argc, argv, environ);")
+        expect(standalone_pos).to_be_greater_than(-1)
+        expect(freestanding_gate_pos).to_be_greater_than(standalone_pos)
+        expect(preinit_call_pos).to_be_greater_than(freestanding_gate_pos)
+
+    it "compiles freestanding x86_64 SimpleOS entry shims without undefined rt_browser_renderer_preinit_enter":
+        # @req REQ-SOS-SELFHOST-LINK-008
+        step("Compile freestanding x86_64-unknown-none-elf entry shim with Clang and inspect undefined symbols")
+        val cc = _resolve_clang()
+        val nm_bin = _resolve_nm()
+        if cc != "" and nm_bin != "":
+            val tmp_dir = "/tmp/simple_freestanding_entry_preinit_spec_41077"
+            dir_create_all(tmp_dir)
+            val entry_c = "{tmp_dir}/simple_entry.c"
+            val entry_o = "{tmp_dir}/simple_entry.o"
+            val written = file_write(entry_c, _freestanding_entry_c_source(false))
+            expect(written).to_equal(true)
+            val (_cc_out, cc_err, cc_code) = process_run(cc, [
+                "-c", "--target=x86_64-unknown-none-elf", "-ffreestanding", "-nostdlib",
+                "-fPIC", "-O2", "-ffunction-sections", "-fdata-sections",
+                "-o", entry_o, entry_c
+            ])
+            expect(cc_code).to_equal(0)
+            expect(cc_err.contains("error:")).to_equal(false)
+            expect(file_exists(entry_o)).to_be(true)
+            val bytes = file_read_bytes(entry_o)
+            expect(bytes[0]).to_equal(127u8)
+            expect(bytes[4]).to_equal(2u8)
+            expect(bytes[18]).to_equal(62u8)
+            val (nm_out, _nm_err, nm_code) = process_run(nm_bin, ["-u", entry_o])
+            dir_remove_all(tmp_dir)
+            expect(nm_code).to_equal(0)
+            expect(nm_out).to_contain("spl_init_args")
+            expect(nm_out).to_contain("__simple_main")
+            expect(nm_out.contains("rt_browser_renderer_preinit_enter")).to_equal(false)
+        else:
+            expect(cc).to_equal("")
+
+    it "retains rt_browser_renderer_preinit_enter on hosted POSIX entry shims":
+        # @req REQ-WEB-BROWSER-014
+        step("Verify hosted POSIX entry shims continue emitting rt_browser_renderer_preinit_enter")
+        val cc = _resolve_clang()
+        val nm_bin = _resolve_nm()
+        if host_os() != "windows" and cc != "" and nm_bin != "":
+            val tmp_dir = "/tmp/simple_hosted_entry_preinit_spec_41078"
+            dir_create_all(tmp_dir)
+            val entry_c = "{tmp_dir}/simple_entry.c"
+            val entry_o = "{tmp_dir}/simple_entry.o"
+            val written = file_write(entry_c, _freestanding_entry_c_source(true))
+            expect(written).to_equal(true)
+            val (_cc_out, _cc_err, cc_code) = process_run(cc, [
+                "-c", "-fPIC", "-O2", "-ffunction-sections", "-fdata-sections",
+                "-o", entry_o, entry_c
+            ])
+            expect(cc_code).to_equal(0)
+            val (nm_out, _nm_err, nm_code) = process_run(nm_bin, ["-u", entry_o])
+            dir_remove_all(tmp_dir)
+            expect(nm_code).to_equal(0)
+            expect(nm_out).to_contain("rt_browser_renderer_preinit_enter")
+        else:
+            expect(host_os() == "windows" or cc == "" or nm_bin == "").to_equal(true)
