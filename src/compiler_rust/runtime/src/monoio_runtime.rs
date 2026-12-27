@@ -288,43 +288,16 @@ use crate::value::{HeapHeader, RuntimeArray};
 /// Extract bytes from RuntimeValue buffer (RuntimeArray or RuntimeString)
 /// Returns None if the value is not a valid buffer
 pub(crate) fn extract_buffer_bytes(buffer: RuntimeValue) -> Option<Vec<u8>> {
-    if !buffer.is_heap() {
-        return None;
+    if let Some(bytes) = crate::value::collections::byte_array_bytes(buffer) {
+        return Some(bytes);
     }
-
-    let ptr = buffer.as_heap_ptr();
-    unsafe {
-        let header = &*(ptr as *const HeapHeader);
-
-        match header.object_type {
-            HeapObjectType::String => {
-                // Extract from RuntimeString
-                let str_ptr = ptr as *const RuntimeString;
-                let bytes = (*str_ptr).as_bytes();
-                Some(bytes.to_vec())
-            }
-            HeapObjectType::Array => {
-                // Extract from RuntimeArray
-                let arr_ptr = ptr as *const RuntimeArray;
-                let slice = (*arr_ptr).as_slice();
-
-                // Convert RuntimeValue elements to bytes
-                // Assume they are integers 0-255
-                let mut bytes = Vec::with_capacity((*arr_ptr).len as usize);
-                for i in 0..(*arr_ptr).len as usize {
-                    let val = slice[i];
-                    if val.is_int() {
-                        let byte = val.as_int() as u8;
-                        bytes.push(byte);
-                    } else {
-                        return None; // Invalid array element
-                    }
-                }
-                Some(bytes)
-            }
-            _ => None,
-        }
+    let ptr = crate::value::collections::rt_string_data(buffer);
+    let len = crate::value::collections::rt_string_len(buffer);
+    if !ptr.is_null() && len >= 0 {
+        let len = usize::try_from(len).ok()?;
+        return Some(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec());
     }
+    None
 }
 
 /// Copy bytes into RuntimeValue buffer (RuntimeArray)

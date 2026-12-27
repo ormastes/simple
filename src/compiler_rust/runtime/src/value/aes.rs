@@ -9,6 +9,7 @@
 use super::collections::{rt_array_len, rt_array_new, rt_array_push, runtime_byte_array_to_vec};
 use super::core::RuntimeValue;
 use simple_simd::{active_simd_tier, SimdTier};
+use zeroize::{Zeroize, Zeroizing};
 
 const AES_BLOCK_LEN: usize = 16;
 
@@ -439,10 +440,10 @@ pub extern "C" fn rt_aes_encrypt_block_with_expanded(
     expanded_key: RuntimeValue,
     num_rounds: i64,
 ) -> RuntimeValue {
-    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(expanded_bytes) = runtime_byte_array_to_vec(expanded_key) else {
+    let Some(expanded_bytes) = runtime_byte_array_to_vec(expanded_key).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
     let Some(output) = encrypt_block_with_expanded_bytes(&block_bytes, &expanded_bytes, num_rounds) else {
@@ -457,16 +458,16 @@ pub extern "C" fn rt_aes_decrypt_block_with_expanded(
     expanded_key: RuntimeValue,
     num_rounds: i64,
 ) -> RuntimeValue {
-    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(expanded_bytes) = runtime_byte_array_to_vec(expanded_key) else {
+    let Some(expanded_bytes) = runtime_byte_array_to_vec(expanded_key).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(output) = decrypt_block_with_expanded_bytes(&block_bytes, &expanded_bytes, num_rounds) else {
+    let Some(output) = decrypt_block_with_expanded_bytes(&block_bytes, &expanded_bytes, num_rounds).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    runtime_array_from_bytes(&output)
+    runtime_array_from_bytes(&*output)
 }
 
 // ============================================================================
@@ -563,28 +564,28 @@ pub fn aes128_encrypt_one_block(key: &[u8], block: &[u8]) -> Option<[u8; AES_BLO
     if key.len() != AES_BLOCK_LEN || block.len() != AES_BLOCK_LEN {
         return None;
     }
-    let mut k = [0u8; AES_BLOCK_LEN];
+    let mut k = Zeroizing::new([0u8; AES_BLOCK_LEN]);
     k.copy_from_slice(key);
-    let expanded = expand_key_aes128(&k);
-    encrypt_block_with_expanded_bytes(block, &expanded, 10)
+    let expanded = Zeroizing::new(expand_key_aes128(&k));
+    encrypt_block_with_expanded_bytes(block, &*expanded, 10)
 }
 
 pub fn aes128_decrypt_one_block(key: &[u8], block: &[u8]) -> Option<[u8; AES_BLOCK_LEN]> {
     if key.len() != AES_BLOCK_LEN || block.len() != AES_BLOCK_LEN {
         return None;
     }
-    let mut k = [0u8; AES_BLOCK_LEN];
+    let mut k = Zeroizing::new([0u8; AES_BLOCK_LEN]);
     k.copy_from_slice(key);
-    let expanded = expand_key_aes128(&k);
-    decrypt_block_with_expanded_bytes(block, &expanded, 10)
+    let expanded = Zeroizing::new(expand_key_aes128(&k));
+    decrypt_block_with_expanded_bytes(block, &*expanded, 10)
 }
 
 #[no_mangle]
 pub extern "C" fn rt_aes128_encrypt_block_into(key: RuntimeValue, block: RuntimeValue, out: RuntimeValue) -> i64 {
-    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key).map(Zeroizing::new) else {
         return 1;
     };
-    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block).map(Zeroizing::new) else {
         return 1;
     };
     let Some(cipher) = aes128_encrypt_one_block(&key_bytes, &block_bytes) else {
@@ -614,10 +615,10 @@ pub extern "C" fn rt_aes128_encrypt_block_into(key: RuntimeValue, block: Runtime
 // ----------------------------------------------------------------------------
 #[no_mangle]
 pub unsafe extern "C" fn rt_aes128_encrypt_block_pure(key: RuntimeValue, block: RuntimeValue) -> RuntimeValue {
-    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
     let Some(cipher) = aes128_encrypt_one_block(&key_bytes, &block_bytes) else {
@@ -633,16 +634,16 @@ pub unsafe extern "C" fn rt_aes128_encrypt_block_pure(key: RuntimeValue, block: 
 // ----------------------------------------------------------------------------
 #[no_mangle]
 pub unsafe extern "C" fn rt_aes128_decrypt_block_pure(key: RuntimeValue, block: RuntimeValue) -> RuntimeValue {
-    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(plain) = aes128_decrypt_one_block(&key_bytes, &block_bytes) else {
+    let Some(plain) = aes128_decrypt_one_block(&key_bytes, &block_bytes).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    runtime_array_from_bytes(&plain)
+    runtime_array_from_bytes(&*plain)
 }
 
 // ============================================================================
@@ -719,14 +720,13 @@ pub fn aes128_gcm_encrypt_bytes(key: &[u8], nonce: &[u8], plaintext: &[u8], aad:
     if key.len() != AES_BLOCK_LEN || nonce.len() != 12 {
         return None;
     }
-    let mut k = [0u8; AES_BLOCK_LEN];
+    let mut k = Zeroizing::new([0u8; AES_BLOCK_LEN]);
     k.copy_from_slice(key);
-    let expanded = expand_key_aes128(&k);
+    let expanded = Zeroizing::new(expand_key_aes128(&k));
 
     // H = AES_K(0^128)
     let zero = [0u8; AES_BLOCK_LEN];
-    let h_arr = encrypt_block_with_expanded_bytes(&zero, &expanded, 10)?;
-    let h = h_arr;
+    let h = Zeroizing::new(encrypt_block_with_expanded_bytes(&zero, &*expanded, 10)?);
 
     // J0 = nonce || 0x00000001 (12-byte nonce path).
     let mut j0 = [0u8; AES_BLOCK_LEN];
@@ -740,7 +740,7 @@ pub fn aes128_gcm_encrypt_bytes(key: &[u8], nonce: &[u8], plaintext: &[u8], aad:
     let full = plaintext.len() / AES_BLOCK_LEN;
     let rem = plaintext.len() % AES_BLOCK_LEN;
     for i in 0..full {
-        let stream = encrypt_block_with_expanded_bytes(&counter, &expanded, 10)?;
+        let stream = Zeroizing::new(encrypt_block_with_expanded_bytes(&counter, &*expanded, 10)?);
         let off = i * AES_BLOCK_LEN;
         for j in 0..AES_BLOCK_LEN {
             ciphertext[off + j] = plaintext[off + j] ^ stream[j];
@@ -748,7 +748,7 @@ pub fn aes128_gcm_encrypt_bytes(key: &[u8], nonce: &[u8], plaintext: &[u8], aad:
         inc32(&mut counter);
     }
     if rem > 0 {
-        let stream = encrypt_block_with_expanded_bytes(&counter, &expanded, 10)?;
+        let stream = Zeroizing::new(encrypt_block_with_expanded_bytes(&counter, &*expanded, 10)?);
         let off = full * AES_BLOCK_LEN;
         for j in 0..rem {
             ciphertext[off + j] = plaintext[off + j] ^ stream[j];
@@ -757,18 +757,18 @@ pub fn aes128_gcm_encrypt_bytes(key: &[u8], nonce: &[u8], plaintext: &[u8], aad:
 
     // GHASH(H, AAD || pad || C || pad || [len(AAD)]_64 || [len(C)]_64)
     let mut y = [0u8; AES_BLOCK_LEN];
-    ghash_update(&mut y, &h, aad);
-    ghash_update(&mut y, &h, &ciphertext);
+    ghash_update(&mut y, &*h, aad);
+    ghash_update(&mut y, &*h, &ciphertext);
     let mut len_block = [0u8; AES_BLOCK_LEN];
     let aad_bits = (aad.len() as u64).wrapping_mul(8);
     let ct_bits = (ciphertext.len() as u64).wrapping_mul(8);
     len_block[..8].copy_from_slice(&aad_bits.to_be_bytes());
     len_block[8..].copy_from_slice(&ct_bits.to_be_bytes());
     xor_block_in_place(&mut y, &len_block);
-    y = gf128_mul(&y, &h);
+    y = gf128_mul(&y, &*h);
 
     // T = MSB_t(GCTR_K(J0, S))  (t = 128, full block)
-    let ek_j0 = encrypt_block_with_expanded_bytes(&j0, &expanded, 10)?;
+    let ek_j0 = Zeroizing::new(encrypt_block_with_expanded_bytes(&j0, &*expanded, 10)?);
     let mut tag = [0u8; AES_BLOCK_LEN];
     for i in 0..AES_BLOCK_LEN {
         tag[i] = y[i] ^ ek_j0[i];
@@ -787,13 +787,13 @@ pub unsafe extern "C" fn rt_tls13_aes128_gcm_encrypt(
     plaintext: RuntimeValue,
     aad: RuntimeValue,
 ) -> RuntimeValue {
-    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce) else {
+    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(pt_bytes) = runtime_byte_array_to_vec(plaintext) else {
+    let Some(pt_bytes) = runtime_byte_array_to_vec(plaintext).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
     let Some(aad_bytes) = runtime_byte_array_to_vec(aad) else {
@@ -825,13 +825,13 @@ pub fn aes128_gcm_decrypt_bytes(
     if key.len() != AES_BLOCK_LEN || nonce.len() != 12 || tag.len() != AES_BLOCK_LEN {
         return AesGcmDecryptOutcome::InvalidInput;
     }
-    let mut k = [0u8; AES_BLOCK_LEN];
+    let mut k = Zeroizing::new([0u8; AES_BLOCK_LEN]);
     k.copy_from_slice(key);
-    let expanded = expand_key_aes128(&k);
+    let expanded = Zeroizing::new(expand_key_aes128(&k));
 
     // H = AES_K(0^128)
     let zero = [0u8; AES_BLOCK_LEN];
-    let Some(h) = encrypt_block_with_expanded_bytes(&zero, &expanded, 10) else {
+    let Some(h) = encrypt_block_with_expanded_bytes(&zero, &*expanded, 10).map(Zeroizing::new) else {
         return AesGcmDecryptOutcome::InvalidInput;
     };
 
@@ -842,20 +842,20 @@ pub fn aes128_gcm_decrypt_bytes(
 
     // Compute expected tag: GHASH(H, AAD || pad || C || pad || lens) XOR AES_K(J0).
     let mut y = [0u8; AES_BLOCK_LEN];
-    ghash_update(&mut y, &h, aad);
-    ghash_update(&mut y, &h, ciphertext);
+    ghash_update(&mut y, &*h, aad);
+    ghash_update(&mut y, &*h, ciphertext);
     let mut len_block = [0u8; AES_BLOCK_LEN];
     let aad_bits = (aad.len() as u64).wrapping_mul(8);
     let ct_bits = (ciphertext.len() as u64).wrapping_mul(8);
     len_block[..8].copy_from_slice(&aad_bits.to_be_bytes());
     len_block[8..].copy_from_slice(&ct_bits.to_be_bytes());
     xor_block_in_place(&mut y, &len_block);
-    y = gf128_mul(&y, &h);
+    y = gf128_mul(&y, &*h);
 
-    let Some(ek_j0) = encrypt_block_with_expanded_bytes(&j0, &expanded, 10) else {
+    let Some(ek_j0) = encrypt_block_with_expanded_bytes(&j0, &*expanded, 10).map(Zeroizing::new) else {
         return AesGcmDecryptOutcome::InvalidInput;
     };
-    let mut expected_tag = [0u8; AES_BLOCK_LEN];
+    let mut expected_tag = Zeroizing::new([0u8; AES_BLOCK_LEN]);
     for i in 0..AES_BLOCK_LEN {
         expected_tag[i] = y[i] ^ ek_j0[i];
     }
@@ -877,7 +877,8 @@ pub fn aes128_gcm_decrypt_bytes(
     let full = ciphertext.len() / AES_BLOCK_LEN;
     let rem = ciphertext.len() % AES_BLOCK_LEN;
     for i in 0..full {
-        let Some(stream) = encrypt_block_with_expanded_bytes(&counter, &expanded, 10) else {
+        let Some(stream) = encrypt_block_with_expanded_bytes(&counter, &*expanded, 10).map(Zeroizing::new) else {
+            plaintext.zeroize();
             return AesGcmDecryptOutcome::InvalidInput;
         };
         let off = i * AES_BLOCK_LEN;
@@ -887,7 +888,8 @@ pub fn aes128_gcm_decrypt_bytes(
         inc32(&mut counter);
     }
     if rem > 0 {
-        let Some(stream) = encrypt_block_with_expanded_bytes(&counter, &expanded, 10) else {
+        let Some(stream) = encrypt_block_with_expanded_bytes(&counter, &*expanded, 10).map(Zeroizing::new) else {
+            plaintext.zeroize();
             return AesGcmDecryptOutcome::InvalidInput;
         };
         let off = full * AES_BLOCK_LEN;
@@ -962,10 +964,10 @@ pub fn aes256_encrypt_one_block(key: &[u8], block: &[u8]) -> Option<[u8; AES_BLO
     if key.len() != AES256_KEY_LEN || block.len() != AES_BLOCK_LEN {
         return None;
     }
-    let mut k = [0u8; AES256_KEY_LEN];
+    let mut k = Zeroizing::new([0u8; AES256_KEY_LEN]);
     k.copy_from_slice(key);
-    let expanded = expand_key_aes256(&k);
-    encrypt_block_with_expanded_bytes(block, &expanded, AES256_ROUNDS)
+    let expanded = Zeroizing::new(expand_key_aes256(&k));
+    encrypt_block_with_expanded_bytes(block, &*expanded, AES256_ROUNDS)
 }
 
 #[no_mangle]
@@ -974,10 +976,10 @@ pub unsafe extern "C" fn rt_aes256_encrypt_block_into(
     block: RuntimeValue,
     out: RuntimeValue,
 ) -> i64 {
-    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key).map(Zeroizing::new) else {
         return 1;
     };
-    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block).map(Zeroizing::new) else {
         return 1;
     };
     let Some(cipher) = aes256_encrypt_one_block(&key_bytes, &block_bytes) else {
@@ -1002,10 +1004,10 @@ pub unsafe extern "C" fn rt_aes256_encrypt_block_into(
 // ----------------------------------------------------------------------------
 #[no_mangle]
 pub unsafe extern "C" fn rt_aes256_encrypt_block_pure(key: RuntimeValue, block: RuntimeValue) -> RuntimeValue {
-    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
     let Some(cipher) = aes256_encrypt_one_block(&key_bytes, &block_bytes) else {
@@ -1018,14 +1020,13 @@ pub fn aes256_gcm_encrypt_bytes(key: &[u8], nonce: &[u8], plaintext: &[u8], aad:
     if key.len() != AES256_KEY_LEN || nonce.len() != 12 {
         return None;
     }
-    let mut k = [0u8; AES256_KEY_LEN];
+    let mut k = Zeroizing::new([0u8; AES256_KEY_LEN]);
     k.copy_from_slice(key);
-    let expanded = expand_key_aes256(&k);
+    let expanded = Zeroizing::new(expand_key_aes256(&k));
 
     // H = AES_K(0^128)
     let zero = [0u8; AES_BLOCK_LEN];
-    let h_arr = encrypt_block_with_expanded_bytes(&zero, &expanded, AES256_ROUNDS)?;
-    let h = h_arr;
+    let h = Zeroizing::new(encrypt_block_with_expanded_bytes(&zero, &*expanded, AES256_ROUNDS)?);
 
     // J0 = nonce || 0x00000001 (12-byte nonce path).
     let mut j0 = [0u8; AES_BLOCK_LEN];
@@ -1039,7 +1040,7 @@ pub fn aes256_gcm_encrypt_bytes(key: &[u8], nonce: &[u8], plaintext: &[u8], aad:
     let full = plaintext.len() / AES_BLOCK_LEN;
     let rem = plaintext.len() % AES_BLOCK_LEN;
     for i in 0..full {
-        let stream = encrypt_block_with_expanded_bytes(&counter, &expanded, AES256_ROUNDS)?;
+        let stream = Zeroizing::new(encrypt_block_with_expanded_bytes(&counter, &*expanded, AES256_ROUNDS)?);
         let off = i * AES_BLOCK_LEN;
         for j in 0..AES_BLOCK_LEN {
             ciphertext[off + j] = plaintext[off + j] ^ stream[j];
@@ -1047,7 +1048,7 @@ pub fn aes256_gcm_encrypt_bytes(key: &[u8], nonce: &[u8], plaintext: &[u8], aad:
         inc32(&mut counter);
     }
     if rem > 0 {
-        let stream = encrypt_block_with_expanded_bytes(&counter, &expanded, AES256_ROUNDS)?;
+        let stream = Zeroizing::new(encrypt_block_with_expanded_bytes(&counter, &*expanded, AES256_ROUNDS)?);
         let off = full * AES_BLOCK_LEN;
         for j in 0..rem {
             ciphertext[off + j] = plaintext[off + j] ^ stream[j];
@@ -1056,18 +1057,18 @@ pub fn aes256_gcm_encrypt_bytes(key: &[u8], nonce: &[u8], plaintext: &[u8], aad:
 
     // GHASH(H, AAD || pad || C || pad || [len(AAD)]_64 || [len(C)]_64)
     let mut y = [0u8; AES_BLOCK_LEN];
-    ghash_update(&mut y, &h, aad);
-    ghash_update(&mut y, &h, &ciphertext);
+    ghash_update(&mut y, &*h, aad);
+    ghash_update(&mut y, &*h, &ciphertext);
     let mut len_block = [0u8; AES_BLOCK_LEN];
     let aad_bits = (aad.len() as u64).wrapping_mul(8);
     let ct_bits = (ciphertext.len() as u64).wrapping_mul(8);
     len_block[..8].copy_from_slice(&aad_bits.to_be_bytes());
     len_block[8..].copy_from_slice(&ct_bits.to_be_bytes());
     xor_block_in_place(&mut y, &len_block);
-    y = gf128_mul(&y, &h);
+    y = gf128_mul(&y, &*h);
 
     // T = MSB_t(GCTR_K(J0, S))  (t = 128, full block)
-    let ek_j0 = encrypt_block_with_expanded_bytes(&j0, &expanded, AES256_ROUNDS)?;
+    let ek_j0 = Zeroizing::new(encrypt_block_with_expanded_bytes(&j0, &*expanded, AES256_ROUNDS)?);
     let mut tag = [0u8; AES_BLOCK_LEN];
     for i in 0..AES_BLOCK_LEN {
         tag[i] = y[i] ^ ek_j0[i];
@@ -1086,13 +1087,13 @@ pub unsafe extern "C" fn rt_tls13_aes256_gcm_encrypt(
     plaintext: RuntimeValue,
     aad: RuntimeValue,
 ) -> RuntimeValue {
-    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce) else {
+    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(pt_bytes) = runtime_byte_array_to_vec(plaintext) else {
+    let Some(pt_bytes) = runtime_byte_array_to_vec(plaintext).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
     let Some(aad_bytes) = runtime_byte_array_to_vec(aad) else {
@@ -1114,12 +1115,12 @@ pub fn aes256_gcm_decrypt_bytes(
     if key.len() != AES256_KEY_LEN || nonce.len() != 12 || tag.len() != AES_BLOCK_LEN {
         return AesGcmDecryptOutcome::InvalidInput;
     }
-    let mut k = [0u8; AES256_KEY_LEN];
+    let mut k = Zeroizing::new([0u8; AES256_KEY_LEN]);
     k.copy_from_slice(key);
-    let expanded = expand_key_aes256(&k);
+    let expanded = Zeroizing::new(expand_key_aes256(&k));
 
     let zero = [0u8; AES_BLOCK_LEN];
-    let Some(h) = encrypt_block_with_expanded_bytes(&zero, &expanded, AES256_ROUNDS) else {
+    let Some(h) = encrypt_block_with_expanded_bytes(&zero, &*expanded, AES256_ROUNDS).map(Zeroizing::new) else {
         return AesGcmDecryptOutcome::InvalidInput;
     };
 
@@ -1128,20 +1129,20 @@ pub fn aes256_gcm_decrypt_bytes(
     j0[15] = 1;
 
     let mut y = [0u8; AES_BLOCK_LEN];
-    ghash_update(&mut y, &h, aad);
-    ghash_update(&mut y, &h, ciphertext);
+    ghash_update(&mut y, &*h, aad);
+    ghash_update(&mut y, &*h, ciphertext);
     let mut len_block = [0u8; AES_BLOCK_LEN];
     let aad_bits = (aad.len() as u64).wrapping_mul(8);
     let ct_bits = (ciphertext.len() as u64).wrapping_mul(8);
     len_block[..8].copy_from_slice(&aad_bits.to_be_bytes());
     len_block[8..].copy_from_slice(&ct_bits.to_be_bytes());
     xor_block_in_place(&mut y, &len_block);
-    y = gf128_mul(&y, &h);
+    y = gf128_mul(&y, &*h);
 
-    let Some(ek_j0) = encrypt_block_with_expanded_bytes(&j0, &expanded, AES256_ROUNDS) else {
+    let Some(ek_j0) = encrypt_block_with_expanded_bytes(&j0, &*expanded, AES256_ROUNDS).map(Zeroizing::new) else {
         return AesGcmDecryptOutcome::InvalidInput;
     };
-    let mut expected_tag = [0u8; AES_BLOCK_LEN];
+    let mut expected_tag = Zeroizing::new([0u8; AES_BLOCK_LEN]);
     for i in 0..AES_BLOCK_LEN {
         expected_tag[i] = y[i] ^ ek_j0[i];
     }
@@ -1161,7 +1162,8 @@ pub fn aes256_gcm_decrypt_bytes(
     let full = ciphertext.len() / AES_BLOCK_LEN;
     let rem = ciphertext.len() % AES_BLOCK_LEN;
     for i in 0..full {
-        let Some(stream) = encrypt_block_with_expanded_bytes(&counter, &expanded, AES256_ROUNDS) else {
+        let Some(stream) = encrypt_block_with_expanded_bytes(&counter, &*expanded, AES256_ROUNDS).map(Zeroizing::new) else {
+            plaintext.zeroize();
             return AesGcmDecryptOutcome::InvalidInput;
         };
         let off = i * AES_BLOCK_LEN;
@@ -1171,7 +1173,8 @@ pub fn aes256_gcm_decrypt_bytes(
         inc32(&mut counter);
     }
     if rem > 0 {
-        let Some(stream) = encrypt_block_with_expanded_bytes(&counter, &expanded, AES256_ROUNDS) else {
+        let Some(stream) = encrypt_block_with_expanded_bytes(&counter, &*expanded, AES256_ROUNDS).map(Zeroizing::new) else {
+            plaintext.zeroize();
             return AesGcmDecryptOutcome::InvalidInput;
         };
         let off = full * AES_BLOCK_LEN;
@@ -1243,15 +1246,16 @@ pub fn ssh_aes256_gcm_decrypt_packet_outcome(
 ///   - `[]`        -> invalid input (caller falls back)
 ///   - `[0x00]`    -> tag mismatch (auth failure)
 ///   - `[0x01,..]` -> success; trailing bytes are recovered plaintext.
-fn encode_decrypt_outcome(outcome: AesGcmDecryptOutcome) -> Vec<u8> {
+fn encode_decrypt_outcome(outcome: AesGcmDecryptOutcome) -> Zeroizing<Vec<u8>> {
     match outcome {
-        AesGcmDecryptOutcome::InvalidInput => Vec::new(),
-        AesGcmDecryptOutcome::TagMismatch => vec![0x00],
-        AesGcmDecryptOutcome::Plaintext(pt) => {
+        AesGcmDecryptOutcome::InvalidInput => Zeroizing::new(Vec::new()),
+        AesGcmDecryptOutcome::TagMismatch => Zeroizing::new(vec![0x00]),
+        AesGcmDecryptOutcome::Plaintext(mut pt) => {
             let mut out = Vec::with_capacity(1 + pt.len());
             out.push(0x01);
             out.extend_from_slice(&pt);
-            out
+            pt.zeroize();
+            Zeroizing::new(out)
         }
     }
 }
@@ -1264,10 +1268,10 @@ pub unsafe extern "C" fn rt_tls13_aes128_gcm_decrypt(
     aad: RuntimeValue,
     tag: RuntimeValue,
 ) -> RuntimeValue {
-    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce) else {
+    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
     let Some(ct_bytes) = runtime_byte_array_to_vec(ciphertext) else {
@@ -1280,7 +1284,8 @@ pub unsafe extern "C" fn rt_tls13_aes128_gcm_decrypt(
         return empty_runtime_array();
     };
     let outcome = aes128_gcm_decrypt_bytes(&key_bytes, &nonce_bytes, &ct_bytes, &aad_bytes, &tag_bytes);
-    runtime_array_from_bytes(&encode_decrypt_outcome(outcome))
+    let encoded = encode_decrypt_outcome(outcome);
+    runtime_array_from_bytes(&encoded)
 }
 
 #[no_mangle]
@@ -1291,10 +1296,10 @@ pub unsafe extern "C" fn rt_tls13_aes256_gcm_decrypt(
     aad: RuntimeValue,
     tag: RuntimeValue,
 ) -> RuntimeValue {
-    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
-    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce) else {
+    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce).map(Zeroizing::new) else {
         return empty_runtime_array();
     };
     let Some(ct_bytes) = runtime_byte_array_to_vec(ciphertext) else {
@@ -1307,7 +1312,8 @@ pub unsafe extern "C" fn rt_tls13_aes256_gcm_decrypt(
         return empty_runtime_array();
     };
     let outcome = aes256_gcm_decrypt_bytes(&key_bytes, &nonce_bytes, &ct_bytes, &aad_bytes, &tag_bytes);
-    runtime_array_from_bytes(&encode_decrypt_outcome(outcome))
+    let encoded = encode_decrypt_outcome(outcome);
+    runtime_array_from_bytes(&encoded)
 }
 
 /// Versioned SSH packet decrypt carrier.  This is intentionally tagged so
@@ -1326,10 +1332,10 @@ pub unsafe extern "C" fn rt_ssh_aes256_gcm_decrypt_packet_v2(
     seq: i64,
     packet: RuntimeValue,
 ) -> RuntimeValue {
-    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key).map(Zeroizing::new) else {
         return runtime_array_from_bytes(&[0x00]);
     };
-    let Some(iv_bytes) = runtime_byte_array_to_vec(iv) else {
+    let Some(iv_bytes) = runtime_byte_array_to_vec(iv).map(Zeroizing::new) else {
         return runtime_array_from_bytes(&[0x00]);
     };
     let Some(packet_bytes) = runtime_byte_array_to_vec(packet) else {
@@ -1338,7 +1344,8 @@ pub unsafe extern "C" fn rt_ssh_aes256_gcm_decrypt_packet_v2(
     match ssh_aes256_gcm_decrypt_packet_outcome(&key_bytes, &iv_bytes, seq, &packet_bytes) {
         SshAesGcmDecryptOutcome::InvalidInput => runtime_array_from_bytes(&[0x00]),
         SshAesGcmDecryptOutcome::AuthenticationFailed => runtime_array_from_bytes(&[0x01]),
-        SshAesGcmDecryptOutcome::Plaintext(mut payload) => {
+        SshAesGcmDecryptOutcome::Plaintext(payload) => {
+            let mut payload = Zeroizing::new(payload);
             // `ssh_aes256_gcm_decrypt_packet_outcome` compacts the owned body
             // without shrinking its allocation, leaving room for this tag.
             payload.reserve(1);
@@ -1826,5 +1833,38 @@ mod tests {
         assert_eq!(out.len(), pt.len() + 16);
         assert_eq!(&out[..pt.len()], &expected_ct[..]);
         assert_eq!(&out[pt.len()..], &expected_tag[..]);
+    }
+
+    #[test]
+    fn u64_packed_byte_reader_preserves_raw_words_and_rejects_f64_or_oob() {
+        use crate::value::collections::{
+            byte_array_bytes, rt_array_new_with_cap_f64, rt_array_new_with_cap_u64, rt_array_push,
+            runtime_byte_array_to_vec,
+        };
+        let key_vals: [i64; 16] = [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128];
+        let u64_key = rt_array_new_with_cap_u64(16);
+        for v in key_vals {
+            assert!(rt_array_push(u64_key, RuntimeValue::from_int(v)));
+        }
+        let want_key: Vec<u8> = key_vals.iter().map(|&v| v as u8).collect();
+        assert_eq!(runtime_byte_array_to_vec(u64_key), Some(want_key.clone()));
+        assert_eq!(byte_array_bytes(u64_key), Some(want_key));
+
+        let pt = runtime_array_from_bytes(&decode_hex("00112233445566778899aabbccddeeff"));
+        let cipher = unsafe { super::rt_aes128_encrypt_block_pure(u64_key, pt) };
+        assert_eq!(
+            runtime_byte_array_to_vec(cipher),
+            Some(decode_hex("1e56d1883e5cb89bf9203d5185bffb69"))
+        );
+
+        let oob = rt_array_new_with_cap_u64(1);
+        assert!(rt_array_push(oob, RuntimeValue::from_int(256)));
+        assert_eq!(runtime_byte_array_to_vec(oob), None);
+        assert_eq!(byte_array_bytes(oob), Some(vec![0u8]));
+
+        let f64_arr = rt_array_new_with_cap_f64(1);
+        assert!(rt_array_push(f64_arr, RuntimeValue::from_float(8.0)));
+        assert_eq!(runtime_byte_array_to_vec(f64_arr), None);
+        assert_eq!(byte_array_bytes(f64_arr), None);
     }
 }

@@ -1565,21 +1565,76 @@ pub(crate) fn word_array_le_bytes(value: RuntimeValue) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Validate a `RuntimeValue` as a live registered `RuntimeArray` (either
+/// `TAG_HEAP`-tagged or an untagged native C-owned `SplArray*` pointer when
+/// the C runtime's external heap checker is installed), leaving packed layouts
+/// unpacked.
+#[inline]
+fn registered_array_ptr_packed(value: RuntimeValue) -> Option<*const RuntimeArray> {
+    if let Some(ptr) = get_typed_ptr_packed::<RuntimeArray>(value, HeapObjectType::Array) {
+        return Some(ptr);
+    }
+    let raw = value.to_raw();
+    if raw != 0 && raw & super::tags::TAG_MASK == 0 {
+        let tagged = RuntimeValue::from_raw(raw | super::tags::TAG_HEAP);
+        return get_typed_ptr_packed::<RuntimeArray>(tagged, HeapObjectType::Array);
+    }
+    None
+}
+
 /// Copy bytes from either native representation of Simple `[u8]`.
+///
+/// Handles Rust-owned arrays (byte-packed, u64-packed, boxed) directly and
+/// falls back to the C owner's bytes-basis / validated-copy accessors in a
+/// mixed link when no external heap checker is installed.
 pub(crate) fn byte_array_bytes(value: RuntimeValue) -> Option<Vec<u8>> {
-    let array = get_typed_ptr::<RuntimeArray>(value, HeapObjectType::Array)?;
-    let array = unsafe { &*array };
-    if array.len > array.capacity || array.data.is_null() {
-        return None;
+    if let Some(array) = registered_array_ptr_packed(value) {
+        let array = unsafe { &*array };
+        if array.len > array.capacity {
+            return None;
+        }
+        let len = usize::try_from(array.len).ok()?;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        if array.data.is_null() {
+            return None;
+        }
+        if array.is_byte_packed() {
+            return Some(unsafe { std::slice::from_raw_parts(array.data.cast::<u8>(), len) }.to_vec());
+        }
+        if array.is_f64_packed() {
+            return None;
+        }
+        if array.is_u64_packed() {
+            let words = unsafe { std::slice::from_raw_parts(array.data.cast::<u64>(), len) };
+            return Some(words.iter().map(|&word| (word & 0xff) as u8).collect());
+        }
+        return unsafe { array.as_slice() }
+            .iter()
+            .map(|value| value.is_int().then(|| (value.as_int() & 0xff) as u8))
+            .collect();
     }
-    let len = usize::try_from(array.len).ok()?;
-    if array.is_byte_packed() {
-        return Some(unsafe { std::slice::from_raw_parts(array.data.cast::<u8>(), len) }.to_vec());
+    let raw = value.to_raw() as i64;
+    if let Ok(len) = usize::try_from(rt_array_bytes_basis_len(raw)) {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let bytes = rt_array_bytes_basis_ptr(raw) as *const u8;
+        if bytes.is_null() {
+            return None;
+        }
+        return Some(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec());
     }
-    unsafe { array.as_slice() }
-        .iter()
-        .map(|value| value.is_int().then(|| (value.as_int() & 0xff) as u8))
-        .collect()
+    if let Ok(len) = usize::try_from(rt_array_bytes_validate(raw)) {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let mut out = vec![0u8; len];
+        let copied = unsafe { rt_array_bytes_copy_checked(raw, out.as_mut_ptr(), len as i64) };
+        return (copied == len as i64).then_some(out);
+    }
+    None
 }
 
 /// Raw bytes of a `[u8]` that is stored in the PACKED representation, or
@@ -1701,32 +1756,49 @@ impl PackedWords<'_> {
     }
 }
 
-/// Bytes of a `[u8]` under the exact contract of the per-element loop
-/// `rt_array_get(i)` + `is_int()` + `0..=255` (`None` = rejected), read
-/// through ONE validated borrow instead of a registry-checked call per byte.
+/// Bytes of a `[u8]` under the exact contract of `0..=255` integer elements
+/// (`None` = rejected), read through ONE validated borrow instead of a
+/// registry-checked call per byte.
 ///
-/// The outer `None` means "not decided here" and the caller must keep its
-/// per-element loop: non-arrays, corrupt headers and `u64`-packed arrays
-/// (whose `rt_array_get` re-tags each word) are left to that loop verbatim.
-/// Packed byte arrays are `u8` by construction; boxed-element arrays yield the
-/// same slots `rt_array_get` reads, checked identically.
+/// The outer `None` means "not registered with Rust / external heap checker"
+/// so the caller asks the C owner via `rt_array_bytes_basis_*` /
+/// `rt_array_bytes_validate` in a mixed link. Packed byte arrays are `u8` by
+/// construction; u64-packed integer arrays read raw `u64` words directly
+/// (never decoding raw words as tagged ints); f64-packed arrays are rejected;
+/// boxed-element arrays check `is_int()` and `0..=255`.
 pub(crate) fn checked_byte_array_bytes(value: RuntimeValue) -> Option<Option<Vec<u8>>> {
-    let array = get_typed_ptr::<RuntimeArray>(value, HeapObjectType::Array)?;
+    let array = registered_array_ptr_packed(value)?;
     let array = unsafe { &*array };
-    if array.len > array.capacity || array.is_u64_packed() {
-        return None;
+    if array.len > array.capacity {
+        return Some(None);
     }
-    let len = usize::try_from(array.len).ok()?;
+    let Ok(len) = usize::try_from(array.len) else {
+        return Some(None);
+    };
     if len == 0 {
         return Some(Some(Vec::new()));
     }
     if array.data.is_null() {
-        return None;
+        return Some(None);
     }
     if array.is_byte_packed() {
         return Some(Some(
             unsafe { std::slice::from_raw_parts(array.data.cast::<u8>(), len) }.to_vec(),
         ));
+    }
+    if array.is_f64_packed() {
+        return Some(None);
+    }
+    if array.is_u64_packed() {
+        let words = unsafe { std::slice::from_raw_parts(array.data.cast::<u64>(), len) };
+        let mut out = Vec::with_capacity(len);
+        for &word in words {
+            if word > 255 {
+                return Some(None);
+            }
+            out.push(word as u8);
+        }
+        return Some(Some(out));
     }
     let mut out = Vec::with_capacity(len);
     for value in unsafe { array.as_slice() } {
@@ -1744,11 +1816,13 @@ pub(crate) fn checked_byte_array_bytes(value: RuntimeValue) -> Option<Option<Vec
 
 /// Bytes of a `[u8]`, or `None` when `data` is not an array of byte values.
 ///
-/// In a mixed link the C runtime owns the arrays: `checked_byte_array_bytes`
-/// does not know them, and C's `rt_array_get` returns a packed byte raw where
-/// Rust's returns a tagged int. So the owner is asked for the packed bytes and
-/// they are copied, never read through `rt_array_get`. Length and pointer are
-/// two calls: the array must not be resized by another thread meanwhile.
+/// In a mixed link the C runtime owns the arrays: when `checked_byte_array_bytes`
+/// does not recognize `data` (no external heap checker), the owner is asked
+/// through `rt_array_bytes_basis_len`/`_ptr` (packed byte span) and then
+/// `rt_array_bytes_validate`/`rt_array_bytes_copy_checked` (boxed byte arrays;
+/// C refuses u64-packed/f64-packed/non-arrays with `-22`). We never fall back
+/// to decoding `rt_array_get` as a tagged int, because C's `rt_array_get`
+/// returns raw words for both byte-packed and u64-packed arrays.
 pub(crate) fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
     if let Some(decided) = checked_byte_array_bytes(data) {
         return decided;
@@ -1765,20 +1839,19 @@ pub(crate) fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
         }
         return Some(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec());
     }
-    let len = usize::try_from(rt_array_len(data)).ok()?;
-    // Nil reads as an empty array; any other value must be one.
-    if len == 0 && data.to_raw() & !7 != 0 && !is_owned_array(data) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let value = rt_array_get(data, i as i64);
-        if !value.is_int() {
-            return None;
+    if let Ok(len) = usize::try_from(rt_array_bytes_validate(raw)) {
+        if len == 0 {
+            return Some(Vec::new());
         }
-        out.push(u8::try_from(value.as_int()).ok()?);
+        let mut out = vec![0u8; len];
+        let copied = unsafe { rt_array_bytes_copy_checked(raw, out.as_mut_ptr(), len as i64) };
+        return (copied == len as i64).then_some(out);
     }
-    Some(out)
+    // Nil reads as an empty array; any other value must be an owned byte array.
+    if data.to_raw() & !7 == 0 {
+        return Some(Vec::new());
+    }
+    None
 }
 
 /// Whether the runtime that owns the arrays knows `data` as one. The length
@@ -1813,6 +1886,7 @@ pub(crate) fn byte_array_write(value: RuntimeValue, bytes: &[u8]) -> bool {
 /// This is the Rust-owned provider used by the C owned-process adapter when
 /// runtime_native.c is deliberately absent from the Rust seed composition.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_bytes_validate(raw: i64) -> i64 {
     let value = RuntimeValue(raw as u64);
     let Some(array) = get_typed_ptr_packed::<RuntimeArray>(value, HeapObjectType::Array) else {
@@ -1842,6 +1916,7 @@ pub extern "C" fn rt_array_bytes_validate(raw: i64) -> i64 {
 
 /// Copy a validated `[u8]` into caller-owned storage without truncation.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_array_bytes_copy_checked(raw: i64, out: *mut u8, capacity: i64) -> i64 {
     let length = rt_array_bytes_validate(raw);
     if length < 0 || capacity < length || (length > 0 && out.is_null()) {
@@ -1955,6 +2030,7 @@ impl RuntimeTuple {
 /// The element buffer is allocated separately from the header, so later
 /// growths do not move the header — callers' pointers stay valid.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_new(capacity: u64) -> RuntimeValue {
     let capacity = capacity.max(4);
     let header_size = std::mem::size_of::<RuntimeArray>();
@@ -2032,6 +2108,7 @@ fn rt_array_new_uninit_u64(capacity: u64) -> RuntimeValue {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_byte_array_new(capacity: u64) -> RuntimeValue {
     let capacity = capacity.max(4);
     let header_size = std::mem::size_of::<RuntimeArray>();
@@ -2269,6 +2346,7 @@ pub extern "C" fn rt_at(receiver: RuntimeValue, index: i64) -> RuntimeValue {
 
 /// Set an element in an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_set(array: RuntimeValue, index: i64, value: RuntimeValue) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
@@ -2415,6 +2493,7 @@ pub extern "C" fn rt_array_data_ptr_text(array: RuntimeValue) -> i64 {
 
 /// Return the stable array header pointer for proven native fast paths.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_header_ptr(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     arr as i64
@@ -2422,6 +2501,7 @@ pub extern "C" fn rt_array_header_ptr(array: RuntimeValue) -> i64 {
 
 /// Set array length through a caller-proven stable header pointer.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_set_len_known(header_ptr: i64, len: i64) -> bool {
     if header_ptr == 0 || len < 0 {
         return false;
@@ -3018,6 +3098,7 @@ pub extern "C" fn rt_typed_f64_push(array: RuntimeValue, value: f64) -> bool {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_push(array: RuntimeValue, value: RuntimeValue) -> bool {
     rt_array_push_grow(array, value)
 }
@@ -4987,6 +5068,7 @@ pub fn rt_array_create_from_slice(values: &[RuntimeValue]) -> RuntimeValue {
 
 /// Free a heap-allocated array.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 #[allow(clippy::unused_unit)]
 pub extern "C" fn rt_array_free(array: RuntimeValue) {
     // Native code carries arrays as untagged registered pointers; C twin
@@ -5566,6 +5648,7 @@ pub extern "C" fn rt_string_new_literal(bytes: *const u8, len: u64) -> RuntimeVa
 /// # Safety
 /// The bytes must be valid UTF-8.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_new(bytes: *const u8, len: u64) -> RuntimeValue {
     if bytes.is_null() && len > 0 {
         return RuntimeValue::NIL;
