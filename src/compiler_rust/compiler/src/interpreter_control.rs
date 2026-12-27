@@ -6011,7 +6011,18 @@ fn parse_for_loop_identifier(pattern: &Pattern) -> Option<String> {
 fn parse_range_for_operand(expr: &Expr) -> Option<RangeForOperand> {
     match expr {
         Expr::Identifier(name) => Some(RangeForOperand::Var(name.clone())),
-        Expr::Integer(value) | Expr::TypedInteger(value, _) => Some(RangeForOperand::Const(*value)),
+        Expr::Integer(value) if *value >= 0 => Some(RangeForOperand::Const(*value)),
+        Expr::TypedInteger(value, suffix)
+            if !matches!(
+                suffix,
+                simple_parser::token::NumericSuffix::U8
+                    | simple_parser::token::NumericSuffix::U16
+                    | simple_parser::token::NumericSuffix::U32
+                    | simple_parser::token::NumericSuffix::U64
+            ) =>
+        {
+            Some(RangeForOperand::Const(*value))
+        }
         _ => None,
     }
 }

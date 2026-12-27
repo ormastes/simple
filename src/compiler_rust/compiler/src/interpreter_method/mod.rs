@@ -524,7 +524,21 @@ fn eval_bdd_matcher_method(
     let arg0 = if args.is_empty() {
         None
     } else {
-        Some(eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?)
+        let mut evaluated = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+        if matches!(method, "to_equal" | "to_be" | "to_not_equal")
+            && crate::interpreter::is_high_bit_unsuffixed_int_literal(&args[0].value)
+            && matches!(recv_val.unwrap_option_payload(), Value::UInt { width: 64, .. })
+        {
+            if let Value::Int(i) = evaluated {
+                if i < 0 {
+                    evaluated = Value::UInt {
+                        value: i as u64,
+                        width: 64,
+                    };
+                }
+            }
+        }
+        Some(evaluated)
     };
     eval_bdd_matcher_on_values(recv_val, method, arg0.as_ref())
 }
@@ -2842,8 +2856,10 @@ pub(crate) fn evaluate_method_call_with_self_update(
     // here exactly like `write_span` above, for the same silent-drop hazard.
     if method == "fill_span" {
         if let Value::Array(arr) = &recv_val {
+            let list_ty = crate::interpreter::resolve_assign_slot_type(receiver, env, classes);
             let (dst_off, count, value) =
                 collections::eval_fill_span_args(args, env, functions, classes, enums, impl_methods)?;
+            let value = crate::interpreter::coerce_to_array_element_type(list_ty.as_ref(), false, value);
             if count <= 0 {
                 return Ok((result, None));
             }
@@ -2947,12 +2963,19 @@ fn try_eval_range_method(
     if matches!(method, "clone" | "copy") && args.is_empty() {
         return Ok(Some(recv_val.clone()));
     }
-    let (Some(Value::Int(start)), Some(Value::Int(end))) = (fields.get("start"), fields.get("end")) else {
+    let bound_to_i128 = |v: Option<&Value>| -> Option<i128> {
+        match v {
+            Some(Value::Int(n)) => Some(i128::from(*n)),
+            Some(Value::UInt { value, .. }) => Some(i128::from(*value)),
+            _ => None,
+        }
+    };
+    let (Some(start), Some(end)) = (bound_to_i128(fields.get("start")), bound_to_i128(fields.get("end"))) else {
         return Ok(None);
     };
     let inclusive = fields.get("inclusive").map(|v| v.truthy()).unwrap_or(false);
     let step = fields.get("step").and_then(|v| v.as_int().ok()).unwrap_or(1);
-    let count = range_element_count(*start, *end, inclusive, step);
+    let count = range_element_count(start, end, inclusive, step);
     if matches!(method, "len" | "length") && args.is_empty() {
         return Ok(Some(Value::Int(i64::try_from(count).unwrap_or(i64::MAX))));
     }
@@ -2962,10 +2985,8 @@ fn try_eval_range_method(
     if matches!(method, "contains" | "has") && args.len() == 1 {
         let needle = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
         let found = match needle {
-            Value::Int(n) => range_contains_int(*start, *end, inclusive, step, n),
-            Value::UInt { value, .. } => i64::try_from(value)
-                .map(|n| range_contains_int(*start, *end, inclusive, step, n))
-                .unwrap_or(false),
+            Value::Int(n) => range_contains_int(start, end, inclusive, step, i128::from(n)),
+            Value::UInt { value, .. } => range_contains_int(start, end, inclusive, step, i128::from(value)),
             _ => false,
         };
         return Ok(Some(Value::Bool(found)));
@@ -2990,7 +3011,7 @@ fn try_eval_range_method(
                 ctx,
             ));
         }
-        let items = crate::interpreter::interpreter_helpers::range_object_values(*start, *end, inclusive, step);
+        let items = crate::interpreter::interpreter_helpers::range_fields_values(fields);
         if matches!(method, "to_list" | "collect") && args.is_empty() {
             return Ok(Some(Value::array(items)));
         }
@@ -2999,11 +3020,11 @@ fn try_eval_range_method(
     Ok(None)
 }
 
-fn range_element_count(start: i64, end: i64, inclusive: bool, step: i64) -> u128 {
+fn range_element_count(start: i128, end: i128, inclusive: bool, step: i64) -> u128 {
     if step == 0 {
         return 0;
     }
-    let (s, e, st) = (i128::from(start), i128::from(end), i128::from(step));
+    let (s, e, st) = (start, end, i128::from(step));
     if st > 0 {
         if inclusive {
             if s > e {
@@ -3032,11 +3053,11 @@ fn range_element_count(start: i64, end: i64, inclusive: bool, step: i64) -> u128
     }
 }
 
-fn range_contains_int(start: i64, end: i64, inclusive: bool, step: i64, needle: i64) -> bool {
+fn range_contains_int(start: i128, end: i128, inclusive: bool, step: i64, needle: i128) -> bool {
     if step == 0 {
         return false;
     }
-    let (s, e, st, n) = (i128::from(start), i128::from(end), i128::from(step), i128::from(needle));
+    let (s, e, st, n) = (start, end, i128::from(step), needle);
     if st > 0 {
         let in_bounds = if inclusive { n >= s && n <= e } else { n >= s && n < e };
         in_bounds && (n - s) % st == 0

@@ -1933,6 +1933,10 @@ pub(super) fn eval_bdd_builtin(
                                 (left, &left_val), (right, &right_val), env, functions, classes,
                             ) {
                                 if *op == BinOp::Eq { equal } else { !equal }
+                            } else if let Some(equal) =
+                                crate::interpreter::uint64_literal_word_eq(left, &left_val, right, &right_val)
+                            {
+                                if *op == BinOp::Eq { equal } else { !equal }
                             } else {
                                 eval_cmp_on_values(
                                     *op, left_val.clone(), right_val.clone(), env, functions, classes, enums, impl_methods,

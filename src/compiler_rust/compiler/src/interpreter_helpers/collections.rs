@@ -566,12 +566,8 @@ pub(crate) fn iter_to_vec(val: &Value) -> Result<Vec<Value>, CompileError> {
             })
             .collect()),
         Value::Object { class, fields } if class == BUILTIN_RANGE => {
-            // Range object
-            let start = fields.get("start").and_then(|v| v.as_int().ok()).unwrap_or(0);
-            let end = fields.get("end").and_then(|v| v.as_int().ok()).unwrap_or(0);
-            let inclusive = fields.get("inclusive").map(|v| v.truthy()).unwrap_or(false);
-            let step = fields.get("step").and_then(|v| v.as_int().ok()).unwrap_or(1);
-            Ok(range_object_values(start, end, inclusive, step))
+            // Range object (handles both signed i64 and unsigned u64 bounds)
+            Ok(range_fields_values(fields))
         }
         other => {
             let ctx = ErrorContext::new()
@@ -583,6 +579,61 @@ pub(crate) fn iter_to_vec(val: &Value) -> Result<Vec<Value>, CompileError> {
             ))
         }
     }
+}
+
+/// Materialise a range object from its `fields` map, preserving unsigned
+/// `Value::UInt` endpoints (including `u64` values >= 2^63) via `i128`
+/// comparisons and stepping so high-bit unsigned bounds never wrap negative.
+pub(crate) fn range_fields_values(fields: &HashMap<String, Value>) -> Vec<Value> {
+    let start_val = fields.get("start");
+    let end_val = fields.get("end");
+    let inclusive = fields.get("inclusive").map(|v| v.truthy()).unwrap_or(false);
+    let step = fields.get("step").and_then(|v| v.as_int().ok()).unwrap_or(1);
+    let unsigned_width = match (start_val, end_val) {
+        (Some(Value::UInt { width: w1, .. }), Some(Value::UInt { width: w2, .. })) => Some((*w1).max(*w2)),
+        (Some(Value::UInt { width, .. }), _) | (_, Some(Value::UInt { width, .. })) => Some(*width),
+        _ => None,
+    };
+    let Some(width) = unsigned_width else {
+        let start = start_val.and_then(|v| v.as_int().ok()).unwrap_or(0);
+        let end = end_val.and_then(|v| v.as_int().ok()).unwrap_or(0);
+        return range_object_values(start, end, inclusive, step);
+    };
+    let to_i128 = |v: Option<&Value>| -> i128 {
+        match v {
+            Some(Value::UInt { value, .. }) => i128::from(*value),
+            Some(Value::Int(n)) => i128::from(*n),
+            Some(other) => i128::from(other.as_int().unwrap_or(0)),
+            None => 0,
+        }
+    };
+    let start = to_i128(start_val);
+    let end = to_i128(end_val);
+    let step = i128::from(if step == 0 { 1 } else { step });
+    let mut values = Vec::new();
+    let mut i = start;
+    let max_for_width: i128 = if width >= 64 { i128::from(u64::MAX) } else { (1i128 << width) - 1 };
+    let make_val = |n: i128| -> Value {
+        if n >= 0 && n <= max_for_width {
+            Value::UInt { value: n as u64, width }
+        } else if n > i128::from(i64::MAX) && n <= i128::from(u64::MAX) {
+            Value::UInt { value: n as u64, width: 64 }
+        } else {
+            Value::Int(n as i64)
+        }
+    };
+    if step > 0 {
+        while if inclusive { i <= end } else { i < end } {
+            values.push(make_val(i));
+            i += step;
+        }
+    } else {
+        while if inclusive { i >= end } else { i > end } {
+            values.push(make_val(i));
+            i += step;
+        }
+    }
+    values
 }
 
 /// Materialise a range object's integer sequence, honouring an optional `step`.
@@ -704,6 +755,69 @@ mod iter_to_vec_list_tests {
         assert!(
             iter_to_vec(&other).is_err(),
             "an arbitrary ClassInstance is not iterable"
+        );
+    }
+
+    #[test]
+    fn range_fields_values_handles_u64_above_i64_max() {
+        let empty = super::super::objects::create_range_object_values(
+            Some(Value::UInt {
+                value: u64::MAX,
+                width: 64,
+            }),
+            Some(Value::UInt { value: 3, width: 64 }),
+            simple_parser::ast::RangeBound::Exclusive,
+        );
+        assert_eq!(iter_to_vec(&empty).unwrap(), Vec::<Value>::new());
+
+        let top_excl = super::super::objects::create_range_object_values(
+            Some(Value::UInt {
+                value: u64::MAX - 2,
+                width: 64,
+            }),
+            Some(Value::UInt {
+                value: u64::MAX,
+                width: 64,
+            }),
+            simple_parser::ast::RangeBound::Exclusive,
+        );
+        assert_eq!(
+            iter_to_vec(&top_excl).unwrap(),
+            vec![
+                Value::UInt {
+                    value: u64::MAX - 2,
+                    width: 64
+                },
+                Value::UInt {
+                    value: u64::MAX - 1,
+                    width: 64
+                },
+            ]
+        );
+
+        let top_incl = super::super::objects::create_range_object_values(
+            Some(Value::UInt {
+                value: u64::MAX - 1,
+                width: 64,
+            }),
+            Some(Value::UInt {
+                value: u64::MAX,
+                width: 64,
+            }),
+            simple_parser::ast::RangeBound::Inclusive,
+        );
+        assert_eq!(
+            iter_to_vec(&top_incl).unwrap(),
+            vec![
+                Value::UInt {
+                    value: u64::MAX - 1,
+                    width: 64
+                },
+                Value::UInt {
+                    value: u64::MAX,
+                    width: 64
+                },
+            ]
         );
     }
 }

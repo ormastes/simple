@@ -2964,6 +2964,25 @@ impl Lowerer {
                 if compound_assign_binop(assign.op).is_none() {
                     self.reject_out_of_range_literal(target.ty, &value, "the assignment target")?;
                 }
+                let value = if compound_assign_binop(assign.op).is_none()
+                    && matches!(target.kind, HirExprKind::Index { .. })
+                    && matches!(
+                        target.ty,
+                        TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32
+                    )
+                    && value.ty != target.ty
+                    && Self::is_numeric_type_id(value.ty)
+                {
+                    HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(value),
+                            target: target.ty,
+                        },
+                        ty: target.ty,
+                    }
+                } else {
+                    value
+                };
                 self.reject_scalar_into_function_local(&target, &value, ctx)?;
                 if let HirExprKind::Local(index) = target.kind {
                     if self.value_has_unproven_array(&value, ctx) {

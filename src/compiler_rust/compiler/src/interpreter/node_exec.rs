@@ -219,19 +219,26 @@ fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {
 /// does. Without it the list holds a value of another form, and the next typed
 /// return or assignment copies the whole list to convert it: a new handle, so
 /// `p = append(p, x)` looks like a new list for the parameter `p`.
-pub(crate) fn coerce_to_named_list_element(env: &Env, name: &str, whole_list: bool, value: Value) -> Value {
-    let mut ty = env.declared_slot_type(name);
+pub(crate) fn coerce_to_array_element_type(ty: Option<&Type>, whole_list: bool, value: Value) -> Value {
+    let mut ty = ty;
     while let Some(Type::Capability { inner, .. }) = ty {
         ty = Some(inner);
     }
-    let Some(list @ Type::Array { element, .. }) = ty else {
+    let Some(resolved) = ty.map(super::resolve_declared_type_alias) else {
         return value;
     };
-    let target = if whole_list { list } else { element.as_ref() };
+    let Type::Array { ref element, .. } = resolved else {
+        return value;
+    };
+    let target = if whole_list { &resolved } else { element.as_ref() };
     if !value_needs_declared_coercion(&value, target) {
         return value;
     }
     coerce_to_declared_type(value, Some(target))
+}
+
+pub(crate) fn coerce_to_named_list_element(env: &Env, name: &str, whole_list: bool, value: Value) -> Value {
+    coerce_to_array_element_type(env.declared_slot_type(name), whole_list, value)
 }
 
 fn coerce_to_declared_array(value: Value, element: &Type) -> Value {
@@ -569,6 +576,10 @@ fn coerce_field_value(value: Value, ty: &Type, init: Option<&Expr>) -> Value {
         Type::Array { element, .. } if has_coercible_slot_type(element) => {
             coerce_to_declared_array(value, element)
         }
+        Type::Simple(name) if matches!(name.as_str(), "i8" | "i16" | "i32" | "i64") => {
+            coerce_to_declared_signed(value, name)
+        }
+        Type::Optional(inner) if is_signed_int_type(inner) => coerce_to_declared_signed_optional(value, inner),
         _ => {
             let value = coerce_to_declared_unsigned(value, Some(ty));
             coerce_to_declared_float(value, Some(ty))
@@ -2212,7 +2223,7 @@ fn resolve_place_class_name(expr: &Expr, env: &Env) -> Option<String> {
     }
 }
 
-fn resolve_assign_slot_type(target: &Expr, env: &Env, classes: &HashMap<String, Arc<ClassDef>>) -> Option<Type> {
+pub(crate) fn resolve_assign_slot_type(target: &Expr, env: &Env, classes: &HashMap<String, Arc<ClassDef>>) -> Option<Type> {
     match target {
         Expr::Identifier(name) => env
             .declared_slot_type(name)
