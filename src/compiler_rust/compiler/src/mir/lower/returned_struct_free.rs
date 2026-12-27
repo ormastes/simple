@@ -1330,6 +1330,7 @@ pub(super) fn param_copy_exit_plan(
     entry_copy: &HashMap<String, Vec<Option<TypeId>>>,
     readonly_borrow: &HashMap<String, Vec<Option<TypeId>>>,
     closure_args: &HashSet<usize>,
+    value_struct: &dyn Fn(TypeId) -> bool,
 ) -> Option<ParamCopyExitPlan> {
     let ty = def.params.get(i)?.ty;
     let mut exempt: HashSet<*const HirExpr> = HashSet::new();
@@ -1355,23 +1356,30 @@ pub(super) fn param_copy_exit_plan(
             }
         }
     });
-    // A binding `val x = m` of the bare parameter to a local of the same
-    // value-struct type deep-copies it (site G): `x` is a private block, so
-    // the bare mention hands nothing out.
+    // A binding `val x = m` of the bare parameter, or a mutated field-chain
+    // binding `var q = h.p; q.x = 7` of a nested value-struct field, deep-copies
+    // it (site G): `x`/`q` is a private block, so the read hands nothing out
+    // (lowering confirms `AggregateCopy` was emitted via `param_copy_binds`).
     let mut binds = Vec::new();
     visit_lists(&def.body, &mut |list| {
-        for s in list {
+        for (stmt_i, s) in list.iter().enumerate() {
             if let HirStmt::Let {
                 local_index,
                 ty: let_ty,
                 value: Some(v),
             } = s
             {
-                if *local_index != i
+                let bare_param_bind = *local_index != i
                     && *let_ty == ty
                     && v.ty == ty
-                    && matches!(v.kind, HirExprKind::Local(idx) if idx == i)
-                {
+                    && matches!(v.kind, HirExprKind::Local(idx) if idx == i);
+                let changed_field_bind = *local_index != i
+                    && *let_ty == v.ty
+                    && value_struct(v.ty)
+                    && matches!(v.kind, HirExprKind::FieldAccess { .. })
+                    && field_chain_root_local(v) == Some(i)
+                    && super::array_move::stmts_assign_local(&list[stmt_i + 1..], *local_index);
+                if bare_param_bind || changed_field_bind {
                     exempt.insert(v as *const HirExpr);
                     binds.push(s as *const HirStmt as usize);
                 }
@@ -2050,7 +2058,26 @@ pub(crate) fn compute_struct_return_releases(
                     let bind_changed_place = (matches!(
                         v.kind,
                         HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } | HirExprKind::Global(_)
-                    ) || matches!(v.kind, HirExprKind::Local(idx) if idx >= nparams))
+                    ) || matches!(v.kind, HirExprKind::Local(idx) if idx >= nparams)
+                        || matches!(
+                            &v.kind,
+                            HirExprKind::BuiltinCall { name, .. }
+                                if matches!(
+                                    name.as_str(),
+                                    "rt_enum_payload"
+                                        | "rt_unwrap_or_self"
+                                        | "rt_unwrap_or_trap"
+                                        | "rt_unwrap_or_value"
+                                )
+                        )
+                        || matches!(
+                            &v.kind,
+                            HirExprKind::MethodCall { method, .. }
+                                if matches!(
+                                    method.as_str(),
+                                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+                                )
+                        ))
                         && *let_ty == v.ty
                         && literal_value_struct(v.ty)
                         && !super::array_move::is_module_init_function(&func.name)

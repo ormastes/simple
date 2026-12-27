@@ -665,3 +665,113 @@ fn main() -> i64:
     // Each iteration adds 7 + 7 + 16 = 30; 20000 * 30 = 600000; h.p.x = 1, h.p.inner.y = 2.
     assert_eq!(got, 600000 * 100 + 12);
 }
+
+#[test]
+fn value_struct_param_changed_field_copy_frees_inner_and_copy() {
+    use simple_compiler::codegen::JitCompiler;
+    use simple_compiler::hir::BinOp;
+    use simple_compiler::mir::{CallTarget, MirInst};
+    use simple_compiler::{hir, mir};
+    use simple_parser::Parser;
+
+    let src = r#"
+struct P:
+    x: i64
+    y: i64
+
+struct H:
+    p: P
+
+enum Tree:
+    Leaf(p: P)
+    Empty
+
+fn plain(h: H) -> i64:
+    var q = h.p
+    q.x = 7
+    q.x
+
+fn plain_return(h: H) -> i64:
+    var q = h.p
+    q.x = 7
+    return q.x
+
+fn pat_match(t: Tree) -> i64:
+    match t:
+        case Tree.Leaf(mut r):
+            r.x = 7
+            r.x
+        case Tree.Empty:
+            0
+
+fn main() -> i64:
+    val h = H(p: P(x: 1, y: 2))
+    val t = Tree.Leaf(p: P(x: 1, y: 2))
+    var acc = 0
+    var i = 0
+    while i < 20000:
+        acc = acc + plain(h) + plain_return(h) + pat_match(t)
+        i = i + 1
+    acc * 100 + h.p.x * 10 + h.p.y
+"#;
+    let ast = Parser::new(src).parse().expect("parse");
+    let hir_mod = hir::lower(&ast).expect("hir");
+    let mir_mod = mir::lower_to_mir(&hir_mod).expect("mir");
+    for fname in ["plain", "plain_return"] {
+        let f = mir_mod
+            .functions
+            .iter()
+            .find(|f| f.name == fname)
+            .unwrap_or_else(|| panic!("missing function {fname}"));
+        let frees = f
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_free")))
+            .count();
+        let has_ptr_identity_check = f
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .any(|i| matches!(i, MirInst::BinOp { op: BinOp::Is, .. }));
+        assert!(
+            has_ptr_identity_check,
+            "{fname} must compare param copy by pointer identity (BinOp::Is), not structural NotEq"
+        );
+        if fname == "plain" {
+            assert_eq!(
+                frees, 3,
+                "{fname} must emit 3 rt_free calls (q copy + h.p inner entry copy + h outer entry copy); blocks: {:#?}",
+                f.blocks
+            );
+        } else {
+            assert!(
+                frees >= 3,
+                "{fname} must emit at least 3 rt_free calls (q copy + h.p inner entry copy + h outer entry copy), got {frees}; blocks: {:#?}",
+                f.blocks
+            );
+        }
+    }
+    let pat_fn = mir_mod
+        .functions
+        .iter()
+        .find(|f| f.name == "pat_match")
+        .expect("missing pat_match");
+    let pat_frees = pat_fn
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_free")))
+        .count();
+    assert_eq!(
+        pat_frees, 1,
+        "pat_match must emit 1 rt_free for mutated pattern copy `r`; blocks: {:#?}",
+        pat_fn.blocks
+    );
+    let jit_mir = mir::lower_to_mir_jit(&hir_mod).expect("jit mir");
+    let mut jit = JitCompiler::new_static().expect("jit");
+    jit.compile_module(&jit_mir).expect("compile");
+    let got = unsafe { jit.call_i64_void("main").expect("exec") };
+    // 20000 * (7 + 7 + 7) = 420000; h.p.x = 1, h.p.y = 2.
+    assert_eq!(got, 420000 * 100 + 12);
+}

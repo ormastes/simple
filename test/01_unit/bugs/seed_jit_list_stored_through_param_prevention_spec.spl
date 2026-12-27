@@ -1,0 +1,185 @@
+# @jit_spec_entry
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: parameter field-store array release stays sound under aliasing,
+# same-call holder+field aliasing (B1), same-call double-mut aliasing (B2),
+# nested evaluation-order mutation (B3), and multi-hop &mut forwarding.
+
+Bug: seed_jit_list_stored_through_parameter_never_frees_old_list_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+
+val HEAP_KIND_ARRAY: i64 = 2
+
+class Holder:
+    xs: [i64]
+
+fn make_list(base: i64) -> [i64]:
+    var out: [i64] = []
+    var j = 0
+    while j < 4:
+        out.push(base + j)
+        j = j + 1
+    out
+
+# Clean forwarded &mut helpers (disjoint callers only) -> frees replaced lists
+fn inner_set(h: &mut Holder, ys: [i64]):
+    h.xs = ys
+
+fn outer_set(h: &mut Holder, ys: [i64]):
+    inner_set(h, ys)
+
+# Separate callees for aliasing / evaluation-order safety checks -> must disable release
+fn aliased_set(h: &mut Holder, ys: [i64]):
+    h.xs = ys
+
+fn self_set(h: &mut Holder, ys: [i64]):
+    h.xs = ys
+
+fn self_swap(a: &mut Holder, b: &mut Holder):
+    var t = a.xs
+    a.xs = b.xs
+    b.xs = t
+
+fn overwrite_then_read(r: &mut Holder, ys: [i64]) -> i64:
+    r.xs = [99, 98]
+    ys[0]
+
+fn overwrite_then_copy(r: &mut Holder, ys: [i64]):
+    r.xs = [99]
+    r.xs = ys
+
+fn alias_two_mut_inner(a: &mut Holder, ys: [i64]) -> i64:
+    a.xs = [99]
+    ys[0]
+
+fn alias_two_mut(a: &mut Holder, b: &mut Holder) -> i64:
+    alias_two_mut_inner(a, b.xs)
+
+fn overwrite_for_arg(r: &mut Holder) -> i64:
+    r.xs = [99, 98]
+    0
+
+fn read_after(ys: [i64], _k: i64) -> i64:
+    ys[0]
+
+fn overwrite_for_idx(r: &mut Holder) -> i64:
+    r.xs = [99]
+    2
+
+fn overwrite_for_contains(r: &mut Holder) -> i64:
+    r.xs = [99]
+    20
+
+fn run_aliased_case() -> (i64, i64, i64, i64):
+    var h = Holder(xs: [11, 12, 13])
+    var saved: [i64] = []
+    saved = h.xs
+    aliased_set(h, [91, 92])
+    (saved[0], saved.len(), h.xs[0], h.xs.len())
+
+fn run_self_alias_case() -> (i64, i64, i64):
+    var h = Holder(xs: [42, 43])
+    self_swap(h, h)
+    self_set(h, h.xs)
+    (h.xs[0], h.xs[1], h.xs.len())
+
+fn run_b1_b2_cases() -> (i64, i64, i64, i64):
+    var r1 = Holder(xs: [10, 20, 30, 40])
+    val v_read = overwrite_then_read(r1, r1.xs)
+    var r2 = Holder(xs: [10, 20, 30, 40])
+    overwrite_then_copy(r2, r2.xs)
+    var r3 = Holder(xs: [10, 20, 30, 40])
+    val v_two = alias_two_mut(r3, r3)
+    (v_read, r2.xs.len(), r2.xs[0], v_two)
+
+fn run_b3_cases() -> (i64, i64, bool):
+    var a1 = Holder(xs: [10, 20, 30, 40])
+    val v_arg = read_after(a1.xs, overwrite_for_arg(a1))
+    var a2 = Holder(xs: [10, 20, 30, 40])
+    val v_idx = a2.xs[overwrite_for_idx(a2)]
+    var a3 = Holder(xs: [10, 20, 30, 40])
+    val v_contains = a3.xs.contains(overwrite_for_contains(a3))
+    (v_arg, v_idx, v_contains)
+
+fn read_two(ys: [i64], k: i64) -> i64:
+    ys[k]
+
+fn trigger_trailing_call(r: &mut Holder) -> i64:
+    read_two(r.xs, match 0:
+        case _:
+            r.xs = make_list(999)
+            1
+    )
+
+fn trigger_trailing_contains(r: &mut Holder) -> bool:
+    r.xs.contains(match 0:
+        case _:
+            r.xs = make_list(999)
+            100
+    )
+
+fn run_trailing_block_cases() -> (i64, i64, bool):
+    var r1 = Holder(xs: make_list(100))
+    val v_param = trigger_trailing_call(r1)
+    var a = Holder(xs: make_list(100))
+    val v_local = read_two(a.xs, match 0:
+        case _:
+            a.xs = make_list(999)
+            1
+    )
+    var r2 = Holder(xs: make_list(100))
+    val v_contains = trigger_trailing_contains(r2)
+    (v_param, v_local, v_contains)
+
+fn measure_forwarded_set() -> (i64, i64):
+    var h = Holder(xs: make_list(0))
+    val before = rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+    var i = 0
+    while i < 150:
+        outer_set(h, make_list(i))
+        i = i + 1
+    val delta = rt_heap_live_count_by_kind(HEAP_KIND_ARRAY) - before
+    (h.xs[0], delta)
+
+describe "seed JIT list stored through parameter prevention":
+    it "preserves an externally aliased list when holder field is overwritten through &mut":
+        val (s0, slen, h0, hlen) = run_aliased_case()
+        expect(s0).to_equal(11)
+        expect(slen).to_equal(3)
+        expect(h0).to_equal(91)
+        expect(hlen).to_equal(2)
+
+    it "handles self-swap and self-field store without corrupting values":
+        val (x0, x1, xlen) = run_self_alias_case()
+        expect(x0).to_equal(42)
+        expect(x1).to_equal(43)
+        expect(xlen).to_equal(2)
+
+    it "disables release for same-call holder+field aliasing and double-mut aliasing (B1/B2)":
+        val (v_read, copy_len, copy_first, v_two) = run_b1_b2_cases()
+        expect(v_read).to_equal(10)
+        expect(copy_len).to_equal(4)
+        expect(copy_first).to_equal(10)
+        expect(v_two).to_equal(10)
+
+    it "disables release for nested evaluation-order mutations in call arg, index, and method arg (B3)":
+        val (v_arg, v_idx, v_contains) = run_b3_cases()
+        expect(v_arg).to_equal(10)
+        expect(v_idx).to_equal(30)
+        expect(v_contains).to_equal(true)
+
+    it "disables release for trailing-colon-block field overwrites inside call and method arguments":
+        val (v_param, v_local, v_contains) = run_trailing_block_cases()
+        expect(v_param).to_equal(101)
+        expect(v_local).to_equal(101)
+        expect(v_contains).to_equal(true)
+
+    it "frees replaced lists through forwarded &mut helper calls":
+        val (first_elem, delta) = measure_forwarded_set()
+        expect(first_elem).to_equal(149)
+        expect(delta <= 4).to_equal(true)

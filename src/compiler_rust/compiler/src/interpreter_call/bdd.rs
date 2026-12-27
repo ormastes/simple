@@ -1058,6 +1058,11 @@ fn extract_desc_str(args: &[Argument], default: &str) -> String {
                         out.push_str(&expr_to_text(e));
                         out.push('}');
                     }
+                    FStringPart::DebugExpr(e) => {
+                        out.push('{');
+                        out.push_str(&expr_to_text(e));
+                        out.push_str(":?}");
+                    }
                 }
             }
             out

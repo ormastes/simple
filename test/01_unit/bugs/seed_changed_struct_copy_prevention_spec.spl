@@ -1,0 +1,65 @@
+# @jit_spec_entry
+# @cover src/compiler_rust/compiler/src/mir/lower/returned_struct_free.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: nested value-struct field copies, early returns, and escaping copies
+# keep value semantics with no double-free or use-after-free.
+
+Bug: seed_changed_struct_copy_never_freed_2026-12-26
+"""
+use std.spec.{describe, it, expect}
+
+struct Inner:
+    v: i64
+
+struct Outer:
+    x: i64
+    inner: Inner
+
+struct Boxed:
+    o: Outer
+
+fn nested_mut(b: Boxed, flag: bool) -> i64:
+    var q = b.o
+    q.x = 11
+    q.inner.v = 22
+    if flag:
+        return q.x + q.inner.v
+    q.x * 10 + q.inner.v
+
+fn escaping_changed_copy(b: Boxed) -> Outer:
+    var q = b.o
+    q.x = 99
+    q.inner.v = 88
+    q
+
+fn reassigned_copy(b: Boxed) -> i64:
+    var q = b.o
+    q.x = 7
+    q = b.o
+    q.x = 8
+    q.x + q.inner.v
+
+describe "changed struct copy freeing prevention":
+    it "handles nested value-struct mutation on both early and fallthrough exits":
+        val b = Boxed(o: Outer(x: 1, inner: Inner(v: 2)))
+        var acc = 0
+        var i = 0
+        while i < 5000:
+            acc = acc + nested_mut(b, i % 2 == 0)
+            i = i + 1
+        # 2500 * 33 + 2500 * 132 = 82500 + 330000 = 412500
+        expect(acc).to_equal(412500)
+        expect(b.o.x).to_equal(1)
+        expect(b.o.inner.v).to_equal(2)
+
+    it "keeps returned changed copies alive and handles reassigned copies safely":
+        val b = Boxed(o: Outer(x: 3, inner: Inner(v: 4)))
+        val out = escaping_changed_copy(b)
+        expect(out.x).to_equal(99)
+        expect(out.inner.v).to_equal(88)
+        expect(b.o.x).to_equal(3)
+        expect(b.o.inner.v).to_equal(4)
+        expect(reassigned_copy(b)).to_equal(12)
+        expect(b.o.x).to_equal(3)

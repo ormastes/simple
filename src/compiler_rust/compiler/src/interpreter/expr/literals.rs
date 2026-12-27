@@ -208,6 +208,24 @@ pub(super) fn eval_literal_expr(
                             .unwrap_or_else(|| v.to_display_string());
                         out.push_str(&display);
                     }
+                    FStringPart::DebugExpr(e) => {
+                        let v = evaluate_expr(e, env, functions, classes, enums, impl_methods)?;
+                        let is_presence = matches!(e, Expr::ExistsCheck(_));
+                        let is_declared_opt = crate::interpreter::resolve_assign_slot_type(e, env, classes)
+                            .is_some_and(|ty| matches!(ty, simple_parser::ast::Type::Optional(_)));
+                        let display = match &v {
+                            Value::Enum { enum_name, .. } if enum_name == "Option" => v.to_display_string(),
+                            Value::Nil if is_presence || is_declared_opt => "Option::None".to_string(),
+                            _ if is_presence || is_declared_opt => {
+                                let inner = try_call_fmt_method(&v, env, functions, classes, enums, impl_methods)
+                                    .unwrap_or_else(|| v.to_display_string());
+                                format!("Option::Some({inner})")
+                            }
+                            _ => try_call_fmt_method(&v, env, functions, classes, enums, impl_methods)
+                                .unwrap_or_else(|| v.to_display_string()),
+                        };
+                        out.push_str(&display);
+                    }
                 }
             }
             Ok(Some(Value::text(out)))
@@ -233,7 +251,7 @@ pub(super) fn eval_literal_expr(
                 for part in parts {
                     match part {
                         FStringPart::Literal(lit) => default_template.push_str(lit),
-                        FStringPart::Expr(e) => {
+                        FStringPart::Expr(e) | FStringPart::DebugExpr(e) => {
                             // Record placeholder for substitution
                             if let Expr::Identifier(id) = e {
                                 default_template.push_str(&format!("{{{}}}", id));

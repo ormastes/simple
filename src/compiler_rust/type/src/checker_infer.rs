@@ -8,7 +8,7 @@ impl TypeChecker {
                 use simple_parser::ast::FStringPart;
                 for part in parts {
                     let e_opt = match part {
-                        FStringPart::Expr(e) => Some(e),
+                        FStringPart::Expr(e) | FStringPart::DebugExpr(e) => Some(e),
                         _ => None,
                     };
                     if let Some(e) = e_opt {

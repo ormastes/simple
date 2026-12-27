@@ -139,7 +139,7 @@ fn find_max_numbered(expr: &Expr) -> usize {
             .fold(0, |acc, (k, v)| acc.max(find_max_numbered(k)).max(find_max_numbered(v))),
         Expr::FString { parts, .. } => parts.iter().fold(0, |acc, part| {
             acc.max(match part {
-                FStringPart::Expr(expr) => find_max_numbered(expr),
+                FStringPart::Expr(expr) | FStringPart::DebugExpr(expr) => find_max_numbered(expr),
                 FStringPart::Literal(_) => 0,
             })
         }),
@@ -332,7 +332,7 @@ fn count_placeholders(expr: &Expr) -> usize {
         // already collapses via `find_max_numbered`/`replace_numbered_placeholders`.
         Expr::FString { parts, .. } => {
             if parts.iter().any(|part| match part {
-                FStringPart::Expr(expr) => count_placeholders(expr) > 0,
+                FStringPart::Expr(expr) | FStringPart::DebugExpr(expr) => count_placeholders(expr) > 0,
                 FStringPart::Literal(_) => false,
             }) {
                 1
@@ -448,7 +448,7 @@ fn replace_placeholders(expr: Expr, counter: &mut usize) -> Expr {
             // (reserved once from the outer counter), instead of each
             // occurrence grabbing its own incrementing slot.
             let has_bare_placeholder = parts.iter().any(|part| match part {
-                FStringPart::Expr(expr) => count_placeholders(expr) > 0,
+                FStringPart::Expr(expr) | FStringPart::DebugExpr(expr) => count_placeholders(expr) > 0,
                 FStringPart::Literal(_) => false,
             });
             let parts = if has_bare_placeholder {
@@ -510,6 +510,7 @@ fn replace_fstring_parts_shared_slot(parts: Vec<FStringPart>, slot: usize) -> Ve
         .into_iter()
         .map(|part| match part {
             FStringPart::Expr(expr) => FStringPart::Expr(replace_bare_placeholder_fixed(expr, slot)),
+            FStringPart::DebugExpr(expr) => FStringPart::DebugExpr(replace_bare_placeholder_fixed(expr, slot)),
             FStringPart::Literal(text) => FStringPart::Literal(text),
         })
         .collect()
@@ -640,6 +641,7 @@ fn replace_numbered_fstring_parts(parts: Vec<FStringPart>) -> Vec<FStringPart> {
         .into_iter()
         .map(|part| match part {
             FStringPart::Expr(expr) => FStringPart::Expr(replace_numbered_placeholders(expr)),
+            FStringPart::DebugExpr(expr) => FStringPart::DebugExpr(replace_numbered_placeholders(expr)),
             FStringPart::Literal(text) => FStringPart::Literal(text),
         })
         .collect()
@@ -848,7 +850,7 @@ mod tests {
             Expr::Binary { left, right, .. } => contains_lambda(left) || contains_lambda(right),
             Expr::Unary { operand, .. } => contains_lambda(operand),
             Expr::FString { parts, .. } => parts.iter().any(|p| match p {
-                FStringPart::Expr(e) => contains_lambda(e),
+                FStringPart::Expr(e) | FStringPart::DebugExpr(e) => contains_lambda(e),
                 FStringPart::Literal(_) => false,
             }),
             _ => false,

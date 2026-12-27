@@ -4262,4 +4262,88 @@ mod array_set_kernel_tests {
         ));
         assert_eq!(bytes, vec![44u8, 44, 44]);
     }
+
+    #[test]
+    fn field_byte_array_push_after_function_call_mutates_in_place() {
+        // Bug: interpreter_push_copies_a_field_array_once_passed_to_a_function_2026-12-26.
+        // Passing a `[u8]` field to a function coerces it to `Value::ByteArray`.
+        // Subsequent `obj.data.push(b)` must still take the in-place fast path
+        // (zero full-buffer copies when uniquely owned) while preserving COW
+        // isolation when genuinely aliased.
+        let mut env = Env::new();
+        let mut backing = Vec::with_capacity(64);
+        backing.push(1u8);
+        let initial_ptr = backing.as_ptr();
+        let mut fields: HashMap<String, Value> = HashMap::new();
+        fields.insert("data".to_string(), Value::ByteArray(Arc::new(backing)));
+        env.insert(
+            "acc".to_string(),
+            Value::Object {
+                class: "Acc".to_string(),
+                fields: Arc::new(fields),
+            },
+        );
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+        for b in 2..=32i64 {
+            let args = vec![simple_parser::ast::Argument::new(None, Expr::Integer(b))];
+            let res = try_field_array_mutation_in_place(
+                "acc",
+                "data",
+                "push",
+                &args,
+                &mut env,
+                &mut functions,
+                &mut classes,
+                &enums,
+                &impl_methods,
+            )
+            .expect("push succeeds");
+            assert!(res.is_some(), "Value::ByteArray field must hit in-place fast path");
+        }
+        let Value::Object { fields, .. } = env.get("acc").expect("acc present") else {
+            panic!("expected Object");
+        };
+        let Value::ByteArray(arc) = fields.get("data").expect("data present") else {
+            panic!("expected ByteArray");
+        };
+        assert_eq!(arc.len(), 32);
+        assert_eq!(
+            arc.as_ptr(),
+            initial_ptr,
+            "uniquely owned Value::ByteArray must mutate in place without reallocating/copying"
+        );
+
+        // Now alias `data` and verify COW isolation preserves the alias.
+        let alias = Value::ByteArray(Arc::clone(arc));
+        env.insert("saved".to_string(), alias);
+        let args = vec![simple_parser::ast::Argument::new(None, Expr::Integer(99))];
+        let res = try_field_array_mutation_in_place(
+            "acc",
+            "data",
+            "push",
+            &args,
+            &mut env,
+            &mut functions,
+            &mut classes,
+            &enums,
+            &impl_methods,
+        )
+        .expect("aliased push succeeds");
+        assert!(res.is_some());
+        let Value::ByteArray(saved_arc) = env.get("saved").expect("saved") else {
+            panic!("expected saved ByteArray");
+        };
+        assert_eq!(saved_arc.len(), 32, "aliased copy must remain untouched");
+        let Value::Object { fields, .. } = env.get("acc").expect("acc") else {
+            panic!("expected Object");
+        };
+        let Value::ByteArray(updated_arc) = fields.get("data").expect("data") else {
+            panic!("expected ByteArray");
+        };
+        assert_eq!(updated_arc.len(), 33);
+        assert_eq!(updated_arc[32], 99);
+    }
 }

@@ -525,7 +525,7 @@ fn strip_inactive_cfg_arch_imports_in_stmts(stmts: &mut Vec<Node>, target_arch: 
             Expr::FString { parts, .. } => {
                 for part in parts {
                     match part {
-                        FStringPart::Expr(expr) => {
+                        FStringPart::Expr(expr) | FStringPart::DebugExpr(expr) => {
                             strip_in_expr(expr, target_arch);
                         }
                         FStringPart::Literal(_) => {}
@@ -535,7 +535,7 @@ fn strip_inactive_cfg_arch_imports_in_stmts(stmts: &mut Vec<Node>, target_arch: 
             Expr::I18nTemplate { parts, args, .. } => {
                 for part in parts {
                     match part {
-                        FStringPart::Expr(expr) => {
+                        FStringPart::Expr(expr) | FStringPart::DebugExpr(expr) => {
                             strip_in_expr(expr, target_arch);
                         }
                         FStringPart::Literal(_) => {}

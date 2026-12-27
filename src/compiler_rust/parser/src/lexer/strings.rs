@@ -772,6 +772,10 @@ impl<'a> super::Lexer<'a> {
         if s.is_empty() {
             return false;
         }
+        // Simple's only supported interpolation format spec is `:?` (Option / value debug).
+        if s == "?" {
+            return true;
+        }
 
         // Format spec characters (Python-style):
         // Alignment: < > ^ =

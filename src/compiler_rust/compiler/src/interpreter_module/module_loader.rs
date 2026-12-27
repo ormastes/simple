@@ -319,48 +319,75 @@ fn slice_contains_ident(text: &str, ident: &str) -> bool {
 }
 
 fn source_reexports_any_name(source: &str, requested_names: &[String]) -> bool {
-    if !source.contains("export") {
+    if !source.contains("export") && !source.contains("pub use") {
         return false;
     }
-    let mut in_braced_export_use = false;
+    let mut in_braced_reexport = false;
+    let mut in_comma_reexport = false;
     for line in source.lines() {
         let code = line.split('#').next().unwrap_or("");
         let trimmed = code.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if !in_braced_export_use {
-            let Some(after_export) = trimmed.strip_prefix("export") else {
-                continue;
-            };
-            if !after_export.starts_with(char::is_whitespace) {
-                continue;
-            }
-            let after_export = after_export.trim_start();
-            let Some(after_use) = after_export.strip_prefix("use") else {
-                continue;
-            };
-            if !after_use.starts_with(char::is_whitespace) {
-                continue;
-            }
-            let body = after_use.trim_start();
-            if body.contains(".*")
-                || requested_names.iter().any(|name| slice_contains_ident(body, name))
-            {
-                return true;
-            }
-            if body.contains('{') && !body.contains('}') {
-                in_braced_export_use = true;
-            }
-        } else {
+        if in_braced_reexport {
             if trimmed.contains(".*")
                 || requested_names.iter().any(|name| slice_contains_ident(trimmed, name))
             {
                 return true;
             }
             if trimmed.contains('}') {
-                in_braced_export_use = false;
+                in_braced_reexport = false;
             }
+            continue;
+        }
+        if in_comma_reexport {
+            if trimmed.contains(".*")
+                || requested_names.iter().any(|name| slice_contains_ident(trimmed, name))
+            {
+                return true;
+            }
+            in_comma_reexport = trimmed.ends_with(',');
+            continue;
+        }
+        let body = if let Some(after_export) = trimmed.strip_prefix("export") {
+            if !after_export.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let after_export = after_export.trim_start();
+            if let Some(after_use) = after_export.strip_prefix("use") {
+                if after_use.starts_with(char::is_whitespace) {
+                    after_use.trim_start()
+                } else {
+                    after_export
+                }
+            } else {
+                after_export
+            }
+        } else if let Some(after_pub) = trimmed.strip_prefix("pub") {
+            if !after_pub.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let after_pub = after_pub.trim_start();
+            let Some(after_use) = after_pub.strip_prefix("use") else {
+                continue;
+            };
+            if !after_use.starts_with(char::is_whitespace) {
+                continue;
+            }
+            after_use.trim_start()
+        } else {
+            continue;
+        };
+        if body.contains(".*")
+            || requested_names.iter().any(|name| slice_contains_ident(body, name))
+        {
+            return true;
+        }
+        if body.contains('{') && !body.contains('}') {
+            in_braced_reexport = true;
+        } else if body.ends_with(',') {
+            in_comma_reexport = true;
         }
     }
     false
@@ -4639,5 +4666,55 @@ mod private_call_visibility_tests {
         .unwrap();
         assert_eq!(rev_env.get("a"), Some(&crate::value::Value::Int(1)));
         assert_eq!(rev_env.get("b"), Some(&crate::value::Value::Int(2)));
+    }
+
+    #[test]
+    fn bare_export_facade_resolves_sibling_bare_and_pub_use_reexports() {
+        // Bug: std_init_bare_export_of_reexported_name_unbound_2026-12-22.
+        // Put the defining module in a separate `inner/` directory so `pkg/reexporter.spl`
+        // is the ONLY sibling of `pkg/__init__.spl` that surfaces `leaf_a`, `leaf_b`, `leaf_c`.
+        use std::fs;
+        use simple_parser::Parser;
+
+        crate::interpreter::clear_interpreter_state();
+        crate::interpreter::module_cache::clear_module_cache();
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = tmp.path().join("inner");
+        let pkg = tmp.path().join("pkg");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            inner.join("leaf.spl"),
+            "fn leaf_a() -> i64:\n    11\nfn leaf_b() -> i64:\n    22\nfn leaf_c() -> i64:\n    33\nexport leaf_a, leaf_b, leaf_c\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("reexporter.spl"),
+            concat!(
+                "use inner.leaf.{leaf_a}\n",
+                "export leaf_a\n",
+                "pub use inner.leaf.{leaf_b}\n",
+                "export use inner.leaf.{\n",
+                "    leaf_c,\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(pkg.join("__init__.spl"), "export leaf_a, leaf_b, leaf_c\n").unwrap();
+
+        let main_path = tmp.path().join("main.spl");
+        let main_src = "use pkg.{leaf_a, leaf_b, leaf_c}\nval total = leaf_a() + leaf_b() + leaf_c()\n";
+        fs::write(&main_path, main_src).unwrap();
+
+        let items = Parser::new(main_src).parse().unwrap().items;
+        let (env, _, _, _, _) = super::evaluate_module_exports(
+            &items,
+            Some(&main_path),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(env.get("total"), Some(&crate::value::Value::Int(66)));
     }
 }

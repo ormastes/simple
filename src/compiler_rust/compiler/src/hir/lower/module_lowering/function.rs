@@ -1426,7 +1426,7 @@ pub(crate) fn expr_any(expr: &ast::Expr, p: &AstProbe) -> bool {
 fn fstring_parts_any(parts: &[ast::FStringPart], p: &AstProbe) -> bool {
     parts.iter().any(|part| match part {
         ast::FStringPart::Literal(_) => false,
-        ast::FStringPart::Expr(expr) => expr_any(expr, p),
+        ast::FStringPart::Expr(expr) | ast::FStringPart::DebugExpr(expr) => expr_any(expr, p),
     })
 }
 

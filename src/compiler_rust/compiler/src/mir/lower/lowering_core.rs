@@ -3349,16 +3349,21 @@ impl<'a> MirLowerer<'a> {
                 else_block: next,
             };
             let block = func.block_mut(owned_block).unwrap();
+            // Pointer-identity check (`copy is incoming`), NEVER `BinOp::NotEq`:
+            // `BinOp::NotEq` on struct-typed VRegs lowers to `rt_native_neq`,
+            // which performs structural equality on value structs and returns
+            // false whenever the body did not mutate the entry copy, leaking
+            // the outer copy and every inner deep-copied block.
             block.instructions.push(MirInst::BinOp {
                 dest: distinct,
-                op: BinOp::NotEq,
+                op: BinOp::Is,
                 left: copy,
                 right: incoming,
             });
             block.terminator = Terminator::Branch {
                 cond: distinct,
-                then_block: free_block,
-                else_block: next,
+                then_block: next,
+                else_block: free_block,
             };
             if let Some(ret) = ret {
                 func.block_mut(next).unwrap().terminator = ret;
@@ -7630,6 +7635,7 @@ impl<'a> MirLowerer<'a> {
                         &self.entry_copy_params,
                         &self.call_tree_read_only_params,
                         &self.struct_return_releases.closure_arg_exempt,
+                        &|t| self.copies_as_value_struct(t),
                     )
                     else {
                         continue;

@@ -691,7 +691,7 @@ fn pattern_matches_inner(
                     for part in parts {
                         match part {
                             FStringPart::Literal(s) => pattern_str.push_str(s),
-                            FStringPart::Expr(_) => {
+                            FStringPart::Expr(_) | FStringPart::DebugExpr(_) => {
                                 // FStrings with expressions cannot be used as patterns
                                 return Ok(false);
                             }

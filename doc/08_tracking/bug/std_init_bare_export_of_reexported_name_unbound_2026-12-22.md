@@ -55,3 +55,9 @@ Related: `actor_facade_bare_export_loads_second_module_copy_2026-12-01` (closed)
 ## Fix
 
 Per file: replace the bare export with `export use <owner module>.{names}`. Check existing importers before and after, because a name that starts to bind can change which definition is called. A better general fix is in the seed: follow a sibling's re-export when binding a bare export, or report an export that binds nothing.
+
+### 2026-12-27 Wave 2C-9 progress
+
+- Implemented the general Rust seed fix (`source_sha=3bf75a77d5fb0933f5a51a44a3a37ab1062858b5`, rebuilt seed SHA-256 `586f409f94ab6dc63875951e0f36a477ad76280581c541c0ddcce0bf13fab590`) in `src/compiler_rust/compiler/src/interpreter_module/module_loader.rs` (`source_reexports_any_name`) and `src/compiler_rust/compiler/src/pipeline/module_loader.rs` (`package_bare_export_definers`).
+- Verified live on `std.nogc_sync_mut.mem_tracker` and `std.nogc_async_mut.database` (both interpreter and Cranelift JIT) plus Rust unit tests.
+- Remaining stdlib-side blocker outside `src/compiler_rust/**`: `src/lib/nogc_sync_mut/sanitizer/mod.spl` and `src/lib/nogc_async_mut/sanitizer/mod.spl` have empty `# Re-exports:` sections with zero `export` lines (128 names), so this shard remains honestly `open` until the stdlib `src/lib/**` files add their missing `export` lines.

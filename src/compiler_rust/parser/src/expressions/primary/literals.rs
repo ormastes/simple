@@ -144,12 +144,18 @@ impl<'a> Parser<'a> {
                             }
                         }
                         FStringToken::ExprWithFormat(expr_str, format_spec) => {
-                            // Python-style specs are not Simple syntax: the hole stays
-                            // literal, as on the self-hosted compiler. A top-level colon can
-                            // still belong to the expression grammar (`if cond: yes else: no`),
-                            // so the complete hole is tried first.
+                            // `{x:?}` is Simple's only supported interpolation format spec
+                            // (Option debug form, owner decision 2026-12-22 / 2026-11-06).
+                            // Python-style specs remain literal text with W-STR-BRACE-001.
                             let complete = format!("{}:{}", expr_str, format_spec);
-                            if let Some(expr) = parse_complete_expr(&complete) {
+                            if format_spec == "?" {
+                                if let Some(expr) = parse_complete_expr(&expr_str) {
+                                    result_parts.push(FStringPart::DebugExpr(expr));
+                                } else {
+                                    bad_holes.push(complete.clone());
+                                    literalize_braced(&complete, &mut result_parts, &parse_complete_expr);
+                                }
+                            } else if let Some(expr) = parse_complete_expr(&complete) {
                                 result_parts.push(FStringPart::Expr(expr));
                             } else {
                                 match parse_complete_expr(&expr_str) {

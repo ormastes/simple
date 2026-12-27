@@ -862,7 +862,7 @@ fn analyze_expr(expr: &Expr, reasons: &mut Vec<FallbackReason>, mode: Compilabil
             let mut has_interpolation = false;
             for part in parts {
                 match part {
-                    simple_parser::ast::FStringPart::Expr(e) => {
+                    simple_parser::ast::FStringPart::Expr(e) | simple_parser::ast::FStringPart::DebugExpr(e) => {
                         has_interpolation = true;
                         analyze_expr(e, reasons, mode);
                     }
@@ -882,7 +882,7 @@ fn analyze_expr(expr: &Expr, reasons: &mut Vec<FallbackReason>, mode: Compilabil
         Expr::I18nTemplate { parts, args, .. } => {
             for part in parts {
                 match part {
-                    simple_parser::ast::FStringPart::Expr(e) => {
+                    simple_parser::ast::FStringPart::Expr(e) | simple_parser::ast::FStringPart::DebugExpr(e) => {
                         analyze_expr(e, reasons, mode);
                     }
                     _ => {}

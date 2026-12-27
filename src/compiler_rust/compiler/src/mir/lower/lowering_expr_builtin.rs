@@ -740,10 +740,58 @@ impl<'a> MirLowerer<'a> {
             });
         }
 
-        // Special handling for rt_value_to_string - box integers/floats
-        if name == "rt_value_to_string" && args.len() == 1 {
+        // Special handling for rt_value_to_string and Option debug formatting (`{x:?}` / `{x.?:?}`)
+        if matches!(
+            name,
+            "rt_value_to_string" | "rt_value_debug_to_string" | "rt_opt_value_to_string_debug"
+        ) && args.len() == 1
+        {
+            let is_debug = name != "rt_value_to_string";
+            let force_opt_debug = name == "rt_opt_value_to_string_debug";
             let arg = &args[0];
             let arg_reg = self.lower_expr(arg)?;
+
+            // Under `{x:?}` / `{x.?:?}`, render Optional values in canonical
+            // `Option::Some(v)` / `Option::None` debug form (even for plain
+            // scalar joins or accessor locals).
+            if is_debug {
+                if self.is_f64_optional(arg) {
+                    return self.with_func(|func, current_block| {
+                        let dest = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(dest),
+                            target: CallTarget::from_name("rt_opt_f64_value_to_string"),
+                            args: vec![arg_reg],
+                        });
+                        dest
+                    });
+                }
+                let is_opt_ty = self.is_option_enum(arg.ty)
+                    || matches!(self.type_registry.and_then(|tr| tr.get(arg.ty)), Some(HirType::Pointer { .. }));
+                if is_opt_ty || force_opt_debug {
+                    let boxed_arg = if !is_opt_ty {
+                        self.box_arg_for_any_param(arg_reg, arg)?
+                    } else {
+                        arg_reg
+                    };
+                    return self.with_func(|func, current_block| {
+                        let dest = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(dest),
+                            target: CallTarget::from_name("rt_opt_value_to_string"),
+                            args: vec![boxed_arg],
+                        });
+                        dest
+                    });
+                }
+                if arg.ty == TypeId::STRING
+                    || matches!(self.type_registry.and_then(|tr| tr.get(arg.ty)), Some(HirType::String))
+                {
+                    return Ok(arg_reg);
+                }
+            }
 
             // Flat struct/class values have no runtime type header; render
             // them field by field (see emit_struct_to_string).
@@ -842,7 +890,7 @@ impl<'a> MirLowerer<'a> {
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::Call {
                     dest: Some(dest),
-                    target: CallTarget::from_name(name),
+                    target: CallTarget::from_name("rt_value_to_string"),
                     args: vec![boxed_arg],
                 });
                 dest
@@ -1074,7 +1122,14 @@ impl<'a> MirLowerer<'a> {
         // returns a string argument unchanged, so freeing that argument could
         // free the result.
         let fresh_string_args: Vec<VReg> = if name == "rt_string_concat"
-            || (self.block_array_release && matches!(name, "rt_value_to_string" | "rt_value_format_string"))
+            || (self.block_array_release
+                && matches!(
+                    name,
+                    "rt_value_to_string"
+                        | "rt_value_format_string"
+                        | "rt_value_debug_to_string"
+                        | "rt_opt_value_to_string_debug"
+                ))
         {
             args.iter()
                 .zip(arg_regs.iter())
