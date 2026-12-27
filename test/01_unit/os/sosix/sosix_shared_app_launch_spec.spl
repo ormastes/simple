@@ -1,0 +1,217 @@
+# @cover src/os/sosix/process_launch_runtime_v1.spl 85%
+# @cover src/os/sosix/launch_manifest_policy_v1.spl 80%
+# @cover src/os/desktop/wm_app_launch_coordinator.spl 85%
+"""
+# SOSIX-Mediated Shared Host WM <-> SimpleOS WM App Launch Specification
+
+Verifies that BOTH Host WM and SimpleOS WM execute the exact same shared
+launcher state machine (`os.services.launcher.*`), SCI catalog projection,
+`SimpleAppLaunchV1` byte-arena consumer, and `wm_app_launch_coordinator`,
+routing 100% of process launch, signal, task probe, and executable checks
+through `os.sosix.process_launch_provider_v1` / `os.sosix.process_launch_runtime_v1`.
+"""
+# @req: REQ-SOSIX-SHARED-APP-LAUNCH-001
+
+use std.spec
+use std.common.contracts.execution.process_launch_spec_v1.{ProcessLaunchSpecV1}
+use os.sosix.core.capability_ref.{SosixCapabilityRef}
+use os.sosix.launch_manifest_policy_v1.{
+    SOSIX_SPAWN_RECIPE_APP_LAUNCHER,
+    sosix_spawn_recipe_exec_prefix,
+    manifest_kind_smf,
+    manifest_for_kind,
+    manifest_with_entrypoint,
+    manifest_validate,
+    manifest_parse_scoped_capability_v1
+}
+use os.sosix.process_launch_runtime_v1.{
+    SOSIX_SYNTHETIC_PID_BASE_V1,
+    SosixTaskProbeV1,
+    sosix_app_process_launch_spec_v1,
+    sosix_process_launch_register_backend_v1,
+    sosix_process_launch_reset_backend_v1,
+    sosix_process_launch_execute_with_cap_v1,
+    sosix_process_launch_path_v1
+}
+use os.sosix.host.host_process_launch_adapter.{
+    SosixHostLaunchAdapterConfig,
+    sosix_host_process_launch_install
+}
+use os.services.launcher.program_provider.{program_provider_reset}
+use os.services.launcher.launcher.{
+    launcher_get_running_app_count,
+    launcher_get_process_app_id_for_pid,
+    launcher_poll_processes,
+    launcher_shortcut_dispatch
+}
+use os.services.launcher.launcher_registry.{
+    MOD_META,
+    MOD_SHIFT,
+    launcher_associated_app_for_path
+}
+use os.desktop.wm_app_launch_coordinator.{
+    WmSharedAppCatalogEntry,
+    wm_shared_launcher_bootstrap,
+    wm_shared_launch_entry,
+    wm_shared_close_app_window
+}
+
+var _mock_simpleos_next_pid: i64 = 510
+var _mock_simpleos_dispatched_paths: [text] = []
+var _mock_simpleos_killed_pids: [u64] = []
+var _mock_simpleos_exited_pid: u64 = 0u64
+
+fn _mock_simpleos_dispatch(_cap: SosixCapabilityRef, launch: ProcessLaunchSpecV1) -> i64:
+    _mock_simpleos_dispatched_paths.push(launch.executable)
+    val pid = _mock_simpleos_next_pid
+    _mock_simpleos_next_pid = _mock_simpleos_next_pid + 1
+    pid
+
+fn _mock_simpleos_signal(pid: u64, _sig: i32) -> i32:
+    _mock_simpleos_killed_pids.push(pid)
+    _mock_simpleos_exited_pid = pid
+    0
+
+fn _mock_simpleos_probe(pid: u64) -> SosixTaskProbeV1:
+    if pid == _mock_simpleos_exited_pid:
+        return SosixTaskProbeV1(known: true, alive: false, exit_code: 0)
+    SosixTaskProbeV1(known: true, alive: true, exit_code: 0)
+
+fn _mock_simpleos_stat(_path: text, _max_bytes: i64) -> i64:
+    0
+
+fn _mock_simpleos_exists(path: text) -> bool:
+    path.starts_with("/sys/apps/")
+
+fn _mock_simpleos_ipc_create() -> i64:
+    11
+
+fn _mock_simpleos_ipc_recv(_port: u64) -> i64:
+    -11
+
+fn _mock_simpleos_log(_msg: text):
+    ()
+
+fn _install_mock_simpleos_backend():
+    _mock_simpleos_next_pid = 510
+    _mock_simpleos_dispatched_paths = []
+    _mock_simpleos_killed_pids = []
+    _mock_simpleos_exited_pid = 0u64
+    sosix_process_launch_register_backend_v1(
+        SosixCapabilityRef(slot: 7u32, generation: 3u32),
+        _mock_simpleos_dispatch,
+        _mock_simpleos_signal,
+        _mock_simpleos_probe,
+        _mock_simpleos_stat,
+        _mock_simpleos_exists,
+        _mock_simpleos_exists,
+        _mock_simpleos_ipc_create,
+        _mock_simpleos_ipc_recv,
+        _mock_simpleos_log
+    )
+
+fn _sample_catalog() -> [WmSharedAppCatalogEntry]:
+    [
+        WmSharedAppCatalogEntry(
+            sci_app_id: "/sys/apps/simple_browser",
+            launcher_name: "Simple Browser",
+            binary_path: "/sys/apps/simple_browser.smf",
+            icon_id: "browser",
+            shortcut_key: 0x57u32,
+            shortcut_mod: MOD_META
+        ),
+        WmSharedAppCatalogEntry(
+            sci_app_id: "/sys/apps/system_monitor",
+            launcher_name: "System Monitor",
+            binary_path: "/sys/apps/system_monitor.smf",
+            icon_id: "system_monitor",
+            shortcut_key: 0x4Du32,
+            shortcut_mod: MOD_META | MOD_SHIFT
+        )
+    ]
+
+describe "SOSIX-mediated shared Host WM and SimpleOS WM app launcher":
+    it "fails closed before backend dispatch on invalid ProcessLaunchSpecV1 or stale capability":
+        # @req: REQ-SOSIX-SHARED-APP-LAUNCH-001
+        program_provider_reset()
+        _install_mock_simpleos_backend()
+
+        expect(sosix_process_launch_path_v1("", [], [])).to_equal(-22)
+        val valid_spec = sosix_app_process_launch_spec_v1("/sys/apps/simple_browser.smf", [], [], "/", [])
+        expect(sosix_process_launch_execute_with_cap_v1(
+            SosixCapabilityRef(slot: 7u32, generation: 0u32),
+            valid_spec
+        )).to_equal(-22)
+        expect(sosix_process_launch_execute_with_cap_v1(
+            SosixCapabilityRef(slot: 7u32, generation: 99u32),
+            valid_spec
+        )).to_equal(-22)
+        expect(_mock_simpleos_dispatched_paths.len()).to_equal(0)
+        sosix_process_launch_reset_backend_v1()
+
+    it "validates pure SOSIX launch manifest policy without kernel imports":
+        # @req: REQ-SOSIX-SHARED-APP-LAUNCH-001
+        expect(sosix_spawn_recipe_exec_prefix(SOSIX_SPAWN_RECIPE_APP_LAUNCHER)).to_equal("/sys/apps/")
+        val manifest = manifest_with_entrypoint(manifest_for_kind(manifest_kind_smf()), "/sys/apps/system_monitor.smf")
+        expect(manifest_validate(manifest).ok).to_be(true)
+        val cap = manifest_parse_scoped_capability_v1("FileRead(/sys/apps)")
+        expect(cap.ok).to_be(true)
+        expect(manifest_parse_scoped_capability_v1("fs.read:/sys/apps/").ok).to_be(false)
+
+    it "executes identical shared launcher lifecycle across SimpleOS backend and Host SOSIX adapter":
+        # @req: REQ-SOSIX-SHARED-APP-LAUNCH-001
+        program_provider_reset()
+
+        # 1. SimpleOS SOSIX backend lane (scheduler-backed PID < 0x40000000)
+        _install_mock_simpleos_backend()
+        val simpleos_sync = wm_shared_launcher_bootstrap(_sample_catalog())
+        expect(simpleos_sync.sci_projection_status).to_equal("SCI_LAUNCHER_OK")
+        expect(simpleos_sync.wire_v1_ok).to_be(true)
+        expect(launcher_associated_app_for_path("/docs/index.html")).to_equal("/sys/apps/simple_browser")
+
+        val simpleos_mon = wm_shared_launch_entry(
+            "/sys/apps/system_monitor",
+            "System Monitor",
+            "/sys/apps/system_monitor.smf",
+            [],
+            true
+        )
+        expect(simpleos_mon.via_sci_consumer).to_be(true)
+        expect(simpleos_mon.pid).to_equal(510u64)
+        expect(launcher_get_process_app_id_for_pid(simpleos_mon.pid)).to_equal("/sys/apps/system_monitor")
+        expect(launcher_shortcut_dispatch(0x57u32, MOD_META)).to_be(true)
+        expect(launcher_get_running_app_count()).to_equal(2)
+
+        wm_shared_close_app_window(simpleos_mon.pid, true, true)
+        expect(_mock_simpleos_killed_pids).to_equal([510u64])
+        wm_shared_close_app_window(511u64, false, true)
+        launcher_poll_processes()
+        expect(launcher_get_running_app_count()).to_equal(0)
+
+        # 2. Host SOSIX adapter lane (synthetic session PID >= 0x40001000)
+        val _host_cap = sosix_host_process_launch_install(SosixHostLaunchAdapterConfig(
+            install_root: ".",
+            simple_runtime_bin: "",
+            spawn_external_processes: false,
+            routes: []
+        ))
+        val host_sync = wm_shared_launcher_bootstrap(_sample_catalog())
+        expect(host_sync.sci_projection_status).to_equal("SCI_LAUNCHER_OK")
+        expect(host_sync.wire_v1_ok).to_be(true)
+
+        val host_mon = wm_shared_launch_entry(
+            "/sys/apps/system_monitor",
+            "System Monitor",
+            "/sys/apps/system_monitor.smf",
+            [],
+            true
+        )
+        expect(host_mon.via_sci_consumer).to_be(true)
+        expect(host_mon.pid).to_equal(SOSIX_SYNTHETIC_PID_BASE_V1)
+        expect(launcher_get_process_app_id_for_pid(host_mon.pid)).to_equal("/sys/apps/system_monitor")
+        expect(launcher_get_running_app_count()).to_equal(1)
+
+        # Closing a synthetic session window reaps it automatically via shared launcher_note_window_closed
+        wm_shared_close_app_window(host_mon.pid, true, false)
+        expect(launcher_get_running_app_count()).to_equal(0)
+        sosix_process_launch_reset_backend_v1()

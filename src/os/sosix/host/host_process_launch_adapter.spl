@@ -1,0 +1,151 @@
+# Thin Host OS SOSIX Process-Launch & Executable-Storage Adapter (<= 150 code lines).
+#
+# Translates shape-validated `ProcessLaunchSpecV1` requests dispatched through
+# `os.sosix.process_launch_provider_v1` / `os.sosix.process_launch_runtime_v1`
+# into either real Host OS async child processes (`0 < pid < 0x40000000`) or
+# canonical synthetic session PIDs (`>= 0x40001000`).
+
+use std.common.contracts.execution.process_launch_spec_v1.{ProcessLaunchSpecV1}
+use std.io_runtime.{file_exists, host_os, platform_name}
+use std.nogc_sync_mut.io.file_ops.{file_size}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_is_running, process_kill, process_poll_exit_v1, process_spawn_environment_overlay_native_v1, process_environment_key_valid_v1}
+use os.sosix.core.capability_ref.{SosixCapabilityRef}
+use os.sosix.process_launch_runtime_v1.{SOSIX_ENOSYS_V1, SOSIX_SYNTHETIC_PID_BASE_V1, SosixTaskProbeV1, sosix_app_process_launch_spec_v1, sosix_process_launch_execute_v1, sosix_process_launch_register_backend_v1}
+use os.services.launcher.launcher_identity.{canonical_sys_app_identity, text_has_prefix}
+
+@allow(primitive_api)  # reason: route descriptor maps Dock slot index to canonical `/sys/apps/*` and host paths
+pub struct SosixHostAppRouteV1:
+    canonical_app_id: text
+    dock_slot: i64
+    host_binary_path: text
+    host_source_path: text
+    default_args: [text]
+    bridge_env: [text]
+
+@allow(primitive_api)  # reason: boolean external-process spawn policy flag in host SOSIX configuration
+pub struct SosixHostLaunchAdapterConfig:
+    install_root: text
+    simple_runtime_bin: text
+    spawn_external_processes: bool
+    routes: [SosixHostAppRouteV1]
+
+var _host_runtime_bin: text = ""
+var _host_spawn_external: bool = false
+var _host_force_external_once: bool = false
+var _host_next_synthetic_pid: u64 = SOSIX_SYNTHETIC_PID_BASE_V1
+var _host_routes: [SosixHostAppRouteV1] = []
+var _host_real_os_pids: [u64] = []
+
+fn _find_host_route(executable: text) -> SosixHostAppRouteV1?:
+    val canonical = canonical_sys_app_identity(executable)
+    for route in _host_routes:
+        if (route.canonical_app_id == canonical and canonical != "") or route.host_source_path == executable or route.host_binary_path == executable:
+            return Some(route)
+    None
+
+fn _merge_clean_env(base_env: [text], extra_env: [text]) -> [text]:
+    var out: [text] = []
+    for entry in base_env + extra_env:
+        if not entry.starts_with("_SIMPLE_STACK_SET=") and entry.contains("="):
+            out.push(entry)
+    out
+
+fn _spawn_host_os_child(cmd: text, args: [text], env_entries: [text]) -> i64:
+    if cmd == "": return -1
+    if env_entries.len() == 0: return process_spawn_async(cmd, args)
+    val raw_plat = platform_name()
+    val host = if raw_plat == "unknown": host_os() else: raw_plat
+    val is_unix = (host == "linux" or host == "macos" or host == "freebsd" or host == "illumos" or host == "solaris" or host == "openbsd" or host == "netbsd")
+    if not is_unix:
+        if raw_plat != "windows": return -95
+        for entry in env_entries:
+            val eq = entry.index_of("=") ?? -1
+            if eq <= 0 or not process_environment_key_valid_v1(entry.substring(0, eq)) or entry.contains("\u{0}"): return -22
+        return process_spawn_environment_overlay_native_v1(cmd, args, env_entries)
+    if cmd.contains("="): return -22
+    process_spawn_async("/usr/bin/env", ["--"] + env_entries + [cmd] + args)
+
+@allow(primitive_api)  # reason: checks whether tracked u64 launcher PID belongs to a live OS child process
+pub fn sosix_host_is_real_os_pid(pid: u64) -> bool:
+    for tracked in _host_real_os_pids:
+        if tracked == pid: return true
+    false
+
+fn _host_dispatch_launch(_service: SosixCapabilityRef, launch: ProcessLaunchSpecV1) -> i64:
+    val want_external = _host_spawn_external or _host_force_external_once
+    _host_force_external_once = false
+    var tail_args: [text] = []
+    var i: i64 = 1
+    while i < launch.argv.len():
+        tail_args.push(launch.argv[i])
+        i = i + 1
+    if want_external:
+        if val Some(route) = _find_host_route(launch.executable):
+            val merged_env = _merge_clean_env(route.bridge_env, launch.environment)
+            if route.host_binary_path != "" and file_exists(route.host_binary_path) and (route.canonical_app_id == "/sys/apps/simple_browser" or tail_args.len() > 0):
+                val bpid = _spawn_host_os_child(route.host_binary_path, tail_args, merged_env)
+                if bpid > 0:
+                    _host_real_os_pids.push(bpid.to_u64())
+                    return bpid
+            if _host_runtime_bin != "" and route.host_source_path != "" and file_exists(route.host_source_path):
+                val spid = _spawn_host_os_child(_host_runtime_bin, ["run", route.host_source_path] + route.default_args + tail_args, merged_env)
+                if spid > 0:
+                    _host_real_os_pids.push(spid.to_u64())
+                    return spid
+    val syn_pid = _host_next_synthetic_pid
+    _host_next_synthetic_pid = _host_next_synthetic_pid + 1u64
+    syn_pid.to_i64()
+
+fn _host_signal(pid: u64, _signum: i32) -> i32:
+    if sosix_host_is_real_os_pid(pid): return if process_kill(pid.to_i64()): 0 else: -3
+    0
+
+fn _host_probe(pid: u64) -> SosixTaskProbeV1:
+    if not sosix_host_is_real_os_pid(pid): return SosixTaskProbeV1(known: false, alive: true, exit_code: 0)
+    if process_is_running(pid.to_i64()): return SosixTaskProbeV1(known: true, alive: true, exit_code: 0)
+    val polled = process_poll_exit_v1(pid.to_i64())
+    SosixTaskProbeV1(known: true, alive: false, exit_code: if polled >= 0: polled.to_i32() else: 0)
+
+fn _resolve_host_target(path: text) -> text:
+    if not text_has_prefix(path, "/sys/apps/"): return path
+    if val Some(route) = _find_host_route(path):
+        if route.host_binary_path != "" and file_exists(route.host_binary_path): return route.host_binary_path
+        return route.host_source_path
+    ""
+
+fn _host_stat_size_refusal(path: text, max_bytes: i64) -> i64:
+    val target = _resolve_host_target(path)
+    if target == "" or not file_exists(target): return 0
+    val sz = file_size(target)
+    if sz < 0: return -61
+    if sz > max_bytes: return -27
+    0
+
+fn _host_path_exists(path: text) -> bool:
+    val target = _resolve_host_target(path)
+    target != "" and file_exists(target)
+
+fn _host_ipc_unsupported() -> i64: SOSIX_ENOSYS_V1
+fn _host_ipc_recv_unsupported(_port: u64) -> i64: SOSIX_ENOSYS_V1
+fn _host_noop_log(_msg: text): ()
+
+pub fn sosix_host_process_launch_install(config: SosixHostLaunchAdapterConfig) -> SosixCapabilityRef:
+    _host_runtime_bin = config.simple_runtime_bin
+    _host_spawn_external = config.spawn_external_processes
+    _host_force_external_once = false
+    _host_next_synthetic_pid = SOSIX_SYNTHETIC_PID_BASE_V1
+    _host_routes = config.routes
+    _host_real_os_pids = []
+    val cap = SosixCapabilityRef(slot: 2u32, generation: 1u32)
+    sosix_process_launch_register_backend_v1(cap, _host_dispatch_launch, _host_signal, _host_probe, _host_stat_size_refusal, _host_path_exists, _host_path_exists, _host_ipc_unsupported, _host_ipc_recv_unsupported, _host_noop_log)
+    cap
+
+@allow(primitive_api)  # reason: explicit standalone child-process spawn returns OS PID or negative errno
+pub fn sosix_host_spawn_standalone_child_v1(executable: text, extra_args: [text]) -> i64:
+    _host_force_external_once = true
+    val pid = sosix_process_launch_execute_v1(sosix_app_process_launch_spec_v1(executable, extra_args, [], "/", []))
+    _host_force_external_once = false
+    pid
+
+export SosixHostAppRouteV1, SosixHostLaunchAdapterConfig
+export sosix_host_process_launch_install, sosix_host_is_real_os_pid, sosix_host_spawn_standalone_child_v1

@@ -1,0 +1,451 @@
+# Pure SOSIX Launch Manifest & Scoped-Capability Policy (v1).
+#
+# Houses the pure, freestanding-safe SimpleArtifactManifest builders, structural
+# validation, recipe prefix scope, and typed path/port scoped-capability
+# projection shared by Host WM and SimpleOS WM launchers with ZERO os.kernel.*,
+# ZERO VFS, and ZERO foreign/serial extern dependencies.
+#
+# Kernel-side cryptographic SHA-256 content-hash verification and Ed25519 trust
+# anchors remain in `os.kernel.loader.artifact_manifest`, which re-exports this
+# module verbatim so all existing loader and spec callers stay source-identical.
+
+export use std.common.contracts.execution.simpleos_executable_v1.{
+    ManifestTarget,
+    ManifestResourceLimits,
+    ManifestArgument,
+    ManifestPreload,
+    ManifestCheck,
+    SimpleArtifactManifest
+}
+
+# Canonical capability rights bitmask values (identical to capability_types.spl).
+pub val SOSIX_CAP_RIGHT_READ: u32 = 1u32
+pub val SOSIX_CAP_RIGHT_WRITE: u32 = 2u32
+pub val SOSIX_CAP_RIGHT_EXEC: u32 = 4u32
+pub val SOSIX_CAP_RIGHT_ADMIN: u32 = 8u32
+pub val SOSIX_CAP_RIGHT_MOUNT: u32 = 16u32
+pub val SOSIX_CAP_RIGHT_QUEUE_SUBMIT: u32 = 32u32
+pub val SOSIX_CAP_RIGHT_MAP: u32 = 64u32
+pub val SOSIX_CAP_RIGHT_DATASET_BUILD: u32 = 128u32
+pub val SOSIX_CAP_RIGHT_QUEUE_RECV: u32 = 256u32
+
+# Canonical app-launcher spawn recipe ID and executable scope prefix.
+pub val SOSIX_SPAWN_RECIPE_APP_LAUNCHER: i64 = 3
+
+@allow(primitive_api)  # reason: freestanding i64 recipe ID scalar matching spawn_recipes.spl ABI
+pub fn sosix_spawn_recipe_exec_prefix(recipe: i64) -> text:
+    """Executable path prefix permitted for a migrated SOSIX spawn recipe."""
+    if recipe == SOSIX_SPAWN_RECIPE_APP_LAUNCHER:
+        return "/sys/apps/"
+    if recipe == 1 or recipe == 2 or recipe == 11:
+        return "/bin/"
+    ""
+
+@allow(primitive_api)  # reason: u32 rights bitmask subset predicate matching spawn_authority.spl ABI
+pub fn sosix_rights_is_subset(child: u32, parent: u32) -> bool:
+    """True when every right bit in `child` is also held by `parent`."""
+    (child & parent) == child
+
+@allow(primitive_api)  # reason: preserves canonical SimpleArtifactManifest v1 format version scalar ABI
+pub fn manifest_format_version() -> i64:
+    """The only `format_version` accepted by the v1 manifest contract."""
+    1
+
+pub fn manifest_kind_elf() -> text:
+    "elf"
+
+pub fn manifest_kind_smf() -> text:
+    "smf"
+
+pub fn manifest_kind_script() -> text:
+    "script"
+
+pub fn manifest_kind_native_simple() -> text:
+    "native_simple"
+
+@allow(primitive_api)  # reason: preserves canonical SimpleArtifactManifest v1 boolean kind predicate ABI
+pub fn manifest_kind_is_known(kind: text) -> bool:
+    if kind == manifest_kind_elf():
+        return true
+    if kind == manifest_kind_smf():
+        return true
+    if kind == manifest_kind_script():
+        return true
+    if kind == manifest_kind_native_simple():
+        return true
+    false
+
+pub fn manifest_reason_ok() -> text:
+    "ok"
+
+pub fn manifest_reason_bad_format_version() -> text:
+    "unsupported_format_version"
+
+pub fn manifest_reason_unknown_kind() -> text:
+    "unknown_artifact_kind"
+
+pub fn manifest_reason_empty_entrypoint() -> text:
+    "empty_entrypoint"
+
+pub fn manifest_reason_script_without_interpreter() -> text:
+    "script_without_interpreter"
+
+pub fn manifest_reason_target_mismatch() -> text:
+    "target_triple_mismatch"
+
+pub fn manifest_reason_signature_without_hash() -> text:
+    "signature_without_content_hash"
+
+pub fn manifest_running_target() -> ManifestTarget:
+    """Freestanding-safe function-returning target constant."""
+    ManifestTarget(os: "simpleos", arch: "x86_64", abi: "simpleos")
+
+fn _manifest_field_matches(want: text, running: text) -> bool:
+    if want == "any":
+        return true
+    want == running
+
+@allow(primitive_api)  # reason: preserves canonical SimpleArtifactManifest v1 target match predicate ABI
+pub fn manifest_target_matches(want: ManifestTarget, running: ManifestTarget) -> bool:
+    if not _manifest_field_matches(want.os, running.os):
+        return false
+    if not _manifest_field_matches(want.arch, running.arch):
+        return false
+    _manifest_field_matches(want.abi, running.abi)
+
+fn _manifest_default_limits() -> ManifestResourceLimits:
+    ManifestResourceLimits(
+        max_memory_bytes: 0,
+        max_open_handles: 0,
+        max_threads: 0,
+        cpu_budget_us: 0
+    )
+
+@allow(primitive_api)  # reason: preserves canonical SimpleArtifactManifest v1 u32 rights bitmask ABI
+pub fn manifest_kind_base_rights(kind: text) -> u32:
+    if kind == manifest_kind_script():
+        return SOSIX_CAP_RIGHT_READ | SOSIX_CAP_RIGHT_MAP
+    if manifest_kind_is_known(kind):
+        return SOSIX_CAP_RIGHT_READ | SOSIX_CAP_RIGHT_EXEC | SOSIX_CAP_RIGHT_MAP
+    0u32
+
+@allow(primitive_api)  # reason: preserves canonical SimpleArtifactManifest v1 u32 rights ceiling ABI
+pub fn manifest_kind_allowed_rights(kind: text) -> u32:
+    if kind == manifest_kind_script():
+        return SOSIX_CAP_RIGHT_READ | SOSIX_CAP_RIGHT_WRITE | SOSIX_CAP_RIGHT_MAP |
+            SOSIX_CAP_RIGHT_QUEUE_SUBMIT | SOSIX_CAP_RIGHT_QUEUE_RECV
+    if manifest_kind_is_known(kind):
+        return SOSIX_CAP_RIGHT_READ | SOSIX_CAP_RIGHT_WRITE | SOSIX_CAP_RIGHT_EXEC | SOSIX_CAP_RIGHT_MAP |
+            SOSIX_CAP_RIGHT_MOUNT | SOSIX_CAP_RIGHT_QUEUE_SUBMIT | SOSIX_CAP_RIGHT_QUEUE_RECV |
+            SOSIX_CAP_RIGHT_DATASET_BUILD
+    0u32
+
+fn _manifest_kind_abi_features(kind: text) -> [text]:
+    if kind == manifest_kind_elf():
+        return ["elf64", "w_xor_x"]
+    if kind == manifest_kind_smf():
+        return ["smf1", "module_graph"]
+    if kind == manifest_kind_script():
+        return ["script_host"]
+    if kind == manifest_kind_native_simple():
+        return ["simple_rt", "launch_meta_v1"]
+    []
+
+fn _manifest_kind_namespace(kind: text) -> text:
+    if manifest_kind_is_known(kind):
+        return "app_default"
+    ""
+
+pub fn manifest_for_kind(kind: text) -> SimpleArtifactManifest:
+    SimpleArtifactManifest(
+        format_version: manifest_format_version(),
+        artifact_kind: kind,
+        target: manifest_running_target(),
+        entrypoint: "",
+        required_abi_features: _manifest_kind_abi_features(kind),
+        required_services: [],
+        required_capabilities: manifest_kind_base_rights(kind),
+        resource_limits: _manifest_default_limits(),
+        namespace_template: _manifest_kind_namespace(kind),
+        native_libraries: [],
+        smf_libraries: [],
+        interpreter: "",
+        argument_schema: [],
+        startup_preloads: [],
+        content_hashes: [],
+        signature: "",
+        debug_identity: ""
+    )
+
+pub fn manifest_with_entrypoint(m: SimpleArtifactManifest, entrypoint: text) -> SimpleArtifactManifest:
+    var out = m
+    out.entrypoint = entrypoint
+    out
+
+pub fn manifest_with_interpreter(m: SimpleArtifactManifest, interpreter: text) -> SimpleArtifactManifest:
+    var out = m
+    out.interpreter = interpreter
+    out
+
+pub fn manifest_with_target(m: SimpleArtifactManifest, target: ManifestTarget) -> SimpleArtifactManifest:
+    var out = m
+    out.target = target
+    out
+
+pub fn manifest_with_signature(
+    m: SimpleArtifactManifest,
+    signature: text,
+    content_hashes: [text]
+) -> SimpleArtifactManifest:
+    var out = m
+    out.signature = signature
+    out.content_hashes = content_hashes
+    out
+
+pub fn manifest_with_libraries(
+    m: SimpleArtifactManifest,
+    native_libraries: [text],
+    smf_libraries: [text]
+) -> SimpleArtifactManifest:
+    var out = m
+    out.native_libraries = native_libraries
+    out.smf_libraries = smf_libraries
+    out
+
+pub fn manifest_with_startup(
+    m: SimpleArtifactManifest,
+    argument_schema: [ManifestArgument],
+    startup_preloads: [ManifestPreload]
+) -> SimpleArtifactManifest:
+    var out = m
+    out.argument_schema = argument_schema
+    out.startup_preloads = startup_preloads
+    out
+
+@allow(primitive_api)  # reason: preserves canonical SimpleArtifactManifest v1 u32 requested-rights builder ABI
+pub fn manifest_with_requested_rights(m: SimpleArtifactManifest, rights: u32) -> SimpleArtifactManifest:
+    var out = m
+    out.required_capabilities = rights
+    out
+
+pub fn manifest_validate_for_target(
+    m: SimpleArtifactManifest,
+    running: ManifestTarget
+) -> ManifestCheck:
+    if m.format_version != manifest_format_version():
+        return ManifestCheck(ok: false, reason: manifest_reason_bad_format_version())
+    if not manifest_kind_is_known(m.artifact_kind):
+        return ManifestCheck(ok: false, reason: manifest_reason_unknown_kind())
+    if m.entrypoint == "":
+        return ManifestCheck(ok: false, reason: manifest_reason_empty_entrypoint())
+    if m.artifact_kind == manifest_kind_script() and m.interpreter == "":
+        return ManifestCheck(ok: false, reason: manifest_reason_script_without_interpreter())
+    if not manifest_target_matches(m.target, running):
+        return ManifestCheck(ok: false, reason: manifest_reason_target_mismatch())
+    if m.signature != "" and m.content_hashes.len() == 0:
+        return ManifestCheck(ok: false, reason: manifest_reason_signature_without_hash())
+    ManifestCheck(ok: true, reason: manifest_reason_ok())
+
+pub fn manifest_validate(m: SimpleArtifactManifest) -> ManifestCheck:
+    manifest_validate_for_target(m, manifest_running_target())
+
+pub fn manifest_summary(m: SimpleArtifactManifest) -> text:
+    "kind=" + m.artifact_kind +
+        "|os=" + m.target.os +
+        "|arch=" + m.target.arch +
+        "|abi=" + m.target.abi +
+        "|entry=" + m.entrypoint +
+        "|interp=" + m.interpreter +
+        "|ns=" + m.namespace_template
+
+# ============================================================================
+# Typed path-scoped capability projection for SimpleArtifactManifest (#119)
+# ============================================================================
+
+@allow(primitive_api)  # reason: preserves canonical ManifestScopedCapabilityV1 wire/policy struct ABI
+pub struct ManifestScopedCapabilityV1:
+    kind: text
+    path_prefix: text
+    port: i64
+    right_mask: u32
+    raw: text
+
+@allow(primitive_api)  # reason: preserves canonical ManifestScopedCapabilityParseV1 result struct ABI
+pub struct ManifestScopedCapabilityParseV1:
+    ok: bool
+    capability: ManifestScopedCapabilityV1
+    reason: text
+
+@allow(primitive_api)  # reason: preserves canonical ManifestScopedProjectionV1 projection result ABI
+pub struct ManifestScopedProjectionV1:
+    ok: bool
+    reason: text
+    manifest: SimpleArtifactManifest
+    projected: [ManifestScopedCapabilityV1]
+    projected_mask: u32
+
+fn _empty_scoped_capability_v1() -> ManifestScopedCapabilityV1:
+    ManifestScopedCapabilityV1(kind: "", path_prefix: "", port: -1, right_mask: 0u32, raw: "")
+
+fn _scoped_path_valid(path: text) -> bool:
+    if path.len() == 0 or not path.starts_with("/"):
+        return false
+    if path.contains("..") or path.contains("//") or path.contains("\\") or path.contains(" ") or path.contains("\t") or path.contains("\n") or path.contains("\r") or path.contains("(") or path.contains(")"):
+        return false
+    var i: i64 = 0
+    while i < path.len():
+        val ch = path.char_code_at(i)
+        if ch < 32 or ch > 126:
+            return false
+        i = i + 1
+    for seg in path.split("/"):
+        if seg == "." or seg == "..":
+            return false
+    true
+
+fn _scoped_parse_port(raw_port: text) -> i64:
+    if raw_port.len() == 0 or raw_port.len() > 5:
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < raw_port.len():
+        val ch = raw_port.char_code_at(i)
+        if ch < 48 or ch > 57:
+            return -1
+        acc = acc * 10 + (ch - 48)
+        i = i + 1
+    if acc < 1 or acc > 65535:
+        return -1
+    acc
+
+fn _scoped_norm_prefix(path: text) -> text:
+    if path.len() > 1 and path.ends_with("/"):
+        return path.substring(0, path.len() - 1)
+    path
+
+fn _scoped_path_within(requested: text, allowed: text) -> bool:
+    if not _scoped_path_valid(requested) or not _scoped_path_valid(allowed):
+        return false
+    if allowed == "/":
+        return true
+    val req_norm = _scoped_norm_prefix(requested)
+    val allow_norm = _scoped_norm_prefix(allowed)
+    req_norm == allow_norm or req_norm.starts_with(allow_norm + "/")
+
+fn _scoped_right_for_file_kind(kind: text) -> u32:
+    if kind == "FileRead":
+        return SOSIX_CAP_RIGHT_READ
+    if kind == "FileWrite" or kind == "FileCreate":
+        return SOSIX_CAP_RIGHT_WRITE
+    if kind == "FileExec":
+        return SOSIX_CAP_RIGHT_EXEC
+    0u32
+
+pub fn manifest_parse_scoped_capability_v1(spec: text) -> ManifestScopedCapabilityParseV1:
+    """Parse canonical SCI scoped capability token such as `FileRead(/home)`."""
+    val trimmed = spec.trim()
+    if trimmed == "":
+        return ManifestScopedCapabilityParseV1(ok: false, capability: _empty_scoped_capability_v1(), reason: "empty_scoped_capability")
+    if trimmed == "ProcessSpawn":
+        val cap = ManifestScopedCapabilityV1(kind: "ProcessSpawn", path_prefix: "", port: -1, right_mask: 0u32, raw: "ProcessSpawn")
+        return ManifestScopedCapabilityParseV1(ok: true, capability: cap, reason: "ok")
+    val open_idx = trimmed.index_of("(") ?? -1
+    if open_idx <= 0 or not trimmed.ends_with(")"):
+        return ManifestScopedCapabilityParseV1(ok: false, capability: _empty_scoped_capability_v1(), reason: "malformed_scoped_capability")
+    val kind = trimmed.substring(0, open_idx)
+    val arg = trimmed.substring(open_idx + 1, trimmed.len() - 1)
+    val file_mask = _scoped_right_for_file_kind(kind)
+    if file_mask != 0u32:
+        if not _scoped_path_valid(arg):
+            return ManifestScopedCapabilityParseV1(ok: false, capability: _empty_scoped_capability_v1(), reason: "invalid_capability_path_scope")
+        val cap = ManifestScopedCapabilityV1(
+            kind: kind,
+            path_prefix: _scoped_norm_prefix(arg),
+            port: -1,
+            right_mask: file_mask,
+            raw: kind + "(" + _scoped_norm_prefix(arg) + ")"
+        )
+        return ManifestScopedCapabilityParseV1(ok: true, capability: cap, reason: "ok")
+    if kind == "NetConnect" or kind == "NetListen":
+        val port = _scoped_parse_port(arg)
+        if port < 0:
+            return ManifestScopedCapabilityParseV1(ok: false, capability: _empty_scoped_capability_v1(), reason: "invalid_capability_port")
+        val cap = ManifestScopedCapabilityV1(
+            kind: kind,
+            path_prefix: "",
+            port: port,
+            right_mask: 0u32,
+            raw: kind + "(" + port.to_string() + ")"
+        )
+        return ManifestScopedCapabilityParseV1(ok: true, capability: cap, reason: "ok")
+    ManifestScopedCapabilityParseV1(ok: false, capability: _empty_scoped_capability_v1(), reason: "unknown_scoped_capability")
+
+@allow(primitive_api)  # reason: preserves canonical manifest_scoped_capability_admitted_v1 boolean predicate ABI
+pub fn manifest_scoped_capability_admitted_v1(
+    req: ManifestScopedCapabilityV1,
+    allowed: [ManifestScopedCapabilityV1]
+) -> bool:
+    """True when `req` matches an allowed capability and stays inside its scope."""
+    if req.kind == "":
+        return false
+    for a in allowed:
+        if a.kind != req.kind:
+            continue
+        if req.kind == "ProcessSpawn":
+            return true
+        if req.kind == "NetConnect" or req.kind == "NetListen":
+            if req.port > 0 and req.port == a.port:
+                return true
+        if _scoped_right_for_file_kind(req.kind) != 0u32:
+            if _scoped_path_within(req.path_prefix, a.path_prefix):
+                return true
+    false
+
+pub fn manifest_project_scoped_capabilities_v1(
+    m: SimpleArtifactManifest,
+    specs: [text],
+    ceiling: [ManifestScopedCapabilityV1]
+) -> ManifestScopedProjectionV1:
+    """Validate and project SCI capability strings into `m` bounded by kind & scope ceiling."""
+    val kind_max = manifest_kind_allowed_rights(m.artifact_kind)
+    var projected: [ManifestScopedCapabilityV1] = []
+    var req_mask: u32 = 0u32
+    for spec in specs:
+        val parsed = manifest_parse_scoped_capability_v1(spec)
+        if not parsed.ok:
+            return ManifestScopedProjectionV1(ok: false, reason: parsed.reason, manifest: m, projected: [], projected_mask: 0u32)
+        val cap = parsed.capability
+        if not sosix_rights_is_subset(cap.right_mask, kind_max):
+            return ManifestScopedProjectionV1(ok: false, reason: "capability_exceeds_kind_ceiling", manifest: m, projected: [], projected_mask: 0u32)
+        if not manifest_scoped_capability_admitted_v1(cap, ceiling):
+            return ManifestScopedProjectionV1(ok: false, reason: "capability_exceeds_scope_ceiling", manifest: m, projected: [], projected_mask: 0u32)
+        projected.push(cap)
+        req_mask = req_mask | cap.right_mask
+    val clamped = manifest_with_requested_rights(m, req_mask)
+    ManifestScopedProjectionV1(
+        ok: true,
+        reason: manifest_reason_ok(),
+        manifest: clamped,
+        projected: projected,
+        projected_mask: req_mask & kind_max
+    )
+
+export SOSIX_CAP_RIGHT_READ, SOSIX_CAP_RIGHT_WRITE, SOSIX_CAP_RIGHT_EXEC
+export SOSIX_CAP_RIGHT_ADMIN, SOSIX_CAP_RIGHT_MOUNT, SOSIX_CAP_RIGHT_QUEUE_SUBMIT
+export SOSIX_CAP_RIGHT_MAP, SOSIX_CAP_RIGHT_DATASET_BUILD, SOSIX_CAP_RIGHT_QUEUE_RECV
+export SOSIX_SPAWN_RECIPE_APP_LAUNCHER, sosix_spawn_recipe_exec_prefix, sosix_rights_is_subset
+export manifest_format_version
+export manifest_kind_elf, manifest_kind_smf, manifest_kind_script, manifest_kind_native_simple
+export manifest_kind_is_known
+export manifest_reason_ok, manifest_reason_bad_format_version, manifest_reason_unknown_kind
+export manifest_reason_empty_entrypoint, manifest_reason_script_without_interpreter
+export manifest_reason_target_mismatch, manifest_reason_signature_without_hash
+export manifest_running_target, manifest_target_matches
+export manifest_kind_base_rights, manifest_kind_allowed_rights, manifest_for_kind
+export manifest_with_entrypoint, manifest_with_interpreter, manifest_with_target
+export manifest_with_signature, manifest_with_libraries, manifest_with_startup
+export manifest_with_requested_rights
+export manifest_validate_for_target, manifest_validate, manifest_summary
+export ManifestScopedCapabilityV1, ManifestScopedCapabilityParseV1, ManifestScopedProjectionV1
+export manifest_parse_scoped_capability_v1, manifest_scoped_capability_admitted_v1
+export manifest_project_scoped_capabilities_v1
