@@ -5,7 +5,11 @@
 # Bug shard_worker_fallback_import_hir_relowered_2026-12-16.
 
 use std.spec
-use std.io_runtime.{file_read}
+use std.io_runtime.{file_read, file_write, dir_create_all, dir_remove_all, getpid}
+use std.common.crypto.sha256.{sha256_text}
+use app.io.env_ops.{env_get, env_set, env_unset}
+use app.io.process_ops.{process_spawn_async, process_wait}
+use compiler.driver.driver_hir_cache.{hir_shard_claimed_provider_wait_v1, hir_shard_key_sidecar_path_v1}
 use compiler.driver.driver_hir_unit_import_reuse_v1.{
     hir_unit_fallback_import_reuse_enabled_v1, hir_unit_fallback_import_reuse_reason_v1,
     hir_unit_fallback_import_reuse_bucket_v1, hir_unit_fallback_import_reuse_summary_v1}
@@ -103,9 +107,46 @@ describe "per-file unit fallback import HIR reuse refusal tally":
 describe "per-file unit fallback import HIR reuse wiring":
     it "recomputes the binding from the worker's own source identity before loading":
         val lowering = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        expect(lowering).to_contain("hir_shard_claimed_provider_wait_v1(")
         expect(lowering).to_contain("hir_shard_key_sidecar_read_v1(hir_shard_queue_dir_v1(), source.path)")
         expect(lowering).to_contain("hir_cache_parser_binding_v1(reuse_key, source.module_name, source.path, self.ctx.source_identities_owner[source_index], self.ctx.options.library_mode)")
         expect(lowering).to_contain("if reuse_reason == \"\":")
         expect(lowering).to_contain("hir_unit_mode and hir_shard_mode and not mir_shard_hir_residency_armed_v1()")
         expect(lowering).to_contain("unit_fallback_refused[reuse_bucket] = unit_fallback_refused[reuse_bucket] + 1")
         expect(lowering).to_contain("hir_unit_fallback_import_reuse_summary_v1(unit_fallback_interface_reuses, unit_fallback_refused)")
+
+    it "waits only while a peer holds an active .claim and wakes when .hirkey or .terminal lands":
+        val qdir = "/tmp/simple_claimed_wait_spec_{getpid()}"
+        val _mk = dir_create_all(qdir)
+        val mod_path = "src/example/shared_import.spl"
+        val base = "{qdir}/{sha256_text(mod_path)}"
+        val sidecar = hir_shard_key_sidecar_path_v1(qdir, mod_path)
+        val prev_owner = env_get("SIMPLE_HIR_SHARD_OWNER") ?? ""
+        val _s1 = env_set("SIMPLE_HIR_SHARD_OWNER", "0/4@0")
+
+        # Unclaimed: returns false immediately without waiting.
+        expect(hir_shard_claimed_provider_wait_v1(qdir, mod_path, 5000)).to_equal(false)
+
+        # Claimed + terminal (no sidecar): returns false immediately.
+        val _w1 = file_write("{base}.claim", "1/4@0")
+        val _w2 = file_write("{base}.terminal", "FAILED")
+        expect(hir_shard_claimed_provider_wait_v1(qdir, mod_path, 5000)).to_equal(false)
+
+        # Single-owner pool: never waits even when .claim exists without .terminal.
+        val _rm = dir_remove_all(qdir)
+        val _mk2 = dir_create_all(qdir)
+        val _w3 = file_write("{base}.claim", "0/1@0")
+        val _s2 = env_set("SIMPLE_HIR_SHARD_OWNER", "0/1@0")
+        expect(hir_shard_claimed_provider_wait_v1(qdir, mod_path, 5000)).to_equal(false)
+
+        # Active peer claim in multi-owner pool: waits for peer to write .hirkey and returns true.
+        val _s3 = env_set("SIMPLE_HIR_SHARD_OWNER", "0/4@0")
+        val helper = process_spawn_async("sh", ["-c", "sleep 0.1; printf '%s\n' 'k' > '{sidecar}'"])
+        expect(hir_shard_claimed_provider_wait_v1(qdir, mod_path, 5000)).to_equal(true)
+        val _w = process_wait(helper, 5000)
+
+        if prev_owner != "":
+            val _sr = env_set("SIMPLE_HIR_SHARD_OWNER", prev_owner)
+        else:
+            val _su = env_unset("SIMPLE_HIR_SHARD_OWNER")
+        val _clean = dir_remove_all(qdir)

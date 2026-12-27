@@ -2680,6 +2680,33 @@ pub fn hir_shard_provider_settle_wait_v1(queue: text, path: text, budget_ms: i64
         sleep_ms(15)
     false
 
+# Wait bounded by `budget_ms` ONLY when another unit worker already holds
+# `<hash>.claim` for `path` and has not yet written `<hash>.terminal` or
+# `<hash>.hirkey`. Returns immediately (0 ms, zero inventory reads) when the
+# sidecar already exists, the provider is unclaimed, or the pool runs a single
+# owner. Stops N concurrent unit workers from lowering the same large shared
+# import in parallel.
+# reason: raw ledger path strings and ms budget matching hir_shard_provider_settle_wait_v1
+@allow(primitive_api)
+pub fn hir_shard_claimed_provider_wait_v1(queue: text, path: text, budget_ms: i64) -> bool:
+    val sidecar = hir_shard_key_sidecar_path_v1(queue, path)
+    if sidecar == "": return false
+    if file_exists(sidecar): return true
+    if budget_ms <= 0: return false
+    if hir_unit_owner_pool_size_v1(sosix_env_get_nullable("SIMPLE_HIR_SHARD_OWNER") ?? "") <= 1:
+        return false
+    val base = "{queue}/{sha256_text(path)}"
+    if file_exists("{base}.terminal"): return false
+    if not file_exists("{base}.claim"): return false
+    val deadline = current_time_ms() + budget_ms
+    while true:
+        if file_exists(sidecar): return true
+        if file_exists("{base}.terminal"): return false
+        if not file_exists("{base}.claim"): return false
+        if current_time_ms() >= deadline: return false
+        sleep_ms(25)
+    false
+
 # ============================================================================
 # FPT2 Mapped Interface-HIR Provider Integration (SHM Phase 2 / Lane C)
 # ============================================================================
