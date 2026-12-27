@@ -26,12 +26,14 @@ impl MirLowering:
         val source_type = self.find_local_hir_type(local.id)
         val value = HirExpr(kind: kind, has_type_: source_type != None,
             type_: source_type ?? HirType(kind: HirTypeKind.Unit, span: span), span: span)
-        var converted = self.coerce_native_trait_object(local, value, expected)
-        if self.native_trait_value_type(expected) and mir_expr_kind_is_place(kind):
+        val want_copy = self.native_trait_value_type(expected) and mir_expr_kind_is_place(kind)
+        val direct_trait = self.native_trait_owner_for_type(expected) != ""
+        var converted = self.coerce_native_trait_object(local, value, expected, want_copy and direct_trait)
+        if want_copy and (not direct_trait or converted.id == local.id):
             converted = self.copy_native_trait_value(converted, expected)
         converted
 
-    me coerce_native_trait_object(local: LocalId, value: HirExpr, expected: HirType) -> LocalId:
+    me coerce_native_trait_object(local: LocalId, value: HirExpr, expected: HirType, copy_concrete_place: bool = false) -> LocalId:
         match expected.kind:
             case HirTypeKind.Isolated(inner):
                 if self.native_trait_owner_for_type(inner) != "":
@@ -171,8 +173,19 @@ impl MirLowering:
         # trait-to-trait cast thunk is emitted (see native_trait_cast_thunk).
         val cast_name = self.native_trait_cast_thunk(concrete_owner)
         var builder = self.builder
-        val data = builder.emit_bitcast(mir_operand_copy(local), native_trait_data_pointer_type())
+        var data = builder.emit_bitcast(mir_operand_copy(local), native_trait_data_pointer_type())
         self.builder = builder
+        if copy_concrete_place and not implementation.reference_semantics:
+            val copy_name = self.native_trait_copy_thunk(implementation)
+            val copy_sig = MirSignature(params: [native_trait_data_pointer_type()],
+                return_type: native_trait_data_pointer_type(), is_variadic: false, params_known: true)
+            val copy_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str(copy_name), MirType(kind: MirTypeKind.FuncPtr(copy_sig))),
+                call_origin: MirCallOrigin.Source)
+            var b_copy = self.builder
+            if val copied_data = b_copy.emit_call(copy_fn, [mir_operand_copy(data)], copy_sig.return_type):
+                data = copied_data
+            self.builder = b_copy
         val object = self.emit_native_trait_object_for(implementation, layout, data, cast_name)
         val isolation_state = self.local_hir_type_isolation_state(local.id)
         val resource_state = self.local_hir_type_resource_state(local.id)
@@ -504,13 +517,79 @@ impl MirLowering:
             return declaration.type_
         None
 
+    me native_trait_vtable_static_v1(implementation: NativeTraitImplementation,
+            layout: NativeTraitLayout, cast_name: text) -> MirStatic:
+        """Module-level constant vtable for `(implementation.trait_owner,
+        implementation.concrete_owner)`. Slots: copy thunk, reference semantics,
+        the layout's method thunks in canonical order, then the concrete type's
+        cast thunk, `==` function and type id (lower_native_trait_eq_v1). All
+        words are compile-time constants, so one static table per (concrete,
+        trait) pair is emitted and every conversion takes its address via
+        GlobalAddr instead of allocating a fresh table on the heap."""
+        val table_name = "__simple_trait_table_" + sha256_text(
+            self.current_module_id + "\n" + implementation.trait_owner + "\n" + implementation.concrete_owner)
+        for existing in self.native_trait_tables:
+            if existing.name == table_name:
+                return existing
+        val copy_name = self.native_trait_copy_thunk(implementation)
+        val copy_signature = MirSignature(params: [native_trait_data_pointer_type()],
+            return_type: native_trait_data_pointer_type(), is_variadic: false, params_known: true)
+        var table_types: [MirType] = [MirType(kind: MirTypeKind.FuncPtr(copy_signature)), MirType.bool()]
+        var table_consts: [MirConstValue] = [
+            MirConstValue.Str(copy_name),
+            MirConstValue.Bool(implementation.reference_semantics)]
+        var index = 0
+        while index < layout.methods.len():
+            val signature = self.native_trait_slot_signature(layout.methods[index])
+            val name = self.native_trait_method_thunk(implementation, layout.methods[index], index)
+            val type_ = MirType(kind: MirTypeKind.FuncPtr(signature))
+            table_types.push(type_)
+            table_consts.push(MirConstValue.Str(name))
+            index = index + 1
+        val cast_type = MirType(kind: MirTypeKind.FuncPtr(native_trait_cast_signature()))
+        table_types.push(cast_type)
+        table_consts.push(MirConstValue.Str(cast_name))
+        val eq_type = MirType(kind: MirTypeKind.FuncPtr(word_eq_signature_v1()))
+        val eq_name = self.native_trait_eq_function_v1(implementation)
+        table_types.push(eq_type)
+        table_consts.push(MirConstValue.Str(eq_name))
+        table_types.push(MirType.i64())
+        table_consts.push(MirConstValue.Int(hm_hash_text(implementation.concrete_owner)))
+        val table_type = MirType(kind: MirTypeKind.Tuple(table_types))
+        val table_symbol = self.symbols.define(table_name, SymbolKind.Const, None,
+            Span.empty(), Visibility.Private, false, None)
+        self.symbol_write_ledger = mir_symbol_write_record(self.symbol_write_ledger, "trait_conversion_writes", table_name, table_symbol.id)
+        val table_init = MirConstant(symbol: table_symbol, name: table_name,
+            type_: table_type, value: MirConstValue.Tuple(table_consts))
+        val table_static = MirStatic(symbol: table_symbol, name: table_name,
+            type_: table_type, init: Some(table_init), is_mutable: false,
+            alignment: 8, visibility: Visibility.Private, is_external: false)
+        self.native_trait_tables.push(table_static)
+        self.global_statics_by_id[table_symbol.id] = table_static
+        table_static
+
+    fn native_trait_uses_constant_table_static_v1() -> bool:
+        """True when the target backend emits initialized read-only word-tuple
+        `MirStatic` tables (LLVM backend family). Backends that reject
+        initialized non-scalar statics (Cranelift JIT, direct native ISel)
+        keep the fallback per-conversion tuple aggregate."""
+        val backend = self.target_context.backend.lower()
+        backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib"
+
     me emit_native_trait_object_for(implementation: NativeTraitImplementation,
             layout: NativeTraitLayout, data: LocalId, cast_name: text) -> LocalId:
-        """Build `(data, table)` on self.builder. Table slots: copy thunk,
-        reference semantics, the layout's method thunks in canonical order,
-        then the concrete type's cast thunk, `==` function and type id
-        (lower_native_trait_eq_v1). These come after the methods, so every
-        method slot keeps its `index + 2` position (emit_native_trait_slot_call)."""
+        """Build `(data, table)` on self.builder. On LLVM backends this
+        allocates only the 2-word trait object and points its table slot at
+        the module-level constant vtable static (`native_trait_vtable_static_v1`);
+        other backends fall back to a per-conversion tuple table."""
+        if self.native_trait_uses_constant_table_static_v1():
+            val table_static = self.native_trait_vtable_static_v1(implementation, layout, cast_name)
+            var builder = self.builder
+            val table = builder.emit_global_addr(table_static.symbol, table_static.type_, false)
+            val object = builder.emit_aggregate(AggregateKind.Tuple,
+                [mir_operand_copy(data), mir_operand_copy(table)], native_trait_object_type())
+            self.builder = builder
+            return object
         val copy_name = self.native_trait_copy_thunk(implementation)
         val copy_signature = MirSignature(params: [native_trait_data_pointer_type()],
             return_type: native_trait_data_pointer_type(), is_variadic: false, params_known: true)

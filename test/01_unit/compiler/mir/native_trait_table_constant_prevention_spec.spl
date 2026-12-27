@@ -1,0 +1,153 @@
+# @cover src/compiler/50.mir/_MirLowering/native_trait_conversion.spl
+# @cover src/compiler/50.mir/_MirLowering/native_trait_thunks.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention coverage for module-level constant native trait vtables
+
+Verifies that `native_trait_table_built_per_conversion_2026-12-24` stays fixed
+across:
+- repeated conversions in multiple functions and lifted lambdas (strictly one
+  static per `(concrete_type, trait)` pair, passing `mir_verify_module`),
+- multi-method traits (`methods + 5` words with zero heap vtable allocation),
+- trait-to-trait `as` downcasts reusing the constant table, and
+- `test/fixtures/compiler/trait_object_equality/containers.spl` native parity.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_verify.{mir_verify_module}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.backend.cranelift_codegen_adapter.{cranelift_static_init_supported}
+use test.helpers.native_program_run.{native_program_output}
+
+fn count_substr(haystack: text, needle: text) -> i64:
+    val n = haystack.byte_len()
+    val m = needle.byte_len()
+    if m == 0 or m > n:
+        return 0
+    var count: i64 = 0
+    var i: i64 = 0
+    while i <= n - m:
+        if haystack.substring(i, i + m) == needle:
+            count = count + 1
+            i = i + m
+        else:
+            i = i + 1
+    count
+
+val MULTI_METHOD_AND_CAST_SRC = r"""trait Metrics:
+    fn a() -> i64
+    fn b() -> i64
+    fn c() -> i64
+
+trait Tag:
+    fn tag() -> i64
+
+struct Boxed:
+    v: i64
+
+impl Metrics for Boxed:
+    fn a() -> i64: self.v + 1
+    fn b() -> i64: self.v + 2
+    fn c() -> i64: self.v + 3
+
+impl Tag for Boxed:
+    fn tag() -> i64: self.v * 10
+
+fn make_one(x: i64) -> Metrics:
+    Boxed(v: x)
+
+fn make_two(x: i64) -> Metrics:
+    Boxed(v: x + 1)
+
+fn main() -> i64:
+    val m1: Metrics = make_one(10)
+    val m2: Metrics = make_two(10)
+    var sq = Boxed(v: 10)
+    val m3: Metrics = sq
+    sq.v = 99
+    val sum = m1.a() + m1.b() + m1.c() + m2.a()
+    var cast_tag = -1
+    if val t = m3 as Tag:
+        cast_tag = t.tag()
+    print "{sum} {m1 == m3} {m1 == m2} {cast_tag} {m3.a()} {sq.v}"
+    0
+"""
+
+describe "Native constant trait vtable (prevention)":
+    it "deduplicates vtable statics across functions, verifies MIR cleanly, and allocates no 8-word vtable":
+        step("Lower MULTI_METHOD_AND_CAST_SRC, verify MIR, and inspect LLVM IR")
+        val ast = parse_full_frontend(MULTI_METHOD_AND_CAST_SRC, "trait_prev.spl", "trait_prev", Logger(level: 0))
+        expect(parser_has_errors()).to_equal(false)
+        var hl = HirLowering.with_filename("trait_prev.spl")
+        val hir = hl.lower_module(ast)
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        expect(ml.errors.len()).to_equal(0)
+        val report = mir_verify_module(mir)
+        var dup_findings = 0
+        for finding in report.findings:
+            if finding.rule == "MIRV-007" or finding.rule == "MIRV-007b":
+                dup_findings = dup_findings + 1
+        expect(dup_findings).to_equal(0)
+        var llvm = MirToLlvm.create("trait_prev", CodegenTarget.Host, None)
+        val ir = llvm.translate_module(mir)
+        expect(llvm.codegen_errors.len()).to_equal(0)
+        # 3-method Metrics vtable = 8 words; 1-method Tag vtable = 6 words; 1 each!
+        expect(count_substr(ir, "= internal constant [8 x i64]")).to_equal(1)
+        expect(count_substr(ir, "= internal constant [6 x i64]")).to_equal(1)
+        expect(ir.contains("call ptr @rt_alloc(i64 64)")).to_equal(false)
+        expect(ir.contains("call ptr @rt_alloc(i64 48)")).to_equal(false)
+
+    it "keeps Cranelift and direct native ISel targets free of unsupported initialized tuple statics":
+        step("Lower MULTI_METHOD_AND_CAST_SRC for cranelift and native backends and verify zero tuple statics")
+        val ast = parse_full_frontend(MULTI_METHOD_AND_CAST_SRC, "trait_cl.spl", "trait_cl", Logger(level: 0))
+        expect(parser_has_errors()).to_equal(false)
+        var hl = HirLowering.with_filename("trait_cl.spl")
+        val hir = hl.lower_module(ast)
+        val cl_ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "cranelift", -1)
+        var ml_cl = MirLowering.new_for_target(hir.symbols, cl_ctx)
+        val mir_cl = ml_cl.lower_module(hir)
+        expect(ml_cl.errors.len()).to_equal(0)
+        expect(mir_cl.statics.keys().len()).to_equal(0)
+        for st in mir_cl.statics.values():
+            expect(cranelift_static_init_supported(st)).to_equal(true)
+        val nat_ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "native", -1)
+        var ml_nat = MirLowering.new_for_target(hir.symbols, nat_ctx)
+        val mir_nat = ml_nat.lower_module(hir)
+        expect(ml_nat.errors.len()).to_equal(0)
+        expect(mir_nat.statics.keys().len()).to_equal(0)
+
+    if host_os() != "linux":
+        skip("runs multi-method dispatch, value-struct copy independence, trait cast, and containers natively", "the link line uses Linux linker flags")
+    else:
+        it "runs multi-method dispatch, value-struct copy independence, trait cast, and containers natively":
+            step("Execute multi-method + value-struct mutation + cast program and containers.spl natively")
+            expect(native_program_output(MULTI_METHOD_AND_CAST_SRC, "trait_table_prev_multi")).to_equal("48 true false 100 11 99\n")
+            val containers_src = file_read("test/fixtures/compiler/trait_object_equality/containers.spl")
+            val expected = "contains true true true false false\n" +
+                "index_of 0 1 2 -1\n" +
+                "parameter true false\n" +
+                "in true false\n" +
+                "element true true false false\n" +
+                "loop 1\n" +
+                "lists true false false false\n" +
+                "nested true true false\n" +
+                "optional true true 1\n" +
+                "dict value true true false\n" +
+                "dicts true false false false false false true\n" +
+                "dicts of records true false\n" +
+                "after 3 36 49\n"
+            expect(native_program_output(containers_src, "trait_table_prev_containers")).to_equal(expected)

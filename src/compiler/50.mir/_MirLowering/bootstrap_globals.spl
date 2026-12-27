@@ -202,6 +202,47 @@ fn bootstrap_mir_return_type_unsigned(type_: MirType) -> bool:
         case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64: true
         case _: false
 
+fn bootstrap_mir_const_word_tuple_payload(init: MirConstant) -> text:
+    var slot_types: [MirType] = []
+    match init.type_.kind:
+        case MirTypeKind.Tuple(types): slot_types = types
+        case _: return ""
+    var elements: [MirConstValue] = []
+    match init.value:
+        case MirConstValue.Tuple(items): elements = items
+        case _: return ""
+    val count = elements.len()
+    if count == 0 or count != slot_types.len():
+        return ""
+    var parts: [text] = []
+    var i = 0
+    while i < count:
+        val elem = elements[i]
+        val slot_ty = slot_types[i]
+        var is_func_ptr = false
+        match slot_ty.kind:
+            case MirTypeKind.FuncPtr(_): is_func_ptr = true
+            case _: ()
+        var word_text = ""
+        match elem:
+            case MirConstValue.Str(name):
+                if is_func_ptr:
+                    val fn_sym = if name == "main": "__simple_main" else: name
+                    word_text = "i64 ptrtoint (ptr @{fn_sym} to i64)"
+                else:
+                    return ""
+            case MirConstValue.Bool(b):
+                word_text = if b: "i64 1" else: "i64 0"
+            case MirConstValue.Int(v):
+                word_text = "i64 {v}"
+            case MirConstValue.Zero:
+                word_text = "i64 0"
+            case _:
+                return ""
+        parts = parts.push(word_text)
+        i = i + 1
+    "[{count} x i64] [" + parts.join(", ") + "]"
+
 fn bootstrap_mir_static_init_kind(value: MirConstValue) -> i64:
     match value:
         case Str(_): 2
@@ -257,8 +298,13 @@ fn bootstrap_mir_modules_add(module: MirModule) -> ():
                     eprint("bootstrap MIR static initializer is nil\n")
                     exit(1)
                 else:
-                    init_kind = bootstrap_mir_static_init_kind(init.value)
-                    init_payload = bootstrap_mir_static_init_payload(init.value)
+                    val word_tuple_payload = if not static_.is_mutable: bootstrap_mir_const_word_tuple_payload(init) else: ""
+                    if word_tuple_payload != "":
+                        init_kind = 3
+                        init_payload = word_tuple_payload
+                    else:
+                        init_kind = bootstrap_mir_static_init_kind(init.value)
+                        init_payload = bootstrap_mir_static_init_payload(init.value)
             case None:
                 ()
         bs_modules = bs_modules.push(module_index)
