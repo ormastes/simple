@@ -1,0 +1,338 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention Spec: Cross-Module Undeclared Tuple Return Propagation
+
+Guards against regressions of `native_undeclared_return_tuple_shifted_2026-12-24`
+across every cross-module HIR import and lowering route:
+- selective imports, aliased imports, glob imports, and re-export facades;
+- imported struct/class instance and static methods (while generic owners stay untyped);
+- tail tuple identifiers, type aliases, and same-module typed helper calls;
+- dynamic tuple tails with unknown elements (`("null", nil)` and untyped parameters)
+  stored in lists without `<< 3` integer boxing;
+- refusal preservation for early `return (a, b)` and `SIMPLE_BOOTSTRAP=1` isolation.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_ir_output, native_program_options}
+
+extern fn rt_env_set(key: text, value: text) -> bool
+
+fn hir_tags(ts: [HirType]) -> text:
+    var parts: [text] = []
+    for t in ts:
+        parts.push(hir_tag(t))
+    parts.join(",")
+
+fn hir_tag(t: HirType) -> text:
+    match t.kind:
+        case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
+        case HirTypeKind.Float(bits): "f{bits}"
+        case HirTypeKind.Bool: "bool"
+        case HirTypeKind.Str: "text"
+        case HirTypeKind.Unit: "unit"
+        case HirTypeKind.Any: "any"
+        case HirTypeKind.Tuple(elements): "(" + hir_tags(elements) + ")"
+        case HirTypeKind.Optional(inner): hir_tag(inner) + "?"
+        case HirTypeKind.Array(element, _): "[" + hir_tag(element) + "]"
+        case HirTypeKind.Named(_, args):
+            if args.len() == 0: "named" else: "named<" + hir_tags(args) + ">"
+        case HirTypeKind.Function(params, ret, _): "fn(" + hir_tags(params) + ")->" + hir_tag(ret)
+        case _: "other"
+
+fn imported_symbol_type_tag(names: [text], sources: [text], importer_mod: text, lookup_name: text) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for idx in 0..names.len():
+        val path = names[idx].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[idx], path, names[idx], Logger(level: 0))
+        modules[names[idx]] = parsed
+        files.push(SourceFile(path: path, content: sources[idx], module_name: names[idx]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hl = hirlowering_for_module(importer_mod, surfaces)
+    val hm = hl.lower_module(modules[importer_mod])
+    val sym = hm.symbols.lookup_or_invalid(lookup_name)
+    if not sym.is_valid():
+        return "missing"
+    if val sym_ty = hm.symbols.get_symbol_type(sym):
+        return hir_tag(sym_ty)
+    "untyped"
+
+fn native_unit_modules_run(names: [text], sources: [text], label: text) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for index in 0..names.len():
+        val path = names[index].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[index], path, names[index], Logger(level: 0))
+        if parser_has_errors():
+            return "parse: " + parser_get_errors().join("; ")
+        modules[names[index]] = if index + 1 < names.len(): imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: sources[index], module_name: names[index]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for module in names:
+        var lowering = hirlowering_for_module(module, surfaces)
+        val hir = lowering.lower_module(modules[module])
+        for error in lowering.errors:
+            if error.message.starts_with("[W-"): continue
+            return "hir " + module + ": " + error.message
+        hirs.push(hir)
+        prescan[module] = hir
+    var irs: [text] = []
+    for index in 0..names.len():
+        var lowering = MirLowering.new(hirs[index].symbols)
+        lowering.trait_impl_closure_complete = true
+        lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+        for module in names:
+            lowering.prescan_module_struct_names(prescan, module)
+        val mir = lowering.lower_module(hirs[index], [hirs[index]], index + 1 == names.len())
+        for error in lowering.errors:
+            if error.message.contains("(warning under profile"): continue
+            return "mir " + names[index] + ": " + error.message
+        var llvm = MirToLlvm.create(names[index], CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0:
+            return "llvm " + names[index] + ": " + llvm.codegen_errors[0]
+    native_ir_output(irs, label)
+
+val PROVIDER_SRC = """type LabelPair = (text, i64)
+
+pub struct Pt:
+    x: i64
+
+impl Pt:
+    pub fn pair(tag: text):
+        (tag, 7)
+
+    pub fn field_pair(tag: text):
+        (tag, self.x + 1)
+
+    pub static fn origin(tag: text):
+        (tag, Pt(x: 0), 2.5)
+
+pub class GenericBox<T>:
+    item: T
+
+impl<T> GenericBox<T>:
+    pub fn boxed_pair(tag: text):
+        (tag, 1)
+
+pub fn mk_direct(name: text, code: i64):
+    (name, code)
+
+pub fn mk_via_ident(name: text, code: i64):
+    val out = (name, code * 3)
+    out
+
+pub fn mk_via_alias(name: text, code: i64):
+    val out: LabelPair = (name, code + 1)
+    out
+
+pub fn mk_via_helper(id: i64, flag: i64):
+    val encoded = encode_flag(flag)
+    (id, encoded)
+
+fn encode_flag(flag: i64) -> i64:
+    flag * 256
+
+pub fn mk_null_pair(tag: text):
+    (tag, nil)
+
+pub fn mk_untyped_msg(header, items):
+    (header, items)
+
+pub fn mk_empty_unit():
+    ()
+"""
+
+val FACADE_SRC = """export use pkg.provider.{mk_direct, mk_via_ident, mk_via_alias, mk_via_helper}
+"""
+
+val SELECTIVE_CONSUMER = """use pkg.provider.{mk_direct, mk_via_ident, mk_via_alias, mk_via_helper, mk_null_pair, mk_untyped_msg, mk_empty_unit}
+fn main():
+    pass
+"""
+
+val ALIASED_CONSUMER = """use pkg.provider.{mk_direct as build_pair}
+fn main():
+    pass
+"""
+
+val GLOB_CONSUMER = """use pkg.provider.*
+fn main():
+    pass
+"""
+
+val FACADE_CONSUMER = """use pkg.facade.{mk_direct, mk_via_ident}
+fn main():
+    pass
+"""
+
+val METHOD_CONSUMER = """use pkg.provider.{Pt, GenericBox}
+fn main():
+    pass
+"""
+
+val BOOT_CONSUMER = """use pkg.provider.{mk_direct}
+fn main():
+    pass
+"""
+
+describe "Cross-module undeclared tuple return HIR surface propagation":
+    it "publishes concrete tuple return signatures across selective, aliased, glob, and re-export imports":
+        step("Check imported symbol types in HIR across all four import routes")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, SELECTIVE_CONSUMER], "pkg.app", "mk_direct")).to_equal("fn(text,i64)->(text,i64)")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, SELECTIVE_CONSUMER], "pkg.app", "mk_via_ident")).to_equal("fn(text,i64)->(text,i64)")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, SELECTIVE_CONSUMER], "pkg.app", "mk_via_alias")).to_equal("fn(text,i64)->(text,i64)")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, SELECTIVE_CONSUMER], "pkg.app", "mk_via_helper")).to_equal("fn(i64,i64)->(i64,i64)")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, SELECTIVE_CONSUMER], "pkg.app", "mk_null_pair")).to_equal("fn(text)->any")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, SELECTIVE_CONSUMER], "pkg.app", "mk_untyped_msg")).to_equal("fn(any,any)->any")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, SELECTIVE_CONSUMER], "pkg.app", "mk_empty_unit")).to_equal("untyped")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, ALIASED_CONSUMER], "pkg.app", "build_pair")).to_equal("fn(text,i64)->(text,i64)")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, GLOB_CONSUMER], "pkg.app", "mk_direct")).to_equal("fn(text,i64)->(text,i64)")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.facade", "pkg.app"], [PROVIDER_SRC, FACADE_SRC, FACADE_CONSUMER], "pkg.app", "mk_direct")).to_equal("fn(text,i64)->(text,i64)")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.facade", "pkg.app"], [PROVIDER_SRC, FACADE_SRC, FACADE_CONSUMER], "pkg.app", "mk_via_ident")).to_equal("fn(text,i64)->(text,i64)")
+
+    it "types non-generic imported struct methods and keeps generic owner methods untyped":
+        step("Inspect registered method symbols for Pt vs GenericBox<T>")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, METHOD_CONSUMER], "pkg.app", "pkg.provider.Pt::pair")).to_equal("fn(named,text)->(text,i64)")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, METHOD_CONSUMER], "pkg.app", "pkg.provider.Pt::field_pair")).to_equal("fn(named,text)->any")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, METHOD_CONSUMER], "pkg.app", "pkg.provider.Pt::origin")).to_equal("fn(text)->(text,named,f64)")
+        expect(imported_symbol_type_tag(["pkg.provider", "pkg.app"], [PROVIDER_SRC, METHOD_CONSUMER], "pkg.app", "pkg.provider.GenericBox::boxed_pair")).to_equal("untyped")
+
+    if host_os() != "linux":
+        skip("executes cross-module prevention matrix natively", "the link line uses Linux linker flags")
+    else:
+        it "executes aliased, re-exported, method, tail-ident, and dynamic-tuple list round-trips natively":
+            step("Compile and run multi-module program in per-file unit mode")
+            rt_env_set("SIMPLE_BOOTSTRAP", "")
+            val lib_src = """type LabelPair = (text, i64)
+
+pub struct Pt:
+    x: i64
+
+impl Pt:
+    pub fn pair(tag: text):
+        (tag, 7)
+
+    pub static fn origin(tag: text):
+        (tag, Pt(x: 9), 2.5)
+
+pub fn mk_direct(name: text, code: i64):
+    (name, code)
+
+pub fn mk_via_ident(name: text, code: i64):
+    val out = (name, code * 3)
+    out
+
+pub fn mk_via_alias(name: text, code: i64):
+    val out: LabelPair = (name, code + 1)
+    out
+
+pub fn mk_via_helper(id: i64, flag: i64):
+    val encoded = encode_flag(flag)
+    (id, encoded)
+
+fn encode_flag(flag: i64) -> i64:
+    flag * 256
+
+pub fn mk_null_pair(tag: text):
+    (tag, nil)
+
+pub fn mk_untyped_msg(header, items):
+    (header, items)
+"""
+            val facade_src = """export use pkg.lib.{mk_via_ident, mk_via_alias, mk_via_helper}
+"""
+            val app_src = """use pkg.lib.{Pt, mk_direct as build_q, mk_null_pair, mk_untyped_msg}
+use pkg.facade.{mk_via_ident, mk_via_alias, mk_via_helper}
+
+fn kind_of(v: any) -> text:
+    v.0
+
+fn decode_msg(msg: ((i64, i64), [(text, i64)])) -> text:
+    val h = msg.0
+    val q = msg.1[0]
+    "{h.0}:{h.1}:{q.0}:{q.1}"
+
+fn main():
+    val a = build_q("alias.test", 11)
+    val b = mk_via_ident("ident.test", 4)
+    val c = mk_via_alias("typed.test", 5)
+    val h = mk_via_helper(4660, 1)
+    print "routes {a.0} {a.1} | {b.0} {b.1} | {c.0} {c.1} | {h.0} {h.1}"
+
+    val pm = Pt(x: 3).pair("inst")
+    val po = Pt.origin("stat")
+    print "methods {pm.0} {pm.1} | {po.0} {po.1.x} {po.2}"
+
+    var qs = []
+    qs.push(build_q("list.test", 19))
+    val q0 = qs[0]
+    print "listed {q0.0} {q0.1}"
+
+    val vs: [any] = [mk_null_pair("json_null"), build_q("tagged_pair", 2)]
+    var tags = ""
+    for v in vs:
+        tags = tags + kind_of(v) + " "
+    val dnull = mk_null_pair("direct_null")
+    print "dyn_nil {tags}{kind_of(dnull)}"
+
+    val msg = mk_untyped_msg(h, [build_q("msg.test", 1)])
+    print "dyn_msg {decode_msg(msg)}"
+"""
+            val expected = "routes alias.test 11 | ident.test 12 | typed.test 6 | 4660 256\nmethods inst 7 | stat 9 2.5\nlisted list.test 19\ndyn_nil json_null tagged_pair direct_null\ndyn_msg 4660:256:msg.test:1\n"
+            expect(native_unit_modules_run(["pkg.lib", "pkg.facade", "pkg.app"], [lib_src, facade_src, app_src], "cross_mod_tuple_prevention")).to_equal(expected)
+
+        it "continues to reject an imported module function that uses early `return (a, b)` without a declared return type":
+            step("Attempt to compile a provider with `return (name, 0)` and no `-> T`")
+            rt_env_set("SIMPLE_BOOTSTRAP", "")
+            val bad_lib = """pub fn pick(n: i64, name: text):
+    if n < 0:
+        return (name, 0 - n)
+    (name, n)
+"""
+            val consumer = """use pkg.bad.{pick}
+fn main():
+    val p = pick(-1, "x")
+    print "{p.0}"
+"""
+            expect(native_unit_modules_run(["pkg.bad", "pkg.app"], [bad_lib, consumer], "cross_mod_tuple_early_return_refused")).to_contain("untyped function returns a value")
+
+    it "preserves SIMPLE_BOOTSTRAP=1 non-inference for imported callables":
+        step("Lower importer under SIMPLE_BOOTSTRAP=1 + SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=1 and restore env")
+        rt_env_set("SIMPLE_BOOTSTRAP", "1")
+        rt_env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1")
+        val boot_tag = imported_symbol_type_tag(
+            ["pkg.provider", "pkg.app"],
+            [PROVIDER_SRC, BOOT_CONSUMER],
+            "pkg.app",
+            "mk_direct")
+        rt_env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "")
+        rt_env_set("SIMPLE_BOOTSTRAP", "")
+        expect(boot_tag).to_equal("untyped")
