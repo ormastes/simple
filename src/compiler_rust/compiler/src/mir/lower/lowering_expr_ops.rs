@@ -22,8 +22,10 @@ impl<'a> MirLowerer<'a> {
             // `i < args.len() and args[i] == ...` under `SIMPLE_COVERAGE=1`.
             self.lower_short_circuit_logical(op, left, right)
         } else if matches!(op, BinOp::Eq | BinOp::NotEq)
-            && ((matches!(right.kind, HirExprKind::Nil) && self.is_tagged_optional_slot(left.ty))
-                || (matches!(left.kind, HirExprKind::Nil) && self.is_tagged_optional_slot(right.ty)))
+            && ((matches!(right.kind, HirExprKind::Nil)
+                && (self.is_tagged_optional_slot(left.ty) || left.ty == TypeId::ANY))
+                || (matches!(left.kind, HirExprKind::Nil)
+                    && (self.is_tagged_optional_slot(right.ty) || right.ty == TypeId::ANY)))
         {
             // OPTIONAL-VS-NIL COMPARISON. A tagged `T?` slot may hold either the
             // nil sentinel or a canonical `Option::None` (typed `Dict.get` builds

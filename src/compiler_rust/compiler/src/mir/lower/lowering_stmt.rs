@@ -2100,6 +2100,21 @@ impl<'a> MirLowerer<'a> {
                     let reg = self.float_slot_from_int_literal(ret_ty, v, reg)?;
                     let reg = self.box_scalar_for_tagged_slot(ret_ty, v.ty, reg)?;
                     let reg = self.coerce_option_for_any_return(ret_ty, v, reg)?;
+                    let reg = if ret_ty == TypeId::ANY
+                        && matches!(v.kind, HirExprKind::Local(idx) if self.guarded_optional_locals.contains(&idx))
+                    {
+                        self.with_func(|func, current_block| {
+                            let unwrapped = func.new_vreg();
+                            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                                dest: Some(unwrapped),
+                                target: crate::mir::effects::CallTarget::from_name("rt_unwrap_or_self"),
+                                args: vec![reg],
+                            });
+                            unwrapped
+                        })?
+                    } else {
+                        reg
+                    };
                     // ...and the mirror: a RAW scalar return slot fed by a
                     // TAGGED value (`-> i64` returning an `ANY` expression, e.g.
                     // `l[i] & 0xFF` over an untyped `list`) must be untagged, or
@@ -2478,6 +2493,21 @@ impl<'a> MirLowerer<'a> {
                 let vreg = self.float_slot_from_int_literal(ret_ty, expr, vreg)?;
                 let vreg = self.box_scalar_for_tagged_slot(ret_ty, expr.ty, vreg)?;
                 let vreg = self.coerce_option_for_any_return(ret_ty, expr, vreg)?;
+                let vreg = if ret_ty == TypeId::ANY
+                    && matches!(expr.kind, HirExprKind::Local(idx) if self.guarded_optional_locals.contains(&idx))
+                {
+                    self.with_func(|func, current_block| {
+                        let unwrapped = func.new_vreg();
+                        func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                            dest: Some(unwrapped),
+                            target: crate::mir::effects::CallTarget::from_name("rt_unwrap_or_self"),
+                            args: vec![vreg],
+                        });
+                        unwrapped
+                    })?
+                } else {
+                    vreg
+                };
                 let vreg = self.unbox_scalar_for_raw_slot(ret_ty, expr.ty, vreg)?;
                 self.release_stmt_temp_structs_from(stmt_temp_base)?;
                 self.last_expr_value = Some(vreg);
@@ -2548,6 +2578,18 @@ impl<'a> MirLowerer<'a> {
                 // Lower then block
                 let saved_zero_int_locals = self.zero_int_locals.clone();
                 let saved_capacity_sources = self.array_capacity_local_sources.clone();
+                let saved_guarded_optional_locals = self.guarded_optional_locals.clone();
+                if let HirExprKind::BuiltinCall { name, args } = &condition.kind {
+                    if name == "rt_is_present" {
+                        if let [arg] = args.as_slice() {
+                            if let HirExprKind::Local(idx) = arg.kind {
+                                if self.is_optional_any(arg.ty) && !Self::body_assigns_local(then_block, idx) {
+                                    self.guarded_optional_locals.insert(idx);
+                                }
+                            }
+                        }
+                    }
+                }
                 self.set_current_block(then_id)?;
                 self.last_expr_value = saved_last_expr;
                 let defer_depth = self.defer_scope_depth()?;
@@ -2580,6 +2622,7 @@ impl<'a> MirLowerer<'a> {
                 // Lower else block
                 self.zero_int_locals = saved_zero_int_locals;
                 self.array_capacity_local_sources = saved_capacity_sources;
+                self.guarded_optional_locals = saved_guarded_optional_locals;
                 self.set_current_block(else_id)?;
                 self.last_expr_value = saved_last_expr;
                 if let Some(else_stmts) = else_block {
