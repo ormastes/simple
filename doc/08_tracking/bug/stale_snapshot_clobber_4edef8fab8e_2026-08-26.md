@@ -341,3 +341,8 @@ change: nothing in `src/`, `examples/`, `test/` or `scripts/` imports it, and th
 - `test/01_unit/scripts/clobber_4edef_restored_test.shs`: `PASS` (exit 0; verifies Ed25519 DER cert/PKCS#8 key generation and invalid-arg rejection).
 - 3 red/green production mutations passed/caught: `-algorithm RSA` in `generate_simpleos_server_tls_material.shs`, `verbose: false` in `optimize_args.spl`, and `if true:` in `analyze.spl` (`format_opportunity_lines`).
 - **Status:** `open` (`182 doc`, `93 test`, `1 .spipe`, frozen `examples/09_embedded/simple_os`, `32 doc` rewound, and `src/compiler_rust` seed items remain outside this non-frozen lane).
+
+## W15-RISCV Verification (2026-12-27, linux_aarch64_thor, `d79c435f3f6`)
+
+- `test/01_unit/scripts/clobber_4edef_restored_test.shs`: `PASS` (`RC=0`).
+- Disposition: remains `open` (multi-area corpus residue outside W15-RISCV scope).

@@ -935,19 +935,46 @@ static int spl_worker_closure_word(int64_t kind, int64_t word, int64_t* payload,
 }
 
 extern int64_t rt_value_unbox_int(int64_t value);
+#if defined(__ELF__)
+extern int8_t rt_value_is_u64(int64_t value) __attribute__((weak));
+#elif defined(_MSC_VER)
+#if !defined(SIMPLE_STAGE4_RUNTIME_NO_CTORS)
+#if defined(_M_IX86)
+#pragma comment(linker, "/alternatename:_rt_value_is_u64=_thread_default_is_u64_v1")
+#else
+#pragma comment(linker, "/alternatename:rt_value_is_u64=thread_default_is_u64_v1")
+#endif
+int8_t thread_default_is_u64_v1(int64_t value);
+int8_t thread_default_is_u64_v1(int64_t value) { (void)value; return 0; }
+#endif
+extern int8_t rt_value_is_u64(int64_t value);
+#elif !defined(SIMPLE_STAGE4_RUNTIME_NO_CTORS) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((weak)) int8_t rt_value_is_u64(int64_t value) { (void)value; return 0; }
+#else
+extern int8_t rt_value_is_u64(int64_t value);
+#endif
 
 /* The word a worker receives for one boxed argument. The spawner boxes an i64
  * as the immediate v << 3, or as a heap box when |v| needs more than 61 bits
- * (rt_value_int_wide), so a raw i64 worker needs both forms undone. The heap
- * arm is registry-validated: nil, text and object handles pass through, and a
- * word that merely looks like a box is never dereferenced. Called once, on the
+ * (rt_value_int_wide), so a raw i64 worker needs both signed forms undone.
+ * Unsigned u64 boxes (RT_VALUE_HEAP_UINT, rt_value_u64) stay heap handles on
+ * the raw i64 path, matching Rust executor.rs native_worker_arg. The heap arm
+ * is registry-validated: nil, text and object handles pass through, and a word
+ * that merely looks like a box is never dereferenced. Called once, on the
  * SPAWNER thread: the box may belong to the spawner's transient scope, which
  * can end before the worker runs. */
 static int64_t rt_native_worker_arg(int64_t value, int raw_worker_args) {
     if (!raw_worker_args) return value;
     const uint64_t tag = (uint64_t)value & TAG_MASK;
     if (tag == TAG_INT) return value >> 3;
-    if (tag == TAG_HEAP) return rt_value_unbox_int(value);
+    if (tag == TAG_HEAP) {
+#if defined(__ELF__)
+        if (rt_value_is_u64 && rt_value_is_u64(value)) return value;
+#else
+        if (rt_value_is_u64(value)) return value;
+#endif
+        return rt_value_unbox_int(value);
+    }
     return value;
 }
 

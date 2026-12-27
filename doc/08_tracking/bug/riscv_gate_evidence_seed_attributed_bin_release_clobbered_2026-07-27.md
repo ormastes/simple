@@ -195,3 +195,11 @@ Disposition: BLOCKED. Header flipped open → BLOCKED 2026-11-11 (lane p3-seedA)
   - `sh scripts/check/check-riscv-product-level-evidence.shs --self-test` -> `STATUS: PASS riscv-product-level-evidence self-test` (`RC=0`).
   - Live `SIMPLE_BIN=/dev/shm/q2bin/simple sh scripts/check/check-riscv-hardware-gates.shs` -> `FAIL — 21 gate(s) checked, 21 failed (engine=unverified-simple, qualification=diagnostic-only)` (`rc.76` `simple-bootstrap` lacks `run` command and `ghdl` is absent on WSL).
 - **Disposition:** Held honestly at `verification_pending` on `qmp_w3_stage4`.
+
+## W15-RISCV Verification (2026-12-27, linux_aarch64_thor, `d79c435f3f6`)
+
+- `scripts/check/check-riscv-hardware-gates.shs --selftest`: `PASS` (`6/6`).
+- `scripts/check/check-riscv-budget-evidence.shs --self-test`: `PASS`.
+- `scripts/check/check-riscv-product-level-evidence.shs --self-test`: `PASS`.
+- `test/01_unit/hardware/riscv_bf7_rtl_and_kv260_contract_spec.spl`: `4/4 PASS` (`108720ms`, `peak_rss=995356KiB`) on `FRESH_SIMPLE phase3-a`.
+- Disposition: held `verification_pending` (`ghdl`/`openocd`/`vivado` absent on `thor`; `bin/release/<triple>/simple` absent in worktree).

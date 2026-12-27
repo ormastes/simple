@@ -1,0 +1,87 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+Reproducer spec for `native_option_of_a_number_in_a_local_never_freed_2026-12-26`.
+
+Verifies flat RSS across 1M rounds for:
+- `test/fixtures/repro/rel100_c21f/option_local_memory.spl` (`if` join + `??`),
+- `match` yielding `i64?` with `if val`,
+- mutable `var w: i64?` overwritten each iteration,
+- `i64?` returned from a helper function.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, file_read, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn parse_max_rss_kb(stderr_text: text) -> i64:
+    val marker = "Maximum resident set size (kbytes):"
+    if not stderr_text.contains(marker):
+        return -1
+    val tail = stderr_text.split(marker)[1].split("\n")[0].trim()
+    tail.to_int() ?? -1
+
+fn run_rss_case(name: text, src: text) -> (i64, i64, text):
+    val berr = native_program_build(src, name)
+    expect(berr).to_equal("")
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", ["-v", exe], 60000)
+    (rc, parse_max_rss_kb(err), out.trim())
+
+val EMPTY_1M_SRC = """
+fn main() -> i64:
+    var s = 0
+    for i in 0..1000000:
+        s = s + i
+    print "{s}"
+    0
+"""
+
+val MATCH_VAR_RET_OPT_SRC = """
+fn make_opt(i: i64) -> i64?:
+    if i % 5 != 0:
+        return i + 100000
+    nil
+
+fn main() -> i64:
+    var sum = 0
+    var vw: i64? = nil
+    for i in 0..1000000:
+        val m: i64? = match i % 3:
+            0: Some(i + 100000)
+            1: Some(i + 200000)
+            _: nil
+        if val x = m:
+            sum = sum + x
+        vw = if i % 5 != 0: i + 100000 else: nil
+        if val y = vw:
+            sum = sum + y
+        val r = make_opt(i)
+        if val z = r:
+            sum = sum + z
+    print "{sum}"
+    0
+"""
+
+describe "native scalar option local reclaim (repro)":
+    if host_os() == "linux":
+        it "frees option-of-number boxes across if, match, if-val, var, and returned i64? with flat RSS":
+            val (erc, erss, eout) = run_rss_case("w4n_spec_opt_empty", EMPTY_1M_SRC)
+            expect(erc).to_equal(0)
+            expect(eout).to_equal("499999500000")
+            expect(erss).to_be_greater_than(0)
+
+            val opt_src = file_read("test/fixtures/repro/rel100_c21f/option_local_memory.spl")
+            val (orc, orss, oout) = run_rss_case("w4n_spec_opt_fixture", opt_src)
+            expect(orc).to_equal(0)
+            expect(oout).to_equal("960003200000")
+            expect(orss - erss).to_be_less_than(8192)
+
+            val (mrc, mrss, mout) = run_rss_case("w4n_spec_opt_variants", MATCH_VAR_RET_OPT_SRC)
+            expect(mrc).to_equal(0)
+            expect(mout).to_equal("1393333000000")
+            expect(mrss - erss).to_be_less_than(8192)
+    else:
+        it "skips Linux /usr/bin/time native RSS check on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)

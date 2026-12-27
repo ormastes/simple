@@ -454,7 +454,7 @@ impl CodegenEmitter for LlvmEmitter<'_> {
         dest: VReg,
         src: VReg,
         byte_size: u32,
-        _type_name: Option<&str>,
+        type_name: Option<&str>,
         owner_has_vtable: Option<bool>,
         deep_fields: &[crate::mir::AggregateFieldCopy],
     ) -> Result<(), String> {
@@ -463,6 +463,7 @@ impl CodegenEmitter for LlvmEmitter<'_> {
                 dest,
                 src,
                 byte_size,
+                type_name,
                 owner_has_vtable,
                 deep_fields,
                 self.vreg_map,
