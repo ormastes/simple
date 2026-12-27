@@ -11495,7 +11495,7 @@ impl MirLowering:
                 agreed[binder_name] = bindings[binder_name]
         agreed
 
-    me erased_callback_hir_bindings_for_call_v1(args: [HirCallArg], call_param_types: [HirType], lowered: [MirOperand]) -> Dict<text, HirType>:
+    me erased_callback_hir_bindings_for_call_v1(args: [HirCallArg], call_param_types: [HirType], lowered: [MirOperand], source_locals: Dict<i64, i64> = {}) -> Dict<text, HirType>:
         """Binder name -> concrete HIR type from positional sibling arguments
         in a free call (`thread_spawn_with_args(20, 22, \\a, b: a + b)`), so
         erased generic callback parameters decode scalar args cleanly."""
@@ -11532,23 +11532,45 @@ impl MirLowering:
                         if val candidate = candidate_opt:
                             if erased_hir_binding_actual_ready_v1(candidate) and self.erased_type_param_name_v1(candidate) == "":
                                 actual_hir = Some(candidate)
-                    if actual_hir == None and index < lowered.len():
+                    var arg_local_id = -1
+                    if source_locals.contains(index):
+                        arg_local_id = source_locals[index]
+                    elif index < lowered.len():
                         val lowered_operand: MirOperand = lowered[index]
                         match lowered_operand.kind:
                             case MirOperandKind.Copy(lowered_local) | MirOperandKind.Move(lowered_local):
-                                if val local_hir = self.find_local_hir_type(lowered_local.id):
-                                    var candidate_opt: HirType? = None
-                                    if element_binder:
-                                        match local_hir.kind:
-                                            case HirTypeKind.Array(local_member, _) | HirTypeKind.Slice(local_member):
-                                                candidate_opt = Some(local_member)
-                                            case _: ()
-                                    else:
-                                        candidate_opt = Some(local_hir)
-                                    if val candidate = candidate_opt:
-                                        if erased_hir_binding_actual_ready_v1(candidate) and self.erased_type_param_name_v1(candidate) == "":
-                                            actual_hir = Some(candidate)
+                                arg_local_id = lowered_local.id
                             case _: ()
+                    if actual_hir == None and arg_local_id >= 0:
+                        if val local_hir = self.find_local_hir_type(arg_local_id):
+                            var candidate_opt: HirType? = None
+                            if element_binder:
+                                match local_hir.kind:
+                                    case HirTypeKind.Array(local_member, _) | HirTypeKind.Slice(local_member):
+                                        candidate_opt = Some(local_member)
+                                    case _: ()
+                            else:
+                                candidate_opt = Some(local_hir)
+                            if val candidate = candidate_opt:
+                                if erased_hir_binding_actual_ready_v1(candidate) and self.erased_type_param_name_v1(candidate) == "":
+                                    actual_hir = Some(candidate)
+                    # A tuple literal (or array of tuple literals) such as
+                    # `ap((s, 1.5), \p: (p.0, p.1 + 1.0))` may lack a remembered
+                    # HIR type on its lowered local; prove its element types from
+                    # the literal and lowered MIR type so the callback parameter
+                    # recovers float/text slots instead of reading raw bits.
+                    # Bug: native_generic_tuple_other_results_2026-12-24
+                    if actual_hir == None and arg_local_id >= 0:
+                        if val lowered_mir = self.local_mir_type_of(LocalId(id: arg_local_id)):
+                            if val tuple_lit_hir = self.tuple_literal_hir_type_v1(arg_expr, lowered_mir):
+                                if element_binder:
+                                    match tuple_lit_hir.kind:
+                                        case HirTypeKind.Array(lit_member, _) | HirTypeKind.Slice(lit_member):
+                                            if erased_hir_binding_actual_ready_v1(lit_member) and self.erased_type_param_name_v1(lit_member) == "":
+                                                actual_hir = Some(lit_member)
+                                        case _: ()
+                                elif erased_hir_binding_actual_ready_v1(tuple_lit_hir) and self.erased_type_param_name_v1(tuple_lit_hir) == "":
+                                    actual_hir = Some(tuple_lit_hir)
                     if actual_hir == None and not element_binder:
                         match arg_expr.kind:
                             case HirExprKind.IntLit(_, suffix):
@@ -11785,6 +11807,7 @@ impl MirLowering:
         if binder == "": return
         var bound: HirType? = None
         var options = 0
+        var text_options = 0
         var index = 0
         while index < args.len() and index < call_param_types.len():
             val call_arg: HirCallArg = args[index]
@@ -11831,6 +11854,20 @@ impl MirLowering:
                     if val option_type = self.scalar_option_handle_type_v1(arg_local):
                         options = options + 1
                         found = Some(option_type)
+                    # `id(o)` with `o: text?`: preserve `Optional(Str)` so
+                    # `val r = id(o); r ?? "none"` and unannotated `id(o) ?? "none"`
+                    # keep string coalesce typing without marking option_value_locals
+                    # (raw TAG_HEAP text from containers and Option handles both pass
+                    # cleanly through rt_unwrap_or_self + rt_interp_cstr).
+                    # Bug: native_generic_optional_argument_untyped_2026-12-24
+                    if found == None:
+                        if val held_opt = self.find_local_hir_type(arg_local.id):
+                            match held_opt.kind:
+                                case HirTypeKind.Optional(opt_inner):
+                                    if opt_inner.kind == HirTypeKind.Str:
+                                        text_options = text_options + 1
+                                        found = Some(held_opt)
+                                case _: ()
                     # `val yes = a == b`: a bool that carries no HIR type.
                     if found == None and self.local_is_bool(arg_local):
                         found = Some(HirType(kind: HirTypeKind.Bool, span: call_arg.value.span))
@@ -11844,6 +11881,10 @@ impl MirLowering:
         if val scalar_type = bound:
             if options > 0:
                 self.option_value_locals[result.id] = true
+                self.mark_runtime_value_local(result.id)
+                self.remember_local_hir_type(result.id, scalar_type, 2, 0)
+                return
+            if text_options > 0:
                 self.mark_runtime_value_local(result.id)
                 self.remember_local_hir_type(result.id, scalar_type, 2, 0)
                 return
@@ -11954,24 +11995,68 @@ impl MirLowering:
                     val actual = self.construct_field_source_hir_type(arg_expr, arg_local, arg_expr.span)
                     bindings = self.bind_struct_type_params(call_param_types[index], actual, names, bindings)
             index = index + 1
+        # `zip([(s, 1)], [9])` (`-> [(A, B)]` where `A` is a tuple and `B` is
+        # a scalar): substitute only the tuple-bound binders and leave scalar
+        # binders as `TypeParam` so their tagged words keep the erased decode
+        # path while tuple slots recover their member types.
+        # Bug: native_generic_tuple_other_results_2026-12-24
+        var array_tuple_result = false
+        if array_result:
+            match return_hir.kind:
+                case HirTypeKind.Array(arr_elem, _):
+                    match arr_elem.kind:
+                        case HirTypeKind.Tuple(_): array_tuple_result = true
+                        case _: ()
+                case _: ()
+        var sub_names: [text] = []
         var bound_args: [HirType] = []
+        var partial_array_tuple = false
         for name in names:
             val bound_name: text = name
-            if not bindings.has(bound_name): return
+            if not bindings.has(bound_name):
+                if array_tuple_result:
+                    partial_array_tuple = true
+                    continue
+                return
             val bound: HirType = bindings[bound_name]
             # A scalar bound here reaches the erased body's field as the
             # TAGGED word the `T` slot boxed it into (rt_value_int_wide /
             # bool tag), whereas a construct-site instance stores it raw. A
             # substituted raw read would add the tag bits; keep the tagged
             # erased decode arms (rt_value_as_int_wide / rt_value_truthy).
-            if hir_type_is_plain_scalar(bound): return
+            if hir_type_is_plain_scalar(bound):
+                if array_tuple_result:
+                    partial_array_tuple = true
+                    continue
+                return
             if array_result:
                 match bound.kind:
                     case HirTypeKind.Tuple(_): ()
-                    case _: return
+                    case _:
+                        if array_tuple_result:
+                            partial_array_tuple = true
+                            continue
+                        return
+            sub_names = sub_names.push(bound_name)
             bound_args = bound_args.push(bound)
-        val instance = self.substitute_struct_type_params(return_hir, names, bound_args)
-        if self.hir_type_mentions_type_param(instance, self.symbols): return
+        if sub_names.len() == 0: return
+        val instance = self.substitute_struct_type_params(return_hir, sub_names, bound_args)
+        if not partial_array_tuple and self.hir_type_mentions_type_param(instance, self.symbols): return
+        # Keep Optional/Result tuple payloads within the admitted payload layout
+        # contract so un-admitted generic record members do not trip a fatal
+        # diagnostic during optional/result tuple recovery.
+        match instance.kind:
+            case HirTypeKind.Optional(opt_payload):
+                match opt_payload.kind:
+                    case HirTypeKind.Tuple(_):
+                        if self.result_try_tuple_payload_type(opt_payload) == None: return
+                    case _: ()
+            case HirTypeKind.Result(ok_payload, _):
+                match ok_payload.kind:
+                    case HirTypeKind.Tuple(_):
+                        if self.result_try_tuple_payload_type(ok_payload) == None: return
+                    case _: ()
+            case _: ()
         if (_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
             print "[erased-result-instance] result={result.id} params={names.len()} bound={bound_args.len()}"
         self.remember_local_hir_type(result.id, instance, 0, 0)
@@ -13447,10 +13532,7 @@ impl MirLowering:
                                         argument_local = lw.decode_runtime_value(argument_local, lw.lower_type(resolved_concrete_hir))
                                         param_hir = resolved_concrete_hir
                                         decoded_concrete_scalar = true
-                                if not decoded_concrete_scalar:
-                                    lw.mark_runtime_value_local(argument_local.id)
-                                if (_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
-                                    print "[erased-callback-lift] param={qi} binder={binder_name} bound={self.erased_callback_record_bindings.contains(binder_name)} decoded={decoded_concrete_scalar}"
+                                var recovered_tuple_param = false
                                 if not decoded_concrete_scalar and self.erased_callback_record_bindings.contains(binder_name):
                                     lw.struct_value_syms[argument_local.id] = self.erased_callback_record_bindings[binder_name]
                                 if not decoded_concrete_scalar:
@@ -13461,6 +13543,12 @@ impl MirLowering:
                                                 lw.struct_value_syms[argument_local.id] = resolved_record
                                         if self.erased_hir_binding_promotable_v1(resolved_promotable):
                                             param_hir = resolved_promotable
+                                            match resolved_promotable.kind:
+                                                case HirTypeKind.Tuple(_):
+                                                    if val tuple_param_mir = lw.result_try_tuple_payload_type(resolved_promotable):
+                                                        argument_local = lw.recover_result_tuple_payload(argument_local, tuple_param_mir)
+                                                        recovered_tuple_param = true
+                                                case _: ()
                                     elif val bound_hir = erased_callback_hir_binding_lookup_v1(binder_name):
                                         if not lw.struct_value_syms.contains(argument_local.id):
                                             val bound_record = self.optional_payload_struct_name(bound_hir)
@@ -13468,6 +13556,16 @@ impl MirLowering:
                                                 lw.struct_value_syms[argument_local.id] = bound_record
                                         if self.erased_hir_binding_promotable_v1(bound_hir):
                                             param_hir = bound_hir
+                                            match bound_hir.kind:
+                                                case HirTypeKind.Tuple(_):
+                                                    if val tuple_param_mir = lw.result_try_tuple_payload_type(bound_hir):
+                                                        argument_local = lw.recover_result_tuple_payload(argument_local, tuple_param_mir)
+                                                        recovered_tuple_param = true
+                                                case _: ()
+                                if not decoded_concrete_scalar and not recovered_tuple_param:
+                                    lw.mark_runtime_value_local(argument_local.id)
+                                if (_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
+                                    print "[erased-callback-lift] param={qi} binder={binder_name} bound={self.erased_callback_record_bindings.contains(binder_name)} decoded={decoded_concrete_scalar}"
                             else:
                                 match mir_hir_type_at_v1(declared_params, qi).kind:
                                     case HirTypeKind.Named(_, _):
@@ -14804,7 +14902,7 @@ impl MirLowering:
                 # reads resolve against the real layout instead of index 0.
                 val saved_callback_bindings = self.erased_callback_record_bindings
                 self.erased_callback_record_bindings = self.erased_callback_record_bindings_for_call(source_call_args, source_call_types, arg_operands)
-                val call_hir_bindings = self.erased_callback_hir_bindings_for_call_v1(source_call_args, source_call_types, arg_operands)
+                val call_hir_bindings = self.erased_callback_hir_bindings_for_call_v1(source_call_args, source_call_types, arg_operands, arg_source_locals)
                 val prev_call_hir_bindings = if call_hir_bindings.len() > 0:
                     erased_callback_hir_bindings_swap_v1(call_hir_bindings)
                 else:
