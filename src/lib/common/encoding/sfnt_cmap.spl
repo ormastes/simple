@@ -257,45 +257,211 @@ fn cmap_lookup(cmap: CmapFormat4, codepoint: u32) -> u32:
 # `out[i]` receives the glyph id for `codepoints[i]`, or 0 where absent --
 # exactly what `sfnt_cmap_glyph_id` returns for the same codepoint, since this
 # runs the same two lookups in the same order over the same parsed subtables.
+fn _find_cmap_format12_subtable(font: OtFont) -> [i64]:
+    # Returns [sub_abs, group_count] when a valid format-12 subtable exists, or [].
+    val blob = font.blob
+    val cmap_tag: u32 = 1668112752
+    val maybe_tbl = find_table(font, cmap_tag)
+    val tbl = match maybe_tbl:
+        Some(value): value
+        None: return []
+    val base = tbl.offset as i64
+    val table_length = tbl.length as i64
+    val blob_length = blob.len() as i64
+    if table_length < 4 or base > blob_length or table_length > blob_length - base:
+        return []
+    val table_end = base + table_length
+    if read_u16_be(blob, base) != 0:
+        return []
+    val num_subtables = read_u16_be(blob, base + 2) as i64
+    if num_subtables > (table_end - base - 4) / 8:
+        return []
+    var selected: i64 = -1
+    var selected_score: i64 = -1
+    var i: i64 = 0
+    while i < num_subtables:
+        val rec = base + 4 + i * 8
+        val platform_id = read_u16_be(blob, rec)
+        val encoding_id = read_u16_be(blob, rec + 2)
+        val sub_offset = read_u32_be(blob, rec + 4) as i64
+        if sub_offset <= table_length - 16:
+            val sub_abs = base + sub_offset
+            if read_u16_be(blob, sub_abs) == 12:
+                var score: i64 = -1
+                if platform_id == 0 and (encoding_id == 4 or encoding_id == 6):
+                    score = 2
+                if platform_id == 3 and encoding_id == 10:
+                    score = 3
+                if score > selected_score:
+                    selected = sub_abs
+                    selected_score = score
+        i = i + 1
+    if selected < 0 or read_u16_be(blob, selected + 2) != 0:
+        return []
+    val sub_length = read_u32_be(blob, selected + 4) as i64
+    if sub_length < 16 or sub_length > table_end - selected:
+        return []
+    val group_count = read_u32_be(blob, selected + 12) as i64
+    if group_count <= 0 or group_count > (sub_length - 16) / 12 or sub_length != 16 + group_count * 12:
+        return []
+    [selected + 16, group_count]
+
+fn _cmap12_lookup_raw(blob: [u8], groups_base: i64, group_count: i64, codepoint: u32) -> u32:
+    if codepoint > 1114111 or group_count <= 0:
+        return 0
+    var lo: i64 = 0
+    var hi: i64 = group_count - 1
+    var group: i64 = group_count
+    while lo <= hi:
+        val mid = (lo + hi) / 2
+        val end_code = read_u32_be(blob, groups_base + mid * 12 + 4)
+        if end_code >= codepoint:
+            group = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    if group >= group_count:
+        return 0
+    val rec = groups_base + group * 12
+    val start_code = read_u32_be(blob, rec)
+    val end_code = read_u32_be(blob, rec + 4)
+    if start_code > end_code or end_code > 1114111 or start_code > codepoint:
+        return 0
+    val delta = codepoint as i64 - start_code as i64
+    val start_glyph = read_u32_be(blob, rec + 8) as i64
+    if start_glyph + delta > 4294967295:
+        return 0
+    (start_glyph + delta) as u32
+
+fn _find_cmap_format4_subtable(font: OtFont) -> [i64]:
+    # Returns [end_code_base, seg_count, sub_end] when a valid format-4 subtable exists, or [].
+    val blob = font.blob
+    val cmap_tag: u32 = 1668112752
+    val maybe_tbl = find_table(font, cmap_tag)
+    val tbl = match maybe_tbl:
+        Some(value): value
+        None: return []
+    val base = tbl.offset as i64
+    val table_length = tbl.length as i64
+    val blob_length = blob.len() as i64
+    if table_length < 4 or base > blob_length or table_length > blob_length - base:
+        return []
+    val table_end = base + table_length
+    if read_u16_be(blob, base) != 0:
+        return []
+    val num_subtables = read_u16_be(blob, base + 2) as i64
+    if num_subtables > (table_length - 4) / 8:
+        return []
+    var fmt4_offset: i64 = -1
+    var i: i64 = 0
+    while i < num_subtables:
+        val rec = base + 4 + i * 8
+        val platform_id = read_u16_be(blob, rec)
+        val encoding_id = read_u16_be(blob, rec + 2)
+        val sub_offset = read_u32_be(blob, rec + 4) as i64
+        if sub_offset <= table_length - 14:
+            val sub_abs = base + sub_offset
+            val fmt = read_u16_be(blob, sub_abs)
+            if fmt == 4:
+                if fmt4_offset < 0:
+                    fmt4_offset = sub_abs
+                if platform_id == 3 and encoding_id == 1:
+                    fmt4_offset = sub_abs
+        i = i + 1
+    if fmt4_offset < 0:
+        return []
+    val sub_length = read_u16_be(blob, fmt4_offset + 2) as i64
+    if sub_length < 16 or sub_length > table_end - fmt4_offset:
+        return []
+    val sub_end = fmt4_offset + sub_length
+    val seg_count_x2 = read_u16_be(blob, fmt4_offset + 6) as i64
+    if seg_count_x2 == 0 or seg_count_x2 % 2 != 0:
+        return []
+    val seg_count = seg_count_x2 / 2
+    if seg_count > (sub_length - 16) / 8:
+        return []
+    val end_code_base = fmt4_offset + 14
+    val gid_base = end_code_base + seg_count * 8 + 2
+    if gid_base > sub_end:
+        return []
+    [end_code_base, seg_count, sub_end]
+
+fn _cmap4_lookup_raw(blob: [u8], end_code_base: i64, seg_count: i64, sub_end: i64, codepoint: u32) -> u32:
+    if codepoint > 65535 or seg_count <= 0:
+        return 0
+    var lo: i64 = 0
+    var hi: i64 = seg_count - 1
+    var seg: i64 = seg_count
+    while lo <= hi:
+        val mid = (lo + hi) / 2
+        val ec = read_u16_be(blob, end_code_base + mid * 2) as u32
+        if ec >= codepoint:
+            seg = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    if seg >= seg_count:
+        return 0
+    val start_code_base = end_code_base + seg_count * 2 + 2
+    val sc = read_u16_be(blob, start_code_base + seg * 2) as u32
+    if sc > codepoint:
+        return 0
+    val delta_base = start_code_base + seg_count * 2
+    val range_base = delta_base + seg_count * 2
+    val id_delta = read_i16_be(blob, delta_base + seg * 2) as i32
+    val ro = read_u16_be(blob, range_base + seg * 2) as u32
+    if ro == 0:
+        val raw = (codepoint as i32 + id_delta) & 0xFFFF
+        return raw as u32
+    val gid_base = range_base + seg_count * 2
+    val gid_count = (sub_end - gid_base) / 2
+    val gid_idx = (ro / 2) as i64 + (codepoint as i64 - sc as i64) - (seg_count - seg)
+    if gid_idx < 0 or gid_idx >= gid_count or gid_idx >= 65536:
+        return 0
+    val gid = read_u16_be(blob, gid_base + gid_idx * 2) as u32
+    if gid == 0:
+        return 0
+    val adjusted = (gid as i32 + id_delta) & 0xFFFF
+    adjusted as u32
+
 fn sfnt_cmap_glyph_ids_into(font: OtFont, codepoints: [i64], mut out: [i64]):
     val count = if codepoints.len() < out.len(): codepoints.len() else: out.len()
     var i: i64 = 0
     while i < count:
         out[i] = 0
         i = i + 1
-    val maybe_format12 = parse_cmap_format12(font)
-    match maybe_format12:
-        case Some(cmap12):
-            i = 0
-            while i < count:
+    val blob = font.blob
+    val f12 = _find_cmap_format12_subtable(font)
+    if f12.len() == 2:
+        val groups_base = f12[0]
+        val group_count = f12[1]
+        i = 0
+        while i < count:
+            val cp = codepoints[i]
+            if cp >= 0 and cp <= 1114111:
+                out[i] = _cmap12_lookup_raw(blob, groups_base, group_count, cp as u32) as i64
+            i = i + 1
+    val f4 = _find_cmap_format4_subtable(font)
+    if f4.len() == 3:
+        val end_code_base = f4[0]
+        val seg_count = f4[1]
+        val sub_end = f4[2]
+        i = 0
+        while i < count:
+            if out[i] == 0:
                 val cp = codepoints[i]
-                if cp >= 0 and cp <= 1114111:
-                    out[i] = cmap12_lookup(cmap12, cp as u32) as i64
-                i = i + 1
-        case None: ()
-    val maybe_format4 = parse_cmap_format4(font)
-    match maybe_format4:
-        case Some(cmap4):
-            i = 0
-            while i < count:
-                if out[i] == 0:
-                    val cp = codepoints[i]
-                    if cp >= 0 and cp <= 1114111:
-                        out[i] = cmap_lookup(cmap4, cp as u32) as i64
-                i = i + 1
-        case None: ()
+                if cp >= 0 and cp <= 65535:
+                    out[i] = _cmap4_lookup_raw(blob, end_code_base, seg_count, sub_end, cp as u32) as i64
+            i = i + 1
 
 fn sfnt_cmap_glyph_id(font: OtFont, codepoint: u32) -> u32:
-    val maybe_format12 = parse_cmap_format12(font)
-    match maybe_format12:
-        case Some(cmap):
-            val glyph = cmap12_lookup(cmap, codepoint)
-            if glyph != 0:
-                return glyph
-        case None: ()
-    val maybe_format4 = parse_cmap_format4(font)
-    match maybe_format4:
-        case Some(cmap):
-            cmap_lookup(cmap, codepoint)
-        case None:
-            0
+    val blob = font.blob
+    val f12 = _find_cmap_format12_subtable(font)
+    if f12.len() == 2:
+        val glyph = _cmap12_lookup_raw(blob, f12[0], f12[1], codepoint)
+        if glyph != 0:
+            return glyph
+    val f4 = _find_cmap_format4_subtable(font)
+    if f4.len() == 3:
+        return _cmap4_lookup_raw(blob, f4[0], f4[1], f4[2], codepoint)
+    0

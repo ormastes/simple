@@ -242,7 +242,9 @@ val WEB_RENDER_BUDGET_MS: i64 = 10000
 val SIMPLE_WEB_MAX_HTML_NODES: i32 = 65536
 # Mirrors BROWSER_RENDERER_MAX_PAYLOAD_BYTES (1048576); literal avoids
 # interpreter Dict-order Function-fallback when initializing cross-module val aliases.
-val SIMPLE_WEB_MAX_HTML_BYTES: i64 = 1048576
+# 4 MiB ceiling aligns with large live web pages (e.g. news/docs + external CSS)
+# while staying below page_loader's 8 MiB BROWSER_DEFAULT_MAX_HTML_BYTES cap.
+val SIMPLE_WEB_MAX_HTML_BYTES: i64 = 4194304
 val SIMPLE_WEB_MAX_HTML_PARTS: i32 = 262144
 
 fn _simple_web_html_source_admitted(html: text, byte_limit: i64) -> bool:
@@ -1828,41 +1830,35 @@ fn _html_is_ascii_ws(ch: i64) -> bool:
 
 # Collapse CSS collapsible ASCII whitespace (SP, HT, LF, CR, FF) under
 # `white-space: normal`: trim outer edges and collapse every inner run to one
-# ASCII space, with a zero-allocation fast path when no run needs collapsing.
+# ASCII space, with a zero-allocation native fast path when no run needs collapsing.
 pub fn html_collapse_ascii_ws(s: text) -> text:
     val n = s.byte_len() as i32
     if n == 0:
         return ""
-    var needs_collapse = _html_is_ascii_ws(s.byte_at(0)) or _html_is_ascii_ws(s.byte_at(n - 1))
-    if not needs_collapse:
-        var k: i32 = 0
-        var prev_space = false
-        while k < n:
-            val ch = s.byte_at(k)
-            if ch == 9 or ch == 10 or ch == 13 or ch == 12:
-                needs_collapse = true
-                break
-            elif ch == 32:
-                if prev_space:
-                    needs_collapse = true
-                    break
-                prev_space = true
-            else:
-                prev_space = false
-            k = k + 1
-    if not needs_collapse:
+    val edge_ws = _html_is_ascii_ws(s.byte_at(0)) or _html_is_ascii_ws(s.byte_at(n - 1))
+    val has_nl = s.index_of("\n", 0) >= 0
+    val has_cr = s.index_of("\r", 0) >= 0
+    val has_tab = s.index_of("\t", 0) >= 0
+    val has_ff = s.index_of("\x0c", 0) >= 0
+    val has_dbl = s.index_of("  ", 0) >= 0
+    if not edge_ws and not has_nl and not has_cr and not has_tab and not has_ff and not has_dbl:
         return s
+    # Fast native normalization: map non-space ASCII whitespace to space,
+    # then split on space and drop empty runs without a per-byte Simple loop.
+    var norm = s
+    if has_nl:
+        norm = norm.replace("\n", " ")
+    if has_cr:
+        norm = norm.replace("\r", " ")
+    if has_tab:
+        norm = norm.replace("\t", " ")
+    if has_ff:
+        norm = norm.replace("\x0c", " ")
+    val raw_parts = norm.split(" ")
     var parts: [text] = []
-    var i: i32 = 0
-    while i < n:
-        while i < n and _html_is_ascii_ws(s.byte_at(i)):
-            i = i + 1
-        if i >= n:
-            break
-        val seg_start = i
-        while i < n and not _html_is_ascii_ws(s.byte_at(i)):
-            i = i + 1
-        parts.push(s.substring(seg_start, i))
+    for p in raw_parts:
+        if p.byte_len() > 0:
+            parts.push(p)
     if parts.len() == 0:
         return ""
     parts.join(" ")

@@ -35,42 +35,7 @@ fn _css_root_prefix_is_preamble(prefix: text) -> bool:
 fn _css_strip_comments(css: text) -> text:
     css_strip_comments(css)
 
-fn _css_root_enclosing_wrappers_apply(css: text, rp: i64, viewport_w: i32, viewport_h: i32 = -1) -> bool:
-    if viewport_w < 0:
-        return true
-    if not css.contains("@"):
-        return true
-    var stack: [text] = [""; 64]
-    var depth = 0
-    var cursor: i64 = 0
-    var stmt_start: i64 = 0
-    var guard: i64 = 0
-    while cursor < rp and guard <= rp:  # cpu-lane-loop-ok: jumps between brace/semicolon tokens via native find_from up to `:root` offset rp
-        guard = guard + 1
-        val op = find_from(css, "{", cursor)
-        val cl = find_from(css, "}", cursor)
-        val sc = find_from(css, ";", cursor)
-        val next_open = if op >= 0 and op < rp: op else: rp
-        val next_close = if cl >= 0 and cl < rp: cl else: rp
-        val next_semi = if sc >= 0 and sc < rp: sc else: rp
-        if next_semi < next_open and next_semi < next_close:
-            cursor = next_semi + 1
-            stmt_start = cursor
-            continue
-        if next_open == rp and next_close == rp:
-            break
-        if next_open < next_close:
-            val opener = css.substring(stmt_start, next_open).trim()
-            if depth < stack.len():
-                stack[depth] = opener
-            depth = depth + 1
-            cursor = next_open + 1
-            stmt_start = cursor
-        else:
-            if depth > 0:
-                depth = depth - 1
-            cursor = next_close + 1
-            stmt_start = cursor
+fn _css_wrapper_stack_applies(stack: [text], depth: i32, viewport_w: i32, viewport_h: i32) -> bool:
     var d = 0
     while d < depth and d < stack.len():  # cpu-lane-loop-ok: checks <=64 enclosing brace-stack ancestors for @media/@supports
         val anc = stack[d].trim()
@@ -107,6 +72,44 @@ fn _css_root_enclosing_wrappers_apply(css: text, rp: i64, viewport_w: i32, viewp
         d = d + 1
     true
 
+fn _css_root_enclosing_wrappers_apply(css: text, rp: i64, viewport_w: i32, viewport_h: i32 = -1) -> bool:
+    if viewport_w < 0:
+        return true
+    if not css.contains("@"):
+        return true
+    var stack: [text] = [""; 64]
+    var depth = 0
+    var cursor: i64 = 0
+    var stmt_start: i64 = 0
+    var guard: i64 = 0
+    while cursor < rp and guard <= rp:  # cpu-lane-loop-ok: jumps between brace/semicolon tokens via native find_from up to `:root` offset rp
+        guard = guard + 1
+        val op = find_from(css, "{", cursor)
+        val cl = find_from(css, "}", cursor)
+        val sc = find_from(css, ";", cursor)
+        val next_open = if op >= 0 and op < rp: op else: rp
+        val next_close = if cl >= 0 and cl < rp: cl else: rp
+        val next_semi = if sc >= 0 and sc < rp: sc else: rp
+        if next_semi < next_open and next_semi < next_close:
+            cursor = next_semi + 1
+            stmt_start = cursor
+            continue
+        if next_open == rp and next_close == rp:
+            break
+        if next_open < next_close:
+            val opener = css.substring(stmt_start, next_open).trim()
+            if depth < stack.len():
+                stack[depth] = opener
+            depth = depth + 1
+            cursor = next_open + 1
+            stmt_start = cursor
+        else:
+            if depth > 0:
+                depth = depth - 1
+            cursor = next_close + 1
+            stmt_start = cursor
+    _css_wrapper_stack_applies(stack, depth, viewport_w, viewport_h)
+
 fn _css_collect_custom_props(css: text, root_attrs: text) -> text:
     _css_collect_custom_props_vw(css, root_attrs, -1)
 
@@ -135,6 +138,11 @@ fn _css_collect_custom_props_vw(css: text, root_attrs: text, viewport_w: i32, vi
     var pos = 0
     var guard = 0
     val css_blen = css.byte_len()
+    val check_wrappers = viewport_w >= 0 and css.contains("@")
+    var w_stack: [text] = [""; 64]
+    var w_depth = 0
+    var w_cursor: i64 = 0
+    var w_stmt_start: i64 = 0
     while guard <= css_blen:  # cpu-lane-loop-ok: walks the `:root` occurrences located by native find_from in one stylesheet; each iteration advances pos, so the sheet's byte length bounds it; once per style invalidation
         guard = guard + 1
         val rp = find_from(css, ":root", pos)
@@ -174,9 +182,39 @@ fn _css_collect_custom_props_vw(css: text, root_attrs: text, viewport_w: i32, vi
         val close = find_from(css, "}", brace)
         if close < 0:
             break
-        if not _css_root_enclosing_wrappers_apply(css, rp, viewport_w, viewport_h):
-            pos = close + 1
-            continue
+        if check_wrappers:
+            # Advance the enclosing brace-stack incrementally from w_cursor to rp
+            # instead of rescanning from byte 0 per `:root` occurrence (O(N) total).
+            var w_guard: i64 = 0
+            while w_cursor < rp and w_guard <= rp:  # cpu-lane-loop-ok: amortized single forward pass over braces/semicolons in css up to rp
+                w_guard = w_guard + 1
+                val op = find_from(css, "{", w_cursor)
+                val cl = find_from(css, "}", w_cursor)
+                val sc = find_from(css, ";", w_cursor)
+                val next_open = if op >= 0 and op < rp: op else: rp
+                val next_close = if cl >= 0 and cl < rp: cl else: rp
+                val next_semi = if sc >= 0 and sc < rp: sc else: rp
+                if next_semi < next_open and next_semi < next_close:
+                    w_cursor = next_semi + 1
+                    w_stmt_start = w_cursor
+                    continue
+                if next_open == rp and next_close == rp:
+                    break
+                if next_open < next_close:
+                    val opener = css.substring(w_stmt_start, next_open).trim()
+                    if w_depth < w_stack.len():
+                        w_stack[w_depth] = opener
+                    w_depth = w_depth + 1
+                    w_cursor = next_open + 1
+                    w_stmt_start = w_cursor
+                else:
+                    if w_depth > 0:
+                        w_depth = w_depth - 1
+                    w_cursor = next_close + 1
+                    w_stmt_start = w_cursor
+            if not _css_wrapper_stack_applies(w_stack, w_depth, viewport_w, viewport_h):
+                pos = close + 1
+                continue
         val body = css.substring(brace + 1, close)
         val body_len = body.byte_len()
         var bp: i64 = 0
@@ -391,16 +429,17 @@ fn _css_resolve_vars(
         val valid_var_name = (
             prop_name.byte_len() > 2 and prop_name_sw_portable
         )
-        # CSS declarations are last-wins. Search backwards so a matching
-        # :root variant (or a later base declaration) overrides an earlier
-        # custom property instead of being silently ignored.
-        var prop_idx = -1
-        var prop_scan = state.prop_count - 1
-        while prop_scan >= 0:  # cpu-lane-loop-ok: backward last-wins lookup of one custom-property name in the :root property table (one slot per pool line); searched backwards on purpose so a later :root variant overrides an earlier declaration
-            if state.prop_names[prop_scan] == prop_name:
-                prop_idx = prop_scan
-                break
-            prop_scan = prop_scan - 1
+        # CSS declarations are last-wins. O(1) lookup via prop_index (built
+        # forward so later declarations overwrite earlier slots); fallback to
+        # backward scan only if prop_index was not populated by a caller.
+        var prop_idx = state.prop_index.get(prop_name) ?? -1
+        if prop_idx < 0 and state.prop_index.len() == 0 and state.prop_count > 0:
+            var prop_scan = state.prop_count - 1
+            while prop_scan >= 0:  # cpu-lane-loop-ok: fallback backward lookup only when prop_index is empty
+                if state.prop_names[prop_scan] == prop_name:
+                    prop_idx = prop_scan
+                    break
+                prop_scan = prop_scan - 1
         val prefix = css.substring(scan, open)
         chunks.push(prefix)
         var replacement = CssVarResolution.Invalid
@@ -417,16 +456,9 @@ fn _css_resolve_vars(
             if cycle:
                 replacement = CssVarResolution.Cycle
             else:
-                var memo_index = -1
-                var memo_scan = 0
-                while memo_scan < state.memo_count:  # cpu-lane-loop-ok: linear probe of the <=200-entry var() resolution memo table for one property name; the memo itself exists to stop repeated recursive re-resolution
-                    if state.memo_names[memo_scan] == prop_name:
-                        memo_index = memo_scan
-                        break
-                    memo_scan = memo_scan + 1
-                if memo_index >= 0:
+                if state.memo_map.has(prop_name):
                     replacement = CssVarResolution.Resolved(
-                        value: state.memo_values[memo_index]
+                        value: state.memo_map.get(prop_name) ?? ""
                     )
                 else:
                     if active_count >= state.active_names.len():
@@ -439,6 +471,7 @@ fn _css_resolve_vars(
                     )
                     match replacement:
                         CssVarResolution.Resolved(resolved_value):
+                            state.memo_map[prop_name] = resolved_value
                             if state.memo_count < state.memo_names.len():
                                 state.memo_names[state.memo_count] = prop_name
                                 state.memo_values[state.memo_count] = (

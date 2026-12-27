@@ -1,0 +1,99 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-BROWSER-HARDEN-DOM-JS
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{
+    BrowserSession, browser_script_type_is_classic_js
+}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use lib.js.types.js_types.{JsValue}
+
+describe "BrowserSession HTML5 script filtering, DOM bridge, and JS runtime hardening":
+
+    it "skips non-JS script data blocks per HTML5 4.12.1.1 while executing classic JS":
+        # @req REQ-BROWSER-HARDEN-DOM-JS
+        step("Verify classic JS MIME classifier and non-JS data block exclusion")
+        expect(browser_script_type_is_classic_js("")).to_equal(true)
+        expect(browser_script_type_is_classic_js("text/javascript")).to_equal(true)
+        expect(browser_script_type_is_classic_js("text/javascript; charset=utf-8")).to_equal(true)
+        expect(browser_script_type_is_classic_js("application/javascript")).to_equal(true)
+        expect(browser_script_type_is_classic_js("application/json")).to_equal(false)
+        expect(browser_script_type_is_classic_js("application/ld+json")).to_equal(false)
+        expect(browser_script_type_is_classic_js("importmap")).to_equal(false)
+        expect(browser_script_type_is_classic_js("speculationrules")).to_equal(false)
+        expect(browser_script_type_is_classic_js("text/template")).to_equal(false)
+
+        var session = BrowserSession.new()
+        val html = """<!DOCTYPE html><html><head>
+<script type="application/json" id="__NEXT_DATA__">{"page":"/home","props":{"ok":true}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite"}</script>
+<script type="importmap">{"imports":{"app":"/app.js"}}</script>
+</head><body><p id="out">init</p><script>document.getElementById('out').textContent = 'ran';</script></body></html>"""
+        val opened = session.open_html("https://example.com/data-blocks", html)
+        expect(opened.is_ok()).to_equal(true)
+        expect(session.warnings.len()).to_equal(0)
+        expect(session.current_body_html).to_contain("ran")
+
+    it "strips uppercase NOSCRIPT style blocks when scripting is enabled":
+        # @req REQ-BROWSER-HARDEN-DOM-JS
+        step("Verify case-insensitive <NOSCRIPT> stripping preserves visible document")
+        var session = BrowserSession.new()
+        val html = """<!DOCTYPE html><html><head><NOSCRIPT><style>body { display: none }</style></NOSCRIPT></head><body><main><p>Visible content</p></main></body></html>"""
+        val opened = session.open_html("https://example.com/ddg-noscript", html)
+        expect(opened.is_ok()).to_equal(true)
+        val rendered = session.render_html_document()
+        expect(rendered.contains("display: none")).to_equal(false)
+        expect(rendered).to_contain("Visible content")
+
+    it "supports modern DOM selectors, dataset, DOM mutations, Web APIs, and JS constructor/globals":
+        # @req REQ-BROWSER-HARDEN-DOM-JS
+        step("Exercise combinators, attribute operators, pseudo-classes, Web APIs, and built-in globals")
+        var session = BrowserSession.new()
+        val html = """<!DOCTYPE html><html><body>
+<section id="root" data-user-name="ada">
+  <ul class="list"><li class="item" data-role="nav-primary">One</li><li class="item active" data-role="nav-secondary">Two</li><li class="item">Three</li></ul>
+  <div id="sibling">Next</div>
+</section>
+</body></html>"""
+        val opened = session.open_html("https://example.com/dom-apis", html)
+        expect(opened.is_ok()).to_equal(true)
+
+        val script = """(function() {
+  var root = document.getElementById('root');
+  if (!root || root.dataset.userName !== 'ada') return 'FAIL_DATASET';
+  if (root.textContent.indexOf('Two') < 0) return 'FAIL_TEXTCONTENT';
+  var direct = document.querySelector('#root > ul > li:first-child');
+  if (!direct || direct.textContent !== 'One') return 'FAIL_CHILD_FIRST';
+  var adj = document.querySelector('ul + #sibling');
+  if (!adj || adj.textContent !== 'Next') return 'FAIL_ADJ';
+  var attr = document.querySelector('[data-role^="nav-sec"]');
+  if (!attr || attr.textContent !== 'Two') return 'FAIL_ATTR_PREFIX';
+  var nth = document.querySelector('li:nth-child(3)');
+  if (!nth || nth.textContent !== 'Three') return 'FAIL_NTH';
+  var u = new URL('/docs/page?q=1#top', 'https://example.com');
+  if (u.pathname !== '/docs/page' || u.hash !== '#top') return 'FAIL_URL';
+  var ac = new AbortController();
+  ac.abort();
+  if (!ac.signal.aborted) return 'FAIL_ABORT';
+  if (typeof performance !== 'object' || typeof performance.now !== 'function') return 'FAIL_PERF';
+  if ([].constructor !== Array) return 'FAIL_ARR_CTOR';
+  if (({}).constructor !== Object) return 'FAIL_OBJ_CTOR';
+  if (({constructor: undefined}).constructor !== undefined) return 'FAIL_OWN_UNDEF_CTOR';
+  if (!(NaN !== NaN) || !(Infinity > 1e100)) return 'FAIL_NUM_GLOBALS';
+  var frag = document.createDocumentFragment();
+  var p = document.createElement('p');
+  p.textContent = 'Added';
+  frag.append(p);
+  root.append(frag);
+  return 'OK';
+})()"""
+        match session.eval_script(script):
+            Ok(JsValue.String(s)):
+                expect(s).to_equal("OK")
+            Ok(_):
+                expect("expected string result").to_equal("")
+            Err(e):
+                expect("unexpected js error: {e}").to_equal("")

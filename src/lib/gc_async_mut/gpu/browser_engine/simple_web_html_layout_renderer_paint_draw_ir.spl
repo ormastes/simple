@@ -2475,6 +2475,8 @@ fn _html_draw_ir_styled_span_commands(
             return cmds
         cmds.push(_html_draw_ir_overlay_rect(base_id + "_s0", ClipRect(x0: x, y0: y, x1: x + w, y1: y + h), color, clip))
         return cmds
+    if x + w <= clip.x0 or x >= clip.x1 or y + h <= clip.y0 or y >= clip.y1:
+        return cmds
     if style_name == "dashed":
         # Dashes sit at fractional DEVICE px with partly covered end pixels
         # (`border_dash_aa_runs`); at k > 1 each run is a `device-rect` on the
@@ -2486,15 +2488,16 @@ fn _html_draw_ir_styled_span_commands(
         val k = layout_device_scale()
         val side_t = if horizontal: h else: w
         val aa = border_dash_aa_runs(if horizontal: w * k else: h * k, side_t * k, not horizontal)
-        var enc = if horizontal: "0" else: "1"
+        var enc_parts: [text] = [if horizontal: "0" else: "1"]
         var q = 0
         # cpu-lane-loop-ok: encodes one triple per dash run of one border edge; bound is the run count
         while q + 2 < aa.len():
             val run_color = border_color_at_coverage(color, aa[q + 2])
             if run_color != 0u32:
-                enc = enc + ",{aa[q]},{aa[q + 1]},{run_color}"
+                enc_parts.push("{aa[q]},{aa[q + 1]},{run_color}")
             q = q + 3
-        if enc.len() <= 60000:
+        val enc = enc_parts.join(",")
+        if enc.byte_len() <= 60000:
             var edge = _html_draw_ir_overlay_rect(base_id, ClipRect(x0: x, y0: y, x1: x + w, y1: y + h), color, clip)
             edge.computed_style = [draw_ir_style_prop("dash-runs", enc)]
             cmds.push(edge)
@@ -2522,21 +2525,54 @@ fn _html_draw_ir_styled_span_commands(
             q = q + 3
         return cmds
     if style_name == "dotted":
-        val runs = border_dash_runs(if horizontal: w else: h, if horizontal: h else: w, true, layout_device_scale())
+        val k = layout_device_scale()
+        val runs = border_dash_runs(if horizontal: w else: h, if horizontal: h else: w, true, k)
         var r = 0
         val t = if horizontal: h else: w
         val dot = border_dot_row_spans(t)
+        if dot.len() == 0 or t <= 2:
+            # Square/1px/2px dots: pack the entire side into ONE `dash-runs` command
+            # (same wire format Engine2D already uses for dashed borders), avoiding
+            # hundreds of individual 1x1 DrawIrCommand structs per dotted border.
+            var dot_parts: [text] = [if horizontal: "0" else: "1"]
+            var dot_count: i64 = 0
+            while r + 1 < runs.len():
+                val seg_off = runs[r]
+                val seg_len = runs[r + 1]
+                val visible = if horizontal:
+                    x + seg_off + seg_len > clip.x0 and x + seg_off < clip.x1
+                else:
+                    y + seg_off + seg_len > clip.y0 and y + seg_off < clip.y1
+                if visible:
+                    dot_parts.push("{seg_off * k},{seg_len * k},{color}")
+                    dot_count = dot_count + 1
+                r = r + 2
+            val dot_enc = dot_parts.join(",")
+            val dot_enc_bytes = dot_enc.byte_len()
+            if dot_count > 0 and dot_enc_bytes <= 60000:
+                var edge = _html_draw_ir_overlay_rect(base_id, ClipRect(x0: x, y0: y, x1: x + w, y1: y + h), color, clip)
+                edge.computed_style = [draw_ir_style_prop("dash-runs", dot_enc)]
+                cmds.push(edge)
+                return cmds
+            r = 0
         # cpu-lane-loop-ok: emits one overlay rect per dash along one border edge; bound is the run count
         while r + 1 < runs.len():
             val cx = if horizontal: x + runs[r] else: x
             val cy = if horizontal: y else: y + runs[r]
+            val seg_vis = if horizontal:
+                cx + runs[r + 1] > clip.x0 and cx < clip.x1
+            else:
+                cy + runs[r + 1] > clip.y0 and cy < clip.y1
+            if not seg_vis:
+                r = r + 2
+                continue
             if dot.len() > 0 and runs[r + 1] == t:
-                var k = 0
+                var dk = 0
                 # cpu-lane-loop-ok: one overlay rect per round-dot row; bound is the border width
-                while k < t:
-                    if dot[2 * k + 1] > 0:
-                        cmds.push(_html_draw_ir_overlay_rect("{base_id}_{r / 2}_{k}", ClipRect(x0: cx + dot[2 * k], y0: cy + k, x1: cx + dot[2 * k] + dot[2 * k + 1], y1: cy + k + 1), color, clip))
-                    k = k + 1
+                while dk < t:
+                    if dot[2 * dk + 1] > 0:
+                        cmds.push(_html_draw_ir_overlay_rect("{base_id}_{r / 2}_{dk}", ClipRect(x0: cx + dot[2 * dk], y0: cy + dk, x1: cx + dot[2 * dk] + dot[2 * dk + 1], y1: cy + dk + 1), color, clip))
+                    dk = dk + 1
             else:
                 val seg_rect = if horizontal:
                     ClipRect(x0: cx, y0: cy, x1: cx + runs[r + 1], y1: y + h)
