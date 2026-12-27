@@ -1,0 +1,214 @@
+# @cover src/compiler/50.mir/_MirLowering/generic_struct_spec_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/element_equality_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_payload_structural_eq_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_projection_types.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# MIR structural equality residuals: cross-module generic ==, two type params, cross-module record fields, non-scalar tuple payloads (repro, native)
+
+Reproducer for the remaining residuals of `native_container_struct_tuple_equality_by_address_2026-12-23`:
+1. Generic `==`, `!=`, `contains`, `index_of`, and helper/recursive calls declared in another module.
+2. Generic functions with two compared type parameters (`<T, U>`).
+3. `open_record_fields.spl` record shapes across modules and behind traits, plus tuple payloads
+   holding non-text-keyed dictionaries (`(i64, Dict<i64, P>)`, optional, and other non-scalar elements).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val CROSS_MOD_LIB = r"""pub fn eq<T>(a: T, b: T) -> bool:
+    a == b
+
+pub fn neq<T>(a: T, b: T) -> bool:
+    a != b
+
+pub fn has_item<T>(xs: [T], x: T) -> bool:
+    xs.contains(x)
+
+pub fn find_at<T>(xs: [T], i: i64, x: T) -> i64:
+    if i >= xs.len():
+        return -1
+    if xs[i] != x:
+        return find_at(xs, i + 1, x)
+    i
+
+fn inner_same<T>(a: T, b: T) -> bool:
+    a == b
+
+pub fn outer_same<T>(a: T, b: T) -> bool:
+    inner_same(a, b)
+
+pub fn both_eq<T, U>(a1: T, a2: T, b1: U, b2: U) -> bool:
+    a1 == a2 and b1 == b2
+"""
+
+val CROSS_MOD_SHAPES = r"""pub trait Tag:
+    fn tag() -> i64
+
+pub struct Pt:
+    pub x: i64
+
+pub struct Maybe:
+    pub p: Pt?
+
+pub struct Tree:
+    pub n: i64
+    pub kids: [Tree]
+
+pub struct Table:
+    pub d: Dict<text, Pt>
+
+pub struct IntTable:
+    pub d: Dict<i64, Pt>
+
+pub struct PairHold:
+    pub pair: (i64, Pt)
+
+pub struct OptListHold:
+    pub xs: [Pt?]
+
+pub struct ResHold:
+    pub r: Result<Pt, text>
+
+impl Tag for Maybe:
+    fn tag() -> i64: 1
+
+impl Tag for Tree:
+    fn tag() -> i64: self.n
+
+impl Tag for IntTable:
+    fn tag() -> i64: 2
+"""
+
+val CROSS_MOD_APP = r"""use pkg.lib.{eq, neq, has_item, find_at, outer_same, both_eq}
+use pkg.shapes.{Tag, Pt, Maybe, Tree, Table, IntTable, PairHold, OptListHold, ResHold}
+
+struct LocalRec:
+    a: i64
+    b: text
+
+fn tag_eq(a: Tag, b: Tag) -> bool:
+    a == b
+
+fn main() -> i64:
+    val r1 = LocalRec(a: 1, b: "k")
+    val r2 = LocalRec(a: 1, b: "k")
+    val r3 = LocalRec(a: 2, b: "k")
+    print "xmod_rec {eq(r1, r2)} {eq(r1, r3)} {neq(r1, r3)} {outer_same(r1, r2)}"
+    val rs = [LocalRec(a: 5, b: "a"), LocalRec(a: 7, b: "b")]
+    print "xmod_list {has_item(rs, LocalRec(a: 7, b: "b"))} {find_at(rs, 0, LocalRec(a: 7, b: "b"))} {find_at(rs, 0, r1)}"
+    print "xmod_comp {eq((1, "x"), (1, "x"))} {eq(Some(Pt(x: 4)), Some(Pt(x: 4)))} {both_eq(r1, r2, Pt(x: 9), Pt(x: 9))} {both_eq(r1, r2, Pt(x: 9), Pt(x: 8))}"
+
+    val m1 = Maybe(p: Some(Pt(x: 1)))
+    val m2 = Maybe(p: Some(Pt(x: 1)))
+    val t1 = Tree(n: 1, kids: [Tree(n: 2, kids: [])])
+    val t2 = Tree(n: 1, kids: [Tree(n: 2, kids: [])])
+    val tb1 = Table(d: {"a": Pt(x: 3)})
+    val tb2 = Table(d: {"a": Pt(x: 3)})
+    val it1 = IntTable(d: {7: Pt(x: 3)})
+    val it2 = IntTable(d: {7: Pt(x: 3)})
+    val ph1 = PairHold(pair: (4, Pt(x: 5)))
+    val ph2 = PairHold(pair: (4, Pt(x: 5)))
+    val ol1 = OptListHold(xs: [Some(Pt(x: 1)), None])
+    val ol2 = OptListHold(xs: [Some(Pt(x: 1)), None])
+    val rh1 = ResHold(r: Ok(Pt(x: 6)))
+    val rh2 = ResHold(r: Ok(Pt(x: 6)))
+    print "xmod_fields {m1 == m2} {t1 == t2} {tb1 == tb2} {it1 == it2} {ph1 == ph2} {ol1 == ol2} {rh1 == rh2}"
+    print "xmod_trait {tag_eq(m1, m2)} {tag_eq(t1, t2)} {tag_eq(it1, it2)}"
+    0
+"""
+
+val TWO_TP_AND_TUPLE_PAYLOAD_REPRO = r"""struct P:
+    x: i64
+    s: text
+
+struct Q:
+    k: i64
+
+enum Box<T>:
+    Val(T)
+    Empty
+
+enum Payload:
+    IntDictTuple(t: (i64, Dict<i64, P>))
+    OptIntDictTuple(t: (i64, Dict<i64, P>)?)
+    ResTuple(t: (text, Result<P, text>))
+    OptRecTuple(t: (i64, P?))
+    BoxTuple(t: (i64, Box<P>))
+
+fn both_eq<T, U>(a1: T, a2: T, b1: U, b2: U) -> bool:
+    a1 == a2 and b1 == b2
+
+fn pair_both_eq<T, U>(p1: (T, U), p2: (T, U)) -> bool:
+    p1 == p2
+
+fn map_eq<K, V>(m1: Dict<K, V>, m2: Dict<K, V>) -> bool:
+    m1 == m2
+
+fn res_eq<T, E>(r1: Result<T, E>, r2: Result<T, E>) -> bool:
+    r1 == r2
+
+fn two_lists<T, U>(xs: [T], x: T, ys: [U], y: U) -> bool:
+    xs.contains(x) and ys.contains(y)
+
+fn mk_p(n: i64) -> P: P(x: n, s: "p{n}")
+fn mk_ok(n: i64) -> Result<P, text>: Ok(mk_p(n))
+fn mk_err(s: text) -> Result<Q, text>: Err(s)
+
+fn main() -> i64:
+    print "two_bare {both_eq(mk_p(1), mk_p(1), Q(k: 9), Q(k: 9))} {both_eq(mk_p(1), mk_p(1), (2, "a"), (2, "a"))}"
+    print "two_pair {pair_both_eq((mk_p(1), Q(k: 2)), (mk_p(1), Q(k: 2)))} {pair_both_eq((mk_p(1), [Q(k: 3)]), (mk_p(1), [Q(k: 3)]))}"
+    print "two_map {map_eq({1: mk_p(4)}, {1: mk_p(4)})} {map_eq({"a": Q(k: 5)}, {"a": Q(k: 5)})}"
+    val ra: Result<P, Q> = Ok(mk_p(7))
+    val rb: Result<P, Q> = Ok(mk_p(7))
+    print "two_res {res_eq(ra, rb)} {two_lists([mk_p(1), mk_p(2)], mk_p(2), [Q(k: 8)], Q(k: 8))}"
+
+    val d1 = Payload.IntDictTuple((1, {10: mk_p(2), 20: mk_p(3)}))
+    val d2 = Payload.IntDictTuple((1, {10: mk_p(2), 20: mk_p(3)}))
+    val od1 = Payload.OptIntDictTuple(Some((1, {10: mk_p(2)})))
+    val od2 = Payload.OptIntDictTuple(Some((1, {10: mk_p(2)})))
+    val odn1 = Payload.OptIntDictTuple(None)
+    val odn2 = Payload.OptIntDictTuple(None)
+    val rt1 = Payload.ResTuple(("ok", mk_ok(5)))
+    val rt2 = Payload.ResTuple(("ok", mk_ok(5)))
+    val ot1 = Payload.OptRecTuple((3, Some(mk_p(4))))
+    val ot2 = Payload.OptRecTuple((3, Some(mk_p(4))))
+    val bx1: Box<P> = Box.Val(mk_p(8))
+    val bx2: Box<P> = Box.Val(mk_p(8))
+    val bt1 = Payload.BoxTuple((7, bx1))
+    val bt2 = Payload.BoxTuple((7, bx2))
+    print "payloads {d1 == d2} {od1 == od2} {odn1 == odn2} {rt1 == rt2} {ot1 == ot2} {bt1 == bt2}"
+    0
+"""
+
+describe "Container, struct, tuple, and generic equality residuals (repro, native)":
+    if host_os() != "linux":
+        skip("compares cross-module generics, two type params, record fields, and tuple payloads", "the link line uses Linux linker flags")
+    else:
+        it "compares generic functions and composite record fields across modules":
+            step("Compile and link three modules and verify structural equality natively")
+            val out = native_modules_output(
+                ["pkg.lib", "pkg.shapes", "pkg.app"],
+                [CROSS_MOD_LIB, CROSS_MOD_SHAPES, CROSS_MOD_APP],
+                "mir_eq_residuals_cross_mod_repro"
+            )
+            val expected = "xmod_rec true false true true\n" +
+                "xmod_list true 1 -1\n" +
+                "xmod_comp true true true false\n" +
+                "xmod_fields true true true true true true true\n" +
+                "xmod_trait true true true\n"
+            expect(out).to_equal(expected)
+
+        it "compares generic functions with two type parameters and tuple payloads with non-scalar elements":
+            step("Compile and run two-type-param generics and non-scalar tuple payload repro natively")
+            val out = native_program_output(TWO_TP_AND_TUPLE_PAYLOAD_REPRO, "mir_eq_residuals_two_tp_payload_repro")
+            val expected = "two_bare true true\n" +
+                "two_pair true true\n" +
+                "two_map true true\n" +
+                "two_res true true\n" +
+                "payloads true true true true true true\n"
+            expect(out).to_equal(expected)

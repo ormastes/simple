@@ -1,0 +1,83 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/element_equality_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_payload_structural_eq_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Copied `[T?]` lists inside containers across negative controls, `[f64?]`, `[bool?]`, and generics (prevention, native)
+
+Prevention for `native_optional_list_copy_unequal_inside_containers_2026-12-23`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val OPT_LIST_CONTAINERS_PREVENTION = r"""enum Packet:
+    Ints(tag: i64, items: [i64?])
+    Floats(items: [f64?])
+    Bools(items: [bool?])
+
+struct Bundle:
+    ints: [i64?]
+    floats: [f64?]
+    bools: [bool?]
+
+fn same<T>(x: T, y: T) -> bool:
+    x == y
+
+fn main() -> i64:
+    val ai: [i64?] = [3, None, 0]
+    var ci: [i64?] = []
+    for x in ai:
+        ci.push(x)
+    val wi: [i64?] = [3, Some(0), 0]
+
+    val af: [f64?] = [1.5, None]
+    var cf: [f64?] = []
+    for x in af:
+        cf.push(x)
+    val wf: [f64?] = [2.5, None]
+
+    val ab: [bool?] = [true, None, false]
+    val cb = [x for x in ab]
+    val wb: [bool?] = [false, None, false]
+
+    val b1 = Bundle(ints: ai, floats: af, bools: ab)
+    val b2 = Bundle(ints: ci, floats: cf, bools: cb)
+    val b3 = Bundle(ints: wi, floats: cf, bools: cb)
+    print "bundle {b1 == b2} {b1 != b2} {b1 == b3} {b1 != b3}"
+
+    val p1 = Packet.Ints(tag: 9, items: ai)
+    val p2 = Packet.Ints(tag: 9, items: ci)
+    val p3 = Packet.Ints(tag: 9, items: wi)
+    print "enum {p1 == p2} {p1 == p3} {Packet.Floats(items: af) == Packet.Floats(items: cf)} {Packet.Floats(items: af) == Packet.Floats(items: wf)} {Packet.Bools(items: ab) == Packet.Bools(items: cb)} {Packet.Bools(items: ab) == Packet.Bools(items: wb)}"
+
+    val oa: [i64?]? = Some(ai)
+    val oc: [i64?]? = Some(ci)
+    val ow: [i64?]? = Some(wi)
+    print "opt {oa == oc} {oa == ow} {oa == None}"
+
+    val deep1 = (("hdr", ai), (1, (true, af)))
+    val deep2 = (("hdr", ci), (1, (true, cf)))
+    val deep3 = (("hdr", wi), (1, (true, cf)))
+    print "deep {deep1 == deep2} {deep1 != deep2} {deep1 == deep3}"
+
+    val filtered = [x for x in ai if x != None]
+    print "comp {cb.contains(true)} {cb.contains(None)} {filtered.contains(3)} {filtered.contains(None)} {same(ai, ci)} {same(deep1, deep2)}"
+    0
+"""
+
+describe "Copied [T?] list inside containers across types and negative controls (prevention, native)":
+    if host_os() != "linux":
+        skip("distinguishes equal and unequal [T?] lists inside containers", "the link line uses Linux linker flags")
+    else:
+        it "compares [i64?], [f64?], and [bool?] copies inside structs, multi-slot enums, optionals, nested tuples, and generics":
+            step("Compile and run prevention cases natively")
+            val expected = "bundle true false false true\n" +
+                "enum true false true false true false\n" +
+                "opt true false false\n" +
+                "deep true false false\n" +
+                "comp true true true false true true\n"
+            expect(native_program_output(OPT_LIST_CONTAINERS_PREVENTION, "opt_list_copy_in_containers_prev")).to_equal(expected)

@@ -6,6 +6,26 @@ use compiler.mir.mir_json.{serialize_mir_type}
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.function_lowering.*
 
+fn tuple_proj_struct_layout_key_v1(lowering: MirLowering, declaration: HirSymbol) -> text:
+    val dm = declaration.defining_module ?? ""
+    if dm != "":
+        val raw_key = "{dm}::{declaration.name}"
+        if lowering.struct_field_order.contains(raw_key):
+            return raw_key
+        var norm_dm = dm.replace("/", ".")
+        if norm_dm.ends_with(".spl"):
+            norm_dm = norm_dm.substring(0, norm_dm.byte_len() - 4)
+        val id_key = "{norm_dm}::{declaration.name}"
+        if lowering.struct_field_order.contains(id_key):
+            return id_key
+        if lowering.struct_identity_layout_key.has(id_key):
+            val mapped = lowering.struct_identity_layout_key[id_key]
+            if lowering.struct_field_order.contains(mapped):
+                return mapped
+    if lowering.struct_field_order.contains(declaration.name):
+        return declaration.name
+    ""
+
 impl MirLowering:
     me remember_native_tuple_member_hir_type(base: LocalId, index: i64, destination: LocalId):
         # An existing, conflicting note must remain visible to validation.
@@ -21,15 +41,27 @@ impl MirLowering:
                             val declaration: HirSymbol = self.symbols.symbols[symbol.id]
                             if declaration.id.id != symbol.id: return
                             match declaration.kind:
-                                case SymbolKind.Struct | SymbolKind.Class | SymbolKind.Enum: pass
+                                case SymbolKind.Struct | SymbolKind.Class | SymbolKind.Enum | SymbolKind.Trait: pass
                                 case _: return
-                            if arguments.len() != 0 and (declaration.kind != SymbolKind.Class or self.hir_type_mentions_type_param(member, self.symbols)): return
+                            if arguments.len() != 0 and self.hir_type_mentions_type_param(member, self.symbols): return
                             if val actual = self.local_mir_type_of(destination):
                                 val declared = self.lower_type(member)
-                                if actual.kind != declared.kind: return
+                                var actual_ok = not (actual.kind != declared.kind)
+                                if not actual_ok:
+                                    match actual.kind:
+                                        case MirTypeKind.Opaque(o):
+                                            actual_ok = o != "" and o != "str" and o != "__runtime_array__"
+                                        case MirTypeKind.I64:
+                                            actual_ok = declaration.kind == SymbolKind.Enum
+                                        case _: ()
+                                if not actual_ok: return
                                 # Metadata only: never re-decode the loaded word
                                 # or turn an erased i64 into a claimed record.
                                 self.remember_local_hir_type(destination.id, member, 0, 0)
+                                if declaration.kind == SymbolKind.Struct and not self.struct_value_syms.contains(destination.id):
+                                    val layout_key = tuple_proj_struct_layout_key_v1(self, declaration)
+                                    if layout_key != "":
+                                        self.struct_value_syms[destination.id] = layout_key
                         case HirTypeKind.Optional(_):
                             # `t.0 ?? d` reads the type of its payload from here.
                             if val actual = self.local_mir_type_of(destination):
@@ -38,6 +70,15 @@ impl MirLowering:
                                     val flat_slots = self.erased_flat_opt_tuple_slots.get(base.id) ?? ""
                                     if flat_slots != "" and flat_slots.contains(",{index},"):
                                         self.mark_runtime_value_local(destination.id)
+                                elif actual.kind == MirTypeKind.I64:
+                                    self.remember_local_hir_type(destination.id, member, 0, 0)
+                                    self.option_value_locals[destination.id] = true
+                                    self.mark_runtime_value_local(destination.id)
+                        case HirTypeKind.Result(_, _):
+                            if val actual = self.local_mir_type_of(destination):
+                                if actual.kind == MirTypeKind.I64 or serialize_mir_type(actual) == serialize_mir_type(self.lower_type(member)):
+                                    self.remember_local_hir_type(destination.id, member, 0, 0)
+                                    self.mark_runtime_value_local(destination.id)
                         case HirTypeKind.Tuple(_):
                             if val actual = self.local_mir_type_of(destination):
                                 match actual.kind:
@@ -77,8 +118,9 @@ impl MirLowering:
                                         val element_declaration: HirSymbol = self.symbols.symbols[element_symbol.id]
                                         match element_declaration.kind:
                                             case SymbolKind.Struct:
-                                                if self.struct_field_order.contains(element_declaration.name):
-                                                    self.array_element_struct_syms[destination.id] = element_declaration.name
+                                                val layout_key = tuple_proj_struct_layout_key_v1(self, element_declaration)
+                                                if layout_key != "":
+                                                    self.array_element_struct_syms[destination.id] = layout_key
                                             case _: pass
                                 case _: pass
                         case _: pass

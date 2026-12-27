@@ -2553,6 +2553,7 @@ impl MirLowering:
             # 0 = runtime word, 1 = text, 2 = raw scalar, 3 = nested record, 4 = structural enum, 5 = tuple, 6 = array, 7 = optional, 8 = dict, 9 = result
             var field_mode = 0
             var declared_tuple_arity = 0
+            var tuple_field_hir: HirType? = None
             var array_element: HirType? = None
             var opt_inner: HirType? = None
             var dict_key_type: HirType? = None
@@ -2568,7 +2569,6 @@ impl MirLowering:
                 field_type = MirType.i64()
             elif fi < declared_field_types.len():
                 val declared = declared_field_types[fi]
-                val same_mod = self.layout_of_this_module_v1(layout_key)
                 match declared.kind:
                     case HirTypeKind.Str:
                         field_mode = 1
@@ -2577,43 +2577,50 @@ impl MirLowering:
                         field_mode = 2
                         field_type = self.lower_type(declared)
                     case HirTypeKind.Tuple(elements):
-                        if self.hir_type_is_plain_tuple_v1(declared) or ((same_mod or mir_hir_type_is_symbol_free(declared)) and self.enum_eq_tuple_layout_known_v1(declared)):
+                        if self.hir_type_is_plain_tuple_v1(declared):
                             declared_tuple_arity = elements.len()
+                            tuple_field_hir = Some(declared)
                             field_mode = 5
-                            field_type = self.lower_type(declared)
+                            field_type = self.eq_tuple_payload_mir_type_v1(declared) ?? self.lower_type(declared)
+                        elif val rebound_tuple = self.rebind_field_type_to_current_module_v1(layout_key, fi, declared):
+                            if self.enum_eq_tuple_layout_known_v1(rebound_tuple):
+                                declared_tuple_arity = elements.len()
+                                tuple_field_hir = Some(rebound_tuple)
+                                field_mode = 5
+                                field_type = self.eq_tuple_payload_mir_type_v1(rebound_tuple) ?? self.lower_type(rebound_tuple)
                     case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                         array_element = self.array_field_typed_element_v1(layout_key, fi, declared)
                         if array_element.is_some():
                             field_mode = 6
                             field_type = self.lower_type(HirType(kind: HirTypeKind.Array(array_element.unwrap(), None), span: declared.span))
                     case HirTypeKind.Optional(_):
-                        val rebound_opt = self.declared_field_type_in_current_table(layout_key, fi, declared)
-                        match rebound_opt.kind:
-                            case HirTypeKind.Optional(rebound_inner):
-                                var opt_named_rebound = false
-                                match rebound_inner.kind:
-                                    case HirTypeKind.Named(_, opt_args):
-                                        opt_named_rebound = opt_args.len() == 0 and self.struct_field_ownership_key_at(layout_key, fi) != ""
-                                    case _: ()
-                                val opt_inner_safe = same_mod or mir_hir_type_is_symbol_free(rebound_inner) or opt_named_rebound
-                                if opt_inner_safe and self.element_needs_typed_eq_v1(rebound_inner) and self.enum_eq_tuple_layout_known_v1(rebound_inner):
-                                    opt_inner = Some(rebound_inner)
-                                    field_mode = 7
+                        if val rebound_opt = self.rebind_field_type_to_current_module_v1(layout_key, fi, declared):
+                            match rebound_opt.kind:
+                                case HirTypeKind.Optional(rebound_inner):
+                                    if self.element_needs_typed_eq_v1(rebound_inner) and self.enum_eq_tuple_layout_known_v1(rebound_inner):
+                                        opt_inner = Some(rebound_inner)
+                                        field_mode = 7
+                                        field_type = MirType.i64()
+                                case _: ()
+                    case HirTypeKind.Dict(_, _):
+                        if val rebound_dict = self.rebind_field_type_to_current_module_v1(layout_key, fi, declared):
+                            match rebound_dict.kind:
+                                case HirTypeKind.Dict(rk, rv):
+                                    dict_key_type = Some(rk)
+                                    dict_val_type = Some(rv)
+                                    field_mode = 8
                                     field_type = MirType.i64()
-                            case _: ()
-                    case HirTypeKind.Dict(key_t, val_t):
-                        if same_mod or mir_hir_type_is_symbol_free(declared):
-                            dict_key_type = Some(key_t)
-                            dict_val_type = Some(val_t)
-                            field_mode = 8
-                            field_type = MirType.i64()
-                    case HirTypeKind.Result(ok_t, err_t):
-                        val res_safe = same_mod or (mir_hir_type_is_symbol_free(ok_t) and mir_hir_type_is_symbol_free(err_t))
-                        if res_safe and self.element_needs_typed_eq_v1(declared):
-                            result_ok_type = Some(ok_t)
-                            result_err_type = Some(err_t)
-                            field_mode = 9
-                            field_type = MirType.i64()
+                                case _: ()
+                    case HirTypeKind.Result(_, _):
+                        if val rebound_res = self.rebind_field_type_to_current_module_v1(layout_key, fi, declared):
+                            match rebound_res.kind:
+                                case HirTypeKind.Result(ro, re):
+                                    if self.element_needs_typed_eq_v1(rebound_res):
+                                        result_ok_type = Some(ro)
+                                        result_err_type = Some(re)
+                                        field_mode = 9
+                                        field_type = MirType.i64()
+                                case _: ()
                     case _: ()
             elif fi < repr_names.len() and repr_names[fi] == "str":
                 field_mode = 1
@@ -2642,8 +2649,9 @@ impl MirLowering:
             elif field_mode == 1:
                 field_equal = self.emit_text_word_eq(left_field, right_field)
             elif field_mode == 5:
-                self.remember_local_hir_type(left_field.id, declared_field_types[fi], 0, 0)
-                self.remember_local_hir_type(right_field.id, declared_field_types[fi], 0, 0)
+                val remembered_tuple_hir = tuple_field_hir ?? declared_field_types[fi]
+                self.remember_local_hir_type(left_field.id, remembered_tuple_hir, 0, 0)
+                self.remember_local_hir_type(right_field.id, remembered_tuple_hir, 0, 0)
                 field_equal = self.lower_tuple_eq_v1(left_field, right_field, None, None, declared_tuple_arity, false, Span.empty())
             elif field_mode == 6:
                 field_equal = self.lower_typed_array_eq_v1(left_field, right_field, array_element.unwrap(), false)
@@ -2790,7 +2798,7 @@ impl MirLowering:
         for i in 0..2:
             var operand = operands[i]
             if val payload_type = optionals[i]:
-                operand = self.recover_optional_tuple_payload(self.option_payload_or_self(operand), payload_type)
+                operand = self.recover_eq_tuple_payload_v1(self.option_payload_or_self(operand), payload_type)
             else:
                 val op_mir = self.local_mir_type_of(operand) ?? MirType.unit()
                 if op_mir.kind == MirTypeKind.I64:
@@ -2798,7 +2806,7 @@ impl MirLowering:
                         match hir_tuple.kind:
                             case HirTypeKind.Tuple(elems):
                                 if elems.len() > 0:
-                                    val tuple_mir = self.wrapper_owned_native_tuple_payload_type(hir_tuple) ?? (self.result_try_tuple_payload_type(hir_tuple) ?? self.lower_type(hir_tuple))
+                                    val tuple_mir = self.wrapper_owned_native_tuple_payload_type(hir_tuple) ?? (self.result_try_tuple_payload_type(hir_tuple) ?? (self.eq_tuple_payload_mir_type_v1(hir_tuple) ?? self.lower_type(hir_tuple)))
                                     operand = self.recover_result_tuple_payload(operand, tuple_mir)
                                     self.remember_local_hir_type(operand.id, hir_tuple, 0, 0)
                             case _: ()
@@ -9954,21 +9962,42 @@ impl MirLowering:
                     # `text` default: `pair[1]` on `(text, Record)` went
                     # through rt_interp_cstr and read the record as a string
                     # (contextual_callback_native step 12). Type the member
-                    # by its literal index exactly like an array element.
+                    # by its literal index, except when `base_local` is a
+                    # native `MirTypeKind.Tuple` and the member is itself a
+                    # nested `Tuple` (or 1-word `Optional`/`Result` handle),
+                    # where `tuple_field_mir_types` carries the exact physical
+                    # slot ABI (`Opaque("str")`, 1-word handle) that
+                    # `lower_type` would overwrite with fat/inline shapes.
                     val tuple_member_idx = self.tuple_index_literal(index)
                     if tuple_member_idx >= 0 and tuple_member_idx < tuple_members.len():
                         val tuple_member: HirType = tuple_members[tuple_member_idx]
-                        match tuple_member.kind:
-                            case HirTypeKind.Str:
-                                result_type = self.bootstrap_text_type()
-                            case _:
-                                if self.hir_type_is_bare_type_param(tuple_member) or tuple_member.kind == HirTypeKind.Any:
-                                    result_type = MirType.i64()
-                                    erased_element_hir = Some(tuple_member)
-                                else:
-                                    result_type = self.lower_type(tuple_member)
-                                    tuple_member_record = self.optional_payload_struct_name(tuple_member)
-                        result_type_from_base = true
+                        var keep_stored_tuple_slot = false
+                        if is_tuple_base and tuple_member_idx < tuple_field_mir_types.len():
+                            val stored_slot_mir: MirType = tuple_field_mir_types[tuple_member_idx]
+                            match tuple_member.kind:
+                                case HirTypeKind.Tuple(_):
+                                    match stored_slot_mir.kind:
+                                        case MirTypeKind.Tuple(_): keep_stored_tuple_slot = true
+                                        case _: ()
+                                case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _):
+                                    if stored_slot_mir.kind == MirTypeKind.I64:
+                                        keep_stored_tuple_slot = true
+                                case _: ()
+                        if keep_stored_tuple_slot:
+                            result_type = tuple_field_mir_types[tuple_member_idx]
+                            result_type_from_base = true
+                        else:
+                            match tuple_member.kind:
+                                case HirTypeKind.Str:
+                                    result_type = self.bootstrap_text_type()
+                                case _:
+                                    if self.hir_type_is_bare_type_param(tuple_member) or tuple_member.kind == HirTypeKind.Any:
+                                        result_type = MirType.i64()
+                                        erased_element_hir = Some(tuple_member)
+                                    else:
+                                        result_type = self.lower_type(tuple_member)
+                                        tuple_member_record = self.optional_payload_struct_name(tuple_member)
+                            result_type_from_base = true
                 case _: ()
         if erased_element_hir == None and has_index_result_hir_type:
             if self.hir_type_is_bare_type_param(index_result_hir_type):
