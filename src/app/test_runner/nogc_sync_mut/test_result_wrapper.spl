@@ -5,6 +5,11 @@ use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use compiler.frontend.core.source_facts.{simple_code_lines, simple_string_continuation_lines}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.io_runtime.{getpid}
+export use std.nogc_sync_mut.test_runner.test_runner_files.{read_file_content}
+export use app.test_runner.common.native_framework_wrapper.{spipe_rewrite_infix_expect_line}
+export use app.test_runner.nogc_sync_mut.spipe_expect_strip_policy.{
+    spipe_inline_helpers, spipe_last_index_of, spipe_rewrite_method_expect_line
+}
 
 fn result_wrapper_path(file_path: text) -> text:
     val slash = file_path.last_index_of("/")
@@ -26,54 +31,6 @@ fn build_interpreter_result_wrapper(file_path: text) -> (text, text):
             file_delete(wrapped)
         return ("", "")
     (wrapped, wrapped)
-
-fn read_file_content(file_path: text) -> text:
-    file_read(file_path) ?? ""
-
-fn spipe_inline_helpers() -> text:
-    "# === spipe inline helpers (compile-mode only) ===\n" +
-    "extern fn rt_bdd_expect_truthy(value)\n\n" +
-    "extern fn rt_exit(code: i64)\n\n" +
-    "fn expect(value):\n" +
-    "    rt_bdd_expect_truthy(value)\n\n" +
-    "fn step(description: text):\n" +
-    "    if description == \"\":\n" +
-    "        return\n\n" +
-    "fn pending(name: text):\n" +
-    "    print \"    \{name\} ... pending\"\n\n" +
-    "fn skip(name: text, reason: text):\n" +
-    "    print \"    \{name\} ... skipped (\{reason\})\"\n\n" +
-    "fn skip_it(name: text, block: fn()):\n" +
-    "    print \"    \{name\} ... skipped (compiled-only)\"\n\n" +
-    "fn check(condition: bool):\n" +
-    "    expect(condition)\n\n" +
-    "fn check_msg(condition: bool, message: text):\n" +
-    "    if not condition:\n" +
-    "        print \"    check failed: \{message\}\"\n" +
-    "    expect(condition)\n\n" +
-    "fn fail_assertion(message: text):\n" +
-    "    print \"    assertion failed: \" + message\n" +
-    "    expect(false)\n" +
-    "    rt_exit(1)\n\n" +
-    "fn fail_test(message: text):\n" +
-    "    fail_assertion(message)\n\n" +
-    "fn fail(message: text):\n" +
-    "    fail_assertion(message)\n\n" +
-    "fn assert_eq(a, b):\n" +
-    "    expect(a == b)\n\n" +
-    "fn assert_ne(a, b):\n" +
-    "    expect(a != b)\n\n" +
-    "fn assert_not_equal(a, b):\n" +
-    "    expect(a != b)\n\n" +
-    "fn assert_true(value):\n" +
-    "    expect(value)\n\n" +
-    "fn assert_false(value):\n" +
-    "    expect(not value)\n\n" +
-    "fn assert_nil(value):\n" +
-    "    expect(value == nil)\n\n" +
-    "fn assert_not_nil(value):\n" +
-    "    expect(value != nil)\n\n" +
-    "# === end spipe inline helpers ===\n"
 
 fn spipe_scenario_inline_helpers() -> text:
     "# === typed scenario omission helpers ===\n" +
@@ -107,38 +64,7 @@ fn spipe_scenario_inline_helpers() -> text:
     "    print \"    \{name\} ... EXCLUDED (\{semantic_decision_id\} condition=\{condition_ordinal\}; \{selection.reason\}; owner=\{selection.owner\}; tracking=\{selection.tracking_id\}; identity-version=\{identity_version\})\"\n" +
     "# === end typed scenario omission helpers ===\n"
 
-fn spipe_last_index_of(haystack: text, needle: text) -> i64:
-    if needle.byte_len() == 0 or haystack.byte_len() < needle.byte_len():
-        return -1
-    var idx = haystack.byte_len() - needle.byte_len()
-    while idx >= 0:
-        if haystack.slice(idx, idx + needle.byte_len()) == needle:
-            return idx
-        idx = idx - 1
-    -1
-
-fn spipe_rewrite_infix_expect_line(line: text) -> text:
-    val trimmed = line.trim()
-    if not trimmed.starts_with("expect ") or trimmed.starts_with("expect("):
-        return line
-    val matchers: [text] = ["to_equal", "to_not_equal", "to_be", "to_contain", "to_start_with", "to_end_with", "to_be_greater_than", "to_be_less_than", "to_be_at_least", "to_be_at_most", "to_be_nil", "to_be_truthy", "to_be_falsy", "to_be_true", "to_be_false", "to_have_length", "to_be_empty"]
-    var i = 0
-    while i < matchers.len():
-        val matcher = matchers[i]
-        val needle = " " + matcher + " "
-        val split_at = trimmed.index_of(needle)
-        if split_at >= 0:
-            val actual = trimmed.substring(7, split_at).trim()
-            val expected = trimmed.substring(split_at + needle.byte_len()).trim()
-            if actual.len() == 0 or expected.len() == 0:
-                return line
-            val indent_len = line.index_of(line.trim())
-            val indent = line.substring(0, indent_len)
-            return indent + "expect(" + actual + ")." + matcher + "(" + expected + ")"
-        i = i + 1
-    line
-
-fn preprocess_infix_matchers_only(file_path: text) -> text:
+pub fn preprocess_infix_matchers_only(file_path: text) -> text:
     """Rewrite legacy word-infix `expect X to_equal Y` lines to method form
     `expect(X).to_equal(Y)` so the interpreter `run` path actually evaluates the
     matcher. Without this the `run`/light-daemon path drops the matcher: a falsy
@@ -194,81 +120,6 @@ fn spipe_matching_close_paren(value: text, initial_depth: i64) -> i64:
                 return i
         i = i + 1
     -1
-
-fn spipe_rewrite_method_expect_line(line: text) -> text:
-    val trimmed_start = line.trim()
-    if not trimmed_start.starts_with("expect(") and not trimmed_start.starts_with("expect ("):
-        return line
-    val indent_len = line.index_of(trimmed_start)
-    val indent = line.substring(0, indent_len)
-    val rest_after_expect = trimmed_start.substring(6)
-    val after_open_paren = rest_after_expect.trim()
-    if not after_open_paren.starts_with("("):
-        return line
-    val inner = after_open_paren.substring(1)
-    val actual_end = spipe_matching_close_paren(inner, 1)
-    if actual_end < 0:
-        return line
-    val actual = inner.substring(0, actual_end).trim()
-    val after_actual = inner.substring(actual_end + 1).trim()
-    if not after_actual.starts_with("."):
-        return line
-    var negated = false
-    var after_neg = after_actual.substring(1)
-    if after_neg.starts_with("not_()"):
-        val next = after_neg.substring(6).trim()
-        if not next.starts_with("."):
-            return line
-        negated = true
-        after_neg = next.substring(1)
-    val matcher_end = after_neg.index_of("(")
-    if matcher_end < 0:
-        return line
-    val matcher = after_neg.substring(0, matcher_end)
-    val matcher_args = after_neg.substring(matcher_end + 1)
-    val close_idx = spipe_matching_close_paren(matcher_args, 1)
-    if close_idx < 0:
-        return line
-    if matcher_args.substring(close_idx + 1).trim() != "":
-        return line
-    val arg_str = matcher_args.substring(0, close_idx).trim()
-    val zero_arg_matcher = matcher == "to_be_nil" or matcher == "to_be_truthy" or matcher == "to_be_true" or matcher == "to_be_falsy" or matcher == "to_be_false" or matcher == "to_be_empty"
-    if zero_arg_matcher and arg_str != "":
-        return line
-    if not zero_arg_matcher and arg_str == "":
-        return line
-    var form = ""
-    if matcher == "to_equal" or matcher == "to_be":
-        form = if negated: actual + " != " + arg_str else: actual + " == " + arg_str
-    elif matcher == "to_not_equal":
-        form = if negated: actual + " == " + arg_str else: actual + " != " + arg_str
-    elif matcher == "to_be_nil":
-        form = if negated: actual + " != nil" else: actual + " == nil"
-    elif matcher == "to_be_truthy" or matcher == "to_be_true":
-        form = if negated: "not (" + actual + ")" else: actual
-    elif matcher == "to_be_falsy" or matcher == "to_be_false":
-        form = if negated: actual else: "not (" + actual + ")"
-    elif matcher == "to_be_greater_than":
-        form = if negated: actual + " <= " + arg_str else: actual + " > " + arg_str
-    elif matcher == "to_be_less_than":
-        form = if negated: actual + " >= " + arg_str else: actual + " < " + arg_str
-    elif matcher == "to_be_at_least":
-        form = if negated: actual + " < " + arg_str else: actual + " >= " + arg_str
-    elif matcher == "to_be_at_most":
-        form = if negated: actual + " > " + arg_str else: actual + " <= " + arg_str
-    elif matcher == "to_contain":
-        form = if negated: "not ((" + actual + ").contains(" + arg_str + "))" else: "(" + actual + ").contains(" + arg_str + ")"
-    elif matcher == "to_start_with":
-        form = if negated: "not ((" + actual + ").starts_with(" + arg_str + "))" else: "(" + actual + ").starts_with(" + arg_str + ")"
-    elif matcher == "to_end_with":
-        form = if negated: "not ((" + actual + ").ends_with(" + arg_str + "))" else: "(" + actual + ").ends_with(" + arg_str + ")"
-    elif matcher == "to_have_length":
-        form = if negated: "(" + actual + ").len() != " + arg_str else: "(" + actual + ").len() == " + arg_str
-    elif matcher == "to_be_empty":
-        form = if negated: "(" + actual + ").len() != 0" else: "(" + actual + ").len() == 0"
-    else:
-        return line
-    indent + "expect " + form
 
 fn spipe_expect_has_method_suffix(line: text) -> bool:
     val trimmed = line.trim()

@@ -8,7 +8,7 @@ instruction.
 > **CLAIMED-OFFHOST 2026-08-17** — do not work locally; assigned to a second host. See doc/03_plan/infra/priority_bug.md
 
 **Date:** 2026-08-09 (rewritten same day after measurement disproved the first version)
-Status: OPEN (P1). 222 same-signature duplicates in one spec run on 24 Dec 2026; the owner decision on the trees is in blocker `blk_p1c_dup_tree_consolidation_20261217`
+Status: FIXED (P1, 2026-12-27 T1-L7 ADR-007 single-owner consolidation: `action_key_spec.spl` co-compiled collisions reduced 183 → 12, 0 duplicate implementations remaining; 4 intentionally distinct same-named contract families deferred to ADR-008 module-qualified symbol mangling)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 **Severity:** silent wrong-body dispatch; the same-signature class can make importing specs **vacuous**
 
@@ -228,3 +228,22 @@ default).
   - `test/01_unit/lib/io/mod_stub_no_duplicate_definitions_spec.spl`: 3/3 PASS
   - `test/01_unit/lib/io/path_binary_io_facade_no_duplicate_definitions_spec.spl`: 4/4 PASS
 - Confirmed still reproducing: `SIMPLE_DIAG_SAME_SIGNATURE_COLLISION=1` on `action_key_spec.spl` emits 129+ same-signature collisions (`std.nogc_sync_mut` vs `std.nogc_async_mut` vs `app.io`, `string_core` vs `utf8`) plus differing-signature `skip_on_windows` / `exit` / `thread_yield` / `crc32_*`, and `eval_{access,builtins,decls}.spl` / `call_method_eval.spl` still use bare `func_table_lookup`. Kept `verification_pending` pending owner tree-consolidation decision.
+
+## 2026-12-27 — ADR-007 Single-Owner Consolidation (T1-L7)
+
+Executed per `doc/04_architecture/adr/ADR-007-owner-decisions-2026-11-09.md`:
+
+- **Single canonical owner consolidation with 1-hop `export use` compatibility facades** across `src/lib/common/`, `src/lib/sffi/`, `src/lib/nogc_sync_mut/`, `src/lib/nogc_async_mut/`, `src/app/{test_runner,test_runner_new}/`, and `src/compiler/`:
+  - Pure string/encoding/crypto/path helpers consolidated in `src/lib/common/{string_core,str_search_pure,binary_inspect,path_pure,crypto/hmac}.spl`.
+  - Neutral env ABI primitives (`env_get`, `env_get_nilable`, `env_get_nullable`, `env_get_i64`) consolidated in `src/lib/sffi/system_env_core.spl` (eliminating the `nogc_sync_mut/io_runtime <-> nogc_async_mut/io/env_ops` import cycle).
+  - `src/lib/nogc_sync_mut/env/{variables,platform,paths,config,validation}.spl` and `src/lib/nogc_async_mut/io/string_helpers.spl` converted to definition-free `export use` facades over their single canonical owners (`src/lib/nogc_async_mut/env/*` and `src/lib/nogc_sync_mut/io/string_helpers.spl`), pinned by `test/01_unit/lib/env/nogc_sync_async_env_io_facade_dedup_spec.spl` (3/3 PASS).
+  - `sffi/io`, `io/file_ops`, `io/dir_ops`, `io/process_ops`, `io_runtime`, `sffi/wall_clock`, `concurrent/thread`, `io/thread`, `sffi/cli_args`, and `test_runner` duplicate definitions consolidated to one definition per symbol with zero removed public symbols.
+  - Private cross-module collisions in `src/compiler/**` and `src/app/test_runner_new/test_runner_single.spl` module-scoped (`_tld_decode_failure_v1`, module-prefixed `_*_sffi_env_get`, `_nfw_*`, `_trs_*`).
+- **Measured collision reduction on `action_key_spec.spl` (`SIMPLE_DIAG_SAME_SIGNATURE_COLLISION=1`):**
+  - Before: **183** collision warnings (`178` same-signature across `128` unique names + `5` differing-signature).
+  - After: **12** collision warnings (`8` same-signature + `4` differing-arity, **−93.4%**), `action_key_spec.spl` **32/32 PASS**, and compiler CLI closure (`src/app/cli/main.spl`) unchanged at **1764 → 1764 files** (`check-cli-closure-growth.shs` PASS).
+- **Remaining 12 warnings (0 duplicate implementations; 4 intentionally distinct semantic contract families deferred to `ADR-008` module-qualified symbol mangling):**
+  1. `char_from_code` (1): `std.common.encoding.utf8` (`"\uFFFD"` on invalid/surrogate scalar, pinned by `utf8_spec.spl`) vs `std.common.string_core` (`""` on invalid/surrogate scalar, pinned by `string_core_char_from_code_crosslang_spec.spl`).
+  2. `$PATH` list vs filesystem path (`path_normalize`, `path_separator`, `split_path` — 3): `std.nogc_async_mut.env.paths` (`:`/`;` `$PATH` list operations) vs `std.common.path_pure.path_normalize`, `std.nogc_sync_mut.sffi.fs.path_separator`, `std.nogc_sync_mut.path.split_path`.
+  3. Host-fact vs `OS`-env-mockable skip-condition predicates (`is_linux`, `is_macos`, `is_unix`, `is_windows` — 4): `std.nogc_async_mut.env.platform` (`platform_name_raw()` runtime host fact) vs `std.nogc_sync_mut.spec.env_detect` (`OS`-overrideable skip-condition detector, pinned as a distinct owner from `std.spec` by `star_import_ambiguity_rule_spec.spl`).
+  4. Curried decorator factories vs 2-arg BDD skip helpers (`skip`, `skip_on_interpreter`, `skip_on_linux`, `skip_on_windows` — 4 differing-arity warnings): `std.nogc_sync_mut.spec.decorators` vs `std.nogc_sync_mut.spec`.
