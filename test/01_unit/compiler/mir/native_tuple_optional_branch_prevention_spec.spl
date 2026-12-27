@@ -1,0 +1,47 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: optional tuple members from if/match branches preserve inner types alongside scalar siblings
+
+Bug: native_tuple_optional_member_from_branch_is_address_2026-12-25
+Covers reversed if-branches, match-expression optional members, and scalar f64?/i64?
+optional tuple members paired with non-literal scalar arithmetic in native LLVM code.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val MATCH_BRANCH_OPT = """fn main() -> i64:
+    val none_text: text? = None
+    var acc = (0, none_text)
+    for x in ["first", "second"]:
+        val chosen: text? = match acc.1:
+            case None: Some(x)
+            case Some(prev): Some(prev)
+        acc = (acc.0 + 1, chosen)
+    print "matchtup {acc.0} {acc.1 ?? "none"}"
+    0
+"""
+
+val REVERSED_IF_AND_SCALAR_OPT = """fn main() -> i64:
+    val none_f: f64? = None
+    var tf = (none_f, 0)
+    for v in [2.5, 9.0]:
+        tf = (if tf.0 != None: tf.0 else: Some(v), tf.1 + 1)
+    val none_t: text? = None
+    var tt = (none_t, 10)
+    for s in ["hi", "bye"]:
+        tt = (if tt.0 != None: tt.0 else: Some(s), tt.1 + 5)
+    print "rev {tf.0 ?? 0.0} {tf.1} {tt.0 ?? "none"} {tt.1}"
+    0
+"""
+
+describe "native tuple optional member from branch prevention":
+    if host_os() == "linux":
+        it "preserves text? member produced by match alongside integer arithmetic":
+            val out = native_program_output(MATCH_BRANCH_OPT, "tuple_opt_branch_prev_match")
+            expect(out).to_equal("matchtup 2 first\n")
+
+        it "preserves f64? and text? members from reversed if-branches alongside arithmetic":
+            val out = native_program_output(REVERSED_IF_AND_SCALAR_OPT, "tuple_opt_branch_prev_rev")
+            expect(out).to_equal("rev 2.5 2 hi 20\n")
