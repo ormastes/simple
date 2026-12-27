@@ -1,0 +1,682 @@
+#![allow(primitive_api)]  # reason: presentation switching controller uses viewport dimensions, generation counters, and status flags
+# UI-03 Live App & Launcher Presentation Switching Controller
+#
+# Implements Section 5 of:
+#   doc/03_plan/ui/simple_ui_across_terminals_desktop_mobile_simpleos_2026-12-27.md
+#
+# Responsibilities:
+#   - Canonical command IDs:
+#       * "presentation.switch"      (TUI command palette)
+#       * "view.switch_presentation" (GUI View -> Switch presentation menu)
+#   - Non-disruptive target capability probing with explicit reasons:
+#       * "NoTerminal", "NoDisplay", "SoftwareFallback", "MissingShell", "UnknownTarget"
+#   - Transactional UISession.switch_presentation(...) execution:
+#       * Active IME preedit cancellation (never replayed as committed text)
+#       * Fresh presentation generation + stale callback rejection
+#       * Clean rollback on first-frame failure without disturbing old host or focus
+#       * Explicit terminal cursor, echo, alternate-screen, and mouse-mode restoration
+#       * Pending domain command deduplication (at-most-once completion)
+
+use nogc_sync_mut.ui.session.{
+    UISession,
+    PresentationTargetCapability,
+    PresentationSwitchResult
+}
+use app.ui.detect.{
+    has_display,
+    has_tauri_shell,
+    has_electron_shell
+}
+use common.ui.native_scalar_text.{ui_native_i64_text}
+use std.nogc_async_mut.io.env_ops.{env_get, host_os}
+
+# =========================================================================
+# Canonical Command IDs & Explicit Reason Codes
+# =========================================================================
+
+pub val CMD_TUI_PRESENTATION_SWITCH: text = "presentation.switch"
+pub val CMD_GUI_VIEW_SWITCH_PRESENTATION: text = "view.switch_presentation"
+
+pub val SWITCH_REASON_OK: text = "ok"
+pub val SWITCH_REASON_NO_TERMINAL: text = "NoTerminal"
+pub val SWITCH_REASON_NO_DISPLAY: text = "NoDisplay"
+pub val SWITCH_REASON_SOFTWARE_FALLBACK: text = "SoftwareFallback"
+pub val SWITCH_REASON_MISSING_SHELL: text = "MissingShell"
+pub val SWITCH_REASON_FIRST_PRESENT_FAILED: text = "FirstPresentFailed"
+pub val SWITCH_REASON_INVALID_COMMAND: text = "InvalidCommand"
+pub val SWITCH_REASON_UNKNOWN_TARGET: text = "UnknownTarget"
+
+pub val ANSI_ENTER_TUI_MODES: text = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h"
+pub val ANSI_RESTORE_TUI_MODES: text = "\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l"
+
+@allow(primitive_api)  # reason: canonical command ID predicate
+pub fn is_presentation_switch_command(command_id: text) -> bool:
+    val norm = command_id.trim()
+    norm == CMD_TUI_PRESENTATION_SWITCH or norm == CMD_GUI_VIEW_SWITCH_PRESENTATION
+
+@allow(primitive_api)  # reason: parses TUI ':presentation.switch <target>' or GUI menu command lines
+pub fn parse_presentation_switch_invocation(raw_line: text) -> (bool, text, text):
+    """Parse a TUI command-palette or GUI menu invocation into (matched, command_id, target_backend)."""
+    var trimmed = raw_line.trim()
+    if trimmed.starts_with(":"):
+        trimmed = trimmed.slice(1, trimmed.byte_len()).trim()
+    if trimmed == CMD_TUI_PRESENTATION_SWITCH:
+        return (true, CMD_TUI_PRESENTATION_SWITCH, "")
+    if trimmed.starts_with(CMD_TUI_PRESENTATION_SWITCH + " "):
+        val target = trimmed.slice(CMD_TUI_PRESENTATION_SWITCH.byte_len() + 1, trimmed.byte_len()).trim()
+        return (true, CMD_TUI_PRESENTATION_SWITCH, target)
+    if trimmed == CMD_GUI_VIEW_SWITCH_PRESENTATION:
+        return (true, CMD_GUI_VIEW_SWITCH_PRESENTATION, "")
+    if trimmed.starts_with(CMD_GUI_VIEW_SWITCH_PRESENTATION + " "):
+        val target = trimmed.slice(CMD_GUI_VIEW_SWITCH_PRESENTATION.byte_len() + 1, trimmed.byte_len()).trim()
+        return (true, CMD_GUI_VIEW_SWITCH_PRESENTATION, target)
+    (false, "", "")
+
+# =========================================================================
+# Host Environment Probe & Menu/Palette Listing
+# =========================================================================
+
+@allow(primitive_api)  # reason: host environment flags and default logical dimensions
+pub struct PresentationHostEnvironment:
+    has_terminal: bool
+    has_display: bool
+    has_gpu_accel: bool
+    has_tauri_shell: bool
+    has_electron_shell: bool
+    bundled_terminal_view: bool
+    is_mobile: bool
+    terminal_cols: i32
+    terminal_rows: i32
+    gui_width: i32
+    gui_height: i32
+
+fn _flag_is_true(raw: text) -> bool:
+    val v = raw.trim().to_lower()
+    v == "1" or v == "true" or v == "yes" or v == "on"
+
+@allow(primitive_api)  # reason: reads host environment via env/detect facades without side effects
+pub fn detect_presentation_host_environment() -> PresentationHostEnvironment:
+    """Detect terminal, display, GPU vs software fallback, and desktop shells
+    without disturbing any running presentation host."""
+    val os_name = host_os().trim().to_lower()
+    val is_mob = os_name == "android" or os_name == "ios"
+
+    val no_term = _flag_is_true(env_get("SIMPLE_NO_TERMINAL") ?? "")
+    val force_term = _flag_is_true(env_get("SIMPLE_HAS_TERMINAL") ?? "")
+    val term_var = (env_get("TERM") ?? "").trim()
+    val term_ok = if no_term:
+        false
+    elif force_term:
+        true
+    else:
+        term_var != "" and term_var != "dumb"
+
+    val no_disp = _flag_is_true(env_get("SIMPLE_NO_DISPLAY") ?? "")
+    val force_disp = _flag_is_true(env_get("SIMPLE_HAS_DISPLAY") ?? "")
+    val disp_ok = if no_disp:
+        false
+    elif force_disp:
+        true
+    else:
+        has_display()
+
+    val sw_fallback = _flag_is_true(env_get("SIMPLE_GUI_SOFTWARE_FALLBACK") ?? "")
+    val gpu_backend = (env_get("SIMPLE_GUI_GPU_BACKEND") ?? "").trim().to_lower()
+    val gpu_ok = not sw_fallback and gpu_backend != "software" and gpu_backend != "cpu"
+    val bundled_term = _flag_is_true(env_get("SIMPLE_BUNDLED_TERMINAL_VIEW") ?? "")
+
+    PresentationHostEnvironment(
+        has_terminal: term_ok,
+        has_display: disp_ok,
+        has_gpu_accel: gpu_ok,
+        has_tauri_shell: if disp_ok: has_tauri_shell() else: false,
+        has_electron_shell: if disp_ok: has_electron_shell() else: false,
+        bundled_terminal_view: bundled_term,
+        is_mobile: is_mob,
+        terminal_cols: 80,
+        terminal_rows: 24,
+        gui_width: 1280,
+        gui_height: 720
+    )
+
+fn _is_tui_target(name: text) -> bool:
+    name == "tui" or name == "terminal"
+
+@allow(primitive_api)  # reason: probes one target backend against PresentationHostEnvironment
+pub fn probe_presentation_target(
+    env: PresentationHostEnvironment,
+    target_backend: text
+) -> PresentationTargetCapability:
+    """Probe a target presentation backend before touching the active session or host."""
+    val norm = target_backend.trim().to_lower()
+    val cols = if env.terminal_cols > 0: env.terminal_cols else: 80
+    val rows = if env.terminal_rows > 0: env.terminal_rows else: 24
+    val gw = if env.gui_width > 0: env.gui_width else: 1280
+    val gh = if env.gui_height > 0: env.gui_height else: 720
+
+    if norm == "tui" or norm == "terminal":
+        val term_avail = env.has_terminal or (env.is_mobile and env.bundled_terminal_view)
+        return PresentationTargetCapability(
+            backend: "tui",
+            available: term_avail,
+            reason: if term_avail: SWITCH_REASON_OK else: SWITCH_REASON_NO_TERMINAL,
+            width: cols,
+            height: rows,
+            software_fallback: false
+        )
+
+    if norm == "headless" or norm == "none":
+        return PresentationTargetCapability(
+            backend: "headless",
+            available: true,
+            reason: SWITCH_REASON_OK,
+            width: cols,
+            height: rows,
+            software_fallback: false
+        )
+
+    if norm == "gui" or norm == "desktop" or norm == "auto":
+        if not env.has_display:
+            return PresentationTargetCapability(
+                backend: "browser",
+                available: false,
+                reason: SWITCH_REASON_NO_DISPLAY,
+                width: gw,
+                height: gh,
+                software_fallback: false
+            )
+        val picked = if env.has_tauri_shell:
+            "tauri"
+        elif env.has_electron_shell:
+            "electron"
+        else:
+            "browser"
+        val sw = not env.has_gpu_accel
+        return PresentationTargetCapability(
+            backend: picked,
+            available: true,
+            reason: if sw: SWITCH_REASON_SOFTWARE_FALLBACK else: SWITCH_REASON_OK,
+            width: gw,
+            height: gh,
+            software_fallback: sw
+        )
+
+    if norm == "browser":
+        if not env.has_display:
+            return PresentationTargetCapability(
+                backend: "browser",
+                available: false,
+                reason: SWITCH_REASON_NO_DISPLAY,
+                width: gw,
+                height: gh,
+                software_fallback: false
+            )
+        val sw = not env.has_gpu_accel
+        return PresentationTargetCapability(
+            backend: "browser",
+            available: true,
+            reason: if sw: SWITCH_REASON_SOFTWARE_FALLBACK else: SWITCH_REASON_OK,
+            width: gw,
+            height: gh,
+            software_fallback: sw
+        )
+
+    if norm == "tauri":
+        if not env.has_display:
+            return PresentationTargetCapability(
+                backend: "tauri",
+                available: false,
+                reason: SWITCH_REASON_NO_DISPLAY,
+                width: gw,
+                height: gh,
+                software_fallback: false
+            )
+        if not env.has_tauri_shell:
+            return PresentationTargetCapability(
+                backend: "tauri",
+                available: false,
+                reason: SWITCH_REASON_MISSING_SHELL,
+                width: gw,
+                height: gh,
+                software_fallback: false
+            )
+        val sw = not env.has_gpu_accel
+        return PresentationTargetCapability(
+            backend: "tauri",
+            available: true,
+            reason: if sw: SWITCH_REASON_SOFTWARE_FALLBACK else: SWITCH_REASON_OK,
+            width: gw,
+            height: gh,
+            software_fallback: sw
+        )
+
+    if norm == "electron":
+        if not env.has_display:
+            return PresentationTargetCapability(
+                backend: "electron",
+                available: false,
+                reason: SWITCH_REASON_NO_DISPLAY,
+                width: gw,
+                height: gh,
+                software_fallback: false
+            )
+        if not env.has_electron_shell:
+            return PresentationTargetCapability(
+                backend: "electron",
+                available: false,
+                reason: SWITCH_REASON_MISSING_SHELL,
+                width: gw,
+                height: gh,
+                software_fallback: false
+            )
+        val sw = not env.has_gpu_accel
+        return PresentationTargetCapability(
+            backend: "electron",
+            available: true,
+            reason: if sw: SWITCH_REASON_SOFTWARE_FALLBACK else: SWITCH_REASON_OK,
+            width: gw,
+            height: gh,
+            software_fallback: sw
+        )
+
+    if norm == "web":
+        if not env.has_display:
+            return PresentationTargetCapability(
+                backend: "web",
+                available: false,
+                reason: SWITCH_REASON_NO_DISPLAY,
+                width: gw,
+                height: gh,
+                software_fallback: false
+            )
+        return PresentationTargetCapability(
+            backend: "web",
+            available: true,
+            reason: if env.has_gpu_accel: SWITCH_REASON_OK else: SWITCH_REASON_SOFTWARE_FALLBACK,
+            width: gw,
+            height: gh,
+            software_fallback: not env.has_gpu_accel
+        )
+
+    if norm == "tui_web":
+        if not env.has_terminal:
+            return PresentationTargetCapability(
+                backend: "tui_web",
+                available: false,
+                reason: SWITCH_REASON_NO_TERMINAL,
+                width: cols,
+                height: rows,
+                software_fallback: false
+            )
+        if not env.has_display:
+            return PresentationTargetCapability(
+                backend: "tui_web",
+                available: false,
+                reason: SWITCH_REASON_NO_DISPLAY,
+                width: cols,
+                height: rows,
+                software_fallback: false
+            )
+        return PresentationTargetCapability(
+            backend: "tui_web",
+            available: true,
+            reason: if env.has_gpu_accel: SWITCH_REASON_OK else: SWITCH_REASON_SOFTWARE_FALLBACK,
+            width: cols,
+            height: rows,
+            software_fallback: not env.has_gpu_accel
+        )
+
+    PresentationTargetCapability(
+        backend: norm,
+        available: false,
+        reason: SWITCH_REASON_UNKNOWN_TARGET,
+        width: 0,
+        height: 0,
+        software_fallback: false
+    )
+
+@allow(primitive_api)  # reason: enumerates canonical presentation targets for menu/palette display
+pub fn list_presentation_targets(env: PresentationHostEnvironment) -> [PresentationTargetCapability]:
+    val names = ["tui", "browser", "tauri", "electron", "web", "tui_web", "headless"]
+    var out: [PresentationTargetCapability] = []
+    for name in names:
+        out.push(probe_presentation_target(env, name))
+    out
+
+@allow(primitive_api)  # reason: menu/palette entry record with command ID, availability, and reason
+pub struct PresentationMenuItem:
+    command_id: text
+    menu_label: text
+    target_backend: text
+    available: bool
+    is_active: bool
+    reason: text
+    software_fallback: bool
+
+@allow(primitive_api)  # reason: builds TUI command-palette or GUI View-menu presentation items
+pub fn build_presentation_menu_items(
+    command_id: text,
+    env: PresentationHostEnvironment,
+    active_backend: text
+) -> [PresentationMenuItem]:
+    val canonical_cmd = if command_id.trim() == CMD_GUI_VIEW_SWITCH_PRESENTATION:
+        CMD_GUI_VIEW_SWITCH_PRESENTATION
+    else:
+        CMD_TUI_PRESENTATION_SWITCH
+    val prefix = if canonical_cmd == CMD_GUI_VIEW_SWITCH_PRESENTATION:
+        "View -> Switch presentation -> "
+    else:
+        "presentation.switch "
+    val caps = list_presentation_targets(env)
+    var items: [PresentationMenuItem] = []
+    for cap in caps:
+        val suffix = if cap.available and cap.software_fallback:
+            " (SoftwareFallback)"
+        elif not cap.available:
+            " (unavailable: " + cap.reason + ")"
+        else:
+            ""
+        items.push(PresentationMenuItem(
+            command_id: canonical_cmd,
+            menu_label: prefix + cap.backend + suffix,
+            target_backend: cap.backend,
+            available: cap.available,
+            is_active: cap.backend == active_backend,
+            reason: cap.reason,
+            software_fallback: cap.software_fallback
+        ))
+    items
+
+@allow(primitive_api)  # reason: SDN formatter for CLI presentation target inspection
+pub fn format_presentation_targets_sdn(
+    env: PresentationHostEnvironment,
+    active_backend: text
+) -> text:
+    var lines: [text] = [
+        "presentation_switch:",
+        "    tui_command_id: " + CMD_TUI_PRESENTATION_SWITCH,
+        "    gui_command_id: " + CMD_GUI_VIEW_SWITCH_PRESENTATION,
+        "    active_backend: " + (if active_backend != "": active_backend else: "none"),
+        "    targets |backend, available, reason, width, height, software_fallback|"
+    ]
+    val caps = list_presentation_targets(env)
+    for cap in caps:
+        val av = if cap.available: "true" else: "false"
+        val sw = if cap.software_fallback: "true" else: "false"
+        val w_txt = ui_native_i64_text(cap.width.to_i64())
+        val h_txt = ui_native_i64_text(cap.height.to_i64())
+        lines.push("        " + cap.backend + ", " + av + ", " + cap.reason + ", " + w_txt + ", " + h_txt + ", " + sw)
+    lines.join("\n")
+
+# =========================================================================
+# Terminal Mode Restoration & Transactional Switch Controller
+# =========================================================================
+
+@allow(primitive_api)  # reason: terminal cursor/echo/screen/mouse mode state tracking
+pub struct TerminalModeSnapshot:
+    cursor_hidden: bool
+    echo_disabled: bool
+    alt_screen_active: bool
+    mouse_tracking_active: bool
+    restored_count: i64
+    last_ansi_sequence: text
+
+impl TerminalModeSnapshot:
+    @allow(primitive_api)  # reason: default clean terminal state constructor
+    pub static fn clean() -> TerminalModeSnapshot:
+        TerminalModeSnapshot(
+            cursor_hidden: false,
+            echo_disabled: false,
+            alt_screen_active: false,
+            mouse_tracking_active: false,
+            restored_count: 0,
+            last_ansi_sequence: ""
+        )
+
+    @allow(primitive_api)  # reason: active TUI terminal mode snapshot constructor
+    pub static fn active_tui() -> TerminalModeSnapshot:
+        TerminalModeSnapshot(
+            cursor_hidden: true,
+            echo_disabled: true,
+            alt_screen_active: true,
+            mouse_tracking_active: true,
+            restored_count: 0,
+            last_ansi_sequence: ANSI_ENTER_TUI_MODES
+        )
+
+    @allow(primitive_api)  # reason: boolean check whether any raw terminal mode is currently modified
+    pub fn any_mode_active() -> bool:
+        self.cursor_hidden or self.echo_disabled or self.alt_screen_active or self.mouse_tracking_active
+
+    @allow(primitive_api)  # reason: activates TUI cursor/echo/alt-screen/mouse modes
+    pub fn enter_tui() -> TerminalModeSnapshot:
+        TerminalModeSnapshot(
+            cursor_hidden: true,
+            echo_disabled: true,
+            alt_screen_active: true,
+            mouse_tracking_active: true,
+            restored_count: self.restored_count,
+            last_ansi_sequence: ANSI_ENTER_TUI_MODES
+        )
+
+    @allow(primitive_api)  # reason: restores cursor, echo, alternate screen, and mouse modes idempotently
+    pub fn restore() -> TerminalModeSnapshot:
+        if not self.any_mode_active():
+            return self
+        TerminalModeSnapshot(
+            cursor_hidden: false,
+            echo_disabled: false,
+            alt_screen_active: false,
+            mouse_tracking_active: false,
+            restored_count: self.restored_count + 1,
+            last_ansi_sequence: ANSI_RESTORE_TUI_MODES
+        )
+
+@allow(primitive_api)  # reason: full transactional switch outcome with generation, focus/scroll/caret, and terminal state
+pub struct PresentationSwitchOutcome:
+    committed: bool
+    command_id: text
+    previous_backend: text
+    active_backend: text
+    generation: i64
+    reason: text
+    software_fallback: bool
+    preserved_focus_id: text
+    preserved_scroll_anchor_id: text
+    preserved_scroll_offset: i32
+    preserved_caret_offset: i32
+    ime_cancelled: bool
+    terminal_restored: bool
+    rollback_performed: bool
+    terminal_modes: TerminalModeSnapshot
+
+@allow(primitive_api)  # reason: stateful controller tracking surface anchors, terminal modes, and at-most-once command completion
+pub class PresentationSwitchController:
+    terminal_modes: TerminalModeSnapshot
+    scroll_anchor_id: text
+    scroll_offset: i32
+    caret_grapheme_offset: i32
+    selection_grapheme_end: i32
+    pending_command_ids: [text]
+    completed_command_ids: [text]
+    switch_attempts: i64
+    committed_switches: i64
+
+    @allow(primitive_api)  # reason: constructs controller aligned with session's initial active backend
+    pub static fn for_backend(initial_backend: text) -> PresentationSwitchController:
+        val modes = if _is_tui_target(initial_backend.trim().to_lower()):
+            TerminalModeSnapshot.active_tui()
+        else:
+            TerminalModeSnapshot.clean()
+        PresentationSwitchController(
+            terminal_modes: modes,
+            scroll_anchor_id: "",
+            scroll_offset: 0,
+            caret_grapheme_offset: 0,
+            selection_grapheme_end: 0,
+            pending_command_ids: [],
+            completed_command_ids: [],
+            switch_attempts: 0,
+            committed_switches: 0
+        )
+
+    @allow(primitive_api)  # reason: records surface scroll anchor and grapheme caret offsets preserved across switches
+    pub me set_surface_anchors(
+        scroll_anchor_id: text,
+        scroll_offset: i32,
+        caret_grapheme_offset: i32,
+        selection_grapheme_end: i32
+    ):
+        self.scroll_anchor_id = scroll_anchor_id
+        self.scroll_offset = scroll_offset
+        self.caret_grapheme_offset = caret_grapheme_offset
+        self.selection_grapheme_end = selection_grapheme_end
+
+    @allow(primitive_api)  # reason: stages a pending domain command ID without duplicate execution
+    pub me stage_command(cmd_id: text) -> bool:
+        if cmd_id == "":
+            return false
+        for done in self.completed_command_ids:
+            if done == cmd_id:
+                return false
+        for pending in self.pending_command_ids:
+            if pending == cmd_id:
+                return false
+        self.pending_command_ids.push(cmd_id)
+        true
+
+    @allow(primitive_api)  # reason: drains staged domain commands guaranteeing at-most-once completion
+    pub me drain_pending_commands_once() -> [text]:
+        var drained: [text] = []
+        for cmd in self.pending_command_ids:
+            var already_done = false
+            for done in self.completed_command_ids:
+                if done == cmd:
+                    already_done = true
+            if not already_done:
+                self.completed_command_ids.push(cmd)
+                drained.push(cmd)
+        self.pending_command_ids = []
+        drained
+
+    @allow(primitive_api)  # reason: rejects stale callbacks from retired presentation generations
+    pub fn accept_host_callback(session: UISession, callback_generation: i64) -> bool:
+        session.accept_generation_callback(callback_generation)
+
+    @allow(primitive_api)  # reason: restores terminal modes and flushes coalesced session state on detach/exception/exit
+    pub me restore_on_detach_or_exit(mut session: UISession) -> TerminalModeSnapshot:
+        val _ = session.flush_access_persistence()
+        self.terminal_modes = self.terminal_modes.restore()
+        session.terminal_modes_active = false
+        self.terminal_modes
+
+    @allow(primitive_api)  # reason: transactional live presentation switch entry point for TUI palette and GUI View menu
+    pub me execute_switch(
+        mut session: UISession,
+        command_id: text,
+        target_backend: text,
+        env: PresentationHostEnvironment,
+        first_frame_ok: bool
+    ) -> PresentationSwitchOutcome:
+        """Execute a live presentation switch transactionally:
+        1. Validate canonical command ID ('presentation.switch' or 'view.switch_presentation').
+        2. Probe target capability BEFORE disturbing current host, IME, or terminal modes.
+        3. Delegate to UISession.switch_presentation(cap, first_frame_ok) for atomic IME cancel,
+           viewport/profile update, fresh generation, or rollback on first-frame failure.
+        4. Update terminal cursor/echo/alt-screen/mouse modes ONLY after commit."""
+        self.switch_attempts = self.switch_attempts + 1
+        val prev_backend = session.active_backend()
+        val prev_focus = session.focused_widget()
+        val prev_gen = session.presentation_generation
+
+        if not is_presentation_switch_command(command_id):
+            return PresentationSwitchOutcome(
+                committed: false,
+                command_id: command_id,
+                previous_backend: prev_backend,
+                active_backend: prev_backend,
+                generation: prev_gen,
+                reason: SWITCH_REASON_INVALID_COMMAND,
+                software_fallback: false,
+                preserved_focus_id: prev_focus,
+                preserved_scroll_anchor_id: self.scroll_anchor_id,
+                preserved_scroll_offset: self.scroll_offset,
+                preserved_caret_offset: self.caret_grapheme_offset,
+                ime_cancelled: false,
+                terminal_restored: false,
+                rollback_performed: false,
+                terminal_modes: self.terminal_modes
+            )
+
+        val cap = probe_presentation_target(env, target_backend)
+        if not cap.available:
+            return PresentationSwitchOutcome(
+                committed: false,
+                command_id: command_id,
+                previous_backend: prev_backend,
+                active_backend: prev_backend,
+                generation: prev_gen,
+                reason: cap.reason,
+                software_fallback: false,
+                preserved_focus_id: prev_focus,
+                preserved_scroll_anchor_id: self.scroll_anchor_id,
+                preserved_scroll_offset: self.scroll_offset,
+                preserved_caret_offset: self.caret_grapheme_offset,
+                ime_cancelled: false,
+                terminal_restored: false,
+                rollback_performed: false,
+                terminal_modes: self.terminal_modes
+            )
+
+        val res: PresentationSwitchResult = session.switch_presentation(cap, first_frame_ok)
+        if not res.committed:
+            # First-frame failure rolled back inside UISession; keep old host's terminal modes intact!
+            return PresentationSwitchOutcome(
+                committed: false,
+                command_id: command_id,
+                previous_backend: res.previous_backend,
+                active_backend: res.active_backend,
+                generation: res.generation,
+                reason: res.reason,
+                software_fallback: cap.software_fallback,
+                preserved_focus_id: res.preserved_focus_id,
+                preserved_scroll_anchor_id: self.scroll_anchor_id,
+                preserved_scroll_offset: self.scroll_offset,
+                preserved_caret_offset: self.caret_grapheme_offset,
+                ime_cancelled: res.ime_cancelled,
+                terminal_restored: false,
+                rollback_performed: res.rollback_performed,
+                terminal_modes: self.terminal_modes
+            )
+
+        var term_restored = false
+        if _is_tui_target(res.previous_backend) and not _is_tui_target(res.active_backend):
+            val before_count = self.terminal_modes.restored_count
+            self.terminal_modes = self.terminal_modes.restore()
+            term_restored = self.terminal_modes.restored_count > before_count or res.terminal_restored
+        elif _is_tui_target(res.active_backend):
+            self.terminal_modes = self.terminal_modes.enter_tui()
+
+        self.committed_switches = self.committed_switches + 1
+        val final_reason = if cap.software_fallback:
+            SWITCH_REASON_SOFTWARE_FALLBACK
+        else:
+            SWITCH_REASON_OK
+
+        PresentationSwitchOutcome(
+            committed: true,
+            command_id: command_id,
+            previous_backend: res.previous_backend,
+            active_backend: res.active_backend,
+            generation: res.generation,
+            reason: final_reason,
+            software_fallback: cap.software_fallback,
+            preserved_focus_id: res.preserved_focus_id,
+            preserved_scroll_anchor_id: self.scroll_anchor_id,
+            preserved_scroll_offset: self.scroll_offset,
+            preserved_caret_offset: self.caret_grapheme_offset,
+            ime_cancelled: res.ime_cancelled,
+            terminal_restored: term_restored,
+            rollback_performed: false,
+            terminal_modes: self.terminal_modes
+        )

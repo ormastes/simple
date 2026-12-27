@@ -16,6 +16,14 @@ use app.ui.none.app.{run_headless, run_headless_with_access_store}
 use app.ui.tui_web.app.{run_tui_web, run_tui_web_with_access_store}
 use app.ui.cli.{run_cli_observer, run_cli_observer_with_access_store}
 use app.ui.detect.{detect_gui_backend}
+use app.ui.presentation_switch.{
+    CMD_TUI_PRESENTATION_SWITCH,
+    CMD_GUI_VIEW_SWITCH_PRESENTATION,
+    detect_presentation_host_environment,
+    probe_presentation_target,
+    format_presentation_targets_sdn
+}
+use app.ui.backend_loader.{HandoffPlanRequest, plan_backend_handoff, run_ui_backend_handoff}
 use app.ui.render.types.{RenderConfig, RenderResult}
 use app.ui.render.parser.{parse_render_args}
 use app.ui.render.config.{resolve_config}
@@ -147,6 +155,45 @@ fn main() -> i64:
             val file_path = cli_args[1]
             return run_headless_with_access_store(file_path: file_path, access_db_path: access_db_path)
 
+        "presentations" | "presentation.switch" | "view.switch_presentation" | "switch" =>
+            val env = detect_presentation_host_environment()
+            if cli_args.len() < 3:
+                val current = if cli_args.len() == 2: cli_args[1] else: "none"
+                print format_presentation_targets_sdn(env, current)
+                return 0
+            val file_path = cli_args[1]
+            val target_mode = cli_args[2]
+            val port = parse_port(cli_args)
+            val cap = probe_presentation_target(env, target_mode)
+            if not cap.available:
+                print "Error: presentation target '{target_mode}' unavailable ({cap.reason})"
+                return 1
+            val handoff_secret = "local-cli-switch-key"
+            val desc = plan_backend_handoff(HandoffPlanRequest(
+                source_backend: "cli",
+                target_backend: cap.backend,
+                session_id: "cli-switch",
+                generation: 1,
+                command_owner_id: "cli-owner",
+                file_path: file_path,
+                port: port,
+                access_db_path: access_db_path,
+                restore_focus_id: "",
+                restore_scroll_anchor: "",
+                live_in_process_available: cap.backend == "tui",
+                live_ipc_available: false,
+                secret: handoff_secret
+            ))
+            if desc.mode == "in_process_live" and desc.target_backend == "tui":
+                return run_tui(file_path)
+            val handoff_res = run_ui_backend_handoff(desc, handoff_secret)
+            match handoff_res:
+                Ok(code):
+                    return code
+                Err(err):
+                    print "Error: presentation handoff failed ({err})"
+                    return 1
+
         "-h" | "--help" =>
             val progress = render_progress(log_opts.progress, 0, 1, "usage")
             if progress != "":
@@ -207,6 +254,8 @@ fn print_usage():
     print "  simple ui tui_web <file.ui.sdn> [--port N]   TUI + web hybrid mode"
     print "  simple ui headless <file.ui.sdn>             Headless mode (testing/CI)"
     print "  simple ui none <file.ui.sdn>                 Alias for headless"
+    print "  simple ui presentations [active_backend]     Probe available presentation targets & reasons"
+    print "  simple ui switch <file.ui.sdn> <target>      Switch/launch target presentation ({CMD_TUI_PRESENTATION_SWITCH} / {CMD_GUI_VIEW_SWITCH_PRESENTATION})"
     print "  simple ui render [file] [options]             Export render (text/html)"
     print ""
     print "Render options:"
