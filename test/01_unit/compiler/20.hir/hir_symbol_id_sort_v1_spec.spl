@@ -1,0 +1,80 @@
+# Regression spec for SymbolId dict-key sorting in HIR lowering and portable-body
+# analysis: PR #21476 refuses array.sort() over plain structs without `<`, so
+# SymbolId key arrays must be ordered by scalar `SymbolId.id` instead.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.hir.hir_types.{SymbolId}
+
+fn _sort_symbol_id_keys_reference(keys: [SymbolId]) -> [SymbolId]:
+    var indices: [i64] = []
+    var ids: [i64] = []
+    var k = 0
+    while k < keys.len():
+        val sym: SymbolId = keys[k]
+        indices = indices.push(k)
+        ids = ids.push(sym.id)
+        k = k + 1
+    var i = 1
+    while i < indices.len():
+        val cur_idx: i64 = indices[i]
+        var j = i - 1
+        while j >= 0:
+            val prev_idx: i64 = indices[j]
+            if ids[prev_idx] <= ids[cur_idx]:
+                break
+            indices[j + 1] = prev_idx
+            j = j - 1
+        indices[j + 1] = cur_idx
+        i = i + 1
+    var out: [SymbolId] = []
+    var m = 0
+    while m < indices.len():
+        out = out.push(keys[indices[m]])
+        m = m + 1
+    out
+
+describe "HIR SymbolId dict-key sorting without [SymbolId].sort()":
+    it "removes all 9 [SymbolId].sort() calls from HIR lowering and portable_body_semantics":
+        val lh = file_read("src/compiler/20.hir/hir_lowering/_Items/lowering_helpers.spl")
+        expect(lh.contains("constant_keys.sort()")).to_equal(false)
+        expect(lh.contains("enum_keys.sort()")).to_equal(false)
+        expect(lh.contains("struct_keys.sort()")).to_equal(false)
+        expect(lh.contains("class_keys.sort()")).to_equal(false)
+        expect(lh).to_contain("constant_keys = _lh_sort_symbol_id_keys_v1(constant_keys)")
+        expect(lh).to_contain("enum_keys = _lh_sort_symbol_id_keys_v1(enum_keys)")
+        expect(lh).to_contain("struct_keys = _lh_sort_symbol_id_keys_v1(struct_keys)")
+        expect(lh).to_contain("class_keys = _lh_sort_symbol_id_keys_v1(class_keys)")
+
+        val mb = file_read("src/compiler/20.hir/hir_lowering/_Items/module_build.spl")
+        expect(mb.contains("flat_constant_keys.sort()")).to_equal(false)
+        expect(mb.contains("flat_enum_keys.sort()")).to_equal(false)
+        expect(mb.contains("flat_struct_keys.sort()")).to_equal(false)
+        expect(mb.contains("flat_class_keys.sort()")).to_equal(false)
+        expect(mb).to_contain("flat_constant_keys = _mb_sort_symbol_id_keys_v1(flat_constant_keys)")
+        expect(mb).to_contain("flat_enum_keys = _mb_sort_symbol_id_keys_v1(flat_enum_keys)")
+        expect(mb).to_contain("flat_struct_keys = _mb_sort_symbol_id_keys_v1(flat_struct_keys)")
+        expect(mb).to_contain("flat_class_keys = _mb_sort_symbol_id_keys_v1(flat_class_keys)")
+
+        val pbs = file_read("src/compiler/20.hir/portable_body_semantics.spl")
+        expect(pbs.contains("function_keys.sort()")).to_equal(false)
+        expect(pbs).to_contain("function_keys = _pbs_sort_symbol_id_keys_v1(function_keys)")
+
+    it "orders out-of-order and duplicate SymbolId keys deterministically by scalar id":
+        val sorted = _sort_symbol_id_keys_reference([
+            SymbolId.new(42),
+            SymbolId.new(7),
+            SymbolId.new(19),
+            SymbolId.new(7),
+            SymbolId.new(0),
+            SymbolId.new(-1)
+        ])
+        expect(sorted.len()).to_equal(6)
+        expect(sorted[0].id).to_equal(-1)
+        expect(sorted[1].id).to_equal(0)
+        expect(sorted[2].id).to_equal(7)
+        expect(sorted[3].id).to_equal(7)
+        expect(sorted[4].id).to_equal(19)
+        expect(sorted[5].id).to_equal(42)
+
+        val empty = _sort_symbol_id_keys_reference([])
+        expect(empty.len()).to_equal(0)
