@@ -1,6 +1,6 @@
 # Native: `if val` on a binder that is itself an option takes the handle as the payload
 
-Status: open. Severity P2. Found 2026-12-24 by lane if-val-bool.
+Status: fixed (2026-12-27). Severity P2. Found 2026-12-24 by lane if-val-bool.
 
 ## Program
 
@@ -100,3 +100,8 @@ lines above are read from that release and are still there.
   100, 100, 111. `seed_presence_test_of_false_or_zero_in_bool_slot_2026-12-24`
   and `stage2_dotq_presence_value_is_nil_sentinel_2026-11-03` each state one
   side; no row states the three together.
+
+## Resolution (2026-12-27, C12b-MIR + Wave 2E-1)
+
+- Fixed by `c899b54a43` (`mir_lowering_stmts.spl` detaching the outer `presence_word_locals` bit on nested Option `if val` binders + `switch_operators_calls.spl` skipping re-wrap of `option_value_locals`) together with Wave 2E-1's `optional_inner_eq_type_v1` deferral in `expr_dispatch.spl`.
+- Verified natively: `test/01_unit/compiler/mir/nested_option_if_val_native_repro_spec.spl` and `test/01_unit/compiler/mir/nested_option_if_val_native_prevention_spec.spl`.

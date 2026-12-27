@@ -1,0 +1,38 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""Native reproducer for `native_cli_eprint_writes_stdout_without_newline_2026-12-24`.
+
+Previously `switch_operators_calls.spl` unconditionally intercepted every direct
+call to `_cli_eprint` and lowered it to `rt_print` (stdout, no trailing newline),
+bypassing `app.io.cli_ops._cli_eprint`'s `stderr_write` + trailing newline body.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+val CLI_EPRINT_REPRO_SRC =
+    "extern fn rt_stderr_write(s: text)\n" +
+    "fn _cli_eprint(msg: text):\n" +
+    "    rt_stderr_write(msg)\n" +
+    "    if not msg.ends_with(\"\\n\"):\n" +
+    "        rt_stderr_write(\"\\n\")\n" +
+    "fn main():\n" +
+    "    _cli_eprint(\"usage: simple_smf_run <file.smf>\")\n"
+
+describe "_cli_eprint native reproducer":
+    if host_os() != "linux":
+        skip("writes _cli_eprint text to stderr with trailing newline and nothing to stdout", "the link line uses Linux linker flags")
+    else:
+        it "writes _cli_eprint text to stderr with trailing newline and nothing to stdout":
+            val build_err = native_program_build(CLI_EPRINT_REPRO_SRC, "cli_eprint_stderr_repro")
+            expect(build_err).to_equal("")
+            val (out, err, rc) = process_run_timeout(
+                cwd_process() + "/build/test/native_program_run/cli_eprint_stderr_repro/main.exe",
+                ["0"],
+                60000
+            )
+            expect(rc).to_equal(0)
+            expect(out).to_equal("")
+            expect(err).to_equal("usage: simple_smf_run <file.smf>\n")

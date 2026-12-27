@@ -1,0 +1,102 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""Native prevention specs for nested Option `if val` presence-bit clearing.
+
+Ensures:
+- 3-level nested Option<Option<Option<i64>>> preserves each level's presence.
+- Single-level Option<i64> holding Some(3) (the raw RT_NIL sentinel value) and
+  Some(0) are unaffected by clearing outer presence bits on Option-typed binders.
+- Option<R?> and Option<[i64]?> enter the outer `if val` on Some(None) and
+  observe inner absence inside the branch.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_SRC = """
+struct Item:
+    id: i64
+
+fn one_level(k: i64) -> i64?:
+    if k < 0: None else: Some(k)
+
+fn three_level(k: i64) -> Option<Option<i64?>>:
+    if k == 0: None
+    elif k == 1: Some(None)
+    elif k == 2: Some(Some(None))
+    else: Some(Some(Some(k)))
+
+fn rec_opt(k: i64) -> Option<Item?>:
+    if k == 0: None
+    elif k == 1: Some(None)
+    else: Some(Some(Item(id: k)))
+
+fn list_opt(k: i64) -> Option<[i64]?>:
+    if k == 0: None
+    elif k == 1: Some(None)
+    else: Some(Some([k]))
+
+fn main():
+    var s1 = ""
+    if val x = one_level(3):
+        s1 = s1 + "3={x},"
+    if val x = one_level(0):
+        s1 = s1 + "0={x},"
+    if val x = one_level(-1):
+        s1 = s1 + "bad,"
+    else:
+        s1 = s1 + "none"
+    print "one={s1}"
+
+    var t_res = ""
+    for k in [0, 1, 2, 3]:
+        if val a = three_level(k):
+            if val b = a:
+                if val c = b:
+                    t_res = t_res + "v{c},"
+                else:
+                    t_res = t_res + "n3,"
+            else:
+                t_res = t_res + "n2,"
+        else:
+            t_res = t_res + "n1,"
+    print "three={t_res}"
+
+    var r_res = ""
+    for k in [0, 1, 7]:
+        if val a = rec_opt(k):
+            if val it_ = a:
+                r_res = r_res + "r{it_.id},"
+            else:
+                r_res = r_res + "r_in_none,"
+        else:
+            r_res = r_res + "r_out_none,"
+    print "rec={r_res}"
+
+    var l_res = ""
+    for k in [0, 1, 9]:
+        if val a = list_opt(k):
+            if val xs = a:
+                l_res = l_res + "l{xs[0]},"
+            else:
+                l_res = l_res + "l_in_none,"
+        else:
+            l_res = l_res + "l_out_none,"
+    print "lst={l_res}"
+"""
+
+describe "nested Option if-val native prevention":
+    if host_os() != "linux":
+        skip("prevents regressions across 1-level, 3-level, record, and list nested Options", "the link line uses Linux linker flags")
+    else:
+        it "preserves Some(3)/Some(0) on 1-level and handles 3-level, record, and list nested Options":
+            val expected = (
+                "one=3=3,0=0,none\n" +
+                "three=n1,n2,n3,v3,\n" +
+                "rec=r_out_none,r_in_none,r7,\n" +
+                "lst=l_out_none,l_in_none,l9,\n"
+            )
+            expect(native_program_output(PREVENTION_SRC, "nested_opt_if_val_prevention")).to_equal(expected)

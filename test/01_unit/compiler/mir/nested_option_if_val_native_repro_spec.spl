@@ -1,0 +1,183 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""Native reproducers for nested Option `if val` / `elif val` / `while val`
+and `Opt<T>.oo(k) -> Option<T?>` presence-bit handling.
+
+Covers:
+- `native_none_payload_of_if_val_reads_not_nil_2026-12-25`
+- `native_dict_class_method_option_of_optional_t_undecoded_2026-12-26`
+- `native_if_val_on_option_binder_reuses_outer_presence_2026-12-24`
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val SOME_NONE_IF_VAL_SRC = """
+struct Box<T>:
+    v: T
+
+struct Holder:
+    opt: Option<i64?>
+
+fn f_none() -> Option<i64?>: Some(None)
+fn f_some() -> Option<i64?>: Some(Some(5))
+fn f_outer_none() -> Option<i64?>: None
+
+fn check_elif(k: i64) -> text:
+    if k == 0:
+        return "z"
+    elif val w = f_none():
+        return "{w != nil},{w == nil},{w.is_none()},{w.is_some()}"
+    "miss"
+
+fn main():
+    if val w = f_none():
+        print "fn_sn={w != nil},{w == nil},{w.is_none()},{w.is_some()}"
+    if val w = f_some():
+        print "fn_ss={w != nil},{w == nil},{w.is_none()},{w.is_some()}"
+    if val w = f_outer_none():
+        print "fn_n=BAD"
+    else:
+        print "fn_n=skip"
+    val b: Box<Option<i64?>> = Box(v: Some(None))
+    if val w = b.v:
+        print "gen={w != nil},{w == nil},{w.is_none()}"
+    val h = Holder(opt: Some(None))
+    if val w = h.opt:
+        print "fld={w != nil},{w == nil},{w.is_none()}"
+    val xs: [Option<i64?>] = [Some(None), Some(Some(9))]
+    if val w = xs[0]:
+        print "lst0={w != nil},{w == nil},{w.is_none()}"
+    if val w = xs[1]:
+        print "lst1={w != nil},{w == nil},{w.is_none()}"
+    print "elif={check_elif(1)}"
+    var steps: [Option<i64?>] = [Some(None), Some(Some(4)), None]
+    var idx = 0
+    var wout = ""
+    while val w = steps[idx]:
+        idx = idx + 1
+        wout = wout + "{w != nil},"
+    print "while={wout}"
+"""
+
+val DICT_CLASS_OO_SRC = """
+struct R:
+    v: i64
+
+class Opt<T>:
+    hash: Dict<i64, T>
+    fn oo(k: i64) -> Option<T?>:
+        Some(self.hash.get(k))
+
+fn main():
+    val oi = Opt<i64>(hash: {2: 40})
+    if val a = oi.oo(2):
+        if val i = a:
+            print "i_hit={i}"
+        else:
+            print "i_hit=none"
+    if val a = oi.oo(9):
+        if val i = a:
+            print "i_miss={i}"
+        else:
+            print "i_miss=none"
+    val of = Opt<f64>(hash: {2: 1.5})
+    if val a = of.oo(2):
+        if val v = a:
+            print "f_hit={v}"
+        else:
+            print "f_hit=none"
+    if val a = of.oo(9):
+        if val v = a:
+            print "f_miss={v}"
+        else:
+            print "f_miss=none"
+    val or_ = Opt<R>(hash: {2: R(v: 7)})
+    if val a = or_.oo(2):
+        if val r = a:
+            print "r_hit={r.v}"
+        else:
+            print "r_hit=none"
+    if val a = or_.oo(9):
+        if val r = a:
+            print "r_miss={r.v}"
+        else:
+            print "r_miss=none"
+"""
+
+val DOUBLE_IF_VAL_SRC = """
+fn wrap_b(b: bool?) -> Option<bool?>: Some(b)
+
+fn show_b(nn: Option<bool?>) -> text:
+    if val inner = nn:
+        if val v = inner:
+            return "{v}"
+        else:
+            return "inner-none"
+    "outer-none"
+
+fn show_i(nn: Option<i64?>) -> text:
+    if val inner = nn:
+        if val v = inner:
+            return "{v}"
+        else:
+            return "inner-none"
+    "outer-none"
+
+fn coal_i(o: Option<i64?>) -> i64:
+    if val x = o:
+        return x ?? -1
+    -2
+
+fn match_i(o: Option<i64?>) -> i64:
+    match o:
+        case Some(x): x ?? -1
+        case None: -2
+
+fn main():
+    print "b={show_b(wrap_b(Some(true)))},{show_b(wrap_b(Some(false)))},{show_b(wrap_b(None))},{show_b(None)}"
+    print "i={show_i(Some(Some(7)))},{show_i(Some(None))},{show_i(None)}"
+    print "c={coal_i(Some(Some(3)))},{coal_i(Some(None))},{coal_i(None)}"
+    print "m={match_i(Some(Some(3)))},{match_i(Some(None))},{match_i(None)}"
+"""
+
+describe "nested Option if-val native reproducers":
+    if host_os() != "linux":
+        skip("verifies nested Option if-val semantics natively", "the link line uses Linux linker flags")
+    else:
+        it "reads inner None payload as absent after if val / elif val / while val":
+            val expected = (
+                "fn_sn=false,true,true,false\n" +
+                "fn_ss=true,false,false,true\n" +
+                "fn_n=skip\n" +
+                "gen=false,true,true\n" +
+                "fld=false,true,true\n" +
+                "lst0=false,true,true\n" +
+                "lst1=true,false,false\n" +
+                "elif=false,true,true,false\n" +
+                "while=false,true,\n"
+            )
+            expect(native_program_output(SOME_NONE_IF_VAL_SRC, "nested_opt_some_none_repro")).to_equal(expected)
+
+        it "decodes Opt<T>.oo(k) -> Option<T?> for i64, f64, and record on hit and miss":
+            val expected = (
+                "i_hit=40\n" +
+                "i_miss=none\n" +
+                "f_hit=1.5\n" +
+                "f_miss=none\n" +
+                "r_hit=7\n" +
+                "r_miss=none\n"
+            )
+            expect(native_program_output(DICT_CLASS_OO_SRC, "nested_opt_dict_oo_repro")).to_equal(expected)
+
+        it "unwraps inner Option in nested if val, coalesce, and match for bool? and i64?":
+            val expected = (
+                "b=true,false,inner-none,outer-none\n" +
+                "i=7,inner-none,outer-none\n" +
+                "c=3,-1,-2\n" +
+                "m=3,-1,-2\n"
+            )
+            expect(native_program_output(DOUBLE_IF_VAL_SRC, "nested_opt_double_if_val_repro")).to_equal(expected)
