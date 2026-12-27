@@ -1,0 +1,65 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""Regression spec for explicit `.?` on `Option<Option<T>>` values.
+
+Partial fix for `native_dict_class_method_option_of_optional_t_undecoded_2026-12-26`
+and `native_none_payload_of_if_val_reads_not_nil_2026-12-25`:
+when `opt` has type `Option<Option<T>>`, explicit `val w = opt.?` yields the
+inner `Option<T>` handle itself and must not carry the outer `Some`'s presence
+bit in `presence_word_locals`.
+
+Note: implicit `if val w = opt:` / `elif val w = opt:` / `while val w = opt:`
+still keep the outer bit until `mir_lowering_stmts.spl` splits the guard from
+the body and `switch_operators_calls.spl:972` skips re-wrapping
+`option_value_locals`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val EXPLICIT_EXISTS_NESTED_SRC = """
+class Opt<T>:
+    hash: Dict<i64, T>
+    fn oo(k: i64) -> Option<T?>:
+        Some(self.hash.get(k))
+
+fn f(k: i64) -> Option<i64?>:
+    if k == 0: None
+    elif k == 1: Some(None)
+    else: Some(Some(k))
+
+fn show_opt(w: Option<i64>) -> text:
+    var inner = "none"
+    if val i = w:
+        inner = "{i}"
+    "{w != nil},{w == nil},{w.is_none()},{w.is_some()},{inner}"
+
+fn main():
+    val w0 = f(0).?
+    val w1 = f(1).?
+    val w2 = f(40).?
+    print "f0={show_opt(w0)}"
+    print "f1={show_opt(w1)}"
+    print "f2={show_opt(w2)}"
+    val o = Opt<i64>(hash: {2: 40})
+    val p_hit = o.oo(2).?
+    val p_miss = o.oo(9).?
+    print "oo_hit={show_opt(p_hit)}"
+    print "oo_miss={show_opt(p_miss)}"
+"""
+
+describe "explicit .? on Option<Option<T>> in native code":
+    if host_os() != "linux":
+        skip("reads inner Option presence instead of outer Some bit", "the link line uses Linux linker flags")
+    else:
+        it "reads inner Option presence instead of outer Some bit":
+            val expected = (
+                "f0=false,true,true,false,none\n" +
+                "f1=false,true,true,false,none\n" +
+                "f2=true,false,false,true,40\n" +
+                "oo_hit=true,false,false,true,40\n" +
+                "oo_miss=false,true,true,false,none\n"
+            )
+            expect(native_program_output(EXPLICIT_EXISTS_NESTED_SRC, "explicit_exists_nested_option")).to_equal(expected)
