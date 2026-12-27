@@ -1243,6 +1243,7 @@ impl HmInferContext:
                 if sym_name == "Option":
                     if type_args.len() == 1:
                         return self.infer_optional_pattern_payload(variant, payload, type_args[0], span)
+                    self.bind_pattern_payload_fresh(payload)
                     return Ok(())
                 if self.symbol_kinds.contains_key(sym.id):
                     val sym_kind = self.symbol_kinds[sym.id]
@@ -1265,8 +1266,10 @@ impl HmInferContext:
                                 "error[SPL-PAT-001]: pattern `{shown_pat}` expects Option<T>, found enum '{shown_name}' (Option pattern '{variant}' requires an optional scrutinee)\n  fix: the value is never nil -- bind it directly (`val j = x`) or remove the pattern; if absence is intended, make the subject `T?` and use `if val j = x:`",
                                 span
                             ))
+                self.bind_pattern_payload_fresh(payload)
                 Ok(())
             case Any | Error:
+                self.bind_pattern_payload_fresh(payload)
                 Ok(())
             case _:
                 val shown_pat = if explicit_option_owner: "Option." + option_pattern_shown(variant) else: option_pattern_shown(variant)
@@ -1310,8 +1313,10 @@ impl HmInferContext:
                 if sym_name == "Result":
                     if type_args.len() == 2:
                         return self.infer_result_pattern_payload(variant, payload, type_args[0], type_args[1], span)
+                    self.bind_pattern_payload_fresh(payload)
                     return Ok(())
                 if not enforce_non_result:
+                    self.bind_pattern_payload_fresh(payload)
                     return Ok(())
                 val shown_pat = if explicit_result_owner: "Result." + option_pattern_shown(variant) else: option_pattern_shown(variant)
                 if sym_name == "Option":
@@ -1339,11 +1344,14 @@ impl HmInferContext:
                                 "error[SPL-PAT-001]: pattern `{shown_pat}` expects Result<T, E>, found enum '{shown_name}' (Result pattern '{variant}' requires a Result scrutinee)",
                                 span
                             ))
+                self.bind_pattern_payload_fresh(payload)
                 Ok(())
             case Any | Error:
+                self.bind_pattern_payload_fresh(payload)
                 Ok(())
             case _:
                 if not enforce_non_result:
+                    self.bind_pattern_payload_fresh(payload)
                     return Ok(())
                 val shown_pat = if explicit_result_owner: "Result." + option_pattern_shown(variant) else: option_pattern_shown(variant)
                 val shown_resolved = self.nil_compare_type_name(resolved)
@@ -1351,6 +1359,20 @@ impl HmInferContext:
                     "error[SPL-PAT-001]: pattern `{shown_pat}` expects Result<T, E>, found '{shown_resolved}' (Result pattern '{variant}' requires a Result scrutinee)",
                     span
                 ))
+
+    me bind_pattern_payload_fresh(payload: HirPatternPayload?):
+        """Bind every payload leaf in a fallback Option/Result pattern to a
+        fresh type variable under its symbol id so arm bodies shadow same-named
+        builtins or functions (e.g. `case Ok(identity): identity`)."""
+        if val data = payload:
+            match data:
+                case Tuple(parts):
+                    for raw_sub in parts:
+                        val sub: HirPattern = raw_sub
+                        self.bind_payload_binding_fresh(sub)
+                case Struct(sub_fields):
+                    for sub_pair in sub_fields:
+                        self.bind_payload_binding_fresh(sub_pair.1)
 
     me bind_payload_binding_fresh(part: HirPattern):
         """Bind every binding leaf of a user-enum payload part in the env under
