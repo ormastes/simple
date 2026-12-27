@@ -79,9 +79,11 @@ int64_t rt_typed_words_u32_at(int64_t a, int64_t idx) { return simpleos_typed_wo
 
 int64_t rt_typed_words_u64_at(int64_t a, int64_t idx) { return simpleos_typed_word_at(a, idx); }
 
-/* RV64 byte arrays store tagged integer slots, including sparse-sector data. */
+/* RV64 byte arrays may be byte-packed (hdr.size == RV64_ARRAY_BYTE_PACKED_SIZE)
+ * or store 8-byte tagged integer slots, including sparse-sector data. */
 int64_t rt_bytes_u8_at(RuntimeValue bytes, int64_t index)
 {
+    if (!IS_HEAP(bytes)) return 0;
     uintptr_t addr = (uintptr_t)DECODE_PTR(bytes);
     if (addr < (uintptr_t)__heap_start || addr > (uintptr_t)__heap_end - sizeof(RuntimeArray))
         return 0;
@@ -89,11 +91,85 @@ int64_t rt_bytes_u8_at(RuntimeValue bytes, int64_t index)
     if (array->hdr.type != HEAP_ARRAY || array->len > array->cap) return 0;
     uintptr_t start = (uintptr_t)runtime_array_items(array);
     uintptr_t end = (uintptr_t)__heap_end;
+    if (_rv64_is_byte_packed(array)) {
+        if (start < (uintptr_t)__heap_start || start >= end || array->len > (end - start)) return 0;
+        if (index < 0) index += (int64_t)array->len;
+        if (index < 0 || (uint64_t)index >= array->len) return 0;
+        return (int64_t)((const uint8_t *)start)[index];
+    }
     if (start < (uintptr_t)__heap_start || start >= end || start % _Alignof(RuntimeValue) ||
         array->len > (end - start) / sizeof(RuntimeValue)) return 0;
     if (index < 0) index += (int64_t)array->len;
     if (index < 0 || (uint64_t)index >= array->len) return 0;
     return simpleos_raw_or_encoded_int(runtime_array_items(array)[index]) & 0xff;
+}
+
+int8_t rt_bytes_u8_set(RuntimeValue bytes, int64_t index, int64_t val)
+{
+    RuntimeArray *array = simpleos_as_array(bytes);
+    if (!array) return 0;
+    int64_t i = index;
+    if (i < 0) i += (int64_t)array->len;
+    if (i < 0 || (uint64_t)i >= array->len) return 0;
+    if (_rv64_is_byte_packed(array)) {
+        _rv64_byte_items(array)[i] = (uint8_t)((uint64_t)val & 0xffu);
+    } else {
+        runtime_array_items(array)[i] = ENCODE_INT(val & 0xffLL);
+    }
+    return 1;
+}
+
+int64_t rt_array_is_byte_packed(int64_t arr)
+{
+    RuntimeArray *array = simpleos_as_array((RuntimeValue)arr);
+    return _rv64_is_byte_packed(array) ? 1 : 0;
+}
+
+/* Zero-filled packed [u8] of `len` elements (1 byte per element, raw i64 arg). */
+RuntimeValue rt_byte_array_new_len(RuntimeValue len)
+{
+    int64_t n = (int64_t)len;
+    if (n < 0 || (uint64_t)n > RV_HEAP_SIZE) return NIL_VALUE;
+    uint64_t cap = (uint64_t)n > 0 ? (uint64_t)n : 1U;
+    RuntimeArray *a = (RuntimeArray *)rv_alloc(sizeof(RuntimeArray) + (size_t)cap);
+    if (!a) return NIL_VALUE;
+    a->hdr.type = HEAP_ARRAY;
+    a->hdr.size = RV64_ARRAY_BYTE_PACKED_SIZE;
+    a->len = (uint64_t)n;
+    a->cap = cap;
+    a->items = runtime_array_inline_items(a);
+    uint8_t *dst = _rv64_byte_items(a);
+    for (uint64_t i = 0; i < cap; i++) dst[i] = 0;
+    return ENCODE_PTR(a);
+}
+
+/* Shallow array clone preserving packed-byte [u8] representation across any size. */
+RuntimeValue rt_array_clone(RuntimeValue arr)
+{
+    RuntimeArray *src = simpleos_as_array(arr);
+    if (!src || src->len > src->cap) return NIL_VALUE;
+    if (_rv64_is_byte_packed(src)) {
+        RuntimeValue out = rt_byte_array_new_len((RuntimeValue)src->len);
+        RuntimeArray *dst = simpleos_as_array(out);
+        if (!dst) return NIL_VALUE;
+        uint8_t *dst_bytes = _rv64_byte_items(dst);
+        const uint8_t *src_bytes = _rv64_byte_items_const(src);
+        for (uint64_t i = 0; i < src->len; i++) dst_bytes[i] = src_bytes[i];
+        return out;
+    }
+    uint64_t cap = src->len > 0 ? src->len : 16U;
+    if (cap > RV_HEAP_SIZE / sizeof(RuntimeValue)) return NIL_VALUE;
+    RuntimeArray *dst = (RuntimeArray *)rv_alloc(sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue));
+    if (!dst) return NIL_VALUE;
+    dst->hdr.type = HEAP_ARRAY;
+    dst->hdr.size = (uint32_t)(sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue));
+    dst->len = src->len;
+    dst->cap = cap;
+    dst->items = runtime_array_inline_items(dst);
+    RuntimeValue *src_items = runtime_array_items(src);
+    for (uint64_t i = 0; i < src->len; i++) dst->items[i] = src_items[i];
+    for (uint64_t i = src->len; i < cap; i++) dst->items[i] = NIL_VALUE;
+    return ENCODE_PTR(dst);
 }
 
 /* [value; count] of compiled code: a tagged element and a raw count. */

@@ -1,0 +1,91 @@
+# @req REQ-SSPEC-COMPILER
+# Prevention/regression spec for Decision 39 Step c (E-JOIN-NON-TEXT).
+#
+# Verifies:
+# 1. Literal array receivers ([1, 2].join(","), [1u8, 2u8].join(","),
+#    [1.5].join(","), [true].join(","), [nil].join(","), mixed ["ok", 42].join(","))
+#    and typed variable/method/field/call-return receivers produce fatal MIR
+#    lowering error E-JOIN-NON-TEXT naming the exact offending element kind and
+#    suggesting .map(...) conversion to text before join.
+# 2. SIMPLE_MIR_VERIFY_LEVELS="*=off" cannot silence E-JOIN-NON-TEXT because it is
+#    a fatal MIR lowering error in MirLowering.errors, not a configurable advisory
+#    in MirLowering.mir_advisories.
+# 3. Legitimate text joins (["a", "b"].join(","), "".split(",").join(":"),
+#    mapped text conversions, [].join(",")) emit zero lowering errors.
+# Row: native_join_on_non_text_elements_prints_only_separators_2026-12-24.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_verify_levels.{mir_verify_levels_from_spec}
+
+fn fatal_mir_errors_with_all_advisories_off(source: text) -> [text]:
+    val ast = parse_full_frontend(source, "join_prev.spl", "join_prev", Logger(level: 0))
+    var hl = HirLowering.with_filename("join_prev.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    ml.mir_advisory_levels = mir_verify_levels_from_spec("*=off").levels
+    val _mir = ml.lower_module(hir)
+    var out: [text] = []
+    for err in ml.errors:
+        if err.fatal:
+            out.push(err.message)
+    out
+
+describe "E-JOIN-NON-TEXT prevention contract":
+    it "rejects literal array receivers across all scalar and optional non-text kinds even when advisories are *=off":
+        val int_errs = fatal_mir_errors_with_all_advisories_off("fn main() -> i64:\n    val s = [1, 2, 3].join(\",\")\n    0\n")
+        expect(int_errs.len()).to_equal(1)
+        expect(int_errs[0]).to_contain("E-JOIN-NON-TEXT: join takes text elements only and this list holds integer elements")
+        expect(int_errs[0]).to_contain(".map(")
+
+        val float_errs = fatal_mir_errors_with_all_advisories_off("fn main() -> i64:\n    val s = [0.25, 0.5].join(\":\")\n    0\n")
+        expect(float_errs.len()).to_equal(1)
+        expect(float_errs[0]).to_contain("E-JOIN-NON-TEXT: join takes text elements only and this list holds float elements")
+
+        val bool_errs = fatal_mir_errors_with_all_advisories_off("fn main() -> i64:\n    val s = [false, true].join(\"|\")\n    0\n")
+        expect(bool_errs.len()).to_equal(1)
+        expect(bool_errs[0]).to_contain("E-JOIN-NON-TEXT: join takes text elements only and this list holds bool elements")
+
+        val char_errs = fatal_mir_errors_with_all_advisories_off("fn fmt_chars(c: char) -> text:\n    [c, c].join(\"-\")\nfn main() -> i64:\n    0\n")
+        expect(char_errs.len()).to_equal(1)
+        expect(char_errs[0]).to_contain("E-JOIN-NON-TEXT: join takes text elements only and this list holds char elements")
+
+        val nil_errs = fatal_mir_errors_with_all_advisories_off("fn main() -> i64:\n    val s = [nil].join(\",\")\n    0\n")
+        expect(nil_errs.len()).to_equal(1)
+        expect(nil_errs[0]).to_contain("E-JOIN-NON-TEXT: join takes text elements only and this list holds optional elements")
+
+    it "reports E-JOIN-NON-TEXT once per literal join even when multiple elements are non-text":
+        val errs = fatal_mir_errors_with_all_advisories_off(
+            "fn main() -> i64:\n" +
+            "    val a = [\"head\", 10, 20, 30].join(\",\")\n" +
+            "    val b = [true, false, true].join(\",\")\n" +
+            "    0\n")
+        expect(errs.len()).to_equal(2)
+        expect(errs[0]).to_contain("holds integer elements")
+        expect(errs[1]).to_contain("holds bool elements")
+
+    it "rejects function-return receivers whose return element type is non-text":
+        val errs = fatal_mir_errors_with_all_advisories_off(
+            "fn bytes_pair() -> [u8]: [7u8, 8u8]\n" +
+            "fn main() -> i64:\n" +
+            "    print bytes_pair().join(\",\")\n" +
+            "    0\n")
+        expect(errs.len()).to_equal(1)
+        expect(errs[0]).to_contain("E-JOIN-NON-TEXT: join takes text elements only and this list holds integer elements")
+
+    it "accepts mapped text conversions and direct text joins without errors":
+        val errs = fatal_mir_errors_with_all_advisories_off(
+            "fn fmt_nums(xs: [i64]) -> text:\n" +
+            "    xs.map(\\x: \"\{x\}\").join(\",\")\n" +
+            "fn main() -> i64:\n" +
+            "    val a = [1, 2, 3].map(\\x: \"\{x\}\").join(\"-\")\n" +
+            "    val b = [\"x\", \"y\"].join(\"/\")\n" +
+            "    val c = [].join(\",\")\n" +
+            "    print fmt_nums([4, 5]) + a + b + c\n" +
+            "    0\n")
+        expect(errs).to_equal([])

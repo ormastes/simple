@@ -79,6 +79,7 @@ val A32_HEAP_STRING: i64 = 1
 val A32_HEAP_ARRAY: i64 = 2
 val A32_ARRAY_ITEMS: i64 = 16
 val A32_ITEM_SIZE: i64 = 8
+val A32_ARRAY_BYTE_PACKED_SIZE: i64 = 25
 val A32_MAX_ELEMS: i64 = 0x100000
 
 # ---------------------------------------------------------------------------
@@ -166,6 +167,42 @@ fn _a32_slot(p: i64, i: i64) -> i64:
     _a32_items(p) + i * A32_ITEM_SIZE
 
 @cfg(arm32)
+fn _a32_is_byte_packed(p: i64) -> bool:
+    (rt_mmio_read_u32(p + 4) as i64) == A32_ARRAY_BYTE_PACKED_SIZE
+
+@cfg(arm32)
+fn _a32_byte_at(p: i64, i: i64) -> i64:
+    if _a32_is_byte_packed(p):
+        return (rt_mmio_read_u8(_a32_items(p) + i) as i64) & 255
+    a32_raw_or_encoded((rt_mmio_read_u64(_a32_slot(p, i)) as i64)) & 255
+
+@cfg(arm32)
+fn _a32_byte_array_alloc(len: i64) -> i64:
+    if len < 0 or len > 0x3FFFFFF0:
+        return A32_NIL
+    var cap = len
+    if cap == 0:
+        cap = 1
+    val hdr = rt_alloc(24)
+    if hdr == 0:
+        return A32_NIL
+    val block = rt_alloc(A32_ITEM_SIZE + cap)
+    if block == 0:
+        return A32_NIL
+    val items = block + A32_ITEM_SIZE
+    rt_mmio_write_u64(block, hdr)
+    rt_mmio_write_u32(hdr, A32_HEAP_ARRAY)
+    rt_mmio_write_u32(hdr + 4, A32_ARRAY_BYTE_PACKED_SIZE)
+    rt_mmio_write_u32(hdr + 8, len)
+    rt_mmio_write_u32(hdr + 12, cap)
+    rt_mmio_write_u32(hdr + A32_ARRAY_ITEMS, items)
+    var i: i64 = 0
+    while i < cap:
+        rt_mmio_write_u8(items + i, 0)
+        i = i + 1
+    hdr | A32_TAG_HEAP
+
+@cfg(arm32)
 fn _a32_set_ok(array: i64, index: i64, value: i64) -> i64:
     if rt_array_set(array, index, value) == A32_NIL:
         return 0
@@ -194,7 +231,11 @@ fn rt_array_data_ptr(array: i64) -> i64:
 @when(arm32):
 @export(C)
 fn rt_array_is_byte_packed(array: i64) -> i64:
-    # arm32 RuntimeArray has no byte-packed representation.
+    val p = _a32_obj(array, A32_HEAP_ARRAY)
+    if p == 0:
+        return 0
+    if _a32_is_byte_packed(p):
+        return 1
     0
 @end
 
@@ -208,6 +249,14 @@ fn rt_array_fill_span(array: i64, offset: i64, count: i64, value: i64) -> i64:
         return 0
     if offset + count > _a32_len(p):
         return -1
+    if _a32_is_byte_packed(p):
+        val b = a32_raw_or_encoded(value) & 255
+        val base = _a32_items(p)
+        var bi: i64 = 0
+        while bi < count:
+            rt_mmio_write_u8(base + offset + bi, b)
+            bi = bi + 1
+        return 0
     var i: i64 = 0
     while i < count:
         rt_mmio_write_u64(_a32_slot(p, offset + i), value)
@@ -242,7 +291,21 @@ fn rt_array_copy(array: i64) -> i64:
         return A32_NIL
     val n = _a32_len(src)
     var cap = (rt_mmio_read_u32(src + 12) as i64)
-    if n > cap or cap > A32_MAX_ELEMS:
+    if n > cap:
+        return A32_NIL
+    if _a32_is_byte_packed(src):
+        val out_packed = _a32_byte_array_alloc(n)
+        if (out_packed & A32_TAG_MASK) != A32_TAG_HEAP:
+            return A32_NIL
+        val dst = out_packed & -8
+        val src_bytes = _a32_items(src)
+        val dst_bytes = _a32_items(dst)
+        var bi: i64 = 0
+        while bi < n:
+            rt_mmio_write_u8(dst_bytes + bi, (rt_mmio_read_u8(src_bytes + bi) as i64))
+            bi = bi + 1
+        return out_packed
+    if cap > A32_MAX_ELEMS:
         return A32_NIL
     if cap == 0:
         cap = 1
@@ -275,17 +338,8 @@ fn rt_array_repeat(value: i64, count: i64) -> i64:
 @when(arm32):
 @export(C)
 fn rt_byte_array_new_len(len: i64) -> i64:
-    # len is RAW; every element is the encoded byte 0.
-    if len < 0 or len > A32_MAX_ELEMS:
-        return A32_NIL
-    var out = rt_array_new_with_cap(a32_cap_arg(len))
-    if (out & A32_TAG_MASK) != A32_TAG_HEAP:
-        return A32_NIL
-    var i: i64 = 0
-    while i < len:
-        out = rt_array_push(out, 0)
-        i = i + 1
-    out
+    # len is RAW; allocates a 1-byte-stride packed RuntimeArray (hdr.size == 25).
+    _a32_byte_array_alloc(len)
 @end
 
 @when(arm32):
@@ -312,7 +366,7 @@ fn _a32_utf8_well_formed(src: i64, n: i64) -> bool:
     # truncation and > U+10FFFF are ill-formed.
     var i: i64 = 0
     while i < n:
-        val b = a32_raw_or_encoded((rt_mmio_read_u64(_a32_slot(src, i)) as i64)) & 255
+        val b = _a32_byte_at(src, i)
         if b < 0x80:
             i = i + 1
             continue
@@ -339,7 +393,7 @@ fn _a32_utf8_well_formed(src: i64, n: i64) -> bool:
         while j <= need:
             if i + j >= n:
                 return false
-            val c = a32_raw_or_encoded((rt_mmio_read_u64(_a32_slot(src, i + j)) as i64)) & 255
+            val c = _a32_byte_at(src, i + j)
             if c < lo or c > hi:
                 return false
             lo = 0x80
@@ -366,7 +420,7 @@ fn rt_bytes_to_text(array: i64) -> i64:
     rt_mmio_write_u32(s + 8, n)
     var i: i64 = 0
     while i < n:
-        rt_mmio_write_u8(s + 12 + i, a32_raw_or_encoded((rt_mmio_read_u64(_a32_slot(src, i)) as i64)) & 255)
+        rt_mmio_write_u8(s + 12 + i, _a32_byte_at(src, i))
         i = i + 1
     rt_mmio_write_u8(s + 12 + n, 0)
     s | A32_TAG_HEAP

@@ -57,6 +57,7 @@ typedef unsigned char spl_u8;
 #define RT_HEAP_ARRAY 0x02U
 #define RT_HEAP_TUPLE 0x04U
 #define RT_HEAP_ENUM 0x07U
+#define RT_ARRAY_FLAG_BYTES 0x08U
 
 typedef struct RtHeapHeader {
     spl_u8 object_type;
@@ -633,6 +634,47 @@ spl_i64 rt_len(spl_i64 value) {
     return 0;
 }
 
+static int rt_array_is_packed_bytes(const RtArray *array) {
+    return array && (array->header.gc_flags & RT_ARRAY_FLAG_BYTES) != 0;
+}
+
+static spl_u8 *rt_array_byte_data(RtArray *array) {
+    return (spl_u8 *)(void *)array->data;
+}
+
+static const spl_u8 *rt_array_byte_data_const(const RtArray *array) {
+    return (const spl_u8 *)(const void *)array->data;
+}
+
+static spl_i64 rt_byte_array_alloc_len(spl_u64 len, spl_u64 cap) {
+    RtArray *array;
+    spl_u8 *bytes;
+    if (len > 0xffffffffULL || cap > 0xffffffffULL) {
+        return rt_nil();
+    }
+    if (cap < len) {
+        cap = len;
+    }
+    if (cap == 0ULL) {
+        cap = 1ULL;
+    }
+    array = (RtArray *)rt_alloc((spl_i64)(sizeof(RtArray) + cap));
+    if (!array) {
+        return rt_nil();
+    }
+    array->header.object_type = RT_HEAP_ARRAY;
+    array->header.gc_flags = RT_ARRAY_FLAG_BYTES;
+    array->header.reserved = 0;
+    array->header.size = (spl_u32)(sizeof(RtArray) + cap);
+    array->len = (spl_u32)len;
+    array->capacity = (spl_u32)cap;
+    bytes = rt_array_byte_data(array);
+    for (spl_u64 i = 0; i < cap; i = i + 1) {
+        bytes[i] = 0;
+    }
+    return rt_heap(array);
+}
+
 spl_i64 rt_array_new(spl_i64 capacity_value) {
     spl_u64 capacity = capacity_value <= 4 ? 4 : (spl_u64)capacity_value;
     RtArray *array;
@@ -672,6 +714,9 @@ spl_i64 rt_array_get(spl_i64 collection, spl_i64 index_value) {
     if (index < 0 || (spl_u64)index >= array->len) {
         return rt_nil();
     }
+    if (rt_array_is_packed_bytes(array)) {
+        return rt_int((spl_i64)rt_array_byte_data_const(array)[index]);
+    }
     return array->data[index];
 }
 
@@ -687,8 +732,36 @@ spl_i64 rt_array_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
     if (index < 0 || (spl_u64)index >= array->len) {
         return 0;
     }
+    if (rt_array_is_packed_bytes(array)) {
+        rt_array_byte_data(array)[index] = (spl_u8)(rt_index_arg(value) & 0xffLL);
+        return 1;
+    }
     array->data[index] = value;
     return 1;
+}
+
+spl_i64 rt_bytes_u8_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
+    RtArray *array = rt_as_array(collection);
+    spl_i64 index = index_value;
+    if (!array) {
+        return 0;
+    }
+    if (index < 0) {
+        index = (spl_i64)array->len + index;
+    }
+    if (index < 0 || (spl_u64)index >= array->len) {
+        return 0;
+    }
+    if (rt_array_is_packed_bytes(array)) {
+        rt_array_byte_data(array)[index] = (spl_u8)(value & 0xffLL);
+    } else {
+        array->data[index] = rt_int(value & 0xffLL);
+    }
+    return 1;
+}
+
+spl_i64 rt_array_is_byte_packed(spl_i64 collection) {
+    return rt_array_is_packed_bytes(rt_as_array(collection)) ? 1 : 0;
 }
 
 spl_i64 rt_array_get_text(spl_i64 collection, spl_i64 index_value) {
@@ -711,6 +784,29 @@ spl_i64 rt_array_push(spl_i64 array_value, spl_i64 value) {
     RtArray *array = rt_as_array(array_value);
     if (!array) {
         return 0;
+    }
+    if (rt_array_is_packed_bytes(array)) {
+        if (array->len >= array->capacity) {
+            spl_u64 new_capacity = array->capacity < 4 ? 4 : (spl_u64)array->capacity * 2;
+            spl_i64 grown_val;
+            RtArray *grown;
+            if (new_capacity > 0xffffffffULL) {
+                return 0;
+            }
+            grown_val = rt_byte_array_alloc_len(array->len, new_capacity);
+            grown = rt_as_array(grown_val);
+            if (!grown) {
+                return 0;
+            }
+            for (spl_u64 i = 0; i < array->len; i = i + 1) {
+                rt_array_byte_data(grown)[i] = rt_array_byte_data_const(array)[i];
+            }
+            array = grown;
+            array_value = grown_val;
+        }
+        rt_array_byte_data(array)[array->len] = (spl_u8)(rt_index_arg(value) & 0xffLL);
+        array->len = array->len + 1;
+        return array_value;
     }
     if (array->len >= array->capacity) {
         spl_u64 new_capacity = array->capacity < 4 ? 4 : (spl_u64)array->capacity * 2;
@@ -744,15 +840,29 @@ spl_i64 rt_array_concat(spl_i64 left_value, spl_i64 right_value) {
     RtArray *right = rt_as_array(right_value);
     spl_u64 left_len = left ? left->len : 0ULL;
     spl_u64 right_len = right ? right->len : 0ULL;
+    if (rt_array_is_packed_bytes(left) && rt_array_is_packed_bytes(right)) {
+        spl_i64 out_val = rt_byte_array_alloc_len(left_len + right_len, left_len + right_len);
+        RtArray *out_arr = rt_as_array(out_val);
+        if (!out_arr) {
+            return rt_nil();
+        }
+        for (spl_u64 i = 0; i < left_len; i = i + 1) {
+            rt_array_byte_data(out_arr)[i] = rt_array_byte_data_const(left)[i];
+        }
+        for (spl_u64 i = 0; i < right_len; i = i + 1) {
+            rt_array_byte_data(out_arr)[left_len + i] = rt_array_byte_data_const(right)[i];
+        }
+        return out_val;
+    }
     spl_i64 out = rt_array_new((spl_i64)(left_len + right_len));
     if (!rt_as_array(out)) {
         return rt_nil();
     }
     for (spl_u64 i = 0; i < left_len; i = i + 1) {
-        out = rt_array_push(out, left->data[i]);
+        out = rt_array_push(out, rt_array_get(left_value, (spl_i64)i));
     }
     for (spl_u64 i = 0; i < right_len; i = i + 1) {
-        out = rt_array_push(out, right->data[i]);
+        out = rt_array_push(out, rt_array_get(right_value, (spl_i64)i));
     }
     return out;
 }
@@ -763,13 +873,7 @@ spl_i64 rt_index_get(spl_i64 collection, spl_i64 index_value) {
     RtString *string;
     spl_i64 index = rt_index_arg(index_value);
     if (array) {
-        if (index < 0) {
-            index = (spl_i64)array->len + index;
-        }
-        if (index < 0 || (spl_u64)index >= array->len) {
-            return rt_nil();
-        }
-        return array->data[index];
+        return rt_array_get(collection, index);
     }
     tuple = rt_as_tuple(collection);
     if (tuple) {
@@ -800,14 +904,7 @@ spl_i64 rt_index_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
     if (!array) {
         return 0;
     }
-    if (index < 0) {
-        index = (spl_i64)array->len + index;
-    }
-    if (index < 0 || (spl_u64)index >= array->len) {
-        return 0;
-    }
-    array->data[index] = value;
-    return 1;
+    return rt_array_set(collection, index, value);
 }
 
 spl_i64 rt_typed_words_u64_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
@@ -1446,7 +1543,9 @@ spl_i64 rt_string_from_byte_array(spl_i64 array_value) {
     out->len = array->len;
     out->hash = 0;
     for (spl_u64 i = 0; i < array->len; i = i + 1) {
-        out->data[i] = (char)(rt_index_arg(array->data[i]) & 0xff);
+        out->data[i] = rt_array_is_packed_bytes(array)
+            ? (char)rt_array_byte_data_const(array)[i]
+            : (char)(rt_index_arg(array->data[i]) & 0xff);
     }
     out->data[array->len] = 0;
     return rt_heap(out);
@@ -1472,6 +1571,17 @@ spl_i64 rt_bytes_slice(spl_i64 array_value, spl_i64 start_value, spl_i64 len_val
     if ((spl_u64)(start + len) > array->len) {
         len = (spl_i64)array->len - start;
     }
+    if (rt_array_is_packed_bytes(array)) {
+        out = rt_byte_array_alloc_len((spl_u64)len, (spl_u64)len);
+        RtArray *out_arr = rt_as_array(out);
+        if (!out_arr) {
+            return rt_nil();
+        }
+        for (spl_i64 i = 0; i < len; i = i + 1) {
+            rt_array_byte_data(out_arr)[i] = rt_array_byte_data_const(array)[start + i];
+        }
+        return out;
+    }
     out = rt_array_new(len);
     for (spl_i64 i = 0; i < len; i = i + 1) {
         out = rt_array_push(out, array->data[start + i]);
@@ -1491,6 +1601,9 @@ spl_i64 rt_bytes_u8_at(spl_i64 array_value, spl_i64 index_value) {
     if (index < 0 || (spl_u64)index >= array->len) {
         return 0;
     }
+    if (rt_array_is_packed_bytes(array)) {
+        return (spl_i64)rt_array_byte_data_const(array)[index];
+    }
     return rt_index_arg(array->data[index]) & 0xffLL;
 }
 
@@ -1501,12 +1614,15 @@ spl_i64 rt_bytes_concat(spl_i64 left_value, spl_i64 right_value) {
     if (!left || !right) {
         return rt_array_new(0);
     }
+    if (rt_array_is_packed_bytes(left) && rt_array_is_packed_bytes(right)) {
+        return rt_array_concat(left_value, right_value);
+    }
     out = rt_array_new((spl_i64)(left->len + right->len));
     for (spl_u64 i = 0; i < left->len; i = i + 1) {
-        out = rt_array_push(out, left->data[i]);
+        out = rt_array_push(out, rt_array_get(left_value, (spl_i64)i));
     }
     for (spl_u64 i = 0; i < right->len; i = i + 1) {
-        out = rt_array_push(out, right->data[i]);
+        out = rt_array_push(out, rt_array_get(right_value, (spl_i64)i));
     }
     return out;
 }
@@ -1952,20 +2068,15 @@ spl_i64 rt_string_data(spl_i64 value) {
 }
 
 spl_i64 rt_byte_array_new(spl_i64 capacity_value) {
-    return rt_array_new(capacity_value);
+    spl_u64 cap = capacity_value <= 0 ? 4ULL : (spl_u64)capacity_value;
+    return rt_byte_array_alloc_len(0ULL, cap);
 }
 
 spl_i64 rt_byte_array_new_len(spl_i64 len_value) {
-    spl_i64 array = rt_array_new(len_value);
-    RtArray *arr = rt_as_array(array);
-    spl_i64 len = len_value;
-    if (!arr || len <= 0) {
-        return array;
+    if (len_value < 0) {
+        return rt_nil();
     }
-    for (spl_i64 i = 0; i < len; i = i + 1) {
-        array = rt_array_push(array, rt_int(0));
-    }
-    return array;
+    return rt_byte_array_alloc_len((spl_u64)len_value, (spl_u64)len_value);
 }
 
 spl_i64 rt_text_to_bytes(spl_i64 text_value) {
@@ -2888,7 +2999,7 @@ spl_i64 rt_utf8_count_codepoints(spl_i64 array_value) {
         return 0;
     }
     for (spl_u64 i = 0; i < array->len; i = i + 1ULL) {
-        if (((spl_u32)(rt_index_arg(array->data[i]) & 0xFF) & 0xC0U) != 0x80U) {
+        if (((spl_u32)rt_bytes_u8_at(array_value, (spl_i64)i) & 0xC0U) != 0x80U) {
             count = count + 1;
         }
     }
@@ -2908,7 +3019,7 @@ spl_i64 rt_utf8_find_invalid(spl_i64 array_value) {
         return -1;
     }
     while (i < array->len) {
-        spl_u32 b0 = (spl_u32)(rt_index_arg(array->data[i]) & 0xFF);
+        spl_u32 b0 = (spl_u32)rt_bytes_u8_at(array_value, (spl_i64)i);
         spl_i64 need = utf8_seq_len_of(b0);
         spl_u32 cp;
         if (need == 0 || i + (spl_u64)need > array->len) {
@@ -2919,15 +3030,15 @@ spl_i64 rt_utf8_find_invalid(spl_i64 array_value) {
             continue;
         }
         for (spl_i64 k = 1; k < need; k = k + 1) {
-            spl_u32 bk = (spl_u32)(rt_index_arg(array->data[i + (spl_u64)k]) & 0xFF);
+            spl_u32 bk = (spl_u32)rt_bytes_u8_at(array_value, (spl_i64)(i + (spl_u64)k));
             if ((bk & 0xC0U) != 0x80U) {
                 return (spl_i64)i;
             }
         }
         {
-            spl_u32 b1 = need > 1 ? (spl_u32)(rt_index_arg(array->data[i + 1]) & 0xFF) : 0U;
-            spl_u32 b2 = need > 2 ? (spl_u32)(rt_index_arg(array->data[i + 2]) & 0xFF) : 0U;
-            spl_u32 b3 = need > 3 ? (spl_u32)(rt_index_arg(array->data[i + 3]) & 0xFF) : 0U;
+            spl_u32 b1 = need > 1 ? (spl_u32)rt_bytes_u8_at(array_value, (spl_i64)(i + 1)) : 0U;
+            spl_u32 b2 = need > 2 ? (spl_u32)rt_bytes_u8_at(array_value, (spl_i64)(i + 2)) : 0U;
+            spl_u32 b3 = need > 3 ? (spl_u32)rt_bytes_u8_at(array_value, (spl_i64)(i + 3)) : 0U;
             if (need == 2) {
                 cp = ((b0 & 0x1FU) << 6) | (b1 & 0x3FU);
                 if (cp < 0x80U) return (spl_i64)i;
@@ -2950,7 +3061,7 @@ spl_i64 rt_utf8_validate(spl_i64 array_value) {
     return rt_utf8_find_invalid(array_value) < 0 ? 1 : 0;
 }
 
-/* Inverse of rt_text_to_bytes above: RtArray of tagged bytes -> RtString.
+/* Inverse of rt_text_to_bytes above: RtArray of tagged or packed bytes -> RtString.
  * Byte-for-byte copy with no re-encoding, which is the documented contract at
  * src/lib/common/encoding/utf8.spl:18. */
 spl_i64 rt_bytes_to_text(spl_i64 array_value) {
@@ -2966,7 +3077,7 @@ spl_i64 rt_bytes_to_text(spl_i64 array_value) {
         return value;
     }
     for (spl_u64 i = 0; i < array->len; i = i + 1ULL) {
-        out->data[i] = (char)(rt_index_arg(array->data[i]) & 0xFF);
+        out->data[i] = (char)rt_bytes_u8_at(array_value, (spl_i64)i);
     }
     out->data[array->len] = 0;
     return value;
@@ -3581,6 +3692,17 @@ spl_i64 rt_array_copy(spl_i64 array_value) {
     if (!src) {
         return array_value;
     }
+    if (rt_array_is_packed_bytes(src)) {
+        spl_i64 out_value = rt_byte_array_alloc_len(src->len, src->len);
+        RtArray *out = rt_as_array(out_value);
+        if (!out) {
+            return out_value;
+        }
+        for (spl_u64 i = 0; i < src->len; i = i + 1) {
+            rt_array_byte_data(out)[i] = rt_array_byte_data_const(src)[i];
+        }
+        return out_value;
+    }
     spl_i64 out_value = rt_array_new((spl_i64)src->len);
     RtArray *out = rt_as_array(out_value);
     if (!out) {
@@ -3591,6 +3713,14 @@ spl_i64 rt_array_copy(spl_i64 array_value) {
     }
     out->len = src->len;
     return out_value;
+}
+
+spl_i64 rt_array_clone(spl_i64 array_value) {
+    RtArray *src = rt_as_array(array_value);
+    if (!src) {
+        return rt_nil();
+    }
+    return rt_array_copy(array_value);
 }
 
 spl_i64 rt_string_replace(spl_i64 value, spl_i64 old_value, spl_i64 new_value) {

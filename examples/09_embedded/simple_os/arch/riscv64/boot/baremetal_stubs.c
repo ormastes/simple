@@ -521,16 +521,46 @@ RuntimeValue rt_to_string(RuntimeValue value)
     return rt_value_to_string(value);
 }
 
+#define RV64_ARRAY_BYTE_PACKED_SIZE ((uint32_t)sizeof(RuntimeArray) + 1u)
+
+static inline int _rv64_is_byte_packed(const RuntimeArray *a)
+{
+    return a && a->hdr.type == HEAP_ARRAY && a->hdr.size == RV64_ARRAY_BYTE_PACKED_SIZE;
+}
+
+static inline uint8_t *_rv64_byte_items(RuntimeArray *a)
+{
+    return (uint8_t *)(void *)runtime_array_items(a);
+}
+
+static inline const uint8_t *_rv64_byte_items_const(const RuntimeArray *a)
+{
+    return (const uint8_t *)(const void *)runtime_array_items((RuntimeArray *)a);
+}
+
 static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue value)
 {
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
+    if (_rv64_is_byte_packed(a)) {
+        if (a->len >= a->cap) {
+            uint64_t new_cap = a->cap ? a->cap * 2U : 16U;
+            if (new_cap > RV_HEAP_SIZE) return NIL_VALUE;
+            uint8_t *grown = (uint8_t *)rv_alloc((size_t)new_cap);
+            if (!grown) return NIL_VALUE;
+            const uint8_t *old_bytes = _rv64_byte_items_const(a);
+            for (uint64_t i = 0; i < a->len; i++) grown[i] = old_bytes[i];
+            for (uint64_t i = a->len; i < new_cap; i++) grown[i] = 0;
+            a->items = (RuntimeValue *)(void *)grown;
+            a->cap = new_cap;
+        }
+        _rv64_byte_items(a)[a->len++] = (uint8_t)(simpleos_raw_or_encoded_int(value) & 0xffu);
+        return arr;
+    }
     if (a->len >= a->cap) {
         uint64_t new_cap = a->cap ? a->cap * 2U : 16U;
-        /* Keep growth bounded by the 64 KiB freestanding bump heap. The
-         * array header remains stable while its item storage moves. */
-        if (new_cap > 4096U) return NIL_VALUE;
+        if (new_cap > RV_HEAP_SIZE / sizeof(RuntimeValue)) return NIL_VALUE;
         RuntimeValue *grown = (RuntimeValue *)rv_alloc((size_t)new_cap * sizeof(RuntimeValue));
         if (!grown) return NIL_VALUE;
         RuntimeValue *old_items = runtime_array_items(a);
@@ -574,6 +604,12 @@ RuntimeValue rt_array_pop(RuntimeValue arr)
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0) return NIL_VALUE;
+    if (_rv64_is_byte_packed(a)) {
+        a->len--;
+        uint8_t b = _rv64_byte_items(a)[a->len];
+        _rv64_byte_items(a)[a->len] = 0;
+        return ENCODE_INT((int64_t)b);
+    }
     RuntimeValue *items = runtime_array_items(a);
     a->len--;
     RuntimeValue value = items[a->len];
@@ -588,6 +624,7 @@ RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
     int64_t i = (int64_t)idx;
     if (a && i < 0) i += (int64_t)a->len;
     if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
+    if (_rv64_is_byte_packed(a)) return ENCODE_INT((int64_t)_rv64_byte_items_const(a)[i]);
     return runtime_array_items(a)[i];
 }
 
@@ -598,6 +635,10 @@ int8_t rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue value)
     int64_t i = (int64_t)idx;
     if (a && i < 0) i += (int64_t)a->len;
     if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= a->len) return 0;
+    if (_rv64_is_byte_packed(a)) {
+        _rv64_byte_items(a)[i] = (uint8_t)(simpleos_raw_or_encoded_int(value) & 0xffu);
+        return 1;
+    }
     runtime_array_items(a)[i] = value;
     return 1;
 }
@@ -966,19 +1007,9 @@ int8_t rt_typed_words_u64_set(RuntimeValue arr, int64_t idx, int64_t val)
     return 1;
 }
 
-/* Zero-filled [u8] of exactly `len` tagged slots (raw i64 argument; hosted
- * twin rt_byte_array_new_len). */
-RuntimeValue rt_byte_array_new_len(RuntimeValue len)
-{
-    int64_t n = (int64_t)len;
-    if (n < 0 || n > 0x1000000) return NIL_VALUE;
-    RuntimeValue arr = rt_array_new((RuntimeValue)n);
-    if (arr == NIL_VALUE) return NIL_VALUE;
-    for (int64_t i = 0; i < n; i++) {
-        if (!rt_array_push(arr, ENCODE_INT(0))) return NIL_VALUE;
-    }
-    return arr;
-}
+/* rt_byte_array_new_len, rt_array_clone, rt_array_is_byte_packed, and
+ * rt_bytes_u8_set are defined in rv64_codegen_calls.inc.h so both RV64 boot
+ * runtime TUs expose identical packed-byte [u8] semantics. */
 
 /* Raw address of the element slots (non-FAM header: items pointer). */
 RuntimeValue rt_array_data_ptr(RuntimeValue arr)
@@ -2706,7 +2737,19 @@ void rt_eprintln_str(const uint8_t *ptr, uint64_t len)
 
 RuntimeValue rt_byte_array_new(RuntimeValue capacity)
 {
-    return rt_array_new(capacity);
+    uint64_t cap = simpleos_raw_or_encoded_int(capacity);
+    if (cap == 0) cap = 16U;
+    if (cap > RV_HEAP_SIZE) return NIL_VALUE;
+    RuntimeArray *a = (RuntimeArray *)rv_alloc(sizeof(RuntimeArray) + (size_t)cap);
+    if (!a) return NIL_VALUE;
+    a->hdr.type = HEAP_ARRAY;
+    a->hdr.size = RV64_ARRAY_BYTE_PACKED_SIZE;
+    a->len = 0;
+    a->cap = cap;
+    a->items = runtime_array_inline_items(a);
+    uint8_t *bytes = _rv64_byte_items(a);
+    for (uint64_t i = 0; i < cap; i++) bytes[i] = 0;
+    return ENCODE_PTR(a);
 }
 
 RuntimeValue rt_typed_bytes_u8_push(RuntimeValue array, RuntimeValue value)

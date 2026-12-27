@@ -158,20 +158,19 @@ spl_i64 rt_tls13_sha512_full(spl_i64 data_value) {
 
     {
         spl_i64 out = rt_crypto_byte_array_new_len(64);
-        spl_i64 *data = (spl_i64 *)(spl_u64)rt_array_data_ptr(out);
-        if (!data) {
+        if (!rt_array_data_ptr(out)) {
             return rt_empty_bytes();
         }
         for (spl_u32 i = 0U; i < 8U; i++) {
             spl_u64 word = state[i];
-            data[i * 8U + 0U] = rt_int((spl_i64)((word >> 56) & 0xffULL));
-            data[i * 8U + 1U] = rt_int((spl_i64)((word >> 48) & 0xffULL));
-            data[i * 8U + 2U] = rt_int((spl_i64)((word >> 40) & 0xffULL));
-            data[i * 8U + 3U] = rt_int((spl_i64)((word >> 32) & 0xffULL));
-            data[i * 8U + 4U] = rt_int((spl_i64)((word >> 24) & 0xffULL));
-            data[i * 8U + 5U] = rt_int((spl_i64)((word >> 16) & 0xffULL));
-            data[i * 8U + 6U] = rt_int((spl_i64)((word >> 8) & 0xffULL));
-            data[i * 8U + 7U] = rt_int((spl_i64)(word & 0xffULL));
+            rt_crypto_byte_array_store(out, i * 8U + 0U, (spl_u8)((word >> 56) & 0xffULL));
+            rt_crypto_byte_array_store(out, i * 8U + 1U, (spl_u8)((word >> 48) & 0xffULL));
+            rt_crypto_byte_array_store(out, i * 8U + 2U, (spl_u8)((word >> 40) & 0xffULL));
+            rt_crypto_byte_array_store(out, i * 8U + 3U, (spl_u8)((word >> 32) & 0xffULL));
+            rt_crypto_byte_array_store(out, i * 8U + 4U, (spl_u8)((word >> 24) & 0xffULL));
+            rt_crypto_byte_array_store(out, i * 8U + 5U, (spl_u8)((word >> 16) & 0xffULL));
+            rt_crypto_byte_array_store(out, i * 8U + 6U, (spl_u8)((word >> 8) & 0xffULL));
+            rt_crypto_byte_array_store(out, i * 8U + 7U, (spl_u8)(word & 0xffULL));
         }
         return out;
     }

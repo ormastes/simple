@@ -53,4 +53,22 @@ static spl_i64 rt_empty_bytes(void) {
     return rt_byte_array_new_len(0);
 }
 
+#ifndef rt_crypto_out_set
+#ifndef rt_array_is_byte_packed
+extern spl_i64 rt_array_is_byte_packed(spl_i64 array_value);
+#endif
+
+static inline void rt_crypto_byte_array_store(spl_i64 out, spl_u64 index, unsigned char value) {
+    void *raw = (void *)(spl_u64)rt_array_data_ptr(out);
+    if (!raw) {
+        return;
+    }
+    if (rt_array_is_byte_packed(out)) {
+        ((unsigned char *)raw)[index] = value;
+    } else {
+        ((spl_i64 *)raw)[index] = rt_int((spl_i64)value);
+    }
+}
+#endif
+
 #endif

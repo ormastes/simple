@@ -811,7 +811,7 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
         RuntimeArray *a = (RuntimeArray *)h;
         if (i < 0) i += (int64_t)a->len;
         if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
-        return a->items[i];
+        return array_elem_get_tagged(a, (uint32_t)i);
     }
     return NIL_VALUE;
 }
@@ -826,7 +826,7 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
         RuntimeArray *a = (RuntimeArray *)h;
         if (i < 0) i += (int64_t)a->len;
         if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
-        a->items[i] = val;
+        array_elem_set_tagged(a, (uint32_t)i, val);
         return val;
     }
     return NIL_VALUE;
@@ -2145,7 +2145,7 @@ RuntimeValue rt_array_get(uintptr_t arr, RuntimeValue idx)
     int64_t i = (int64_t)idx;
     if (i < 0) i += (int64_t)a->len;
     if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
-    return a->items[i];
+    return array_elem_get_tagged(a, (uint32_t)i);
 }
 
 int8_t rt_array_set(uintptr_t arr, RuntimeValue idx, RuntimeValue val)
@@ -2156,7 +2156,7 @@ int8_t rt_array_set(uintptr_t arr, RuntimeValue idx, RuntimeValue val)
     int64_t i = (int64_t)idx;
     if (i < 0) i += (int64_t)a->len;
     if (i < 0 || i >= (int64_t)a->len) return 0;
-    a->items[i] = val;
+    array_elem_set_tagged(a, (uint32_t)i, val);
     return 1;
 }
 
@@ -2230,7 +2230,7 @@ S2(rt_array_map) S2(rt_array_filter) S3(rt_array_reduce)
 S2(rt_array_for_each) S2(rt_array_find) S2(rt_array_find_index)
 S2(rt_array_every) S2(rt_array_some) S2(rt_array_join)
 S2(rt_array_concat) S1(rt_array_clear) S1(rt_array_flatten)
-S2(rt_array_fill) S1(rt_array_clone) S2(rt_array_zip)
+S2(rt_array_fill) S2(rt_array_zip)
 S1(rt_array_uniq) S1(rt_array_compact)
 
 /* --- Map / Dictionary --- */

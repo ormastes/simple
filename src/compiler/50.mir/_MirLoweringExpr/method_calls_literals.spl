@@ -2636,21 +2636,27 @@ impl MirLowering:
             source above 2^20 elements, so a write to the copy would reach it;
           - read and write packed bytes in rt_bytes_u8_at, rt_array_set and
             rt_array_push.
-        x86_64 baremetal/none kernels link baremetal_stubs.c (`rt_array_clone`).
+        Freestanding baremetal/none kernels (`x86_64`, `aarch64`/`arm64`,
+        `riscv64`, `arm`/`arm32`, `riscv32`, `x86`/`x86_32`) and WebAssembly
+        targets (`wasm32`, `wasm64`) link packed-byte-preserving
+        `rt_array_clone` + growable `rt_byte_array_new_len`.
         64-bit SimpleOS userspace targets (`x86_64`, `aarch64`, `riscv64` with
         target_os == "simpleos") link `runtime_native.c` (and optional
         `simple_core/core_array_ops.spl`), both of which define packed-byte
         preserving `rt_array_copy`, growable `rt_byte_array_new_len`, and
         packed-byte `rt_bytes_u8_at`/`rt_array_set`/`rt_array_push` without a
         2^20 cap. 32-bit SimpleOS userspace sysroots (`simpleos-sysroot-32.shs`)
-        do not cross-compile `runtime_native.c` yet. No other baremetal or wasm
-        runtime has a real packed byte copy: arm32 and x86 baremetal have a stub
-        that stops, riscv64, riscv32 and wasm none, arm64 copies slot by slot."""
+        do not cross-compile a Simple runtime yet and stay on the loop."""
         val target_os = self.get_target_os()
         val target_arch = self.get_target_arch()
-        if target_arch == "x86_64" and (target_os == "baremetal" or target_os == "none"):
+        if target_arch.starts_with("wasm"):
             "rt_array_clone"
-        elif target_os == "simpleos" and (target_arch == "x86_64" or target_arch == "aarch64" or target_arch == "riscv64"):
+        elif (target_os == "baremetal" or target_os == "none") and (
+                target_arch == "x86_64" or target_arch == "aarch64" or target_arch == "arm64" or
+                target_arch == "riscv64" or target_arch == "arm" or target_arch == "arm32" or
+                target_arch == "riscv32" or target_arch == "x86" or target_arch == "x86_32"):
+            "rt_array_clone"
+        elif target_os == "simpleos" and (target_arch == "x86_64" or target_arch == "aarch64" or target_arch == "arm64" or target_arch == "riscv64"):
             "rt_array_copy"
         else:
             ""
@@ -10198,27 +10204,28 @@ impl MirLowering:
         ""
 
     me warn_join_literal_non_text_v1(receiver: HirExpr, elem_expr: HirExpr, elem_local: LocalId, already_warned: bool) -> bool:
-        """W-JOIN-NON-TEXT (decision 39, step b) for a literal receiver
-        `[e0, e1].join(sep)`: warn at most once on the first element whose
-        known type is a number, a bool, a char or an option."""
+        """E-JOIN-NON-TEXT (decision 39, step c) for a literal receiver
+        `[e0, e1].join(sep)`: report a fatal compile error at most once on the
+        first element whose known type is a number, a bool, a char or an option."""
         if already_warned:
             return true
         val kind = self.join_literal_element_non_text_kind_v1(elem_expr, elem_local)
         if kind != "":
-            self.advisory("W-JOIN-NON-TEXT", "join takes text elements only and this list holds {kind} elements: the program stops here. Write `xs.map(\\x: \"\{x\}\").join(sep)`. A later release refuses it", Some(receiver.span))
+            self.error_fatal("E-JOIN-NON-TEXT: join takes text elements only and this list holds {kind} elements; write `xs.map(\\x: \"\{x\}\").join(sep)`", Some(receiver.span))
             return true
         false
 
     me warn_join_non_text_v1(receiver: HirExpr, arr: LocalId):
-        """W-JOIN-NON-TEXT (decision 39, step b): `xs.join(sep)` on a list whose
-        declared element type is a number, a bool, a char or an option. The
-        program stops there (emit_join_array_check_v1); a later release refuses
-        it. Silent when the element type is text or unknown (`list`, a record)."""
+        """E-JOIN-NON-TEXT (decision 39, step c): `xs.join(sep)` on a list whose
+        declared element type is a number, a bool, a char or an option is
+        refused at compile time. Silent when the element type is text or
+        unknown (`list`, a type parameter, or an untyped dynamic receiver),
+        where `emit_join_array_check_v1` enforces the text-only rule at runtime."""
         var kind = ""
         if val elem = self.builtin_array_elem_hir_type(receiver, arr):
             kind = self.join_non_text_hir_kind_v1(elem)
         if kind != "":
-            self.advisory("W-JOIN-NON-TEXT", "join takes text elements only and this list holds {kind} elements: the program stops here. Write `xs.map(\\x: \"\{x\}\").join(sep)`. A later release refuses it", Some(receiver.span))
+            self.error_fatal("E-JOIN-NON-TEXT: join takes text elements only and this list holds {kind} elements; write `xs.map(\\x: \"\{x\}\").join(sep)`", Some(receiver.span))
 
     me lower_array_lit(elements: [HirExpr], element_context: HirType? = None, slot_element: HirType? = None) -> LocalId:
         """Lower array literal. `slot_element` is the element type of the
