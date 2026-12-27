@@ -1,0 +1,100 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/option_pattern_shape_diag.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/control.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Rust seed E-MATCH-LITERAL-KIND enforcement in interpreter and Cranelift JIT
+
+Regression spec for `match_literal_of_another_kind_is_not_refused_2026-12-26`:
+A match arm whose literal has another kind than the subject (plain or optional),
+or an integer literal out of range for a narrow integer subject, must be refused
+with `E-MATCH-LITERAL-KIND` in both seed interpreter and seed JIT modes, while
+valid scalar/optional/narrow-int/nil/any/single-char arms succeed.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete}
+
+fn run_seed_case(mode: text, tag: text, src: text) -> (i64, text, text):
+    val path = "/tmp/seed_mlk_{tag}_{mode}.spl"
+    file_write(path, src)
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", path])
+    file_delete(path)
+    (code, out.trim(), err.trim())
+
+describe "Rust seed E-MATCH-LITERAL-KIND (bug 2026-12-26)":
+    it "refuses mismatched literal kinds over plain and optional subjects in interpreter and JIT":
+        val bad_cases = [
+            ("char_i64", "fn f(x: i64) -> i64:\n    match x:\n        case 'a': 1\n        case _: 0\nfn main():\n    print f(1)\n"),
+            ("char_i64_opt", "fn f(x: i64?) -> i64:\n    match x:\n        case 'a': 1\n        case _: 0\nfn main():\n    print f(1)\n"),
+            ("flt_i64_opt", "fn f(x: i64?) -> i64:\n    match x:\n        case 2.5: 1\n        case _: 0\nfn main():\n    print f(1)\n"),
+            ("bool_i64_opt", "fn f(x: i64?) -> i64:\n    match x:\n        case true: 1\n        case _: 0\nfn main():\n    print f(1)\n"),
+            ("int_text", "fn f(s: text) -> i64:\n    match s:\n        case 3: 1\n        case _: 0\nfn main():\n    print f(\"a\")\n"),
+            ("int_bool_opt", "fn f(b: bool?) -> i64:\n    match b:\n        case 1: 1\n        case _: 0\nfn main():\n    print f(true)\n"),
+            ("int_f64", "fn f(x: f64) -> i64:\n    match x:\n        case 3: 1\n        case _: 0\nfn main():\n    print f(3.0)\n"),
+            ("u8_oob", "fn f(x: u8?) -> i64:\n    match x:\n        case 300: 1\n        case _: 0\nfn main():\n    print f(1u8)\n"),
+            ("or_bad", "fn f(x: i64) -> i64:\n    match x:\n        case 1 | 'a': 1\n        case _: 0\nfn main():\n    print f(1)\n"),
+            ("range_bad", "fn f(x: i64) -> i64:\n    match x:\n        case 'a'..'z': 1\n        case _: 0\nfn main():\n    print f(1)\n"),
+        ]
+        for mode in ["interpreter", "jit"]:
+            for (tag, src) in bad_cases:
+                val (code, out, err) = run_seed_case(mode, tag, src)
+                expect(code != 0).to_equal(true)
+                expect(err).to_contain("E-MATCH-LITERAL-KIND")
+
+    it "accepts valid scalar, optional, narrow-int, nil, and text/char match arms in interpreter and JIT":
+        val valid =
+            "fn f_plain(x: i64, u: u8, fl: f64, flg: bool, s: text) -> i64:\n" +
+            "    val r1 = match x:\n" +
+            "        case 3: 1\n" +
+            "        case -5: 2\n" +
+            "        case _: 0\n" +
+            "    val r2 = match u:\n" +
+            "        case 0: 1\n" +
+            "        case 255: 2\n" +
+            "        case _: 0\n" +
+            "    val r3 = match fl:\n" +
+            "        case 3.0: 1\n" +
+            "        case -1.5: 2\n" +
+            "        case _: 0\n" +
+            "    val r4 = match flg:\n" +
+            "        case true: 1\n" +
+            "        case false: 2\n" +
+            "        case _: 0\n" +
+            "    val r5 = match s:\n" +
+            "        case 'a': 1\n" +
+            "        case \"ok\": 2\n" +
+            "        case _: 0\n" +
+            "    r1 + r2 + r3 + r4 + r5\n" +
+            "fn f_opt(x: i64?, u: u8?, fl: f64?, flg: bool?, s: text?) -> i64:\n" +
+            "    val r1 = match x:\n" +
+            "        case 3: 1\n" +
+            "        case nil: 2\n" +
+            "        case _: 0\n" +
+            "    val r2 = match u:\n" +
+            "        case 255: 1\n" +
+            "        case nil: 2\n" +
+            "        case _: 0\n" +
+            "    val r3 = match fl:\n" +
+            "        case 3.0: 1\n" +
+            "        case nil: 2\n" +
+            "        case _: 0\n" +
+            "    val r4 = match flg:\n" +
+            "        case true: 1\n" +
+            "        case nil: 2\n" +
+            "        case _: 0\n" +
+            "    val r5 = match s:\n" +
+            "        case 'a': 1\n" +
+            "        case \"ok\": 2\n" +
+            "        case nil: 3\n" +
+            "        case _: 0\n" +
+            "    r1 + r2 + r3 + r4 + r5\n" +
+            "fn main():\n" +
+            "    print f_plain(3, 255u8, 3.0, true, \"ok\")\n" +
+            "    val opt_sum = f_opt(nil, nil, nil, nil, nil)\n" +
+            "    print opt_sum > 0\n"
+        for mode in ["interpreter", "jit"]:
+            val (code, out, err) = run_seed_case(mode, "valid", valid)
+            expect(code).to_equal(0)
+            expect(err.contains("E-MATCH-LITERAL-KIND")).to_equal(false)
+            expect(out).to_equal("7\ntrue")

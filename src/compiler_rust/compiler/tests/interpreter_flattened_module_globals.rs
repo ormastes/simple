@@ -1109,3 +1109,15 @@ fn entry_top_level_push_uses_own_list_after_imported_same_named_list_changes() {
     .unwrap();
     assert_eq!(evaluate_loaded(&main_path), 391);
 }
+
+#[test]
+fn builtin_method_with_field_or_element_arg_preserves_globals_and_callable_visibility() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &main_path,
+        "struct Row:\n    key: text\n\nstruct Holder:\n    f: fn(i64) -> i64\n\nvar total: i64 = 0\nvar n: i64 = 1\n\nfn add_n(x: i64) -> i64: x + n\nfn is_pos(x: i64) -> bool: x > 0\nfn fallback() -> i64: n * 10\n\nfn check_field_arg() -> i64:\n    val xs = [\"a\", \"b\", \"c\"]\n    val row = Row(key: \"b\")\n    val keys = [\"b\"]\n    var i: i64 = 0\n    while i < 10:\n        total = i\n        if xs.contains(row.key) and xs.contains(keys[0]):\n            total = i + 1\n        i = i + 1\n    total\n\nfn check_chained_slice_map() -> i64:\n    n = 5\n    val ys = [1, 2].slice(0, 1).map(add_n)\n    ys[0]\n\nfn check_chained_filter_map_field(h: Holder) -> i64:\n    n = 7\n    val xs = [-1, 2]\n    val ys = xs.filter(is_pos).map(h.f)\n    ys[0]\n\nfn check_chained_first_or_else() -> i64:\n    val fb = \\: n * 10\n    n = 9\n    val empty: [i64] = []\n    val r = empty.first().or_else(fb)\n    r\n\nfn main() -> i32:\n    if check_field_arg() != 10:\n        return 1\n    if check_chained_slice_map() != 6:\n        return 2\n    val h = Holder(f: \\x: x + n)\n    if check_chained_filter_map_field(h) != 9:\n        return 3\n    if check_chained_first_or_else() != 90:\n        return 4\n    return 0\n",
+    )
+    .unwrap();
+    assert_eq!(evaluate_loaded(&main_path), 0);
+}

@@ -1,6 +1,6 @@
 # Deployed Simple checker crashes on StarFive implementation files
 
-Status: VERIFICATION PENDING — the source fix is in; waits for `simple check` on `ramfs.spl` with a new x86_64 Linux full CLI. The JH7110 board is not needed for this report (2026-12-23)
+Status: VERIFICATION PENDING — `simple check` passes (`RC=0`, zero signal) on `linux_x86_64` pure-Simple `PHASE=2` (`sdk-1.0.0-rc.1`) and `PHASE=1` (`rc-1.0.0-rc.87`) across `ramfs.spl` and all StarFive `.spl` files; awaits an admitted Stage-4 (`PHASE=4`) `x86_64` Linux full CLI per `crit_l9_check_ramfs`. The JH7110 board is not needed for this report (2026-12-27)
 
 - Date: 2026-08-15
 - Command: `bin/simple check src/lib/nogc_async_mut/fs_driver/ramfs.spl ...`
@@ -46,3 +46,19 @@ board access. No change made. Binary: `bin/release/aarch64-unknown-linux-gnu/sim
 
 ## 2026-11-03 status: fix-implemented-verification-pending
 Host source fix landed (see status above). Pending: redeployed x86_64 binary and physical JH7110 serial/SSH transcript (board-runnable rule).
+
+
+## 2026-12-27 Linux x86_64 verification (Carbon Lane X2)
+
+Verified on `Linux amd-amd-128gb x86_64` at `origin/release/1.0.0` (`7ee15a9dc13ed409dfabe4ec678a25c9cb26eff1`, containing `75268f7c578`):
+
+- **Published compiler inventory:** Audited `rc-1.0.0-rc.78`..`rc-1.0.0-rc.88`, `tools-1.0.0-rc.86`, `sdk-1.0.0-rc.1`, and local `bin/release/x86_64-unknown-linux-gnu/GH_RC_DEPLOY.sdn`. Every published `linux-x86_64` phase-ladder RC (`rc.78`..`rc.87`) is `PHASE=1`, and `sdk-1.0.0-rc.1` (`simple-sdk-1.0.0-rc.1-linux-x86_64.spk`, `bin/simple-runtime` SHA-256 `88362a0dfec5d06df925bb4969e0f0a9960f198fcaeae3c42c639c1c133109cd`, built from `326a168f67b38ac11a5b5b9ad43e13166c20d829`) is `PHASE=2` — the highest-phase published pure-Simple `linux-x86_64` full CLI. No `Stage-4` (`PHASE=4`) `linux-x86_64` full CLI exists yet.
+- **Host `check` verification (`SIMPLE_FILE_WORKERS=1`):**
+  - `sdk-1.0.0-rc.1` (`PHASE=2`) `simple check src/lib/nogc_async_mut/fs_driver/ramfs.spl` -> `OK`, `✓ Semantic check passed with complete syntax and semantic coverage (1 file(s))`, **`RC=0`** (`17.161s`, zero signal/segfault).
+  - `rc-1.0.0-rc.87` (`PHASE=1`, `bin/simple-runtime` SHA-256 `55e1303c464c2fba48e42ff93d42c61c0e8c6be304ea3d6ad8e024b710bbd55c`) `simple check src/lib/nogc_async_mut/fs_driver/ramfs.spl` -> `OK`, **`RC=0`** (`9.518s`, zero signal/segfault).
+  - `sdk-1.0.0-rc.1` (`PHASE=2`) `simple check` across all 10 `ramfs.spl` + StarFive `.spl` implementation files -> `OK` (`10 file(s)`, **`RC=0`**).
+  - `scripts/lib/simple-compiler-select.shs` positive capability probe -> **`RC=0`** on both `sdk-1.0.0-rc.1` and `rc-1.0.0-rc.87`.
+- **Regression & prevention specs:**
+  - `test/01_unit/compiler/driver/compile_delegation_wrapper_loop_spec.spl`: **9/9 PASS** (`--mode=interpreter`).
+  - `test/01_unit/compiler/driver/starfive_check_ramfs_prevention_spec.spl` (new): **4/4 PASS** on pure-Simple `PHASE=2` (`sdk-1.0.0-rc.1`), `PHASE=1` (`rc-1.0.0-rc.87`), and `--mode=interpreter`.
+- **Evidence:** `doc/08_tracking/evidence/x86_64_x2_starfive_check_2026-12-27.md`. Held `verification_pending` strictly until an admitted Stage-4 (`PHASE=4`) `linux-x86_64` full CLI satisfies `crit_l9_check_ramfs` (`stage=stage4`).

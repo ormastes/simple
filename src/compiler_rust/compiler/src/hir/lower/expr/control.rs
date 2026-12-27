@@ -2486,6 +2486,15 @@ impl Lowerer {
                     });
                 }
 
+                // E-MATCH-LITERAL-KIND: refuse literal arm of another kind (or
+                // out-of-range narrow integer) over plain or optional subject.
+                crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
+                    lit_expr,
+                    subject_ty,
+                    &self.module.types,
+                    self.current_function_name.as_deref(),
+                )?;
+
                 // Check if subject or literal is a string type - use rt_string_eq for string comparison
                 // Also check CHAR and ANY since string indexing returns single-char strings
                 // and the literal may be a string (e.g., char literals like '(' are strings)
@@ -2541,6 +2550,18 @@ impl Lowerer {
                 Ok(result)
             }
             Pattern::Range { start, end, inclusive } => {
+                crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
+                    start,
+                    subject_ty,
+                    &self.module.types,
+                    self.current_function_name.as_deref(),
+                )?;
+                crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
+                    end,
+                    subject_ty,
+                    &self.module.types,
+                    self.current_function_name.as_deref(),
+                )?;
                 // subject >= start && subject <= end (or < end if not inclusive)
                 let start_hir = self.lower_expr(start, ctx)?;
                 let end_hir = self.lower_expr(end, ctx)?;
@@ -2574,6 +2595,12 @@ impl Lowerer {
                 })
             }
             Pattern::Enum { name: pattern_enum, variant, .. } => {
+                crate::hir::lower::option_pattern_shape_diag::check_hir_match_pattern_literal_kind(
+                    pattern,
+                    subject_ty,
+                    &self.module.types,
+                    self.current_function_name.as_deref(),
+                )?;
                 // Warn-only, DEFAULT OFF for Ok/Err; error by default for Some/None.
                 // Expression-form twin of the statement check in
                 // hir/lower/stmt_lowering.rs; reached for

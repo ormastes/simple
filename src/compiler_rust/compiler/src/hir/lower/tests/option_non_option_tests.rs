@@ -1085,3 +1085,83 @@ fn f(o: i64?, t: text?) -> i64:
 ";
     parse_and_lower(guarded).expect("presence-guarded scalar optional slots must lower cleanly");
 }
+
+#[test]
+fn match_literal_kind_refuses_mismatches_and_accepts_valid_arms_in_hir_and_interp() {
+    let bad_cases = [
+        ("char over i64", "fn f(x: i64) -> i64:\n    match x:\n        case 'a': 1\n        case _: 0\n"),
+        ("char over i64?", "fn f(x: i64?) -> i64:\n    match x:\n        case 'a': 1\n        case _: 0\n"),
+        ("float over i64?", "fn f(x: i64?) -> i64:\n    match x:\n        case 2.5: 1\n        case _: 0\n"),
+        ("bool over i64?", "fn f(x: i64?) -> i64:\n    match x:\n        case true: 1\n        case _: 0\n"),
+        ("int over text", "fn f(s: text) -> i64:\n    match s:\n        case 3: 1\n        case _: 0\n"),
+        ("int over text?", "fn f(s: text?) -> i64:\n    match s:\n        case 3: 1\n        case _: 0\n"),
+        ("int over bool?", "fn f(b: bool?) -> i64:\n    match b:\n        case 1: 1\n        case _: 0\n"),
+        ("int over f64", "fn f(x: f64) -> i64:\n    match x:\n        case 3: 1\n        case _: 0\n"),
+        ("int over f64?", "fn f(x: f64?) -> i64:\n    match x:\n        case 3: 1\n        case _: 0\n"),
+        ("u8 oob 300", "fn f(x: u8) -> i64:\n    match x:\n        case 300: 1\n        case _: 0\n"),
+        ("u8? oob 300", "fn f(x: u8?) -> i64:\n    match x:\n        case 300: 1\n        case _: 0\n"),
+        ("u8? oob -1", "fn f(x: u8?) -> i64:\n    match x:\n        case -1: 1\n        case _: 0\n"),
+        ("or-pattern mismatch", "fn f(x: i64) -> i64:\n    match x:\n        case 1 | 'a': 1\n        case _: 0\n"),
+        ("range mismatch", "fn f(x: i64) -> i64:\n    match x:\n        case 'a'..'z': 1\n        case _: 0\n"),
+        ("union mismatch", "fn f(u: i64 | text) -> i64:\n    match u:\n        case true: 1\n        case _: 0\n"),
+    ];
+    for (label, src) in bad_cases {
+        let hir_msg = lower_err(src);
+        assert!(
+            hir_msg.contains("E-MATCH-LITERAL-KIND"),
+            "HIR {label}: expected E-MATCH-LITERAL-KIND, got: {hir_msg}"
+        );
+        let ast = simple_parser::Parser::new(src).parse().expect("parse");
+        let interp_msg = crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items)
+            .unwrap_or_else(|| panic!("interp {label}: expected E-MATCH-LITERAL-KIND"));
+        assert!(
+            interp_msg.contains("E-MATCH-LITERAL-KIND"),
+            "interp {label}: expected E-MATCH-LITERAL-KIND, got: {interp_msg}"
+        );
+    }
+
+    let valid = "\
+fn f_i64(x: i64?) -> i64:
+    match x:
+        case 3: 1
+        case -5: 2
+        case nil: 3
+        case _: 0
+fn f_u8(x: u8?) -> i64:
+    match x:
+        case 0: 1
+        case 255: 2
+        case _: 0
+fn f_f64(x: f64?) -> i64:
+    match x:
+        case 3.0: 1
+        case -1.5: 2
+        case _: 0
+fn f_bool(b: bool?) -> i64:
+    match b:
+        case true: 1
+        case false: 2
+        case _: 0
+fn f_text(s: text?) -> i64:
+    match s:
+        case \"ok\": 1
+        case 'a': 2
+        case _: 0
+fn f_char(c: char) -> i64:
+    match c:
+        case 'a': 1
+        case _: 0
+fn f_any(a: any) -> i64:
+    match a:
+        case 1: 1
+        case 'a': 2
+        case _: 0
+";
+    parse_and_lower(valid).expect("valid match literals must lower cleanly");
+    let ast = simple_parser::Parser::new(valid).parse().expect("parse valid");
+    assert_eq!(
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items),
+        None,
+        "valid match literals must pass interpreter guard cleanly"
+    );
+}

@@ -1,0 +1,96 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/element_equality_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_payload_structural_eq_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention checks for `native_class_in_tuple_or_array_compared_by_content_2026-12-24`:
+- Verifies that native MIR lowering compares `C?`, enum payloads holding `C`,
+  optional enum payloads (`E?`), `Result<[C], i64>`, `struct` fields holding
+  `C`, and generic `class Box<T>` by identity (never emitting structural field
+  loads on class types).
+- Verifies that classes defining custom `__eq__` continue to dispatch to
+  `__eq__` while value structs keep structural field comparison.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_json.{serialize_mir_function}
+
+fn lower_mir_json(src: text) -> Dict<text, text>:
+    val module = parse_full_frontend(src, "class_eq_prev.spl", "class_eq_prev", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("class_eq_prev.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var out: Dict<text, text> = {}
+    for function in mir.functions.values():
+        val dot = function.name.rfind(".")
+        val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
+        out[short] = serialize_mir_function(function)
+    out
+
+val PREV_SOURCE: text = "class Node:\n    v: i64\n    next: Node?\n\n" +
+    "class Box<T>:\n    item: T\n\n" +
+    "class CustomEq:\n    n: i64\n    fn __eq__(other: CustomEq) -> bool:\n        self.n == other.n\n\n" +
+    "struct Wrap:\n    node: Node\n    tag: i64\n\n" +
+    "enum E:\n    Hold(n: Node)\n    Empty\n\n" +
+    "fn opt_class_eq(a: Node?, b: Node?) -> bool:\n    a == b\n\n" +
+    "fn generic_class_eq(a: Box<i64>, b: Box<i64>) -> bool:\n    a == b\n\n" +
+    "fn struct_with_class_eq(a: Wrap, b: Wrap) -> bool:\n    a == b\n\n" +
+    "fn enum_class_eq(a: E, b: E) -> bool:\n    a == b\n\n" +
+    "fn opt_enum_eq(a: E?, b: E?) -> bool:\n    a == b\n\n" +
+    "fn result_list_eq(a: Result<[Node], i64>, b: Result<[Node], i64>) -> bool:\n    a == b\n\n" +
+    "fn custom_eq(a: CustomEq, b: CustomEq) -> bool:\n    a == b\n"
+
+describe "class identity equality prevention (Decision 38)":
+    it "compares Option<Class> by unwrapping and comparing class identity words":
+        val fns = lower_mir_json(PREV_SOURCE)
+        val opt_mir = fns["opt_class_eq"] ?? ""
+        expect(opt_mir.len() > 0).to_equal(true)
+        expect(opt_mir).to_contain("rt_is_none")
+        expect(opt_mir.contains("GetField")).to_equal(false)
+
+    it "compares generic class Box<i64> by identity without structural field loads":
+        val fns = lower_mir_json(PREV_SOURCE)
+        val gen_mir = fns["generic_class_eq"] ?? ""
+        expect(gen_mir.len() > 0).to_equal(true)
+        expect(gen_mir.contains("GetField")).to_equal(false)
+
+    it "compares struct fields structurally while comparing its class field by identity":
+        val fns = lower_mir_json(PREV_SOURCE)
+        val wrap_mir = fns["struct_with_class_eq"] ?? ""
+        expect(wrap_mir.len() > 0).to_equal(true)
+        # Wrap itself is a value struct -> loads its own fields (node, tag),
+        # but must NOT recurse into Node's fields (no nested struct_eq on Node).
+        expect(wrap_mir).to_contain("GetField")
+        expect(wrap_mir.contains("Node")).to_equal(false)
+
+    it "does not generate structural field equality for an enum carrying only a class payload":
+        val fns = lower_mir_json(PREV_SOURCE)
+        val enum_mir = fns["enum_class_eq"] ?? ""
+        expect(enum_mir.len() > 0).to_equal(true)
+        expect(enum_mir).to_contain("rt_native_eq")
+
+    it "compares Optional<Enum> via optional presence unwrap rather than raw pointer equality":
+        val fns = lower_mir_json(PREV_SOURCE)
+        val opt_enum_mir = fns["opt_enum_eq"] ?? ""
+        expect(opt_enum_mir.len() > 0).to_equal(true)
+        expect(opt_enum_mir).to_contain("rt_is_none")
+        expect(opt_enum_mir).to_contain("rt_native_eq")
+
+    it "compares Result<[Node], i64> via rt_native_eq rather than raw pointer equality":
+        val fns = lower_mir_json(PREV_SOURCE)
+        val res_mir = fns["result_list_eq"] ?? ""
+        expect(res_mir.len() > 0).to_equal(true)
+        expect(res_mir).to_contain("rt_native_eq")
+
+    it "still dispatches to user-defined __eq__ on a class":
+        val fns = lower_mir_json(PREV_SOURCE)
+        val custom_mir = fns["custom_eq"] ?? ""
+        expect(custom_mir.len() > 0).to_equal(true)
+        expect(custom_mir).to_contain("__eq__")

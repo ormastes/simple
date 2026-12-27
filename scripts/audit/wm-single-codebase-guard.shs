@@ -9,15 +9,23 @@
 #      - Rejects simple_gui_hosted_wm.spl (retired in Wave C slice 1).
 #      - Rejects host_wm_theme_bootstrap.spl and simpleos_wm_theme_bootstrap.spl
 #        (retired in Wave C slice 2).
+#      - Rejects host_launcher_service.spl and any host_*.spl / *_host_*.spl
+#        fork under src/os/services/launcher/ (retired in Wave B3 / C5).
 #      - Rejects any new src/os/compositor/host_wm_*.spl or *_hosted_wm.spl file.
 #      - Under --strict-wave-c, rejects remaining legacy host WM fork files.
 #   2. Zero direct OS / kernel / driver / toolkit / concrete-GPU leaks in
-#      unified WM core files and PR #21539 Layer 2 receipt owners.
-#   3. WmPlatformVariation declares <= 4 fields.
-#   4. src/os/desktop/wm_main.spl has <= 60 non-blank, non-comment code lines.
-#   5. src/app/liquid_showcase/wm_desktop_live.spl is a thin launcher (<= 80
-#      code lines, no mock WmState / GuiRenderer / rt_winit_ / fn _blend).
-#   6. Retained compatibility host_compositor_core.spl must not duplicate
+#      unified WM core files, PR #21539 Layer 2 receipt owners, and shared
+#      SOSIX-mediated app-launcher files (src/os/services/launcher/*.spl,
+#      src/os/desktop/wm_app_launch_coordinator.spl,
+#      src/os/sosix/{process_launch_runtime_v1,launch_manifest_policy_v1}.spl).
+#   3. Mandatory SOSIX mediation: launcher_registry.spl -> process_launch_runtime_v1
+#      -> process_launch_provider_v1.
+#   4. WmPlatformVariation declares <= 4 fields; thin adapter caps:
+#      wm_main.spl <= 60 code lines, wm_desktop_live.spl <= 80 code lines
+#      (no mock WmState / GuiRenderer / rt_winit_ / fn _blend),
+#      simpleos_process_launch_backend.spl <= 120 code lines,
+#      host_process_launch_adapter.spl <= 150 code lines.
+#   5. Retained compatibility host_compositor_core.spl must not duplicate
 #      class HeadlessHostCompositorBackend: (owned by headless_host_backend.spl).
 #   7. Retained compatibility host_compositor_core.spl must delegate display
 #      transitions to os.compositor.wm_display_transition and external content
@@ -100,6 +108,7 @@ fi
 
 CORE_FORBIDDEN_RE='(os[.]kernel[.]|os[.]drivers[.]framebuffer[.]|os[.]userlib[.]syscall_raw|(^|[^A-Za-z0-9_])(port_inb|port_outb|serial_println|g_vfs_read_file_text|g_vfs_write_file_text|ipc_queue_changes|detect_os|rt_env_get|rt_process_run)([^A-Za-z0-9_]|$)|boot_monotonic_|gui_renderer|GuiRenderer|window_winit|rt_winit_|hosted_backend_|@when[(]os=|backend_vulkan|backend_metal|backend_cuda|backend_directx|sffi_vulkan|sffi_metal|gpu_ffi)'
 L2_FORBIDDEN_RE='(backend_vulkan|backend_metal|sffi_vulkan|sffi_metal)'
+LAUNCHER_FORBIDDEN_RE='(os[.]kernel[.]|os[.]services[.]vfs[.]|os[.]userlib[.]syscall_raw|os[.]userlib[.]process|process_ops|(^|[^A-Za-z0-9_])(rt_file_exists|rt_x86_kernel_start|serial_println|GuiRenderer|rt_env_get|rt_process_run)([^A-Za-z0-9_]|$)|rt_winit_|@when[(]os=)'
 
 strip_and_scan() {
   _file=$1
@@ -179,9 +188,15 @@ check_variation_fields() {
 }
 
 check_wm_main_lines() {
+  check_max_code_lines "$1" "$2" 60 "WM_MAIN_TOO_LONG"
+}
+
+check_max_code_lines() {
   _file=$1
   _rel=$2
-  awk -v rel="$_rel" '
+  _max=$3
+  _tag=$4
+  awk -v rel="$_rel" -v max_lines="$_max" -v tag="$_tag" '
     BEGIN { in_doc = 0; count = 0 }
     {
       sub(/\r$/, "")
@@ -199,7 +214,6 @@ check_wm_main_lines() {
         next
       }
       if (n > 0) {
-        # single-line docstring only
         tmp = t
         gsub(/"""[^"]*"""/, "", tmp)
         gsub(/^[ \t]+|[ \t]+$/, "", tmp)
@@ -208,8 +222,65 @@ check_wm_main_lines() {
       count++
     }
     END {
-      if (count > 60) {
-        print rel ": WM_MAIN_TOO_LONG: " count " > 60 code lines"
+      if (count > max_lines + 0) {
+        print rel ": " tag ": " count " > " max_lines " code lines"
+        exit 1
+      }
+      exit 0
+    }
+  ' "$_file"
+}
+
+strip_and_scan_launcher() {
+  _file=$1
+  _rel=$2
+  awk -v rel="$_rel" -v pat="$LAUNCHER_FORBIDDEN_RE" '
+    BEGIN { in_doc = 0; bad = 0 }
+    {
+      sub(/\r$/, "")
+      line = $0
+      t = line
+      gsub(/^[ \t]+|[ \t]+$/, "", t)
+      if (substr(t, 1, 1) == "#") next
+      n = gsub(/"""/, "&", line)
+      if (in_doc) {
+        if (n % 2 == 1) in_doc = 0
+        next
+      }
+      if (n % 2 == 1) {
+        in_doc = 1
+        next
+      }
+      if (n > 0) gsub(/"""[^"]*"""/, " ", line)
+      sub(/[ \t]+#.*$/, "", line)
+      if (line ~ pat) {
+        if (line ~ /^[ \t]*(use|export[ \t]+use|extern[ \t]+fn|@when\()/ || line ~ /(^|[^A-Za-z0-9_])(rt_file_exists|rt_x86_kernel_start|serial_println|GuiRenderer|rt_env_get|rt_process_run)([^A-Za-z0-9_]|$)/ || line ~ /rt_winit_/) {
+          print rel ":" NR ": FORBIDDEN_LAUNCHER_LEAK: " t
+          bad = 1
+        }
+      }
+    }
+    END { exit bad }
+  ' "$_file"
+}
+
+check_required_import() {
+  _file=$1
+  _rel=$2
+  _mod_re=$3
+  _tag=$4
+  awk -v rel="$_rel" -v mod_re="$_mod_re" -v tag="$_tag" '
+    BEGIN { found = 0 }
+    {
+      sub(/\r$/, "")
+      t = $0
+      gsub(/^[ \t]+|[ \t]+$/, "", t)
+      if (substr(t, 1, 1) == "#") next
+      if (t ~ "^(use|export[ \t]+use)[ \t]+" mod_re) found = 1
+    }
+    END {
+      if (!found) {
+        print rel ": " tag
         exit 1
       }
       exit 0
@@ -301,6 +372,19 @@ run_guard() {
     done
   fi
 
+  if [ -e "$_root/src/os/services/launcher/host_launcher_service.spl" ]; then
+    echo "src/os/services/launcher/host_launcher_service.spl: FORBIDDEN_SEPARATE_LAUNCHER_FILE (retired in Wave B3 / C5)"
+    _fail=1
+  fi
+  if [ -d "$_root/src/os/services/launcher" ]; then
+    for _f in "$_root/src/os/services/launcher"/host_*.spl "$_root/src/os/services/launcher"/*_host_*.spl; do
+      [ -e "$_f" ] || continue
+      _base=$(basename -- "$_f")
+      echo "src/os/services/launcher/$_base: FORBIDDEN_SEPARATE_LAUNCHER_FILE (new separate host launcher file)"
+      _fail=1
+    done
+  fi
+
   # 2. Core leak scan
   for _rel in \
     src/os/compositor/compositor.spl \
@@ -339,6 +423,56 @@ run_guard() {
     fi
     _checked=$((_checked + 1))
     if ! strip_and_scan "$_root/$_rel" "$_rel" "$L2_FORBIDDEN_RE"; then
+      _fail=1
+    fi
+  done
+
+  # 3b. Shared SOSIX-mediated app-launcher leak & mediation scan
+  for _rel in \
+    src/os/services/launcher/launcher.spl \
+    src/os/services/launcher/launcher_registry.spl \
+    src/os/services/launcher/launcher_app_launch_consumer.spl \
+    src/os/services/launcher/launcher_app_launch_wire.spl \
+    src/os/services/launcher/launcher_catalog_projection.spl \
+    src/os/services/launcher/launcher_composition.spl \
+    src/os/services/launcher/launcher_association_registry.spl \
+    src/os/services/launcher/launcher_identity.spl \
+    src/os/services/launcher/launcher_path_helpers.spl \
+    src/os/desktop/wm_app_launch_coordinator.spl \
+    src/os/sosix/process_launch_runtime_v1.spl \
+    src/os/sosix/launch_manifest_policy_v1.spl
+  do
+    if [ ! -f "$_root/$_rel" ]; then
+      echo "ERROR — missing required SOSIX launcher file: $_rel" >&2
+      return 2
+    fi
+    _checked=$((_checked + 1))
+    if ! strip_and_scan_launcher "$_root/$_rel" "$_rel"; then
+      _fail=1
+    fi
+  done
+
+  if ! check_required_import "$_root/src/os/services/launcher/launcher_registry.spl" "src/os/services/launcher/launcher_registry.spl" "os[.]sosix[.]process_launch_runtime_v1" "MISSING_SOSIX_LAUNCH_MEDIATION"; then
+    _fail=1
+  fi
+  if ! check_required_import "$_root/src/os/sosix/process_launch_runtime_v1.spl" "src/os/sosix/process_launch_runtime_v1.spl" "os[.]sosix[.]process_launch_provider_v1" "MISSING_SOSIX_PROVIDER_MEDIATION"; then
+    _fail=1
+  fi
+
+  for _backend_cap in \
+    "src/os/sosix/simpleos_process_launch_backend.spl|120|SIMPLEOS_LAUNCH_BACKEND_TOO_LONG" \
+    "src/os/sosix/host/host_process_launch_adapter.spl|150|HOST_LAUNCH_ADAPTER_TOO_LONG"
+  do
+    _b_rel=${_backend_cap%%|*}
+    _b_rest=${_backend_cap#*|}
+    _b_max=${_b_rest%%|*}
+    _b_tag=${_b_rest#*|}
+    if [ ! -f "$_root/$_b_rel" ]; then
+      echo "ERROR — missing required SOSIX launch backend/adapter: $_b_rel" >&2
+      return 2
+    fi
+    _checked=$((_checked + 1))
+    if ! check_max_code_lines "$_root/$_b_rel" "$_b_rel" "$_b_max" "$_b_tag"; then
       _fail=1
     fi
   done
@@ -387,7 +521,7 @@ run_guard() {
 
 make_valid_fixture() {
   _dir=$1
-  mkdir -p "$_dir/src/os/compositor" "$_dir/src/os/desktop/_DesktopShell" "$_dir/src/os/sosix" "$_dir/src/lib/nogc_async_mut/wm" "$_dir/src/app/liquid_showcase"
+  mkdir -p "$_dir/src/os/compositor" "$_dir/src/os/desktop/_DesktopShell" "$_dir/src/os/sosix/host" "$_dir/src/os/services/launcher" "$_dir/src/lib/nogc_async_mut/wm" "$_dir/src/app/liquid_showcase"
   printf 'use os.compositor.ps2_port_provider.{ps2_port_provider_read_byte}\n' > "$_dir/src/os/compositor/compositor.spl"
   printf 'class HeadlessHostCompositorBackend:\n    w: i32\n' > "$_dir/src/os/compositor/headless_host_backend.spl"
   printf 'pub struct WmPlatformVariation:\n    outer_frame: WmOuterFrameMode\n    initial_2d_backend_hint: text\n    initial_theme_id: text\n    initial_scale_milli: WmScaleMilli\n' > "$_dir/src/os/compositor/wm_platform_variation.spl"
@@ -399,8 +533,22 @@ make_valid_fixture() {
   printf 'use os.desktop.shell.*\n' > "$_dir/src/os/desktop/_DesktopShell/shell_runtime_methods.spl"
   printf 'use os.desktop.shell.*\n' > "$_dir/src/os/desktop/_DesktopShell/shell_workspace_methods.spl"
   printf 'use os.compositor.compositor.{Compositor}\npub fn wm_unified_boot() -> text:\n    "ok"\n' > "$_dir/src/os/desktop/wm_main.spl"
+  printf 'use os.services.launcher.launcher.{launcher_init}\n' > "$_dir/src/os/desktop/wm_app_launch_coordinator.spl"
   printf 'use os.sosix.share_notify_provider.{sosix_notify_create}\n' > "$_dir/src/os/sosix/share.spl"
   printf 'use os.sosix.share_notify_provider.{sosix_notify_wait}\n' > "$_dir/src/os/sosix/queue_notify.spl"
+  printf 'use os.sosix.process_launch_provider_v1.{sosix_process_launch_plan_v1}\n' > "$_dir/src/os/sosix/process_launch_runtime_v1.spl"
+  printf 'pub val SOSIX_SPAWN_RECIPE_APP_LAUNCHER: u8 = 3u8\n' > "$_dir/src/os/sosix/launch_manifest_policy_v1.spl"
+  printf 'use os.sosix.process_launch_runtime_v1.{sosix_process_launch_register_backend_v1}\n' > "$_dir/src/os/sosix/simpleos_process_launch_backend.spl"
+  printf 'use os.sosix.process_launch_runtime_v1.{sosix_process_launch_register_backend_v1}\n' > "$_dir/src/os/sosix/host/host_process_launch_adapter.spl"
+  printf 'use os.sosix.process_launch_runtime_v1.{sosix_process_signal_v1}\n' > "$_dir/src/os/services/launcher/launcher.spl"
+  printf 'use os.sosix.process_launch_runtime_v1.{sosix_process_launch_path_v1}\n' > "$_dir/src/os/services/launcher/launcher_registry.spl"
+  printf 'use os.sosix.launch_manifest_policy_v1.{SOSIX_SPAWN_RECIPE_APP_LAUNCHER}\n' > "$_dir/src/os/services/launcher/launcher_app_launch_consumer.spl"
+  printf 'pub val SIMPLE_APP_LAUNCH_V1_SIZE: u32 = 32\n' > "$_dir/src/os/services/launcher/launcher_app_launch_wire.spl"
+  printf 'use os.services.launcher.launcher_registry.{MAX_APPS}\n' > "$_dir/src/os/services/launcher/launcher_catalog_projection.spl"
+  printf 'use os.sosix.launch_manifest_policy_v1.{manifest_for_kind}\n' > "$_dir/src/os/services/launcher/launcher_composition.spl"
+  printf 'pub fn launcher_associations_authoritative_v1() -> bool:\n    false\n' > "$_dir/src/os/services/launcher/launcher_association_registry.spl"
+  printf 'pub fn canonical_sys_app_name(n: text) -> text:\n    n\n' > "$_dir/src/os/services/launcher/launcher_identity.spl"
+  printf 'use os.sosix.process_launch_runtime_v1.{sosix_executable_path_exists_v1}\n' > "$_dir/src/os/services/launcher/launcher_path_helpers.spl"
   printf 'use nogc_async_mut.wm.host.{WmHost2d}\n' > "$_dir/src/lib/nogc_async_mut/wm/sosix_wm_session.spl"
   printf 'use std.gc_async_mut.gpu.engine2d.web_facade.{VulkanFrameReceipt}\n' > "$_dir/src/os/compositor/compositor_engine2d.spl"
   printf 'use std.gc_async_mut.gpu.engine2d.web_facade.{VulkanFrameReceipt}\n' > "$_dir/src/os/compositor/compositor_gpu_surface_owner.spl"
@@ -507,14 +655,49 @@ run_selftest() {
   _rc=0; run_guard "$_f14" 0 >/dev/null 2>&1 || _rc=$?
   [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: duplicate headless backend expected 1, got $_rc"; return 1; }
 
-  # 15. Undelegated display transition in host_compositor_core.spl -> FAIL (1)
-  _f15="$_tmp/undelegated_host_transition"
+  # 15. Resurrected host_launcher_service.spl -> FAIL (1)
+  _f15="$_tmp/host_launcher_fork"
   make_valid_fixture "$_f15"
-  printf 'use os.compositor.wm_external_content_slot.{wm_external_content_theme_admitted}\n' > "$_f15/src/os/compositor/host_compositor_core.spl"
+  printf '# resurrected fork\n' > "$_f15/src/os/services/launcher/host_launcher_service.spl"
   _rc=0; run_guard "$_f15" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: resurrected host_launcher_service expected 1, got $_rc"; return 1; }
+
+  # 16. Kernel/VFS leak in launcher_registry.spl -> FAIL (1)
+  _f16="$_tmp/launcher_kernel_leak"
+  make_valid_fixture "$_f16"
+  printf 'use os.sosix.process_launch_runtime_v1.{sosix_process_launch_path_v1}\nuse os.kernel.loader.kernel_start.{kernel_start_program}\n' > "$_f16/src/os/services/launcher/launcher_registry.spl"
+  _rc=0; run_guard "$_f16" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: launcher kernel leak expected 1, got $_rc"; return 1; }
+
+  # 17. Host process_ops leak in launcher.spl -> FAIL (1)
+  _f17="$_tmp/launcher_host_proc_leak"
+  make_valid_fixture "$_f17"
+  printf 'use std.nogc_sync_mut.io.process_ops.{process_spawn_async}\n' > "$_f17/src/os/services/launcher/launcher.spl"
+  _rc=0; run_guard "$_f17" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: launcher process_ops leak expected 1, got $_rc"; return 1; }
+
+  # 18. Missing SOSIX mediation in launcher_registry.spl -> FAIL (1)
+  _f18="$_tmp/launcher_no_sosix"
+  make_valid_fixture "$_f18"
+  printf 'pub fn dummy() -> i64:\n    0\n' > "$_f18/src/os/services/launcher/launcher_registry.spl"
+  _rc=0; run_guard "$_f18" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: missing SOSIX mediation expected 1, got $_rc"; return 1; }
+
+  # 19. Oversized host_process_launch_adapter.spl (> 150 code lines) -> FAIL (1)
+  _f19="$_tmp/long_host_adapter"
+  make_valid_fixture "$_f19"
+  awk 'BEGIN { for (i = 1; i <= 155; i++) print "val h" i " = " i }' > "$_f19/src/os/sosix/host/host_process_launch_adapter.spl"
+  _rc=0; run_guard "$_f19" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: host adapter >150 lines expected 1, got $_rc"; return 1; }
+
+  # 20. Undelegated display transition in host_compositor_core.spl -> FAIL (1)
+  _f20="$_tmp/undelegated_host_transition"
+  make_valid_fixture "$_f20"
+  printf 'use os.compositor.wm_external_content_slot.{wm_external_content_theme_admitted}\n' > "$_f20/src/os/compositor/host_compositor_core.spl"
+  _rc=0; run_guard "$_f20" 0 >/dev/null 2>&1 || _rc=$?
   [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: undelegated host display transition expected 1, got $_rc"; return 1; }
 
-  echo "PASS — selftest (15/15 fixtures)"
+  echo "PASS — selftest (20/20 fixtures)"
   return 0
 }
 

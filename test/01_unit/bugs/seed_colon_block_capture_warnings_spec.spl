@@ -1,0 +1,61 @@
+# @cover src/compiler_rust/parser/src/capture_write_check.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Rust seed colon-block capture mutation and indexed write warnings
+
+Regression spec for `colon_block_write_to_enclosing_local_differs_by_lane_2026-12-23`:
+The Rust seed parse-level `capture_write_check` must warn with `W-CAPTURED-WRITE`
+for plain and indexed writes (`n = ...`, `xs[0] = ...`, `d["k"] = ...`) and
+`W-CAPTURE-MUTATION` for receiver-mutating calls (`xs.push(...)`) on enclosing
+locals inside a colon block, while keeping class field writes (`c.x`, `c.xs[0]`),
+own colon-block locals, and module globals silent.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete}
+
+fn run_probe(mode: text, tag: text, src: text) -> (i64, text, text):
+    val path = "/tmp/seed_cb_warn_{tag}_{mode}.spl"
+    file_write(path, src)
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", path])
+    file_delete(path)
+    (code, out.trim(), err.trim())
+
+describe "Rust seed colon-block capture warnings (bug 2026-12-23)":
+    it "warns on n, xs.push, xs[0], and d[k] while staying silent on class fields, own locals, and globals":
+        val src =
+            "class C:\n" +
+            "    x: i64\n" +
+            "    xs: [i64]\n" +
+            "fn block(name: text, body: fn()):\n" +
+            "    body()\n" +
+            "var g_xs = [1]\n" +
+            "fn main():\n" +
+            "    var n = 1\n" +
+            "    var xs = [1]\n" +
+            "    var d: Dict<text, i64> = {\"a\": 1}\n" +
+            "    val c = C(x: 1, xs: [1])\n" +
+            "    block \"b\":\n" +
+            "        n = n + 1\n" +
+            "        xs.push(2)\n" +
+            "        xs[0] = 7\n" +
+            "        d[\"k\"] = 2\n" +
+            "        c.x = 9\n" +
+            "        c.xs[0] = 9\n" +
+            "        var mine = [1]\n" +
+            "        mine.push(3)\n" +
+            "        mine[0] = 4\n" +
+            "        g_xs.push(5)\n" +
+            "        g_xs[0] = 6\n" +
+            "    print \"ok\"\n"
+        for mode in ["interpreter", "jit"]:
+            val (code, out, err) = run_probe(mode, "all", src)
+            expect(code).to_equal(0)
+            expect(out).to_equal("ok")
+            expect(err).to_contain("warning[W-CAPTURED-WRITE]: cannot assign to captured variable `n` inside a colon block")
+            expect(err).to_contain("warning[W-CAPTURE-MUTATION]: `xs.push(...)` mutates captured variable `xs` inside a colon block")
+            expect(err).to_contain("warning[W-CAPTURED-WRITE]: cannot assign to captured variable `xs` inside a colon block")
+            expect(err).to_contain("warning[W-CAPTURED-WRITE]: cannot assign to captured variable `d` inside a colon block")
+            expect(err.contains("`mine`")).to_equal(false)
+            expect(err.contains("`g_xs`")).to_equal(false)
+            expect(err.contains("`c`")).to_equal(false)

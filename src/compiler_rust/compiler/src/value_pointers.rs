@@ -420,15 +420,23 @@ impl PartialEq for Value {
                 },
             ) => na == nb && da == db && ea == eb,
             (Value::Object { class: ca, fields: fa }, Value::Object { class: cb, fields: fb }) => ca == cb && fa == fb,
-            // Reference-semantics class values: same cell is trivially equal;
-            // otherwise structural (class + fields), as for `Value::Object`, so
-            // `==` is unchanged by the storage flip (only identity/aliasing
-            // differs — class_instance_reference_storage_2026-11-03.md).
+            // Decision 38: reference-semantics class instances compare by
+            // identity (pointer equality) everywhere unless the class defines
+            // its own `__eq__` (dispatched in `interpreter/expr/ops.rs`).
+            // Constructible `unit` / `newtype` wrappers are synthesized as
+            // `ClassInstance`s with value semantics (`is_record_unit_class`),
+            // so they keep field-wise value equality.
             (Value::ClassInstance(a), Value::ClassInstance(b)) => {
-                Arc::ptr_eq(a, b) || (a.class() == b.class() && a.fields_snapshot() == b.fields_snapshot())
+                Arc::ptr_eq(a, b)
+                    || (crate::interpreter_unit::is_record_unit_class(a.class())
+                        && a.class() == b.class()
+                        && a.fields_snapshot() == b.fields_snapshot())
             }
-            (Value::ClassInstance(a), Value::Object { class, fields }) | (Value::Object { class, fields }, Value::ClassInstance(a)) => {
-                a.class() == class && a.fields_snapshot() == **fields
+            (Value::ClassInstance(a), Value::Object { class, fields })
+            | (Value::Object { class, fields }, Value::ClassInstance(a)) => {
+                crate::interpreter_unit::is_record_unit_class(a.class())
+                    && a.class() == class
+                    && a.fields_snapshot() == **fields
             }
             (
                 Value::Enum {

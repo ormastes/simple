@@ -1039,10 +1039,14 @@ fn apply_float_option_inline_with_scratch(
                             out.push(MirInst::Copy { dest: *dest, src: bits });
                         }
                         "rt_option_float_tagged" if is_read => {
-                            out.push(MirInst::BoxFloat {
-                                dest: *dest,
-                                value: bits,
-                            });
+                            // `rt_option_float_tagged` is also called without a
+                            // prior presence check (e.g. flattening `[f64?]`
+                            // array literal elements). Emit `rt_option_float_pack`
+                            // with the erased-payload bit (`tag | 8`) so absent
+                            // values produce `NIL` rather than `BoxFloat(0.0)`.
+                            let tag = erased_tag(&mut next_vreg, out, tag);
+                            let no_word = cached_const(&mut next_vreg, out, &mut zero_vreg, 0);
+                            out.push(call(*dest, "rt_option_float_pack", vec![no_word, tag, bits]));
                         }
                         "rt_unwrap_or_self" if is_read && forms.erased_payload[dest.0 as usize] => {
                             let tag = erased_tag(&mut next_vreg, out, tag);
@@ -1496,6 +1500,35 @@ fn run_reassign(n: i64) -> f64:
             non_esc,
             hir.aop_advices,
             read_opt_hir
+        );
+    }
+
+    /// Bug seed_jit_empty_u8_array_pop_returns_nil_word_2026-12-23 (`returned.spl`):
+    /// flattening an inline `f64?` local/call into `[f64?]` via `rt_option_float_tagged`
+    /// must pack with the erased tag (`tag | 8`) so absent elements stay `NIL`
+    /// instead of turning into `BoxFloat(0.0)`.
+    #[test]
+    fn f64_option_array_literal_preserves_none_via_erased_pack() {
+        let src = "
+fn build() -> [f64?]:
+    val p: f64? = nil
+    val l: [f64?] = [p]
+    l
+";
+        let hir = parse_and_lower(src);
+        let mir = crate::mir::lower_to_mir(&hir).expect("mir lowering");
+        let func = mir.functions.iter().find(|f| f.name == "build").expect("build");
+        let insts: Vec<&MirInst> = func.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+        assert!(
+            !insts.iter().any(|i| matches!(i, MirInst::BoxFloat { .. })),
+            "rt_option_float_tagged on inline f64? must not unconditionally BoxFloat(bits)"
+        );
+        assert!(
+            insts.iter().any(|i| matches!(
+                i,
+                MirInst::Call { target, .. } if target.name() == "rt_option_float_pack"
+            )),
+            "rt_option_float_tagged on inline f64? must pack via rt_option_float_pack"
         );
     }
 }

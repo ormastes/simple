@@ -1,8 +1,9 @@
-//! Regression: jit_class_equality_false_and_invalid_heap_print_2026-11-06.
-//!
-//! Under the Cranelift JIT, `==` on two field-equal class objects returned
-//! false and rendering one produced `<invalid-heap:0x..>`, while the
-//! tree-walk interpreter answered `true` / `P(x: 1)`. Both engines must agree.
+//! Regression: jit_class_equality_false_and_invalid_heap_print_2026-11-06 and
+//! Decision 38 (seed_class_equality_by_content_in_the_interpreter_2026-12-25):
+//! Under the Cranelift JIT, value `struct`s compare field-by-field (including
+//! runtime-built text fields and narrow fields), reference `class` instances
+//! compare by identity (pointer equality), and rendering either produces its
+//! fields rather than `<invalid-heap:0x..>`. Both engines must agree.
 
 use simple_compiler::codegen::JitCompiler;
 use simple_compiler::{hir, mir};
@@ -18,25 +19,58 @@ fn run(source: &str) -> i64 {
 }
 
 #[test]
-fn equal_class_objects_compare_equal() {
+fn equal_struct_values_compare_equal_and_classes_compare_by_identity() {
     let source = r#"
-class P:
+struct P:
     x: i64
+
+class C:
+    x: i64
+
+class CustomEq:
+    x: i64
+    fn __eq__(other: CustomEq) -> bool:
+        self.x == other.x
+
+class InferredEq:
+    x: i64
+    fn __eq__(other: InferredEq):
+        self.x == other.x
 
 fn main() -> i64:
     val a = P(x: 1)
     val b = P(x: 1)
     if not (a == b): return 1
     if a != b: return 2
+    val c1 = C(x: 1)
+    val c2 = C(x: 1)
+    if not (c1 == c1): return 3
+    if c1 != c1: return 4
+    if c1 == c2: return 5
+    if not (c1 != c2): return 6
+    val ce1 = CustomEq(x: 7)
+    val ce2 = CustomEq(x: 7)
+    val ce3 = CustomEq(x: 8)
+    if not (ce1 == ce2): return 7
+    if ce1 != ce2: return 8
+    if ce1 == ce3: return 9
+    if not (ce1 != ce3): return 10
+    val ie1 = InferredEq(x: 5)
+    val ie2 = InferredEq(x: 5)
+    val ie3 = InferredEq(x: 6)
+    if not (ie1 == ie2): return 11
+    if ie1 != ie2: return 12
+    if ie1 == ie3: return 13
+    if not (ie1 != ie3): return 14
     return 42
 "#;
-    assert_eq!(run(source), 42, "field-equal class objects must compare equal under JIT");
+    assert_eq!(run(source), 42, "value structs compare by content; classes compare by identity under JIT");
 }
 
 #[test]
-fn unequal_class_objects_compare_unequal() {
+fn unequal_struct_values_compare_unequal() {
     let source = r#"
-class P:
+struct P:
     x: i64
     y: text
 
@@ -91,7 +125,7 @@ fn main() -> i64:
 #[test]
 fn runtime_built_text_fields_compare_by_content() {
     let source = r#"
-class P:
+struct P:
     x: i64
     y: text
 
@@ -114,9 +148,9 @@ fn main() -> i64:
 
 /// Pins the 8-byte-slot-per-field layout assumption for narrow fields.
 #[test]
-fn mixed_narrow_field_class_equality_and_print() {
+fn mixed_narrow_field_struct_equality_and_print() {
     let source = r#"
-class N:
+struct N:
     a: u8
     b: i64
     c: bool
