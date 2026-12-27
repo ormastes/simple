@@ -1,0 +1,59 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic class holding u64 preserves unsigned value across ctor, set, get, and get_or (repro)
+
+Reproducer for `native_generic_class_u64_value_read_signed_2026-12-26`:
+`Box<i64, u64>` holding `u64` max (`18446744073709551615`) or `40` previously
+returned a raw heap pointer from `t.get_or(1, big)`, printed `-1` / failed `x > 5`
+after `set(1, big)`, and divided `40` by 8 to `5` through `e.get(1) ?? s`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_SRC = r"""
+class Box<K, V>:
+    k: K?
+    v: V?
+    n: i64
+
+    fn get(key: K) -> V?:
+        if self.k == Some(key):
+            return self.v
+        None
+
+    fn get_or(key: K, d: V) -> V:
+        self.get(key) ?? d
+
+    me set(key: K, val_: V):
+        self.k = Some(key)
+        self.v = Some(val_)
+
+fn main() -> i64:
+    val big: u64 = 18446744073709551615
+    var t: Box<i64, u64> = Box(k: Some(1), v: Some(big), n: 0)
+    val r1 = t.get_or(1, big)
+    val eq1 = r1 == big
+    t.set(1, big)
+    val x = t.get_or(1, 0)
+    val gt = x > 5
+    val s: u64 = 40
+    var e: Box<i64, u64> = Box(k: None, v: None, n: 0)
+    e.set(1, s)
+    val r3 = e.get(1) ?? 0u64
+    print "{r1} {eq1} {x} {gt} {r3}"
+    0
+"""
+
+describe "Generic class holding u64 values (repro), native":
+    if host_os() != "linux":
+        skip("preserves unsigned u64 max and 40 across Box<i64, u64> ctor, set, get, and get_or", "the link line uses Linux linker flags")
+    else:
+        it "preserves unsigned u64 max and 40 across Box<i64, u64> ctor, set, get, and get_or":
+            step("Compile and run generic class u64 reproducer natively")
+            expect(native_program_output(REPRO_SRC, "native_generic_class_u64_repro")).to_equal("18446744073709551615 true 18446744073709551615 true 40\n")

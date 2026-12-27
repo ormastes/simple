@@ -1,6 +1,6 @@
 # Native code computes in f32 where an f32 meets an f64 in an `if`, a `match` or `??`
 
-**Status:** OPEN (P2)
+**Status:** FIXED (P2, 2026-12-27, wave4c) — widened `f32? ?? f64?` in `null_coalesce_optional_fallback_type` and widened `F32` `NullCoalesce` merge slots to `F64` when fallback is `F64` (`src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`, `src/compiler/50.mir/_MirLowering/module_lowering.spl`). Verified all 8 programs and 90/90 cells of `f32_literal_operand_type_spec.spl` via `test/01_unit/compiler/mir/native_f32_with_f64_join_repro_spec.spl` and `test/01_unit/compiler/mir/native_f32_with_f64_join_prevention_spec.spl`.
 **Found:** 2026-12-24, reviews 90, 95 and 101 of `work/rel100-f32-literal-c21f`
 
 ## What is wrong
