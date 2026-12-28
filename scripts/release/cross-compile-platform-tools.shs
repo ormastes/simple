@@ -1303,7 +1303,12 @@ run_tool_build() {
   if [ -z "$_tree_budget_kib" ] && [ "$THREADS" -gt 1 ]; then
     _tree_budget_kib=$(resolve_release_tree_memory_budget_kib)
   fi
-  _msvc_mode_env="SIMPLE_FILE_WORKERS=1 SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH:-64}"
+  _msvc_mode_env="SIMPLE_FILE_WORKERS=1"
+  if [ -n "${SIMPLE_FILE_WORKER_BATCH:-}" ]; then
+    _msvc_mode_env="$_msvc_mode_env SIMPLE_FILE_WORKER_BATCH=$SIMPLE_FILE_WORKER_BATCH"
+  elif [ -n "$_tree_budget_kib" ] && [ "$_tree_budget_kib" -le 12582912 ] 2>/dev/null; then
+    _msvc_mode_env="$_msvc_mode_env SIMPLE_FILE_WORKER_BATCH=8"
+  fi
   if [ "${SIMPLE_HIR_SHARDING:-}" = "0" ]; then
     _msvc_mode_env="$_msvc_mode_env SIMPLE_HIR_SHARDING=0"
   fi
@@ -1351,6 +1356,12 @@ run_tool_build() {
           LIBPATH="${LIBPATH:-}" \
           MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:-CL=}" \
           SIMPLE_LLVM_PATH="${SIMPLE_LLVM_PATH:-}" \
+          ${SIMPLE_LLVM_ROOT:+"SIMPLE_LLVM_ROOT=$SIMPLE_LLVM_ROOT"} \
+          ${SIMPLE_LLVM_WIN_ROOT_23:+"SIMPLE_LLVM_WIN_ROOT_23=$SIMPLE_LLVM_WIN_ROOT_23"} \
+          SIMPLE_LINK_THREADS="${SIMPLE_LINK_THREADS:-2}" \
+          ${SIMPLE_LINK_LOW_MEMORY:+"SIMPLE_LINK_LOW_MEMORY=$SIMPLE_LINK_LOW_MEMORY"} \
+          ${SIMPLE_LINK_LOCK_FILE:+"SIMPLE_LINK_LOCK_FILE=$SIMPLE_LINK_LOCK_FILE"} \
+          ${SIMPLE_HOST_TOTAL_MEM_KIB_CACHED:+"SIMPLE_HOST_TOTAL_MEM_KIB_CACHED=$SIMPLE_HOST_TOTAL_MEM_KIB_CACHED"} \
           SIMPLE_CACHE="${SIMPLE_CACHE:-}" \
           SIMPLE_NATIVE_BUILD_CLEAN="${SIMPLE_NATIVE_BUILD_CLEAN:-}" \
           TMPDIR="$_np_tmp" \
@@ -1654,17 +1665,27 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     _tool_mode_flags="--mode one-binary"
     case "$LINK_MODE" in
       one-binary)
-        _tool_mode_flags="--mode one-binary${LIBRARY_UNITS_FLAG:+ $LIBRARY_UNITS_FLAG}"
+        if [ "$T_FAMILY" = "windows-msvc" ]; then
+          _tool_mode_flags="--mode dynload${LIBRARY_UNITS_FLAG:+ $LIBRARY_UNITS_FLAG}"
+        else
+          _tool_mode_flags="--mode one-binary${LIBRARY_UNITS_FLAG:+ $LIBRARY_UNITS_FLAG}"
+        fi
         ;;
       dynlib)
-        if [ "$T_FAMILY" = "windows-mingw" ] || [ "$T_FAMILY" = "windows-msvc" ]; then
+        if [ "$T_FAMILY" = "windows-mingw" ]; then
           _tool_mode_flags="--mode one-binary --library-units"
+        elif [ "$T_FAMILY" = "windows-msvc" ]; then
+          _tool_mode_flags="--mode dynload --library-units"
         else
           _tool_mode_flags="--mode dynload --library-units-dynlib"
         fi
         ;;
       static)
-        _tool_mode_flags="--mode one-binary --library-units"
+        if [ "$T_FAMILY" = "windows-msvc" ]; then
+          _tool_mode_flags="--mode dynload --library-units"
+        else
+          _tool_mode_flags="--mode one-binary --library-units"
+        fi
         ;;
     esac
   fi
@@ -1737,7 +1758,7 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
       elif ! stage_mingw_libunwind "$_art_path"; then
         _tstatus="failed_libunwind"
         rm -f "$_art_path"
-      elif [ "$SMOKE_HOST" -eq 1 ] && [ "$HOST_PLAT" = "$T_PLATFORM" ] && ! smoke_tool_on_host "$TOOL_NAME" "$TOOL_KIND" "$_art_path"; then
+      elif [ "$SMOKE_HOST" -eq 1 ] && { [ "$HOST_PLAT" = "$T_PLATFORM" ] || { [ "$HOST_PLAT" = "windows-x86_64" ] && [ "$T_PLATFORM" = "windows-x86_64-msvc" ]; }; } && ! smoke_tool_on_host "$TOOL_NAME" "$TOOL_KIND" "$_art_path"; then
         _tstatus="failed_smoke"
       else
         _tstatus="ok"

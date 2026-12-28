@@ -107,6 +107,11 @@ jobs:
           printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
           git checkout --detach "$TARGET_COMMIT"
 
+          BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
+          BASE_VER_RE=$(printf '%s' "$BASE_VER" | sed 's/\./\\./g')
+          BASE_MM=$(printf '%s' "$BASE_VER" | awk -F. '{ print $1 "." $2 }')
+          BASE_MM_RE=$(printf '%s' "$BASE_MM" | sed 's/\./\\./g')
+
           ALL_RELEASE_TAGS=""
           if [ -z "$INPUT_SIMPLE_RC_TAG" ] || [ -z "$INPUT_TOOLS_RC_TAG" ]; then
             ALL_RELEASE_TAGS=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
@@ -126,9 +131,42 @@ jobs:
 
           TOOLS_RC_TAG="$INPUT_TOOLS_RC_TAG"
           if [ -z "$TOOLS_RC_TAG" ]; then
+            rank_tools_tags_desc() {
+              _re="$1" awk '
+                $0 ~ ENVIRON["_re"] {
+                  t = $0
+                  if (seen[t]++) next
+                  v = t
+                  sub(/^(tools-v|tools-)/, "", v)
+                  is_stable = 1; rc_num = 0; rc_sub = 0
+                  if (v ~ /-rc\./) {
+                    is_stable = 0
+                    split(v, parts, "-rc\\.")
+                    base = parts[1]
+                    split(parts[2], rcs, "\\.")
+                    rc_num = rcs[1] + 0
+                    rc_sub = (rcs[2] != "") ? (rcs[2] + 0) : 0
+                  } else {
+                    base = v
+                  }
+                  split(base, nums, "\\.")
+                  printf "%06d.%06d.%06d.%d.%06d.%06d\t%s\n", nums[1]+0, nums[2]+0, nums[3]+0, is_stable, rc_num, rc_sub, t
+                }
+              ' | LC_ALL=C sort -r | awk -F '\t' '{ print $2 }'
+            }
             TOOLS_RC_TAG=$(printf '%s\n' "$ALL_RELEASE_TAGS" \
-              | grep -E '^(tools-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|tools-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$' \
+              | rank_tools_tags_desc "^(tools-${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?|tools-v${BASE_VER_RE}(-rc\\.[0-9]+(\\.[0-9]+)?)?)$" \
               | head -n 1 || true)
+            if [ -z "$TOOLS_RC_TAG" ] && [ "$INPUT_CHANNEL" = "rc" ]; then
+              TOOLS_RC_TAG=$(printf '%s\n' "$ALL_RELEASE_TAGS" \
+                | rank_tools_tags_desc "^(tools-${BASE_MM_RE}\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|tools-v${BASE_MM_RE}\\.[0-9]+(-rc\\.[0-9]+(\\.[0-9]+)?)?)$" \
+                | head -n 1 || true)
+            fi
+            if [ -z "$TOOLS_RC_TAG" ]; then
+              TOOLS_RC_TAG=$(printf '%s\n' "$ALL_RELEASE_TAGS" \
+                | rank_tools_tags_desc '^(tools-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|tools-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+(\.[0-9]+)?)?)$' \
+                | head -n 1 || true)
+            fi
           fi
           if [ -z "$TOOLS_RC_TAG" ]; then
             echo "::warning::No published tools-*/tools-v* release found; assemble will use source fallback for simple_build_runner, simple_test_runner, and spm."
@@ -161,7 +199,6 @@ jobs:
           sh scripts/release/check-sdk-release-downloads.shs --selftest
           sh scripts/release/stage-sdk-debs.shs --selftest
 
-          BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
           if [ -n "$INPUT_RELEASE_TAG" ]; then
             RELEASE_TAG="$INPUT_RELEASE_TAG"
           elif [ "$INPUT_CHANNEL" = "stable" ]; then
@@ -231,7 +268,7 @@ jobs:
     name: Assemble SDK (${{ matrix.target.platform }})
     needs: select
     runs-on: ${{ matrix.target.asm_runner }}
-    timeout-minutes: 240
+    timeout-minutes: 340
     continue-on-error: ${{ matrix.target.tier != 'stable' || (needs.select.outputs.channel == 'rc' && matrix.target.platform == 'windows-x86_64-msvc') }}
     strategy:
       fail-fast: false
@@ -432,7 +469,7 @@ jobs:
           }
 
           find_release_asset() {
-            local _pref="$1" _allow_fb="$2" _tag_re="$3" _asset_re="$4" _exclude_re="${5:-}" _asset="" _cand="" _ranked=""
+            local _pref="$1" _allow_fb="$2" _tag_re="$3" _asset_re="$4" _exclude_re="${5:-}" _mm_tag_re="${6:-}" _asset="" _cand="" _ranked="" _re=""
             _found_tag=""
             _found_asset=""
             if [ -n "$_pref" ]; then
@@ -446,23 +483,30 @@ jobs:
             if [ "$_allow_fb" != "true" ]; then
               return 1
             fi
-            _ranked=$(rank_rc_tags_desc "$_tag_re")
-            while IFS= read -r _cand; do
-              [ -n "$_cand" ] || continue
-              [ "$_cand" = "$_pref" ] && continue
-              _asset=$(match_asset_in_tag "$_cand" "$_asset_re" "$_exclude_re")
-              if [ -n "$_asset" ]; then
-                _found_tag="$_cand"
-                _found_asset="$_asset"
-                return 0
-              fi
-            done <<< "$_ranked"
+            for _re in "$_tag_re" "$_mm_tag_re"; do
+              [ -n "$_re" ] || continue
+              _ranked=$(rank_rc_tags_desc "$_re")
+              while IFS= read -r _cand; do
+                [ -n "$_cand" ] || continue
+                [ "$_cand" = "$_pref" ] && continue
+                _asset=$(match_asset_in_tag "$_cand" "$_asset_re" "$_exclude_re")
+                if [ -n "$_asset" ]; then
+                  _found_tag="$_cand"
+                  _found_asset="$_asset"
+                  return 0
+                fi
+              done <<< "$_ranked"
+            done
             return 1
           }
 
+          BASE_MM=$(printf '%s' "$BASE_VER" | awk -F. '{ print $1 "." $2 }')
+          BASE_MM_RE=$(printf '%s' "$BASE_MM" | sed 's/\./\\./g')
           compiler_tag_re="^(rc-${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?)$"
+          compiler_mm_tag_re="^(rc-${BASE_MM_RE}\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v${BASE_MM_RE}\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?)$"
           compiler_any_rc_re="^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?)$"
           tools_tag_re="^(tools-${BASE_VER_RE}-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v${BASE_VER_RE}-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
+          tools_mm_tag_re="^(tools-${BASE_MM_RE}\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v${BASE_MM_RE}\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
           tools_any_rc_re="^(tools-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
 
           # Exclude Phase-1 Rust seed SPKs (seed binaries fail --emit-shared and are refused by assemble-sdk-spk.shs).
@@ -470,7 +514,10 @@ jobs:
           spk_exclude_re="-phase1-"
           spk_tag=""
           spk_asset=""
-          if find_release_asset "$SIMPLE_RC_TAG" "$ALLOW_SIMPLE_FALLBACK" "$compiler_tag_re" "$spk_pat" "$spk_exclude_re"; then
+          compiler_dir=""
+          need_compiler_build="false"
+          need_fallback_build="false"
+          if find_release_asset "$SIMPLE_RC_TAG" "$ALLOW_SIMPLE_FALLBACK" "$compiler_tag_re" "$spk_pat" "$spk_exclude_re" "$compiler_mm_tag_re"; then
             spk_tag="$_found_tag"
             spk_asset="$_found_asset"
           elif [ "$ALLOW_SIMPLE_FALLBACK" = "true" ] && [ "$CHANNEL" = "rc" ] && \
@@ -478,26 +525,35 @@ jobs:
             spk_tag="$_found_tag"
             spk_asset="$_found_asset"
           fi
-          [ -n "$spk_asset" ] || { echo "No non-seed compiler SPK matching $spk_pat in $SIMPLE_RC_TAG (fallback=$ALLOW_SIMPLE_FALLBACK, channel=$CHANNEL, base=$BASE_VER)" >&2; exit 1; }
-          if [ "$spk_tag" != "$SIMPLE_RC_TAG" ]; then
-            echo "::warning::Using compiler SPK $spk_asset from fallback release $spk_tag for $PLATFORM (preferred $SIMPLE_RC_TAG had no match)"
+          if [ -n "$spk_asset" ]; then
+            if [ "$spk_tag" != "$SIMPLE_RC_TAG" ]; then
+              echo "::warning::Using compiler SPK $spk_asset from fallback release $spk_tag for $PLATFORM (preferred $SIMPLE_RC_TAG had no match)"
+            fi
+            gh release download "$spk_tag" --repo "$GITHUB_REPOSITORY" \
+              -p "$spk_asset" -p "${spk_asset}.sha256" -D "$work/compiler_dl"
+            verify_sha256_pair "$work/compiler_dl/$spk_asset" "$work/compiler_dl/${spk_asset}.sha256" || {
+              echo "SHA-256 verification failed for $spk_asset (from $spk_tag)" >&2; exit 1
+            }
+            "$tar_cmd" -xzf "$work/compiler_dl/$spk_asset" -C "$work/compiler"
+            compiler_dir=$(find "$work/compiler" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            [ -n "$compiler_dir" ] || compiler_dir="$work/compiler"
+          elif [ "$PLATFORM" = "windows-x86_64-msvc" ] && [ "$CHANNEL" = "rc" ]; then
+            need_compiler_build="true"
+            need_fallback_build="true"
+            spk_tag=""
+            compiler_dir=""
+            echo "::warning::No non-seed compiler SPK matching $spk_pat found in $SIMPLE_RC_TAG (fallback=$ALLOW_SIMPLE_FALLBACK, channel=$CHANNEL, base=$BASE_VER); will cold-build windows-x86_64-msvc compiler from pinned source SHA"
+          else
+            echo "No non-seed compiler SPK matching $spk_pat in $SIMPLE_RC_TAG (fallback=$ALLOW_SIMPLE_FALLBACK, channel=$CHANNEL, base=$BASE_VER)" >&2
+            exit 1
           fi
-          gh release download "$spk_tag" --repo "$GITHUB_REPOSITORY" \
-            -p "$spk_asset" -p "${spk_asset}.sha256" -D "$work/compiler_dl"
-          verify_sha256_pair "$work/compiler_dl/$spk_asset" "$work/compiler_dl/${spk_asset}.sha256" || {
-            echo "SHA-256 verification failed for $spk_asset (from $spk_tag)" >&2; exit 1
-          }
-          "$tar_cmd" -xzf "$work/compiler_dl/$spk_asset" -C "$work/compiler"
-          compiler_dir=$(find "$work/compiler" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          [ -n "$compiler_dir" ] || compiler_dir="$work/compiler"
 
           tools_pat="^simple-tools-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.tar\\.gz$"
           tools_tag=""
           tools_asset=""
           tools_dir=""
-          need_fallback_build="false"
           if [ -n "$TOOLS_RC_TAG" ]; then
-            if find_release_asset "$TOOLS_RC_TAG" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$tools_pat"; then
+            if find_release_asset "$TOOLS_RC_TAG" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$tools_pat" "" "$tools_mm_tag_re"; then
               tools_tag="$_found_tag"
               tools_asset="$_found_asset"
             elif [ "$ALLOW_TOOLS_FALLBACK" = "true" ] && [ "$CHANNEL" = "rc" ] && \
@@ -528,7 +584,7 @@ jobs:
               case "$PLATFORM" in windows-*) exe=".exe" ;; esac
               required_tools=$(sh scripts/release/assemble-sdk-spk.shs --list-required-tools | tr '\r\n' '  ')
               for tool in $required_tools; do
-                if [ ! -s "$tools_dir/bin/$tool$exe" ] && [ ! -s "$tools_dir/$tool$exe" ] && [ ! -s "$compiler_dir/bin/$tool$exe" ]; then
+                if [ ! -s "$tools_dir/bin/$tool$exe" ] && [ ! -s "$tools_dir/$tool$exe" ] && { [ -z "$compiler_dir" ] || [ ! -s "$compiler_dir/bin/$tool$exe" ]; }; then
                   need_fallback_build="true"
                   echo "NOTE: $tools_asset and compiler SPK lack $tool$exe; will compile missing SDK binaries from pinned source SHA" >&2
                 fi
@@ -547,7 +603,7 @@ jobs:
           libs_tag=""
           libs_asset=""
           if [ -n "$libs_pref" ]; then
-            if find_release_asset "$libs_pref" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$libs_pat"; then
+            if find_release_asset "$libs_pref" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$libs_pat" "" "$tools_mm_tag_re"; then
               libs_tag="$_found_tag"
               libs_asset="$_found_asset"
             elif [ "$ALLOW_TOOLS_FALLBACK" = "true" ] && [ "$CHANNEL" = "rc" ] && \
@@ -598,7 +654,7 @@ jobs:
           need_backend_build="false"
           # Keyed on the plugin itself: a tools RC built with tools=all has static
           # IDE libraries in lib/, which are not a substitute.
-          if [ -z "$backends_dir" ] && ! has_backend_plugin "$lib_dir" && ! has_backend_plugin "$compiler_dir/lib" &&
+          if [ -z "$backends_dir" ] && ! has_backend_plugin "$lib_dir" && { [ -z "$compiler_dir" ] || ! has_backend_plugin "$compiler_dir/lib"; } &&
              { [ "$need_tools_build" = true ] || ! has_backend_plugin "$tools_dir/lib"; }; then
             need_backend_build="true"
             need_fallback_build="true"
@@ -607,6 +663,7 @@ jobs:
 
           echo "compiler_dir=$compiler_dir" >> "$GITHUB_OUTPUT"
           echo "backends_dir=$backends_dir" >> "$GITHUB_OUTPUT"
+          echo "need_compiler_build=$need_compiler_build" >> "$GITHUB_OUTPUT"
           echo "need_tools_build=$need_tools_build" >> "$GITHUB_OUTPUT"
           echo "need_backend_build=$need_backend_build" >> "$GITHUB_OUTPUT"
           echo "spk_tag=$spk_tag" >> "$GITHUB_OUTPUT"
@@ -787,6 +844,89 @@ jobs:
             platform-tools-v1-${{ matrix.target.platform }}-s2-${{ needs.select.outputs.variant }}-
             platform-tools-v1-${{ matrix.target.platform }}-s3-${{ needs.select.outputs.variant }}-
             platform-tools-v1-${{ matrix.target.platform }}-${{ needs.select.outputs.variant }}-
+      - name: Install Rust nightly toolchain (windows-x86_64-msvc cold compiler fallback)
+        if: steps.dl.outputs.need_compiler_build == 'true' && matrix.target.platform == 'windows-x86_64-msvc'
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          targets: x86_64-pc-windows-msvc
+      - name: Cache Windows bootstrap Cargo target (windows-x86_64-msvc cold compiler fallback)
+        if: steps.dl.outputs.need_compiler_build == 'true' && matrix.target.platform == 'windows-x86_64-msvc'
+        uses: actions/cache@v4
+        with:
+          path: build/c
+          key: windows-msvc-sdk-cargo-v1-${{ hashFiles('src/compiler_rust/Cargo.lock', 'src/compiler_rust/**/*.rs', 'src/runtime/**') }}
+          restore-keys: |
+            windows-msvc-sdk-cargo-v1-${{ hashFiles('src/compiler_rust/Cargo.lock') }}-
+            windows-msvc-sdk-cargo-v1-
+      - name: Compile windows-x86_64-msvc compiler (cold fallback)
+        id: fallback_compiler
+        if: steps.dl.outputs.need_compiler_build == 'true' && matrix.target.platform == 'windows-x86_64-msvc'
+        env:
+          VARIANT: ${{ needs.select.outputs.variant }}
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "10485760"
+          SIMPLE_FILE_WORKER_BATCH: "8"
+          SIMPLE_LINK_THREADS: "2"
+          SIMPLE_LINK_LOW_MEMORY: "1"
+        run: |
+          set -euo pipefail
+          tmp_base="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null 2>&1; then
+            tmp_base=$(cygpath -u "$RUNNER_TEMP")
+          fi
+          cold_out="$PWD/build/platform-tools/cold-start-bootstrap"
+          compiler_out="$tmp_base/sdk-inputs/compiler-built"
+          mkdir -p "$cold_out" "$compiler_out"
+          export LLVM_SYS_231_PREFIX="$SIMPLE_LLVM_ROOT"
+          export CC_x86_64_pc_windows_msvc="$CC"
+          export SIMPLE_NATIVE_BUILD_TARGET="x86_64-pc-windows-msvc"
+          export SIMPLE_WINDOWS_ABI="msvc"
+          export SIMPLE_LINKER_FLAVOR="msvc"
+          export SIMPLE_BOOTSTRAP_LIVE_TREE=1
+          export SIMPLE_BOOTSTRAP_SCHEDULER_CPU_SLOTS=2
+          rc=0
+          SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+            --target=x86_64-pc-windows-msvc \
+            --backend=llvm \
+            --mode=dynload \
+            --full-bootstrap \
+            --stop-after-stage2 \
+            --defer-stage2-compiler-tests \
+            --no-mcp \
+            --output="$cold_out" \
+            --jobs=2 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            for f in "$cold_out"/logs/*/stage2-native-build.log "$cold_out"/logs/*/stage2-compiler-tests.log; do
+              if [ -f "$f" ]; then
+                echo "=== tail -n 80 $f ===" >&2
+                tail -n 80 "$f" >&2 || true
+              fi
+            done
+            exit "$rc"
+          fi
+          bin="$cold_out/stage2/x86_64-pc-windows-msvc/simple.exe"
+          [ -f "$bin" ] || bin=$(find "$cold_out/stage2" -type f -name simple.exe -print -quit)
+          [ -n "$bin" ] && [ -f "$bin" ] || { echo "cold-start bootstrap missing Stage 2 compiler under $cold_out/stage2" >&2; exit 1; }
+          chmod +x "$bin"
+          "$bin" --version
+          set -- \
+            --platform windows-x86_64-msvc \
+            --compiler "$bin" \
+            --out "$compiler_out" \
+            --cache-dir "build/platform-tools/cache-windows-x86_64-msvc" \
+            --variant "$VARIANT" \
+            --backends none \
+            --skip-dynlibs \
+            --threads 2 \
+            --stream-log \
+            --verify
+          if [ "$VARIANT" = "release" ]; then
+            set -- "$@" --reuse-bin "$bin" --phase 2
+          else
+            set -- "$@" --phase 3
+          fi
+          sh scripts/release/native-platform-rc.shs "$@"
+          echo "compiler_dir=$compiler_out" >> "$GITHUB_OUTPUT"
       - name: Compile mandatory SDK binaries and backend plugin (fallback)
         id: fallback_tools
         if: steps.dl.outputs.need_fallback_build == 'true'
@@ -797,9 +937,12 @@ jobs:
           VARIANT: ${{ needs.select.outputs.variant }}
           SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
           SPK_TAG: ${{ steps.dl.outputs.spk_tag }}
-          COMPILER_DIR: ${{ steps.dl.outputs.compiler_dir }}
+          COMPILER_DIR: ${{ steps.fallback_compiler.outputs.compiler_dir || steps.dl.outputs.compiler_dir }}
           EXISTING_TOOLS_DIR: ${{ steps.dl.outputs.tools_dir }}
-          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: ${{ matrix.target.asm_runner == 'macos-15' && '10485760' || '14680064' }}
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: ${{ matrix.target.asm_runner == 'macos-15' && '10485760' || matrix.target.asm_runner == 'windows-2025' && '10485760' || '14680064' }}
+          SIMPLE_FILE_WORKER_BATCH: ${{ matrix.target.asm_runner == 'windows-2025' && '8' || '' }}
+          SIMPLE_LINK_THREADS: "2"
+          SIMPLE_LINK_LOW_MEMORY: "1"
           SIMPLE_RELEASE_LINK_JOBS: '1'
           SIMPLE_RELEASE_LINK_THREADS: '1'
           NEED_TOOLS_BUILD: ${{ steps.dl.outputs.need_tools_build }}
@@ -822,6 +965,7 @@ jobs:
             _b=$(find "$_d" -type f -name 'simple-runtime' | head -n 1 || true)
             [ -n "$_b" ] || _b=$(find "$_d" -type f -name 'simple-bootstrap' | head -n 1 || true)
             [ -n "$_b" ] || _b=$(find "$_d" -type f -name 'simple.exe' | head -n 1 || true)
+            [ -n "$_b" ] || _b=$(find "$_d" -type f -name 'simple-debug.exe' | head -n 1 || true)
             [ -n "$_b" ] || _b=$(find "$_d" -type f -name 'simple' | head -n 1 || true)
             printf '%s\n' "$_b"
           }
@@ -979,7 +1123,7 @@ jobs:
           VARIANT: ${{ needs.select.outputs.variant }}
           SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
           TOOLS_RC_TAG: ${{ steps.dl.outputs.tools_tag || needs.select.outputs.tools_rc_tag }}
-          COMPILER_DIR: ${{ steps.dl.outputs.compiler_dir }}
+          COMPILER_DIR: ${{ steps.fallback_compiler.outputs.compiler_dir || steps.dl.outputs.compiler_dir }}
           TOOLS_DIR: ${{ steps.fallback_tools.outputs.tools_dir || steps.dl.outputs.tools_dir }}
           LIB_DIR: ${{ steps.dl.outputs.lib_dir }}
           BACKENDS_DIR: ${{ steps.fallback_tools.outputs.backends_dir || steps.dl.outputs.backends_dir }}
@@ -1124,11 +1268,20 @@ jobs:
         if: matrix.target.platform == 'windows-x86_64-msvc'
         shell: pwsh
         run: |
-          $binDir = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1\bin'
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $binDir = Join-Path $llvmRoot 'bin'
           $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "SIMPLE_LLVM_WIN_ROOT_23=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_ROOT=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "SIMPLE_LLVM_PATH=$binDir\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CC=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "LD=$binDir\lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_WINDOWS_ABI=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LINKER_FLAVOR=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MSYS2_ENV_CONV_EXCL=CL=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LINK_THREADS=2" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LINK_LOW_MEMORY=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Setup QEMU binfmt (linux-riscv64)
         if: matrix.target.platform == 'linux-riscv64'
         run: |
