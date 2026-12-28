@@ -131,6 +131,19 @@ highest-cost trap in this area.
 Features: `6ae2baad0ec` (fill series), `5d26fefc65c` (named ranges),
 `17aa03de98d3` (hide/unhide TUI commands).
 
+## Desktop GUI (2026-12-28)
+
+Source: `ormastes/simple-ide`, `src/office/desktop/` and
+`src/office/gui_native_host.spl`. Guide: `doc/07_guide/app/office/desktop.md`
+there. `src/app/office/` here is a frozen copy.
+
+- Bound slices with `byte_len()`: `len()` counts characters, `slice()` bytes.
+- Remove dict entries in place; never assign the result of `remove`.
+- A function declared `-> T` must not `return Some(x)`.
+- On Metal use `Engine2D.create_with_backend_fast`; the normal constructor also
+  draws every frame on the CPU.
+- Findings: `doc/08_tracking/bug/office_desktop_compiler_findings_2026-12-28.md`.
+
 ## Affected layers
 
 - [test_runner layer expert](../../layer_expert/test_runner/skill.md) — carries
