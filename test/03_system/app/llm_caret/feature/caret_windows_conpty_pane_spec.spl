@@ -1,0 +1,331 @@
+# @platform: windows
+# @cover src/app/llm_caret/pane_backend.spl 40%
+# @cover src/os/apps/smux/pane_io_service.spl 40%
+"""
+# Caret Suite panes on a live Windows ConPTY
+
+## Purpose and audience
+Release evidence for the native Windows part of PH-13 and the local part of
+PH-14: what a real console child receives, prints and survives when the Caret
+Suite pane backend drives it. Audience: Caret Suite and smux maintainers.
+
+## Host and evidence boundary
+Needs a Windows host with ConPTY, `cmd.exe`, `tasklist` and Windows PowerShell.
+Nothing is simulated and nothing is skipped: without a PTY provider the spawn
+assertion fails. The provider is the one behind `std.sys.pty` in the binary
+that runs the spec (the seed's Rust ConPTY under the seed interpreter), not the
+pure-Simple `windows_pty_owner.spl`, which has its own live spec.
+
+Expected values are absent from every command that is typed, so console echo
+cannot satisfy them: the child has to expand, slice or compute them. Process
+liveness is read back with `tasklist`, not from the pane backend.
+
+## Not covered
+IME composition (needs a real GUI input session), painted pixels, and the
+Caret A2UI host's detach/stop actions, which do not own a PTY.
+"""
+# @manual_section: caret-windows-conpty
+# @req PH-13 PH-14
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.{thread_sleep_ms}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{file_exists, dir_remove_all}
+use std.nogc_async_mut.sosix.host_facade.{sosix_run}
+use os.apps.smux.api.{smux_reset_for_test, smux_list_sessions, smux_list_windows,
+    smux_attach, smux_detach, smux_list_clients, smux_capture_cells,
+    smux_input_status, smux_pane_bracketed_paste, smux_poll_output}
+use app.llm_caret.pane_backend.{Pane, PaneSendKind, PaneDeliveryState, PaneDeliveryReceipt,
+    pane_submit_capabilities_default, pane_spawn_at, pane_send_typed, pane_send,
+    pane_send_raw, pane_send_key, pane_capture, pane_resize, pane_list, pane_kill,
+    pane_current_generation}
+
+# Reads console input in VT mode without line editing and prints each byte as
+# hex. It enables bracketed paste first, as an agent TUI does.
+val HEX_CHILD: text = r"""$k=Add-Type -PassThru -Name K -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n); [DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h,uint m);'; [void]$k::SetConsoleMode($k::GetStdHandle(-10),0x200); $i=[Console]::OpenStandardInput(); [Console]::Write([char]27+'[?2004h'+'RAW-READY:'); while(($b=$i.ReadByte()) -ge 0){[Console]::Write($b.ToString('X2')+'.')}"""
+
+fn screen(session: text, pane: text) -> text:
+    pane_capture(session, pane, 200).join("\n")
+
+fn await_screen(session: text, pane: text, needle: text) -> text:
+    var seen = screen(session, pane)
+    var attempt = 0
+    while attempt < 200 and not seen.contains(needle):
+        thread_sleep_ms(50)
+        seen = screen(session, pane)
+        attempt = attempt + 1
+    expect(seen).to_contain(needle)
+    seen
+
+fn open_cmd(session: text, cols: i64, rows: i64) -> Pane:
+    val pane = pane_spawn_at(session, "cmd", "cmd.exe", ["/d", "/q"], cols, rows, "")
+    expect(pane.error).to_equal("")
+    expect(pane.pid).to_be_greater_than(0)
+    val _banner = await_screen(session, pane.pane_id, ">")
+    pane
+
+fn deliver(session: text, pane: Pane, kind: PaneSendKind, body: text, enter: bool) -> PaneDeliveryReceipt:
+    pane_send_typed(session, pane.pane_id, pane_current_generation(session, pane.pane_id),
+        kind, body, enter, pane_submit_capabilities_default())
+
+fn run_line(session: text, pane: Pane, line: text):
+    val sent = deliver(session, pane, PaneSendKind.Literal, line, true)
+    expect(sent.state == PaneDeliveryState.Sent).to_equal(true)
+
+# The OS process table, independent of the pane backend's own answer.
+fn os_has_process(pid: i64) -> bool:
+    val listed = sosix_run("tasklist", ["/FI", "PID eq " + pid.to_text(), "/FO", "CSV", "/NH"])
+    expect(listed.exit_code).to_equal(0)
+    listed.stdout.contains("\"" + pid.to_text() + "\"")
+
+fn await_os_exit(pid: i64) -> bool:
+    var attempt = 0
+    while attempt < 20 and os_has_process(pid):
+        thread_sleep_ms(100)
+        attempt = attempt + 1
+    not os_has_process(pid)
+
+fn await_file(path: text) -> bool:
+    var attempt = 0
+    while attempt < 200 and not file_exists(path):
+        thread_sleep_ms(50)
+        attempt = attempt + 1
+    file_exists(path)
+
+fn scope_of(session: text) -> [text]:
+    for item in smux_list_sessions():
+        if item.name == session:
+            return [item.id, smux_list_windows(item.id)[0].id]
+    ["", ""]
+
+describe "Caret Suite panes on a live Windows ConPTY":
+    it "gives a raw console child different bytes for literal text, paste and a named key":
+        # @req PH-13
+        smux_reset_for_test()
+        val session = "conpty-bytes"
+        step("Start a child that prints the hex of every input byte")
+        val pane = pane_spawn_at(session, "hex", "powershell.exe", ["-NoProfile", "-Command", HEX_CHILD], 200, 20, "")
+        expect(pane.error).to_equal("")
+        val _ready = await_screen(session, pane.pane_id, "RAW-READY:")
+        val scope = scope_of(session)
+        expect(smux_pane_bracketed_paste(scope[0], scope[1], pane.pane_id).unwrap()).to_equal(true)
+        step("Send `up` as literal text, as a paste, and as the named key")
+        val _a = deliver(session, pane, PaneSendKind.Literal, "up", false)
+        val _b = deliver(session, pane, PaneSendKind.Paste, "up", false)
+        val _c = deliver(session, pane, PaneSendKind.NamedKey, "up", false)
+        val _d = deliver(session, pane, PaneSendKind.NamedKey, "enter", false)
+        step("Read u p | ESC[200~ u p ESC[201~ | ESC[A | CR from the child")
+        val seen = await_screen(session, pane.pane_id, "0D.")
+        expect(seen).to_contain("RAW-READY:75.70.1B.5B.32.30.30.7E.75.70.1B.5B.32.30.31.7E.1B.5B.41.0D.")
+        step("Deliver Hangul as its UTF-8 bytes")
+        val _e = deliver(session, pane, PaneSendKind.Literal, "한", false)
+        val _hangul = await_screen(session, pane.pane_id, "0D.ED.95.9C.")
+        expect(pane_kill(session, pane.pane_id)).to_equal(true)
+        expect(await_os_exit(pane.pid)).to_equal(true)
+
+    it "waits for Enter, recalls history with the up key and types the word enter":
+        # @req PH-13
+        smux_reset_for_test()
+        val session = "conpty-keys"
+        val pane = open_cmd(session, 100, 30)
+        run_line(session, pane, "set WHO=CHILD")
+        step("Type a command without Enter: it is echoed but not run")
+        val held = deliver(session, pane, PaneSendKind.Literal, "echo RAN_%WHO%", false)
+        expect(held.submitted).to_equal(false)
+        val _echoed = await_screen(session, pane.pane_id, "echo RAN_%WHO%")
+        thread_sleep_ms(300)
+        expect(screen(session, pane.pane_id).contains("RAN_CHILD")).to_equal(false)
+        step("Press the named Enter key: the child runs it")
+        expect(deliver(session, pane, PaneSendKind.NamedKey, "enter", false).submitted).to_equal(true)
+        val _ran = await_screen(session, pane.pane_id, "RAN_CHILD")
+        step("Recall the counter command with the named up key; the child counts twice")
+        run_line(session, pane, "set /a N=40+1")
+        val _first = await_screen(session, pane.pane_id, "\n41\n")
+        run_line(session, pane, "set /a N+=1")
+        val _second = await_screen(session, pane.pane_id, "\n42\n")
+        val _up = deliver(session, pane, PaneSendKind.NamedKey, "up", false)
+        val _enter = deliver(session, pane, PaneSendKind.NamedKey, "enter", false)
+        val _third = await_screen(session, pane.pane_id, "\n43\n")
+        step("Send the word enter as literal text: it stays on the prompt line")
+        expect(deliver(session, pane, PaneSendKind.Literal, "enter", false).submitted).to_equal(false)
+        val typed = await_screen(session, pane.pane_id, ">enter")
+        expect(typed.trim().ends_with(">enter")).to_equal(true)
+        val _esc = deliver(session, pane, PaneSendKind.NamedKey, "esc", false)
+        step("Paste two lines: the cooked shell runs both")
+        val _paste = deliver(session, pane, PaneSendKind.Paste, "set /a 11*11\rset /a 13*13\r", false)
+        val _p1 = await_screen(session, pane.pane_id, "\n121\n")
+        val _p2 = await_screen(session, pane.pane_id, "\n169\n")
+        expect(pane_kill(session, pane.pane_id)).to_equal(true)
+        expect(await_os_exit(pane.pid)).to_equal(true)
+
+    it "lets the running child see each new terminal size":
+        # @req PH-13
+        smux_reset_for_test()
+        val session = "conpty-resize"
+        val pane = open_cmd(session, 83, 21)
+        step("Ask the child for its console size before the resize")
+        run_line(session, pane, "mode con")
+        val before = await_screen(session, pane.pane_id, "65001")
+        # `mode con` labels follow the Windows display language; numbers do not.
+        expect(before).to_contain(" 83\n")
+        expect(before).to_contain(" 21\n")
+        step("Resize the live pane and ask the same child again")
+        expect(pane_resize(session, pane.pane_id, 131, 33)).to_equal(true)
+        run_line(session, pane, "cls & mode con")
+        val after = await_screen(session, pane.pane_id, " 131\n")
+        expect(after).to_contain(" 33\n")
+        expect(after.contains(" 83\n")).to_equal(false)
+        expect(os_has_process(pane.pid)).to_equal(true)
+        expect(pane_kill(session, pane.pane_id)).to_equal(true)
+        expect(await_os_exit(pane.pid)).to_equal(true)
+
+    it "round-trips Korean, Han, kana, full-width and emoji text in two-cell columns":
+        # @req PH-13
+        smux_reset_for_test()
+        val session = "conpty-wide"
+        val pane = open_cmd(session, 100, 20)
+        step("Store wide text in the child, then make the child slice it")
+        run_line(session, pane, "set V=가나다漢字カナＡ😀끝")
+        # cmd slices UTF-16 units: 나=1, 漢字=3..4, カナ=5..6, Ａ=7, emoji=8..9, 끝=10
+        run_line(session, pane, "cls & echo K_%V:~1,1%_%V:~3,2%_%V:~5,2%_%V:~7,1%_%V:~8,2%_%V:~10,1%_K")
+        val _seen = await_screen(session, pane.pane_id, "K_나_漢字_カナ_Ａ_😀_끝_K")
+        step("Check that every wide character owns two cells")
+        val scope = scope_of(session)
+        val cells = smux_capture_cells(scope[0], scope[1], pane.pane_id).unwrap()
+        var found: [text] = []
+        for row in cells:
+            if row[0] == "K" and row[1] == "_":
+                found = row[0:26]
+        expect(found).to_equal(["K", "_", "나", "", "_", "漢", "", "字", "", "_", "カ", "", "ナ", "",
+            "_", "Ａ", "", "_", "😀", "", "_", "끝", "", "_", "K", " "])
+        expect(pane_kill(session, pane.pane_id)).to_equal(true)
+        expect(await_os_exit(pane.pid)).to_equal(true)
+
+    it "keeps one child through detach, unattended work, a slow observer and rejoin":
+        # @req PH-14
+        smux_reset_for_test()
+        val session = "conpty-detach"
+        val made = secure_temp_dir(get_temp_dir(), "caret-conpty-").unwrap()
+        val dir = made.replace("/", "\\")
+        val pane = open_cmd(session, 100, 30)
+        val generation = pane_current_generation(session, pane.pane_id)
+        val scope = scope_of(session)
+        expect(smux_attach(scope[0], "first", 100, 30).attached).to_equal(true)
+        run_line(session, pane, "set WHO=LATE")
+        step("Submit delayed work, then detach the only client")
+        run_line(session, pane, "ping -n 3 127.0.0.1 >nul & echo OUT_%WHO%& echo done>\"" + dir + "\\late.txt\"")
+        var attempt = 0
+        while attempt < 100 and smux_input_status(scope[0], scope[1], pane.pane_id).unwrap() != "idle":
+            thread_sleep_ms(20)
+            val _pump = smux_poll_output()
+            attempt = attempt + 1
+        expect(screen(session, pane.pane_id).contains("OUT_LATE")).to_equal(false)
+        expect(smux_detach("first")).to_equal(true)
+        expect(smux_list_clients().len()).to_equal(0)
+        step("Leave the pane alone: the child finishes without any reader")
+        expect(await_file(made + "/late.txt")).to_equal(true)
+        expect(os_has_process(pane.pid)).to_equal(true)
+        step("Rejoin: same child, same generation, late output present")
+        expect(smux_attach(scope[0], "second", 100, 30).attached).to_equal(true)
+        val _late = await_screen(session, pane.pane_id, "OUT_LATE")
+        val panes = pane_list(session)
+        expect(panes.len()).to_equal(1)
+        expect(panes[0].pid).to_equal(pane.pid)
+        expect(pane_current_generation(session, pane.pane_id)).to_equal(generation)
+        step("Detach again and flood: only the owner's poll drains, no observer captures")
+        expect(smux_detach("second")).to_equal(true)
+        run_line(session, pane, "(for /L %i in (1,1,600) do @echo ROW_%i_%WHO%_0123456789012345678901234567890123456789)& echo done>\"" + dir + "\\flood.txt\"")
+        attempt = 0
+        while attempt < 400 and not file_exists(made + "/flood.txt"):
+            val _pump = smux_poll_output()
+            thread_sleep_ms(10)
+            attempt = attempt + 1
+        expect(file_exists(made + "/flood.txt")).to_equal(true)
+        step("A variable set before the first detach is still in the same shell")
+        val _row = await_screen(session, pane.pane_id, "ROW_600_LATE_")
+        expect(os_has_process(pane.pid)).to_equal(true)
+        expect(pane_kill(session, pane.pane_id)).to_equal(true)
+        expect(await_os_exit(pane.pid)).to_equal(true)
+        val _removed = dir_remove_all(made)
+
+    it "rejects a send that names the previous child of a reused pane slot":
+        # @req PH-13
+        smux_reset_for_test()
+        val session = "conpty-stale"
+        val first = open_cmd(session, 100, 20)
+        val stale = pane_current_generation(session, first.pane_id)
+        step("Replace the child; the pane slot keeps its id")
+        expect(pane_kill(session, first.pane_id)).to_equal(true)
+        val second = open_cmd(session, 100, 20)
+        expect(second.pane_id).to_equal(first.pane_id)
+        expect(second.pid == first.pid).to_equal(false)
+        step("Send with the old generation: refused, and the new child never sees it")
+        val refused = pane_send_typed(session, second.pane_id, stale, PaneSendKind.Literal,
+            "set STALE=1", true, pane_submit_capabilities_default())
+        expect(refused.state == PaneDeliveryState.Rejected).to_equal(true)
+        expect(refused.reason).to_start_with("stale_pane_generation:")
+        expect(refused.bytes_written).to_equal(0)
+        run_line(session, second, "if defined STALE (set /a 100+1) else set /a 200+2")
+        val seen = await_screen(session, second.pane_id, "\n202\n")
+        expect(seen.contains("\n101\n")).to_equal(false)
+        expect(pane_kill(session, second.pane_id)).to_equal(true)
+        expect(await_os_exit(second.pid)).to_equal(true)
+
+    it "rejects a typed send after the child has exited on its own":
+        # @req PH-13
+        smux_reset_for_test()
+        val session = "conpty-exited"
+        val pane = open_cmd(session, 100, 20)
+        val generation = pane_current_generation(session, pane.pane_id)
+        run_line(session, pane, "exit")
+        # Queued input leaves in paced chunks, so the owner has to keep polling.
+        var attempt = 0
+        while attempt < 40 and os_has_process(pane.pid):
+            val _pump = smux_poll_output()
+            thread_sleep_ms(20)
+            attempt = attempt + 1
+        expect(os_has_process(pane.pid)).to_equal(false)
+        step("Send with the generation the caller still holds: nobody can read it")
+        val refused = pane_send_typed(session, pane.pane_id, generation, PaneSendKind.Literal,
+            "echo lost", true, pane_submit_capabilities_default())
+        expect(refused.state == PaneDeliveryState.Rejected).to_equal(true)
+        expect(refused.reason).to_equal("pane_child_exited")
+        expect(refused.submitted).to_equal(false)
+        expect(refused.bytes_written).to_equal(0)
+        step("The untyped senders report failure for the same dead child")
+        expect(pane_send(session, pane.pane_id, "lost")).to_equal(false)
+        expect(pane_send_raw(session, pane.pane_id, "lost")).to_equal(false)
+        expect(pane_send_key(session, pane.pane_id, "enter")).to_equal(false)
+        val _closed = pane_kill(session, pane.pane_id)
+
+    it "ends the stopped pane's whole process tree and leaves its neighbour running":
+        # @req PH-14
+        smux_reset_for_test()
+        val session = "conpty-stop"
+        val stopped = open_cmd(session, 100, 20)
+        val neighbour = open_cmd(session, 100, 20)
+        expect(neighbour.pane_id == stopped.pane_id).to_equal(false)
+        step("Give the shell a long-running child of its own")
+        run_line(session, stopped, "ping -n 120 127.0.0.1 >nul")
+        var grandchild: i64 = 0
+        var attempt = 0
+        while attempt < 10 and grandchild == 0:
+            val _pump = smux_poll_output()
+            val found = sosix_run("powershell", ["-NoProfile", "-Command",
+                "Get-CimInstance Win32_Process -Filter \"ParentProcessId=" + stopped.pid.to_text() +
+                " and Name='PING.EXE'\" | Select-Object -ExpandProperty ProcessId"]).stdout.trim()
+            if found != "": grandchild = found.to_i64()
+            attempt = attempt + 1
+        expect(grandchild).to_be_greater_than(0)
+        expect(os_has_process(stopped.pid)).to_equal(true)
+        expect(os_has_process(grandchild)).to_equal(true)
+        step("Stop that pane explicitly")
+        expect(pane_kill(session, stopped.pane_id)).to_equal(true)
+        expect(await_os_exit(stopped.pid)).to_equal(true)
+        expect(await_os_exit(grandchild)).to_equal(true)
+        step("The neighbour still answers")
+        run_line(session, neighbour, "set /a 19*19")
+        val _alive = await_screen(session, neighbour.pane_id, "\n361\n")
+        expect(pane_kill(session, neighbour.pane_id)).to_equal(true)
+        expect(await_os_exit(neighbour.pid)).to_equal(true)
