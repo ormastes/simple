@@ -1,0 +1,105 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @cover src/compiler/60.mir_opt/mir_opt/var_reassign_ssa.spl
+"""
+Regression spec for M6 recursive container/struct clone bounds, O(N) byte-scan
+duplicate SSA detection, and MirInstKind.Drop admission in ssa_alloca_transform_blocks.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.var_reassign_ssa.{ssa_alloca_transform_blocks}
+use compiler.backend.mir_to_llvm.{llvm_first_duplicate_ssa_def}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options}
+
+val CYCLIC_STRUCT_DICT_PROGRAM = """
+struct Node:
+    name: text
+    children: Dict<text, Node>
+    list: [Node]
+    nested: [[i64]]
+
+fn touch(n: Node) -> i64:
+    val copy_n = n
+    copy_n.list.len() + copy_n.nested.len()
+"""
+
+val CLEAN_MULTI_FN_IR = """
+; header
+define i64 @a() {
+entry:
+  %l1 = add i64 1, 2
+  %l2 = mul i64 %l1, 3
+  ret i64 %l2
+}
+define i64 @b() {
+entry:
+  %l1 = add i64 4, 5
+  ret i64 %l1
+}
+"""
+
+val DUP_SSA_IR = """
+define i64 @foo() {
+entry:
+  %l1 = add i64 1, 2
+  %l1 = add i64 3, 4
+  ret i64 %l1
+}
+"""
+
+describe "M6 recursive clone cycle/depth bound, SSA duplicate scan, and Drop alloca admission":
+    it "terminates with bounded MIR blocks when lowering cyclic Struct -> Dict/Array -> Struct copies":
+        val ast = parse_full_frontend(CYCLIC_STRUCT_DICT_PROGRAM, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: CYCLIC_STRUCT_DICT_PROGRAM, module_name: "app.main")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hl = hirlowering_for_module("app.main", surfaces)
+        val hir = hl.lower_module(ast)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.main"] = hir
+        var ml = MirLowering.new(hir.symbols)
+        ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+        ml.prescan_module_struct_names(providers, "app.main")
+        val mir = ml.lower_module(hir)
+        var touch_blocks = 0
+        for f in mir.functions.values():
+            if f.name == "touch" or f.name.ends_with(".touch") or f.name.ends_with("::touch"):
+                touch_blocks = f.blocks.len()
+        expect(touch_blocks).to_be_greater_than(0)
+        expect(touch_blocks).to_be_less_than(120)
+
+    it "detects duplicate SSA defs and accepts clean multi-function IR without ir.split allocation":
+        expect(llvm_first_duplicate_ssa_def(CLEAN_MULTI_FN_IR)).to_equal("")
+        expect(llvm_first_duplicate_ssa_def(DUP_SSA_IR)).to_equal("@foo:%l1")
+
+    it "admits MirInstKind.Drop in ssa_alloca_transform_blocks instead of rejecting the function":
+        val l1 = LocalId(id: 1)
+        val locals = [
+            MirLocal(id: l1, name: Some("x"), type_: MirType.i64(), kind: LocalKind.Var, is_ghost: false)
+        ]
+        val insts = [
+            MirInst(kind: MirInstKind.Const(l1, MirConstValue.Int(1), MirType.i64()), span: None),
+            MirInst(kind: MirInstKind.Const(l1, MirConstValue.Int(2), MirType.i64()), span: None),
+            MirInst(kind: MirInstKind.Drop(l1), span: None)
+        ]
+        val blk = MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: insts,
+            terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(l1))))
+        )
+        val res = ssa_alloca_transform_blocks([blk], locals, BlockId(id: 0))
+        expect(res.applied).to_equal(true)
