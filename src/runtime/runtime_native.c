@@ -17007,6 +17007,7 @@ int64_t rt_float_option_release_word(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e || (uint32_t)e->enum_id != RT_OPTION_ENUM_ID || rt_is_none(value)) return 0;
     if ((__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0) {
+        if (core_rc_is_rooted(e)) return 0;
         if (e->transient_scope_id != 0) return 0;
         if (!rt_core_unregister_immortal_ptr(e)) return 0;
         free(e);

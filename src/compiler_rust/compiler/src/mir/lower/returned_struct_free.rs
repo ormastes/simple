@@ -833,28 +833,37 @@ pub(crate) fn compute_fresh_float_option_returns(
     fn is_fresh_leaf(
         e: &HirExpr,
         def: &HirFunction,
+        leaves: &[&HirExpr],
         registry: &crate::hir::TypeRegistry,
         fresh: &HashSet<String>,
         visited_locals: &mut HashSet<usize>,
     ) -> bool {
+        if is_direct_float_some(e) || is_direct_scalar_none(e) || is_match_exhausted_panic(e) {
+            return true;
+        }
         match &e.kind {
-            HirExprKind::Nil => true,
             HirExprKind::Cast { expr, target } => {
                 crate::mir::float_option_inline::is_float_option_type(registry, *target)
-                    && is_fresh_leaf(expr, def, registry, fresh, visited_locals)
+                    && is_fresh_leaf(expr, def, leaves, registry, fresh, visited_locals)
             }
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                is_fresh_leaf(then_branch, def, leaves, registry, fresh, visited_locals)
+                    && is_fresh_leaf(else_branch, def, leaves, registry, fresh, visited_locals)
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
+                Some(HirStmt::Expr(tail)) => is_fresh_leaf(tail, def, leaves, registry, fresh, visited_locals),
+                _ => false,
+            },
+            HirExprKind::LetIn { body, .. } => is_fresh_leaf(body, def, leaves, registry, fresh, visited_locals),
             HirExprKind::Call { func, .. } => {
                 if let HirExprKind::Global(name) = &func.kind {
-                    if name == "Some"
-                        || name == "None"
-                        || matches!(
-                            MirLowerer::split_enum_qualified_name(name),
-                            Some(("Option", "Some" | "None" | "some" | "none"))
-                        )
+                    if fresh.contains(name.as_str())
+                        && crate::mir::float_option_inline::is_float_option_type(registry, e.ty)
                     {
-                        return true;
-                    }
-                    if fresh.contains(name.as_str()) {
                         return true;
                     }
                 }
@@ -875,7 +884,7 @@ pub(crate) fn compute_fresh_float_option_returns(
                 if !visited_locals.insert(*idx) {
                     return false;
                 }
-                let mut has_write = false;
+                let mut writes = 0usize;
                 let mut all_ok = true;
                 visit_lists(&def.body, &mut |list| {
                     for stmt in list {
@@ -885,9 +894,9 @@ pub(crate) fn compute_fresh_float_option_returns(
                                 value,
                                 ..
                             } if *local_index == *idx => {
-                                has_write = true;
+                                writes += 1;
                                 if let Some(v) = value {
-                                    all_ok &= is_fresh_leaf(v, def, registry, fresh, visited_locals);
+                                    all_ok &= is_fresh_leaf(v, def, leaves, registry, fresh, visited_locals);
                                 } else {
                                     all_ok = false;
                                 }
@@ -895,15 +904,20 @@ pub(crate) fn compute_fresh_float_option_returns(
                             HirStmt::Assign { target, value }
                                 if matches!(target.kind, HirExprKind::Local(l) if l == *idx) =>
                             {
-                                has_write = true;
-                                all_ok &= is_fresh_leaf(value, def, registry, fresh, visited_locals);
+                                writes += 1;
+                                all_ok &= is_fresh_leaf(value, def, leaves, registry, fresh, visited_locals);
                             }
                             _ => {}
                         }
                     }
                 });
+                let total_mentions: usize = def.body.iter().map(|s| count_mentions_stmt(s, *idx)).sum();
+                let leaf_mentions = leaves
+                    .iter()
+                    .filter(|leaf| matches!(leaf.kind, HirExprKind::Local(l) if l == *idx))
+                    .count();
                 visited_locals.remove(idx);
-                has_write && all_ok
+                writes > 0 && all_ok && total_mentions == writes + leaf_mentions
             }
             _ => matches!(e.ty, TypeId::F32 | TypeId::F64),
         }
@@ -923,7 +937,11 @@ pub(crate) fn compute_fresh_float_option_returns(
             continue;
         }
         if defs.iter().all(|d| {
-            d.return_type == ret && borrow_summary_def_ok_with(d, &|a| a == "representation_boundary")
+            d.return_type == ret
+                && !d.params.iter().any(|p| p.name == "self")
+                && !d.has_suspension
+                && !has_defer(&d.body)
+                && borrow_summary_def_ok_with(d, &|a| a == "representation_boundary")
         }) {
             candidates.push(*name);
         }
@@ -941,7 +959,7 @@ pub(crate) fn compute_fresh_float_option_returns(
                     !leaves.is_empty()
                         && leaves.iter().all(|leaf| {
                             let mut visited = HashSet::new();
-                            is_fresh_leaf(leaf, def, registry, &fresh, &mut visited)
+                            is_fresh_leaf(leaf, def, &leaves, registry, &fresh, &mut visited)
                         })
                 })
             });

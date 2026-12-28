@@ -637,7 +637,11 @@ fn escaped_surviving_owners_llvm() {
 
 fn returned_and_local_option_source(iters: usize) -> String {
     format!(
-        r#"fn wide(i: i64) -> i64?:
+        r#"var STASH_FLOAT: [f64?] = []
+var G_FLOAT_ANY: any = 3.25
+var G_FLOAT_OPT: f64? = Some(4.5)
+
+fn wide(i: i64) -> i64?:
     if i < 0:
         return nil
     Some(i + (1 << 62))
@@ -646,6 +650,20 @@ fn mk_float_opt(i: i64) -> f64?:
     if i < 0:
         return nil
     Some(1.5 + (i as f64))
+
+fn float_stashed(i: i64) -> f64?:
+    val o: f64? = Some(1.5 + (i as f64))
+    STASH_FLOAT.push(o)
+    o
+
+fn float_any_wrap() -> f64?:
+    Some(G_FLOAT_ANY)
+
+fn float_param(p: f64?) -> f64?:
+    p
+
+fn float_global() -> f64?:
+    G_FLOAT_OPT
 
 fn mk_list_opt(i: i64) -> [i64]?:
     if i < 0:
@@ -669,7 +687,17 @@ fn main():
         if llo.is_some():
             hits = hits + 1
         i = i + 1
-    print "{{hits}}"
+    val sf = float_stashed(10)
+    val af = float_any_wrap()
+    val pf = float_param(G_FLOAT_OPT)
+    val gf = float_global()
+    var extra: i64 = 0
+    if sf.is_some() and af.is_some() and pf.is_some() and gf.is_some():
+        extra = extra + 1
+    val stashed = STASH_FLOAT[0]
+    if (stashed ?? 0.0) == 11.5 and (G_FLOAT_ANY as f64) == 3.25:
+        extra = extra + 1
+    print "{{hits}} {{extra}}"
 "#
     )
 }
@@ -677,8 +705,8 @@ fn main():
 fn run_returned_and_local_option_bounded_rss(backend: &str) {
     let src_200k = returned_and_local_option_source(200_000);
     let src_1m = returned_and_local_option_source(1_000_000);
-    let rss_200k = run_native_with_rss(backend, "returned-local-opt-200k", &src_200k, "800000");
-    let rss_1m = run_native_with_rss(backend, "returned-local-opt-1m", &src_1m, "4000000");
+    let rss_200k = run_native_with_rss(backend, "returned-local-opt-200k", &src_200k, "800000 2");
+    let rss_1m = run_native_with_rss(backend, "returned-local-opt-1m", &src_1m, "4000000 2");
     eprintln!("[{backend}] returned wide/float/list + local list Option RSS: 200k={rss_200k} KiB, 1M={rss_1m} KiB");
     if rss_200k > 0 && rss_1m > 0 {
         let growth = rss_1m.saturating_sub(rss_200k);
@@ -939,7 +967,7 @@ int main(void) {
     .expect("write probe C");
 
     let probe_bin = temporary.path().join("simple_core_option_probe");
-    let cc = std::env::var("CC").unwrap_or_else(|_| "clang".to_string());
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let mut cmd = std::process::Command::new(&cc);
     cmd.arg("-O1").arg("-w").arg(&probe_c);
     for obj in &objs {

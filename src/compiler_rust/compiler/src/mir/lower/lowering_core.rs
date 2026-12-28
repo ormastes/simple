@@ -7539,7 +7539,11 @@ impl<'a> MirLowerer<'a> {
                 &|ty| if self.literal_releases { self.release_array_elem(ty) } else { None },
                 &self.fresh_wrapped_array_returns,
                 &|ty| {
-                    if self.literal_releases && !self.variant_tests_shadowed && !self.option_payload_helpers_shadowed {
+                    if (self.block_array_release || self.snapshot_captured_arrays)
+                        && self.literal_releases
+                        && !self.variant_tests_shadowed
+                        && !self.option_payload_helpers_shadowed
+                    {
                         self.wrapped_release_array(ty)
                     } else {
                         None
