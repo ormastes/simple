@@ -11,6 +11,9 @@ use os.kernel.scheduler.scheduler_types.{task_control_parent_pid}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.log.klog.{KernelLog}
 use os.kernel.types.syscall_types.{SyscallArgs, SyscallResult}
+use os.kernel.types.task_types.{TaskId}
+use os.kernel.types.capability_types.{CapabilitySet, CapabilityKind}
+use os.kernel.types.device_mem_types.{pci_bdf_bus, pci_bdf_device, pci_bdf_function, device_grant_iommu_domain_id}
 use os.kernel.ipc.syscall_admit.{syscall_admit}
 use os.kernel.ipc.syscall_process.{dispatch_spawn_binary_syscall_state}
 use os.kernel.ipc.syscall_ipc.{_handle_ipc_send_state, _handle_ipc_recv_state, _handle_ipc_create_port_state, _handle_ipc_destroy_port_state, _handle_ipc_connect_state, _handle_ipc_port_owner}
@@ -50,6 +53,43 @@ fn _rv64_write_stdio(args: SyscallArgs, sched: Scheduler) -> i64:
         _rv64_emit_byte(sched, rt_copy_user_byte(args.arg1 + i))
         i = i + 1u64
     args.arg2.to_i64()
+
+# reason: low-level RV64 device-lease ABI check mirroring syscall_device.spl packed BDF/DMA counts
+@allow(primitive_api)
+pub fn rv64_exact_device_lease_allows(
+    caps: CapabilitySet,
+    owner: TaskId,
+    bdf_packed: u64,
+    dma_bytes: u64
+) -> bool:
+    """Return true only when owner holds an exact BDF grant+BAR+DMA+IOMMU lease within dma_bytes."""
+    if owner.id == 0u64:
+        return false
+    val bus = pci_bdf_bus(bdf_packed)
+    val device = pci_bdf_device(bdf_packed)
+    val func = pci_bdf_function(bdf_packed)
+    val expected_domain = device_grant_iommu_domain_id(bus, device, func)
+    var has_grant = false
+    var has_bar = false
+    var has_dma = false
+    var has_iommu = false
+    for token in caps.caps:
+        if token.owner == owner.id and token.generation != 0u64:
+            match token.kind:
+                case CapabilityKind.DeviceGrant(b, d, f):
+                    if b == bus and d == device and f == func:
+                        has_grant = true
+                case CapabilityKind.DeviceBarMap(b, d, f, bar):
+                    if b == bus and d == device and f == func and bar == 0u8:
+                        has_bar = true
+                case CapabilityKind.DeviceDma(b, d, f, max_bytes):
+                    if b == bus and d == device and f == func and dma_bytes <= max_bytes:
+                        has_dma = true
+                case CapabilityKind.IommuDomain(domain_id):
+                    if domain_id == expected_domain:
+                        has_iommu = true
+                case _: ()
+    has_grant and has_bar and has_dma and has_iommu
 
 fn rv64_syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klog: KernelLog) -> SyscallResult:
     rv64_syscall_handler_state(args, scheduler, ipc, klog).result
