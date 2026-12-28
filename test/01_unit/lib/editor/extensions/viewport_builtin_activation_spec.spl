@@ -1,0 +1,110 @@
+# Draw/SDD viewport declaration and the zero-cost rule for text and Caret.
+
+use std.spec
+use std.spec.step
+use std.editor.core.session.{EditSession}
+use std.editor.extensions.host.*
+use std.editor.extensions.manifest.*
+use std.editor.extensions.viewport_admission.{viewport_open_document}
+use std.editor.extensions.viewport_lease.*
+use app.editor.profile_plan.{profile_names, profile_activation_plan, profile_apply_host}
+
+fn _activity(host: ExtensionHost) -> [i64]:
+    val a = host.viewport_activity()
+    [a.activations.value, a.provider_lookups.value, a.device_inits.value]
+
+fn _session(path: text) -> EditSession:
+    var session = EditSession.new()
+    if path == "":
+        session.open_empty()
+    else:
+        session.open_file(path)
+    session
+
+fn _open_text(host: ExtensionHost, path: text, content: text) -> text:
+    match viewport_open_document(host, "pane:1", path, content, None, ViewportRevision(value: 1u64)):
+        case Ok(lease): lease.viewport_id
+        case Err(reason): viewport_refusal_text(reason)
+
+fn _reason(slot: ExtensionViewportSlot?) -> text:
+    match slot:
+        case Some(s): extension_disabled_reason(s.availability)
+        case None: "absent"
+
+describe "profiles and viewports":
+
+    it "keeps the editor, caret and studio plans":
+        expect(profile_activation_plan("editor").steps).to_equal(["language:simple", "event:onProfile:editor"])
+        expect(profile_activation_plan("").steps).to_equal(["language:simple", "event:onProfile:editor"])
+        expect(profile_activation_plan("caret").steps).to_equal(["language:simple", "event:onProfile:caret"])
+        expect(profile_activation_plan("studio").steps).to_equal(["language:simple", "event:onProfile:studio"])
+
+    it "adds objects and names it in the unknown profile error":
+        expect(profile_names()).to_equal(["editor", "caret", "studio", "objects"])
+        expect(profile_activation_plan("objects").steps).to_equal(["language:simple", "event:onProfile:objects"])
+        expect(profile_activation_plan("media").error).to_equal("unknown profile 'media' (expected editor, caret, studio or objects)")
+
+    it "starts editor, caret and studio with no viewport work":
+        for name in ["editor", "caret", "studio"]:
+            step("apply {name}")
+            val host = extension_host_with_builtin_handlers()
+            expect(profile_apply_host(host, _session(""), name).ok).to_equal(true)
+            expect(host.is_active("simple-language")).to_equal(true)
+            expect(host.is_active("draw-sdd")).to_equal(false)
+            expect(_activity(host)).to_equal([0, 0, 0])
+
+    it "starts the editor on a generic .sdn file with no viewport work":
+        val host = extension_host_with_builtin_handlers()
+        profile_apply_host(host, _session("simple.sdn"), "editor")
+        val before = host.active_count()
+        expect(_open_text(host, "simple.sdn", "package:\n  name: demo\n")).to_equal("document stays on the text route")
+        expect(host.active_count()).to_equal(before)
+        expect(_activity(host)).to_equal([0, 0, 0])
+
+    it "activates exactly one viewport extension for an SDD document":
+        val host = extension_host_with_builtin_handlers()
+        profile_apply_host(host, _session(""), "editor")
+        val before = host.active_count()
+        expect(_open_text(host, "billing.sdn", "graph: billing\n")).to_equal("draw.sdd.viewport")
+        expect(host.active_count()).to_equal(before + 1)
+        expect(host.is_active("draw-sdd")).to_equal(true)
+        expect(_activity(host)).to_equal([1, 1, 0])
+
+    it "counts a device only when a viewport owns one":
+        val host = extension_host_with_builtin_handlers()
+        val lease = viewport_open_document(host, "pane:1", "a.sdn", "graph: a\n", None, ViewportRevision(value: 1u64)).unwrap()
+        host.own_viewport_resource(lease, ViewportResourceKind.Tool, "t", \id: pass_do_nothing).unwrap()
+        expect(_activity(host)).to_equal([1, 1, 0])
+        host.own_viewport_resource(lease, ViewportResourceKind.Device, "gpu", \id: pass_do_nothing).unwrap()
+        expect(_activity(host)).to_equal([1, 1, 1])
+
+    it "makes the Draw viewport reachable from objects before a document is open":
+        val host = extension_host_with_builtin_handlers()
+        profile_apply_host(host, _session(""), "objects")
+        expect(host.is_active("draw-sdd")).to_equal(true)
+        expect(_activity(host)).to_equal([1, 0, 0])
+
+describe "Draw/SDD viewport declaration":
+
+    it "names a contributed command and a reason for every slot that is not built":
+        val host = extension_host_with_builtins()
+        val m = host.find_extension("draw-sdd").manifest
+        val draw = m.contributes_viewports[0]
+        expect(draw.id).to_equal("draw.sdd.viewport")
+        expect(draw.document_kinds).to_equal(["sdd.graph"])
+        expect(extension_disabled_reason(draw.availability)).to_equal("")
+        var declared: [text] = []
+        for c in m.contributes_commands:
+            declared.push(c.id)
+        for slot in [draw.tool_palette, draw.asset_palette, draw.outliner, draw.inspector]:
+            expect(_reason(slot).len()).to_be_greater_than(10)
+            if val s = slot:
+                expect(declared.contains(s.command)).to_equal(true)
+
+    it "offers Paint only as unavailable":
+        val host = extension_host_with_builtins()
+        val opened = host.open_viewport("image.raster", "pane:1", ViewportRevision(value: 1u64))
+        match opened:
+            case Ok(_): expect("paint").to_equal("unavailable")
+            case Err(reason): expect(viewport_refusal_text(reason)).to_start_with("viewport unavailable: ")
+        expect(host.active_count()).to_equal(0)

@@ -1,0 +1,41 @@
+# Which document may leave the text route for a viewport.
+#
+# Kept out of host.spl so that starting the editor or Caret never loads the
+# graph parser on behalf of a viewport.
+
+use std.editor.services.sdn_graph.{sdn_graph_parse}
+use std.editor.extensions.host.{ExtensionHost}
+use std.editor.extensions.builtin.draw_sdd_ext.{sdd_graph_document_kind}
+use std.editor.extensions.viewport_lease.{ViewportLease, ViewportRefusal, ViewportRevision}
+
+# Association value that pins a document to the text editor.
+pub fn viewport_text_association() -> text:
+    "text"
+
+# None = text route. `association` is the user's explicit choice and wins over
+# the content. Otherwise only an SDN file whose first statement is a named,
+# top-level `graph:` declares the SDD graph kind; canonical SDD text starts
+# that way. sdn_graph_parse reads any `key: value` line as a node, so finding
+# nodes would admit every SDN file.
+pub fn viewport_document_kind(path: text, content: text, association: text?) -> text?:
+    if val chosen = association:
+        if chosen == viewport_text_association():
+            return None
+        return Some(chosen)
+    if not (path.ends_with(".sdn") or path.ends_with(".sdd") or path.ends_with(".draw") or path.ends_with(".sdngraph")):
+        return None
+    for line in content.split("\n"):
+        val statement = line.trim()
+        if statement != "" and not statement.starts_with("#"):
+            if line.starts_with("graph:") and sdn_graph_parse(line).name != "":
+                return Some(sdd_graph_document_kind())
+            return None
+    None
+
+# Open a document in a viewport, activating its provider on demand. Err leaves
+# the document in the text editor.
+pub fn viewport_open_document(host: ExtensionHost, surface_id: text, path: text, content: text,
+                              association: text?, revision: ViewportRevision) -> Result<ViewportLease, ViewportRefusal>:
+    match viewport_document_kind(path, content, association):
+        case Some(kind): host.open_viewport(kind, surface_id, revision)
+        case None: Err(ViewportRefusal.TextRoute)
