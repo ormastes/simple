@@ -6979,7 +6979,12 @@ impl<'a> MirLowerer<'a> {
         } else {
             (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
         };
-        self.fresh_float_opt_returns = if hir.aop_advices.is_empty() && self.struct_releases && self.block_array_release {
+        self.fresh_float_opt_returns = if hir.aop_advices.is_empty()
+            && self.struct_releases
+            && self.block_array_release
+            && !variant_tests_shadowed
+            && !option_payload_helpers_shadowed
+        {
             if let Some(registry) = self.type_registry {
                 super::returned_struct_free::compute_fresh_float_option_returns(&hir.functions, registry, &excluded)
             } else {

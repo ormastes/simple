@@ -448,12 +448,18 @@ fn test_any_cast_int_text_is_code_point() {
 #[test]
 fn test_any_cast_and_unbox_float_checked_and_char_to_string() {
     assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), 64).as_float(), 7.0);
-    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(2.5), 64).as_float(), 2.5);
+    let f_box_64 = RuntimeValue::from_float(2.5);
+    let f_cast_64 = super::rt_any_cast_float_checked(f_box_64, 64);
+    assert_eq!(f_cast_64.to_raw(), f_box_64.to_raw());
+    assert_eq!(f_cast_64.as_float(), 2.5);
     assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(true), 64).as_float(), 1.0);
     assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(false), 64).as_float(), 0.0);
     assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_u64(42), 32).as_float(), 42.0);
     assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), -64).as_float(), 7.0);
-    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(3.25), -64).as_float(), 3.25);
+    let f_box_unbox = RuntimeValue::from_float(3.25);
+    let f_cast_unbox = super::rt_any_cast_float_checked(f_box_unbox, -64);
+    assert_eq!(f_cast_unbox.to_raw(), f_box_unbox.to_raw());
+    assert_eq!(f_cast_unbox.as_float(), 3.25);
 
     let u = unsafe { super::rt_string_new(b"u".as_ptr(), 1) };
     let u_copy = super::rt_char_to_string(u);

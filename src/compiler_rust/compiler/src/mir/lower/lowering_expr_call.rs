@@ -523,7 +523,10 @@ impl<'a> MirLowerer<'a> {
             if param_ty == TypeId::ANY && self.is_f64_optional(arg_expr) {
                 let track = release_for
                     .is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()));
-                let release_source = self.struct_releases && self.is_fresh_f64_option_temp(arg_expr);
+                let release_source = self.struct_releases
+                    && !self.variant_tests_shadowed
+                    && !self.option_payload_helpers_shadowed
+                    && self.is_fresh_f64_option_temp(arg_expr);
                 let wrap_some = coerce_options_for_any || from_array_elem;
                 let wrap_flat = coerce_options_for_any;
                 let (value, tokens) = self.f64_option_some_as_tagged_float(
@@ -548,7 +551,10 @@ impl<'a> MirLowerer<'a> {
                         self.borrow_summary.option_param_only_answered(name, i, args.len())
                     });
                 let track = track_here || track_fwd;
-                let release_source = self.struct_releases && self.is_fresh_f64_option_temp(arg_expr);
+                let release_source = self.struct_releases
+                    && !self.variant_tests_shadowed
+                    && !self.option_payload_helpers_shadowed
+                    && self.is_fresh_f64_option_temp(arg_expr);
                 let (value, tokens) =
                     self.f64_option_some_as_tagged_float(*arg_reg, track, true, false, release_source)?;
                 *arg_reg = value;
@@ -1568,20 +1574,29 @@ impl<'a> MirLowerer<'a> {
 
         let direct_callee_name = match &callee.kind {
             HirExprKind::Global(name)
-                if self.struct_releases && !self.extern_fn_name_set.contains(name.as_str()) =>
+                if self.struct_releases
+                    && !self.variant_tests_shadowed
+                    && !self.option_payload_helpers_shadowed
+                    && !self.extern_fn_name_set.contains(name.as_str()) =>
             {
                 Some(name.as_str())
             }
             _ => None,
         };
+        let direct_params = direct_callee_name.map(|_| self.callee_param_types(callee));
         let mut arg_regs = Vec::new();
         for (i, arg) in args.iter().enumerate() {
+            let param_is_opt = direct_params
+                .as_ref()
+                .and_then(|p| p.get(i).copied())
+                .is_some_and(|pty| self.is_optional_any(pty));
             let can_forward = direct_callee_name.is_some_and(|name| {
                 matches!(arg.kind, HirExprKind::Call { .. })
                     && self.is_optional_any(arg.ty)
                     && (self.borrow_summary.any_param_non_escaping(name, i, args.len())
-                        || self.borrow_summary.param_only_answered(name, i, args.len())
+                        || (param_is_opt && self.borrow_summary.param_only_answered(name, i, args.len()))
                         || (forward_opt
+                            && param_is_opt
                             && self.borrow_summary.option_param_only_answered(name, i, args.len())))
             });
             let prev_forward = self.track_forwarded_opt_tokens;
@@ -2174,14 +2189,19 @@ impl<'a> MirLowerer<'a> {
                             continue;
                         }
                         if let Some(child_fwd) = self.forwarded_opt_tokens.remove(raw_reg) {
+                            let param_is_opt = params
+                                .get(pos)
+                                .copied()
+                                .is_some_and(|pty| self.is_optional_any(pty));
                             if self.borrow_summary.any_param_non_escaping(rname, pos, args.len()) {
                                 rel.extend(child_fwd);
-                            } else if self.borrow_summary.param_only_answered(rname, pos, args.len()) {
+                            } else if param_is_opt && self.borrow_summary.param_only_answered(rname, pos, args.len()) {
                                 rel.extend(child_fwd.into_iter().map(|(release, toks)| match release {
                                     "rt_float_release_fresh" => (FLOAT_RELEASE_UNLESS_RETURNED, toks),
                                     _ => (release, toks),
                                 }));
                             } else if forward_opt
+                                && param_is_opt
                                 && self.borrow_summary.option_param_only_answered(rname, pos, args.len())
                             {
                                 fwd.extend(child_fwd);

@@ -490,10 +490,12 @@ impl<'a> MirLowerer<'a> {
                         && (super::array_move::pushed_array_place(val, &is_array_ty).is_some()
                             || super::array_move::pushed_chain_head(val, &is_array_ty).is_some());
                     let stmt_temp_base = self.stmt_temp_regs.len();
-                    let track_coerced_struct_init = self
-                        .struct_return_releases
-                        .literal_coerced_locals
-                        .contains(local_index)
+                    let track_coerced_struct_init = !self.variant_tests_shadowed
+                        && !self.option_payload_helpers_shadowed
+                        && self
+                            .struct_return_releases
+                            .literal_coerced_locals
+                            .contains(local_index)
                         && matches!(val.kind, HirExprKind::StructInit { .. })
                         && !(self.block_array_release && self.array_move_sites.block_release_locals.contains(local_index));
                     let prev_track_coerced = self.track_struct_init_coerced_tokens;
@@ -2428,7 +2430,9 @@ impl<'a> MirLowerer<'a> {
                 }
 
                 let stmt_key = stmt as *const HirStmt as usize;
-                let track_discarded_coerced = self.struct_return_releases.discarded_literals.contains(&stmt_key)
+                let track_discarded_coerced = !self.variant_tests_shadowed
+                    && !self.option_payload_helpers_shadowed
+                    && self.struct_return_releases.discarded_literals.contains(&stmt_key)
                     && matches!(expr.kind, HirExprKind::StructInit { .. });
                 let prev_track_coerced = self.track_struct_init_coerced_tokens;
                 self.track_struct_init_coerced_tokens = track_discarded_coerced;

@@ -89,7 +89,10 @@ impl<'a> MirLowerer<'a> {
                 let raw = self.float_slot_from_int_literal(*decl_ty, field, field_regs[i])?;
                 // `S<f64>(v: Some(3.5))`: the literal has no type of its own.
                 let boxed = if self.is_optional_any(*decl_ty) && self.is_f64_optional(field) {
-                    let release_source = self.struct_releases && self.is_fresh_f64_option_temp(field);
+                    let release_source = self.struct_releases
+                        && !self.variant_tests_shadowed
+                        && !self.option_payload_helpers_shadowed
+                        && self.is_fresh_f64_option_temp(field);
                     let (coerced, tokens) = self.f64_option_some_as_tagged_float(
                         raw,
                         track_coerced,
