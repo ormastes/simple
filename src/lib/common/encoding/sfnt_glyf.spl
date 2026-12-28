@@ -4990,6 +4990,9 @@ fn _lcd_area_outline_raster(outline: SfntLcdOutline, phase_q: i64) -> Option<Sfn
         slg_bearing_y: outline.slo_bearing_y,
         slg_gray: gray, slg_rgb: rgb))
 
+fn _sfnt_lcd_mask_at(mask: [i64], idx: i64) -> i64:
+    if idx >= 0 and idx < mask.len(): mask[idx] else: 0
+
 # reason: the phase is Skia's quarter-pixel index; consumed by
 # text_layout/font_renderer.spl, so it must be public.
 # @allow(primitive_api)
@@ -5009,6 +5012,8 @@ pub fn sfnt_lcd_outline_raster(outline: SfntLcdOutline, phase_q: i64) -> Option<
     # mask sample k0 of phase 0 lands on sample k0 + shift of this frame.
     val shift = phase_q - 4 * (x0 - mask[mask.len() - 1])
     val stride = aw0 + 32
+    val mask_len = mask.len()
+    val y_limit = if mask_len > 1 and mask[1] < height: mask[1] else: height
     # Ink lies inside the path's sample bounds (mask[4]..mask[5]); one sample
     # of margin each side keeps the scan conservative.
     val lo0 = if mask[4] > 1: mask[4] - 1 else: 0
@@ -5016,22 +5021,23 @@ pub fn sfnt_lcd_outline_raster(outline: SfntLcdOutline, phase_q: i64) -> Option<
     var gray: [u8] = [0u8; width * height]
     var rgb: [u8] = [0u8; width * height * 3]
     var y: i64 = 0
-    while y < height:
+    while y < y_limit:
         # The mask row is read in place: the filter's row a8 is Skia's 4W-8
         # sample mask row padded by 8 zeros each side, so a8[j] = mask sample
         # j - 8 - shift; the 16
         # zero samples padding each mask row cover every tap below. Inked
         # extent: first/last nonzero sample, in a8 - 4 units.
         val row = mask[7] + y * stride
+        val row_hi_cap = if row + hi0 <= mask_len: hi0 else: (mask_len - row)
         var lo: i64 = lo0
-        while lo < hi0 and mask[row + lo] == 0:
+        while lo < row_hi_cap and mask[row + lo] == 0:
             lo = lo + 1
         # Skia pack4xHToMask: output pixel x reads A8 samples 4x-4 .. 4x+7
         # (one pixel each side), so pixels more than one pixel away from any
         # coverage stay the 0 they were allocated as.
-        if lo < hi0:
-            var hi: i64 = hi0 - 1
-            while mask[row + hi] == 0:
+        if lo < row_hi_cap:
+            var hi: i64 = row_hi_cap - 1
+            while hi > lo and mask[row + hi] == 0:
                 hi = hi - 1
             val first = lo + shift + 4
             val last = hi + shift + 5
@@ -5043,21 +5049,22 @@ pub fn sfnt_lcd_outline_raster(outline: SfntLcdOutline, phase_q: i64) -> Option<
             # The 12-sample window slides by 4: eight taps carry over, four
             # are read; g is symmetric, so its pairs are summed first.
             var b = row - 8 - shift + x * _SFNT_LCD_A8_PER_PX
-            var s0 = mask[b]
-            var s1 = mask[b + 1]
-            var s2 = mask[b + 2]
-            var s3 = mask[b + 3]
-            var s4 = mask[b + 4]
-            var s5 = mask[b + 5]
-            var s6 = mask[b + 6]
-            var s7 = mask[b + 7]
+            val in_bounds = b >= 0 and b + (x_end - x) * _SFNT_LCD_A8_PER_PX + 8 <= mask_len
+            var s0 = if in_bounds: mask[b] else: _sfnt_lcd_mask_at(mask, b)
+            var s1 = if in_bounds: mask[b + 1] else: _sfnt_lcd_mask_at(mask, b + 1)
+            var s2 = if in_bounds: mask[b + 2] else: _sfnt_lcd_mask_at(mask, b + 2)
+            var s3 = if in_bounds: mask[b + 3] else: _sfnt_lcd_mask_at(mask, b + 3)
+            var s4 = if in_bounds: mask[b + 4] else: _sfnt_lcd_mask_at(mask, b + 4)
+            var s5 = if in_bounds: mask[b + 5] else: _sfnt_lcd_mask_at(mask, b + 5)
+            var s6 = if in_bounds: mask[b + 6] else: _sfnt_lcd_mask_at(mask, b + 6)
+            var s7 = if in_bounds: mask[b + 7] else: _sfnt_lcd_mask_at(mask, b + 7)
             var o = y * subpixels + x * 3
             var gi = y * width + x
             while x < x_end:
-                val s8 = mask[b + 8]
-                val s9 = mask[b + 9]
-                val s10 = mask[b + 10]
-                val s11 = mask[b + 11]
+                val s8 = if in_bounds: mask[b + 8] else: _sfnt_lcd_mask_at(mask, b + 8)
+                val s9 = if in_bounds: mask[b + 9] else: _sfnt_lcd_mask_at(mask, b + 9)
+                val s10 = if in_bounds: mask[b + 10] else: _sfnt_lcd_mask_at(mask, b + 10)
+                val s11 = if in_bounds: mask[b + 11] else: _sfnt_lcd_mask_at(mask, b + 11)
                 var r = (3 * s0 + 11 * s1 + 28 * s2 + 51 * s3 + 64 * s4 + 57 * s5 + 36 * s6 + 16 * s7 + 5 * s8 + s9) / 256
                 var g = (2 * (s1 + s10) + 8 * (s2 + s9) + 22 * (s3 + s8) + 43 * (s4 + s7) + 61 * (s5 + s6)) / 256
                 var bl = (s2 + 5 * s3 + 16 * s4 + 36 * s5 + 57 * s6 + 64 * s7 + 51 * s8 + 28 * s9 + 11 * s10 + 3 * s11) / 256
