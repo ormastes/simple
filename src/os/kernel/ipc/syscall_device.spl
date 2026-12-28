@@ -15,9 +15,9 @@ use os.kernel.memory.memory_dma_pages.{memory_dma_free_partial_pages}
 use os.kernel.memory.memory_leveling_runtime.{memory_leveling_runtime_register_dma, memory_leveling_runtime_unregister_dma, memory_leveling_runtime_dma_sync_for_device, memory_leveling_runtime_dma_sync_for_cpu}
 use os.kernel.boot.mmio.{mmio_write8, mmio_write16, mmio_write32, mmio_write64, mmio_clean_dma_range}
 use os.drivers.pci.pci.{pci_read_config, pci_read_vendor, pci_read_device_id, pci_read_class, pci_read_header_type, pci_read_irq, pci_read_bar, pci_write_config}
-use os.kernel.interrupts.irq_routing.{irq_route_register, VEC_IRQ_BASE}
+use os.kernel.interrupts.irq_routing.{irq_route_register, irq_route_unregister, VEC_IRQ_BASE}
 use os.kernel.lifecycle.task_cleanup.{task_register_resource, task_unregister_resource, RES_NOTIFICATION, RES_IRQ_ROUTE, RES_DMA_BUFFER}
-use os.kernel.ipc.notification.{notification_create, notification_destroy}
+use os.kernel.ipc.notification.{notification_create, notification_destroy, MAX_NOTIFICATIONS}
 use os.kernel.ipc.notif_global.{g_notification_table}
 use os.kernel.ipc.syscall_shared.{_next_mmap_addr, _is_userspace_ptr, _is_kernel_addr, PCI_MMIO_FLOOR}
 use os.kernel.types.device_mem_types.{device_grant_token_base, device_grant_bar_token, device_grant_irq_token, device_grant_dma_token, device_grant_iommu_token, device_grant_iommu_domain_id}
@@ -34,6 +34,17 @@ var dma_alloc_device: [u64; 1024] = [0; 1024]
 var dma_alloc_cache_policy: [u8; 1024] = [0; 1024]
 var dma_alloc_id: [u64; 1024] = [0; 1024]
 var dma_alloc_active: [u8; 1024] = [0; 1024]
+
+# Owner provenance ledger for DeviceGrant-created notifications (1-based IDs).
+var device_grant_notification_owner: [u64; 64] = [0; 64]
+
+# reason: raw notification ID ABI matching DeviceGrant provenance ledger and irq_routing
+@allow(primitive_api)
+pub fn device_grant_notification_has_live_owner(notification_id: u64) -> bool:
+    """Return true when `notification_id` is owned by a live DeviceGrant task."""
+    if notification_id == 0u64 or notification_id > MAX_NOTIFICATIONS:
+        return false
+    device_grant_notification_owner[notification_id - 1u64] != 0u64
 
 # PCI device cache — lazy-initialized on first enumerate call
 val MAX_PCI_DEVICES: u64 = 256
@@ -293,6 +304,8 @@ fn _handle_device_grant(args: SyscallArgs, scheduler: Scheduler, caller: TaskId)
     val bar0_size = _pci_bar_size(bus, dev, func, 0)
 
     val notif_id = notification_create(g_notification_table)
+    if notif_id == 0u64 or notif_id > MAX_NOTIFICATIONS:
+        return SyscallResult(value: -12)
     val notif_bit: u64 = 1
 
     # What the end of the task would not give back is not given out.
@@ -303,7 +316,15 @@ fn _handle_device_grant(args: SyscallArgs, scheduler: Scheduler, caller: TaskId)
         task_unregister_resource(caller.id, RES_NOTIFICATION, notif_id)
         notification_destroy(g_notification_table, notif_id)
         return SyscallResult(value: -12)
-    irq_route_register(irq_vector, notif_id, notif_bit)
+    # Publish ownership provenance before platform source activation.
+    device_grant_notification_owner[notif_id - 1u64] = caller.id
+    if not irq_route_register(irq_vector, notif_id, notif_bit):
+        irq_route_unregister(irq_vector)
+        device_grant_notification_owner[notif_id - 1u64] = 0u64
+        task_unregister_resource(caller.id, RES_IRQ_ROUTE, irq_vector as u64)
+        task_unregister_resource(caller.id, RES_NOTIFICATION, notif_id)
+        notification_destroy(g_notification_table, notif_id)
+        return SyscallResult(value: -12)
 
     val token_base = device_grant_token_base(bus, dev, func, caller.id)
 
@@ -584,3 +605,4 @@ fn _handle_sync_dma_for_cpu(args: SyscallArgs, caller: TaskId) -> SyscallResult:
 export _handle_dev_enumerate, _handle_dev_get_info, _handle_device_grant, _handle_map_bar
 export _handle_alloc_dma, _handle_free_dma, _handle_sync_dma_for_device
 export _handle_sync_dma_for_cpu, _dma_lose_task_allocs
+export device_grant_notification_has_live_owner

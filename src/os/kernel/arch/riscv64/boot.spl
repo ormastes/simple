@@ -10,9 +10,11 @@ use os.kernel.boot.riscv_noalloc_heap.{
     RISCV_QEMU_HEAP_START, RISCV_QEMU_HEAP_SIZE, riscv_noalloc_heap_init}
 use os.kernel.boot.riscv_noalloc_log.{riscv_noalloc_log_init, riscv_noalloc_log_boot_ok}
 use os.kernel.boot.riscv_noalloc_services.{riscv_noalloc_services_init}
-use os.kernel.boot.os_main.{os_main}
+use os.kernel.boot.os_main.{os_main, os_main_prepare_pid1}
 use os.kernel.arch.riscv64.console.{serial_shell_main}
 use os.kernel.arch.riscv64.interrupt.{Rv64Interrupt}
+use os.kernel.arch.riscv64.paging.{vmm_init, vmm_activate}
+use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.arch.riscv64.noalloc_pmm_runtime.{
     rv64_noalloc_pmm_initialize, rv64_qemu_ram_base, rv64_qemu_ram_size,
     rv64_qemu_reserved_end, rv64_qemu_heap_start}
@@ -106,6 +108,22 @@ fn boot_main(hart_id: u64, dtb_addr: u64):
     if sandbox_boot_write_count > 0:
         log_raw_println("[SECURITY] RISC-V sandbox PMP boot plan installed")
     riscv_noalloc_log_boot_ok()
+    if not vmm_init():
+        log_raw_println("[VMM] Sv39 init failed; entering serial recovery")
+        serial_shell_main(0)
+        riscv_noalloc_boot_idle()
+        return
+    if not vmm_activate():
+        log_raw_println("[VMM] Sv39 activation failed; entering serial recovery")
+        serial_shell_main(0)
+        riscv_noalloc_boot_idle()
+        return
+    var boot_scheduler = Scheduler.new_bootstrap()
+    val pid1 = os_main_prepare_pid1(boot_scheduler)
+    if pid1.pid > 0:
+        boot_scheduler = pid1.scheduler
+        _ = Rv64Interrupt.install_scheduler(boot_scheduler)
+        log_raw_println("[pid1] prepared pid={pid1.pid}")
     if os_main():
         serial_shell_main(0)
     riscv_noalloc_boot_idle()

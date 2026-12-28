@@ -24,6 +24,12 @@ use os.kernel.arch.riscv64.scheduler_context_bridge.{Rv64SchedulerContextBridge,
 use os.kernel.arch.riscv64.trap_model.{RV64_CONTEXT_BYTES, Rv64TrapKind, classify_rv64_trap, rv64_syscall_args_from_context, rv64_apply_syscall_result, rv64_prepare_kernel_exit_context}
 use os.kernel.arch.arch_context.{Riscv64Context}
 use os.kernel.arch.riscv64.syscall.{rv64_syscall_handler_state}
+use os.kernel.arch.riscv64.boot_allocator.{rv64_boot_alloc_contiguous_pages}
+use os.kernel.interrupts.irq_routing.{
+    VEC_IRQ_BASE, irq_route_is_active, irq_route_notification_id,
+    irq_dispatch_routed, irq_route_install_platform_lifecycle
+}
+use os.kernel.ipc.syscall_device.{device_grant_notification_has_live_owner}
 use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.log.klog.{KernelLog}
@@ -48,6 +54,17 @@ val PLIC_CLAIM_OFFSET: u64 = 0x04               # Claim/complete (32-bit)
 # PLIC limits
 val PLIC_MAX_IRQ: u32 = 1023
 val PLIC_MAX_PRIORITY: u32 = 7
+pub val RV64_OWNED_IRQ_ROUTE_MAX_SOURCE: u32 = 47u32
+pub val RV64_TASK_TRAP_STACK_PAGES: u64 = 4u64
+
+# reason: raw physical trap-stack base address for baremetal RV64 supervisor stack ABI
+@allow(primitive_api)
+pub fn rv64_allocate_task_trap_stack() -> u64:
+    """Allocate a boot-lifetime contiguous RV64 supervisor trap stack."""
+    val base = rv64_boot_alloc_contiguous_pages(RV64_TASK_TRAP_STACK_PAGES)
+    if val Some(phys) = base:
+        return phys.addr
+    0u64
 
 # ============================================================================
 # PLIC Context Calculation
@@ -211,6 +228,12 @@ impl Rv64Interrupt:
         # Set PLIC threshold to 0 (accept all priorities)
         _plic_set_threshold(g_plic_context, 0)
 
+        # Install transactional PLIC source lifecycle hooks for owned IRQ routes.
+        irq_route_install_platform_lifecycle(
+            rv64_activate_owned_plic_source,
+            rv64_deactivate_owned_plic_source
+        )
+
         # Set stvec to trap vector (direct mode — bit 0 = 0)
         val trap_addr = _rv64_trap_vector as u64
         csrw_stvec(trap_addr & ~0x03)   # Clear mode bits, use direct mode
@@ -298,6 +321,54 @@ impl Rv64Interrupt:
 # S-Mode Trap Dispatcher
 # ============================================================================
 
+# reason: raw PLIC IRQ vector and notification ID/bit ABI for owned-route lifecycle callback
+@allow(primitive_api)
+pub fn rv64_activate_owned_plic_source(vector: u32, notification_id: u64, notification_bit: u64) -> bool:
+    """Enable a PLIC source only when its exact live DeviceGrant route exists."""
+    val _bit = notification_bit
+    if not _rv64_is_trap_owner_hart():
+        return false
+    if vector <= VEC_IRQ_BASE or vector > VEC_IRQ_BASE + RV64_OWNED_IRQ_ROUTE_MAX_SOURCE:
+        return false
+    if not irq_route_is_active(vector):
+        return false
+    if irq_route_notification_id(vector) != notification_id:
+        return false
+    if not device_grant_notification_has_live_owner(notification_id):
+        return false
+    val source = vector - VEC_IRQ_BASE
+    _plic_set_priority(source, 1u32)
+    _plic_enable_irq(g_plic_context, source)
+    true
+
+# reason: raw PLIC IRQ vector and notification ID/bit ABI for owned-route teardown callback
+@allow(primitive_api)
+pub fn rv64_deactivate_owned_plic_source(vector: u32, notification_id: u64, notification_bit: u64):
+    """Disable a PLIC source during owned IRQ route teardown."""
+    val _nid = notification_id
+    val _bit = notification_bit
+    if not _rv64_is_trap_owner_hart():
+        return
+    if vector <= VEC_IRQ_BASE or vector > VEC_IRQ_BASE + RV64_OWNED_IRQ_ROUTE_MAX_SOURCE:
+        return
+    val source = vector - VEC_IRQ_BASE
+    _plic_disable_irq(g_plic_context, source)
+
+# reason: raw claimed PLIC IRQ source number ABI for RV64 external interrupt routing
+@allow(primitive_api)
+pub fn rv64_route_claimed_irq_to_owned_notification(irq: u32) -> bool:
+    """Deliver a claimed PLIC IRQ only through an active route with a live owner."""
+    if irq == 0u32 or irq > RV64_OWNED_IRQ_ROUTE_MAX_SOURCE:
+        return false
+    val vector = VEC_IRQ_BASE + irq
+    if not irq_route_is_active(vector):
+        return false
+    val notification_id = irq_route_notification_id(vector)
+    if not device_grant_notification_has_live_owner(notification_id):
+        return false
+    irq_dispatch_routed(vector)
+    true
+
 fn rv64_handle_external_interrupt():
     """Handle an S-mode external interrupt via PLIC claim/complete.
 
@@ -309,11 +380,11 @@ fn rv64_handle_external_interrupt():
     if irq == 0:
         return      # Spurious interrupt
 
-    # Look up handler
-    if (irq as u64) < MAX_HANDLERS:
-        val handler = g_handler_table[irq as u64]
-        if handler != 0:
-            serial_writeln("[INT] IRQ {irq} handler registered but indirect dispatch is not wired yet")
+    if not rv64_route_claimed_irq_to_owned_notification(irq):
+        if (irq as u64) < MAX_HANDLERS:
+            val handler = g_handler_table[irq as u64]
+            if handler != 0:
+                serial_writeln("[INT] IRQ {irq} handler registered but indirect dispatch is not wired yet")
 
     # Complete the IRQ
     _plic_complete(g_plic_context, irq)

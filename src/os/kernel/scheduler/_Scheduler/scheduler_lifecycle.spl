@@ -30,7 +30,7 @@ use os.kernel.types.task_types.{
     user_process_image_initial_stack_bytes
 }
 use os.kernel.types.capability_types.{CapabilitySet}
-use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.hal.arch_context.{Architecture, Riscv64Context}
 use os.kernel.loader.executable_source.{resolve_executable_bytes}
 use os.kernel.loader.process_image.{build_user_process_image}
 use os.kernel.fd_io.{posix_close_task_fds_with_backends}
@@ -98,6 +98,13 @@ use os.kernel.scheduler.scheduler_exec.{
     sched_clone_task_impl,
     sched_exec_image_impl
 }
+
+# Bounded per-task RV64 trap-frame ownership table (keeps @repr(C)
+# TaskControlBlock offsets unchanged across architectures).
+var g_rv64_user_frame_owner_id: [u64; 256] = [0; 256]
+var g_rv64_user_frame_stack_top: [u64; 256] = [0; 256]
+var g_rv64_user_frame_stack_pages: [u64; 256] = [0; 256]
+var g_rv64_user_frames: [Riscv64Context?; 256] = [None; 256]
 use os.kernel.scheduler.green_carrier.{
     GreenCarrierSchedulerIntent, GreenCarrierExecutionResult, GreenCarrierParallelismState,
     GreenCarrierRunQueueState, GreenCarrierRebalanceResult, GreenCarrierRebalancePassResult,
@@ -687,3 +694,48 @@ impl Scheduler:
             self.topology.cpu_count as i64
         )
         true
+
+    me rv64_install_user_execution_state(
+        task_id: TaskId,
+        frame: Riscv64Context,
+        trap_stack_top: u64,
+        trap_stack_pages: u64
+    ) -> bool:
+        """Bind an RV64 user task's initial trap frame and owned supervisor trap stack."""
+        if task_id.id == 0u64 or trap_stack_top == 0u64 or trap_stack_pages == 0u64:
+            return false
+        if frame.fp_pad != trap_stack_top:
+            return false
+        val slot = self._find_slot(task_id)
+        if slot < 0 or slot >= MAX_TASKS:
+            return false
+        g_rv64_user_frame_owner_id[slot] = task_id.id
+        g_rv64_user_frame_stack_top[slot] = trap_stack_top
+        g_rv64_user_frame_stack_pages[slot] = trap_stack_pages
+        g_rv64_user_frames[slot] = Some(frame)
+        true
+
+    me rv64_save_user_trap_frame(task_id: TaskId, frame: Riscv64Context) -> bool:
+        """Persist a stopped RV64 user trap frame only if its stack matches ownership."""
+        if task_id.id == 0u64:
+            return false
+        val slot = self._find_slot(task_id)
+        if slot < 0 or slot >= MAX_TASKS:
+            return false
+        if g_rv64_user_frame_owner_id[slot] != task_id.id:
+            return false
+        if frame.fp_pad != g_rv64_user_frame_stack_top[slot]:
+            return false
+        g_rv64_user_frames[slot] = Some(frame)
+        true
+
+    fn rv64_user_trap_frame(self, task_id: TaskId) -> Riscv64Context?:
+        """Return the saved RV64 user trap frame for `task_id`, if owned."""
+        if task_id.id == 0u64:
+            return None
+        val slot = self._find_slot(task_id)
+        if slot < 0 or slot >= MAX_TASKS:
+            return None
+        if g_rv64_user_frame_owner_id[slot] != task_id.id:
+            return None
+        g_rv64_user_frames[slot]
