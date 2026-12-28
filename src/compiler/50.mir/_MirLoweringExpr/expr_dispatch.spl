@@ -4779,6 +4779,54 @@ impl MirLowering:
         like `"" as i64` or `"123" as i64` always traps at runtime."""
         self.advisory("W-TEXT-CAST-INT", "cannot cast text literal to {target_name}: only a single character casts to an integer; use `s[0] as {target_name}` or `.ord()` for a code point, or `.to_int()` / `{target_name}(s)` to parse (fn {self.mir_tag_probe_active_function}, module {self.current_module_id})", span)
 
+    me record_name_for_any_element_v1(hir_type: HirType) -> text:
+        """Struct/class display name when `hir_type` is a non-unit record that
+        carries no runtime tag in a `list` (`Any`) element (decision 33).
+        Enums are tagged and units/newtypes box as RT_VALUE_HEAP_UNIT."""
+        if self.unit_interp_layout_for_type_v1(hir_type) != "":
+            return ""
+        match hir_type.kind:
+            case HirTypeKind.Named(owner, _):
+                val nominal_kind = enum_payload_nominal_kind(owner, self.symbols)
+                if nominal_kind == 1 or nominal_kind == 2:
+                    val name = self.symbols.symbol_name_scalar_raw(owner.id)
+                    if name != "":
+                        return name
+                    if nominal_kind == 1:
+                        return "class"
+                    return "struct"
+            case _: ()
+        ""
+
+    me local_record_name_for_any_element_v1(local: LocalId) -> text:
+        """Struct/class display name for a lowered local entering a `list` (`Any`)
+        element (decision 33). Skips enums and unit/newtypes."""
+        if val found = self.find_local_hir_type(local.id):
+            val by_type = self.record_name_for_any_element_v1(found)
+            if by_type != "":
+                return by_type
+            match found.kind:
+                case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                    return ""
+                case _: ()
+        if self.option_value_locals.has(local.id) or self.local_declared_hir_type_is_optional(local.id):
+            return ""
+        if self.struct_value_syms.contains(local.id):
+            val owner = self.struct_value_syms[local.id]
+            if owner != "" and not self.layout_is_unit_v1(owner) and not self.array_element_owner_is_enum_v1(owner):
+                return owner
+        ""
+
+    me warn_any_record_element_v1(record_name: text, context: text, span: Span? = None):
+        """W-ANY-RECORD-ELEMENT (decision 33): a struct or class value enters
+        an untyped `list` (`Any`) element where its pointer carries no tag."""
+        self.advisory("W-ANY-RECORD-ELEMENT", "record value of type `{record_name}` enters a `list` (`Any`) element ({context}); struct and class pointers carry no tag in `list` so integer reads return a raw address (decision 33) (fn {self.mir_tag_probe_active_function}, module {self.current_module_id})", span)
+
+    me warn_any_record_local_v1(local: LocalId, context: text, span: Span? = None):
+        val record_name = self.local_record_name_for_any_element_v1(local)
+        if record_name != "":
+            self.warn_any_record_element_v1(record_name, context, span)
+
     me emit_any_float_place_decode_v1(word: LocalId, name: text) -> LocalId:
         """Decode a tagged `any` word entering a declared f64/f32 place
         (Fable 2026-12-25 Step 1): a float unboxes directly (zero allocation),
