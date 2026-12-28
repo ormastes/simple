@@ -1,0 +1,62 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @req REQ-SSPEC-UNIT
+"""
+Reproducer for `seed_copies_array_argument_released_later_2026-12-24`:
+- Passing an array to a callee that may return it (`mayret`) and later freeing
+  the result and argument via `heap_release_sole_u32_array`,
+  `heap_release_sole_u8_array`, `heap_release_sole_array`, or a wrapper calling
+  `rt_array_free` must NOT trigger an unfreed `rt_array_copy` in
+  `stored_array_copy.rs`.
+- Asserts both exact numeric result and bounded `heap_array_capacity_bytes()`
+  delta (`delta_kb == 0`, < 256 KiB) under strict JIT; fails on unfixed seeds
+  (delta_kb > 24,000 KiB across 20 calls) and passes cleanly at 0 KiB after fix.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout}
+
+val REPRO_PROBE = "test/fixtures/compiler/seed_array_release_copy/repro_mayret_release.spl"
+
+fn parse_delta_kb(out: text) -> i64:
+    for line in out.split("\n"):
+        if line.contains("delta_kb="):
+            val parts = line.split("delta_kb=")
+            if parts.len() >= 2:
+                return parts[1].trim().to_int() ?? -999999
+    -999999
+
+describe "seed stored_array_copy release-later reproducer":
+    it "does not leak rt_array_copy buffers when arrays passed to mayret are released later under strict JIT":
+        val args: [text] = [
+            "SIMPLE_LIB=src",
+            "SIMPLE_EXECUTION_MODE=jit",
+            "SIMPLE_JIT_STRICT=1",
+            "SIMPLE_JIT_STRICT_ALL=1",
+            simple_binary(),
+            "run",
+            REPRO_PROBE
+        ]
+        val (out, err, code) = process_run_timeout("env", args, 120000)
+        expect(code).to_equal(0)
+        expect(err.contains("jit-fallback")).to_equal(false)
+        expect(out).to_contain("warm=4 total=80")
+        val delta_kb = parse_delta_kb(out)
+        expect(delta_kb >= 0).to_equal(true)
+        # Pre-fix leaks ~1.2 MB/iter (>24,000 KiB across 20 iterations); post-fix stays 0 KiB.
+        expect(delta_kb).to_be_less_than(256)
+
+    it "emits zero rt_array_copy calls in step_u32 MIR under JIT":
+        val args: [text] = [
+            "SIMPLE_LIB=src",
+            "SIMPLE_EXECUTION_MODE=jit",
+            "SIMPLE_DUMP_MIR=step_u32",
+            simple_binary(),
+            "run",
+            REPRO_PROBE
+        ]
+        val (out, err, code) = process_run_timeout("env", args, 120000)
+        expect(code).to_equal(0)
+        val combined = out + err
+        expect(combined).to_contain("Pure(\"mayret_u32\")")
+        expect(combined.contains("rt_array_copy")).to_equal(false)

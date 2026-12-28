@@ -1,0 +1,106 @@
+# Reproducer for seed_copies_array_argument_released_later_2026-12-24:
+# Passing an array to a callee that may return it (`mayret`) and later releasing
+# both the result and the argument via `heap_release_sole_*` / `rt_array_free`
+# must NOT trigger an unfreed `rt_array_copy` (~938 KB/call for 120000 u32s).
+use std.nogc_sync_mut.sffi.host_heap.{
+    heap_release_sole_u32_array,
+    heap_release_sole_u8_array,
+    heap_release_sole_array,
+    heap_array_capacity_bytes
+}
+
+extern fn rt_array_free(arr: [i64])
+
+fn make_u32_buf(n: i64) -> [u32]:
+    var buf: [u32] = []
+    var i: i64 = 0
+    while i < n:
+        buf.push((i % 256) as u32)
+        i = i + 1
+    buf
+
+fn make_u8_buf(n: i64) -> [u8]:
+    var buf: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        buf.push((i % 256) as u8)
+        i = i + 1
+    buf
+
+fn make_i64_buf(n: i64) -> [i64]:
+    var buf: [i64] = []
+    var i: i64 = 0
+    while i < n:
+        buf.push(i)
+        i = i + 1
+    buf
+
+fn mayret_u32(a: [u32]) -> [u32]:
+    if a.len() < 4:
+        return a
+    var out: [u32] = []
+    out.push(a[0])
+    out.push(a[1])
+    out
+
+fn mayret_u8(a: [u8]) -> [u8]:
+    if a.len() < 4:
+        return a
+    var out: [u8] = []
+    out.push(a[0])
+    out.push(a[1])
+    out
+
+fn mayret_i64(a: [i64]) -> [i64]:
+    if a.len() < 4:
+        return a
+    var out: [i64] = []
+    out.push(a[0])
+    out.push(a[1])
+    out
+
+fn custom_release_i64(xs: [i64]):
+    if xs.len() > 0:
+        rt_array_free(xs)
+
+fn step_u32(n: i64) -> i64:
+    val a = make_u32_buf(n)
+    val r = mayret_u32(a)
+    val acc = (r[0] as i64) + (r[1] as i64)
+    heap_release_sole_u32_array(r)
+    heap_release_sole_u32_array(a)
+    acc
+
+fn step_u8(n: i64) -> i64:
+    val a = make_u8_buf(n)
+    val r = mayret_u8(a)
+    val acc = (r[0] as i64) + (r[1] as i64)
+    heap_release_sole_u8_array(r)
+    heap_release_sole_u8_array(a)
+    acc
+
+fn step_generic_and_custom(n: i64) -> i64:
+    val a = make_i64_buf(n)
+    val r = mayret_i64(a)
+    val acc1 = r[0] + r[1]
+    heap_release_sole_array(r)
+    heap_release_sole_array(a)
+
+    val b = make_i64_buf(n)
+    val r2 = mayret_i64(b)
+    val acc2 = r2[0] + r2[1]
+    custom_release_i64(r2)
+    custom_release_i64(b)
+    acc1 + acc2
+
+fn main():
+    val warm = step_u32(120000) + step_u8(40000) + step_generic_and_custom(20000)
+    val before = heap_array_capacity_bytes()
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < 20:
+        total = total + step_u32(120000) + step_u8(40000) + step_generic_and_custom(20000)
+        i = i + 1
+    val after = heap_array_capacity_bytes()
+    val delta_kb = (after - before) / 1024
+    print "warm={warm} total={total} delta_kb={delta_kb}"

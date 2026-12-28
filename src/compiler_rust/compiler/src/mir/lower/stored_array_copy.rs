@@ -146,6 +146,36 @@ pub(super) fn is_pointer_identity_callee(callee: &str) -> bool {
             | "rt_rc_release_value"
             | "rt_rc_share_fresh_value"
             | "rt_free"
+            | "rt_array_free"
+            | "rt_array_free_deep"
+            | "rt_dict_free"
+            | "rt_string_free"
+    )
+}
+
+/// Callees whose sole effect on argument 0 is releasing a sole-held handle
+/// (`rt_array_free`, `rt_array_free_deep`, `rt_dict_free`, `rt_string_free`,
+/// `rt_free`, `rt_rc_release_value`, and the stdlib `heap_release_sole_*`
+/// helpers). A release is never an observable in-place write for value-semantics
+/// copy planning (seed_copies_array_argument_released_later_2026-12-24).
+pub(super) fn is_release_callee(callee: &str) -> bool {
+    let base = callee.split('$').next().unwrap_or(callee);
+    let tail = ["::", ".", "__"]
+        .iter()
+        .filter_map(|sep| base.rsplit_once(sep).map(|(_, suffix)| suffix))
+        .min_by_key(|suffix| suffix.len())
+        .unwrap_or(base);
+    matches!(
+        tail,
+        "rt_array_free"
+            | "rt_array_free_deep"
+            | "rt_dict_free"
+            | "rt_string_free"
+            | "rt_free"
+            | "rt_rc_release_value"
+            | "heap_release_sole_u32_array"
+            | "heap_release_sole_u8_array"
+            | "heap_release_sole_array"
     )
 }
 
@@ -247,6 +277,12 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// calls in its body). Always false for extern, `rt_*`, overloaded,
     /// function-value, or unknown callees.
     pub foreign_param_readonly: &'p dyn Fn(&str, usize) -> bool,
+    /// `(callee, arg position)`: true when a non-in-module, non-overloaded,
+    /// non-function-value callee is a pure sole-owner deallocator for `pos == 0`
+    /// (`is_release_callee`), so releasing a buffer never counts as an in-place
+    /// write or a retaining store. In-module definitions of those names are
+    /// scanned by body (`param_written` / `body_param_not_retained`) instead.
+    pub foreign_release_callee: &'p dyn Fn(&str, usize) -> bool,
     /// For a value-struct type: the field-index paths (through value-struct
     /// fields only, as `AggregateCopy` deep-copies them) to its array fields.
     /// Empty for anything else.
@@ -1954,7 +1990,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     args.iter().enumerate().all(|(pos, a)| {
                         if is_local(a, r) {
                             if (self.foreign_callee)(callee) {
-                                (self.foreign_param_readonly)(callee, pos)
+                                ((self.foreign_param_readonly)(callee, pos)
+                                    || (self.foreign_release_callee)(callee, pos))
                                     && self.callee_other_args_scalar_read_only(callee, args, pos)
                             } else {
                                 depth < 8
@@ -2474,7 +2511,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 return false;
             }
             let may_write = (self.mut_param)(callee, j)
-                || ((self.foreign_callee)(callee) && !(self.foreign_param_readonly)(callee, j))
+                || ((self.foreign_callee)(callee)
+                    && !(self.foreign_param_readonly)(callee, j)
+                    && !(self.foreign_release_callee)(callee, j))
                 || (self.callee_param)(callee, j)
                     .is_some_and(|(bj, idx_j)| self.param_written(bj, idx_j) && (!self_written || pos < j));
             may_write && self.expr_aliases_arg(other, r, gname, &src, alias_ref)
@@ -2838,7 +2877,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 if args.iter().enumerate().any(|(pos, a)| {
                     self.arg_reaches(a, r, probe)
                             && ((self.mut_param)(callee, pos)
-                                || ((self.foreign_callee)(callee) && !(self.foreign_param_readonly)(callee, pos))
+                                || ((self.foreign_callee)(callee)
+                                    && !(self.foreign_param_readonly)(callee, pos)
+                                    && !(self.foreign_release_callee)(callee, pos))
                                 || (self.callee_param)(callee, pos)
                                     .is_some_and(|(body, idx)| self.param_written(body, idx)))
                 })) =>
@@ -3763,6 +3804,13 @@ impl<'a> MirLowerer<'a> {
                         .and_then(|row| row.get(pos))
                         .copied()
                         .unwrap_or(false)
+            },
+            foreign_release_callee: &|callee, pos| {
+                pos == 0
+                    && !self.private_dup_overloads.contains_key(callee)
+                    && !self.hir_functions_by_name.contains_key(callee)
+                    && !self.function_value_globals.contains(callee)
+                    && is_release_callee(callee)
             },
             struct_arrays: &|ty| self.value_struct_array_paths(ty),
             no_buffer: &|ty| holds_no_buffer(registry, ty, 0),
@@ -6823,8 +6871,9 @@ mod exit_read_after_tests {
             global_reaches: &|_| false,
             reaching_global_name: &|_, _| false,
             is_tuple_field: &|_| false,
-            foreign_callee: &|callee| callee.starts_with("imp_"),
+            foreign_callee: &|callee| callee.starts_with("imp_") || callee.starts_with("rt_"),
             foreign_param_readonly: foreign_readonly,
+            foreign_release_callee: &|callee, pos| pos == 0 && is_release_callee(callee),
             struct_arrays: &|_| vec![vec![0]],
             no_buffer: &|ty| ty == TypeId::I64 || ty == TypeId::BOOL || ty == TypeId::VOID || ty == TypeId::NIL,
             struct_field_ty: &|_, _| None,
@@ -6933,5 +6982,35 @@ mod exit_read_after_tests {
 
         // Mixed imported call passing the same local at both positions writes.
         assert!(planner.expr_hits(&call_mixed_alias, 1, probe));
+    }
+
+    #[test]
+    fn release_callees_are_neither_writes_nor_retaining_stores() {
+        let arg_a = local(1);
+        let call_rt_free = call_global("rt_array_free", vec![arg_a.clone()], TypeId::VOID);
+        let call_imp_release = call_global("imp_std__heap_release_sole_u32_array", vec![arg_a.clone()], TypeId::VOID);
+        let call_imp_other = call_global("imp_unknown_sink", vec![arg_a.clone()], TypeId::VOID);
+        let ro_fn = |_: &str, _: usize| false;
+
+        // In-module wrapper calling `rt_array_free(a)` must scan as non-writing and non-retaining.
+        let wrapper_body = vec![HirStmt::Expr(call_rt_free.clone())];
+        let callee_param = |callee: &str, pos: usize| {
+            if callee == "my_release_wrapper" && pos == 0 {
+                Some((wrapper_body.as_slice(), 1usize))
+            } else {
+                None
+            }
+        };
+        let planner = make_test_planner(&ro_fn, &callee_param, HashSet::new(), HashMap::new());
+        let probe = Probe::Changes(&[], false, None);
+
+        assert!(!planner.expr_hits(&call_rt_free, 1, probe));
+        assert!(!planner.expr_hits(&call_imp_release, 1, probe));
+        assert!(planner.expr_hits(&call_imp_other, 1, probe));
+        assert!(!planner.param_written(&wrapper_body, 1));
+        assert!(planner.body_param_not_retained(&wrapper_body, 1, 0, false));
+        assert!(planner.body_param_not_retained(&wrapper_body, 1, 0, true));
+        let call_wrapper = call_global("my_release_wrapper", vec![arg_a.clone()], TypeId::VOID);
+        assert!(!planner.expr_hits(&call_wrapper, 1, probe));
     }
 }
