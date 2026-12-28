@@ -1,0 +1,74 @@
+"""
+## Purpose and audience
+One complete headless paint session through the async import path: paint, erase,
+mask, undo, save, reopen and export. Audience: engineers who embed the paint
+tool and want to see the calls in order.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_async_mut/drawing/paint_session_spec.spl
+## Compatibility and limitations
+The async modules re-export the sync owner, so this spec also proves that every
+name the session needs is reachable from the async side.
+## Verification guidance and troubleshooting
+The PNG is checked pixel by pixel against hand-computed ARGB words, including
+every pixel that must stay fully transparent.
+"""
+
+use std.spec
+use std.spec.step
+use std.common.drawing.document.{DrawingDocument}
+use std.common.drawing.paint_codec.{decode_paint_document, encode_paint_document}
+use std.common.drawing.paint_edit.{LayerChange}
+use std.common.image.png_decode.{decode_png_to_argb}
+use std.nogc_async_mut.drawing.brush.{BrushConfig, BrushTip}
+use std.nogc_async_mut.drawing.compositor.{transparent_compositor_config}
+use std.nogc_async_mut.drawing.paint_file.{export_png_bytes}
+use std.nogc_async_mut.drawing.tool_app.{DrawingToolApp, DrawingTool}
+
+fn tip(pressure_opacity: bool) -> BrushConfig:
+    # oracle word: 200*2^24 + 100*2^16 + 50*2^8 + 255
+    BrushConfig(size: 1.0, hardness: 1.0, opacity: 1.0, spacing: 1.0, color: 3362009855,
+        tip: BrushTip.Square, pressure_size: false, pressure_opacity: pressure_opacity)
+
+describe "paint session":
+    it "paints, erases, masks, undoes, reopens and exports exact transparent pixels":
+        step("Paint pixels (1,1)..(4,1) on an ink layer at pressure 0.8")
+        val app = DrawingToolApp.from_document(DrawingDocument.create(16, 16).add_layer("Ink"))
+        app.brush_config = tip(true)
+        app.begin_stroke(1.5, 1.5, 0.8)
+        app.continue_stroke(4.5, 1.5, 0.8)
+        app.end_stroke()
+        step("Erase pixel (2,1) completely")
+        app.set_tool(DrawingTool.EraserTool)
+        app.brush_config = tip(false)
+        app.begin_stroke(2.5, 1.5, 1.0)
+        app.end_stroke()
+        step("Mask pixel (3,1) to half and set layer opacity 0.5")
+        var mask: [i64] = [255; 256]
+        mask[19] = 128
+        expect(app.update_layer(1, LayerChange.Mask(mask)).is_ok()).to_equal(true)
+        expect(app.update_layer(1, LayerChange.Opacity(0.5)).is_ok()).to_equal(true)
+        step("Erase pixel (4,1) by mistake and undo it")
+        app.begin_stroke(4.5, 1.5, 1.0)
+        app.end_stroke()
+        expect(app.document.layers[1].get_pixel(4, 1)).to_equal(0)
+        expect(app.undo().is_ok()).to_equal(true)
+
+        step("Save, reopen and export")
+        val reopened = decode_paint_document(encode_paint_document(app.document).unwrap()).unwrap()
+        val image = decode_png_to_argb(export_png_bytes(reopened, transparent_compositor_config()).unwrap()).unwrap()
+        expect(image.pixels.len()).to_equal(256)
+        # oracle: 0.8*255 = 204; 204*0.5 = 102; ARGB (102,200,100,50)
+        expect(image.pixels[17].to_i64()).to_equal(1724408882)
+        expect(image.pixels[18].to_i64()).to_equal(0)
+        # oracle: 204 * 0.5 * 128/255 = 51.2 -> 51; ARGB (51,200,100,50)
+        expect(image.pixels[19].to_i64()).to_equal(868770866)
+        expect(image.pixels[20].to_i64()).to_equal(1724408882)
+        var opaque_somewhere = 0
+        for pixel in image.pixels:
+            if pixel.to_i64() != 0:
+                opaque_somewhere = opaque_somewhere + 1
+        expect(opaque_somewhere).to_equal(3)
+        # The background layer never received a pixel.
+        for word in reopened.layers[0].pixels:
+            if word != 0:
+                expect("background pixel changed").to_equal("unchanged")

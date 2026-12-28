@@ -28,6 +28,18 @@ Specs: `test/03_system/app/simple/startup_no_dynsmf_on_help_spec.spl` (3),
 The gate spec requires `SIMPLE_BIN` in the environment — without it the child
 process fails and the sabotage probe is invalid rather than RED.
 
+## App updater after readiness
+`src/app/spm/updates/session_hook.spl` is the only updater entry for hosts. The
+REPL calls it after the first prompt flush, the TUI on a worker thread after the
+first frame and the input reader. Guide: `doc/07_guide/app/spm/app_updates.md`.
+- Keep `src/app/spm/updates/**` free of effectful top-level statements. Hosts
+  import it with `use lazy`, but the pure-Simple `run` lane loads lazy imports
+  eagerly (measured 2026-12-28), so only effect-free modules are really safe.
+- `scripts/check/check-startup-syscall-budget.shs` fails when an updater module
+  or state path is opened before the first prompt or in a one-shot command.
+- Specs: `test/01_unit/app/spm/updates/`, two-process claim race in
+  `test/02_integration/app/spm/updates/`.
+
 ## Landmines
 
 - **NEVER benchmark one tree against another.** The implementing agent measured

@@ -1,0 +1,83 @@
+# SDN Graph Layout
+#
+# Node boxes of a diagram in diagram pixels. A stored position wins; every other
+# node is placed from the graph alone, so moving one node never moves another
+# (an automatic box may therefore overlap a node that was moved by hand).
+
+use std.editor.services.sdn_graph.{SdnGraph, SdnGraphNode, sdn_graph_with}
+use std.editor.services.sdn_graph_ascii.{sdn_graph_layers}
+
+val SGL_ORIGIN = 40
+val SGL_NODE_HEIGHT = 48
+val SGL_MIN_WIDTH = 120
+val SGL_LAYER_GAP = 80
+val SGL_SIBLING_GAP = 40
+
+@allow(primitive_api)
+pub struct SdnGraphBox:
+    """Bounding box of a node: top-left corner and size."""
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+
+pub fn sdn_graph_layout(graph: SdnGraph) -> [SdnGraphBox]:
+    """Box of every declared node, in the order of `graph.nodes`."""
+    var boxes: [SdnGraphBox] = []
+    for node in graph.nodes:
+        boxes.push(SdnGraphBox(x: SGL_ORIGIN, y: SGL_ORIGIN, w: _sgl_width(node), h: SGL_NODE_HEIGHT))
+    if graph.nodes.any(\n: n.position.is_none()):
+        boxes = _sgl_place(graph, boxes)
+    var i = 0
+    while i < boxes.len():
+        if val at = graph.nodes[i].position:
+            boxes[i] = SdnGraphBox(x: at.x, y: at.y, w: boxes[i].w, h: boxes[i].h)
+        i = i + 1
+    boxes
+
+pub fn sdn_graph_with_implicit_nodes(graph: SdnGraph) -> SdnGraph:
+    """The graph with a node, labelled by its ID, for every edge end without one."""
+    var nodes: [SdnGraphNode] = []
+    var known: [text] = []
+    for node in graph.nodes:
+        nodes.push(node)
+        known.push(node.id)
+    for edge in graph.edges:
+        for id in [edge.from_id, edge.to_id]:
+            if not known.contains(id):
+                known.push(id)
+                nodes.push(SdnGraphNode(id: id, label: id, css: "", role: "", shape: "", position: None))
+    sdn_graph_with(graph, nodes, graph.edges)
+
+fn _sgl_width(node: SdnGraphNode) -> i64:
+    val wanted = node.label.len() * 8 + 24
+    if wanted > SGL_MIN_WIDTH:
+        return wanted
+    SGL_MIN_WIDTH
+
+fn _sgl_place(graph: SdnGraph, sized: [SdnGraphBox]) -> [SdnGraphBox]:
+    var boxes = sized
+    val downwards = graph.direction == "TB" or graph.direction == "tb" or graph.direction == "down"
+    var along = SGL_ORIGIN
+    for layer in sdn_graph_layers(graph):
+        var across = SGL_ORIGIN
+        var depth = 0
+        for id in layer:
+            var i = 0
+            while i < boxes.len():
+                if graph.nodes[i].id == id:
+                    val b = boxes[i]
+                    if downwards:
+                        boxes[i] = SdnGraphBox(x: across, y: along, w: b.w, h: b.h)
+                        across = across + b.w + SGL_SIBLING_GAP
+                        depth = b.h
+                    else:
+                        boxes[i] = SdnGraphBox(x: along, y: across, w: b.w, h: b.h)
+                        across = across + b.h + SGL_SIBLING_GAP
+                        if b.w > depth:
+                            depth = b.w
+                i = i + 1
+        # A cycle can leave a layer empty; it takes no room.
+        if depth > 0:
+            along = along + depth + SGL_LAYER_GAP
+    boxes

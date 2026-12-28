@@ -1,0 +1,88 @@
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec: W-TYPE-ARRAY-ELEM inside string interpolations
+
+Ensures `StringLit(_, interpolations)` in `type_infer/inference_expr.spl`
+typechecks every `{...}` interpolation sub-expression across `print`, binding,
+return, branch, match, slice, nested string, and multi-interpolation sites so
+`[W-TYPE-ARRAY-ELEM]` is never skipped while valid interpolations stay silent.
+
+Bug: doc/08_tracking/bug/array_element_type_invariance_warning_2026-12-23.md
+"""
+
+# @tag: unit, compiler, type_infer, array, interpolation
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+
+use std.spec.*
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source, SimpleSemanticCheckResult}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_fn_value_receipt_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val INTERP_PRE = "fn take(ws: [i64]) -> i64:\n    ws[0]\n\nfn takeb(bs: [u8]) -> i64:\n    bs.len()\n\nfn take_u32(us: [u32]) -> i64:\n    us.len()\n\n"
+
+fn interp_check(body: text) -> SimpleSemanticCheckResult:
+    simple_semantic_check_source(INTERP_PRE + "fn f(bs: [u8], ws: [i64], hs: [i32], c: bool, n: i64) -> text:\n" + body + "\n", "ae_interp_prev.spl")
+
+fn interp_receipt(body: text) -> HirTypecheckReceiptV1:
+    val source = INTERP_PRE + "fn f(bs: [u8], ws: [i64], hs: [i32], c: bool, n: i64) -> text:\n" + body + "\n"
+    var lowering = HirLowering.with_filename("ae_interp_prev.spl")
+    val hir = lowering.lower_module(parse_and_build_module(source, "ae_interp_prev.spl"))
+    collect_module_fn_value_receipt_v1("ae_interp_prev", hir)
+
+fn interp_warn_count(lines: [text]) -> i64:
+    var count = 0
+    for line in lines:
+        if line.contains("[W-TYPE-ARRAY-ELEM]"):
+            count = count + 1
+    count
+
+describe "W-TYPE-ARRAY-ELEM inside string interpolation":
+    it "reports [W-TYPE-ARRAY-ELEM] in print, val binding, and return positions":
+        for body in [
+            "    print \"{{take(bs)}}\"\n    \"ok\"",
+            "    val s = \"{{take(bs)}}\"\n    s",
+            "    return \"{{take(bs)}}\""
+        ]:
+            val chk = interp_check(body)
+            expect(chk.diagnostics.len()).to_equal(1)
+            expect(interp_warn_count(chk.diagnostics)).to_equal(1)
+            val rec = interp_receipt(body)
+            expect(interp_warn_count(rec.warnings)).to_equal(1)
+            expect(rec.errors.len()).to_equal(0)
+
+    it "reports crossings in slices, same-size pairs, and multiple parts":
+        val slice_body = "    print \"{{take(bs[0:1])}}\"\n    \"ok\""
+        expect(interp_warn_count(interp_receipt(slice_body).warnings)).to_equal(1)
+        expect(interp_check(slice_body).diagnostics.len()).to_equal(1)
+
+        val same_size_body = "    val s = \"{{take_u32(hs)}}\"\n    s"
+        expect(interp_warn_count(interp_receipt(same_size_body).warnings)).to_equal(1)
+        expect(interp_check(same_size_body).diagnostics.len()).to_equal(1)
+
+        val multi_body = "    val s = \"{{take(bs)}} and {{take(hs)}}\"\n    s"
+        expect(interp_warn_count(interp_receipt(multi_body).warnings)).to_equal(2)
+        expect(interp_check(multi_body).diagnostics.len()).to_equal(2)
+
+    it "reports crossings inside conditional and match expressions in interpolation":
+        val if_body = "    val s = \"{{if c: take(bs) else: 0}}\"\n    s"
+        expect(interp_warn_count(interp_receipt(if_body).warnings)).to_equal(1)
+        expect(interp_check(if_body).diagnostics.len()).to_equal(1)
+
+        val match_body = "    val m = match n:\n        0: take(bs)\n        _: 0\n    \"{{m}}\""
+        expect(interp_warn_count(interp_receipt(match_body).warnings)).to_equal(1)
+        expect(interp_check(match_body).diagnostics.len()).to_equal(1)
+
+        val nested_str_body = "    val s = \"outer {{if c: \"{{take(bs)}}\" else: \"ok\"}}\"\n    s"
+        expect(interp_warn_count(interp_receipt(nested_str_body).warnings)).to_equal(1)
+        expect(interp_check(nested_str_body).diagnostics.len()).to_equal(1)
+
+    it "keeps valid interpolations silent in both check and default build":
+        val clean = "    print \"{{take(ws)}} {{takeb(bs)}} {{take([1, 2])}} {{bs.len()}}\"\n    \"{{takeb(bs[0:1])}}\""
+        val chk = interp_check(clean)
+        expect(interp_warn_count(chk.warnings)).to_equal(0)
+        expect(chk.diagnostics.len()).to_equal(0)
+        val rec = interp_receipt(clean)
+        expect(interp_warn_count(rec.warnings)).to_equal(0)
+        expect(rec.errors.len()).to_equal(0)

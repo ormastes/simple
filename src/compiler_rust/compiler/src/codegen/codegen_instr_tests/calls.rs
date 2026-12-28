@@ -1483,6 +1483,107 @@ fn codegen_aot_inline_reader_does_not_call_the_jit_error_reporter() {
     assert!(!object_relocates_to_symbol(&object, "rt_trap_index_oob"));
 }
 
+/// Hosted AOT objects report out-of-range array writes (`dest: None`),
+/// `rt_array_remove`, and `rt_array_insert` through `rt_trap_index_oob`, while
+/// `.set` (`dest: Some`) and baremetal targets keep their existing behavior.
+/// Bug: seed_native_build_drops_out_of_range_write_remove_insert_2026-12-24
+#[test]
+fn codegen_aot_array_write_remove_insert_report_oob_except_set_and_baremetal() {
+    let write_obj = aot_object("aot_array_write_oob", |f| {
+        let array = f.new_vreg();
+        let index = f.new_vreg();
+        let val = f.new_vreg();
+        let ret = f.new_vreg();
+        let block = f.block_mut(BlockId(0)).unwrap();
+        block.instructions.push(MirInst::ConstInt { dest: array, value: 0 });
+        block.instructions.push(MirInst::ConstInt { dest: index, value: 3 });
+        block.instructions.push(MirInst::ConstInt { dest: val, value: 9 });
+        block.instructions.push(MirInst::Call {
+            dest: None,
+            target: crate::mir::CallTarget::from_name("rt_typed_bytes_u8_set"),
+            args: vec![array, index, val],
+        });
+        block.instructions.push(MirInst::ConstInt { dest: ret, value: 0 });
+        ret
+    });
+    assert!(object_relocates_to_symbol(&write_obj, "rt_trap_index_oob"));
+
+    let set_obj = aot_object("aot_array_set_bool_no_trap", |f| {
+        let array = f.new_vreg();
+        let index = f.new_vreg();
+        let val = f.new_vreg();
+        let dest = f.new_vreg();
+        let block = f.block_mut(BlockId(0)).unwrap();
+        block.instructions.push(MirInst::ConstInt { dest: array, value: 0 });
+        block.instructions.push(MirInst::ConstInt { dest: index, value: 3 });
+        block.instructions.push(MirInst::ConstInt { dest: val, value: 9 });
+        block.instructions.push(MirInst::Call {
+            dest: Some(dest),
+            target: crate::mir::CallTarget::from_name("rt_typed_bytes_u8_set"),
+            args: vec![array, index, val],
+        });
+        dest
+    });
+    assert!(!object_relocates_to_symbol(&set_obj, "rt_trap_index_oob"));
+
+    let remove_obj = aot_object("aot_array_remove_oob", |f| {
+        let array = f.new_vreg();
+        let index = f.new_vreg();
+        let dest = f.new_vreg();
+        let block = f.block_mut(BlockId(0)).unwrap();
+        block.instructions.push(MirInst::ConstInt { dest: array, value: 0 });
+        block.instructions.push(MirInst::ConstInt { dest: index, value: 3 });
+        block.instructions.push(MirInst::Call {
+            dest: Some(dest),
+            target: crate::mir::CallTarget::from_name("rt_array_remove"),
+            args: vec![array, index],
+        });
+        dest
+    });
+    assert!(object_relocates_to_symbol(&remove_obj, "rt_trap_index_oob"));
+
+    let insert_obj = aot_object("aot_array_insert_oob", |f| {
+        let array = f.new_vreg();
+        let index = f.new_vreg();
+        let val = f.new_vreg();
+        let dest = f.new_vreg();
+        let block = f.block_mut(BlockId(0)).unwrap();
+        block.instructions.push(MirInst::ConstInt { dest: array, value: 0 });
+        block.instructions.push(MirInst::ConstInt { dest: index, value: 4 });
+        block.instructions.push(MirInst::ConstInt { dest: val, value: 9 });
+        block.instructions.push(MirInst::Call {
+            dest: Some(dest),
+            target: crate::mir::CallTarget::from_name("rt_array_insert"),
+            args: vec![array, index, val],
+        });
+        dest
+    });
+    assert!(object_relocates_to_symbol(&insert_obj, "rt_trap_index_oob"));
+
+    let baremetal_target = simple_common::target::Target {
+        arch: simple_common::target::TargetArch::X86_64,
+        os: simple_common::target::TargetOS::None,
+        ..simple_common::target::Target::host()
+    };
+    let module = super::build_module("baremetal_array_remove_no_trap", |f| {
+        let array = f.new_vreg();
+        let index = f.new_vreg();
+        let dest = f.new_vreg();
+        let block = f.block_mut(BlockId(0)).unwrap();
+        block.instructions.push(MirInst::ConstInt { dest: array, value: 0 });
+        block.instructions.push(MirInst::ConstInt { dest: index, value: 3 });
+        block.instructions.push(MirInst::Call {
+            dest: Some(dest),
+            target: crate::mir::CallTarget::from_name("rt_array_remove"),
+            args: vec![array, index],
+        });
+        dest
+    });
+    let codegen = crate::codegen::Codegen::for_target(baremetal_target).expect("baremetal codegen");
+    let bm_obj = codegen.compile_module(&module).expect("baremetal compile");
+    assert!(!object_relocates_to_symbol(&bm_obj, "rt_trap_index_oob"));
+}
+
 #[test]
 fn codegen_inline_bytes_u32_le_at_does_not_emit_runtime_symbol() {
     let object = aot_object("inline_bytes_u32_le_at", |f| {

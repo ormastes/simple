@@ -49,6 +49,15 @@
 #   --binary <privately built fixed seed>  -> PASS, lint 31650      exit 0
 # Promote to MANDATORY once the fixed seed is deployed and this goes green.
 #
+# UPDATER BEFORE READINESS (2026-12-28). The app updater may only start after
+# the first prompt or frame (doc/07_guide/app/spm/app_updates.md). The same run
+# therefore also traces file opens and fails when an updater module
+# (app/spm/updates/) or the updater's config/state directory is touched
+#   - at all, in a one-shot command (--version, --help, lint, run), or
+#   - before the first REPL prompt is written, in an interactive start.
+# A REPL trace without a prompt is an ERROR, not a pass. The classifier is
+# tested on canned traces, so that part of the selftest runs without strace.
+#
 # Verdict line is always the LAST line of stdout:
 #   PASS — <n> invocation(s) traced, <k> statx (budget <b>)      exit 0
 #   FAIL — ...                                                    exit 1
@@ -94,6 +103,52 @@ count_statx() {
     esac
     echo "$_n"
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# updater_before_ready TRACE STATE_DIR MARKER
+# Prints the first file access that touches the updater before the first
+# write() containing MARKER; MARKER "" means the whole trace.
+# Exit 0 = none, 1 = found, 2 = empty trace or MARKER never written.
+# ---------------------------------------------------------------------------
+updater_before_ready() {
+    [ -s "$1" ] || return 2
+    awk -v state="$2" -v marker="$3" '
+        marker != "" && /write(v)?\(/ && index($0, marker) { ready = 1; exit }
+        /(open|openat|openat2|stat|lstat|statx|newfstatat|access|faccessat|faccessat2|readlink|readlinkat|execve)\(/ {
+            if (index($0, "app/spm/updates/") || index($0, "\"" state)) { print; bad = 1; exit }
+        }
+        END { if (bad) exit 1; if (marker != "" && !ready) exit 2; exit 0 }
+    ' "$1"
+}
+
+# Canned traces: needs no tracer and no binary.
+classifier_selftest() {
+    _c=$(mktemp -d) || return 1
+    _bad=0
+    _expect() {
+        updater_before_ready "$_c/$2" /cfg "$3" >/dev/null; _got=$?
+        [ "$_got" -eq "$1" ] || { echo "selftest FAIL: $2 classified $_got, expected $1" >&2; _bad=1; }
+    }
+    _load='12 openat(AT_FDCWD, "/r/src/app/spm/updates/session_hook.spl", O_RDONLY) = 3'
+    _state='13 statx(AT_FDCWD, "/cfg/updates/ab/check.sdn", 0, 0, 0) = 0'
+    _other='12 openat(AT_FDCWD, "/r/src/app/spm/main.spl", O_RDONLY) = 3'
+    _prompt='12 write(1, ">>> ", 4) = 4'
+    printf '%s\n' "$_other" "$_prompt" "$_load" "$_state" > "$_c/after-prompt"
+    # Negative controls: the same accesses, moved before the prompt.
+    printf '%s\n' "$_other" "$_load" "$_prompt" > "$_c/module-early"
+    printf '%s\n' "$_other" "$_state" "$_prompt" > "$_c/state-early"
+    printf '%s\n' "$_other" > "$_c/no-prompt"
+    : > "$_c/empty"
+    _expect 0 after-prompt '>>> '
+    _expect 1 module-early '>>> '
+    _expect 1 state-early '>>> '
+    _expect 2 no-prompt '>>> '
+    _expect 2 empty ''
+    _expect 0 no-prompt ''
+    _expect 1 after-prompt ''
+    rm -rf "$_c"
+    return $_bad
 }
 
 # ---------------------------------------------------------------------------
@@ -149,6 +204,12 @@ EOS
     return $_fail
 }
 
+if ! classifier_selftest; then
+    echo "ERROR — nothing was checked (updater classifier selftest failed)"
+    exit 2
+fi
+echo "  updater classifier: 7 canned-trace fixture(s) checked"
+
 if ! command -v strace >/dev/null 2>&1; then
     echo "ERROR — nothing was checked (strace not available; absence of a tracer is absence of evidence)"
     exit 2
@@ -160,7 +221,7 @@ if ! selftest; then
 fi
 
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS — 4 selftest fixture(s) checked, 0 failures"
+    echo "PASS — 11 selftest fixture(s) checked, 0 failures"
     exit 0
 fi
 
@@ -197,6 +258,28 @@ for CMD in lint run; do
     fi
 done
 
+# Updater accesses, with a private config directory so state paths are exact.
+UPDATER_CFG="$WORK/spm-config"
+mkdir "$UPDATER_CFG"
+EARLY=""
+check_updater() { # LABEL MARKER ARGS...
+    _label="$1"; _marker="$2"; shift 2
+    printf ':quit\n' | SIMPLE_SPM_CONFIG_DIR="$UPDATER_CFG" strace -f -s 4096 \
+        -e trace=file,write,writev -o "$WORK/updater.tr" "$BINARY" "$@" >/dev/null 2>&1
+    _hit=$(updater_before_ready "$WORK/updater.tr" "$UPDATER_CFG" "$_marker")
+    case $? in
+        0) echo "  $_label: no updater access before readiness" ;;
+        1) echo "  $_label: $_hit"; EARLY="$EARLY $_label" ;;
+        *) echo "ERROR — nothing was checked (no usable updater trace for '$_label')"; exit 2 ;;
+    esac
+    INVOCATIONS=$((INVOCATIONS + 1))
+}
+check_updater version '' --version
+check_updater help '' --help
+check_updater lint '' lint "$WORK/fixture.spl"
+check_updater run '' run "$WORK/fixture.spl"
+check_updater repl '>>> ' run "$REPO_ROOT/src/app/repl/main.spl"
+
 if [ "$INVOCATIONS" -eq 0 ]; then
     echo "ERROR — nothing was checked (0 invocations traced)"
     exit 2
@@ -207,5 +290,10 @@ if [ -n "$OFFENDERS" ]; then
     exit 1
 fi
 
-echo "PASS — $INVOCATIONS invocation(s) traced, $TOTAL statx total (budget $BUDGET each)"
+if [ -n "$EARLY" ]; then
+    echo "FAIL — $INVOCATIONS invocation(s) traced, updater touched before readiness:$EARLY"
+    exit 1
+fi
+
+echo "PASS — $INVOCATIONS invocation(s) traced, $TOTAL statx total (budget $BUDGET each), no updater access before readiness"
 exit 0

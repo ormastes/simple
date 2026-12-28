@@ -1,0 +1,126 @@
+# @cover src/compiler/50.mir/mir_verify_levels.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: W-ANY-RECORD-ELEMENT advisory (Decision 33)
+
+Prevention spec for `native_list_element_kind_unchecked_places_2026-12-24`:
+- `W-ANY-RECORD-ELEMENT` is registered in `mir_lowering_advisory_ids()` and honors
+  `SIMPLE_MIR_VERIFY_LEVELS` (`warning` / `error` / `off`).
+- Struct and class values entering a `list` (`Any`) element emit
+  `W-ANY-RECORD-ELEMENT` across array literals, mixed literals, `push`, `insert`,
+  index store, and `[Record]` arguments passed to `list` parameters.
+- Typed `[Record]`, enums in `list`, unit/newtypes in `list`, and scalars/text
+  in `list` emit zero `W-ANY-RECORD-ELEMENT` advisories.
+- Under `SIMPLE_MIR_VERIFY_LEVELS=W-ANY-RECORD-ELEMENT=error`,
+  `f([Pt(x: 25185)]) -> i64` is rejected with a fatal compile error instead of
+  silently returning a raw pointer address divided by 8.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_verify_levels.{mir_lowering_advisory_ids, mir_verify_rule_level_from_spec}
+
+val DECLS = """
+struct Pt:
+    x: i64
+
+class Box:
+    n: i64
+
+enum Color:
+    Red
+    Blue
+
+unit Len: i64
+
+fn f(d: list) -> i64:
+    d[0]
+
+fn take(d: list) -> i64:
+    d.len()
+"""
+
+fn collect_advisories(source: text) -> [text]:
+    val ast = parse_full_frontend(DECLS + source, "any_rec.spl", "any_rec", Logger(level: 0))
+    var hl = HirLowering.with_filename("any_rec.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    val _ = ml.lower_module(hir)
+    var out: [text] = []
+    for adv in ml.mir_advisories:
+        if adv.message.starts_with("W-ANY-RECORD-ELEMENT:"):
+            out.push(adv.message)
+    out
+
+fn collect_fatal_errors(source: text) -> [text]:
+    val prev = env_get("SIMPLE_MIR_VERIFY_LEVELS")
+    env_set("SIMPLE_MIR_VERIFY_LEVELS", "W-ANY-RECORD-ELEMENT=error")
+    val ast = parse_full_frontend(DECLS + source, "any_rec_err.spl", "any_rec_err", Logger(level: 0))
+    var hl = HirLowering.with_filename("any_rec_err.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    val _ = ml.lower_module(hir)
+    env_set("SIMPLE_MIR_VERIFY_LEVELS", prev)
+    var out: [text] = []
+    for err in ml.errors:
+        if mir_error_is_fatal(err) and err.message.starts_with("W-ANY-RECORD-ELEMENT:"):
+            out.push(err.message)
+    out
+
+describe "Prevention: W-ANY-RECORD-ELEMENT (Decision 33)":
+    it "registers W-ANY-RECORD-ELEMENT in mir_lowering_advisory_ids and respects level overrides":
+        step("Check registry membership and level resolution")
+        expect(mir_lowering_advisory_ids().contains("W-ANY-RECORD-ELEMENT")).to_equal(true)
+        expect(mir_verify_rule_level_from_spec("W-ANY-RECORD-ELEMENT", "")).to_equal("warning")
+        expect(mir_verify_rule_level_from_spec("W-ANY-RECORD-ELEMENT", "W-ANY-RECORD-ELEMENT=error")).to_equal("error")
+        expect(mir_verify_rule_level_from_spec("W-ANY-RECORD-ELEMENT", "W-ANY-RECORD-ELEMENT=off")).to_equal("off")
+
+    it "emits W-ANY-RECORD-ELEMENT when structs or classes enter list elements":
+        step("Check literal arg, declared list, push, insert, index store, list arg, mixed literal, and class")
+        val warn_cases = [
+            "fn main() -> i64:\n    f([Pt(x: 25185)])\n",
+            "fn main() -> i64:\n    val d: list = [Pt(x: 25185)]\n    d.len()\n",
+            "fn main() -> i64:\n    var d: list = []\n    d.push(Pt(x: 1))\n    d.len()\n",
+            "fn main() -> i64:\n    var d: list = [1]\n    d.insert(0, Pt(x: 1))\n    d.len()\n",
+            "fn main() -> i64:\n    var d: list = [1]\n    d[0] = Pt(x: 1)\n    d.len()\n",
+            "fn main() -> i64:\n    val ps: [Pt] = [Pt(x: 1)]\n    take(ps)\n",
+            "fn main() -> i64:\n    val d = [1, Pt(x: 1)]\n    d.len()\n",
+            "fn main() -> i64:\n    val d: list = [Box(n: 7)]\n    d.len()\n"
+        ]
+        var missing: [text] = []
+        for src in warn_cases:
+            if collect_advisories(src).len() == 0:
+                missing.push(src)
+        expect(missing.join(" || ")).to_equal("")
+
+    it "stays silent for typed record arrays, enums, units, and scalars in list":
+        step("Verify zero advisories for permitted forms")
+        val clean_cases = [
+            "fn main() -> i64:\n    val ps: [Pt] = [Pt(x: 1), Pt(x: 2)]\n    ps[0].x\n",
+            "fn main() -> i64:\n    val d: list = [Color.Red, Color.Blue]\n    d.len()\n",
+            "fn main() -> i64:\n    val d: list = [Len(value: 7)]\n    d.len()\n",
+            "fn main() -> i64:\n    val d: list = [1, \"x\", true, nil]\n    d.len()\n"
+        ]
+        var unexpected: [text] = []
+        for src in clean_cases:
+            val advs = collect_advisories(src)
+            if advs.len() > 0:
+                unexpected.push(advs[0])
+        expect(unexpected.join(" || ")).to_equal("")
+
+    it "refuses f([Pt(x: 25185)]) -> i64 when W-ANY-RECORD-ELEMENT=error":
+        step("Verify fatal compile-time error prevents silent raw address return")
+        val errs = collect_fatal_errors("fn main() -> i64:\n    f([Pt(x: 25185)])\n")
+        expect(errs.len()).to_be_greater_than(0)
+        expect(errs[0]).to_contain("W-ANY-RECORD-ELEMENT:")
+        expect(errs[0]).to_contain("Pt")

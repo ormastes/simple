@@ -18,22 +18,15 @@ resolve_release_tree_memory_budget_kib() {
     printf '%s\n' "$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB"
     return 0
   fi
-  _mem_kib=""
-  if [ -r /proc/meminfo ]; then
-    _mem_kib=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)
-  elif command -v sysctl >/dev/null 2>&1; then
-    _mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || true)
-    case "$_mem_bytes" in
-      ''|*[!0-9]*) _mem_kib="" ;;
-      *) _mem_kib=$((_mem_bytes / 1024)) ;;
-    esac
-  fi
-  case "$_mem_kib" in
-    ''|*[!0-9]*)
+  # Callers load scripts/lib/host.shs first; without it the 6 GiB default applies.
+  _mem_mib=$(host_mem_total 2>/dev/null || true)
+  case "$_mem_mib" in
+    ''|*[!0-9]*|0)
       printf '%s\n' "6291456"
       return 0
       ;;
   esac
+  _mem_kib=$((_mem_mib * 1024))
   # 70% of host RAM, clamped to [6 GiB, 32 GiB]
   _budget=$(((_mem_kib * 70) / 100))
   [ "$_budget" -lt 6291456 ] && _budget=6291456
@@ -397,7 +390,7 @@ MOCK
   # 5. Memory budget helper preserves explicit env and computes bounded default
   _b_exp=$(SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=14680064 resolve_release_tree_memory_budget_kib)
   [ "$_b_exp" = "14680064" ] || { echo "SELFTEST FAIL: explicit budget not preserved" >&2; exit 1; }
-  _b_def=$(env -u SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB sh -c '. "$1"; resolve_release_tree_memory_budget_kib' _ "$0")
+  _b_def=$(env -u SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB sh -c '. "$2"; . "$1"; host_mem_total >/dev/null && resolve_release_tree_memory_budget_kib' _ "$0" "$(dirname "$0")/../../lib/host.shs")
   [ "$_b_def" -ge 6291456 ] && [ "$_b_def" -le 33554432 ] || {
     echo "SELFTEST FAIL: default budget out of range: $_b_def" >&2
     exit 1

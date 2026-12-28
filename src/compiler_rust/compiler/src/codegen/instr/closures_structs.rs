@@ -4170,6 +4170,7 @@ fn try_compile_builtin_method_call<M: Module>(
         }
     }
 
+    super::calls::guard_array_index_before_call(ctx, builder, runtime_func, &call_args);
     let call = adapted_call(builder, func_ref, &call_args);
     let results = builder.inst_results(call);
 

@@ -2031,7 +2031,9 @@ typedef struct RtCoreUnit {
 static RtCoreDict* rt_core_as_dict(int64_t value);
 static int64_t rt_core_dict_lookup(RtCoreDict* d, int64_t key);
 static int rt_core_dict_put(RtCoreDict* d, int64_t key, int64_t value);
-static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t seq);
+static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t seq,
+                             int64_t* replaced_out, int64_t* replaced_key_out,
+                             int* did_replace);
 static int64_t* core_dict_ordered_slots(RtCoreDict* d, int64_t* count);
 static int rt_core_dict_has(RtCoreDict* d, int64_t key);
 static int rt_core_dict_del(RtCoreDict* d, int64_t key, int64_t* removed);
@@ -6056,7 +6058,7 @@ static void spl_core_scratch_float_release(int64_t boxed) {
 }
 
 /* Free a compiler-proven dropped HeapFloat box (slab or malloc'd); refuses (0)
- * non-float, unregistered, or transient-scoped boxes. Twin of Rust's
+ * non-float, unregistered, transient-scoped, or rc-rooted boxes. Twin of Rust's
  * rt_float_release_fresh. */
 int64_t rt_float_release_fresh(int64_t value) {
     if (!rt_core_is_heap(value)) return 0;
@@ -6064,6 +6066,7 @@ int64_t rt_float_release_fresh(int64_t value) {
     if (core_float_slab_live(p)) {
         RtCoreFloat* f = (RtCoreFloat*)p;
         if (f->transient_scope_id != 0) return 0;
+        if (core_rc_is_rooted(p)) return 0;
         if (core_float_slab_release(p)) {
             atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
             return 1;
@@ -6072,8 +6075,44 @@ int64_t rt_float_release_fresh(int64_t value) {
     }
     RtCoreFloat* f = rt_core_as_heap_float(value);
     if (!f || f->transient_scope_id != 0) return 0;
+    if (core_rc_is_rooted(f)) return 0;
     if (!rt_core_unregister_immortal_ptr(f)) return 0;
     free(f);
+    return 1;
+}
+
+/* Free a compiler-proven dropped boxed numeric leaf (RtCoreFloat, RtCoreWideInt,
+ * or RtCoreUInt). Fail-closed: refuses (0) tagged immediates, unregistered
+ * pointers, non-numeric heap objects, transient-scoped boxes, and rc-rooted
+ * boxes. Caller must prove no live alias to `value` exists. */
+int64_t rt_boxed_number_release_fresh(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    void* p = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+#if defined(RT_CORE_FLOAT_SLAB_CHUNK_BYTES)
+    if (core_float_slab_live(p)) {
+        return rt_float_release_fresh(value);
+    }
+#endif
+    if (!p || !rt_core_is_registered_immortal_ptr(p)) return 0;
+    uint32_t kind = rt_core_registered_object_kind(p);
+    uint32_t scope_id;
+    switch (kind) {
+        case RT_VALUE_HEAP_FLOAT:
+            scope_id = ((RtCoreFloat*)p)->transient_scope_id;
+            break;
+        case RT_VALUE_HEAP_INT:
+            scope_id = ((RtCoreWideInt*)p)->transient_scope_id;
+            break;
+        case RT_VALUE_HEAP_UINT:
+            scope_id = ((RtCoreUInt*)p)->transient_scope_id;
+            break;
+        default:
+            return 0;
+    }
+    if (scope_id != 0) return 0;
+    if (core_rc_is_rooted(p)) return 0;
+    if (!rt_core_unregister_immortal_ptr(p)) return 0;
+    free(p);
     return 1;
 }
 
@@ -19071,13 +19110,19 @@ static void rt_core_dict_resize(RtCoreDict* d, int64_t new_cap) {
 }
 
 static int rt_core_dict_put(RtCoreDict* d, int64_t key, int64_t value) {
-    return core_dict_put_seq(d, key, value, -1);
+    return core_dict_put_seq(d, key, value, -1, NULL, NULL, NULL);
 }
 
 /* seq < 0: a NEW key takes the next insertion stamp (appends to the order);
  * replacing an existing key's value keeps its stamp (keeps its position).
- * seq >= 0 is only passed by rt_core_dict_resize to carry stamps over. */
-static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t seq) {
+ * seq >= 0 is only passed by rt_core_dict_resize to carry stamps over.
+ * When an existing entry is overwritten and `did_replace` is non-NULL,
+ * `*did_replace` is set to 1 and the prior value/key are reported through
+ * `replaced_out` / `replaced_key_out`. */
+static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t seq,
+                             int64_t* replaced_out, int64_t* replaced_key_out,
+                             int* did_replace) {
+    if (did_replace) *did_replace = 0;
     if (!d || !d->entries) return 0;
     core_dict_read_advance(d);
     int64_t ck = rt_core_dict_canon_key(key);
@@ -19092,6 +19137,9 @@ static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t 
                 RtCoreDictEntry* pe = &d->entries[pre_idx];
                 if (pe->occupied == 0) break;
                 if (pe->occupied == 1 && pe->hash == h && rt_core_dict_key_eq(pe->key, ck)) {
+                    if (did_replace) *did_replace = 1;
+                    if (replaced_out) *replaced_out = pe->value;
+                    if (replaced_key_out) *replaced_key_out = pe->key;
                     pe->value = value;
                     return 1;
                 }
@@ -19142,6 +19190,9 @@ static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t 
         if (e->occupied == -1) {
             if (first_tomb < 0) first_tomb = idx;
         } else if (e->hash == h && rt_core_dict_key_eq(e->key, ck)) {
+            if (did_replace) *did_replace = 1;
+            if (replaced_out) *replaced_out = e->value;
+            if (replaced_key_out) *replaced_key_out = e->key;
             e->value = value;
             return 1;
         }
@@ -19176,15 +19227,20 @@ static int rt_core_dict_has(RtCoreDict* d, int64_t key) {
     return rt_core_dict_find(d, key) != NULL;
 }
 
-static int rt_core_dict_del(RtCoreDict* d, int64_t key, int64_t* removed) {
+static int rt_core_dict_del_kv(RtCoreDict* d, int64_t key, int64_t* removed, int64_t* removed_key) {
     RtCoreDictEntry* e = rt_core_dict_find(d, key);
     if (!e) return 0;
     if (removed) *removed = e->value;
+    if (removed_key) *removed_key = e->key;
     core_dict_read_advance(d);
     e->occupied = -1;
     d->len--;
     d->tombstones++;
     return 1;
+}
+
+static int rt_core_dict_del(RtCoreDict* d, int64_t key, int64_t* removed) {
+    return rt_core_dict_del_kv(d, key, removed, NULL);
 }
 
 int64_t rt_dict_new(int64_t cap_hint) {
@@ -19237,6 +19293,19 @@ int8_t rt_dict_set(int64_t dict, int64_t key, int64_t value) {
     return (int8_t)rt_core_dict_put(d, key, value);
 }
 
+int8_t rt_dict_set_release_fresh_num(int64_t dict, int64_t key, int64_t value) {
+    RtCoreDict* d = rt_core_as_dict(dict);
+    if (!d) return 0;
+    int64_t replaced = 0;
+    int64_t replaced_key = 0;
+    int did_replace = 0;
+    int ok = core_dict_put_seq(d, key, value, -1, &replaced, &replaced_key, &did_replace);
+    if (ok && did_replace && replaced != value && replaced != replaced_key && replaced != key) {
+        rt_boxed_number_release_fresh(replaced);
+    }
+    return (int8_t)ok;
+}
+
 int8_t rt_dict_set_i64_raw(int64_t dict, int64_t key, int64_t value) {
     RtCoreDict* d = rt_core_as_dict(dict);
     if (!d) return 0;
@@ -19255,6 +19324,18 @@ int8_t rt_dict_contains(int64_t dict, int64_t key) {
 
 int8_t rt_dict_remove(int64_t dict, int64_t key) {
     return (int8_t)rt_core_dict_del(rt_core_as_dict(dict), key, NULL);
+}
+
+int8_t rt_dict_remove_release_fresh_num(int64_t dict, int64_t key) {
+    RtCoreDict* d = rt_core_as_dict(dict);
+    if (!d) return 0;
+    int64_t removed = 0;
+    int64_t removed_key = 0;
+    int ok = rt_core_dict_del_kv(d, key, &removed, &removed_key);
+    if (ok && removed != key && removed != removed_key) {
+        rt_boxed_number_release_fresh(removed);
+    }
+    return (int8_t)ok;
 }
 
 int8_t rt_dict_clear(int64_t dict) {
@@ -20739,7 +20820,7 @@ int64_t rt_io_file_meta_modified(int64_t fd) {
  * io_file.rs::rt_io_file_meta_created. */
 int64_t rt_io_file_meta_created(int64_t fd) {
     if (fd < 0 || fd > INT_MAX) return 0;
-#if defined(__linux__)
+#if defined(__linux__) && !(defined(__ANDROID__) && __ANDROID_API__ < 30) /* bionic statx: API 30 */
     struct statx stx;
     if (statx((int)fd, "", AT_EMPTY_PATH, STATX_BTIME, &stx) == 0 &&
         (stx.stx_mask & STATX_BTIME) != 0) {
@@ -23873,7 +23954,8 @@ int64_t rt_file_mmap_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
 int64_t rt_dir_glob(const uint8_t* pattern_ptr, uint64_t pattern_len) {
     SplArray* out = rt_array_new(0);
     if (!out) return rt_core_nil();
-#if !defined(_WIN32) && !defined(__simpleos__)
+/* bionic has glob(3) from API 28 */
+#if !defined(_WIN32) && !defined(__simpleos__) && !(defined(__ANDROID__) && __ANDROID_API__ < 28)
     char* pattern = rt_core_text_arg_to_cstr(pattern_ptr, pattern_len);
     if (!pattern) return (int64_t)(uintptr_t)out;
     glob_t results;
@@ -29563,6 +29645,16 @@ int32_t rt_cuda_sm_version(int32_t device) {
 
 SPL_TEXT_SECTION("spl_runtime_init")
 void __simple_runtime_init(void) {
+#if defined(__ANDROID__)
+    /* Android 11+ puts a tag in the top byte of every malloc pointer. A value
+     * here is a signed 64-bit integer, so such a pointer is negative and the
+     * raw-pointer checks (`v < 0x10000`) reject it: a string read as empty.
+     * -204 is M_BIONIC_SET_HEAP_TAGGING_LEVEL (the header hides it below API
+     * 31), 0 is NONE; older systems ignore it. On API 30 only the manifest
+     * attribute android:allowNativeHeapPointerTagging="false" does this. */
+    extern int mallopt(int, int) __attribute__((weak)); /* API 26+ */
+    if (mallopt) (void)mallopt(-204, 0);
+#endif
     spl_mem_limit_init();
 }
 
