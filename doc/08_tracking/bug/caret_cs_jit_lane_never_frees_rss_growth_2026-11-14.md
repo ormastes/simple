@@ -3,7 +3,7 @@
 - **Date:** 2026-11-14
 - **Severity:** P1 (two live `cs` sessions reached 17.7 GB and 13.0 GB RSS after 22 h,
   starved the host, and made a bootstrap Stage 2 fail its RSS cap)
-- **Status:** REOPENED 2026-12-12 for the native AOT LLVM lane (the Cranelift JIT / Rust MIR fix BF-3 of 2026-11-26 stands for the seed JIT lane only).
+- **Status:** CLOSED (2026-12-28) — native AOT LLVM RC=3 live cs_main.spl delta=80 KiB vs 2,479,532 KiB at RC=0
 - **Owner layer:** pure-Simple MIR lowering (`src/compiler/50.mir`). The JIT half was Rust seed codegen. The old claim here that LLVM `emit_drop` is a no-op is STALE for the Rust seed (`codegen/llvm/emitter.rs:2021` now emits `rt_string_free` / `rt_rc_release`) and IRRELEVANT for the deployed cs: the native `cs` is emitted by the pure-Simple compiler, whose LLVM backend treats `Drop` as a deliberate marker no-op (`70.backend/backend/_MirToLlvm/core_codegen.spl:1912`); frees there are explicit calls emitted by lowering. Not `src/app/llm_caret`.
 - **Related:** `seed_jit_array_copy_never_freed_2026-10-19.md` (same mechanism, array-copy case),
   `doc/01_research/compiler/memory_model/engine_memory_model_study_2026-11-14.md` P14

@@ -559,9 +559,12 @@ fn rcs_borrowing_v3(name: text) -> bool:
     """Stage 3 read-only runtime accessors emitted by pure-Simple MIR lowering:
     `__simple_rt_string_byte_at` / `__simple_rt_string_char_code_at` delegate directly
     to `rt_string_byte_at` / `rt_string_char_code_at` (already in RCS_BORROWING_FNS),
-    and `rt_len` (untyped `.len()` fallback) reads string codepoint count or array/tuple/dict
-    length without storing or returning any pointer across all runtimes."""
-    name == "__simple_rt_string_byte_at" or name == "__simple_rt_string_char_code_at" or name == "rt_len"
+    `rt_string_data` projects a string's interior byte pointer for read-only C probes,
+    `rt_text_cmp_any` compares text lexicographically without storing,
+    `rt_value_int_wide` / `rt_value_int` / `rt_value_as_int_wide` / `rt_value_as_int`
+    box or unbox scalar integers without retaining heap references, and `rt_len`
+    reads collection/string length without storing or returning any pointer."""
+    name == "__simple_rt_string_byte_at" or name == "__simple_rt_string_char_code_at" or name == "rt_len" or name == "rt_string_data" or name == "rt_text_cmp_any" or name == "rt_value_int_wide" or name == "rt_value_int" or name == "rt_value_as_int_wide" or name == "rt_value_as_int"
 
 fn rcs_escaping_values(inst: MirInst, level: i64) -> [i64]:
     """Locals whose value gains a holder this pass cannot release."""
@@ -576,7 +579,7 @@ fn rcs_escaping_values(inst: MirInst, level: i64) -> [i64]:
                 return []
             if RCS_BORROWING_FNS.contains(name) or RCS_FREE_FNS.contains(name):
                 return []
-            if level >= 3 and (RCS_ARRAY_BORROWING_FNS.contains(name) or rcs_borrowing_v3(name)):
+            if level >= 3 and (RCS_ARRAY_BORROWING_FNS.contains(name) or rcs_borrowing_v3(name) or name == "rt_string_repeat"):
                 return []
             if level >= 3 and (RCS_BOX_BORROWING_FNS_V3.contains(name) or RCS_BOX_FREE_FNS_V3.contains(name)):
                 return []
@@ -632,30 +635,63 @@ fn rcs_is_byte_packed_array_local(func: MirFunction, id: i64) -> bool:
                 case _: false
     false
 
+fn rcs_array_may_hold_rc_elems(t_opt: MirType?) -> bool:
+    if val ty = t_opt:
+        return match ty.kind:
+            case Array(elem, _): rcs_word_type(elem)
+            case Slice(elem): rcs_word_type(elem)
+            case _: true
+    true
+
+fn rcs_local_has_any_read(func: MirFunction, target: i64) -> bool:
+    if target < 0:
+        return false
+    for block in func.blocks:
+        for inst in block.instructions:
+            if rcs_inst_shape(inst).reads.contains(target):
+                return true
+        match rcs_term_reads(block.terminator):
+            case Some(tr):
+                if tr.contains(target):
+                    return true
+            case None:
+                return true
+    false
+
 fn rcs_birth_of_in_func(func: MirFunction, inst: MirInst, level: i64) -> RcsBirth:
-    """Like rcs_birth_of, plus byte-packed `[u8]` results of rt_array_concat and
-    rt_slice at stage 3 (C, Rust, and Simple core all allocate a fresh byte
-    array with zero child references; tagged/text arrays stay conservative)."""
+    """Like rcs_birth_of, plus `rt_array_concat` (which always allocates a fresh
+    `SplArray` in C/Rust/Simple core; reference-element results retain each
+    copied slot word right before sharing), actively-read `rt_string_split`
+    (whose fresh substring elements are rooted right before sharing the array),
+    and byte-packed `[u8]` `rt_slice` at stage 3."""
     val base = rcs_birth_of(inst, level)
     if base.fresh or level < 3 or base.start < 0:
         return base
     match inst.kind:
         case Call(_, func_op, _):
             val name = rcr_callee_name(func_op)
-            if (name == "rt_array_concat" or name == "rt_slice") and rcs_is_byte_packed_array_local(func, base.start):
+            if name == "rt_array_concat" or (name == "rt_slice" and rcs_is_byte_packed_array_local(func, base.start)) or (name == "rt_string_split" and rcs_local_has_any_read(func, base.start)):
                 return RcsBirth(start: base.start, fresh: true, user: base.user)
             base
         case _: base
 
+fn rcs_is_maybe_fresh_string_call(name: text) -> bool:
+    """Runtime string calls that return a fresh string or, on fallback/no-op
+    paths, return their first argument unchanged (handled via `res != arg0`
+    fresh-share vs alias-retain split)."""
+    name == "rt_string_repeat" or name == "rt_string_trim" or name == "rt_string_trim_start" or name == "rt_string_trim_end"
+
 fn rcs_birth_of(inst: MirInst, level: i64) -> RcsBirth:
     """A fresh runtime result (fresh: rc root at birth) or a user-call result
     (user: carries the callee's Ret count). Stage 3 adds array literals,
-    which the backend lowers to a fresh rt_array_new."""
+    which the backend lowers to a fresh rt_array_new, and `rt_string_repeat` /
+    `rt_string_trim*` (which emit a runtime `res != arg0` fresh-share vs
+    alias-retain split)."""
     match inst.kind:
         case Call(dest, func_op, _):
             val name = rcr_callee_name(func_op)
             val ext_name = rcs_extern_name(func_op)
-            val fresh = RCS_FRESH_FNS.contains(name) or (level >= 3 and (RCS_FRESH_FNS_V3.contains(name) or RCS_BOX_FRESH_FNS_V3.contains(name) or RCS_FOREIGN_FRESH_FNS_V3.contains(ext_name)))
+            val fresh = RCS_FRESH_FNS.contains(name) or (level >= 3 and (RCS_FRESH_FNS_V3.contains(name) or RCS_BOX_FRESH_FNS_V3.contains(name) or RCS_FOREIGN_FRESH_FNS_V3.contains(ext_name) or rcs_is_maybe_fresh_string_call(name)))
             val user = func_op.call_origin == MirCallOrigin.Source and rcr_operand_local(func_op) < 0
             RcsBirth(start: rcs_opt_dest(dest), fresh: fresh, user: user)
         case Aggregate(dest, kind, _):
@@ -678,6 +714,153 @@ fn rcs_array_get_inst(dest: i64, array: MirOperand, index: MirOperand, span: Spa
     ), call_origin: MirCallOrigin.Runtime)
     val d: LocalId? = Some(LocalId(id: dest))
     MirInst(kind: MirInstKind.Call(d, callee, [array, index]), span: span)
+
+fn rcs_array_len_inst(dest: i64, array: MirOperand, span: Span?) -> MirInst:
+    val callee = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_array_len"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    val d: LocalId? = Some(LocalId(id: dest))
+    MirInst(kind: MirInstKind.Call(d, callee, [array]), span: span)
+
+struct RcsSplitEmit:
+    cur_bid: BlockId
+    cur_label: text?
+    insts: [MirInst]
+    next_id: i64
+    next_bid: i64
+
+fn rcs_append_guarded_mask_struct_free(
+    struct_local_id: i64,
+    field_mask: i64,
+    cur_bid: BlockId,
+    cur_label: text?,
+    cur_insts: [MirInst],
+    next_id_in: i64,
+    next_bid_in: i64,
+    locals: [MirLocal],
+    blocks: [MirBlock],
+    span: Span?,
+    extra_cond_local: i64
+) -> RcsSplitEmit:
+    """Emit guarded `rt_rc_release_value` for each set bit in `field_mask` plus
+    `rt_free((w & -8) as ptr<i8>)` on `struct_local_id`, gated by `(w & -8) != 0`
+    and `(w & 6) == 0` (and `extra_cond_local` when `>= 0`)."""
+    var insts = cur_insts
+    var nid = next_id_in
+    var nbid = next_bid_in
+    val free_ptr_type = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+    val w_id = nid
+    val m8_id = nid + 1
+    val m6_id = nid + 2
+    val z_id = nid + 3
+    val untag_id = nid + 4
+    val spec_id = nid + 5
+    val nn_id = nid + 6
+    val tok_id = nid + 7
+    val p_ok_id = nid + 8
+    nid = nid + 9
+    locals.push(MirLocal(id: LocalId(id: w_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: m8_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: m6_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: z_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: untag_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: spec_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: nn_id), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: tok_id), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: p_ok_id), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+    insts.push(MirInst(kind: MirInstKind.Bitcast(LocalId(id: w_id), mir_operand_copy(LocalId(id: struct_local_id)), MirType.i64()), span: span))
+    insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: m8_id), MirConstValue.Int(-8), MirType.i64()), span: span))
+    insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: m6_id), MirConstValue.Int(6), MirType.i64()), span: span))
+    insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: z_id), MirConstValue.Int(0), MirType.i64()), span: span))
+    insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: untag_id), MirBinOp.BitAnd, mir_operand_copy(LocalId(id: w_id)), mir_operand_copy(LocalId(id: m8_id))), span: span))
+    insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: spec_id), MirBinOp.BitAnd, mir_operand_copy(LocalId(id: w_id)), mir_operand_copy(LocalId(id: m6_id))), span: span))
+    insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: nn_id), MirBinOp.Ne, mir_operand_copy(LocalId(id: untag_id)), mir_operand_copy(LocalId(id: z_id))), span: span))
+    insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: tok_id), MirBinOp.Eq, mir_operand_copy(LocalId(id: spec_id)), mir_operand_copy(LocalId(id: z_id))), span: span))
+    insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: p_ok_id), MirBinOp.BitAnd, mir_operand_copy(LocalId(id: nn_id)), mir_operand_copy(LocalId(id: tok_id))), span: span))
+    var gate_id = p_ok_id
+    if extra_cond_local >= 0:
+        gate_id = nid
+        nid = nid + 1
+        locals.push(MirLocal(id: LocalId(id: gate_id), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+        insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: gate_id), MirBinOp.BitAnd, mir_operand_copy(LocalId(id: p_ok_id)), mir_operand_copy(LocalId(id: extra_cond_local))), span: span))
+    val free_bid = BlockId(id: nbid)
+    val cont_bid = BlockId(id: nbid + 1)
+    nbid = nbid + 2
+    blocks.push(MirBlock(id: cur_bid, label: cur_label, instructions: insts, terminator: MirTerminator.If(mir_operand_copy(LocalId(id: gate_id)), free_bid, cont_bid)))
+    var finsts: [MirInst] = []
+    var fi = 0
+    while fi < 60:
+        if ((field_mask >> fi) & 1) != 0:
+            val fw_id = nid
+            nid = nid + 1
+            locals.push(MirLocal(id: LocalId(id: fw_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+            finsts.push(MirInst(kind: MirInstKind.GetField(LocalId(id: fw_id), mir_operand_copy(LocalId(id: struct_local_id)), fi), span: span))
+            finsts.push(rcs_call_inst(RCS_RELEASE_FN, fw_id, span))
+        fi = fi + 1
+    val ptr_id = nid
+    nid = nid + 1
+    locals.push(MirLocal(id: LocalId(id: ptr_id), name: None, type_: free_ptr_type, kind: LocalKind.Temp, is_ghost: false))
+    finsts.push(MirInst(kind: MirInstKind.Cast(LocalId(id: ptr_id), mir_operand_copy(LocalId(id: untag_id)), free_ptr_type), span: span))
+    val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+        params: [free_ptr_type], return_type: MirType.unit(), is_variadic: false, params_known: true)))), call_origin: MirCallOrigin.Runtime)
+    val no_dest: LocalId? = None
+    finsts.push(MirInst(kind: MirInstKind.Call(no_dest, free_fn, [mir_operand_copy(LocalId(id: ptr_id))]), span: span))
+    blocks.push(MirBlock(id: free_bid, label: Some("rc_st_free"), instructions: finsts, terminator: MirTerminator.Goto(cont_bid)))
+    RcsSplitEmit(cur_bid: cont_bid, cur_label: Some("rc_st_free_cont"), insts: [], next_id: nid, next_bid: nbid)
+
+fn rcs_append_array_elem_rc_loop(
+    arr_local_id: i64,
+    rc_fn_name: text,
+    cur_bid: BlockId,
+    cur_label: text?,
+    cur_insts: [MirInst],
+    next_id_in: i64,
+    next_bid_in: i64,
+    locals: [MirLocal],
+    blocks: [MirBlock],
+    span: Span?
+) -> RcsSplitEmit:
+    """Emit `for idx in 0..rt_array_len(arr_local_id): rc_fn_name(rt_array_get(arr_local_id, idx))`."""
+    var insts = cur_insts
+    var nid = next_id_in
+    var nbid = next_bid_in
+    val len_id = nid
+    val z_id = nid + 1
+    val one_id = nid + 2
+    val idx_id = nid + 3
+    val cond_id = nid + 4
+    val elem_id = nid + 5
+    val next_idx_id = nid + 6
+    nid = nid + 7
+    locals.push(MirLocal(id: LocalId(id: len_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: z_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: one_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: idx_id), name: None, type_: MirType.i64(), kind: LocalKind.Var, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: cond_id), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: elem_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: LocalId(id: next_idx_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    insts.push(rcs_array_len_inst(len_id, mir_operand_copy(LocalId(id: arr_local_id)), span))
+    insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: z_id), MirConstValue.Int(0), MirType.i64()), span: span))
+    insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: one_id), MirConstValue.Int(1), MirType.i64()), span: span))
+    insts.push(MirInst(kind: MirInstKind.Copy(LocalId(id: idx_id), LocalId(id: z_id)), span: span))
+    val cond_bid = BlockId(id: nbid)
+    val body_bid = BlockId(id: nbid + 1)
+    val cont_bid = BlockId(id: nbid + 2)
+    nbid = nbid + 3
+    blocks.push(MirBlock(id: cur_bid, label: cur_label, instructions: insts, terminator: MirTerminator.Goto(cond_bid)))
+    val cond_insts = [
+        MirInst(kind: MirInstKind.BinOp(LocalId(id: cond_id), MirBinOp.Lt, mir_operand_copy(LocalId(id: idx_id)), mir_operand_copy(LocalId(id: len_id))), span: span)
+    ]
+    blocks.push(MirBlock(id: cond_bid, label: Some("rc_arr_elem_cond"), instructions: cond_insts, terminator: MirTerminator.If(mir_operand_copy(LocalId(id: cond_id)), body_bid, cont_bid)))
+    val body_insts = [
+        rcs_array_get_inst(elem_id, mir_operand_copy(LocalId(id: arr_local_id)), mir_operand_copy(LocalId(id: idx_id)), span),
+        rcs_call_inst(rc_fn_name, elem_id, span),
+        MirInst(kind: MirInstKind.BinOp(LocalId(id: next_idx_id), MirBinOp.Add, mir_operand_copy(LocalId(id: idx_id)), mir_operand_copy(LocalId(id: one_id))), span: span),
+        MirInst(kind: MirInstKind.Copy(LocalId(id: idx_id), LocalId(id: next_idx_id)), span: span)
+    ]
+    blocks.push(MirBlock(id: body_bid, label: Some("rc_arr_elem_body"), instructions: body_insts, terminator: MirTerminator.Goto(cond_bid)))
+    RcsSplitEmit(cur_bid: cont_bid, cur_label: Some("rc_arr_elem_cont"), insts: [], next_id: nid, next_bid: nbid)
 
 fn rcs_clean_use(inst: MirInst, r: i64, clean: Dict<i64, bool>) -> bool:
     """`r` is only the receiver of an array call, or the source of an alias
@@ -951,7 +1134,7 @@ fn rcs_fresh_only_reads_safe(inst: MirInst) -> bool:
             val name = rcr_callee_name(func_op)
             if name == "rt_interp_cstr" and args.len() == 1:
                 return true
-            RCS_FREE_FNS.contains(name) or RCS_FRESH_ONLY_READ_BORROW_FNS_V3.contains(name)
+            RCS_FREE_FNS.contains(name) or RCS_FRESH_ONLY_READ_BORROW_FNS_V3.contains(name) or rcs_borrowing_v3(name)
         case _: false
 
 fn rcs_fresh_only_ret_strings(
@@ -1259,12 +1442,15 @@ fn rcs_add_fresh_tuple_key(norm: Dict<text, i64>, ambig: Dict<text, bool>, key: 
 fn rcs_normalize_fresh_tuples(fresh_tuples: Dict<text, i64>) -> Dict<text, i64>:
     """Normalize fresh-tuple link names across `::` vs `.` and `-` vs `_`
     spellings (`symbol_to_operand` rewrites `Owner::m` to `Owner.m`, and
-    cross-module imports sanitize `-` to `_`). Conflicting arities are dropped."""
+    cross-module imports sanitize `-` to `_`). Conflicting arities are dropped.
+    `#`-prefixed metadata keys are ignored here and decoded by their dedicated helpers."""
     if fresh_tuples.len() == 0:
         return {}
     var norm: Dict<text, i64> = {}
     var ambig: Dict<text, bool> = {}
     for k in fresh_tuples.keys():
+        if k.starts_with("#"):
+            continue
         val arity = fresh_tuples[k]
         val dotted = k.replace("::", ".")
         val under = k.replace("-", "_")
@@ -1280,6 +1466,116 @@ fn rcs_normalize_fresh_tuples(fresh_tuples: Dict<text, i64>) -> Dict<text, i64>:
         if not ambig.contains(k):
             clean[k] = norm[k]
     clean
+
+fn rcs_add_slot_mask_key(norm: Dict<text, i64>, ambig: Dict<text, bool>, key: text, mask: i64):
+    if key == "" or mask < 0 or ambig.contains(key):
+        return
+    if norm.contains(key):
+        if norm[key] != mask:
+            ambig[key] = true
+        return
+    norm[key] = mask
+
+fn rcs_normalize_tuple_slot_structs(fresh_tuples: Dict<text, i64>) -> Dict<text, i64>:
+    """Decode `#tup_slot_struct#<callee>#<slot> -> rc_field_mask` entries from
+    `fresh_tuples` across normalized callee link spellings."""
+    if fresh_tuples.len() == 0:
+        return {}
+    val prefix = "#tup_slot_struct#"
+    val plen = prefix.byte_len()
+    var norm: Dict<text, i64> = {}
+    var ambig: Dict<text, bool> = {}
+    for k in fresh_tuples.keys():
+        if not k.starts_with(prefix):
+            continue
+        val rest = k.substring(plen, k.byte_len())
+        val sep = rest.rfind("#")
+        if sep <= 0 or sep + 1 >= rest.byte_len():
+            continue
+        val callee = rest.substring(0, sep)
+        val slot_txt = rest.substring(sep + 1, rest.byte_len())
+        val mask = fresh_tuples[k]
+        val dotted = callee.replace("::", ".")
+        val under = callee.replace("-", "_")
+        val both = under.replace("::", ".")
+        rcs_add_slot_mask_key(norm, ambig, "{callee}#{slot_txt}", mask)
+        rcs_add_slot_mask_key(norm, ambig, "{dotted}#{slot_txt}", mask)
+        rcs_add_slot_mask_key(norm, ambig, "{under}#{slot_txt}", mask)
+        rcs_add_slot_mask_key(norm, ambig, "{both}#{slot_txt}", mask)
+    if ambig.len() == 0:
+        return norm
+    var clean: Dict<text, i64> = {}
+    for k in norm.keys():
+        if not ambig.contains(k):
+            clean[k] = norm[k]
+    clean
+
+fn rcs_parse_nonneg_int(s: text) -> i64:
+    val n = s.byte_len()
+    if n == 0:
+        return -1
+    var acc: i64 = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    acc
+
+struct RcsParamTupRet:
+    valid: bool
+    param_idx: i64
+    tup_slot: i64
+    field_mask: i64
+
+fn rcs_lookup_param_tup_ret(fresh_tuples: Dict<text, i64>, func_name: text) -> RcsParamTupRet:
+    """Decode `#fn_param_tup_ret#<callee>#<param_idx>#<tup_slot> -> entry_rc_mask`
+    matching `func_name`."""
+    val invalid = RcsParamTupRet(valid: false, param_idx: -1, tup_slot: -1, field_mask: 0)
+    if fresh_tuples.len() == 0 or func_name == "":
+        return invalid
+    val prefix = "#fn_param_tup_ret#"
+    val plen = prefix.byte_len()
+    val norm_fn = func_name.replace("-", "_").replace("::", ".")
+    var found = invalid
+    for k in fresh_tuples.keys():
+        if not k.starts_with(prefix):
+            continue
+        val rest = k.substring(plen, k.byte_len())
+        val s2 = rest.rfind("#")
+        if s2 <= 0 or s2 + 1 >= rest.byte_len():
+            continue
+        val head = rest.substring(0, s2)
+        val s1 = head.rfind("#")
+        if s1 <= 0 or s1 + 1 >= head.byte_len():
+            continue
+        val callee = head.substring(0, s1)
+        val norm_c = callee.replace("-", "_").replace("::", ".")
+        if callee == func_name or norm_c == norm_fn:
+            val pidx = rcs_parse_nonneg_int(head.substring(s1 + 1, head.byte_len()))
+            val tslot = rcs_parse_nonneg_int(rest.substring(s2 + 1, rest.byte_len()))
+            val mask = fresh_tuples[k]
+            if pidx >= 0 and tslot >= 0 and mask >= 0:
+                if found.valid and (found.param_idx != pidx or found.tup_slot != tslot or found.field_mask != mask):
+                    return invalid
+                found = RcsParamTupRet(valid: true, param_idx: pidx, tup_slot: tslot, field_mask: mask)
+    found
+
+fn rcs_tuple_slot_struct_mask(slot_structs: Dict<text, i64>, func_op: MirOperand, slot: i64) -> i64:
+    if slot_structs.len() == 0 or rcr_operand_local(func_op) >= 0:
+        return -1
+    if func_op.call_origin != MirCallOrigin.Source and func_op.call_origin != MirCallOrigin.Unknown:
+        return -1
+    val name = rcs_const_name(func_op)
+    if name == "" or name.starts_with("rt_"):
+        return -1
+    val direct = slot_structs.get("{name}#{slot}") ?? -1
+    if direct >= 0:
+        return direct
+    val san = name.replace("-", "_").replace("::", ".")
+    slot_structs.get("{san}#{slot}") ?? -1
 
 fn rcs_fresh_tuple_call_arity(norm_tuples: Dict<text, i64>, func_op: MirOperand) -> i64:
     """Arity (> 0) when `func_op` directly calls a closure-verified Simple
@@ -1370,7 +1666,7 @@ fn rcs_find_drop_pos(
     if not has_other:
         return RcsDropKey(valid: true, key: "after:{bi}:{last_in_bi}")
     val nb = func.blocks.len()
-    if nb > 128 or not reach_all.contains(bi):
+    if nb > 1024 or not reach_all.contains(bi):
         return invalid
     val without_bi = rcs_reach_without(block_succs, [entry_idx], bi, -1, nb)
     var bfs_seen: Dict<i64, bool> = {}
@@ -1415,16 +1711,248 @@ fn rcs_find_drop_pos(
         ci = ci + 1
     invalid
 
+struct RcsTupleStructSlot:
+    slot: i64
+    field_mask: i64
+    copy_slot: i64
+
+fn rcs_bitcast_is_tag_probe_only(func: MirFunction, word_id: i64) -> bool:
+    """True when `word_id` (a `Bitcast(..., i64)` of a struct pointer) is only
+    read by integer comparisons/tag masks and `rt_is_none`/`rt_enum_id` probes."""
+    if word_id < 0:
+        return false
+    for blk in func.blocks:
+        for inst in blk.instructions:
+            if rcs_inst_shape(inst).reads.contains(word_id):
+                val ok = match inst.kind:
+                    case BinOp(_, _, _, _) | UnaryOp(_, _, _): true
+                    case Call(_, fop, _):
+                        val nm = rcr_callee_name(fop)
+                        nm == "rt_is_none" or nm == "rt_enum_id" or nm == "rt_is_some" or nm == "rt_is_present"
+                    case _: false
+                if not ok:
+                    return false
+        match rcs_term_reads(blk.terminator):
+            case Some(treads):
+                if treads.contains(word_id):
+                    return false
+            case None:
+                return false
+    true
+
+fn rcs_slot_is_structcopy_alloca(func: MirFunction, slot_id: i64, sgroup: Dict<i64, bool>, def_count: Dict<i64, i64>) -> bool:
+    """True when `slot_id` is an `emit_struct_value_copy` entry `Alloc` slot:
+    defined once by `Alloc`, only written by `Store(slot_id, v)` (where at least
+    one store writes a non-`sgroup` fresh struct `Aggregate` copy) and read by
+    `Load(_, slot_id)`, and never read in a terminator."""
+    if slot_id < 0 or (def_count.get(slot_id) ?? 0) != 1:
+        return false
+    var is_alloc = false
+    var fresh_agg_ids: Dict<i64, bool> = {}
+    for blk in func.blocks:
+        for inst in blk.instructions:
+            match inst.kind:
+                case Alloc(ad, _):
+                    if ad.id == slot_id:
+                        is_alloc = true
+                case Aggregate(agd, agk, _):
+                    val is_st = match agk:
+                        case AggregateKind.Struct(_): true
+                        case _: false
+                    if is_st:
+                        fresh_agg_ids[agd.id] = true
+                case _: ()
+    if not is_alloc:
+        return false
+    var saw_copy_store = false
+    var saw_load = false
+    for blk in func.blocks:
+        for inst in blk.instructions:
+            if rcs_inst_shape(inst).reads.contains(slot_id):
+                val ok = match inst.kind:
+                    case Store(ptr_op, val_op):
+                        val v_id = rcr_operand_local(val_op)
+                        if rcr_operand_local(ptr_op) != slot_id or v_id < 0:
+                            false
+                        else:
+                            if not sgroup.contains(v_id) and fresh_agg_ids.contains(v_id):
+                                saw_copy_store = true
+                            sgroup.contains(v_id) or fresh_agg_ids.contains(v_id)
+                    case Load(_, ptr_op):
+                        saw_load = true
+                        rcr_operand_local(ptr_op) == slot_id
+                    case _: false
+                if not ok:
+                    return false
+        match rcs_term_reads(blk.terminator):
+            case Some(treads):
+                if treads.contains(slot_id):
+                    return false
+            case None:
+                return false
+    saw_copy_store and saw_load
+
+struct RcsCopySlotZero:
+    slot: i64
+    val_type: MirType
+
+struct RcsCopySlotDrop:
+    slot: i64
+    field_mask: i64
+    val_type: MirType
+
+fn rcs_normalize_lend_params(fresh_tuples: Dict<text, i64>) -> Dict<text, bool>:
+    """Decode `#lend#<callee>#<pos> -> 1` entries from `fresh_tuples` across
+    normalized callee link spellings."""
+    if fresh_tuples.len() == 0:
+        return {}
+    val prefix = "#lend#"
+    val plen = prefix.byte_len()
+    var out: Dict<text, bool> = {}
+    for k in fresh_tuples.keys():
+        if not k.starts_with(prefix):
+            continue
+        val rest = k.substring(plen, k.byte_len())
+        val sep = rest.rfind("#")
+        if sep <= 0 or sep + 1 >= rest.byte_len():
+            continue
+        val callee = rest.substring(0, sep)
+        val pos_txt = rest.substring(sep + 1, rest.byte_len())
+        val dotted = callee.replace("::", ".")
+        val under = callee.replace("-", "_")
+        val both = under.replace("::", ".")
+        out["{callee}#{pos_txt}"] = true
+        out["{dotted}#{pos_txt}"] = true
+        out["{under}#{pos_txt}"] = true
+        out["{both}#{pos_txt}"] = true
+    out
+
+fn rcs_is_lend_arg_call(inst: MirInst, r: i64, lend_params: Dict<text, bool>) -> bool:
+    """True when `inst` is a direct non-runtime call whose every positional
+    use of `r` is a verified `literal_lend_params` borrowing parameter."""
+    if lend_params.len() == 0:
+        return false
+    match inst.kind:
+        case Call(dest, func_op, args):
+            if rcr_operand_local(func_op) >= 0 or rcs_opt_dest(dest) == r:
+                return false
+            if func_op.call_origin != MirCallOrigin.Source and func_op.call_origin != MirCallOrigin.Unknown:
+                return false
+            val name = rcs_const_name(func_op)
+            if name == "" or name.starts_with("rt_"):
+                return false
+            val san = name.replace("-", "_").replace("::", ".")
+            var matched = 0
+            var pos = 0
+            while pos < args.len():
+                if rcr_operand_local(args[pos]) == r:
+                    if not lend_params.contains("{name}#{pos}") and not lend_params.contains("{san}#{pos}"):
+                        return false
+                    matched = matched + 1
+                pos = pos + 1
+            matched > 0
+        case _: false
+
+fn rcs_slot_all_stores_fresh_agg(func: MirFunction, slot_id: i64, sgroup: Dict<i64, bool>) -> bool:
+    """True when every `Store(slot_id, v)` writes either the `copy_struct_value`
+    entry fallback (`sgroup` alias) or a fresh `AggregateKind.Struct` copy, with
+    at least one `AggregateKind.Struct` copy store."""
+    var fresh_agg_ids: Dict<i64, bool> = {}
+    for blk in func.blocks:
+        for inst in blk.instructions:
+            match inst.kind:
+                case Aggregate(agd, agk, _):
+                    val is_st = match agk:
+                        case AggregateKind.Struct(_): true
+                        case _: false
+                    if is_st:
+                        fresh_agg_ids[agd.id] = true
+                case _: ()
+    var saw_fresh = false
+    for blk in func.blocks:
+        for inst in blk.instructions:
+            match inst.kind:
+                case Store(ptr_op, val_op):
+                    if rcr_operand_local(ptr_op) == slot_id:
+                        val vid = rcr_operand_local(val_op)
+                        if vid < 0:
+                            return false
+                        if fresh_agg_ids.contains(vid):
+                            saw_fresh = true
+                        elif not sgroup.contains(vid):
+                            return false
+                case _: ()
+    saw_fresh
+
+fn rcs_append_copy_slot_drops(
+    drops: [RcsCopySlotDrop],
+    cur_bid_in: BlockId,
+    cur_label_in: text?,
+    cur_insts_in: [MirInst],
+    next_id_in: i64,
+    next_bid_in: i64,
+    locals: [MirLocal],
+    blocks: [MirBlock],
+    span: Span?
+) -> RcsSplitEmit:
+    """Load, guarded-free (only untagged `(w & 7) == 0` fresh struct blocks),
+    and zero each dead structcopy alloc slot."""
+    var cur_bid = cur_bid_in
+    var cur_label = cur_label_in
+    var insts = cur_insts_in
+    var nid = next_id_in
+    var nbid = next_bid_in
+    for cdrop in drops:
+        val cld_id = nid
+        val cz_id = nid + 1
+        val cw_id = nid + 2
+        val m7_id = nid + 3
+        val z7_id = nid + 4
+        val tag7_id = nid + 5
+        val untagged_cond_id = nid + 6
+        nid = nid + 7
+        locals.push(MirLocal(id: LocalId(id: cld_id), name: None, type_: cdrop.val_type, kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: LocalId(id: cz_id), name: None, type_: cdrop.val_type, kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: LocalId(id: cw_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: LocalId(id: m7_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: LocalId(id: z7_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: LocalId(id: tag7_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: LocalId(id: untagged_cond_id), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+        insts.push(MirInst(kind: MirInstKind.Load(LocalId(id: cld_id), mir_operand_copy(LocalId(id: cdrop.slot))), span: span))
+        insts.push(MirInst(kind: MirInstKind.Bitcast(LocalId(id: cw_id), mir_operand_copy(LocalId(id: cld_id)), MirType.i64()), span: span))
+        insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: m7_id), MirConstValue.Int(7), MirType.i64()), span: span))
+        insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: z7_id), MirConstValue.Int(0), MirType.i64()), span: span))
+        insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: tag7_id), MirBinOp.BitAnd, mir_operand_copy(LocalId(id: cw_id)), mir_operand_copy(LocalId(id: m7_id))), span: span))
+        insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: untagged_cond_id), MirBinOp.Eq, mir_operand_copy(LocalId(id: tag7_id)), mir_operand_copy(LocalId(id: z7_id))), span: span))
+        val c_res = rcs_append_guarded_mask_struct_free(cld_id, cdrop.field_mask, cur_bid, cur_label, insts, nid, nbid, locals, blocks, span, untagged_cond_id)
+        cur_bid = c_res.cur_bid
+        cur_label = c_res.cur_label
+        insts = c_res.insts
+        nid = c_res.next_id
+        nbid = c_res.next_bid
+        insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: cz_id), MirConstValue.Zero, cdrop.val_type), span: span))
+        insts.push(MirInst(kind: MirInstKind.Store(mir_operand_copy(LocalId(id: cdrop.slot)), mir_operand_copy(LocalId(id: cz_id))), span: span))
+    RcsSplitEmit(cur_bid: cur_bid, cur_label: cur_label, insts: insts, next_id: nid, next_bid: nbid)
+
 struct RcsTupleDrops:
     """`at`: "after:block:index" or "entry:block" -> raw tuple/struct locals
     dropped at that point.
-    `slots`: dropped local -> slot indices holding one RC count to release."""
+    `slots`: dropped local -> slot indices holding one RC count to release.
+    `struct_slots`: dropped tuple local -> fresh value-struct slots (slot index +
+    RC field bitmask) that were only deep-copied out via GetField and never escaped.
+    `copy_slot_zeros`: "after:block:index" -> structcopy alloc slots to zero at call.
+    `copy_slot_drops`: drop point -> guarded struct frees for dead structcopy alloc slots."""
     at: Dict<text, [i64]>
     slots: Dict<i64, [i64]>
+    struct_slots: Dict<i64, [RcsTupleStructSlot]>
+    copy_slot_zeros: Dict<text, [RcsCopySlotZero]>
+    copy_slot_drops: Dict<text, [RcsCopySlotDrop]>
 
 fn rcs_tuple_drops(
     func: MirFunction,
     norm_tuples: Dict<text, i64>,
+    slot_structs: Dict<text, i64>,
+    lend_params: Dict<text, bool>,
     counted: Dict<i64, bool>,
     text_local: Dict<i64, bool>,
     word_local: Dict<i64, bool>,
@@ -1490,6 +2018,9 @@ fn rcs_tuple_drops(
     val reach_all = if nb > 0: rcs_reach_without(block_succs, [entry_idx], -1, -1, nb) else: {}
     var at: Dict<text, [i64]> = {}
     var slots: Dict<i64, [i64]> = {}
+    var struct_slots: Dict<i64, [RcsTupleStructSlot]> = {}
+    var copy_slot_zeros: Dict<text, [RcsCopySlotZero]> = {}
+    var copy_slot_drops: Dict<text, [RcsCopySlotDrop]> = {}
     var admitted_groups: Dict<i64, Dict<i64, bool>> = {}
     var bi = 0
     for block in func.blocks:
@@ -1497,12 +2028,14 @@ fn rcs_tuple_drops(
         for inst in block.instructions:
             var birth = -1
             var cand_rc_slots: [i64] = []
+            var call_func_op: MirOperand? = None
             match inst.kind:
                 case Call(dest, func_op, _):
                     val d = rcs_opt_dest(dest)
                     val arity = rcs_fresh_tuple_call_arity(norm_tuples, func_op)
                     if d >= 0 and arity > 0:
                         birth = d
+                        call_func_op = Some(func_op)
                         var elems = rcs_tuple_elems(local_type.get(d) ?? MirType.i64())
                         if elems.len() != arity:
                             var aj = ii + 1
@@ -1557,21 +2090,49 @@ fn rcs_tuple_drops(
                             k = k + 1
                 case _: ()
             if birth >= 0 and (def_count.get(birth) ?? 0) == 1 and not text_local.contains(birth) and not freed.contains(birth):
-                # Aliases: single-def Copy/Move later in the birth block.
+                # Aliases: single-def Copy/Move of `birth` (same block for local
+                # Aggregate structs, or across post-call split blocks for tuple calls).
                 var group: Dict<i64, bool> = {}
                 group[birth] = true
-                var j = ii + 1
-                while j < block.instructions.len():
-                    val a = rcr_alias_of(block.instructions[j])
-                    match block.instructions[j].kind:
-                        case Copy(_, _) | Move(_, _):
-                            if group.contains(a.src) and (def_count.get(a.dest) ?? 0) == 1 and not text_local.contains(a.dest) and not freed.contains(a.dest):
-                                group[a.dest] = true
-                        case _: ()
-                    j = j + 1
+                if call_func_op.?:
+                    var grew = true
+                    while grew:
+                        grew = false
+                        for gblk in func.blocks:
+                            for ginst in gblk.instructions:
+                                match ginst.kind:
+                                    case Copy(cd, cs) | Move(cd, cs):
+                                        if group.contains(cs.id) and not group.contains(cd.id) and (def_count.get(cd.id) ?? 0) == 1 and not text_local.contains(cd.id) and not freed.contains(cd.id):
+                                            group[cd.id] = true
+                                            grew = true
+                                    case _: ()
+                else:
+                    var j = ii + 1
+                    while j < block.instructions.len():
+                        val a = rcr_alias_of(block.instructions[j])
+                        match block.instructions[j].kind:
+                            case Copy(_, _) | Move(_, _):
+                                if group.contains(a.src) and (def_count.get(a.dest) ?? 0) == 1 and not text_local.contains(a.dest) and not freed.contains(a.dest):
+                                    group[a.dest] = true
+                            case _: ()
+                        j = j + 1
+                if val cf_op_arity = call_func_op:
+                    val arity_chk = rcs_fresh_tuple_call_arity(norm_tuples, cf_op_arity)
+                    for gid in group.keys():
+                        val gelems = rcs_tuple_elems(local_type.get(gid) ?? MirType.i64())
+                        if gelems.len() == arity_chk:
+                            cand_rc_slots = []
+                            var gk_i = 0
+                            while gk_i < arity_chk:
+                                if rcs_slot_may_hold_rc_v3(gelems[gk_i]):
+                                    cand_rc_slots.push(gk_i)
+                                gk_i = gk_i + 1
+                            break
                 var ok = true
                 var reads: [RcsPos] = []
                 var uncounted_slots: Dict<i64, bool> = {}
+                var proj_struct_locals: Dict<i64, i64> = {}
+                var proj_struct_masks: Dict<i64, i64> = {}
                 var rb = 0
                 for rblock in func.blocks:
                     var ri = 0
@@ -1587,6 +2148,14 @@ fn rcs_tuple_drops(
                                                 ok = false
                                             elif not counted.contains(gd.id):
                                                 uncounted_slots[gk] = true
+                                                if val cf_op = call_func_op:
+                                                    val smask = rcs_tuple_slot_struct_mask(slot_structs, cf_op, gk)
+                                                    if smask >= 0 and (def_count.get(gd.id) ?? 0) == 1:
+                                                        if not proj_struct_masks.contains(gk):
+                                                            proj_struct_locals[gk] = gd.id
+                                                            proj_struct_masks[gk] = smask
+                                                        else:
+                                                            proj_struct_locals[gk] = -1
                                         case Copy(cd, _) | Move(cd, _):
                                             if not group.contains(cd.id):
                                                 ok = false
@@ -1601,6 +2170,152 @@ fn rcs_tuple_drops(
                                     ok = false
                         case None: ok = false
                     rb = rb + 1
+                var verified_struct_slots: [RcsTupleStructSlot] = []
+                if ok and proj_struct_masks.len() > 0:
+                    for gk in proj_struct_masks.keys():
+                        val root_gd = proj_struct_locals.get(gk) ?? -1
+                        if root_gd >= 0 and not freed.contains(root_gd):
+                            var sgroup: Dict<i64, bool> = {}
+                            sgroup[root_gd] = true
+                            var sgrew = true
+                            while sgrew:
+                                sgrew = false
+                                for sblock in func.blocks:
+                                    for sinst in sblock.instructions:
+                                        match sinst.kind:
+                                            case Copy(cd, cs) | Move(cd, cs):
+                                                if sgroup.contains(cs.id) and not sgroup.contains(cd.id) and (def_count.get(cd.id) ?? 0) == 1 and not freed.contains(cd.id):
+                                                    sgroup[cd.id] = true
+                                                    sgrew = true
+                                            case _: ()
+                            var sok = true
+                            var sreads: [RcsPos] = []
+                            var copy_slot_id = -1
+                            var sb = 0
+                            for sblock in func.blocks:
+                                var si = 0
+                                for sinst in sblock.instructions:
+                                    for sr in rcs_inst_shape(sinst).reads:
+                                        if sok and sgroup.contains(sr):
+                                            if sb == bi and si <= ii:
+                                                sok = false
+                                            else:
+                                                match sinst.kind:
+                                                    case GetField(_, sbase, _):
+                                                        if rcr_operand_local(sbase) != sr:
+                                                            sok = false
+                                                    case Copy(cd, _) | Move(cd, _):
+                                                        if not sgroup.contains(cd.id):
+                                                            sok = false
+                                                    case Bitcast(bd, bsrc, _):
+                                                        if rcr_operand_local(bsrc) != sr or not rcs_bitcast_is_tag_probe_only(func, bd.id):
+                                                            sok = false
+                                                    case Store(ptr_op, val_op):
+                                                        val cslot = rcr_operand_local(ptr_op)
+                                                        if rcr_operand_local(val_op) != sr or not rcs_slot_is_structcopy_alloca(func, cslot, sgroup, def_count):
+                                                            sok = false
+                                                        elif copy_slot_id < 0 or copy_slot_id == cslot:
+                                                            copy_slot_id = cslot
+                                                        else:
+                                                            sok = false
+                                                    case _:
+                                                        sok = false
+                                                if sok:
+                                                    sreads.push(RcsPos(block: sb, index: si))
+                                    si = si + 1
+                                match rcs_term_reads(sblock.terminator):
+                                    case Some(streads):
+                                        for sr in streads:
+                                            if sgroup.contains(sr):
+                                                sok = false
+                                    case None:
+                                        sok = false
+                                sb = sb + 1
+                            var copy_slot_loads: [i64] = []
+                            var copy_reads: [RcsPos] = []
+                            if sok and copy_slot_id >= 0:
+                                var lb = 0
+                                for lblock in func.blocks:
+                                    var li = 0
+                                    for linst in lblock.instructions:
+                                        match linst.kind:
+                                            case Load(ld_op, lptr):
+                                                if rcr_operand_local(lptr) == copy_slot_id:
+                                                    sreads.push(RcsPos(block: lb, index: li))
+                                                    copy_reads.push(RcsPos(block: lb, index: li))
+                                                    if (def_count.get(ld_op.id) ?? 0) == 1 and not freed.contains(ld_op.id):
+                                                        copy_slot_loads.push(ld_op.id)
+                                                    else:
+                                                        copy_slot_loads.push(-1)
+                                            case _: ()
+                                        li = li + 1
+                                    lb = lb + 1
+                            if sok:
+                                for sp in sreads:
+                                    reads.push(sp)
+                                verified_struct_slots.push(RcsTupleStructSlot(slot: gk, field_mask: proj_struct_masks[gk], copy_slot: copy_slot_id))
+                                if copy_slot_id >= 0 and lend_params.len() > 0 and copy_slot_loads.len() > 0 and not copy_slot_loads.contains(-1) and rcs_slot_all_stores_fresh_agg(func, copy_slot_id, sgroup):
+                                    var cgroup: Dict<i64, bool> = {}
+                                    for cld in copy_slot_loads:
+                                        cgroup[cld] = true
+                                    var cgrew = true
+                                    while cgrew:
+                                        cgrew = false
+                                        for cblock in func.blocks:
+                                            for cinst in cblock.instructions:
+                                                match cinst.kind:
+                                                    case Copy(cd, cs) | Move(cd, cs):
+                                                        if cgroup.contains(cs.id) and not cgroup.contains(cd.id) and (def_count.get(cd.id) ?? 0) == 1 and not freed.contains(cd.id):
+                                                            cgroup[cd.id] = true
+                                                            cgrew = true
+                                                    case _: ()
+                                    var cok = true
+                                    var cb = 0
+                                    for cblock in func.blocks:
+                                        var ci = 0
+                                        for cinst in cblock.instructions:
+                                            for cr in rcs_inst_shape(cinst).reads:
+                                                if cok and cgroup.contains(cr):
+                                                    if cb == bi and ci <= ii:
+                                                        cok = false
+                                                    else:
+                                                        match cinst.kind:
+                                                            case GetField(_, cbase, _):
+                                                                if rcr_operand_local(cbase) != cr:
+                                                                    cok = false
+                                                            case Copy(cd, _) | Move(cd, _):
+                                                                if not cgroup.contains(cd.id):
+                                                                    cok = false
+                                                            case Bitcast(bd, bsrc, _):
+                                                                if rcr_operand_local(bsrc) != cr or not rcs_bitcast_is_tag_probe_only(func, bd.id):
+                                                                    cok = false
+                                                            case Call(_, _, _):
+                                                                if not rcs_is_lend_arg_call(cinst, cr, lend_params):
+                                                                    cok = false
+                                                            case _:
+                                                                cok = false
+                                                        if cok:
+                                                            copy_reads.push(RcsPos(block: cb, index: ci))
+                                            ci = ci + 1
+                                        match rcs_term_reads(cblock.terminator):
+                                            case Some(ctreads):
+                                                for cr in ctreads:
+                                                    if cgroup.contains(cr):
+                                                        cok = false
+                                            case None:
+                                                cok = false
+                                        cb = cb + 1
+                                    if cok:
+                                        val copy_dkey = rcs_find_drop_pos(func, block_succs, reach_all, entry_idx, bi, ii, copy_reads)
+                                        if copy_dkey.valid:
+                                            val copy_val_ty = local_type.get(copy_slot_loads[0]) ?? MirType.i64()
+                                            val zkey = "after:{bi}:{ii}"
+                                            var zlst: [RcsCopySlotZero] = copy_slot_zeros.get(zkey) ?? []
+                                            zlst.push(RcsCopySlotZero(slot: copy_slot_id, val_type: copy_val_ty))
+                                            copy_slot_zeros[zkey] = zlst
+                                            var clst: [RcsCopySlotDrop] = copy_slot_drops.get(copy_dkey.key) ?? []
+                                            clst.push(RcsCopySlotDrop(slot: copy_slot_id, field_mask: proj_struct_masks[gk], val_type: copy_val_ty))
+                                            copy_slot_drops[copy_dkey.key] = clst
                 if ok:
                     val dkey = rcs_find_drop_pos(func, block_succs, reach_all, entry_idx, bi, ii, reads)
                     if dkey.valid:
@@ -1612,6 +2327,8 @@ fn rcs_tuple_drops(
                         lst.push(birth)
                         at[dkey.key] = lst
                         slots[birth] = release_slots
+                        if verified_struct_slots.len() > 0:
+                            struct_slots[birth] = verified_struct_slots
                         admitted_groups[birth] = group
             ii = ii + 1
         bi = bi + 1
@@ -1788,7 +2505,7 @@ fn rcs_tuple_drops(
                                 slots[inner_birth] = release_slots
                 ii = ii + 1
             bi = bi + 1
-    RcsTupleDrops(at: at, slots: slots)
+    RcsTupleDrops(at: at, slots: slots, struct_slots: struct_slots, copy_slot_zeros: copy_slot_zeros, copy_slot_drops: copy_slot_drops)
 
 struct RcsMayDefFlow:
     overwrite_at: Dict<text, bool>
@@ -2339,10 +3056,16 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                             if name != "rt_array_free":
                                 deep_freed[r] = true
                     # Stage 3: an element read out of an array is a holder
-                    # whatever its (possibly erased) type.
-                    if level >= 3 and RCS_ARRAY_ELEMENT_OUT_FNS.contains(name):
+                    # whatever its (possibly erased) type (except inside
+                    # `rc3_osa_body`, which immediately frees each dead
+                    # element struct via `rt_free`).
+                    if level >= 3 and RCS_ARRAY_ELEMENT_OUT_FNS.contains(name) and block.label != Some("rc3_osa_body"):
                         val d = rcs_opt_dest(dest)
                         if d >= 0 and word_local.contains(d):
+                            text_local[d] = true
+                    if level >= 3 and name == "rt_string_split":
+                        val d = rcs_opt_dest(dest)
+                        if d >= 0 and word_local.contains(d) and rcs_local_has_any_read(func, d):
                             text_local[d] = true
                     # Stage 3 boxes: the fresh box and a payload / slot word
                     # taken out of a box are holders; an explicit box free
@@ -2424,6 +3147,13 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
             counted_args.push(a)
             arg_set[a] = true
     val clean = rcs_clean_arrays(func, array_cand, deep_freed)
+    var store_adopt_arrays: Dict<i64, bool> = {}
+    for cid in clean.keys():
+        store_adopt_arrays[cid] = true
+    if level >= 3:
+        for cid in counted.keys():
+            if not freed.contains(cid) and not array_freed.contains(cid) and rcs_local_is_array_type(local_type.get(cid)):
+                store_adopt_arrays[cid] = true
     # Birth / adoption chains.
     var share_after: Dict<text, i64> = {}
     var adopt_at: Dict<text, i64> = {}
@@ -2482,7 +3212,7 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                     # array slot (push / set / insert, array literal): the
                     # slot adopts the birth count instead of retaining.
                     val sp = use_pos[cur]
-                    if not has_pop and sp.block == bi and sp.index >= 0 and rcs_slot_store_of(func.blocks[sp.block].instructions[sp.index], cur, clean):
+                    if not has_pop and sp.block == bi and sp.index >= 0 and rcs_slot_store_of(func.blocks[sp.block].instructions[sp.index], cur, store_adopt_arrays):
                         store_adopt["{sp.block}:{sp.index}:{cur}"] = true
                         share_after["{bi}:{ii}"] = start
             elif level >= 3 and start >= 0 and user and array_freed.contains(start) and rcs_local_is_array_type(local_type.get(start)) and not rcs_birth_callee_name(inst).starts_with("rt_"):
@@ -2556,10 +3286,101 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
             ii = ii + 1
         bi = bi + 1
     # Stage 3: fresh tuple and local struct blocks (see rcs_tuple_drops).
-    val tdrops = if level >= 3 and tuples_ok: rcs_tuple_drops(func, norm_tuples, counted, text_local, word_local, may_rc, freed, store_adopt, opt_borrow, local_type) else: RcsTupleDrops(at: {}, slots: {})
+    val slot_structs: Dict<text, i64> = if level >= 3 and tuples_ok: rcs_normalize_tuple_slot_structs(fresh_tuples) else: {}
+    val lend_params: Dict<text, bool> = if level >= 3 and tuples_ok: rcs_normalize_lend_params(fresh_tuples) else: {}
+    val tdrops = if level >= 3 and tuples_ok: rcs_tuple_drops(func, norm_tuples, slot_structs, lend_params, counted, text_local, word_local, may_rc, freed, store_adopt, opt_borrow, local_type) else: RcsTupleDrops(at: {}, slots: {}, struct_slots: {}, copy_slot_zeros: {}, copy_slot_drops: {})
     val fresh_only_ret = rcs_fresh_only_ret_strings(func, text_local, counted, share_after, alias_edges, level)
     val flow = rcs_may_def_flow(func, counted)
     val move_block_succs = rcs_block_succs_of(func)
+    var max_block_id = 0
+    var entry_idx = 0
+    var bscan = 0
+    for blk_scan in func.blocks:
+        if blk_scan.id.id > max_block_id:
+            max_block_id = blk_scan.id.id
+        if blk_scan.id.id == func.entry_block.id:
+            entry_idx = bscan
+        bscan = bscan + 1
+    var next_bid = max_block_id + 1
+    val reach_blocks = if func.blocks.len() > 0: rcs_reach_without(move_block_succs, [entry_idx], -1, -1, func.blocks.len()) else: {}
+    val param_tup_ret = if level >= 3 and tuples_ok: rcs_lookup_param_tup_ret(fresh_tuples, func.name) else: RcsParamTupRet(valid: false, param_idx: -1, tup_slot: -1, field_mask: 0)
+    var param_tup_in_id = -1
+    var param_tup_copy_id = -1
+    if param_tup_ret.valid:
+        for l_arg in func.locals:
+            match l_arg.kind:
+                case LocalKind.Arg(aidx):
+                    if aidx == param_tup_ret.param_idx:
+                        param_tup_in_id = l_arg.id.id
+                case _: ()
+        if param_tup_in_id >= 0 and entry_idx >= 0 and entry_idx < func.blocks.len():
+            var in_aliases: Dict<i64, bool> = {}
+            in_aliases[param_tup_in_id] = true
+            var from_in_fields: Dict<i64, bool> = {}
+            var cand_copy_id = -1
+            var cand_copy_blk = -1
+            var cand_copy_slot = -1
+            var merge_load_id = -1
+            var merge_load_blk = -1
+            var epass = 0
+            while epass < 2:
+                var ebi = 0
+                for eblk in func.blocks:
+                    for ein in eblk.instructions:
+                        match ein.kind:
+                            case Copy(cd, cs) | Move(cd, cs):
+                                if in_aliases.contains(cs.id):
+                                    in_aliases[cd.id] = true
+                            case Cast(cd, cop, _) | Bitcast(cd, cop, _):
+                                if in_aliases.contains(rcr_operand_local(cop)):
+                                    in_aliases[cd.id] = true
+                            case GetField(gd, gbase, _):
+                                if in_aliases.contains(rcr_operand_local(gbase)):
+                                    from_in_fields[gd.id] = true
+                            case Aggregate(ad, akind, aops):
+                                val is_st = match akind:
+                                    case AggregateKind.Struct(_): true
+                                    case _: false
+                                if cand_copy_id < 0 and is_st and aops.len() > 0 and from_in_fields.contains(rcr_operand_local(aops[0])) and not freed.contains(ad.id):
+                                    cand_copy_id = ad.id
+                                    cand_copy_blk = ebi
+                            case Store(sptr, sval):
+                                if cand_copy_id >= 0 and rcr_operand_local(sval) == cand_copy_id and cand_copy_slot < 0:
+                                    cand_copy_slot = rcr_operand_local(sptr)
+                            case Load(ld, lptr):
+                                if cand_copy_slot >= 0 and rcr_operand_local(lptr) == cand_copy_slot and merge_load_id < 0 and not freed.contains(ld.id):
+                                    merge_load_id = ld.id
+                                    merge_load_blk = ebi
+                            case _: ()
+                    ebi = ebi + 1
+                epass = epass + 1
+            var chosen_copy = -1
+            var chosen_blk = -1
+            if merge_load_id >= 0:
+                chosen_copy = merge_load_id
+                chosen_blk = merge_load_blk
+            elif cand_copy_id >= 0 and cand_copy_blk == entry_idx:
+                chosen_copy = cand_copy_id
+                chosen_blk = entry_idx
+            if chosen_copy >= 0 and chosen_blk >= 0:
+                var cdefs = 0
+                for dblk in func.blocks:
+                    for dinst in dblk.instructions:
+                        if rcs_inst_shape(dinst).def_id == chosen_copy:
+                            cdefs = cdefs + 1
+                var dom_all_rets = true
+                if chosen_blk != entry_idx:
+                    val without_chosen = rcs_reach_without(move_block_succs, [entry_idx], chosen_blk, -1, func.blocks.len())
+                    var rbi = 0
+                    for rblk in func.blocks:
+                        match rblk.terminator:
+                            case Ret(_):
+                                if reach_blocks.contains(rbi) and without_chosen.contains(rbi):
+                                    dom_all_rets = false
+                            case _: ()
+                        rbi = rbi + 1
+                if cdefs == 1 and dom_all_rets:
+                    param_tup_copy_id = chosen_copy
     # One private slot per overwritten counted local holds the value being overwritten.
     # Copy: pushing into func.locals would mutate the caller's array.
     var locals: [MirLocal] = []
@@ -2575,6 +3396,8 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
     var blocks: [MirBlock] = []
     bi = 0
     for block in func.blocks:
+        var cur_bid = block.id
+        var cur_label = block.label
         var insts: [MirInst] = []
         val first_span = if block.instructions.len() > 0: block.instructions[0].span else: None
         if block.id.id == func.entry_block.id:
@@ -2586,6 +3409,31 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                     insts.push(rcr_retain_inst(a, first_span))
         if val entry_dropped = tdrops.at.get("entry:{bi}"):
             for t in entry_dropped:
+                for ss in tdrops.struct_slots.get(t) ?? []:
+                    val st_slot_id = next_id
+                    next_id = next_id + 1
+                    locals.push(MirLocal(id: LocalId(id: st_slot_id), name: Some("rc_st_slot_{t}_{ss.slot}"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                    insts.push(MirInst(kind: MirInstKind.GetField(LocalId(id: st_slot_id), mir_operand_copy(LocalId(id: t)), ss.slot), span: first_span))
+                    var extra_c = -1
+                    if ss.copy_slot >= 0 and ss.copy_slot < local_type.len() + max_id + 1:
+                        val l_ty = local_type.get(ss.copy_slot) ?? MirType.i64()
+                        val ld_id = next_id
+                        val lw_id = next_id + 1
+                        val ne_id = next_id + 2
+                        next_id = next_id + 3
+                        locals.push(MirLocal(id: LocalId(id: ld_id), name: None, type_: l_ty, kind: LocalKind.Temp, is_ghost: false))
+                        locals.push(MirLocal(id: LocalId(id: lw_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                        locals.push(MirLocal(id: LocalId(id: ne_id), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+                        insts.push(MirInst(kind: MirInstKind.Load(LocalId(id: ld_id), mir_operand_copy(LocalId(id: ss.copy_slot))), span: first_span))
+                        insts.push(MirInst(kind: MirInstKind.Bitcast(LocalId(id: lw_id), mir_operand_copy(LocalId(id: ld_id)), MirType.i64()), span: first_span))
+                        insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: ne_id), MirBinOp.Ne, mir_operand_copy(LocalId(id: lw_id)), mir_operand_copy(LocalId(id: st_slot_id))), span: first_span))
+                        extra_c = ne_id
+                    val sp_res = rcs_append_guarded_mask_struct_free(st_slot_id, ss.field_mask, cur_bid, cur_label, insts, next_id, next_bid, locals, blocks, first_span, extra_c)
+                    cur_bid = sp_res.cur_bid
+                    cur_label = sp_res.cur_label
+                    insts = sp_res.insts
+                    next_id = sp_res.next_id
+                    next_bid = sp_res.next_bid
                 for k in tdrops.slots[t]:
                     locals.push(MirLocal(id: LocalId(id: next_id), name: Some("rc_slot_{t}_{k}"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
                     insts.push(MirInst(kind: MirInstKind.GetField(LocalId(id: next_id), mir_operand_copy(LocalId(id: t)), k), span: first_span))
@@ -2599,36 +3447,57 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                 val no_dest: LocalId? = None
                 insts.push(MirInst(kind: MirInstKind.Call(no_dest, free_fn, [mir_operand_copy(LocalId(id: next_id))]), span: first_span))
                 next_id = next_id + 1
+        if val entry_copy_drops = tdrops.copy_slot_drops.get("entry:{bi}"):
+            val ec_res = rcs_append_copy_slot_drops(entry_copy_drops, cur_bid, cur_label, insts, next_id, next_bid, locals, blocks, first_span)
+            cur_bid = ec_res.cur_bid
+            cur_label = ec_res.cur_label
+            insts = ec_res.insts
+            next_id = ec_res.next_id
+            next_bid = ec_res.next_bid
         var ii = 0
         for inst in block.instructions:
+            val key = "{bi}:{ii}"
             # rt_array_set on a clean array: read the displaced element first.
             var displaced = -1
+            var call_rt_name = ""
+            var repeat_saved_a0 = -1
             match inst.kind:
                 case Call(_, func_op, args):
-                    if rcr_callee_name(func_op) == "rt_array_set" and args.len() == 3 and clean.contains(rcr_operand_local(args[0])):
+                    call_rt_name = rcr_callee_name(func_op)
+                    if call_rt_name == "rt_array_set" and args.len() == 3 and clean.contains(rcr_operand_local(args[0])):
                         displaced = next_id
                         next_id = next_id + 1
                         locals.push(MirLocal(id: LocalId(id: displaced), name: Some("rc_displaced_{displaced}"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
                         insts.push(rcs_array_get_inst(displaced, rcs_copy_operand(args[0]), rcs_copy_operand(args[1]), inst.span))
+                    if level >= 3 and rcs_is_maybe_fresh_string_call(call_rt_name) and args.len() >= 1 and share_after.contains(key):
+                        val rep_a0 = rcr_operand_local(args[0])
+                        if rep_a0 >= 0:
+                            repeat_saved_a0 = next_id
+                            next_id = next_id + 1
+                            locals.push(MirLocal(id: LocalId(id: repeat_saved_a0), name: Some("rc_rep_a0_{repeat_saved_a0}"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            insts.push(MirInst(kind: MirInstKind.Bitcast(LocalId(id: repeat_saved_a0), mir_operand_copy(LocalId(id: rep_a0)), MirType.i64()), span: inst.span))
                 case _: ()
-            val opt_borrowed = opt_borrow.contains("{bi}:{ii}")
+            val opt_borrowed = opt_borrow.contains(key)
             # Stage 3: rt_array_data_ptr only reads the header when its
             # result is used for comparison only (text_byte_buffer's check).
             var ptr_borrow = false
+            var concat_borrow = false
             if level >= 3:
                 match inst.kind:
                     case Call(pd, pf, _):
                         val pdd = rcs_opt_dest(pd)
-                        if rcs_extern_name(pf) == "rt_array_data_ptr" and pdd >= 0 and rcs_compare_only(func, pdd):
+                        val pfn = rcs_extern_name(pf)
+                        if pfn == "rt_array_data_ptr" and pdd >= 0 and rcs_compare_only(func, pdd):
                             ptr_borrow = true
+                        if call_rt_name == "rt_array_concat" and (share_after.contains(key) or (pdd >= 0 and array_freed.contains(pdd))):
+                            concat_borrow = true
                     case _: ()
             var escaping: [i64] = []
-            if not ptr_borrow and not (level >= 3 and rcs_is_known_source_tuple_call(inst, norm_tuples)):
+            if not ptr_borrow and not concat_borrow and not (level >= 3 and rcs_is_known_source_tuple_call(inst, norm_tuples)):
                 escaping = rcs_escaping_values(inst, level)
             for v in escaping:
                 if not store_adopt.contains("{bi}:{ii}:{v}") and not opt_borrowed and may_rc.contains(v) and (text_local.contains(v) or word_local.contains(v)):
                     insts.push(rcr_retain_inst(v, inst.span))
-            val key = "{bi}:{ii}"
             val d = rcs_inst_shape(inst).def_id
             if d >= 0 and counted.contains(d):
                 val has_overwrite = flow.overwrite_at.contains(key)
@@ -2651,11 +3520,71 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                 if d >= 0 and is_var.contains(d) and not rcs_is_move_inst(inst) and not ro_borrow.aliases.contains(d) and text_local.contains(d) and may_rc.contains(d) and not rcs_def_is_non_rc(inst, may_rc) and (free_adopt_at.get(key) ?? -1) != d:
                     insts.push(rcr_retain_inst(d, inst.span))
             if val shared = share_after.get(key):
-                insts.push(rcs_call_inst(RCS_SHARE_FN, shared, inst.span))
+                if level >= 3 and rcs_is_maybe_fresh_string_call(call_rt_name) and repeat_saved_a0 >= 0:
+                    val rep_w = next_id
+                    val rep_ne = next_id + 1
+                    next_id = next_id + 2
+                    locals.push(MirLocal(id: LocalId(id: rep_w), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                    locals.push(MirLocal(id: LocalId(id: rep_ne), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+                    insts.push(MirInst(kind: MirInstKind.Bitcast(LocalId(id: rep_w), mir_operand_copy(LocalId(id: shared)), MirType.i64()), span: inst.span))
+                    insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: rep_ne), MirBinOp.Ne, mir_operand_copy(LocalId(id: rep_w)), mir_operand_copy(LocalId(id: repeat_saved_a0))), span: inst.span))
+                    val sh_bid = BlockId(id: next_bid)
+                    val rt_bid = BlockId(id: next_bid + 1)
+                    val ct_bid = BlockId(id: next_bid + 2)
+                    next_bid = next_bid + 3
+                    blocks.push(MirBlock(id: cur_bid, label: cur_label, instructions: insts, terminator: MirTerminator.If(mir_operand_copy(LocalId(id: rep_ne)), sh_bid, rt_bid)))
+                    blocks.push(MirBlock(id: sh_bid, label: Some("rc_rep_share"), instructions: [rcs_call_inst(RCS_SHARE_FN, shared, inst.span)], terminator: MirTerminator.Goto(ct_bid)))
+                    blocks.push(MirBlock(id: rt_bid, label: Some("rc_rep_retain"), instructions: [rcr_retain_inst(shared, inst.span)], terminator: MirTerminator.Goto(ct_bid)))
+                    cur_bid = ct_bid
+                    cur_label = Some("rc_rep_cont")
+                    insts = []
+                elif level >= 3 and call_rt_name == "rt_string_split":
+                    val lp = rcs_append_array_elem_rc_loop(shared, RCS_SHARE_FN, cur_bid, cur_label, insts, next_id, next_bid, locals, blocks, inst.span)
+                    cur_bid = lp.cur_bid
+                    cur_label = lp.cur_label
+                    insts = lp.insts
+                    next_id = lp.next_id
+                    next_bid = lp.next_bid
+                    insts.push(rcs_call_inst(RCS_SHARE_FN, shared, inst.span))
+                elif level >= 3 and call_rt_name == "rt_array_concat" and not rcs_is_byte_packed_array_local(func, shared) and rcs_array_may_hold_rc_elems(local_type.get(shared)):
+                    val lp = rcs_append_array_elem_rc_loop(shared, RCR_RETAIN_FN, cur_bid, cur_label, insts, next_id, next_bid, locals, blocks, inst.span)
+                    cur_bid = lp.cur_bid
+                    cur_label = lp.cur_label
+                    insts = lp.insts
+                    next_id = lp.next_id
+                    next_bid = lp.next_bid
+                    insts.push(rcs_call_inst(RCS_SHARE_FN, shared, inst.span))
+                else:
+                    insts.push(rcs_call_inst(RCS_SHARE_FN, shared, inst.span))
             if displaced >= 0:
                 insts.push(rcs_call_inst(RCS_RELEASE_FN, displaced, inst.span))
             if val dropped = tdrops.at.get("after:{bi}:{ii}"):
                 for t in dropped:
+                    for ss in tdrops.struct_slots.get(t) ?? []:
+                        val st_slot_id = next_id
+                        next_id = next_id + 1
+                        locals.push(MirLocal(id: LocalId(id: st_slot_id), name: Some("rc_st_slot_{t}_{ss.slot}"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                        insts.push(MirInst(kind: MirInstKind.GetField(LocalId(id: st_slot_id), mir_operand_copy(LocalId(id: t)), ss.slot), span: inst.span))
+                        var extra_c = -1
+                        if ss.copy_slot >= 0 and ss.copy_slot < local_type.len() + max_id + 1:
+                            val l_ty = local_type.get(ss.copy_slot) ?? MirType.i64()
+                            val ld_id = next_id
+                            val lw_id = next_id + 1
+                            val ne_id = next_id + 2
+                            next_id = next_id + 3
+                            locals.push(MirLocal(id: LocalId(id: ld_id), name: None, type_: l_ty, kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: LocalId(id: lw_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: LocalId(id: ne_id), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+                            insts.push(MirInst(kind: MirInstKind.Load(LocalId(id: ld_id), mir_operand_copy(LocalId(id: ss.copy_slot))), span: inst.span))
+                            insts.push(MirInst(kind: MirInstKind.Bitcast(LocalId(id: lw_id), mir_operand_copy(LocalId(id: ld_id)), MirType.i64()), span: inst.span))
+                            insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: ne_id), MirBinOp.Ne, mir_operand_copy(LocalId(id: lw_id)), mir_operand_copy(LocalId(id: st_slot_id))), span: inst.span))
+                            extra_c = ne_id
+                        val sp_res = rcs_append_guarded_mask_struct_free(st_slot_id, ss.field_mask, cur_bid, cur_label, insts, next_id, next_bid, locals, blocks, inst.span, extra_c)
+                        cur_bid = sp_res.cur_bid
+                        cur_label = sp_res.cur_label
+                        insts = sp_res.insts
+                        next_id = sp_res.next_id
+                        next_bid = sp_res.next_bid
                     # Release each counted slot, then free the block.
                     for k in tdrops.slots[t]:
                         locals.push(MirLocal(id: LocalId(id: next_id), name: Some("rc_slot_{t}_{k}"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
@@ -2670,10 +3599,53 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                     val no_dest: LocalId? = None
                     insts.push(MirInst(kind: MirInstKind.Call(no_dest, free_fn, [mir_operand_copy(LocalId(id: next_id))]), span: inst.span))
                     next_id = next_id + 1
+            if val cz_list = tdrops.copy_slot_zeros.get("after:{bi}:{ii}"):
+                for cz in cz_list:
+                    val cz_id = next_id
+                    next_id = next_id + 1
+                    locals.push(MirLocal(id: LocalId(id: cz_id), name: None, type_: cz.val_type, kind: LocalKind.Temp, is_ghost: false))
+                    insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: cz_id), MirConstValue.Zero, cz.val_type), span: inst.span))
+                    insts.push(MirInst(kind: MirInstKind.Store(mir_operand_copy(LocalId(id: cz.slot)), mir_operand_copy(LocalId(id: cz_id))), span: inst.span))
+            if val cd_list = tdrops.copy_slot_drops.get("after:{bi}:{ii}"):
+                val ac_res = rcs_append_copy_slot_drops(cd_list, cur_bid, cur_label, insts, next_id, next_bid, locals, blocks, inst.span)
+                cur_bid = ac_res.cur_bid
+                cur_label = ac_res.cur_label
+                insts = ac_res.insts
+                next_id = ac_res.next_id
+                next_bid = ac_res.next_bid
             ii = ii + 1
         match block.terminator:
             case Ret(value):
                 val end_span = if block.instructions.len() > 0: block.instructions[block.instructions.len() - 1].span else: first_span
+                if param_tup_copy_id >= 0 and param_tup_in_id >= 0 and reach_blocks.contains(bi):
+                    if val rv_op = value:
+                        val rv_id = rcr_operand_local(rv_op)
+                        if rv_id >= 0:
+                            val rslot_id = next_id
+                            val cw_id = next_id + 1
+                            val iw_id = next_id + 2
+                            val ne_in_id = next_id + 3
+                            val ne_rt_id = next_id + 4
+                            val both_ne_id = next_id + 5
+                            next_id = next_id + 6
+                            locals.push(MirLocal(id: LocalId(id: rslot_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: LocalId(id: cw_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: LocalId(id: iw_id), name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: LocalId(id: ne_in_id), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: LocalId(id: ne_rt_id), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: LocalId(id: both_ne_id), name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+                            insts.push(MirInst(kind: MirInstKind.GetField(LocalId(id: rslot_id), mir_operand_copy(LocalId(id: rv_id)), param_tup_ret.tup_slot), span: end_span))
+                            insts.push(MirInst(kind: MirInstKind.Bitcast(LocalId(id: cw_id), mir_operand_copy(LocalId(id: param_tup_copy_id)), MirType.i64()), span: end_span))
+                            insts.push(MirInst(kind: MirInstKind.Bitcast(LocalId(id: iw_id), mir_operand_copy(LocalId(id: param_tup_in_id)), MirType.i64()), span: end_span))
+                            insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: ne_in_id), MirBinOp.Ne, mir_operand_copy(LocalId(id: cw_id)), mir_operand_copy(LocalId(id: iw_id))), span: end_span))
+                            insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: ne_rt_id), MirBinOp.Ne, mir_operand_copy(LocalId(id: cw_id)), mir_operand_copy(LocalId(id: rslot_id))), span: end_span))
+                            insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: both_ne_id), MirBinOp.BitAnd, mir_operand_copy(LocalId(id: ne_in_id)), mir_operand_copy(LocalId(id: ne_rt_id))), span: end_span))
+                            val pt_res = rcs_append_guarded_mask_struct_free(param_tup_copy_id, param_tup_ret.field_mask, cur_bid, cur_label, insts, next_id, next_bid, locals, blocks, end_span, both_ne_id)
+                            cur_bid = pt_res.cur_bid
+                            cur_label = pt_res.cur_label
+                            insts = pt_res.insts
+                            next_id = pt_res.next_id
+                            next_bid = pt_res.next_bid
                 val live_ret = flow.ret_live[bi]
                 var transfer_local = -1
                 if val v = value:
@@ -2695,7 +3667,7 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                     if a != transfer_local:
                         insts.push(rcs_call_inst(RCS_RELEASE_FN, a, end_span))
             case _: ()
-        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+        blocks.push(MirBlock(id: cur_bid, label: cur_label, instructions: insts, terminator: block.terminator))
         bi = bi + 1
     MirFunction(..func, locals: locals, blocks: blocks)
 

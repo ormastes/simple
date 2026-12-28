@@ -1,0 +1,966 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Same-Situation Live `cs_main.spl` Dashboard Loop Native AOT LLVM RSS Reproducer
+
+Bug: `caret_cs_jit_lane_never_frees_rss_growth_2026-11-14`.
+
+Compiles a multi-module (`app.cs_tui_lib`, `app.cs_dash_lib`, `app.cs_live_main`)
+same-situation live Caret `cs` dashboard loop through the pure-Simple frontend,
+HIR, MIR, and LLVM backend (`parse_full_frontend` -> `HirLowering` ->
+`MirLowering` -> `MirToLlvm` + `clang` + `compile_runtime_objects`) under both
+`SIMPLE_NATIVE_TEXT_RC=3` and `SIMPLE_NATIVE_TEXT_RC=0`.
+
+Exercises every hot per-frame allocation pattern from `cs_main.spl` and
+`cs_dashboard.spl` across 2,000 warmup frames + 20,000 measured live frames:
+1. Cross-module `CsDashboard` / `CsAgent` struct creation & update (`_with_input`,
+   `_logged_outcome`, `cs_show_focus`, `cs_poll_screens_sim`).
+2. Cross-module tuple-returning step `val (next_dash, outcome, quit) = _cs_step(d, line)`
+   and `val (cols, rows) = cs_effective_size(80, 24)`.
+3. Full split-pane dashboard frame row building (`cs_frame_rows` returning 24
+   `[text]` rows, `_same_rows` row diff, and `cs_live_paint` ANSI escape string
+   accumulation `var body = ""`, `body = body + "\x1b[" + ...`).
+4. `_clock(day)` text concatenation + `make_style`/`styled` `Style`/`RgbColor`
+   struct temporaries + `text_codepoints` `byte_at` UTF-8 loop (`·`, `│`, SGR).
+"""
+
+use std.spec.*
+use std.io_runtime.{file_write, file_exists, dir_create_all, process_run_timeout, getpid, time_now_unix_micros, host_arch}
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_lowering_types.{MirLowering, MirReleasePasses}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.entry_point.{generate_entry_point_ir}
+use compiler.backend.runtime_compiler.{compile_runtime_objects}
+
+fn host_codegen_target() -> CodegenTarget:
+    val arch = host_arch()
+    if arch == "aarch64" or arch == "arm64":
+        CodegenTarget.AArch64
+    else:
+        CodegenTarget.X86_64
+
+val CS_TUI_LIB_SRC = """
+extern fn rt_bytes_to_text(bytes: [u8]) -> text?
+
+pub val COLOR_NONE: i64 = -1
+pub val COLOR_BLACK: i64 = 0
+pub val COLOR_BLUE: i64 = 4
+pub val COLOR_CYAN: i64 = 6
+pub val COLOR_WHITE: i64 = 7
+pub val COLOR_RGB: i64 = -2
+
+pub struct RgbColor:
+    r: i64
+    g: i64
+    b: i64
+
+pub struct Style:
+    fg: i64
+    bg: i64
+    bold: bool
+    italic: bool
+    underline: bool
+    dim: bool
+    fg_rgb: RgbColor
+    bg_rgb: RgbColor
+
+pub fn make_style(fg: i64, bg: i64, bold: bool, italic: bool, underline: bool, dim: bool) -> Style:
+    Style(
+        fg: fg,
+        bg: bg,
+        bold: bold,
+        italic: italic,
+        underline: underline,
+        dim: dim,
+        fg_rgb: RgbColor(r: 0, g: 0, b: 0),
+        bg_rgb: RgbColor(r: 0, g: 0, b: 0)
+    )
+
+fn fg_ansi_code(color: i64) -> text:
+    if color == COLOR_NONE:
+        return ""
+    val code = 30 + color
+    "\x1b[" + code.to_text() + "m"
+
+fn bg_ansi_code(color: i64) -> text:
+    if color == COLOR_NONE:
+        return ""
+    val code = 40 + color
+    "\x1b[" + code.to_text() + "m"
+
+fn fg_rgb_ansi_code(rgb: RgbColor) -> text:
+    "\x1b[38;2;" + rgb.r.to_text() + ";" + rgb.g.to_text() + ";" + rgb.b.to_text() + "m"
+
+fn bg_rgb_ansi_code(rgb: RgbColor) -> text:
+    "\x1b[48;2;" + rgb.r.to_text() + ";" + rgb.g.to_text() + ";" + rgb.b.to_text() + "m"
+
+pub fn style_to_ansi(s: Style) -> text:
+    var result = ""
+    if s.bold:
+        result = result + "\x1b[1m"
+    if s.dim:
+        result = result + "\x1b[2m"
+    if s.italic:
+        result = result + "\x1b[3m"
+    if s.underline:
+        result = result + "\x1b[4m"
+    if s.fg == COLOR_RGB:
+        result = result + fg_rgb_ansi_code(s.fg_rgb)
+    elif s.fg != COLOR_NONE:
+        result = result + fg_ansi_code(s.fg)
+    if s.bg == COLOR_RGB:
+        result = result + bg_rgb_ansi_code(s.bg_rgb)
+    elif s.bg != COLOR_NONE:
+        result = result + bg_ansi_code(s.bg)
+    result
+
+pub fn styled(content: text, s: Style) -> text:
+    val prefix = style_to_ansi(s)
+    if prefix == "":
+        return content
+    prefix + content + "\x1b[0m"
+
+pub fn char_from_codepoint(cp: i64) -> text:
+    var byte_arr: [u8] = []
+    if cp >= 0 and cp < 128:
+        byte_arr.push(cp as u8)
+        return rt_bytes_to_text(byte_arr) ?? ""
+    if cp < 0 or cp > 1114111 or (cp >= 55296 and cp <= 57343):
+        byte_arr = [239 as u8, 191 as u8, 189 as u8]
+    elif cp < 2048:
+        val b0 = (192 + (cp / 64)) as u8
+        val b1 = (128 + (cp % 64)) as u8
+        byte_arr = [b0, b1]
+    elif cp < 65536:
+        val b0 = (224 + (cp / 4096)) as u8
+        val b1 = (128 + ((cp / 64) % 64)) as u8
+        val b2 = (128 + (cp % 64)) as u8
+        byte_arr = [b0, b1, b2]
+    else:
+        val b0 = (240 + (cp / 262144)) as u8
+        val b1 = (128 + ((cp / 4096) % 64)) as u8
+        val b2 = (128 + ((cp / 64) % 64)) as u8
+        val b3 = (128 + (cp % 64)) as u8
+        byte_arr = [b0, b1, b2, b3]
+    rt_bytes_to_text(byte_arr) ?? ""
+
+pub fn text_codepoints(s: text) -> [i64]:
+    val n = s.byte_len()
+    if n == 0:
+        return []
+    var result: [i64] = []
+    var i: i64 = 0
+    while i < n:
+        val b0 = s.byte_at(i) as i64
+        if b0 >= 0 and b0 < 0x80:
+            result.push(b0)
+            i = i + 1
+        elif b0 >= 0xC0 and b0 < 0xE0 and i + 2 <= n:
+            val b1 = s.byte_at(i + 1) as i64
+            result.push(((b0 & 0x1F) << 6) | (b1 & 0x3F))
+            i = i + 2
+        elif b0 >= 0xE0 and b0 < 0xF0 and i + 3 <= n:
+            val b1 = s.byte_at(i + 1) as i64
+            val b2 = s.byte_at(i + 2) as i64
+            result.push(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F))
+            i = i + 3
+        elif b0 >= 0xF0 and b0 < 0xF8 and i + 4 <= n:
+            val b1 = s.byte_at(i + 1) as i64
+            val b2 = s.byte_at(i + 2) as i64
+            val b3 = s.byte_at(i + 3) as i64
+            result.push(((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F))
+            i = i + 4
+        else:
+            result.push(0xFFFD)
+            i = i + 1
+    result
+
+pub fn codepoint_cells(cp: i64) -> i64:
+    if cp >= 32 and cp < 127:
+        return 1
+    if cp < 32 or cp == 127 or (cp >= 0x80 and cp <= 0x9F):
+        return 0
+    if cp >= 0x4E00 and cp <= 0x9FFF:
+        return 2
+    1
+
+pub fn text_cell_width(s: text) -> i64:
+    val cps = text_codepoints(s)
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < cps.len():
+        total = total + codepoint_cells(cps[i])
+        i = i + 1
+    total
+"""
+
+val CS_DASH_LIB_SRC = """
+use app.cs_tui_lib.{Style, make_style, styled, COLOR_NONE, COLOR_BLACK, COLOR_BLUE, COLOR_CYAN, COLOR_WHITE, text_codepoints, char_from_codepoint, codepoint_cells, text_cell_width}
+
+pub struct CsAgent:
+    agent_id: text
+    spec: text
+    status: text
+    pid: i64
+    pane_id: text
+    cpu_pct: f64
+    rss_mb: i64
+    detail: text
+    subscription_id: text
+
+pub struct CsDashboard:
+    session: text
+    manager_status: text
+    agents: [CsAgent]
+    selected: i64
+    input: text
+    log: [text]
+    screen: [text]
+    pins: [text]
+    mru: [text]
+    pane_mode: text
+
+pub struct CsHeaderButton:
+    id: text
+    label: text
+    x: i64
+    w: i64
+
+pub fn cs_dashboard_new(session: text) -> CsDashboard:
+    val a1 = CsAgent(
+        agent_id: "a1",
+        spec: "claude",
+        status: "running",
+        pid: 4101,
+        pane_id: "%1",
+        cpu_pct: 2.5,
+        rss_mb: 128,
+        detail: "pane %1 title a1",
+        subscription_id: "sub_main"
+    )
+    val a2 = CsAgent(
+        agent_id: "a2",
+        spec: "codex",
+        status: "running",
+        pid: 4102,
+        pane_id: "%2",
+        cpu_pct: 1.0,
+        rss_mb: 96,
+        detail: "pane %2 title a2",
+        subscription_id: ""
+    )
+    CsDashboard(
+        session: session,
+        manager_status: "connected: smux",
+        agents: [a1, a2],
+        selected: 0,
+        input: "",
+        log: ["launch claude as a1", "launch codex as a2"],
+        screen: ["\x1b[36mready>\x1b[0m awaiting prompt", "tick 0 ok"],
+        pins: [],
+        mru: ["a1", "a2"],
+        pane_mode: "split"
+    )
+
+pub fn cs_effective_size(cols: i64, rows: i64) -> (i64, i64):
+    val c = if cols < 40: 40 else: cols
+    val r = if rows < 10: 10 else: rows
+    (c, r)
+
+fn _is_pinned(d: CsDashboard, id: text) -> bool:
+    for p in d.pins:
+        if p == id:
+            return true
+    false
+
+pub fn cs_roster_indices(d: CsDashboard) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < d.agents.len():
+        if _is_pinned(d, d.agents[i].agent_id):
+            out.push(i)
+        i = i + 1
+    i = 0
+    while i < d.agents.len():
+        if not _is_pinned(d, d.agents[i].agent_id):
+            out.push(i)
+        i = i + 1
+    out
+
+pub fn cs_selected_position(d: CsDashboard) -> i64:
+    var pos = 0
+    for idx in cs_roster_indices(d):
+        if idx == d.selected:
+            return pos
+        pos = pos + 1
+    -1
+
+fn _header(d: CsDashboard, clock: text) -> text:
+    var running = 0
+    for a in d.agents:
+        if a.status == "running":
+            running = running + 1
+    var h = " cs " + d.session + " · " + d.manager_status + " · " +
+        d.agents.len().to_text() + " agents · " + running.to_text() + " running"
+    if d.pane_mode == "maximized":
+        h = h + " · [MAXIMIZED]"
+    elif d.pane_mode == "minimized":
+        h = h + " · [MINIMIZED]"
+    if clock != "":
+        h = h + " · " + clock
+    h
+
+pub fn cs_header_status_w(d: CsDashboard) -> i64:
+    text_cell_width(_header(d, ""))
+
+pub fn cs_header_buttons(cols: i64, pane_mode: text, status_w: i64) -> [CsHeaderButton]:
+    if pane_mode == "maximized":
+        return []
+    if cols >= 60 and status_w <= cols - 15:
+        return [
+            CsHeaderButton(id: "topbar:new_session", label: "[+new]", x: cols - 14, w: 6),
+            CsHeaderButton(id: "topbar:host_picker", label: "[hosts]", x: cols - 7, w: 7)
+        ]
+    if cols >= 30 and status_w <= cols - 7:
+        return [CsHeaderButton(id: "topbar:new_session", label: "[+new]", x: cols - 6, w: 6)]
+    []
+
+fn _cs_fit_impl(content: text, width: i64, keep_sgr: bool) -> text:
+    if width <= 0:
+        return ""
+    val cps = text_codepoints(content)
+    var out = ""
+    var seq = ""
+    var n = 0
+    var mode = 0
+    var i = 0
+    while i < cps.len():
+        val cp = cps[i]
+        val ch = char_from_codepoint(cp)
+        if mode == 1:
+            if cp == 27:
+                mode = 1
+            elif cp == 91:
+                mode = 2
+                seq = "\x1b["
+            elif cp == 93:
+                mode = 3
+            else:
+                mode = 0
+        elif mode == 2:
+            if keep_sgr:
+                seq = seq + ch
+            if cp >= 64 and cp <= 126:
+                mode = 0
+                if keep_sgr and cp == 109:
+                    out = out + seq
+        elif mode == 3:
+            if cp == 7:
+                mode = 0
+            elif cp == 27:
+                mode = 4
+        elif mode == 4:
+            if cp == 92:
+                mode = 0
+            elif cp != 27:
+                mode = 3
+        elif cp == 27:
+            mode = 1
+        elif cp == 9:
+            if n + 1 > width:
+                break
+            out = out + " "
+            n = n + 1
+        elif cp >= 32 and cp != 127 and not (cp >= 0x80 and cp <= 0x9F):
+            val w = codepoint_cells(cp)
+            if w == 0:
+                if n > 0:
+                    out = out + ch
+            else:
+                if n + w > width:
+                    break
+                out = out + ch
+                n = n + w
+        i = i + 1
+    if keep_sgr:
+        out = out + "\x1b[0m"
+    if n < width:
+        return out + " ".repeat(width - n)
+    out
+
+pub fn cs_fit(content: text, width: i64) -> text:
+    _cs_fit_impl(content, width, false)
+
+pub fn cs_fit_sgr(content: text, width: i64) -> text:
+    _cs_fit_impl(content, width, true)
+
+fn _header_row(d: CsDashboard, clock: text, cols: i64) -> text:
+    val btns = cs_header_buttons(cols, d.pane_mode, cs_header_status_w(d))
+    if btns.len() == 0:
+        return _header(d, clock)
+    var row = cs_fit(_header(d, clock), btns[0].x - 1)
+    for btn in btns:
+        row = row + " " + btn.label
+    row
+
+fn _paint(content: text, width: i64, style: Style, styled_out: bool) -> text:
+    val fitted = cs_fit(content, width)
+    if styled_out:
+        return styled(fitted, style)
+    fitted
+
+fn _agent_list_text(d: CsDashboard) -> text:
+    var out = ""
+    for i in cs_roster_indices(d):
+        val a = d.agents[i]
+        val marker = if i == d.selected: ">" else: " "
+        val pin = if _is_pinned(d, a.agent_id): "*" else: " "
+        out = out + marker + pin + (i + 1).to_text() + " " + a.agent_id + "  " +
+            a.spec + "  " + a.status + "\n"
+    out
+
+fn _detail_lines(d: CsDashboard) -> [text]:
+    if d.selected < 0 or d.selected >= d.agents.len():
+        return ["DETAIL  (no agent selected)"]
+    val a = d.agents[d.selected]
+    var out: [text] = [
+        "DETAIL  " + a.agent_id,
+        "  spec " + a.spec + "   pane " + a.pane_id + "   pid " + a.pid.to_text(),
+        "  status " + a.status,
+        "  rss " + a.rss_mb.to_text() + "MB  " + a.detail
+    ]
+    if a.subscription_id != "":
+        out.push("  subscription " + a.subscription_id)
+    out
+
+fn _cs_log_entry_rows(entry: text, width: i64, max_rows: i64) -> [text]:
+    if max_rows <= 0:
+        return []
+    if width <= 8:
+        return ["  " + entry]
+    var rows: [text] = []
+    var cur = ""
+    var n = 0
+    for cp in text_codepoints(entry):
+        val w = if cp < 32: 0 else: codepoint_cells(cp)
+        val limit = if rows.len() == 0: width - 2 else: width - 4
+        if w > 0 and n > 0 and n + w > limit:
+            rows.push((if rows.len() == 0: "  " else: "    ") + cur)
+            if rows.len() >= max_rows:
+                return rows
+            cur = ""
+            n = 0
+        cur = cur + char_from_codepoint(cp)
+        n = n + w
+    rows.push((if rows.len() == 0: "  " else: "    ") + cur)
+    rows
+
+fn _dashboard_lines(d: CsDashboard, log_w: i64, max_rows: i64) -> [text]:
+    var body: [text] = []
+    body.push(_header(d, ""))
+    body.push("AGENTS (" + d.agents.len().to_text() + ")")
+    for line in _agent_list_text(d).split("\n"):
+        if line != "":
+            body.push("  " + line)
+    body.push("")
+    for line in _detail_lines(d):
+        body.push(line)
+    if d.log.len() > 0:
+        body.push("")
+        body.push("LOG")
+        var start = d.log.len() - 6
+        if start < 0:
+            start = 0
+        var room = max_rows - body.len()
+        var k = start
+        while k < d.log.len() and room > 0:
+            val rows = _cs_log_entry_rows(d.log[k], log_w, room)
+            for r in rows:
+                body.push(r)
+            room = room - rows.len()
+            k = k + 1
+    body
+
+fn _screen_lines(d: CsDashboard, height: i64) -> [text]:
+    if d.selected < 0 or d.selected >= d.agents.len():
+        return ["AGENT  (no agent selected)"]
+    val a = d.agents[d.selected]
+    var out: [text] = []
+    out.push("AGENT  " + a.agent_id + "  " + a.spec)
+    var i = 0
+    while i < d.screen.len() and out.len() < height:
+        out.push(d.screen[i])
+        i = i + 1
+    out
+
+fn _is_section(line: text) -> bool:
+    line.starts_with("AGENTS") or line.starts_with("DETAIL") or line == "LOG" or line.starts_with("AGENT ")
+
+pub fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text, styled_out: bool) -> [text]:
+    val header_style = make_style(COLOR_WHITE, COLOR_BLUE, true, false, false, false)
+    val plain = make_style(COLOR_NONE, COLOR_NONE, false, false, false, false)
+    val title = make_style(COLOR_CYAN, COLOR_NONE, true, false, false, false)
+    val chosen = make_style(COLOR_BLACK, COLOR_CYAN, true, false, false, false)
+    val muted = make_style(COLOR_NONE, COLOR_NONE, false, false, false, true)
+    var left_w = cols * 2 / 5
+    if left_w < 32:
+        left_w = 32
+    val right_w = cols - left_w - 1
+    val mid = rows - 3
+    val body = _dashboard_lines(d, left_w, rows - 2)
+    val screen = _screen_lines(d, mid)
+    val pos = cs_selected_position(d)
+    val selected_row = if pos >= 0: 2 + pos else: -1
+    val divider = if styled_out: styled("│", muted) else: "│"
+    val help_bar = "/launch <spec>  /switch <n>  /key <name>  /kill <n>  /quit  ·  Enter send"
+    var out: [text] = []
+    out.push(_paint(_header_row(d, clock, cols), cols, header_style, styled_out))
+    var i = 0
+    while i < mid:
+        val left = if i + 1 < body.len(): body[i + 1] else: ""
+        val right = if i < screen.len(): screen[i] else: ""
+        var left_style = plain
+        var left_styled = false
+        if i + 1 == selected_row:
+            left_style = chosen
+            left_styled = styled_out
+        elif _is_section(left):
+            left_style = title
+            left_styled = styled_out
+        val right_cell = if styled_out and i > 0: cs_fit_sgr(right, right_w)
+            else: _paint(right, right_w, title, styled_out and i == 0)
+        out.push(_paint(left, left_w, left_style, left_styled) + divider + right_cell)
+        i = i + 1
+    out.push(_paint(help_bar, cols, muted, styled_out))
+    out.push(_paint("> " + d.input, cols, plain, false))
+    out
+
+pub fn cs_poll_screens_sim(d: CsDashboard, tick: i64) -> CsDashboard:
+    val next_scr: [text] = [
+        "\x1b[36mready>\x1b[0m frame " + (tick / 4).to_text(),
+        "agent=" + d.agents[d.selected].agent_id + " status=ok"
+    ]
+    CsDashboard(
+        session: d.session,
+        manager_status: d.manager_status,
+        agents: d.agents,
+        selected: d.selected,
+        input: d.input,
+        log: d.log,
+        screen: next_scr,
+        pins: d.pins,
+        mru: d.mru,
+        pane_mode: d.pane_mode
+    )
+
+pub fn cs_refresh_sim(d: CsDashboard, tick: i64) -> CsDashboard:
+    var next_agents: [CsAgent] = []
+    var idx = 0
+    while idx < d.agents.len():
+        val a = d.agents[idx]
+        next_agents.push(CsAgent(
+            agent_id: a.agent_id,
+            spec: a.spec,
+            status: a.status,
+            pid: a.pid,
+            pane_id: a.pane_id,
+            cpu_pct: a.cpu_pct,
+            rss_mb: 120 + (tick % 16),
+            detail: "pane " + a.pane_id + " poll " + (tick % 8).to_text(),
+            subscription_id: a.subscription_id
+        ))
+        idx = idx + 1
+    CsDashboard(
+        session: d.session,
+        manager_status: d.manager_status,
+        agents: next_agents,
+        selected: d.selected,
+        input: d.input,
+        log: d.log,
+        screen: d.screen,
+        pins: d.pins,
+        mru: d.mru,
+        pane_mode: d.pane_mode
+    )
+
+fn _cap_dash_log(log: [text]) -> [text]:
+    if log.len() <= 8:
+        return log
+    var kept: [text] = []
+    var i = log.len() - 8
+    while i < log.len():
+        kept.push(log[i])
+        i = i + 1
+    kept
+
+pub fn _cs_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
+    val trimmed = line.trim()
+    if trimmed == "/quit":
+        return (d, "", true)
+    if trimmed == "/switch a2" or trimmed == "/switch a1":
+        val target_idx = if trimmed == "/switch a2": 1 else: 0
+        val aid = d.agents[target_idx].agent_id
+        val next_d = CsDashboard(
+            session: d.session,
+            manager_status: d.manager_status,
+            agents: d.agents,
+            selected: target_idx,
+            input: d.input,
+            log: _cap_dash_log(d.log + ["switch to " + aid]),
+            screen: d.screen,
+            pins: d.pins,
+            mru: [aid],
+            pane_mode: d.pane_mode
+        )
+        return (next_d, "pane:select " + d.agents[target_idx].pane_id, false)
+    if trimmed == "/agents":
+        return (d, _agent_list_text(d), false)
+    val sel = d.agents[d.selected]
+    val chat_d = CsDashboard(
+        session: d.session,
+        manager_status: d.manager_status,
+        agents: d.agents,
+        selected: d.selected,
+        input: d.input,
+        log: _cap_dash_log(d.log + ["-> " + sel.agent_id + ": " + trimmed]),
+        screen: d.screen,
+        pins: d.pins,
+        mru: d.mru,
+        pane_mode: d.pane_mode
+    )
+    (chat_d, "chat:" + sel.agent_id + " " + trimmed, false)
+"""
+
+val CS_LIVE_MAIN_SRC = """
+use app.cs_tui_lib.{text_cell_width}
+use app.cs_dash_lib.{CsDashboard, cs_dashboard_new, cs_effective_size, cs_frame_rows, cs_poll_screens_sim, cs_refresh_sim, _cs_step}
+
+extern fn rt_process_rss_kib() -> i64
+
+fn _cap_log(log: [text]) -> [text]:
+    if log.len() <= 8:
+        return log
+    var kept: [text] = []
+    var i = log.len() - 8
+    while i < log.len():
+        kept.push(log[i])
+        i = i + 1
+    kept
+
+fn _with_input(d: CsDashboard, input: text, log: [text]) -> CsDashboard:
+    CsDashboard(
+        session: d.session,
+        manager_status: d.manager_status,
+        agents: d.agents,
+        selected: d.selected,
+        input: input,
+        log: _cap_log(log),
+        screen: d.screen,
+        pins: d.pins,
+        mru: d.mru,
+        pane_mode: d.pane_mode
+    )
+
+fn _logged_outcome(d: CsDashboard, outcome: text) -> CsDashboard:
+    var log = d.log
+    for line in outcome.split("\n"):
+        if line.trim() != "":
+            log = log + [line]
+    _with_input(d, d.input, log)
+
+fn _two(n: i64) -> text:
+    if n < 10:
+        return "0" + n.to_text()
+    n.to_text()
+
+fn _clock(day: i64) -> text:
+    _two(day / 3600) + ":" + _two((day / 60) % 60) + ":" + _two(day % 60) + " UTC"
+
+fn _same_rows(a: [text], b: [text]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+fn cs_live_paint(prev: [text], next: [text], full: bool, cursor_col: i64) -> text:
+    var body = ""
+    var i = 0
+    while i < next.len():
+        if full or i >= prev.len() or prev[i] != next[i]:
+            body = body + "\x1b[" + (i + 1).to_text() + ";1H" + next[i] + "\x1b[0m"
+        i = i + 1
+    if body == "":
+        return ""
+    val clear = if full: "\x1b[2J" else: ""
+    "\x1b[?2026h\x1b[?25l" + clear + body + "\x1b[" + next.len().to_text() + ";" +
+        cursor_col.to_text() + "H\x1b[?25h\x1b[?2026l"
+
+fn cs_show_focus(d: CsDashboard, focus_txt: text) -> CsDashboard:
+    CsDashboard(
+        session: d.session,
+        manager_status: d.manager_status + " · " + focus_txt,
+        agents: d.agents,
+        selected: d.selected,
+        input: d.input,
+        log: d.log,
+        screen: d.screen,
+        pins: d.pins,
+        mru: d.mru,
+        pane_mode: d.pane_mode
+    )
+
+fn paint_checksum(s: text) -> i64:
+    val n = s.byte_len()
+    if n == 0:
+        return 17
+    val b0 = s.byte_at(0) as i64
+    val bm = s.byte_at(n / 2) as i64
+    val bl = s.byte_at(n - 1) as i64
+    n * 131 + b0 * 7 + bm * 13 + bl * 19
+
+fn main() -> i64:
+    var d = cs_dashboard_new("caret")
+    var prev: [text] = []
+    var csum_warm: i64 = 0
+    var csum_meas: i64 = 0
+    var rss_warm: i64 = 0
+    val total = 22000
+    var tick = 0
+    while tick < total:
+        val (cols, rows) = cs_effective_size(80, 24)
+        val cmd = if (tick & 3) == 0:
+            "/switch a2"
+        elif (tick & 3) == 1:
+            "ping " + (tick % 32).to_text()
+        elif (tick & 3) == 2:
+            "/switch a1"
+        else:
+            "/agents"
+        d = _with_input(d, cmd, d.log)
+        val (next_dash, outcome, quit) = _cs_step(_with_input(d, "", d.log), cmd)
+        d = _logged_outcome(next_dash, outcome)
+        if quit:
+            return 1
+        val polled = cs_poll_screens_sim(d, tick)
+        val screen_changed = not _same_rows(polled.screen, d.screen)
+        d = polled
+        if (tick % 40) == 0:
+            d = cs_refresh_sim(d, tick)
+        val clock = _clock((43200 + tick) % 86400)
+        val shown = cs_show_focus(d, "focus: dashboard")
+        val frame = cs_frame_rows(shown, cols, rows, clock, true)
+        var cursor = 3 + text_cell_width(d.input)
+        if cursor > cols:
+            cursor = cols
+        val full = tick == 0 or (tick % 64) == 0
+        val paint = cs_live_paint(prev, frame, full or screen_changed, cursor)
+        prev = frame
+        val h = paint_checksum(paint)
+        if tick < 2000:
+            csum_warm = (csum_warm * 31 + h) & 0x7FFFFFFF
+            if tick == 1999:
+                rss_warm = rt_process_rss_kib()
+        else:
+            csum_meas = (csum_meas * 31 + h) & 0x7FFFFFFF
+        tick = tick + 1
+    val rss_end = rt_process_rss_kib()
+    val delta = rss_end - rss_warm
+    print "warm={csum_warm} meas={csum_meas} rss_warm={rss_warm} rss_end={rss_end} delta={delta}"
+    0
+"""
+
+struct LoweredLiveSuite:
+    tui_mir: MirModule
+    dash_mir: MirModule
+    main_mir: MirModule
+
+fn lower_live_suite_with_rc(rc_level: text) -> LoweredLiveSuite:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    val _set_ok = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+
+    val tui_ast = parse_full_frontend(CS_TUI_LIB_SRC, "app/cs_tui_lib.spl", "app.cs_tui_lib", Logger(level: 0))
+    val dash_ast = parse_full_frontend(CS_DASH_LIB_SRC, "app/cs_dash_lib.spl", "app.cs_dash_lib", Logger(level: 0))
+    val main_ast = parse_full_frontend(CS_LIVE_MAIN_SRC, "app/cs_live_main.spl", "app.cs_live_main", Logger(level: 0))
+    var parsed_mods: Dict<text, ParserModule> = {}
+    parsed_mods["app.cs_tui_lib"] = tui_ast
+    parsed_mods["app.cs_dash_lib"] = dash_ast
+    parsed_mods["app.cs_live_main"] = main_ast
+    val sources = [
+        SourceFile(path: "app/cs_tui_lib.spl", content: CS_TUI_LIB_SRC, module_name: "app.cs_tui_lib"),
+        SourceFile(path: "app/cs_dash_lib.spl", content: CS_DASH_LIB_SRC, module_name: "app.cs_dash_lib"),
+        SourceFile(path: "app/cs_live_main.spl", content: CS_LIVE_MAIN_SRC, module_name: "app.cs_live_main")
+    ]
+    val surfaces = module_surfaces_from_modules(parsed_mods, sources).unwrap()
+
+    var hl_tui = hirlowering_for_module("app.cs_tui_lib", surfaces)
+    val tui_hir = hl_tui.lower_module(tui_ast)
+    var hl_dash = hirlowering_for_module("app.cs_dash_lib", surfaces)
+    val dash_hir = hl_dash.lower_module(dash_ast)
+    var hl_main = hirlowering_for_module("app.cs_live_main", surfaces)
+    val main_hir = hl_main.lower_module(main_ast)
+
+    var hir_mods: Dict<text, HirModule> = {}
+    hir_mods["app.cs_tui_lib"] = tui_hir
+    hir_mods["app.cs_dash_lib"] = dash_hir
+    hir_mods["app.cs_live_main"] = main_hir
+
+    var ml = MirLowering.new(main_hir.symbols)
+    ml.free_returned_structs = true
+    ml.free_param_struct_copies = true
+    ml.prescan_module_struct_names(hir_mods, "app.cs_tui_lib")
+    ml.prescan_module_struct_names(hir_mods, "app.cs_dash_lib")
+    ml.prescan_module_struct_names(hir_mods, "app.cs_live_main")
+    ml.prescan_literal_lend_closure_v1(hir_mods)
+
+    # Entry-first lowering order matching `native-build --entry-closure`.
+    ml.symbols = main_hir.symbols
+    val main_mir = ml.lower_module(main_hir)
+    ml.symbols = dash_hir.symbols
+    val dash_mir = ml.lower_module(dash_hir)
+    ml.symbols = tui_hir.symbols
+    val tui_mir = ml.lower_module(tui_hir)
+
+    if had:
+        val _r = env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    else:
+        val _r = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    LoweredLiveSuite(tui_mir: tui_mir, dash_mir: dash_mir, main_mir: main_mir)
+
+fn parse_kv_int(line: text, key: text) -> i64:
+    val prefix = key + "="
+    for tok in line.trim().split(" "):
+        if tok.starts_with(prefix):
+            val digits = tok.substring(prefix.len(), tok.len())
+            var sign = 1
+            var idx = 0
+            if digits.len() > 0 and digits.byte_at(0) == 45:
+                sign = -1
+                idx = 1
+            var v = 0
+            while idx < digits.len():
+                val b = digits.byte_at(idx)
+                if b >= 48 and b <= 57:
+                    v = v * 10 + (b - 48)
+                idx = idx + 1
+            return sign * v
+    -999999
+
+describe "caret cs_main.spl live dashboard loop native AOT LLVM RSS reproducer":
+    it "runs 2,000 warmup + 20,000 measured live frames with identical output and flat RSS <= 512 KiB at RC=3 vs multi-MiB growth at RC=0":
+        val suite3 = lower_live_suite_with_rc("3")
+        val suite0 = lower_live_suite_with_rc("0")
+
+        val clang_bin = if file_exists("/usr/lib/llvm-18/bin/clang"): "/usr/lib/llvm-18/bin/clang" else: "clang"
+        val rt_objs_res = compile_runtime_objects(false, 2, false, clang_bin)
+        expect(rt_objs_res.is_ok()).to_equal(true)
+        val rt_objs = rt_objs_res.unwrap()
+
+        val work_dir = "build/test/cs_live_loop_rss_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(work_dir)).to_equal(true)
+        val target = host_codegen_target()
+        val entry_ll = work_dir + "/entry.ll"
+        expect(file_write(entry_ll, generate_entry_point_ir("app.cs_live_main"))).to_equal(true)
+
+        var tr_tui3 = MirToLlvm.create("app.cs_tui_lib", target, None)
+        val ir_tui3 = tr_tui3.translate_module_with_entry(suite3.tui_mir, false)
+        var tr_dash3 = MirToLlvm.create("app.cs_dash_lib", target, None)
+        val ir_dash3 = tr_dash3.translate_module_with_entry(suite3.dash_mir, false)
+        var tr_main3 = MirToLlvm.create("app.cs_live_main", target, None)
+        val ir_main3 = tr_main3.translate_module_with_entry(suite3.main_mir, true)
+
+        val tui3_ll = work_dir + "/tui_rc3.ll"
+        val dash3_ll = work_dir + "/dash_rc3.ll"
+        val main3_ll = work_dir + "/main_rc3.ll"
+        val bin3 = work_dir + "/cs_live_rc3"
+        expect(file_write(tui3_ll, ir_tui3)).to_equal(true)
+        expect(file_write(dash3_ll, ir_dash3)).to_equal(true)
+        expect(file_write(main3_ll, ir_main3)).to_equal(true)
+
+        var link3: [text] = ["-O1", "-Wno-override-module", tui3_ll, dash3_ll, main3_ll, entry_ll]
+        for obj in rt_objs:
+            link3.push(obj)
+        link3.push("-Wl,--allow-multiple-definition")
+        link3.push("-lm")
+        link3.push("-lpthread")
+        link3.push("-ldl")
+        link3.push("-o")
+        link3.push(bin3)
+        val (_c3o, c3e, c3c) = process_run_timeout(clang_bin, link3, 120000)
+        if c3c != 0:
+            print "clang rc3 link stderr: {c3e}"
+        expect(c3c).to_equal(0)
+
+        var tr_tui0 = MirToLlvm.create("app.cs_tui_lib", target, None)
+        val ir_tui0 = tr_tui0.translate_module_with_entry(suite0.tui_mir, false)
+        var tr_dash0 = MirToLlvm.create("app.cs_dash_lib", target, None)
+        val ir_dash0 = tr_dash0.translate_module_with_entry(suite0.dash_mir, false)
+        var tr_main0 = MirToLlvm.create("app.cs_live_main", target, None)
+        val ir_main0 = tr_main0.translate_module_with_entry(suite0.main_mir, true)
+
+        val tui0_ll = work_dir + "/tui_rc0.ll"
+        val dash0_ll = work_dir + "/dash_rc0.ll"
+        val main0_ll = work_dir + "/main_rc0.ll"
+        val bin0 = work_dir + "/cs_live_rc0"
+        expect(file_write(tui0_ll, ir_tui0)).to_equal(true)
+        expect(file_write(dash0_ll, ir_dash0)).to_equal(true)
+        expect(file_write(main0_ll, ir_main0)).to_equal(true)
+
+        var link0: [text] = ["-O1", "-Wno-override-module", tui0_ll, dash0_ll, main0_ll, entry_ll]
+        for obj in rt_objs:
+            link0.push(obj)
+        link0.push("-Wl,--allow-multiple-definition")
+        link0.push("-lm")
+        link0.push("-lpthread")
+        link0.push("-ldl")
+        link0.push("-o")
+        link0.push(bin0)
+        val (_c0o, c0e, c0c) = process_run_timeout(clang_bin, link0, 120000)
+        if c0c != 0:
+            print "clang rc0 link stderr: {c0e}"
+        expect(c0c).to_equal(0)
+
+        val (out3_run, e3_run, code3_run) = process_run_timeout("./" + bin3, [], 180000)
+        if code3_run != 0:
+            print "rc3 run stderr: {e3_run}"
+        expect(code3_run).to_equal(0)
+
+        val (out0_run, e0_run, code0_run) = process_run_timeout("./" + bin0, [], 180000)
+        if code0_run != 0:
+            print "rc0 run stderr: {e0_run}"
+        expect(code0_run).to_equal(0)
+
+        print "CS_LIVE RC=3: {out3_run.trim()}"
+        print "CS_LIVE RC=0: {out0_run.trim()}"
+
+        val warm3 = parse_kv_int(out3_run, "warm")
+        val warm0 = parse_kv_int(out0_run, "warm")
+        val meas3 = parse_kv_int(out3_run, "meas")
+        val meas0 = parse_kv_int(out0_run, "meas")
+        expect(warm3).to_be_greater_than(0)
+        expect(meas3).to_be_greater_than(0)
+        expect(warm3).to_equal(warm0)
+        expect(meas3).to_equal(meas0)
+
+        val delta3 = parse_kv_int(out3_run, "delta")
+        val delta0 = parse_kv_int(out0_run, "delta")
+        expect(delta0).to_be_greater_than(65536)
+        expect(delta3).to_be_less_than(513)

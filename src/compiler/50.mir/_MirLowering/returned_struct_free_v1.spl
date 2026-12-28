@@ -1642,6 +1642,122 @@ impl MirLowering:
         # One index of the body per function, built on the first whole-body question a candidate Let needs.
         val body_ix = rsf_body_index_new_v1()
         var block_queue: [HirBlock] = [fn_.body]
+        var collect_bi = 0
+        while collect_bi < block_queue.len():
+            val c_blk: HirBlock = block_queue[collect_bi]
+            collect_bi = collect_bi + 1
+            var c_si = 0
+            while c_si < c_blk.stmts.len():
+                val c_stmt: HirStmt = c_blk.stmts[c_si]
+                var c_work: [HirNode] = []
+                match c_stmt.kind:
+                    case HirStmtKind.Block(sub_blk):
+                        block_queue = block_queue.push(sub_blk)
+                    case _:
+                        c_work = hir_children_of(HirNode.Stmt(c_stmt))
+                var c_wi = 0
+                while c_wi < c_work.len():
+                    val c_child: HirNode = c_work[c_wi]
+                    c_wi = c_wi + 1
+                    var c_step = true
+                    match c_child:
+                        case HirNode.Stmt(sub_stmt):
+                            match sub_stmt.kind:
+                                case HirStmtKind.Block(sub_blk):
+                                    block_queue = block_queue.push(sub_blk)
+                                    c_step = false
+                                case _: ()
+                        case HirNode.Expr(sub_expr):
+                            if rsf_is_if_expr_v1(sub_expr.kind):
+                                if val if_cond = rsf_decode_if_cond_v1(sub_expr.kind):
+                                    c_work = c_work.push(HirNode.Expr(if_cond))
+                                if val then_b = rsf_decode_if_then_v1(sub_expr.kind):
+                                    block_queue = block_queue.push(then_b)
+                                if val eb = rsf_decode_if_else_v1(sub_expr.kind):
+                                    block_queue = block_queue.push(eb)
+                                c_step = false
+                            elif rsf_is_if_chain_expr_v1(sub_expr.kind):
+                                for arm in rsf_decode_if_chain_arms_v1(sub_expr.kind):
+                                    c_work = c_work.push(HirNode.Expr(arm.cond))
+                                    block_queue = block_queue.push(arm.then_)
+                                if val eb = rsf_decode_if_chain_else_v1(sub_expr.kind):
+                                    block_queue = block_queue.push(eb)
+                                c_step = false
+                            else:
+                                match sub_expr.kind:
+                                    case HirExprKind.While(w_cond, lb, _):
+                                        c_work = c_work.push(HirNode.Expr(w_cond))
+                                        block_queue = block_queue.push(lb)
+                                        c_step = false
+                                    case HirExprKind.For(_, f_iter, lb, _):
+                                        c_work = c_work.push(HirNode.Expr(f_iter))
+                                        block_queue = block_queue.push(lb)
+                                        c_step = false
+                                    case HirExprKind.Loop(lb, _):
+                                        block_queue = block_queue.push(lb)
+                                        c_step = false
+                                    case HirExprKind.MatchCase(m_scrut, m_arms):
+                                        c_work = c_work.push(HirNode.Expr(m_scrut))
+                                        for m_arm in m_arms:
+                                            if m_arm.has_guard:
+                                                c_work = c_work.push(HirNode.Expr(m_arm.guard))
+                                            block_queue = block_queue.push(m_arm.body)
+                                        c_step = false
+                                    case HirExprKind.Block(lb):
+                                        block_queue = block_queue.push(lb)
+                                        c_step = false
+                                    case HirExprKind.Lambda(_, _, _):
+                                        c_step = false
+                                    case _: ()
+                        case _: ()
+                    if c_step:
+                        for c_grand in hir_children_of(c_child):
+                            c_work = c_work.push(c_grand)
+                c_si = c_si + 1
+        if rc3_temp_ok:
+            var val_blk_idx: Dict<i64, i64> = {}
+            var val_stmt_idx: Dict<i64, i64> = {}
+            var val_layouts: Dict<i64, text> = {}
+            var val_inners: Dict<i64, [i64]> = {}
+            var pbi = 0
+            while pbi < block_queue.len():
+                val pblk: HirBlock = block_queue[pbi]
+                var psi = 0
+                while psi < pblk.stmts.len():
+                    val pstmt: HirStmt = pblk.stmts[psi]
+                    val psid = rsf_let_symbol_id_v1(pstmt.kind)
+                    if psid >= 0 and not param_ids.has(psid) and not self.symbol_is_reassignable(psid):
+                        val pinit = rsf_let_init_v1(pstmt.kind, fallback_expr)
+                        var playout = self.rsf_fresh_ctor_layout_key_v1(pinit)
+                        var pinner: [i64] = []
+                        if playout != "":
+                            pinner = self.rsf_leaf_inner_indices_v1(pinit, playout)
+                        else:
+                            val pdlink = self.rsf_expr_direct_call_link_v1(pinit)
+                            val pdnorm = pdlink.replace("::", ".")
+                            val pmlink = if pdlink != "" and self.fresh_struct_returns.has(pdlink): pdlink elif pdnorm != "" and self.fresh_struct_returns.has(pdnorm): pdnorm else: ""
+                            if pmlink != "":
+                                playout = self.fresh_struct_returns[pmlink]
+                                pinner = self.fresh_inner_fields.get(pmlink) ?? []
+                        if playout != "" and not val_layouts.has(psid):
+                            val_blk_idx[psid] = pbi
+                            val_stmt_idx[psid] = psi
+                            val_layouts[psid] = playout
+                            val_inners[psid] = pinner
+                    psi = psi + 1
+                pbi = pbi + 1
+            pbi = 0
+            while pbi < block_queue.len():
+                val pblk: HirBlock = block_queue[pbi]
+                var psi = 0
+                while psi < pblk.stmts.len():
+                    val pstmt: HirStmt = pblk.stmts[psi]
+                    val psid = rsf_let_symbol_id_v1(pstmt.kind)
+                    if psid >= 0 and not param_ids.has(psid) and self.symbol_is_reassignable(psid):
+                        val pinit = rsf_let_init_v1(pstmt.kind, fallback_expr)
+                        self.scan_rc3_struct_overwrite_let_v1(fn_, pblk, pbi, psi, pstmt, psid, pinit, body_ix, val_blk_idx, val_stmt_idx, val_layouts, val_inners, block_queue)
+                    psi = psi + 1
+                pbi = pbi + 1
         var bi = 0
         while bi < block_queue.len():
             val blk: HirBlock = block_queue[bi]
@@ -1650,9 +1766,10 @@ impl MirLowering:
             while si < blk.stmts.len():
                 val stmt: HirStmt = blk.stmts[si]
                 val sid = rsf_let_symbol_id_v1(stmt.kind)
-                if sid >= 0 and not param_ids.has(sid):
+                if sid >= 0 and not param_ids.has(sid) and not _rsf_rc3_struct_overwrite_layout_v1.has(sid) and not _rsf_rc3_dead_moved_into_overwrite_v1.has(sid):
                     val init_expr = rsf_let_init_v1(stmt.kind, fallback_expr)
                     val direct_link = self.rsf_expr_direct_call_link_v1(init_expr)
+                    val norm_direct_link = direct_link.replace("::", ".")
                     if scan_tuples and self.fresh_scalar_tuple_returns.has(direct_link):
                         val arity = self.fresh_scalar_tuple_returns[direct_link]
                         body_ix.ensure_v1(fn_.body)
@@ -1661,7 +1778,8 @@ impl MirLowering:
                             val tuple_later = rsf_ix_tail_mentions_v1(body_ix, blk, si, sid)
                             if tuple_total == 1 + tuple_later:
                                 self.returned_struct_release_syms[sid] = false
-                    val call_link = if scan_returns and self.fresh_struct_returns.has(direct_link): direct_link else: ""
+                    val rc3_call_lends = self.literal_struct_releases and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
+                    val call_link = if scan_returns and self.fresh_struct_returns.has(direct_link): direct_link elif scan_returns and rc3_call_lends and self.fresh_struct_returns.has(norm_direct_link): norm_direct_link else: ""
                     if call_link == "" and scan_literals:
                         # todo 611: literal (slice 1) or factory call (slice 2); mentions
                         # may be field chains or lends to borrowing callees.
@@ -1690,12 +1808,13 @@ impl MirLowering:
                             let_type_ok = self.rsf_let_type_matches_v1(ht, expected_layout)
                         if let_type_ok:
                             body_ix.ensure_v1(fn_.body)
-                        val rc3_call_lends = self.literal_struct_releases and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
                         val bare = if let_type_ok: rsf_ix_escape_scan_v1(body_ix, sid, sid, false, false) else: -1
                         var call_lends: i64 = 0
+                        var call_store_copies: i64 = 0
                         if rc3_call_lends and bare > 0:
                             call_lends = self.rsf_ix_lend_count_in_v1(body_ix, sid, expected_layout, self.literal_lend_params)
-                        if let_type_ok and bare >= 0 and (bare == 0 or (rc3_call_lends and bare == call_lends)):
+                            call_store_copies = self.rsf_ix_copy_or_move_store_count_rc3_v1(body_ix, fn_, sid, expected_layout)
+                        if let_type_ok and bare >= 0 and (bare == 0 or (rc3_call_lends and bare == call_lends + call_store_copies)):
                             val total = rsf_ix_count_mentions_v1(body_ix, 0, body_ix.kind.len(), sid)
                             val later = rsf_ix_tail_mentions_v1(body_ix, blk, si, sid)
                             if total == 1 + later:
@@ -1704,7 +1823,11 @@ impl MirLowering:
                                     self.literal_struct_release_syms[sid] = expected_layout
                                     if call_lends > 0:
                                         self.literal_struct_lend_count[sid] = call_lends
-                                if self.fresh_inner_fields.has(call_link) and self.rsf_ix_field_chains_all_scalar_v1(body_ix, sid, expected_layout):
+                                val call_chains_ok = if rc3_call_lends:
+                                    self.rsf_field_chains_private_rc3_v1(fn_.body, sid, expected_layout, true)
+                                else:
+                                    self.rsf_ix_field_chains_all_scalar_v1(body_ix, sid, expected_layout)
+                                if self.fresh_inner_fields.has(call_link) and call_chains_ok:
                                     self.returned_struct_inner_syms[sid] = self.fresh_inner_fields[call_link]
                     else:
                         val wrapped_link = if self.fresh_wrapped_returns.has(direct_link): direct_link else: ""
@@ -1729,75 +1852,6 @@ impl MirLowering:
                             val wrapped_array_link = if self.fresh_wrapped_array_returns.has(direct_link): direct_link else: ""
                             if wrapped_array_link != "":
                                 self.scan_wrapped_array_let_v1(fn_, blk, si, stmt, sid, wrapped_array_link, body_ix)
-                # Queue nested statement-list blocks (not lambdas) so Let bindings inside
-                # if/while/for/block statements (including lower_tuple_destructure blocks)
-                # are also inspected.
-                var stmt_work: [HirNode] = []
-                match stmt.kind:
-                    case HirStmtKind.Block(sub_blk):
-                        block_queue = block_queue.push(sub_blk)
-                    case _:
-                        stmt_work = hir_children_of(HirNode.Stmt(stmt))
-                var wi = 0
-                while wi < stmt_work.len():
-                    val child: HirNode = stmt_work[wi]
-                    wi = wi + 1
-                    var step_into = true
-                    match child:
-                        case HirNode.Stmt(sub_stmt):
-                            match sub_stmt.kind:
-                                case HirStmtKind.Block(sub_blk):
-                                    block_queue = block_queue.push(sub_blk)
-                                    step_into = false
-                                case _: ()
-                        case HirNode.Expr(sub_expr):
-                            if rsf_is_if_expr_v1(sub_expr.kind):
-                                if val if_cond = rsf_decode_if_cond_v1(sub_expr.kind):
-                                    stmt_work = stmt_work.push(HirNode.Expr(if_cond))
-                                if val then_b = rsf_decode_if_then_v1(sub_expr.kind):
-                                    block_queue = block_queue.push(then_b)
-                                if val eb = rsf_decode_if_else_v1(sub_expr.kind):
-                                    block_queue = block_queue.push(eb)
-                                step_into = false
-                            elif rsf_is_if_chain_expr_v1(sub_expr.kind):
-                                for arm in rsf_decode_if_chain_arms_v1(sub_expr.kind):
-                                    stmt_work = stmt_work.push(HirNode.Expr(arm.cond))
-                                    block_queue = block_queue.push(arm.then_)
-                                if val eb = rsf_decode_if_chain_else_v1(sub_expr.kind):
-                                    block_queue = block_queue.push(eb)
-                                step_into = false
-                            else:
-                                match sub_expr.kind:
-                                    case HirExprKind.While(w_cond, lb, _):
-                                        stmt_work = stmt_work.push(HirNode.Expr(w_cond))
-                                        block_queue = block_queue.push(lb)
-                                        step_into = false
-                                    case HirExprKind.For(_, f_iter, lb, _):
-                                        stmt_work = stmt_work.push(HirNode.Expr(f_iter))
-                                        block_queue = block_queue.push(lb)
-                                        step_into = false
-                                    case HirExprKind.Loop(lb, _):
-                                        block_queue = block_queue.push(lb)
-                                        step_into = false
-                                    case HirExprKind.MatchCase(m_scrut, m_arms):
-                                        # Lets inside a match arm (todo 897): each arm body is its own scope,
-                                        # lowered through lower_block_expected like an if arm.
-                                        stmt_work = stmt_work.push(HirNode.Expr(m_scrut))
-                                        for m_arm in m_arms:
-                                            if m_arm.has_guard:
-                                                stmt_work = stmt_work.push(HirNode.Expr(m_arm.guard))
-                                            block_queue = block_queue.push(m_arm.body)
-                                        step_into = false
-                                    case HirExprKind.Block(lb):
-                                        block_queue = block_queue.push(lb)
-                                        step_into = false
-                                    case HirExprKind.Lambda(_, _, _):
-                                        step_into = false
-                                    case _: ()
-                        case _: ()
-                    if step_into:
-                        for grand in hir_children_of(child):
-                            stmt_work = stmt_work.push(grand)
                 si = si + 1
             if blk.has:
                 var expr_work: [HirNode] = [HirNode.Expr(blk.value)]
@@ -1853,7 +1907,12 @@ impl MirLowering:
             if self.generic_spec_call_names.contains(self.last_plain_struct_call_name):
                 # Redirected to a clone keyed to exactly this struct (generic_spec_redirected_v1's gate).
                 return self.generic_spec_call_kind_v1(expr) == 1
-            return self.rsf_expr_fresh_call_link_v1(expr) == self.last_plain_struct_call_name
+            val link = self.rsf_expr_fresh_call_link_v1(expr)
+            if link == self.last_plain_struct_call_name:
+                return true
+            if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3" and not self.free_literal_object_locals:
+                return link != "" and link.replace("::", ".") == self.last_plain_struct_call_name.replace("::", ".")
+            return false
         if self.fresh_wrapped_returns.has(self.last_plain_struct_call_name):
             return self.rsf_expr_wrapped_call_link_v1(expr) == self.last_plain_struct_call_name
         false
@@ -1963,17 +2022,64 @@ impl MirLowering:
                     child_layout = self.rsf_value_struct_layout_key_v1(self.rsf_rebound_field_type_v1(effective, node[0], eff_types[node[0]]))
                 self.emit_guarded_literal_struct_free_rc3_v1(inner_word, child_layout, rsf_tree_children_v1(node), entry_copy)
         val rc_fields = self.rsf_rc3_counted_field_indices_v1(effective, entry_copy)
-        b = self.builder
         for rc_fi in rc_fields:
-            val rc_word = b.emit_get_field(mir_operand_copy(struct_local), rc_fi, MirType.i64())
-            _ = b.emit_call(rsf_rt_operand_v1("rt_rc_release_value", [MirType.i64()], MirType.i64()),
+            var fb = self.builder
+            val rc_word = fb.emit_get_field(mir_operand_copy(struct_local), rc_fi, MirType.i64())
+            self.builder = fb
+            if not entry_copy and self.xmod_fresh_rc_tuple_returns.has("#osa_active"):
+                val osa_key = "{effective}::{rc_fi}"
+                if _rsf_owned_struct_array_fields_v1.has(osa_key):
+                    self.emit_rc3_owned_struct_array_elems_free_v1(rc_word, _rsf_owned_struct_array_fields_v1[osa_key])
+            var rb = self.builder
+            _ = rb.emit_call(rsf_rt_operand_v1("rt_rc_release_value", [MirType.i64()], MirType.i64()),
                 [mir_operand_copy(rc_word)], MirType.i64())
+            self.builder = rb
+        b = self.builder
         val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
         val untagged_pointer = b.emit_cast(mir_operand_copy(untagged), free_pointer_type)
         _ = b.emit_call(free_fn, [mir_operand_copy(untagged_pointer)], MirType.unit())
         b.terminate_goto(join_block)
         b.switch_to_block(join_block)
         self.builder = b
+
+    me emit_rc3_owned_struct_array_elems_free_v1(arr_word: LocalId, elem_layout: text):
+        """When an exclusively-owned `[ElemStruct]` field's RC is 1 right before
+        `rt_rc_release_value`, free each element struct and its counted fields."""
+        var b = self.builder
+        if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.?:
+            return
+        val cnt_opt = b.emit_call(rsf_rt_operand_v1("rt_rc_count", [MirType.i64()], MirType.i64()),
+            [mir_operand_copy(arr_word)], MirType.i64())
+        val cnt_val = cnt_opt ?? b.emit_const_int(0)
+        val one_rc = b.emit_const_int(1)
+        val is_last = b.emit_binop(MirBinOp.Eq, mir_operand_copy(cnt_val), mir_operand_copy(one_rc), MirType.bool())
+        val body_entry = b.new_block(Some("rc3_osa_entry"))
+        val loop_cond = b.new_block(Some("rc3_osa_cond"))
+        val loop_body = b.new_block(Some("rc3_osa_body"))
+        val done_block = b.new_block(Some("rc3_osa_done"))
+        b.terminate_if(mir_operand_copy(is_last), body_entry, done_block)
+        b.switch_to_block(body_entry)
+        val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val zero_c = b.emit_const_int(0)
+        b.emit_copy(counter, zero_c)
+        val step_one = b.emit_const_int(1)
+        b.terminate_goto(loop_cond)
+        b.switch_to_block(loop_cond)
+        val len_opt = b.emit_call(self.rt_array_len_operand(), [mir_operand_copy(arr_word)], MirType.i64())
+        val len_val = len_opt ?? b.emit_const_int(0)
+        val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_val), MirType.bool())
+        b.terminate_if(mir_operand_copy(more), loop_body, done_block)
+        b.switch_to_block(loop_body)
+        val elem_opt = b.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr_word), mir_operand_copy(counter)], MirType.i64())
+        val elem_word = elem_opt ?? b.emit_const_int(0)
+        self.builder = b
+        self.emit_guarded_literal_struct_free_rc3_v1(elem_word, elem_layout, [])
+        var b_next = self.builder
+        val next_i = b_next.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(step_one), MirType.i64())
+        b_next.emit_copy(counter, next_i)
+        b_next.terminate_goto(loop_cond)
+        b_next.switch_to_block(done_block)
+        self.builder = b_next
 
     me emit_guarded_struct_free_v1(struct_local: LocalId):
         """Emit `if (w & -8) != 0 and (w & 6) == 0: rt_free((w & -8) as ptr)` on current block."""
@@ -2068,8 +2174,12 @@ impl MirLowering:
                     self.emit_wrapped_release_v1(result_local, self.fresh_wrapped_enum[wrapped_link], self.fresh_wrapped_inner.get(wrapped_link) ?? [])
                     self.consume_temp_object_mark_v1(result_local.id)
                     return
-                val inner_fields: [i64] = self.fresh_inner_fields.get(self.rsf_expr_fresh_call_link_v1(expr)) ?? []
-                self.emit_guarded_struct_free_with_inner_v1(result_local, inner_fields)
+                val fresh_call_link = self.rsf_expr_fresh_call_link_v1(expr)
+                val inner_fields: [i64] = self.fresh_inner_fields.get(fresh_call_link) ?? []
+                if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3" and self.literal_struct_releases and self.fresh_struct_returns.has(fresh_call_link):
+                    self.emit_guarded_literal_struct_free_rc3_v1(result_local, self.fresh_struct_returns[fresh_call_link], inner_fields)
+                else:
+                    self.emit_guarded_struct_free_with_inner_v1(result_local, inner_fields)
                 self.consume_temp_object_mark_v1(result_local.id)
                 return
             if self.object_temp_enabled:
@@ -2090,8 +2200,12 @@ impl MirLowering:
                             self.emit_wrapped_release_v1(rv, self.fresh_wrapped_enum[wrapped_link], self.fresh_wrapped_inner.get(wrapped_link) ?? [])
                             self.consume_temp_object_mark_v1(rv.id)
                             return
-                        val inner_fields: [i64] = self.fresh_inner_fields.get(self.rsf_expr_fresh_call_link_v1(block.value)) ?? []
-                        self.emit_guarded_struct_free_with_inner_v1(rv, inner_fields)
+                        val fresh_blk_link = self.rsf_expr_fresh_call_link_v1(block.value)
+                        val inner_fields: [i64] = self.fresh_inner_fields.get(fresh_blk_link) ?? []
+                        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3" and self.literal_struct_releases and self.fresh_struct_returns.has(fresh_blk_link):
+                            self.emit_guarded_literal_struct_free_rc3_v1(rv, self.fresh_struct_returns[fresh_blk_link], inner_fields)
+                        else:
+                            self.emit_guarded_struct_free_with_inner_v1(rv, inner_fields)
                         self.consume_temp_object_mark_v1(rv.id)
                         return
                     if self.object_temp_enabled:
@@ -2203,6 +2317,31 @@ impl MirLowering:
         val array_copy_dest = self.last_array_value_copy_local
         val bind_copied = self.confirm_param_bind_let_v1(sym_id, init_local, bound_local)
         self.maybe_register_literal_object_let_v1(sym_id, init_local, bound_local)
+        if _rsf_rc3_struct_overwrite_layout_v1.has(sym_id):
+            if bound_local.id >= 0 and self.returned_struct_release_frames.len() > 0:
+                val ov_l = _rsf_rc3_struct_overwrite_layout_v1[sym_id]
+                val ov_direct_or_word = bound_local.id == init_local.id or self.rsf_binding_is_word_copy_v1(bound_local, init_local)
+                val ov_lit_ok = ov_direct_or_word and init_local.id == literal_dest
+                val ov_call_ok = ov_direct_or_word and self.is_plain_fresh_struct_call_v1(init_expr, init_local)
+                val ov_copy_ok = _rsf_rc3_last_let_copied_v1 and bound_local.id != init_local.id
+                if (ov_lit_ok or ov_call_ok or ov_copy_ok) and not self.builder.current_block_has_explicit_terminator() and not self.builder.loop_view_capture_v1.?:
+                    var b_own = self.builder
+                    val own_slot = b_own.new_local(None, MirType.i64(), LocalKind.Var)
+                    val init_w = b_own.emit_bitcast(mir_operand_copy(bound_local), MirType.i64())
+                    b_own.emit_copy(own_slot, init_w)
+                    self.builder = b_own
+                    _rsf_rc3_struct_overwrite_owned_slot_v1[sym_id] = own_slot.id
+                    if self.literal_struct_lend_count.has(sym_id):
+                        self.param_copy_lend_planned[sym_id] = self.literal_struct_lend_count[sym_id]
+                        self.param_copy_lend_layout[sym_id] = ov_l
+                    self.returned_struct_bound_locals[sym_id] = bound_local.id
+                    val ov_top_idx = self.returned_struct_release_frames.len() - 1
+                    var ov_top: [i64] = self.returned_struct_release_frames[ov_top_idx]
+                    ov_top = ov_top.push(sym_id)
+                    self.returned_struct_release_frames[ov_top_idx] = ov_top
+                else:
+                    _rsf_rc3_struct_overwrite_revoked_v1[sym_id] = true
+            return
         self.maybe_register_literal_struct_let_v1(sym_id, init_local, bound_local, literal_dest, bind_copied)
         self.maybe_register_array_let_v1(sym_id, init_expr, init_local, bound_local, array_copy_dest)
         self.maybe_register_wrapped_array_let_v1(sym_id, init_expr, init_local, bound_local)
