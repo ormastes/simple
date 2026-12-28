@@ -48,6 +48,8 @@ use compiler.backend.llvm_capability.{find_archive_portable}
 use compiler.backend.runtime_compiler.{compile_runtime_objects, cleanup_runtime_objects, find_c_compiler_for_target}
 use compiler.backend.llvm_native_link.{NativeLinkOptions}
 use compiler.backend.linker.smf_writer.{SmfWriter, smf_build_aspect_pack_image}
+use compiler.common.cache.darwin_runtime_provider_manifest.{
+    darwin_runtime_provider_manifest_v1}
 use compiler.common.config.{Logger}
 use compiler.frontend.aspect_registry.{
     aspect_registry_claim_keys, aspect_claim_path, aspect_claim_fn,
@@ -573,6 +575,73 @@ pub fn driver_aot_emit_shared_library_v1(
                 collection_link_input_dir, CompileResult.CodegenError(reason))
     if provider_object != "":
         shared_link_objects.push(provider_object)
+    val shared_host_os = host_os()
+    val shared_is_darwin_target = native_target == "" or native_target == "host" or native_target == "native" or
+        native_target.contains("darwin") or native_target.contains("macos")
+    if (shared_host_os == "macos" or shared_host_os == "darwin") and shared_is_darwin_target:
+        val shared_arch_raw = if native_target == "" or native_target == "host" or native_target == "native":
+            host_arch()
+        else:
+            native_target.split("-")[0]
+        val shared_arch = if shared_arch_raw == "arm64":
+            "aarch64"
+        elif shared_arch_raw == "amd64" or shared_arch_raw == "x64":
+            "x86_64"
+        else:
+            shared_arch_raw
+        val configured_cache_root = env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? ""
+        val runtime_manifest_root = if configured_cache_root == "":
+            "build/native_cache"
+        else:
+            configured_cache_root
+        val snapshot_root = runtime_manifest_root + "/darwin_link_inputs"
+        var snapshotted_inputs: [text] = []
+        var snapshot_err = ""
+        if not dir_create_all(snapshot_root):
+            snapshot_err = "darwin-shared-link-input-snapshot-directory-failed"
+        else:
+            for input_path in shared_link_objects:
+                val input_digest = file_hash_sha256_or_empty(input_path)
+                if input_digest.len() != 64:
+                    snapshot_err = "darwin-shared-link-input-digest-failed:" + input_path
+                    break
+                val snap_dir = snapshot_root + "/" + input_digest + ".d"
+                val snap_path = snap_dir + "/" + basename(input_path)
+                if not dir_create_all(snap_dir):
+                    snapshot_err = "darwin-shared-link-input-snapshot-directory-failed:" + snap_dir
+                    break
+                if not file_exists(snap_path):
+                    if not file_copy(input_path, snap_path):
+                        snapshot_err = "darwin-shared-link-input-snapshot-copy-failed:" + input_path
+                        break
+                snapshotted_inputs.push(snap_path)
+        if snapshot_err != "":
+            xray_llvm_cleanup_link_objects_v1(llvm_xray_linked_objects, llvm_xray_base_count)
+            driver_source_provider_link_cleanup_v1(provider_directory)
+            cleanup_runtime_objects(compiled_rt_objects)
+            return driver_native_collection_link_cleanup_error_v1(
+                collection_link_input_dir,
+                CompileResult.CodegenError("Darwin shared-library link-input snapshot failed: " + snapshot_err))
+        shared_link_objects = snapshotted_inputs
+        val shared_manifest = match darwin_runtime_provider_manifest_v1(shared_link_objects, shared_arch):
+            case Ok(body): body
+            case Err(manifest_err):
+                xray_llvm_cleanup_link_objects_v1(llvm_xray_linked_objects, llvm_xray_base_count)
+                driver_source_provider_link_cleanup_v1(provider_directory)
+                cleanup_runtime_objects(compiled_rt_objects)
+                return driver_native_collection_link_cleanup_error_v1(
+                    collection_link_input_dir,
+                    CompileResult.CodegenError("Darwin shared-library runtime/provider admission failed: " + manifest_err))
+        if not dir_create_all(runtime_manifest_root) or not file_atomic_write(
+            runtime_manifest_root + "/native_runtime_provider_manifest.receipt",
+            shared_manifest
+        ):
+            xray_llvm_cleanup_link_objects_v1(llvm_xray_linked_objects, llvm_xray_base_count)
+            driver_source_provider_link_cleanup_v1(provider_directory)
+            cleanup_runtime_objects(compiled_rt_objects)
+            return driver_native_collection_link_cleanup_error_v1(
+                collection_link_input_dir,
+                CompileResult.CodegenError("Darwin shared-library runtime/provider manifest publication failed"))
     val shared_res = native_shared_link_with_receipt_v1(shared_link_objects, output, shared_config)
     xray_llvm_cleanup_link_objects_v1(llvm_xray_linked_objects, llvm_xray_base_count)
     driver_source_provider_link_cleanup_v1(provider_directory)

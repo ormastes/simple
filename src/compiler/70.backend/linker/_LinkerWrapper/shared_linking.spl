@@ -385,6 +385,15 @@ pub fn shared_unix_link_args(object_files: [text], output: text, config: NativeL
         else:
             args = args.push("-Wl,-s")
 
+    # Mach-O ld64 requires explicit `-U` for optional `__attribute__((weak_import))`
+    # / `__attribute__((weak))` runtime hooks so they resolve to NULL when the
+    # corresponding Simple or Rust provider is outside the shared-library closure
+    # (matching native_linking.spl).
+    if os == "macos" or os == "darwin":
+        for weak_sym in ["_worker_loop_entry", "_simple_note_user_threads_started",
+                "_spl_immortal_registry_freeze_for_fork_child_v1", "_rt_heap_set_external_ptr_checker"]:
+            args = args.push("-Wl,-U," + weak_sym)
+
     # Extra flags
     for flag in config.extra_flags:
         args = args.push(flag)
@@ -481,6 +490,11 @@ fn _link_shared_unix(object_files: [text], output: text, config: NativeLinkConfi
     val cmd_text = record_link_command(output, cc, args, config.verbose)
     if config.verbose:
         print "[linker-wrapper] shared library command: {cmd_text}"
+
+    if (host == "macos" or host == "darwin") and (link_os == "macos" or link_os == "darwin"):
+        val tool_identity_error = publish_darwin_link_tool_identity(cc)
+        if tool_identity_error != "":
+            return Err("Darwin shared-link tool identity failed: " + tool_identity_error)
 
     val (stdout, stderr, code) = process_run_bounded(cc, args, 0, 67108864)
     if code == 0:
