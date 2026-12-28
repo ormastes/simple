@@ -145,6 +145,9 @@ pub(super) fn is_pointer_identity_callee(callee: &str) -> bool {
             | "rt_rc_retain_value"
             | "rt_rc_release_value"
             | "rt_rc_share_fresh_value"
+            | "rt_num_box_rc_share_fresh"
+            | "rt_num_box_rc_retain"
+            | "rt_num_box_rc_release"
             | "rt_free"
     )
 }
