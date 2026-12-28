@@ -618,21 +618,24 @@ fn msvc_lld_link_memory_and_thread_flags(
     };
 
     let threads_flag = if is_lld && !msvc_has_threads_flag(existing_args) {
-        let parsed_explicit = explicit_threads
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| (1..=64).contains(&n));
-        let resolved = if let Some(n) = parsed_explicit {
-            Some(n)
-        } else if single_low_mem || cap_is_low {
-            Some(1)
-        } else if obj_count > 8 {
-            Some(2)
-        } else {
+        let trimmed_explicit = explicit_threads.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_explicit == Some("0") {
             None
-        };
-        resolved.map(|n| format!("/threads:{n}"))
+        } else {
+            let parsed_explicit = trimmed_explicit
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| (1..=64).contains(&n));
+            let resolved = if let Some(n) = parsed_explicit {
+                Some(n)
+            } else if single_low_mem || cap_is_low {
+                Some(1)
+            } else if obj_count > 8 {
+                Some(2)
+            } else {
+                None
+            };
+            resolved.map(|n| format!("/threads:{n}"))
+        }
     } else {
         None
     };
@@ -5723,10 +5726,11 @@ mod linker_tests {
         assert_eq!(opt, Some("/OPT:REF,ICF"));
         assert_eq!(threads.as_deref(), Some("/threads:4"));
 
-        // Invalid values (0, >64, non-numeric) are ignored and fall back to defaults.
+        // Explicit "0" opts out of thread capping (matches PR #21809 contract).
         let (_, threads_zero) =
-            msvc_lld_link_memory_and_thread_flags(12, true, false, Some("0"), false, false, None, &[]);
-        assert_eq!(threads_zero.as_deref(), Some("/threads:2"));
+            msvc_lld_link_memory_and_thread_flags(12, true, false, Some("0"), true, true, Some(8_388_608), &[]);
+        assert_eq!(threads_zero, None);
+        // Invalid values (>64, non-numeric) are ignored and fall back to defaults.
         let (_, threads_high) =
             msvc_lld_link_memory_and_thread_flags(4, true, false, Some("65"), false, false, None, &[]);
         assert_eq!(threads_high, None);
