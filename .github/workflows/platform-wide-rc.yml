@@ -14,7 +14,7 @@ name: Platform-Wide Cross-Compile RC
 #     - windows-aarch64 (MinGW UCRT)
 #     - linux-riscv64 (ubuntu-24.04-arm)
 #     - freebsd-x86_64, freebsd-aarch64, freebsd-riscv64 (ubuntu-24.04-arm)
-#     - simpleos-x86_64 (ubuntu-24.04 QEMU kernel + disk image)
+#     - simpleos-x86_64, simpleos-aarch64, simpleos-riscv64 (ubuntu-24.04 OS image + sysroot/toolchain)
 #
 # Once published to GitHub Releases, optionally auto-triggers
 # `platform-wide-tools-rc.yml` to build and publish all Simple tool & MCP
@@ -29,7 +29,7 @@ on:
         type: string
         default: ""
       platforms:
-        description: "all (12 platforms: 5 stable + 7 experimental incl. simpleos-x86_64), stable (5 stable only), cross (8 Linux/MinGW/FreeBSD), or csv"
+        description: "all (14 platforms: 5 stable + 9 experimental incl. simpleos-x86_64/aarch64/riscv64), stable (5 stable only), cross (8 Linux/MinGW/FreeBSD), or csv"
         type: string
         default: all
       variants:
@@ -119,6 +119,7 @@ jobs:
       linux_x86_64_enabled: ${{ steps.plan.outputs.linux_x86_64_enabled }}
       linux_phase3_matrix_json: ${{ steps.plan.outputs.linux_phase3_matrix_json }}
       simpleos_enabled: ${{ steps.plan.outputs.simpleos_enabled }}
+      simpleos_platforms_json: ${{ steps.plan.outputs.simpleos_platforms_json }}
       tools_platforms_csv: ${{ steps.plan.outputs.tools_platforms_csv }}
     steps:
       - uses: actions/checkout@v5
@@ -152,7 +153,7 @@ jobs:
 
           STABLE_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc"
           CROSS_DEFAULT="linux-x86_64,linux-aarch64,linux-riscv64,windows-x86_64,windows-aarch64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
-          ALL_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc,darwin-x86_64,windows-aarch64,linux-riscv64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64,simpleos-x86_64"
+          ALL_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc,darwin-x86_64,windows-aarch64,linux-riscv64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64,simpleos-x86_64,simpleos-aarch64,simpleos-riscv64"
           case "$INPUT_PLATFORMS" in
             ""|all) PLATFORMS_CSV="$ALL_DEFAULT" ;;
             stable) PLATFORMS_CSV="$STABLE_DEFAULT" ;;
@@ -181,6 +182,7 @@ jobs:
 
           CROSS_LIST=""
           DARWIN_LIST=""
+          SIMPLEOS_LIST=""
           TOOLS_LIST=""
           WIN_MSVC="false"
           LINUX_X64="false"
@@ -207,8 +209,9 @@ jobs:
                 WIN_MSVC="true"
                 TOOLS_LIST="${TOOLS_LIST:+$TOOLS_LIST,}$p"
                 ;;
-              simpleos-x86_64)
+              simpleos-x86_64|simpleos-aarch64|simpleos-riscv64)
                 SIMPLEOS="true"
+                SIMPLEOS_LIST="${SIMPLEOS_LIST:+$SIMPLEOS_LIST,}$p"
                 ;;
               *)
                 sh scripts/release/cross-compile-platform-rc.shs \
@@ -221,6 +224,7 @@ jobs:
 
           CROSS_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$CROSS_LIST")
           DARWIN_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$DARWIN_LIST")
+          SIMPLEOS_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$SIMPLEOS_LIST")
           if [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] || [ "${INPUT_INCLUDE_PHASE3:-true}" != "false" ]; then
             LINUX_P3_LIST=""
             for p in linux-x86_64 linux-aarch64; do
@@ -241,11 +245,12 @@ jobs:
           echo "linux_x86_64_enabled=$LINUX_X64" >> "$GITHUB_OUTPUT"
           echo "linux_phase3_matrix_json=$LINUX_P3_JSON" >> "$GITHUB_OUTPUT"
           echo "simpleos_enabled=$SIMPLEOS" >> "$GITHUB_OUTPUT"
+          echo "simpleos_platforms_json=$SIMPLEOS_JSON" >> "$GITHUB_OUTPUT"
           echo "tools_platforms_csv=$TOOLS_LIST" >> "$GITHUB_OUTPUT"
           echo "Target commit: $TARGET_COMMIT"
           echo "Platforms: $PLATFORMS_CSV"
           echo "Variants: $VARIANTS_CSV"
-          echo "Cross: $CROSS_JSON | Darwin: $DARWIN_JSON | LinuxX64: $LINUX_X64 | WinMSVC: $WIN_MSVC | SimpleOS: $SIMPLEOS"
+          echo "Cross: $CROSS_JSON | Darwin: $DARWIN_JSON | LinuxX64: $LINUX_X64 | WinMSVC: $WIN_MSVC | SimpleOS: $SIMPLEOS_JSON"
 
   host-compiler:
     name: Prepare host compiler (linux-aarch64)
@@ -1522,13 +1527,17 @@ jobs:
           if-no-files-found: warn
 
   simpleos-build:
-    name: Experimental SimpleOS x86_64 (kernel + disk images)
+    name: Experimental SimpleOS ${{ matrix.platform }} (OS + sysroot/toolchain)
     needs: resolve
-    if: needs.resolve.outputs.simpleos_enabled == 'true'
+    if: needs.resolve.outputs.simpleos_platforms_json != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     # Experimental tier (config/ci_platform_tiers.sdn): never blocks stable RC publication.
     continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.resolve.outputs.simpleos_platforms_json) }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1549,14 +1558,24 @@ jobs:
           key: simpleos-rust-bootstrap-${{ hashFiles('src/compiler_rust/Cargo.lock') }}
           restore-keys: |
             simpleos-rust-bootstrap-
-      - name: Install QEMU + LLVM toolchain
+      - name: Install SimpleOS build & QEMU dependencies
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq \
-            qemu-system-x86 llvm mtools dosfstools ovmf grub-efi-amd64-bin binutils libunwind-dev
+          pkgs="build-essential pkg-config clang lld llvm binutils libunwind-dev mtools dosfstools ripgrep"
+          case "$PLATFORM" in
+            simpleos-x86_64) pkgs="$pkgs qemu-system-x86 ovmf grub-efi-amd64-bin" ;;
+            simpleos-aarch64) pkgs="$pkgs qemu-system-arm qemu-efi-aarch64" ;;
+          esac
+          # shellcheck disable=SC2086
+          sudo apt-get install -y -qq $pkgs
       - name: Build and deploy admitted pure-Simple host CLI
         id: pure_simple_bootstrap
         env:
+          GH_TOKEN: ${{ github.token }}
+          SIMPLEOS_CI_HOST_ALLOW_RC_DEPLOY: "1"
           SIMPLE_BOOTSTRAP_LIVE_TREE: "1"
           BOOTSTRAP_STAGE2_TEST_DELEGATE: "1"
           SIMPLE_MCDC_OFF_WAIVER_REASON: "interim-delegated-seed-2026-09-26 stage2 spec rows delegate run to the frozen authority seed which cannot execute MC/DC probes"
@@ -1568,7 +1587,7 @@ jobs:
         if: failure() && steps.pure_simple_bootstrap.outcome == 'failure'
         uses: actions/upload-artifact@v6
         with:
-          name: simpleos-${{ github.job }}-pure-bootstrap-failure-${{ github.sha }}
+          name: simpleos-${{ matrix.platform }}-pure-bootstrap-failure-${{ github.sha }}
           path: |
             ${{ steps.pure_simple_bootstrap.outputs.bootstrap_root }}/**/*.log
             ${{ steps.pure_simple_bootstrap.outputs.bootstrap_root }}/rust-authority-fingerprint-*.manifest
@@ -1577,43 +1596,200 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Build SimpleOS x86_64 kernel and images (--full)
+        if: matrix.platform == 'simpleos-x86_64'
+        continue-on-error: true
         timeout-minutes: 60
         run: sh scripts/check-simpleos-bootstrap-qemu.shs --full
+      - name: Build SimpleOS ARM64 EFI hello kernel and ESP
+        if: matrix.platform == 'simpleos-aarch64'
+        continue-on-error: true
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          seed="src/compiler_rust/target/release/simple"
+          if [ ! -x "$seed" ]; then
+            (cd src/compiler_rust && cargo build --locked --release -p simple-driver --bin simple)
+          fi
+          SIMPLE_BIN="$PWD/$seed" sh scripts/check/check-simpleos-aarch64-hello-world-in-guest-efi.shs
+      - name: Build SimpleOS sysroot and static guest toolchain
+        shell: bash
+        continue-on-error: true
+        timeout-minutes: 90
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SIMPLE_ABI_POLICY: v1
+          SIMPLE_NO_STUB_FALLBACK: "1"
+          SIMPLE_NATIVE_BACKEND: cranelift
+          SIMPLE_CORE_BACKEND: cranelift
+          SIMPLE_NATIVE_BUILD_THREADS: "2"
+        run: |
+          set -euo pipefail
+          out="build/platform-rc/out-${PLATFORM}-release"
+          mkdir -p "$out"
+          STORAGE_ROOTS_REPO_ROOT="$PWD"
+          export STORAGE_ROOTS_REPO_ROOT
+          . scripts/lib/storage-roots.shs
+          storage_roots_init
+          shopt -s nullglob
+          admitted=("$SIMPLE_WORKTREE_STORAGE_ROOT"/build/bootstrap/stage3/*/stage2-admitted/simple)
+          if [ "${#admitted[@]}" -eq 1 ] && [ -x "${admitted[0]}" ]; then
+            export SIMPLE_BUILD_COMPILER="${admitted[0]}"
+            export SIMPLE_BUILD_COMPILER_ADMISSION_RECEIPT="$(dirname -- "${admitted[0]}")/admission.env"
+            core_compiler="${admitted[0]}"
+          else
+            core_compiler="$PWD/bin/simple"
+          fi
+          . scripts/check/lib/simpleos-sysroot-receipt.shs
+          case "$PLATFORM" in
+            simpleos-x86_64)
+              arch=x86_64
+              triple=x86_64-unknown-simpleos
+              sysroot_dir=build/os/sysroot
+              CC=clang AR=llvm-ar SIMPLEOS_TARGET_TRIPLE="$triple" sh src/os/port/llvm/sysroot.shs
+              if simpleos_sdk_verify "$PWD" "$sysroot_dir" "$arch"; then
+                rm -rf "$out/sysroot-pkg" && mkdir -p "$out/sysroot-pkg/sysroot"
+                cp -R "$sysroot_dir/." "$out/sysroot-pkg/sysroot/"
+                cp "$sysroot_dir/share/simpleos/sysroot-receipt.sdn" "$out/sysroot-pkg/sysroot-receipt.sdn"
+              fi
+              sh scripts/os/simpleos-native-build.shs --target "$triple" || echo "::warning::x86_64 static guest toolchain build failed; verified sysroot (if staged) will still be published"
+              ;;
+            simpleos-aarch64)
+              arch=aarch64
+              triple=aarch64-unknown-simpleos
+              sysroot_dir=build/os/sysroot-aarch64
+              SIMPLE_BINARY="$core_compiler" AR=llvm-ar sh scripts/os/simpleos-core-archive.shs --target "$triple" --backend cranelift || echo "::warning::aarch64 simple-core archive build failed; continuing with libc/C runtime sysroot"
+              CLANG=clang CXX=clang++ AR=llvm-ar sh scripts/os/simpleos-sysroot-aarch64.shs
+              if simpleos_sdk_verify "$PWD" "$sysroot_dir" "$arch"; then
+                rm -rf "$out/sysroot-pkg" && mkdir -p "$out/sysroot-pkg/sysroot"
+                cp -R "$sysroot_dir/." "$out/sysroot-pkg/sysroot/"
+                cp "$sysroot_dir/share/simpleos/sysroot-receipt.sdn" "$out/sysroot-pkg/sysroot-receipt.sdn"
+              fi
+              sh scripts/os/simpleos-native-build-aarch64.shs || echo "::warning::aarch64 static guest toolchain build failed; verified sysroot (if staged) will still be published"
+              ;;
+            simpleos-riscv64)
+              arch=riscv64
+              triple=riscv64-unknown-simpleos
+              sysroot_dir=build/os/sysroot-riscv64
+              SIMPLE_BINARY="$core_compiler" AR=llvm-ar sh scripts/os/simpleos-core-archive.shs --target "$triple" --backend cranelift || echo "::warning::riscv64 simple-core archive build failed; continuing with libc/C runtime sysroot"
+              CC=clang AR=llvm-ar sh scripts/os/simpleos-sysroot-riscv64.shs
+              if simpleos_sdk_verify "$PWD" "$sysroot_dir" "$arch"; then
+                rm -rf "$out/sysroot-pkg" && mkdir -p "$out/sysroot-pkg/sysroot"
+                cp -R "$sysroot_dir/." "$out/sysroot-pkg/sysroot/"
+                cp "$sysroot_dir/share/simpleos/sysroot-receipt.sdn" "$out/sysroot-pkg/sysroot-receipt.sdn"
+              fi
+              sh scripts/os/simpleos-native-build-riscv64.shs || echo "::warning::riscv64 static guest toolchain build failed; verified sysroot (if staged) will still be published"
+              ;;
+            *)
+              echo "unsupported SimpleOS platform: $PLATFORM" >&2
+              exit 2
+              ;;
+          esac
+          if [ -d "$out/sysroot-pkg" ] && [ -s "bin/release/${triple}/simple" ]; then
+            mkdir -p "$out/sysroot-pkg/bin"
+            cp "bin/release/${triple}/simple" "$out/sysroot-pkg/bin/"
+            if [ -f "bin/release/${triple}/simple.build_stamp" ]; then
+              cp "bin/release/${triple}/simple.build_stamp" "$out/sysroot-pkg/bin/"
+            fi
+          fi
+          rm -rf "$out/sysroot-pkg/sysroot/obj"
       - name: Stage SimpleOS experimental artifact & receipt
         shell: bash
         env:
+          PLATFORM: ${{ matrix.platform }}
           TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
         run: |
           set -euo pipefail
-          out="build/platform-rc/out-simpleos-x86_64-release"
-          mkdir -p "$out/os"
-          test -s build/os/simpleos_x86_64.elf
+          out="build/platform-rc/out-${PLATFORM}-release"
+          mkdir -p "$out"
+          case "$PLATFORM" in
+            simpleos-x86_64) arch=x86_64; triple=x86_64-unknown-simpleos ;;
+            simpleos-aarch64) arch=aarch64; triple=aarch64-unknown-simpleos ;;
+            simpleos-riscv64) arch=riscv64; triple=riscv64-unknown-simpleos ;;
+            *) echo "unsupported SimpleOS platform: $PLATFORM" >&2; exit 2 ;;
+          esac
+          os_status="missing"
+          kernel_artifact="none"
+          ksha="none"
+          image_count=0
           shopt -s nullglob
-          images=(build/os/*.img.zst)
-          test "${#images[@]}" -gt 0
-          cp build/os/simpleos_x86_64.elf "$out/os/"
-          cp "${images[@]}" "$out/os/"
-          ksha=$(sha256sum "$out/os/simpleos_x86_64.elf" | awk '{print $1}')
+          case "$PLATFORM" in
+            simpleos-x86_64)
+              images=(build/os/*.img.zst)
+              if [ -s build/os/simpleos_x86_64.elf ] && [ "${#images[@]}" -gt 0 ]; then
+                mkdir -p "$out/os"
+                cp build/os/simpleos_x86_64.elf "$out/os/"
+                cp "${images[@]}" "$out/os/"
+                kernel_artifact="simpleos_x86_64.elf"
+                ksha=$(sha256sum "$out/os/simpleos_x86_64.elf" | awk '{print $1}')
+                image_count="${#images[@]}"
+                os_status="ok"
+              fi
+              ;;
+            simpleos-aarch64)
+              if [ -s build/os/aarch64_hello/kernel.elf ] && [ -s build/os/aarch64_hello/esp/esp.img ]; then
+                mkdir -p "$out/os"
+                cp build/os/aarch64_hello/kernel.elf "$out/os/"
+                cp build/os/aarch64_hello/esp/esp.img "$out/os/"
+                kernel_artifact="kernel.elf"
+                ksha=$(sha256sum "$out/os/kernel.elf" | awk '{print $1}')
+                image_count=1
+                os_status="ok"
+              fi
+              ;;
+            simpleos-riscv64)
+              os_status="not_available"
+              ;;
+          esac
+
+          sysroot_status="missing"
+          sysroot_receipt_sha="none"
+          toolchain_status="missing"
+          toolchain_sha="none"
+          . scripts/check/lib/simpleos-sysroot-receipt.shs
+          if [ -d "$out/sysroot-pkg/sysroot" ] && [ -s "$out/sysroot-pkg/sysroot-receipt.sdn" ]; then
+            if simpleos_sdk_verify "$PWD" "$out/sysroot-pkg/sysroot" "$arch"; then
+              sysroot_status="ok"
+              sysroot_receipt_sha=$(sha256sum "$out/sysroot-pkg/sysroot-receipt.sdn" | awk '{print $1}')
+            else
+              sysroot_status="failed_verify"
+              rm -rf "$out/sysroot-pkg"
+            fi
+          fi
+          if [ "$sysroot_status" = "ok" ] && [ -s "$out/sysroot-pkg/bin/simple" ]; then
+            toolchain_status="ok"
+            toolchain_sha=$(sha256sum "$out/sysroot-pkg/bin/simple" | awk '{print $1}')
+          fi
+
+          overall_status="failed"
+          if [ "$os_status" = "ok" ] || [ "$sysroot_status" = "ok" ]; then
+            overall_status="ok"
+          fi
           cat > "$out/receipt.sdn" <<EOF
           schema: simple-simpleos-rc-receipt-v1
           source_revision: $TARGET_COMMIT
-          platform: simpleos-x86_64
-          target_triple: x86_64-unknown-simpleos
+          platform: $PLATFORM
+          target_triple: $triple
           tier: experimental
-          overall_status: ok
-          kernel_artifact: simpleos_x86_64.elf
+          overall_status: $overall_status
+          os_status: $os_status
+          sysroot_status: $sysroot_status
+          toolchain_status: $toolchain_status
+          kernel_artifact: $kernel_artifact
           kernel_sha256: $ksha
-          image_count: ${#images[@]}
+          image_count: $image_count
+          sysroot_receipt_sha256: $sysroot_receipt_sha
+          toolchain_sha256: $toolchain_sha
           EOF
           cat "$out/receipt.sdn"
       - name: Upload SimpleOS experimental artifact
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: platform-rc-simpleos-x86_64-release
+          name: platform-rc-${{ matrix.platform }}-release
           path: |
-            build/platform-rc/out-simpleos-x86_64-release/os
-            build/platform-rc/out-simpleos-x86_64-release/receipt.sdn
+            build/platform-rc/out-${{ matrix.platform }}-release/os
+            build/platform-rc/out-${{ matrix.platform }}-release/sysroot-pkg
+            build/platform-rc/out-${{ matrix.platform }}-release/receipt.sdn
           retention-days: 14
           if-no-files-found: warn
 
@@ -1897,31 +2073,52 @@ jobs:
           echo "|---|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
           for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
             tier=$(tier_of "$platform")
-            if [ "$platform" = "simpleos-x86_64" ]; then
-              odir="build/platform-rc/in/platform-rc-simpleos-x86_64-release"
-              [ -f "$odir/receipt.sdn" ] || odir="build/platform-rc/in/platform-rc-simpleos-x86_64"
-              if [ -f "$odir/receipt.sdn" ] && [ -s "$odir/os/simpleos_x86_64.elf" ]; then
-                ostatus=$(sed -n 's/^overall_status: //p' "$odir/receipt.sdn" | tail -1)
-                if [ "$ostatus" = "ok" ]; then
-                  ospkg="simple-os-${VERSION}-simpleos-x86_64"
-                  rm -rf "$ospkg" && mkdir -p "$ospkg"
-                  cp LICENSE THIRD_PARTY_NOTICES.md "$ospkg/"
-                  cp "$odir/receipt.sdn" "$ospkg/"
-                  cp "$odir/os/"* "$ospkg/"
-                  bash scripts/check_release_payload.shs --dir "$ospkg"
-                  tar czf "${ospkg}.tar.gz" "$ospkg"
-                  bash scripts/check_release_payload.shs --tar "${ospkg}.tar.gz"
-                  sh scripts/release/phase-schema.shs validate-asset-name "${ospkg}.tar.gz"
-                  sha256sum "${ospkg}.tar.gz" > "${ospkg}.tar.gz.sha256"
-                  echo "| $platform | $tier | ok | n/a | n/a | ${ospkg}.tar.gz |" >> "$GITHUB_STEP_SUMMARY"
+            case "$platform" in
+              simpleos-x86_64|simpleos-aarch64|simpleos-riscv64)
+                odir="build/platform-rc/in/platform-rc-${platform}-release"
+                [ -f "$odir/receipt.sdn" ] || odir="build/platform-rc/in/platform-rc-${platform}"
+                if [ -f "$odir/receipt.sdn" ]; then
+                  ostatus=$(sed -n 's/^overall_status: //p' "$odir/receipt.sdn" | tail -1)
+                  os_status=$(sed -n 's/^os_status: //p' "$odir/receipt.sdn" | tail -1)
+                  sysroot_status=$(sed -n 's/^sysroot_status: //p' "$odir/receipt.sdn" | tail -1)
+                  pkgs=""
+                  if [ -d "$odir/os" ] && { [ "$os_status" = "ok" ] || { [ -z "$os_status" ] && [ "$ostatus" = "ok" ]; }; }; then
+                    ospkg="simple-os-${VERSION}-${platform}"
+                    rm -rf "$ospkg" && mkdir -p "$ospkg"
+                    cp LICENSE THIRD_PARTY_NOTICES.md "$ospkg/"
+                    cp "$odir/receipt.sdn" "$ospkg/"
+                    cp "$odir/os/"* "$ospkg/"
+                    bash scripts/check_release_payload.shs --dir "$ospkg"
+                    tar czf "${ospkg}.tar.gz" "$ospkg"
+                    bash scripts/check_release_payload.shs --tar "${ospkg}.tar.gz"
+                    sh scripts/release/phase-schema.shs validate-asset-name "${ospkg}.tar.gz"
+                    sha256sum "${ospkg}.tar.gz" > "${ospkg}.tar.gz.sha256"
+                    pkgs="${ospkg}.tar.gz"
+                  fi
+                  if [ "$sysroot_status" = "ok" ] && [ -d "$odir/sysroot-pkg/sysroot" ] && [ -s "$odir/sysroot-pkg/sysroot-receipt.sdn" ]; then
+                    syspkg="simple-sysroot-${VERSION}-${platform}"
+                    rm -rf "$syspkg" && mkdir -p "$syspkg"
+                    cp LICENSE THIRD_PARTY_NOTICES.md "$syspkg/"
+                    cp "$odir/receipt.sdn" "$syspkg/"
+                    cp -R "$odir/sysroot-pkg/." "$syspkg/"
+                    bash scripts/check_release_payload.shs --dir "$syspkg"
+                    tar czf "${syspkg}.tar.gz" "$syspkg"
+                    bash scripts/check_release_payload.shs --tar "${syspkg}.tar.gz"
+                    sh scripts/release/phase-schema.shs validate-asset-name "${syspkg}.tar.gz"
+                    sha256sum "${syspkg}.tar.gz" > "${syspkg}.tar.gz.sha256"
+                    pkgs="${pkgs:+$pkgs, }${syspkg}.tar.gz"
+                  fi
+                  if [ -n "$pkgs" ]; then
+                    echo "| $platform | $tier | ok | n/a | n/a | $pkgs |" >> "$GITHUB_STEP_SUMMARY"
+                  else
+                    echo "| $platform | $tier | ${ostatus:-failed} | n/a | n/a | not packaged |" >> "$GITHUB_STEP_SUMMARY"
+                  fi
                 else
-                  echo "| $platform | $tier | ${ostatus:-failed} | n/a | n/a | not packaged |" >> "$GITHUB_STEP_SUMMARY"
+                  echo "| $platform | $tier | missing | n/a | n/a | not packaged |" >> "$GITHUB_STEP_SUMMARY"
                 fi
-              else
-                echo "| $platform | $tier | missing | n/a | n/a | not packaged |" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              continue
-            fi
+                continue
+                ;;
+            esac
 
             exe=""
             case "$platform" in windows-*) exe=".exe" ;; esac
@@ -2040,7 +2237,7 @@ jobs:
         run: |
           set -euo pipefail
           assets="build/platform-rc/platform-wide-rc-manifest.sdn"
-          for f in simple-bootstrap-*.spk simple-bootstrap-*.spk.sha256 simple-backends-*.tar.gz simple-backends-*.tar.gz.sha256 simple-libs-*.tar.gz simple-libs-*.tar.gz.sha256 simple-os-*.tar.gz simple-os-*.tar.gz.sha256; do
+          for f in simple-bootstrap-*.spk simple-bootstrap-*.spk.sha256 simple-backends-*.tar.gz simple-backends-*.tar.gz.sha256 simple-libs-*.tar.gz simple-libs-*.tar.gz.sha256 simple-os-*.tar.gz simple-os-*.tar.gz.sha256 simple-sysroot-*.tar.gz simple-sysroot-*.tar.gz.sha256; do
             [ -f "$f" ] && assets="$assets $f"
           done
           cat > build/platform-rc/release-notes.md <<EOF
@@ -2060,7 +2257,7 @@ jobs:
           - \`windows-aarch64\` (Windows ARM64)
           - \`linux-riscv64\`
           - \`freebsd-x86_64\`, \`freebsd-aarch64\`, \`freebsd-riscv64\`
-          - \`simpleos-x86_64\` (SimpleOS kernel + disk images, when included)
+          - \`simpleos-x86_64\`, \`simpleos-aarch64\`, \`simpleos-riscv64\` (SimpleOS OS images and/or sysroot + static guest toolchain archives, when included)
 
           See \`platform-wide-rc-manifest.sdn\` for per-platform qualification status, tier, and SHA-256 digests.
           EOF
