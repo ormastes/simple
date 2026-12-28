@@ -139,8 +139,26 @@ validate_manifest() {
       prod = row[r, "product_id"]
       st = row[r, "state"]
 
-      if (prof != "bootstrap" && prof != "sdk" && prof != "optional-tools") {
+      if (prof != "bootstrap" && prof != "sdk" && prof != "target-sdk" && prof != "optional-tools") {
         print "validate-downloads-manifest: invalid profile on row " r ": " prof > "/dev/stderr"
+        exit 1
+      }
+      if (prof == "target-sdk") {
+        if (plat !~ /^simpleos-/) {
+          print "validate-downloads-manifest: target-sdk profile only allowed for simpleos-* platforms on row " r ": " plat > "/dev/stderr"
+          exit 1
+        }
+        if (abi != "elf") {
+          print "validate-downloads-manifest: target-sdk requires abi=elf on row " r ": " abi > "/dev/stderr"
+          exit 1
+        }
+        if (row[r, "tier"] != "experimental") {
+          print "validate-downloads-manifest: target-sdk must be tier=experimental on row " r ": " row[r, "tier"] > "/dev/stderr"
+          exit 1
+        }
+      }
+      if (plat ~ /^simpleos-/ && prof != "target-sdk") {
+        print "validate-downloads-manifest: simpleos-* platform must use profile=target-sdk on row " r ": " prof > "/dev/stderr"
         exit 1
       }
       if (st != "qualified" && st != "unqualified" && st != "missing" && st != "withdrawn") {
@@ -184,6 +202,14 @@ validate_manifest() {
         if (index(aurl, "https://github.com/ormastes/simple/releases/download/") != 1) {
           print "validate-downloads-manifest: invalid asset_url origin on " tuple_key ": " aurl > "/dev/stderr"
           exit 1
+        }
+
+        if (prof == "target-sdk") {
+          ph = row[r, "phase"]
+          if (ph == "" || ph == "none") {
+            print "validate-downloads-manifest: invalid phase for qualified target-sdk on " tuple_key ": " ph > "/dev/stderr"
+            exit 1
+          }
         }
 
         if (prof == "sdk") {
@@ -477,7 +503,71 @@ run_selftest() {
     exit 1
   }
 
-  echo "PASS — validate-downloads-manifest selftest (8 good passed, 6 negative rejected)"
+  cat > "$_st_tmp/simpleos_target_sdk.sdn" <<'EOF'
+schema: simple-downloads-v1
+release_tag: sdk-1.0.0-rc.81
+version: 1.0.0-rc.81
+channel: rc
+source_revision: 0123456789abcdef0123456789abcdef01234567
+release_status: partial_rc
+generated_at: 2026-12-28T00:00:00Z
+provenance: github-release:ormastes/simple@0123456789abcdef0123456789abcdef01234567
+rows:
+  - id: simple-sdk-simpleos-x86_64-elf-release
+    product_id: simple-sdk
+    profile: target-sdk
+    platform: simpleos-x86_64
+    triple: x86_64-unknown-simpleos
+    abi: elf
+    tier: experimental
+    variant: release
+    phase: experimental-sysroot
+    state: qualified
+    withdrawn_reason: none
+    superseded_by: none
+    asset_name: simple-sdk-1.0.0-rc.81-simpleos-x86_64.spk
+    asset_url: https://github.com/ormastes/simple/releases/download/sdk-1.0.0-rc.81/simple-sdk-1.0.0-rc.81-simpleos-x86_64.spk
+    byte_length: 1024
+    sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    runtime_abi: simpleos-elf-x86_64-v1
+    stdlib_id: simpleos-sysroot-1.0.0-rc.81
+    producer_digest: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    host_prerequisites: cc,ld
+    optional_tools_pin: none
+    qualification_ref: https://github.com/ormastes/simple/releases/tag/sdk-1.0.0-rc.81
+    cap_compiler: none
+    cap_interpreter: none
+    cap_loader: none
+    cap_runtime_stdlib: none
+    cap_build_runner: none
+    cap_test_runner: none
+    cap_spm: none
+    cap_scv_local: none
+    cap_check_fmt_lint_doc: none
+    cap_doctor: none
+receipts:
+EOF
+  validate_manifest "$_st_tmp/simpleos_target_sdk.sdn" "$_st_tmp/simpleos_target_sdk.json" || {
+    echo "SELFTEST FAIL: expected simpleos_target_sdk.sdn to pass" >&2
+    exit 1
+  }
+  sed 's/profile: target-sdk/profile: sdk/' "$_st_tmp/simpleos_target_sdk.sdn" > "$_st_tmp/simpleos_bad_profile.sdn"
+  if validate_manifest "$_st_tmp/simpleos_bad_profile.sdn" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: simpleos-x86_64 with profile=sdk unexpectedly passed" >&2
+    exit 1
+  fi
+  sed 's/abi: elf/abi: gnu/' "$_st_tmp/simpleos_target_sdk.sdn" > "$_st_tmp/simpleos_bad_abi.sdn"
+  if validate_manifest "$_st_tmp/simpleos_bad_abi.sdn" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: simpleos-x86_64 target-sdk with abi=gnu unexpectedly passed" >&2
+    exit 1
+  fi
+  sed 's/profile: target-sdk/profile: bogus-sdk/' "$_st_tmp/simpleos_target_sdk.sdn" > "$_st_tmp/simpleos_bogus_profile.sdn"
+  if validate_manifest "$_st_tmp/simpleos_bogus_profile.sdn" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: bogus-sdk profile unexpectedly passed" >&2
+    exit 1
+  fi
+
+  echo "PASS — validate-downloads-manifest selftest (9 good passed, 9 negative rejected)"
   exit 0
 }
 
