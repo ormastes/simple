@@ -1,0 +1,78 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/engine.spl
+# @cover src/lib/gc_async_mut/gpu/engine2d/shaders/font_atlas_batch.comp
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_cuda_lcd.spl
+# @cover src/lib/common/gpu/font_atlas_composite.spl
+# @req REQ-WEB-003
+"""
+# Prevention spec: Skia A8 gray-glyph mask composite parity at device scale 4
+
+Regression prevention for `web_render_submit_14px_label_row_off_by_one_at_scale_4_2026-12-23`.
+
+At device scale 4, 14px form-control labels render at 56 device px via the
+gray A8 glyph path. Skia's `SkBlitMask_D32_A8` / `SkBlendARGB32` composites
+preblended A8 coverage `sa` over an opaque destination as:
+    sc = sa + 1, ds = 256 - sa
+    out = ((src * sc) >> 8) + ((dst * ds) >> 8)
+Using `color.blend()` (`round(s*a/255) + div255r(d*(255-a))`) rounded the
+source channel up by 1/255 at critical coverages (e.g. `#172033` on `#ffffff`
+at preblended coverage 119 painted `rgb(147, 151, 160)` instead of Chrome 159's
+`rgb(146, 151, 159)`), pushing bottom row 349 of 14px k=4 submit labels above
+the `< 160` ink threshold.
+"""
+# @tag: unit, browser_engine, layout, form_control, device_scale, chrome159
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+use std.common.gpu.font_atlas_composite.{
+    font_atlas_composite_directx_hlsl_source
+}
+
+val PREV_FU_FONTS: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff;font:16px/1.5 sans-serif}}button,input{{padding:8px;border:1px solid #94a3b8;color:#172033;background:#fff;margin:0}} div{{height:40px}}</style></head><body><div style=\"height:60px\"><button style=\"font-size:12px\">Go</button><button style=\"font-size:14px\">Go</button><button style=\"font-size:16px\">Go</button><button style=\"font-size:18px\">Go</button><button style=\"font-size:20px\">Go</button></div><div style=\"height:60px\"><input type=\"submit\" value=\"Go\" style=\"font-size:12px\"><input type=\"submit\" value=\"Go\" style=\"font-size:14px\"><input type=\"submit\" value=\"Go\" style=\"font-size:16px\"><input type=\"submit\" value=\"Go\" style=\"font-size:18px\"><input type=\"submit\" value=\"Go\" style=\"font-size:20px\"></div><div style=\"height:60px\"><input type=\"text\" value=\"Go\" style=\"font-size:16px;width:60px\"><button style=\"font-size:1.2em\">Go</button><button style=\"font-size:16px;line-height:1\">Go</button></div></body></html>"
+
+fn _row_min_max_channel(px: [u32], dw: i32, x0: i32, x1: i32, y: i32) -> i32:
+    var best = 255
+    var x = x0
+    while x < x1:
+        val p = px[y * dw + x]
+        val r = ((p >> 16) & 255u32) as i32
+        val g = ((p >> 8) & 255u32) as i32
+        val b = (p & 255u32) as i32
+        var mx = r
+        if g > mx: mx = g
+        if b > mx: mx = b
+        if mx < best:
+            best = mx
+        x = x + 1
+    best
+
+describe "A8 gray-glyph SkBlendARGB32 parity prevention (k=4 14px submit label)":
+    it "inks row 349 of 14px submit and row 109 of 14px button at Chrome's exact rgb(146,151,159) with clean white below":
+        step("Render FU_FONTS at k=4 on cpu_simd")
+        val p4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PREV_FU_FONTS, 400, 245, 4, "cpu_simd")
+        val dw = 1600
+        step("Verify submit 14px bottom row y=349 darkest pixel reaches Chrome 159's exact rgb(146,151,159) and y=350 is pure white")
+        expect(_row_min_max_channel(p4, dw, 160, 260, 349)).to_equal(159)
+        expect(p4[349 * dw + 194] & 0xFFFFFFu32).to_equal(0x92979Fu32)
+        expect(_row_min_max_channel(p4, dw, 160, 260, 350)).to_equal(255)
+        step("Verify button 14px bottom row y=109 matches submit 14px with exact rgb(146,151,159) and y=110 is pure white")
+        expect(_row_min_max_channel(p4, dw, 160, 260, 109)).to_equal(159)
+        expect(p4[109 * dw + 194] & 0xFFFFFFu32).to_equal(0x92979Fu32)
+        expect(_row_min_max_channel(p4, dw, 160, 260, 110)).to_equal(255)
+
+    it "keeps Vulkan GLSL, DirectX HLSL, and CUDA batch font kernels aligned with SkBlendARGB32":
+        step("Verify Vulkan font_atlas_batch.comp uses SkBlendARGB32 opaque A8 blend")
+        val glsl = file_read("src/lib/gc_async_mut/gpu/engine2d/shaders/font_atlas_batch.comp")
+        expect(glsl).to_contain("uint sc=sa+1u,ds=256u-sa;")
+        expect(glsl).to_contain("uint b=((cb*sc)>>8u)+((db*ds)>>8u);")
+        step("Verify DirectX HLSL packed font kernel uses the same SkBlendARGB32 rule")
+        val hlsl = font_atlas_composite_directx_hlsl_source()
+        expect(hlsl).to_contain("uint sc = sa + 1u, ds = 256u - sa;")
+        expect(hlsl).to_contain("uint b = ((cb * sc) >> 8u) + ((db * ds) >> 8u);")
+        step("Verify CUDA LCD/gray batch kernel uses the same SkBlendARGB32 rule")
+        val cuda = file_read("src/lib/gc_async_mut/gpu/engine2d/backend_cuda_lcd.spl")
+        expect(cuda).to_contain("unsigned sc = sa + 1u, ds = 256u - sa;")
+        expect(cuda).to_contain("unsigned bo = ((cb * sc) >> 8) + ((db * ds) >> 8);")
+        expect(cuda).to_contain("add.s32 \t%r176, %r32, 1;")
+        expect(cuda).to_contain("add.s32 \t%r177, %r34, 1;")
