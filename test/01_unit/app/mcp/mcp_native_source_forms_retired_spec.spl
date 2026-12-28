@@ -1,0 +1,56 @@
+# @cover src/app/mcp/main_static_tools.spl
+# @cover src/app/mcp/main_lazy_caret_tools.spl
+# @cover src/app/mcp/main_lazy_ctx_tools.spl
+# @req REQ-SSPEC-APP
+"""
+# Prevention spec: MCP native source-form workarounds retired
+
+Verifies `mcp_native_source_form_gaps_2026_10_11`:
+- All three temporary `WORKAROUND(...)` adaptations in `src/app/mcp/` are retired
+  in favor of direct brace `StructLit`, `array.extend`, and `f64.to_int()`.
+- `_mcp_static_tool_table()` constructs tool descriptors accurately via brace `StructLit`.
+- `handle_simple_ctx_index` + `handle_simple_ctx_search` formats BM25 scores via
+  saturating `(score * 1000.0).to_int()`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, env_set, env_get, dir_create, dir_remove_all, time_now_unix_micros}
+use app.mcp.main_static_tools.{_mcp_static_tool_table}
+use app.mcp.main_lazy_ctx_tools.{handle_simple_ctx_index, handle_simple_ctx_search}
+
+describe "MCP native source forms after workaround retirement":
+    it "retires all three temporary WORKAROUND tags in src/app/mcp":
+        val static_src = file_read("src/app/mcp/main_static_tools.spl")
+        val caret_src = file_read("src/app/mcp/main_lazy_caret_tools.spl")
+        val ctx_src = file_read("src/app/mcp/main_lazy_ctx_tools.spl")
+
+        expect(static_src.contains("WORKAROUND(")).to_equal(false)
+        expect(caret_src.contains("WORKAROUND(")).to_equal(false)
+        expect(ctx_src.contains("WORKAROUND(")).to_equal(false)
+
+        expect(static_src).to_contain("McpStaticTool { name: name, desc: desc, req: req }")
+        expect(caret_src).to_contain("child_argv.extend(argv)")
+        expect(ctx_src).to_contain("val milli = (score * 1000.0).to_int()")
+
+    it "builds the static MCP tool descriptor table via brace StructLit":
+        val tools = _mcp_static_tool_table()
+        expect(tools.len()).to_be_greater_than(10)
+        expect(tools[0].name).to_equal("debug_create_session")
+        expect(tools[0].desc).to_contain("Create a debug session")
+        expect(tools[0].req).to_equal("[]")
+
+    it "formats BM25 hit scores via f64.to_int() without truncation drift":
+        val prev = env_get("SIMPLE_CTX_DIR") ?? ""
+        val scratch = "/tmp/mcp_ctx_retired_spec_" + time_now_unix_micros().to_text()
+        val _mk = dir_create(scratch, true)
+        env_set("SIMPLE_CTX_DIR", scratch)
+
+        val idx_res = handle_simple_ctx_index("1", "{\"source\":\"retired_spec\",\"content\":\"alpha beta gamma alpha delta\"}")
+        val search_res = handle_simple_ctx_search("2", "{\"query\":\"alpha\"}")
+
+        env_set("SIMPLE_CTX_DIR", prev)
+        val _rm = dir_remove_all(scratch)
+
+        expect(idx_res).to_contain("\"result\"")
+        expect(search_res).to_contain("score=")
+        expect(search_res).to_contain("source=retired_spec")

@@ -1,0 +1,47 @@
+# @cover src/compiler/10.frontend/core/lexer.spl
+# @cover src/compiler/10.frontend/parser_types_expr.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec: lexer snapshot release and TypeKind tuple payload decode under interpreted mode
+
+Verifies the self-hosted interpreter fixes for `check_exits_2_without_message_under_selfhosted_run_2026-12-24`:
+- `lex_snapshot_commit` and `lex_snapshot_rollback` release `[i64]` and `[text]`
+  snapshot buffers through generic `_sffi_array_free<T>(array: [T])` without
+  failing the HIR interpreter's parameter-type check (`i64` vs `array`).
+- `parser_type_kind_named_name` and `parser_type_kind_named_args` decode multi-slot
+  `TypeKind.Named` enum tuple payloads through `_sffi_tuple_get<T>(tuple: any, index: i64)`
+  without failing the HIR interpreter's parameter-type check (`i64` vs `tuple`).
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.core.lexer.{lex_init, lex_next, lex_cur_text_get, lex_snapshot_save, lex_snapshot_commit, lex_snapshot_rollback}
+use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_kind_named_name, parser_type_kind_named_args}
+
+describe "lexer snapshot array release under interpreted execution":
+    it "commits a lexer snapshot without array-vs-i64 parameter error":
+        lex_init("val alpha = 42\n")
+        lex_next()
+        expect(lex_cur_text_get()).to_equal("val")
+        val snap = lex_snapshot_save()
+        lex_next()
+        expect(lex_cur_text_get()).to_equal("alpha")
+        lex_snapshot_commit(snap)
+        expect(lex_cur_text_get()).to_equal("alpha")
+
+    it "rolls back a lexer snapshot and restores token stream state":
+        lex_init("fn check_ok(x: i64) -> i64:\n    x + 1\n")
+        lex_next()
+        expect(lex_cur_text_get()).to_equal("fn")
+        val snap = lex_snapshot_save()
+        lex_next()
+        expect(lex_cur_text_get()).to_equal("check_ok")
+        lex_snapshot_rollback(snap)
+        expect(lex_cur_text_get()).to_equal("fn")
+
+    it "decodes TypeKind.Named tuple payloads without tuple-vs-i64 parameter error":
+        val sp = Span(0, 0, 1, 1, "t.spl", 0)
+        val arg = Type(kind: TypeKind.Named("i64", []), span: sp)
+        val named = TypeKind.Named("Result", [arg])
+        expect(parser_type_kind_named_name(named)).to_equal("Result")
+        expect(parser_type_kind_named_args(named).len()).to_equal(1)
