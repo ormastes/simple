@@ -467,7 +467,7 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
             summary: stage_summary
         )
 
-    val exec_err = _execute_platform_build(plan.platform, stage_dir, planned_cmds)
+    val exec_err = _execute_platform_build(plan.platform, stage_dir, planned_cmds, req.release)
     if exec_err != "":
         return MobileCliResult(
             exit_code: 1,
@@ -508,7 +508,7 @@ fn _load_manifest_for_request(req: MobileBuildRequest, spm_plan: bool) -> Result
         return Ok(default_mobile_manifest())
     Err("Mobile manifest not found: {req.manifest_path}")
 
-fn _execute_platform_build(platform: MobilePlatformTarget, stage_dir: text, cmds: [text]) -> text:
+fn _execute_platform_build(platform: MobilePlatformTarget, stage_dir: text, cmds: [text], is_release: bool) -> text:
     val tool = match platform:
         case MobilePlatformTarget.Android: "gradle"
         case MobilePlatformTarget.Ios: "xcodebuild"
@@ -520,7 +520,18 @@ fn _execute_platform_build(platform: MobilePlatformTarget, stage_dir: text, cmds
     if which_code != 0:
         return "Required platform toolchain '{tool}' is not installed on this host (staged files in {stage_dir}; run with --dry-run on non-target hosts)"
 
-    val cmd_line = cmds.join(" && ")
+    if platform == MobilePlatformTarget.Ios and file_exists("scripts/build/build-ios-metal-staticlib.shs"):
+        val ios_sdk = if is_release then "iphoneos" else "iphonesimulator"
+        val lib_out = "{stage_dir}/Libs/libsimple_embedded_app.a"
+        val (_, lib_err, lib_code) = process_run("sh", [
+            "scripts/build/build-ios-metal-staticlib.shs",
+            "--sdk", ios_sdk,
+            "--out", lib_out
+        ])
+        if lib_code != 0:
+            return "Failed to build iOS Metal staticlib ({ios_sdk}): {lib_err}"
+
+    val cmd_line = "cd \"{stage_dir}\" && " + cmds.join(" && ")
     val (_, stderr, run_code) = process_run("sh", ["-c", cmd_line])
     if run_code != 0:
         return "Mobile build command failed (exit={run_code}): {stderr}"
