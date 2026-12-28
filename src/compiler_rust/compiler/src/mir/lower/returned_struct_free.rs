@@ -1536,7 +1536,7 @@ pub(super) fn is_transient_scope_call(name: &str) -> bool {
         || name.contains("parse_closure_session_end")
 }
 
-fn expr_has_transient_scope_call(e: &HirExpr) -> bool {
+pub(super) fn expr_has_transient_scope_call(e: &HirExpr) -> bool {
     if let HirExprKind::Call { func, .. } = &e.kind {
         if let HirExprKind::Global(name) = &func.kind {
             if is_transient_scope_call(name) {

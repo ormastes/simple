@@ -3,19 +3,34 @@
 """
 Reproducer for `seed_live_scope_object_retention_2026-12-11`:
 - Inline `while`-loop `class` and `struct` object locals directly inside a
-  function (`main`) that opens and closes a transient scope must be released
-  per iteration behind `rt_object_unscoped` / `rt_object_release_ok` instead
-  of being retained until `rt_transient_array_scope_end()`.
-- Pre-fix retains all 500,000 objects until scope end (RSS growth > 60 MiB
-  and zero `rt_free` calls in `main` MIR); post-fix emits guarded per-iteration
-  releases and stays flat (< 16 MiB delta).
+  function (`main`) that opens and closes a transient scope (plus helper
+  `score_item`) must be released per iteration behind `rt_object_unscoped` /
+  `rt_object_release_ok` instead of being retained until
+  `rt_transient_array_scope_end()`.
+- Pre-fix retains all 500,000 inline objects until scope end (RSS growth
+  > 60 MiB and zero `rt_free` calls in `main` MIR); post-fix emits guarded
+  per-iteration releases and stays flat (< 16 MiB delta).
 """
 
 use std.spec.{describe, it, expect}
 use std.spec.engine_probe.{simple_binary}
-use std.io_runtime.{process_run_timeout}
+use std.io_runtime.{env_get, file_exists, process_run_timeout}
 
 val REPRO_PROBE = "test/fixtures/compiler/seed_live_scope_object_retention/repro_main_loop_live_scope.spl"
+
+fn seed_compiler_binary() -> text:
+    val spec_compiler = env_get("SIMPLE_SPEC_COMPILER")
+    if spec_compiler != "":
+        return spec_compiler
+    val seed_bin = env_get("SIMPLE_SEED_BINARY")
+    if seed_bin != "":
+        return seed_bin
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "":
+        return configured
+    if file_exists("src/compiler_rust/target/bootstrap/simple"):
+        return "src/compiler_rust/target/bootstrap/simple"
+    simple_binary()
 
 fn parse_rss_delta_kib(out: text) -> i64:
     for line in out.split("\n"):
@@ -26,13 +41,13 @@ fn parse_rss_delta_kib(out: text) -> i64:
     -999999
 
 describe "seed live-scope inline loop object retention reproducer":
-    it "reclaims inline class and struct loop locals inside a live transient scope under strict JIT":
+    it "reclaims inline class, struct, and helper-fn loop locals inside a live transient scope under strict JIT":
         val args: [text] = [
             "SIMPLE_LIB=src",
             "SIMPLE_EXECUTION_MODE=jit",
             "SIMPLE_JIT_STRICT=1",
             "SIMPLE_JIT_STRICT_ALL=1",
-            simple_binary(),
+            seed_compiler_binary(),
             "run",
             REPRO_PROBE
         ]
@@ -40,7 +55,7 @@ describe "seed live-scope inline loop object retention reproducer":
         expect(code).to_equal(0)
         expect(err.contains("jit-fallback")).to_equal(false)
         expect(err.contains("E-EXECUTION-JIT-REQUIRED")).to_equal(false)
-        expect(out).to_contain("began=true ended=true class_acc=62500500000 struct_acc=62500500000")
+        expect(out).to_contain("began=true ended=true class_acc=62500500000 struct_acc=62500500000 fn_acc=62500500000")
         val delta_kib = parse_rss_delta_kib(out)
         expect(delta_kib).to_be_greater_than(-999999)
         expect(delta_kib).to_be_less_than(16384)
@@ -49,14 +64,18 @@ describe "seed live-scope inline loop object retention reproducer":
         val args: [text] = [
             "SIMPLE_LIB=src",
             "SIMPLE_EXECUTION_MODE=jit",
+            "SIMPLE_JIT_STRICT=1",
+            "SIMPLE_JIT_STRICT_ALL=1",
             "SIMPLE_DUMP_MIR=main",
-            simple_binary(),
+            seed_compiler_binary(),
             "run",
             REPRO_PROBE
         ]
         val (out, err, code) = process_run_timeout("env", args, 120000)
         expect(code).to_equal(0)
         val combined = out + err
+        expect(combined).to_contain("ClassBoxItem")
+        expect(combined).to_contain("StructBoxItem")
         expect(combined).to_contain("Pure(\"rt_object_unscoped\")")
         expect(combined).to_contain("Pure(\"rt_object_release_ok\")")
         expect(combined).to_contain("Pure(\"rt_free\")")

@@ -5481,17 +5481,19 @@ pub extern "C" fn rt_object_unscoped(value: RuntimeValue) -> i64 {
     if value.0 & TAG_MASK != TAG_HEAP {
         return 0;
     }
-    // No scope or session live: nothing can own the object (a raw scope is
-    // only ever opened with the transient heap scope). The common case.
+    let raw_owner = unsafe { spl_raw_block_scope_owner_v1((value.0 & !TAG_MASK) as usize) };
+    // No scope or session live: nothing can own a live registered object.
+    // Unregistered / already-freed pointers fail closed with 0.
     if !transient_or_session_heap_live() {
-        return 1;
+        return i64::from(raw_owner >= 0 || super::heap::is_registered_heap_ptr(value.as_heap_ptr()));
     }
     let scope_token = || -rt_transient_array_scope_identity_v1();
-    match unsafe { spl_raw_block_scope_owner_v1((value.0 & !TAG_MASK) as usize) } {
+    match raw_owner {
         1 => scope_token(),
         0 => 1,
         _ if rc_graph_scope_owns(value) => scope_token(),
-        _ => i64::from(!session_heap_owns(value)),
+        _ if super::heap::is_registered_heap_ptr(value.as_heap_ptr()) => i64::from(!session_heap_owns(value)),
+        _ => 0,
     }
 }
 

@@ -3029,3 +3029,99 @@ fn main() -> i64:
     .unwrap();
     assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 42);
 }
+
+#[test]
+fn factory_calling_scope_end_helper_is_not_released_in_scope_controlling_function() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+class BoxItem:
+    a: i64
+    b: i64
+
+class Maker:
+    tag: i64
+
+    fn make_and_close() -> BoxItem:
+        val b = BoxItem(a: self.tag, b: 20)
+        close_scope()
+        b
+
+fn close_scope():
+    val _ = rt_transient_array_scope_end()
+
+fn make_and_close() -> BoxItem:
+    val b = BoxItem(a: 10, b: 20)
+    close_scope()
+    b
+
+fn run_free_factory() -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    val x = make_and_close()
+    0
+
+fn run_method_factory(m: Maker) -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    val x = m.make_and_close()
+    0
+
+fn main() -> i64:
+    val m = Maker(tag: 10)
+    run_free_factory() + run_method_factory(m)
+"#;
+    let jit = compile(source, true, |module| {
+        for fn_name in ["run_free_factory", "run_method_factory"] {
+            let f = module.functions.iter().find(|f| f.name == fn_name).unwrap();
+            let frees = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_free"))
+                .count();
+            assert_eq!(
+                frees, 0,
+                "{fn_name}: summarized factory call must not be released in a scope-controlling function"
+            );
+        }
+    })
+    .unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 0);
+}
+
+#[test]
+fn lambda_calling_scope_end_disables_unguarded_array_free() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+fn close_in_lambda() -> i64:
+    val tmp = [1, 2, 3]
+    val n = tmp.len()
+    val closer = \: rt_transient_array_scope_end()
+    val _ = closer()
+    n
+
+fn main() -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    close_in_lambda()
+"#;
+    let jit = compile(source, true, |module| {
+        let f = module.functions.iter().find(|f| f.name == "close_in_lambda").unwrap();
+        let array_frees = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_array_free"))
+            .count();
+        assert_eq!(
+            array_frees, 0,
+            "lambda body invoking rt_transient_array_scope_end must mark has_transient_scope"
+        );
+    })
+    .unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 3);
+}

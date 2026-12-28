@@ -17337,11 +17337,12 @@ static int64_t rt_core_object_container_token(uint32_t scope_id) {
 
 int64_t rt_object_unscoped(int64_t value) {
     if (!rt_core_is_heap(value)) return 0;
-    /* No scope or session live: nothing can own it (the common case). */
-    if (!rt_core_transient_array_scope_active && !rt_core_session_heap_live_id) return 1;
     void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
     int8_t owned = 0;
-    if (rt_transient_raw_owner_query(ptr, NULL, &owned)) return owned ? rt_core_object_scope_token() : 1;
+    if (rt_transient_raw_owner_query(ptr, NULL, &owned)) {
+        if (!rt_core_transient_array_scope_active && !rt_core_session_heap_live_id) return 1;
+        return owned ? rt_core_object_scope_token() : 1;
+    }
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     uint64_t stored = 0;
     if (spl_persistent_raw_stored_v1((uintptr_t)ptr, &stored)) return 1;
@@ -17355,7 +17356,7 @@ int64_t rt_object_unscoped(int64_t value) {
     if (e) return rt_core_object_container_token(e->transient_scope_id);
     RtCoreDict* d = rt_core_as_dict(value);
     if (d) return rt_core_object_container_token(d->transient_scope_id);
-    return 1; /* untracked by any scope or session (as Rust answers) */
+    return 0; /* fail closed for unregistered / already-freed pointers */
 }
 
 /* Todo 1149: 1 when an object whose creation answered `token` may be

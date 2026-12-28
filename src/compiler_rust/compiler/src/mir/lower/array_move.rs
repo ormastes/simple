@@ -1757,6 +1757,7 @@ pub(crate) fn compute_borrow_summary(
                 bad: HashSet::new(),
                 init_ok: HashSet::new(),
                 obj_init_ok: HashSet::new(),
+                literal_objects_only: false,
                 deps: Some(Vec::new()),
                 fresh: None,
                 push_copies: None,
@@ -4295,6 +4296,7 @@ fn compute_fresh_returns(
                 bad: HashSet::new(),
                 init_ok: HashSet::new(),
                 obj_init_ok: HashSet::new(),
+                literal_objects_only: false,
                 deps: None,
                 fresh: Some(FreshScan {
                     exempt,
@@ -5916,6 +5918,9 @@ impl<'a> Analysis<'a> {
                 }
             }
             HirExprKind::Lambda { body, captures, .. } => {
+                if super::returned_struct_free::expr_has_transient_scope_call(body) {
+                    self.has_transient_scope = true;
+                }
                 for idx in captures {
                     self.closure_locals.insert(*idx);
                     self.disqualify(*idx);
@@ -6480,6 +6485,10 @@ struct ReleaseScan<'x, 'a> {
     /// of exactly the slot's type (`release_object_fields`). Kept apart from
     /// `init_ok` so no array verdict depends on them.
     obj_init_ok: HashSet<usize>,
+    /// When true (transient-scope-controlling functions), admit only direct
+    /// `StructInit` literals into `obj_init_ok`, never summarized factory calls
+    /// whose transitive callees could end the scope before returning.
+    literal_objects_only: bool,
     /// Summary mode (`compute_borrow_summary`): instead of consulting the
     /// summary, record each array local passed as a direct-call argument as
     /// `(local, callee, position, argument count)` and allow the mention.
@@ -6952,8 +6961,12 @@ impl ReleaseScan<'_, '_> {
                 // Todo 611: the result of a class factory every definition of
                 // which returns a fresh block of exactly the slot's type
                 // (`object_borrow::compute_fresh_objects`). Lowering confirms
-                // the stored register is that plain call's result.
+                // the stored register is that plain call's result. Excluded
+                // under `literal_objects_only` (transient-scope-controlling
+                // functions), where a factory's transitive helper could end
+                // the scope before `rt_object_unscoped` runs in the caller.
                 if self.object_mode()
+                    && !self.literal_objects_only
                     && value.ty == slot_ty
                     && self.release_object_fields(slot_ty).is_some()
                     && matches!(&value.kind, HirExprKind::Call { func, .. }
@@ -6967,6 +6980,7 @@ impl ReleaseScan<'_, '_> {
                 // slot's type. Lowering confirms the stored register is the
                 // `MethodCallStatic` of that name (`last_method_result`).
                 if self.object_mode()
+                    && !self.literal_objects_only
                     && value.ty == slot_ty
                     && self.release_object_fields(slot_ty).is_some()
                     && super::object_borrow::method_factory_key(self.a.registry, value)
@@ -7522,6 +7536,7 @@ impl Analysis<'_> {
             bad: HashSet::new(),
             init_ok: HashSet::new(),
             obj_init_ok: HashSet::new(),
+            literal_objects_only: objects_only,
             deps: None,
             fresh: None,
             push_copies: Some(PushCopyScan::default()),
