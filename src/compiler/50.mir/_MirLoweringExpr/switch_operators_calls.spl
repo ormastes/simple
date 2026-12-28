@@ -7223,6 +7223,11 @@ impl MirLowering:
         # Some(v)/None matches. Verified empirically on this exact code.
         var enum_deep_flags: [i64] = []
         var enum_arm_srcidx: [i64] = []
+        # Parallel to enum_discs: Option arm mode when payload is a user enum
+        # declaring `None`: 0 = exact disc (`case Some(x)` / `case nil`),
+        # 1 = `case None:` (empty or `T.None`), 2 = present-value `Some(...)`
+        # arm (`case T.None:`, `case T.Full:`, or `case Some(T.None):`).
+        var enum_opt_arm_modes: [i64] = []
         # Parallel to enum_discs: 0 = enum variant arm, 1 = literal arm in a
         # mixed literal + enum match over a dynamic (`list` / `Any`) subject.
         var enum_arm_kinds: [i64] = []
@@ -7671,6 +7676,16 @@ impl MirLowering:
                             case _:
                                 ()
                     enum_deep_flags = enum_deep_flags.push(deep_flag)
+                    var opt_arm_mode = 0
+                    if variant == "None":
+                        opt_arm_mode = 1
+                    elif variant == "Some":
+                        val etype_is_optional = match etype.kind:
+                            case Optional(_): true
+                            case _: false
+                        if deep_flag == 1 or etype_is_optional:
+                            opt_arm_mode = 2
+                    enum_opt_arm_modes = enum_opt_arm_modes.push(opt_arm_mode)
                     enum_arm_srcidx = enum_arm_srcidx.push(ai)
                     enum_arm_kinds = enum_arm_kinds.push(0)
                     enum_arm_owner_keys = enum_arm_owner_keys.push(lookup_key)
@@ -7717,6 +7732,7 @@ impl MirLowering:
                         enum_arities = enum_arities.push(0)
                         enum_variants = enum_variants.push("")
                         enum_deep_flags = enum_deep_flags.push(0)
+                        enum_opt_arm_modes = enum_opt_arm_modes.push(0)
                         enum_arm_srcidx = enum_arm_srcidx.push(ai)
                         enum_arm_kinds = enum_arm_kinds.push(1)
                         enum_arm_owner_keys = enum_arm_owner_keys.push("")
@@ -7750,6 +7766,7 @@ impl MirLowering:
                         enum_arities = enum_arities.push(0)
                         enum_variants = enum_variants.push("None")
                         enum_deep_flags = enum_deep_flags.push(0)
+                        enum_opt_arm_modes = enum_opt_arm_modes.push(0)
                         enum_arm_srcidx = enum_arm_srcidx.push(ai)
                         enum_arm_kinds = enum_arm_kinds.push(0)
                         enum_arm_owner_keys = enum_arm_owner_keys.push(if enum_key != "": enum_key else: enum_name)
@@ -7792,6 +7809,8 @@ impl MirLowering:
         # normalized discriminant. Scoped to Option only, so every other enum
         # match stays byte-identical.
         var option_flat_lane = enum_name == "Option" and not has_literal_arm and not has_multi_enum_arm
+        var option_payload_has_user_none_variant = false
+        var user_none_disc_v = 2
         if option_flat_lane:
             var some_disc_v = 0
             var none_disc_v = 1
@@ -7803,9 +7822,10 @@ impl MirLowering:
                 val looked_up_none = enum_variant_disc(self.enum_variant_index["Option"], "None")
                 if looked_up_some >= 0: some_disc_v = looked_up_some
                 if looked_up_none >= 0: none_disc_v = looked_up_none
+            while user_none_disc_v == some_disc_v or user_none_disc_v == none_disc_v:
+                user_none_disc_v = user_none_disc_v + 1
             var b_norm = self.builder
             val norm_disc = b_norm.new_temp(MirType.i64())
-            var option_payload_has_user_none_variant = false
             if val inner_opt_ty = self.option_inner_hir_type_for_local(scrutinee, scrut_local):
                 match inner_opt_ty.kind:
                     case HirTypeKind.Named(inner_enum_sym, _):
@@ -7932,7 +7952,20 @@ impl MirLowering:
             ), call_origin: MirCallOrigin.Runtime)
             val opt_is_none_variant_res = b_oft.emit_call(opt_is_none_variant_op, [mir_operand_copy(flat_check_local)], MirType.bool())
             val opt_is_none_variant_local = opt_is_none_variant_res ?? LocalId(id: 0)
-            b_oft.terminate_if(mir_operand_copy(opt_is_none_variant_local), opt_flat_none_blk, opt_flat_some_blk)
+            if option_payload_has_user_none_variant:
+                val opt_flat_user_none_blk = b_oft.new_block(Some("ematch_opt_flat_user_none"))
+                b_oft.terminate_if(mir_operand_copy(opt_is_none_variant_local), opt_flat_user_none_blk, opt_flat_some_blk)
+                b_oft.switch_to_block(opt_flat_user_none_blk)
+                val user_none_nil_sentinel = b_oft.emit_const_int(3)
+                val is_boxed_nil_payload = b_oft.emit_binop(MirBinOp.Eq, mir_operand_copy(flat_check_local), mir_operand_copy(user_none_nil_sentinel), MirType.bool())
+                val opt_flat_present_user_none_blk = b_oft.new_block(Some("ematch_opt_flat_present_user_none"))
+                b_oft.terminate_if(mir_operand_copy(is_boxed_nil_payload), opt_flat_none_blk, opt_flat_present_user_none_blk)
+                b_oft.switch_to_block(opt_flat_present_user_none_blk)
+                val opt_user_none_key = b_oft.emit_const_int(user_none_disc_v)
+                b_oft.emit_copy(norm_disc, opt_user_none_key)
+                b_oft.terminate_goto(opt_norm_merge)
+            else:
+                b_oft.terminate_if(mir_operand_copy(opt_is_none_variant_local), opt_flat_none_blk, opt_flat_some_blk)
             self.builder = b_oft
 
             var b_ofs = self.builder
@@ -8063,7 +8096,14 @@ impl MirLowering:
                 var b_cmp = self.builder
                 val key_local = b_cmp.emit_const_int(enum_discs[ci])
                 if option_flat_lane:
-                    cmp_local = b_cmp.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_local), mir_operand_copy(key_local), MirType.bool())
+                    val arm_mode = enum_opt_arm_modes[ci]
+                    if option_payload_has_user_none_variant and arm_mode != 0:
+                        val primary_cmp = b_cmp.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_local), mir_operand_copy(key_local), MirType.bool())
+                        val user_none_key_local = b_cmp.emit_const_int(user_none_disc_v)
+                        val user_none_cmp = b_cmp.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_local), mir_operand_copy(user_none_key_local), MirType.bool())
+                        cmp_local = b_cmp.emit_binop(MirBinOp.BitOr, mir_operand_copy(primary_cmp), mir_operand_copy(user_none_cmp), MirType.bool())
+                    else:
+                        cmp_local = b_cmp.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_local), mir_operand_copy(key_local), MirType.bool())
                 else:
                     val enum_id_local = b_cmp.emit_const_int(ci_enum_id)
                     val check_variant = MirOperand(kind: MirOperandKind.Const(
