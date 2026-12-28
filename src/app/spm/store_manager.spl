@@ -41,6 +41,7 @@ use std.common.json.value.{JsonValue, json_value_object_from}
 use std.common.string_core.{str_to_lower}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list, dir_remove_all, is_dir}
 use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.external_text_io.{io_text_error_message}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write_text_durable, file_exists, file_read}
 use std.nogc_sync_mut.package.store.{
     StoreCommitReceipt,
@@ -129,8 +130,13 @@ pub fn store_init(store_dir: text) -> Result<text, text>:
     val cpath = _catalog_path(root)
     if not file_exists(cpath):
         val header = "# Durable SPM store catalog index\nschema: simple-spm-store-catalog/1\n"
-        file_atomic_write_text_durable(cpath, header)?
+        _write_text_durable(cpath, header)?
     Ok(root)
+
+fn _write_text_durable(path: text, content: text) -> Result<(), text>:
+    match file_atomic_write_text_durable(path, content):
+        case Ok(_): Ok(())
+        case Err(e): Err(io_text_error_message(e))
 
 fn _rebuild_catalog_index(root: text) -> Result<(), text>:
     val dir = _catalog_entry_dir(root)
@@ -151,7 +157,7 @@ fn _rebuild_catalog_index(root: text) -> Result<(), text>:
                     lines.push("    {d.pkg_id}, {d.version}, {install_kind_to_text(d.kind)}, {d.channel}, {d.appstore.category}, \"{d.appstore.display_name}\"")
                 case Err(_):
                     pass_dn
-    file_atomic_write_text_durable(_catalog_path(root), lines.join("\n") + "\n")?
+    _write_text_durable(_catalog_path(root), lines.join("\n") + "\n")?
     Ok(())
 
 pub fn store_register_descriptor(store_dir: text, desc: SpmInstallDescriptor) -> Result<(), text>:
@@ -159,7 +165,7 @@ pub fn store_register_descriptor(store_dir: text, desc: SpmInstallDescriptor) ->
     val root = store_init(store_dir)?
     val encoded = encode_install_descriptor_sdn(desc)
     val entry_path = "{_catalog_entry_dir(root)}/{desc.pkg_id}.sdn"
-    file_atomic_write_text_durable(entry_path, encoded)?
+    _write_text_durable(entry_path, encoded)?
     _rebuild_catalog_index(root)
 
 pub fn store_load_registered_catalog(store_dir: text) -> [SpmInstallDescriptor]:
@@ -328,7 +334,7 @@ pub fn store_install_files(
         source_path: desc.source_path,
         store_dir: root
     )
-    file_atomic_write_text_durable(_receipt_path(root, desc.pkg_id), _encode_receipt_sdn(receipt))?
+    _write_text_durable(_receipt_path(root, desc.pkg_id), _encode_receipt_sdn(receipt))?
     Ok(receipt)
 
 pub fn store_install_from_source(
@@ -436,7 +442,7 @@ pub fn store_rollback(store_dir: text, pkg_id: text) -> Result<text, text>:
             generation: target_gen, previous: ptr.previous, checksum: ptr.checksum,
             file_count: fcount, changed: true, source_path: src, store_dir: root
         )
-        file_atomic_write_text_durable(rpath, _encode_receipt_sdn(receipt))?
+        _write_text_durable(rpath, _encode_receipt_sdn(receipt))?
     Ok(target_gen)
 
 pub fn store_gc(store_dir: text, pkg_id: text) -> Result<[text], text>:
@@ -463,7 +469,7 @@ pub fn store_uninstall(store_dir: text, pkg_id: text, keep_data: bool) -> Result
     if keep_data:
         val rpath = _receipt_path(root, id)
         if file_exists(rpath):
-            file_atomic_write_text_durable(rpath + ".uninstalled", file_read(rpath))?
+            _write_text_durable(rpath + ".uninstalled", file_read(rpath))?
     if not dir_remove_all(pkg_root):
         return Err("Failed to remove package store directory: {pkg_root}")
     Ok(())
