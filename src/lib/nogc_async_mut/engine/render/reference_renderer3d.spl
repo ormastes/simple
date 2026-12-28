@@ -9,7 +9,9 @@
 # their base colour. Phong materials keep the untextured ForwardRenderer3D
 # formula, evaluated per pixel. Every colour factor counts as linear, light
 # intensity is irradiance, and ambient light reaches the diffuse lobe only.
-# Surfaces are opaque and two-sided.
+# Surfaces are opaque and two-sided. With `shadow` set, the first directional
+# light casts shadows from every mesh onto PBR materials. Other lights cast
+# none, and Phong and Unlit materials do not receive any.
 #
 # Usage:
 #   var r = ReferenceRenderer3D.create(16, 16)
@@ -32,6 +34,7 @@ use std.nogc_async_mut.engine.render.post_process.{HdrImage3D}
 use std.nogc_async_mut.engine.render.renderer3d.{
     LightInstance, collect_light_instances, light_incidence, _shade_vertex_world
 }
+use std.nogc_async_mut.engine.render.shadow_map.{DirectionalShadowMap3D, ShadowMapConfig}
 use std.nogc_async_mut.engine.render.software_backend3d.{CpuTexture}
 use std.nogc_async_mut.engine.render.types.{DrawStats}
 use std.nogc_async_mut.engine.scene.node3d.{NodeStore3D, get_world_transform_3d}
@@ -70,10 +73,17 @@ class _RefView:
     # Set for orthographic cameras, whose view direction is the same everywhere.
     fixed_to_view: Vec3?
 
+class _RefInstance:
+    node: NodeId
+    model: Mat4
+    mesh: MeshData
+    material: Material3D
+
 class _RefDraw:
     material: Material3D
     object_slot: i64
     lights: [LightInstance]
+    shadow: DirectionalShadowMap3D?
     view: _RefView
     # Per triangle
     tangent: SurfaceTangent3D?
@@ -96,6 +106,7 @@ class ReferenceRenderer3D:
     textures: [CpuTexture]
     ambient: LinearRgb
     background: LinearRgb
+    shadow: ShadowMapConfig?
 
 impl ReferenceRenderer3D:
     static fn create(width: i64, height: i64) -> ReferenceRenderer3D:
@@ -110,7 +121,8 @@ impl ReferenceRenderer3D:
             objects: [],
             textures: [],
             ambient: LinearRgb.gray(0.1),
-            background: LinearRgb.black()
+            background: LinearRgb.black(),
+            shadow: None
         )
         renderer.clear()
         renderer
@@ -157,30 +169,27 @@ impl ReferenceRenderer3D:
         if val Some(camera) = components.get_camera(camera_node_id):
             val view = _ref_view(nodes, camera, camera_node_id)
             val lights = collect_light_instances(nodes, components)
-            for key in components.entries.keys():
-                if key < nodes.nodes.len():
-                    if val Some(node) = nodes.nodes[key]:
-                        val model = get_world_transform_3d(nodes, node.id).to_mat4()
-                        for comp in components.entries[key]:
-                            match comp:
-                                Component3D.Mesh(mesh, material):
-                                    self.objects.push(node.id)
-                                    val draw = _RefDraw(
-                                        material: material,
-                                        object_slot: self.objects.len() - 1,
-                                        lights: lights,
-                                        view: view,
-                                        tangent: None,
-                                        face_normal: Vec3.zero()
-                                    )
-                                    self._draw_mesh(mesh, model, draw)
-                                    stats = DrawStats(
-                                        draw_calls: stats.draw_calls + 1,
-                                        triangles: stats.triangles + mesh.indices.len() / 3,
-                                        vertices: stats.vertices + mesh.vertices.len()
-                                    )
-                                _:
-                                    pass_dn
+            val instances = _collect_meshes(nodes, components)
+            var shadow_map: DirectionalShadowMap3D? = None
+            if val Some(config) = self.shadow:
+                shadow_map = _sun_shadow_map(config, lights, instances)
+            for item in instances:
+                self.objects.push(item.node)
+                val draw = _RefDraw(
+                    material: item.material,
+                    object_slot: self.objects.len() - 1,
+                    lights: lights,
+                    shadow: shadow_map,
+                    view: view,
+                    tangent: None,
+                    face_normal: Vec3.zero()
+                )
+                self._draw_mesh(item.mesh, item.model, draw)
+                stats = DrawStats(
+                    draw_calls: stats.draw_calls + 1,
+                    triangles: stats.triangles + item.mesh.indices.len() / 3,
+                    vertices: stats.vertices + item.mesh.vertices.len()
+                )
         stats
 
     me _draw_mesh(mesh: MeshData, model: Mat4, draw: _RefDraw):
@@ -270,6 +279,7 @@ impl ReferenceRenderer3D:
                 pass_dn
 
         val to_view = draw.view.fixed_to_view ?? draw.view.position.sub(world).normalize()
+        var facing = smooth
         var normal = smooth
         if val Some(texel) = surface.normal_texel:
             if val Some(tangent) = draw.tangent:
@@ -277,18 +287,52 @@ impl ReferenceRenderer3D:
         # glTF: the back of a two-sided surface shades with the reversed normal.
         if draw.face_normal.dot(to_view) < 0.0:
             normal = normal.negate()
+            facing = facing.negate()
 
         val diffuse = pbr_diffuse_albedo(surface.base_color, surface.metallic)
         var total = surface.emissive.add(self.ambient.mul(diffuse).scale(surface.occlusion))
+        # The map belongs to the first directional light, see _sun_shadow_map.
+        var sun_shadow = draw.shadow
         for light in draw.lights:
             val incidence = light_incidence(light, world)
-            val irradiance = LinearRgb.from_factor(light.data.color).scale(incidence.strength)
+            var strength = incidence.strength
+            if light.data.light_type == 0:
+                if val Some(map) = sun_shadow:
+                    strength = strength * map.visibility(world, facing)
+                sun_shadow = None
+            val irradiance = LinearRgb.from_factor(light.data.color).scale(strength)
             total = total.add(pbr_reflect(surface, normal, to_view, incidence.to_light).mul(irradiance))
         total
 
 # ============================================================================
 # Geometry helpers
 # ============================================================================
+
+fn _collect_meshes(nodes: NodeStore3D, components: ComponentRegistry3D) -> [_RefInstance]:
+    """Every mesh whose node is alive, with its world matrix."""
+    var out: [_RefInstance] = []
+    for key in components.entries.keys():
+        if key < nodes.nodes.len():
+            if val Some(node) = nodes.nodes[key]:
+                val model = get_world_transform_3d(nodes, node.id).to_mat4()
+                for comp in components.entries[key]:
+                    match comp:
+                        Component3D.Mesh(mesh, material):
+                            out.push(_RefInstance(node: node.id, model: model, mesh: mesh, material: material))
+                        _:
+                            pass_dn
+    out
+
+fn _sun_shadow_map(config: ShadowMapConfig, lights: [LightInstance], instances: [_RefInstance]) -> DirectionalShadowMap3D?:
+    """Depth map of the first directional light, None without one."""
+    for light in lights:
+        if light.data.light_type == 0:
+            var points: [Vec3] = []
+            for item in instances:
+                for index in item.mesh.indices:
+                    points.push(item.model.transform_point(item.mesh.vertices[index].position))
+            return Some(DirectionalShadowMap3D.build(config, light.world_direction, points))
+    None
 
 fn _ref_view(nodes: NodeStore3D, camera: Camera3DData, camera_id: NodeId) -> _RefView:
     val pose = get_world_transform_3d(nodes, camera_id)
