@@ -1,0 +1,137 @@
+# Purpose and audience: storage contract of SDD diagrams for authors of the
+# diagram editor and of tools that read the same files.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/editor/services/sdn_graph.spl
+
+"""What an SDD diagram file keeps when it is read and written again.
+
+Positions live in two extra columns of the `nodes` table and edge IDs in one
+extra column of the `edges` table. The columns appear only when a value exists,
+and a reader that knows only the first five columns still reads the graph.
+Text the parser does not understand is either kept in `extras` and written back,
+or named in `dropped`.
+"""
+
+use std.spec
+use std.spec.step
+use std.editor.services.sdn_graph.{sdn_graph_parse, sdn_graph_to_canonical_sdn, sdn_graph_to_exact_sdn}
+
+fn placed() -> text:
+    [
+        "graph: g",
+        "",
+        "nodes |id, label, css, role, shape, x, y|",
+        "    a, Alpha, , , , 10, -20",
+        "    b, Beta, , , ellipse, , ",
+        "    z, Zero, , , , 0, 0",
+        "",
+        "edges |from, to, label, css, kind, id|",
+        "    a, b, go, , normal, link-1",
+        "    b, a, , , async, ",
+        "",
+        "css |name, extends, target|",
+        "    card, base, node",
+        "",
+        "styles |css, key, value|",
+        "    card, fill, rgb(1, 2, 3)",
+        "    card, icon, url(a:b)",
+        ""
+    ].join("\n")
+
+describe "SDD diagram storage":
+
+    it "restores positions, edge IDs and kinds from the tables":
+        # @req REQ-SSPEC-LIB
+        step("Read a file that stores two positions and one edge ID")
+        val g = sdn_graph_parse(placed())
+        expect(g.nodes.len()).to_equal(3)
+        val at = g.nodes[0].position.unwrap()
+        expect(at.x).to_equal(10)
+        expect(at.y).to_equal(-20)
+        assert_true(g.nodes[1].position.is_none())
+        assert_true(g.nodes[2].position.is_some())
+        expect(g.nodes[1].shape).to_equal("ellipse")
+        expect(g.edges[0].id).to_equal("link-1")
+        expect(g.edges[1].id).to_equal("")
+        expect(g.edges[1].kind).to_equal("async")
+        expect(g.dropped.len()).to_equal(0)
+
+    it "reads its css and styles tables back instead of losing them":
+        # @req REQ-SSPEC-LIB
+        step("Read the css and styles tables that canonical output contains")
+        val g = sdn_graph_parse(placed())
+        expect(g.css_defs.len()).to_equal(1)
+        expect(g.css_defs[0].parent_css).to_equal("base")
+        expect(g.styles.len()).to_equal(2)
+        expect(g.styles[0].value).to_equal("rgb(1, 2, 3)")
+        expect(g.styles[1].value).to_equal("url(a:b)")
+
+    it "writes the same bytes back":
+        # @req REQ-SSPEC-LIB
+        step("Write the file again with both writers")
+        expect(sdn_graph_to_canonical_sdn(sdn_graph_parse(placed()))).to_equal(placed())
+        expect(sdn_graph_to_exact_sdn(sdn_graph_parse(placed()))).to_equal(placed())
+
+    it "keeps labels that contain table punctuation":
+        # @req REQ-SSPEC-LIB
+        step("Write a label holding a comma, quotes and a bar, then read it")
+        val g = sdn_graph_parse("graph: g\nn: a, \"b\" | c role: r shape: box\nq: \"quoted\"")
+        val written = sdn_graph_to_exact_sdn(g)
+        expect(written).to_contain("    n, \"a, \"\"b\"\" | c\", , r, box\n")
+        val again = sdn_graph_parse(written)
+        expect(again.nodes.len()).to_equal(2)
+        expect(again.nodes[0].label).to_equal("a, \"b\" | c")
+        expect(again.nodes[0].shape).to_equal("box")
+        expect(again.nodes[1].label).to_equal("\"quoted\"")
+
+describe "SDD text the parser does not understand":
+
+    it "keeps unknown lines and unknown tables and writes them back":
+        # @req REQ-SSPEC-LIB
+        step("Read a file with a bare line and a table of another tool")
+        val src = "graph: g\na: A\nfreeze-layout\nports |node, side|\n    a, left\n    a, url:x\n    a -> b\nb: B"
+        val g = sdn_graph_parse(src)
+        expect(g.nodes.len()).to_equal(2)
+        expect(g.edges.len()).to_equal(0)
+        expect(g.extras.join("\n")).to_equal("freeze-layout\nports |node, side|\n    a, left\n    a, url:x\n    a -> b")
+        step("Write it twice: the unknown text is still there, once")
+        val once = sdn_graph_to_exact_sdn(g)
+        expect(once).to_end_with("\nfreeze-layout\nports |node, side|\n    a, left\n    a, url:x\n    a -> b\n")
+        expect(sdn_graph_to_exact_sdn(sdn_graph_parse(once))).to_equal(once)
+
+    it "reads an unknown `key: value` line as a node, so it is not lost":
+        # @req REQ-SSPEC-LIB
+        step("Read a top-level key the format does not define")
+        val g = sdn_graph_parse("graph: g\nversion: 3")
+        expect(g.nodes[0].id).to_equal("version")
+        expect(g.nodes[0].label).to_equal("3")
+
+    it "names everything it cannot write back":
+        # @req REQ-SSPEC-LIB
+        step("Read comments, short rows, unknown fields and columns, a bad position and a weave rule")
+        val g = sdn_graph_parse([
+            "# note",
+            "graph: g",
+            "graph: h",
+            "n: N owner: bob role: r",
+            "n -> n: again speed: 9",
+            "nodes |id, label, css, role, shape, x, y, team|",
+            "    m, M, , , , ten, 4, red",
+            "    short, row",
+            "",
+            "weave @:",
+            "    node where role = r:",
+            "        add: hot"
+        ].join("\n"))
+        expect(g.dropped).to_equal([
+            "comment: # note",
+            "graph name replaced: g",
+            "node n: owner: bob",
+            "edge n -> n: speed: 9",
+            "node m: team: red",
+            "node m: position: ten, 4",
+            "incomplete row: short, row",
+            "weave rule applied, not stored: node where role = r"
+        ])
+        expect(g.nodes[0].css).to_equal("hot")
+        assert_true(g.nodes[1].position.is_none())

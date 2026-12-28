@@ -1,0 +1,59 @@
+# Purpose and audience: automatic placement rules of SDD diagrams, for authors
+# of the diagram editor and exporters.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/editor/services/sdn_graph_layout.spl
+# @cover src/lib/editor/services/sdn_graph_ascii.spl
+
+"""Where a node without a stored position is drawn.
+
+A node box is 48 high and 8 pixels per label character + 24 wide, at least 120.
+Automatic placement starts at (40, 40) and puts each step of the flow in its own
+column 80 apart (or row, for a top-to-bottom graph); siblings are 40 apart and
+ordered by ID.
+"""
+
+use std.spec
+use std.spec.step
+use std.editor.services.sdn_graph.{sdn_graph_parse}
+use std.editor.services.sdn_graph_ascii.{sdn_graph_render_ascii}
+use std.editor.services.sdn_graph_layout.{sdn_graph_layout}
+
+fn boxes(source: text) -> [text]:
+    var out: [text] = []
+    for b in sdn_graph_layout(sdn_graph_parse(source)):
+        out.push("{b.x} {b.y} {b.w} {b.h}")
+    out
+
+describe "Automatic placement":
+
+    it "puts each step in its own column, siblings below each other":
+        # @req REQ-SSPEC-LIB
+        step("Place a node with two successors")
+        # b and c start at 40 + 120 + 80 = 240; c is 48 + 40 = 88 below b.
+        expect(boxes("c: C\nb: B\na: A\na -> b\na -> c")).to_equal(["240 128 120 48", "240 40 120 48", "40 40 120 48"])
+
+    it "stacks the steps of a top-to-bottom graph":
+        # @req REQ-SSPEC-LIB
+        step("Place the same graph with direction TB")
+        # second row: 40 + 48 + 80 = 168; second sibling: 40 + 120 + 40 = 200.
+        expect(boxes("direction: TB\na: A\nb: B\nc: C\na -> b\na -> c")).to_equal(["40 40 120 48", "40 168 120 48", "200 168 120 48"])
+
+    it "makes room for a long label":
+        # @req REQ-SSPEC-LIB
+        step("Place a 20-character label before another node")
+        # 8 * 20 + 24 = 184; next column 40 + 184 + 80 = 304.
+        expect(boxes("a: abcdefghijklmnopqrst\nb: B\na -> b")).to_equal(["40 40 184 48", "304 40 120 48"])
+
+    it "keeps a stored position and does not let it move other nodes":
+        # @req REQ-SSPEC-LIB
+        step("Place a graph where one node has a position")
+        expect(boxes("nodes |id, label, css, role, shape, x, y|\n    a, A, , , , -7, 900\n    b, B, , , , , \n\na -> b")).to_equal(["-7 900 120 48", "240 40 120 48"])
+
+    it "finishes on a cycle":
+        # @req REQ-SSPEC-LIB
+        step("Place and draw two nodes that point at each other, and a self-loop")
+        expect(boxes("a: A\nb: B\na -> b\nb -> a")).to_equal(["40 40 120 48", "240 40 120 48"])
+        expect(boxes("a: A\na -> a")).to_equal(["40 40 120 48"])
+        step("A return edge does not reorder the flow a, b, c")
+        expect(boxes("a: A\nb: B\nc: C\na -> b\nb -> a\nb -> c")).to_equal(["40 40 120 48", "240 40 120 48", "440 40 120 48"])
+        expect(sdn_graph_render_ascii(sdn_graph_parse("a: A\nb: B\na -> b\nb -> a"), "", "LR")).to_equal("+---+      +---+\n| A | ---> | B |\n+---+      +---+")
