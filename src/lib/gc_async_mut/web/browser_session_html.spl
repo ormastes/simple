@@ -839,97 +839,90 @@ fn _css_background_url_safe(url: text) -> bool:
             return false
     true
 
+fn _css_is_ascii_ws_byte(b: i64) -> bool:
+    b == 32 or b == 10 or b == 13 or b == 9
+
 fn _css_background_url_spans_in_value(
     value: text, value_start: i64
 ) -> [BrowserCssBackgroundUrlSpan]:
-    val lower = value.lower()
+    if _find_ascii_case_insensitive(value, "url(", 0) < 0:
+        return []
     if (
-        lower.contains("gradient(") or lower.contains("image-set(") or
-        lower.contains("cross-fade(") or lower.contains("var(")
+        _find_ascii_case_insensitive(value, "gradient(", 0) >= 0 or
+        _find_ascii_case_insensitive(value, "image-set(", 0) >= 0 or
+        _find_ascii_case_insensitive(value, "cross-fade(", 0) >= 0 or
+        _find_ascii_case_insensitive(value, "var(", 0) >= 0
     ):
         return []
-    var pos = 0
+    val vlen = value.byte_len()
+    var pos: i64 = 0
     var found_spans: [BrowserCssBackgroundUrlSpan] = []
     var top_level_commas = 0
-    while pos < value.len():
-        if (
-            pos + 1 < value.len() and
-            value.slice(pos, pos + 2) == "/*"
-        ):
-            val close = find_text(value, "*/", pos + 2)
+    while pos < vlen:
+        val b = value.byte_at(pos)
+        if b == 47 and pos + 1 < vlen and value.byte_at(pos + 1) == 42:
+            val close = value.index_of("*/", pos + 2)
             if close < 0:
                 return []
             pos = close + 2
             continue
-        val ch = value.slice(pos, pos + 1)
-        if ch == ",":
+        if b == 44:
             top_level_commas = top_level_commas + 1
             pos = pos + 1
             continue
-        if ch == "\"" or ch == "'":
-            val quote = ch
+        if b == 34 or b == 39:
+            val quote = b
             pos = pos + 1
             var closed_quote = false
-            while pos < value.len() and not closed_quote:
-                val quoted_ch = value.slice(pos, pos + 1)
-                if quoted_ch == "\\" and pos + 1 < value.len():
+            while pos < vlen and not closed_quote:
+                val qb = value.byte_at(pos)
+                if qb == 92 and pos + 1 < vlen:
                     pos = pos + 2
                 else:
                     pos = pos + 1
-                    closed_quote = quoted_ch == quote
+                    closed_quote = qb == quote
             if not closed_quote:
                 return []
             continue
-        if pos + 4 <= value.len() and lower.slice(pos, pos + 4) == "url(":
+        if (
+            pos + 4 <= vlen and
+            (b == 117 or b == 85) and
+            (value.byte_at(pos + 1) == 114 or value.byte_at(pos + 1) == 82) and
+            (value.byte_at(pos + 2) == 108 or value.byte_at(pos + 2) == 76) and
+            value.byte_at(pos + 3) == 40
+        ):
             val token_start = pos
             pos = pos + 4
-            while pos < value.len() and (
-                value.slice(pos, pos + 1) == " " or
-                value.slice(pos, pos + 1) == "\n" or
-                value.slice(pos, pos + 1) == "\r" or
-                value.slice(pos, pos + 1) == "\t"
-            ):
+            while pos < vlen and _css_is_ascii_ws_byte(value.byte_at(pos)):
                 pos = pos + 1
             var authored_start = pos
             var authored_end = pos
             var valid = false
-            if pos < value.len() and (
-                value.slice(pos, pos + 1) == "\"" or
-                value.slice(pos, pos + 1) == "'"
-            ):
-                val quote = value.slice(pos, pos + 1)
+            if pos < vlen and (value.byte_at(pos) == 34 or value.byte_at(pos) == 39):
+                val quote = value.byte_at(pos)
                 pos = pos + 1
                 authored_start = pos
                 var closed_quote = false
-                while pos < value.len() and not closed_quote:
-                    val quoted_ch = value.slice(pos, pos + 1)
-                    if quoted_ch == "\\" and pos + 1 < value.len():
+                while pos < vlen and not closed_quote:
+                    val qb = value.byte_at(pos)
+                    if qb == 92 and pos + 1 < vlen:
                         pos = pos + 2
                     else:
-                        if quoted_ch == quote:
+                        if qb == quote:
                             authored_end = pos
                             closed_quote = true
                         pos = pos + 1
-                while pos < value.len() and (
-                    value.slice(pos, pos + 1) == " " or
-                    value.slice(pos, pos + 1) == "\n" or
-                    value.slice(pos, pos + 1) == "\r" or
-                    value.slice(pos, pos + 1) == "\t"
-                ):
+                while pos < vlen and _css_is_ascii_ws_byte(value.byte_at(pos)):
                     pos = pos + 1
-                valid = closed_quote and pos < value.len() and (
-                    value.slice(pos, pos + 1) == ")"
-                )
+                valid = closed_quote and pos < vlen and value.byte_at(pos) == 41
             else:
-                while pos < value.len() and (
-                    value.slice(pos, pos + 1) != ")"
-                ):
+                while pos < vlen and value.byte_at(pos) != 41:
                     pos = pos + 1
                 authored_end = pos
-                valid = pos < value.len()
+                valid = pos < vlen
             if not valid:
                 return []
-            val authored = value.slice(authored_start, authored_end).trim()
+            val authored = value.substring(authored_start, authored_end).trim()
             val authored_lower = authored.lower()
             if (authored == "" or authored_lower.starts_with("data:") or
                 authored_lower.starts_with("blob:") or
@@ -961,13 +954,21 @@ fn _css_append_background_url_span(
     var out = spans
     if colon < declaration_start or colon >= declaration_end:
         return out
-    val property = css_text.slice(
-        declaration_start, colon
+    var p_start = declaration_start
+    while p_start < colon and _css_is_ascii_ws_byte(css_text.byte_at(p_start)):
+        p_start = p_start + 1
+    if colon - p_start < 10:
+        return out
+    val first_b = css_text.byte_at(p_start)
+    if first_b != 98 and first_b != 66:
+        return out
+    val property = css_text.substring(
+        p_start, colon
     ).trim().lower()
     if property != "background" and property != "background-image":
         return out
     val candidates = _css_background_url_spans_in_value(
-        css_text.slice(colon + 1, declaration_end), colon + 1
+        css_text.substring(colon + 1, declaration_end), colon + 1
     )
     # The shorthand remains on its existing single-image admission path.
     # Two-layer shorthand parsing is deliberately not part of this slice.
@@ -981,53 +982,58 @@ fn _css_background_image_url_spans(
     css_text: text
 ) -> [BrowserCssBackgroundUrlSpan]:
     var spans: [BrowserCssBackgroundUrlSpan] = []
-    val has_blocks = css_text.contains("{")
+    if _find_ascii_case_insensitive(css_text, "url(", 0) < 0:
+        return spans
+    val css_blen = css_text.byte_len()
+    val has_blocks = css_text.index_of("\{") >= 0
     var brace_depth = 0
     var paren_depth = 0
-    var declaration_start = 0
-    var colon = -1
-    var pos = 0
-    while pos < css_text.len():
-        if (
-            pos + 1 < css_text.len() and
-            css_text.slice(pos, pos + 2) == "/*"
-        ):
-            val close = find_text(css_text, "*/", pos + 2)
+    var declaration_start: i64 = 0
+    var colon: i64 = -1
+    var pos: i64 = 0
+    while pos < css_blen:
+        val b = css_text.byte_at(pos)
+        if b == 47 and pos + 1 < css_blen and css_text.byte_at(pos + 1) == 42:
+            val close = css_text.index_of("*/", pos + 2)
             if close < 0:
                 return spans
-            if (
-                colon < 0 and
-                css_text.slice(declaration_start, pos).trim() == ""
-            ):
-                declaration_start = close + 2
+            if colon < 0:
+                var ws_cur = declaration_start
+                var all_ws = true
+                while ws_cur < pos:
+                    if not _css_is_ascii_ws_byte(css_text.byte_at(ws_cur)):
+                        all_ws = false
+                        break
+                    ws_cur = ws_cur + 1
+                if all_ws:
+                    declaration_start = close + 2
             pos = close + 2
             continue
-        val ch = css_text.slice(pos, pos + 1)
-        if ch == "\"" or ch == "'":
-            val quote = ch
+        if b == 34 or b == 39:
+            val quote = b
             pos = pos + 1
             var closed_quote = false
-            while pos < css_text.len() and not closed_quote:
-                val quoted_ch = css_text.slice(pos, pos + 1)
-                if quoted_ch == "\\" and pos + 1 < css_text.len():
+            while pos < css_blen and not closed_quote:
+                val qb = css_text.byte_at(pos)
+                if qb == 92 and pos + 1 < css_blen:
                     pos = pos + 2
                 else:
                     pos = pos + 1
-                    if quoted_ch == quote:
+                    if qb == quote:
                         closed_quote = true
             if not closed_quote:
                 return spans
             continue
         val declarations_active = not has_blocks or brace_depth > 0
-        if ch == "(" and declarations_active:
+        if b == 40 and declarations_active:
             paren_depth = paren_depth + 1
-        elif ch == ")" and declarations_active and paren_depth > 0:
+        elif b == 41 and declarations_active and paren_depth > 0:
             paren_depth = paren_depth - 1
-        elif ch == "{" and paren_depth == 0:
+        elif b == 123 and paren_depth == 0:
             brace_depth = brace_depth + 1
             declaration_start = pos + 1
             colon = -1
-        elif ch == "}" and paren_depth == 0:
+        elif b == 125 and paren_depth == 0:
             if declarations_active:
                 spans = _css_append_background_url_span(
                     css_text, declaration_start, colon, pos, spans
@@ -1036,7 +1042,7 @@ fn _css_background_image_url_spans(
                 brace_depth = brace_depth - 1
             declaration_start = pos + 1
             colon = -1
-        elif declarations_active and paren_depth == 0 and ch == ";":
+        elif declarations_active and paren_depth == 0 and b == 59:
             spans = _css_append_background_url_span(
                 css_text, declaration_start, colon, pos, spans
             )
@@ -1044,13 +1050,13 @@ fn _css_background_image_url_spans(
             colon = -1
         elif (
             declarations_active and paren_depth == 0 and
-            ch == ":" and colon < 0
+            b == 58 and colon < 0
         ):
             colon = pos
         pos = pos + 1
     if not has_blocks:
         spans = _css_append_background_url_span(
-            css_text, declaration_start, colon, css_text.len(), spans
+            css_text, declaration_start, colon, css_blen, spans
         )
     spans
 
@@ -1069,10 +1075,11 @@ fn _rewrite_css_background_image_urls(
     val spans = _css_background_image_url_spans(css_text)
     if spans.len() == 0:
         return css_text
+    val css_blen = css_text.byte_len()
     val out = StringBuilder.new()
-    var copy_start = 0
+    var copy_start: i64 = 0
     for span in spans:
-        out.push(css_text.slice(copy_start, span.token_start))
+        out.push(css_text.substring(copy_start, span.token_start))
         val resolved = collapse_url_dot_segments(
             resolve_relative_url(base_url, span.authored)
         )
@@ -1082,10 +1089,10 @@ fn _rewrite_css_background_image_urls(
         ):
             out.push("url(\"{resolved}\")")
         else:
-            out.push(css_text.slice(span.token_start, span.token_end))
+            out.push(css_text.substring(span.token_start, span.token_end))
         copy_start = span.token_end
-    if copy_start < css_text.len():
-        out.push(css_text.slice(copy_start, css_text.byte_len()))
+    if copy_start < css_blen:
+        out.push(css_text.substring(copy_start, css_blen))
     out.build()
 
 fn bind_render_background_url(
@@ -1096,6 +1103,7 @@ fn bind_render_background_url(
     # rebind, e.g. admitted -> load-error); its `url()` no longer resolves
     # to `resolved_url`, so it is matched by key.
     val spans = _css_background_image_url_spans(css_text)
+    val css_blen = css_text.byte_len()
     for span in spans:
         val resolved = collapse_url_dot_segments(
             resolve_relative_url(document_url, span.authored)
@@ -1104,9 +1112,9 @@ fn bind_render_background_url(
             previous_key != "" and span.authored == previous_key
         ):
             return (
-                css_text.slice(0, span.token_start) +
+                css_text.substring(0, span.token_start) +
                 "url(\"{render_resource_key}\")" +
-                css_text.slice(span.token_end, css_text.byte_len())
+                css_text.substring(span.token_end, css_blen)
             )
     css_text
 
@@ -1132,24 +1140,30 @@ fn _browser_render_image_url_spans(
     html: text
 ) -> [BrowserRenderImageUrlSpan]:
     var spans: [BrowserRenderImageUrlSpan] = []
-    val lower = html.lower()
-    var pos = 0
-    while pos < html.len():
-        val start = find_text(lower, "<", pos)
+    val html_blen = html.byte_len()
+    var pos: i64 = 0
+    while pos < html_blen:
+        val start = html.index_of("<", pos)
         if start < 0:
             break
         val tag_end = _browser_html_tag_end(html, start + 1)
         if tag_end < 0:
             break
-        val tag_name = html_tag_name(html.slice(start + 1, tag_end))
+        val tag_name = html_tag_name(html.substring(start + 1, tag_end))
         if tag_name == "style":
-            val close = find_text(lower, "</style>", tag_end + 1)
+            val close = _find_ascii_case_insensitive(html, "</style>", tag_end + 1)
             if close < 0:
                 break
             spans = _browser_render_css_image_spans(
-                html.slice(tag_end + 1, close), tag_end + 1, spans
+                html.substring(tag_end + 1, close), tag_end + 1, spans
             )
             pos = close + 8
+            continue
+        if tag_name == "script":
+            val s_close = _find_ascii_case_insensitive(html, "</script>", tag_end + 1)
+            if s_close < 0:
+                break
+            pos = s_close + 9
             continue
         pos = tag_end + 1
     spans
@@ -1162,8 +1176,9 @@ fn bind_render_stylesheet_image_urls(
     val spans = _browser_render_image_url_spans(html)
     if spans.len() == 0:
         return html
+    val html_blen = html.byte_len()
     val out = StringBuilder.new()
-    var copy_start = 0
+    var copy_start: i64 = 0
     var binding_start = 0
     for span in spans:
         val resolved = collapse_url_dot_segments(
@@ -1185,14 +1200,14 @@ fn bind_render_stylesheet_image_urls(
             admitted_key
         else:
             "simple-blocked-image:" + matched.to_text()
-        out.push(html.slice(copy_start, span.token_start))
+        out.push(html.substring(copy_start, span.token_start))
         out.push("url(\"{render_key}\")")
         copy_start = span.token_end
         binding_start = matched + 1
     if copy_start == 0:
         return html
-    if copy_start < html.len():
-        out.push(html.slice(copy_start, html.byte_len()))
+    if copy_start < html_blen:
+        out.push(html.substring(copy_start, html_blen))
     out.build()
 
 fn expand_stylesheet_text(document_url: text, base_url: text, css_text: text) -> BrowserStylesheetExpansion:
@@ -1207,16 +1222,16 @@ fn extract_css_import_sources(base_url: text, css_text: text) -> [BrowserStylesh
         return []
     var sources: [BrowserStylesheetSource] = [BrowserStylesheetSource.external(""); source_count]
     var write_idx = 0
-    var pos = 0
+    var pos: i64 = 0
     val css_len = css_text.byte_len()
     while pos < css_len and write_idx < source_count:
-        val at = find_text(css_text, "@import", pos)
+        val at = _find_ascii_case_insensitive(css_text, "@import", pos)
         if at < 0:
             return sources
-        val semi = find_text(css_text, ";", at)
+        val semi = css_text.index_of(";", at)
         if semi < 0:
             return sources
-        val stmt = css_text.slice(at, semi + 1)
+        val stmt = css_text.substring(at, semi + 1)
         val href = extract_css_import_href(stmt)
         if href != "":
             sources[write_idx] = BrowserStylesheetSource.external(collapse_url_dot_segments(resolve_relative_url(base_url, href)))
@@ -1226,16 +1241,16 @@ fn extract_css_import_sources(base_url: text, css_text: text) -> [BrowserStylesh
 
 fn css_import_source_count(css_text: text) -> i32:
     var count = 0
-    var pos = 0
+    var pos: i64 = 0
     val css_len = css_text.byte_len()
     while pos < css_len:
-        val at = find_text(css_text, "@import", pos)
+        val at = _find_ascii_case_insensitive(css_text, "@import", pos)
         if at < 0:
             return count
-        val semi = find_text(css_text, ";", at)
+        val semi = css_text.index_of(";", at)
         if semi < 0:
             return count
-        val stmt = css_text.slice(at, semi + 1)
+        val stmt = css_text.substring(at, semi + 1)
         val href = extract_css_import_href(stmt)
         if href != "":
             count = count + 1
@@ -1245,44 +1260,48 @@ fn css_import_source_count(css_text: text) -> i32:
     count
 
 fn strip_css_imports(css_text: text) -> text:
-    var out = ""
-    var pos = 0
     val css_len = css_text.byte_len()
+    if _find_ascii_case_insensitive(css_text, "@import", 0) < 0:
+        return css_text
+    val out = StringBuilder.new()
+    var pos: i64 = 0
     while pos < css_len:
-        val at = find_text(css_text, "@import", pos)
+        val at = _find_ascii_case_insensitive(css_text, "@import", pos)
         if at < 0:
-            return out + css_text.slice(pos, css_text.byte_len())
-        out = out + css_text.slice(pos, at)
-        val semi = find_text(css_text, ";", at)
+            out.push(css_text.substring(pos, css_len))
+            return out.build()
+        out.push(css_text.substring(pos, at))
+        val semi = css_text.index_of(";", at)
         if semi < 0:
-            return out
+            return out.build()
         pos = semi + 1
-    out
+    out.build()
 
 fn extract_css_import_href(stmt: text) -> text:
-    val url_idx = find_text(stmt.lower(), "url(", 0)
+    val url_idx = _find_ascii_case_insensitive(stmt, "url(", 0)
     if url_idx >= 0:
-        val close = find_text(stmt, ")", url_idx + 4)
+        val close = stmt.index_of(")", url_idx + 4)
         if close > url_idx:
-            return trim_css_import_url(stmt.slice(url_idx + 4, close))
-    val single = find_text(stmt, "'", 0)
+            return trim_css_import_url(stmt.substring(url_idx + 4, close))
+    val single = stmt.index_of("'", 0)
     if single >= 0:
-        val end = find_text(stmt, "'", single + 1)
+        val end = stmt.index_of("'", single + 1)
         if end > single:
-            return stmt.slice(single + 1, end)
-    val double = find_text(stmt, "\"", 0)
+            return stmt.substring(single + 1, end)
+    val double = stmt.index_of("\"", 0)
     if double >= 0:
-        val end = find_text(stmt, "\"", double + 1)
+        val end = stmt.index_of("\"", double + 1)
         if end > double:
-            return stmt.slice(double + 1, end)
+            return stmt.substring(double + 1, end)
     ""
 
 fn trim_css_import_url(value: text) -> text:
     var trimmed = value.trim()
-    if trimmed.starts_with("'") and trimmed.ends_with("'") and trimmed.len() >= 2:
-        trimmed = trimmed.slice(1, trimmed.byte_len() - 1)
-    else if trimmed.starts_with("\"") and trimmed.ends_with("\"") and trimmed.len() >= 2:
-        trimmed = trimmed.slice(1, trimmed.byte_len() - 1)
+    val tlen = trimmed.byte_len()
+    if trimmed.starts_with("'") and trimmed.ends_with("'") and tlen >= 2:
+        trimmed = trimmed.substring(1, tlen - 1)
+    else if trimmed.starts_with("\"") and trimmed.ends_with("\"") and tlen >= 2:
+        trimmed = trimmed.substring(1, tlen - 1)
     trimmed
 
 fn insert_stylesheet_sources(existing: [BrowserStylesheetSource], index: i32, additions: [BrowserStylesheetSource]) -> [BrowserStylesheetSource]:

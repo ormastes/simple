@@ -2,39 +2,36 @@
 # differential (stage 6: compositing / layerization).
 #
 # Runs the real web-renderer pipeline entry point
-# `simple_web_layout_render_html_draw_ir` from
+# `simple_web_layout_render_html_draw_ir_result` from
 # src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer.spl
-# and prints, as one JSON document on stdout between BEGIN/END sentinels, the
-# compositing-relevant shape of the resulting DrawIrComposition:
+# alongside `simple_web_classify_compositing_layers` from
+# simple_web_html_layout_renderer_compose_support.spl and prints, as one JSON
+# document on stdout between BEGIN/END sentinels, the compositing-relevant shape
+# of the resulting DrawIrComposition:
 #
 #   * its BATCHES -- a DrawIrBatch is Simple's unit of independently-submitted
-#     backend work, i.e. the closest counterpart to a cc composited layer, and
-#     therefore the thing Chrome's layer list is compared against;
-#   * for every command, the promotion-TRIGGER style properties it carries.
-#
-# The second half is the point. Simple has no layerization pass at all
-# (src/lib/cc/entity/layer.spl exists but nothing in the browser engine
-# constructs a Layer -- see CONTRACT.md), so a bare unit count would only ever
-# say "1 vs N". Recording which trigger properties survive into the Draw IR
-# separates two very different defects:
-#   (a) the property reaches the Draw IR but nothing acts on it  -> compositor missing
-#   (b) the property never reaches the Draw IR at all            -> style plumbing missing too
+#     backend work, i.e. the counterpart to a cc composited layer;
+#   * for every command, whether it owns a promoted composited layer batch,
+#     its classified compositing reasons, its 3D transform summary (when non-
+#     identity), and the promotion-TRIGGER style properties it carries.
 #
 # Env:
 #   COMPOSITE_DUMP_HTML   path to the fixture .html          (required)
 #   COMPOSITE_DUMP_W      viewport width  in css px, default 800
 #   COMPOSITE_DUMP_H      viewport height in css px, default 600
 #
-# The sentinels exist because the shared toolchain emits use/gc warnings and
-# [rfm]/[web-style-producer] probe lines on stdout; the driver slices between
-# them.
-#
 # NOTE: the fixture is read from a FILE, never embedded as a text literal.
 # `"body{margin:0}"` in a Simple text literal parses `{margin:0}` as string
 # interpolation and fails with "variable `margin` not found".
 
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
-    simple_web_layout_render_html_draw_ir
+    simple_web_layout_render_html_draw_ir_result
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_compose_support.{
+    SimpleWebCompositingTransform3D,
+    simple_web_classify_compositing_layers,
+    simple_web_compositing_component_id,
+    simple_web_compositing_extra_trigger_props
 }
 use std.io_runtime.{env_get, read_file}
 
@@ -42,17 +39,12 @@ val BEGIN_SENTINEL: text = "<<<COMPOSITE_DUMP_JSON_BEGIN>>>"
 val END_SENTINEL: text = "<<<COMPOSITE_DUMP_JSON_END>>>"
 
 # A literal `}}` in a Simple text literal collapses to a single `}` (the brace
-# escape that pairs with `{` interpolation), which silently produced invalid
-# JSON in the paint stage. Close braces one at a time through this constant.
+# escape that pairs with `{` interpolation). Close braces through this constant.
 val RB: text = "}"
+val LB: text = "{"
 
 # Every CSS property that can make Blink promote an element to its own
 # composited layer, plus the ones that define the layer's transform/clip.
-#
-# This list is deliberately the FULL set, not the set Simple happens to emit.
-# A property in this list that never appears in any command is a measured
-# finding ("Simple's Draw IR carries no `transform` at all"), not a gap in the
-# extractor. The differ reports absences explicitly.
 val COMPOSITING_PROPS: [text] = [
     "will-change", "transform", "transform-style", "transform-origin", "transform-box",
     "position", "z-index", "opacity", "isolation", "mix-blend-mode", "filter",
@@ -61,10 +53,6 @@ val COMPOSITING_PROPS: [text] = [
     "clip-path", "mask"
 ]
 
-# NOTE: deliberately replace-based, not index-based. `text.len()` returns the
-# BYTE length while `text[i]` indexes by CHARACTER, so a char-by-char escape
-# loop walks off the end of any non-ASCII string. Same defect noted in
-# tools/layout_diff/CONTRACT.md.
 fn json_escape(s: text) -> text:
     var out = s.replace("\\", "\\\\")
     out = out.replace("\"", "\\\"")
@@ -75,7 +63,7 @@ fn json_escape(s: text) -> text:
 
 fn env_i32(name: text, fallback: i32) -> i32:
     val raw = "" + env_get(name)
-    if raw == "" or raw == "nil":
+    if raw == "":
         return fallback
     val parsed = raw.to_i64()
     if parsed <= 0:
@@ -95,6 +83,46 @@ fn bool_json(b: bool) -> text:
         return "true"
     "false"
 
+fn upsert_trigger(mut keys: [text], mut vals: [text], k: text, v: text):
+    var idx = 0
+    while idx < keys.len():
+        if keys[idx] == k:
+            vals[idx] = v
+            return
+        idx = idx + 1
+    keys.push(k)
+    vals.push(v)
+
+fn parse_composited_layer_owner(surface_id: text) -> i32:
+    val prefix = "html-composited-layer-"
+    val pblen = prefix.byte_len()
+    val sblen = surface_id.byte_len()
+    if not surface_id.starts_with(prefix) or sblen <= pblen:
+        return -1
+    val tail = surface_id.substring(pblen, sblen)
+    val parsed = tail.to_i64()
+    if parsed < 0:
+        return -1
+    parsed as i32
+
+fn format_transform_json(t3d: SimpleWebCompositingTransform3D) -> text:
+    if not t3d.present or t3d.matrix.len() != 16:
+        return "null"
+    var m_parts: [text] = []
+    var i = 0
+    while i < 16:
+        m_parts.push("" + t3d.matrix[i])
+        i = i + 1
+    LB + "\"matrix\": [" + m_parts.join(", ") + "], \"has_3d\": " + bool_json(t3d.has_3d) + RB
+
+fn format_reasons_json(reasons: [text]) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < reasons.len():
+        parts.push("\"" + json_escape(reasons[i]) + "\"")
+        i = i + 1
+    "[" + parts.join(", ") + "]"
+
 fn main() -> i64:
     val path = env_get("COMPOSITE_DUMP_HTML")
     if path == "":
@@ -107,69 +135,128 @@ fn main() -> i64:
         print "ERROR: empty or unreadable fixture: " + path
         return 2
 
-    val comp = simple_web_layout_render_html_draw_ir(html, width, height)
+    val rendered = simple_web_layout_render_html_draw_ir_result(html, width, height)
+    val comp = rendered.composition
+    val nodes = rendered.hit_index.nodes
+    val styles = rendered.hit_index.styles
+    val boxes = rendered.raw_boxes
     val batch_count = comp.batches.len() as i32
 
+    var node_by_cid: Dict<text, i32> = {}
+    var ni: i32 = 0
+    while ni < (nodes.len() as i32):
+        val cid = simple_web_compositing_component_id(nodes[ni], ni)
+        if not node_by_cid.contains_key(cid):
+            node_by_cid[cid] = ni
+        ni = ni + 1
+
+    var paint_owners: [i32] = []
+    var pbi = 0
+    while pbi < batch_count:
+        val pbatch = comp.batches[pbi]
+        var pci = 0
+        while pci < (pbatch.commands.len() as i32):
+            val pc = pbatch.commands[pci]
+            val powner = node_by_cid.get(pc.component_id) ?? -1
+            if powner >= 0:
+                paint_owners.push(powner)
+            pci = pci + 1
+        pbi = pbi + 1
+
+    val plans = simple_web_classify_compositing_layers(
+        nodes, styles,
+        boxes.bx, boxes.by, boxes.bw, boxes.bh,
+        rendered.animation_registry, paint_owners,
+        width, height
+    )
+
     print BEGIN_SENTINEL
-    print "{"
+    print LB
     print "  \"engine\": \"simple\","
     print "  \"fixture\": \"" + json_escape(path) + "\","
     print "  \"schema\": \"" + json_escape(comp.schema) + "\","
     print "  \"composition_id\": \"" + json_escape(comp.composition_id) + "\","
     print "  \"scene_key\": \"" + json_escape(comp.scene_key) + "\","
     print "  \"backend_target\": \"" + json_escape(comp.backend_target) + "\","
-    print "  \"viewport\": {\"w\": " + width.to_string() + ", \"h\": " + height.to_string() + "},"
+    print "  \"viewport\": " + LB + "\"w\": " + width.to_string() + ", \"h\": " + height.to_string() + RB + ","
     print "  \"batch_count\": " + batch_count.to_string() + ","
     print "  \"batches\": ["
     var bi = 0
     while bi < batch_count:
         val batch = comp.batches[bi]
+        val surface_id = batch.embedding.surface_id
+        val layer_owner = parse_composited_layer_owner(surface_id)
         if bi > 0:
             print "    ,"
-        print "    {"
+        print "    " + LB
         print "      \"batch_id\": \"" + json_escape(batch.batch_id) + "\","
         print "      \"backend_target\": \"" + json_escape(batch.backend_target) + "\","
+        print "      \"surface_id\": \"" + json_escape(surface_id) + "\","
         print "      \"components\": ["
         val cmd_count = batch.commands.len() as i32
         var ci = 0
         while ci < cmd_count:
             val c = batch.commands[ci]
+            val owner_idx = node_by_cid.get(c.component_id) ?? -1
+            val is_promoted = layer_owner >= 0 and owner_idx == layer_owner
             if ci > 0:
                 print "        ,"
-            var line = "        {\"kind\": \"" + json_escape(c.kind) + "\""
+            var line = "        " + LB + "\"kind\": \"" + json_escape(c.kind) + "\""
             line = line + ", \"component_id\": \"" + json_escape(c.component_id) + "\""
             line = line + ", \"parent_id\": \"" + json_escape(c.parent_id) + "\""
             line = line + ", \"x\": " + c.x.to_string()
             line = line + ", \"y\": " + c.y.to_string()
             line = line + ", \"w\": " + c.width.to_string()
             line = line + ", \"h\": " + c.height.to_string()
-            # A clip_rect is the only structural grouping the Draw IR has; it is
-            # what a reader would reach for first as a stand-in for a layer, so
-            # record whether one is present and where.
             line = line + ", \"clip_present\": " + bool_json(c.clip_rect.present)
             line = line + ", \"clip_x\": " + c.clip_rect.x.to_string()
             line = line + ", \"clip_y\": " + c.clip_rect.y.to_string()
             line = line + ", \"clip_w\": " + c.clip_rect.width.to_string()
             line = line + ", \"clip_h\": " + c.clip_rect.height.to_string()
-            line = line + ", \"triggers\": {"
+            line = line + ", \"promoted\": " + bool_json(is_promoted)
+            val reasons_json = if is_promoted and owner_idx >= 0 and owner_idx < (plans.len() as i32):
+                format_reasons_json(plans[owner_idx].reasons)
+            else:
+                "[]"
+            line = line + ", \"compositing_reasons\": " + reasons_json
+            val transform_json = if owner_idx >= 0 and owner_idx < (plans.len() as i32):
+                format_transform_json(plans[owner_idx].transform_3d)
+            else:
+                "null"
+            line = line + ", \"transform\": " + transform_json
+
+            var t_keys: [text] = []
+            var t_vals: [text] = []
             var pi = 0
-            var emitted = 0
             val prop_count = c.computed_style.len() as i32
             while pi < prop_count:
                 val prop = c.computed_style[pi]
                 if is_compositing_prop(prop.key):
-                    if emitted > 0:
-                        line = line + ", "
-                    line = line + "\"" + json_escape(prop.key) + "\": \"" + json_escape(prop.value) + "\""
-                    emitted = emitted + 1
+                    upsert_trigger(t_keys, t_vals, prop.key, prop.value)
                 pi = pi + 1
+            if owner_idx >= 0 and owner_idx < (styles.len() as i32):
+                val extra_props = simple_web_compositing_extra_trigger_props(styles[owner_idx])
+                var ei = 0
+                while ei < (extra_props.len() as i32):
+                    val ep = extra_props[ei]
+                    if is_compositing_prop(ep.key):
+                        upsert_trigger(t_keys, t_vals, ep.key, ep.value)
+                    ei = ei + 1
+
+            line = line + ", \"triggers\": " + LB
+            var ti = 0
+            while ti < (t_keys.len() as i32):
+                if ti > 0:
+                    line = line + ", "
+                line = line + "\"" + json_escape(t_keys[ti]) + "\": \"" + json_escape(t_vals[ti]) + "\""
+                ti = ti + 1
             line = line + RB + RB
             print line
             ci = ci + 1
         print "      ]"
-        print "    }"
+        print "    " + RB
         bi = bi + 1
     print "  ]"
-    print "}"
+    print RB
     print END_SENTINEL
     0
