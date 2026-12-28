@@ -178,11 +178,11 @@ fn _driver_streaming_load_advice_paths_v1(queue_dir: text, fp: text, source_path
     if use_cache and file_exists(cache_path):
         val raw = file_read(cache_path)
         val lines = raw.split("\n")
-        if lines.len() > 0 and lines[0] == header:
+        if lines.len() >= 2 and lines[0] == header and lines[lines.len() - 1] == "end":
             var cached: [text] = []
             var seen_cached: Dict<text, bool> = {}
             var li = 1
-            while li < lines.len():
+            while li < lines.len() - 1:
                 val ap = lines[li]
                 if ap != "" and not seen_cached.contains_key(ap):
                     seen_cached[ap] = true
@@ -201,10 +201,11 @@ fn _driver_streaming_load_advice_paths_v1(queue_dir: text, fp: text, source_path
             if can_write and _driver_streaming_has_delim_v1(p, false):
                 can_write = false
         i = i + 1
-    if can_write:
+    if can_write and not file_exists(cache_path):
         var body = header
         for ap in out:
             body = body + "\n" + ap
+        body = body + "\nend"
         val _wrote = native_file_worker_atomic_write_v1(queue_dir, cache_path, body)
     out
 
@@ -236,12 +237,12 @@ fn _driver_streaming_split_impl_paths_v1(queue_dir: text, fp: text, source_paths
     if file_exists(cache_path):
         val raw = file_read(cache_path)
         val lines = raw.split("\n")
-        if lines.len() > 0 and lines[0] == header:
+        if lines.len() >= 2 and lines[0] == header and lines[lines.len() - 1] == "end":
             var valid = true
             var cached_siblings: [text] = []
             var seen_siblings: Dict<text, bool> = {}
             var li = 1
-            while li < lines.len():
+            while li < lines.len() - 1:
                 val row = lines[li]
                 if row != "":
                     val tab = row.index_of("\t")
@@ -288,7 +289,8 @@ fn _driver_streaming_split_impl_paths_v1(queue_dir: text, fp: text, source_paths
                         sibling_set[cand_path] = true
                         siblings.push(cand_path)
         i = i + 1
-    if can_write:
+    if can_write and not file_exists(cache_path):
+        body = body + "\nend"
         val _wrote = native_file_worker_atomic_write_v1(queue_dir, cache_path, body)
     siblings
 
@@ -499,7 +501,10 @@ impl CompilerDriver:
             var mir_advice_set: Dict<text, bool> = {}
             if mir_scoped:
                 val mir_queue_idx_dir = driver_parse_env_get_v1("SIMPLE_HIR_SHARD_QUEUE") ?? ""
-                val mir_sources_fp = self.ctx.native_sources_fingerprint
+                val mir_sources_fp = if self.ctx.source_identities_owner.len() == source_paths.len():
+                    sha256_text(source_paths.join("\n") + "\n" + self.ctx.source_identities_owner.join(","))
+                else:
+                    self.ctx.native_sources_fingerprint
                 mir_split_impl_paths = _driver_streaming_split_impl_paths_v1(
                     mir_queue_idx_dir, mir_sources_fp, source_paths, self.ctx.source_contents_owner, mir_targets)
                 for sp in mir_split_impl_paths:
