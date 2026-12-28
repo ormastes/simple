@@ -815,6 +815,7 @@ bool spl_thread_join(spl_thread_handle handle) {
 #define rt_thread_join spl_c_thread_join
 #define rt_thread_is_done spl_c_thread_is_done
 #define rt_thread_error spl_c_thread_error
+#define rt_thread_error_limited spl_c_thread_error_limited
 #define rt_thread_id spl_c_thread_id
 #define rt_thread_free spl_c_thread_free
 #define rt_phase_cell_wait_u32_v1 spl_c_phase_cell_wait_u32_v1
@@ -1237,6 +1238,10 @@ int64_t rt_thread_error(int64_t handle) {
     return out;
 }
 
+int64_t rt_thread_error_limited(int64_t handle) {
+    return rt_thread_error(handle);
+}
+
 int64_t rt_thread_id(int64_t handle) {
     RtThreadData* td = spl_thread_data_acquire(handle);
     if (!td) return 0;
@@ -1270,6 +1275,7 @@ void rt_thread_free(int64_t handle) {
 #undef rt_thread_join
 #undef rt_thread_is_done
 #undef rt_thread_error
+#undef rt_thread_error_limited
 #undef rt_thread_id
 #undef rt_thread_free
 #endif
