@@ -1,0 +1,38 @@
+# Paint files — save, reopen and PNG export of a paint document
+#
+# Both writers replace the target in one step, so an interrupted save leaves
+# the previous file.
+
+use std.common.drawing.document.{DrawingDocument}
+use std.common.drawing.paint_codec.{decode_paint_document, encode_paint_document}
+use std.common.drawing.paint_edit.{PaintError}
+use std.common.image.png_encode.{encode_argb_to_png}
+use std.nogc_sync_mut.database.atomic.{atomic_write_bytes}
+use std.nogc_sync_mut.drawing.compositor.{CompositorConfig, flatten_document}
+use std.nogc_sync_mut.rt_path_prims.{file_read_bytes_result}
+
+pub fn save_paint_file(path: text, doc: DrawingDocument) -> Result<(), PaintError>:
+    """Save the layered document in the native format."""
+    _publish_paint_bytes(path, encode_paint_document(doc)?)
+
+pub fn open_paint_file(path: text) -> Result<DrawingDocument, PaintError>:
+    """Reopen a document written by save_paint_file."""
+    match file_read_bytes_result(path):
+        case Ok(bytes): decode_paint_document(bytes)
+        case Err(reason): Err(PaintError.FileFailed(reason))
+
+pub fn export_png_bytes(doc: DrawingDocument, config: CompositorConfig) -> Result<[u8], PaintError>:
+    """Flatten the document and encode it as an 8-bit RGBA PNG."""
+    val image = flatten_document(doc, config)?
+    var argb: [u32] = []
+    for word in image.pixels:
+        # RGBA word to the encoder's ARGB word: alpha moves to the top byte.
+        argb.push((word % 256 * 16777216 + word / 256) as u32)
+    Ok(encode_argb_to_png(argb, image.width, image.height))
+
+pub fn export_png_file(path: text, doc: DrawingDocument, config: CompositorConfig) -> Result<(), PaintError>:
+    """Write the flattened document as a PNG file."""
+    _publish_paint_bytes(path, export_png_bytes(doc, config)?)
+
+fn _publish_paint_bytes(path: text, bytes: [u8]) -> Result<(), PaintError>:
+    if atomic_write_bytes(path, bytes): Ok(()) else: Err(PaintError.FileFailed("write {path}"))
