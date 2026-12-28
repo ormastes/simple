@@ -17,6 +17,7 @@ typedef struct {
 
 int64_t rt_value_int(int64_t v) { return v << 3; }
 int64_t rt_value_unbox_int(int64_t v) { return ((uint64_t)v & 7u) == 0 ? v >> 3 : v; } /* no wide boxes here */
+int64_t rt_cstring_to_text(const char* s) { (void)s; return 0; }
 
 static TestClosure registered;
 
