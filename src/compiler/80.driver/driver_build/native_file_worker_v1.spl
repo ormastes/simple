@@ -343,6 +343,7 @@ pub fn native_file_worker_live_count_v1(spec: text, admitted_raw: text) -> i64:
 # RSS watchdog and live pool throttling stay the authoritative memory caps.
 pub const NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1: i64 = 64
 pub const NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1: i64 = 16
+const NATIVE_FILE_WORKER_MID_LOW_BATCH_MAX_V1: i64 = 8
 pub const NATIVE_FILE_WORKER_MID_MEM_HOST_KIB_V1: i64 = 25165824
 pub const NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1: i64 = 4
 pub const NATIVE_FILE_WORKER_LOW_MEM_HOST_KIB_V1: i64 = 16777216
@@ -444,13 +445,14 @@ pub fn native_file_worker_plan_batch_for_host_and_tree_cap_v1(
     var host_cap = native_file_worker_host_batch_cap_v1(host_total_kib)
     if host_cap == NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1 and closure_modules > 32 and closure_modules <= NATIVE_FILE_WORKER_MEDIUM_CLOSURE_MAX_V1 and host_total_kib >= NATIVE_FILE_WORKER_MEDIUM_CLOSURE_HOST_MIN_KIB_V1:
         host_cap = NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
-    # Smallest tree cap that lets one worker on a 12-16 GiB host take 16 modules of a
-    # large closure. Measured 2026-12-23 on the 4,488-module CLI closure, one worker:
-    # batch 16 peaked at 4,439 MiB for the whole tree (first 144 modules).
-    # doc/08_tracking/bug/db/windows_stage2_tests_exceed_hosted_job_limit_2026-12-23.sdn
+    # Smallest tree cap that lets one worker on a 12-16 GiB host raise batch
+    # size on a large closure. At [8 GiB, 10 GiB), batch 16 exceeded CI's
+    # 9,321,816 KiB WS cap (9,343,384 KiB WS / 16.28 GiB commit at batch 28),
+    # so cap that band at 8 and reserve 16 for >= 10 GiB tree caps.
     val large_closure_tree_cap_min_kib: i64 = 8388608
+    val large_closure_full_mid_tree_cap_kib: i64 = 10485760
     if host_cap == NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1 and plan.worker_count == 1 and closure_modules > NATIVE_FILE_WORKER_MEDIUM_CLOSURE_MAX_V1 and host_total_kib >= NATIVE_FILE_WORKER_MEDIUM_CLOSURE_HOST_MIN_KIB_V1 and tree_cap_kib >= large_closure_tree_cap_min_kib:
-        host_cap = NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
+        host_cap = if tree_cap_kib < large_closure_full_mid_tree_cap_kib: NATIVE_FILE_WORKER_MID_LOW_BATCH_MAX_V1 else: NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
     val tree_cap = native_file_worker_tree_cap_batch_cap_v1(tree_cap_kib)
     val per_worker_cap = native_file_worker_per_worker_tree_batch_cap_v1(tree_cap_kib, plan.worker_count)
     val base_cap = if host_cap < tree_cap: host_cap else: tree_cap

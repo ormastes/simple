@@ -19,7 +19,7 @@
 # would re-open the orphaned-claim class fixed by 6cedd51faec.
 # std-only on purpose: the orchestrator is a slim entry that must not drag the
 # compiler closure in.
-use app.io.env_ops.{env_get}
+use app.io.env_ops.{env_get, env_set}
 use app.io.process_ops.{process_run_timeout}
 use std.nogc_async_mut.io_runtime.{file_read_nullable}
 use std.nogc_sync_mut.host_limits.{host_limit_value, host_limit_i64, host_limit_mem_reserve_free_kib}
@@ -207,12 +207,18 @@ pub fn shard_mem_available_kb() -> i64:
 # (owner-allowlisted C primitives). A timed-out or failed query is unknown ->
 # the reserve keeps its fixed 24 GiB cap, never admit-all.
 fn _probe_host_physmem_kib_v1() -> i64:
+    val cached_env = shard_mem_available_kb_from_field(env_get("SIMPLE_HOST_TOTAL_MEM_KIB_CACHED") ?? "")
+    if cached_env > 0:
+        return cached_env
     val (out, _err, code) = process_run_bounded("powershell.exe",
         ["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize"],
         20000, 65536)
     if code != 0:
         return 0
-    shard_mem_available_kb_from_field(out.trim())
+    val probed = shard_mem_available_kb_from_field(out.trim())
+    if probed > 0:
+        env_set("SIMPLE_HOST_TOTAL_MEM_KIB_CACHED", "{probed}")
+    probed
 
 # Physical RAM not committed (KiB), from one Win32_OperatingSystem read:
 # TotalVisibleMemorySize - (TotalVirtualMemorySize - FreeVirtualMemory).
