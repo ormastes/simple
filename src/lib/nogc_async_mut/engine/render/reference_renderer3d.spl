@@ -86,9 +86,12 @@ class _RefDraw:
     lights: [LightInstance]
     shadow: DirectionalShadowMap3D?
     view: _RefView
-    # Per triangle
+
+class _RefFace:
+    """What every pixel of one mesh triangle shares."""
+    # On the side of the vertex normals, not unit length
+    normal: Vec3
     tangent: SurfaceTangent3D?
-    face_normal: Vec3
 
 # ============================================================================
 # ReferenceRenderer3D
@@ -186,9 +189,7 @@ impl ReferenceRenderer3D:
                     object_slot: self.objects.len() - 1,
                     lights: lights,
                     shadow: shadow_map,
-                    view: view,
-                    tangent: None,
-                    face_normal: Vec3.zero()
+                    view: view
                 )
                 self._draw_mesh(item.mesh, item.model, draw)
                 stats = DrawStats(
@@ -211,25 +212,25 @@ impl ReferenceRenderer3D:
             val b = verts[i1]
             val c = verts[i2]
             val normal_sum = a.normal.add(b.normal).add(c.normal)
-            var face = b.world.sub(a.world).cross(c.world.sub(a.world))
-            if face.dot(normal_sum) < 0.0:
-                face = face.negate()
-            draw.face_normal = face
-            draw.tangent = None
+            var face_normal = b.world.sub(a.world).cross(c.world.sub(a.world))
+            if face_normal.dot(normal_sum) < 0.0:
+                face_normal = face_normal.negate()
+            var tangent: SurfaceTangent3D? = None
             if draw.material.normal_texture.is_valid():
-                draw.tangent = triangle_tangent(
+                tangent = triangle_tangent(
                     a.world, b.world, c.world,
                     mesh.vertices[i0], mesh.vertices[i1], mesh.vertices[i2],
                     normal_sum.normalize()
                 )
+            val face = _RefFace(normal: face_normal, tangent: tangent)
             val polygon = _clip_to_near([a, b, c])
             var k = 2
             while k < polygon.len():
-                self._raster_triangle(polygon[0], polygon[k - 1], polygon[k], draw)
+                self._raster_triangle(polygon[0], polygon[k - 1], polygon[k], draw, face)
                 k = k + 1
             i = i + 3
 
-    me _raster_triangle(a: _RefVertex, b: _RefVertex, c: _RefVertex, draw: _RefDraw):
+    me _raster_triangle(a: _RefVertex, b: _RefVertex, c: _RefVertex, draw: _RefDraw, face: _RefFace):
         val w = self.width.to_f64()
         val h = self.height.to_f64()
         val ax = (a.clip.x / a.clip.w * 0.5 + 0.5) * w
@@ -264,9 +265,9 @@ impl ReferenceRenderer3D:
                         val pb = wb / b.clip.w
                         val pc = wc / c.clip.w
                         val sum = pa + pb + pc
-                        self.color.texels[at] = self._shade(a, b, c, pa / sum, pb / sum, pc / sum, draw)
+                        self.color.texels[at] = self._shade(a, b, c, pa / sum, pb / sum, pc / sum, draw, face)
 
-    fn _shade(a: _RefVertex, b: _RefVertex, c: _RefVertex, wa: f64, wb: f64, wc: f64, draw: _RefDraw) -> LinearRgb:
+    fn _shade(a: _RefVertex, b: _RefVertex, c: _RefVertex, wa: f64, wb: f64, wc: f64, draw: _RefDraw, face: _RefFace) -> LinearRgb:
         val world = a.world.scale(wa).add(b.world.scale(wb)).add(c.world.scale(wc))
         val smooth = a.normal.scale(wa).add(b.normal.scale(wb)).add(c.normal.scale(wc)).normalize()
         val u = a.u * wa + b.u * wb + c.u * wc
@@ -288,10 +289,10 @@ impl ReferenceRenderer3D:
         var facing = smooth
         var normal = smooth
         if val Some(texel) = surface.normal_texel:
-            if val Some(tangent) = draw.tangent:
+            if val Some(tangent) = face.tangent:
                 normal = perturb_normal(texel, tangent, smooth)
         # glTF: the back of a two-sided surface shades with the reversed normal.
-        if draw.face_normal.dot(to_view) < 0.0:
+        if face.normal.dot(to_view) < 0.0:
             normal = normal.negate()
             facing = facing.negate()
 
