@@ -321,6 +321,31 @@ impl HirLowering:
         option arrives as a binding of that name; it is still the None test."""
         self.symbols.symbol_name_scalar_raw(sym.id) == "None"
 
+    fn pattern_is_unowned_bare_none(kind: HirPatternKind) -> bool:
+        """True when a bare `None` arm arrived as an unowned Enum(`Error`,
+        `None`, `None`) rather than a typed `Optional` or user enum variant."""
+        match kind:
+            case HirPatternKind.Enum(etype, variant, payload):
+                if variant != "None":
+                    return false
+                if val _ = payload:
+                    return false
+                match etype.kind:
+                    case HirTypeKind.Error: true
+                    case _: false
+            case _: false
+
+    me bare_none_test_condition(value_expr: HirExpr, span: Span) -> HirExpr:
+        """Test for an unowned bare `None` arm: false on a known plain scalar
+        slot (natively raw, so 3 would read as nil), otherwise an Optional-typed
+        `None` variant test so user enums declaring `None` stay unambiguous."""
+        if value_expr.has_type_ and cn_scalar_label(value_expr.type_) != "":
+            return HirExpr(kind: HirExprKind.BoolLit(false), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+        # Optional, not Error: an unowned `None` is ambiguous in MIR
+        # as soon as a user enum declares a variant of that name.
+        val none_type = HirType(kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Error, span: span)), span: span)
+        self.enum_variant_test(value_expr, none_type, "None", None, span)
+
     me pattern_test_condition(value_expr: HirExpr, pat: HirPattern, span: Span) -> HirExpr?:
         """The boolean runtime test for a pattern, or nil ONLY when the
         pattern is genuinely irrefutable (Wildcard, Binding -- HIR's Binding
@@ -340,14 +365,7 @@ impl HirLowering:
                 None
             case Binding(sym, _):
                 if self.bare_none_binding(sym):
-                    # A projected slot of a plain scalar type holds no absent value,
-                    # and natively it is raw: a present 3 would read as nil.
-                    if value_expr.has_type_ and cn_scalar_label(value_expr.type_) != "":
-                        return Some(HirExpr(kind: HirExprKind.BoolLit(false), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span))
-                    # Optional, not Error: an unowned `None` is ambiguous in MIR
-                    # as soon as a user enum declares a variant of that name.
-                    val none_type = HirType(kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Error, span: span)), span: span)
-                    return Some(self.enum_variant_test(value_expr, none_type, "None", None, span))
+                    return Some(self.bare_none_test_condition(value_expr, span))
                 None
             case Literal(lit_expr):
                 Some(self.literal_test_condition(value_expr, lit_expr, span))
@@ -434,6 +452,8 @@ impl HirLowering:
                     ai = ai + 1
                 Some(self.combine_pattern_conditions(conditions, conditions.len(), HirBinOp.And, span))
             case Enum(etype, variant, payload):
+                if self.pattern_is_unowned_bare_none(pat.kind):
+                    return Some(self.bare_none_test_condition(value_expr, span))
                 # ALWAYS refutable: the discriminant must be tested even when
                 # every payload sub-pattern is irrefutable. Returning nil here
                 # (the old catch-all) is the miscompile this bug records.
@@ -1164,7 +1184,8 @@ impl HirLowering:
             val a: HirMatchArm = raw_a
             match a.pattern.kind:
                 case Enum(_, _, _):
-                    has_enum = true
+                    if not self.pattern_is_unowned_bare_none(a.pattern.kind):
+                        has_enum = true
                 case _:
                     ()
             if not self.pattern_is_mir_native(a.pattern.kind):
