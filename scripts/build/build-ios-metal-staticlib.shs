@@ -1,0 +1,88 @@
+#!/bin/sh
+# build-ios-metal-staticlib.shs — Build libsimple_embedded_app.a for iOS Simulator or Device.
+#
+# Compiles src/runtime/spl_metal/spl_metal.m and src/runtime/spl_metal/simple_ios_bridge.m
+# against Apple's iphonesimulator or iphoneos SDK into a static archive exporting the
+# frozen `simple_ios_*` C ABI v1 symbols consumed by SimpleMetalViewController.swift.
+#
+# Usage:
+#   sh scripts/build/build-ios-metal-staticlib.shs [--sdk iphonesimulator|iphoneos] [--min-ios 15.0] [--out <path/libsimple_embedded_app.a>]
+set -eu
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+SDK="iphonesimulator"
+MIN_IOS="15.0"
+OUT_LIB=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --sdk)
+            shift
+            SDK="$1"
+            ;;
+        --sdk=*)
+            SDK="${1#--sdk=}"
+            ;;
+        --min-ios)
+            shift
+            MIN_IOS="$1"
+            ;;
+        --min-ios=*)
+            MIN_IOS="${1#--min-ios=}"
+            ;;
+        --out)
+            shift
+            OUT_LIB="$1"
+            ;;
+        --out=*)
+            OUT_LIB="${1#--out=}"
+            ;;
+        --help|-h)
+            printf 'Usage: sh scripts/build/build-ios-metal-staticlib.shs [--sdk iphonesimulator|iphoneos] [--min-ios 15.0] [--out <libsimple_embedded_app.a>]\n'
+            exit 0
+            ;;
+        *)
+            printf 'error: unknown argument: %s\n' "$1" >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+if [ "$SDK" = "iphonesimulator" ]; then
+    TARGET="arm64-apple-ios${MIN_IOS}-simulator"
+elif [ "$SDK" = "iphoneos" ]; then
+    TARGET="arm64-apple-ios${MIN_IOS}"
+else
+    printf 'error: unsupported --sdk %s (expected iphonesimulator or iphoneos)\n' "$SDK" >&2
+    exit 1
+fi
+
+if [ -z "$OUT_LIB" ]; then
+    OUT_LIB="$REPO_ROOT/build/ios_metal/${SDK}/libsimple_embedded_app.a"
+fi
+
+SDK_PATH="$(xcrun --sdk "$SDK" --show-sdk-path)"
+OUT_DIR="$(dirname "$OUT_LIB")"
+mkdir -p "$OUT_DIR"
+
+TMP_OBJ_DIR="$(mktemp -d "${TMPDIR:-/tmp}/simple-ios-metal-lib.XXXXXX")"
+trap 'rm -rf "$TMP_OBJ_DIR"' EXIT INT TERM
+
+clang -c -fobjc-arc -O2 -Wall -Werror=unguarded-availability-new \
+    -isysroot "$SDK_PATH" -target "$TARGET" \
+    "$REPO_ROOT/src/runtime/spl_metal/spl_metal.m" \
+    -o "$TMP_OBJ_DIR/spl_metal.o"
+
+clang -c -fobjc-arc -O2 -Wall -Werror=unguarded-availability-new \
+    -isysroot "$SDK_PATH" -target "$TARGET" \
+    "$REPO_ROOT/src/runtime/spl_metal/simple_ios_bridge.m" \
+    -o "$TMP_OBJ_DIR/simple_ios_bridge.o"
+
+rm -f "$OUT_LIB"
+ar rcs "$OUT_LIB" "$TMP_OBJ_DIR/spl_metal.o" "$TMP_OBJ_DIR/simple_ios_bridge.o"
+ranlib "$OUT_LIB"
+
+printf 'built %s (%s, target=%s)\n' "$OUT_LIB" "$SDK" "$TARGET"

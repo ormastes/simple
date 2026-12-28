@@ -126,6 +126,31 @@ xcrun simctl launch booted com.simple.ui
 xcrun simctl io booted screenshot /tmp/ios_sim.png
 ```
 
+### Pure-Simple Native Metal `.app` Build (No WebView)
+
+For the zero-WebView Pure-Simple MetalKit + UIKit path (`libsimple_embedded_app.a` built from `src/runtime/spl_metal/{spl_metal.m,simple_ios_bridge.m}`):
+
+```sh
+# 1. Optionally export Engine2D iPhone & iPad frames for bundled declarative UI
+SIMPLE_LIB=src bin/simple run src/app/ui.ios_metal/main.spl \
+  --file examples/06_io/ui/demo_forms.ui.sdn --device iphone --orientation portrait \
+  --export-ppm build/mobile/ios/Resources/frame_phone.ppm
+SIMPLE_LIB=src bin/simple run src/app/ui.ios_metal/main.spl \
+  --file examples/06_io/ui/demo_forms.ui.sdn --device ipad --orientation portrait \
+  --export-ppm build/mobile/ios/Resources/frame_tablet.ppm
+
+# 2. Build staticlib, generate XcodeGen project, and compile Universal iPhone+iPad .app
+SIMPLE_LIB=src bin/simple run src/app/package/mobile_cli.spl \
+  --target ios --gui native --gpu metal --device-family universal \
+  --entry examples/06_io/ui/demo_forms.ui.sdn \
+  --name "Simple Forms" --id com.simple.forms.metal \
+  --out-dir build/mobile
+
+# Build libsimple_embedded_app.a directly for Simulator or physical device:
+sh scripts/build/build-ios-metal-staticlib.shs --sdk iphonesimulator
+sh scripts/build/build-ios-metal-staticlib.shs --sdk iphoneos
+```
+
 ## 4b. Metal-backed renderer evidence
 
 For Tauri2 mobile renderer parity evidence on a simulator, run:
