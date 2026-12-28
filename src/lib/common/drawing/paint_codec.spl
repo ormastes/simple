@@ -33,24 +33,24 @@ pub fn encode_paint_document(doc: DrawingDocument) -> Result<[u8], PaintError>:
     _check_content(doc)?
     var out = BinaryWriter.new()
     out.write_string("SPLPAINT")
-    _put_u32(out, PAINT_FILE_VERSION)
-    _put_u32(out, doc.width.to_i64())
-    _put_u32(out, doc.height.to_i64())
+    _paint_put_u32(out, PAINT_FILE_VERSION)
+    _paint_put_u32(out, doc.width.to_i64())
+    _paint_put_u32(out, doc.height.to_i64())
     out.write_i64(doc.active_layer_id, ByteOrder.LittleEndian)
     out.write_i64(doc.next_layer_id, ByteOrder.LittleEndian)
-    _put_u32(out, doc.layers.len())
+    _paint_put_u32(out, doc.layers.len())
     for layer in doc.layers:
         _put_layer_bytes(out, layer)
-    _put_u32(out, crc32(out.to_bytes()).to_i64())
+    _paint_put_u32(out, crc32(out.to_bytes()).to_i64())
     Ok(out.to_bytes())
 
-fn _put_u32(out: BinaryWriter, value: i64):
+fn _paint_put_u32(out: BinaryWriter, value: i64):
     out.write_u32(value as u32, ByteOrder.LittleEndian)
 
 fn _put_layer_bytes(out: BinaryWriter, layer: DrawingLayer):
     val name = layer.name.bytes()
     out.write_i64(layer.layer_id, ByteOrder.LittleEndian)
-    _put_u32(out, name.len())
+    _paint_put_u32(out, name.len())
     out.write_bytes(name)
     out.write_f64(layer.opacity, ByteOrder.LittleEndian)
     out.write_u8(_blend_tag(layer.blend_mode) as u8)
@@ -63,7 +63,7 @@ fn _put_layer_bytes(out: BinaryWriter, layer: DrawingLayer):
         flags = flags + PAINT_FLAG_MASK
     out.write_u8(flags as u8)
     for word in layer.pixels:
-        _put_u32(out, word)
+        _paint_put_u32(out, word)
     if val mask = layer.mask:
         for value in mask:
             out.write_u8(value as u8)
@@ -80,20 +80,20 @@ pub fn decode_paint_document(data: [u8]) -> Result<DrawingDocument, PaintError>:
             if signature != "SPLPAINT".bytes():
                 return Err(PaintError.Malformed("signature"))
         case None: return Err(PaintError.Malformed("signature"))
-    val version = _get_u32(input)?
+    val version = _paint_get_u32(input)?
     if version > PAINT_FILE_VERSION:
         return Err(PaintError.NewerVersion(version))
     if version < 1:
         return Err(PaintError.Malformed("version"))
     _check_sum(data)?
 
-    val width = _get_u32(input)?
-    val height = _get_u32(input)?
+    val width = _paint_get_u32(input)?
+    val height = _paint_get_u32(input)?
     if width < 1 or height < 1 or width > PAINT_FILE_MAX_SIDE or height > PAINT_FILE_MAX_SIDE:
         return Err(PaintError.Malformed("canvas size"))
     val active = _get_i64(input)?
     val next = _get_i64(input)?
-    val layer_count = _get_u32(input)?
+    val layer_count = _paint_get_u32(input)?
     var layers: [DrawingLayer] = []
     while layers.len() < layer_count:
         layers.push(_get_layer(input, width, height)?)
@@ -108,7 +108,7 @@ pub fn decode_paint_document(data: [u8]) -> Result<DrawingDocument, PaintError>:
 
 fn _get_layer(input: BinaryReader, width: i64, height: i64) -> Result<DrawingLayer, PaintError>:
     val layer_id = _get_i64(input)?
-    val name_bytes = _get_bytes(input, _get_u32(input)?)?
+    val name_bytes = _get_bytes(input, _paint_get_u32(input)?)?
     val name = match bytes_to_text_checked(name_bytes):
         case Ok(value): value
         case Err(_): return Err(PaintError.Malformed("layer name"))
@@ -128,7 +128,7 @@ fn _get_layer(input: BinaryReader, width: i64, height: i64) -> Result<DrawingLay
     var pixels: [i64] = [0; count]
     var i = 0
     while i < count:
-        pixels[i] = _get_u32(input)?
+        pixels[i] = _paint_get_u32(input)?
         i = i + 1
     var mask: [i64]? = None
     if (flags & PAINT_FLAG_MASK) != 0:
@@ -146,7 +146,7 @@ fn _get_layer(input: BinaryReader, width: i64, height: i64) -> Result<DrawingLay
 fn _body_left(input: BinaryReader) -> i64:
     input.remaining().to_i64() - 4
 
-fn _get_u32(input: BinaryReader) -> Result<i64, PaintError>:
+fn _paint_get_u32(input: BinaryReader) -> Result<i64, PaintError>:
     match input.read_u32(ByteOrder.LittleEndian):
         case Some(value): Ok(value.to_i64())
         case None: Err(PaintError.Malformed("truncated"))
