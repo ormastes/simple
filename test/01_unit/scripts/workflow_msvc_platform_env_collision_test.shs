@@ -1,0 +1,96 @@
+#!/bin/sh
+# Regression guard: GitHub Actions jobs that invoke ilammy/msvc-dev-cmd on Windows
+# receive a mixed-case `Platform=x64` environment variable from vcvarsall.bat.
+# Because Windows environment variable names are case-insensitive, any subsequent
+# step that declares `env: PLATFORM: ...` overwrites `Platform` in-place while
+# leaving uppercase `PLATFORM` unbound in Git Bash (`set -u` crashes with
+# `PLATFORM: unbound variable`, or silently expands empty when `-u` is off).
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+
+check_workflows_dir() {
+  wf_dir=$1
+  awk '
+    FNR == 1 {
+      job = ""
+      after_msvc = 0
+      in_env = 0
+      env_indent = -1
+    }
+    /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+      job = $1
+      sub(/:$/, "", job)
+      after_msvc = 0
+      in_env = 0
+      env_indent = -1
+      next
+    }
+    /ilammy\/msvc-dev-cmd/ {
+      after_msvc = 1
+      next
+    }
+    after_msvc {
+      match($0, /^[ ]*/)
+      indent = RLENGTH
+      if (in_env && $0 !~ /^[ ]*$/ && $0 !~ /^[ ]*#/ && indent <= env_indent) {
+        in_env = 0
+        env_indent = -1
+      }
+      if ($0 ~ /^[ ]+env:[[:space:]]*$/) {
+        in_env = 1
+        env_indent = indent
+        next
+      }
+      if (in_env && $0 ~ /^[ ]+PLATFORM:[[:space:]]*/) {
+        printf "COLLISION %s:%d job=%s defines env PLATFORM after msvc-dev-cmd\n", FILENAME, FNR, job
+        bad = 1
+      }
+    }
+    END {
+      exit bad ? 1 : 0
+    }
+  ' "$wf_dir"/*.yml
+}
+
+# 1. Negative self-test: detector MUST reject a workflow defining PLATFORM after msvc-dev-cmd.
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_dir"' EXIT INT TERM
+cat >"$tmp_dir/bad.yml" <<'EOF'
+jobs:
+  assemble:
+    steps:
+      - uses: ilammy/msvc-dev-cmd
+      - name: Broken step
+        env:
+          PLATFORM: windows-x86_64-msvc
+        run: echo "$PLATFORM"
+EOF
+if check_workflows_dir "$tmp_dir" >/dev/null 2>&1; then
+  echo "FAIL: detector did not catch post-msvc-dev-cmd PLATFORM collision" >&2
+  exit 1
+fi
+
+# 2. Positive self-test: detector MUST accept TARGET_PLATFORM after msvc-dev-cmd.
+cat >"$tmp_dir/bad.yml" <<'EOF'
+jobs:
+  assemble:
+    steps:
+      - uses: ilammy/msvc-dev-cmd
+      - name: Safe step
+        env:
+          TARGET_PLATFORM: windows-x86_64-msvc
+        run: echo "$TARGET_PLATFORM"
+EOF
+if ! check_workflows_dir "$tmp_dir"; then
+  echo "FAIL: detector falsely rejected TARGET_PLATFORM" >&2
+  exit 1
+fi
+
+# 3. Repository check: zero collisions across all workflows.
+if ! check_workflows_dir "$ROOT/.github/workflows"; then
+  echo "FAIL: post-msvc-dev-cmd PLATFORM env collision detected in .github/workflows" >&2
+  exit 1
+fi
+
+echo "PASS: workflow_msvc_platform_env_collision_test (0 collisions across .github/workflows)"
