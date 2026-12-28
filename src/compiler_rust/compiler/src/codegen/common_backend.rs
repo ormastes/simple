@@ -164,7 +164,9 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         }
                         // The inlined `[u32]` set traps on a byte-packed `[u8]`
                         // through this cold-branch symbol, never named in MIR.
-                        if base == "rt_typed_words_i64_set" && func.fresh_closure_call_ids.is_some() {
+                        if matches!(base, "rt_typed_words_i64_set" | "rt_array_copy")
+                            && func.fresh_closure_call_ids.is_some()
+                        {
                             names.insert("rt_array_free".to_string());
                         }
                         if base == "rt_typed_words_u32_set" {
@@ -1109,6 +1111,8 @@ pub struct CodegenBackend<M: Module> {
     pub(super) pinned_float_fold: bool,
     pub(super) trusted_reader_runtime: bool,
     pub(super) trusted_reader_disposal: bool,
+    pub(super) trusted_reader_copy: bool,
+    pub(super) trusted_reader_free: bool,
     /// The module's ISA, for codegen workers (`module.isa()` borrows the module).
     pub codegen_isa: Option<OwnedTargetIsa>,
     /// Counters for the most recent `compile_all_functions` body loop.
@@ -2021,6 +2025,8 @@ impl<M: Module> CodegenBackend<M> {
             pinned_float_fold: false,
             trusted_reader_runtime: false,
             trusted_reader_disposal: false,
+            trusted_reader_copy: false,
+            trusted_reader_free: false,
             codegen_isa: None,
             body_loop_stats: BodyLoopStats::default(),
             capture_code: None,
@@ -2176,6 +2182,11 @@ impl<M: Module> CodegenBackend<M> {
                 continue;
             }
             if locally_defined_names.contains(spec.name) {
+                continue;
+            }
+            if self.func_ids.get(spec.name).is_some_and(|&id| {
+                self.module.declarations().get_function_decl(id).linkage != Linkage::Import
+            }) {
                 continue;
             }
             if !referenced_names.contains(spec.name) && !runtime_symbol_is_codegen_root(spec.name) {
@@ -3586,7 +3597,21 @@ impl<M: Module> CodegenBackend<M> {
             let disposal = readers && self.trusted_reader_disposal && super::fresh_closure_factory::disposal_imports_are_canonical(
                 &self.module, &self.func_ids, &self.runtime_funcs,
             );
-            super::fresh_closure_factory::record_calls(&mut functions, &self.func_ids, factories, readers, disposal);
+            let copy_canonical = readers && self.trusted_reader_copy && super::fresh_closure_factory::copy_imports_are_canonical(
+                &self.module, &self.func_ids, &self.runtime_funcs,
+            );
+            let free_canonical = readers && self.trusted_reader_free && super::fresh_closure_factory::free_imports_are_canonical(
+                &self.module, &self.func_ids, &self.runtime_funcs,
+            );
+            super::fresh_closure_factory::record_calls(
+                &mut functions,
+                &self.func_ids,
+                factories,
+                readers,
+                disposal,
+                copy_canonical,
+                free_canonical,
+            );
         }
         if native_trace {
             eprintln!("[rust-jit] compile_all function bodies start");

@@ -1575,16 +1575,36 @@ pub fn compile_function_body<M: Module>(
                     builder.seal_block(release);
                     let release_ref = module.declare_func_in_func(release_id, builder.func);
                     let call = builder.ins().call(release_ref, &[closure]);
-                    if let (Some(&(source, accepted)), Some(&free_id)) = (reader_sources.get(v), runtime_funcs.get("rt_array_free")) {
+                    if let (Some(&cleanup), Some(&free_id)) = (reader_sources.get(v), runtime_funcs.get("rt_array_free")) {
                         let released = builder.inst_results(call)[0];
                         let released = builder.ins().icmp_imm(IntCC::NotEqual, released, 0);
-                        let may_free = builder.ins().band(released, accepted);
-                        let free = builder.create_block();
-                        builder.ins().brif(may_free, free, &[], cont, &[]);
-                        builder.switch_to_block(free);
-                        builder.seal_block(free);
-                        let free_ref = module.declare_func_in_func(free_id, builder.func);
-                        builder.ins().call(free_ref, &[source]);
+                        if cleanup.free_source {
+                            let may_free = builder.ins().band(released, cleanup.accepted);
+                            let free = builder.create_block();
+                            let after_src = builder.create_block();
+                            builder.ins().brif(may_free, free, &[], after_src, &[]);
+                            builder.switch_to_block(free);
+                            builder.seal_block(free);
+                            let free_ref = module.declare_func_in_func(free_id, builder.func);
+                            builder.ins().call(free_ref, &[cleanup.source]);
+                            builder.ins().jump(after_src, &[]);
+                            builder.switch_to_block(after_src);
+                            builder.seal_block(after_src);
+                        }
+                        if let Some(copy_val) = cleanup.fallback_copy {
+                            let has_copy = builder.ins().icmp_imm(IntCC::NotEqual, copy_val, 0);
+                            let may_free_copy = builder.ins().band(released, has_copy);
+                            let free_copy = builder.create_block();
+                            let after_copy = builder.create_block();
+                            builder.ins().brif(may_free_copy, free_copy, &[], after_copy, &[]);
+                            builder.switch_to_block(free_copy);
+                            builder.seal_block(free_copy);
+                            let free_ref = module.declare_func_in_func(free_id, builder.func);
+                            builder.ins().call(free_ref, &[copy_val]);
+                            builder.ins().jump(after_copy, &[]);
+                            builder.switch_to_block(after_copy);
+                            builder.seal_block(after_copy);
+                        }
                     }
                     builder.ins().jump(cont, &[]);
                     builder.switch_to_block(cont);

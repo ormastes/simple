@@ -568,6 +568,102 @@ fn a_reused_jit_with_a_custom_writer_keeps_the_source() {
 }
 
 #[test]
+fn generic_wide_capture_preserves_pre_write_value_and_releases_fallback_copy() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = INDEXED_LITERAL
+        .replace("fn main()", "fn read_wide_both()")
+        .replace("[7, 11]", "[7, 4000000000000000000]");
+    let jit = jit_compile(&source).unwrap();
+    let live = || {
+        (
+            rt_heap_live_count_by_kind(HeapObjectType::Closure as i64),
+            rt_heap_live_count_by_kind(HeapObjectType::Array as i64),
+        )
+    };
+    let before = live();
+    assert_eq!(
+        unsafe { jit.call_i64_void("read_wide_both").unwrap() },
+        4000000000000000007
+    );
+    let after = live();
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1),
+        (0, 1),
+        "fallback closure and its private copy are freed while source stays live"
+    );
+}
+
+#[test]
+fn escaping_indexed_reader_after_source_write_keeps_pre_write_snapshot() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = r#"fn save(items: [i64]) -> fn(i64) -> i64:
+    \i: items[i]
+
+fn keep_mutated() -> fn(i64) -> i64:
+    var items = [7, 11]
+    val read = save(items)
+    items[0] = 21
+    read
+
+fn main() -> i64:
+    val f = keep_mutated()
+    f(0) + f(-1)
+"#;
+    assert_eq!(interp_run(source).unwrap(), 18);
+    assert_eq!(jit_run(source).unwrap(), 18);
+}
+
+#[test]
+fn a_reused_jit_with_a_custom_array_copy_is_not_bypassed() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut jit = JitCompiler::new_static().unwrap();
+    let custom_copy = r#"var g_copy_calls: i64 = 0
+fn rt_array_copy(a: [i64]) -> [i64]:
+    g_copy_calls = g_copy_calls + 1
+    a
+fn copy_calls() -> i64:
+    g_copy_calls
+"#;
+    for module in [custom_copy, INDEXED_LITERAL] {
+        let ast = Parser::new(module).parse().unwrap();
+        let hir = hir::lower(&ast).unwrap();
+        let mir = mir::lower_to_mir_jit(&hir).unwrap();
+        jit.compile_module(&mir).unwrap();
+    }
+    // Custom rt_array_copy returns `a` unchanged, so items[0] = 21 is visible: 21 + 11 = 32.
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 32);
+    assert_eq!(unsafe { jit.call_i64_void("copy_calls").unwrap() }, 1);
+}
+
+#[test]
+fn a_reused_jit_with_a_custom_array_free_is_not_called_on_reader_cleanup() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut jit = JitCompiler::new_static().unwrap();
+    let custom_free = r#"var g_free_calls: i64 = 0
+fn rt_array_free(a: [i64]):
+    g_free_calls = g_free_calls + 1
+fn free_calls() -> i64:
+    g_free_calls
+"#;
+    let wide = INDEXED_LITERAL
+        .replace("fn main()", "fn read_wide()")
+        .replace("[7, 11]", "[7, 4000000000000000000]");
+    let combined = format!("{INDEXED_LITERAL}\n{}", wide.replace("fn save(items: [i64]) -> fn(i64) -> i64:\n    \\i: items[i]\n", ""));
+    for module in [custom_free, combined.as_str()] {
+        let ast = Parser::new(module).parse().unwrap();
+        let hir = hir::lower(&ast).unwrap();
+        let mir = mir::lower_to_mir_jit(&hir).unwrap();
+        jit.compile_module(&mir).unwrap();
+    }
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 18);
+    assert_eq!(
+        unsafe { jit.call_i64_void("read_wide").unwrap() },
+        4000000000000000007
+    );
+    assert_eq!(unsafe { jit.call_i64_void("free_calls").unwrap() }, 0);
+}
+
+#[test]
 fn captured_value_struct_field_writes_preserve_by_value_snapshot() {
     check_both(&[
         (

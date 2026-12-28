@@ -142,7 +142,10 @@ fn compile_user_function_call<M: Module>(
             *id == callee_id.as_u32() && ctx.closure_release_plan.dead_closures.contains(&d)
         })
     });
-    let result = if let (Some((_, Some(len))), [array], true) = (proven_factory, arg_vals.as_slice(), jit_reports_runtime_errors(ctx)) {
+    let result = if let (Some((_, Some(len))), [array], true) =
+        (proven_factory, arg_vals.as_slice(), jit_reports_runtime_errors(ctx))
+    {
+        let deferred_copy = dest.and_then(|d| ctx.func.deferred_reader_copies.get(&d).copied());
         // The generic call remains authoritative for a failed literal, packed
         // slots, a paused scope, or an allocation failure.
         let mut sig = ctx.module.make_signature();
@@ -150,26 +153,60 @@ fn compile_user_function_call<M: Module>(
         sig.params.extend([word, word]);
         sig.returns.push(word);
         let sig = builder.import_signature(sig);
-        let constructor = builder.ins().iconst(types::I64, simple_runtime::value::jit_literal_index_reader as *const () as usize as i64);
+        let constructor = builder
+            .ins()
+            .iconst(types::I64, simple_runtime::value::jit_literal_index_reader as *const () as usize as i64);
         let len = builder.ins().iconst(types::I64, i64::from(len));
         let attempt = builder.ins().call_indirect(sig, constructor, &[*array, len]);
         let handle = builder.inst_results(attempt)[0];
-        let accepted = builder.ins().icmp_imm(IntCC::NotEqual, handle, simple_runtime::value::RuntimeValue::NIL.to_raw() as i64);
-        if let Some(d) = dest.filter(|d| ctx.func.dead_reader_sources.contains(d)) {
-            ctx.reader_sources.insert(d, (*array, accepted));
-        }
+        let accepted = builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, handle, simple_runtime::value::RuntimeValue::NIL.to_raw() as i64);
         let fallback = builder.create_block();
         let done = builder.create_block();
         builder.append_block_param(done, types::I64);
-        builder.ins().brif(accepted, done, &[handle], fallback, &[]);
+        if deferred_copy.is_some() {
+            builder.append_block_param(done, types::I64);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().brif(accepted, done, &[handle, zero], fallback, &[]);
+        } else {
+            builder.ins().brif(accepted, done, &[handle], fallback, &[]);
+        }
         builder.switch_to_block(fallback);
         builder.seal_block(fallback);
-        let call = adapted_call(builder, callee_ref, &arg_vals);
-        let generic = builder.inst_results(call)[0];
-        builder.ins().jump(done, &[generic]);
+        let (generic, fallback_copy_val) = if deferred_copy.is_some() {
+            let copy_val = call_runtime_1(ctx, builder, "rt_array_copy", *array);
+            let call = adapted_call(builder, callee_ref, &[copy_val]);
+            (builder.inst_results(call)[0], Some(copy_val))
+        } else {
+            let call = adapted_call(builder, callee_ref, &arg_vals);
+            (builder.inst_results(call)[0], None)
+        };
+        if let Some(copy_val) = fallback_copy_val {
+            builder.ins().jump(done, &[generic, copy_val]);
+        } else {
+            builder.ins().jump(done, &[generic]);
+        }
         builder.switch_to_block(done);
         builder.seal_block(done);
-        Some(builder.block_params(done)[0])
+        let done_params = builder.block_params(done);
+        let chosen = done_params[0];
+        let merged_fallback_copy = deferred_copy.and_then(|(_, _, can_free)| can_free.then(|| done_params[1]));
+        if let Some(d) = dest {
+            let free_source = ctx.func.dead_reader_sources.contains(d);
+            if free_source || merged_fallback_copy.is_some() {
+                ctx.reader_sources.insert(
+                    *d,
+                    super::ReaderSourceCleanup {
+                        source: *array,
+                        accepted,
+                        free_source,
+                        fallback_copy: merged_fallback_copy,
+                    },
+                );
+            }
+        }
+        Some(chosen)
     } else {
         let call = adapted_call(builder, callee_ref, &arg_vals);
         builder.inst_results(call).first().copied()
@@ -5012,6 +5049,38 @@ pub fn compile_call<M: Module>(
     // Use raw name for user-function lookups (func_ids, use_map, import_map)
     // but mapped SFFI name for runtime_funcs and builtin I/O checks
     let func_name: &str = func_name_raw;
+    // Defer `rt_array_copy` feeding a proven dead indexed-reader factory call
+    // into its `!accepted` fallback branch so the inline-scalar fast path does
+    // not allocate an extra copy and the fallback copy is freed with the closure.
+    if func_name == "rt_array_copy"
+        && !has_local_fn
+        && !has_imported_fn
+        && !ctx.func.deferred_reader_copies.is_empty()
+        && jit_reports_runtime_errors(ctx)
+    {
+        if let (Some(copy_dest), [src_vreg]) = (dest, args) {
+            if let Some((&factory_dest, &(_, expected_src, _))) = ctx
+                .func
+                .deferred_reader_copies
+                .iter()
+                .find(|(_, (c, _, _))| c == copy_dest)
+            {
+                let factory_active = expected_src == *src_vreg
+                    && ctx.closure_release_plan.dead_closures.contains(&factory_dest)
+                    && ctx
+                        .func
+                        .fresh_closure_call_ids
+                        .as_ref()
+                        .and_then(|calls| calls.get(&factory_dest))
+                        .is_some_and(|(_, len)| len.is_some());
+                if factory_active {
+                    let src_val = get_vreg_or_default(ctx, builder, src_vreg);
+                    ctx.vreg_values.insert(*copy_dest, src_val);
+                    return Ok(());
+                }
+            }
+        }
+    }
     // Handle only the true Result/Option constructors. A custom enum may use
     // the same variant leaves and must retain its qualified custom type ID.
     let split_variant = func_name.rsplit_once("::").or_else(|| func_name.rsplit_once('.'));

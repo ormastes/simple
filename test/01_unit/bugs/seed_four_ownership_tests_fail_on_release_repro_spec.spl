@@ -1,0 +1,39 @@
+# @cover src/compiler_rust/compiler/src/codegen/fresh_closure_factory.rs
+# @cover src/compiler_rust/compiler/src/codegen/instr/calls.rs
+# @cover src/compiler_rust/compiler/src/codegen/instr/body.rs
+# @req REQ-SSPEC-UNIT
+"""
+Reproducer for `seed_four_ownership_tests_fail_on_release_2026-12-23`:
+- Calling a private indexed-reader closure factory `save(items)` on a freshly
+  initialized scalar `[i64]` literal followed by `items[0] = 21` and scalar
+  reads must use the `jit_literal_index_reader` fast path, deferring
+  `stored_array_copy`'s `rt_array_copy` to the generic fallback branch and
+  releasing both the reader closure and its dead source array at block end.
+- Pre-fix leaks 1 closure and 2 arrays per call (`closure_delta=256`,
+  `array_delta=512` across 256 calls); post-fix stays at `closure_delta=0`,
+  `array_delta=0`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout}
+
+val REPRO_PROBE = "test/fixtures/compiler/seed_four_ownership_tests/repro_indexed_literal_reader.spl"
+
+describe "seed four ownership tests indexed-literal reader reproducer":
+    it "releases both the reader closure and dead source literal across 256 strict-JIT calls":
+        val args: [text] = [
+            "SIMPLE_LIB=src",
+            "SIMPLE_EXECUTION_MODE=jit",
+            "SIMPLE_JIT_STRICT=1",
+            "SIMPLE_JIT_STRICT_ALL=1",
+            simple_binary(),
+            "run",
+            REPRO_PROBE
+        ]
+        val (out, err, code) = process_run_timeout("env", args, 120000)
+        expect(code).to_equal(0)
+        expect(err.contains("jit-fallback")).to_equal(false)
+        expect(err.contains("E-EXECUTION-JIT-REQUIRED")).to_equal(false)
+        expect(out).to_contain("warm=18 total=4608")
+        expect(out).to_contain("closure_delta=0 array_delta=0")

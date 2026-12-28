@@ -194,6 +194,10 @@ pub struct MirFunction {
     /// Indexed readers whose caller retains exclusive access to its source literal.
     pub(crate) dead_reader_sources: HashSet<VReg>,
 
+    /// Deferred `rt_array_copy(source)` feeding a proven indexed-reader factory call.
+    /// Keyed by factory dest VReg -> `(copy_dest, source_vreg, can_free_fallback_copy)`.
+    pub(crate) deferred_reader_copies: HashMap<VReg, (VReg, VReg, bool)>,
+
     next_vreg: u32,
     next_block: u32,
 }
@@ -231,6 +235,7 @@ impl MirFunction {
             closure_box_releases: false,
             fresh_closure_call_ids: None,
             dead_reader_sources: HashSet::new(),
+            deferred_reader_copies: HashMap::new(),
             next_vreg: 0,
             next_block: 1,
         }
