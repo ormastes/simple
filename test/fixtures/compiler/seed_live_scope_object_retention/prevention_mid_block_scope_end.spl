@@ -1,0 +1,68 @@
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+extern fn rt_transient_array_scope_identity_v1() -> i64
+extern fn rt_object_release_ok(token: i64) -> i64
+
+class BoxItem:
+    a: i64
+    b: i64
+
+class Holder:
+    xs: [i64]
+    tag: i64
+
+fn end_scope_and_tag() -> i64:
+    val _ = rt_transient_array_scope_end()
+    7
+
+fn run_mid_block_and_exits() -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    val tok1 = 0 - rt_transient_array_scope_identity_v1()
+    val live_ok = rt_object_release_ok(tok1)
+    val outer = BoxItem(a: 10, b: 20)
+    var acc: i64 = outer.a + outer.b
+    if not rt_transient_array_scope_end():
+        return -2
+    val retired_ok = rt_object_release_ok(tok1)
+    if not rt_transient_array_scope_begin():
+        return -3
+    val reopened_ok = rt_object_release_ok(tok1)
+    var i: i64 = 0
+    while i < 100:
+        val item = BoxItem(a: i, b: 1)
+        if i % 2 == 0:
+            acc = acc + item.a
+            i = i + 1
+            continue
+        if i == 51:
+            acc = acc + item.b
+            break
+        acc = acc + item.b
+        i = i + 1
+    if not rt_transient_array_scope_end():
+        return -4
+    if live_ok != 1 or retired_ok != 0 or reopened_ok != 0:
+        return -5
+    acc
+
+fn run_holder_no_child_double_free() -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    val tmp = [1, 2, 3]
+    val n = tmp.len()
+    val h = Holder(xs: [4, 5], tag: end_scope_and_tag())
+    n + h.tag
+
+fn run_deferred_poisoned() -> i64:
+    val _ = rt_transient_array_scope_begin()
+    defer:
+        val _e = rt_transient_array_scope_end()
+    val item = BoxItem(a: 42, b: 0)
+    item.a
+
+fn main():
+    val mid = run_mid_block_and_exits()
+    val holder = run_holder_no_child_double_free()
+    val deferred = run_deferred_poisoned()
+    print "mid_block={mid} holder={holder} deferred={deferred}"
