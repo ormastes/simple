@@ -1,0 +1,131 @@
+"""
+## Purpose and audience
+Purpose: Regression spec for arm64_mount_table_shows_old_data_2026-12-24.
+Proves that Fat32Core.invalidate_caches, Fat32Core.sync_external_generation,
+FsFat32Driver.refresh_if_generation_changed, and
+MountTable.refresh_fat32_caches_if_generation_changed drop stale directory and
+chain caches so reads through the mount table observe files written externally
+by another engine on the same backing block device.
+"""
+
+# @req: REQ-LIB-FAT32-CACHE-INVALIDATION-001
+
+use std.spec.{describe, it, expect}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.fat32_core.{Fat32Core}
+use std.fs_driver.fat32_stub.{fat32_driver_new}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.mount_table.{MountTable}
+use std.fs_driver.types.{MountOptions, OpenFlags, Path}
+
+val CI_FAT: i64 = 32
+val CI_DATA: i64 = 36
+val CI_SECTORS: i64 = 128
+
+var _ci_sectors: [[u8]] = []
+
+fn _ci_put(data: [u8], off: i64, value: i64) -> [u8]:
+    var out = data
+    for i in 0..4:
+        out[off + i] = ((value >> (i * 8)) & 0xFF).to_u8()
+    out
+
+class CiSharedDisk:
+    id: i64
+
+impl BlockDevice for CiSharedDisk:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        Ok(_ci_sectors[lba.to_i64()])
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        _ci_sectors[lba.to_i64()] = data
+        Ok(true)
+
+    fn sector_size() -> u32:
+        512u32
+
+    me fn flush() -> Result<bool, text>:
+        Ok(true)
+
+fn _ci_format():
+    var zero: [u8] = []
+    while zero.len() < 512:
+        zero.push(0u8)
+    _ci_sectors = []
+    while _ci_sectors.len() < CI_SECTORS:
+        _ci_sectors.push(zero)
+    var boot = zero
+    boot[12] = 2u8
+    boot[13] = 1u8
+    boot[14] = 32u8
+    boot[16] = 2u8
+    boot = _ci_put(_ci_put(_ci_put(boot, 32, CI_SECTORS), 36, 2), 44, 2)
+    boot[510] = 0x55u8
+    boot[511] = 0xAAu8
+    _ci_sectors[0] = boot
+    _ci_sectors[CI_FAT] = _ci_put(_ci_put(_ci_put(zero, 0, 0x0FFFFFF8), 4, 0x0FFFFFFF), 8, 0x0FFFFFFF)
+    _ci_sectors[CI_FAT + 2] = _ci_sectors[CI_FAT]
+
+describe "FAT32 external write cache invalidation":
+    it "clears stale Fat32Core directory caches on invalidate_caches and generation advance":
+        _ci_format()
+        var writer = Fat32Core.new(CiSharedDisk(id: 1))
+        var reader = Fat32Core.new(CiSharedDisk(id: 2))
+        expect(writer.mount().is_ok()).to_equal(true)
+        expect(reader.mount().is_ok()).to_equal(true)
+
+        # Warm reader caches while /KERNEL.TXT does not exist yet.
+        expect(reader.find_entry_in_dir(reader.root_cluster, "KERNEL.TXT").is_err()).to_equal(true)
+        expect(reader._dcache_valid or reader._dir_img_valid).to_equal(true)
+
+        # Same generation is a no-op and keeps caches warm.
+        expect(reader.sync_external_generation(0u64)).to_equal(false)
+
+        # External writer creates /KERNEL.TXT directly on the shared disk.
+        val h = writer.create_file("/KERNEL.TXT").unwrap()
+        val payload: [u8] = [10u8, 20u8, 30u8, 40u8]
+        expect(writer.write(h, payload, 4).is_ok()).to_equal(true)
+        expect(writer.close(h).is_ok()).to_equal(true)
+
+        # Without invalidation, reader still misses /KERNEL.TXT from cached dir state.
+        expect(reader.find_entry_in_dir(reader.root_cluster, "KERNEL.TXT").is_err()).to_equal(true)
+
+        # Advancing generation invalidates caches so reader sees the new file immediately.
+        expect(reader.sync_external_generation(1u64)).to_equal(true)
+        expect(reader.find_entry_in_dir(reader.root_cluster, "KERNEL.TXT").is_ok()).to_equal(true)
+
+        # Unlink externally and explicitly invalidate caches.
+        expect(writer.unlink("/KERNEL.TXT").is_ok()).to_equal(true)
+        reader.invalidate_caches()
+        expect(reader.find_entry_in_dir(reader.root_cluster, "KERNEL.TXT").is_err()).to_equal(true)
+
+    it "refreshes MountTable FAT32 mounts when kernel write generation changes":
+        _ci_format()
+        var writer = Fat32Core.new(CiSharedDisk(id: 1))
+        expect(writer.mount().is_ok()).to_equal(true)
+
+        var reader_drv = fat32_driver_new("shared-fat32", CiSharedDisk(id: 2))
+        expect(reader_drv.mount(MountOptions.read_only()).is_ok()).to_equal(true)
+        var table = MountTable.new()
+        expect(table.mount("/", DriverInstance.Fat32(reader_drv), MountOptions.read_only()).is_ok()).to_equal(true)
+
+        # Warm mount-table directory cache before external write.
+        expect(table.open("/KERNEL.TXT", OpenFlags.read_only()).is_err()).to_equal(true)
+
+        # Write /KERNEL.TXT via the external writer on the same disk.
+        val h = writer.create_file("/KERNEL.TXT").unwrap()
+        val data: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8]
+        expect(writer.write(h, data, 5).is_ok()).to_equal(true)
+        expect(writer.close(h).is_ok()).to_equal(true)
+
+        # Still stale before generation refresh.
+        expect(table.open("/KERNEL.TXT", OpenFlags.read_only()).is_err()).to_equal(true)
+
+        # Refreshing with generation 1 invalidates the mounted FAT32 driver.
+        expect(table.refresh_fat32_caches_if_generation_changed(1u64)).to_equal(1)
+        expect(table.refresh_fat32_caches_if_generation_changed(1u64)).to_equal(0)
+
+        # Now open succeeds through the mount table.
+        val opened = table.open("/KERNEL.TXT", OpenFlags.read_only())
+        expect(opened.is_ok()).to_equal(true)
+        expect(table.close(opened.unwrap()).is_ok()).to_equal(true)
