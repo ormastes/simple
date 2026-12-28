@@ -1,0 +1,209 @@
+"""
+## Purpose and audience
+Selection contract of the paint tool: a stroke, an erase and a fill change
+selected pixels only, in proportion to their coverage. Audience: engineers
+wiring a marquee or lasso to `DrawingToolApp.selection`.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/drawing/paint_selection_spec.spl
+## Compatibility and limitations
+`DrawingSelection.empty()` means "nothing is selected, paint everywhere".
+Point and rectangle selections select their bounding rectangle; any other shape
+needs a coverage mask. The fill is a selection fill, not a flood fill.
+## Verification guidance and troubleshooting
+Every scenario counts the changed pixels, so a write outside the selection
+changes the count. Coverage scales alpha once: a value that is one off points
+to a second rounding step.
+"""
+
+use std.spec
+use std.spec.step
+use std.common.drawing.document.{DrawingDocument}
+use std.common.drawing.paint_edit.{PaintError, LayerChange}
+use std.common.drawing.selection.{DrawingSelection}
+use std.common.drawing.vector.{SkPoint, SkRect}
+use std.nogc_sync_mut.drawing.brush.{BrushConfig, BrushTip}
+use std.nogc_sync_mut.drawing.tool_app.{DrawingToolApp, DrawingTool}
+
+# oracle: 200*2^24 + 100*2^16 + 50*2^8 + 255
+val OCHRE = 3362009855
+# oracle: 10*2^24 + 20*2^16 + 30*2^8 + 255
+val NAVY = 169090815
+# oracle: 10*2^24 + 20*2^16 + 30*2^8 + 200
+val NAVY_200 = 169090760
+
+fn rgba(word: i64) -> text:
+    "{word / 16777216 % 256},{word / 65536 % 256},{word / 256 % 256},{word % 256}"
+
+fn dot(opacity: f64) -> BrushConfig:
+    BrushConfig(size: 1.0, hardness: 1.0, opacity: opacity, spacing: 1.0, color: OCHRE,
+        tip: BrushTip.Square, pressure_size: false, pressure_opacity: false)
+
+# A 16x16 app whose only layer is filled with one word.
+fn app_on(word: i64, selection: DrawingSelection) -> DrawingToolApp:
+    val doc = DrawingDocument.create(16, 16)
+    val filled: [i64] = [word; 256]
+    val app = DrawingToolApp.from_document(doc.with_layer(doc.layers[0].with_pixels(filled)).unwrap())
+    app.brush_config = dot(1.0)
+    app.selection = selection
+    app
+
+fn columns(left: f64, right: f64) -> DrawingSelection:
+    DrawingSelection.from_rect(SkRect.from_ltrb(left, 0.0, right, 16.0))
+
+# Only pixel (3,3) is selected, with the given coverage.
+fn one_soft_pixel(coverage: i64) -> DrawingSelection:
+    var mask: [i64] = [0; 256]
+    mask[51] = coverage
+    DrawingSelection.from_mask(16, 16, mask).unwrap()
+
+fn at(app: DrawingToolApp, x: i32, y: i32) -> text:
+    rgba(app.document.layers[0].get_pixel(x, y))
+
+fn changed(app: DrawingToolApp, word: i64) -> i64:
+    var count = 0
+    for pixel in app.document.layers[0].pixels:
+        if pixel != word:
+            count = count + 1
+    count
+
+# Pixels (2,3) to (5,3).
+fn line(app: DrawingToolApp):
+    expect(app.begin_stroke(2.5, 3.5, 1.0).is_ok()).to_equal(true)
+    expect(app.continue_stroke(5.5, 3.5, 1.0).is_ok()).to_equal(true)
+    expect(app.end_stroke().is_ok()).to_equal(true)
+
+fn failure(result: Result<(), PaintError>) -> text:
+    match result:
+        case Ok(_): "ok"
+        case Err(error): error.message()
+
+describe "paint selection: strokes":
+    it "paints selected pixels only":
+        step("Drag over pixels (2..5,3) with columns 3 and 4 selected")
+        val app = app_on(0, columns(3.0, 5.0))
+        line(app)
+        expect(at(app, 2, 3)).to_equal("0,0,0,0")
+        expect(at(app, 3, 3)).to_equal("200,100,50,255")
+        expect(at(app, 4, 3)).to_equal("200,100,50,255")
+        expect(at(app, 5, 3)).to_equal("0,0,0,0")
+        expect(changed(app, 0)).to_equal(2)
+
+    it "paints in proportion to partial coverage":
+        step("Select one pixel at coverage 128 and drag across it")
+        val app = app_on(NAVY, one_soft_pixel(128))
+        line(app)
+        # oracle: 200*128/255 + 10*127/255 = 105.37 ; 60.16 ; 40.04
+        expect(at(app, 3, 3)).to_equal("105,60,40,255")
+        expect(changed(app, NAVY)).to_equal(1)
+
+    it "covers half a pixel at a half-pixel rectangle edge":
+        step("Select columns 3.5 to 5")
+        val app = app_on(0, columns(3.5, 5.0))
+        line(app)
+        # oracle: 0.5 * 255 = 127.5 -> 128
+        expect(at(app, 3, 3)).to_equal("200,100,50,128")
+        expect(at(app, 4, 3)).to_equal("200,100,50,255")
+        expect(changed(app, 0)).to_equal(2)
+
+    it "erases selected pixels only, in proportion to coverage":
+        step("Erase at half opacity over one pixel at coverage 128")
+        val app = app_on(NAVY_200, one_soft_pixel(128))
+        app.set_tool(DrawingTool.EraserTool)
+        app.brush_config = dot(0.5)
+        line(app)
+        # oracle: 200 * (1 - 127/255 * 128/255) = 150.0015
+        expect(at(app, 3, 3)).to_equal("10,20,30,150")
+        expect(changed(app, NAVY_200)).to_equal(1)
+
+    it "keeps the selection the stroke began with":
+        step("Clear the selection in the middle of a stroke")
+        val app = app_on(0, columns(3.0, 5.0))
+        app.begin_stroke(2.5, 3.5, 1.0)
+        app.selection = DrawingSelection.empty()
+        app.continue_stroke(5.5, 3.5, 1.0)
+        app.end_stroke()
+        expect(changed(app, 0)).to_equal(2)
+
+    it "an all-zero mask protects every pixel":
+        step("Drag with nothing covered by an active selection")
+        val app = app_on(NAVY, one_soft_pixel(0))
+        line(app)
+        expect(changed(app, NAVY)).to_equal(0)
+        expect(app.history.can_undo()).to_equal(false)
+
+describe "paint selection: undo":
+    it "undo and redo restore the masked edit whatever is selected now":
+        step("Paint two selected pixels, then select other columns")
+        val app = app_on(NAVY, columns(3.0, 5.0))
+        line(app)
+        # oracle: 64 per entry + 2 pixels * 24 bytes
+        expect(app.history.used_bytes).to_equal(112)
+        app.selection = columns(10.0, 12.0)
+        expect(app.undo().is_ok()).to_equal(true)
+        expect(changed(app, NAVY)).to_equal(0)
+        expect(app.redo().is_ok()).to_equal(true)
+        expect(at(app, 3, 3)).to_equal("200,100,50,255")
+        expect(changed(app, NAVY)).to_equal(2)
+
+    it "cancel restores a stroke over soft coverage":
+        step("Cancel after painting")
+        val app = app_on(NAVY, one_soft_pixel(128))
+        app.begin_stroke(3.5, 3.5, 1.0)
+        expect(changed(app, NAVY)).to_equal(1)
+        app.cancel_stroke()
+        expect(changed(app, NAVY)).to_equal(0)
+
+describe "paint selection: fill":
+    it "fills the selected pixels as one undoable edit":
+        step("Fill the rectangle (2,1)-(4,3)")
+        val app = app_on(NAVY, DrawingSelection.from_rect(SkRect.from_ltrb(2.0, 1.0, 4.0, 3.0)))
+        expect(app.fill_selection().is_ok()).to_equal(true)
+        expect(at(app, 2, 1)).to_equal("200,100,50,255")
+        expect(at(app, 3, 2)).to_equal("200,100,50,255")
+        expect(changed(app, NAVY)).to_equal(4)
+        expect(app.is_dirty()).to_equal(true)
+        expect(app.undo().is_ok()).to_equal(true)
+        expect(changed(app, NAVY)).to_equal(0)
+
+    it "scales the fill by coverage and by brush opacity":
+        step("Fill one pixel at coverage 128 with opacity 0.5")
+        val app = app_on(0, one_soft_pixel(128))
+        app.brush_config = dot(0.5)
+        app.fill_selection()
+        # oracle: 127/255 * 128/255 * 255 = 63.75
+        expect(at(app, 3, 3)).to_equal("200,100,50,64")
+        expect(changed(app, 0)).to_equal(1)
+
+    it "fills the whole layer when nothing is selected":
+        step("Fill without a selection")
+        val app = app_on(0, DrawingSelection.empty())
+        app.fill_selection()
+        expect(changed(app, 0)).to_equal(256)
+        expect(at(app, 15, 15)).to_equal("200,100,50,255")
+
+    it "refuses a locked layer and an active stroke":
+        step("Fill during a stroke, then on a locked layer")
+        val app = app_on(0, DrawingSelection.empty())
+        app.begin_stroke(3.5, 3.5, 1.0)
+        expect(failure(app.fill_selection())).to_equal("a stroke is active")
+        app.cancel_stroke()
+        app.update_layer(0, LayerChange.Locked(true))
+        expect(failure(app.fill_selection())).to_equal("layer 0 is locked")
+        expect(changed(app, 0)).to_equal(0)
+
+describe "paint selection: coverage":
+    it "answers point queries from the rectangle or the mask":
+        step("Query a rectangle and a mask")
+        val rect = columns(3.0, 5.0)
+        expect(rect.contains_point(SkPoint.from_xy(4.9, 2.0))).to_equal(true)
+        expect(rect.contains_point(SkPoint.from_xy(5.0, 2.0))).to_equal(false)
+        val soft = one_soft_pixel(1)
+        expect(soft.contains_point(SkPoint.from_xy(3.5, 3.5))).to_equal(true)
+        expect(soft.contains_point(SkPoint.from_xy(4.5, 3.5))).to_equal(false)
+        expect(soft.contains_point(SkPoint.from_xy(-0.5, 0.5))).to_equal(false)
+
+    it "refuses a mask that does not fit or leaves 0..255":
+        step("Offer a short mask and one with 256")
+        expect(DrawingSelection.from_mask(2, 2, [0, 255]).is_err()).to_equal(true)
+        expect(DrawingSelection.from_mask(1, 2, [0, 256]).is_err()).to_equal(true)
+        expect(DrawingSelection.from_mask(1, 2, [0, 255]).is_ok()).to_equal(true)

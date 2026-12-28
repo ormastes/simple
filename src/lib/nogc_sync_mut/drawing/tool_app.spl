@@ -8,7 +8,7 @@ use std.common.drawing.document.{DrawingDocument, DrawingLayer}
 use std.common.drawing.selection.{DrawingSelection, MutableSelection}
 use std.common.drawing.vector.{SkPoint}
 use std.common.drawing.paint_edit.{
-    LayerChange, PaintEdit, PaintError, PaintHistory, paint_change_layer, paint_properties_edit
+    LayerChange, PaintEdit, PaintError, PaintHistory, PixelPatch, paint_change_layer, paint_properties_edit
 }
 use std.nogc_sync_mut.drawing.brush.{BrushConfig}
 use std.nogc_sync_mut.drawing.rasterizer.{StampPoint}
@@ -121,7 +121,8 @@ class DrawingToolApp:
 
         Refused on a locked, hidden or missing layer. Pressure is clamped to
         0..1. The painted pixels are in `document` at once; they become
-        history on end_stroke and vanish on cancel_stroke.
+        history on end_stroke and vanish on cancel_stroke. The selection of
+        this moment limits the whole stroke.
         """
         if self.stroke.is_some():
             return Err(PaintError.StrokeActive)
@@ -136,14 +137,8 @@ class DrawingToolApp:
         if not (brush.spacing > 0.0 and brush.spacing <= MAX_BRUSH_SIZE):
             return Err(PaintError.InvalidValue("brush spacing"))
         val point = _stroke_sample(x, y, pressure)?
-        val layer = match self.document.find_layer(self.document.active_layer_id):
-            case Some(found): found
-            case None: return Err(PaintError.LayerMissing(self.document.active_layer_id))
-        if layer.locked:
-            return Err(PaintError.LayerLocked(layer.layer_id))
-        if not layer.visible:
-            return Err(PaintError.LayerHidden(layer.layer_id))
-        val session = StrokeSession.start(layer, brush, erasing, point)
+        val layer = self._paintable_layer()?
+        val session = StrokeSession.start(layer, brush, erasing, self.selection, point)
         self._put_layer(session.stamp_first(layer))?
         self.stroke = Some(session)
         self.is_drawing = true
@@ -167,10 +162,7 @@ class DrawingToolApp:
                 self.stroke = None
                 self.is_drawing = false
                 val patch = session.patch(self._stroke_layer(session)?)
-                if patch.indices.len() > 0:
-                    val label = if session.erasing: "Erase" else: "Paint"
-                    self.history.record(label, PaintEdit.Pixels(patch))
-                    self.dirty = true
+                self._record_pixels(if session.erasing: "Erase" else: "Paint", patch)
                 Ok(())
 
     me cancel_stroke() -> Result<(), PaintError>:
@@ -181,6 +173,35 @@ class DrawingToolApp:
                 self.stroke = None
                 self.is_drawing = false
                 self._put_layer(session.original)
+
+    me fill_selection() -> Result<(), PaintError>:
+        """Paint the selected pixels of the active layer in the brush colour,
+        or the whole layer when nothing is selected, as one history entry.
+        Brush opacity and selection coverage scale the paint."""
+        if self.stroke.is_some():
+            return Err(PaintError.StrokeActive)
+        val layer = self._paintable_layer()?
+        val session = StrokeSession.start(layer, self.brush_config, false, self.selection, StampPoint(x: 0.0, y: 0.0, pressure: 1.0))
+        val filled = session.cover_all(layer)
+        self._put_layer(filled)?
+        self._record_pixels("Fill", session.patch(filled))
+        Ok(())
+
+    me _record_pixels(label: text, patch: PixelPatch):
+        if patch.indices.len() > 0:
+            self.history.record(label, PaintEdit.Pixels(patch))
+            self.dirty = true
+
+    fn _paintable_layer() -> Result<DrawingLayer, PaintError>:
+        """The active layer, refused when missing, locked or hidden."""
+        match self.document.find_layer(self.document.active_layer_id):
+            case None: Err(PaintError.LayerMissing(self.document.active_layer_id))
+            case Some(layer):
+                if layer.locked:
+                    return Err(PaintError.LayerLocked(layer.layer_id))
+                if not layer.visible:
+                    return Err(PaintError.LayerHidden(layer.layer_id))
+                Ok(layer)
 
     fn _stroke_layer(session: StrokeSession) -> Result<DrawingLayer, PaintError>:
         match self.document.find_layer(session.original.layer_id):
