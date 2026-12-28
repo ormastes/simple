@@ -34,10 +34,55 @@ fn is_readonly_builtin_method(method: &str, arg_count: usize) -> bool {
         || (arg_count == 1 && READONLY_ONE_ARG_METHODS.contains(&method))
 }
 
+fn collect_pattern_idents(pattern: &Pattern, out: &mut HashSet<String>) {
+    match pattern {
+        Pattern::Identifier(name) | Pattern::MutIdentifier(name) | Pattern::MoveIdentifier(name) => {
+            out.insert(name.clone());
+        }
+        Pattern::Typed { pattern, .. } => collect_pattern_idents(pattern, out),
+        Pattern::Tuple(items) | Pattern::Array(items) | Pattern::Or(items) => {
+            for item in items {
+                collect_pattern_idents(item, out);
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, field_pat) in fields {
+                collect_pattern_idents(field_pat, out);
+            }
+        }
+        Pattern::Enum { payload: Some(items), .. } => {
+            for item in items {
+                collect_pattern_idents(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Exact bare runtime FFI deallocators whose sole effect on argument 0 is
+/// releasing a sole-held handle (`rt_array_free`, `rt_array_free_deep`,
+/// `rt_dict_free`, `rt_string_free`, `rt_free`, `rt_rc_release_value`).
+/// Matches exact bare runtime names only (no `.` / `::` / `__` suffix
+/// stripping and no user-function names).
+/// Bug: seed_copies_array_argument_released_later_2026-12-24.
+pub(crate) fn is_runtime_release_callee(callee: &str) -> bool {
+    matches!(
+        callee,
+        "rt_array_free"
+            | "rt_array_free_deep"
+            | "rt_dict_free"
+            | "rt_string_free"
+            | "rt_free"
+            | "rt_rc_release_value"
+    )
+}
+
 /// File-local type and shadowing facts used to prove parameters read-only
 /// without cross-module type resolution or false positives.
 pub(crate) struct FileReadonlyIndex {
     fn_counts: HashMap<String, usize>,
+    local_fns: HashSet<String>,
+    imported_names: HashSet<String>,
     struct_fields: HashMap<String, Option<HashMap<String, Type>>>,
     struct_methods: HashMap<String, HashSet<String>>,
     enum_variants: HashMap<String, Option<HashMap<String, Vec<Type>>>>,
@@ -50,6 +95,8 @@ impl FileReadonlyIndex {
     pub(crate) fn from_items(items: &[Node]) -> Self {
         let mut idx = Self {
             fn_counts: HashMap::new(),
+            local_fns: HashSet::new(),
+            imported_names: HashSet::new(),
             struct_fields: HashMap::new(),
             struct_methods: HashMap::new(),
             enum_variants: HashMap::new(),
@@ -61,15 +108,38 @@ impl FileReadonlyIndex {
             match item {
                 Node::Function(f) => {
                     *idx.fn_counts.entry(f.name.clone()).or_insert(0) += 1;
+                    idx.local_fns.insert(f.name.clone());
                     idx.shadowed_builtins.insert(f.name.clone());
                 }
                 Node::FunctionAlias(fa) => {
                     *idx.fn_counts.entry(fa.name.clone()).or_insert(0) += 1;
+                    idx.local_fns.insert(fa.name.clone());
                     idx.shadowed_builtins.insert(fa.name.clone());
                 }
                 Node::Extern(e) => {
                     *idx.fn_counts.entry(e.name.clone()).or_insert(0) += 1;
                     idx.shadowed_builtins.insert(e.name.clone());
+                    if crate::hir::lower::module_lowering::extern_attribute_link_target(&e.attributes)
+                        .is_some_and(|t| t != e.name)
+                    {
+                        idx.local_fns.insert(e.name.clone());
+                    }
+                }
+                Node::Let(ls) => {
+                    collect_pattern_idents(&ls.pattern, &mut idx.local_fns);
+                    collect_pattern_idents(&ls.pattern, &mut idx.shadowed_builtins);
+                }
+                Node::Const(c) => {
+                    idx.local_fns.insert(c.name.clone());
+                    idx.shadowed_builtins.insert(c.name.clone());
+                }
+                Node::Static(s) => {
+                    idx.local_fns.insert(s.name.clone());
+                    idx.shadowed_builtins.insert(s.name.clone());
+                }
+                Node::Macro(m) => {
+                    idx.local_fns.insert(m.name.clone());
+                    idx.shadowed_builtins.insert(m.name.clone());
                 }
                 Node::Struct(s) => {
                     idx.local_type_names.insert(s.name.clone());
@@ -143,6 +213,7 @@ impl FileReadonlyIndex {
                     }
                 }
                 Node::UseStmt(u) => idx.record_import_target(&u.target),
+                Node::ExportUseStmt(u) => idx.record_import_target(&u.target),
                 Node::CommonUseStmt(u) => idx.record_import_target(&u.target),
                 Node::MultiUse(mu) => {
                     for (_, target) in &mu.imports {
@@ -168,9 +239,11 @@ impl FileReadonlyIndex {
     fn record_import_target(&mut self, target: &ImportTarget) {
         match target {
             ImportTarget::Single(name) => {
+                self.imported_names.insert(name.clone());
                 self.shadowed_builtins.insert(name.clone());
             }
             ImportTarget::Aliased { alias, .. } => {
+                self.imported_names.insert(alias.clone());
                 self.shadowed_builtins.insert(alias.clone());
             }
             ImportTarget::Group(items) => {
@@ -273,6 +346,9 @@ impl FileReadonlyIndex {
         if n == 0 {
             return Vec::new();
         }
+        if n == 1 && self.is_sole_release_fn(f) {
+            return vec![true];
+        }
         let all_false = || vec![false; n];
         if f.is_abstract
             || f.is_generator
@@ -323,6 +399,150 @@ impl FileReadonlyIndex {
             out.push(self.check_stmts(&f.body.statements, &mut env));
         }
         out
+    }
+
+    /// AST-verified unary sole-owner array/handle release wrapper (such as
+    /// `host_heap.spl`'s `heap_release_sole_u32_array`, `heap_release_sole_u8_array`,
+    /// and `heap_release_sole_array<T>`): takes one non-`mut` array parameter,
+    /// returns `()` / void / nil, and its body only checks scalar predicates
+    /// (e.g. `param.len() == 0`) and invokes an unshadowed unary runtime
+    /// deallocator (`rt_array_free(param)`, etc.).
+    /// Fails closed on mutations, extra params, non-void returns, glob imports,
+    /// or shadowed local/imported release names.
+    fn is_sole_release_fn(&self, f: &FunctionDef) -> bool {
+        if self.has_glob_import
+            || f.params.len() != 1
+            || f.is_abstract
+            || f.is_generator
+            || f.is_me_method
+            || f.body.statements.is_empty()
+            || f.contract.is_some()
+            || f.bounds_block.is_some()
+            || f.return_constraint.is_some()
+            || !f.where_clause.is_empty()
+            || self.fn_counts.get(&f.name).copied().unwrap_or(0) != 1
+            || crate::hir::lower::module_lowering::ast_function_abi_override(f).is_some()
+        {
+            return false;
+        }
+        let allowed_annotation = |name: &str| {
+            matches!(
+                name,
+                "unsafe"
+                    | "representation_boundary"
+                    | "inline"
+                    | "always_inline"
+                    | "pure"
+                    | "allow"
+                    | "doc"
+                    | "cfg"
+            )
+        };
+        if f.attributes.iter().any(|a| !allowed_annotation(&a.name))
+            || f.decorators
+                .iter()
+                .any(|d| !matches!(&d.name, Expr::Identifier(name) if allowed_annotation(name)))
+        {
+            return false;
+        }
+        let ret_is_unit = match &f.return_type {
+            None => true,
+            Some(Type::Tuple(v)) => v.is_empty(),
+            Some(Type::Simple(s)) => matches!(s.as_str(), "void" | "nil"),
+            _ => false,
+        };
+        if !ret_is_unit {
+            return false;
+        }
+        let p = &f.params[0];
+        if p.mutability.is_mutable() || p.name == "self" || p.variadic || p.inject {
+            return false;
+        }
+        let Some(ty) = p.ty.clone() else {
+            return false;
+        };
+        if !matches!(ty, Type::Array { .. }) {
+            return false;
+        }
+        let mut env = Env {
+            types: HashMap::new(),
+            tainted: HashSet::new(),
+        };
+        env.tainted.insert(p.name.clone());
+        env.types.insert(p.name.clone(), Some(ty));
+        let mut saw_release = false;
+        self.check_sole_release_stmts(&f.body.statements, &p.name, &env, &mut saw_release) && saw_release
+    }
+
+    fn check_sole_release_stmts(
+        &self,
+        stmts: &[Node],
+        param_name: &str,
+        env: &Env,
+        saw_release: &mut bool,
+    ) -> bool {
+        for stmt in stmts {
+            match stmt {
+                Node::Pass(_) => {}
+                Node::Return(r) => {
+                    if !matches!(&r.value, None | Some(Expr::Nil)) {
+                        return false;
+                    }
+                }
+                Node::If(ifs) => {
+                    if ifs.is_suspend || ifs.let_pattern.is_some() {
+                        return false;
+                    }
+                    if !self.check_expr_scalar(&ifs.condition, env)
+                        || !self.check_sole_release_stmts(&ifs.then_block.statements, param_name, env, saw_release)
+                    {
+                        return false;
+                    }
+                    for (pat, cond, blk) in &ifs.elif_branches {
+                        if pat.is_some()
+                            || !self.check_expr_scalar(cond, env)
+                            || !self.check_sole_release_stmts(&blk.statements, param_name, env, saw_release)
+                        {
+                            return false;
+                        }
+                    }
+                    if let Some(else_blk) = &ifs.else_block {
+                        if !self.check_sole_release_stmts(&else_blk.statements, param_name, env, saw_release) {
+                            return false;
+                        }
+                    }
+                }
+                Node::Expression(Expr::String(_)) => {}
+                Node::Expression(Expr::UnsafeBlock(inner, _)) => {
+                    if !self.check_sole_release_stmts(inner, param_name, env, saw_release) {
+                        return false;
+                    }
+                }
+                Node::Expression(Expr::Call { callee, args }) => {
+                    let Expr::Identifier(callee_name) = callee.as_ref() else {
+                        return false;
+                    };
+                    if !is_runtime_release_callee(callee_name)
+                        || self.local_fns.contains(callee_name)
+                        || self.imported_names.contains(callee_name)
+                        || self.local_type_names.contains(callee_name)
+                        || args.len() != 1
+                        || args[0].name.is_some()
+                    {
+                        return false;
+                    }
+                    let Expr::Identifier(arg_name) = &args[0].value else {
+                        return false;
+                    };
+                    if arg_name != param_name {
+                        return false;
+                    }
+                    *saw_release = true;
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     fn check_block(&self, block: &Block, env: &mut Env) -> bool {
@@ -841,5 +1061,100 @@ pub struct B:
 pub fn stmt_count(b: B) -> i64: b.stmts.len()
 "#;
         assert_eq!(analyze(method_conflict, "stmt_count"), vec![false]);
+    }
+
+    #[test]
+    fn verifies_sole_release_wrappers_and_rejects_mutating_or_shadowed_ones() {
+        let host_heap_like = r#"
+extern fn rt_array_free<T>(array: [T])
+
+@unsafe(reason: "sole owner", capabilities: [ffi])
+pub fn heap_release_sole_u32_array(pixels: [u32]) -> ():
+    """Docstring."""
+    if pixels.len() == 0:
+        return
+    unsafe(capabilities: [ffi]):
+        rt_array_free(pixels)
+
+@unsafe(reason: "sole owner", capabilities: [ffi])
+@representation_boundary(kind: "ffi", reason: "generic", capabilities: ["ffi"])
+pub fn heap_release_sole_array<T>(array: [T]) -> ():
+    if array.len() == 0:
+        return
+    unsafe(capabilities: [ffi]):
+        rt_array_free(array)
+"#;
+        assert_eq!(analyze(host_heap_like, "heap_release_sole_u32_array"), vec![true]);
+        assert_eq!(analyze(host_heap_like, "heap_release_sole_array"), vec![true]);
+
+        // Mutating, 2-arg, returning, or local-shadowed `rt_array_free` must fail closed.
+        let evil = r#"
+pub fn heap_release_sole_u32_array(xs: [u32]):
+    xs[0] = 99 as u32
+
+pub fn two_arg_release(xs: [u32], v: u32):
+    xs[0] = v
+
+pub fn returning_release(xs: [u32]) -> [u32]:
+    rt_array_free(xs)
+    xs
+"#;
+        assert_eq!(analyze(evil, "heap_release_sole_u32_array"), vec![false]);
+        assert_eq!(analyze(evil, "two_arg_release"), vec![false, false]);
+        assert_eq!(analyze(evil, "returning_release"), vec![false]);
+
+        let shadowed_rt = r#"
+fn rt_array_free(xs: [u32]):
+    xs[0] = 1 as u32
+
+pub fn wrap_shadowed(xs: [u32]):
+    rt_array_free(xs)
+"#;
+        assert_eq!(analyze(shadowed_rt, "wrap_shadowed"), vec![false]);
+
+        let imported_rt = r#"
+use evil.{rt_array_free}
+
+pub fn wrap_imported_rt(xs: [u32]):
+    rt_array_free(xs)
+"#;
+        assert_eq!(analyze(imported_rt, "wrap_imported_rt"), vec![false]);
+
+        // Non-fn shadowing: val/const/static/export-use/link-aliased extern/struct ctor.
+        let val_shadow = r#"
+fn clobber(xs: [u32]):
+    xs[0] = 99 as u32
+val rt_array_free = clobber
+
+pub fn wrap_val_shadow(xs: [u32]):
+    rt_array_free(xs)
+"#;
+        assert_eq!(analyze(val_shadow, "wrap_val_shadow"), vec![false]);
+
+        let export_use_shadow = r#"
+export use evil.{rt_array_free}
+
+pub fn wrap_export_use(xs: [u32]):
+    rt_array_free(xs)
+"#;
+        assert_eq!(analyze(export_use_shadow, "wrap_export_use"), vec![false]);
+
+        let link_alias_shadow = r#"
+@extern("runtime", "rt_array_clear")
+extern fn rt_array_free(xs: [u32])
+
+pub fn wrap_link_alias(xs: [u32]):
+    rt_array_free(xs)
+"#;
+        assert_eq!(analyze(link_alias_shadow, "wrap_link_alias"), vec![false]);
+
+        let struct_ctor_shadow = r#"
+struct rt_array_free:
+    buf: [u32]
+
+pub fn wrap_ctor_shadow(xs: [u32]):
+    rt_array_free(xs)
+"#;
+        assert_eq!(analyze(struct_ctor_shadow, "wrap_ctor_shadow"), vec![false]);
     }
 }
