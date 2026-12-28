@@ -93,7 +93,7 @@ jobs:
           # instead of a cross seed that cannot satisfy release.
           - os: ubuntu-24.04-arm
             platform: linux-aarch64
-            selfhost_threads: 2
+            selfhost_threads: 1
             mem_reserve_bytes: 1073741824
 
           # macOS platforms (Stable: darwin-arm64; Experimental: darwin-x86_64)
@@ -397,6 +397,53 @@ jobs:
             sudo -n apt-get install -y clang lld llvm libunwind-dev
           fi
           command -v llvm-ar
+
+      # Pure-Simple self-host builds peak above 16 GiB RAM on hosted Linux
+      # runners (v1.0.1 linux-aarch64 run 52232472158 / job 161586094425
+      # lost runner communication without swap). Mirror phase-ladder-rung.yml.
+      - name: Swap for pure-Simple builds (linux)
+        if: runner.os == 'Linux' && (matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64')
+        shell: bash
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/release.swap /release.swap
+          df -h / /mnt 2>/dev/null || df -h /
+          root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          mnt_avail_bytes=0
+          mnt_target=""
+          if [ -d /mnt ]; then
+            mnt_avail_bytes=$(df -B1 --output=avail /mnt | tail -1 | tr -dc 0-9)
+            mnt_target=$(df --output=target /mnt 2>/dev/null | tail -1 | tr -d '[:space:]')
+          fi
+          swap_dir=/mnt
+          avail_bytes=${mnt_avail_bytes:-0}
+          if [ "${mnt_avail_bytes:-0}" -lt "${root_avail_bytes:-0}" ] || [ "$mnt_target" = "/" ]; then
+            swap_dir=/
+            avail_bytes=${root_avail_bytes:-0}
+          fi
+          swap_file="${swap_dir%/}/release.swap"
+          avail=$((avail_bytes / 1073741824))
+          if [ $((avail - 32)) -ge 24 ]; then
+            reserve=32
+            size=$((avail - 32))
+            [ "$size" -gt 64 ] && size=64
+          elif [ $((avail - 20)) -ge 24 ]; then
+            size=24
+            reserve=$((avail - size))
+          elif [ $((avail - 20)) -ge 16 ]; then
+            reserve=20
+            size=$((avail - 20))
+          else
+            echo "BLOCKED: ${avail} GiB free on ${swap_dir} cannot provide >=16 GiB swap while keeping 20 GiB free" >&2
+            exit 1
+          fi
+          printf 'release swap: swap_dir=%s swap_file=%s available_floor_gib=%s swap_gib=%s reserve_gib=%s\n' \
+            "$swap_dir" "$swap_file" "$avail" "$size" "$reserve"
+          sudo fallocate -l "${size}G" "$swap_file"
+          sudo chmod 600 "$swap_file"
+          sudo mkswap "$swap_file"
+          sudo swapon "$swap_file"
+          free -g
 
       - name: Build next phase with configured previous compiler (config/bootstrap.sdn)
         id: prevc_linux
