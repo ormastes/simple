@@ -1,6 +1,6 @@
 # Error pages and templates put the text of a request into HTML unescaped
 
-Status: fixed in source, verification pending natively. Found 2026-12-25 by reading.
+Status: CLOSED (2026-12-28)
 
 | Builder | Value of the request in it |
 |---|---|
