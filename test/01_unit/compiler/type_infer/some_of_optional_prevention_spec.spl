@@ -1,0 +1,45 @@
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec: W-SOME-OF-OPTIONAL across container, branch, and interpolation sites
+
+Complements `some_of_optional_warning_spec.spl` and
+`some_of_optional_place_native_spec.spl` by verifying `[W-SOME-OF-OPTIONAL]`
+fires in dict literal, tuple literal, conditional branch, and interpolated
+string argument positions, while narrowed locals, `T??`, untyped bindings,
+generics, `Some(nil)`, and plain `Some(k)` stay silent.
+
+Bug: doc/08_tracking/bug/native_some_of_optional_into_optional_slot_is_address_2026-12-25.md
+"""
+
+# @tag: unit, compiler, type_infer, option
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+
+use std.spec.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val SO_PREV_PRE = "fn g(o: i64?) -> i64: 1\nfn two(o: i64??) -> i64: 1\nfn wrap<T>(x: T) -> T?: Some(x)\n\n"
+
+fn so_prev_places(result: text, body: text) -> text:
+    val source = SO_PREV_PRE + "fn f(p: i64?, c: bool, k: i64) -> " + result + ":\n" + body + "\n"
+    var lowering = HirLowering.with_filename("so_prev.spl")
+    val receipt = collect_module_fn_value_receipt_v1("so_prev", lowering.lower_module(parse_and_build_module(source, "so_prev.spl")))
+    var out: [text] = []
+    for line in receipt.warnings:
+        val parts = line.split("[W-SOME-OF-OPTIONAL] (")
+        if parts.len() > 1: out.push(parts[1].split(")")[0])
+    if receipt.errors.len() > 0: "errors: " + receipt.errors.join(" ") else: out.join(", ")
+
+describe "[W-SOME-OF-OPTIONAL] prevention coverage":
+    it "reports dict, tuple, branch, and string-interpolation sites":
+        expect(so_prev_places("i64", "    val d: Dict<text, i64?> = {{\"a\": Some(p)}}\n    k")).to_equal("element")
+        expect(so_prev_places("i64", "    val d: Dict<text, i64?> = {{\"a\": Some(k), \"b\": Some(p)}}\n    k")).to_equal("element")
+        expect(so_prev_places("i64", "    val t: (i64?, i64) = (Some(p), k)\n    k")).to_equal("element")
+        expect(so_prev_places("i64?", "    if c: Some(p) else: None")).to_equal("branch")
+        expect(so_prev_places("i64", "    print \"{{g(Some(p))}}\"\n    k")).to_equal("argument")
+
+    it "keeps narrowed, two-level, untyped, generic, and nil forms silent":
+        expect(so_prev_places("i64", "    if val x = p:\n        val a: i64? = Some(x)\n        a ?? k\n    else:\n        k")).to_equal("")
+        expect(so_prev_places("i64", "    val a: i64?? = Some(p)\n    val b = Some(p)\n    val d = wrap(p)\n    val e: i64? = Some(nil)\n    val f: i64? = Some(k)\n    two(Some(p)) + k")).to_equal("")

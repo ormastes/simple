@@ -4779,6 +4779,54 @@ impl MirLowering:
         like `"" as i64` or `"123" as i64` always traps at runtime."""
         self.advisory("W-TEXT-CAST-INT", "cannot cast text literal to {target_name}: only a single character casts to an integer; use `s[0] as {target_name}` or `.ord()` for a code point, or `.to_int()` / `{target_name}(s)` to parse (fn {self.mir_tag_probe_active_function}, module {self.current_module_id})", span)
 
+    me record_name_for_any_element_v1(hir_type: HirType) -> text:
+        """Struct/class display name when `hir_type` is a non-unit record that
+        carries no runtime tag in a `list` (`Any`) element (decision 33).
+        Enums are tagged and units/newtypes box as RT_VALUE_HEAP_UNIT."""
+        if self.unit_interp_layout_for_type_v1(hir_type) != "":
+            return ""
+        match hir_type.kind:
+            case HirTypeKind.Named(owner, _):
+                val nominal_kind = enum_payload_nominal_kind(owner, self.symbols)
+                if nominal_kind == 1 or nominal_kind == 2:
+                    val name = self.symbols.symbol_name_scalar_raw(owner.id)
+                    if name != "":
+                        return name
+                    if nominal_kind == 1:
+                        return "class"
+                    return "struct"
+            case _: ()
+        ""
+
+    me local_record_name_for_any_element_v1(local: LocalId) -> text:
+        """Struct/class display name for a lowered local entering a `list` (`Any`)
+        element (decision 33). Skips enums and unit/newtypes."""
+        if val found = self.find_local_hir_type(local.id):
+            val by_type = self.record_name_for_any_element_v1(found)
+            if by_type != "":
+                return by_type
+            match found.kind:
+                case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                    return ""
+                case _: ()
+        if self.option_value_locals.has(local.id) or self.local_declared_hir_type_is_optional(local.id):
+            return ""
+        if self.struct_value_syms.contains(local.id):
+            val owner = self.struct_value_syms[local.id]
+            if owner != "" and not self.layout_is_unit_v1(owner) and not self.array_element_owner_is_enum_v1(owner):
+                return owner
+        ""
+
+    me warn_any_record_element_v1(record_name: text, context: text, span: Span? = None):
+        """W-ANY-RECORD-ELEMENT (decision 33): a struct or class value enters
+        an untyped `list` (`Any`) element where its pointer carries no tag."""
+        self.advisory("W-ANY-RECORD-ELEMENT", "record value of type `{record_name}` enters a `list` (`Any`) element ({context}); struct and class pointers carry no tag in `list` so integer reads return a raw address (decision 33) (fn {self.mir_tag_probe_active_function}, module {self.current_module_id})", span)
+
+    me warn_any_record_local_v1(local: LocalId, context: text, span: Span? = None):
+        val record_name = self.local_record_name_for_any_element_v1(local)
+        if record_name != "":
+            self.warn_any_record_element_v1(record_name, context, span)
+
     me emit_any_float_place_decode_v1(word: LocalId, name: text) -> LocalId:
         """Decode a tagged `any` word entering a declared f64/f32 place
         (Fable 2026-12-25 Step 1): a float unboxes directly (zero allocation),
@@ -8313,6 +8361,46 @@ impl MirLowering:
             case _:
                 return false
 
+    fn class_owner_has_bare_type_param_field_v1(owner: text) -> bool:
+        """True when a generic class declares at least one bare `T` field
+        (using the tagged-word ABI matching generic structs)."""
+        if owner == "":
+            return false
+        if not self.owner_is_class_in_lowering_v1(owner):
+            return false
+        if self.owner_is_erased_dict_class_v1(owner):
+            return false
+        val candidates = self.class_owner_lookup_candidates_v1(owner)
+        var has_type_params = false
+        for cand in candidates:
+            if self.struct_type_param_names.has(cand) and self.struct_type_param_names[cand].len() > 0:
+                has_type_params = true
+        if not has_type_params:
+            return false
+        for cand in candidates:
+            if self.struct_field_hir_type.has(cand):
+                if val fields = self.struct_field_hir_type.get(cand):
+                    for f in fields:
+                        if self.hir_type_is_bare_type_param(f):
+                            return true
+                    return false
+        false
+
+    fn method_owner_has_bare_type_param_field_v1(method_id: SymbolId) -> bool:
+        if not method_id.is_valid():
+            return false
+        if val m_raw = self.symbols.get_symbol_raw(method_id.id):
+            val m_sym: HirSymbol = m_raw
+            val owner_key = self.erased_method_owner_name_v1(m_sym.name)
+            if owner_key != "" and self.class_owner_has_bare_type_param_field_v1(owner_key):
+                return true
+            if val mod_path = m_sym.defining_module:
+                if owner_key != "":
+                    val mod_dotted = mod_path.replace("/", ".").replace("\\", ".")
+                    if self.class_owner_has_bare_type_param_field_v1(mod_dotted + "." + owner_key):
+                        return true
+        false
+
     fn is_class_erased_container_owner_v1(owner: text) -> bool:
         if owner == "":
             return false
@@ -8353,7 +8441,13 @@ impl MirLowering:
                                     elif self.hir_type_mentions_type_param(f, self.symbols) and not self.hir_field_is_trait_only_type_v1(f):
                                         has_raw_t = true
                                 case _:
-                                    if self.hir_field_uses_boxed_erased_abi_v1(f, over_tp, owner_key):
+                                    # A bare `T` field of a generic class holds the
+                                    # tagged word, matching generic structs and free
+                                    # generic functions (`native_generic_class_field_
+                                    # raw_word_in_generic_code_2026-12-23`).
+                                    if self.hir_type_is_bare_type_param(f):
+                                        has_boxed_container_t = true
+                                    elif self.hir_field_uses_boxed_erased_abi_v1(f, over_tp, owner_key):
                                         has_boxed_container_t = true
                                     elif self.hir_type_mentions_type_param(f, self.symbols) and not self.hir_field_is_trait_only_type_v1(f):
                                         has_raw_t = true
@@ -9018,7 +9112,13 @@ impl MirLowering:
         if val method_sym = self.symbols.get_symbol_raw(method_id.id):
             val sym_name = method_sym.name
             stored_word = (bootstrap_fn_ret_err_shape_lookup(mir_method_stored_word_key_v1(sym_name)) ?? "") == "1" or (bootstrap_fn_ret_err_shape_lookup(mir_method_stored_word_key_v1(sym_name.replace("::", "."))) ?? "") == "1"
-        if not stored_word: return local
+        if not stored_word:
+            # Generic classes with bare `T` fields use the tagged-word ABI
+            # (matching generic structs), so any `T` inside `T?`,
+            # `Result<T, E>`, `Poll<T>`, etc. is a tagged RuntimeValue word
+            # that the concrete caller must decode.
+            if not self.method_owner_has_bare_type_param_field_v1(method_id):
+                return local
         match raw_return.kind:
             case HirTypeKind.Optional(raw_inner):
                 if self.hir_type_is_bare_type_param(raw_inner):
@@ -12328,6 +12428,10 @@ impl MirLowering:
         var cast_builder = self.builder
         val result = cast_builder.emit_cast(mir_operand_copy(operand_local), mir_target)
         self.builder = cast_builder
+        # Preserve tagged RuntimeValue provenance across `v as T` so the
+        # enclosing `-> T` return does not box an already-tagged word again.
+        if self.is_runtime_value_local(operand_local.id) and self.hir_type_is_bare_type_param(target):
+            self.mark_runtime_value_local(result.id)
         result
 
     me cast_truth_v1(value: LocalId) -> LocalId?:
