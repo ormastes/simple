@@ -1,0 +1,105 @@
+# Live check of the pure-Simple Windows PTY owner (direct Win32, no rt_pty_*).
+# Run with `simple run`; `simple test` interprets, and the interpreter has no
+# CreatePipe/CreatePseudoConsole extern. Prints one line per check and exits 0
+# only when all hold. Expected text is computed by the child, never typed;
+# process liveness is read back with tasklist.
+use std.nogc_sync_mut.io.{thread_sleep_ms}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.nogc_async_mut.sosix.host_facade.{sosix_run}
+use std.nogc_sync_mut.io.windows_pty_owner.{windows_pty_open_v1, windows_pty_spawn_v1,
+    windows_pty_write_some_bytes_v1, windows_pty_input_pending_v1, windows_pty_read_v1,
+    windows_pty_resize_v1, windows_pty_is_running_v1, windows_pty_close_v1,
+    windows_pty_cleanup_proof_v1}
+
+fn send_line(handle: i32, line: text) -> bool:
+    val bytes = text_to_bytes_linear(line + "\r")
+    var offset = 0
+    for attempt in 0..200:
+        if offset < bytes.len():
+            val accepted = windows_pty_write_some_bytes_v1(handle, bytes[offset:bytes.len()])
+            if accepted < 0: return false
+            offset = offset + accepted
+        val pending = windows_pty_input_pending_v1(handle)
+        if pending.is_err(): return false
+        if offset == bytes.len() and not pending.unwrap(): return true
+        thread_sleep_ms(10)
+    false
+
+fn reads(handle: i32, needle: text) -> bool:
+    var seen = ""
+    for attempt in 0..100:
+        seen = seen + windows_pty_read_v1(handle, 50)
+        if seen.contains(needle): return true
+    false
+
+# Fail closed: a failed tasklist is neither "alive" nor "gone".
+fn os_state(pid: i64) -> text:
+    val listed = sosix_run("tasklist", ["/FI", "PID eq " + pid.to_text(), "/FO", "CSV", "/NH"])
+    if listed.exit_code != 0: return "unknown"
+    if listed.stdout.contains("\"" + pid.to_text() + "\""): "alive" else: "gone"
+
+fn os_gone(pid: i64) -> bool:
+    for attempt in 0..20:
+        if os_state(pid) == "gone": return true
+        thread_sleep_ms(100)
+    false
+
+fn close_owner(handle: i32) -> bool:
+    for attempt in 0..100:
+        if windows_pty_close_v1(handle): return true
+        thread_sleep_ms(10)
+    false
+
+fn ping_child_of(pid: i64) -> i64:
+    for attempt in 0..10:
+        val found = sosix_run("powershell", ["-NoProfile", "-Command",
+            "Get-CimInstance Win32_Process -Filter \"ParentProcessId=" + pid.to_text() +
+            " and Name='PING.EXE'\" | Select-Object -ExpandProperty ProcessId"]).stdout.trim()
+        if found != "": return found.to_i64()
+    0
+
+# Returns the number of failed checks (0 or 1) so main can add them up.
+fn check(name: text, ok: bool) -> i64:
+    print (if ok: "ok   " else: "FAIL ") + name
+    if ok: 0 else: 1
+
+fn check_text_and_size() -> i64:
+    val handle = windows_pty_open_v1(21, 83)
+    val pid = windows_pty_spawn_v1(handle, "cmd.exe /d /q")
+    var failed = check("spawn", pid > 0)
+    failed = failed + check("select UTF-8", send_line(handle, "chcp 65001 >nul"))
+    failed = failed + check("store wide text", send_line(handle, "set V=가나다漢字😀끝"))
+    failed = failed + check("slice wide text", send_line(handle, "echo K_%V:~1,1%_%V:~3,2%_%V:~5,2%_%V:~7,1%_K"))
+    failed = failed + check("wide text round trip", reads(handle, "K_나_漢字_😀_끝_K"))
+    failed = failed + check("zero rows refused", not windows_pty_resize_v1(handle, 0, 131))
+    failed = failed + check("resize", windows_pty_resize_v1(handle, 33, 131))
+    # Label-free: `mode con` follows the Windows display language.
+    failed = failed + check("ask size", send_line(handle, "for /f \"tokens=2 delims=: \" %a in ('mode con') do @echo SIZE_%a_"))
+    failed = failed + check("child sees 131 columns", reads(handle, "SIZE_131_"))
+    failed = failed + check("close", close_owner(handle))
+    failed + check("child gone", os_gone(pid))
+
+fn check_tree_and_handle() -> i64:
+    val handle = windows_pty_open_v1(24, 80)
+    val pid = windows_pty_spawn_v1(handle, "cmd.exe /d /q")
+    var failed = check("spawn", pid > 0)
+    failed = failed + check("start grandchild", send_line(handle, "ping -n 120 127.0.0.1 >nul"))
+    val grandchild = ping_child_of(pid)
+    failed = failed + check("child and grandchild alive",
+        grandchild > 0 and os_state(pid) == "alive" and os_state(grandchild) == "alive")
+    failed = failed + check("close", close_owner(handle))
+    failed = failed + check("child gone", os_gone(pid))
+    failed = failed + check("grandchild gone", grandchild > 0 and os_gone(grandchild))
+    failed = failed + check("cleanup proof", windows_pty_cleanup_proof_v1(handle))
+    val later = windows_pty_open_v1(24, 80)
+    failed = failed + check("closed handle not reused", later >= 0 and later != handle)
+    failed = failed + check("stale write refused", windows_pty_write_some_bytes_v1(handle, [120u8]) == -1)
+    failed = failed + check("stale resize refused", not windows_pty_resize_v1(handle, 30, 100))
+    failed = failed + check("stale handle not running", not windows_pty_is_running_v1(handle))
+    failed = failed + check("stale input state refused", windows_pty_input_pending_v1(handle).is_err())
+    failed + check("close later", close_owner(later))
+
+fn main() -> i64:
+    val failed = check_text_and_size() + check_tree_and_handle()
+    print "windows_pty_owner live: failed=" + failed.to_text()
+    failed
