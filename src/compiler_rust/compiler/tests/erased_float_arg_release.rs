@@ -6,11 +6,16 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::sync::Mutex;
 
 use simple_compiler::codegen::JitCompiler;
 use simple_compiler::mir::{CallTarget, MirInst};
 use simple_compiler::{hir, mir};
 use simple_runtime::value::heap::{rt_heap_live_count_by_kind, HeapObjectType};
+
+/// Serialize JIT runs in this binary so process-global `rt_heap_live_count_by_kind`
+/// deltas are not skewed by sibling tests allocating into `kept: [any]` concurrently.
+static JIT_HEAP_LOCK: Mutex<()> = Mutex::new(());
 
 fn lower(main: &str) -> Result<mir::MirModule, String> {
     lower_lane(main, false)
@@ -126,6 +131,7 @@ fn jit_loop_over_erased_float_and_optional_float_does_not_leak_heap_floats() {
     let mut jit = JitCompiler::new_static().expect("JIT");
     jit.compile_module(&mir_module).expect("JIT compile");
 
+    let _guard = JIT_HEAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let live_before = rt_heap_live_count_by_kind(HeapObjectType::Float as i64);
     let enums_before = rt_heap_live_count_by_kind(HeapObjectType::Enum as i64);
     let result = unsafe { jit.call_i64_void("main").expect("run") };
@@ -197,6 +203,7 @@ fn jit_loop_over_coerced_optionals_keeps_no_box_per_call() {
         .expect("lowers");
         let mut jit = JitCompiler::new_static().expect("JIT");
         jit.compile_module(&mir_module).expect("JIT compile");
+        let _guard = JIT_HEAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let enums_before = rt_heap_live_count_by_kind(HeapObjectType::Enum as i64);
         let floats_before = rt_heap_live_count_by_kind(HeapObjectType::Float as i64);
         let result = unsafe { jit.call_i64_void("main").expect("run") };
@@ -220,6 +227,7 @@ fn jit_coerced_optionals_survive_escaping_calls_and_later_reads() {
         .expect("lowers");
         let mut jit = JitCompiler::new_static().expect("JIT");
         jit.compile_module(&mir_module).expect("JIT compile");
+        let _guard = JIT_HEAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let result = unsafe { jit.call_i64_void("main").expect("run") };
         assert_eq!(result, 2000 + present * (2000 * 13 + 2000 * 100 + 1000000), "{declare}");
     }
@@ -267,6 +275,7 @@ fn jit_recast_optionals_are_read_after_later_allocations() {
         .expect("lowers");
         let mut jit = JitCompiler::new_static().expect("JIT");
         jit.compile_module(&mir_module).expect("JIT compile");
+        let _guard = JIT_HEAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let result = unsafe { jit.call_i64_void("main").expect("run") };
         assert_eq!(result, expected, "{declare}");
     }
@@ -329,4 +338,45 @@ fn replaced_add_links_to_c_and_preserves_its_result() {
     assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
     let result = Command::new(binary).output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+/// Bug: seed_jit_float_option_literal_and_field_leaks_2026-12-24.
+/// Inline `Some(0.5)`, plain `0.5`, fresh `half(i)`, `opt(h)` forwarded into
+/// `first(..., 1.0) * 2.0`, and `Slot<f64>(v: h)` must not leak `HeapFloat` or
+/// `Option` boxes per iteration in JIT mode.
+#[test]
+fn jit_float_option_literal_plain_half_opt_and_slot_field_keep_bounded_boxes() {
+    const CALLS: i64 = 20000;
+    let mir_module = lower_jit(&format!(
+        "struct Slot<A>:\n    v: A?\n\nfn first<A>(x: A?, d: A) -> A: x ?? d\nfn opt<A>(x: A?) -> A?: x\nfn half(i: i64) -> f64?: Some(0.5)\nfn half_flat(i: i64) -> f64?: 0.5\n\nfn main() -> i64:\n    val h = half(1)\n    val hf: f64? = 0.5\n    var s = 0.0\n    var i = 0\n    while i < {CALLS}:\n        s = s + first(Some(0.5), 9.0) + first(0.5, 9.0)\n        s = s + first(half(i), 1.0) + first(half_flat(i), 1.0)\n        s = s + first(opt(h), 1.0) * 2.0\n        s = s + first(opt(opt(h)), 1.0)\n        val y1 = Slot<f64>(v: h)\n        val y2 = Slot<f64>(v: hf)\n        val y3 = Slot<f64>(v: Some(0.5))\n        val y4 = Slot<f64>(v: 0.5)\n        val y5 = Slot<f64>(v: half(i))\n        i = i + 1\n    if s == {expected:.1}: 1 else: 0\n",
+        expected = (CALLS as f64) * 3.5,
+    ))
+    .expect("lowers");
+    let mut jit = JitCompiler::new_static().expect("JIT");
+    jit.compile_module(&mir_module).expect("JIT compile");
+    let _guard = JIT_HEAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let enums_before = rt_heap_live_count_by_kind(HeapObjectType::Enum as i64);
+    let floats_before = rt_heap_live_count_by_kind(HeapObjectType::Float as i64);
+    let result = unsafe { jit.call_i64_void("main").expect("run") };
+    let enums = rt_heap_live_count_by_kind(HeapObjectType::Enum as i64) - enums_before;
+    let floats = rt_heap_live_count_by_kind(HeapObjectType::Float as i64) - floats_before;
+    assert_eq!(result, 1);
+    assert!(enums < CALLS / 10, "Option boxes leaked across {CALLS} iterations: delta={enums}");
+    assert!(floats < CALLS / 10, "HeapFloat boxes leaked across {CALLS} iterations: delta={floats}");
+}
+
+/// Escaping boundaries for `seed_jit_float_option_literal_and_field_leaks_2026-12-24`:
+/// a `Slot<f64>` whose field is read non-scalarly, lent, or returned, a
+/// non-forwarded or escaping `opt`, and an escaped return of `first(...)` must
+/// all keep their boxes alive across subsequent churn.
+#[test]
+fn jit_escaping_slot_field_and_forwarded_opt_survive_churn() {
+    let mir_module = lower_jit(
+        "var kept: [any] = []\n\nstruct Slot<A>:\n    v: A?\n\nfn id<T>(x: T) -> T: x\nfn first<A>(x: A?, d: A) -> A: x ?? d\nfn opt<A>(x: A?) -> A?: x\nfn bad_opt<A>(x: A?) -> A?:\n    kept.push(x)\n    x\nfn half(i: i64) -> f64?: Some(1.25 + i)\nfn half_flat(i: i64) -> f64?: 2.25 + i\nfn make_slot(h: f64?) -> Slot<f64>: Slot<f64>(v: h)\nfn read_slot(s: Slot<f64>) -> f64: s.v ?? -1.0\n\nfn main() -> i64:\n    val h = half(1)\n    val y_read = Slot<f64>(v: h)\n    val zv = y_read.v\n    val y_lent = Slot<f64>(v: Some(3.5))\n    val lent_val = read_slot(y_lent)\n    val ret_slot = make_slot(Some(4.5))\n    val e_opt = opt(h)\n    val e_some = opt(Some(5.5))\n    val e_plain = opt(6.5)\n    val z_id_opt = id(opt(h))\n    val z_id_some = id(opt(Some(9.5)))\n    val z_def_opt = first(nil, opt(h))\n    val bad_res = first(bad_opt(Some(7.5)), 0.0)\n    val kept_any: any = first(opt(h), 0.0)\n    val kept_plain: any = first(8.5, 0.0)\n    val kept_half: any = first(half(2), 0.0)\n    val kept_flat: any = first(half_flat(3), 0.0)\n    var i = 0\n    var sink = 0.0\n    while i < 4000:\n        sink = sink + first(Some(0.5), 9.0) + first(0.5, 9.0) + first(opt(h), 1.0) * 2.0\n        val tmp = Slot<f64>(v: h)\n        i = i + 1\n    val ok1 = (zv ?? 0.0) == 2.25\n    val ok2 = lent_val == 3.5 and (ret_slot.v ?? 0.0) == 4.5\n    val ok3 = (e_opt ?? 0.0) == 2.25 and (e_some ?? 0.0) == 5.5 and (e_plain ?? 0.0) == 6.5\n    val ok4 = bad_res == 7.5 and ((kept[0] ?? 0.0) as f64) == 7.5\n    val ok5 = (kept_any as f64) == 2.25 and (kept_plain as f64) == 8.5\n    val ok6 = (kept_half as f64) == 3.25 and (kept_flat as f64) == 5.25\n    val ok7 = sink == 22000.0\n    val ok8 = (z_id_opt ?? 0.0) == 2.25 and (z_id_some ?? 0.0) == 9.5 and (z_def_opt ?? 0.0) == 2.25\n    if ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7 and ok8: 1 else: 0\n",
+    )
+    .expect("lowers");
+    let mut jit = JitCompiler::new_static().expect("JIT");
+    jit.compile_module(&mir_module).expect("JIT compile");
+    let _guard = JIT_HEAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(unsafe { jit.call_i64_void("main").expect("run") }, 1);
 }

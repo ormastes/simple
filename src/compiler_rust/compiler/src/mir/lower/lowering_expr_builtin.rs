@@ -44,7 +44,7 @@ impl<'a> MirLowerer<'a> {
     /// of an `f64?` from a tagged value.
     fn optional_scalar_operand(&mut self, arg: &HirExpr, value: VReg, renderer: &str) -> MirLowerResult<VReg> {
         if renderer == "rt_to_string" && self.is_f64_optional(arg) {
-            return Ok(self.f64_option_some_as_tagged_float(value, false, false, false)?.0);
+            return Ok(self.f64_option_some_as_tagged_float(value, false, false, false, false)?.0);
         }
         if self.is_option_enum(arg.ty) {
             return self.with_func(|func, current_block| {

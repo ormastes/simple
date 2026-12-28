@@ -8474,7 +8474,7 @@ pub extern "C" fn rt_any_cast_float_checked(mut value: RuntimeValue, bits: i64) 
         value = inner;
     }
     if value.is_float() {
-        return RuntimeValue::from_float(value.as_float());
+        return value;
     }
     if let Some(u) = value.as_heap_u64() {
         return RuntimeValue::from_float(u as f64);

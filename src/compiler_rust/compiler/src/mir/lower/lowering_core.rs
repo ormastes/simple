@@ -612,6 +612,21 @@ pub struct MirLowerer<'a> {
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
     /// own result register into the slot.
     pub(super) struct_release_ready: std::collections::HashSet<usize>,
+    /// Scoped opt-in for the outer `StructInit` of a non-escaping literal local
+    /// or discarded literal to track coerced `f64?`/float field boxes.
+    pub(super) track_struct_init_coerced_tokens: bool,
+    /// Fresh coerced-field release tokens created by a `StructInit` (`dest` ->
+    /// `(release_fn, arg_vregs)` pairs), claimed by `Let` or discarded `Expr`.
+    pub(super) struct_init_coerced_tokens: HashMap<VReg, Vec<(&'static str, Vec<VReg>)>>,
+    /// Spilled token local slots released with a `struct_release_ready` local.
+    pub(super) struct_release_field_tokens: HashMap<usize, Vec<(&'static str, Vec<usize>)>>,
+    /// Scoped opt-in for an option-forwarding call (`fn opt<A>(x: A?) -> A?`)
+    /// passed directly into a non-escaping/answered outer call to defer its
+    /// coercion release tokens to the outer call.
+    pub(super) track_forwarded_opt_tokens: bool,
+    /// Deferred coercion tokens produced by an option-forwarding call (`dest` ->
+    /// `(release_fn, arg_vregs)` pairs), claimed by the enclosing call.
+    pub(super) forwarded_opt_tokens: HashMap<VReg, Vec<(&'static str, Vec<VReg>)>>,
     /// Last `If` / `Block` / `Match` (`LetIn`) expressions confirmed at lowering
     /// time to produce only fresh wrapped values (`wrapped_locals`) or fresh
     /// scalar `Option`s.
@@ -925,6 +940,11 @@ impl<'a> MirLowerer<'a> {
             stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            track_struct_init_coerced_tokens: false,
+            struct_init_coerced_tokens: HashMap::new(),
+            struct_release_field_tokens: HashMap::new(),
+            track_forwarded_opt_tokens: false,
+            forwarded_opt_tokens: HashMap::new(),
             last_fresh_wrapped_if: None,
             last_fresh_wrapped_block: None,
             last_fresh_wrapped_match: None,
@@ -1078,6 +1098,11 @@ impl<'a> MirLowerer<'a> {
             stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            track_struct_init_coerced_tokens: false,
+            struct_init_coerced_tokens: HashMap::new(),
+            struct_release_field_tokens: HashMap::new(),
+            track_forwarded_opt_tokens: false,
+            forwarded_opt_tokens: HashMap::new(),
             last_fresh_wrapped_if: None,
             last_fresh_wrapped_block: None,
             last_fresh_wrapped_match: None,
@@ -5797,7 +5822,7 @@ impl<'a> MirLowerer<'a> {
             return Ok(boxed);
         }
         if self.is_optional_any(declared_ty) && self.is_f64_optional_type(value_ty) {
-            return Ok(self.f64_option_some_as_tagged_float(value, false, true, false)?.0);
+            return Ok(self.f64_option_some_as_tagged_float(value, false, true, false, false)?.0);
         }
         match value_ty {
             // Bool goes through `rt_value_bool`, not `BoxInt` -- see the note in
@@ -6792,8 +6817,10 @@ impl<'a> MirLowerer<'a> {
                 .type_registry
                 .map(|registry| super::array_move::compute_non_escaping_float_opt_params(&hir.functions, registry, &excluded_fn));
             let answered = super::array_move::compute_answered_params(&hir.functions, &excluded_fn, &|ty| self.is_optional_any(ty));
+            let option_answered = super::array_move::compute_option_answered_params(&hir.functions, &excluded_fn, &|ty| self.is_optional_any(ty));
             self.borrow_summary.set_non_escaping_any_params(non_escaping);
             self.borrow_summary.set_answered_params(answered);
+            self.borrow_summary.set_option_answered_params(option_answered);
             if let Some(non_escaping_float) = non_escaping_float {
                 self.borrow_summary.set_non_escaping_float_opt_params(non_escaping_float);
             }
@@ -6952,7 +6979,12 @@ impl<'a> MirLowerer<'a> {
         } else {
             (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
         };
-        self.fresh_float_opt_returns = if hir.aop_advices.is_empty() && self.struct_releases && self.block_array_release {
+        self.fresh_float_opt_returns = if hir.aop_advices.is_empty()
+            && self.struct_releases
+            && self.block_array_release
+            && !variant_tests_shadowed
+            && !option_payload_helpers_shadowed
+        {
             if let Some(registry) = self.type_registry {
                 super::returned_struct_free::compute_fresh_float_option_returns(&hir.functions, registry, &excluded)
             } else {
@@ -7441,6 +7473,11 @@ impl<'a> MirLowerer<'a> {
         self.slice_lambda_candidates = lambda_facts.slice_candidates;
         self.fresh_text_lambda_borrowed = lambda_facts.borrowed;
         self.struct_release_ready.clear();
+        self.track_struct_init_coerced_tokens = false;
+        self.struct_init_coerced_tokens.clear();
+        self.struct_release_field_tokens.clear();
+        self.track_forwarded_opt_tokens = false;
+        self.forwarded_opt_tokens.clear();
         self.last_fresh_wrapped_if = None;
         self.last_fresh_wrapped_block = None;
         self.last_fresh_wrapped_match = None;

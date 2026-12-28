@@ -1008,7 +1008,10 @@ fn preserves_float_box_scope(inst: &MirInst) -> bool {
         MirInst::Call { target, .. } => matches!(target.name(),
             "rt_any_add" | "rt_any_sub" | "rt_any_mul" | "rt_any_div" | "rt_any_mod"
             | "rt_any_lt" | "rt_any_gt" | "rt_any_le" | "rt_any_ge"
-            | "rt_float_unscoped_token" | "rt_float_release_fresh" | "rt_closure_get_capture"
+            | "rt_any_cast_float_checked"
+            | "rt_enum_release_fresh"
+            | "rt_float_unscoped_token" | "rt_float_release_fresh"
+            | "rt_float_release_fresh_unless_returned" | "rt_closure_get_capture"
         ),
         _ => false,
     }
@@ -1081,14 +1084,38 @@ fn release_answered_boxes_after_use(functions: &mut [MirFunction]) {
                 if !answered_here || use_block != bi || at == usize::MAX || at <= ii {
                     continue;
                 }
-                let only_read = match &block.instructions[at] {
-                    MirInst::UnboxFloat { .. } => true,
-                    MirInst::Call { target, .. } => ANY_NON_RETAINING.contains(&target.name()),
-                    _ => false,
+                let release_at = match &block.instructions[at] {
+                    MirInst::UnboxFloat { .. } => Some(at),
+                    MirInst::Call { target, .. } if ANY_NON_RETAINING.contains(&target.name()) => Some(at),
+                    MirInst::Call {
+                        dest: Some(checked),
+                        target,
+                        args,
+                    } if target.name() == "rt_any_cast_float_checked" && args.first() == Some(&result) => {
+                        if defs.get(checked) == Some(&1) {
+                            match uses.get(checked).map(Vec::as_slice) {
+                                Some(&[(ub2, at2)])
+                                    if ub2 == bi
+                                        && at2 != usize::MAX
+                                        && at2 > at
+                                        && matches!(&block.instructions[at2], MirInst::UnboxFloat { value, .. } if *value == *checked)
+                                        && block.instructions[at + 1..at2]
+                                            .iter()
+                                            .all(preserves_float_box_scope) =>
+                                {
+                                    Some(at2)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
                 };
-                if only_read {
+                if let Some(release_at) = release_at {
                     edits.push((ii, None));
-                    edits.push((at + 1, Some(token)));
+                    edits.push((release_at + 1, Some(token)));
                 }
             }
             // Back to front, so that the earlier positions stay valid.
@@ -1209,13 +1236,29 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
         // last use, box, optional result that may alias the box).
         let mut inserts: Vec<(usize, usize, usize, VReg, Option<VReg>)> = Vec::new();
         for (bi, block) in func.blocks.iter().enumerate() {
-            let consumed_by = |v: VReg, at: usize, unbox_only: bool| -> bool {
+            let consumed_at = |v: VReg, at: usize, unbox_only: bool| -> Option<usize> {
                 match &block.instructions[at] {
-                    MirInst::UnboxFloat { value, .. } => *value == v,
-                    MirInst::Call { target, args, .. } => {
-                        !unbox_only && ANY_NON_RETAINING.contains(&target.name()) && args.contains(&v)
+                    MirInst::UnboxFloat { value, .. } if *value == v => Some(at),
+                    MirInst::Call {
+                        dest: Some(checked),
+                        target,
+                        args,
+                    } if target.name() == "rt_any_cast_float_checked" && args.first() == Some(&v) => {
+                        if let Some(at2) = only_use_after(*checked, bi, at) {
+                            if matches!(&block.instructions[at2], MirInst::UnboxFloat { value, .. } if *value == *checked)
+                                && block.instructions[at + 1..at2].iter().all(preserves_float_box_scope)
+                            {
+                                return Some(at2);
+                            }
+                        }
+                        None
                     }
-                    _ => false,
+                    MirInst::Call { target, args, .. }
+                        if !unbox_only && ANY_NON_RETAINING.contains(&target.name()) && args.contains(&v) =>
+                    {
+                        Some(at)
+                    }
+                    _ => None,
                 }
             };
             for (ii, inst) in block.instructions.iter().enumerate() {
@@ -1249,11 +1292,12 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                             && block.instructions[box_floats[&args[0]].1 + 1..ii]
                                 .iter().all(preserves_float_box_scope);
                         if let (true, Some(facts), Some(at)) = (own_init, facts, only_use_after(*answer, bi, ii)) {
-                            if facts.consumed_params.len() == 2 && facts.fresh_result && consumed_by(*answer, at, false)
-                            {
-                                inserts.push((bi, ii, at, *answer, None));
-                                if facts.consumed_params[0] {
-                                    inserts.push((bi, box_floats[&args[0]].1, ii, args[0], Some(*answer)));
+                            if facts.consumed_params.len() == 2 && facts.fresh_result {
+                                if let Some(release_at) = consumed_at(*answer, at, false) {
+                                    inserts.push((bi, ii, release_at, *answer, None));
+                                    if facts.consumed_params[0] {
+                                        inserts.push((bi, box_floats[&args[0]].1, ii, args[0], Some(*answer)));
+                                    }
                                 }
                             }
                         }
@@ -1287,8 +1331,8 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                 if ANY_ARITH.contains(&name) {
                     if let Some(r) = *dest {
                         if let Some(at) = only_use_after(r, bi, ii) {
-                            if consumed_by(r, at, true) {
-                                inserts.push((bi, ii, at, r, None));
+                            if let Some(release_at) = consumed_at(r, at, true) {
+                                inserts.push((bi, ii, release_at, r, None));
                             }
                         }
                     }
@@ -1312,8 +1356,8 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                 // cleanup could not have changed the allocation scope.
                 if let (Some(r), true, true) = (*dest, facts.fresh_result && *stable, *ret == crate::hir::TypeId::ANY) {
                     if let Some(at) = only_use_after(r, bi, ii) {
-                        if consumed_by(r, at, false) {
-                            inserts.push((bi, ii, at, r, None));
+                        if let Some(release_at) = consumed_at(r, at, false) {
+                            inserts.push((bi, ii, release_at, r, None));
                         }
                     }
                 }

@@ -1,0 +1,59 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_struct.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/returned_struct_free.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/codegen/mir_inline.rs
+# @cover src/compiler_rust/runtime/src/value/collections.rs
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-UNIT
+"""
+Reproducer for `seed_jit_float_option_literal_and_field_leaks_2026-12-24`:
+- Inline `first(Some(0.5), 9.0)`, plain `first(0.5, 9.0)`, `Slot<f64>(v: h)`,
+  `first(half(i), 1.0)`, and `first(opt(h), 1.0) * 2.0` must release temporary
+  `HeapFloat` and `Option` coercion boxes rather than leaking O(iterations)
+  memory under strict JIT.
+- Asserts both exact output and bounded child peak RSS via
+  `process_last_child_peak_rss_kib()`, failing on unfixed seeds (>250 MB on
+  the repro fixture) and passing cleanly (~27 MB) after the fix.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, process_last_child_peak_rss_kib}
+
+val REPRO_FIXTURE = "test/fixtures/repro/rel100_c21f/seed_jit_float_option_literal_and_field_leaks.spl"
+val ALL_FORMS_PROBE = "test/fixtures/compiler/float_option_literal_and_field_leak/all_forms_probe.spl"
+
+fn run_jit_with_peak_rss(path: text) -> (text, text, i64, i64):
+    val args: [text] = [
+        "SIMPLE_LIB=src",
+        "SIMPLE_EXECUTION_MODE=jit",
+        "SIMPLE_JIT_STRICT=1",
+        "SIMPLE_JIT_STRICT_ALL=1",
+        simple_binary(),
+        "run",
+        path
+    ]
+    val (out, err, code) = process_run_bounded("env", args, 120000, 65536)
+    val peak_kib = process_last_child_peak_rss_kib()
+    (out, err, code, peak_kib)
+
+describe "seed JIT float option literal, plain arg, half, opt, and Slot field leak reproducer":
+    it "runs the 1M-iteration seed_jit_float_option_literal_and_field_leaks fixture with bounded RSS under strict JIT":
+        val (out, err, code, peak_kib) = run_jit_with_peak_rss(REPRO_FIXTURE)
+        expect(code).to_equal(0)
+        expect(err.contains("jit-fallback")).to_equal(false)
+        expect(out).to_contain("true")
+        expect(peak_kib > 0).to_equal(true)
+        # Pre-fix leaks ~230 MB (>260,000 KiB RSS); post-fix stays ~27,000 KiB.
+        expect(peak_kib).to_be_less_than(70 * 1024)
+
+    it "runs 1M iterations of all forms (Some(0.5), 0.5, half(i), half_flat(i), opt(h)*2.0, Slot fields) with bounded RSS under strict JIT":
+        val (out, err, code, peak_kib) = run_jit_with_peak_rss(ALL_FORMS_PROBE)
+        expect(code).to_equal(0)
+        expect(err.contains("jit-fallback")).to_equal(false)
+        expect(out).to_contain("ok=3000000.0")
+        expect(peak_kib > 0).to_equal(true)
+        # Pre-fix leaks >500,000 KiB across all forms; post-fix stays ~27,000 KiB.
+        expect(peak_kib).to_be_less_than(70 * 1024)

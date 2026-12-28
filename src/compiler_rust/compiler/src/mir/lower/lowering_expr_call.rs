@@ -370,7 +370,7 @@ impl<'a> MirLowerer<'a> {
             _ => None,
         };
         self.copy_pending_struct_array_args(callee_name, args, arg_regs)?;
-        self.coerce_args_for_param_slots_impl(&params, args, arg_regs, true, None, coerce_options_for_any)?;
+        self.coerce_args_for_param_slots_impl(&params, args, arg_regs, true, None, coerce_options_for_any, false)?;
         Ok(())
     }
 
@@ -415,7 +415,7 @@ impl<'a> MirLowerer<'a> {
         arg_regs: &mut [VReg],
         bool_params_already_decoded: bool,
     ) -> MirLowerResult<()> {
-        self.coerce_args_for_param_slots_impl(params, args, arg_regs, bool_params_already_decoded, None, true)?;
+        self.coerce_args_for_param_slots_impl(params, args, arg_regs, bool_params_already_decoded, None, true, false)?;
         Ok(())
     }
 
@@ -457,11 +457,13 @@ impl<'a> MirLowerer<'a> {
         bool_params_already_decoded: bool,
         release_for: Option<&str>,
         coerce_options_for_any: bool,
-    ) -> MirLowerResult<Vec<(&'static str, Vec<VReg>)>> {
+        forward_opt: bool,
+    ) -> MirLowerResult<(Vec<(&'static str, Vec<VReg>)>, Vec<(&'static str, Vec<VReg>)>)> {
         let mut release_tokens = Vec::new();
+        let mut forwarded_tokens = Vec::new();
         self.mark_nil_args_tagged(params, args, arg_regs)?;
         if params.is_empty() {
-            return Ok(release_tokens);
+            return Ok((release_tokens, forwarded_tokens));
         }
         for (i, arg_reg) in arg_regs.iter_mut().enumerate() {
             let Some(param_ty) = params.get(i).copied() else {
@@ -521,10 +523,19 @@ impl<'a> MirLowerer<'a> {
             if param_ty == TypeId::ANY && self.is_f64_optional(arg_expr) {
                 let track = release_for
                     .is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()));
+                let release_source = self.struct_releases
+                    && !self.variant_tests_shadowed
+                    && !self.option_payload_helpers_shadowed
+                    && self.is_fresh_f64_option_temp(arg_expr);
                 let wrap_some = coerce_options_for_any || from_array_elem;
                 let wrap_flat = coerce_options_for_any;
-                let (value, tokens) =
-                    self.f64_option_some_as_tagged_float(*arg_reg, track, wrap_some, wrap_flat)?;
+                let (value, tokens) = self.f64_option_some_as_tagged_float(
+                    *arg_reg,
+                    track,
+                    wrap_some,
+                    wrap_flat,
+                    release_source,
+                )?;
                 *arg_reg = value;
                 release_tokens.extend(tokens);
                 continue;
@@ -532,15 +543,30 @@ impl<'a> MirLowerer<'a> {
             // `A?` of a type parameter reads a tagged payload, not the raw
             // bits of the float.
             if self.is_optional_any(param_ty) && self.is_f64_optional(arg_expr) {
-                let track = release_for
+                let track_here = release_for
                     .is_some_and(|name| self.borrow_summary.param_only_answered(name, i, args.len()));
-                let (value, tokens) = self.f64_option_some_as_tagged_float(*arg_reg, track, true, false)?;
+                let track_fwd = !track_here
+                    && forward_opt
+                    && release_for.is_some_and(|name| {
+                        self.borrow_summary.option_param_only_answered(name, i, args.len())
+                    });
+                let track = track_here || track_fwd;
+                let release_source = self.struct_releases
+                    && !self.variant_tests_shadowed
+                    && !self.option_payload_helpers_shadowed
+                    && self.is_fresh_f64_option_temp(arg_expr);
+                let (value, tokens) =
+                    self.f64_option_some_as_tagged_float(*arg_reg, track, true, false, release_source)?;
                 *arg_reg = value;
-                // The callee may answer the float box, never the option.
-                release_tokens.extend(tokens.into_iter().map(|(release, tokens)| match release {
-                    "rt_float_release_fresh" => (FLOAT_RELEASE_UNLESS_RETURNED, tokens),
-                    _ => (release, tokens),
-                }));
+                if track_fwd {
+                    forwarded_tokens.extend(tokens);
+                } else {
+                    // The callee may answer the float box, never the option.
+                    release_tokens.extend(tokens.into_iter().map(|(release, tokens)| match release {
+                        "rt_float_release_fresh" => (FLOAT_RELEASE_UNLESS_RETURNED, tokens),
+                        _ => (release, tokens),
+                    }));
+                }
                 continue;
             }
             if coerce_options_for_any && param_ty == TypeId::ANY && self.is_non_float_optional_for_any(arg_expr.ty) {
@@ -559,15 +585,22 @@ impl<'a> MirLowerer<'a> {
             // `Any?` params are tagged-value slots too -- see
             // `slot_holds_tagged_value`.
             if self.slot_holds_tagged_value(param_ty) {
-                let is_erased_float_arg = param_ty == TypeId::ANY
+                let is_erased_float_arg = (param_ty == TypeId::ANY || self.is_optional_any(param_ty))
                     && (matches!(arg_expr.ty, TypeId::F32 | TypeId::F64)
                         || (arg_expr.ty == TypeId::ANY && matches!(arg_expr.kind, HirExprKind::Float(_))));
                 *arg_reg = self.box_arg_for_any_param(*arg_reg, arg_expr)?;
+                let mut forward_float_token = false;
                 let release = release_for.filter(|_| is_erased_float_arg).and_then(|name| {
                     if self.borrow_summary.any_param_non_escaping(name, i, args.len()) {
                         Some("rt_float_release_fresh")
                     } else if self.borrow_summary.param_only_answered(name, i, args.len()) {
                         Some(FLOAT_RELEASE_UNLESS_RETURNED)
+                    } else if forward_opt
+                        && self.is_optional_any(param_ty)
+                        && self.borrow_summary.option_param_only_answered(name, i, args.len())
+                    {
+                        forward_float_token = true;
+                        Some("rt_float_release_fresh")
                     } else {
                         None
                     }
@@ -582,7 +615,11 @@ impl<'a> MirLowerer<'a> {
                         });
                         token
                     })?;
-                    release_tokens.push((release, vec![token]));
+                    if forward_float_token {
+                        forwarded_tokens.push((release, vec![token]));
+                    } else {
+                        release_tokens.push((release, vec![token]));
+                    }
                 }
                 continue;
             }
@@ -600,7 +637,7 @@ impl<'a> MirLowerer<'a> {
             }
             *arg_reg = self.unbox_scalar_for_raw_slot(param_ty, arg_expr.ty, *arg_reg)?;
         }
-        Ok(release_tokens)
+        Ok((release_tokens, forwarded_tokens))
     }
 
     /// Decode a DYNAMIC (`any`-typed) argument bound to a declared `bool`
@@ -823,6 +860,21 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
+    /// True when `arg` is a freshly allocated `f64?`/`f32?` temporary that no
+    /// other binding holds: a direct `Some(<float>)` literal or a direct call
+    /// to a function proven to return a fresh float option.
+    pub(super) fn is_fresh_f64_option_temp(&self, arg: &HirExpr) -> bool {
+        if super::returned_struct_free::is_direct_float_some(arg) {
+            return true;
+        }
+        if let HirExprKind::Call { func, .. } = &arg.kind {
+            if let HirExprKind::Global(name) = &func.kind {
+                return self.fresh_float_opt_returns.contains(name);
+            }
+        }
+        false
+    }
+
     /// `A?` of a type parameter, or `any?`.
     pub(super) fn is_optional_any(&self, ty: TypeId) -> bool {
         self.type_registry.and_then(|tr| tr.optional_inner(ty)) == Some(TypeId::ANY)
@@ -859,10 +911,10 @@ impl<'a> MirLowerer<'a> {
         let plain_join = self.is_plain_scalar_join(expr);
         let from_array_elem = self.is_array_optional_element(expr);
         if plain_join && self.is_f64_optional(expr) {
-            return Ok(self.f64_option_some_as_tagged_float(value, false, false, false)?.0);
+            return Ok(self.f64_option_some_as_tagged_float(value, false, false, false, false)?.0);
         }
         if from_array_elem && self.is_f64_optional(expr) {
-            return Ok(self.f64_option_some_as_tagged_float(value, false, true, false)?.0);
+            return Ok(self.f64_option_some_as_tagged_float(value, false, true, false, false)?.0);
         }
         if self.is_f64_optional(expr) {
             return self.with_func(|func, current_block| {
@@ -985,6 +1037,7 @@ impl<'a> MirLowerer<'a> {
         track: bool,
         wrap_for_any: bool,
         wrap_flat: bool,
+        release_source: bool,
     ) -> MirLowerResult<(VReg, Vec<(&'static str, Vec<VReg>)>)> {
         use crate::mir::effects::LocalKind;
         use crate::mir::function::MirLocal;
@@ -1086,6 +1139,13 @@ impl<'a> MirLowerer<'a> {
                 target: CallTarget::from_name("rt_option_float_bits"),
                 args: vec![value],
             });
+            if release_source {
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_float_option_release_word"),
+                    args: vec![value],
+                });
+            }
             // Same lossless reinterpret as the typed f64 payload reader.
             block.instructions.push(MirInst::Cast {
                 dest: float,
@@ -1146,6 +1206,22 @@ impl<'a> MirLowerer<'a> {
                 });
                 (coerced, fresh)
             } else {
+                if track && release_source {
+                    if let Some(&(_, float_addr)) = token_addrs.last() {
+                        let token = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(token),
+                            target: CallTarget::from_name("rt_float_unscoped_token"),
+                            args: vec![value],
+                        });
+                        block.instructions.push(MirInst::Store {
+                            addr: float_addr,
+                            value: token,
+                            ty: TypeId::I64,
+                        });
+                    }
+                }
                 (value, None)
             };
             let block = func.block_mut(current_block).unwrap();
@@ -1170,6 +1246,7 @@ impl<'a> MirLowerer<'a> {
             self.set_current_block(fresh_id)?;
             self.with_func(|func, current_block| {
                 let payload = func.new_vreg();
+                let token_opt = if release_source { Some(func.new_vreg()) } else { None };
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::Store { addr: wrapper_addr, value: coerced, ty: TypeId::I64 });
                 block.instructions.push(MirInst::Call {
@@ -1177,7 +1254,21 @@ impl<'a> MirLowerer<'a> {
                     target: CallTarget::from_name("rt_enum_payload"),
                     args: vec![coerced],
                 });
-                block.instructions.push(MirInst::Store { addr: payload_addr, value: payload, ty: TypeId::I64 });
+                let stored_payload = if let Some(token) = token_opt {
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(token),
+                        target: CallTarget::from_name("rt_float_unscoped_token"),
+                        args: vec![payload],
+                    });
+                    token
+                } else {
+                    payload
+                };
+                block.instructions.push(MirInst::Store {
+                    addr: payload_addr,
+                    value: stored_payload,
+                    ty: TypeId::I64,
+                });
             })?;
             self.finalize_block_jump(merge_id)?;
         }
@@ -1199,7 +1290,11 @@ impl<'a> MirLowerer<'a> {
             if let Some(addr) = coerced_payload_addr {
                 let token = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Load { dest: token, addr, ty: TypeId::I64 });
-                tokens.push((FLOAT_RELEASE_UNLESS_RETURNED, vec![token, value]));
+                if release_source {
+                    tokens.push(("rt_float_release_fresh", vec![token]));
+                } else {
+                    tokens.push((FLOAT_RELEASE_UNLESS_RETURNED, vec![token, value]));
+                }
             }
             (dest, tokens)
         })
@@ -1423,6 +1518,7 @@ impl<'a> MirLowerer<'a> {
         expr_ty: TypeId,
     ) -> MirLowerResult<VReg> {
         let call_is_return_value = std::mem::replace(&mut self.current_call_is_return_value, false);
+        let forward_opt = std::mem::take(&mut self.track_forwarded_opt_tokens);
         if let HirExprKind::Global(name) = &callee.kind {
             if let Some((receiver_name, method_name)) = name.rsplit_once('.') {
                 if matches!(method_name, "push" | "append" | "len") {
@@ -1476,9 +1572,38 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
+        let direct_callee_name = match &callee.kind {
+            HirExprKind::Global(name)
+                if self.struct_releases
+                    && !self.variant_tests_shadowed
+                    && !self.option_payload_helpers_shadowed
+                    && !self.extern_fn_name_set.contains(name.as_str()) =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        };
+        let direct_params = direct_callee_name.map(|_| self.callee_param_types(callee));
         let mut arg_regs = Vec::new();
-        for arg in args {
-            arg_regs.push(self.lower_expr(arg)?);
+        for (i, arg) in args.iter().enumerate() {
+            let param_is_opt = direct_params
+                .as_ref()
+                .and_then(|p| p.get(i).copied())
+                .is_some_and(|pty| self.is_optional_any(pty));
+            let can_forward = direct_callee_name.is_some_and(|name| {
+                matches!(arg.kind, HirExprKind::Call { .. })
+                    && self.is_optional_any(arg.ty)
+                    && (self.borrow_summary.any_param_non_escaping(name, i, args.len())
+                        || (param_is_opt && self.borrow_summary.param_only_answered(name, i, args.len()))
+                        || (forward_opt
+                            && param_is_opt
+                            && self.borrow_summary.option_param_only_answered(name, i, args.len())))
+            });
+            let prev_forward = self.track_forwarded_opt_tokens;
+            self.track_forwarded_opt_tokens = can_forward;
+            let reg_res = self.lower_expr(arg);
+            self.track_forwarded_opt_tokens = prev_forward;
+            arg_regs.push(reg_res?);
         }
         // Todo 1125: each argument's own register, before any coercion.
         let raw_arg_regs = arg_regs.clone();
@@ -2028,10 +2153,10 @@ impl<'a> MirLowerer<'a> {
                      parameters were summarized as borrowed"
                 )));
             }
-            let release_tokens = if self.extern_fn_name_set.contains(name.as_str()) {
+            let (mut release_tokens, mut forwarded_tokens) = if self.extern_fn_name_set.contains(name.as_str()) {
                 self.box_args_for_any_params_with_options(callee, args, &mut arg_regs, false)?;
                 self.mark_extern_scalar_out_slots(args, &arg_regs)?;
-                Vec::new()
+                (Vec::new(), Vec::new())
             } else {
                 // Before boxing: a struct argument is a heap word either way.
                 // A plain call routed to a struct instantiation of a generic fn
@@ -2049,7 +2174,42 @@ impl<'a> MirLowerer<'a> {
                     .then_some(name.as_str());
                 let params = self.callee_param_types(callee);
                 let coerce_options = !name.starts_with("rt_");
-                self.coerce_args_for_param_slots_impl(&params, args, &mut arg_regs, true, release_for, coerce_options)?
+                let (mut rel, mut fwd) = self.coerce_args_for_param_slots_impl(
+                    &params,
+                    args,
+                    &mut arg_regs,
+                    true,
+                    release_for,
+                    coerce_options,
+                    forward_opt,
+                )?;
+                if let Some(rname) = release_for {
+                    for (pos, raw_reg) in raw_arg_regs.iter().enumerate() {
+                        if arg_regs[pos] != *raw_reg {
+                            continue;
+                        }
+                        if let Some(child_fwd) = self.forwarded_opt_tokens.remove(raw_reg) {
+                            let param_is_opt = params
+                                .get(pos)
+                                .copied()
+                                .is_some_and(|pty| self.is_optional_any(pty));
+                            if self.borrow_summary.any_param_non_escaping(rname, pos, args.len()) {
+                                rel.extend(child_fwd);
+                            } else if param_is_opt && self.borrow_summary.param_only_answered(rname, pos, args.len()) {
+                                rel.extend(child_fwd.into_iter().map(|(release, toks)| match release {
+                                    "rt_float_release_fresh" => (FLOAT_RELEASE_UNLESS_RETURNED, toks),
+                                    _ => (release, toks),
+                                }));
+                            } else if forward_opt
+                                && param_is_opt
+                                && self.borrow_summary.option_param_only_answered(rname, pos, args.len())
+                            {
+                                fwd.extend(child_fwd);
+                            }
+                        }
+                    }
+                }
+                (rel, fwd)
             };
 
             // Todo 1125: a fresh text argument only this call holds, passed
@@ -2151,6 +2311,9 @@ impl<'a> MirLowerer<'a> {
                 }
                 dest
             })?;
+            if !forwarded_tokens.is_empty() && dup_resolved.is_none() && specialized_call_target == call_target_name {
+                self.forwarded_opt_tokens.insert(dest, std::mem::take(&mut forwarded_tokens));
+            }
             // The ABI leaves the upper bits of a narrow C result undefined, and a
             // zero-extended `-1` read as 4294967295 (`close(fd) < 0` was false).
             // seed_i32_extern_return_not_sign_extended_2026-12-22

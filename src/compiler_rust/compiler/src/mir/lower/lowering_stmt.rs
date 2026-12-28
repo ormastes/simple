@@ -490,23 +490,35 @@ impl<'a> MirLowerer<'a> {
                         && (super::array_move::pushed_array_place(val, &is_array_ty).is_some()
                             || super::array_move::pushed_chain_head(val, &is_array_ty).is_some());
                     let stmt_temp_base = self.stmt_temp_regs.len();
-                    let raw_vreg = if is_u8_array_declared {
+                    let track_coerced_struct_init = !self.variant_tests_shadowed
+                        && !self.option_payload_helpers_shadowed
+                        && self
+                            .struct_return_releases
+                            .literal_coerced_locals
+                            .contains(local_index)
+                        && matches!(val.kind, HirExprKind::StructInit { .. })
+                        && !(self.block_array_release && self.array_move_sites.block_release_locals.contains(local_index));
+                    let prev_track_coerced = self.track_struct_init_coerced_tokens;
+                    self.track_struct_init_coerced_tokens = track_coerced_struct_init;
+                    let lower_res = if is_u8_array_declared {
                         match &val.kind {
                             HirExprKind::ArrayRepeat { value, count } => {
-                                self.lower_array_repeat_expr(value, count, effective_declared_ty)?
+                                self.lower_array_repeat_expr(value, count, effective_declared_ty)
                             }
                             HirExprKind::Array(elements) if !elements.is_empty() => {
                                 let count_expr = HirExpr {
                                     kind: HirExprKind::Integer(elements.len() as i64),
                                     ty: TypeId::I64,
                                 };
-                                self.lower_u8_array_repeat_expr(&elements[0], &count_expr)?
+                                self.lower_u8_array_repeat_expr(&elements[0], &count_expr)
                             }
-                            _ => self.lower_expr(val)?,
+                            _ => self.lower_expr(val),
                         }
                     } else {
-                        self.lower_expr_for_slot(effective_declared_ty, val)?
+                        self.lower_expr_for_slot(effective_declared_ty, val)
                     };
+                    self.track_struct_init_coerced_tokens = prev_track_coerced;
+                    let raw_vreg = lower_res?;
                     // `val y: f64 = 3` — the literal is a float constant.
                     let vreg = self.float_slot_from_int_literal(effective_declared_ty, val, raw_vreg)?;
                     let local_idx = *local_index;
@@ -811,6 +823,33 @@ impl<'a> MirLowerer<'a> {
                         })?
                     {
                         self.struct_release_ready.insert(local_idx);
+                        if let Some(tokens) = self.struct_init_coerced_tokens.remove(&vreg) {
+                            let mut slots = Vec::with_capacity(tokens.len());
+                            for (release_fn, tok_vregs) in tokens {
+                                let mut arg_locals = Vec::with_capacity(tok_vregs.len());
+                                for tok_vreg in tok_vregs {
+                                    let tok_local = self.with_func(|func, current_block| {
+                                        let idx = func.params.len() + func.locals.len();
+                                        func.locals.push(crate::mir::function::MirLocal {
+                                            name: format!("$struct_field_tok_{idx}"),
+                                            ty: TypeId::I64,
+                                            kind: crate::mir::effects::LocalKind::Local,
+                                            is_ghost: false,
+                                        });
+                                        let addr = func.new_vreg();
+                                        let block = func.block_mut(current_block).unwrap();
+                                        block.instructions.push(MirInst::LocalAddr { dest: addr, local_index: idx });
+                                        block.instructions.push(MirInst::Store { addr, value: tok_vreg, ty: TypeId::I64 });
+                                        idx
+                                    })?;
+                                    arg_locals.push(tok_local);
+                                }
+                                slots.push((release_fn, arg_locals));
+                            }
+                            if !slots.is_empty() {
+                                self.struct_release_field_tokens.insert(local_idx, slots);
+                            }
+                        }
                     }
                     // ...or the private copy a place binding (`val x = m`,
                     // `var q = h.p`, ...) made: the register is the
@@ -2390,7 +2429,16 @@ impl<'a> MirLowerer<'a> {
                     }
                 }
 
-                let vreg = self.lower_expr(expr)?;
+                let stmt_key = stmt as *const HirStmt as usize;
+                let track_discarded_coerced = !self.variant_tests_shadowed
+                    && !self.option_payload_helpers_shadowed
+                    && self.struct_return_releases.discarded_literals.contains(&stmt_key)
+                    && matches!(expr.kind, HirExprKind::StructInit { .. });
+                let prev_track_coerced = self.track_struct_init_coerced_tokens;
+                self.track_struct_init_coerced_tokens = track_discarded_coerced;
+                let lower_res = self.lower_expr(expr);
+                self.track_struct_init_coerced_tokens = prev_track_coerced;
+                let vreg = lower_res?;
                 // Returned-struct release (a): a non-tail call statement to a
                 // fresh-struct callee drops the only reference to the block.
                 // The value is gone, so nothing may read it as a block or
@@ -2441,6 +2489,18 @@ impl<'a> MirLowerer<'a> {
                         })
                     })?
                 {
+                    if let Some(tokens) = self.struct_init_coerced_tokens.remove(&vreg) {
+                        self.with_func(|func, current_block| {
+                            let block = func.block_mut(current_block).unwrap();
+                            for (release_fn, tok_vregs) in tokens {
+                                block.instructions.push(MirInst::Call {
+                                    dest: None,
+                                    target: CallTarget::from_name(release_fn),
+                                    args: tok_vregs,
+                                });
+                            }
+                        })?;
+                    }
                     if let Some((arrs, inner)) = self
                         .struct_return_releases
                         .discarded_literal_arrays
@@ -5755,6 +5815,41 @@ impl<'a> MirLowerer<'a> {
                     .unwrap_or_default(),
             };
             self.emit_guarded_struct_array_fields_free(value, ty, &arrays)?;
+            if let Some(tokens) = self.struct_release_field_tokens.get(&local_index).cloned() {
+                self.with_func(|func, current_block| {
+                    let allocated: Vec<_> = tokens
+                        .into_iter()
+                        .map(|(release_fn, arg_locals)| {
+                            let pairs: Vec<_> = arg_locals
+                                .into_iter()
+                                .map(|tok_local| (tok_local, func.new_vreg(), func.new_vreg()))
+                                .collect();
+                            (release_fn, pairs)
+                        })
+                        .collect();
+                    let block = func.block_mut(current_block).unwrap();
+                    for (release_fn, pairs) in allocated {
+                        let mut call_args = Vec::with_capacity(pairs.len());
+                        for (tok_local, addr, tok) in pairs {
+                            block.instructions.push(MirInst::LocalAddr {
+                                dest: addr,
+                                local_index: tok_local,
+                            });
+                            block.instructions.push(MirInst::Load {
+                                dest: tok,
+                                addr,
+                                ty: TypeId::I64,
+                            });
+                            call_args.push(tok);
+                        }
+                        block.instructions.push(MirInst::Call {
+                            dest: None,
+                            target: CallTarget::from_name(release_fn),
+                            args: call_args,
+                        });
+                    }
+                })?;
+            }
             self.emit_guarded_struct_free_with_inner(value, ty, &inner)
         }
     }

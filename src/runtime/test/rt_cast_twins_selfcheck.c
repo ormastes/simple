@@ -87,12 +87,16 @@ static void fail_cast_nil_u8(void) { (void)rt_any_cast_int_checked(rt_value_nil(
 
 int main(void) {
     assert(rt_value_as_float(rt_any_cast_float_checked(rt_value_int(7), 64)) == 7.0);
-    assert(rt_value_as_float(rt_any_cast_float_checked(rt_value_float(2.5), 64)) == 2.5);
+    int64_t f_box_64 = rt_value_float(2.5);
+    assert(rt_any_cast_float_checked(f_box_64, 64) == f_box_64);
+    assert(rt_value_as_float(f_box_64) == 2.5);
     assert(rt_value_as_float(rt_any_cast_float_checked(rt_value_bool(1), 64)) == 1.0);
     assert(rt_value_as_float(rt_any_cast_float_checked(rt_value_bool(0), 64)) == 0.0);
     assert(rt_value_as_float(rt_any_cast_float_checked(rt_value_u64(42), 32)) == 42.0);
     assert(rt_value_as_float(rt_any_cast_float_checked(rt_value_int(7), -64)) == 7.0);
-    assert(rt_value_as_float(rt_any_cast_float_checked(rt_value_float(3.25), -64)) == 3.25);
+    int64_t f_box_unbox = rt_value_float(3.25);
+    assert(rt_any_cast_float_checked(f_box_unbox, -64) == f_box_unbox);
+    assert(rt_value_as_float(f_box_unbox) == 3.25);
 
     int64_t e_src = rt_string_new((const uint8_t*)"\xc3\xa9", 2);
     int64_t e_copy = rt_char_to_string(e_src);

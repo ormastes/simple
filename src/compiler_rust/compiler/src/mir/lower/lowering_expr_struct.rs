@@ -7,6 +7,7 @@ use crate::mir::instructions::{MirInst, UnitOverflowBehavior, VReg};
 
 impl<'a> MirLowerer<'a> {
     pub(super) fn lower_struct_init_expr(&mut self, ty: TypeId, fields: &[HirExpr]) -> MirLowerResult<VReg> {
+        let track_coerced = std::mem::take(&mut self.track_struct_init_coerced_tokens);
         let decl_field_types: Option<Vec<TypeId>> = self
             .type_registry
             .and_then(|tr| match tr.get(ty) {
@@ -75,6 +76,7 @@ impl<'a> MirLowerer<'a> {
         // it printed `<value:0x5>`; a non-generic `struct IPair: a: i64` was
         // unaffected because its field slot is raw on both sides.
         // See doc/08_tracking/bug/generic_struct_field_untagged_payload_seed_2026-08-21.md.
+        let mut coerced_tokens: Vec<(&'static str, Vec<VReg>)> = Vec::new();
         if let Some(HirType::Struct {
             fields: decl_fields, ..
         }) = self.type_registry.and_then(|tr| tr.get(ty)).cloned()
@@ -87,9 +89,38 @@ impl<'a> MirLowerer<'a> {
                 let raw = self.float_slot_from_int_literal(*decl_ty, field, field_regs[i])?;
                 // `S<f64>(v: Some(3.5))`: the literal has no type of its own.
                 let boxed = if self.is_optional_any(*decl_ty) && self.is_f64_optional(field) {
-                    self.f64_option_some_as_tagged_float(raw, false, true, false)?.0
+                    let release_source = self.struct_releases
+                        && !self.variant_tests_shadowed
+                        && !self.option_payload_helpers_shadowed
+                        && self.is_fresh_f64_option_temp(field);
+                    let (coerced, tokens) = self.f64_option_some_as_tagged_float(
+                        raw,
+                        track_coerced,
+                        true,
+                        false,
+                        release_source,
+                    )?;
+                    coerced_tokens.extend(tokens);
+                    coerced
                 } else {
-                    self.box_scalar_for_tagged_slot(*decl_ty, field.ty, raw)?
+                    let is_boxed_float_field = track_coerced
+                        && self.slot_holds_tagged_value(*decl_ty)
+                        && (matches!(field.ty, TypeId::F32 | TypeId::F64)
+                            || (field.ty == TypeId::ANY && matches!(field.kind, HirExprKind::Float(_))));
+                    let boxed = self.box_scalar_for_tagged_slot(*decl_ty, field.ty, raw)?;
+                    if is_boxed_float_field && boxed != raw {
+                        let tok = self.with_func(|func, current_block| {
+                            let tok = func.new_vreg();
+                            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                                dest: Some(tok),
+                                target: CallTarget::from_name("rt_float_unscoped_token"),
+                                args: vec![boxed],
+                            });
+                            tok
+                        })?;
+                        coerced_tokens.push(("rt_float_release_fresh", vec![tok]));
+                    }
+                    boxed
                 };
                 // ...and the other direction: a TAGGED value (`any`, erased
                 // `T`, `T?`) stored into a RAW scalar field must be decoded,
@@ -252,6 +283,9 @@ impl<'a> MirLowerer<'a> {
         }
         if track_raw_fields {
             self.struct_init_raw_fields.insert(dest, raw_fields);
+        }
+        if !coerced_tokens.is_empty() {
+            self.struct_init_coerced_tokens.insert(dest, coerced_tokens);
         }
         Ok(dest)
     }

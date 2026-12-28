@@ -101,6 +101,10 @@ pub(crate) struct StructReturnReleases {
     /// else holds), with the inline inner literal blocks freed with it (empty
     /// unless every mention other than a lend is a scalar field chain).
     pub literal_locals: HashMap<usize, Vec<InnerFree>>,
+    /// `literal_locals` members with no lends, no closure arguments, and every
+    /// mention a primitive-scalar field chain (or unused): coerced `f64?`/float
+    /// field boxes built solely for the literal die with the local.
+    pub literal_coerced_locals: HashSet<usize>,
     /// Lends of a `literal_locals` member: `(Call expression address, local,
     /// callee, position)` of a bare argument at a `lend_params` position.
     /// Lowering must confirm each (`confirm_param_copy_lends`) before the
@@ -2190,6 +2194,12 @@ pub(crate) fn compute_struct_return_releases(
                         } else {
                             Vec::new()
                         };
+                        if lends.is_empty()
+                            && closure_args.is_empty()
+                            && mentions_scalar_except(&func.body, l, &HashSet::new())
+                        {
+                            plan.literal_coerced_locals.insert(l);
+                        }
                         plan.literal_locals.insert(l, inner);
                         let lends_safe = lends
                             .iter()
