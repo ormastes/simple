@@ -1,6 +1,6 @@
 # Seed, `native-build`: a write, `remove` or `insert` outside the array is dropped without an error
 
-**Status:** open. **Severity:** P1 (silent loss of data). **Date:** 2026-12-24
+**Status:** closed (fixed on 2026-12-29, commit `a9fa9df7fdc5892eddf37187a8bb85e54878e7a3`). **Severity:** P1 (silent loss of data). **Date:** 2026-12-24
 
 The JIT and interpreter part is `seed_jit_drops_out_of_range_write_remove_insert_2026-12-23`, which has its own repair. This
 row is what remains: programs that the seed compiles, Stage 2 included.
@@ -63,3 +63,26 @@ the unchanged array without the JIT flag, and changes with it.
   `src/compiler_rust/compiler/tests/field_array_insert_jit.rs` (`out_of_range_field_array_insert_leaves_elements_unchanged`),
   and `src/runtime/test/rt_core_c_utf8_math_array_twin_parity_selfcheck.c:358-359` pin the pre-bounds-step behavior until
   `rt_trap_index_oob` lands in the boot/core runtimes and the release binary is rebuilt.
+
+## Closure (2026-12-29, Lane 6)
+
+- **Fix commit:** `a9fa9df7fdc5892eddf37187a8bb85e54878e7a3` (branch `work/rel100-p1fix-lane6-20261229`).
+- **Bootstrap seed SHA-256 (linux_aarch64, Cranelift, `--profile bootstrap`):** `97b0e5b60fdb4e722da54e801ca621c28d4334dce0c4e162337fc838a17f9d89`.
+- **How the `phase1_frozen` `src/os/**` blocker was avoided:**
+  - `reports_index_mutation_oob` in `src/compiler_rust/compiler/src/codegen/instr/calls.rs` gates `rt_trap_index_oob` emission on `!ctx.baremetal && !ctx.fam_arrays && sandbox_state_addr(ctx.func).is_none()`, so baremetal/FAM SimpleOS kernel images never reference `rt_trap_index_oob`, and `src/runtime/runtime_native.c:16317` already defines `rt_trap_index_oob` for hosted native builds.
+  - Inline readers (`rt_*_at`, `rt_array_get`) stay gated on `jit_reports_runtime_errors(ctx)`, leaving `codegen_aot_inline_reader_does_not_call_the_jit_error_reporter` green.
+  - Raw C/Rust runtime functions `rt_array_remove` / `rt_array_insert` keep returning `nil`/`false` when called directly outside codegen, leaving `rt_core_c_utf8_math_array_twin_parity_selfcheck.c:358-359` intact.
+- **Changes:**
+  - `src/compiler_rust/compiler/src/codegen/instr/calls.rs`: wired `brif_store_in_bounds` in `compile_inline_array_set`; added `reports_index_mutation_oob`, `brif_in_bounds_or_report_if`, and `pub(super) fn guard_array_index_before_call` (guards `rt_array_remove`, `rt_array_insert`, and `rt_collection_remove` at the call site; skips non-array receivers and non-int dict keys); switched `report_dropped_index_store` to `reports_index_mutation_oob`.
+  - `src/compiler_rust/compiler/src/codegen/instr/closures_structs.rs`: called `super::calls::guard_array_index_before_call` before `rt_collection_remove` in `try_compile_builtin_method_call`.
+  - `src/compiler_rust/compiler/src/codegen/common_backend.rs`: declared `rt_trap_index_oob` for `rt_array_set`, `rt_array_remove`, `rt_array_insert`, `rt_collection_remove`, and `MethodCallStatic` suffix `"remove"`.
+  - `src/compiler_rust/compiler/tests/field_array_insert_jit.rs`: updated `out_of_range_field_array_insert_leaves_elements_unchanged` -> `out_of_range_field_array_insert_traps_in_cranelift_jit` (verifies exit code 1 and diagnostic in a child process).
+  - `src/compiler_rust/compiler/src/codegen/codegen_instr_tests/calls.rs`: added `codegen_aot_array_write_remove_insert_report_oob_except_set_and_baremetal`.
+  - `test/01_unit/compiler/seed/seed_native_oob_write_remove_insert_repro_spec.spl` and `test/01_unit/compiler/seed/seed_native_oob_write_remove_insert_prevention_spec.spl`.
+- **Verification (linux_aarch64):**
+  - `cargo test -p simple-compiler --lib codegen_aot_`: 2/2 PASS.
+  - `cargo test -p simple-compiler --test field_array_insert_jit`: 11/11 PASS.
+  - Live `compile --native` on fresh seed: 16/16 PASS (`write_i64_oob/neg`, `remove_i64_oob/neg`, `insert_i64_oob/neg`, `write_u8/u32/u64/f64/text_oob`, `remove_text_oob/neg`, `insert_text_oob`, `remove_bool_oob` all exit `1` with exact `error: semantic: array index out of bounds: index is <idx> but length is 3`; `in_range_all` exits `0` with `10,20,30,40,2,true`).
+  - `seed_native_oob_write_remove_insert_repro_spec.spl`: 2/2 PASS.
+  - `seed_native_oob_write_remove_insert_prevention_spec.spl`: 2/2 PASS.
+- **Note / follow-up:** The Rust bootstrap seed is built without `--features llvm` (Cranelift only), so the `#[cfg(feature = "llvm")]` twin in `codegen/llvm/functions.rs` was not modified in this commit. Pure-Simple `native-build --backend=llvm` already traps on all three (W18-A). Inline AOT readers (`xs[3]`) remain out of scope for this row.

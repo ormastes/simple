@@ -81,21 +81,35 @@ fn main() -> i64:
 }
 
 #[test]
-fn out_of_range_field_array_insert_leaves_elements_unchanged() {
-    let src = r#"
+fn out_of_range_field_array_insert_traps_in_cranelift_jit() {
+    if std::env::var_os("SIMPLE_TEST_EXPECT_OOB_TRAP").is_some() {
+        let src = r#"
 struct Buf:
     data: [i64]
 
 fn main() -> i64:
     var b = Buf(data: [1, 2])
     b.data.insert(10, 9)
-    if b.data.len() != 2:
-        return 1
-    if b.data[0] != 1 or b.data[1] != 2:
-        return 2
     0
 "#;
-    assert_eq!(run_jit(src), 0);
+        run_jit(src);
+        panic!("expected rt_trap_index_oob to terminate process");
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args([
+            "--exact",
+            "out_of_range_field_array_insert_traps_in_cranelift_jit",
+            "--nocapture",
+        ])
+        .env("SIMPLE_TEST_EXPECT_OOB_TRAP", "1")
+        .output()
+        .expect("spawn child test");
+    assert_eq!(output.status.code(), Some(1), "expected exit code 1");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("array index out of bounds: index is 10 but length is 2"),
+        "unexpected stderr: {stderr}"
+    );
 }
 
 #[test]
