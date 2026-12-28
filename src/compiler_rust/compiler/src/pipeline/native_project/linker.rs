@@ -546,11 +546,50 @@ fn msvc_has_threads_flag(args: &[String]) -> bool {
     })
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_clang_cl_driver(is_msvc: bool, cc: &str) -> bool {
+    is_msvc && cc.to_ascii_lowercase().contains("clang-cl")
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn has_lld_link_available_for_cc(cc: &str) -> bool {
+    let cc_path = std::path::Path::new(cc);
+    if let Some(parent) = cc_path.parent() {
+        if !parent.as_os_str().is_empty()
+            && (parent.join("lld-link.exe").is_file() || parent.join("lld-link").is_file())
+        {
+            return true;
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join("lld-link.exe").is_file() || dir.join("lld-link").is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn msvc_clang_cl_uses_lld(
+    is_clang_cl: bool,
+    requested_linker: Option<&str>,
+    cmd_args: impl IntoIterator<Item = String>,
+) -> bool {
+    is_clang_cl
+        && (requested_linker.is_some_and(|name| name.to_ascii_lowercase().contains("lld"))
+            || cmd_args
+                .into_iter()
+                .any(|arg| arg.to_ascii_lowercase().starts_with("-fuse-ld=lld")))
+}
+
 /// Pure helper computing MSVC `/OPT:...` and lld-link `/threads:<N>` flags.
 ///
-/// Emits `/OPT:REF,NOICF` under low-memory settings (`low_mem` or `tree_cap_kib`
-/// in `1..=10_485_760`), otherwise `/OPT:REF,ICF`, when `emit_opt` is true and
-/// no explicit `/OPT:` / `-OPT:` flag is already present.
+/// When no explicit `/OPT:` / `-OPT:` flag is already present:
+/// - emits `/OPT:REF,NOICF` whenever `low_mem` is true or `tree_cap_kib` is in
+///   `1..=10_485_760`, even if `emit_opt` (`--strip`) is false;
+/// - otherwise emits `/OPT:REF,ICF` when `emit_opt` is true.
 /// Emits `/threads:<N>` only when `is_lld` is true and no explicit `/threads:`
 /// / `-threads:` flag is already present.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -566,11 +605,13 @@ fn msvc_lld_link_memory_and_thread_flags(
 ) -> (Option<&'static str>, Option<String>) {
     const LOW_MEM_CAP_KIB: u64 = 10_485_760;
     let cap_is_low = matches!(tree_cap_kib, Some(cap) if (1..=LOW_MEM_CAP_KIB).contains(&cap));
-    let opt_flag = if emit_opt && !msvc_has_opt_flag(existing_args) {
+    let opt_flag = if !msvc_has_opt_flag(existing_args) {
         if low_mem || cap_is_low {
             Some("/OPT:REF,NOICF")
-        } else {
+        } else if emit_opt {
             Some("/OPT:REF,ICF")
+        } else {
+            None
         }
     } else {
         None
@@ -2456,7 +2497,7 @@ int main(int argc, char** argv) {
         // detector reports a clang name even when none is installed.
         simple_common::platform::cc_detect::require_compiler(&cc)?;
         let is_msvc = uses_msvc_flags(cross_target.linker_flavor());
-        let is_clang_cl = is_msvc && cc.contains("clang-cl");
+        let is_clang_cl = is_clang_cl_driver(is_msvc, &cc);
         let mut cmd = std::process::Command::new(&cc);
         if is_msvc {
             if let Ok(cl) = std::env::var("CL") {
@@ -2494,6 +2535,11 @@ int main(int argc, char** argv) {
             if !is_msvc || is_clang_cl {
                 cmd.arg(format!("-fuse-ld={name}"));
             }
+        } else if is_clang_cl && has_lld_link_available_for_cc(&cc) {
+            // Default Windows MSVC builds leave SIMPLE_LINKER unset; pass
+            // -fuse-ld=lld explicitly when lld-link is available so clang-cl
+            // uses LLD per toolchain policy and thread bounding activates.
+            cmd.arg("-fuse-ld=lld");
         }
         if !is_msvc {
             cmd.arg("-fPIC");
@@ -3569,16 +3615,14 @@ int main(int argc, char** argv) {
         }
         #[cfg(target_os = "windows")]
         if is_msvc {
-            let is_lld_selected = is_clang_cl
-                && (requested_linker
-                    .is_some_and(|name| name.to_ascii_lowercase().contains("lld"))
-                    || cmd.get_args().any(|arg| {
-                        arg.to_string_lossy()
-                            .to_ascii_lowercase()
-                            .starts_with("-fuse-ld=lld")
-                    }));
+            let is_lld_selected = msvc_clang_cl_uses_lld(
+                is_clang_cl,
+                requested_linker,
+                cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()),
+            );
             let explicit_threads = std::env::var("SIMPLE_LINK_THREADS").ok();
-            let low_mem = std::env::var("SIMPLE_LINK_LOW_MEMORY").as_deref() == Ok("1");
+            let low_mem = self.config.low_memory
+                || std::env::var("SIMPLE_LINK_LOW_MEMORY").as_deref() == Ok("1");
             let single_low_mem =
                 std::env::var("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY").as_deref() == Ok("1");
             let tree_cap_kib = std::env::var("SIMPLE_PROCESS_TREE_RSS_CAP_KIB")
@@ -3594,8 +3638,10 @@ int main(int argc, char** argv) {
                 tree_cap_kib,
                 &msvc_link_args,
             );
-            if let Some(opt) = opt_flag {
-                msvc_link_args.push(opt.to_string());
+            if !self.piped_observer.is_rust() {
+                if let Some(opt) = opt_flag {
+                    msvc_link_args.push(opt.to_string());
+                }
             }
             if let Some(threads) = threads_flag {
                 msvc_link_args.push(threads);
@@ -5778,5 +5824,58 @@ mod linker_tests {
         );
         assert_eq!(opt, None);
         assert_eq!(threads, None);
+    }
+
+    #[test]
+    fn msvc_lld_link_flags_low_mem_without_strip_emits_noicf() {
+        let (opt, threads) = msvc_lld_link_memory_and_thread_flags(
+            12,
+            true,
+            false,
+            None,
+            true,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(opt, Some("/OPT:REF,NOICF"));
+        assert_eq!(threads.as_deref(), Some("/threads:2"));
+
+        let (opt_normal, _) = msvc_lld_link_memory_and_thread_flags(
+            12,
+            true,
+            false,
+            None,
+            false,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(opt_normal, None);
+    }
+
+    #[test]
+    fn msvc_lld_link_default_clang_cl_detection_case_insensitive() {
+        assert!(is_clang_cl_driver(true, "C:\\LLVM\\bin\\CLANG-CL.EXE"));
+        assert!(!is_clang_cl_driver(true, "C:\\VS\\bin\\cl.exe"));
+        assert!(!is_clang_cl_driver(false, "clang-cl"));
+
+        let is_lld_default = msvc_clang_cl_uses_lld(
+            is_clang_cl_driver(true, "CLANG-CL.EXE"),
+            None,
+            vec!["-fuse-ld=lld".to_string()],
+        );
+        assert!(is_lld_default);
+        let (_, threads) = msvc_lld_link_memory_and_thread_flags(
+            12,
+            is_lld_default,
+            false,
+            None,
+            false,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(threads.as_deref(), Some("/threads:2"));
     }
 }
