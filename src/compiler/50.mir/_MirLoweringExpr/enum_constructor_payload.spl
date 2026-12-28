@@ -1923,7 +1923,7 @@ impl MirLowering:
                 return self.erased_value_decodes_v1(ok_type, bound, visiting) or self.erased_value_decodes_v1(err_type, bound, visiting)
             case HirTypeKind.Tuple(elems):
                 for elem in elems:
-                    if self.erased_slot_decodes_v1(elem, bound, visiting, true): return true
+                    if self.erased_slot_decodes_v1(elem, bound, visiting, true, true): return true
                 return false
             case HirTypeKind.Named(_, _):
                 if bound.len() > 0:
@@ -1934,20 +1934,24 @@ impl MirLowering:
                         val record_bound = self.erased_class_bindings_v1(declared, bound)
                         val raw_params = self.is_class_erased_container_owner_v1(owner)
                         for field in self.erased_record_fields_v1(owner):
-                            if self.erased_slot_decodes_v1(field, record_bound, visiting + [owner], raw_params): return true
+                            if self.erased_slot_decodes_v1(field, record_bound, visiting + [owner], raw_params, false): return true
                         return false
                 return self.erased_enum_decode_plan_v1(self.erased_enum_result_instance_v1(declared, bound), visiting).decodes()
             case _: false
 
-    me erased_slot_decodes_v1(declared: HirType, bound: Dict<text, HirType>, visiting: [text], raw_params: bool) -> bool:
-        """erased_value_decodes_v1 for a tuple element or a record field. Such a
-        slot holds every number raw, a u64 too; without `raw_params` a bare
-        `T` field is a tagged word in the concrete record as well."""
+    me erased_slot_decodes_v1(declared: HirType, bound: Dict<text, HirType>, visiting: [text], raw_params: bool, raw_u64: bool = false) -> bool:
+        """erased_value_decodes_v1 for a tuple element or a record field. A tuple
+        element (`raw_u64 = true`) holds every integer raw, u64 too; a
+        class-erased field (`raw_params = true, raw_u64 = false`) stores u64
+        tagged (`rt_value_u64`) and other integers raw; without `raw_params` a
+        bare `T` field is a tagged word in the concrete record as well."""
         val param = self.erased_type_param_name_v1(declared)
         if param != "" and bound.has(param):
             if not raw_params: return false
             match bound[param].kind:
-                case HirTypeKind.Int(_, _): return true
+                case HirTypeKind.Int(bits, signed):
+                    if bits == 64 and not signed and not raw_u64: return false
+                    return true
                 case _: ()
         self.erased_value_decodes_v1(declared, bound, visiting)
 
@@ -2006,7 +2010,7 @@ impl MirLowering:
                 return self.emit_erased_result_rebuild_v1(word, declared, bound, visiting)
             case HirTypeKind.Tuple(elems):
                 if not self.erased_value_decodes_v1(declared, bound, []): return word
-                return self.emit_erased_slots_rebuild_v1(word, elems, bound, visiting, true, AggregateKind.Tuple, None)
+                return self.emit_erased_slots_rebuild_v1(word, elems, bound, visiting, true, AggregateKind.Tuple, None, true)
             case HirTypeKind.Named(symbol, _):
                 val owner = if bound.len() > 0: self.erased_record_owner_v1(declared) else: ""
                 if owner != "":
@@ -2060,7 +2064,7 @@ impl MirLowering:
         self.builder = b
         word
 
-    me emit_erased_slots_rebuild_v1(word: LocalId, slots: [HirType], bound: Dict<text, HirType>, visiting: [text], raw_params: bool, kind: AggregateKind, record: MirType?) -> LocalId:
+    me emit_erased_slots_rebuild_v1(word: LocalId, slots: [HirType], bound: Dict<text, HirType>, visiting: [text], raw_params: bool, kind: AggregateKind, record: MirType?, raw_u64: bool = false) -> LocalId:
         """A new tuple, or a new generic record, with every slot of the one at `word` decoded. Each slot is one native word,
         so all are read and written as words. The old one is never written:
         the body may have put it into its result twice."""
@@ -2076,7 +2080,7 @@ impl MirLowering:
             var slot_word = g.emit_get_field(mir_operand_copy(base), index, word_type)
             self.builder = g
             val slot: HirType = slots[index]
-            if self.erased_slot_decodes_v1(slot, bound, [], raw_params):
+            if self.erased_slot_decodes_v1(slot, bound, [], raw_params, raw_u64):
                 val param = self.erased_type_param_name_v1(slot)
                 if param != "":
                     slot_word = self.emit_erased_bare_payload_word_v1(slot_word, self.lower_type(bound[param]))
