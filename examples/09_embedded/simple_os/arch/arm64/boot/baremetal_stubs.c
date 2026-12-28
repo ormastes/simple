@@ -1189,6 +1189,81 @@ int64_t rt_any_add(int64_t left, int64_t right)
     return left + right;
 }
 
+RuntimeValue rt_panic(RuntimeValue msg);
+
+/* Compiler-admitted RuntimeValue addition, matching src/runtime/runtime_native.c.
+ * Both operands are proven tagged values, never raw numeric/pointer words. */
+int64_t rt_tagged_add(int64_t left, int64_t right)
+{
+    if (_rt_is_non_numeric_heap(left) || _rt_is_non_numeric_heap(right)) {
+        return rt_string_concat(left, right);
+    }
+    RuntimeWideInt *left_wide = NULL;
+    RuntimeWideInt *right_wide = NULL;
+    RuntimeWideUInt *left_uint = NULL;
+    RuntimeWideUInt *right_uint = NULL;
+    if (IS_HEAP(left)) {
+        HeapHeader *h = (HeapHeader *)DECODE_PTR(left);
+        if (h && h->type == HEAP_WIDE_INT) left_wide = (RuntimeWideInt *)h;
+        else if (h && h->type == HEAP_WIDE_UINT) left_uint = (RuntimeWideUInt *)h;
+    }
+    if (IS_HEAP(right)) {
+        HeapHeader *h = (HeapHeader *)DECODE_PTR(right);
+        if (h && h->type == HEAP_WIDE_INT) right_wide = (RuntimeWideInt *)h;
+        else if (h && h->type == HEAP_WIDE_UINT) right_uint = (RuntimeWideUInt *)h;
+    }
+    int left_signed = IS_INT(left) || left_wide != NULL;
+    int right_signed = IS_INT(right) || right_wide != NULL;
+    int left_integer = left_signed || left_uint != NULL;
+    int right_integer = right_signed || right_uint != NULL;
+    int left_float = IS_FLOAT(left);
+    int right_float = IS_FLOAT(right);
+    if (left_integer && right_integer) {
+        if (left_uint || right_uint) {
+            uint64_t lhs = left_uint ? left_uint->value
+                : (uint64_t)(left_wide ? left_wide->value : (int64_t)DECODE_INT(left));
+            uint64_t rhs = right_uint ? right_uint->value
+                : (uint64_t)(right_wide ? right_wide->value : (int64_t)DECODE_INT(right));
+            uint64_t bits = lhs + rhs;
+            RuntimeValue boxed = rt_value_u64((RuntimeValue)bits);
+            if (IS_HEAP(boxed)) {
+                HeapHeader *h = (HeapHeader *)DECODE_PTR(boxed);
+                if (h && h->type == HEAP_WIDE_UINT && ((RuntimeWideUInt *)h)->value == bits) {
+                    return (int64_t)boxed;
+                }
+            } else if (IS_INT(boxed) && (uint64_t)DECODE_INT(boxed) == bits) {
+                return (int64_t)boxed;
+            }
+            rt_panic(rt_string_from_cstr("rt_tagged_add: lossless unsigned integer boxing failed"));
+            return (int64_t)NIL_VALUE;
+        }
+        int64_t lhs = left_wide ? left_wide->value : (int64_t)DECODE_INT(left);
+        int64_t rhs = right_wide ? right_wide->value : (int64_t)DECODE_INT(right);
+        uint64_t bits = (uint64_t)lhs + (uint64_t)rhs;
+        int64_t sum;
+        __builtin_memcpy(&sum, &bits, sizeof(sum));
+        RuntimeValue boxed = rt_value_int((RuntimeValue)sum);
+        if (IS_HEAP(boxed)) {
+            HeapHeader *h = (HeapHeader *)DECODE_PTR(boxed);
+            if (h && h->type == HEAP_WIDE_INT && ((RuntimeWideInt *)h)->value == sum) {
+                return (int64_t)boxed;
+            }
+        } else if (IS_INT(boxed) && (int64_t)DECODE_INT(boxed) == sum) {
+            return (int64_t)boxed;
+        }
+        rt_panic(rt_string_from_cstr("rt_tagged_add: lossless integer boxing failed"));
+        return (int64_t)NIL_VALUE;
+    }
+    if ((left_integer || left_float) && (right_integer || right_float)) {
+        double lhs = rt_value_as_float((RuntimeValue)left);
+        double rhs = rt_value_as_float((RuntimeValue)right);
+        /* Note: arm64 baremetal uses masked TAG_FLOAT (bits & ~7 | 2). */
+        return (int64_t)rt_value_float(lhs + rhs);
+    }
+    rt_panic(rt_string_from_cstr("rt_tagged_add: operands require signed integer, float or text"));
+    return (int64_t)NIL_VALUE;
+}
+
 /* --- for-loop iterable passthrough (from riscv64 freestanding_runtime.c) --- */
 RuntimeValue rt_for_iterable(RuntimeValue collection)
 {
