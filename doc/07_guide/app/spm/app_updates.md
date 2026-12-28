@@ -54,7 +54,7 @@ The REPL prints one line on stderr and redraws its prompt; stdout is untouched.
 The TUI uses the reserved row below the frame until the next key press. Both
 are silent unless the program is a native build running from an SPM store
 generation with a terminal on stdin and stdout, no `CI`, and `TERM` not `dumb`.
-One-shot commands never load the updater.
+One-shot commands never check or notify.
 
 ## Provider
 
@@ -77,7 +77,8 @@ Deleting the directory is safe; it only forgets results and choices.
 
 - The updater is linked into the host. There is no separately loaded update
   module yet, so a missing-module case exists only as an unavailable provider.
-- Windows and FreeBSD do not report a process start time here, so automatic
-  notices stay off there; the commands work.
+- Windows reports no process start time and FreeBSD no boot id here, so
+  automatic notices stay off there; the commands work.
 - `check-startup-syscall-budget.shs` proves "not before readiness" with strace
-  on Linux only.
+  on Linux only. Its REPL row fails where the runtime loads `use lazy` imports
+  from source at startup; a native REPL opens no module file.
