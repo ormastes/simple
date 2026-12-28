@@ -1,0 +1,331 @@
+"""
+## Purpose and audience
+Pixel contract of brush strokes and undo in the paint tool. Audience: engineers
+wiring pointer input or a canvas view to `DrawingToolApp`.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/drawing/paint_stroke_spec.spl
+## Compatibility and limitations
+Brush, pencil and eraser paint; the shape, fill and text tools are refused with
+a typed error. Strokes are not clipped to the selection.
+## Verification guidance and troubleshooting
+The colour under test is (200,100,50) with alpha 128, never grey and never
+opaque, so a swapped channel or a wrong alpha position changes the text. Every
+scenario also counts the painted pixels: a stray write changes the count.
+A stamp turns opacity 0.5 into coverage 127 (127.5 truncated).
+"""
+
+use std.spec
+use std.spec.step
+use std.common.drawing.document.{DrawingDocument, DrawingLayer}
+use std.common.drawing.paint_edit.{PaintError, PaintHistory, LayerChange}
+use std.nogc_sync_mut.drawing.brush.{BrushConfig, BrushTip}
+use std.nogc_sync_mut.drawing.rasterizer.{StampPoint, interpolate_points}
+use std.nogc_sync_mut.drawing.tool_app.{DrawingToolApp, DrawingTool}
+
+# oracle: 200*2^24 + 100*2^16 + 50*2^8 + 128
+val OCHRE = 3362009728
+# oracle: 10*2^24 + 20*2^16 + 30*2^8 + 255
+val NAVY = 169090815
+
+fn rgba(word: i64) -> text:
+    "{word / 16777216 % 256},{word / 65536 % 256},{word / 256 % 256},{word % 256}"
+
+fn dot(color: i64, opacity: f64) -> BrushConfig:
+    BrushConfig(size: 1.0, hardness: 1.0, opacity: opacity, spacing: 1.0, color: color,
+        tip: BrushTip.Square, pressure_size: false, pressure_opacity: false)
+
+# A 16x16 app whose only layer is filled with one word.
+fn app_on(word: i64) -> DrawingToolApp:
+    val doc = DrawingDocument.create(16, 16)
+    val filled: [i64] = [word; 256]
+    val app = DrawingToolApp.from_document(doc.with_layer(doc.layers[0].with_pixels(filled)).unwrap())
+    app.brush_config = dot(OCHRE, 1.0)
+    app
+
+fn at(app: DrawingToolApp, x: i32, y: i32) -> text:
+    rgba(app.document.layers[0].get_pixel(x, y))
+
+# Number of pixels that differ from the fill word.
+fn changed(app: DrawingToolApp, word: i64) -> i64:
+    var count = 0
+    for pixel in app.document.layers[0].pixels:
+        if pixel != word:
+            count = count + 1
+    count
+
+fn line(app: DrawingToolApp, x0: f64, y0: f64, x1: f64, y1: f64):
+    expect(app.begin_stroke(x0, y0, 1.0).is_ok()).to_equal(true)
+    expect(app.continue_stroke(x1, y1, 1.0).is_ok()).to_equal(true)
+    expect(app.end_stroke().is_ok()).to_equal(true)
+
+fn failure(result: Result<(), PaintError>) -> text:
+    match result:
+        case Ok(_): "ok"
+        case Err(error): error.message()
+
+describe "paint stroke: pixels":
+    it "paints a gap-free line in the brush colour and nothing else":
+        step("Drag from pixel (2,3) to pixel (5,3)")
+        val app = app_on(0)
+        line(app, 2.5, 3.5, 5.5, 3.5)
+        expect(at(app, 2, 3)).to_equal("200,100,50,128")
+        expect(at(app, 3, 3)).to_equal("200,100,50,128")
+        expect(at(app, 4, 3)).to_equal("200,100,50,128")
+        expect(at(app, 5, 3)).to_equal("200,100,50,128")
+        expect(changed(app, 0)).to_equal(4)
+        expect(app.is_dirty()).to_equal(true)
+
+    it "leaves no gap when the drag is just under two spacings long":
+        step("Drag 1.9 pixels with a spacing of one pixel")
+        val app = app_on(0)
+        line(app, 2.5, 3.5, 4.4, 3.5)
+        expect(changed(app, 0)).to_equal(3)
+
+    it "blends over an opaque backdrop":
+        step("Dot the ochre colour on opaque navy")
+        val app = app_on(NAVY)
+        line(app, 7.5, 7.5, 7.5, 7.5)
+        # oracle: 200*128/255 + 10*127/255 = 105.37 ; 60.16 ; 40.04
+        expect(at(app, 7, 7)).to_equal("105,60,40,255")
+        expect(changed(app, NAVY)).to_equal(1)
+
+    it "does not darken where one stroke crosses itself, but a second stroke does":
+        step("Go forth and back over the same pixels in one stroke")
+        val app = app_on(0)
+        app.begin_stroke(2.5, 3.5, 1.0)
+        app.continue_stroke(6.5, 3.5, 1.0)
+        app.continue_stroke(2.5, 3.5, 1.0)
+        app.end_stroke()
+        expect(at(app, 4, 3)).to_equal("200,100,50,128")
+        step("Repeat it as a second stroke")
+        line(app, 2.5, 3.5, 6.5, 3.5)
+        # oracle: a = 128/255 + 128/255*(127/255) = 0.75195 -> 192
+        expect(at(app, 4, 3)).to_equal("200,100,50,192")
+
+    it "caps a soft brush at the stroke opacity":
+        step("Drag a half-opacity opaque-colour brush of 4 pixels")
+        val app = app_on(0)
+        app.brush_config = BrushConfig(size: 4.0, hardness: 1.0, opacity: 0.5, spacing: 0.25,
+            color: 3362009855, tip: BrushTip.Round, pressure_size: false, pressure_opacity: false)
+        line(app, 4.0, 8.0, 12.0, 8.0)
+        expect(at(app, 8, 8)).to_equal("200,100,50,127")
+        expect(at(app, 8, 11)).to_equal("0,0,0,0")
+
+    it "fades a round tip from its hard core to its edge":
+        step("Stamp a radius-2 tip with hardness 0.5 at (8,8)")
+        val app = app_on(0)
+        app.brush_config = BrushConfig(size: 4.0, hardness: 0.5, opacity: 1.0, spacing: 0.25,
+            color: 3362009855, tip: BrushTip.Round, pressure_size: false, pressure_opacity: false)
+        line(app, 8.0, 8.0, 8.0, 8.0)
+        # centre distance sqrt(0.5) <= 1: full
+        expect(at(app, 8, 8)).to_equal("200,100,50,255")
+        # centre distance sqrt(2.5) = 1.5811: (1 - 0.5811) * 255 = 106.8 -> 106
+        expect(at(app, 9, 8)).to_equal("200,100,50,106")
+        # centre distance sqrt(4.5) > 2
+        expect(at(app, 9, 9)).to_equal("0,0,0,0")
+        # oracle: the 4 core pixels and the 8 pixels at distance 1.5811
+        expect(changed(app, 0)).to_equal(12)
+
+    it "clips a stroke that leaves the canvas":
+        step("Drag from outside the left edge to pixel (1,0)")
+        val app = app_on(0)
+        line(app, -4.5, 0.5, 1.5, 0.5)
+        expect(changed(app, 0)).to_equal(2)
+        expect(at(app, 0, 0)).to_equal("200,100,50,128")
+        expect(at(app, 1, 0)).to_equal("200,100,50,128")
+
+describe "paint stroke: pressure":
+    it "pressure scales the tip size":
+        step("Stamp a size-4 square at pressure 1.0 and at pressure 0.5")
+        val brush = BrushConfig(size: 4.0, hardness: 1.0, opacity: 1.0, spacing: 0.25, color: OCHRE,
+            tip: BrushTip.Square, pressure_size: true, pressure_opacity: false)
+        val full = app_on(0)
+        full.brush_config = brush
+        full.begin_stroke(8.0, 8.0, 1.0)
+        full.end_stroke()
+        expect(changed(full, 0)).to_equal(16)
+        val half = app_on(0)
+        half.brush_config = brush
+        half.begin_stroke(8.0, 8.0, 0.5)
+        half.end_stroke()
+        expect(changed(half, 0)).to_equal(4)
+        expect(at(half, 8, 8)).to_equal("200,100,50,128")
+        expect(at(half, 9, 8)).to_equal("0,0,0,0")
+
+    it "pressure scales opacity and the strongest pass wins":
+        step("Pass over one pixel at pressure 0.5, then harder, then lighter")
+        val app = app_on(0)
+        app.brush_config = BrushConfig(size: 1.0, hardness: 1.0, opacity: 1.0, spacing: 1.0, color: 3362009855,
+            tip: BrushTip.Square, pressure_size: false, pressure_opacity: true)
+        app.begin_stroke(3.5, 3.5, 0.5)
+        expect(at(app, 3, 3)).to_equal("200,100,50,127")
+        app.continue_stroke(3.5, 3.5, 0.8)
+        # oracle: 0.8 * 255 = 204
+        expect(at(app, 3, 3)).to_equal("200,100,50,204")
+        app.continue_stroke(3.5, 3.5, 0.2)
+        expect(at(app, 3, 3)).to_equal("200,100,50,204")
+        app.end_stroke()
+
+describe "paint stroke: eraser":
+    it "lowers alpha, keeps colour and clears fully erased pixels":
+        step("Erase half of one pixel and all of another")
+        # oracle: 10*2^24 + 20*2^16 + 30*2^8 + 200
+        val app = app_on(169090760)
+        app.set_tool(DrawingTool.EraserTool)
+        app.brush_config = dot(0, 0.5)
+        line(app, 3.5, 3.5, 3.5, 3.5)
+        # oracle: 200 * (255 - 127) / 255 = 100.39
+        expect(at(app, 3, 3)).to_equal("10,20,30,100")
+        app.brush_config = dot(0, 1.0)
+        line(app, 5.5, 5.5, 5.5, 5.5)
+        expect(app.document.layers[0].get_pixel(5, 5)).to_equal(0)
+        expect(changed(app, 169090760)).to_equal(2)
+
+describe "paint stroke: refusals":
+    it "refuses locked and hidden layers without touching a pixel":
+        step("Lock the layer, then hide it")
+        val app = app_on(NAVY)
+        app.update_layer(0, LayerChange.Locked(true))
+        expect(failure(app.begin_stroke(3.5, 3.5, 1.0))).to_equal("layer 0 is locked")
+        app.update_layer(0, LayerChange.Locked(false))
+        app.update_layer(0, LayerChange.Visible(false))
+        expect(failure(app.begin_stroke(3.5, 3.5, 1.0))).to_equal("layer 0 is hidden")
+        expect(app.is_drawing).to_equal(false)
+        expect(changed(app, NAVY)).to_equal(0)
+
+    it "refuses calls out of order, unusable samples and non-brush tools":
+        step("Drive the stroke methods wrongly")
+        val app = app_on(0)
+        expect(failure(app.continue_stroke(1.0, 1.0, 1.0))).to_equal("no stroke is active")
+        expect(failure(app.end_stroke())).to_equal("no stroke is active")
+        expect(failure(app.cancel_stroke())).to_equal("no stroke is active")
+        val nan = 0.0 / 0.0
+        expect(failure(app.begin_stroke(nan, 1.0, 1.0))).to_equal("invalid value: stroke sample")
+        app.begin_stroke(1.5, 1.5, 1.0)
+        expect(failure(app.begin_stroke(2.5, 2.5, 1.0))).to_equal("a stroke is active")
+        expect(failure(app.undo())).to_equal("a stroke is active")
+        expect(failure(app.continue_stroke(nan, 1.5, 1.0))).to_equal("invalid value: stroke sample")
+        expect(app.end_stroke().is_ok()).to_equal(true)
+        expect(changed(app, 0)).to_equal(1)
+        app.set_tool(DrawingTool.FillTool)
+        expect(failure(app.begin_stroke(1.5, 1.5, 1.0))).to_equal("tool cannot paint: Fill")
+
+describe "paint stroke: cancel, undo and redo":
+    it "cancel restores every pixel and records nothing":
+        step("Cancel a stroke that had already painted")
+        val app = app_on(NAVY)
+        app.begin_stroke(2.5, 2.5, 1.0)
+        app.continue_stroke(9.5, 9.5, 1.0)
+        expect(changed(app, NAVY) > 0).to_equal(true)
+        expect(app.cancel_stroke().is_ok()).to_equal(true)
+        expect(changed(app, NAVY)).to_equal(0)
+        expect(app.is_drawing).to_equal(false)
+        expect(app.is_dirty()).to_equal(false)
+        expect(app.history.can_undo()).to_equal(false)
+
+    it "undoes and redoes one whole stroke at a time":
+        step("Paint two strokes crossing at (4,3)")
+        val app = app_on(0)
+        line(app, 2.5, 3.5, 6.5, 3.5)
+        line(app, 4.5, 1.5, 4.5, 5.5)
+        expect(at(app, 4, 3)).to_equal("200,100,50,192")
+        expect(changed(app, 0)).to_equal(9)
+        step("Undo twice, redo twice")
+        expect(app.undo().is_ok()).to_equal(true)
+        expect(at(app, 4, 3)).to_equal("200,100,50,128")
+        expect(changed(app, 0)).to_equal(5)
+        app.undo()
+        expect(changed(app, 0)).to_equal(0)
+        expect(failure(app.undo())).to_equal("nothing to undo")
+        app.redo()
+        expect(changed(app, 0)).to_equal(5)
+        app.redo()
+        expect(at(app, 4, 3)).to_equal("200,100,50,192")
+        expect(changed(app, 0)).to_equal(9)
+        expect(failure(app.redo())).to_equal("nothing to redo")
+
+    it "a new stroke discards the redo branch":
+        step("Undo, paint elsewhere, then try to redo")
+        val app = app_on(0)
+        line(app, 2.5, 3.5, 3.5, 3.5)
+        app.undo()
+        line(app, 8.5, 8.5, 8.5, 8.5)
+        expect(app.history.can_redo()).to_equal(false)
+        expect(changed(app, 0)).to_equal(1)
+
+    it "stores only the pixels a stroke changed":
+        step("Paint 4 of 256 pixels and read the history size")
+        val app = app_on(0)
+        line(app, 2.5, 3.5, 5.5, 3.5)
+        # oracle: 4 pixels * (index + before + after) * 8 bytes = 96, plus 64 per entry
+        expect(app.history.used_bytes).to_equal(160)
+        step("A stroke that changes nothing leaves no entry")
+        app.undo()
+        line(app, -5.5, 3.5, -3.5, 3.5)
+        expect(app.history.can_undo()).to_equal(false)
+        expect(app.history.can_redo()).to_equal(true)
+
+    it "drops the oldest strokes when the byte budget is full":
+        step("Give room for two one-pixel strokes (88 bytes each) and paint three")
+        val app = app_on(0)
+        app.history = PaintHistory.with_budget(180)
+        line(app, 1.5, 1.5, 1.5, 1.5)
+        line(app, 3.5, 3.5, 3.5, 3.5)
+        line(app, 5.5, 5.5, 5.5, 5.5)
+        expect(app.history.used_bytes).to_equal(176)
+        app.undo()
+        app.undo()
+        expect(failure(app.undo())).to_equal("nothing to undo")
+        expect(at(app, 1, 1)).to_equal("200,100,50,128")
+        expect(changed(app, 0)).to_equal(1)
+        step("A stroke larger than the whole budget is painted but not undoable")
+        val small = app_on(0)
+        small.history = PaintHistory.with_budget(100)
+        line(small, 1.5, 1.5, 4.5, 1.5)
+        expect(changed(small, 0)).to_equal(4)
+        expect(small.history.can_undo()).to_equal(false)
+        expect(small.history.used_bytes).to_equal(0)
+
+    it "undoes layer property changes in order with strokes":
+        step("Stroke, mask, fade, then undo all three")
+        val app = app_on(0)
+        line(app, 2.5, 3.5, 2.5, 3.5)
+        val hidden: [i64] = [0; 256]
+        expect(app.update_layer(0, LayerChange.Mask(hidden)).is_ok()).to_equal(true)
+        expect(app.update_layer(0, LayerChange.Opacity(0.3)).is_ok()).to_equal(true)
+        app.undo()
+        expect(app.document.layers[0].opacity).to_equal(1.0)
+        expect(app.document.layers[0].mask_alpha(50)).to_equal(0)
+        app.undo()
+        expect(app.document.layers[0].mask.is_none()).to_equal(true)
+        expect(changed(app, 0)).to_equal(1)
+        app.undo()
+        expect(changed(app, 0)).to_equal(0)
+
+    it "validates layer property changes":
+        step("Offer an opacity and masks outside their range")
+        val app = app_on(0)
+        expect(failure(app.update_layer(0, LayerChange.Opacity(1.5)))).to_equal("invalid value: layer opacity")
+        expect(failure(app.update_layer(0, LayerChange.Mask([1, 2])))).to_equal("invalid value: layer mask")
+        val high: [i64] = [256; 256]
+        expect(failure(app.update_layer(0, LayerChange.Mask(high)))).to_equal("invalid value: layer mask")
+        expect(failure(app.update_layer(7, LayerChange.Visible(false)))).to_equal("layer 7 does not exist")
+        app.update_layer(0, LayerChange.Locked(true))
+        expect(failure(app.update_layer(0, LayerChange.Opacity(0.5)))).to_equal("layer 0 is locked")
+
+describe "paint stroke: sampling":
+    it "never spaces two stamps further apart than asked":
+        step("Interpolate 10 units at spacing 4")
+        val from = StampPoint(x: 0.0, y: 0.0, pressure: 0.0)
+        val points = interpolate_points(from, StampPoint(x: 10.0, y: 0.0, pressure: 1.0), 4.0)
+        # oracle: ceil(10 / 4) = 3 stamps, the last one exactly at the end
+        expect(points.len()).to_equal(3)
+        expect(points[2].x).to_equal(10.0)
+        expect(points[2].pressure).to_equal(1.0)
+
+    it "a one-pixel pencil covers one pixel at whole-number positions":
+        step("Dot at (4.0, 4.0), where the tip edge lies on two pixel centres")
+        val app = app_on(0)
+        line(app, 4.0, 4.0, 4.0, 4.0)
+        expect(changed(app, 0)).to_equal(1)
+        expect(at(app, 4, 4)).to_equal("200,100,50,128")

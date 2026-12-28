@@ -1,0 +1,250 @@
+# Viewport leases — who owns a drawing surface, at which document revision
+# and in which viewport generation.
+#
+# Generations, retirement and once-only disposal come from the extension
+# lifecycle kernel (scope = the surface). This file adds the document
+# revision, the release callbacks and the typed refusals. ExtensionHost owns
+# the single instance; shells reach it through the host's *_viewport methods.
+#
+# Use a pane id for `surface_id`: the kernel keeps one record per surface so
+# that a reused surface never repeats a generation.
+
+use std.common.types.{Count}
+use std.editor.extensions.lifecycle_kernel.{ExtensionLifecycleKernel, ScopeKind}
+
+pub struct ViewportGeneration:
+    value: u64
+
+pub struct ViewportRevision:
+    value: u64
+
+# A result (pick, preview, tool output) carries the lease it was made under.
+pub struct ViewportLease:
+    owner: text
+    viewport_id: text
+    surface_id: text
+    revision: ViewportRevision
+    generation: ViewportGeneration
+
+pub enum ViewportRefusal:
+    TextRoute
+    NoProvider(kind: text)
+    Unavailable(reason: text)
+    SurfaceInUse
+    Closed
+    StaleGeneration
+    StaleRevision
+    CommandFailed(reason: text)
+
+pub fn viewport_refusal_text(refusal: ViewportRefusal) -> text:
+    match refusal:
+        case ViewportRefusal.TextRoute: "document stays on the text route"
+        case ViewportRefusal.NoProvider(kind): "no viewport accepts document kind '" + kind + "'"
+        case ViewportRefusal.Unavailable(reason): "viewport unavailable: " + reason
+        case ViewportRefusal.SurfaceInUse: "surface already has a viewport"
+        case ViewportRefusal.Closed: "viewport closed"
+        case ViewportRefusal.StaleGeneration: "stale viewport generation"
+        case ViewportRefusal.StaleRevision: "stale document revision"
+        case ViewportRefusal.CommandFailed(reason): "command failed: " + reason
+
+pub enum ViewportResourceKind:
+    Tool
+    PointerCapture
+    Subscription
+    Device
+
+# Retiring: results are refused already, resources go when the last running
+# dispatch ends.
+pub enum ViewportCloseOutcome:
+    Released
+    Retiring
+
+pub struct ViewportDispatch:
+    id: text
+    lease: ViewportLease
+
+# What viewports have cost this host so far. All zero until one is needed.
+pub struct ViewportActivity:
+    activations: Count
+    provider_lookups: Count
+    device_inits: Count
+
+struct _ViewportSurface:
+    lease: ViewportLease
+    closing: bool
+    dispatches: [text]
+
+struct _ViewportResource:
+    token: text
+    id: text
+    release: fn(text)
+
+class ViewportLeases:
+    kernel: ExtensionLifecycleKernel
+    surfaces: [_ViewportSurface]
+    resources: [_ViewportResource]
+    next_id: i64
+    device_inits: i64
+
+impl ViewportLeases:
+    static fn new() -> ViewportLeases:
+        ViewportLeases(kernel: ExtensionLifecycleKernel.new(3), surfaces: [], resources: [], next_id: 0, device_inits: 0)
+
+    fn _find(surface_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.surfaces.len().to_i64():
+            if self.surfaces[i].lease.surface_id == surface_id:
+                return i
+            i = i + 1
+        -1
+
+    me _next(prefix: text) -> text:
+        self.next_id = self.next_id + 1
+        prefix + self.next_id.to_text()
+
+    me open(owner: text, viewport_id: text, surface_id: text, revision: ViewportRevision) -> Result<ViewportLease, ViewportRefusal>:
+        if self._find(surface_id) >= 0:
+            return Err(ViewportRefusal.SurfaceInUse)
+        match self.kernel.begin_activation(owner, surface_id):
+            case Err(_): return Err(ViewportRefusal.StaleGeneration)
+            case Ok(generation):
+                self.kernel.commit_activation(owner, surface_id, generation)
+                self.kernel.forget_disposed(owner, surface_id)
+                val lease = ViewportLease(owner: owner, viewport_id: viewport_id, surface_id: surface_id,
+                    revision: revision, generation: ViewportGeneration(value: generation))
+                self.surfaces.push(_ViewportSurface(lease: lease, closing: false, dispatches: []))
+                return Ok(lease)
+
+    # Current lease when `lease` names the live generation, whatever its revision.
+    fn _current(lease: ViewportLease) -> Result<ViewportLease, ViewportRefusal>:
+        val i = self._find(lease.surface_id)
+        if i < 0 or self.surfaces[i].closing:
+            return Err(ViewportRefusal.Closed)
+        if self.kernel.verify_completion_commit(lease.owner, lease.surface_id, lease.generation.value).is_err():
+            return Err(ViewportRefusal.StaleGeneration)
+        Ok(self.surfaces[i].lease)
+
+    # The check every pick, preview and tool result passes before it is used.
+    fn admit(lease: ViewportLease) -> Result<ViewportLease, ViewportRefusal>:
+        val current = self._current(lease)?
+        if current.revision.value != lease.revision.value:
+            return Err(ViewportRefusal.StaleRevision)
+        Ok(current)
+
+    me _set_lease(lease: ViewportLease):
+        val i = self._find(lease.surface_id)
+        var surface = self.surfaces[i]
+        surface.lease = lease
+        self.surfaces[i] = surface
+
+    me resize(lease: ViewportLease) -> Result<ViewportLease, ViewportRefusal>:
+        var next = self._current(lease)?
+        match self.kernel.begin_hot_replace(next.owner, next.surface_id, ""):
+            case Err(_): return Err(ViewportRefusal.StaleGeneration)
+            case Ok(generation):
+                self.kernel.commit_hot_replace(next.owner, next.surface_id, generation)
+                self.kernel.forget_disposed(next.owner, next.surface_id)
+                next.generation = ViewportGeneration(value: generation)
+                self._set_lease(next)
+                return Ok(next)
+
+    me advance_revision(lease: ViewportLease, revision: ViewportRevision) -> Result<ViewportLease, ViewportRefusal>:
+        var next = self._current(lease)?
+        if revision.value <= next.revision.value:
+            return Err(ViewportRefusal.StaleRevision)
+        next.revision = revision
+        self._set_lease(next)
+        Ok(next)
+
+    # The surface owns the resource from here on; `release` runs once.
+    me own_resource(lease: ViewportLease, kind: ViewportResourceKind, id: text, release: fn(text)) -> Result<ViewportLease, ViewportRefusal>:
+        val current = self._current(lease)?
+        val token = self._next("viewport-resource-")
+        self.kernel.track_scope_resource(ScopeKind.Surface, lease.surface_id, token)
+        self.resources.push(_ViewportResource(token: token, id: id, release: release))
+        match kind:
+            case ViewportResourceKind.Device: self.device_inits = self.device_inits + 1
+            case _: pass_do_nothing
+        Ok(current)
+
+    me begin_dispatch(lease: ViewportLease) -> Result<ViewportDispatch, ViewportRefusal>:
+        val current = self.admit(lease)?
+        self.kernel.acquire_lease(current.owner, current.surface_id, current.generation.value)
+        val dispatch = ViewportDispatch(id: self._next("viewport-dispatch-"), lease: current)
+        val i = self._find(current.surface_id)
+        var surface = self.surfaces[i]
+        surface.dispatches = surface.dispatches.push(dispatch.id)
+        self.surfaces[i] = surface
+        Ok(dispatch)
+
+    # Ending a dispatch twice, or after its surface is gone, does nothing.
+    me finish_dispatch(dispatch: ViewportDispatch):
+        val i = self._find(dispatch.lease.surface_id)
+        if i < 0 or not self.surfaces[i].dispatches.contains(dispatch.id):
+            return
+        var surface = self.surfaces[i]
+        var running: [text] = []
+        for id in surface.dispatches:
+            if id != dispatch.id:
+                running.push(id)
+        surface.dispatches = running
+        self.surfaces[i] = surface
+        self.kernel.release_lease(dispatch.lease.owner, dispatch.lease.surface_id, dispatch.lease.generation.value)
+        self.kernel.forget_disposed(dispatch.lease.owner, dispatch.lease.surface_id)
+        if surface.closing and running.len() == 0:
+            self._release(dispatch.lease.owner, dispatch.lease.surface_id)
+
+    me close(lease: ViewportLease) -> Result<ViewportCloseOutcome, ViewportRefusal>:
+        val current = self._current(lease)?
+        val i = self._find(current.surface_id)
+        var surface = self.surfaces[i]
+        surface.closing = true
+        self.surfaces[i] = surface
+        self.kernel.deactivate(current.owner, current.surface_id)
+        if surface.dispatches.len() > 0:
+            return Ok(ViewportCloseOutcome.Retiring)
+        self._release(current.owner, current.surface_id)
+        Ok(ViewportCloseOutcome.Released)
+
+    me close_owner(owner: text):
+        var owned: [ViewportLease] = []
+        for surface in self.surfaces:
+            if surface.lease.owner == owner and not surface.closing:
+                owned.push(surface.lease)
+        for lease in owned:
+            self.close(lease)
+
+    # Forget the surface before any callback runs, so a callback that closes
+    # or reopens it sees the final state.
+    me _release(owner: text, surface_id: text):
+        val tokens = self.kernel.dispose_scope(ScopeKind.Surface, surface_id)
+        self.kernel.forget_disposed(owner, surface_id)
+        var released: [_ViewportResource] = []
+        var kept: [_ViewportResource] = []
+        for token in tokens:
+            for resource in self.resources:
+                if resource.token == token:
+                    released.push(resource)
+        for resource in self.resources:
+            if not tokens.contains(resource.token):
+                kept.push(resource)
+        self.resources = kept
+        var open: [_ViewportSurface] = []
+        for surface in self.surfaces:
+            if surface.lease.surface_id != surface_id:
+                open.push(surface)
+        self.surfaces = open
+        for resource in released:
+            val callback = resource.release
+            callback(resource.id)
+
+    # Surfaces still open or retiring for `owner`.
+    fn surface_count(owner: text) -> Count:
+        var n: i64 = 0
+        for surface in self.surfaces:
+            if surface.lease.owner == owner:
+                n = n + 1
+        Count(value: n)
+
+export ViewportGeneration, ViewportRevision, ViewportLease, ViewportRefusal, viewport_refusal_text
+export ViewportResourceKind, ViewportCloseOutcome, ViewportDispatch, ViewportActivity, ViewportLeases

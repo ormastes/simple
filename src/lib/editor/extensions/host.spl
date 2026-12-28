@@ -13,6 +13,11 @@ use std.editor.extensions.runtime.{
     runtime_crash_record, runtime_crash_reenable
 }
 use std.editor.extensions.context_keys.{context_when_eval}
+use std.editor.extensions.viewport_lease.{
+    ViewportLeases, ViewportLease, ViewportRevision, ViewportRefusal,
+    ViewportResourceKind, ViewportCloseOutcome, ViewportActivity
+}
+use std.common.types.{Count}
 use std.editor.extensions.builtin.caret_workbench_ext.{
     caret_quick_switch_handler,
     caret_a2ui_hotswap_handler,
@@ -101,6 +106,9 @@ class ExtensionHost:
     panel_registry: [ExtensionPanelEntry]
     status_item_registry: [ExtensionStatusItemEntry]
     a2ui_screen_registry: [ExtensionA2uiScreenEntry]
+    viewports: ViewportLeases
+    viewport_activations: i64
+    viewport_provider_lookups: i64
 
 struct ExtensionCommandEntry:
     extension_name: text
@@ -260,7 +268,10 @@ impl ExtensionHost:
             view_registry: [],
             panel_registry: [],
             status_item_registry: [],
-            a2ui_screen_registry: []
+            a2ui_screen_registry: [],
+            viewports: ViewportLeases.new(),
+            viewport_activations: 0,
+            viewport_provider_lookups: 0
         )
 
     me index_extension(path: text):
@@ -289,6 +300,7 @@ impl ExtensionHost:
             val previous = me.extensions[slot]
             if previous.active and not me._prepare_replacement_hook(manifest):
                 return
+            me.viewports.close_owner(name)
             if me.preparing_hooks.contains_key(name):
                 me.preparing_hooks[name] = false
             me._cancel_pending_invocations(name, "manifest replaced")
@@ -408,6 +420,8 @@ impl ExtensionHost:
         me.extensions[slot] = entry
         me._register_context(entry.manifest, entry.path)
         me._register_contributions(entry.manifest)
+        if entry.manifest.contributes_viewports.len() > 0:
+            me.viewport_activations = me.viewport_activations + 1
         true
 
     me activate_event(event: text) -> i64:
@@ -877,6 +891,7 @@ impl ExtensionHost:
                 var entry = me.extensions[i]
                 entry.active = false
                 me.extensions[i] = entry
+                me.viewports.close_owner(entry.manifest.name)
                 me._unregister_contributions(entry.manifest.name)
                 me._unregister_context(entry.manifest.name)
                 me._dispose_lifetime(entry.manifest.name)
@@ -919,7 +934,7 @@ impl ExtensionHost:
     # Number of registrations still owned by `name` across every registry
     # (commands, handlers, languages, debug adapters, keybindings, custom
     # editors, themes, view containers, views, panels, status items, context /
-    # event subscriptions, lifetime disposables, pending invocations).
+    # event subscriptions, lifetime disposables, pending invocations, viewports).
     # 0 after deactivate. Deactivation only ever drops registrations; it never
     # touches sessions, worktrees or user files (no such handle exists here).
     fn extension_leftover_count(name: text) -> i64:
@@ -969,7 +984,7 @@ impl ExtensionHost:
         for e in me.invocation_queue:
             if e.extension_name == name and e.status == "pending-runtime":
                 n = n + 1
-        n + me.lifetime_disposable_count(name)
+        n + me.lifetime_disposable_count(name) + me.viewports.surface_count(name).value
 
     # Dispose every registration the extension's lifetime owns.
     me _dispose_lifetime(name: text):
@@ -1101,6 +1116,93 @@ impl ExtensionHost:
     fn custom_editor_registered(document_kind: text) -> bool:
         me.resolve_custom_editor(document_kind).extension_name != ""
 
+    # The first indexed viewport declared for `kind`, available ones first.
+    # Reads manifests only, so an unavailable provider is never activated.
+    fn _declared_viewport(kind: text) -> ExtensionViewport?:
+        var disabled: ExtensionViewport? = None
+        for entry in me.extensions:
+            for viewport in entry.manifest.contributes_viewports:
+                if viewport.document_kinds.contains(kind):
+                    if extension_disabled_reason(viewport.availability) == "":
+                        return Some(viewport)
+                    if disabled.is_none():
+                        disabled = Some(viewport)
+        disabled
+
+    fn _viewport_of(owner: text, viewport_id: text) -> ExtensionViewport?:
+        for viewport in me.find_extension(owner).manifest.contributes_viewports:
+            if viewport.id == viewport_id:
+                return Some(viewport)
+        None
+
+    # Open a viewport for a document of `kind` on a surface. The provider is
+    # activated here, on first use. `kind` comes from viewport_document_kind.
+    me open_viewport(kind: text, surface_id: text, revision: ViewportRevision) -> Result<ViewportLease, ViewportRefusal>:
+        me.viewport_provider_lookups = me.viewport_provider_lookups + 1
+        match me._declared_viewport(kind):
+            case None: return Err(ViewportRefusal.NoProvider(kind: kind))
+            case Some(viewport):
+                val reason = extension_disabled_reason(viewport.availability)
+                if reason != "":
+                    return Err(ViewportRefusal.Unavailable(reason: reason))
+        me.activate_event("onDocumentKind:" + kind)
+        # Priority between editors of one kind stays with the existing resolver.
+        val bound = me.resolve_custom_editor(kind)
+        match me._viewport_of(bound.extension_name, bound.editor.id):
+            case None: Err(ViewportRefusal.Unavailable(reason: if bound.editor.id == "": "its extension did not activate" else: "document kind is bound to editor '" + bound.editor.id + "'"))
+            case Some(viewport): me.viewports.open(bound.extension_name, viewport.id, surface_id, revision)
+
+    fn admit_viewport_result(lease: ViewportLease) -> Result<ViewportLease, ViewportRefusal>:
+        me.viewports.admit(lease)
+
+    me resize_viewport(lease: ViewportLease) -> Result<ViewportLease, ViewportRefusal>:
+        me.viewports.resize(lease)
+
+    me advance_viewport_revision(lease: ViewportLease, revision: ViewportRevision) -> Result<ViewportLease, ViewportRefusal>:
+        me.viewports.advance_revision(lease, revision)
+
+    me own_viewport_resource(lease: ViewportLease, kind: ViewportResourceKind, id: text, release: fn(text)) -> Result<ViewportLease, ViewportRefusal>:
+        me.viewports.own_resource(lease, kind, id, release)
+
+    me close_viewport(lease: ViewportLease) -> Result<ViewportCloseOutcome, ViewportRefusal>:
+        me.viewports.close(lease)
+
+    # "" when the slot command can run now, otherwise the text to show next to
+    # the disabled command.
+    fn viewport_command_disabled_reason(lease: ViewportLease, command_id: text) -> text:
+        if val Some(viewport) = me._viewport_of(lease.owner, lease.viewport_id):
+            for candidate in [viewport.tool_palette, viewport.asset_palette, viewport.outliner, viewport.inspector]:
+                if val Some(slot) = candidate:
+                    if slot.command == command_id:
+                        val reason = extension_disabled_reason(slot.availability)
+                        if reason == "" and not me.commands.has(command_id):
+                            return "no handler registered for command '" + command_id + "'"
+                        return reason
+        "'" + command_id + "' is not a slot of viewport '" + lease.viewport_id + "'"
+
+    # Run a slot command under a lease. The output is dropped when the
+    # viewport was closed or resized, or the document edited, meanwhile.
+    me dispatch_viewport_command(lease: ViewportLease, command_id: text, payload: text) -> Result<text, ViewportRefusal>:
+        me.viewports.admit(lease)?
+        val reason = me.viewport_command_disabled_reason(lease, command_id)
+        if reason != "":
+            return Err(ViewportRefusal.Unavailable(reason: reason))
+        val dispatch = me.viewports.begin_dispatch(lease)?
+        val result = me.dispatch_command(command_id, payload)
+        val still_current = me.viewports.admit(lease)
+        me.viewports.finish_dispatch(dispatch)
+        still_current?
+        match result:
+            case Ok(output): Ok(output)
+            case Err(error): Err(ViewportRefusal.CommandFailed(reason: error))
+
+    fn viewport_activity() -> ViewportActivity:
+        ViewportActivity(
+            activations: Count(value: me.viewport_activations),
+            provider_lookups: Count(value: me.viewport_provider_lookups),
+            device_inits: Count(value: me.viewports.device_inits)
+        )
+
     me _register_contributions(manifest: ExtensionManifest):
         for cmd in manifest.contributes_commands:
             me.command_registry.push(ExtensionCommandEntry(
@@ -1127,6 +1229,13 @@ impl ExtensionHost:
                 extension_name: manifest.name,
                 editor: editor
             ))
+        for viewport in manifest.contributes_viewports:
+            if extension_disabled_reason(viewport.availability) == "":
+                for kind in viewport.document_kinds:
+                    me.custom_editor_registry.push(ExtensionCustomEditorEntry(
+                        extension_name: manifest.name,
+                        editor: ExtensionCustomEditor(id: viewport.id, document_kind: kind, priority: 0)
+                    ))
         for theme in manifest.contributes_themes:
             me.theme_registry.push(ExtensionThemeEntry(
                 extension_name: manifest.name,

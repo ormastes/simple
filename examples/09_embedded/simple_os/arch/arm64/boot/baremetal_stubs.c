@@ -230,7 +230,10 @@ void *calloc(size_t n, size_t sz);
  * R3 clang image needs another ~115 MiB on top. 160 MiB exhausted before
  * spl_start finished (run-20260925_130440: "[PANIC] heap exhausted
  * requested=131088 used=167709904 total=167772160"). */
-static char   _heap[768 * 1024 * 1024] __attribute__((aligned(16)));
+#ifndef SIMPLEOS_ARM64_HEAP_MIB
+#define SIMPLEOS_ARM64_HEAP_MIB 768UL
+#endif
+static char   _heap[SIMPLEOS_ARM64_HEAP_MIB * 1024UL * 1024UL] __attribute__((aligned(16)));
 static size_t _heap_off = 0;
 
 /* Boot-time heap allocation profile (bring-up instrumentation): one line per
@@ -4265,7 +4268,7 @@ RuntimeValue rt_gui_render_desktop(RuntimeValue u1, RuntimeValue u2) { (void)u1;
 #define ARM64_VIRTIO_INPUT_DEVICE_ID  18U
 #define ARM64_VIRTIO_QUEUE_SIZE       32U
 #define ARM64_VIRTIO_DMA_WINDOW_BEGIN 0x40000000ULL
-#define ARM64_VIRTIO_DMA_WINDOW_END   0x80000000ULL
+#define ARM64_VIRTIO_DMA_WINDOW_END   0xC0000000ULL
 
 #define VINPUT_MMIO_MAGIC             0x000U
 #define VINPUT_MMIO_VERSION           0x004U
@@ -4812,6 +4815,8 @@ RuntimeValue rt_arm64_virtio_net_init(void)
     arm64_net_zero(g_arm64_net_tx_posted, sizeof(g_arm64_net_tx_posted));
     arm64_net_zero(&g_arm64_net_tx_avail, sizeof(g_arm64_net_tx_avail));
     arm64_net_zero(&g_arm64_net_tx_used, sizeof(g_arm64_net_tx_used));
+    arm64_clean_invalidate_dcache_range((uint64_t)(uintptr_t)&g_arm64_net_tx_used,
+                                        sizeof(g_arm64_net_tx_used));
     if (!arm64_net_setup_queue(mmio, 0U, g_arm64_net_rx_desc,
                                &g_arm64_net_rx_avail, &g_arm64_net_rx_used) ||
         !arm64_net_setup_queue(mmio, 1U, g_arm64_net_tx_desc,
@@ -4892,12 +4897,28 @@ static RuntimeValue arm64_net_send(RuntimeValue data_addr, RuntimeValue len_valu
                              sizeof(g_arm64_net_tx_desc[slot]));
     arm64_clean_dcache_range((uint64_t)(uintptr_t)&g_arm64_net_tx_avail,
                              sizeof(g_arm64_net_tx_avail));
+    __asm__ volatile("dmb sy" ::: "memory");
     mmio[VMMIO_QUEUE_NOTIFY / 4U] = 1U;
+    int64_t tx_t0_ms = (int64_t)rt_time_now_monotonic_ms();
+    int64_t tx_deadline_ms = (tx_t0_ms > 0) ? (tx_t0_ms + 500) : 0;
     uint32_t polls = 0U;
-    while (polls++ < ARM64_NET_POLL_LIMIT) {
+    while (1) {
+        if (tx_deadline_ms > 0) {
+            if ((int64_t)rt_time_now_monotonic_ms() >= tx_deadline_ms) break;
+        } else if (polls >= ARM64_NET_POLL_LIMIT) {
+            break;
+        }
+        polls++;
+        __asm__ volatile("dmb sy" ::: "memory");
+        volatile uint16_t *tx_used_idx_p =
+            (volatile uint16_t *)&g_arm64_net_tx_used.idx;
+        if (*tx_used_idx_p == g_arm64_net_tx_last_used) {
+            __asm__ volatile("yield" ::: "memory");
+            continue;
+        }
         arm64_invalidate_dcache_range((uint64_t)(uintptr_t)&g_arm64_net_tx_used,
                                       sizeof(g_arm64_net_tx_used));
-        while (g_arm64_net_tx_used.idx != g_arm64_net_tx_last_used) {
+        while (*tx_used_idx_p != g_arm64_net_tx_last_used) {
             uint16_t used_slot =
                 (uint16_t)(g_arm64_net_tx_last_used % ARM64_NET_QUEUE_SIZE);
             struct arm64_virtq_used_elem elem =
@@ -4949,7 +4970,8 @@ static RuntimeValue arm64_net_recv(RuntimeValue out_addr, RuntimeValue max_value
     if (!out_addr || max == 0ULL) return -22;
     arm64_invalidate_dcache_range((uint64_t)(uintptr_t)&g_arm64_net_rx_used,
                                   sizeof(g_arm64_net_rx_used));
-    if (g_arm64_net_rx_used.idx == g_arm64_net_rx_last_used) return 0;
+    __asm__ volatile("dmb sy" ::: "memory");
+    if (*(const volatile uint16_t *)&g_arm64_net_rx_used.idx == g_arm64_net_rx_last_used) return 0;
     uint16_t used_slot = (uint16_t)(g_arm64_net_rx_last_used % ARM64_NET_QUEUE_SIZE);
     struct arm64_virtq_used_elem elem = g_arm64_net_rx_used.ring[used_slot];
     g_arm64_net_rx_last_used++;
@@ -10134,6 +10156,163 @@ int64_t rt_engine2d_simd_blend_const_span_u32(int64_t dst, int64_t offset, int64
     }
     g_arm64_neon_simd_hits++;
     return dst;
+}
+
+/* Real modern VirtIO-MMIO v2 RNG provider for rt_entropy_fill().
+ * Reads OS CSPRNG bytes from host /dev/urandom via QEMU virtio-rng-device
+ * (device_id == 4, VIRTIO_F_VERSION_1). Fails closed (returns NIL_VALUE)
+ * when the device is absent, rejects modern mode, or times out. */
+#define ARM64_VIRTIO_RNG_DEVICE_ID 4U
+#define ARM64_VRNG_QUEUE_SIZE      4U
+#define ARM64_VRNG_POLL_LIMIT      1000000U
+
+struct arm64_vrng_avail {
+    uint16_t flags;
+    uint16_t idx;
+    uint16_t ring[ARM64_VRNG_QUEUE_SIZE];
+    uint16_t used_event;
+};
+
+struct arm64_vrng_used {
+    uint16_t flags;
+    uint16_t idx;
+    struct arm64_virtq_used_elem ring[ARM64_VRNG_QUEUE_SIZE];
+    uint16_t avail_event;
+};
+
+struct arm64_vrng_dma {
+    struct arm64_virtq_desc desc[ARM64_VRNG_QUEUE_SIZE] __attribute__((aligned(16)));
+    struct arm64_vrng_avail avail __attribute__((aligned(4)));
+    struct arm64_vrng_used used __attribute__((aligned(4)));
+    uint8_t buf[256] __attribute__((aligned(16)));
+};
+
+static struct arm64_vrng_dma g_arm64_vrng_dma __attribute__((aligned(4096)));
+static volatile uint32_t *g_arm64_vrng_mmio = 0;
+static int g_arm64_vrng_state = 0; /* 0=uninit, 1=ready, -1=absent/failed */
+static uint16_t g_arm64_vrng_last_used = 0;
+
+static int arm64_vrng_init_once(void)
+{
+    if (g_arm64_vrng_state != 0) return g_arm64_vrng_state == 1;
+    g_arm64_vrng_state = -1;
+    for (uint32_t slot = 0; slot < ARM64_VIRTIO_MMIO_SLOTS; ++slot) {
+        volatile uint32_t *mmio = (volatile uint32_t *)(uintptr_t)
+            (ARM64_VIRTIO_MMIO_BASE + (uint64_t)slot * ARM64_VIRTIO_MMIO_STRIDE);
+        if (mmio[VMMIO_MAGIC / 4U] != ARM64_VIRTIO_MAGIC ||
+            mmio[VMMIO_VERSION / 4U] != 2U ||
+            mmio[VMMIO_DEVICE_ID / 4U] != ARM64_VIRTIO_RNG_DEVICE_ID) {
+            continue;
+        }
+        mmio[VMMIO_STATUS / 4U] = 0U;
+        __asm__ volatile("dmb sy" ::: "memory");
+        mmio[VMMIO_STATUS / 4U] = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER;
+        __asm__ volatile("dmb sy" ::: "memory");
+        mmio[VMMIO_DEVICE_FEATURES_SEL / 4U] = 0U;
+        __asm__ volatile("dmb sy" ::: "memory");
+        mmio[VMMIO_DRIVER_FEATURES_SEL / 4U] = 0U;
+        mmio[VMMIO_DRIVER_FEATURES / 4U] = 0U;
+        mmio[VMMIO_DEVICE_FEATURES_SEL / 4U] = 1U;
+        __asm__ volatile("dmb sy" ::: "memory");
+        if ((mmio[VMMIO_DEVICE_FEATURES / 4U] & 1U) == 0U) {
+            mmio[VMMIO_STATUS / 4U] = VIRTIO_STATUS_FAILED;
+            return 0;
+        }
+        mmio[VMMIO_DRIVER_FEATURES_SEL / 4U] = 1U;
+        mmio[VMMIO_DRIVER_FEATURES / 4U] = 1U;
+        __asm__ volatile("dmb sy" ::: "memory");
+        uint32_t st = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER |
+                      VIRTIO_STATUS_FEATURES_OK;
+        mmio[VMMIO_STATUS / 4U] = st;
+        __asm__ volatile("dmb sy" ::: "memory");
+        if ((mmio[VMMIO_STATUS / 4U] & VIRTIO_STATUS_FEATURES_OK) == 0U) {
+            mmio[VMMIO_STATUS / 4U] = st | VIRTIO_STATUS_FAILED;
+            return 0;
+        }
+        mmio[VMMIO_QUEUE_SEL / 4U] = 0U;
+        __asm__ volatile("dmb sy" ::: "memory");
+        if (mmio[VMMIO_QUEUE_READY / 4U] != 0U ||
+            mmio[VMMIO_QUEUE_NUM_MAX / 4U] < ARM64_VRNG_QUEUE_SIZE) {
+            mmio[VMMIO_STATUS / 4U] = st | VIRTIO_STATUS_FAILED;
+            return 0;
+        }
+        arm64_net_zero(&g_arm64_vrng_dma, sizeof(g_arm64_vrng_dma));
+        arm64_clean_invalidate_dcache_range((uint64_t)(uintptr_t)&g_arm64_vrng_dma,
+                                            sizeof(g_arm64_vrng_dma));
+        mmio[VMMIO_QUEUE_NUM / 4U] = ARM64_VRNG_QUEUE_SIZE;
+        arm64_net_write_addr(mmio, VMMIO_QUEUE_DESC_LOW,
+                             (uint64_t)(uintptr_t)&g_arm64_vrng_dma.desc[0]);
+        arm64_net_write_addr(mmio, VMMIO_QUEUE_AVAIL_LOW,
+                             (uint64_t)(uintptr_t)&g_arm64_vrng_dma.avail);
+        arm64_net_write_addr(mmio, VMMIO_QUEUE_USED_LOW,
+                             (uint64_t)(uintptr_t)&g_arm64_vrng_dma.used);
+        __asm__ volatile("dmb sy" ::: "memory");
+        mmio[VMMIO_QUEUE_READY / 4U] = 1U;
+        __asm__ volatile("dmb sy" ::: "memory");
+        if (mmio[VMMIO_QUEUE_READY / 4U] != 1U) {
+            mmio[VMMIO_STATUS / 4U] = st | VIRTIO_STATUS_FAILED;
+            return 0;
+        }
+        mmio[VMMIO_STATUS / 4U] = st | VIRTIO_STATUS_DRIVER_OK;
+        __asm__ volatile("dmb sy" ::: "memory");
+        g_arm64_vrng_mmio = mmio;
+        g_arm64_vrng_last_used = 0U;
+        g_arm64_vrng_state = 1;
+        serial_puts("[virtio-rng] ready (modern v2)\r\n");
+        return 1;
+    }
+    serial_puts("[virtio-rng] absent (fail-closed)\r\n");
+    return 0;
+}
+
+RuntimeValue rt_entropy_fill(uint64_t count)
+{
+    if (count == 0ULL || count > (1ULL << 20)) return NIL_VALUE;
+    if (!arm64_vrng_init_once()) return NIL_VALUE;
+    RuntimeValue arr = rt_array_new((RuntimeValue)count);
+    if (IS_NIL(arr)) return NIL_VALUE;
+    uint64_t remaining = count;
+    while (remaining > 0ULL) {
+        uint32_t chunk = remaining > 256ULL ? 256U : (uint32_t)remaining;
+        g_arm64_vrng_dma.desc[0].addr = (uint64_t)(uintptr_t)&g_arm64_vrng_dma.buf[0];
+        g_arm64_vrng_dma.desc[0].len = chunk;
+        g_arm64_vrng_dma.desc[0].flags = VIRTQ_DESC_F_WRITE;
+        g_arm64_vrng_dma.desc[0].next = 0U;
+        uint16_t aidx = g_arm64_vrng_dma.avail.idx;
+        g_arm64_vrng_dma.avail.ring[aidx % ARM64_VRNG_QUEUE_SIZE] = 0U;
+        arm64_clean_dcache_range((uint64_t)(uintptr_t)&g_arm64_vrng_dma.desc[0],
+                                 sizeof(g_arm64_vrng_dma.desc[0]));
+        arm64_clean_dcache_range((uint64_t)(uintptr_t)&g_arm64_vrng_dma.avail,
+                                 sizeof(g_arm64_vrng_dma.avail));
+        __asm__ volatile("dmb sy" ::: "memory");
+        g_arm64_vrng_dma.avail.idx = (uint16_t)(aidx + 1U);
+        arm64_clean_dcache_range((uint64_t)(uintptr_t)&g_arm64_vrng_dma.avail,
+                                 sizeof(g_arm64_vrng_dma.avail));
+        __asm__ volatile("dmb sy" ::: "memory");
+        g_arm64_vrng_mmio[VMMIO_QUEUE_NOTIFY / 4U] = 0U;
+
+        uint32_t spins = 0U;
+        volatile uint16_t *used_idx_p = (volatile uint16_t *)&g_arm64_vrng_dma.used.idx;
+        while (*used_idx_p == g_arm64_vrng_last_used) {
+            __asm__ volatile("dmb sy" ::: "memory");
+            __asm__ volatile("yield" ::: "memory");
+            if (++spins > ARM64_VRNG_POLL_LIMIT) return NIL_VALUE;
+        }
+        arm64_invalidate_dcache_range((uint64_t)(uintptr_t)&g_arm64_vrng_dma.used,
+                                      sizeof(g_arm64_vrng_dma.used));
+        uint16_t used_slot = (uint16_t)(g_arm64_vrng_last_used % ARM64_VRNG_QUEUE_SIZE);
+        uint32_t used_len = g_arm64_vrng_dma.used.ring[used_slot].len;
+        g_arm64_vrng_last_used = (uint16_t)(g_arm64_vrng_last_used + 1U);
+        if (used_len == 0U) return NIL_VALUE;
+        uint32_t got = used_len > chunk ? chunk : used_len;
+        arm64_invalidate_dcache_range((uint64_t)(uintptr_t)&g_arm64_vrng_dma.buf[0], got);
+        for (uint32_t i = 0U; i < got; ++i) {
+            arr = rt_array_push(arr, ENCODE_INT((int64_t)g_arm64_vrng_dma.buf[i]));
+            g_arm64_vrng_dma.buf[i] = 0U;
+        }
+        remaining -= (uint64_t)got;
+    }
+    return arr;
 }
 
 #pragma clang attribute pop
