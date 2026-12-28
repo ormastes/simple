@@ -1830,3 +1830,30 @@ pub fn shard_parse_worker_budget_kb_for_v1(parse_raw: text, hir_raw: text, host_
     val sampled_files = if closure_files < 1652: closure_files else: 1652
     val closure_floor = (sampled_files * 6291456 + 1651) / 1652
     if configured < closure_floor: closure_floor else: configured
+
+# Coordinator-inflicted RSS-CAP kills seal the victim's in-flight rows and
+# guarantee an aggregate failure; aborting remaining siblings immediately avoids
+# a multi-hour single-worker crawl toward a guaranteed exit 1 while preserving
+# go-to-end diagnostics for ordinary source compile failures.
+@allow(primitive_api)  # pure boolean/count pool-abort predicate
+pub fn shard_pool_should_abort_on_failure_v1(fail_fast: bool, rss_breach_hit: bool, failed_workers: i64) -> bool:
+    (fail_fast or rss_breach_hit) and failed_workers > 0
+
+# Fold an RSS-CAP victim's measured subtree peak into pid_peak_kib so the next
+# run's worker pricing reflects the breach even when zero workers completed.
+@allow(primitive_api)  # pure KiB max for worker peak persistence
+pub fn shard_pool_rss_breach_peak_kib_v1(pid_peak_kib: i64, breach_slot_kib: i64) -> i64:
+    if breach_slot_kib > pid_peak_kib: breach_slot_kib else: pid_peak_kib
+
+# Bounded 1-retry concurrency backoff for the per-file worker pool after an
+# RSS-CAP abort: returns the reduced worker count (> 0) on the first stopped
+# multi-worker RSS-CAP abort, or 0 when no retry is allowed.
+@allow(primitive_api)  # pure worker-count/status retry decision
+pub fn shard_pool_rss_cap_retry_parallel_v1(parallel: i64, all_stopped: bool,
+        worker_termination: text, retries_done: i64) -> i64:
+    if retries_done != 0 or not all_stopped or parallel <= 1:
+        return 0
+    if not worker_termination.contains("status=RSS-CAP"):
+        return 0
+    val reduced = parallel / 2
+    if reduced < 1: 1 else: reduced

@@ -146,6 +146,8 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_worker_peak_source_v1, shard_worker_live_peak_source_v1, shard_worker_override_warning_v1,
     shard_worker_record_peak_kib_v1, shard_worker_inrun_record_kib_v1,
     shard_worker_final_persist_kib_v1,
+    shard_pool_should_abort_on_failure_v1, shard_pool_rss_breach_peak_kib_v1,
+    shard_pool_rss_cap_retry_parallel_v1,
     shard_worker_record_source_v1, SHARD_TREE_GRANT_ENV_V1, shard_child_tree_grant_kib_v1,
     shard_parse_fanout_grant_kib_v1,
     shard_pool_unmeasured_window_v1, shard_pool_round_measured_peak_kib_v1,
@@ -1876,6 +1878,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     var slice_released_rows: [text] = []
     var generation: i64 = 0
     var failed_workers: i64 = 0
+    var pool_rss_breach_hit = false
     var worker_termination = ""
     var first_error_line = ""
     var done: i64 = 0
@@ -2425,6 +2428,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                         case None:
                             eprint "[{label}] owner={owner} budget-slice row release failed; sealing as CRASH"
                 val rss_breach_hit = batch_rss_breaches[b]
+                if rss_breach_hit:
+                    pool_rss_breach_hit = true
+                    pid_peak_kib = shard_pool_rss_breach_peak_kib_v1(pid_peak_kib, rss_breach_slot_kib)
+                    observed_peak_kib = shard_worker_peak_select_kib_v1(pid_peak_kib, delta_peak_kib)
                 val blocked_now = hir_shard_recovery_blocked(queue_dir)
                 val block_reason = if blocked_now: hir_shard_recovery_blocked_reason_v1(queue_dir) else: ""
                 val state = hir_shard_reap_state_with_block_reason_v1(blocked_now, block_reason, code, finished, deadline_hit)
@@ -2477,7 +2484,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                             hir_shard_recovery_worker_tail_drained_v1(queue_dir, pids.len(),
                                 pending.len() - next_pending, progress):
                         next_pending = pending.len()
-                if fail_fast and failed_workers > 0:
+                if shard_pool_should_abort_on_failure_v1(fail_fast, pool_rss_breach_hit, failed_workers):
                     # Start cancellation for every retained owner before waiting;
                     # no per-owner restart of the overall retirement budget.
                     if label == "hir-shard":
@@ -2500,7 +2507,13 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     if label != "hir-shard":
                         var sig_i = 0
                         while sig_i < pids.len():
-                            remaining_kills = remaining_kills.push(if pids[sig_i] > 0: process_kill(pids[sig_i]) else: false)
+                            val killed_rem = if pids[sig_i] <= 0:
+                                false
+                            elif pool_rss_breach_hit:
+                                shard_worker_kill_tree_v1(pids[sig_i])
+                            else:
+                                process_kill(pids[sig_i])
+                            remaining_kills = remaining_kills.push(killed_rem)
                             sig_i = sig_i + 1
                     var remaining = 0
                     while remaining < pids.len():
@@ -2523,7 +2536,9 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 b = b + 1
             if trace_file_pool:
                 file_pool_trace_v1("reap.end")
-        if fail_fast and failed_workers > 0:
+            if shard_pool_should_abort_on_failure_v1(fail_fast, pool_rss_breach_hit, failed_workers):
+                break
+        if shard_pool_should_abort_on_failure_v1(fail_fast, pool_rss_breach_hit, failed_workers):
             break
         if hir_shard_recovery_replacements_dispatchable(queue_dir, replacements.len()):
             pending = replacements
@@ -2558,7 +2573,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         print "[{label}] measured worker peak commit={record_peak_kib} kB (static estimate {static_kib} kB, previous run {recorded_peak} kB) source={shard_worker_record_source_v1(pid_peak_kib, delta_peak_kib, commit_peak_kib)}"
     if trace_file_pool:
         file_pool_trace_v1("inventory.begin")
-    val unfinished = if all_stopped: hir_shard_recovery_close_inventory(queue_dir, fail_fast) else: -1
+    val unfinished = if all_stopped: hir_shard_recovery_close_inventory(queue_dir, fail_fast or pool_rss_breach_hit) else: -1
     if trace_file_pool:
         file_pool_trace_v1("inventory.end")
     if unfinished != 0:
@@ -3980,6 +3995,10 @@ fn run_one_worker_inline_pool_v1(base: [text], mir_queue: text, hir_queue: text,
         first_error: synth.first_error)
 
 fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout_ms: i64) -> text:
+    _run_file_worker_pool_attempt_v1(base, args, simple_bin, timeout_ms, 0, 0)
+
+fn _run_file_worker_pool_attempt_v1(base: [text], args: [text], simple_bin: text, timeout_ms: i64,
+        max_parallel_override: i64, retries_done: i64) -> text:
     _shard_aggregate_fail_reason_v1 = ""
     # Admission-only argv: an unrequested thread count defaults to live host
     # effective CPUs (bounded by cgroup quota and host config). Children keep
@@ -4031,9 +4050,14 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         admit_avail_kb, pool_budget_kb, measured_parent_peak)
     if serial_memory:
         print "[file-worker] WARNING: pool admits {parallel} worker(s) under the tree headroom (hir_workers={hir_count} mir_workers={mir_parallel}); raw free memory covers one worker + coordinator, degrading to 1 serial worker (RSS guard authoritative)"
+    val rss_cap_retry_admitted = retries_done > 0 and max_parallel_override >= 1 and hir_disabled_by == ""
     if serial_low_memory or explicit_single or serial_memory:
         parallel = 1
-    if refusal != "" and not serial_low_memory and not explicit_single and not serial_memory:
+    if rss_cap_retry_admitted and parallel < 1:
+        parallel = 1
+    if max_parallel_override > 0 and parallel > max_parallel_override:
+        parallel = max_parallel_override
+    if refusal != "" and not serial_low_memory and not explicit_single and not serial_memory and not rss_cap_retry_admitted:
         val full_refusal = native_build_pool_refusal_message_v1(refusal, hir_disabled_by, args)
         eprint full_refusal
         _shard_aggregate_fail_reason_v1 = full_refusal
@@ -4190,6 +4214,8 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         -1, dominant_class, dispatch_plan.total_dirty_units)
     if class_parallel > parallel and dominant_class == "PURE_ORDINARY_OFFLOAD" and requested <= 0:
         parallel = native_file_worker_clamp_parallel_v1(class_parallel, selected_scope_paths.len())
+        if max_parallel_override > 0 and parallel > max_parallel_override:
+            parallel = max_parallel_override
     var offload_receipt = unit_offload_receipt_empty_v1(dispatch_plan.request_digest)
     offload_receipt.total_units = _unit_manifest.units.len()
     offload_receipt.prebuilt_packs_admitted = _unit_manifest.prebuilt_packs.len()
@@ -4242,7 +4268,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         print "[file-worker] all {reused} modules reused; no worker started, link only"
         LedgerShardRunV1(code: 0, failed_modules: 0, total_claims: reused, blocked_reason: "",
             all_stopped: true, refused_before_spawn: false)
-    elif one_worker_inline_pool_selected(parallel, inline_pool_env):
+    elif retries_done == 0 and one_worker_inline_pool_selected(parallel, inline_pool_env):
         run_one_worker_inline_pool_v1(base, mir_queue, hir_queue, args)
     else:
         run_ledger_shards("file-worker", "--file-worker", NATIVE_FILE_WORKER_QUEUE_ENV_V1,
@@ -4305,6 +4331,13 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
             hir_queue, mir_queue, receipts, overlap_proven)
         if run.all_stopped:
             native_file_worker_cleanup_queues_v1(hir_queue, mir_queue, true, true)
+    val retry_parallel = shard_pool_rss_cap_retry_parallel_v1(
+        parallel, run.all_stopped, run.worker_termination, retries_done)
+    if retry_parallel > 0:
+        eprint "[file-worker] RSS-CAP hit at parallel={parallel}; retrying once with parallel={retry_parallel} on fresh ledgers (completed units preserved in unit_resume_dir)"
+        stderr_flush()
+        return _run_file_worker_pool_attempt_v1(
+            base, args, simple_bin, timeout_ms, retry_parallel, retries_done + 1)
     _shard_aggregate_fail_reason_v1 = native_build_file_worker_pool_fail_reason_v1(
         outcome, run.code, run.failed_modules, run.total_claims,
         run.blocked_reason, run.worker_termination, run.first_error)
