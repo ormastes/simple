@@ -2225,12 +2225,24 @@ static bool proc_pipe_cloexec(int fds[2]) {
     return true;
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static bool proc_renderer_socketpair(int stdin_pipe[2], int stdout_pipe[2]) {
     int sockets[2];
+#ifdef SOCK_CLOEXEC
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) {
         return false;
     }
+#else
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
+        return false;
+    }
+    if (fcntl(sockets[0], F_SETFD, FD_CLOEXEC) != 0 ||
+        fcntl(sockets[1], F_SETFD, FD_CLOEXEC) != 0) {
+        close(sockets[0]);
+        close(sockets[1]);
+        return false;
+    }
+#endif
     int parent_read = fcntl(
         sockets[0], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
     int child_write = fcntl(
@@ -2265,13 +2277,15 @@ static bool proc_move_pipe_fds_above_stdio(int fds[2]) {
 static pid_t proc_spawn_piped_apple(
         const char* cmd, char** argv, char* const* envp,
         const int stdin_pipe[2], const int stdout_pipe[2],
-        const int* stderr_pipe /* NULL = inherit the parent's stderr */) {
+        const int* stderr_pipe /* NULL = inherit the parent's stderr */,
+        bool sandboxed_renderer) {
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attributes;
     bool actions_initialized = false;
     bool attributes_initialized = false;
     pid_t pid = -1;
     sigset_t defaults;
+    char* empty_environment[] = {NULL};
 
     if (posix_spawn_file_actions_init(&actions) != 0) goto done;
     actions_initialized = true;
@@ -2279,12 +2293,28 @@ static pid_t proc_spawn_piped_apple(
     attributes_initialized = true;
 
     if (posix_spawn_file_actions_adddup2(
-            &actions, stdin_pipe[0], STDIN_FILENO) != 0 ||
-        posix_spawn_file_actions_adddup2(
+            &actions, stdin_pipe[0], STDIN_FILENO) != 0) {
+        goto done;
+    }
+    if (sandboxed_renderer) {
+        if (posix_spawn_file_actions_addopen(
+                &actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
+            posix_spawn_file_actions_addopen(
+                &actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
+#if defined(__APPLE__) && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
+            posix_spawn_file_actions_addchdir(&actions, "/") != 0) {
+#else
+            posix_spawn_file_actions_addchdir_np(&actions, "/") != 0) {
+#endif
+            goto done;
+        }
+    } else if (posix_spawn_file_actions_adddup2(
             &actions, stdout_pipe[1], STDOUT_FILENO) != 0) {
         goto done;
     }
-    if (stderr_pipe) {
+    if (sandboxed_renderer) {
+        /* STDOUT/STDERR already bound to /dev/null above. */
+    } else if (stderr_pipe) {
         if (posix_spawn_file_actions_adddup2(
                 &actions, stderr_pipe[1], STDERR_FILENO) != 0 ||
             posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]) != 0 ||
@@ -2320,7 +2350,14 @@ static pid_t proc_spawn_piped_apple(
         goto done;
     }
 
-    if (posix_spawnp(
+    if (sandboxed_renderer) {
+        argv[0] = (char*)"simple-browser-renderer";
+        if (posix_spawn(
+                &pid, cmd, &actions, &attributes, argv,
+                empty_environment) != 0) {
+            pid = -1;
+        }
+    } else if (posix_spawnp(
             &pid, cmd, &actions, &attributes, argv,
             envp ? (char**)envp : *_NSGetEnviron()) != 0) {
         pid = -1;
@@ -2506,7 +2543,7 @@ static int64_t proc_spawn_piped_argv_owned_v1(
     if (!cmd || !*cmd) return -1;
     /* Split stderr is only offered on the ordinary execvp lane. */
     if (split_stderr && (sandboxed_renderer || pinned_executable_fd >= 0)) return -1;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
     if (sandboxed_renderer) return -1;
 #else
     if (sandboxed_renderer && cmd[0] != '/') return -1;
@@ -2521,7 +2558,7 @@ static int64_t proc_spawn_piped_argv_owned_v1(
     /* stdout_pipe[0] = parent reads, stdout_pipe[1] = child writes */
     int stdout_pipe[2];
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     if (sandboxed_renderer) {
         if (!proc_renderer_socketpair(stdin_pipe, stdout_pipe)) {
             proc_free(slot);
@@ -2593,7 +2630,8 @@ static int64_t proc_spawn_piped_argv_owned_v1(
 
 #ifdef __APPLE__
     pid_t pid = proc_spawn_piped_apple(
-        cmd, argv, envp, stdin_pipe, stdout_pipe, split_stderr ? stderr_pipe : NULL);
+        cmd, argv, envp, stdin_pipe, stdout_pipe,
+        split_stderr ? stderr_pipe : NULL, sandboxed_renderer);
 #else
     pid_t expected_parent = getpid();
     pid_t pid = fork();
@@ -2646,7 +2684,7 @@ static int64_t proc_spawn_piped_argv_owned_v1(
         signal(SIGPIPE, SIG_DFL);
 
         if (sandboxed_renderer) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
             char* empty_environment[] = {NULL};
             argv[0] = (char*)"simple-browser-renderer";
             if (chdir("/") != 0) _exit(127);
@@ -2958,7 +2996,7 @@ static struct RtProcSlot* proc_ref_v1(int64_t pid, int64_t generation) {
 
 int64_t rt_browser_renderer_spawn_sandboxed(
         const char* cmd, SplArray* args) {
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
     (void)cmd;
     (void)args;
     return -1;
@@ -4022,7 +4060,7 @@ int64_t rt_browser_renderer_write_stdout_some(
 int64_t rt_browser_renderer_write_protocol_some(
         const char* data, int64_t data_len, int64_t offset,
         int64_t max_bytes) {
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
     (void)data;
     (void)data_len;
     (void)offset;
@@ -4580,6 +4618,38 @@ bool rt_browser_renderer_sandbox_enter(void) {
         return false;
     }
     return true;
+}
+
+#elif defined(__APPLE__)
+
+extern int sandbox_init(const char* profile, uint64_t flags, char** errorbuf);
+extern void sandbox_free_error(char* errorbuf);
+
+bool rt_browser_renderer_sandbox_enter(void) {
+    static const char k_macos_renderer_profile[] =
+        "(version 1)"
+        "(deny default)"
+        "(allow process-info* (target self))"
+        "(allow sysctl-read)"
+        "(allow file-read-metadata)"
+        "(deny network*)"
+        "(deny file-write*)"
+        "(deny process-fork)"
+        "(deny process-exec*)";
+    char* errbuf = NULL;
+    if (sandbox_init(k_macos_renderer_profile, 0, &errbuf) != 0) {
+        if (errbuf) sandbox_free_error(errbuf);
+        return false;
+    }
+    return true;
+}
+
+bool rt_browser_renderer_sandbox_netns_active(void) {
+    return false;
+}
+
+void rt_browser_renderer_preinit_enter(int argc, char** argv, char** envp) {
+    (void)argc; (void)argv; (void)envp;
 }
 
 #else
