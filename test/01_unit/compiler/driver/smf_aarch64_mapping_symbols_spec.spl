@@ -9,8 +9,8 @@ use std.io_runtime.{file_read_bytes}
 use compiler.driver.smf_group_object_adapter.{
     smf_group_object_from_bytes_v1, smf_object_image_from_bytes_v1, SmfObjectImageNotesV1
 }
-use compiler.loader.smf_image_exec.{smf_image_plan_v1, smf_image_link_v1}
-use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.loader.smf_image_exec.{smf_image_plan_v1, smf_image_link_v1, SmfImagePlanV1}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory, SmfRelocEntry}
 use compiler.backend.linker.elf_writer.{
     ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
     elf_write_object, elf_writer_config_aarch64, elf_writer_config_x86_64
@@ -89,17 +89,37 @@ describe "AArch64 mapping symbols in SMF packaging":
         expect(names.contains("pick")).to_equal(true)
         expect(names.contains("counter")).to_equal(true)
 
-    it "lays the image out and still refuses to link AArch64 code":
+    it "lays out and links an AArch64 image with explicit instruction-form relocations":
         val wire = _image(file_read_bytes(REAL_OBJECT), "aarch64").unwrap()
         val plan = smf_image_plan_v1(wire).unwrap()
         expect(plan.entry_offset >= 0).to_equal(true)
         expect(plan.x86_64).to_equal(false)
+        expect(plan.aarch64).to_equal(true)
         var addresses: [i64] = []
         for _name in plan.host_names:
             addresses.push(4096)
         val linked = smf_image_link_v1(plan, 65536, addresses, 4096)
-        expect(linked.is_err()).to_equal(true)
-        expect(linked.unwrap_err()).to_contain("x86_64 code only")
+        expect(linked.is_ok()).to_equal(true)
+        # Ensure legacy ambiguous wire types 3/4/5 stay refused for AArch64 images.
+        var bad_relocs = plan.relocs
+        if bad_relocs.len() > 0:
+            val first = bad_relocs[0]
+            bad_relocs[0] = SmfRelocEntry(
+                offset: first.offset, symbol_index: first.symbol_index,
+                reloc_type: 5, addend: first.addend,
+                source_section_index: first.source_section_index)
+            val legacy_plan = SmfImagePlanV1(
+                data: plan.data, symbols: plan.symbols, relocs: bad_relocs,
+                section_base: plan.section_base, section_file_offset: plan.section_file_offset,
+                section_size: plan.section_size, host_names: plan.host_names,
+                host_symbols: plan.host_symbols, got_symbols: plan.got_symbols,
+                host_of_symbol: plan.host_of_symbol, got_of_symbol: plan.got_of_symbol,
+                veneer_base: plan.veneer_base, got_base: plan.got_base,
+                names_base: plan.names_base, code_end: plan.code_end,
+                rodata_end: plan.rodata_end, total: plan.total,
+                entry_offset: plan.entry_offset, init_offsets: plan.init_offsets,
+                x86_64: false, platform_code: plan.platform_code, aarch64: true)
+            expect(smf_image_link_v1(legacy_plan, 65536, addresses, 4096).unwrap_err()).to_contain("legacy ambiguous")
 
     it "accepts the plain and the suffixed forms":
         _expect_accepted(_one("$x", 0, 0))

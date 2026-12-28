@@ -2,22 +2,24 @@
 # file in ONE contiguous mapping, relocated in memory before it is written.
 #
 #   [ code sections | call veneers ]   read + execute
-#   [ GOT | read-only data         ]   read
+#   [ GOT | read-only data | RELRO ]   read (after relocation)
 #   [ writable data                ]   read + write
 #
 # Why one mapping: compiled code reaches its strings and globals with 32-bit
-# PC-relative relocations, so they must sit within 2 GiB of the code. Separate
-# mappings give no such guarantee. Runtime functions (rt_*) live in the host
-# binary, usually more than 2 GiB away from mmap memory, so a call to one goes
-# through a veneer in the image: `jmp [rip + slot]`, the slot holding the
-# 64-bit address.
+# PC-relative relocations (x86_64) or +-4 GiB page-relative pairs (aarch64),
+# so they must sit close to the code. Separate mappings give no such guarantee.
+# Runtime functions (rt_*) live in the host binary, usually further away than
+# a direct branch can reach, so a call to one goes through a veneer in the
+# image: `jmp [rip + slot]` on x86_64, `adrp x16; ldr x16, [x16]; br x16` on
+# aarch64, with the slot holding the 64-bit address.
 #
 # Planning and linking are pure: smf_image_plan_v1 lays the image out and
 # smf_image_link_v1 returns its relocated bytes for a given base address. Every
 # patch lands in that byte array, bounds checked, so a damaged file is an
 # error and never a write outside the mapping. Only smf_image_execute_main_v1
-# touches memory: one RW mapping, one copy, then code -> RX and the GOT and
-# read-only data -> R. Nothing is ever writable and executable.
+# touches memory: one RW mapping, one copy, then code -> RX (which flushes the
+# instruction cache via rt_mprotect) and the GOT, read-only data and
+# .data.rel.ro* -> R. Nothing is ever writable and executable.
 #
 # Host symbols resolve only through native_host_symbol_address, a fixed name
 # table compiled into the runtime (src/runtime/runtime_alloc_observer.c,
@@ -33,11 +35,7 @@
 # are not linked, so their names are not listed, although a native program
 # can link them.
 #
-# Not done here (x86_64 only today):
-# - aarch64: BL/B reach +-128 MiB, so veneers are `ldr x16, slot; br x16` and
-#   must stay that close to every call site; ADRP/ADD/LDR page relocations
-#   (the group adapter folds them into wire type 5 without the instruction
-#   form); the instruction cache must be flushed after the copy.
+# Not done here (ELF x86_64 and aarch64 only today):
 # - COFF/Windows: relocations target section symbols plus an addend, so the
 #   adapter's section symbols must be kept for code too; .pdata/.xdata unwind
 #   records need RtlAddFunctionTable; the mapping calls are VirtualAlloc and
@@ -55,8 +53,52 @@ use std.io_runtime.{file_read_bytes, host_os, host_arch}
 
 val SMF_IMAGE_PAGE: i64 = 4096
 val SMF_IMAGE_VENEER_SIZE: i64 = 16
+val SMF_IMAGE_AARCH64_VENEER_SIZE: i64 = 24
 # A loaded image is one program; this bounds the mapping and the plan tables.
 val SMF_IMAGE_MAX_BYTES: i64 = 268435456
+
+fn _smf_image_entry_is_relro(data: [u8], entry: i64) -> bool:
+    if entry < 0 or entry + 64 > data.len():
+        return false
+    val want = ".data.rel.ro".bytes()
+    var i = 0
+    while i < want.len():
+        if data[entry + 40 + i] != want[i]:
+            return false
+        i = i + 1
+    true
+
+fn _smf_image_read_u32(bytes: [u8], at: i64) -> i64:
+    (bytes[at] as i64) | ((bytes[at + 1] as i64) << 8) |
+        ((bytes[at + 2] as i64) << 16) | ((bytes[at + 3] as i64) << 24)
+
+fn _smf_image_arm64_page_delta(target: i64, place: i64) -> Result<i64, text>:
+    val target_page = target & 0x7FFFFFFFFFFFF000
+    val place_page = place & 0x7FFFFFFFFFFFF000
+    val delta = (target_page - place_page) / SMF_IMAGE_PAGE
+    if delta < -1048576 or delta > 1048575:
+        return Err("SMF AArch64 page relocation is out of 4 GiB range")
+    Ok(delta)
+
+fn _smf_image_arm64_adrp_word(rd: i64, delta: i64) -> i64:
+    val d = delta & 0x1FFFFF
+    val immlo = (d & 3) << 29
+    val immhi = ((d >> 2) & 0x7FFFF) << 5
+    0x90000000 | immlo | immhi | (rd & 31)
+
+fn _smf_image_arm64_patch_adrp(inst: i64, delta: i64) -> i64:
+    val d = delta & 0x1FFFFF
+    val immlo = (d & 3) << 29
+    val immhi = ((d >> 2) & 0x7FFFF) << 5
+    (inst & 0x9F00001F) | immlo | immhi
+
+fn _smf_image_arm64_patch_lo12(inst: i64, target: i64, shift: i64) -> Result<i64, text>:
+    val pageoff = target & 0xFFF
+    val mask = (1 << shift) - 1
+    if (pageoff & mask) != 0:
+        return Err("SMF AArch64 lo12 relocation target offset {pageoff} is misaligned for shift {shift}")
+    val imm12 = (pageoff >> shift) & 0xFFF
+    Ok((inst & 0xFFC003FF) | (imm12 << 10))
 
 # reason: binary image layout (file offsets, sizes, section and symbol indices)
 @allow(primitive_api)
@@ -91,6 +133,7 @@ pub struct SmfImagePlanV1:
     x86_64: bool
     # Header platform code (Platform: 1 Linux, 2 Windows, 3 macOS, 4 FreeBSD).
     platform_code: i64
+    aarch64: bool = false
 
 fn _smf_image_align(value: i64, alignment: i64) -> i64:
     val a = if alignment <= 1: 1 else: alignment
@@ -111,12 +154,14 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
     var sizes: [i64] = []
     var aligns: [i64] = []
     var bases: [i64] = []
+    var relro_flags: [bool] = []
     var index = 0
     while index < section_count:
         val kind = smf_section_kind(reader, index as i32)?
         var file_offset = 0
         var size = 0
         var alignment = 1
+        var is_relro = false
         if kind == 1 or kind == 2 or kind == 3:
             val extent = smf_section_extent(reader, index as i32)?
             file_offset = extent.file_offset
@@ -126,11 +171,14 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
                 return Err("SMF section {index} has unsupported alignment {alignment}")
             if size < 0 or size > SMF_IMAGE_MAX_BYTES or file_offset < 0 or file_offset > data.len() - size:
                 return Err("SMF section {index} range [{file_offset},+{size}) escapes the file")
+            if kind == 2 and _smf_image_entry_is_relro(data, reader.sections_offset + index * 64):
+                is_relro = true
         kinds.push(kind)
         file_offsets.push(file_offset)
         sizes.push(size)
         aligns.push(alignment)
         bases.push(-1)
+        relro_flags.push(is_relro)
         index = index + 1
 
     # Only a whole-object image is a program. A code-only SMF (the old default
@@ -174,9 +222,14 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
                 return Err("SMF symbol {symbol.name} is in section {target_section}, which is not code or data")
             if symbol.offset < 0 or symbol.offset > sizes[target_section]:
                 return Err("SMF symbol {symbol.name} offset {symbol.offset} is outside section {target_section}")
-        if (undefined or reloc.reloc_type == 4) and got_of_symbol[target] < 0:
+        if (undefined or reloc.reloc_type == 4 or reloc.reloc_type == 8 or reloc.reloc_type == 9) and got_of_symbol[target] < 0:
             got_of_symbol[target] = got_symbols.len()
             got_symbols.push(target)
+
+    val arch_byte = reader.header.arch.to_u8() as i64
+    val is_x86_64 = arch_byte == 0
+    val is_aarch64 = arch_byte == 1
+    val veneer_size = if is_aarch64: SMF_IMAGE_AARCH64_VENEER_SIZE else: SMF_IMAGE_VENEER_SIZE
 
     var offset = 0
     index = 0
@@ -189,7 +242,7 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
     if offset == 0:
         return Err("SMF image has no code")
     val veneer_base = _smf_image_align(offset, 16)
-    val code_end = _smf_image_align(veneer_base + host_symbols.len() * SMF_IMAGE_VENEER_SIZE, SMF_IMAGE_PAGE)
+    val code_end = _smf_image_align(veneer_base + host_symbols.len() * veneer_size, SMF_IMAGE_PAGE)
     val got_base = code_end
     # One slot more than the symbols need: the address of the runtime's trap.
     offset = got_base + (got_symbols.len() + 1) * 8
@@ -203,11 +256,20 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
     val names_base = offset
     for host_name in host_names:
         offset = offset + host_name.bytes().len() + 1
+    # RELRO sections (.data.rel.ro*) sit inside [code_end, rodata_end) so they
+    # are patched before the copy and sealed read-only with GOT and rodata.
+    index = 0
+    while index < section_count:
+        if relro_flags[index]:
+            offset = _smf_image_align(offset, aligns[index])
+            bases[index] = offset
+            offset = offset + sizes[index]
+        index = index + 1
     val rodata_end = _smf_image_align(offset, SMF_IMAGE_PAGE)
     offset = rodata_end
     index = 0
     while index < section_count:
-        if kinds[index] == 2:
+        if kinds[index] == 2 and not relro_flags[index]:
             offset = _smf_image_align(offset, aligns[index])
             bases[index] = offset
             offset = offset + sizes[index]
@@ -245,14 +307,14 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
             if symbol.offset < 0 or symbol.offset >= sizes[entry_section]:
                 return Err("SMF entry point 'main' offset {symbol.offset} is outside its code section")
             entry_offset = bases[entry_section] + symbol.offset
-    val arch_byte = reader.header.arch.to_u8() as i64
     Ok(SmfImagePlanV1(data: data, symbols: symbols, relocs: relocs,
         section_base: bases, section_file_offset: file_offsets, section_size: sizes,
         host_names: host_names, host_symbols: host_symbols, got_symbols: got_symbols, host_of_symbol: host_of_symbol, got_of_symbol: got_of_symbol,
         veneer_base: veneer_base, got_base: got_base, names_base: names_base, code_end: code_end,
         rodata_end: rodata_end, total: total, entry_offset: entry_offset,
         init_offsets: init_offsets,
-        x86_64: arch_byte == 0, platform_code: reader.header.platform.to_u8() as i64))
+        x86_64: is_x86_64, platform_code: reader.header.platform.to_u8() as i64,
+        aarch64: is_aarch64))
 
 # Relocated bytes of a planned image mapped at `base`. `host_addrs` holds one
 # address per plan.host_names entry; 0 = the runtime does not offer the name.
@@ -268,8 +330,8 @@ pub fn smf_image_link_v1(plan: SmfImagePlanV1, base: i64, host_addrs: [i64], tra
         return Err("SMF image base address is invalid")
     if host_addrs.len() != plan.host_names.len():
         return Err("SMF image needs {plan.host_names.len()} runtime addresses, got {host_addrs.len()}")
-    if not plan.x86_64:
-        return Err("SMF image is not built for x86_64: the loader runs x86_64 code only")
+    if not plan.x86_64 and not plan.aarch64:
+        return Err("SMF image is not built for x86_64 or aarch64: the loader runs x86_64 and aarch64 code only")
     var image: [u8] = []
     var fill = 0
     while fill < plan.total:
@@ -309,91 +371,218 @@ pub fn smf_image_link_v1(plan: SmfImagePlanV1, base: i64, host_addrs: [i64], tra
     while trap_k < 8:
         image[trap_slot + trap_k] = ((trap_addr >> (8 * trap_k)) & 0xff) as u8
         trap_k = trap_k + 1
-    # Veneers, 16 bytes, padded with int3. With an address:
-    #   jmp [rip + slot]
-    # Without: lea rdi, [rip + name]; jmp [rip + trap slot]
+    # Veneers:
+    # - x86_64 (16 bytes, padded with int3):
+    #     resolved:   jmp [rip + slot]
+    #     unresolved: lea rdi, [rip + name]; jmp [rip + trap slot]
+    # - aarch64 (24 bytes, padded with brk #0):
+    #     resolved:   adrp x16, slot; ldr x16, [x16, lo12(slot)]; br x16
+    #     unresolved: adrp x0, name; add x0, x0, lo12(name);
+    #                 adrp x16, trap_slot; ldr x16, [x16, lo12(trap_slot)]; br x16
+    val veneer_size = if plan.aarch64: SMF_IMAGE_AARCH64_VENEER_SIZE else: SMF_IMAGE_VENEER_SIZE
     var veneer = 0
     var name_at = plan.names_base
     while veneer < plan.host_symbols.len():
-        val at = plan.veneer_base + veneer * SMF_IMAGE_VENEER_SIZE
-        var fill_k = 0
-        while fill_k < SMF_IMAGE_VENEER_SIZE:
-            image[at + fill_k] = 0xcc
-            fill_k = fill_k + 1
+        val at = plan.veneer_base + veneer * veneer_size
         val name_bytes = plan.host_names[veneer].bytes()
         var name_k = 0
         while name_k < name_bytes.len():
             image[name_at + name_k] = name_bytes[name_k]
             name_k = name_k + 1
-        var jump_at = at
-        var jump_slot = plan.got_base + plan.got_of_symbol[plan.host_symbols[veneer]] * 8
-        if host_addrs[veneer] == 0:
-            if trap_addr == 0:
-                return Err("SMF image runtime symbol {plan.host_names[veneer]} has no address")
-            image[at] = 0x48
-            image[at + 1] = 0x8d
-            image[at + 2] = 0x3d
-            val lea_value = name_at - (at + 7)
-            var lea_k = 0
-            while lea_k < 4:
-                image[at + 3 + lea_k] = ((lea_value >> (8 * lea_k)) & 0xff) as u8
-                lea_k = lea_k + 1
-            jump_at = at + 7
-            jump_slot = trap_slot
-        image[jump_at] = 0xff
-        image[jump_at + 1] = 0x25
-        val put_at = jump_at + 2
-        val put_value = jump_slot - (jump_at + 6)
-        var put_k = 0
-        while put_k < 4:
-            image[put_at + put_k] = ((put_value >> (8 * put_k)) & 0xff) as u8
-            put_k = put_k + 1
+        val host_slot = plan.got_base + plan.got_of_symbol[plan.host_symbols[veneer]] * 8
+        if plan.aarch64:
+            var fill_k = 0
+            while fill_k < veneer_size:
+                val w_brk = 0xD4200000 # brk #0
+                image[at + fill_k] = (w_brk & 0xff) as u8
+                image[at + fill_k + 1] = ((w_brk >> 8) & 0xff) as u8
+                image[at + fill_k + 2] = ((w_brk >> 16) & 0xff) as u8
+                image[at + fill_k + 3] = ((w_brk >> 24) & 0xff) as u8
+                fill_k = fill_k + 4
+            var jump_at = at
+            var jump_slot = host_slot
+            if host_addrs[veneer] == 0:
+                if trap_addr == 0:
+                    return Err("SMF image runtime symbol {plan.host_names[veneer]} has no address")
+                val name_delta = _smf_image_arm64_page_delta(base + name_at, base + at)?
+                val w_adrp_name = _smf_image_arm64_adrp_word(0, name_delta)
+                image[at] = (w_adrp_name & 0xff) as u8
+                image[at + 1] = ((w_adrp_name >> 8) & 0xff) as u8
+                image[at + 2] = ((w_adrp_name >> 16) & 0xff) as u8
+                image[at + 3] = ((w_adrp_name >> 24) & 0xff) as u8
+                val name_lo12 = (base + name_at) & 0xFFF
+                val w_add_name = 0x91000000 | (name_lo12 << 10) # add x0, x0, #lo12
+                image[at + 4] = (w_add_name & 0xff) as u8
+                image[at + 5] = ((w_add_name >> 8) & 0xff) as u8
+                image[at + 6] = ((w_add_name >> 16) & 0xff) as u8
+                image[at + 7] = ((w_add_name >> 24) & 0xff) as u8
+                jump_at = at + 8
+                jump_slot = trap_slot
+            val slot_delta = _smf_image_arm64_page_delta(base + jump_slot, base + jump_at)?
+            val w_adrp_slot = _smf_image_arm64_adrp_word(16, slot_delta)
+            image[jump_at] = (w_adrp_slot & 0xff) as u8
+            image[jump_at + 1] = ((w_adrp_slot >> 8) & 0xff) as u8
+            image[jump_at + 2] = ((w_adrp_slot >> 16) & 0xff) as u8
+            image[jump_at + 3] = ((w_adrp_slot >> 24) & 0xff) as u8
+            val slot_lo12 = (base + jump_slot) & 0xFFF
+            val w_ldr_slot = 0xF9400210 | ((slot_lo12 >> 3) << 10) # ldr x16, [x16, #lo12]
+            image[jump_at + 4] = (w_ldr_slot & 0xff) as u8
+            image[jump_at + 5] = ((w_ldr_slot >> 8) & 0xff) as u8
+            image[jump_at + 6] = ((w_ldr_slot >> 16) & 0xff) as u8
+            image[jump_at + 7] = ((w_ldr_slot >> 24) & 0xff) as u8
+            val w_br_x16 = 0xD61F0200 # br x16
+            image[jump_at + 8] = (w_br_x16 & 0xff) as u8
+            image[jump_at + 9] = ((w_br_x16 >> 8) & 0xff) as u8
+            image[jump_at + 10] = ((w_br_x16 >> 16) & 0xff) as u8
+            image[jump_at + 11] = ((w_br_x16 >> 24) & 0xff) as u8
+        else:
+            var fill_k = 0
+            while fill_k < veneer_size:
+                image[at + fill_k] = 0xcc
+                fill_k = fill_k + 1
+            var jump_at = at
+            var jump_slot = host_slot
+            if host_addrs[veneer] == 0:
+                if trap_addr == 0:
+                    return Err("SMF image runtime symbol {plan.host_names[veneer]} has no address")
+                image[at] = 0x48
+                image[at + 1] = 0x8d
+                image[at + 2] = 0x3d
+                val lea_value = name_at - (at + 7)
+                var lea_k = 0
+                while lea_k < 4:
+                    image[at + 3 + lea_k] = ((lea_value >> (8 * lea_k)) & 0xff) as u8
+                    lea_k = lea_k + 1
+                jump_at = at + 7
+                jump_slot = trap_slot
+            image[jump_at] = 0xff
+            image[jump_at + 1] = 0x25
+            val put_at = jump_at + 2
+            val put_value = jump_slot - (jump_at + 6)
+            var put_k = 0
+            while put_k < 4:
+                image[put_at + put_k] = ((put_value >> (8 * put_k)) & 0xff) as u8
+                put_k = put_k + 1
         name_at = name_at + name_bytes.len() + 1
         veneer = veneer + 1
     for reloc in plan.relocs:
         val source = reloc.source_section_index
         if source < 0 or source >= plan.section_base.len() or plan.section_base[source] < 0:
             return Err("SMF relocation source section {source} is not mapped")
-        val width = if reloc.reloc_type == 1: 8 else: 4
+        val rtype = reloc.reloc_type as i64
+        val width = if rtype == 1: 8 else: 4
         if reloc.offset < 0 or reloc.offset > plan.section_size[source] - width:
             return Err("SMF relocation offset {reloc.offset} with width {width} is outside section {source}")
         val place_offset = plan.section_base[source] + reloc.offset
         val place = base + place_offset
         val symbol = plan.symbols[reloc.symbol_index]
         val host = plan.host_of_symbol[reloc.symbol_index]
-        var target = 0
-        if host >= 0 and host_addrs[host] == 0 and reloc.reloc_type != 3:
-            return Err("SMF image uses runtime symbol {symbol.name} by address, and it is not offered to loaded code")
-        if reloc.reloc_type == 4:
-            target = base + plan.got_base + plan.got_of_symbol[reloc.symbol_index] * 8
-        elif host >= 0:
-            if reloc.reloc_type == 1:
-                target = host_addrs[host]
-            elif reloc.reloc_type == 3:
-                target = base + plan.veneer_base + host * SMF_IMAGE_VENEER_SIZE
+        if plan.aarch64:
+            if rtype == 3 or rtype == 4 or rtype == 5:
+                return Err("SMF AArch64 image uses legacy ambiguous relocation type {rtype} against {symbol.name}: compile it again")
+            val is_call = rtype == 10
+            val is_got = rtype == 8 or rtype == 9
+            if host >= 0 and host_addrs[host] == 0 and not is_call:
+                return Err("SMF image uses runtime symbol {symbol.name} by address, and it is not offered to loaded code")
+            var target = 0
+            if is_got:
+                target = base + plan.got_base + plan.got_of_symbol[reloc.symbol_index] * 8
+            elif host >= 0:
+                if rtype == 1:
+                    target = host_addrs[host]
+                elif is_call:
+                    target = base + plan.veneer_base + host * veneer_size
+                else:
+                    return Err("SMF relocation type {rtype} cannot reach runtime symbol {symbol.name}: only calls and 64-bit addresses can")
             else:
-                return Err("SMF relocation type {reloc.reloc_type} cannot reach runtime symbol {symbol.name}: only calls and 64-bit addresses can")
+                target = base + plan.section_base[symbol.section_index as i64] + symbol.offset
+            val target_addr = target + reloc.addend
+            var put_width = 0
+            var put_value = 0
+            if rtype == 1:
+                put_width = 8
+                put_value = target_addr
+            elif rtype == 2:
+                val value = target_addr - place
+                if value < -2147483648 or value > 2147483647:
+                    return Err("SMF relocation to {symbol.name} is out of 32-bit range")
+                put_width = 4
+                put_value = value
+            elif rtype == 10:
+                val diff = target_addr - place
+                if (diff & 3) != 0:
+                    return Err("SMF AArch64 branch relocation to {symbol.name} is not 4-byte aligned")
+                if diff < -134217728 or diff > 134217724:
+                    return Err("SMF AArch64 branch relocation to {symbol.name} is out of 128 MiB range")
+                val inst = _smf_image_read_u32(image, place_offset)
+                val imm26 = (diff / 4) & 0x03FFFFFF
+                put_width = 4
+                put_value = (inst & 0xFC000000) | imm26
+            elif rtype == 6 or rtype == 8:
+                val delta = _smf_image_arm64_page_delta(target_addr, place)?
+                val inst = _smf_image_read_u32(image, place_offset)
+                put_width = 4
+                put_value = _smf_image_arm64_patch_adrp(inst, delta)
+            elif rtype == 7 or rtype == 11:
+                val inst = _smf_image_read_u32(image, place_offset)
+                put_width = 4
+                put_value = _smf_image_arm64_patch_lo12(inst, target_addr, 0)?
+            elif rtype == 12:
+                val inst = _smf_image_read_u32(image, place_offset)
+                put_width = 4
+                put_value = _smf_image_arm64_patch_lo12(inst, target_addr, 1)?
+            elif rtype == 13:
+                val inst = _smf_image_read_u32(image, place_offset)
+                put_width = 4
+                put_value = _smf_image_arm64_patch_lo12(inst, target_addr, 2)?
+            elif rtype == 9 or rtype == 14:
+                val inst = _smf_image_read_u32(image, place_offset)
+                put_width = 4
+                put_value = _smf_image_arm64_patch_lo12(inst, target_addr, 3)?
+            elif rtype == 15:
+                val inst = _smf_image_read_u32(image, place_offset)
+                put_width = 4
+                put_value = _smf_image_arm64_patch_lo12(inst, target_addr, 4)?
+            else:
+                return Err("SMF relocation type {rtype} is unknown")
+            var put_k = 0
+            while put_k < put_width:
+                image[place_offset + put_k] = ((put_value >> (8 * put_k)) & 0xff) as u8
+                put_k = put_k + 1
         else:
-            target = base + plan.section_base[symbol.section_index as i64] + symbol.offset
-        var value = 0
-        if reloc.reloc_type == 1:
-            value = target + reloc.addend
-        elif reloc.reloc_type == 2 or reloc.reloc_type == 3 or reloc.reloc_type == 4:
-            value = target + reloc.addend - place
-            if value < -2147483648 or value > 2147483647:
-                return Err("SMF relocation to {symbol.name} is out of 32-bit range")
-        elif reloc.reloc_type == 5:
-            value = target + reloc.addend
-            if value < 0 or value > 4294967295:
-                return Err("SMF 32-bit absolute relocation to {symbol.name} does not fit: the image is mapped above 4 GiB")
-        else:
-            return Err("SMF relocation type {reloc.reloc_type} is unknown")
-        val put_at = place_offset
-        val put_value = value
-        var put_k = 0
-        while put_k < width:
-            image[put_at + put_k] = ((put_value >> (8 * put_k)) & 0xff) as u8
-            put_k = put_k + 1
+            var target = 0
+            if host >= 0 and host_addrs[host] == 0 and rtype != 3:
+                return Err("SMF image uses runtime symbol {symbol.name} by address, and it is not offered to loaded code")
+            if rtype == 4:
+                target = base + plan.got_base + plan.got_of_symbol[reloc.symbol_index] * 8
+            elif host >= 0:
+                if rtype == 1:
+                    target = host_addrs[host]
+                elif rtype == 3:
+                    target = base + plan.veneer_base + host * veneer_size
+                else:
+                    return Err("SMF relocation type {rtype} cannot reach runtime symbol {symbol.name}: only calls and 64-bit addresses can")
+            else:
+                target = base + plan.section_base[symbol.section_index as i64] + symbol.offset
+            var value = 0
+            if rtype == 1:
+                value = target + reloc.addend
+            elif rtype == 2 or rtype == 3 or rtype == 4:
+                value = target + reloc.addend - place
+                if value < -2147483648 or value > 2147483647:
+                    return Err("SMF relocation to {symbol.name} is out of 32-bit range")
+            elif rtype == 5:
+                value = target + reloc.addend
+                if value < 0 or value > 4294967295:
+                    return Err("SMF 32-bit absolute relocation to {symbol.name} does not fit: the image is mapped above 4 GiB")
+            else:
+                return Err("SMF relocation type {rtype} is unknown")
+            val put_at = place_offset
+            val put_value = value
+            var put_k = 0
+            while put_k < width:
+                image[put_at + put_k] = ((put_value >> (8 * put_k)) & 0xff) as u8
+                put_k = put_k + 1
     Ok(image)
 
 # Load `path` as a linked image and call its `main`. Ok = main's result.
@@ -409,8 +598,9 @@ pub fn smf_image_execute_main_v1(path: text) -> Result<i64, text>:
     if plan.entry_offset < 0:
         return Err("SMF load failed for {path}: the file defines no main (a library module); there is nothing to run")
     val host_platform = if host_os() == "linux": 1 elif host_os() == "freebsd": 4 else: -1
-    if not plan.x86_64 or host_arch() != "x86_64" or plan.platform_code != host_platform:
-        return Err("SMF load failed for {path}: the file is built for another machine or system (platform code {plan.platform_code}); this loader runs x86_64 code of the host system only")
+    val arch_matches = (plan.x86_64 and host_arch() == "x86_64") or (plan.aarch64 and host_arch() == "aarch64")
+    if not arch_matches or plan.platform_code != host_platform:
+        return Err("SMF load failed for {path}: the file is built for another machine or system (platform code {plan.platform_code}); this loader runs x86_64 or aarch64 code of the host system only")
     var host_addrs: [i64] = []
     for name in plan.host_names:
         host_addrs.push(native_host_symbol_address(name))

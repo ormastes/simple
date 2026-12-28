@@ -1,6 +1,6 @@
 # SMF packaging refuses a multi-module program if one module has no code (types only)
 
-- Status: VERIFICATION PENDING
+- Status: FIXED
 - Severity: P2
 - Owner: `src/compiler/80.driver/driver_aot_smf_output.spl` (`smf_package_spooled_parts_v1`)
 

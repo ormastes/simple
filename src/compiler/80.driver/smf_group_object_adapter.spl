@@ -116,9 +116,26 @@ fn group_object_check_layout(sections: [GroupObjectSectionV1]) -> Result<i64, te
 fn group_object_empty_symbol() -> GroupObjectSymbolV1:
     GroupObjectSymbolV1("", -1, 0, 0, 0, 0, false)
 
-fn group_object_reloc_kind_elf(kind: i64, e_machine: i64) -> Result<i64, text>:
-    # SMF wire values: Abs64=1, Rel32=2, PltRel32=3, GotRel32=4, Abs32=5.
+fn group_object_reloc_kind_elf(kind: i64, e_machine: i64, whole_image: bool) -> Result<i64, text>:
+    # SMF wire values: Abs64=1, Rel32=2, PltRel32=3, GotRel32=4, Abs32=5,
+    # and for whole-object AArch64 images: Page21=6, AddLo12=7, GotPage21=8,
+    # GotLo12=9, Branch26=10, Ldst8Lo12=11, Ldst16Lo12=12, Ldst32Lo12=13,
+    # Ldst64Lo12=14, Ldst128Lo12=15.
     if e_machine == 183:
+        if whole_image:
+            if kind == 257: return Ok(1)   # R_AARCH64_ABS64
+            if kind == 261: return Ok(2)   # R_AARCH64_PREL32
+            if kind == 275 or kind == 276: return Ok(6)  # ADR_PREL_PG_HI21[_NC]
+            if kind == 277: return Ok(7)   # R_AARCH64_ADD_ABS_LO12_NC
+            if kind == 311: return Ok(8)   # R_AARCH64_ADR_GOT_PAGE
+            if kind == 312: return Ok(9)   # R_AARCH64_LD64_GOT_LO12_NC
+            if kind == 282 or kind == 283: return Ok(10) # JUMP26 / CALL26
+            if kind == 278: return Ok(11)  # R_AARCH64_LDST8_ABS_LO12_NC
+            if kind == 284: return Ok(12)  # R_AARCH64_LDST16_ABS_LO12_NC
+            if kind == 285: return Ok(13)  # R_AARCH64_LDST32_ABS_LO12_NC
+            if kind == 286: return Ok(14)  # R_AARCH64_LDST64_ABS_LO12_NC
+            if kind == 299: return Ok(15)  # R_AARCH64_LDST128_ABS_LO12_NC
+            return Err("unsupported aarch64 ELF relocation type {kind}")
         if kind == 257: return Ok(1)
         if kind == 261 or kind == 275 or kind == 276: return Ok(2)
         if kind == 282 or kind == 283: return Ok(3)
@@ -141,6 +158,16 @@ fn group_object_reloc_type(kind: i64) -> RelocationType:
     if kind == 2: return RelocationType.Rel32
     if kind == 3: return RelocationType.PltRel32
     if kind == 4: return RelocationType.GotRel32
+    if kind == 6: return RelocationType.Arm64Page21
+    if kind == 7: return RelocationType.Arm64AddLo12
+    if kind == 8: return RelocationType.Arm64GotPage21
+    if kind == 9: return RelocationType.Arm64GotLo12
+    if kind == 10: return RelocationType.Arm64Branch26
+    if kind == 11: return RelocationType.Arm64Ldst8Lo12
+    if kind == 12: return RelocationType.Arm64Ldst16Lo12
+    if kind == 13: return RelocationType.Arm64Ldst32Lo12
+    if kind == 14: return RelocationType.Arm64Ldst64Lo12
+    if kind == 15: return RelocationType.Arm64Ldst128Lo12
     RelocationType.Abs32
 
 fn group_object_target(target_os: text, target_arch: text) ->
@@ -334,7 +361,7 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch, whole_image: bool) -
         if symbols[sym_index].kind == 3 and not whole_image and
                 sections[symbols[sym_index].section].kind == 1:
             return Err("ELF code section-anchor relocation is unsupported (section {sections[source].name}, offset {reloc.r_offset})")
-        val kind = match group_object_reloc_kind_elf(elf_reloc_type(reloc), e_machine):
+        val kind = match group_object_reloc_kind_elf(elf_reloc_type(reloc), e_machine, whole_image):
             case Ok(value): value
             case Err(message): return Err("{message} against symbol {symbols[sym_index].name} (section {sections[source].name}, offset {reloc.r_offset})")
         val width = if kind == 1: 8 else: 4
