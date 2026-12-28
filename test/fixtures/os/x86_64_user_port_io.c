@@ -76,7 +76,7 @@ __attribute__((section(".text.start"), noreturn)) void start(void)
 #include "../../../examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c"
 #undef rt_syscall_dispatch
 
-extern int64_t rt_x86_enter_user_first(uint64_t rip, uint64_t rsp, uint64_t cs,
+extern void rt_x86_enter_user_first(uint64_t rip, uint64_t rsp, uint64_t cs,
     uint64_t ss, uint64_t rflags, uint64_t cr3);
 extern const unsigned char user_begin[], user_end[];
 __asm__(".pushsection .rodata.user,\"a\"\nuser_begin: .incbin \"" USER_IMAGE "\"\nuser_end:\n.popsection\n");
