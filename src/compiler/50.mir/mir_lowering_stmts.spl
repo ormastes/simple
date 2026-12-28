@@ -2788,7 +2788,7 @@ impl MirLowering:
                             # renaming) does not leak into calls of this lambda.
                             if not calls_value:
                                 self.lambda_capture_snapshot[symbol_value_id] = self.snapshot_lambda_capture(let_init)
-                            val resolved_lambda_type: HirType? = self.resolve_lambda_binding_hir_type_v1(let_init, self.lambda_variable_type_v1(symbol_value_id, let_type))
+                            val resolved_lambda_type: HirType? = self.resolve_lambda_binding_hir_type_v1(let_init, self.lambda_variable_type_v1(symbol_value_id, let_type), if calls_itself: symbol_value_id else: -1)
                             # Skip eager lifting of an untyped non-reassigned,
                             # non-recursive lambda binding with the fallback
                             # `(i64, ...) -> i64` ABI: direct calls inline it
@@ -2800,6 +2800,10 @@ impl MirLowering:
                             # signature and failed Cranelift's verifier
                             # (bug native_returned_closure_param_untyped_2026-12-24).
                             if not calls_value and resolved_lambda_type == None and (not self.outside_function_body or self.lambda_words_are_no_integers_v1(let_init, true)):
+                                return
+                            if calls_itself and resolved_lambda_type == None:
+                                val self_name = self.symbols.symbol_display_name(symbol_value, "")
+                                self.error_fatal("the result type of nested function `{self_name}`, which calls itself, is not known: write the return type, for example `fn {self_name}(...) -> i64`", Some(span))
                                 return
                             val lambda_operand: MirOperand? = self.lower_lambda_value_for_type(let_init, resolved_lambda_type, self_symbol_id: if calls_itself: symbol_value_id else: -1)
                             if calls_itself and lambda_operand == None:
@@ -5923,8 +5927,8 @@ impl MirLowering:
         """The body gives text or a float, so the i64 ABI of an untyped lambda
         would read its words wrong; `unknown` where the body does not say."""
         match lam.kind:
-            case HirExprKind.Lambda(_, body, _):
-                if val given = self.infer_lambda_body_return_hir_type_v1(body):
+            case HirExprKind.Lambda(params, body, _):
+                if val given = self.infer_lambda_return_hir_type_with_params_v1(params, body, -1):
                     return match given.kind:
                         case HirTypeKind.Str | HirTypeKind.Float(_): true
                         case _: false
@@ -5977,8 +5981,28 @@ impl MirLowering:
             return -1
         if not lambda_abi_type_resolved(declared) or self.hir_type_mentions_type_param(declared, self.symbols):
             return -1
-        val lambda_type: HirType? = self.resolve_lambda_binding_hir_type_v1(bound.unwrap(), None)
-        if lambda_type == None: symbol_id else: -1
+        val bound_expr: HirExpr = bound.unwrap()
+        val lambda_type: HirType? = self.resolve_lambda_binding_hir_type_v1(bound_expr, None)
+        if lambda_type == None:
+            return symbol_id
+        if not bound_expr.has_type_ and self.lambda_variable_type_v1(symbol_id, None) == None:
+            match (lambda_type.unwrap().kind, declared.kind):
+                case (HirTypeKind.Function(lp, lr, _), HirTypeKind.Function(dp, dr, _)):
+                    if lp.len() == dp.len():
+                        var params_match = true
+                        var pi = 0
+                        while pi < lp.len():
+                            if not hir_types_equal(lp[pi], dp[pi]):
+                                params_match = false
+                            pi = pi + 1
+                        if params_match:
+                            match dr.kind:
+                                case HirTypeKind.Optional(payload):
+                                    if hir_types_equal(lr, payload):
+                                        return symbol_id
+                                case _: ()
+                case _: ()
+        -1
 
     fn lambda_variable_type_v1(symbol_id: i64, declared: HirType?) -> HirType?:
         """The written type, else the one HIR settled for a variable that is
@@ -9490,8 +9514,8 @@ impl MirLowering:
                         if val declaration = self.symbols.get_symbol_raw(symbol.id):
                             if declaration.type_.?:
                                 val binder_type = declaration.type_ ?? HirType(kind: HirTypeKind.Error, span: cond.span)
-                                match binder_type.kind:
-                                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_) | HirTypeKind.Str: binder_is_payload = true
+                                match self.unwrap_unit_hir_type_v1(binder_type).kind:
+                                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_) | HirTypeKind.Str | HirTypeKind.Dict(_, _): binder_is_payload = true
                                     # Untyped binder (no inference on the
                                     # --entry path: `if val xs = self.d.get(k)`):
                                     # the ExistsCheck collection marker
@@ -9506,8 +9530,8 @@ impl MirLowering:
                         if val declared = self.find_local_hir_type(raw.id):
                             match declared.kind:
                                 case HirTypeKind.Optional(payload):
-                                    match payload.kind:
-                                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_) | HirTypeKind.Str:
+                                    match self.unwrap_unit_hir_type_v1(payload).kind:
+                                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_) | HirTypeKind.Str | HirTypeKind.Dict(_, _):
                                             return (symbol.id, raw)
                                         case _: ()
                                 case _: ()

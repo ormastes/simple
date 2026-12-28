@@ -14449,50 +14449,13 @@ impl MirLowering:
     me infer_lambda_body_return_hir_type_v1(body: HirExpr) -> HirType?:
         """Infer a concrete HIR return type for a local fn / lambda body when no
         explicit `-> R` annotation was attached."""
-        match body.kind:
-            case HirExprKind.Block(blk):
-                if not blk.has:
-                    return Some(HirType(kind: HirTypeKind.Unit, span: body.span))
-                return self.infer_lambda_body_return_hir_type_v1(blk.value)
-            case HirExprKind.UnitLit:
-                return Some(HirType(kind: HirTypeKind.Unit, span: body.span))
-            case HirExprKind.Return(val_opt):
-                if val rv = val_opt:
-                    return self.infer_lambda_body_return_hir_type_v1(rv)
-                return Some(HirType(kind: HirTypeKind.Unit, span: body.span))
-            case HirExprKind.StructLit(ty, _) | HirExprKind.EnumLit(ty, _, _):
-                if lambda_abi_type_resolved(ty):
-                    return Some(ty)
-            case HirExprKind.Call(callee, _, _):
-                match callee.kind:
-                    case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
-                        var cname = ""
-                        if val sym_info = self.symbols.get_symbol_raw(sym.id):
-                            cname = sym_info.name
-                        if (cname == "println" or cname == "print" or cname == "eprint") and not self.is_known_top_level_function(cname, sym):
-                            return Some(HirType(kind: HirTypeKind.Unit, span: body.span))
-                    case _: ()
-            case HirExprKind.Unary(HirUnaryOp.Not, _):
-                return Some(HirType(kind: HirTypeKind.Bool, span: body.span))
-            case HirExprKind.Binary(op, left, right):
-                match op:
-                    case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.And | HirBinOp.Or:
-                        return Some(HirType(kind: HirTypeKind.Bool, span: body.span))
-                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod:
-                        if val lt = self.infer_lambda_body_return_hir_type_v1(left):
-                            return Some(lt)
-                        if val rt = self.infer_lambda_body_return_hir_type_v1(right):
-                            return Some(rt)
-                    case _: ()
-            case _: ()
-        if val recovered = self.scalar_trait_receiver_type_v1(body):
-            if lambda_abi_type_resolved(recovered):
-                return Some(recovered)
-        None
+        self.infer_lambda_return_hir_type_with_params_v1([], body, -1)
 
-    me resolve_lambda_binding_hir_type_v1(lam: HirExpr, let_type: HirType?) -> HirType?:
+    me resolve_lambda_binding_hir_type_v1(lam: HirExpr, let_type: HirType?, self_symbol_id: i64 = -1) -> HirType?:
         """Recover a complete `HirTypeKind.Function` signature for a `val NAME = fn(...)`
-        or local `fn NAME(...)` binding when all parameter types are resolved."""
+        or local `fn NAME(...)` binding when all parameter and return types are
+        resolved. Never fabricates an `i64` return signature when the body's
+        return type cannot be proven."""
         if val declared = let_type:
             match declared.kind:
                 case HirTypeKind.Function(_, _, _):
@@ -14521,11 +14484,9 @@ impl MirLowering:
                                 ret_hir = Some(r)
                         case _: ()
                 if ret_hir == None:
-                    ret_hir = self.infer_lambda_body_return_hir_type_v1(body)
+                    ret_hir = self.infer_lambda_return_hir_type_with_params_v1(params, body, self_symbol_id)
                 if ret_hir == None:
-                    # Match lower_lambda_value_for_type's default MirType.i64() return ABI
-                    # so definition and indirect call site agree on the same signature.
-                    ret_hir = Some(HirType(kind: HirTypeKind.Int(64, true), span: lam.span))
+                    return None
                 val resolved_fn = HirType(kind: HirTypeKind.Function(param_types, ret_hir.unwrap(), []), span: lam.span)
                 if lambda_abi_type_resolved(resolved_fn):
                     return Some(resolved_fn)

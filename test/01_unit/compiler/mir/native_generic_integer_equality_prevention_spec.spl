@@ -1,0 +1,89 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic struct field equality prevention across orientations, widths, and lookups (native)
+
+Prevention for `native_generic_integer_equality_false_2026-12-23`:
+Verifies `b.key == key`, `key == b.key`, `b.key != key`, `key != b.key`,
+inherent `impl<K, V> Box<K, V>` equality methods, wide 62-bit integers (`2^61`),
+zero and negative integers, booleans, floats, texts, and generic list `lookup`
+returning `V?` on hit and miss.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val GENERIC_INT_EQ_PREV_PROGRAM = r"""struct Box<K, V>:
+    key: K
+    value: V
+
+impl<K, V> Box<K, V>:
+    fn matches(key: K) -> bool:
+        self.key == key
+
+    fn differs(key: K) -> bool:
+        self.key != key
+
+fn same_lr<K, V>(b: Box<K, V>, key: K) -> bool:
+    b.key == key
+
+fn same_rl<K, V>(b: Box<K, V>, key: K) -> bool:
+    key == b.key
+
+fn diff_lr<K, V>(b: Box<K, V>, key: K) -> bool:
+    b.key != key
+
+fn diff_rl<K, V>(b: Box<K, V>, key: K) -> bool:
+    key != b.key
+
+fn lookup_opt<K, V>(xs: [Box<K, V>], key: K) -> V?:
+    var i = 0
+    while i < xs.len():
+        val entry = xs[i]
+        if entry.key == key:
+            return entry.value
+        i = i + 1
+    None
+
+fn main() -> i64:
+    val b5 = Box(key: 5, value: "five")
+    val b0 = Box(key: 0, value: "zero")
+    val bn = Box(key: -17, value: "neg")
+    val wide: i64 = 2305843009213693952
+    val bw = Box(key: wide, value: "two61")
+
+    val o1 = "{same_lr(b5, 5)} {same_lr(b5, 6)} {same_rl(b5, 5)} {same_rl(b5, 6)}"
+    val o2 = "{diff_lr(b5, 5)} {diff_lr(b5, 6)} {diff_rl(b5, 5)} {diff_rl(b5, 6)}"
+    val o3 = "{b5.matches(5)} {b5.matches(4)} {b5.differs(5)} {b5.differs(4)}"
+    val o4 = "{same_lr(b0, 0)} {same_lr(b0, 1)} {same_lr(bn, -17)} {same_lr(bn, 17)}"
+    val o5 = "{same_lr(bw, wide)} {same_lr(bw, wide - 1)}"
+
+    val bf = Box(key: 2.5, value: 25)
+    val bb = Box(key: false, value: "no")
+    val o6 = "{same_lr(bf, 2.5)} {same_lr(bf, 3.5)} {same_lr(bb, false)} {same_lr(bb, true)}"
+
+    val table = [b0, bn, b5, bw]
+    val l1 = lookup_opt(table, -17) ?? "miss"
+    val l2 = lookup_opt(table, wide) ?? "miss"
+    val l3 = lookup_opt(table, 99) ?? "miss"
+
+    val ntable = [Box(key: "a", value: 11), Box(key: "b", value: 22)]
+    val n1 = lookup_opt(ntable, "b") ?? -1
+    val n2 = lookup_opt(ntable, "z") ?? -1
+
+    print "{o1} | {o2} | {o3} | {o4} | {o5} | {o6} | {l1} {l2} {l3} | {n1} {n2}"
+    0
+"""
+
+describe "Generic field equality across orientations, boundaries, and lookups (prevention, native)":
+    if host_os() != "linux":
+        skip("evaluates generic field == and != accurately across scalar and text keys", "the link line uses Linux linker flags")
+    else:
+        it "evaluates generic field == and != accurately across scalar and text keys":
+            step("Compile and execute generic field equality prevention matrix natively")
+            val out = native_program_output(GENERIC_INT_EQ_PREV_PROGRAM, "gie_prevention_matrix")
+            expect(out.trim()).to_equal("true false true false | false true false true | true false false true | true false true false | true false | true false true false | neg two61 miss | 22 -1")
