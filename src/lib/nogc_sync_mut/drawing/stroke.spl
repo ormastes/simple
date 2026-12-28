@@ -1,0 +1,108 @@
+# Stroke — turns pointer samples into pixels of one layer
+#
+# A StrokeSession keeps the layer as it was when the stroke began and the
+# strongest coverage each touched pixel has received. Every touched pixel is
+# always recomputed from its original word, so overlapping stamps cannot
+# darken a pixel beyond one stamp, cancelling is a return to the original
+# layer, and the undo patch is exactly the touched pixels.
+
+use std.common.drawing.document.{DrawingLayer}
+use std.common.drawing.paint_edit.{PixelPatch}
+use std.nogc_sync_mut.drawing.brush.{BrushConfig, BrushTip}
+use std.nogc_sync_mut.drawing.compositor.{blend_normal}
+use std.nogc_sync_mut.drawing.rasterizer.{StampPoint, interpolate_points, stamp_round, stamp_square}
+
+# Stamps closer than half a pixel add no visible coverage; the floor also
+# keeps a zero-pressure sample from asking for endless stamps.
+val MIN_STAMP_DISTANCE: f64 = 0.5
+
+class StrokeSession:
+    original: DrawingLayer
+    brush: BrushConfig
+    erasing: bool
+    last: StampPoint
+    # Row-major pixel index -> strongest coverage (1..255) so far.
+    coverage: Dict<i64, i64>
+    # The keys of `coverage` in the order they were first touched.
+    touched: [i64]
+
+    static fn start(layer: DrawingLayer, brush: BrushConfig, erasing: bool, point: StampPoint) -> StrokeSession:
+        StrokeSession(original: layer, brush: brush, erasing: erasing, last: point, coverage: {}, touched: [])
+
+    me stamp_first(layer: DrawingLayer) -> DrawingLayer:
+        """Stamp the point the stroke started at."""
+        self._stamp_all(layer, [self.last])
+
+    me stamp_to(layer: DrawingLayer, point: StampPoint) -> DrawingLayer:
+        """Stamp from the last point to a new one, both ends included."""
+        val points = interpolate_points(self.last, point, self._stamp_distance(point))
+        self.last = point
+        self._stamp_all(layer, points)
+
+    fn _stamp_distance(to: StampPoint) -> f64:
+        # BrushConfig.spacing is a fraction of the tip size; the thinner end decides.
+        val from_size = self.brush.effective_size(self.last.pressure)
+        val to_size = self.brush.effective_size(to.pressure)
+        val size = if from_size < to_size: from_size else: to_size
+        val distance = size * self.brush.spacing
+        if distance < MIN_STAMP_DISTANCE: MIN_STAMP_DISTANCE else: distance
+
+    me _stamp_all(layer: DrawingLayer, points: [StampPoint]) -> DrawingLayer:
+        var pixels = layer.pixels
+        for point in points:
+            for packed in self._stamp(point):
+                val index = packed / 256
+                val alpha = packed % 256
+                var previous = 0
+                if self.coverage.contains_key(index):
+                    previous = self.coverage[index]
+                else:
+                    self.touched.push(index)
+                if alpha > previous:
+                    self.coverage[index] = alpha
+                    pixels[index] = self._painted(self.original.pixels[index], alpha)
+        layer.with_pixels(pixels)
+
+    fn _stamp(point: StampPoint) -> [i64]:
+        val half = self.brush.effective_size(point.pressure) / 2.0
+        val opacity = self.brush.effective_opacity(point.pressure)
+        val width = self.original.width
+        val height = self.original.height
+        match self.brush.tip:
+            case Round: stamp_round(point.x, point.y, half, self.brush.hardness, opacity, self.brush.color, width, height)
+            case Square: stamp_square(point.x, point.y, half, opacity, self.brush.color, width, height)
+
+    fn _painted(word: i64, alpha: i64) -> i64:
+        """The original word with this much coverage painted on or erased."""
+        val word_alpha = word % 256
+        if self.erasing:
+            val left = _scale_255(word_alpha, 255 - alpha)
+            # A fully erased pixel is plain 0, so no colour hides under alpha 0.
+            return if left == 0: 0 else: word - word_alpha + left
+        val color = self.brush.color
+        blend_normal(
+            _channel(color, 16777216), _channel(color, 65536), _channel(color, 256),
+            _scale_255(color % 256, alpha).to_i32(),
+            _channel(word, 16777216), _channel(word, 65536), _channel(word, 256), word_alpha.to_i32()
+        )
+
+    fn patch(layer: DrawingLayer) -> PixelPatch:
+        """The pixels that differ between the original and the painted layer."""
+        var indices: [i64] = []
+        var before: [i64] = []
+        var after: [i64] = []
+        for index in self.touched:
+            val old_word = self.original.pixels[index]
+            val new_word = layer.pixels[index]
+            if old_word != new_word:
+                indices.push(index)
+                before.push(old_word)
+                after.push(new_word)
+        PixelPatch(layer_id: layer.layer_id, indices: indices, before: before, after: after)
+
+fn _channel(word: i64, unit: i64) -> i32:
+    (word / unit % 256).to_i32()
+
+fn _scale_255(value: i64, factor: i64) -> i64:
+    """value * factor / 255, rounded to nearest."""
+    (value * factor * 2 + 255) / 510

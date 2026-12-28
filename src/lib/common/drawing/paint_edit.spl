@@ -1,0 +1,265 @@
+# Paint edits — typed errors, layer changes and the undo history of a
+# layered paint document.
+#
+# A stroke is one history entry holding only the pixels it changed. A layer
+# property change is one entry holding the old and new properties. The
+# history is bounded by bytes, not by entry count.
+
+use std.common.drawing.document.{BlendMode, DrawingDocument, DrawingLayer}
+
+# Fixed cost charged per entry, so that many tiny entries are bounded too.
+val PAINT_ENTRY_BYTES: i64 = 64
+# 64 MiB: about 2.8 million changed pixels.
+val PAINT_HISTORY_DEFAULT_BYTES: i64 = 67108864
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+pub enum PaintError:
+    """Why a paint command was refused. The document is unchanged."""
+    LayerMissing(i64)
+    LayerLocked(i64)
+    LayerHidden(i64)
+    StrokeActive
+    NoStroke
+    ToolCannotPaint(text)
+    InvalidValue(text)
+    NothingToUndo
+    NothingToRedo
+    UnsupportedBlendMode(text)
+    Malformed(text)
+    NewerVersion(i64)
+    FileFailed(text)
+
+impl PaintError:
+    fn message(self) -> text:
+        match self:
+            case LayerMissing(id): "layer {id} does not exist"
+            case LayerLocked(id): "layer {id} is locked"
+            case LayerHidden(id): "layer {id} is hidden"
+            case StrokeActive: "a stroke is active"
+            case NoStroke: "no stroke is active"
+            case ToolCannotPaint(name): "tool cannot paint: {name}"
+            case InvalidValue(what): "invalid value: {what}"
+            case NothingToUndo: "nothing to undo"
+            case NothingToRedo: "nothing to redo"
+            case UnsupportedBlendMode(name): "blend mode is not implemented: {name}"
+            case Malformed(what): "malformed paint document: {what}"
+            case NewerVersion(version): "paint document version {version} is newer than this program supports"
+            case FileFailed(what): "file operation failed: {what}"
+
+# ============================================================================
+# Layer property changes
+# ============================================================================
+
+pub enum LayerChange:
+    """One undoable change of a layer property."""
+    Opacity(f64)        # 0.0 – 1.0
+    Blend(BlendMode)
+    Visible(bool)
+    Locked(bool)
+    Mask([i64])         # row-major coverage 0..255, one value per pixel
+    NoMask
+
+pub fn paint_mask_valid(layer: DrawingLayer, mask: [i64]) -> bool:
+    """True if the mask has one 0..255 value for each pixel of the layer."""
+    if mask.len() != layer.pixels.len():
+        return false
+    for value in mask:
+        if value < 0 or value > 255:
+            return false
+    true
+
+fn _allowed_when_locked(change: LayerChange) -> bool:
+    match change:
+        case Visible(_): true
+        case Locked(_): true
+        case _: false
+
+pub fn paint_change_layer(layer: DrawingLayer, change: LayerChange) -> Result<DrawingLayer, PaintError>:
+    """Apply a validated change. A locked layer accepts only lock and
+    visibility changes."""
+    if layer.locked and not _allowed_when_locked(change):
+        return Err(PaintError.LayerLocked(layer.layer_id))
+    match change:
+        case Opacity(opacity):
+            # Written so that NaN is refused too.
+            if not (opacity >= 0.0 and opacity <= 1.0):
+                return Err(PaintError.InvalidValue("layer opacity"))
+            Ok(layer.with_opacity(opacity))
+        case Blend(mode): Ok(layer.with_blend_mode(mode))
+        case Visible(visible): Ok(layer.with_visibility(visible))
+        case Locked(locked): Ok(layer.with_locked(locked))
+        case Mask(mask):
+            if not paint_mask_valid(layer, mask):
+                return Err(PaintError.InvalidValue("layer mask"))
+            Ok(layer.with_mask(Some(mask)))
+        case NoMask: Ok(layer.with_mask(None))
+
+# ============================================================================
+# Document shape
+# ============================================================================
+
+pub fn paint_check_shape(doc: DrawingDocument) -> Result<Nil, PaintError>:
+    """Refuse a document whose layer buffers do not match its canvas."""
+    if doc.width <= 0 or doc.height <= 0:
+        return Err(PaintError.Malformed("canvas size"))
+    val count = doc.width.to_i64() * doc.height.to_i64()
+    for layer in doc.layers:
+        if layer.width != doc.width or layer.height != doc.height or layer.pixels.len() != count:
+            return Err(PaintError.Malformed("layer {layer.layer_id} pixel count"))
+        if val mask = layer.mask:
+            if not paint_mask_valid(layer, mask):
+                return Err(PaintError.Malformed("layer {layer.layer_id} mask"))
+        if not (layer.opacity >= 0.0 and layer.opacity <= 1.0):
+            return Err(PaintError.Malformed("layer {layer.layer_id} opacity"))
+    Ok(nil)
+
+# ============================================================================
+# History entries
+# ============================================================================
+
+# @allow(primitive_api) reason: pixel words and row-major indices are the buffer format itself
+struct PixelPatch:
+    """The pixels one stroke changed, with their words before and after."""
+    layer_id: i64
+    indices: [i64]
+    before: [i64]
+    after: [i64]
+
+struct LayerPatch:
+    """A layer's properties before and after a change, held without pixels."""
+    before: DrawingLayer
+    after: DrawingLayer
+
+enum PaintEdit:
+    Pixels(PixelPatch)
+    Properties(LayerPatch)
+
+struct PaintEntry:
+    label: text
+    edit: PaintEdit
+    bytes: i64
+
+pub fn paint_properties_edit(before: DrawingLayer, after: DrawingLayer) -> PaintEdit:
+    """Entry for a property change. The pixels are dropped, so an entry never
+    keeps a superseded pixel buffer alive outside the byte budget."""
+    PaintEdit.Properties(LayerPatch(before: before.with_pixels([]), after: after.with_pixels([])))
+
+fn _mask_bytes(layer: DrawingLayer) -> i64:
+    match layer.mask:
+        case Some(mask): mask.len() * 8
+        case None: 0
+
+fn _edit_bytes(edit: PaintEdit) -> i64:
+    match edit:
+        case Pixels(patch): PAINT_ENTRY_BYTES + patch.indices.len() * 24
+        case Properties(patch): PAINT_ENTRY_BYTES + _mask_bytes(patch.before) + _mask_bytes(patch.after)
+
+fn _restore_pixels(doc: DrawingDocument, patch: PixelPatch, values: [i64]) -> Result<DrawingDocument, PaintError>:
+    match doc.find_layer(patch.layer_id):
+        case None: Err(PaintError.LayerMissing(patch.layer_id))
+        case Some(layer):
+            if layer.locked:
+                return Err(PaintError.LayerLocked(layer.layer_id))
+            var pixels = layer.pixels
+            var i = 0
+            while i < patch.indices.len():
+                val index = patch.indices[i]
+                if index >= pixels.len():
+                    return Err(PaintError.InvalidValue("history does not fit the document"))
+                pixels[index] = values[i]
+                i = i + 1
+            _put_layer(doc, layer.with_pixels(pixels))
+
+fn _restore_properties(doc: DrawingDocument, props: DrawingLayer) -> Result<DrawingDocument, PaintError>:
+    match doc.find_layer(props.layer_id):
+        case None: Err(PaintError.LayerMissing(props.layer_id))
+        case Some(layer): _put_layer(doc, props.with_pixels(layer.pixels))
+
+fn _put_layer(doc: DrawingDocument, layer: DrawingLayer) -> Result<DrawingDocument, PaintError>:
+    match doc.with_layer(layer):
+        case Some(next): Ok(next)
+        case None: Err(PaintError.LayerMissing(layer.layer_id))
+
+fn _without_last(entries: [PaintEntry]) -> [PaintEntry]:
+    var kept: [PaintEntry] = []
+    var i = 0
+    while i < entries.len() - 1:
+        kept.push(entries[i])
+        i = i + 1
+    kept
+
+# ============================================================================
+# History
+# ============================================================================
+
+# @allow(primitive_api) reason: byte counts and has-entry predicates, no domain type exists
+class PaintHistory:
+    """Undo/redo entries, oldest first, within one byte budget.
+
+    Undone entries still count, because undo and redo only move them. When a
+    new entry does not fit, the oldest entries go first; an entry larger than
+    the whole budget is not kept, so that edit cannot be undone.
+    """
+    done: [PaintEntry]
+    undone: [PaintEntry]
+    used_bytes: i64
+    budget_bytes: i64
+
+    static fn with_budget(budget_bytes: i64) -> PaintHistory:
+        PaintHistory(done: [], undone: [], used_bytes: 0, budget_bytes: budget_bytes)
+
+    static fn with_defaults() -> PaintHistory:
+        PaintHistory.with_budget(PAINT_HISTORY_DEFAULT_BYTES)
+
+    fn can_undo() -> bool:
+        self.done.len() > 0
+
+    fn can_redo() -> bool:
+        self.undone.len() > 0
+
+    me record(label: text, edit: PaintEdit):
+        """Append a committed edit and drop the redo branch."""
+        for entry in self.undone:
+            self.used_bytes = self.used_bytes - entry.bytes
+        self.undone = []
+        val added = PaintEntry(label: label, edit: edit, bytes: _edit_bytes(edit))
+        self.done.push(added)
+        self.used_bytes = self.used_bytes + added.bytes
+        if self.used_bytes <= self.budget_bytes:
+            return
+        var kept: [PaintEntry] = []
+        for entry in self.done:
+            if self.used_bytes > self.budget_bytes:
+                self.used_bytes = self.used_bytes - entry.bytes
+            else:
+                kept.push(entry)
+        self.done = kept
+
+    me undo(doc: DrawingDocument) -> Result<DrawingDocument, PaintError>:
+        """Return the document before the newest edit."""
+        if self.done.len() == 0:
+            return Err(PaintError.NothingToUndo)
+        val entry = self.done[self.done.len() - 1]
+        val restored = match entry.edit:
+            case Pixels(patch): _restore_pixels(doc, patch, patch.before)
+            case Properties(patch): _restore_properties(doc, patch.before)
+        if restored.is_ok():
+            self.done = _without_last(self.done)
+            self.undone.push(entry)
+        restored
+
+    me redo(doc: DrawingDocument) -> Result<DrawingDocument, PaintError>:
+        """Return the document after the edit undone last."""
+        if self.undone.len() == 0:
+            return Err(PaintError.NothingToRedo)
+        val entry = self.undone[self.undone.len() - 1]
+        val restored = match entry.edit:
+            case Pixels(patch): _restore_pixels(doc, patch, patch.after)
+            case Properties(patch): _restore_properties(doc, patch.after)
+        if restored.is_ok():
+            self.undone = _without_last(self.undone)
+            self.done.push(entry)
+        restored

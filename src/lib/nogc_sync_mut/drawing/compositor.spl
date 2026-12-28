@@ -1,9 +1,10 @@
 # Compositor — flattens DrawingLayers for display
 #
-# Provides blend functions and a flattened result structure
-# for compositing a multi-layer drawing document.
+# Provides blend functions on straight-alpha RGBA words and the flatten step
+# that composites a multi-layer drawing document into one pixel buffer.
 
 use std.common.drawing.document.{DrawingLayer, DrawingDocument, BlendMode}
+use std.common.drawing.paint_edit.{PaintError, paint_check_shape}
 
 # ============================================================================
 # Compositor Config
@@ -16,23 +17,56 @@ fn default_compositor_config() -> CompositorConfig:
     """Default white background."""
     CompositorConfig(background_color: 4294967295)  # 0xFFFFFFFF — opaque white
 
+fn transparent_compositor_config() -> CompositorConfig:
+    """Fully transparent background."""
+    CompositorConfig(background_color: 0)
+
 # ============================================================================
 # Flattened Result
 # ============================================================================
 
 struct FlattenedResult:
+    """The composited canvas: straight-alpha RGBA words, row-major."""
     width: i32
     height: i32
-    pixel_count: i32
+    pixels: [i64]
 
-impl FlattenedResult:
-    static fn from_document(doc: DrawingDocument) -> FlattenedResult:
-        """Create a result descriptor matching the document dimensions."""
-        FlattenedResult(
-            width: doc.width,
-            height: doc.height,
-            pixel_count: doc.width * doc.height
-        )
+fn flatten_document(doc: DrawingDocument, config: CompositorConfig) -> Result<FlattenedResult, PaintError>:
+    """Composite the visible layers bottom-up over the background.
+
+    Layer opacity and mask scale the source alpha, rounded once. A visible
+    layer with a blend mode that has no blend function is an error, never a
+    silent Normal.
+    """
+    paint_check_shape(doc)?
+    val count = doc.width.to_i64() * doc.height.to_i64()
+    var pixels: [i64] = [config.background_color; count]
+    for layer in doc.layers:
+        if layer.visible:
+            val multiply = match layer.blend_mode:
+                case Normal: false
+                case Multiply: true
+                case _: return Err(PaintError.UnsupportedBlendMode(layer.blend_mode.name()))
+            var i = 0
+            while i < count:
+                val src = layer.pixels[i]
+                val alpha = round_channel((src % 256).to_f64() * layer.opacity * layer.mask_alpha(i).to_f64() / 255.0)
+                if alpha > 0:
+                    pixels[i] = _blend_word(src, alpha, pixels[i], multiply)
+                i = i + 1
+    Ok(FlattenedResult(width: doc.width, height: doc.height, pixels: pixels))
+
+fn _blend_word(src: i64, src_a: i32, dst: i64, multiply: bool) -> i64:
+    val sr = (src / 16777216 % 256).to_i32()
+    val sg = (src / 65536 % 256).to_i32()
+    val sb = (src / 256 % 256).to_i32()
+    val dr = (dst / 16777216 % 256).to_i32()
+    val dg = (dst / 65536 % 256).to_i32()
+    val db = (dst / 256 % 256).to_i32()
+    val da = (dst % 256).to_i32()
+    if multiply:
+        return blend_multiply(sr, sg, sb, src_a, dr, dg, db, da)
+    blend_normal(sr, sg, sb, src_a, dr, dg, db, da)
 
 # ============================================================================
 # Blend Functions

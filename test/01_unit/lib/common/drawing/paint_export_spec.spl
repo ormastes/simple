@@ -1,0 +1,221 @@
+"""
+## Purpose and audience
+Contract of flattening, PNG export and the native paint file. Audience:
+engineers adding save, open and export commands to a paint frontend.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/drawing/paint_export_spec.spl
+## Compatibility and limitations
+Normal and Multiply layers flatten; every other blend mode is refused with a
+typed error. The native file is version 1 and is not compressed.
+## Verification guidance and troubleshooting
+PNG bytes are read back with `decode_png_to_argb`, which shares no code with
+the encoder. Damaged files carry a recomputed checksum where the scenario is
+about a later check, so the checksum cannot hide a missing one.
+"""
+
+use std.spec
+use std.spec.step
+use std.common.crypto.crc32.{crc32}
+use std.common.drawing.document.{BlendMode, DrawingDocument, DrawingLayer}
+use std.common.drawing.paint_codec.{decode_paint_document, encode_paint_document}
+use std.common.drawing.paint_edit.{PaintError}
+use std.common.image.png_decode.{decode_png_to_argb}
+use std.nogc_sync_mut.drawing.compositor.{CompositorConfig, FlattenedResult, default_compositor_config, flatten_document, transparent_compositor_config}
+use std.nogc_sync_mut.drawing.paint_file.{export_png_bytes, export_png_file, open_paint_file, save_paint_file}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.rt_path_prims.{file_read_bytes_result}
+
+# oracle: 200*2^24 + 100*2^16 + 50*2^8 + 128
+val OCHRE = 3362009728
+
+fn rgba(word: i64) -> text:
+    "{word / 16777216 % 256},{word / 65536 % 256},{word / 256 % 256},{word % 256}"
+
+fn one_pixel(layer: DrawingLayer) -> DrawingDocument:
+    DrawingDocument.create(1, 1).with_layer(layer).unwrap()
+
+fn flat(doc: DrawingDocument, config: CompositorConfig) -> text:
+    match flatten_document(doc, config):
+        case Ok(image): rgba(image.pixels[0])
+        case Err(error): error.message()
+
+# 2x2: ochre at (1,0) only, half opacity, mask 128 there.
+fn masked_doc() -> DrawingDocument:
+    val doc = DrawingDocument.create(2, 2)
+    val layer = doc.layers[0].with_pixels([0, OCHRE, 0, 0]).with_mask(Some([255, 128, 255, 255])).with_opacity(0.5)
+    doc.with_layer(layer).unwrap()
+
+fn decode_failure(bytes: [u8]) -> text:
+    match decode_paint_document(bytes):
+        case Ok(_): "ok"
+        case Err(error): error.message()
+
+fn encoded(doc: DrawingDocument) -> [u8]:
+    encode_paint_document(doc).unwrap()
+
+# Replace one byte and rewrite the trailing checksum to match.
+fn resealed(bytes: [u8], offset: i64, value: u8) -> [u8]:
+    var body: [u8] = []
+    var i = 0
+    while i < bytes.len() - 4:
+        body.push(if i == offset: value else: bytes[i])
+        i = i + 1
+    val sum = crc32(body).to_i64()
+    body.push((sum % 256) as u8)
+    body.push((sum / 256 % 256) as u8)
+    body.push((sum / 65536 % 256) as u8)
+    body.push((sum / 16777216 % 256) as u8)
+    body
+
+describe "paint flatten":
+    it "applies mask and layer opacity to alpha only":
+        step("Flatten ochre at opacity 0.5 under mask 128")
+        val layer = DrawingLayer.create(0, "Ink", 1, 1).with_pixels([OCHRE]).with_mask(Some([128])).with_opacity(0.5)
+        # oracle: 128 * 0.5 * 128/255 = 32.13 -> 32
+        expect(flat(one_pixel(layer), transparent_compositor_config())).to_equal("200,100,50,32")
+        # oracle over white: 200*32/255 + 255*223/255 = 248.10 ; 235.55 ; 229.27
+        expect(flat(one_pixel(layer), default_compositor_config())).to_equal("248,236,229,255")
+
+    it "composites three layers bottom-up":
+        step("Flatten the layered-raster contract stack")
+        val doc = DrawingDocument.create(1, 1).add_layer("L1").add_layer("L2")
+        # oracle words: (40,80,120,255), (250,10,10,255), (0,200,0,200)
+        val a = doc.with_layer(doc.layers[0].with_pixels([676362495])).unwrap()
+        val b = a.with_layer(a.layers[1].with_pixels([4194962175]).with_opacity(0.5)).unwrap()
+        val c = b.with_layer(b.layers[2].with_pixels([13107400]).with_opacity(0.25)).unwrap()
+        # oracle: layered_raster_contract_spec.spl, "three layers with opacity"
+        expect(flat(c, transparent_compositor_config())).to_equal("117,75,52,255")
+        step("Hide the top layer")
+        val hidden = c.with_layer(c.layers[2].with_visibility(false)).unwrap()
+        expect(flat(hidden, transparent_compositor_config())).to_equal("145,45,65,255")
+
+    it "multiplies with the layers below":
+        step("Multiply (200,128,0) over (200,64,255)")
+        val doc = DrawingDocument.create(1, 1).add_layer("Shade")
+        # oracle words: (200,64,255,255) and (200,128,0,255)
+        val a = doc.with_layer(doc.layers[0].with_pixels([3359703039])).unwrap()
+        val b = a.with_layer(a.layers[1].with_pixels([3363832063]).with_blend_mode(BlendMode.Multiply)).unwrap()
+        expect(flat(b, transparent_compositor_config())).to_equal("157,32,0,255")
+
+    it "refuses a visible layer whose blend mode is not implemented":
+        step("Flatten a Screen layer, then hide it")
+        val screen = DrawingLayer.create(0, "Glow", 1, 1).with_pixels([OCHRE]).with_blend_mode(BlendMode.Screen)
+        expect(flat(one_pixel(screen), transparent_compositor_config())).to_equal("blend mode is not implemented: screen")
+        expect(flat(one_pixel(screen.with_visibility(false)), transparent_compositor_config())).to_equal("0,0,0,0")
+
+    it "refuses a layer whose buffers do not fit the canvas":
+        step("Give a 1x1 layer two pixels")
+        val broken = DrawingLayer.create(0, "Ink", 1, 1).with_pixels([1, 2])
+        expect(flat(one_pixel(broken), transparent_compositor_config())).to_equal("malformed paint document: layer 0 pixel count")
+
+describe "paint PNG export":
+    it "writes exact straight-alpha channels and keeps the rest transparent":
+        step("Export the masked 2x2 document and decode it")
+        val png = export_png_bytes(masked_doc(), transparent_compositor_config()).unwrap()
+        val image = decode_png_to_argb(png).unwrap()
+        expect(image.width).to_equal(2)
+        expect(image.height).to_equal(2)
+        expect(image.pixels[0].to_i64()).to_equal(0)
+        # oracle ARGB: 32*2^24 + 200*2^16 + 100*2^8 + 50
+        expect(image.pixels[1].to_i64()).to_equal(550003762)
+        expect(image.pixels[2].to_i64()).to_equal(0)
+        expect(image.pixels[3].to_i64()).to_equal(0)
+
+describe "paint native file":
+    it "round-trips layers, names, masks and properties":
+        step("Encode and decode a two-layer document")
+        val base = masked_doc()
+        val doc = base.add_layer("잉크 é")
+        val top = doc.layers[1].with_pixels([1, 2, 4294967295, OCHRE]).with_blend_mode(BlendMode.SoftLight).with_visibility(false).with_locked(true)
+        val back = decode_paint_document(encoded(doc.with_layer(top).unwrap().with_active_layer(0))).unwrap()
+        expect(back.width).to_equal(2)
+        expect(back.height).to_equal(2)
+        expect(back.active_layer_id).to_equal(0)
+        expect(back.next_layer_id).to_equal(2)
+        expect(back.layer_count()).to_equal(2)
+        val first = back.layers[0]
+        expect(first.name).to_equal("Background")
+        expect(first.opacity).to_equal(0.5)
+        expect(first.visible).to_equal(true)
+        expect(first.locked).to_equal(false)
+        expect(first.pixels[1]).to_equal(3362009728)
+        expect(first.pixels[2]).to_equal(0)
+        expect(first.mask_alpha(1)).to_equal(128)
+        expect(first.mask_alpha(3)).to_equal(255)
+        val second = back.layers[1]
+        expect(second.layer_id).to_equal(1)
+        expect(second.name).to_equal("잉크 é")
+        expect(second.blend_mode.name()).to_equal("soft-light")
+        expect(second.visible).to_equal(false)
+        expect(second.locked).to_equal(true)
+        expect(second.mask.is_none()).to_equal(true)
+        expect(second.pixels[2]).to_equal(4294967295)
+        expect(second.pixels[3]).to_equal(3362009728)
+
+    it "rejects a newer version before anything else":
+        step("Set the version field to 2 without repairing the checksum")
+        var bytes = encoded(masked_doc())
+        expect(bytes[8]).to_equal(1u8)
+        bytes[8] = 2u8
+        expect(decode_failure(bytes)).to_equal("paint document version 2 is newer than this program supports")
+
+    it "rejects damaged bytes":
+        step("Break the signature, one content byte, and the length")
+        val good = encoded(masked_doc())
+        val empty: [u8] = []
+        expect(decode_failure(empty)).to_equal("malformed paint document: signature")
+        var magic = encoded(masked_doc())
+        magic[0] = 0u8
+        expect(decode_failure(magic)).to_equal("malformed paint document: signature")
+        var flipped = encoded(masked_doc())
+        flipped[60] = 99u8
+        expect(decode_failure(flipped)).to_equal("malformed paint document: checksum")
+        var cut: [u8] = []
+        var i = 0
+        while i < good.len() - 5:
+            cut.push(good[i])
+            i = i + 1
+        expect(decode_failure(cut)).to_equal("malformed paint document: checksum")
+
+    it "rejects a well-sealed file with impossible content":
+        step("Forge header and layer fields and reseal the checksum")
+        val good = encoded(masked_doc())
+        # Offsets: version 8, width 12, height 16, active 20, next 28, layers 36,
+        # first layer id 40, name length 48, name 52..61, opacity 62, blend 70, flags 71.
+        expect(decode_failure(resealed(good, 12, 2u8))).to_equal("ok")
+        expect(decode_failure(resealed(good, 8, 0u8))).to_equal("malformed paint document: version")
+        expect(decode_failure(resealed(good, 12, 0u8))).to_equal("malformed paint document: canvas size")
+        expect(decode_failure(resealed(good, 15, 255u8))).to_equal("malformed paint document: canvas size")
+        expect(decode_failure(resealed(good, 13, 200u8))).to_equal("malformed paint document: truncated")
+        expect(decode_failure(resealed(good, 36, 2u8))).to_equal("malformed paint document: truncated")
+        expect(decode_failure(resealed(good, 36, 0u8))).to_equal("malformed paint document: trailing bytes")
+        expect(decode_failure(resealed(good, 28, 0u8))).to_equal("malformed paint document: layer ids")
+        expect(decode_failure(resealed(good, 51, 255u8))).to_equal("malformed paint document: truncated")
+        expect(decode_failure(resealed(good, 52, 255u8))).to_equal("malformed paint document: layer name")
+        expect(decode_failure(resealed(good, 69, 64u8))).to_equal("malformed paint document: layer 0 opacity")
+        expect(decode_failure(resealed(good, 70, 13u8))).to_equal("malformed paint document: blend mode")
+        expect(decode_failure(resealed(good, 71, 129u8))).to_equal("malformed paint document: layer flags")
+
+    it "refuses to write a document it could not read back":
+        step("Encode a pixel word outside 32 bits")
+        val broken = DrawingLayer.create(0, "Ink", 1, 1).with_pixels([4294967296])
+        match encode_paint_document(one_pixel(broken)):
+            case Ok(_): expect("encoded").to_equal("refused")
+            case Err(error): expect(error.message()).to_equal("malformed paint document: layer 0 pixel value")
+
+    it "saves, reopens and exports through real files":
+        step("Write both files into a private directory")
+        val dir = secure_temp_dir(get_temp_dir(), "paint-export-spec-").unwrap()
+        expect(save_paint_file("{dir}/picture.spaint", masked_doc()).is_ok()).to_equal(true)
+        val back = open_paint_file("{dir}/picture.spaint").unwrap()
+        expect(back.layers[0].pixels[1]).to_equal(3362009728)
+        expect(export_png_file("{dir}/picture.png", back, transparent_compositor_config()).is_ok()).to_equal(true)
+        val image = decode_png_to_argb(file_read_bytes_result("{dir}/picture.png").unwrap()).unwrap()
+        expect(image.pixels[1].to_i64()).to_equal(550003762)
+        step("Open a file that does not exist")
+        match open_paint_file("{dir}/absent.spaint"):
+            case Ok(_): expect("opened").to_equal("refused")
+            case Err(error): expect(error.message()).to_start_with("file operation failed: ")
+        dir_remove_all(dir)

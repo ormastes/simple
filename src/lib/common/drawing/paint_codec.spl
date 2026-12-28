@@ -1,0 +1,233 @@
+# Paint file format — a layered DrawingDocument as versioned bytes
+#
+# Little-endian, uncompressed. Version 1:
+#   8  signature "SPLPAINT"      4  version        4  width      4  height
+#   8  active layer id           8  next layer id  4  layer count
+#   then for each layer, bottom first:
+#   8  layer id    4  name byte length    n  UTF-8 name    8  opacity (f64)
+#   1  blend tag   1  flags (1 visible, 2 locked, 4 has a mask)
+#   4 per pixel  RGBA words (see document.spl)    1 per pixel  mask, if any
+#   4  CRC-32 of every byte before it
+# The version is read before the checksum, so a newer file is reported as
+# newer even if its trailer changes. Lengths are checked before allocating.
+
+use std.common.binary_io.{BinaryReader, BinaryWriter, ByteOrder}
+use std.common.crypto.crc32.{crc32}
+use std.common.drawing.document.{BlendMode, DrawingDocument, DrawingLayer}
+use std.common.drawing.paint_edit.{PaintError, paint_check_shape}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+
+val PAINT_FILE_VERSION: i64 = 1
+val PAINT_FILE_MAX_SIDE: i64 = 65535
+val PAINT_FLAG_VISIBLE: i64 = 1
+val PAINT_FLAG_LOCKED: i64 = 2
+val PAINT_FLAG_MASK: i64 = 4
+val PAINT_MAX_WORD: i64 = 4294967295
+
+# ============================================================================
+# Encode
+# ============================================================================
+
+pub fn encode_paint_document(doc: DrawingDocument) -> Result<[u8], PaintError>:
+    """Encode a document. Anything decode would refuse is refused here."""
+    _check_content(doc)?
+    var out = BinaryWriter.new()
+    out.write_string("SPLPAINT")
+    _put_u32(out, PAINT_FILE_VERSION)
+    _put_u32(out, doc.width.to_i64())
+    _put_u32(out, doc.height.to_i64())
+    out.write_i64(doc.active_layer_id, ByteOrder.LittleEndian)
+    out.write_i64(doc.next_layer_id, ByteOrder.LittleEndian)
+    _put_u32(out, doc.layers.len())
+    for layer in doc.layers:
+        _put_layer_bytes(out, layer)
+    _put_u32(out, crc32(out.to_bytes()).to_i64())
+    Ok(out.to_bytes())
+
+fn _put_u32(out: BinaryWriter, value: i64):
+    out.write_u32(value as u32, ByteOrder.LittleEndian)
+
+fn _put_layer_bytes(out: BinaryWriter, layer: DrawingLayer):
+    val name = layer.name.bytes()
+    out.write_i64(layer.layer_id, ByteOrder.LittleEndian)
+    _put_u32(out, name.len())
+    out.write_bytes(name)
+    out.write_f64(layer.opacity, ByteOrder.LittleEndian)
+    out.write_u8(_blend_tag(layer.blend_mode) as u8)
+    var flags = 0
+    if layer.visible:
+        flags = flags + PAINT_FLAG_VISIBLE
+    if layer.locked:
+        flags = flags + PAINT_FLAG_LOCKED
+    if layer.mask.is_some():
+        flags = flags + PAINT_FLAG_MASK
+    out.write_u8(flags as u8)
+    for word in layer.pixels:
+        _put_u32(out, word)
+    if val mask = layer.mask:
+        for value in mask:
+            out.write_u8(value as u8)
+
+# ============================================================================
+# Decode
+# ============================================================================
+
+pub fn decode_paint_document(data: [u8]) -> Result<DrawingDocument, PaintError>:
+    """Decode a document, or say why the bytes are not one."""
+    val input = BinaryReader.new(data)
+    match input.read_bytes(8 as usize):
+        case Some(signature):
+            if signature != "SPLPAINT".bytes():
+                return Err(PaintError.Malformed("signature"))
+        case None: return Err(PaintError.Malformed("signature"))
+    val version = _get_u32(input)?
+    if version > PAINT_FILE_VERSION:
+        return Err(PaintError.NewerVersion(version))
+    if version < 1:
+        return Err(PaintError.Malformed("version"))
+    _check_sum(data)?
+
+    val width = _get_u32(input)?
+    val height = _get_u32(input)?
+    if width < 1 or height < 1 or width > PAINT_FILE_MAX_SIDE or height > PAINT_FILE_MAX_SIDE:
+        return Err(PaintError.Malformed("canvas size"))
+    val active = _get_i64(input)?
+    val next = _get_i64(input)?
+    val layer_count = _get_u32(input)?
+    var layers: [DrawingLayer] = []
+    while layers.len() < layer_count:
+        layers.push(_get_layer(input, width, height)?)
+    if _body_left(input) != 0:
+        return Err(PaintError.Malformed("trailing bytes"))
+    val doc = DrawingDocument(
+        width: width.to_i32(), height: height.to_i32(), layers: layers,
+        active_layer_id: active, next_layer_id: next
+    )
+    _check_content(doc)?
+    Ok(doc)
+
+fn _get_layer(input: BinaryReader, width: i64, height: i64) -> Result<DrawingLayer, PaintError>:
+    val layer_id = _get_i64(input)?
+    val name_bytes = _get_bytes(input, _get_u32(input)?)?
+    val name = match bytes_to_text_checked(name_bytes):
+        case Ok(value): value
+        case Err(_): return Err(PaintError.Malformed("layer name"))
+    val opacity = match input.read_f64(ByteOrder.LittleEndian):
+        case Some(value): value
+        case None: return Err(PaintError.Malformed("truncated"))
+    val tags = _get_bytes(input, 2)?
+    val mode = match _blend_from_tag(tags[0].to_i64()):
+        case Some(value): value
+        case None: return Err(PaintError.Malformed("blend mode"))
+    val flags = tags[1].to_i64()
+    if flags >= PAINT_FLAG_MASK * 2:
+        return Err(PaintError.Malformed("layer flags"))
+    val count = width * height
+    if _body_left(input) < count * 4:
+        return Err(PaintError.Malformed("truncated"))
+    var pixels: [i64] = [0; count]
+    var i = 0
+    while i < count:
+        pixels[i] = _get_u32(input)?
+        i = i + 1
+    var mask: [i64]? = None
+    if (flags & PAINT_FLAG_MASK) != 0:
+        var values: [i64] = []
+        for value in _get_bytes(input, count)?:
+            values.push(value.to_i64())
+        mask = Some(values)
+    Ok(DrawingLayer(
+        layer_id: layer_id, name: name, width: width.to_i32(), height: height.to_i32(),
+        pixels: pixels, opacity: opacity, blend_mode: mode,
+        visible: (flags & PAINT_FLAG_VISIBLE) != 0, locked: (flags & PAINT_FLAG_LOCKED) != 0, mask: mask
+    ))
+
+# Bytes left before the 4-byte checksum.
+fn _body_left(input: BinaryReader) -> i64:
+    input.remaining().to_i64() - 4
+
+fn _get_u32(input: BinaryReader) -> Result<i64, PaintError>:
+    match input.read_u32(ByteOrder.LittleEndian):
+        case Some(value): Ok(value.to_i64())
+        case None: Err(PaintError.Malformed("truncated"))
+
+fn _get_i64(input: BinaryReader) -> Result<i64, PaintError>:
+    match input.read_i64(ByteOrder.LittleEndian):
+        case Some(value): Ok(value)
+        case None: Err(PaintError.Malformed("truncated"))
+
+fn _get_bytes(input: BinaryReader, count: i64) -> Result<[u8], PaintError>:
+    if count > _body_left(input):
+        return Err(PaintError.Malformed("truncated"))
+    match input.read_bytes(count as usize):
+        case Some(bytes): Ok(bytes)
+        case None: Err(PaintError.Malformed("truncated"))
+
+# ============================================================================
+# Checks and tags
+# ============================================================================
+
+fn _check_sum(data: [u8]) -> Result<Nil, PaintError>:
+    val body_len = data.len() - 4
+    var body: [u8] = []
+    var i = 0
+    while i < body_len:
+        body.push(data[i])
+        i = i + 1
+    var stored = 0
+    var place = 3
+    while place >= 0:
+        stored = stored * 256 + data[body_len + place].to_i64()
+        place = place - 1
+    if crc32(body).to_i64() != stored:
+        return Err(PaintError.Malformed("checksum"))
+    Ok(nil)
+
+fn _check_content(doc: DrawingDocument) -> Result<Nil, PaintError>:
+    paint_check_shape(doc)?
+    if doc.width.to_i64() > PAINT_FILE_MAX_SIDE or doc.height.to_i64() > PAINT_FILE_MAX_SIDE:
+        return Err(PaintError.Malformed("canvas size"))
+    var seen: Dict<i64, bool> = {}
+    for layer in doc.layers:
+        # An id at or above the next one would be handed out twice.
+        if layer.layer_id >= doc.next_layer_id or seen.contains_key(layer.layer_id):
+            return Err(PaintError.Malformed("layer ids"))
+        seen[layer.layer_id] = true
+        for word in layer.pixels:
+            if word < 0 or word > PAINT_MAX_WORD:
+                return Err(PaintError.Malformed("layer {layer.layer_id} pixel value"))
+    Ok(nil)
+
+# Tags are part of the file format: never renumber them.
+fn _blend_tag(mode: BlendMode) -> i64:
+    match mode:
+        case Normal: 0
+        case Multiply: 1
+        case Screen: 2
+        case Overlay: 3
+        case Darken: 4
+        case Lighten: 5
+        case ColorDodge: 6
+        case ColorBurn: 7
+        case HardLight: 8
+        case SoftLight: 9
+        case Difference: 10
+        case Exclusion: 11
+        case Erase: 12
+
+fn _blend_from_tag(tag: i64) -> BlendMode?:
+    match tag:
+        case 0: Some(BlendMode.Normal)
+        case 1: Some(BlendMode.Multiply)
+        case 2: Some(BlendMode.Screen)
+        case 3: Some(BlendMode.Overlay)
+        case 4: Some(BlendMode.Darken)
+        case 5: Some(BlendMode.Lighten)
+        case 6: Some(BlendMode.ColorDodge)
+        case 7: Some(BlendMode.ColorBurn)
+        case 8: Some(BlendMode.HardLight)
+        case 9: Some(BlendMode.SoftLight)
+        case 10: Some(BlendMode.Difference)
+        case 11: Some(BlendMode.Exclusion)
+        case 12: Some(BlendMode.Erase)
+        case _: None
