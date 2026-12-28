@@ -149,6 +149,8 @@ jobs:
 
           sh scripts/release/assemble-sdk-spk.shs --selftest
           sh scripts/release/qualify-sdk-install.shs --selftest
+          sh scripts/release/assemble-simpleos-sdk-spk.shs --selftest
+          sh scripts/release/qualify-simpleos-sdk.shs --selftest
           sh scripts/release/write-package-launcher.shs --selftest
           sh scripts/release/test-installed-package.shs --selftest
           sh scripts/release/write-downloads-manifest.shs --selftest
@@ -170,7 +172,7 @@ jobs:
           SDK_VERSION=$(printf '%s\n' "$RELEASE_TAG" | sed -E 's/^sdk-v?//')
 
           STABLE_PLATFORMS="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc"
-          ALL_PLATFORMS="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc,darwin-x86_64,windows-aarch64,linux-riscv64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
+          ALL_PLATFORMS="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc,darwin-x86_64,windows-aarch64,linux-riscv64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64,simpleos-x86_64,simpleos-aarch64,simpleos-riscv64"
           case "$INPUT_PLATFORMS" in
             stable) PLATFORMS_CSV="$STABLE_PLATFORMS" ;;
             all) PLATFORMS_CSV="$ALL_PLATFORMS" ;;
@@ -192,6 +194,9 @@ jobs:
               "freebsd-x86_64": ("elf", "experimental", "ubuntu-24.04"),
               "freebsd-aarch64": ("elf", "experimental", "ubuntu-24.04"),
               "freebsd-riscv64": ("elf", "experimental", "ubuntu-24.04"),
+              "simpleos-x86_64": ("elf", "experimental", "ubuntu-24.04"),
+              "simpleos-aarch64": ("elf", "experimental", "ubuntu-24.04"),
+              "simpleos-riscv64": ("elf", "experimental", "ubuntu-24.04"),
           }
           out = []
           for p in [x.strip() for x in csv.split(",") if x.strip()]:
@@ -235,15 +240,104 @@ jobs:
       run:
         shell: bash
     outputs:
-      spk_name: ${{ steps.asm.outputs.spk_name }}
-      producer_digest: ${{ steps.asm.outputs.producer_digest }}
+      spk_name: ${{ steps.asm_simpleos.outputs.spk_name || steps.asm.outputs.spk_name }}
+      producer_digest: ${{ steps.asm_simpleos.outputs.producer_digest || steps.asm.outputs.producer_digest }}
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.select.outputs.target_commit }}
           persist-credentials: false
+      - name: Download SimpleOS sysroot & optional OS archive
+        id: dl_simpleos
+        if: startsWith(matrix.target.platform, 'simpleos-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.target.platform }}
+          SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
+        run: |
+          set -euo pipefail
+          . ./scripts/lib/host.shs
+          verify_sha256_pair() {
+            _f=$1
+            _sf=$2
+            [ -f "$_f" ] && [ -s "$_f" ] && [ -f "$_sf" ] || return 1
+            _exp=$(awk 'NR == 1 { print tolower($1) }' "$_sf")
+            _act=$(host_sha256_file "$_f" | tr 'A-F' 'a-f')
+            [ -n "$_exp" ] && [ "$_act" = "$_exp" ]
+          }
+          work="$RUNNER_TEMP/simpleos-sdk-inputs"
+          mkdir -p "$work"
+          rc_ver=$(printf '%s\n' "$SIMPLE_RC_TAG" | sed -E 's/^(rc-|compiler-v|v)//')
+          assets=$(gh release view "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          sys_asset="simple-sysroot-${rc_ver}-${PLATFORM}.tar.gz"
+          if ! printf '%s\n' "$assets" | grep -Fxq "$sys_asset"; then
+            sys_asset=$(printf '%s\n' "$assets" | grep -E "^simple-sysroot-.*-${PLATFORM}\\.tar\\.gz$" | head -n 1 || true)
+          fi
+          [ -n "$sys_asset" ] || {
+            echo "::warning::No SimpleOS sysroot archive matching simple-sysroot-*-${PLATFORM}.tar.gz in $SIMPLE_RC_TAG (experimental, non-blocking)"
+            exit 1
+          }
+          gh release download "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+            -p "$sys_asset" -p "${sys_asset}.sha256" -D "$work"
+          verify_sha256_pair "$work/$sys_asset" "$work/${sys_asset}.sha256" || {
+            echo "SHA-256 verification failed for $sys_asset (from $SIMPLE_RC_TAG)" >&2
+            exit 1
+          }
+          echo "sysroot_archive=$work/$sys_asset" >> "$GITHUB_OUTPUT"
+          echo "sysroot_sha256=$work/${sys_asset}.sha256" >> "$GITHUB_OUTPUT"
+          os_asset="simple-os-${rc_ver}-${PLATFORM}.tar.gz"
+          if ! printf '%s\n' "$assets" | grep -Fxq "$os_asset"; then
+            os_asset=$(printf '%s\n' "$assets" | grep -E "^simple-os-.*-${PLATFORM}\\.tar\\.gz$" | head -n 1 || true)
+          fi
+          if [ -n "$os_asset" ]; then
+            gh release download "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              -p "$os_asset" -p "${os_asset}.sha256" -D "$work"
+            if verify_sha256_pair "$work/$os_asset" "$work/${os_asset}.sha256"; then
+              echo "os_archive=$work/$os_asset" >> "$GITHUB_OUTPUT"
+              echo "os_sha256=$work/${os_asset}.sha256" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::Skipping optional OS metadata archive $os_asset due to SHA-256 verification failure"
+            fi
+          fi
+      - name: Assemble SimpleOS target-SDK SPK
+        id: asm_simpleos
+        if: startsWith(matrix.target.platform, 'simpleos-')
+        env:
+          VERSION: ${{ needs.select.outputs.version }}
+          PLATFORM: ${{ matrix.target.platform }}
+          VARIANT: ${{ needs.select.outputs.variant }}
+          SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
+          SYSROOT_ARCHIVE: ${{ steps.dl_simpleos.outputs.sysroot_archive }}
+          SYSROOT_SHA256: ${{ steps.dl_simpleos.outputs.sysroot_sha256 }}
+          OS_ARCHIVE: ${{ steps.dl_simpleos.outputs.os_archive }}
+          OS_SHA256: ${{ steps.dl_simpleos.outputs.os_sha256 }}
+        run: |
+          set -euo pipefail
+          out_dir="build/sdk/assemble/$PLATFORM"
+          mkdir -p "$out_dir"
+          set -- \
+            --version "$VERSION" \
+            --platform "$PLATFORM" \
+            --variant "$VARIANT" \
+            --source-revision "$SOURCE_REVISION" \
+            --sysroot "$SYSROOT_ARCHIVE" \
+            --sysroot-sha256 "$SYSROOT_SHA256" \
+            --source-root "$PWD" \
+            --out-dir "$out_dir"
+          if [ -n "$OS_ARCHIVE" ]; then
+            set -- "$@" --os-metadata "$OS_ARCHIVE"
+            [ -n "$OS_SHA256" ] && set -- "$@" --os-metadata-sha256 "$OS_SHA256"
+          fi
+          asm_out=$(sh scripts/release/assemble-simpleos-sdk-spk.shs "$@")
+          printf '%s\n' "$asm_out"
+          spk_name=$(printf '%s\n' "$asm_out" | sed -n 's/^PACKAGED=//p' | head -n 1)
+          inv_name=$(printf '%s\n' "$asm_out" | sed -n 's/^INVENTORY=//p' | head -n 1)
+          prod_dig=$(sed -n 's/^producer_digest:[[:space:]]*//p' "$out_dir/$inv_name" | head -n 1)
+          echo "spk_name=$spk_name" >> "$GITHUB_OUTPUT"
+          echo "producer_digest=$prod_dig" >> "$GITHUB_OUTPUT"
       - name: Download compiler & tools producer archives
         id: dl
+        if: ${{ !startsWith(matrix.target.platform, 'simpleos-') }}
         env:
           GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ matrix.target.platform }}
@@ -801,6 +895,7 @@ jobs:
           echo "tools_dir=$tools_out" >> "$GITHUB_OUTPUT"
       - name: Assemble simple-sdk SPK
         id: asm
+        if: ${{ !startsWith(matrix.target.platform, 'simpleos-') }}
         env:
           VERSION: ${{ needs.select.outputs.version }}
           PLATFORM: ${{ matrix.target.platform }}
@@ -957,7 +1052,34 @@ jobs:
         with:
           name: sdk-spk-${{ matrix.target.platform }}
           path: build/sdk/in/${{ matrix.target.platform }}
+      - name: Run SimpleOS target-SDK clean-install qualification
+        if: startsWith(matrix.target.platform, 'simpleos-')
+        env:
+          PLATFORM: ${{ matrix.target.platform }}
+          ABI: ${{ matrix.target.abi }}
+          VARIANT: ${{ needs.select.outputs.variant }}
+          SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
+        run: |
+          set -euo pipefail
+          in_dir="build/sdk/in/$PLATFORM"
+          spk=$(find "$in_dir" -maxdepth 1 -type f -name "simple-sdk-*.spk" | head -n 1)
+          [ -n "$spk" ] || { echo "Missing downloaded SPK in $in_dir" >&2; exit 1; }
+          inv=$(find "$in_dir" -maxdepth 1 -type f -name "*.inventory.sdn" | head -n 1)
+          prod_dig=$(sed -n 's/^producer_digest:[[:space:]]*//p' "$inv" | head -n 1)
+          out_dir="build/sdk/qualify/$PLATFORM"
+          mkdir -p "$out_dir"
+          sh scripts/release/qualify-simpleos-sdk.shs \
+            --archive "$spk" \
+            --sha256-file "${spk}.sha256" \
+            --platform "$PLATFORM" \
+            --abi "$ABI" \
+            --variant "$VARIANT" \
+            --source-revision "$SOURCE_REVISION" \
+            --producer-digest "$prod_dig" \
+            --source-root "$PWD" \
+            --out-dir "$out_dir"
       - name: Run 6-gate clean-install SDK qualification
+        if: ${{ !startsWith(matrix.target.platform, 'simpleos-') }}
         env:
           PLATFORM: ${{ matrix.target.platform }}
           ABI: ${{ matrix.target.abi }}

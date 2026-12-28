@@ -536,10 +536,15 @@ write_manifest() {
   _sdk_stable_qualified=0
   _sdk_unqualified=0
   _sdk_missing=0
+  _target_sdk_qualified=0
   _selected_stable=0
 
   while IFS="$(printf '\t')" read -r _p _triple _abi _tier; do
-    [ "$_tier" = "stable" ] && _selected_stable=$((_selected_stable + 1))
+    _profile="sdk"
+    case "$_p" in
+      simpleos-*) _profile="target-sdk" ;;
+    esac
+    [ "$_profile" = "sdk" ] && [ "$_tier" = "stable" ] && _selected_stable=$((_selected_stable + 1))
     _prereqs=$(host_prereqs_for "$_p")
     _spk=$(find_sdk_archive "$_sdk_dir" "$_version" "$_p" "$_variant" || true)
 
@@ -564,7 +569,115 @@ write_manifest() {
     _cap_cfld="none"
     _cap_doctor="none"
 
-    if [ -n "$_spk" ] && [ -f "$_spk" ]; then
+    if [ "$_profile" = "target-sdk" ]; then
+      if [ -n "$_spk" ] && [ -f "$_spk" ]; then
+        _row_state="unqualified"
+        _spk_sha=$(verify_spk_pair "$_spk" || true)
+        _inv=$(find_sdk_inventory "$_spk" "${_sdk_dir:-}" "$_p" "$_tmp" || true)
+        if [ -n "$_inv" ] && [ -f "$_inv" ]; then
+          _inv_version=$(sdn_field "$_inv" version)
+          _inv_profile=$(sdn_field "$_inv" profile)
+          _inv_platform=$(sdn_field "$_inv" platform)
+          _inv_abi=$(sdn_field "$_inv" abi)
+          _inv_tier=$(sdn_field "$_inv" tier)
+          _inv_variant=$(sdn_field "$_inv" variant)
+          _inv_rev=$(sdn_field "$_inv" source_revision)
+          _inv_rs=$(sdn_field "$_inv" sysroot_receipt_sha256)
+          _inv_meta_ok=1
+          if [ -z "$_inv_version" ] || [ "$_inv_version" != "$_version" ]; then
+            echo "write-downloads-manifest: refusing to qualify $_p: inventory version '${_inv_version:-empty}' != manifest version '$_version' ($_inv)" >&2
+            _inv_meta_ok=0
+          fi
+          if [ "$_inv_profile" != "target-sdk" ]; then
+            echo "write-downloads-manifest: refusing to qualify $_p: inventory profile '${_inv_profile:-empty}' != 'target-sdk' ($_inv)" >&2
+            _inv_meta_ok=0
+          fi
+          if [ "$_inv_platform" != "$_p" ]; then
+            echo "write-downloads-manifest: refusing to qualify $_p: inventory platform '${_inv_platform:-empty}' != '$_p' ($_inv)" >&2
+            _inv_meta_ok=0
+          fi
+          if [ "$_inv_abi" != "elf" ]; then
+            echo "write-downloads-manifest: refusing to qualify $_p: inventory abi '${_inv_abi:-empty}' != 'elf' ($_inv)" >&2
+            _inv_meta_ok=0
+          fi
+          if [ -n "$_inv_tier" ] && [ "$_inv_tier" != "experimental" ]; then
+            echo "write-downloads-manifest: refusing to qualify $_p: inventory tier '$_inv_tier' != 'experimental' ($_inv)" >&2
+            _inv_meta_ok=0
+          fi
+          if [ -n "$_inv_variant" ] && [ "$_inv_variant" != "$_variant" ]; then
+            echo "write-downloads-manifest: refusing to qualify $_p: inventory variant '$_inv_variant' != '$_variant' ($_inv)" >&2
+            _inv_meta_ok=0
+          fi
+          if [ -n "$_inv_rev" ] && [ "$_inv_rev" != "$_source_revision" ]; then
+            echo "write-downloads-manifest: refusing to qualify $_p: inventory source_revision '$_inv_rev' != '$_source_revision' ($_inv)" >&2
+            _inv_meta_ok=0
+          fi
+          printf '%s\n' "$_inv_rs" | grep -Eq '^[0-9a-f]{64}$' || {
+            echo "write-downloads-manifest: refusing to qualify $_p: invalid sysroot_receipt_sha256 '${_inv_rs:-empty}' ($_inv)" >&2
+            _inv_meta_ok=0
+          }
+          if [ "$_inv_meta_ok" -eq 1 ] && [ -n "$_spk_sha" ]; then
+            _inv_phase=$(sdn_field "$_inv" phase)
+            _inv_rt=$(sdn_field "$_inv" runtime_abi)
+            _inv_std=$(sdn_field "$_inv" stdlib_id)
+            _inv_prod=$(sdn_field "$_inv" producer_digest)
+            [ -n "$_inv_phase" ] && _phase="$_inv_phase"
+            [ -n "$_inv_rt" ] && _rt_abi="$_inv_rt"
+            [ -n "$_inv_std" ] && _stdlib_id="$_inv_std"
+            [ -n "$_inv_prod" ] && _prod_dig="$_inv_prod"
+            _qsum=""
+            for _qs in \
+              "${_sdk_receipts_dir:-}/$_p/qualification_summary.sdn" \
+              "${_sdk_receipts_dir:-}/sdk-qualify-$_p/qualification_summary.sdn"; do
+              if [ -n "$_sdk_receipts_dir" ] && [ -f "$_qs" ]; then
+                _qsum="$_qs"
+                break
+              fi
+            done
+            if [ -n "$_qsum" ] && \
+               [ "$(sdn_field "$_qsum" schema)" = "simple-simpleos-sdk-qualification-summary/1" ] && \
+               [ "$(sdn_field "$_qsum" state)" = "qualified" ] && \
+               [ "$(sdn_field "$_qsum" profile)" = "target-sdk" ] && \
+               [ "$(sdn_field "$_qsum" platform)" = "$_p" ] && \
+               [ "$(sdn_field "$_qsum" abi)" = "elf" ] && \
+               [ "$(sdn_field "$_qsum" tier)" = "experimental" ] && \
+               [ "$(sdn_field "$_qsum" source_revision)" = "$_source_revision" ] && \
+               [ "$(sdn_field "$_qsum" archive_sha256)" = "$_spk_sha" ] && \
+               [ "$(sdn_field "$_qsum" sysroot_receipt_sha256)" = "$_inv_rs" ] && \
+               [ "$(sdn_field "$_qsum" elf_check)" = "pass" ] && \
+               [ -n "$_phase" ] && [ "$_phase" != "none" ]; then
+              _row_state="qualified"
+              _asset_name=$(basename -- "$_spk")
+              _asset_url="https://github.com/ormastes/simple/releases/download/${_release_tag}/${_asset_name}"
+              _byte_len=$(host_stat_size "$_spk")
+              _sha256="$_spk_sha"
+              _qual_ref="https://github.com/ormastes/simple/releases/tag/${_release_tag}"
+              _target_sdk_qualified=$((_target_sdk_qualified + 1))
+              cat >> "$_index_entries" <<EOF
+  - platform: $_p
+    abi: $_abi
+    profile: target-sdk
+    variant: $_variant
+    state: qualified
+    archive_sha256: $_sha256
+    asset_name: $_asset_name
+    asset_url: $_asset_url
+EOF
+            fi
+          fi
+        fi
+        if [ "$_row_state" != "qualified" ]; then
+          _asset_name="none"
+          _asset_url="none"
+          _byte_len=0
+          _sha256="none"
+        fi
+      else
+        if [ -n "$_sdk_receipts_dir" ] && { [ -f "$_sdk_receipts_dir/$_p/qualification_summary.sdn" ] || [ -f "$_sdk_receipts_dir/sdk-qualify-$_p/qualification_summary.sdn" ]; }; then
+          _row_state="unqualified"
+        fi
+      fi
+    elif [ -n "$_spk" ] && [ -f "$_spk" ]; then
       _row_state="unqualified"
       _spk_sha=$(verify_spk_pair "$_spk" || true)
       _inv=$(find_sdk_inventory "$_spk" "${_sdk_dir:-}" "$_p" "$_tmp" || true)
@@ -676,7 +789,7 @@ EOF
     cat >> "$_sdk_rows" <<EOF
   - id: $_row_id
     product_id: simple-sdk
-    profile: sdk
+    profile: $_profile
     platform: $_p
     triple: $_triple
     abi: $_abi
@@ -1084,7 +1197,103 @@ EOF
     echo "SELFTEST FAIL: --require-sdk unexpectedly succeeded on mismatched inventory version" >&2; exit 1;
   fi
 
-  echo "PASS — write-downloads-manifest selftest (bootstrap-only, partial Linux SDK, two-Windows-ABI, platform-wide-rc bootstrap schema, mismatched inventory version all validated)"
+  # 6. SimpleOS target-sdk row (pass + bad-profile + bad-abi rejections)
+  mkdir -p "$_st_tmp/sos_sdk" "$_st_tmp/sos_rcp/simpleos-x86_64"
+  _sos_pkg="simple-sdk-1.0.0-rc.81-simpleos-x86_64"
+  _sos_rs="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  mkdir -p "$_st_tmp/sos_sdk/$_sos_pkg"
+  cat > "$_st_tmp/sos_sdk/$_sos_pkg/SDK_INVENTORY.sdn" <<EOF
+schema: simple-sdk-inventory/1
+product_id: simple-sdk
+profile: target-sdk
+version: 1.0.0-rc.81
+platform: simpleos-x86_64
+triple: x86_64-unknown-simpleos
+abi: elf
+tier: experimental
+variant: release
+phase: experimental-sysroot
+runtime_abi: simpleos-elf-x86_64-v1
+stdlib_id: simpleos-sysroot-1.0.0-rc.81
+source_revision: $_sha
+producer_digest: $_prod
+sysroot_receipt_sha256: $_sos_rs
+has_guest_simple: false
+has_os_metadata: false
+EOF
+  tar -czf "$_st_tmp/sos_sdk/${_sos_pkg}.spk" -C "$_st_tmp/sos_sdk" "$_sos_pkg"
+  _sos_sha=$(host_sha256_file "$_st_tmp/sos_sdk/${_sos_pkg}.spk" | tr 'A-F' 'a-f')
+  printf '%s  %s\n' "$_sos_sha" "${_sos_pkg}.spk" > "$_st_tmp/sos_sdk/${_sos_pkg}.spk.sha256"
+  cp "$_st_tmp/sos_sdk/$_sos_pkg/SDK_INVENTORY.sdn" "$_st_tmp/sos_sdk/${_sos_pkg}.inventory.sdn"
+  cat > "$_st_tmp/sos_rcp/simpleos-x86_64/qualification_summary.sdn" <<EOF
+schema: simple-simpleos-sdk-qualification-summary/1
+state: qualified
+profile: target-sdk
+platform: simpleos-x86_64
+triple: x86_64-unknown-simpleos
+abi: elf
+tier: experimental
+variant: release
+source_revision: $_sha
+producer_digest: $_prod
+sysroot_receipt_sha256: $_sos_rs
+archive_name: ${_sos_pkg}.spk
+archive_sha256: $_sos_sha
+elf_check: pass
+cross_link: skipped
+qemu_smoke: skipped
+EOF
+  sh "$0" \
+    --release-tag "sdk-1.0.0-rc.81" \
+    --version "1.0.0-rc.81" \
+    --source-revision "$_sha" \
+    --platforms "simpleos-x86_64" \
+    --sdk-dir "$_st_tmp/sos_sdk" \
+    --sdk-receipts-dir "$_st_tmp/sos_rcp" \
+    --out "$_st_tmp/sos_ok.sdn" \
+    --index-out "$_st_tmp/sos_ok.index.sdn" >/dev/null
+  grep -Fq 'profile: target-sdk' "$_st_tmp/sos_ok.sdn" && \
+  grep -Fq 'platform: simpleos-x86_64' "$_st_tmp/sos_ok.sdn" && \
+  grep -Fq 'abi: elf' "$_st_tmp/sos_ok.sdn" && \
+  grep -Fq 'state: qualified' "$_st_tmp/sos_ok.sdn" || {
+    echo "SELFTEST FAIL: expected qualified simpleos-x86_64 target-sdk row" >&2; exit 1;
+  }
+
+  # Negative: bad profile in inventory must stay unqualified
+  sed 's/^profile: target-sdk$/profile: sdk/' \
+    "$_st_tmp/sos_sdk/${_sos_pkg}.inventory.sdn" > "$_st_tmp/sos_sdk/${_sos_pkg}.inventory.sdn.tmp"
+  mv "$_st_tmp/sos_sdk/${_sos_pkg}.inventory.sdn.tmp" "$_st_tmp/sos_sdk/${_sos_pkg}.inventory.sdn"
+  _sos_bp_diag=$(sh "$0" \
+    --release-tag "sdk-1.0.0-rc.81" \
+    --version "1.0.0-rc.81" \
+    --source-revision "$_sha" \
+    --platforms "simpleos-x86_64" \
+    --sdk-dir "$_st_tmp/sos_sdk" \
+    --sdk-receipts-dir "$_st_tmp/sos_rcp" \
+    --out "$_st_tmp/sos_bad_prof.sdn" 2>&1)
+  grep -Fq 'state: unqualified' "$_st_tmp/sos_bad_prof.sdn" && \
+  printf '%s\n' "$_sos_bp_diag" | grep -Fq "!= 'target-sdk'" || {
+    echo "SELFTEST FAIL: bad profile on simpleos-x86_64 was not rejected to unqualified" >&2; exit 1;
+  }
+
+  # Negative: bad abi in inventory must stay unqualified
+  sed -e 's/^profile: sdk$/profile: target-sdk/' -e 's/^abi: elf$/abi: gnu/' \
+    "$_st_tmp/sos_sdk/${_sos_pkg}.inventory.sdn" > "$_st_tmp/sos_sdk/${_sos_pkg}.inventory.sdn.tmp"
+  mv "$_st_tmp/sos_sdk/${_sos_pkg}.inventory.sdn.tmp" "$_st_tmp/sos_sdk/${_sos_pkg}.inventory.sdn"
+  _sos_ba_diag=$(sh "$0" \
+    --release-tag "sdk-1.0.0-rc.81" \
+    --version "1.0.0-rc.81" \
+    --source-revision "$_sha" \
+    --platforms "simpleos-x86_64" \
+    --sdk-dir "$_st_tmp/sos_sdk" \
+    --sdk-receipts-dir "$_st_tmp/sos_rcp" \
+    --out "$_st_tmp/sos_bad_abi.sdn" 2>&1)
+  grep -Fq 'state: unqualified' "$_st_tmp/sos_bad_abi.sdn" && \
+  printf '%s\n' "$_sos_ba_diag" | grep -Fq "!= 'elf'" || {
+    echo "SELFTEST FAIL: bad abi on simpleos-x86_64 was not rejected to unqualified" >&2; exit 1;
+  }
+
+  echo "PASS — write-downloads-manifest selftest (bootstrap-only, partial Linux SDK, two-Windows-ABI, platform-wide-rc bootstrap schema, mismatched inventory version, simpleos target-sdk all validated)"
 }
 
 RELEASE_TAG=""
