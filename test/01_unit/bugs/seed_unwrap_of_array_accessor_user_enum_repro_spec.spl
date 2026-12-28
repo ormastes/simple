@@ -1,0 +1,102 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Seed unwrap and expect on array accessors of user enums and structs
+
+Reproducer spec for `seed_unwrap_of_array_accessor_reads_user_enum_payload_2026-12-25`:
+1. `.unwrap()` and `.expect(msg)` on `[E]` (`pop`, `first`, `last`, `remove`) where `E` is a user enum
+   must return the enum value `E` itself, never `rt_enum_payload(E)`.
+2. User enums declaring `Ok` / `Err` variants (`Reply.Ok`, `Reply.Err`) must not be misclassified as
+   builtin `Result` by `.expect(msg)` (no spurious panic on `Reply.Err`, no payload extraction on `Reply.Ok`).
+3. `.expect(msg)` on struct array accessors (`parts.last().expect("none").n`) and `Part?` must preserve
+   the static struct type in HIR even when another struct declares a same-named field at a different offset.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run}
+
+struct DecoyFieldN:
+    pad: text
+    n: text
+
+struct PartItem:
+    n: i64
+
+enum AstItem:
+    Expr(part: PartItem)
+    Num(v: i64)
+    Leaf
+
+enum UserReply:
+    Ok(code: i64)
+    Err(code: i64)
+
+fn ast_code(item: AstItem) -> i64:
+    match item:
+        case AstItem.Expr(p): 10 + p.n
+        case AstItem.Num(v): 20 + v
+        case AstItem.Leaf: 30
+        case _: -1
+
+fn reply_code(r: UserReply) -> i64:
+    match r:
+        case UserReply.Ok(c): 40 + c
+        case UserReply.Err(c): 50 + c
+        case _: -1
+
+fn make_items() -> [AstItem]:
+    [AstItem.Expr(PartItem(n: 1)), AstItem.Num(2), AstItem.Leaf]
+
+fn maybe_part(k: i64) -> PartItem?:
+    if k == 0:
+        return None
+    PartItem(n: k)
+
+fn maybe_reply(k: i64) -> UserReply?:
+    if k == 0:
+        return None
+    UserReply.Err(k)
+
+describe "seed array accessor unwrap and expect on user enums and structs (reproducer)":
+    it "returns the user enum element rather than its payload for pop/first/last/remove unwrap and expect":
+        var a = make_items()
+        expect(ast_code(a.pop().unwrap())).to_equal(30)
+        expect(ast_code(a.pop().unwrap())).to_equal(22)
+        expect(ast_code(a.pop().unwrap())).to_equal(11)
+        expect(a.len()).to_equal(0)
+
+        var b = make_items()
+        expect(ast_code(b.first().unwrap())).to_equal(11)
+        expect(ast_code(b.last().unwrap())).to_equal(30)
+        expect(ast_code(b.first().expect("none"))).to_equal(11)
+        expect(ast_code(b.last().expect("none"))).to_equal(30)
+        expect(ast_code(b.pop().expect("none"))).to_equal(30)
+        expect(ast_code(b.pop().expect("none"))).to_equal(22)
+        expect(ast_code(b.remove(0).expect("none"))).to_equal(11)
+
+    it "does not misclassify user enum variants named Ok and Err as builtin Result in unwrap or expect":
+        var replies = [UserReply.Err(5), UserReply.Ok(4)]
+        expect(reply_code(replies.pop().unwrap())).to_equal(44)
+        expect(reply_code(replies.last().expect("none"))).to_equal(55)
+        val bound = replies.last()
+        expect(reply_code(bound.expect("none"))).to_equal(55)
+        expect(reply_code(maybe_reply(6).expect("none"))).to_equal(56)
+
+    it "preserves static struct field types on accessor and optional expect with colliding field names":
+        val decoy = DecoyFieldN(pad: "x", n: "label")
+        expect(decoy.n).to_equal("label")
+
+        var parts = [PartItem(n: 1), PartItem(n: 2), PartItem(n: 3)]
+        expect(parts.first().unwrap().n).to_equal(1)
+        expect(parts.first().expect("none").n).to_equal(1)
+        expect(parts.last().expect("none").n).to_equal(3)
+        expect(parts.pop().expect("none").n).to_equal(3)
+        expect(parts.remove(0).expect("none").n).to_equal(1)
+        expect(maybe_part(9).expect("none").n).to_equal(9)
+
+    it "executes the 30-case enum_list_unwrap fixture cleanly under strict seed JIT":
+        val (out, err, code) = process_run("env", ["SIMPLE_JIT_STRICT=1", simple_binary(), "run", "test/fixtures/compiler/enum_list_unwrap.spl"])
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal("")
+

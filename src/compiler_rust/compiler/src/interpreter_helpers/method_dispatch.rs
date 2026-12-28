@@ -1272,6 +1272,13 @@ pub(crate) fn call_method_on_value_with_args(
     if let Some(func) = _functions
         .get(method)
         .filter(|func| crate::interpreter::interpreter_call::ufcs_receiver_accepted(func, &recv_val, _classes, _enums))
+        .filter(|func| {
+            !(matches!(
+                method,
+                "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "is_some" | "is_none"
+            ) && !func.params.iter().any(|p| p.variadic)
+                && 1 + _args.len() > func.params.len())
+        })
         .cloned()
     {
         if let (Some(rest), Some(exprs)) = (func.params.get(1..), arg_exprs) {

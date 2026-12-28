@@ -5533,6 +5533,49 @@ impl Lowerer {
         // Both the presence test and payload extraction must read the same
         // value. Cloning the original HIR expression here duplicates calls
         // (and their effects) on the present branch.
+        // Decision 21: `[Result<T, E>].pop()/first()/last()/get()/remove()`
+        // yields `Option<Result<T, E>>`, so coalescing tests array-element
+        // presence (`rt_is_some`) and preserves a present `Ok`/`Err` element
+        // typed `Result<T, E>` rather than unwrapping `Result::Ok`.
+        let is_result_array_accessor = (self.is_optional_typed_array_accessor(&expr_hir)
+            || matches!(
+                &expr_hir.kind,
+                HirExprKind::MethodCall {
+                    receiver: arr,
+                    method,
+                    args,
+                    ..
+                } if matches!(self.module.types.get(arr.ty), Some(HirType::Array { .. }))
+                    && args.len() == 1
+                    && method == "get"
+            ))
+            && matches!(
+                self.module.types.get(expr_hir.ty),
+                Some(HirType::Enum { name, .. }) if name == "Result"
+            );
+        if is_result_array_accessor {
+            let result_ty = expr_hir.ty;
+            let (store_subject, subject_ref) = Self::coalesce_subject(expr_hir, ctx);
+            let selected = HirExpr {
+                kind: HirExprKind::If {
+                    condition: Box::new(HirExpr {
+                        kind: HirExprKind::BuiltinCall {
+                            name: "rt_is_some".to_string(),
+                            args: vec![subject_ref.clone()],
+                        },
+                        ty: TypeId::BOOL,
+                    }),
+                    then_branch: Box::new(subject_ref),
+                    else_branch: Some(Box::new(default_hir)),
+                },
+                ty: result_ty,
+            };
+            return Ok(HirExpr {
+                kind: HirExprKind::Block(vec![store_subject, HirStmt::Expr(selected)]),
+                ty: result_ty,
+            });
+        }
+
         let mut subject_ty = expr_hir.ty;
         let (store_subject, mut expr_hir) = Self::coalesce_subject(expr_hir, ctx);
         let mut stores = vec![store_subject];

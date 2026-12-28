@@ -1,0 +1,84 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: builtin Option/Result, optional-element lists, and user-defined expect/unwrap on accessors
+
+Prevention spec for `seed_unwrap_of_array_accessor_reads_user_enum_payload_2026-12-25`:
+1. Builtin `Result<T, E>` `.unwrap()`, `.expect(msg)`, `.unwrap_err()`, and `[Result<T, E>]` `pop() ?? fallback`
+   keep Decision 21 `[Result].pop() -> Option<Result>` and `Result` payload extraction semantics.
+2. Lists of optionals (`[T?]`) keep `T?` on `.pop().unwrap()` / `.pop().expect(msg)`.
+3. User types declaring their own `fn expect(msg: text)` or `fn unwrap()` keep dispatching to the user method.
+4. Scalar and text array accessors keep exact `.unwrap()`, `.expect(msg)`, and `.unwrap_or(default)` behavior.
+"""
+use std.spec.{describe, it, expect}
+
+enum PrevNode:
+    Num(v: i64)
+    Leaf
+
+struct CustomExpectBox:
+    n: i64
+    fn expect(msg: text) -> i64:
+        self.n + msg.len() * 10
+
+    fn unwrap() -> i64:
+        self.n + 100
+
+fn prev_node_code(n: PrevNode) -> i64:
+    match n:
+        case PrevNode.Num(v): 20 + v
+        case PrevNode.Leaf: 30
+        case _: -1
+
+fn make_prev_opt(k: i64) -> PrevNode?:
+    if k == 0:
+        return None
+    PrevNode.Num(k)
+
+fn make_prev_res(k: i64) -> Result<PrevNode, text>:
+    if k == 0:
+        return Err("no")
+    Ok(PrevNode.Num(k))
+
+describe "seed array accessor unwrap and expect parity (prevention)":
+    it "preserves builtin Result unwrap, expect, unwrap_err, and Decision 21 [Result].pop() coalesce":
+        expect(prev_node_code(make_prev_res(6).unwrap())).to_equal(26)
+        expect(prev_node_code(make_prev_res(4).expect("ok"))).to_equal(24)
+        expect(make_prev_res(0).unwrap_err()).to_equal("no")
+
+        var rs: [Result<PrevNode, text>] = [make_prev_res(7), make_prev_res(0)]
+        val r_err: Result<PrevNode, text> = rs.pop() ?? Ok(PrevNode.Leaf)
+        expect(r_err.unwrap_err()).to_equal("no")
+        val r_ok: Result<PrevNode, text> = rs.pop() ?? Err("no")
+        expect(prev_node_code(r_ok.unwrap())).to_equal(27)
+
+    it "preserves optional element type T? on [T?] pop unwrap and expect":
+        var os: [PrevNode?] = [make_prev_opt(8), make_prev_opt(9), None]
+        expect(os.pop().is_some()).to_equal(false)
+        val p1 = os.pop().expect("present")
+        expect(p1.is_some()).to_equal(true)
+        expect(prev_node_code(p1.unwrap())).to_equal(29)
+        val p2 = os.pop().unwrap()
+        expect(p2.is_some()).to_equal(true)
+        expect(prev_node_code(p2.unwrap())).to_equal(28)
+
+    it "keeps user-declared expect and unwrap methods on struct array accessors":
+        var boxes = [CustomExpectBox(n: 5), CustomExpectBox(n: 7)]
+        expect(boxes.first().unwrap()).to_equal(105)
+        expect(boxes.last().expect("ab")).to_equal(27)
+        expect(boxes.pop().expect("xyz")).to_equal(37)
+
+    it "preserves scalar and text array accessor unwrap and expect":
+        var words = ["alpha", "beta"]
+        expect(words.first().expect("none")).to_equal("alpha")
+        expect(words.pop().expect("none")).to_equal("beta")
+
+        var nums = [10, 20, 30]
+        expect(nums.first().expect("none")).to_equal(10)
+        expect(nums.last().expect("none")).to_equal(30)
+        expect(nums.pop().expect("none")).to_equal(30)
+
+        var floats = [1.5, 2.5]
+        expect(floats.first().expect("none")).to_equal(1.5)
+        expect(floats.pop().expect("none")).to_equal(2.5)
