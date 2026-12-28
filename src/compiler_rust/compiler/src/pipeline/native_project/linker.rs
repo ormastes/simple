@@ -530,6 +530,75 @@ fn msvc_stub_fallback_link_args() -> &'static [&'static str] {
     &["/FORCE:MULTIPLE"]
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn msvc_has_opt_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let upper = arg.replace('"', "").trim().to_ascii_uppercase();
+        upper.starts_with("/OPT:") || upper.starts_with("-OPT:")
+    })
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn msvc_has_threads_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let upper = arg.replace('"', "").trim().to_ascii_uppercase();
+        upper.starts_with("/THREADS:") || upper.starts_with("-THREADS:")
+    })
+}
+
+/// Pure helper computing MSVC `/OPT:...` and lld-link `/threads:<N>` flags.
+///
+/// Emits `/OPT:REF,NOICF` under low-memory settings (`low_mem` or `tree_cap_kib`
+/// in `1..=10_485_760`), otherwise `/OPT:REF,ICF`, when `emit_opt` is true and
+/// no explicit `/OPT:` / `-OPT:` flag is already present.
+/// Emits `/threads:<N>` only when `is_lld` is true and no explicit `/threads:`
+/// / `-threads:` flag is already present.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn msvc_lld_link_memory_and_thread_flags(
+    obj_count: usize,
+    is_lld: bool,
+    emit_opt: bool,
+    explicit_threads: Option<&str>,
+    low_mem: bool,
+    single_low_mem: bool,
+    tree_cap_kib: Option<u64>,
+    existing_args: &[String],
+) -> (Option<&'static str>, Option<String>) {
+    const LOW_MEM_CAP_KIB: u64 = 10_485_760;
+    let cap_is_low = matches!(tree_cap_kib, Some(cap) if (1..=LOW_MEM_CAP_KIB).contains(&cap));
+    let opt_flag = if emit_opt && !msvc_has_opt_flag(existing_args) {
+        if low_mem || cap_is_low {
+            Some("/OPT:REF,NOICF")
+        } else {
+            Some("/OPT:REF,ICF")
+        }
+    } else {
+        None
+    };
+
+    let threads_flag = if is_lld && !msvc_has_threads_flag(existing_args) {
+        let parsed_explicit = explicit_threads
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| (1..=64).contains(&n));
+        let resolved = if let Some(n) = parsed_explicit {
+            Some(n)
+        } else if single_low_mem || cap_is_low {
+            Some(1)
+        } else if obj_count > 8 {
+            Some(2)
+        } else {
+            None
+        };
+        resolved.map(|n| format!("/threads:{n}"))
+    } else {
+        None
+    };
+
+    (opt_flag, threads_flag)
+}
+
 /// Linker stdout+stderr, with source attribution appended for any undefined
 /// symbol that HIR lowering produced via the `lenient_types` fallback.
 ///
@@ -3485,7 +3554,8 @@ int main(int argc, char** argv) {
             msvc_link_args.extend(msvc_stub_fallback_link_args().iter().map(|s| s.to_string()));
         }
 
-        if self.config.strip && !self.piped_observer.is_rust() {
+        let emit_strip_opt = self.config.strip && !self.piped_observer.is_rust();
+        if emit_strip_opt {
             #[cfg(target_os = "macos")]
             cmd.arg("-Wl,-S");
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -3493,9 +3563,42 @@ int main(int argc, char** argv) {
             #[cfg(target_os = "windows")]
             if is_msvc {
                 msvc_link_args.push("/DEBUG:NONE".to_string());
-                msvc_link_args.push("/OPT:REF,ICF".to_string());
             } else {
                 cmd.arg("-Wl,--gc-sections").arg("-Wl,-s");
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if is_msvc {
+            let is_lld_selected = is_clang_cl
+                && (requested_linker
+                    .is_some_and(|name| name.to_ascii_lowercase().contains("lld"))
+                    || cmd.get_args().any(|arg| {
+                        arg.to_string_lossy()
+                            .to_ascii_lowercase()
+                            .starts_with("-fuse-ld=lld")
+                    }));
+            let explicit_threads = std::env::var("SIMPLE_LINK_THREADS").ok();
+            let low_mem = std::env::var("SIMPLE_LINK_LOW_MEMORY").as_deref() == Ok("1");
+            let single_low_mem =
+                std::env::var("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY").as_deref() == Ok("1");
+            let tree_cap_kib = std::env::var("SIMPLE_PROCESS_TREE_RSS_CAP_KIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let (opt_flag, threads_flag) = msvc_lld_link_memory_and_thread_flags(
+                object_paths.len(),
+                is_lld_selected,
+                emit_strip_opt,
+                explicit_threads.as_deref(),
+                low_mem,
+                single_low_mem,
+                tree_cap_kib,
+                &msvc_link_args,
+            );
+            if let Some(opt) = opt_flag {
+                msvc_link_args.push(opt.to_string());
+            }
+            if let Some(threads) = threads_flag {
+                msvc_link_args.push(threads);
             }
         }
 
@@ -5565,5 +5668,115 @@ mod linker_tests {
             ordered,
             vec!["__module_init_doc_coverage_dynamic", "__module_init_foo_dynamic"]
         );
+    }
+
+    #[test]
+    fn msvc_lld_link_flags_explicit_threads_and_bounds() {
+        let (opt, threads) =
+            msvc_lld_link_memory_and_thread_flags(2, true, true, Some("4"), false, false, None, &[]);
+        assert_eq!(opt, Some("/OPT:REF,ICF"));
+        assert_eq!(threads.as_deref(), Some("/threads:4"));
+
+        // Invalid values (0, >64, non-numeric) are ignored and fall back to defaults.
+        let (_, threads_zero) =
+            msvc_lld_link_memory_and_thread_flags(12, true, false, Some("0"), false, false, None, &[]);
+        assert_eq!(threads_zero.as_deref(), Some("/threads:2"));
+        let (_, threads_high) =
+            msvc_lld_link_memory_and_thread_flags(4, true, false, Some("65"), false, false, None, &[]);
+        assert_eq!(threads_high, None);
+        let (_, threads_bad) =
+            msvc_lld_link_memory_and_thread_flags(12, true, false, Some("abc"), false, false, None, &[]);
+        assert_eq!(threads_bad.as_deref(), Some("/threads:2"));
+    }
+
+    #[test]
+    fn msvc_lld_link_flags_low_mem_and_defaults() {
+        // Low-memory single-worker or RSS cap <= 10 GiB defaults threads=1 and NOICF.
+        let (opt_low, threads_low) = msvc_lld_link_memory_and_thread_flags(
+            20,
+            true,
+            true,
+            None,
+            true,
+            true,
+            None,
+            &[],
+        );
+        assert_eq!(opt_low, Some("/OPT:REF,NOICF"));
+        assert_eq!(threads_low.as_deref(), Some("/threads:1"));
+
+        let (opt_cap, threads_cap) = msvc_lld_link_memory_and_thread_flags(
+            4,
+            true,
+            true,
+            None,
+            false,
+            false,
+            Some(10_485_760),
+            &[],
+        );
+        assert_eq!(opt_cap, Some("/OPT:REF,NOICF"));
+        assert_eq!(threads_cap.as_deref(), Some("/threads:1"));
+
+        // Above 10 GiB cap: large link defaults to 2 threads with ICF, tiny link omits /threads:.
+        let (opt_big, threads_big) = msvc_lld_link_memory_and_thread_flags(
+            9,
+            true,
+            true,
+            None,
+            false,
+            false,
+            Some(10_485_761),
+            &[],
+        );
+        assert_eq!(opt_big, Some("/OPT:REF,ICF"));
+        assert_eq!(threads_big.as_deref(), Some("/threads:2"));
+
+        let (opt_tiny, threads_tiny) = msvc_lld_link_memory_and_thread_flags(
+            8,
+            true,
+            true,
+            None,
+            false,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(opt_tiny, Some("/OPT:REF,ICF"));
+        assert_eq!(threads_tiny, None);
+
+        // Never emit /threads: when linker is not LLD (MSVC link.exe rejects /threads:).
+        let (opt_link_exe, threads_link_exe) = msvc_lld_link_memory_and_thread_flags(
+            20,
+            false,
+            true,
+            Some("4"),
+            false,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(opt_link_exe, Some("/OPT:REF,ICF"));
+        assert_eq!(threads_link_exe, None);
+    }
+
+    #[test]
+    fn msvc_lld_link_flags_preserve_explicit_overrides() {
+        let existing = vec![
+            "\"/opt:noref\"".to_string(),
+            "-THREADS:8".to_string(),
+        ];
+        let (opt, threads) = msvc_lld_link_memory_and_thread_flags(
+            20,
+            true,
+            true,
+            Some("2"),
+            true,
+            true,
+            Some(8_388_608),
+            &existing,
+        );
+        assert_eq!(opt, None);
+        assert_eq!(threads, None);
     }
 }

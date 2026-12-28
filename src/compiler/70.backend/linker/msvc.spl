@@ -3,10 +3,10 @@
 # Integrates with Microsoft Visual C++ linker (link.exe) for Windows builds.
 # Auto-detects Visual Studio installation via vswhere.exe.
 
-use std.nogc_sync_mut.path.{normalize_path, join_path}
+use std.nogc_sync_mut.path.{normalize_path, join_path, parent_dir}
 use std.nogc_async_mut.io.env_ops.{host_os}
 use std.io_runtime.{process_run, file_exists, env_get_opt, file_write, dir_list_optional, dir_exists, file_size_raw, file_hash_sha256_or_empty, time_now_unix_micros, dir_create_all}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded, file_lock, file_unlock}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.backend.io_compat.{backend_tool_on_path}
 use compiler.backend.linker._LinkerWrapper.link_command_record.{record_link_command}
@@ -74,6 +74,89 @@ fn msvc_run_response(output: text, exe: text, args: [text]) -> MsvcShellResult:
 
 # 64 MiB main-thread stack reserve for every MSVC/lld-link image (W51; see build_args).
 val MSVC_DEFAULT_STACK_RESERVE: i64 = 67108864
+val MSVC_LINK_LOW_MEM_CAP_KIB: i64 = 10485760
+val MSVC_LINK_LOCK_TIMEOUT_SECS: i64 = 1800
+
+fn msvc_basename_lower(path: text) -> text:
+    val normalized = path.replace("\\", "/")
+    val parts = normalized.split("/")
+    if parts.len() == 0:
+        return ""
+    parts[parts.len() - 1].trim().lower()
+
+fn msvc_is_lld_link(link_exe: text) -> bool:
+    msvc_basename_lower(link_exe).contains("lld-link")
+
+fn msvc_parse_positive_i64(raw: text) -> i64:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return 0
+    val parsed = trimmed.to_int() ?? -1
+    if parsed > 0:
+        parsed
+    else:
+        0
+
+fn msvc_tree_rss_cap_is_low_memory() -> bool:
+    val cap = msvc_parse_positive_i64(env_get_opt("SIMPLE_PROCESS_TREE_RSS_CAP_KIB") ?? "")
+    cap >= 1 and cap <= MSVC_LINK_LOW_MEM_CAP_KIB
+
+fn msvc_resolved_link_threads(object_count: i64) -> i64:
+    val explicit_raw = (env_get_opt("SIMPLE_LINK_THREADS") ?? "").trim()
+    if explicit_raw != "":
+        val explicit_val = msvc_parse_positive_i64(explicit_raw)
+        if explicit_val >= 1 and explicit_val <= 64:
+            return explicit_val
+    val single_low_mem = (env_get_opt("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY") ?? "") == "1"
+    if single_low_mem or msvc_tree_rss_cap_is_low_memory():
+        return 1
+    if object_count > 8:
+        return 2
+    0
+
+fn msvc_link_low_memory_enabled() -> bool:
+    (env_get_opt("SIMPLE_LINK_LOW_MEMORY") ?? "") == "1" or msvc_tree_rss_cap_is_low_memory()
+
+fn msvc_has_opt_flag(extra_args: [text]) -> bool:
+    for arg in extra_args:
+        val upper = arg.replace("\"", "").trim().to_upper()
+        if upper.starts_with("/OPT:") or upper.starts_with("-OPT:"):
+            return true
+    false
+
+fn msvc_has_threads_flag(args: [text]) -> bool:
+    for arg in args:
+        val upper = arg.replace("\"", "").trim().to_upper()
+        if upper.starts_with("/THREADS:") or upper.starts_with("-THREADS:"):
+            return true
+    false
+
+fn msvc_apply_lld_thread_flag(link_exe: text, args: [text], object_count: i64) -> [text]:
+    var out = args
+    if msvc_is_lld_link(link_exe) and not msvc_has_threads_flag(out):
+        val threads = msvc_resolved_link_threads(object_count)
+        if threads > 0:
+            out.push("/threads:{threads}")
+    out
+
+fn msvc_link_lock_acquire() -> i64:
+    val lock_path = (env_get_opt("SIMPLE_LINK_LOCK_FILE") ?? "").trim()
+    if lock_path == "":
+        return -1
+    val lock_dir = parent_dir(lock_path)
+    if lock_dir != "" and lock_dir != ".":
+        val _created = dir_create_all(lock_dir)
+    val handle = file_lock(lock_path, MSVC_LINK_LOCK_TIMEOUT_SECS)
+    if handle < 0:
+        print "[msvc-link] warning: failed to acquire link lock {lock_path}; proceeding without serialization"
+    handle
+
+fn msvc_run_response_locked(output: text, exe: text, args: [text]) -> MsvcShellResult:
+    val lock_handle = msvc_link_lock_acquire()
+    val result = msvc_run_response(output, exe, args)
+    if lock_handle >= 0:
+        val _unlocked = file_unlock(lock_handle)
+    result
 
 fn default_windows_libs_with_suffix() -> [text]:
     ["kernel32.lib", "user32.lib", "ws2_32.lib", "winhttp.lib", "mswsock.lib", "bcrypt.lib", "advapi32.lib", "userenv.lib", "ntdll.lib", "shell32.lib", "ole32.lib", "msvcrt.lib"]
@@ -191,18 +274,15 @@ impl MsvcConfig:
         # COFF linker's PeImagePolicy default; an explicit /STACK or -STACK
         # in extra_args wins (case-insensitive).
         val filtered_extra = msvc_strip_unix_rpath_args(self.extra_args)
-        val has_opt_noref = msvc_opt_noref_flags(filtered_extra).len() > 0
+        val has_opt_flag = msvc_has_opt_flag(filtered_extra)
         var has_stack = false
         var has_debug_flag = false
-        var has_opt_ref_icf = false
         for arg in filtered_extra:
             val upper = arg.replace("\"", "").trim().to_upper()
             if upper.starts_with("/STACK:") or upper.starts_with("-STACK:"):
                 has_stack = true
             elif upper == "/DEBUG" or upper == "-DEBUG" or upper.starts_with("/DEBUG:") or upper.starts_with("-DEBUG:"):
                 has_debug_flag = true
-            elif upper == "/OPT:REF,ICF" or upper == "-OPT:REF,ICF":
-                has_opt_ref_icf = true
         if not has_stack:
             args.push("/STACK:{MSVC_DEFAULT_STACK_RESERVE}")
 
@@ -216,9 +296,12 @@ impl MsvcConfig:
         else:
             if not has_debug_flag:
                 args.push("/DEBUG:NONE")
-            # Remove unreferenced functions/data and fold identical COMDATs
-            if not has_opt_noref and not has_opt_ref_icf:
-                args.push("/OPT:REF,ICF")
+            # Remove unreferenced functions/data; skip ICF under low-memory bounds
+            if not has_opt_flag:
+                if msvc_link_low_memory_enabled():
+                    args.push("/OPT:REF,NOICF")
+                else:
+                    args.push("/OPT:REF,ICF")
 
         # No logo
         args.push("/NOLOGO")
@@ -265,7 +348,8 @@ impl MsvcLinker:
                     return Err(LinkError(kind: LinkErrorKind.InternalError, message: LLD_LINK_INSTALL_HINT, symbol: None, location: None))
 
         # Build arguments
-        val args = self.config.build_args(output, object_files)
+        val args = msvc_apply_lld_thread_flag(
+            link_exe, self.config.build_args(output, object_files), object_files.len())
 
         # Invoke link.exe DIRECTLY through process_run -- never through
         # cmd.exe. MEASURED 2026-09-02 (standalone CreateProcessA harness over
@@ -287,7 +371,7 @@ impl MsvcLinker:
         # also removes the unquoted args.join(" ") hazard for any object path
         # containing a space. Windows-only module; Unix is unaffected.
         val cmd = record_link_command(output, link_exe, args, false)
-        val result = msvc_run_response(output, link_exe, args)
+        val result = msvc_run_response_locked(output, link_exe, args)
 
         if result.exit_code != 0:
             # link.exe / lld-link report LNK errors on STDOUT, not stderr, so
@@ -596,14 +680,15 @@ impl LldLinkLinker:
                 return Err(LinkError(kind: LinkErrorKind.InternalError, message: LLD_LINK_INSTALL_HINT, symbol: None, location: None))
 
         # Build arguments (same as MSVC)
-        val args = self.config.build_args(output, object_files)
+        val args = msvc_apply_lld_thread_flag(
+            lld_link, self.config.build_args(output, object_files), object_files.len())
 
         # Direct argv invocation, same rationale as MsvcLinker.link above:
         # routing a quoted command string through cmd.exe was mangled by the
         # runtime's CommandLineToArgvW quoting and never ran the linker.
         # Windows-only module; Unix is unaffected.
         val cmd = record_link_command(output, lld_link, args, false)
-        val result = msvc_run_response(output, lld_link, args)
+        val result = msvc_run_response_locked(output, lld_link, args)
 
         if result.exit_code != 0:
             # link.exe / lld-link report LNK errors on STDOUT, not stderr, so

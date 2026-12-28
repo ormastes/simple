@@ -3626,14 +3626,23 @@ fn _link_native_msvc_with_engine(object_files: [text], output: text, config: Nat
     # unambiguously link.exe.
     val msvc_target = if config.target_triple != "": config.target_triple else: link_arch
     var extra = native_retained_symbol_msvc_args_for_target(config.retained_symbols, msvc_target)
-    var has_opt_noref = false
+    var has_opt_flag = false
     for flag in native_msvc_extra_args(config.extra_flags):
-        if flag.replace("\"", "").trim().lower() == "/opt:noref":
-            has_opt_noref = true
+        val upper = flag.replace("\"", "").trim().to_upper()
+        if upper.starts_with("/OPT:") or upper.starts_with("-OPT:"):
+            has_opt_flag = true
         extra.push(flag)
     # Size optimization: remove unreferenced data + fold identical COMDATs
-    if not config.debug and not has_opt_noref:
-        extra.push("/OPT:REF,ICF")
+    # (skip ICF when memory-bounded so lld-link RSS stays bounded).
+    if not config.debug and not has_opt_flag:
+        val low_mem_env = (env_get("SIMPLE_LINK_LOW_MEMORY") ?? "") == "1"
+        val rss_cap_raw = (env_get("SIMPLE_PROCESS_TREE_RSS_CAP_KIB") ?? "").trim()
+        val rss_cap_kib = if rss_cap_raw != "": rss_cap_raw.to_int() ?? -1 else: -1
+        val low_mem_cap = rss_cap_kib >= 1 and rss_cap_kib <= 10485760
+        if low_mem_env or low_mem_cap:
+            extra.push("/OPT:REF,NOICF")
+        else:
+            extra.push("/OPT:REF,ICF")
     if config.strip_output:
         extra.push("/DEBUG:NONE")
     # Runtime library and compiled objects may define the same symbol.
