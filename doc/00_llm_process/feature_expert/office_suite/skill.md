@@ -142,7 +142,15 @@ there. `src/app/office/` here is a frozen copy.
 - A function declared `-> T` must not `return Some(x)`.
 - On Metal use `Engine2D.create_with_backend_fast`; the normal constructor also
   draws every frame on the CPU.
+- `TextSpan.also` (std `rich_text`) carries a second and further style of a run;
+  read and write the set with `span_styles` / `span_restyled`, never `style`
+  alone, or bold italic text loses one of them.
+- `sheets/sheet_links.spl` evaluates formulas that read other sheets;
+  `cell_display_text` rounds to 15 digits, so calculate from the cell value.
+- `mail/transport.spl` is the only code that talks to mail servers;
+  `slides/deck_templates.spl` holds the slide templates.
 - Findings: `doc/08_tracking/bug/office_desktop_compiler_findings_2026-12-28.md`.
+- std mail gaps: `doc/08_tracking/bug/std_smtp_helpers_incomplete_2026-12-28.md`.
 
 ## Affected layers
 
