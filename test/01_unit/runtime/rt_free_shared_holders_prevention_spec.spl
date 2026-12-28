@@ -1,0 +1,36 @@
+# @tag:unix
+# @cover src/runtime/runtime_native.c
+# @cover src/runtime/runtime_memory.c
+# @cover src/runtime/test/rt_free_shared_holders_selfcheck.c
+# @req REQ-SSPEC-UNIT
+"""
+# AddressSanitizer prevention for rt_free / rt_realloc on shared enum and closure holders
+
+Prevention spec for `rt_free_ignores_second_holder_enum_closure_c_2026-12-24`:
+Links the core-C runtime with `-fsanitize=address` and zero quarantine so any
+premature free or post-free read through `rt_enum_unit_singletons`,
+`rt_enum_intern_table`, or `rt_core_closure_pins` faults immediately.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "Prevention: ASan check of rt_free and rt_realloc on shared enum and closure holders":
+    it "touches no freed memory across shared enums, private scoped enums, and pinned closures":
+        val cmd =
+            "CC_BIN=$(command -v clang-23 || command -v clang || command -v cc); " +
+            "WORK=$(mktemp -d \"${TMPDIR:-/tmp}/rt_free_shared_asan.XXXXXX\"); " +
+            "trap 'rm -rf \"$WORK\"' EXIT; " +
+            "SRCS=$(sed -n '/^SOURCE_FILES=\"$/,/^\"$/p' scripts/check/build-core-c-bootstrap-runtime-capsule.shs | grep '\\.c$'); " +
+            "FILES=''; for f in $SRCS; do FILES=\"$FILES src/runtime/$f\"; done; " +
+            "LIBS='-lm -lpthread'; [ \"$(uname -s)\" != Linux ] || LIBS=\"$LIBS -ldl\"; " +
+            "\"$CC_BIN\" -std=gnu11 -O1 -g -w -fsanitize=address " +
+            "-DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 " +
+            "-Isrc/runtime -Isrc/runtime/platform " +
+            "src/runtime/test/rt_free_shared_holders_selfcheck.c $FILES $LIBS -o \"$WORK/check\" && " +
+            "ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=0:thread_local_quarantine_size_kb=0 \"$WORK/check\""
+        val (out, err, code) = process_run_bounded("sh", ["-c", cmd], 180000, 1048576)
+        if code != 0:
+            print out + err
+        expect(code).to_equal(0)
+        expect(out).to_contain("SELFCHECK PASSED (0 failures)")

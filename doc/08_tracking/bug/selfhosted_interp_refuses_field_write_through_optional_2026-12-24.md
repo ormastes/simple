@@ -1,6 +1,6 @@
 # Self-hosted interpreter: a field write through `!` is refused
 
-**Status:** OPEN (P2, the program stops with a message). **Date:** 2026-12-24
+**Status:** CLOSED (2026-12-28). **Date:** 2026-12-24
 
 ```simple
 struct P:

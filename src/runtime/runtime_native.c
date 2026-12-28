@@ -3911,22 +3911,49 @@ static int rt_core_unregister_immortal_ptr(void* ptr) {
 
 static int core_rc_explicit_free_admits(void* ptr);
 static int core_rc_is_rooted(void* ptr);
+static int core_enum_has_shared_holder(const void* ptr);
+
+static int spl_closure_has_pin_holder(const void* ptr) {
+    rt_core_heap_lifecycle_acquire();
+    int pinned = spl_closure_pin_find_locked(ptr) != NULL;
+    rt_core_heap_lifecycle_release();
+    return pinned;
+}
+
+static int rt_core_unregister_unpinned_closure_ptr(void* ptr) {
+    rt_core_heap_lifecycle_acquire();
+    int erased = 0;
+    if (!spl_closure_pin_find_locked(ptr)) {
+        erased = rt_core_immortal_registry_erase((uintptr_t)ptr);
+        if (erased) {
+            atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+            core_transient_share_forget((uintptr_t)ptr);
+        }
+    }
+    rt_core_heap_lifecycle_release();
+    return erased;
+}
 
 /* rt_free and rt_realloc (`moves`) on the header of a registered object: its
  * registry entry and count row go with it. Else the scope end would free the
  * object a second time, and what gets the address next would inherit both.
  * Returns 1 when the caller may free or move `ptr`. Returns 0, and `ptr` must
  * stay allocated (a leak, never a double free), for a process-wide cached
- * text, for an object with other counts (a free drops one, a move needs it
- * uncounted), and when the entry was not removed (erase refused, or another
- * thread removed it). Of an array or dict only the header is freed; its buffer
- * leaks, rt_array_free / rt_dict_free free both. A raw block pays one lookup,
- * without a lock unless a forked child still reads its frozen parent table. */
+ * text, a unit-singleton or interned enum, a pinned closure, an object with
+ * other counts (a free drops one, a move needs it uncounted), and when the
+ * entry was not removed (erase refused, or another thread removed it). Of an
+ * array or dict only the header is freed; its buffer leaks, rt_array_free /
+ * rt_dict_free free both. A raw block pays one lookup, without a lock unless
+ * a forked child still reads its frozen parent table. */
 int spl_object_entry_forget_v1(void* ptr, int moves) {
     if (!core_immortal_table_has_ptr(ptr)) return 1;
-    if (rt_core_registered_object_kind(ptr) == RT_VALUE_HEAP_STRING &&
+    uint32_t kind = rt_core_registered_object_kind(ptr);
+    if (kind == RT_VALUE_HEAP_STRING &&
             (((RtCoreString*)ptr)->reserved & RT_CORE_STRING_FLAG_SHARED)) return 0;
+    if (kind == RT_VALUE_HEAP_ENUM && core_enum_has_shared_holder(ptr)) return 0;
+    if (kind == RT_VALUE_HEAP_CLOSURE && spl_closure_has_pin_holder(ptr)) return 0;
     if (moves ? core_rc_is_rooted(ptr) : !core_rc_explicit_free_admits(ptr)) return 0;
+    if (kind == RT_VALUE_HEAP_CLOSURE) return rt_core_unregister_unpinned_closure_ptr(ptr);
     return rt_core_unregister_immortal_ptr(ptr);
 }
 
@@ -16886,6 +16913,20 @@ static int core_rc_enum_box_private(const void* ptr, int64_t value) {
     if (enum_payload_is_unit(e->payload)) return 0;
     if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) return 0;
     return enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) != value;
+}
+
+/* 1 when `ptr` is held by a process-lifetime enum table (`rt_enum_unit_singletons`
+ * or `rt_enum_intern_table`), so `rt_free` / `rt_realloc` must refuse to free
+ * or move it under its second holder. */
+static int core_enum_has_shared_holder(const void* ptr) {
+    const RtCoreEnum* e = (const RtCoreEnum*)ptr;
+    if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) return 0;
+    int64_t value = (int64_t)(((uint64_t)(uintptr_t)ptr) | RT_VALUE_TAG_HEAP);
+    if (enum_payload_is_unit(e->payload)) {
+        RtEnumUnitSingleton* head = atomic_load_explicit(&rt_enum_unit_singletons, memory_order_acquire);
+        return enum_unit_singleton_find(head, NULL, (int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value;
+    }
+    return enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value;
 }
 
 /* Free the box of an enum value the compiler proved the caller drops: a
