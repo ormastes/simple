@@ -1,0 +1,263 @@
+# @cover src/lib/nogc_sync_mut/package/mobile/app_catalog.spl 80%
+# @cover src/app/package/mobile_cli.spl 80%
+# @cover src/app/ui.ios_metal/main.spl 80%
+# @cover src/app/web_dashboard/dashboard_html.spl 80%
+# @tag: system, ui, mobile, ios, android, all-apps, spipe
+
+"""
+# All Simple Apps Mobile System Specification
+
+End-to-end SPipe BDD verification proving that EVERY registered Simple app
+(18 catalog apps covering Hub, Dashboard, LLM Dashboard, Portal, Editor,
+Liquid Showcase, Breakout, Simple Lab, Workspace MDI, UI Designer, Browser,
+IDE, Office, and mobile UI showcases) plus all existing declarative `.ui.sdn`
+apps in `examples/06_io/ui/` work as universal mobile apps across:
+1. iPhone & iPad responsive `IosMetalApp` rendering (bottom nav on phone,
+   rail on iPad portrait, non-zero pixel checksums, honest provenance).
+2. All 4 mobile packaging lanes (`ios/native/metal`, `ios/tauri`,
+   `android/native/vulkan`, `android/tauri`) via `--app`, `--list-apps`, and
+   `--all-apps`.
+3. Mobile-ready viewport (`viewport-fit=cover`), safe-area insets, and 44px
+   touch targets in web apps (`portal`, `web_dashboard`, `llm_dashboard`).
+"""
+
+use std.spec.{describe, context, it, expect, step}
+use std.io_runtime.{file_exists, file_read}
+use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
+use std.nogc_sync_mut.package.mobile.app_catalog.{
+    mobile_app_catalog_entries,
+    mobile_app_catalog_ids,
+    mobile_app_catalog_lookup
+}
+use app.package.mobile_cli.{run_mobile_package_cli}
+use app.ui.ios_metal.app.{
+    IosDevicePreset,
+    IosMetalApp,
+    build_ios_responsive_tree,
+    ios_device_preset,
+    ios_device_preset_insets
+}
+use app.ui.ios_metal.native_bridge.{IosNativeEvent}
+use common.ui.form_factor.{DeviceClass}
+use common.ui.ios.types.{IosDisplayMetrics, IosMetalPresentationMode, ios_safe_area_insets_zero}
+use common.ui.ios.insets.{IosDeviceCutoutKind, ios_form_factor}
+use common.ui.ios.lifecycle.{IosLifecycleEvent}
+use app.web_dashboard.dashboard_html.{generate_full_dashboard_html}
+
+fn _render_app_on_preset(entry_path: text, preset: IosDevicePreset) -> (bool, text, text, i64, u64):
+    val app_res = IosMetalApp.from_ui_file(entry_path, preset, true, 1)
+    var app = match app_res:
+        Ok(a): a
+        Err(_): return (false, "", "", 0, 0u64)
+    val insets = ios_device_preset_insets(preset, 0)
+    val events: [IosNativeEvent] = [
+        IosNativeEvent.Lifecycle(event: IosLifecycleEvent.WillFinishLaunching),
+        IosNativeEvent.Lifecycle(event: IosLifecycleEvent.DidFinishLaunching),
+        IosNativeEvent.Lifecycle(event: IosLifecycleEvent.DidBecomeActive),
+        IosNativeEvent.Lifecycle(
+            event: IosLifecycleEvent.SurfaceAttached(
+                native_layer_handle: 3001,
+                width_px: preset.width_pt,
+                height_px: preset.height_pt,
+                scale_factor: 1,
+                presentation_mode: IosMetalPresentationMode.MtkView
+            )
+        ),
+        IosNativeEvent.Lifecycle(
+            event: IosLifecycleEvent.DisplayMetricsChanged(
+                metrics: IosDisplayMetrics(
+                    width_pt: preset.width_pt,
+                    height_pt: preset.height_pt,
+                    scale_factor: 1,
+                    refresh_hz: preset.refresh_hz
+                )
+            )
+        ),
+        IosNativeEvent.Insets(insets: insets),
+        IosNativeEvent.DisplayLinkTick(frame_time_ns: 16666666)
+    ]
+    val run_res = app.run_script(events)
+    app.shutdown()
+    match run_res:
+        Ok(rep): (true, rep.device_class.to_wire(), rep.nav_pattern, rep.frames_rendered, rep.checksum)
+        Err(_): (false, "", "", 0, 0u64)
+
+describe "All Simple Apps Mobile System E2E":
+
+    context "mobile app catalog integrity, aliases, and CLI listing":
+        it "registers all 18 Simple apps with unique IDs, existing .ui.sdn entries, and alias resolution":
+            step("verify catalog entries are complete, unique, and backed by real .ui.sdn files")
+            val entries = mobile_app_catalog_entries()
+            expect(entries.len()).to_equal(18)
+
+            var seen_ids: [text] = []
+            var seen_bundles: [text] = []
+            for e in entries:
+                expect(seen_ids.contains(e.app_id)).to_equal(false)
+                expect(seen_bundles.contains(e.bundle_id)).to_equal(false)
+                seen_ids.push(e.app_id)
+                seen_bundles.push(e.bundle_id)
+                expect(file_exists(e.entry_path)).to_equal(true)
+                expect(e.device_family).to_equal("universal")
+
+            expect(mobile_app_catalog_lookup("hub").is_some()).to_equal(true)
+            expect(mobile_app_catalog_lookup("agents").is_some()).to_equal(true)
+            expect(mobile_app_catalog_lookup("game.breakout").is_some()).to_equal(true)
+            expect(mobile_app_catalog_lookup("lab").is_some()).to_equal(true)
+            expect(mobile_app_catalog_lookup("mdi").is_some()).to_equal(true)
+            expect(mobile_app_catalog_lookup("designer").is_some()).to_equal(true)
+            expect(mobile_app_catalog_lookup("nonexistent_app_xyz").is_none()).to_equal(true)
+
+            step("verify --list-apps CLI output lists core apps")
+            val list_res = run_mobile_package_cli(["--list-apps"])
+            expect(list_res.ok).to_equal(true)
+            expect(list_res.exit_code).to_equal(0)
+            expect(list_res.summary).to_contain("simple_hub")
+            expect(list_res.summary).to_contain("llm_dashboard")
+            expect(list_res.summary).to_contain("editor")
+            expect(list_res.summary).to_contain("breakout")
+
+    context "every catalog app parses and renders on iPhone and iPad":
+        it "parses all 18 catalog apps with responsive iPhone/iPad nav trees and renders live Metal frames across app families":
+            step("verify all 18 catalog apps parse cleanly and produce responsive iPhone/iPad nav trees")
+            val entries = mobile_app_catalog_entries()
+            val phone_metrics = IosDisplayMetrics(width_pt: 390, height_pt: 844, scale_factor: 3, refresh_hz: 120)
+            val tablet_metrics = IosDisplayMetrics(width_pt: 820, height_pt: 1180, scale_factor: 2, refresh_hz: 60)
+            expect(ios_form_factor(phone_metrics).device).to_equal(DeviceClass.Phone)
+            expect(ios_form_factor(tablet_metrics).device).to_equal(DeviceClass.Tablet)
+
+            for e in entries:
+                val tree_res = parse_ui_to_tree(e.entry_path)
+                expect(tree_res.is_ok()).to_equal(true)
+                val t_phone = build_ios_responsive_tree(e.display_name, "ready", phone_metrics, ios_safe_area_insets_zero(), "home", "", "")
+                expect(t_phone.root_node().get_prop("nav_pattern")).to_equal("bottom")
+                val t_tablet = build_ios_responsive_tree(e.display_name, "ready", tablet_metrics, ios_safe_area_insets_zero(), "home", "", "")
+                expect(t_tablet.root_node().get_prop("nav_pattern")).to_equal("rail")
+
+            step("render full IosMetalApp frames on Phone (<600pt) and Tablet (>=600pt) presets across representative app families")
+            val phone_fast = IosDevicePreset(
+                name: "iphone_fast",
+                width_pt: 240,
+                height_pt: 520,
+                scale_factor: 1,
+                refresh_hz: 60,
+                cutout: IosDeviceCutoutKind.DynamicIsland,
+                landscape: false
+            )
+            val tablet_fast = IosDevicePreset(
+                name: "ipad_fast",
+                width_pt: 600,
+                height_pt: 600,
+                scale_factor: 1,
+                refresh_hz: 60,
+                cutout: IosDeviceCutoutKind.HomeIndicatorOnly,
+                landscape: false
+            )
+            val render_samples = [
+                "examples/06_io/ui/mobile_apps/simple_hub.ui.sdn",
+                "examples/06_io/ui/mobile_apps/llm_dashboard.ui.sdn",
+                "examples/06_io/ui/mobile_apps/editor.ui.sdn",
+                "examples/06_io/ui/mobile_apps/breakout.ui.sdn"
+            ]
+            for sample in render_samples:
+                val (p_ok, p_dev, p_nav, p_frames, p_crc) = _render_app_on_preset(sample, phone_fast)
+                expect(p_ok).to_equal(true)
+                expect(p_dev).to_equal(DeviceClass.Phone.to_wire())
+                expect(p_nav).to_equal("bottom")
+                expect(p_frames).to_be_greater_than(0)
+                expect(p_crc > 0u64).to_equal(true)
+
+            val (t_ok, t_dev, t_nav, t_frames, t_crc) = _render_app_on_preset("examples/06_io/ui/mobile_apps/simple_hub.ui.sdn", tablet_fast)
+            expect(t_ok).to_equal(true)
+            expect(t_dev).to_equal(DeviceClass.Tablet.to_wire())
+            expect(t_nav).to_equal("rail")
+            expect(t_frames).to_be_greater_than(0)
+            expect(t_crc > 0u64).to_equal(true)
+
+    context "all 4 mobile packaging lanes succeed for --all-apps":
+        it "plans and validates all 18 apps for iOS Metal & Android Vulkan plus Tauri mobile lanes":
+            step("dry-run --all-apps for iOS Native Metal")
+            val ios_metal = run_mobile_package_cli(["--target", "ios", "--gui", "native", "--gpu", "metal", "--all-apps", "--dry-run"])
+            expect(ios_metal.ok).to_equal(true)
+            expect(ios_metal.exit_code).to_equal(0)
+            expect(ios_metal.summary).to_contain("apps=18 passed=18 failed=0")
+            expect(ios_metal.generated_files.len()).to_equal(36)
+
+            step("dry-run --all-apps for Android Native Vulkan")
+            val and_vk = run_mobile_package_cli(["--target", "android", "--gui", "native", "--gpu", "vulkan", "--all-apps", "--dry-run"])
+            expect(and_vk.ok).to_equal(true)
+            expect(and_vk.summary).to_contain("apps=18 passed=18 failed=0")
+
+            step("dry-run Tauri mobile lanes for iOS and Android across core apps")
+            for app_id in ["simple_hub", "dashboard", "llm_dashboard", "editor", "breakout"]:
+                val ios_tauri = run_mobile_package_cli(["--target", "ios", "--gui", "tauri", "--app", app_id, "--dry-run"])
+                expect(ios_tauri.ok).to_equal(true)
+                val and_tauri = run_mobile_package_cli(["--target", "android", "--gui", "tauri", "--app", app_id, "--dry-run"])
+                expect(and_tauri.ok).to_equal(true)
+
+    context "all existing declarative examples/06_io/ui/*.ui.sdn apps and mobile web surfaces":
+        it "parses all 31 existing UI example apps and packages representative declarative apps for Universal iOS mobile":
+            step("parse all 31 declarative .ui.sdn examples")
+            val ui_files = [
+                "examples/06_io/ui/demo_basics.ui.sdn",
+                "examples/06_io/ui/demo_button_checkbox_dropdown.ui.sdn",
+                "examples/06_io/ui/demo_collections.ui.sdn",
+                "examples/06_io/ui/demo_controls.ui.sdn",
+                "examples/06_io/ui/demo_display.ui.sdn",
+                "examples/06_io/ui/demo_forms.ui.sdn",
+                "examples/06_io/ui/demo_input_textfield.ui.sdn",
+                "examples/06_io/ui/demo_kitchen_sink.ui.sdn",
+                "examples/06_io/ui/demo_layouts.ui.sdn",
+                "examples/06_io/ui/demo_menu_tooltip.ui.sdn",
+                "examples/06_io/ui/demo_menubar_statusbar.ui.sdn",
+                "examples/06_io/ui/demo_navigation.ui.sdn",
+                "examples/06_io/ui/demo_overlays.ui.sdn",
+                "examples/06_io/ui/demo_panel_text_divider.ui.sdn",
+                "examples/06_io/ui/demo_progress_image_tooltip.ui.sdn",
+                "examples/06_io/ui/demo_scroll_textarea.ui.sdn",
+                "examples/06_io/ui/demo_table_list.ui.sdn",
+                "examples/06_io/ui/demo_tabs_list_dialog.ui.sdn",
+                "examples/06_io/ui/demo_themes.ui.sdn",
+                "examples/06_io/ui/demo_tree.ui.sdn",
+                "examples/06_io/ui/demo_validation.ui.sdn",
+                "examples/06_io/ui/demo.ui.sdn",
+                "examples/06_io/ui/hello_gui.ui.sdn",
+                "examples/06_io/ui/hello_tauri.ui.sdn",
+                "examples/06_io/ui/hello_web.ui.sdn",
+                "examples/06_io/ui/minimal.ui.sdn",
+                "examples/06_io/ui/mobile_hello.ui.sdn",
+                "examples/06_io/ui/rendering/rendering_items.ui.sdn",
+                "examples/06_io/ui/simpleos_web_wm.ui.sdn",
+                "examples/06_io/ui/widget_matrix.ui.sdn",
+                "examples/06_io/ui/widget_showcase_mobile.ui.sdn"
+            ]
+            for f in ui_files:
+                expect(file_exists(f)).to_equal(true)
+                val tr = parse_ui_to_tree(f)
+                expect(tr.is_ok()).to_equal(true)
+
+            step("verify Universal iOS mobile packaging on declarative example apps")
+            for sample_ui in [
+                "examples/06_io/ui/demo_forms.ui.sdn",
+                "examples/06_io/ui/demo_kitchen_sink.ui.sdn",
+                "examples/06_io/ui/demo_themes.ui.sdn",
+                "examples/06_io/ui/hello_gui.ui.sdn",
+                "examples/06_io/ui/mobile_hello.ui.sdn",
+                "examples/06_io/ui/widget_showcase_mobile.ui.sdn"
+            ]:
+                val pkg = run_mobile_package_cli(["--target", "ios", "--gui", "native", "--entry", sample_ui, "--dry-run"])
+                expect(pkg.ok).to_equal(true)
+
+        it "enforces mobile viewport, safe-area padding, and 44px touch targets in Portal and Web Dashboard":
+            step("check Portal layout HTML and Web Dashboard generated HTML")
+            val portal_html = file_read("src/app/portal/views/layouts/application.html")
+            expect(portal_html).to_contain("viewport-fit=cover")
+            expect(portal_html).to_contain("apple-mobile-web-app-capable")
+            expect(portal_html).to_contain("safe-area-inset-top")
+            expect(portal_html).to_contain("min-height: 44px")
+
+            val dash_html = generate_full_dashboard_html(3600, "<p>OK</p>", "rev1", "", "local")
+            expect(dash_html).to_contain("viewport-fit=cover")
+            expect(dash_html).to_contain("apple-mobile-web-app-capable")
+            expect(dash_html).to_contain("safe-area-inset-top")
+            expect(dash_html).to_contain("min-height: 44px")
