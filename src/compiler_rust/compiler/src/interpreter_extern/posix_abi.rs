@@ -94,11 +94,19 @@ pub const LINUX_NAMES: &[&str] = &[
 
 /// Externs `darwin_image_owner.spl` declares only in its macOS branch. They
 /// are claimed only there, so non-macOS hosts keep the explicit unknown-extern error.
-pub const MACOS_NAMES: &[&str] = &["_NSGetExecutablePath"];
+pub const MACOS_NAMES: &[&str] = &["_NSGetExecutablePath", "proc_listallpids", "proc_pidinfo"];
 
 #[cfg(target_os = "macos")]
 extern "C" {
     fn _NSGetExecutablePath(buf: *mut libc::c_char, bufsize: *mut u32) -> libc::c_int;
+    fn proc_listallpids(buffer: *mut libc::c_void, buffersize: libc::c_int) -> libc::c_int;
+    fn proc_pidinfo(
+        pid: libc::c_int,
+        flavor: libc::c_int,
+        arg: u64,
+        buffer: *mut libc::c_void,
+        buffersize: libc::c_int,
+    ) -> libc::c_int;
 }
 
 /// The libc errno-address function of this host, or `None` on a Unix host
@@ -270,6 +278,66 @@ fn ns_get_executable_path_fn(buf: i64, bufsize: i64) -> Value {
     Value::Int(result)
 }
 
+#[cfg(target_os = "macos")]
+fn proc_listallpids_fn(buf: i64, bufsize: i64) -> Value {
+    let Ok(bufsize_i32) = i32::try_from(bufsize) else {
+        ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+        return Value::Int(-1);
+    };
+    if bufsize_i32 < 0 {
+        ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+        return Value::Int(-1);
+    }
+    let ptr_arg: *mut libc::c_void = if buf == 0 {
+        if bufsize_i32 != 0 {
+            ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+            return Value::Int(-1);
+        }
+        std::ptr::null_mut()
+    } else {
+        let Ok(addr) = usize::try_from(buf) else {
+            ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+            return Value::Int(-1);
+        };
+        if addr % std::mem::align_of::<i32>() != 0 {
+            ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+            return Value::Int(-1);
+        }
+        addr as *mut libc::c_void
+    };
+    let result = unsafe { proc_listallpids(ptr_arg, bufsize_i32) } as i64;
+    capture_errno();
+    Value::Int(result)
+}
+
+#[cfg(target_os = "macos")]
+fn proc_pidinfo_fn(pid: i64, flavor: i64, arg: i64, buf: i64, bufsize: i64) -> Value {
+    let (Ok(pid_i32), Ok(flavor_i32), Ok(buf_addr), Ok(bufsize_i32)) = (
+        i32::try_from(pid),
+        i32::try_from(flavor),
+        usize::try_from(buf),
+        i32::try_from(bufsize),
+    ) else {
+        ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+        return Value::Int(-1);
+    };
+    if buf_addr == 0 || bufsize_i32 <= 0 {
+        ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+        return Value::Int(-1);
+    }
+    let result = unsafe {
+        proc_pidinfo(
+            pid_i32,
+            flavor_i32,
+            arg as u64,
+            buf_addr as *mut libc::c_void,
+            bufsize_i32,
+        )
+    } as i64;
+    capture_errno();
+    Value::Int(result)
+}
+
 fn ptr<T>(value: i64) -> *mut T {
     value as usize as *mut T
 }
@@ -303,6 +371,8 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
         "renameat" if cfg!(target_os = "linux") => &[4],
         "linkat" if cfg!(target_os = "linux") => &[5],
         "_NSGetExecutablePath" if cfg!(target_os = "macos") => &[2],
+        "proc_listallpids" if cfg!(target_os = "macos") => &[2],
+        "proc_pidinfo" if cfg!(target_os = "macos") => &[5],
         _ => return Err(super::common::unknown_function(name)),
     };
     check_arity(name, args, arity)?;
@@ -316,6 +386,10 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
         "readlink" => return Ok(readlink_fn(a[0], a[1], a[2])),
         #[cfg(target_os = "macos")]
         "_NSGetExecutablePath" => return Ok(ns_get_executable_path_fn(a[0], a[1])),
+        #[cfg(target_os = "macos")]
+        "proc_listallpids" => return Ok(proc_listallpids_fn(a[0], a[1])),
+        #[cfg(target_os = "macos")]
+        "proc_pidinfo" => return Ok(proc_pidinfo_fn(a[0], a[1], a[2], a[3], a[4])),
         _ => {}
     }
     // SAFETY: these are the exact libc entry points the declaring `.spl`
@@ -481,6 +555,51 @@ mod tests {
 
         dispatch("free", &[Value::Int(size_cell)]).unwrap();
         dispatch("free", &[Value::Int(buffer)]).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_libproc_queries_current_pid_and_rejects_bad_args() {
+        let est = int_of(dispatch("proc_listallpids", &[Value::Int(0), Value::Int(0)]));
+        assert!(est > 0);
+        let cap = (est + 128).min(65536);
+        let pid_bytes = cap * 4;
+        let pids_buf = int_of(dispatch("malloc", &[Value::Int(pid_bytes)]));
+        let info_buf = int_of(dispatch("malloc", &[Value::Int(232)]));
+        assert!(pids_buf != 0 && info_buf != 0);
+
+        let count = int_of(dispatch("proc_listallpids", &[Value::Int(pids_buf), Value::Int(pid_bytes)]));
+        assert!(count > 0);
+
+        let me = unsafe { libc::getpid() } as i64;
+        let got = int_of(dispatch(
+            "proc_pidinfo",
+            &[Value::Int(me), Value::Int(2), Value::Int(0), Value::Int(info_buf), Value::Int(232)],
+        ));
+        assert_eq!(got, 232);
+        let pbi_pid = unsafe { *((info_buf + 12) as *const u32) } as i64;
+        assert_eq!(pbi_pid, me);
+
+        assert_eq!(
+            int_of(dispatch("proc_listallpids", &[Value::Int(0), Value::Int(16)])),
+            -1
+        );
+        assert_eq!(
+            int_of(dispatch("proc_listallpids", &[Value::Int(pids_buf), Value::Int(-4)])),
+            -1
+        );
+        assert_eq!(
+            int_of(dispatch(
+                "proc_pidinfo",
+                &[Value::Int(me), Value::Int(2), Value::Int(0), Value::Int(0), Value::Int(232)]
+            )),
+            -1
+        );
+        assert!(dispatch("proc_listallpids", &[Value::Int(0)]).is_err());
+        assert!(dispatch("proc_pidinfo", &[Value::Int(me)]).is_err());
+
+        dispatch("free", &[Value::Int(info_buf)]).unwrap();
+        dispatch("free", &[Value::Int(pids_buf)]).unwrap();
     }
 
     /// `retained_file_abi.spl` opens a no-follow child beneath an owned
