@@ -1627,7 +1627,11 @@ bool rt_thread_pin_current(int64_t index) {
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(c->number, &set);
+#if defined(__ANDROID__) /* bionic pthread_setaffinity_np: API 36; tid 0 is this thread */
+    return sched_setaffinity(0, sizeof(set), &set) == 0;
+#else
     return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+#endif
 #else
     (void)c;
     return false;

@@ -20739,7 +20739,7 @@ int64_t rt_io_file_meta_modified(int64_t fd) {
  * io_file.rs::rt_io_file_meta_created. */
 int64_t rt_io_file_meta_created(int64_t fd) {
     if (fd < 0 || fd > INT_MAX) return 0;
-#if defined(__linux__)
+#if defined(__linux__) && !(defined(__ANDROID__) && __ANDROID_API__ < 30) /* bionic statx: API 30 */
     struct statx stx;
     if (statx((int)fd, "", AT_EMPTY_PATH, STATX_BTIME, &stx) == 0 &&
         (stx.stx_mask & STATX_BTIME) != 0) {
@@ -23873,7 +23873,8 @@ int64_t rt_file_mmap_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
 int64_t rt_dir_glob(const uint8_t* pattern_ptr, uint64_t pattern_len) {
     SplArray* out = rt_array_new(0);
     if (!out) return rt_core_nil();
-#if !defined(_WIN32) && !defined(__simpleos__)
+/* bionic has glob(3) from API 28 */
+#if !defined(_WIN32) && !defined(__simpleos__) && !(defined(__ANDROID__) && __ANDROID_API__ < 28)
     char* pattern = rt_core_text_arg_to_cstr(pattern_ptr, pattern_len);
     if (!pattern) return (int64_t)(uintptr_t)out;
     glob_t results;
@@ -29563,6 +29564,16 @@ int32_t rt_cuda_sm_version(int32_t device) {
 
 SPL_TEXT_SECTION("spl_runtime_init")
 void __simple_runtime_init(void) {
+#if defined(__ANDROID__)
+    /* Android 11+ puts a tag in the top byte of every malloc pointer. A value
+     * here is a signed 64-bit integer, so such a pointer is negative and the
+     * raw-pointer checks (`v < 0x10000`) reject it: a string read as empty.
+     * -204 is M_BIONIC_SET_HEAP_TAGGING_LEVEL (the header hides it below API
+     * 31), 0 is NONE; older systems ignore it. On API 30 only the manifest
+     * attribute android:allowNativeHeapPointerTagging="false" does this. */
+    extern int mallopt(int, int) __attribute__((weak)); /* API 26+ */
+    if (mallopt) (void)mallopt(-204, 0);
+#endif
     spl_mem_limit_init();
 }
 
