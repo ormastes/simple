@@ -1245,14 +1245,13 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         return hir_cache_finish_decoded_projection_v1(projected, stripped, prune, keep_forwarders)
     decoded
 
-# Finish an interface projection inside the decode scope, before promotion.
-fn hir_cache_finish_decoded_projection_v1(projected: HirModule, stripped: i64, prune: bool, keep_forwarders: bool = true) -> HirModule?:
-    if stripped < 0:
-        _hir_decoded_row_misses = _hir_decoded_row_misses + 1
-        # Unprojected bodies can still reference nested scopes and layouts.
-        return Some(projected)
-    _hir_decoded_bodies_dropped = _hir_decoded_bodies_dropped + stripped
-    hir_cache_note_interface_only_bodies_dropped_v1(stripped)
+# Prune dead weight and (when enabled) imported-callable symbol replicas from
+# an already body-stripped interface HirModule inside the active transient scope.
+fn _hir_cache_prune_projected_interface_v1(
+    projected: HirModule,
+    prune: bool,
+    keep_forwarders: bool = true
+) -> HirModule:
     val (dead_pruned, dw_stats, retained_refs, have_retained_refs) = _hir_cache_prune_interface_dead_weight_with_refs_v1(projected, keep_forwarders)
     _hir_cache_dead_private_fns_pruned = _hir_cache_dead_private_fns_pruned + dw_stats.private_functions_pruned
     _hir_cache_dead_doc_comments_pruned = _hir_cache_dead_doc_comments_pruned + dw_stats.doc_comments_pruned
@@ -1268,8 +1267,26 @@ fn hir_cache_finish_decoded_projection_v1(projected: HirModule, stripped: i64, p
         else:
             hir_interface_symbol_prune_v1(dead_pruned)
         _hir_cache_symbol_rows_pruned = _hir_cache_symbol_rows_pruned + pruned_rows
-        return Some(pruned)
-    return Some(dead_pruned)
+        return pruned
+    dead_pruned
+
+fn hir_cache_prune_projected_interface_v1(
+    projected: HirModule,
+    keep_forwarders: bool = true,
+    prune_foreign_callables: bool = true
+) -> HirModule:
+    val prune = (mir_shard_hir_residency_armed_v1() or prune_foreign_callables) and _hir_cache_symbol_prune_applies_v1(projected.name)
+    _hir_cache_prune_projected_interface_v1(projected, prune, keep_forwarders)
+
+# Finish an interface projection inside the decode scope, before promotion.
+fn hir_cache_finish_decoded_projection_v1(projected: HirModule, stripped: i64, prune: bool, keep_forwarders: bool = true) -> HirModule?:
+    if stripped < 0:
+        _hir_decoded_row_misses = _hir_decoded_row_misses + 1
+        # Unprojected bodies can still reference nested scopes and layouts.
+        return Some(projected)
+    _hir_decoded_bodies_dropped = _hir_decoded_bodies_dropped + stripped
+    hir_cache_note_interface_only_bodies_dropped_v1(stripped)
+    Some(_hir_cache_prune_projected_interface_v1(projected, prune, keep_forwarders))
 
 # One parsed entry. `reason` is "" when the entry is intact, else one of
 # header / checksum / framing (HIR_CACHE_REJECT_REASONS); a rejected entry
@@ -2493,7 +2510,7 @@ export hir_unit_import_interface_fpt2_or_load_v1
 export hir_cache_parser_binding_v1, hir_cache_last_parser_objectless
 export hir_cache_load_parsed_v1
 export hir_cache_interface_only_bodies_dropped_v1
-export hir_cache_finish_decoded_projection_v1
+export hir_cache_finish_decoded_projection_v1, hir_cache_prune_projected_interface_v1
 export hir_cache_decoded_bodies_dropped_v1, hir_cache_decoded_row_misses_v1, hir_cache_decoded_projection_summary_v1
 export hir_cache_symbol_rows_pruned_v1
 export hir_cache_note_interface_only_bodies_dropped_v1

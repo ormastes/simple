@@ -1781,7 +1781,17 @@ fn compile_inline_array_set<M: Module>(
         let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
         builder.ins().band(ge_zero, lt_len)
     };
-    builder.ins().brif(in_bounds, store_block, &[], done_block, &[zero]);
+    brif_store_in_bounds(
+        ctx,
+        builder,
+        dest,
+        in_bounds,
+        store_block,
+        done_block,
+        zero,
+        array,
+        index,
+    );
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(store_block);
@@ -2812,17 +2822,25 @@ fn compile_inline_typed_words_i64_push<M: Module>(
 /// byte load (the value the runtime readers return). The current
 /// block continues on the word path. FAM targets never byte-pack.
 /// Bug: seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27
-/// Branch to `ok_block` when `in_bounds`. Otherwise an ordinary JIT run
-/// reports the interpreter's out-of-bounds error and exits 1 (a cold block);
-/// AOT and sandboxed code keep the lane's absent value `oob` on `done_block`.
-/// The reporter takes the tagged array and the raw index, the two values the
-/// readers already keep live for their slow path, and reads the length itself.
-/// The read used to yield nil/0 under the JIT and the program ran on.
-/// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+/// True when this hosted (non-baremetal, non-FAM, unsandboxed) function should
+/// report out-of-range array writes, `remove`, and `insert` through
+/// `rt_trap_index_oob`. Baremetal/FAM kernel targets and sandboxed JIT modules
+/// keep their own conventions.
+/// Bug: seed_native_build_drops_out_of_range_write_remove_insert_2026-12-24
+fn reports_index_mutation_oob<M: Module>(ctx: &InstrContext<'_, M>) -> bool {
+    !ctx.baremetal
+        && !ctx.fam_arrays
+        && crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_none()
+}
+
+/// Branch to `ok_block` when `in_bounds`. Otherwise, when `report_oob` is
+/// true, call `rt_trap_index_oob` in a cold block and exit 1; otherwise keep
+/// the lane's absent value `oob` on `done_block`.
 #[allow(clippy::too_many_arguments)]
-fn brif_in_bounds_or_report<M: Module>(
+fn brif_in_bounds_or_report_if<M: Module>(
     ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
+    report_oob: bool,
     in_bounds: Value,
     ok_block: Block,
     done_block: Block,
@@ -2830,7 +2848,7 @@ fn brif_in_bounds_or_report<M: Module>(
     array: Value,
     index: Value,
 ) {
-    if !jit_reports_runtime_errors(ctx) {
+    if !report_oob {
         builder.ins().brif(in_bounds, ok_block, &[], done_block, &[oob]);
         return;
     }
@@ -2849,10 +2867,34 @@ fn brif_in_bounds_or_report<M: Module>(
     }
 }
 
+/// Branch to `ok_block` when `in_bounds`. Otherwise an ordinary JIT run
+/// reports the interpreter's out-of-bounds error and exits 1 (a cold block);
+/// AOT and sandboxed code keep the lane's absent value `oob` on `done_block`.
+/// The reporter takes the tagged array and the raw index, the two values the
+/// readers already keep live for their slow path, and reads the length itself.
+/// The read used to yield nil/0 under the JIT and the program ran on.
+/// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+#[allow(clippy::too_many_arguments)]
+fn brif_in_bounds_or_report<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    in_bounds: Value,
+    ok_block: Block,
+    done_block: Block,
+    oob: Value,
+    array: Value,
+    index: Value,
+) {
+    let report_oob = jit_reports_runtime_errors(ctx);
+    brif_in_bounds_or_report_if(ctx, builder, report_oob, in_bounds, ok_block, done_block, oob, array, index);
+}
+
 /// The bounds branch of an inlined writer. A writer without a `dest` is the
-/// assignment `a[i] = v`: outside the array it is the runtime error of the read
-/// `a[i]`. One with a `dest` (`a.set(i, v)`) answers false.
+/// assignment `a[i] = v`: outside the array on hosted targets (JIT and AOT) it
+/// reports through `rt_trap_index_oob`. One with a `dest` (`a.set(i, v)`)
+/// answers false.
 /// Bug: seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
+/// Bug: seed_native_build_drops_out_of_range_write_remove_insert_2026-12-24
 #[allow(clippy::too_many_arguments)]
 fn brif_store_in_bounds<M: Module>(
     ctx: &mut InstrContext<'_, M>,
@@ -2866,10 +2908,91 @@ fn brif_store_in_bounds<M: Module>(
     index: Value,
 ) {
     if dest.is_none() {
-        brif_in_bounds_or_report(ctx, builder, in_bounds, store_block, done_block, not_stored, array, index);
+        let report_oob = reports_index_mutation_oob(ctx);
+        brif_in_bounds_or_report_if(
+            ctx,
+            builder,
+            report_oob,
+            in_bounds,
+            store_block,
+            done_block,
+            not_stored,
+            array,
+            index,
+        );
     } else {
         builder.ins().brif(in_bounds, store_block, &[], done_block, &[not_stored]);
     }
+}
+
+/// Guard `rt_array_remove`, `rt_array_insert`, and `rt_collection_remove` at
+/// the call site on hosted targets so out-of-range array indices trap through
+/// `rt_trap_index_oob` instead of silently returning nil/false. Non-array
+/// receivers (e.g. nil, dicts) fall through to the runtime function unchanged.
+/// Bug: seed_native_build_drops_out_of_range_write_remove_insert_2026-12-24
+pub(super) fn guard_array_index_before_call<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    sffi_name: &str,
+    arg_vals: &[Value],
+) {
+    if !reports_index_mutation_oob(ctx) {
+        return;
+    }
+    let (allow_end, index_is_tagged, array, index) = match (sffi_name, arg_vals) {
+        ("rt_array_remove", &[array, index]) => (false, false, array, index),
+        ("rt_array_insert", &[array, index, _]) => (true, false, array, index),
+        ("rt_collection_remove", &[array, index]) => (false, true, array, index),
+        _ => return,
+    };
+
+    let header_block = builder.create_block();
+    let bounds_block = builder.create_block();
+    let oob_block = builder.create_block();
+    let call_block = builder.create_block();
+    builder.set_cold_block(oob_block);
+
+    let tag = builder.ins().band_imm(array, 7);
+    let is_heap = builder.ins().icmp_imm(IntCC::Equal, tag, 1);
+    builder.ins().brif(is_heap, header_block, &[], call_block, &[]);
+
+    builder.switch_to_block(header_block);
+    builder.seal_block(header_block);
+    let ptr_bits = builder.ins().band_imm(array, !7i64);
+    let object_type = builder.ins().load(types::I8, MemFlags::new(), ptr_bits, 0);
+    let is_array = builder.ins().icmp_imm(IntCC::Equal, object_type, 2);
+    builder.ins().brif(is_array, bounds_block, &[], call_block, &[]);
+
+    builder.switch_to_block(bounds_block);
+    builder.seal_block(bounds_block);
+    let raw_index = if index_is_tagged {
+        let key_tag = builder.ins().band_imm(index, 7);
+        let is_int = builder.ins().icmp_imm(IntCC::Equal, key_tag, 0);
+        let check_block = builder.create_block();
+        builder.ins().brif(is_int, check_block, &[], call_block, &[]);
+        builder.switch_to_block(check_block);
+        builder.seal_block(check_block);
+        builder.ins().sshr_imm(index, 3)
+    } else {
+        index
+    };
+    let len = array_len_i64(builder, ptr_bits, ctx.fam_arrays);
+    let cc = if allow_end {
+        IntCC::UnsignedLessThanOrEqual
+    } else {
+        IntCC::UnsignedLessThan
+    };
+    let in_bounds = builder.ins().icmp(cc, raw_index, len);
+    builder.ins().brif(in_bounds, call_block, &[], oob_block, &[]);
+
+    builder.switch_to_block(oob_block);
+    builder.seal_block(oob_block);
+    if emit_runtime_error_report(ctx, builder, "rt_trap_index_oob", &[array, raw_index]) {
+        builder.ins().jump(call_block, &[]);
+    }
+
+    builder.switch_to_block(call_block);
+    builder.seal_block(call_block);
 }
 
 /// `a[i] = v` through an out-of-line writer, which answers false when it wrote
@@ -2890,7 +3013,7 @@ fn report_dropped_index_store<M: Module>(
         "rt_typed_words_u64_set" | "rt_typed_words_i64_set" | "rt_typed_f64_set" => false,
         _ => return,
     };
-    if !jit_reports_runtime_errors(ctx) {
+    if !reports_index_mutation_oob(ctx) {
         return;
     }
     let dropped_block = builder.create_block();
@@ -5438,6 +5561,7 @@ pub fn compile_call<M: Module>(
 
         let arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
         let arg_vals = adapt_args_to_signature_with_signedness(builder, runtime_ref, arg_vals, Some(&arg_signed));
+        guard_array_index_before_call(ctx, builder, sffi_name, &arg_vals);
         let call = adapted_call(builder, runtime_ref, &arg_vals);
         if let (None, Some(&stored), &[array, index, _]) =
             (dest, builder.inst_results(call).first(), arg_vals.as_slice())
@@ -5887,7 +6011,8 @@ pub fn compile_call<M: Module>(
                     let runtime_ref = ctx.module.declare_func_in_func(func_id, builder.func);
                     let arg_vals: Vec<_> = args.iter().map(|a| get_vreg_or_default(ctx, builder, a)).collect();
                     let arg_vals = adapt_args_to_signature(builder, runtime_ref, arg_vals);
-                    let call = adapted_call(builder, runtime_ref, &arg_vals);
+                    guard_array_index_before_call(ctx, builder, sffi_name, &arg_vals);
+        let call = adapted_call(builder, runtime_ref, &arg_vals);
                     if let Some(d) = dest {
                         let results = builder.inst_results(call);
                         if !results.is_empty() {

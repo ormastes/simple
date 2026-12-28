@@ -182,7 +182,11 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                                 | "rt_typed_words_u32_at"
                                 | "rt_typed_words_i64_at"
                                 | "rt_typed_words_u64_at"
+                                | "rt_array_set"
                                 | "rt_array_set_text"
+                                | "rt_array_remove"
+                                | "rt_array_insert"
+                                | "rt_collection_remove"
                                 | "rt_index_set"
                                 | "rt_typed_bytes_u8_set"
                                 | "rt_typed_f64_set"
@@ -584,6 +588,9 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                             names.insert("rt_typed_f64_at".to_string());
                         }
                         let method_suffix = func_name.rsplit('.').next().unwrap_or(func_name.as_str());
+                        if method_suffix == "remove" {
+                            names.insert("rt_trap_index_oob".to_string());
+                        }
                         // Same table the method lowering consults, so a method it
                         // routes to `rt_math_*` is always predeclared here.
                         if let Some(n) = super::scalar_float_methods::rt_math_unary(method_suffix)

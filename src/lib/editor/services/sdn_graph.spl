@@ -4,38 +4,54 @@
 # Source syntax attaches visual names with @foo, while the normalized model keeps
 # the field name `css` for node and edge style labels.
 
-struct SdnGraphNode:
+use std.common.convert.{try_parse_int}
+
+# Farthest a stored coordinate may lie from the origin, in diagram pixels. It
+# keeps every product in the drawing geometry far inside i64.
+val SDN_GRAPH_MAX_COORD = 100000
+
+@allow(primitive_api)
+pub struct SdnGraphPoint:
+    """A place in diagram pixels: x grows to the right, y grows downwards."""
+    x: i64
+    y: i64
+
+pub struct SdnGraphNode:
     id: text
     label: text
     css: text
     role: text
     shape: text
+    # Top-left corner chosen by an author; None means "place it automatically".
+    position: SdnGraphPoint?
 
-struct SdnGraphEdge:
+pub struct SdnGraphEdge:
     from_id: text
     to_id: text
     label: text
     css: text
     kind: text
+    # Stored edge ID; "" when the file has none.
+    id: text
 
-struct SdnGraphCss:
+pub struct SdnGraphCss:
     name: text
     parent_css: text
     target: text
 
-struct SdnGraphStyle:
+pub struct SdnGraphStyle:
     css: text
     key: text
     value: text
 
-struct SdnGraphWeave:
+pub struct SdnGraphWeave:
     target: text
     field: text
     value: text
     add_css: text
     shape: text
 
-struct SdnGraph:
+pub struct SdnGraph:
     name: text
     direction: text
     theme: text
@@ -45,8 +61,12 @@ struct SdnGraph:
     css_defs: [SdnGraphCss]
     styles: [SdnGraphStyle]
     weaves: [SdnGraphWeave]
+    # Lines and tables the parser does not know, kept verbatim.
+    extras: [text]
+    # Input that no writer can restore, one description per item.
+    dropped: [text]
 
-fn sdn_graph_empty() -> SdnGraph:
+pub fn sdn_graph_empty() -> SdnGraph:
     SdnGraph(
         name: "",
         direction: "",
@@ -56,10 +76,16 @@ fn sdn_graph_empty() -> SdnGraph:
         edges: [],
         css_defs: [],
         styles: [],
-        weaves: []
+        weaves: [],
+        extras: [],
+        dropped: []
     )
 
-fn sdn_graph_parse(content: text) -> SdnGraph:
+pub fn sdn_graph_with(graph: SdnGraph, nodes: [SdnGraphNode], edges: [SdnGraphEdge]) -> SdnGraph:
+    """A copy of `graph` with other nodes and edges; everything else is kept."""
+    SdnGraph(name: graph.name, direction: graph.direction, theme: graph.theme, css_file: graph.css_file, nodes: nodes, edges: edges, css_defs: graph.css_defs, styles: graph.styles, weaves: graph.weaves, extras: graph.extras, dropped: graph.dropped)
+
+pub fn sdn_graph_parse(content: text) -> SdnGraph:
     var graph = sdn_graph_empty()
     val lines = _sg_split_lines(content)
     var current_css = ""
@@ -74,19 +100,29 @@ fn sdn_graph_parse(content: text) -> SdnGraph:
         val raw = lines[i]
         val line = raw.trim()
         if line == "" or line.starts_with("#"):
+            if line != "":
+                graph.dropped.push("comment: " + line)
             i = i + 1
             continue
         if line.starts_with("graph:"):
+            if graph.name != "":
+                graph.dropped.push("graph name replaced: " + graph.name)
             graph.name = line.slice(6, line.byte_len()).trim()
             current_css = ""
             in_weave = false
         elif line.starts_with("direction:"):
+            if graph.direction != "":
+                graph.dropped.push("direction replaced: " + graph.direction)
             graph.direction = line.slice(10, line.byte_len()).trim()
             current_css = ""
         elif line.starts_with("theme:"):
+            if graph.theme != "":
+                graph.dropped.push("theme replaced: " + graph.theme)
             graph.theme = line.slice(6, line.byte_len()).trim()
             current_css = ""
         elif line.starts_with("css_file:"):
+            if graph.css_file != "":
+                graph.dropped.push("css_file replaced: " + graph.css_file)
             graph.css_file = _sg_unquote(line.slice(9, line.byte_len()).trim())
             current_css = ""
         elif line.starts_with("css ") and line.ends_with(":"):
@@ -123,29 +159,52 @@ fn sdn_graph_parse(content: text) -> SdnGraph:
             else:
                 graph.styles.push(SdnGraphStyle(css: current_css, key: key, value: value))
         elif _sg_is_table_header(line, "nodes"):
-            val parsed = _sg_parse_nodes_table(lines, i)
-            for node in parsed.0:
-                graph.nodes.push(node)
-            i = parsed.1
+            val rows = _sg_table_rows(lines, i)
+            graph = _sg_read_nodes_table(graph, line, rows)
+            i = i + 1 + rows.len()
             continue
         elif _sg_is_table_header(line, "edges"):
-            val parsed_edges = _sg_parse_edges_table(lines, i)
-            for edge in parsed_edges.0:
-                graph.edges.push(edge)
-            i = parsed_edges.1
+            val rows = _sg_table_rows(lines, i)
+            graph = _sg_read_edges_table(graph, line, rows)
+            i = i + 1 + rows.len()
+            continue
+        elif _sg_is_table_header(line, "css"):
+            val rows = _sg_table_rows(lines, i)
+            graph = _sg_read_css_table(graph, rows)
+            i = i + 1 + rows.len()
+            continue
+        elif _sg_is_table_header(line, "styles"):
+            val rows = _sg_table_rows(lines, i)
+            graph = _sg_read_styles_table(graph, rows)
+            i = i + 1 + rows.len()
+            continue
+        elif _sg_is_unknown_table_header(line):
+            graph.extras.push(_sg_strip_cr(raw))
+            i = i + 1
+            while i < lines.len() and lines[i].trim() != "" and _sg_indent(lines[i]) > _sg_indent(raw):
+                graph.extras.push(_sg_strip_cr(lines[i]))
+                i = i + 1
             continue
         elif _sg_has_edge_operator(line):
-            graph.edges.push(_sg_parse_dense_edge(line))
+            val edge = _sg_parse_dense_edge(line)
+            graph.edges.push(edge)
+            graph = _sg_note_unread(graph, "edge " + edge.from_id + " -> " + edge.to_id, _sg_unread_edge_meta(line))
             current_css = ""
         elif line.contains(":"):
-            graph.nodes.push(_sg_parse_dense_node(line))
+            val node = _sg_parse_dense_node(line)
+            graph.nodes.push(node)
+            graph = _sg_note_unread(graph, "node " + node.id, _sg_unread_meta(line.slice(line.index_of(":") + 1, line.byte_len()).trim(), ["role:", "shape:"]))
             current_css = ""
+        else:
+            graph.extras.push(_sg_strip_cr(raw))
         i = i + 1
     if current_weave_target != "":
         graph.weaves.push(SdnGraphWeave(target: current_weave_target, field: current_weave_field, value: current_weave_value, add_css: current_weave_add, shape: current_weave_shape))
+    for rule in graph.weaves:
+        graph.dropped.push("weave rule applied, not stored: " + rule.target + " where " + rule.field + " = " + rule.value)
     sdn_graph_apply_weave(graph)
 
-fn sdn_graph_apply_weave(graph: SdnGraph) -> SdnGraph:
+pub fn sdn_graph_apply_weave(graph: SdnGraph) -> SdnGraph:
     var out = graph
     var wi = 0
     while wi < graph.weaves.len():
@@ -171,7 +230,30 @@ fn sdn_graph_apply_weave(graph: SdnGraph) -> SdnGraph:
         wi = wi + 1
     out
 
-fn sdn_graph_to_canonical_sdn(graph: SdnGraph) -> text:
+pub fn sdn_graph_to_canonical_sdn(graph: SdnGraph) -> text:
+    _sg_write_sdn(graph, false)
+
+pub fn sdn_graph_to_exact_sdn(graph: SdnGraph) -> text:
+    """Canonical SDN that always reads back as the same graph.
+
+    Byte-identical to `sdn_graph_to_canonical_sdn` unless a value holds table
+    punctuation (it is then quoted) or the input had unknown text (`extras`,
+    appended at the end).
+    """
+    var out = _sg_write_sdn(graph, true)
+    if graph.extras.len() > 0:
+        out = out + "\n" + graph.extras.join("\n") + "\n"
+    out
+
+fn _sg_write_sdn(graph: SdnGraph, exact: bool) -> text:
+    var has_position = false
+    for node in graph.nodes:
+        if node.position.is_some():
+            has_position = true
+    var has_edge_id = false
+    for edge in graph.edges:
+        if edge.id != "":
+            has_edge_id = true
     var out: [text] = []
     out.push("graph: " + graph.name)
     if graph.direction != "":
@@ -181,13 +263,13 @@ fn sdn_graph_to_canonical_sdn(graph: SdnGraph) -> text:
     if graph.css_file != "":
         out.push("css_file: \"" + graph.css_file + "\"")
     out.push("")
-    out.push("nodes |id, label, css, role, shape|")
+    out.push(if has_position then "nodes |id, label, css, role, shape, x, y|" else: "nodes |id, label, css, role, shape|")
     for node in graph.nodes:
-        out.push("    " + node.id + ", " + node.label + ", " + _sg_quote_if_space(node.css) + ", " + node.role + ", " + node.shape)
+        out.push("    " + node.id + ", " + _sg_field(node.label, exact) + ", " + _sg_css_field(node.css, exact) + ", " + node.role + ", " + node.shape + _sg_position_columns(node, has_position))
     out.push("")
-    out.push("edges |from, to, label, css, kind|")
+    out.push(if has_edge_id then "edges |from, to, label, css, kind, id|" else: "edges |from, to, label, css, kind|")
     for edge in graph.edges:
-        out.push("    " + edge.from_id + ", " + edge.to_id + ", " + edge.label + ", " + _sg_quote_if_space(edge.css) + ", " + edge.kind)
+        out.push("    " + edge.from_id + ", " + edge.to_id + ", " + _sg_field(edge.label, exact) + ", " + _sg_css_field(edge.css, exact) + ", " + edge.kind + (if has_edge_id then ", " + edge.id else: ""))
     out.push("")
     out.push("css |name, extends, target|")
     for css in graph.css_defs:
@@ -195,10 +277,10 @@ fn sdn_graph_to_canonical_sdn(graph: SdnGraph) -> text:
     out.push("")
     out.push("styles |css, key, value|")
     for style in graph.styles:
-        out.push("    " + style.css + ", " + style.key + ", " + style.value)
+        out.push("    " + style.css + ", " + style.key + ", " + (if exact then _sg_exact_last_field(style.value) else: style.value))
     out.join("\n") + "\n"
 
-fn sdn_graph_render_html(graph: SdnGraph) -> text:
+pub fn sdn_graph_render_html(graph: SdnGraph) -> text:
     var html: [text] = []
     html.push("<div class=\"sdn-graph\" data-graph=\"" + _sg_escape_html(graph.name) + "\" data-direction=\"" + _sg_escape_html(graph.direction) + "\" data-theme=\"" + _sg_escape_html(graph.theme) + "\" data-css-file=\"" + _sg_escape_html(graph.css_file) + "\">")
     var i = 0
@@ -218,7 +300,7 @@ fn _sg_parse_dense_node(line: text) -> SdnGraphNode:
     val id = line.slice(0, sep).trim()
     val rest = line.slice(sep + 1, line.byte_len()).trim()
     val label = _sg_label_before_meta(rest)
-    SdnGraphNode(id: id, label: label, css: _sg_collect_at(rest), role: _sg_meta_value(rest, "role"), shape: _sg_meta_value(rest, "shape"))
+    SdnGraphNode(id: id, label: label, css: _sg_collect_at(rest), role: _sg_meta_value(rest, "role"), shape: _sg_meta_value(rest, "shape"), position: None)
 
 fn _sg_parse_dense_edge(line: text) -> SdnGraphEdge:
     val op = _sg_edge_operator(line)
@@ -232,8 +314,8 @@ fn _sg_parse_dense_edge(line: text) -> SdnGraphEdge:
         to_id = rest.slice(0, colon).trim()
         val after = rest.slice(colon + 1, rest.byte_len()).trim()
         label = _sg_label_before_meta(after)
-        return SdnGraphEdge(from_id: from_id, to_id: to_id, label: label, css: _sg_collect_at(after), kind: _sg_edge_kind(op, _sg_meta_value(after, "kind")))
-    SdnGraphEdge(from_id: from_id, to_id: to_id, label: "", css: "", kind: _sg_edge_kind(op, ""))
+        return SdnGraphEdge(from_id: from_id, to_id: to_id, label: label, css: _sg_collect_at(after), kind: _sg_edge_kind(op, _sg_meta_value(after, "kind")), id: "")
+    SdnGraphEdge(from_id: from_id, to_id: to_id, label: "", css: "", kind: _sg_edge_kind(op, ""), id: "")
 
 fn _sg_parse_weave_selector(line: text) -> (text, text, text):
     val target = if line.starts_with("node where ") then "node" else: "edge"
@@ -244,32 +326,208 @@ fn _sg_parse_weave_selector(line: text) -> (text, text, text):
         return (target, "", "")
     (target, body.slice(0, eq).trim(), _sg_unquote(body.slice(eq + 1, body.byte_len()).trim()))
 
-fn _sg_parse_nodes_table(lines: [text], start: i64) -> ([SdnGraphNode], i64):
-    var nodes: [SdnGraphNode] = []
+fn _sg_table_rows(lines: [text], start: i64) -> [text]:
+    # Trimmed rows below the header at `start`; a blank line, another header or
+    # a `name:` line ends the table.
+    var rows: [text] = []
     var i = start + 1
     while i < lines.len():
         val line = lines[i].trim()
-        if line == "" or line.contains("|") or line.ends_with(":"):
-            return (nodes, i)
-        val cols = _sg_split_csv(line)
-        if cols.len() >= 4:
-            val shape = if cols.len() >= 5 then cols[4].trim() else: ""
-            nodes.push(SdnGraphNode(id: cols[0].trim(), label: _sg_unquote(cols[1].trim()), css: _sg_unquote(cols[2].trim()), role: cols[3].trim(), shape: shape))
+        if line == "" or _sg_has_bare_pipe(line) or line.ends_with(":"):
+            return rows
+        rows.push(line)
         i = i + 1
-    (nodes, i)
+    rows
 
-fn _sg_parse_edges_table(lines: [text], start: i64) -> ([SdnGraphEdge], i64):
-    var edges: [SdnGraphEdge] = []
-    var i = start + 1
-    while i < lines.len():
-        val line = lines[i].trim()
-        if line == "" or line.contains("|") or line.ends_with(":"):
-            return (edges, i)
-        val cols = _sg_split_csv(line)
-        if cols.len() >= 5:
-            edges.push(SdnGraphEdge(from_id: cols[0].trim(), to_id: cols[1].trim(), label: _sg_unquote(cols[2].trim()), css: _sg_unquote(cols[3].trim()), kind: cols[4].trim()))
+fn _sg_header_columns(header: text) -> [text]:
+    val open = header.index_of("|")
+    var body = header.slice(open + 1, header.byte_len())
+    if body.ends_with("|"):
+        body = body.slice(0, body.byte_len() - 1)
+    _sg_split_csv(body)
+
+fn _sg_note_bad_row(graph: SdnGraph, row: text) -> SdnGraph:
+    var out = graph
+    out.dropped.push((if row.starts_with("#") then "comment: " else: "incomplete row: ") + row)
+    out
+
+fn _sg_note_unread(graph: SdnGraph, owner: text, unread: text) -> SdnGraph:
+    var out = graph
+    if unread != "":
+        out.dropped.push(owner + ": " + unread)
+    out
+
+fn _sg_read_nodes_table(graph: SdnGraph, header: text, rows: [text]) -> SdnGraph:
+    var out = graph
+    val names = _sg_header_columns(header)
+    for row in rows:
+        val cols = _sg_split_csv(row)
+        if cols.len() < 4:
+            out = _sg_note_bad_row(out, row)
+            continue
+        val owner = "node " + cols[0]
+        var x_text = ""
+        var y_text = ""
+        var c = 5
+        while c < cols.len():
+            val name = if c < names.len() then names[c] else: "extra column"
+            if name == "x":
+                x_text = cols[c]
+            elif name == "y":
+                y_text = cols[c]
+            elif cols[c] != "":
+                out = _sg_note_unread(out, owner, name + ": " + cols[c])
+            c = c + 1
+        val position = _sg_read_position(x_text, y_text)
+        if position.is_none() and (x_text != "" or y_text != ""):
+            out = _sg_note_unread(out, owner, "position: " + x_text + ", " + y_text)
+        val shape = if cols.len() >= 5 then cols[4] else: ""
+        out.nodes.push(SdnGraphNode(id: cols[0], label: _sg_cell(cols[1]), css: _sg_cell(cols[2]), role: cols[3], shape: shape, position: position))
+    out
+
+fn _sg_read_edges_table(graph: SdnGraph, header: text, rows: [text]) -> SdnGraph:
+    var out = graph
+    val names = _sg_header_columns(header)
+    for row in rows:
+        val cols = _sg_split_csv(row)
+        if cols.len() < 5:
+            out = _sg_note_bad_row(out, row)
+            continue
+        var id = ""
+        var c = 5
+        while c < cols.len():
+            val name = if c < names.len() then names[c] else: "extra column"
+            if name == "id":
+                id = cols[c]
+            elif cols[c] != "":
+                out = _sg_note_unread(out, "edge " + cols[0] + " -> " + cols[1], name + ": " + cols[c])
+            c = c + 1
+        out.edges.push(SdnGraphEdge(from_id: cols[0], to_id: cols[1], label: _sg_cell(cols[2]), css: _sg_cell(cols[3]), kind: cols[4], id: id))
+    out
+
+fn _sg_read_css_table(graph: SdnGraph, rows: [text]) -> SdnGraph:
+    var out = graph
+    for row in rows:
+        val cols = _sg_split_csv(row)
+        if cols.len() == 3:
+            out.css_defs.push(SdnGraphCss(name: cols[0], parent_css: cols[1], target: cols[2]))
+        else:
+            out = _sg_note_bad_row(out, row)
+    out
+
+fn _sg_read_styles_table(graph: SdnGraph, rows: [text]) -> SdnGraph:
+    var out = graph
+    for row in rows:
+        val cols = _sg_split_csv(row)
+        if cols.len() < 3:
+            out = _sg_note_bad_row(out, row)
+            continue
+        # The value is the last column, so commas in it (`rgb(1, 2, 3)`) belong to it.
+        out.styles.push(SdnGraphStyle(css: cols[0], key: cols[1], value: _sg_cell(cols.slice(2, cols.len()).join(", "))))
+    out
+
+fn _sg_read_position(x_text: text, y_text: text) -> SdnGraphPoint?:
+    if val x = try_parse_int(x_text):
+        if val y = try_parse_int(y_text):
+            val at = SdnGraphPoint(x: x, y: y)
+            if sdn_graph_point_is_storable(at):
+                return Some(at)
+    None
+
+@allow(primitive_api)
+pub fn sdn_graph_point_is_storable(at: SdnGraphPoint) -> bool:
+    """True when both coordinates are within 100000 pixels of the origin."""
+    at.x >= -SDN_GRAPH_MAX_COORD and at.x <= SDN_GRAPH_MAX_COORD and at.y >= -SDN_GRAPH_MAX_COORD and at.y <= SDN_GRAPH_MAX_COORD
+
+fn _sg_position_columns(node: SdnGraphNode, has_position: bool) -> text:
+    if not has_position:
+        return ""
+    if val at = node.position:
+        return ", " + at.x.to_text() + ", " + at.y.to_text()
+    ", , "
+
+fn _sg_is_unknown_table_header(line: text) -> bool:
+    # `name |...|`: one word, then the columns. A `:` or an edge operator makes
+    # the line a node or an edge instead.
+    val open = line.index_of(" |")
+    if open <= 0 or not line.ends_with("|") or line.contains(":") or _sg_has_edge_operator(line):
+        return false
+    open + 2 < line.byte_len() and not line.slice(0, open).contains(" ")
+
+fn _sg_indent(line: text) -> i64:
+    var n = 0
+    while n < line.byte_len() and (line.slice(n, n + 1) == " " or line.slice(n, n + 1) == "\t"):
+        n = n + 1
+    n
+
+fn _sg_strip_cr(line: text) -> text:
+    if line.ends_with("\r"):
+        return line.slice(0, line.byte_len() - 1)
+    line
+
+fn _sg_has_bare_pipe(line: text) -> bool:
+    if not line.contains("|"):
+        return false
+    var in_quote = false
+    for ch in line.chars():
+        if ch == "\"":
+            in_quote = not in_quote
+        elif ch == "|" and not in_quote:
+            return true
+    false
+
+fn _sg_unread_edge_meta(line: text) -> text:
+    val op = _sg_edge_operator(line)
+    val rest = line.slice(line.index_of(op) + op.byte_len(), line.byte_len()).trim()
+    val colon = rest.index_of(":")
+    if colon < 0:
+        return ""
+    _sg_unread_meta(rest.slice(colon + 1, rest.byte_len()).trim(), ["kind:"])
+
+fn _sg_unread_meta(rest: text, known: [text]) -> text:
+    # Words after the label that neither an @css name nor a known key consumes.
+    val parts = rest.split(" ")
+    var i = 0
+    while i < parts.len() and not (parts[i].starts_with("@") or parts[i].ends_with(":")):
         i = i + 1
-    (edges, i)
+    var unread: [text] = []
+    var used: [text] = []
+    while i < parts.len():
+        val part = parts[i].trim()
+        if known.contains(part) and not used.contains(part) and i + 1 < parts.len():
+            used.push(part)
+            i = i + 1
+        elif part != "" and not (part.starts_with("@") and part.len() > 1):
+            unread.push(part)
+        i = i + 1
+    unread.join(" ")
+
+fn _sg_cell(value: text) -> text:
+    # A quoted cell writes a quote as two quotes.
+    val inner = _sg_unquote(value)
+    if inner == value:
+        return value
+    inner.replace("\"\"", "\"")
+
+fn _sg_quote(value: text) -> text:
+    "\"" + value.replace("\"", "\"\"") + "\""
+
+fn _sg_field(value: text, exact: bool) -> text:
+    if exact and (_sg_split_csv(value).len() > 1 or value.contains("\"") or value.contains("|") or value.trim() != value):
+        return _sg_quote(value)
+    value
+
+fn _sg_css_field(value: text, exact: bool) -> text:
+    val field = _sg_field(value, exact)
+    if field != value:
+        return field
+    _sg_quote_if_space(value)
+
+fn _sg_exact_last_field(value: text) -> text:
+    # Last column of a row: its commas are safe, a trailing `:` is not.
+    if _sg_split_csv(value).join(", ") == value and _sg_cell(value) == value and not _sg_has_bare_pipe(value) and not value.ends_with(":"):
+        return value
+    _sg_quote(value)
 
 fn _sg_is_table_header(line: text, name: text) -> bool:
     line.starts_with(name + " |")

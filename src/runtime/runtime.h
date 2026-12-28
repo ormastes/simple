@@ -1090,8 +1090,11 @@ int64_t  rt_enum_release_fresh(int64_t value);
  * refuses (0) unit singletons, interned boxes and non-enums. */
 int64_t  rt_enum_box_free(int64_t value);
 int64_t  rt_option_release_local(int64_t value);
-/* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped boxes. */
+/* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped/rc-rooted boxes. */
 int64_t  rt_float_release_fresh(int64_t value);
+/* Free a compiler-proven dropped boxed numeric leaf (RtCoreFloat, RtCoreWideInt,
+ * or RtCoreUInt); refuses (0) non-numeric, unregistered, scoped, or rc-rooted boxes. */
+int64_t  rt_boxed_number_release_fresh(int64_t value);
 int64_t  rt_float_release_fresh_unless_returned(int64_t token, int64_t result);
 int64_t  rt_float_unscoped_token(int64_t value);
 /* Formation probe for heap-typed enum/Option payloads at fail-closed
@@ -1304,8 +1307,14 @@ int64_t rt_dict_scope_read_slot_v1(int64_t dict, int64_t owner, int64_t epoch, i
 int64_t  rt_dict_get(int64_t dict, int64_t key);
 int64_t  rt_dict_copy(int64_t dict);
 int8_t   rt_dict_set(int64_t dict, int64_t key, int64_t value);
+/* Overwrite/insert an entry and release the replaced boxed numeric leaf
+ * (RtCoreFloat/RtCoreWideInt/RtCoreUInt). Caller MUST prove no live alias to
+ * the overwritten value exists; rt_dict_set stays alias-safe. */
+int8_t   rt_dict_set_release_fresh_num(int64_t dict, int64_t key, int64_t value);
 int8_t   rt_dict_contains(int64_t dict, int64_t key);
 int8_t   rt_dict_remove(int64_t dict, int64_t key); /* legacy boolean result */
+/* Remove an entry and release its boxed numeric leaf when unaliased. */
+int8_t   rt_dict_remove_release_fresh_num(int64_t dict, int64_t key);
 int64_t  rt_dict_len(int64_t dict);
 int8_t   rt_dict_insert(int64_t dict, int64_t key, int64_t value);
 int64_t  rt_dict_get_i64_raw(int64_t dict, int64_t key);

@@ -1642,6 +1642,38 @@ spl_i64 rt_any_add(spl_i64 lhs, spl_i64 rhs) {
     return lhs + rhs;
 }
 
+static void uart_write_cstr(const char *text);
+
+/* Compiler-admitted RuntimeValue addition. Mirrors runtime_native.c's
+ * rt_tagged_add within this minimal runtime's tag set (INT, HEAP STRING/ARRAY/
+ * TUPLE/ENUM, SPECIAL — no float tag or wide-int heap object). */
+spl_i64 rt_tagged_add(spl_i64 lhs, spl_i64 rhs) {
+    if (rt_as_string(lhs) || rt_as_string(rhs)) {
+        return rt_string_concat(lhs, rhs);
+    }
+    if ((((spl_u64)lhs) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT &&
+        (((spl_u64)rhs) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) {
+        spl_i64 l = lhs >> 3;
+        spl_i64 r = rhs >> 3;
+        spl_u64 bits = (spl_u64)l + (spl_u64)r;
+        spl_i64 sum = (spl_i64)bits;
+        spl_i64 boxed = (spl_i64)((spl_u64)sum << 3);
+        if ((boxed >> 3) == sum) {
+            return boxed;
+        }
+        uart_write_cstr("\r\n[PANIC] rt_tagged_add: integer overflow outside 61-bit tagged range\r\n");
+        for (;;) {
+            __asm__ volatile("wfe");
+        }
+        return rt_nil();
+    }
+    uart_write_cstr("\r\n[PANIC] rt_tagged_add: operands require signed integer or text\r\n");
+    for (;;) {
+        __asm__ volatile("wfe");
+    }
+    return rt_nil();
+}
+
 spl_i64 rt_mmio_read_u8(spl_i64 addr) {
     return (spl_i64)(*(volatile unsigned char *)(spl_u64)addr);
 }

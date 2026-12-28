@@ -1,0 +1,235 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic class bare `T` field tagged-word ABI (prevention)
+
+Prevents regressions of `native_generic_class_field_raw_word_in_generic_code_2026-12-23`
+including the review 32 operator/compound/free-fn/literal cases and the 2026-12-26
+Dict-backed class interoperating with `Cell<T>`.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val OPS_SRC = r"""
+fn fsum<T>(a: T, b: T) -> T:
+    a + b
+
+class Box<T>:
+    v: T
+
+impl<T> Box<T>:
+    fn get() -> T:
+        self.v
+
+    me set(n: T):
+        self.v = n
+
+    fn add_o(o: T) -> T:
+        self.v + o
+
+    fn sub_o(o: T) -> T:
+        self.v - o
+
+    fn mul_o(o: T) -> T:
+        self.v * o
+
+    fn div_o(o: T) -> T:
+        self.v / o
+
+    fn mod_o(o: T) -> T:
+        self.v % o
+
+    fn lt_o(o: T) -> bool:
+        self.v < o
+
+    me add_eq(o: T) -> T:
+        self.v += o
+        self.v
+
+    me sub_eq(o: T) -> T:
+        self.v -= o
+        self.v
+
+    fn call_free(o: T) -> T:
+        fsum(self.v, o)
+
+    fn add_one() -> T:
+        self.v + 1
+
+    fn twice() -> T:
+        self.v + self.v
+
+fn main() -> i64:
+    val b5 = Box(v: 5)
+    val b35 = Box(v: 35)
+    val b37 = Box(v: 37)
+    var ba = Box(v: 5)
+    var bs = Box(v: 5)
+    print "ops:{b5.add_o(7)} {b5.sub_o(7)} {b5.mul_o(7)} {b35.div_o(7)} {b37.mod_o(7)} {b5.lt_o(7)} {b5.lt_o(3)}"
+    print "ceq:{ba.add_eq(7)} {bs.sub_eq(7)}"
+    print "misc:{b5.call_free(7)} {b5.add_one()} {b5.twice()}"
+    print "txt:{Box(v: \"ab\").twice()}"
+    print "flt:{(Box(v: 1.5).twice() * 100.0) as i64} {(Box(v: 1.5).add_o(2.25) * 100.0) as i64}"
+    0
+"""
+
+val INTEROP_SRC = r"""
+class Cell<T>:
+    held: T
+
+impl Cell<T>:
+    fn get() -> T:
+        self.held
+
+    me set(x: T):
+        self.held = x
+
+class Opt<T>:
+    hash: Dict<i64, T>
+    cells: Dict<i64, Cell<T>>
+
+impl Opt<T>:
+    fn thru(k: i64) -> T:
+        Cell(held: self.hash[k]).get()
+
+    fn take_cell(c: Cell<T>) -> T:
+        c.get()
+
+    fn take_cell_field(c: Cell<T>) -> T:
+        c.held
+
+    me stash(k: i64):
+        self.cells[k] = Cell(held: self.hash[k])
+
+    fn stored(k: i64) -> Cell<T>:
+        self.cells[k]
+
+fn main() -> i64:
+    var hi: Dict<i64, i64> = {}
+    hi[1] = 40
+    var ci: Dict<i64, Cell<i64>> = {}
+    var oi = Opt(hash: hi, cells: ci)
+    val plain_i = Cell(held: 40)
+    oi.stash(1)
+    print "i:{oi.thru(1)} {oi.take_cell(plain_i)} {oi.take_cell_field(plain_i)} {oi.stored(1).get()}"
+
+    var hf: Dict<i64, f64> = {}
+    hf[1] = 1.5
+    var cf: Dict<i64, Cell<f64>> = {}
+    var of = Opt(hash: hf, cells: cf)
+    val plain_f = Cell(held: 1.5)
+    of.stash(1)
+    print "f:{(of.thru(1) * 100.0) as i64} {(of.take_cell(plain_f) * 100.0) as i64} {(of.stored(1).get() * 100.0) as i64}"
+
+    var ht: Dict<i64, text> = {}
+    ht[1] = "ok"
+    var ct: Dict<i64, Cell<text>> = {}
+    var ot = Opt(hash: ht, cells: ct)
+    val plain_t = Cell(held: "ok")
+    ot.stash(1)
+    print "t:{ot.thru(1)} {ot.take_cell(plain_t)} {ot.take_cell_field(plain_t)} {ot.stored(1).get()}"
+
+    val big: u64 = 18446744073709551615
+    var cu = Cell(held: big)
+    print "u:{cu.get()} {cu.held}"
+    0
+"""
+
+val RESULT_AND_CONTAINER_SRC = r"""
+enum CustomErr:
+    Code(i64)
+    Missing
+
+enum CustomPoll<T>:
+    Ready(T)
+    Pending
+
+class G<T>:
+    v: T
+
+impl G<T>:
+    fn get_res() -> Result<T, CustomErr>:
+        Ok(self.v)
+    fn poll_val() -> CustomPoll<T>:
+        CustomPoll.Ready(self.v)
+    fn get_opt() -> T?:
+        Some(self.v)
+    fn get_pair(k: i64) -> (i64, T):
+        (k, self.v)
+    me set(x: T):
+        self.v = x
+    fn get() -> T:
+        self.v
+    fn same_box() -> G<T>:
+        G(v: self.v)
+
+fn main() -> i64:
+    var gi: G<i64> = G(v: 8)
+    val ri = match gi.get_res():
+        case Ok(v): v
+        case Err(_): -1
+    val pi = match gi.poll_val():
+        case CustomPoll.Ready(v): v
+        case CustomPoll.Pending: -1
+    val oi = gi.get_opt() ?? -1
+    val (pki, pvi) = gi.get_pair(3)
+    gi.set(11)
+    gi.v = 13
+    var gf: G<f64> = G(v: 1.5)
+    val rf = match gf.get_res():
+        case Ok(v): (v * 100.0) as i64
+        case Err(_): -1
+    val pf = match gf.poll_val():
+        case CustomPoll.Ready(v): (v * 100.0) as i64
+        case CustomPoll.Pending: -1
+    val of = ((gf.get_opt() ?? -1.0) * 100.0) as i64
+    val (pkf, pvf) = gf.get_pair(4)
+    gf.set(2.5)
+    gf.v = 3.5
+    val gt: G<text> = G(v: "hi")
+    val rt = match gt.get_res():
+        case Ok(v): v
+        case Err(_): "no"
+    val pt = match gt.poll_val():
+        case CustomPoll.Ready(v): v
+        case CustomPoll.Pending: "no"
+    print "i:{ri} {pi} {oi} {pki}:{pvi} {gi.same_box().get()} {gi.get()} {gi.v}"
+    print "f:{rf} {pf} {of} {pkf}:{(pvf * 100.0) as i64} {(gf.same_box().get() * 100.0) as i64} {(gf.get() * 100.0) as i64} {(gf.v * 100.0) as i64}"
+    print "t:{rt} {pt} {gt.same_box().get()} {gt.get_opt() ?? \"no\"}"
+    0
+"""
+
+describe "generic class bare T field tagged-word ABI (prevention, native)":
+    if host_os() != "linux":
+        skip("handles operators, compound assignment, free generic calls, literals, and text/f64", "the link line uses Linux linker flags")
+        skip("interoperates seamlessly between Dict generic class methods and Cell<T>", "the link line uses Linux linker flags")
+        skip("decodes bare T inside Result, CustomPoll, Option, Tuple, and nested class returns", "the link line uses Linux linker flags")
+    else:
+        it "handles operators, compound assignment, free generic calls, literals, and text/f64":
+            step("Run Box<T> operator/compound/free-fn/literal prevention cases natively")
+            val expected =
+                "ops:12 -2 35 5 2 true false\n" +
+                "ceq:12 -2\n" +
+                "misc:12 6 10\n" +
+                "txt:abab\n" +
+                "flt:300 375\n"
+            expect(native_program_output(OPS_SRC, "gc_field_word_ops_prev")).to_equal(expected)
+
+        it "interoperates seamlessly between Dict generic class methods and Cell<T>":
+            step("Run Dict-class + Cell<T> interop cases (i64, f64, text, u64 max) natively")
+            val expected =
+                "i:40 40 40 40\n" +
+                "f:150 150 150\n" +
+                "t:ok ok ok ok\n" +
+                "u:18446744073709551615 18446744073709551615\n"
+            expect(native_program_output(INTEROP_SRC, "gc_field_word_interop_prev")).to_equal(expected)
+
+        it "decodes bare T inside Result, CustomPoll, Option, Tuple, and nested class returns":
+            step("Run G<T> Result/CustomPoll/Option/Tuple/Self return decoding (i64, f64, text) natively")
+            val expected =
+                "i:8 8 8 3:8 13 13 13\n" +
+                "f:150 150 150 4:150 350 350 350\n" +
+                "t:hi hi hi hi\n"
+            expect(native_program_output(RESULT_AND_CONTAINER_SRC, "gc_field_word_containers_prev")).to_equal(expected)
