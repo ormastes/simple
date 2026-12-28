@@ -1,0 +1,179 @@
+# PBR shading function tests
+
+"""
+## Purpose and audience
+Checks the metallic-roughness BRDF terms and tangent-space normal decoding
+against values worked out by hand from the published formulas.
+Audience: engineers maintaining the CPU reference renderer.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.math3d.{Vec3}
+use std.common.math.math.{math_abs}
+use std.nogc_sync_mut.engine.component.mesh.{Vertex3D}
+use std.nogc_sync_mut.engine.render.material_sampling3d.{LinearRgb, MaterialSample3D}
+use std.nogc_sync_mut.engine.render.pbr_shading3d.{
+    SurfaceTangent3D, ggx_alpha, ggx_distribution, smith_ggx_visibility, schlick_fresnel,
+    pbr_f0, pbr_diffuse_albedo, pbr_reflect, triangle_tangent, perturb_normal
+}
+
+val _EPS = 0.000001
+val _Z = Vec3(x: 0.0, y: 0.0, z: 1.0)
+
+fn expect_near(actual: f64, expected: f64):
+    expect(math_abs(actual - expected)).to_be_less_than(_EPS)
+
+fn surface(base: LinearRgb, metallic: f64, roughness: f64) -> MaterialSample3D:
+    MaterialSample3D(
+        base_color: base, metallic: metallic, roughness: roughness, occlusion: 1.0,
+        emissive: LinearRgb.black(), normal_texel: None
+    )
+
+# Triangle on the z = 0 plane facing +Z: (0,0), (1,0), (0,1).
+# v grows downward, so v = 1 - y. `mirrored` flips u.
+fn plane_tangent(mirrored: bool) -> SurfaceTangent3D?:
+    val u0 = if mirrored: 1.0 else: 0.0
+    val u1 = 1.0 - u0
+    val a = Vertex3D.create(Vec3.zero(), _Z, u0, 1.0)
+    val b = Vertex3D.create(Vec3(x: 1.0, y: 0.0, z: 0.0), _Z, u1, 1.0)
+    val c = Vertex3D.create(Vec3(x: 0.0, y: 1.0, z: 0.0), _Z, u0, 0.0)
+    triangle_tangent(a.position, b.position, c.position, a, b, c, _Z)
+
+# @req: REQ-ENGINE-Material3d-003
+describe "GGX distribution":
+    it "matches the closed form at and off the peak":
+        step("Evaluate roughness 0.5, alpha 0.25, alpha^2 0.0625")
+        expect_near(ggx_alpha(0.5), 0.25)
+        # oracle: NoH 1 -> 1/(pi * 0.0625) = 5.0929582
+        expect_near(ggx_distribution(1.0, 0.25), 5.0929582)
+        # oracle: 0.64 * (0.0625 - 1) + 1 = 0.4; 0.0625/(pi * 0.16) = 0.1243398
+        expect_near(ggx_distribution(0.8, 0.25), 0.1243398)
+
+    it "spreads the highlight as roughness grows":
+        step("Sweep roughness 0.25, 0.5 and 1")
+        # oracle at the peak: 1/(pi*alpha^2) = 81.4873309, 5.0929582, 0.3183099
+        expect_near(ggx_distribution(1.0, ggx_alpha(0.25)), 81.4873309)
+        expect_near(ggx_distribution(1.0, ggx_alpha(1.0)), 0.3183099)
+        # oracle at NoH 0.8: the smooth surface has already faded to 0.0094622
+        # while the fully rough one is still 1/pi
+        expect_near(ggx_distribution(0.8, ggx_alpha(0.25)), 0.0094622)
+        expect_near(ggx_distribution(0.8, ggx_alpha(1.0)), 0.3183099)
+
+    it "keeps a mirror finite":
+        step("Clamp roughness zero to the documented minimum 0.045")
+        expect_near(ggx_alpha(0.0), 0.002025)
+        expect_near(ggx_alpha(2.0), 1.0)
+
+describe "Smith visibility":
+    it "matches the height-correlated form":
+        step("Evaluate head on and with a tilted viewer")
+        # oracle: both cosines 1 -> 0.5/(1 + 1)
+        expect_near(smith_ggx_visibility(1.0, 1.0, 0.25), 0.25)
+        # oracle: NoL 1, NoV 0.5: sqrt(0.25*0.9375 + 0.0625) = 0.5448624,
+        # 0.5/(0.5448624 + 0.5*1) = 0.4785319
+        expect_near(smith_ggx_visibility(1.0, 0.5, 0.25), 0.4785319)
+        expect_near(smith_ggx_visibility(0.5, 1.0, 0.25), 0.4785319)
+
+describe "Schlick Fresnel":
+    it "rises from F0 to one at grazing angles":
+        step("Evaluate normal incidence, 60, 75 and 90 degrees")
+        val f0 = LinearRgb.gray(0.04)
+        expect_near(schlick_fresnel(1.0, f0).r, 0.04)
+        # oracle: 0.04 + 0.96 * 0.5^5 = 0.07
+        expect_near(schlick_fresnel(0.5, f0).g, 0.07)
+        # oracle: cos 75 = 0.2588190, (1 - 0.2588190)^5 = 0.2236770,
+        # 0.04 + 0.96 * 0.2236770 = 0.2547299
+        expect_near(schlick_fresnel(0.2588190451, f0).b, 0.2547299)
+        expect_near(schlick_fresnel(0.0, f0).r, 1.0)
+
+describe "Metallic energy split":
+    it "gives dielectrics a grey F0 and full diffuse":
+        step("Split a non-metal")
+        val base = LinearRgb(r: 1.0, g: 0.5, b: 0.0)
+        expect_near(pbr_f0(base, 0.0).r, 0.04)
+        expect_near(pbr_f0(base, 0.0).b, 0.04)
+        expect_near(pbr_diffuse_albedo(base, 0.0).g, 0.5)
+
+    it "gives metals a coloured F0 and no diffuse":
+        step("Split a metal and a half metal")
+        val base = LinearRgb(r: 1.0, g: 0.5, b: 0.0)
+        expect_near(pbr_f0(base, 1.0).g, 0.5)
+        expect_near(pbr_diffuse_albedo(base, 1.0).r, 0.0)
+        # oracle: 0.04 + (0.5 - 0.04)/2 = 0.27 and 0.5 * 0.5 = 0.25
+        expect_near(pbr_f0(base, 0.5).g, 0.27)
+        expect_near(pbr_diffuse_albedo(base, 0.5).g, 0.25)
+
+describe "pbr_reflect":
+    it "adds diffuse and specular for a dielectric":
+        step("Light and view a fully rough grey surface head on")
+        # oracle: diffuse (1 - 0.04) * 0.5/pi = 0.1527887,
+        # specular (1/pi) * 0.25 * 0.04 = 0.0031831
+        val c = pbr_reflect(surface(LinearRgb.gray(0.5), 0.0, 1.0), _Z, _Z, _Z)
+        expect_near(c.r, 0.1559718)
+
+    it "reflects only the tinted highlight for a metal":
+        step("Light and view a fully rough gold-like surface head on")
+        # oracle: (1/pi) * 0.25 * F0 = 0.0795775, 0.0397887, 0
+        val c = pbr_reflect(surface(LinearRgb(r: 1.0, g: 0.5, b: 0.0), 1.0, 1.0), _Z, _Z, _Z)
+        expect_near(c.r, 0.0795775)
+        expect_near(c.g, 0.0397887)
+        expect_near(c.b, 0.0)
+
+    it "includes the Fresnel rise at a grazing mirror angle":
+        step("Light and view at 75 degrees on opposite sides")
+        val s = 0.9659258263
+        val c = 0.2588190451
+        val l = Vec3(x: s, y: 0.0, z: c)
+        val v = Vec3(x: 0.0 - s, y: 0.0, z: c)
+        # oracle: H = N, F = 0.2547299 as above, roughness 0.5.
+        # D = 5.0929582, V = 0.5/(2*c*sqrt(c^2*0.9375 + 0.0625)) = 2.7287720
+        # (D*V*F + (1 - F)*0.5/pi) * c = (3.5401138 + 0.1186134) * c
+        val got = pbr_reflect(surface(LinearRgb.gray(0.5), 0.0, 0.5), _Z, v, l)
+        expect_near(got.r, 0.9469483)
+
+    it "is black when the light is behind the surface":
+        step("Light from below")
+        val c = pbr_reflect(surface(LinearRgb.gray(0.5), 0.0, 0.5), _Z, _Z, _Z.negate())
+        expect(c.r).to_equal(0.0)
+
+describe "Tangent space normals":
+    it "leaves the normal alone for a flat texel":
+        step("Decode (0.5, 0.5, 1)")
+        val t = SurfaceTangent3D(direction: Vec3(x: 1.0, y: 0.0, z: 0.0), handedness: 1.0)
+        val n = perturb_normal(LinearRgb(r: 0.5, g: 0.5, b: 1.0), t, _Z)
+        expect_near(n.x, 0.0)
+        expect_near(n.y, 0.0)
+        expect_near(n.z, 1.0)
+
+    it "derives tangent and handedness from the uv layout":
+        step("Compare a regular and a mirrored layout")
+        val regular = plane_tangent(false).unwrap()
+        expect_near(regular.direction.x, 1.0)
+        expect_near(regular.handedness, 1.0)
+        val mirrored = plane_tangent(true).unwrap()
+        expect_near(mirrored.direction.x, -1.0)
+        expect_near(mirrored.handedness, -1.0)
+
+    it "keeps a green bump pointing up when u is mirrored":
+        step("Decode a texel leaning only along the bitangent")
+        # oracle: (0.5, 0.8, 0.9) * 2 - 1 = (0, 0.6, 0.8), unit length. Green
+        # leans toward the top of the image (+Y) in both layouts. Dropping the
+        # handedness gives y = -0.6 for the mirrored one.
+        val texel = LinearRgb(r: 0.5, g: 0.8, b: 0.9)
+        for mirrored in [false, true]:
+            val n = perturb_normal(texel, plane_tangent(mirrored).unwrap(), _Z)
+            expect_near(n.x, 0.0)
+            expect_near(n.y, 0.6)
+            expect_near(n.z, 0.8)
+
+    it "turns a red bump with the mirrored u axis":
+        step("Decode a texel leaning only along the tangent")
+        val texel = LinearRgb(r: 0.8, g: 0.5, b: 0.9)
+        expect_near(perturb_normal(texel, plane_tangent(false).unwrap(), _Z).x, 0.6)
+        expect_near(perturb_normal(texel, plane_tangent(true).unwrap(), _Z).x, -0.6)
+
+    it "has no tangent without uv area":
+        step("Collapse all uvs to one point")
+        val a = Vertex3D.create(Vec3.zero(), _Z, 0.5, 0.5)
+        val t = triangle_tangent(Vec3.zero(), Vec3(x: 1.0, y: 0.0, z: 0.0), Vec3(x: 0.0, y: 1.0, z: 0.0), a, a, a, _Z)
+        expect(t.is_none()).to_equal(true)
