@@ -519,6 +519,10 @@ EOF
           cp -p "$_prefix/bin/spm${_exe}" "$_standalone_spm" || return 1
           if [ -n "$_exe" ]; then
             for _dll in "$_prefix/bin"/*.dll; do
+              if [ -L "$_dll" ]; then
+                echo "FAIL: symlink DLL refused in standalone SPM bin/: $_dll"
+                return 1
+              fi
               if [ -f "$_dll" ]; then
                 cp -p "$_dll" "$_standalone_dir/" || return 1
               fi
@@ -727,7 +731,7 @@ EOF
           printf '%s=@OWNED-CACHE@/%s\n' "${_r%%:*}" "${_r#*:}"
         done
         echo "SIMPLE_NO_STUB_FALLBACK=1"
-      } | LC_ALL=C sort | { printf 'SIMPLE-BUILD-ENVIRONMENT-1\n'
+      } | LC_ALL=C sort -t= -k1,1 | { printf 'SIMPLE-BUILD-ENVIRONMENT-1\n'
         while IFS= read -r _l; do _k=${_l%%=*}; _v=${_l#*=}; printf '%s:%s%s:%s' "${#_k}" "$_k" "${#_v}" "$_v"; done
       } > "$_tmp_work/work/g3/env.payload"
       printf 'SIMPLE-BUILD-TASK-CONTEXT-1\nllvm\n%s\n%s\n%s\n' "$_g3_csha" "$_g3_rsha" \
@@ -1718,10 +1722,16 @@ EOF
       --source-revision "$_sha" \
       --producer-digest "$_prod" \
       --out-dir "$_st_tmp/out_mac_env" >/dev/null
-  for _want_kv in G3_ENV_CC=mac_cc G3_ENV_SIMPLE_CC=mac_simple_cc G3_ENV_DYLD_LIBRARY_PATH=mac_dyld; do
+  for _want_kv in G3_ENV_CC=mac_cc G3_ENV_SIMPLE_CC=mac_simple_cc; do
     grep -Fqx "$_want_kv" "$_st_tmp/out_mac_env/logs/scv_build_runner.log" || {
       echo "SELFTEST FAIL: Gate 3 dropped macOS env var ($_want_kv)" >&2; exit 1; }
   done
+  # SIP-enabled macOS strips DYLD_LIBRARY_PATH at /bin/sh entry, so only assert
+  # passthrough across /bin/sh on non-macOS hosts.
+  if [ "$(host_os 2>/dev/null || echo unknown)" != "macos" ]; then
+    grep -Fqx "G3_ENV_DYLD_LIBRARY_PATH=mac_dyld" "$_st_tmp/out_mac_env/logs/scv_build_runner.log" || {
+      echo "SELFTEST FAIL: Gate 3 dropped macOS env var (G3_ENV_DYLD_LIBRARY_PATH=mac_dyld)" >&2; exit 1; }
+  fi
 
   # 5c. Windows debug SDK Gate 5 fallback to bin/simple-debug.exe
   _wdbg_pkg="simple-sdk-1.0.0-rc.77-windows-x86_64-debug"

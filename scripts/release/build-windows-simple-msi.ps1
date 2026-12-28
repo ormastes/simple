@@ -134,6 +134,11 @@ if ($Product -eq 'spm') {
             throw "The payload cannot contain a reparse point: $($libunwindItem.FullName)"
         }
         Add-PayloadFile $libunwindItem 'libunwind.dll'
+    } elseif ($Platform -ne 'windows-x86_64-msvc') {
+        $spmText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($payloadItem.FullName))
+        if ($spmText.Contains('libunwind.dll')) {
+            throw "SPM binary imports libunwind.dll, but sibling libunwind.dll is missing: $siblingLibunwind"
+        }
     }
     $lines.Add('</Directory>')
 } else {
@@ -144,13 +149,13 @@ if ($Product -eq 'spm') {
         throw 'Write the MSI outside the SDK payload directory.'
     }
     $inventory = Get-Content -LiteralPath (Join-Path $payloadItem.FullName 'SDK_INVENTORY.sdn') -Raw
-    $platform = if ($Product -eq 'sdk-msvc') { 'windows-x86_64-msvc' } else { 'windows-x86_64' }
+    $resolvedPlatform = if ($Product -eq 'sdk-msvc') { 'windows-x86_64-msvc' } else { 'windows-x86_64' }
     if ($inventory -cnotmatch '(?m)^profile:[ \t]+sdk[ \t]*\r?$' -or
-        $inventory -cnotmatch ('(?m)^platform:[ \t]+' + [regex]::Escape($platform) + '[ \t]*\r?$') -or
+        $inventory -cnotmatch ('(?m)^platform:[ \t]+' + [regex]::Escape($resolvedPlatform) + '[ \t]*\r?$') -or
         $inventory -cnotmatch '(?m)^variant:[ \t]+release[ \t]*\r?$' -or
         $inventory -cnotmatch '(?m)^cap_compiler:[ \t]+bin/simple\.exe[ \t]*\r?$' -or
         $inventory -cnotmatch '(?m)^cap_spm:[ \t]+bin/spm\.exe[ \t]*\r?$') {
-        throw "Expected a $platform release SDK with bin/simple.exe and standalone bin/spm.exe."
+        throw "Expected a $resolvedPlatform release SDK with bin/simple.exe and standalone bin/spm.exe."
     }
     Assert-X64Executable (Join-Path $payloadItem.FullName 'bin/spm.exe')
     foreach ($tool in 'simple.exe', 'simple_build_runner.exe', 'simple_test_runner.exe') {
