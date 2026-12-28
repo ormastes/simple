@@ -9,12 +9,9 @@
 # solver applies linear + angular impulses on all three axes for both the
 # normal and both tangent directions.
 #
-# ponytail: SolverBodyStore3D only carries a diagonal inverse inertia
-# (inv_inertia_x/y/z, body-local axes never re-derived from rotation), so
-# angular_term_3d() uses that diagonal directly rather than a full 3x3
-# world-space inertia tensor. Matches the diagonal-tensor approach already
-# used by physics/contact3d.spl elsewhere in this tree. Upgrade to a
-# world-space tensor when OBB/general rotation lands (Phase 6).
+# Inverse inertia is stored as a diagonal in body axes and applied in world
+# space (R * D * transpose(R)) by SolverBodyStore3D.world_inv_inertia_mul.
+# Position correction is linear only and uses inverse mass alone.
 
 use std.common.engine.ids.{NodeId}
 use std.common.math.{math_sqrt, math_abs}
@@ -313,14 +310,20 @@ impl PhysicsWorld3D:
         [self.bodies.vel_x[idx] + c[0], self.bodies.vel_y[idx] + c[1], self.bodies.vel_z[idx] + c[2]]
 
     # Angular contribution to the effective mass along direction d for
-    # body `idx`: d . ((Iinv * (r x d)) x r), diagonal inertia tensor.
+    # body `idx`: d . ((Iinv * (r x d)) x r), with the
+    # world-space inverse inertia.
     me angular_term_3d(idx: i64, rx: f64, ry: f64, rz: f64, dx: f64, dy: f64, dz: f64) -> f64:
         val r_cross_d = vec3_cross(rx, ry, rz, dx, dy, dz)
-        val ix = self.bodies.inv_inertia_x[idx] * r_cross_d[0]
-        val iy = self.bodies.inv_inertia_y[idx] * r_cross_d[1]
-        val iz = self.bodies.inv_inertia_z[idx] * r_cross_d[2]
-        val ang = vec3_cross(ix, iy, iz, rx, ry, rz)
+        val spin = self.bodies.world_inv_inertia_mul(idx, r_cross_d[0], r_cross_d[1], r_cross_d[2])
+        val ang = vec3_cross(spin[0], spin[1], spin[2], rx, ry, rz)
         ang[0] * dx + ang[1] * dy + ang[2] * dz
+
+    # Applies an angular impulse to body `idx`.
+    me add_spin_3d(idx: i64, lx: f64, ly: f64, lz: f64):
+        val spin = self.bodies.world_inv_inertia_mul(idx, lx, ly, lz)
+        self.bodies.ang_vel_x[idx] = self.bodies.ang_vel_x[idx] + spin[0]
+        self.bodies.ang_vel_y[idx] = self.bodies.ang_vel_y[idx] + spin[1]
+        self.bodies.ang_vel_z[idx] = self.bodies.ang_vel_z[idx] + spin[2]
 
     me solve_velocity_inline_3d(iterations: i64):
         var iter = 0
@@ -375,14 +378,10 @@ impl PhysicsWorld3D:
                     self.bodies.vel_z[b] = self.bodies.vel_z[b] + jz * self.bodies.inv_mass[b]
 
                     val ra_cross_j = vec3_cross(ra_x, ra_y, ra_z, jx, jy, jz)
-                    self.bodies.ang_vel_x[a] = self.bodies.ang_vel_x[a] - ra_cross_j[0] * self.bodies.inv_inertia_x[a]
-                    self.bodies.ang_vel_y[a] = self.bodies.ang_vel_y[a] - ra_cross_j[1] * self.bodies.inv_inertia_y[a]
-                    self.bodies.ang_vel_z[a] = self.bodies.ang_vel_z[a] - ra_cross_j[2] * self.bodies.inv_inertia_z[a]
+                    self.add_spin_3d(a, -ra_cross_j[0], -ra_cross_j[1], -ra_cross_j[2])
 
                     val rb_cross_j = vec3_cross(rb_x, rb_y, rb_z, jx, jy, jz)
-                    self.bodies.ang_vel_x[b] = self.bodies.ang_vel_x[b] + rb_cross_j[0] * self.bodies.inv_inertia_x[b]
-                    self.bodies.ang_vel_y[b] = self.bodies.ang_vel_y[b] + rb_cross_j[1] * self.bodies.inv_inertia_y[b]
-                    self.bodies.ang_vel_z[b] = self.bodies.ang_vel_z[b] + rb_cross_j[2] * self.bodies.inv_inertia_z[b]
+                    self.add_spin_3d(b, rb_cross_j[0], rb_cross_j[1], rb_cross_j[2])
 
                     val max_friction = math_abs(new_lambda) * self.constraints.friction[ci]
 
@@ -445,14 +444,10 @@ impl PhysicsWorld3D:
         self.bodies.vel_z[b] = self.bodies.vel_z[b] + jz * self.bodies.inv_mass[b]
 
         val ra_cross_j = vec3_cross(ra_x, ra_y, ra_z, jx, jy, jz)
-        self.bodies.ang_vel_x[a] = self.bodies.ang_vel_x[a] - ra_cross_j[0] * self.bodies.inv_inertia_x[a]
-        self.bodies.ang_vel_y[a] = self.bodies.ang_vel_y[a] - ra_cross_j[1] * self.bodies.inv_inertia_y[a]
-        self.bodies.ang_vel_z[a] = self.bodies.ang_vel_z[a] - ra_cross_j[2] * self.bodies.inv_inertia_z[a]
+        self.add_spin_3d(a, -ra_cross_j[0], -ra_cross_j[1], -ra_cross_j[2])
 
         val rb_cross_j = vec3_cross(rb_x, rb_y, rb_z, jx, jy, jz)
-        self.bodies.ang_vel_x[b] = self.bodies.ang_vel_x[b] + rb_cross_j[0] * self.bodies.inv_inertia_x[b]
-        self.bodies.ang_vel_y[b] = self.bodies.ang_vel_y[b] + rb_cross_j[1] * self.bodies.inv_inertia_y[b]
-        self.bodies.ang_vel_z[b] = self.bodies.ang_vel_z[b] + rb_cross_j[2] * self.bodies.inv_inertia_z[b]
+        self.add_spin_3d(b, rb_cross_j[0], rb_cross_j[1], rb_cross_j[2])
 
     me solve_position_inline_3d(iterations: i64, baumgarte: f64, slop: f64):
         var iter = 0

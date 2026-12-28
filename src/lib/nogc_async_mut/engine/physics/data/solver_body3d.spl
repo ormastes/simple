@@ -4,6 +4,7 @@
 
 use std.common.engine.ids.{NodeId}
 use std.nogc_async_mut.engine.physics.config.{Vec3}
+use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{rotation_matrix_3d}
 
 class SolverBodyStore3D:
     pos_x: [f64]
@@ -34,6 +35,8 @@ class SolverBodyStore3D:
     torque_y: [f64]
     torque_z: [f64]
     inv_mass: [f64]
+    # Diagonal inverse inertia in the body's own axes. World-space response goes
+    # through world_inv_inertia_mul.
     inv_inertia_x: [f64]
     inv_inertia_y: [f64]
     inv_inertia_z: [f64]
@@ -162,6 +165,27 @@ impl SolverBodyStore3D:
             self.inv_inertia_y[idx] = k / sy
             self.inv_inertia_z[idx] = k / sz
 
+    # World-space inverse inertia times (x, y, z): R * D * transpose(R) * v.
+    # A sphere-like or unrotated body skips the rotation, which is then exact.
+    fn world_inv_inertia_mul(idx: i64, x: f64, y: f64, z: f64) -> [f64]:
+        val ix = self.inv_inertia_x[idx]
+        val iy = self.inv_inertia_y[idx]
+        val iz = self.inv_inertia_z[idx]
+        val qx = self.rot_x[idx]
+        val qy = self.rot_y[idx]
+        val qz = self.rot_z[idx]
+        if (ix == iy and iy == iz) or (qx == 0.0 and qy == 0.0 and qz == 0.0):
+            return [ix * x, iy * y, iz * z]
+        val r = rotation_matrix_3d(self.rot_w[idx], qx, qy, qz)
+        val lx = (r[0] * x + r[3] * y + r[6] * z) * ix
+        val ly = (r[1] * x + r[4] * y + r[7] * z) * iy
+        val lz = (r[2] * x + r[5] * y + r[8] * z) * iz
+        [
+            r[0] * lx + r[1] * ly + r[2] * lz,
+            r[3] * lx + r[4] * ly + r[5] * lz,
+            r[6] * lx + r[7] * ly + r[8] * lz
+        ]
+
     me save_prev_transforms():
         var i = 0
         while i < self.body_count:
@@ -193,12 +217,10 @@ impl SolverBodyStore3D:
                 self.pos_z[i] = self.pos_z[i] + self.vel_z[i] * dt
                 # Angular integration
                 val ang_damp = 1.0 - self.angular_damping[i] * dt
-                val tx = self.torque_x[i] * self.inv_inertia_x[i]
-                val ty = self.torque_y[i] * self.inv_inertia_y[i]
-                val tz = self.torque_z[i] * self.inv_inertia_z[i]
-                self.ang_vel_x[i] = (self.ang_vel_x[i] + tx * dt) * ang_damp
-                self.ang_vel_y[i] = (self.ang_vel_y[i] + ty * dt) * ang_damp
-                self.ang_vel_z[i] = (self.ang_vel_z[i] + tz * dt) * ang_damp
+                val spin = self.world_inv_inertia_mul(i, self.torque_x[i], self.torque_y[i], self.torque_z[i])
+                self.ang_vel_x[i] = (self.ang_vel_x[i] + spin[0] * dt) * ang_damp
+                self.ang_vel_y[i] = (self.ang_vel_y[i] + spin[1] * dt) * ang_damp
+                self.ang_vel_z[i] = (self.ang_vel_z[i] + spin[2] * dt) * ang_damp
                 # Quaternion integration: q' = q + 0.5 * dt * omega * q
                 val wx = self.ang_vel_x[i]
                 val wy = self.ang_vel_y[i]
