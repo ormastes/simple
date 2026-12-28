@@ -9,6 +9,7 @@ use std.nogc_async_mut.io_runtime.{file_read_nullable}
 use std.nogc_async_mut.io.process_ops.{eprint}
 use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
 use std.nogc_sync_mut.sffi.process_memory.{proc_status_kib}
+use std.nogc_sync_mut.io.darwin_image_owner.{darwin_process_rss_snapshot, darwin_process_live_snapshot}
 use app.cli.shard_mem_clamp.{shard_pool_enforced_kill_threshold_kib_v1, shard_pool_subtree_rss_breach_kib_v1,
     shard_cgroup_v2_path_from_proc, shard_mem_available_kb_from_field}
 use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKER_TIMEOUT_CODE_V1}
@@ -397,10 +398,24 @@ pub struct ShardPsPoolRssProbeV1:
     heaviest_slot_kib: i64
 
 pub fn shard_ps_snapshot_v1() -> text:
+    if host_os() == "macos":
+        # Prefer in-process Darwin libproc over setuid-root /bin/ps, which
+        # fails macos-process-observer with EPERM (exit 89) under stage2 tests.
+        match darwin_process_rss_snapshot():
+            case Ok(snap):
+                if snap != "":
+                    return snap
+            case Err(_): ()
     val (out, _err, code) = process_run_timeout("ps", ["-axo", "pid=,ppid=,rss="], 2000)
     if code == 0: out else: ""
 
 fn _shard_ps_live_snapshot_v1() -> text:
+    if host_os() == "macos":
+        match darwin_process_live_snapshot():
+            case Ok(snap):
+                if snap != "":
+                    return snap
+            case Err(_): ()
     val (out, _err, code) = process_run_timeout("ps", ["-axo", "pid=,ppid=,state="], 2000)
     if code == 0: out else: ""
 

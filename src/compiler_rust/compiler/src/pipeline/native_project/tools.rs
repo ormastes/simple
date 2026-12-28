@@ -5241,6 +5241,8 @@ fn is_macos_system_symbol(sym: &str) -> bool {
             | "__tolower"
             | "__toupper"
             | "_NSGetExecutablePath"
+            | "proc_listallpids"
+            | "proc_pidinfo"
             | "_NSGetEnviron"
             | "_NSGetArgc"
             | "_NSGetArgv"
