@@ -1,0 +1,987 @@
+# Branch/arm collection provenance, merged arm identity, optional/result/
+# text/float join merging, and present-binding decoding split from
+# mir_lowering_stmts.spl to keep per-module MIR lowering RSS bounded.
+
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.mir._MirLoweringExpr.optional_record_owner.*
+use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
+use compiler.mir._MirLoweringExpr.result_tuple_payload.*
+use compiler.hir.hir_exists_places_v1.*
+use compiler.mir.mir_data.*
+use compiler.mir._MirLowering.native_trait_registration.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.native_trait_conversion.*
+use compiler.mir._MirLowering.global_initializer_guard.*
+use compiler.mir._MirLowering.script_main_v1.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_nominal_kind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.declaration_default_bindings_v1.*
+use compiler.mir._MirLowering.declaration_providers_v1.*
+use compiler.mir._MirLowering.resident_default_global_owner.*
+use compiler.mir.mir_types.{LocalId}  # explicit: a glob is not an import-origin for surface projection
+use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
+use compiler.mir._MirLoweringStmts.assignments_v1.*
+use compiler.mir._MirLoweringStmts.call_args_v1.*
+use compiler.mir._MirLoweringStmts.typed_slots_v1.*
+use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
+
+fn optional_join_error_v1(reason: text) -> text:
+    "E-OPT-JOIN: untyped if/match binding joins nil / T / T? arms ambiguously ({reason}); annotate the binding as `T?`"
+
+
+impl MirLowering:
+    me propagate_branch_collection_marks(source: LocalId, dest: LocalId):
+        """Carry runtime-collection markings from a branch arm to the merge slot.
+
+        Bug (native_if_merge_empty_array_elem_type), second half: the merge
+        result temp is created with `new_temp` and therefore belongs to no
+        marking set, even when every arm copied into it is a runtime array or
+        dict handle. `.len()` on an unmarked `Array(elem, 0)` local takes the
+        STATIC size path and answered 0 for
+        `(if d == None: [] else: d.keys()).len()` while the very same local
+        iterated the real N elements -- so the generated codecs wrote a 0 count
+        ahead of N records. Mirror the arm\'s markings onto the result so the
+        merged local behaves exactly like the arm it was copied from."""
+        if self.runtime_array_locals.contains(source.id):
+            self.runtime_array_locals[dest.id] = true
+            self.mark_runtime_value_local(dest.id)
+        if self.runtime_dict_locals.contains(source.id):
+            self.runtime_dict_locals[dest.id] = true
+            self.mark_runtime_value_local(dest.id)
+
+    me copy_enum_slot_extraction_provenance_v1(source: LocalId, dest: LocalId):
+        """Copy local MIR/HIR provenance from the reachable hit arm of HIR's
+        synthetic `enum_payload_extract` match to its join temp.
+
+        The `case _: nil` arm is unreachable, so `dest` must keep `source`'s
+        runtime collection flags, element metadata, record owners, and text/
+        option provenance rather than dropping them at the merge block (bug
+        enum_payload_type_mismatch_tuple_pattern_binders_2026-10-24)."""
+        self.propagate_branch_collection_marks(source, dest)
+        self.copy_local_hir_type_metadata(source.id, dest.id)
+        if self.is_runtime_value_local(source.id):
+            self.mark_runtime_value_local(dest.id)
+        if self.runtime_elem_value_type.contains(source.id):
+            self.runtime_elem_value_type[dest.id] = self.runtime_elem_value_type[source.id]
+        if self.array_element_struct_syms.contains(source.id):
+            self.array_element_struct_syms[dest.id] = self.array_element_struct_syms[source.id]
+        if self.struct_value_syms.contains(source.id):
+            self.struct_value_syms[dest.id] = self.struct_value_syms[source.id]
+        if self.bitfield_value_syms.contains(source.id):
+            self.bitfield_value_syms[dest.id] = self.bitfield_value_syms[source.id]
+        if self.generic_instance_field_types.has(source.id):
+            self.generic_instance_field_types[dest.id] = self.generic_instance_field_types[source.id]
+        if self.generic_instance_field_struct_names.has(source.id):
+            self.generic_instance_field_struct_names[dest.id] = self.generic_instance_field_struct_names[source.id]
+        if self.is_tagged_text_local(source.id):
+            self.mark_tagged_text_local(dest.id)
+        if self.is_decoded_text_option_local(source.id):
+            self.mark_decoded_text_option_local(dest.id)
+        if self.option_value_locals.contains(source.id):
+            self.option_value_locals[dest.id] = true
+        if self.native_trait_concrete_option_locals.contains(source.id):
+            self.native_trait_concrete_option_locals[dest.id] = true
+        if self.exists_scalar_word_locals.contains(source.id):
+            self.exists_scalar_word_locals[dest.id] = true
+        if self.extern_result_locals.contains(source.id):
+            self.extern_result_locals[dest.id] = true
+        if self.static_scalar_locals.contains(source.id):
+            self.static_scalar_locals[dest.id] = true
+
+    fn arms_are_callable_words_v1(arm_locals: [LocalId]) -> bool:
+        """True when every merged arm is a function pointer or a tagged word
+        that is untyped or a function (a capturing closure's handle): the merged word is then
+        a runtime word, never an integer to box."""
+        for arm_local in arm_locals:
+            var word_may_call = true
+            if val arm_type = self.find_local_hir_type(arm_local.id):
+                match arm_type.kind:
+                    case HirTypeKind.Function(_, _, _): ()
+                    case _: word_may_call = false
+            var callable = word_may_call and self.is_runtime_value_local(arm_local.id)
+            if val arm_mir = self.local_mir_type_of(arm_local):
+                match arm_mir.kind:
+                    case MirTypeKind.FuncPtr(_): callable = true
+                    case _: ()
+            if not callable:
+                return false
+        true
+
+    me remember_merged_arm_identity(dest: LocalId, arm_locals: [LocalId], allow_untyped_ctor_join: bool = true):
+        """Give an untyped value-position if/elif merge slot its arms' type.
+
+        `val s = if c: f() else: g()` has no HIR expression type (the HIR If
+        node is built with has_type_: false and there is no expected type), so
+        the merge temp carried no struct name and no HIR type: `s.field.m()`
+        and `s.is_err()` died as `unresolved method call` although each arm's
+        call result was fully typed. Adopt the arms' identity only when every
+        arm agrees: no arm may be a nil literal (that would need an Optional
+        wrapper), every arm must carry the same struct name (or none), and the
+        HIR type is adopted only when every arm has one and all are equal
+        (`hir_types_equal`); otherwise the slot stays unknown.
+        `allow_untyped_ctor_join` false (a match lowered under an expected
+        type) withholds only the all-untyped-constructor Result join, as the
+        if/elif joins do by never calling here under an expected type."""
+        if arm_locals.len() == 0:
+            return
+        var arm_recorded_structs: [text] = []
+        var arm_hir_structs: [text] = []
+        var all_typed = true
+        var typed_index = -1
+        var saw_empty_array = false
+        self.join_optional_record_owners(arm_locals, dest.id)
+        self.join_result_err_record_owners(arm_locals, dest.id)
+        var arm_i = 0
+        while arm_i < arm_locals.len():
+            val arm_local: LocalId = arm_locals[arm_i]
+            if self.nil_locals.contains(arm_local.id) or self.option_none_locals.contains(arm_local.id):
+                self.remember_merged_optional_arm_type(dest, arm_locals)
+                return
+            val arm_struct = if self.struct_value_syms.contains(arm_local.id): self.struct_value_syms[arm_local.id] else: ""
+            arm_recorded_structs.push(arm_struct)
+            var arm_hir_struct = ""
+            if arm_struct == "":
+                if val arm_hir_for_struct = self.find_local_hir_type(arm_local.id):
+                    arm_hir_struct = self.optional_payload_struct_name(arm_hir_for_struct)
+            arm_hir_structs.push(arm_hir_struct)
+            if self.empty_array_lit_locals.contains(arm_local.id) and self.find_local_hir_type(arm_local.id) == None:
+                # bug=enum_payload_type_mismatch_untyped_match_value_2026-10-24:
+                # a context-free `[]` arm has no element evidence of its own;
+                # it adopts the other arms' type, which must be an array.
+                saw_empty_array = true
+            else:
+                var resolved_arm_type: HirType? = self.find_local_hir_type(arm_local.id)
+                if resolved_arm_type == None:
+                    if val recovered_mir = self.local_mir_type_of(arm_local):
+                        if val recovered_hir = mir_stmts_unambiguous_array_hir_type(recovered_mir, self.symbols):
+                            self.remember_local_hir_type(arm_local.id, recovered_hir, 0, 0)
+                            resolved_arm_type = Some(recovered_hir)
+                if val arm_type = resolved_arm_type:
+                    if typed_index < 0:
+                        typed_index = arm_i
+                    elif all_typed:
+                        if val first_type = self.find_local_hir_type(arm_locals[typed_index].id):
+                            if not mir_stmts_hir_types_agree(first_type, arm_type, self.symbols):
+                                all_typed = false
+                else:
+                    all_typed = false
+            arm_i = arm_i + 1
+        if self.arms_are_callable_words_v1(arm_locals):
+            self.mark_runtime_value_local(dest.id)
+        val shared_struct = mir_merged_arm_struct_name(arm_recorded_structs, arm_hir_structs)
+        if shared_struct != "" and not self.struct_value_syms.contains(dest.id):
+            self.struct_value_syms[dest.id] = shared_struct
+        if typed_index < 0:
+            all_typed = false
+        if all_typed and saw_empty_array:
+            if val shared_type = self.find_local_hir_type(arm_locals[typed_index].id):
+                match shared_type.kind:
+                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): ()
+                    case _: all_typed = false
+        if all_typed and self.find_local_hir_type(dest.id) == None:
+            self.copy_local_hir_type_metadata(arm_locals[typed_index].id, dest.id)
+        if all_typed and typed_index >= 0:
+            if val shared_type = self.find_local_hir_type(arm_locals[typed_index].id):
+                var shared_is_array = false
+                match shared_type.kind:
+                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                        shared_is_array = true
+                    case _: ()
+                if shared_is_array:
+                    var has_float_arm = false
+                    for arm_local in arm_locals:
+                        if not self.empty_array_lit_locals.contains(arm_local.id):
+                            if val arm_mir = self.local_mir_type_of(arm_local):
+                                match arm_mir.kind:
+                                    case MirTypeKind.F64 | MirTypeKind.F32:
+                                        has_float_arm = true
+                                    case _: ()
+                    if not has_float_arm:
+                        self.runtime_array_locals[dest.id] = true
+                        val lowered_shared = self.lower_type(shared_type)
+                        if mir_stmts_should_upgrade_array_mir_type(self.local_mir_type_of(dest), lowered_shared):
+                            self.builder.set_local_type(dest, lowered_shared)
+        elif self.find_local_hir_type(dest.id) == None:
+            self.remember_merged_result_ctor_arm_type(dest, arm_locals, allow_untyped_ctor_join)
+
+    me stamp_declared_container_flags_v1(local_id: i64, effective_type: MirType):
+        """Stamp runtime_array_locals / runtime_dict_locals when a binding's
+        settled MIR type is Array/Slice or Dict (including annotated bindings
+        over erased enum payload slots)."""
+        match effective_type.kind:
+            case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
+                self.runtime_array_locals[local_id] = true
+                self.mark_runtime_value_local(local_id)
+            case MirTypeKind.Dict(_, _):
+                self.runtime_dict_locals[local_id] = true
+                self.mark_runtime_value_local(local_id)
+            case _:
+                ()
+
+    me remember_let_init_hir_metadata_v1(init_local_id: i64, local_id: i64, has_declared: bool, declared: HirType):
+        """Record the declared override or copy the initializer's HIR metadata."""
+        val declared_override = if has_declared: self.let_declared_type_override_v1(init_local_id, declared) else: 0
+        if declared_override == 4:
+            self.copy_local_hir_type_metadata(init_local_id, local_id)
+            self.remember_local_hir_type(local_id, declared,
+                self.local_hir_type_isolation_state(init_local_id),
+                self.local_hir_type_resource_state(init_local_id))
+        elif declared_override > 0:
+            self.remember_local_hir_type(local_id, declared, 0, 0)
+            if declared_override == 2:
+                self.runtime_array_locals[local_id] = true
+                self.mark_runtime_value_local(local_id)
+            elif declared_override == 3:
+                self.runtime_dict_locals[local_id] = true
+                self.mark_runtime_value_local(local_id)
+        else:
+            self.copy_local_hir_type_metadata(init_local_id, local_id)
+
+    me let_declared_type_override_v1(init_local_id: i64, declared: HirType) -> i64:
+        """Whether an annotated `val x: T = init` must record T instead of
+        copying the initializer local's HIR type. 0 = copy the initializer
+        (unchanged behaviour); 1 = record T; 2 / 3 = record T and mark the
+        binding a runtime array / dict handle; 4 = copy the initializer's
+        metadata (owners, flags, isolation / resource state) but record T.
+
+        Untyped bindings carry the HIR `Infer` marker as their Let type, so
+        `val r = s.substring(..)` leaves `r` typed Infer, and the copy rule
+        then let that placeholder beat `val t: text = r` -- `t.bytes()` died as
+        `unresolved method call: bytes`. Likewise `val args: [MirOperand] =
+        raw_args` with `raw_args: i64` (SFFI handle) copied Int over the array
+        annotation and `args.len()` was unresolved.
+
+        A settled `Result<T, E>` annotation also outranks a Result
+        initializer (or a bootstrap-erased `i64` handle): the if/match join
+        adopts its typed arm's type (so `val r: Result<i64, text> = if c:
+        mk_u8(x) else: Err("e")` copied `Result<u8, text>` over the
+        annotation and `r.unwrap()` lowered as U8,
+        mir_let_annotated_result_overwritten_by_join_metadata_2026-11-12) and
+        `SIMPLE_BOOTSTRAP=1` erases trait method returns to `i64` while
+        retaining metadata on the slot. Any other informative initializer type
+        still wins."""
+        if declared == None:
+            return 0
+        var declared_container = 0
+        var declared_result = false
+        match declared.kind:
+            case HirTypeKind.Infer(_, _): return 0
+            case HirTypeKind.Error: return 0
+            case HirTypeKind.Array(elem, _):
+                if mir_let_type_unsettled(elem): return 0
+                declared_container = 2
+            case HirTypeKind.Dict(k, v):
+                if mir_let_type_unsettled(k) or mir_let_type_unsettled(v): return 0
+                declared_container = 3
+            case HirTypeKind.Result(ok, err):
+                # An `any` payload is not a stronger claim than the
+                # initializer's type; leave that case unchanged.
+                declared_result = not mir_let_type_unsettled(ok) and not mir_let_type_unsettled(err) and not mir_let_type_is_any(ok) and not mir_let_type_is_any(err)
+            case _: ()
+        # An initializer with no informative type (none recorded, Infer, or
+        # Error) leaves a container annotation as the only evidence: record
+        # T AND mark the runtime handle (2 / 3), not merely record T.
+        match self.find_local_hir_type(init_local_id):
+            case Some(init_type):
+                if init_type == None:
+                    return declared_container
+                match init_type.kind:
+                    case HirTypeKind.Infer(_, _):
+                        if declared_container > 0: return declared_container
+                        return 1
+                    case HirTypeKind.Error:
+                        if declared_container > 0: return declared_container
+                        return 1
+                    case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                        if declared_container > 0: return declared_container
+                    case HirTypeKind.Int(bits, _):
+                        if bits == 64 and declared_container > 0: return declared_container
+                        if bits == 64 and declared_result: return 4
+                    case HirTypeKind.Array(_, _):
+                        # An explicit narrow-int container annotation (`var a: [i32] = [1]`,
+                        # `var xs: [[u8]] = [[1]]`) outranks the unsuffixed-int literal's
+                        # inferred `[i64]` / `[[i64]]` while keeping the initializer's
+                        # runtime/ownership metadata (llvm_nested_array_literal_keeps_wide_elements_2026-12-23).
+                        # A `[u64]` needs it too: its slots are raw words, and an
+                        # if or match arm with unsuffixed numbers says `[i64]`.
+                        if declared_container == 2 and (self.has_narrow_integer_elements(declared) or self.type_is_u64_array_v1(declared)):
+                            return 4
+                    case HirTypeKind.Result(_, _):
+                        if declared_result: return 4
+                    case HirTypeKind.Named(_, init_args):
+                        # `val b: Box<P> = Box.Items(..)`: the constructor of a
+                        # generic enum says `Box`, only the annotation says of what.
+                        match declared.kind:
+                            case HirTypeKind.Named(_, declared_args):
+                                val enum_owner = self.interp_enum_owner_id(declared)
+                                if init_args.len() == 0 and declared_args.len() > 0 and enum_owner >= 0 and enum_owner == self.interp_enum_owner_id(init_type):
+                                    return 4
+                            case _: ()
+                    case _: ()
+            case None: return declared_container
+        0
+
+    me remember_merged_result_ctor_arm_type(dest: LocalId, arm_locals: [LocalId], allow_untyped_ctor_join: bool):
+        """`val r = if val h = x: lower(h) else: Err("missing")` — one arm is a
+        call with a declared `Result<T, E>`, the other an untyped `Ok(..)` /
+        `Err(..)` constructor that retains no HIR type, so the all-typed join
+        above refuses and `r.is_err()` / `r.unwrap()` died as `unresolved
+        method call` (mir_unresolved_method_inferred_receiver_2026-10-24).
+        Adopt the typed arms' type only when: every untyped arm is an untyped
+        Result constructor, at least one arm is typed, all typed arms agree
+        (`hir_types_equal`), and that agreed type is a Result. An arm of
+        unknown type, or a non-Result typed arm, leaves the slot unknown."""
+        var first_typed = -1
+        var arm_i = 0
+        while arm_i < arm_locals.len():
+            val arm_local: LocalId = arm_locals[arm_i]
+            if val arm_type = self.find_local_hir_type(arm_local.id):
+                if first_typed < 0:
+                    match arm_type.kind:
+                        case HirTypeKind.Result(_, _): first_typed = arm_i
+                        case _: return
+                else:
+                    if val first_type = self.find_local_hir_type(arm_locals[first_typed].id):
+                        if not hir_types_equal(first_type, arm_type):
+                            return
+            elif not self.untyped_result_ctor_locals.contains(arm_local.id):
+                return
+            arm_i = arm_i + 1
+        if first_typed < 0:
+            if allow_untyped_ctor_join:
+                self.remember_all_untyped_result_ctor_join(dest, arm_locals)
+            return
+        self.copy_local_hir_type_metadata(arm_locals[first_typed].id, dest.id)
+
+    me check_result_var_payload_records(value: LocalId, symbol_id: i64, span: Span):
+        """`r = Err(B(..))` where `r` is declared with another record as its error:
+        a match reads the payload with the declared layout, so refuse it here. The type
+        is the one of the symbol (annotation or initializer). The type of the slot
+        follows each assignment and may name one of several classes behind a trait.
+        native_result_var_reads_an_err_of_another_record_2026-12-25"""
+        if val declared = self.symbols.get_symbol_type_raw(symbol_id):
+            self.check_result_slot_payload_records(value, declared, "Result variable", span)
+
+    me check_result_slot_payload_records(value: LocalId, declared: HirType, slot_kind: text, span: Span):
+        """Refuse assigning `Ok(B(..))` / `Err(B(..))` into a field, array element,
+        dict value, or variable declared with a different record on that side of `Result`.
+        native_result_of_another_record_through_field_list_arg_return_2026-12-25"""
+        match declared.kind:
+            case HirTypeKind.Result(ok_type, err_type):
+                self.check_result_payload_record_in("Ok", ok_type, self.untyped_ok_ctor_payload_types.get(value.id), slot_kind, span)
+                self.check_result_payload_record_in("Err", err_type, self.untyped_err_ctor_payload_types.get(value.id), slot_kind, span)
+            case _: ()
+
+    me check_result_payload_record_in(side: text, expected: HirType, actual: HirType?, slot_kind: text, span: Span):
+        val expected_name = self.payload_record_name(Some(expected))
+        val actual_name = self.payload_record_name(actual)
+        if expected_name != "" and actual_name != "" and expected_name != actual_name:
+            self.error_fatal("cannot assign {side}({actual_name}) to a {slot_kind} whose {side} type is {expected_name}", Some(span))
+
+    fn payload_record_name(payload: HirType?) -> text:
+        """The name of a struct or class; "" for anything else (a trait, an enum, an alias)."""
+        if val found = payload:
+            match found.kind:
+                case HirTypeKind.Named(symbol_id, _):
+                    if val symbol = self.symbols.get_symbol_raw(symbol_id.id):
+                        if symbol.kind == SymbolKind.Struct or symbol.kind == SymbolKind.Class:
+                            return symbol.name
+                case _: ()
+        ""
+
+    me copy_untyped_result_payload_type(source: i64, dest: i64):
+        """`val r = Ok(n)`, `r = Err(e)`: `r` keeps the payload type its
+        constructor recorded. Two assignments that disagree leave `Error`, which a
+        later assignment does not undo."""
+        if self.untyped_ok_ctor_payload_types.contains(source):
+            if self.untyped_ok_ctor_payload_types.contains(dest) and not hir_types_equal(self.untyped_ok_ctor_payload_types[dest], self.untyped_ok_ctor_payload_types[source]):
+                self.untyped_ok_ctor_payload_types[dest] = HirType(kind: HirTypeKind.Error, span: self.untyped_ok_ctor_payload_types[source].span)
+            else:
+                self.untyped_ok_ctor_payload_types[dest] = self.untyped_ok_ctor_payload_types[source]
+        if self.untyped_err_ctor_payload_types.contains(source):
+            if self.untyped_err_ctor_payload_types.contains(dest) and not hir_types_equal(self.untyped_err_ctor_payload_types[dest], self.untyped_err_ctor_payload_types[source]):
+                self.untyped_err_ctor_payload_types[dest] = HirType(kind: HirTypeKind.Error, span: self.untyped_err_ctor_payload_types[source].span)
+            else:
+                self.untyped_err_ctor_payload_types[dest] = self.untyped_err_ctor_payload_types[source]
+
+    me remember_all_untyped_result_ctor_join(dest: LocalId, arm_locals: [LocalId]):
+        """`val r = if c: Ok(a) else: Err(b)`: every arm is an untyped Result
+        constructor, so no arm can lend the join its type and `match r:
+        case Ok(x)` resolved the bare variant against every enum declaring
+        `Ok` ("ambiguous (declared in multiple enums)" once another did).
+        Own `Result<ok, err>` from the constructors' witnessed payload types
+        when at least one `Ok` and one `Err` arm carry one and each side
+        agrees (`hir_types_equal`). A side with no witness, or disagreeing
+        witnesses, leaves the slot unknown rather than guessed; arms that are all
+        `Ok` (or all `Err`) pass their one payload type on
+        (stage2_if_expr_result_join_untyped_match_payload_2026-11-07)."""
+        var ok_local = -1
+        var err_local = -1
+        var arm_i = 0
+        while arm_i < arm_locals.len():
+            val arm_local: LocalId = arm_locals[arm_i]
+            if self.untyped_ok_ctor_payload_types.contains(arm_local.id):
+                if ok_local < 0:
+                    ok_local = arm_local.id
+                elif not hir_types_equal(self.untyped_ok_ctor_payload_types[ok_local], self.untyped_ok_ctor_payload_types[arm_local.id]):
+                    return
+            elif self.untyped_err_ctor_payload_types.contains(arm_local.id):
+                if err_local < 0:
+                    err_local = arm_local.id
+                elif not hir_types_equal(self.untyped_err_ctor_payload_types[err_local], self.untyped_err_ctor_payload_types[arm_local.id]):
+                    return
+            else:
+                return
+            arm_i = arm_i + 1
+        if ok_local < 0 or err_local < 0:
+            self.copy_untyped_result_payload_type(if ok_local >= 0: ok_local else: err_local, dest.id)
+            return
+        val ok_type: HirType = self.untyped_ok_ctor_payload_types[ok_local]
+        val err_type: HirType = self.untyped_err_ctor_payload_types[err_local]
+        if known_ctor_payload_type(ok_type) == None or known_ctor_payload_type(err_type) == None:
+            return
+        self.remember_local_hir_type(dest.id, HirType(kind: HirTypeKind.Result(ok_type, err_type), span: ok_type.span), 0, 0)
+
+    me remember_merged_optional_arm_type(dest: LocalId, arm_locals: [LocalId]):
+        """`val r = match o: case Some(e): Some(f(e)); case nil: nil` and
+        `if c: x else: nil`: the merged slot is `T?` (p3p8 resolve.spl
+        Return/Break/Yield/If/Range payloads). Adopt it only when every non-nil
+        arm carries the same HIR type: already `T?` (a Some witness), or a
+        plain `T` that is text or a non-generic class/struct/enum -- the
+        plain-nullable heap word. A scalar `T` stays unknown: its raw word
+        could equal the nil sentinel 3."""
+        # `nil` is the canonical `T?` absence literal in safe code (ERR-01
+        # rev 3, 2026-11-04); the old unsafe-only gate here left safe
+        # Some-or-nil joins untyped (untyped_optional_arm_join_typed_as_i64).
+        if self.find_local_hir_type(dest.id) != None:
+            return
+        var first_index = -1
+        var arm_i = 0
+        while arm_i < arm_locals.len():
+            val arm_local: LocalId = arm_locals[arm_i]
+            if not self.nil_locals.contains(arm_local.id) and not self.option_none_locals.contains(arm_local.id):
+                if val arm_type = self.find_local_hir_type(arm_local.id):
+                    if first_index < 0:
+                        first_index = arm_i
+                    else:
+                        if val first_type = self.find_local_hir_type(arm_locals[first_index].id):
+                            if not hir_types_equal(first_type, arm_type):
+                                return
+                else:
+                    return
+            arm_i = arm_i + 1
+        if first_index < 0:
+            return
+        if val shared = self.find_local_hir_type(arm_locals[first_index].id):
+            match shared.kind:
+                case HirTypeKind.Optional(_):
+                    self.copy_local_hir_type_metadata(arm_locals[first_index].id, dest.id)
+                case HirTypeKind.Str:
+                    self.remember_local_hir_type(dest.id, HirType(kind: HirTypeKind.Optional(shared), span: shared.span), 0, 0)
+                case HirTypeKind.Array(_, _):
+                    self.remember_local_hir_type(dest.id, HirType(kind: HirTypeKind.Optional(shared), span: shared.span), 0, 0)
+                case HirTypeKind.Slice(_):
+                    self.remember_local_hir_type(dest.id, HirType(kind: HirTypeKind.Optional(shared), span: shared.span), 0, 0)
+                case HirTypeKind.Dict(_, _):
+                    self.remember_local_hir_type(dest.id, HirType(kind: HirTypeKind.Optional(shared), span: shared.span), 0, 0)
+                case HirTypeKind.Tuple(_):
+                    self.remember_local_hir_type(dest.id, HirType(kind: HirTypeKind.Optional(shared), span: shared.span), 0, 0)
+                case HirTypeKind.Named(shared_owner, shared_args):
+                    val shared_kind = enum_payload_nominal_kind(shared_owner, self.symbols)
+                    if shared_args.len() == 0 and (shared_kind == 1 or shared_kind == 2 or shared_kind == 3):
+                        self.remember_local_hir_type(dest.id, HirType(kind: HirTypeKind.Optional(shared), span: shared.span), 0, 0)
+                case _: ()
+
+    me optional_join_bare_payload_ok(payload: HirType) -> bool:
+        """A bare `T` arm can be normalised into `T?` at runtime only when its
+        raw word can never equal the nil sentinel 3: text, heap collection/tuple,
+        non-generic class/struct/enum heap handle, or a bool (raw 0/1, tagged
+        11/19). An int/char/float `T` cannot: its raw word may be 3."""
+        match payload.kind:
+            case HirTypeKind.Str: true
+            case HirTypeKind.Array(_, _): true
+            case HirTypeKind.Slice(_): true
+            case HirTypeKind.Dict(_, _): true
+            case HirTypeKind.Tuple(_): true
+            # bug phase2_if_val_optional_bool_binds_false_2026-11-23: a
+            # rejected bool arm left `val dv = if c: nil else: flag` untyped,
+            # so `if val b = dv` bound a bare word that `d[k] = b` boxed as int.
+            case HirTypeKind.Bool: true
+            case HirTypeKind.Named(owner, args):
+                val kind = enum_payload_nominal_kind(owner, self.symbols)
+                args.len() == 0 and (kind == 1 or kind == 2 or kind == 3)
+            case _: false
+
+    me optional_join_word_slot(dest: LocalId):
+        """An untyped join with a `nil` / Option arm whose payload `T` is not
+        known still holds one Option word (handle or nil sentinel). A merge
+        temp left at the first arm's Unit type (a `Some(..)` ctor arm) made the
+        nil arm's word an "integer constant defining void" natively
+        (E-BACKEND-LLVM-CONST-TYPE, s3 oj_* fixtures 2026-11-06)."""
+        if val mir_ty = self.local_mir_type_of(dest):
+            match mir_ty.kind:
+                case MirTypeKind.Unit:
+                    self.builder.set_local_type(dest, MirType.i64())
+                    self.option_value_locals[dest.id] = true
+                    self.mark_runtime_value_local(dest.id)
+                case _: ()
+
+    fn arms_include_optional_or_absent_v1(arm_locals: [LocalId]) -> bool:
+        """True when any merged arm is nil/None or typed Optional(_)."""
+        var arm_i = 0
+        while arm_i < arm_locals.len():
+            val arm_local: LocalId = arm_locals[arm_i]
+            if self.nil_locals.contains(arm_local.id) or self.option_none_locals.contains(arm_local.id):
+                return true
+            if val arm_hir = self.find_local_hir_type(arm_local.id):
+                match arm_hir.kind:
+                    case HirTypeKind.Optional(_): return true
+                    case _: ()
+            arm_i = arm_i + 1
+        false
+
+    me join_untyped_text_arms_v1(dest: LocalId, arm_locals: [LocalId]) -> LocalId:
+        """Normalize arms whose text representation can differ across edges."""
+        if arm_locals.len() == 0:
+            return dest
+        var saw_tagged = false
+        var saw_raw = false
+        var arm_i = 0
+        while arm_i < arm_locals.len():
+            val arm_local: LocalId = arm_locals[arm_i]
+            if self.nil_locals.contains(arm_local.id) or self.option_none_locals.contains(arm_local.id):
+                return dest
+            if val arm_hir = self.find_local_hir_type(arm_local.id):
+                match arm_hir.kind:
+                    case HirTypeKind.Optional(_): return dest
+                    case _: ()
+            if not self.local_is_str(arm_local):
+                return dest
+            if self.is_tagged_text_local(arm_local.id) or self.is_runtime_value_local(arm_local.id):
+                saw_tagged = true
+            else:
+                saw_raw = true
+            arm_i = arm_i + 1
+        var dest_is_opaque_str = false
+        if val dest_mir = self.local_mir_type_of(dest):
+            match dest_mir.kind:
+                case MirTypeKind.Opaque(opaque_name):
+                    dest_is_opaque_str = opaque_name == "str"
+                case _: ()
+        if (saw_tagged and saw_raw) or (saw_raw and not dest_is_opaque_str):
+            val normalized = self.ensure_tagged_str(dest)
+            self.mark_tagged_text_local(normalized.id)
+            self.mark_runtime_value_local(normalized.id)
+            self.remember_local_hir_type(normalized.id, HirType(kind: HirTypeKind.Str, span: Span.empty()), 0, 0)
+            return normalized
+        if saw_tagged and not saw_raw:
+            self.mark_tagged_text_local(dest.id)
+            self.mark_runtime_value_local(dest.id)
+        if self.find_local_hir_type(dest.id) == None:
+            self.remember_local_hir_type(dest.id, HirType(kind: HirTypeKind.Str, span: Span.empty()), 0, 0)
+        dest
+
+    me optional_arm_clash_v1(arm_locals: [LocalId]) -> text:
+        """The refusal for arms of which one is an option and two have different
+        number, bool or text types; "" without one. HIR refuses a binding; here
+        is every other place. An arm with no known type says nothing."""
+        var optional_arms = 0
+        var first = ""
+        var first_shown = ""
+        var clash = ""
+        for arm in arm_locals:
+            if self.nil_locals.contains(arm.id) or self.option_none_locals.contains(arm.id):
+                optional_arms = optional_arms + 1
+                continue
+            var name = ""
+            var mark = ""
+            if val arm_type = self.find_local_hir_type(arm.id):
+                match arm_type.kind:
+                    case HirTypeKind.Optional(inner):
+                        name = join_scalar_type_name_v1(inner)
+                        mark = "?"
+                        optional_arms = optional_arms + 1
+                    case _: name = join_scalar_type_name_v1(arm_type)
+            elif val word = self.local_mir_type_of(arm):
+                match word.kind:
+                    case MirTypeKind.F64: name = "f64"
+                    case MirTypeKind.F32: name = "f32"
+                    case _: ()
+            if name == "": continue
+            if first == "":
+                first = name
+                first_shown = "`{name}{mark}`"
+            elif first != name and clash == "":
+                clash = "`{name}{mark}`"
+        if optional_arms == 0 or clash == "": "" else: join_clash_text_v1(first_shown, clash)
+
+    me join_untyped_optional_arms(dest: LocalId, arm_locals: [LocalId], is_branch_join: bool = true) -> LocalId:
+        """Join the arms of an UNTYPED value-position if/elif/match to `T?`.
+
+        Bug untyped_optional_arm_join_typed_as_i64_2026-11-06 (P1): when any
+        arm is `nil` or `T?`, the merge slot must be `T?` -- the Option of the
+        non-nil arms' shared payload `T` -- never i64, a bare `T`, or erased.
+        Before this join the slot kept only the first arm's MIR type and no
+        option / runtime-value marks, so `if val h = x` + `push(h)` boxed the
+        raw handle through `rt_value_int_wide` (pointer << 3, int-tagged) and
+        raw Option words reached plain-`T` slots (#7066/#7069/#7224/#7268).
+
+        Arms already `T?` (canonical handle) and `nil` (the sentinel) need no
+        conversion; when a bare `T` arm is present the merged word is
+        normalised at runtime (`normalize_option_handle`: handle unchanged,
+        sentinel -> None, other word -> Some). An ambiguous join (untyped arm,
+        disagreeing payloads, bare scalar arm) keeps the old behaviour and is
+        a type error under the robust/critical safety profile."""
+        if arm_locals.len() == 0:
+            return dest
+        val refusal = if is_branch_join: self.optional_arm_clash_v1(arm_locals) else: ""
+        if refusal != "":
+            self.error_fatal(refusal, None)
+            return dest
+        var saw_absent = false
+        var saw_optional = false
+        var saw_flat_rv_optional = false
+        var saw_bare = false
+        var payload_index = -1
+        var payload_from_optional = false
+        # The word of an `any` says itself whether it is `nil`: a present 3 stays 3.
+        var ambiguous = ""
+        if self.arms_are_list_words_or_nil_v1(arm_locals):
+            for arm in arm_locals:
+                if not self.local_is_list_element_word_v1(arm): ambiguous = "bare scalar or generic arm"
+            if ambiguous != "" and optional_join_strict_v1():
+                self.error_fatal(optional_join_error_v1(ambiguous), None)
+            return dest
+        if self.find_local_hir_type(dest.id) == None:
+            self.remember_merged_arm_identity(dest, arm_locals, false)
+        var arm_i = 0
+        while arm_i < arm_locals.len():
+            val arm_local: LocalId = arm_locals[arm_i]
+            # A comparison / bool literal arm has a MIR Bool slot but no
+            # registered HIR type; its payload is still provably `bool`.
+            if not self.nil_locals.contains(arm_local.id) and not self.option_none_locals.contains(arm_local.id) and self.find_local_hir_type(arm_local.id) == None and self.local_is_bool(arm_local):
+                self.remember_local_hir_type(arm_local.id, HirType(kind: HirTypeKind.Bool, span: Span.empty()), 0, 0)
+            if self.nil_locals.contains(arm_local.id) or self.option_none_locals.contains(arm_local.id):
+                saw_absent = true
+            elif val arm_type = self.find_local_hir_type(arm_local.id):
+                var arm_is_optional = false
+                var arm_payload = arm_type
+                match arm_type.kind:
+                    case HirTypeKind.Optional(inner):
+                        arm_is_optional = true
+                        arm_payload = inner
+                    case _: ()
+                if arm_is_optional:
+                    saw_optional = true
+                    if self.is_runtime_value_local(arm_local.id) and not self.option_value_locals.contains(arm_local.id):
+                        saw_flat_rv_optional = true
+                else:
+                    saw_bare = true
+                    if not self.optional_join_bare_payload_ok(arm_payload):
+                        ambiguous = "bare scalar or generic arm"
+                if payload_index < 0:
+                    payload_index = arm_i
+                    payload_from_optional = arm_is_optional
+                elif val first_type = self.find_local_hir_type(arm_locals[payload_index].id):
+                    var first_payload = first_type
+                    if payload_from_optional:
+                        match first_type.kind:
+                            case HirTypeKind.Optional(first_inner): first_payload = first_inner
+                            case _: ()
+                    if not hir_types_equal(first_payload, arm_payload):
+                        ambiguous = "arms disagree on the payload type"
+            else:
+                ambiguous = "an arm has no type"
+            arm_i = arm_i + 1
+        if not saw_absent and not saw_optional:
+            return dest
+        if ambiguous != "":
+            if optional_join_strict_v1():
+                self.error_fatal(optional_join_error_v1(ambiguous), None)
+            else:
+                self.advisory("W-JOIN-UNTYPED-WORD", "a present 3 reads as nil in this if or match ({ambiguous}); declare the type of the place (fn {self.mir_tag_probe_active_function}, module {self.current_module_id})", None)
+            self.optional_join_word_slot(dest)
+            return dest
+        if payload_index < 0:
+            # Only absent arms: nothing names T.
+            self.optional_join_word_slot(dest)
+            return dest
+        if val first_type = self.find_local_hir_type(arm_locals[payload_index].id):
+            var payload = first_type
+            if payload_from_optional:
+                match first_type.kind:
+                    case HirTypeKind.Optional(first_inner): payload = first_inner
+                    case _: ()
+            val opt_type = HirType(kind: HirTypeKind.Optional(payload), span: first_type.span)
+            # An Optional is one i64 word (handle or nil sentinel). The merge
+            # temp otherwise keeps the FIRST arm's MIR type -- a struct, or
+            # void for a Some(..) ctor arm, which failed natively as
+            # E-BACKEND-LLVM-CONST-TYPE "integer constant cannot define void".
+            self.builder.set_local_type(dest, MirType.i64())
+            var all_kept_exists_int = true
+            var all_exists_scalar = true
+            var any_non_absent = false
+            for kept_arm in arm_locals:
+                if not self.nil_locals.contains(kept_arm.id) and not self.option_none_locals.contains(kept_arm.id):
+                    any_non_absent = true
+                    if not self.kept_exists_int_locals.contains(kept_arm.id):
+                        all_kept_exists_int = false
+                    if not self.exists_scalar_word_locals.contains(kept_arm.id):
+                        all_exists_scalar = false
+            var joined_opt = dest
+            if not saw_bare:
+                if saw_flat_rv_optional:
+                    joined_opt = self.normalize_flat_rv_optional_handle(dest, opt_type)
+                else:
+                    # Every value arm is already the canonical handle and `nil`
+                    # is the sentinel: type + mark the slot, no conversion.
+                    self.remember_local_hir_type(dest.id, opt_type, 0, 0)
+                    self.option_value_locals[dest.id] = true
+                    self.mark_runtime_value_local(dest.id)
+            else:
+                joined_opt = self.normalize_option_handle(dest, opt_type)
+            if any_non_absent and all_kept_exists_int:
+                self.kept_exists_int_locals[joined_opt.id] = true
+            if any_non_absent and all_exists_scalar:
+                self.exists_scalar_word_locals[joined_opt.id] = true
+            return joined_opt
+        dest
+
+    fn present_collection_binding(cond: HirExpr) -> (i64, LocalId):
+        """Recognize the existing desugared present test, using declared payload
+        provenance rather than the MIR Tuple shape of an Optional value."""
+        val missing = (-1, LocalId(id: -1))
+        match cond.kind:
+            case HirExprKind.Binary(HirBinOp.NotEq, left, right):
+                match right.kind:
+                    case HirExprKind.NilLit: ()
+                    case _: return missing
+                match left.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        # HIR's if-val binding_source_type records the ARRAY
+                        # payload on the binder, while ExistsCheck keeps the
+                        # runtime value Optional until this present edge.
+                        # A source Optional variable must retain its storage:
+                        # assigning it in a hand-written guard cannot write
+                        # only the decoded temporary and disappear at merge.
+                        var binder_is_payload = false
+                        if val declaration = self.symbols.get_symbol_raw(symbol.id):
+                            if declaration.type_.?:
+                                val binder_type = declaration.type_ ?? HirType(kind: HirTypeKind.Error, span: cond.span)
+                                match self.unwrap_unit_hir_type_v1(binder_type).kind:
+                                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_) | HirTypeKind.Str | HirTypeKind.Dict(_, _): binder_is_payload = true
+                                    # Untyped binder (no inference on the
+                                    # --entry path: `if val xs = self.d.get(k)`):
+                                    # the ExistsCheck collection marker
+                                    # checked below is the payload proof.
+                                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: binder_is_payload = true
+                                    case _: ()
+                            else:
+                                binder_is_payload = true
+                        if not binder_is_payload: return missing
+                        val raw = self.find_local(symbol.id)
+                        if raw.id < 0 or not self.exists_collection_locals.contains(raw.id): return missing
+                        if val declared = self.find_local_hir_type(raw.id):
+                            match declared.kind:
+                                case HirTypeKind.Optional(payload):
+                                    match self.unwrap_unit_hir_type_v1(payload).kind:
+                                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_) | HirTypeKind.Str | HirTypeKind.Dict(_, _):
+                                            return (symbol.id, raw)
+                                        case _: ()
+                                case _: ()
+                    case _: ()
+            case _: ()
+        missing
+
+    fn present_option_binding(cond: HirExpr) -> (i64, LocalId):
+        """When `cond` is the desugared `if val w = opt:` / `elif val` /
+        `while val` guard (`w != nil`) on an `Option<Option<T>>`, `w` holds
+        the inner `Option<T>` handle while still carrying the outer `Some`'s
+        presence bit in `presence_word_locals`. Return `(symbol_id, raw)` so
+        the present branch rebinds `w` to a fresh copy without that outer bit
+        (leaving the guard test itself on the outer bit so `if_val(Some(None))`
+        still enters the branch)."""
+        val missing = (-1, LocalId(id: 0))
+        match cond.kind:
+            case HirExprKind.Binary(HirBinOp.NotEq, left, right):
+                match right.kind:
+                    case HirExprKind.NilLit: ()
+                    case _: return missing
+                match left.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        val raw = self.find_local(symbol.id)
+                        if raw.id < 0: return missing
+                        if not self.exists_collection_locals.contains(raw.id): return missing
+                        if self.presence_word_bit(raw.id) < 0: return missing
+                        if not self.option_value_locals.contains(raw.id): return missing
+                        if val declared = self.find_local_hir_type(raw.id):
+                            match declared.kind:
+                                case HirTypeKind.Optional(_):
+                                    return (symbol.id, raw)
+                                case _: ()
+                    case _: ()
+            case _: ()
+        missing
+
+    me detach_present_option_binding(raw: LocalId) -> LocalId:
+        """Fresh copy of `raw`'s inner `Option<T>` handle without the outer
+        `presence_word_locals` bit so `w != nil`, `w == nil`, `w.is_none()`,
+        and nested `if val i = w:` inspect the inner payload."""
+        var b_opt = self.builder
+        val inner_opt = b_opt.new_temp(self.local_mir_type_of(raw) ?? MirType.i64())
+        b_opt.emit_copy(inner_opt, raw)
+        self.builder = b_opt
+        self.option_value_locals[inner_opt.id] = true
+        self.mark_runtime_value_local(inner_opt.id)
+        if self.is_tagged_text_local(raw.id):
+            self.mark_tagged_text_local(inner_opt.id)
+        if self.native_trait_concrete_option_locals.contains(raw.id):
+            self.native_trait_concrete_option_locals[inner_opt.id] = true
+        self.copy_optional_record_owner(raw.id, inner_opt.id)
+        if val declared = self.find_local_hir_type(raw.id):
+            self.remember_local_hir_type(inner_opt.id, declared, self.local_hir_type_isolation_state(raw.id), 0)
+        inner_opt
+
+    me decode_present_collection(raw: LocalId) -> LocalId:
+        # The present edge already proved this is not nil. Extract into a NEW
+        # local before marking it: neither Optional's original MIR/HIR type
+        # nor its mutable storage may acquire payload collection metadata.
+        if val declared = self.find_local_hir_type(raw.id):
+            match declared.kind:
+                case HirTypeKind.Optional(payload):
+                    val payload_unit = self.unit_layout_of_type_v1(payload)
+                    val effective_payload = self.unwrap_unit_hir_type_v1(payload)
+                    match effective_payload.kind:
+                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                            val extracted = self.option_payload_or_self(raw)
+                            val dec_coll = self.decode_declared_enum_payload_slot(extracted, effective_payload)
+                            if self.layout_is_unit_v1(payload_unit):
+                                self.struct_value_syms[dec_coll.id] = payload_unit
+                                self.remember_local_hir_type(dec_coll.id, payload, 0, 0)
+                            return dec_coll
+                        case HirTypeKind.Tuple(_):
+                            val extracted = self.option_payload_or_self(raw)
+                            val dec_tup = self.recover_optional_tuple_payload(extracted, effective_payload)
+                            if self.layout_is_unit_v1(payload_unit):
+                                self.struct_value_syms[dec_tup.id] = payload_unit
+                                self.remember_local_hir_type(dec_tup.id, payload, 0, 0)
+                            return dec_tup
+                        case HirTypeKind.Str:
+                            if self.is_decoded_text_option_local(raw.id):
+                                var b_txt = self.builder
+                                val present_txt = b_txt.new_temp(self.local_mir_type_of(raw) ?? self.bootstrap_text_type())
+                                b_txt.emit_copy(present_txt, raw)
+                                self.builder = b_txt
+                                if self.layout_is_unit_v1(payload_unit):
+                                    self.struct_value_syms[present_txt.id] = payload_unit
+                                self.remember_local_hir_type(present_txt.id, payload, 0, 0)
+                                return present_txt
+                            val extracted = self.option_payload_or_self(raw)
+                            val narrowed = self.option_text_value(extracted, self.bootstrap_text_type())
+                            if self.layout_is_unit_v1(payload_unit):
+                                self.struct_value_syms[narrowed.id] = payload_unit
+                            self.remember_local_hir_type(narrowed.id, payload, 0, 0)
+                            return narrowed
+                        case _: ()
+                case _: ()
+        self.error_fatal("present collection binding lost declared optional payload", None)
+        raw
+
+    me join_needs_default_def_v1(expected_type: HirType?) -> bool:
+        """Whether a value-position if / if-chain join slot gets the
+        dominating `Const 0` default def. Untyped joins always do (an arm may
+        end in a unit statement). So does a declared plain tuple slot
+        (is_plain_tuple_conditional_return_v1): a diverging unit arm such as
+        `else: die("neg")` defines nothing, and dropping the default left the
+        slot undefined on that live merge edge. Other expected types keep
+        their old behaviour.
+        doc/08_tracking/bug/stage2_payload_bind_and_tail_option_wrap_2026-11-16.md"""
+        if val found_expected = expected_type:
+            return self.is_plain_tuple_payload_slot_v1(found_expected)
+        true
+
+    me emit_join_default_const_v1(result: LocalId) -> bool:
+        """Emit the dominating/fallback `Const 0 : i64` into a join slot only
+        when the registered local is genuinely non-payloadless (never Unit/Never).
+        Closes bug=native_const_type_void_untyped_if_match_value_join_2026-12-03."""
+        if val cur_ty = self.local_mir_type_of(result):
+            if mir_join_slot_is_payloadless(cur_ty):
+                return false
+        self.builder.emit_const(result, MirConstValue.Int(0), MirType.i64())
+        true
+
+    me check_float_join_words_v1(arms: [LocalId], inferred_ty: MirType):
+        """An i64 word that joins a float in a place without a type. A known
+        option, `T` or `any` is refused: converted as a number its handle or tag
+        became 195783909835649.0. A word of unknown type is converted as an
+        integer, wrong for a float whose type was lost, and counted."""
+        val shown = match inferred_ty.kind:
+            case MirTypeKind.F64: "`f64`"
+            case MirTypeKind.F32: "`f32`"
+            case _: return
+        for arm in arms:
+            val is_word = if val word = self.local_mir_type_of(arm): word.kind == MirTypeKind.I64 else: false
+            if not is_word or self.static_scalar_locals.contains(arm.id): continue
+            if val known = self.find_local_hir_type(arm.id):
+                val refused = match known.kind:
+                    case HirTypeKind.Any: "`any`"
+                    case HirTypeKind.TypeParam(name, _): "`{name}`"
+                    case HirTypeKind.Optional(inner): "`{join_scalar_type_name_v1(inner)}?`"
+                    case _: ""
+                if refused != "": self.error_fatal(join_clash_text_v1(refused, shown), None)
+            elif optional_join_strict_v1():
+                self.error_fatal("W-JOIN-UNTYPED-WORD: {JOIN_UNTYPED_WORD_TEXT} (fn {self.mir_tag_probe_active_function})", None)
+            else:
+                self.advisory("W-JOIN-UNTYPED-WORD", "{JOIN_UNTYPED_WORD_TEXT} (fn {self.mir_tag_probe_active_function}, module {self.current_module_id})", None)
+
+    me retype_join_slot_v1(result: LocalId, inferred_ty: MirType, result_slot_unit: bool, arms: [LocalId] = []):
+        """Retype a value-join temp to the merged arm type while guaranteeing it
+        can never transition to or from a payloadless (`Unit`/`Never`) slot."""
+        self.check_float_join_words_v1(arms, inferred_ty)
+        if result_slot_unit or mir_join_slot_is_payloadless(inferred_ty):
+            return
+        if val cur_ty = self.local_mir_type_of(result):
+            if mir_join_slot_is_payloadless(cur_ty):
+                return
+        self.builder.set_local_type(result, inferred_ty)
+
+    me remember_join_of_type_param_words_v1(result: LocalId, arms: [LocalId]):
+        """`if c: a else: b` with every arm a bare `T` joins to that `T`: the
+        slot holds the tagged word of whichever arm ran. Without the type the
+        generic body's return boxed the word a second time (`pick(true, 5, 7)`
+        gave 40, a text arm gave its address).
+        Bug: native_generic_body_operator_on_tagged_words_2026-12-23"""
+        if arms.len() == 0:
+            return
+        var word = arms[0]
+        if self.arms_are_list_words_or_nil_v1(arms):
+            # `nil` is a tagged word too: `if c: l[i] else: nil` stays an `Any`.
+            for arm in arms:
+                if self.local_is_list_element_word_v1(arm): word = arm
+        else:
+            for arm in arms:
+                if not self.local_is_unbound_type_param_word(arm):
+                    return
+        if val arm_hir = self.find_local_hir_type(word.id):
+            self.remember_local_hir_type(result.id, arm_hir, 0, 0)
+            self.mark_runtime_value_local(result.id)
+
+    fn arms_are_list_words_or_nil_v1(arms: [LocalId]) -> bool:
+        """At least one arm is the tagged word of an `any`, and every other is one or `nil`."""
+        var found = false
+        for arm in arms:
+            if self.local_is_list_element_word_v1(arm): found = true
+            elif not self.nil_locals.contains(arm.id) and not self.option_none_locals.contains(arm.id): return false
+        found
+
