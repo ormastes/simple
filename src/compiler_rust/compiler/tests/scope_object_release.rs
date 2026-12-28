@@ -3140,3 +3140,185 @@ fn main() -> i64:
     .unwrap();
     assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 7);
 }
+
+#[test]
+fn returned_wide_scalar_option_and_local_wrapped_array_reclaim_in_jit() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"var STASH_WIDE: [i64?] = []
+var G_WIDE: i64? = Some((1 << 62) + 99)
+var STASH_FLOAT: [f64?] = []
+var G_FLOAT_ANY: any = 3.25
+var G_FLOAT_OPT: f64? = Some(4.5)
+
+fn wide(i: i64) -> i64?:
+    if i < 0:
+        return nil
+    Some(i + (1 << 62))
+
+fn wide_u64(i: i64) -> u64?:
+    if i < 0:
+        return nil
+    Some(((1 as u64) << 62) + (i as u64))
+
+fn wide_forward(i: i64) -> i64?:
+    val r: i64? = wide(i)
+    r
+
+fn wide_stashed(i: i64) -> i64?:
+    val o: i64? = Some(i + (1 << 62))
+    STASH_WIDE.push(o)
+    o
+
+fn wide_param(p: i64?) -> i64?:
+    p
+
+fn wide_global() -> i64?:
+    G_WIDE
+
+fn float_stashed(i: i64) -> f64?:
+    val o: f64? = Some(1.5 + (i as f64))
+    STASH_FLOAT.push(o)
+    o
+
+fn float_any_wrap() -> f64?:
+    Some(G_FLOAT_ANY)
+
+fn float_param(p: f64?) -> f64?:
+    p
+
+fn float_global() -> f64?:
+    G_FLOAT_OPT
+
+fn pos_returned_wide_loop(n: i64) -> i64:
+    var i: i64 = 0
+    var hits: i64 = 0
+    while i < n:
+        val o = wide(i)
+        if o.is_some():
+            hits = hits + 1
+        var r: i64? = None
+        r = wide_forward(i)
+        if val v = r:
+            if (v - (1 << 62)) == i:
+                hits = hits + 1
+        val uo = wide_u64(i)
+        if uo.is_some():
+            hits = hits + 1
+        val tmp = wide(i).unwrap()
+        if (tmp - (1 << 62)) == i:
+            hits = hits + 1
+        i = i + 1
+    hits
+
+fn pos_local_wrapped_array_loop(n: i64) -> i64:
+    var i: i64 = 0
+    var hits: i64 = 0
+    while i < n:
+        val lo: [i64]? = Some([i, i + 1, i + 2])
+        if lo.is_some():
+            hits = hits + 1
+        val ro: Result<[i64], text> = Result.Ok([i, i + 2])
+        if ro.is_ok():
+            hits = hits + 1
+        i = i + 1
+    hits
+
+fn neg_escaped_returned_wide(n: i64) -> i64:
+    val a = wide_stashed(n)
+    val b = wide_param(G_WIDE)
+    val c = wide_global()
+    var acc: i64 = 0
+    if a.is_some():
+        acc = acc + 1
+    if b.is_some():
+        acc = acc + 1
+    if c.is_some():
+        acc = acc + 1
+    val s = STASH_WIDE[0]
+    if val v = s:
+        acc = acc + (v - (1 << 62))
+    acc
+
+fn neg_escaped_returned_float() -> i64:
+    val sf = float_stashed(10)
+    val af = float_any_wrap()
+    val pf = float_param(G_FLOAT_OPT)
+    val gf = float_global()
+    var acc: i64 = 0
+    if sf.is_some() and af.is_some() and pf.is_some() and gf.is_some():
+        acc = acc + 1
+    val stashed = STASH_FLOAT[0]
+    if (stashed ?? 0.0) == 11.5 and (G_FLOAT_ANY as f64) == 3.25:
+        acc = acc + 1
+    acc
+
+fn neg_aliased_and_unwrapped_list_opt() -> i64:
+    val xs = [10, 20, 30]
+    val aliased: [i64]? = Some(xs)
+    var acc: i64 = if aliased.is_some(): 1 else: 0
+    val unwrapped: [i64]? = Some([4, 5, 6])
+    val got = unwrapped.unwrap()
+    acc + xs[2] + got[1]
+
+fn main() -> i64:
+    val a = pos_returned_wide_loop(200000)
+    val b = pos_local_wrapped_array_loop(200000)
+    val c = neg_escaped_returned_wide(7)
+    val d = neg_aliased_and_unwrapped_list_opt()
+    val e = neg_escaped_returned_float()
+    if a != 800000 or b != 400000 or c != 10 or d != 36 or e != 2:
+        return -1
+    a + b + c + d + e
+"#;
+    let jit = compile(source, true, |module| {
+        let calls = |fn_name: &str, target_name: &str| {
+            module
+                .functions
+                .iter()
+                .find(|f| f.name == fn_name)
+                .unwrap()
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                .count()
+        };
+        assert!(
+            calls("pos_returned_wide_loop", "rt_option_release_local") >= 4,
+            "expected rt_option_release_local for returned wide i64/u64, reassigned, and unwrap temp"
+        );
+        assert!(
+            calls("pos_local_wrapped_array_loop", "rt_enum_release_fresh") >= 2,
+            "expected rt_enum_release_fresh for local Option<[i64]> and Result<[i64], text>"
+        );
+        assert!(
+            calls("pos_local_wrapped_array_loop", "rt_array_free") >= 2,
+            "expected rt_array_free for local wrapped array literals"
+        );
+        assert_eq!(
+            calls("neg_escaped_returned_wide", "rt_option_release_local"),
+            0,
+            "stashed/param/global returned options must not be released"
+        );
+        assert_eq!(
+            calls("neg_escaped_returned_float", "rt_float_option_release_word"),
+            0,
+            "stashed/any-wrapped/param/global returned float options must not be released"
+        );
+        assert_eq!(
+            calls("neg_aliased_and_unwrapped_list_opt", "rt_enum_release_fresh"),
+            0,
+            "aliased local array or unwrapped list option must not be released"
+        );
+    })
+    .unwrap();
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let res = unsafe { jit.call_i64_void("main") }.unwrap();
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    assert_eq!(res, 1_200_048);
+    assert!(before > 0 && after > 0);
+    assert!(
+        after - before < 32 * 1024,
+        "returned wide + local wrapped array RSS grew from {before} to {after} KiB"
+    );
+}
