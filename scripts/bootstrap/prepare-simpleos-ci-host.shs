@@ -82,9 +82,196 @@ if llvm_config_cmd=$(command -v "${LLVM_CONFIG:-llvm-config}" 2>/dev/null); then
   echo "prepare-simpleos-ci-host: LLVM_CONFIG=$LLVM_CONFIG (from $llvm_config_cmd)"
 fi
 
+# Ensure the pinned Rust toolchain channel from src/compiler_rust/rust-toolchain.toml
+# is installed when callers (e.g. release.yml SimpleOS x86_64 Kernel Build) set up
+# floating `nightly` instead of the exact dated snapshot required by seed authority.
+if [ "${SIMPLEOS_CI_HOST_PLAN_ONLY:-0}" != "1" ] &&
+   [ -f "$repo_root/src/compiler_rust/rust-toolchain.toml" ] &&
+   command -v rustup >/dev/null 2>&1; then
+  pinned_rust_channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$repo_root/src/compiler_rust/rust-toolchain.toml" | head -n 1)
+  if [ -n "$pinned_rust_channel" ] &&
+     ! rustup which --toolchain "$pinned_rust_channel" rustc >/dev/null 2>&1; then
+    echo "prepare-simpleos-ci-host: installing pinned Rust toolchain $pinned_rust_channel"
+    rustup toolchain install --profile minimal "$pinned_rust_channel"
+  fi
+fi
+
+# Stage 2 delegated spec rows default on in bootstrap-phase-verification.shs
+# and require the owner-approved interim MC/DC waiver atoms (simpleos-build.yml
+# exports them; release.yml omits them). Preserve any explicit caller values.
+BOOTSTRAP_STAGE2_TEST_DELEGATE=${BOOTSTRAP_STAGE2_TEST_DELEGATE:-1}
+export BOOTSTRAP_STAGE2_TEST_DELEGATE
+if [ "$BOOTSTRAP_STAGE2_TEST_DELEGATE" = "1" ]; then
+  SIMPLE_MCDC_OFF_WAIVER_REASON=${SIMPLE_MCDC_OFF_WAIVER_REASON:-"interim-delegated-seed-2026-09-26 stage2 spec rows delegate run to the frozen authority seed which cannot execute MC/DC probes"}
+  SIMPLE_MCDC_OFF_WAIVER_REVIEWER=${SIMPLE_MCDC_OFF_WAIVER_REVIEWER:-ormastes}
+  SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID=${SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID:-owner-interim-2026-09-26-delegated-seed}
+  SIMPLE_MCDC_OFF_WAIVER_VERSION=${SIMPLE_MCDC_OFF_WAIVER_VERSION:-1}
+  export SIMPLE_MCDC_OFF_WAIVER_REASON SIMPLE_MCDC_OFF_WAIVER_REVIEWER \
+    SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID SIMPLE_MCDC_OFF_WAIVER_VERSION
+fi
+
+# Ensure $repo_root/build exists and authorize external SIMPLE_WORKTREE_STORAGE_ROOT
+# (e.g. $RUNNER_TEMP/simpleos-phase2-*) for resume-stage3/stage4-from-admitted.
+mkdir -p "$repo_root/build"
+worktree_storage_phys=$(CDPATH= cd -- "$SIMPLE_WORKTREE_STORAGE_ROOT" && pwd -P)
+case "$bootstrap_root" in
+  "$repo_root/build"/*) ;;
+  *)
+    SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT=${SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT:-$worktree_storage_phys}
+    export SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT
+    ;;
+esac
+
+# Probe host RAM and enclosing cgroup v2 limits so 16 GiB GitHub Actions VMs and
+# 16 GiB cgroup v2 scopes automatically size Stage 2, Stage 3, and Stage 4 to fit.
+simpleos_host_mem_kib=0
+simpleos_meminfo=${SIMPLEOS_CI_MEMINFO_PATH:-/proc/meminfo}
+if [ -r "$simpleos_meminfo" ]; then
+  simpleos_raw_mem=$(awk '/^MemTotal:/ { print $2; exit }' "$simpleos_meminfo" 2>/dev/null || :)
+  case "$simpleos_raw_mem" in ''|0*|*[!0-9]*|????????????????*) ;; *) simpleos_host_mem_kib=$simpleos_raw_mem ;; esac
+fi
+simpleos_cg_max_bytes=
+simpleos_cg_avail_kib=
+simpleos_cg_cpus=
+simpleos_cg_self=${SIMPLEOS_CI_CGROUP_SELF_PATH:-/proc/self/cgroup}
+simpleos_cg_root=${SIMPLEOS_CI_CGROUP_FS_ROOT:-/sys/fs/cgroup}
+if [ -r "$simpleos_cg_self" ] && [ -d "$simpleos_cg_root" ]; then
+  simpleos_cg_rel=$(sed -n 's/^0:://p' "$simpleos_cg_self" 2>/dev/null | head -n 1)
+  case "$simpleos_cg_rel" in
+    /*)
+      case "$simpleos_cg_rel" in *..*) simpleos_cg_dir= ;; *)
+        if [ "$simpleos_cg_rel" = "/" ]; then
+          simpleos_cg_dir=$simpleos_cg_root
+        else
+          simpleos_cg_dir="${simpleos_cg_root}${simpleos_cg_rel%/}"
+        fi ;;
+      esac
+      while [ -n "${simpleos_cg_dir:-}" ] && [ -d "$simpleos_cg_dir" ]; do
+        if [ -r "$simpleos_cg_dir/memory.max" ]; then
+          scg_max=$(sed -n 1p "$simpleos_cg_dir/memory.max" 2>/dev/null | tr -d ' \t\r\n')
+          case "$scg_max" in
+            ''|0*|*[!0-9]*|???????????????????*) ;;
+            *)
+              scg_cur=0
+              if [ -r "$simpleos_cg_dir/memory.current" ]; then
+                scg_cur_raw=$(sed -n 1p "$simpleos_cg_dir/memory.current" 2>/dev/null | tr -d ' \t\r\n')
+                case "$scg_cur_raw" in ''|*[!0-9]*|???????????????????*) ;; *) scg_cur=$scg_cur_raw ;; esac
+              fi
+              scg_inact=0
+              if [ -r "$simpleos_cg_dir/memory.stat" ]; then
+                scg_inact_raw=$(awk '$1 == "inactive_file" { print $2; exit }' "$simpleos_cg_dir/memory.stat" 2>/dev/null || :)
+                case "$scg_inact_raw" in ''|*[!0-9]*|???????????????????*) ;; *) scg_inact=$scg_inact_raw ;; esac
+              fi
+              if [ "$scg_cur" -gt "$scg_inact" ]; then
+                scg_used=$((scg_cur - scg_inact))
+              else
+                scg_used=0
+              fi
+              if [ "$scg_max" -gt "$scg_used" ]; then
+                scg_rem_kib=$(((scg_max - scg_used) / 1024))
+              else
+                scg_rem_kib=0
+              fi
+              if [ -z "$simpleos_cg_max_bytes" ] || [ "$scg_max" -lt "$simpleos_cg_max_bytes" ]; then
+                simpleos_cg_max_bytes=$scg_max
+              fi
+              if [ -z "$simpleos_cg_avail_kib" ] || [ "$scg_rem_kib" -lt "$simpleos_cg_avail_kib" ]; then
+                simpleos_cg_avail_kib=$scg_rem_kib
+              fi
+              ;;
+          esac
+        fi
+        if [ -r "$simpleos_cg_dir/cpu.max" ]; then
+          scg_quota=$(awk 'NR == 1 { print $1 }' "$simpleos_cg_dir/cpu.max" 2>/dev/null || :)
+          scg_period=$(awk 'NR == 1 { print $2 }' "$simpleos_cg_dir/cpu.max" 2>/dev/null || :)
+          case "$scg_quota:$scg_period" in
+            ''|max:*|*:''|*[!0-9:]*|0:*|*:0) ;;
+            *)
+              scg_cpu=$(((scg_quota + scg_period - 1) / scg_period))
+              [ "$scg_cpu" -ge 1 ] || scg_cpu=1
+              if [ -z "$simpleos_cg_cpus" ] || [ "$scg_cpu" -lt "$simpleos_cg_cpus" ]; then
+                simpleos_cg_cpus=$scg_cpu
+              fi
+              ;;
+          esac
+        fi
+        [ "$simpleos_cg_dir" != "$simpleos_cg_root" ] || break
+        scg_next=${simpleos_cg_dir%/*}
+        case "$scg_next" in
+          "$simpleos_cg_root"|"$simpleos_cg_root"/*) simpleos_cg_dir=$scg_next ;;
+          *) break ;;
+        esac
+      done
+      ;;
+  esac
+fi
+
+simpleos_effective_mem_kib=$simpleos_host_mem_kib
+if [ -n "$simpleos_cg_max_bytes" ]; then
+  simpleos_cg_max_kib=$((simpleos_cg_max_bytes / 1024))
+  if [ "$simpleos_effective_mem_kib" -eq 0 ] || [ "$simpleos_cg_max_kib" -lt "$simpleos_effective_mem_kib" ]; then
+    simpleos_effective_mem_kib=$simpleos_cg_max_kib
+  fi
+fi
+
+simpleos_small_host=0
+stage2_jobs=${SIMPLEOS_CI_STAGE2_JOBS:-2}
+stage4_strategy=${SIMPLEOS_CI_STAGE4_STRATEGY:-full}
+if [ "$simpleos_effective_mem_kib" -gt 0 ] && [ "$simpleos_effective_mem_kib" -le 20971520 ]; then
+  simpleos_small_host=1
+  stage2_jobs=${SIMPLEOS_CI_STAGE2_JOBS:-1}
+  stage4_strategy=${SIMPLEOS_CI_STAGE4_STRATEGY:-normal}
+  SIMPLE_BUILD_MEMORY_RESERVE_BYTES=${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}
+  MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}
+  MALLOC_TRIM_THRESHOLD_=${MALLOC_TRIM_THRESHOLD_:-0}
+  export SIMPLE_BUILD_MEMORY_RESERVE_BYTES MALLOC_ARENA_MAX MALLOC_TRIM_THRESHOLD_
+  if [ -z "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-}" ] &&
+     [ -n "$simpleos_cg_max_bytes" ]; then
+    simpleos_cg_max_kib=$((simpleos_cg_max_bytes / 1024))
+    if [ "$simpleos_cg_max_kib" -ge 8388608 ] && [ "$simpleos_cg_max_kib" -lt 23068672 ]; then
+      simpleos_cg_cap_kib=$((${simpleos_cg_avail_kib:-0} * 3 / 4))
+      if [ "$simpleos_host_mem_kib" -gt 0 ]; then
+        simpleos_host_cap_kib=$((simpleos_host_mem_kib * 3 / 4))
+        [ "$simpleos_cg_cap_kib" -le "$simpleos_host_cap_kib" ] || simpleos_cg_cap_kib=$simpleos_host_cap_kib
+      fi
+      [ "$simpleos_cg_cap_kib" -le 12582912 ] || simpleos_cg_cap_kib=12582912
+      if [ "$simpleos_cg_cap_kib" -ge 4194304 ]; then
+        BOOTSTRAP_VERIFY_BUILD_THREADS=1
+        SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=$simpleos_cg_cap_kib
+        SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+        SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+        export BOOTSTRAP_VERIFY_BUILD_THREADS SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB \
+          SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND
+      fi
+    fi
+  fi
+fi
+echo "prepare-simpleos-ci-host: effective_mem_kib=$simpleos_effective_mem_kib host_mem_kib=$simpleos_host_mem_kib cgroup_max_bytes=${simpleos_cg_max_bytes:-unlimited} cgroup_cpus=${simpleos_cg_cpus:-host} small_host=$simpleos_small_host stage2_jobs=$stage2_jobs stage4_strategy=$stage4_strategy"
+
+if [ "${SIMPLEOS_CI_HOST_PLAN_ONLY:-0}" = "1" ]; then
+  if [ "$simpleos_small_host" -eq 1 ]; then
+    unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_STAGE3_DIRECT_THREADS
+    SIMPLE_NATIVE_BUILD_THREADS=${SIMPLEOS_CI_STAGE3_THREADS:-1}
+    SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB=${SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB:-4096}
+    SIMPLE_BOOTSTRAP_STAGE3_RUNTIME_RESERVE_MIB=${SIMPLE_BOOTSTRAP_STAGE3_RUNTIME_RESERVE_MIB:-1024}
+    SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB=${SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB:-11264}
+    SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB=${SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB:-13824}
+    export SIMPLE_NATIVE_BUILD_THREADS SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB \
+      SIMPLE_BOOTSTRAP_STAGE3_RUNTIME_RESERVE_MIB SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB \
+      SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB
+  fi
+  printf 'SIMPLEOS_PLAN_SMALL_HOST=%s\nSIMPLEOS_PLAN_STAGE2_JOBS=%s\nSIMPLEOS_PLAN_STAGE3_THREADS=%s\nSIMPLEOS_PLAN_STAGE4_STRATEGY=%s\nSIMPLEOS_PLAN_CAP_KIB=%s\nSIMPLEOS_PLAN_RESERVE_BYTES=%s\nSIMPLEOS_PLAN_STAGE3_HEADROOM_MIB=%s\nSIMPLEOS_PLAN_STAGE3_MAX_MIB=%s\nSIMPLEOS_PLAN_EXTERNAL_ROOT=%s\n' \
+    "$simpleos_small_host" "$stage2_jobs" "${SIMPLE_NATIVE_BUILD_THREADS:-}" "$stage4_strategy" \
+    "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-}" "${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-}" \
+    "${SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB:-}" "${SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB:-}" \
+    "${SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT:-}"
+  exit 0
+fi
+
 if sh scripts/bootstrap/bootstrap-from-scratch.sh \
   --backend=cranelift --mode=dynload --full-bootstrap \
-  --stop-after-stage2 --no-mcp --jobs=2; then
+  --stop-after-stage2 --no-mcp --jobs="$stage2_jobs"; then
   :
 else
   bootstrap_status=$?
@@ -93,6 +280,22 @@ else
     sed -n '1,80p' "$fingerprint_error" >&2
   fi
   exit "$bootstrap_status"
+fi
+
+if [ "$simpleos_small_host" -eq 1 ]; then
+  # Whole-program Stage 3 retains ~37 GiB and job-level SIMPLE_NATIVE_BUILD_THREADS=2
+  # (simpleos-build.yml) disables SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1 while
+  # demanding >= 23 GiB for 2 workers. Route Stage 3 & Stage 4 through 1-worker
+  # per-file single-unit low-memory mode within 16 GiB admission bounds.
+  unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_STAGE3_DIRECT_THREADS
+  SIMPLE_NATIVE_BUILD_THREADS=${SIMPLEOS_CI_STAGE3_THREADS:-1}
+  SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB=${SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB:-4096}
+  SIMPLE_BOOTSTRAP_STAGE3_RUNTIME_RESERVE_MIB=${SIMPLE_BOOTSTRAP_STAGE3_RUNTIME_RESERVE_MIB:-1024}
+  SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB=${SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB:-11264}
+  SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB=${SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB:-13824}
+  export SIMPLE_NATIVE_BUILD_THREADS SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB \
+    SIMPLE_BOOTSTRAP_STAGE3_RUNTIME_RESERVE_MIB SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB \
+    SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB
 fi
 
 stage2=$(find "$bootstrap_root/stage2" -type f -name simple -print -quit)
@@ -118,7 +321,7 @@ sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
 sh scripts/bootstrap/bootstrap-from-scratch.sh \
   --bootstrap-receipt="$stage4_receipt" \
   --resume-stage4-from-admitted="$bootstrap_root" \
-  --backend=cranelift --mode=dynload --no-mcp --deploy --strategy=full
+  --backend=cranelift --mode=dynload --no-mcp --deploy --strategy="$stage4_strategy"
 
 sh scripts/setup/setup.shs
 test -x bin/simple

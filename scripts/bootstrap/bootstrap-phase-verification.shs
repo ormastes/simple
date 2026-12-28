@@ -680,6 +680,57 @@ bootstrap_phase_select_compiler_cli() {
 }
 bootstrap_phase_select_compiler_cli
 
+# Record enclosing cgroup v2 limits and final peak memory in summary.env when
+# verification runs inside a bounded cgroup v2 scope (e.g. 16 GiB CI / local
+# systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0).
+enclosing_cgroup_leaf_dir=""
+enclosing_cgroup_bound_dir=""
+enclosing_cgroup_memory_max_bytes=""
+enclosing_cgroup_swap_max_bytes=""
+bootstrap_verify_probe_cgroup_v2() {
+  bv_cg_self=${BOOTSTRAP_VERIFY_CGROUP_SELF_PATH:-/proc/self/cgroup}
+  bv_cg_root=${BOOTSTRAP_VERIFY_CGROUP_FS_ROOT:-/sys/fs/cgroup}
+  [ -r "$bv_cg_self" ] && [ -d "$bv_cg_root" ] || return 0
+  bv_cg_rel=$(sed -n 's/^0:://p' "$bv_cg_self" 2>/dev/null | head -n 1)
+  case "$bv_cg_rel" in
+    /*) ;;
+    *) return 0 ;;
+  esac
+  case "$bv_cg_rel" in *..* ) return 0 ;; esac
+  if [ "$bv_cg_rel" = "/" ]; then
+    bv_cg_dir=$bv_cg_root
+  else
+    bv_cg_dir="${bv_cg_root}${bv_cg_rel%/}"
+  fi
+  [ -d "$bv_cg_dir" ] || return 0
+  enclosing_cgroup_leaf_dir=$bv_cg_dir
+  bv_cg_walk=$bv_cg_dir
+  while :; do
+    if [ -r "$bv_cg_walk/memory.max" ]; then
+      bv_cg_max=$(sed -n 1p "$bv_cg_walk/memory.max" 2>/dev/null | tr -d ' \t\r\n')
+      case "$bv_cg_max" in
+        ''|0*|*[!0-9]*|???????????????????*) ;;
+        *)
+          if [ -z "$enclosing_cgroup_memory_max_bytes" ] || [ "$bv_cg_max" -lt "$enclosing_cgroup_memory_max_bytes" ]; then
+            enclosing_cgroup_memory_max_bytes=$bv_cg_max
+            enclosing_cgroup_bound_dir=$bv_cg_walk
+            if [ -r "$bv_cg_walk/memory.swap.max" ]; then
+              enclosing_cgroup_swap_max_bytes=$(sed -n 1p "$bv_cg_walk/memory.swap.max" 2>/dev/null | tr -d ' \t\r\n')
+            fi
+          fi
+          ;;
+      esac
+    fi
+    [ "$bv_cg_walk" != "$bv_cg_root" ] || break
+    bv_cg_next=${bv_cg_walk%/*}
+    case "$bv_cg_next" in
+      "$bv_cg_root"|"$bv_cg_root"/*) bv_cg_walk=$bv_cg_next ;;
+      *) break ;;
+    esac
+  done
+}
+bootstrap_verify_probe_cgroup_v2
+
 : >"$summary" || die "cannot initialize verification summary"
 {
   echo "schema=bootstrap-phase-verification-v1"
@@ -712,6 +763,11 @@ bootstrap_phase_select_compiler_cli
     echo "kernel_std_unit_activation=${SIMPLE_LIB_UNITS_ACTIVATE:-unset}"
     echo "kernel_scope_path=$BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE"
     echo "kernel_scope_id=$BOOTSTRAP_STAGE2_SLIM_KERNEL_ID"
+  fi
+  if [ -n "$enclosing_cgroup_memory_max_bytes" ]; then
+    echo "enclosing_cgroup_path=$enclosing_cgroup_bound_dir"
+    echo "enclosing_cgroup_memory_max_bytes=$enclosing_cgroup_memory_max_bytes"
+    echo "enclosing_cgroup_swap_max_bytes=${enclosing_cgroup_swap_max_bytes:-unknown}"
   fi
   echo "expected_compiler_sha256=$expected_sha"
   echo "actual_compiler_sha256=$snapshot_sha"
@@ -3309,6 +3365,18 @@ fi
 summary_read_status=0
 failures=$(grep -cE 'result=(FAIL|CRASH|TIMEOUT|BLOCKED|UNSUPPORTED|SKIPPED)' "$summary") || summary_read_status=$?
 [ "$summary_read_status" -le 1 ] || die "cannot read verification summary"
+if [ -n "${enclosing_cgroup_bound_dir:-}" ]; then
+  if [ -r "$enclosing_cgroup_bound_dir/memory.peak" ]; then
+    bv_cg_peak=$(sed -n 1p "$enclosing_cgroup_bound_dir/memory.peak" 2>/dev/null | tr -d ' \t\r\n')
+    [ -z "$bv_cg_peak" ] || echo "enclosing_cgroup_memory_peak_bytes=$bv_cg_peak" >>"$summary"
+  fi
+  if [ -r "$enclosing_cgroup_bound_dir/memory.events" ]; then
+    bv_cg_oom=$(awk '$1 == "oom" { print $2; exit }' "$enclosing_cgroup_bound_dir/memory.events" 2>/dev/null || :)
+    bv_cg_oom_kill=$(awk '$1 == "oom_kill" { print $2; exit }' "$enclosing_cgroup_bound_dir/memory.events" 2>/dev/null || :)
+    [ -z "$bv_cg_oom" ] || echo "enclosing_cgroup_oom_events=$bv_cg_oom" >>"$summary"
+    [ -z "$bv_cg_oom_kill" ] || echo "enclosing_cgroup_oom_kill_events=$bv_cg_oom_kill" >>"$summary"
+  fi
+fi
 echo "terminal_failures=$failures" >>"$summary" || die "cannot append verification summary"
 echo "unsupported_tasks=$matrix_unsupported" >>"$summary" || die "cannot append verification summary"
 # A rewritten/truncated evidence file cannot erase failures already observed

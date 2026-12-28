@@ -105,15 +105,136 @@ fi
 # memory evidence for QEMU overlap and prices the largest published row.
 BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY=${BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY:-1}
 export BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY
+# Probe enclosing cgroup v2 memory.max (tightest ancestor) and cpu.max so a
+# 16 GiB / 4-vCPU CI container or systemd-run user scope on a larger host
+# selects the small-host 1-worker single-unit route and checks its actual ~11-12 GiB
+# budget instead of refusing against the 23 GiB full-worker floor or 60 GiB CLI cap.
+admit_cg_max_bytes=
+admit_cg_avail_kib=
+admit_cg_cpus=
+admit_probe_cgroup_v2() {
+  admit_cg_max_bytes=
+  admit_cg_avail_kib=
+  admit_cg_cpus=
+  acg_self=${ADMIT_CGROUP_SELF_PATH:-/proc/self/cgroup}
+  acg_root=${ADMIT_CGROUP_FS_ROOT:-/sys/fs/cgroup}
+  [ -r "$acg_self" ] && [ -d "$acg_root" ] || return 0
+  acg_rel=$(sed -n 's/^0:://p' "$acg_self" 2>/dev/null | head -n 1)
+  case "$acg_rel" in /*) ;; *) return 0 ;; esac
+  case "$acg_rel" in *..*) return 0 ;; esac
+  if [ "$acg_rel" = "/" ]; then
+    acg_dir=$acg_root
+  else
+    acg_dir="${acg_root}${acg_rel%/}"
+  fi
+  [ -d "$acg_dir" ] || return 0
+  while :; do
+    if [ -r "$acg_dir/memory.max" ]; then
+      acg_max=$(sed -n 1p "$acg_dir/memory.max" 2>/dev/null | tr -d ' \t\r\n')
+      case "$acg_max" in
+        ''|0*|*[!0-9]*|???????????????????*) ;;
+        *)
+          acg_cur=0
+          if [ -r "$acg_dir/memory.current" ]; then
+            acg_cur_raw=$(sed -n 1p "$acg_dir/memory.current" 2>/dev/null | tr -d ' \t\r\n')
+            case "$acg_cur_raw" in ''|*[!0-9]*|???????????????????*) ;; *) acg_cur=$acg_cur_raw ;; esac
+          fi
+          acg_inact=0
+          if [ -r "$acg_dir/memory.stat" ]; then
+            acg_inact_raw=$(awk '$1 == "inactive_file" { print $2; exit }' "$acg_dir/memory.stat" 2>/dev/null || :)
+            case "$acg_inact_raw" in ''|*[!0-9]*|???????????????????*) ;; *) acg_inact=$acg_inact_raw ;; esac
+          fi
+          if [ "$acg_cur" -gt "$acg_inact" ]; then
+            acg_used=$((acg_cur - acg_inact))
+          else
+            acg_used=0
+          fi
+          if [ "$acg_max" -gt "$acg_used" ]; then
+            acg_rem_kib=$(((acg_max - acg_used) / 1024))
+          else
+            acg_rem_kib=0
+          fi
+          if [ -z "$admit_cg_max_bytes" ] || [ "$acg_max" -lt "$admit_cg_max_bytes" ]; then
+            admit_cg_max_bytes=$acg_max
+          fi
+          if [ -z "$admit_cg_avail_kib" ] || [ "$acg_rem_kib" -lt "$admit_cg_avail_kib" ]; then
+            admit_cg_avail_kib=$acg_rem_kib
+          fi
+          ;;
+      esac
+    fi
+    if [ -r "$acg_dir/cpu.max" ]; then
+      acg_quota=$(awk 'NR == 1 { print $1 }' "$acg_dir/cpu.max" 2>/dev/null || :)
+      acg_period=$(awk 'NR == 1 { print $2 }' "$acg_dir/cpu.max" 2>/dev/null || :)
+      case "$acg_quota:$acg_period" in
+        ''|max:*|*:''|*[!0-9:]*|0:*|*:0) ;;
+        *)
+          acg_cpu=$(((acg_quota + acg_period - 1) / acg_period))
+          [ "$acg_cpu" -ge 1 ] || acg_cpu=1
+          if [ -z "$admit_cg_cpus" ] || [ "$acg_cpu" -lt "$admit_cg_cpus" ]; then
+            admit_cg_cpus=$acg_cpu
+          fi
+          ;;
+      esac
+    fi
+    [ "$acg_dir" != "$acg_root" ] || break
+    acg_next=${acg_dir%/*}
+    case "$acg_next" in
+      "$acg_root"|"$acg_root"/*) acg_dir=$acg_next ;;
+      *) break ;;
+    esac
+  done
+}
 admit_plan_build() {
   # Use the same whole-build policy as bootstrap-from-scratch, including
   # worker fit and any explicitly supplied cap.
+  admit_probe_cgroup_v2
   admit_threads=${BOOTSTRAP_VERIFY_BUILD_THREADS:-8}
   case "$admit_threads" in
     ''|*[!0-9]*|0) echo "admit-stage2: BOOTSTRAP_VERIFY_BUILD_THREADS must be a positive decimal, got '$admit_threads'" >&2; return 64 ;;
   esac
   admit_cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || :)
+  if [ -n "$admit_cg_cpus" ]; then
+    case "$admit_cpus" in
+      ''|*[!0-9]*|0) admit_cpus=$admit_cg_cpus ;;
+      *) [ "$admit_cg_cpus" -ge "$admit_cpus" ] || admit_cpus=$admit_cg_cpus ;;
+    esac
+  fi
   case "$admit_cpus" in ''|*[!0-9]*|0) ;; *) [ "$admit_threads" -le "$admit_cpus" ] || admit_threads=$admit_cpus ;; esac
+  # Small-host cgroup v2 scope (8 GiB <= memory.max < 22.5 GiB on a larger host):
+  # pre-derive the 1-worker small-host single-unit cap so tree-rss-policy.shs
+  # admits the single-unit file->obj route instead of refusing against 23 GiB.
+  if [ -z "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-}" ] &&
+     [ -z "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ] &&
+     [ -n "$admit_cg_max_bytes" ]; then
+    admit_cg_max_kib=$((admit_cg_max_bytes / 1024))
+    if [ "$admit_cg_max_kib" -ge 8388608 ] && [ "$admit_cg_max_kib" -lt 23068672 ]; then
+      admit_cg_cap_kib=$((${admit_cg_avail_kib:-0} * 3 / 4))
+      admit_meminfo=${ADMIT_MEMINFO_PATH:-/proc/meminfo}
+      if [ -r "$admit_meminfo" ]; then
+        admit_host_kib=$(awk '/^MemTotal:/ { print $2; exit }' "$admit_meminfo" 2>/dev/null || :)
+        case "$admit_host_kib" in
+          ''|0*|*[!0-9]*|????????????????*) ;;
+          *)
+            admit_host_cap_kib=$((admit_host_kib * 3 / 4))
+            [ "$admit_cg_cap_kib" -le "$admit_host_cap_kib" ] || admit_cg_cap_kib=$admit_host_cap_kib
+            ;;
+        esac
+      fi
+      [ "$admit_cg_cap_kib" -le 12582912 ] || admit_cg_cap_kib=12582912
+      if [ "$admit_cg_cap_kib" -ge 4194304 ]; then
+        admit_threads=1
+        BOOTSTRAP_VERIFY_BUILD_THREADS=1
+        SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=$admit_cg_cap_kib
+        SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+        SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+        SIMPLE_BUILD_MEMORY_RESERVE_BYTES=${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}
+        export BOOTSTRAP_VERIFY_BUILD_THREADS SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB \
+          SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND \
+          SIMPLE_BUILD_MEMORY_RESERVE_BYTES
+      fi
+    fi
+  fi
   . "$src/scripts/bootstrap/lib/tree-rss-policy.shs"
   # Narrow SIMPLE_BOOTSTRAP_WHOLE_PROGRAM off for deferred Stage 2 admission
   # planning so small-host 1-worker single-unit routing matches Stage 2 verification.
@@ -123,6 +244,17 @@ admit_plan_build() {
     return 125
   }
 }
+if [ "${ADMIT_STAGE2_PLAN_ONLY:-0}" = "1" ]; then
+  cd "$src"
+  admit_plan_build
+  printf 'ADMIT_PLAN_CAP_KIB=%s\nADMIT_PLAN_THREADS=%s\nADMIT_PLAN_SOURCE=%s\nADMIT_PLAN_BOUND=%s\nADMIT_PLAN_RESERVE_BYTES=%s\n' \
+    "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-}" \
+    "${BOOTSTRAP_VERIFY_BUILD_THREADS:-}" \
+    "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE:-}" \
+    "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND:-}" \
+    "${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-}"
+  exit 0
+fi
 BOOTSTRAP_STAGE3_FACADE_PATH=$(CDPATH= cd -- "$admit_dir/../check/lib" && pwd -P)/bootstrap-stage3-provenance.shs
 export BOOTSTRAP_STAGE3_FACADE_PATH
 . "$BOOTSTRAP_STAGE3_FACADE_PATH"
@@ -202,8 +334,24 @@ else
     bootstrap_stage3_memory_require_exclusive_heavy "$admit_scan" "$admit_overlap_cap" ||
       admit_refuse_busy "$?"
   else
+    if [ -n "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-}" ]; then
+      admit_overlap_cap=$SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB
+    else
+      admit_caller_dir=$(pwd -P)
+      cd "$src"
+      admit_plan_rc=0
+      admit_plan_build || admit_plan_rc=$?
+      cd "$admit_caller_dir"
+      [ "$admit_plan_rc" -eq 0 ] || exit "$admit_plan_rc"
+      admit_plan_ready=1
+      admit_overlap_cap=$SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB
+      admit_row_cap=${SIMPLE_BOOTSTRAP_TREE_RSS_CLI_ROW_CAP_KIB:-0}
+      if [ "$admit_row_cap" -gt "$admit_overlap_cap" ]; then
+        admit_overlap_cap=$admit_row_cap
+      fi
+    fi
     bootstrap_stage3_memory_require_exclusive_heavy "$admit_scan" \
-      "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-62914560}" || admit_refuse_busy "$?"
+      "$admit_overlap_cap" || admit_refuse_busy "$?"
   fi
 fi
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
