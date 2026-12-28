@@ -279,8 +279,11 @@ fn _tldr_line_starts_section_v1(word: text, decl: text) -> bool:
 # importers stay on the source route.
 fn _tldr_calls_bare_param_v1(lines: [text], has_triple: bool) -> bool:
     var in_triple = false
+    var in_trait = false
     var header = ""
     var is_extern = false
+    var is_trait_member = false
+    var pending_trait_sig = false
     var active_bare: [text] = []
     var depth = 0
     var prev_ended_pipe = false
@@ -288,15 +291,32 @@ fn _tldr_calls_bare_param_v1(lines: [text], has_triple: bool) -> bool:
         val was_in_triple = in_triple
         if has_triple and (in_triple or raw_line.contains("\"\"\"")):
             in_triple = _tldr_scan_triple_state_v1(raw_line, in_triple)
-        # Outside a function with a bare parameter only a header matters, and
-        # the comment scan runs only where there is a `#`.
-        if header == "" and depth == 0 and not raw_line.contains("fn ") and not raw_line.contains("me "):
+        val is_col0 = not raw_line.starts_with(" ") and not raw_line.starts_with("\t")
+        # Outside a function with a bare parameter only a header (or a col-0
+        # trait block boundary) matters, and the comment scan runs only where
+        # there is a `#`.
+        if header == "" and depth == 0 and not pending_trait_sig and not raw_line.contains("fn ") and not raw_line.contains("me "):
+            if not was_in_triple and is_col0:
+                if in_trait:
+                    val check_line = (if raw_line.contains("#"): module_tldr_strip_line_comment_v1(raw_line) else: raw_line).trim()
+                    if check_line != "" and not check_line.starts_with("\"\"\"") and not check_line.starts_with("@"):
+                        in_trait = false
+                elif raw_line.contains("trait "):
+                    val check_line = (if raw_line.contains("#"): module_tldr_strip_line_comment_v1(raw_line) else: raw_line).trim()
+                    if module_tldr_strip_pub_v1(check_line).starts_with("trait "):
+                        in_trait = true
             continue
         val line = (if raw_line.contains("#"): module_tldr_strip_line_comment_v1(raw_line) else: raw_line).trim()
         if was_in_triple or line == "" or line.starts_with("\"\"\""):
             if header != "" and depth == 0 and (was_in_triple or line.starts_with("\"\"\"")) and line.contains("|>"):
                 return true
             continue
+        if pending_trait_sig:
+            if not is_col0 and (line.starts_with("->") or line.starts_with("where ")):
+                return true
+            pending_trait_sig = false
+        if depth == 0 and is_col0 and not line.starts_with("@"):
+            in_trait = module_tldr_strip_pub_v1(line).starts_with("trait ")
         var header_done = false
         if depth > 0:
             header = header + " " + line
@@ -308,14 +328,16 @@ fn _tldr_calls_bare_param_v1(lines: [text], has_triple: bool) -> bool:
             if decl.starts_with("fn ") or decl.starts_with("me "):
                 header = decl
                 is_extern = module_tldr_strip_pub_v1(line).starts_with("extern ")
+                is_trait_member = in_trait and not is_col0
                 active_bare = []
                 prev_ended_pipe = false
                 depth = module_tldr_paren_delta_v1(line)
                 if depth > 0: continue
                 header_done = true
-            elif not raw_line.starts_with(" ") and not raw_line.starts_with("\t"):
+            elif is_col0:
                 header = ""
                 is_extern = false
+                is_trait_member = false
                 active_bare = []
                 prev_ended_pipe = false
         if header == "": continue
@@ -329,10 +351,22 @@ fn _tldr_calls_bare_param_v1(lines: [text], has_triple: bool) -> bool:
             if bare.len() == 0 or is_extern:
                 header = ""
                 is_extern = false
+                is_trait_member = false
                 active_bare = []
+            elif is_trait_member and not tail.contains(":") and not tail.ends_with("->") and not module_tldr_fn_header_unbalanced_v1(header):
+                # Bodyless abstract trait method declaration (e.g.
+                # `fn to_equal(expected)` or `fn check(x) -> bool`). Keep
+                # pending_trait_sig set so a split `->` / `where` clause on
+                # the next indented line still fails closed.
+                header = ""
+                is_extern = false
+                is_trait_member = false
+                active_bare = []
+                pending_trait_sig = true
             elif tail == "" or tail == "->":
                 header = ""
                 is_extern = false
+                is_trait_member = false
                 active_bare = []
             elif not tail.ends_with(":"):
                 return true
