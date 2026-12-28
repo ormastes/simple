@@ -1,6 +1,6 @@
 # `value.f(args)` on a free function: compiled code runs it, `run` refuses it
 
-Status: open. Found 2026-12-23 (linux_aarch64) while checking
+Status: verification_pending (fix landed in Wave 4H f80818f650; awaiting rebuilt Stage-2/Stage-3a binary replay). Found 2026-12-23 (linux_aarch64) while checking
 `receiver_copy_write_warning_gaps_2026-12-15`.
 
 ## Reproducer

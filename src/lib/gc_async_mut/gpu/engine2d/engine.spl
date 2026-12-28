@@ -593,6 +593,35 @@ var _glyph_quad_memo_lcd: [bool] = []
 # through `_engine2d_glyph_quad_over`'s. Rows equal to `bg` are skipped by a
 # native compare. Empty when a destination pixel is translucent (the LCD
 # composite declines those; the caller falls back to the per-pixel paths).
+# Skia's A8 gray-glyph mask composite over an opaque destination
+# (`SkBlitMask_D32_A8` / `D32_A8_Opaque_Color` -> `SkBlendARGB32` in
+# Skia's `SkBlitMask_D32.cpp` / `SkColorPriv.h`):
+#   sc  = sa + 1        (SkAlpha255To256)
+#   ds  = 256 - sa      (256 - SkAlphaMul(255, sc))
+#   out = ((src_c * sc) >> 8) + ((dst_c * ds) >> 8)   per channel
+# Using `blend()` (`round(s*a/255) + div255r(d*(255-a))`) rounded the source
+# term up by 1/255 on critical A8 coverages (e.g. #172033 on white at
+# preblended coverage 119 painted rgb(147,151,160) instead of Chrome 159's
+# rgb(146,151,159), pushing row 349 of 14px k=4 submit labels above the <160
+# ink threshold). Over translucent destinations or an active effect-engine
+# override this falls back to `blend()`.
+fn _engine2d_blend_a8_opaque(color: u32, coverage: u32, dst: u32) -> u32:
+    val color_alpha = (color >> 24) & 0xFFu32
+    val sa = (coverage * color_alpha + 127u32) / 255u32
+    if sa == 0u32:
+        return dst
+    val rgb = color & 0x00FFFFFFu32
+    if effect_engine_override_code() != 0 or (dst >> 24) != 0xFFu32:
+        return blend((sa << 24) | rgb, dst)
+    if sa == 255u32:
+        return 0xFF000000u32 | rgb
+    val sc = sa.to_i64() + 1
+    val ds = 256 - sa.to_i64()
+    val out_r = ((((color >> 16) & 0xFFu32).to_i64() * sc) >> 8) + ((((dst >> 16) & 0xFFu32).to_i64() * ds) >> 8)
+    val out_g = ((((color >> 8) & 0xFFu32).to_i64() * sc) >> 8) + ((((dst >> 8) & 0xFFu32).to_i64() * ds) >> 8)
+    val out_b = (((color & 0xFFu32).to_i64() * sc) >> 8) + (((dst & 0xFFu32).to_i64() * ds) >> 8)
+    0xFF000000u32 | (out_r.to_u32() << 16) | (out_g.to_u32() << 8) | out_b.to_u32()
+
 fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64, bg: u32,
                               color: u32, kind_lcd: bool, preblend: bool) -> [u32]:
     val n = composed.len()
@@ -646,8 +675,7 @@ fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64,
                             out[i] = 0xFF000000u32 | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
                     else:
                         val coverage = gray_pre[((cell >> 24) & 0xFFu32).to_i64()].to_u32()
-                        val alpha = (coverage * color_alpha + 127u32) / 255u32
-                        out[i] = if coverage == 0u32 or alpha == 0u32: d else: blend((alpha << 24) | rgb, d)
+                        out[i] = if coverage == 0u32: d else: _engine2d_blend_a8_opaque(color, coverage, d)
                 i = i + 1
         row_at = row_at + w
     out
@@ -682,8 +710,7 @@ fn _engine2d_glyph_quad_over(cells: [u32], color: u32, bg: u32, preblend: bool) 
             val slot = coverage.to_i64()
             var composed = table[slot]
             if composed == 0u32:
-                val alpha = (pre[slot].to_u32() * color_alpha + 127u32) / 255u32
-                composed = if alpha == 0u32: bg else: blend((alpha << 24) | rgb, bg)
+                composed = _engine2d_blend_a8_opaque(color, pre[slot].to_u32(), bg)
                 table[slot] = composed
             out[i] = composed
         i = i + 1

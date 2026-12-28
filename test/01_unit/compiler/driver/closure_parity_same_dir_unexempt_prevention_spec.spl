@@ -1,0 +1,85 @@
+# @cover src/compiler/80.driver/driver_source_pipeline_loading.spl
+# @cover src/compiler/80.driver/driver_entry_closure_core.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec: closure parity un-exemption across same-directory seen-key cache hits
+
+Regression prevention for `closure_parity_check_exempts_authored_imports_2026-12-23`:
+when an exempt module (such as `src/app/io/env_access_host.spl`) imports a sibling
+module in the same directory `D`, `closure_seen_mods[D|mp]` is populated before
+an authored file in the same directory `D` imports `mp`. The `closure_seen_mods`
+fast-path must still record non-synthetic exempt edges and propagate un-exemption
+before executing `continue`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use compiler.driver.driver_source_loading.{
+    driver_closure_parity_error_v1,
+    driver_closure_parity_exempt_v1,
+    driver_closure_set_digest_v1,
+    driver_closure_synthetic_spec_v1,
+    _driver_physical_source_key
+}
+use compiler.driver.driver_types.{SourceFile}
+
+extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value: text) -> bool
+
+describe "closure parity same-directory seen-key un-exemption prevention":
+    it "keeps synthetic ABI specs exempt while un-exempting same-dir sibling and transitive children":
+        step("Verify all synthetic ABI specs are classified as synthetic")
+        expect(driver_closure_synthetic_spec_v1("std.nogc_sync_mut.rt_hal.boundary")).to_equal(true)
+        expect(driver_closure_synthetic_spec_v1("std.nogc_sync_mut.rt_hal.process_task_arena")).to_equal(true)
+        expect(driver_closure_synthetic_spec_v1("app.io.env_access_host")).to_equal(true)
+        expect(driver_closure_synthetic_spec_v1("std.nogc_sync_mut.mcdc.dynamic_probe")).to_equal(true)
+        expect(driver_closure_synthetic_spec_v1("std.nogc_sync_mut.mcdc.static_probe")).to_equal(true)
+        expect(driver_closure_synthetic_spec_v1("app.io.mod")).to_equal(false)
+
+        step("Verify parity digest fails while same-dir sibling stays exempt and passes once un-exempted")
+        val p_main = "src/app/cli/main.spl"
+        val p_synth = "src/app/io/env_access_host.spl"
+        val p_sibling = "src/app/io/shared_helper.spl"
+        val p_child = "src/app/io/shared_leaf.spl"
+        val p_authored = "src/app/io/mod.spl"
+        val expected = driver_closure_set_digest_v1([p_main, p_authored, p_sibling, p_child])
+        val scanned: [SourceFile] = [
+            SourceFile(path: p_main, content: "", module_name: "app.cli.main"),
+            SourceFile(path: p_synth, content: "", module_name: "app.io.env_access_host"),
+            SourceFile(path: p_sibling, content: "", module_name: "app.io.shared_helper"),
+            SourceFile(path: p_child, content: "", module_name: "app.io.shared_leaf"),
+            SourceFile(path: p_authored, content: "", module_name: "app.io.mod")
+        ]
+        val prev_check = rt_env_get("SIMPLE_CLOSURE_PARITY_CHECK") ?? ""
+        val prev_digest = rt_env_get("SIMPLE_NATIVE_CLOSURE_COORDINATOR_DIGEST") ?? ""
+        val _c = rt_env_set("SIMPLE_CLOSURE_PARITY_CHECK", "1")
+        val _d = rt_env_set("SIMPLE_NATIVE_CLOSURE_COORDINATOR_DIGEST", expected)
+
+        var exempt: Dict<text, bool> = {}
+        exempt[_driver_physical_source_key(p_synth)] = true
+        exempt[_driver_physical_source_key(p_sibling)] = true
+        exempt[_driver_physical_source_key(p_child)] = true
+        expect(driver_closure_parity_error_v1(scanned, exempt, [])).to_contain("CLOSURE_PARITY_MISMATCH")
+
+        exempt[_driver_physical_source_key(p_sibling)] = false
+        exempt[_driver_physical_source_key(p_child)] = false
+        expect(driver_closure_parity_exempt_v1(exempt, p_synth)).to_equal(true)
+        expect(driver_closure_parity_exempt_v1(exempt, p_sibling)).to_equal(false)
+        expect(driver_closure_parity_exempt_v1(exempt, p_child)).to_equal(false)
+        expect(driver_closure_parity_error_v1(scanned, exempt, [])).to_equal("")
+
+        val _rc = rt_env_set("SIMPLE_CLOSURE_PARITY_CHECK", prev_check)
+        val _rd = rt_env_set("SIMPLE_NATIVE_CLOSURE_COORDINATOR_DIGEST", prev_digest)
+
+    it "handles exemption propagation in the closure_seen_mods fast-path before continue":
+        step("Verify driver_source_pipeline_loading.spl records closure_seen_target_path and propagates un-exemption on seen-key hit")
+        val src = file_read("src/compiler/80.driver/driver_source_pipeline_loading.spl")
+        expect(src).to_contain("var closure_seen_target_path: Dict<text, text> = {}")
+        expect(src).to_contain("closure_seen_target_path[closure_seen_key] = _driver_physical_source_key(closure_file)")
+        val seen_idx = src.index_of("if closure_seen_mods.contains_key(closure_seen_key):") ?? -1
+        expect(seen_idx).to_be_greater_than(0)
+        val seen_block = src[seen_idx:seen_idx + 2400]
+        expect(seen_block).to_contain("if closure_seen_target_path.contains_key(closure_seen_key):")
+        expect(seen_block).to_contain("val seen_phys_key = closure_seen_target_path[closure_seen_key]")
+        expect(seen_block).to_contain("elif not seen_edge_exempt and closure_parity_exempt.contains_key(seen_phys_key) and closure_parity_exempt[seen_phys_key]:")
+        expect(seen_block).to_contain("closure_parity_exempt[uk] = false")
