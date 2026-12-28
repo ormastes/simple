@@ -11420,7 +11420,7 @@ int64_t rt_any_cast_float_checked(int64_t value, int64_t bits) {
         value = u->inner_tagged_val;
     }
     if (rt_value_is_float(value)) {
-        return rt_value_float(rt_value_as_float(value));
+        return value;
     }
     RtCoreUInt* u = rt_core_as_heap_uint(value);
     if (u) {

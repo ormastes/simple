@@ -1335,6 +1335,8 @@ pub(crate) struct BorrowSummary {
     non_escaping_any_params: HashMap<String, Vec<bool>>,
     /// See [`compute_answered_params`].
     answered_params: HashMap<String, Vec<bool>>,
+    /// See [`compute_option_answered_params`].
+    option_answered_params: HashMap<String, Vec<bool>>,
     /// Functions whose typed `f64?`/`f32?` (or `ANY`) parameter at `pos` is
     /// proven never to escape, so an inline local's hidden `$word` box may be
     /// reclaimed via `rt_float_option_release_word` on overwrite/exit.
@@ -1513,6 +1515,16 @@ impl BorrowSummary {
 
     pub(crate) fn set_answered_params(&mut self, table: HashMap<String, Vec<bool>>) {
         self.answered_params = table;
+    }
+
+    pub(crate) fn option_param_only_answered(&self, name: &str, pos: usize, nargs: usize) -> bool {
+        self.option_answered_params
+            .get(name)
+            .is_some_and(|marks| marks.len() == nargs && marks.get(pos).copied().unwrap_or(false))
+    }
+
+    pub(crate) fn set_option_answered_params(&mut self, table: HashMap<String, Vec<bool>>) {
+        self.option_answered_params = table;
     }
 
     pub(crate) fn float_opt_param_non_escaping(&self, name: &str, pos: usize, nargs: usize) -> bool {
@@ -3980,6 +3992,24 @@ pub(super) fn compute_answered_params(
             f.return_type == TypeId::ANY && (f.params[pos].ty == TypeId::ANY || is_erased_option(f.params[pos].ty))
         },
         Some(is_erased_option),
+    )
+}
+
+/// Per-function masks of `A?` parameters of a type parameter that an `A?`-returning
+/// function only reads or forwards in its return value (e.g. `fn opt<A>(x: A?) -> A?: x`).
+/// Never escapes the option into storage; when its result flows directly into a
+/// non-escaping/answered consumer like `first(opt(h), 1.0)`, the consumer can
+/// release the coercion boxes created for `opt`'s argument.
+pub(super) fn compute_option_answered_params(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    is_erased_option: &dyn Fn(TypeId) -> bool,
+) -> HashMap<String, Vec<bool>> {
+    compute_non_escaping_params_matching(
+        functions,
+        excluded,
+        &|f, pos| is_erased_option(f.return_type) && is_erased_option(f.params[pos].ty),
+        Some(&|_| false),
     )
 }
 
