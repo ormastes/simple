@@ -1,0 +1,364 @@
+# SDN Graph Edit Session
+#
+# Headless editing of an SDD diagram: open SDN text, apply typed commands, undo
+# and redo, save. A session is a value. Every operation returns a new session or
+# a typed error, so a refused command leaves the caller's session as it was.
+#
+# Opening gives every edge an ID (`e<N>` when the file has none) and every edge
+# end a node. These additions reach the file with the first edit; a session
+# without edits saves the graph as it was read.
+
+use std.editor.services.sdn_graph.{SdnGraph, SdnGraphNode, SdnGraphEdge, SdnGraphPoint, sdn_graph_parse, sdn_graph_to_exact_sdn, sdn_graph_with, sdn_graph_point_is_storable}
+use std.editor.services.sdn_graph_layout.{SdnGraphBox, sdn_graph_layout, sdn_graph_with_implicit_nodes}
+use std.editor.services.sdn_graph_svg.{sdn_graph_render_svg}
+
+pub struct SdnGraphRevision:
+    """Counts the changes of a session, undo and redo included."""
+    value: i64
+
+pub enum SdnGraphSide:
+    Left
+    Top
+
+pub enum SdnGraphCommand:
+    # `at: None` leaves the place to the automatic layout.
+    AddNode(id: text, label: text, at: SdnGraphPoint?)
+    MoveNode(id: text, at: SdnGraphPoint)
+    # Moves every named node by the same distance.
+    MoveNodesBy(ids: [text], distance: SdnGraphPoint)
+    # Moves the named nodes to the leftmost (or topmost) of their edges.
+    AlignNodes(ids: [text], side: SdnGraphSide)
+    RelabelNode(id: text, label: text)
+    # Removes the node and every edge that starts or ends at it.
+    DeleteNode(id: text)
+    # An empty kind means "normal".
+    Connect(id: text, from_id: text, to_id: text, label: text, kind: text)
+    RelabelEdge(id: text, label: text)
+    Disconnect(id: text)
+
+pub enum SdnGraphEditError:
+    StaleRevision(expected: SdnGraphRevision, current: SdnGraphRevision)
+    UnknownNode(id: text)
+    UnknownEdge(id: text)
+    DuplicateNode(id: text)
+    DuplicateEdge(id: text)
+    # A connect names an end that is not a node of the diagram.
+    InvalidEndpoint(id: text)
+    # The value cannot be written to the file format.
+    InvalidId(id: text)
+    InvalidText(value: text)
+    InvalidPosition(at: SdnGraphPoint)
+    NoTarget
+    NothingToUndo
+    NothingToRedo
+    # The opened graph holds a value the file format cannot write back.
+    NotStorable
+
+pub struct SdnGraphSession:
+    graph: SdnGraph
+    revision: SdnGraphRevision
+    selected_nodes: [text]
+    selected_edges: [text]
+    # The graph as read, before IDs and nodes were filled in.
+    opened: SdnGraph
+    undo_stack: [SdnGraph]
+    redo_stack: [SdnGraph]
+
+pub fn sdn_session_open(source: text) -> Result<SdnGraphSession, SdnGraphEditError>:
+    """Open SDN text. `session.graph.dropped` names input a save cannot restore."""
+    val opened = sdn_graph_parse(source)
+    val written = sdn_graph_to_exact_sdn(opened)
+    if sdn_graph_to_exact_sdn(sdn_graph_parse(written)) != written:
+        return Err(SdnGraphEditError.NotStorable)
+    val full = sdn_graph_with_implicit_nodes(opened)
+    var node_ids: [text] = []
+    for node in full.nodes:
+        if not _sge_is_id(node.id):
+            return Err(SdnGraphEditError.InvalidId(id: node.id))
+        if node_ids.contains(node.id):
+            return Err(SdnGraphEditError.DuplicateNode(id: node.id))
+        node_ids.push(node.id)
+    var edge_ids: [text] = []
+    for edge in full.edges:
+        if edge.id != "":
+            if edge_ids.contains(edge.id):
+                return Err(SdnGraphEditError.DuplicateEdge(id: edge.id))
+            edge_ids.push(edge.id)
+    var edges: [SdnGraphEdge] = []
+    for edge in full.edges:
+        var named = edge
+        if edge.id == "":
+            val id = _sge_free_edge_id(edge_ids, edges.len() + 1)
+            edge_ids.push(id)
+            named = SdnGraphEdge(from_id: edge.from_id, to_id: edge.to_id, label: edge.label, css: edge.css, kind: edge.kind, id: id)
+        edges.push(named)
+    Ok(SdnGraphSession(graph: sdn_graph_with(full, full.nodes, edges), revision: SdnGraphRevision(value: 0), selected_nodes: [], selected_edges: [], opened: opened, undo_stack: [], redo_stack: []))
+
+pub fn sdn_session_save(session: SdnGraphSession) -> text:
+    """The diagram as SDN text."""
+    if session.undo_stack.len() == 0:
+        return sdn_graph_to_exact_sdn(session.opened)
+    sdn_graph_to_exact_sdn(session.graph)
+
+pub fn sdn_session_export_svg(session: SdnGraphSession) -> text:
+    """The diagram as an SVG document."""
+    sdn_graph_render_svg(session.graph)
+
+pub fn sdn_session_new_edge_id(session: SdnGraphSession) -> text:
+    """An edge ID that is free in this session."""
+    var taken: [text] = []
+    for edge in session.graph.edges:
+        taken.push(edge.id)
+    _sge_free_edge_id(taken, taken.len() + 1)
+
+pub fn sdn_session_apply(session: SdnGraphSession, expected: SdnGraphRevision, command: SdnGraphCommand) -> Result<SdnGraphSession, SdnGraphEditError>:
+    """Run one command as one undo step, if `expected` is the current revision."""
+    if expected.value != session.revision.value:
+        return Err(SdnGraphEditError.StaleRevision(expected: expected, current: session.revision))
+    match _sge_edit(session.graph, command):
+        case Ok(graph):
+            return Ok(_sge_commit(session, graph, _sge_push(session.undo_stack, session.graph), []))
+        case Err(error):
+            return Err(error)
+
+pub fn sdn_session_undo(session: SdnGraphSession, expected: SdnGraphRevision) -> Result<SdnGraphSession, SdnGraphEditError>:
+    """Restore the graph from before the last command."""
+    if expected.value != session.revision.value:
+        return Err(SdnGraphEditError.StaleRevision(expected: expected, current: session.revision))
+    val n = session.undo_stack.len()
+    if n == 0:
+        return Err(SdnGraphEditError.NothingToUndo)
+    Ok(_sge_commit(session, session.undo_stack[n - 1], session.undo_stack.slice(0, n - 1), _sge_push(session.redo_stack, session.graph)))
+
+pub fn sdn_session_redo(session: SdnGraphSession, expected: SdnGraphRevision) -> Result<SdnGraphSession, SdnGraphEditError>:
+    """Restore the graph from before the last undo."""
+    if expected.value != session.revision.value:
+        return Err(SdnGraphEditError.StaleRevision(expected: expected, current: session.revision))
+    val n = session.redo_stack.len()
+    if n == 0:
+        return Err(SdnGraphEditError.NothingToRedo)
+    Ok(_sge_commit(session, session.redo_stack[n - 1], _sge_push(session.undo_stack, session.graph), session.redo_stack.slice(0, n - 1)))
+
+pub fn sdn_session_select(session: SdnGraphSession, nodes: [text], edges: [text]) -> Result<SdnGraphSession, SdnGraphEditError>:
+    """Replace the selection. Not an edit: no new revision, no undo step."""
+    for id in nodes:
+        if not _sge_has_node(session.graph, id):
+            return Err(SdnGraphEditError.UnknownNode(id: id))
+    for id in edges:
+        if not _sge_has_edge(session.graph, id):
+            return Err(SdnGraphEditError.UnknownEdge(id: id))
+    Ok(SdnGraphSession(graph: session.graph, revision: session.revision, selected_nodes: nodes, selected_edges: edges, opened: session.opened, undo_stack: session.undo_stack, redo_stack: session.redo_stack))
+
+fn _sge_commit(session: SdnGraphSession, graph: SdnGraph, undo_stack: [SdnGraph], redo_stack: [SdnGraph]) -> SdnGraphSession:
+    var nodes: [text] = []
+    for id in session.selected_nodes:
+        if _sge_has_node(graph, id):
+            nodes.push(id)
+    var edges: [text] = []
+    for id in session.selected_edges:
+        if _sge_has_edge(graph, id):
+            edges.push(id)
+    SdnGraphSession(graph: graph, revision: SdnGraphRevision(value: session.revision.value + 1), selected_nodes: nodes, selected_edges: edges, opened: session.opened, undo_stack: undo_stack, redo_stack: redo_stack)
+
+fn _sge_edit(graph: SdnGraph, command: SdnGraphCommand) -> Result<SdnGraph, SdnGraphEditError>:
+    match command:
+        case AddNode(id, label, at):
+            return _sge_add_node(graph, id, label, at)
+        case MoveNode(id, at):
+            if not _sge_has_node(graph, id):
+                return Err(SdnGraphEditError.UnknownNode(id: id))
+            return _sge_place(graph, [id], [at])
+        case MoveNodesBy(ids, distance):
+            return _sge_move_by(graph, ids, distance)
+        case AlignNodes(ids, side):
+            return _sge_align(graph, ids, side)
+        case RelabelNode(id, label):
+            return _sge_relabel_node(graph, id, label)
+        case DeleteNode(id):
+            return _sge_delete_node(graph, id)
+        case Connect(id, from_id, to_id, label, kind):
+            return _sge_connect(graph, id, from_id, to_id, label, kind)
+        case RelabelEdge(id, label):
+            return _sge_relabel_edge(graph, id, label)
+        case Disconnect(id):
+            if not _sge_has_edge(graph, id):
+                return Err(SdnGraphEditError.UnknownEdge(id: id))
+            var edges: [SdnGraphEdge] = []
+            for edge in graph.edges:
+                if edge.id != id:
+                    edges.push(edge)
+            return Ok(sdn_graph_with(graph, graph.nodes, edges))
+
+fn _sge_add_node(graph: SdnGraph, id: text, label: text, at: SdnGraphPoint?) -> Result<SdnGraph, SdnGraphEditError>:
+    if not _sge_is_id(id):
+        return Err(SdnGraphEditError.InvalidId(id: id))
+    if _sge_has_node(graph, id):
+        return Err(SdnGraphEditError.DuplicateNode(id: id))
+    if not _sge_is_label(label):
+        return Err(SdnGraphEditError.InvalidText(value: label))
+    if val point = at:
+        if not sdn_graph_point_is_storable(point):
+            return Err(SdnGraphEditError.InvalidPosition(at: point))
+    var nodes: [SdnGraphNode] = []
+    for node in graph.nodes:
+        nodes.push(node)
+    nodes.push(SdnGraphNode(id: id, label: label, css: "", role: "", shape: "", position: at))
+    Ok(sdn_graph_with(graph, nodes, graph.edges))
+
+fn _sge_relabel_node(graph: SdnGraph, id: text, label: text) -> Result<SdnGraph, SdnGraphEditError>:
+    if not _sge_has_node(graph, id):
+        return Err(SdnGraphEditError.UnknownNode(id: id))
+    if not _sge_is_label(label):
+        return Err(SdnGraphEditError.InvalidText(value: label))
+    var nodes: [SdnGraphNode] = []
+    for node in graph.nodes:
+        if node.id == id:
+            nodes.push(SdnGraphNode(id: node.id, label: label, css: node.css, role: node.role, shape: node.shape, position: node.position))
+        else:
+            nodes.push(node)
+    Ok(sdn_graph_with(graph, nodes, graph.edges))
+
+fn _sge_delete_node(graph: SdnGraph, id: text) -> Result<SdnGraph, SdnGraphEditError>:
+    if not _sge_has_node(graph, id):
+        return Err(SdnGraphEditError.UnknownNode(id: id))
+    var nodes: [SdnGraphNode] = []
+    for node in graph.nodes:
+        if node.id != id:
+            nodes.push(node)
+    var edges: [SdnGraphEdge] = []
+    for edge in graph.edges:
+        if edge.from_id != id and edge.to_id != id:
+            edges.push(edge)
+    Ok(sdn_graph_with(graph, nodes, edges))
+
+fn _sge_connect(graph: SdnGraph, id: text, from_id: text, to_id: text, label: text, kind: text) -> Result<SdnGraph, SdnGraphEditError>:
+    if not _sge_is_id(id):
+        return Err(SdnGraphEditError.InvalidId(id: id))
+    if _sge_has_edge(graph, id):
+        return Err(SdnGraphEditError.DuplicateEdge(id: id))
+    for end in [from_id, to_id]:
+        if not _sge_has_node(graph, end):
+            return Err(SdnGraphEditError.InvalidEndpoint(id: end))
+    if not _sge_is_label(label):
+        return Err(SdnGraphEditError.InvalidText(value: label))
+    val stored_kind = if kind == "" then "normal" else: kind
+    if not _sge_is_id(stored_kind):
+        return Err(SdnGraphEditError.InvalidText(value: kind))
+    var edges: [SdnGraphEdge] = []
+    for edge in graph.edges:
+        edges.push(edge)
+    edges.push(SdnGraphEdge(from_id: from_id, to_id: to_id, label: label, css: "", kind: stored_kind, id: id))
+    Ok(sdn_graph_with(graph, graph.nodes, edges))
+
+fn _sge_relabel_edge(graph: SdnGraph, id: text, label: text) -> Result<SdnGraph, SdnGraphEditError>:
+    if not _sge_has_edge(graph, id):
+        return Err(SdnGraphEditError.UnknownEdge(id: id))
+    if not _sge_is_label(label):
+        return Err(SdnGraphEditError.InvalidText(value: label))
+    var edges: [SdnGraphEdge] = []
+    for edge in graph.edges:
+        if edge.id == id:
+            edges.push(SdnGraphEdge(from_id: edge.from_id, to_id: edge.to_id, label: label, css: edge.css, kind: edge.kind, id: edge.id))
+        else:
+            edges.push(edge)
+    Ok(sdn_graph_with(graph, graph.nodes, edges))
+
+fn _sge_move_by(graph: SdnGraph, ids: [text], distance: SdnGraphPoint) -> Result<SdnGraph, SdnGraphEditError>:
+    match _sge_boxes_of(graph, ids):
+        case Err(error):
+            return Err(error)
+        case Ok(boxes):
+            var points: [SdnGraphPoint] = []
+            for b in boxes:
+                points.push(SdnGraphPoint(x: b.x + distance.x, y: b.y + distance.y))
+            return _sge_place(graph, ids, points)
+
+fn _sge_align(graph: SdnGraph, ids: [text], side: SdnGraphSide) -> Result<SdnGraph, SdnGraphEditError>:
+    match _sge_boxes_of(graph, ids):
+        case Err(error):
+            return Err(error)
+        case Ok(boxes):
+            var left = boxes[0].x
+            var top = boxes[0].y
+            for b in boxes:
+                if b.x < left:
+                    left = b.x
+                if b.y < top:
+                    top = b.y
+            var points: [SdnGraphPoint] = []
+            for b in boxes:
+                match side:
+                    case Left:
+                        points.push(SdnGraphPoint(x: left, y: b.y))
+                    case Top:
+                        points.push(SdnGraphPoint(x: b.x, y: top))
+            return _sge_place(graph, ids, points)
+
+# Current boxes of the named nodes, automatic placement included.
+fn _sge_boxes_of(graph: SdnGraph, ids: [text]) -> Result<[SdnGraphBox], SdnGraphEditError>:
+    if ids.len() == 0:
+        return Err(SdnGraphEditError.NoTarget)
+    val all = sdn_graph_layout(graph)
+    var boxes: [SdnGraphBox] = []
+    for id in ids:
+        if not _sge_has_node(graph, id):
+            return Err(SdnGraphEditError.UnknownNode(id: id))
+        var i = 0
+        while i < all.len():
+            if graph.nodes[i].id == id:
+                boxes.push(all[i])
+            i = i + 1
+    Ok(boxes)
+
+# Give node ids[k] the position points[k]; the IDs are known to exist.
+fn _sge_place(graph: SdnGraph, ids: [text], points: [SdnGraphPoint]) -> Result<SdnGraph, SdnGraphEditError>:
+    for point in points:
+        if not sdn_graph_point_is_storable(point):
+            return Err(SdnGraphEditError.InvalidPosition(at: point))
+    var nodes: [SdnGraphNode] = []
+    for node in graph.nodes:
+        var placed = node
+        var k = 0
+        while k < ids.len():
+            if ids[k] == node.id:
+                placed = SdnGraphNode(id: node.id, label: node.label, css: node.css, role: node.role, shape: node.shape, position: Some(points[k]))
+            k = k + 1
+        nodes.push(placed)
+    Ok(sdn_graph_with(graph, nodes, graph.edges))
+
+fn _sge_push(stack: [SdnGraph], graph: SdnGraph) -> [SdnGraph]:
+    var out: [SdnGraph] = []
+    for step in stack:
+        out.push(step)
+    out.push(graph)
+    out
+
+fn _sge_free_edge_id(taken: [text], first: i64) -> text:
+    var n = first
+    while taken.contains("e{n}"):
+        n = n + 1
+    "e{n}"
+
+fn _sge_has_node(graph: SdnGraph, id: text) -> bool:
+    for node in graph.nodes:
+        if node.id == id:
+            return true
+    false
+
+fn _sge_has_edge(graph: SdnGraph, id: text) -> bool:
+    for edge in graph.edges:
+        if edge.id == id:
+            return true
+    false
+
+# IDs and kinds are written without quotes, so table punctuation is refused.
+fn _sge_is_id(id: text) -> bool:
+    if id == "" or id.trim() != id or id.starts_with("#") or id.ends_with(":"):
+        return false
+    for mark in [",", "|", "\"", "\n", "\r"]:
+        if id.contains(mark):
+            return false
+    true
+
+fn _sge_is_label(label: text) -> bool:
+    not label.contains("\n") and not label.contains("\r")
