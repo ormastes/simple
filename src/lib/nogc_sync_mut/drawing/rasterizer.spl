@@ -4,6 +4,7 @@
 # sparse pixel modification lists for blending onto a layer.
 # Packed format: (y * buf_width + x) * 256 + alpha
 
+use std.common.math.{MATH_PI}
 use std.common.drawing.vector.{SkPoint}
 use std.nogc_sync_mut.drawing.brush.{BrushConfig, BrushTip}
 
@@ -58,6 +59,21 @@ fn interpolate_points(from: StampPoint, to: StampPoint, spacing: f64) -> [StampP
 # Round stamp
 # ============================================================================
 
+fn _stamp_subpixel(cx: f64, cy: f64, radius: f64, hardness: f64, opacity: f64, buf_width: i32, buf_height: i32) -> [i64]:
+    """Stamp a tip that can miss every pixel centre: the pixel its centre lies
+    in, covered by the tip's area. A soft tip counts as the volume of its
+    falloff, a cone frustum of radii `radius` and `radius * hardness`."""
+    if not (cx >= 0.0 and cy >= 0.0 and cx < buf_width.to_f64() and cy < buf_height.to_f64()):
+        return []
+    val core = if hardness < 0.0: 0.0 elif hardness > 1.0: 1.0 else: hardness
+    val area = MATH_PI * radius * radius * (1.0 + core + core * core) / 3.0
+    var alpha = ((if area < 1.0: area else: 1.0) * opacity * 255.0).to_i64()
+    if alpha > 255:
+        alpha = 255
+    if alpha <= 0:
+        return []
+    [(cy.to_i64() * buf_width.to_i64() + cx.to_i64()) * 256 + alpha]
+
 fn stamp_round(cx: f64, cy: f64, radius: f64, hardness: f64, opacity: f64, color: i64, buf_width: i32, buf_height: i32) -> [i64]:
     """Stamp a round brush tip at (cx, cy).
 
@@ -67,6 +83,10 @@ fn stamp_round(cx: f64, cy: f64, radius: f64, hardness: f64, opacity: f64, color
     var result: [i64] = []
     if radius <= 0.0:
         return result
+    # Every point lies within sqrt(1/2) of a pixel centre, so only a smaller
+    # tip can miss them all.
+    if radius * radius < 0.5:
+        return _stamp_subpixel(cx, cy, radius, hardness, opacity, buf_width, buf_height)
 
     val r_int = radius.to_i32() + 1
     val cx_int = cx.to_i32()
