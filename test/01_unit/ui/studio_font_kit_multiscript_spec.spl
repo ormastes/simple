@@ -20,8 +20,11 @@ use std.nogc_sync_mut.ui.studio_font_kit.{
     studio_sfnt_default_weight_is_thin,
     studio_resolve_multiscript_fonts,
     studio_select_font_for_codepoint,
-    studio_prefix_advances_px
+    studio_prefix_advances_px,
+    studio_draw_multiscript_text_ephemeral
 }
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.sffi.host_heap.{heap_aux_live_bytes}
 
 describe "studio_sfnt_has_glyf_table":
 
@@ -132,3 +135,36 @@ describe "studio_prefix_advances_px multiscript metrics":
         expect(ar_advs.len()).to_equal(3)
         expect(ar_advs[1]).to_be_greater_than(0)
         expect(ar_advs[2]).to_be_greater_than(ar_advs[1])
+
+describe "studio_draw_multiscript_text_ephemeral":
+
+    it "paints the same pixels at every position":
+        val fonts = studio_resolve_multiscript_fonts()
+        var eng = Engine2D.create_with_backend(200, 90, "software")
+        eng.clear(0xFFFFFFFFu32)
+        studio_draw_multiscript_text_ephemeral(eng, fonts, 9, 4, 24, "Moved", 0xFF102030u32, 17)
+        studio_draw_multiscript_text_ephemeral(eng, fonts, 72, 45, 24, "Moved", 0xFF102030u32, 17)
+        val shown = eng.read_pixels()
+        var differ = 0
+        var ink = 0
+        for y in 0..40:
+            for x in 0..62:
+                val a = shown[(y + 4) * 200 + x + 9]
+                if a != 0xFFFFFFFFu32:
+                    ink = ink + 1
+                if a != shown[(y + 45) * 200 + x + 72]:
+                    differ = differ + 1
+        expect(ink > 100).to_equal(true)
+        expect(differ).to_equal(0)
+
+    it "keeps no bitmap copy when the same text moves":
+        val fonts = studio_resolve_multiscript_fonts()
+        var eng = Engine2D.create_with_backend(400, 90, "software")
+        val line = "The same line of text at another place"
+        studio_draw_multiscript_text_ephemeral(eng, fonts, 4, 4, 24, line, 0xFF102030u32, 17)
+        val before = heap_aux_live_bytes()
+        for y in 5..55:
+            studio_draw_multiscript_text_ephemeral(eng, fonts, 4, y, 24, line, 0xFF102030u32, 17)
+        val kept = heap_aux_live_bytes() - before
+        print "50 moves kept {kept} bytes"
+        expect(kept).to_be_less_than(200000)

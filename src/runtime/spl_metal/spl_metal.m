@@ -393,9 +393,13 @@ int64_t rt_metal_buffer_upload_raw(int64_t buf_handle, int64_t data_ptr, int64_t
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
-    void *contents = [buf contents];
-    if (!contents) return 0;
-    memcpy(contents, (const void *)(uintptr_t)data_ptr, (size_t)size);
+    // -contents returns an inner pointer, so ARC autoreleases the buffer here.
+    // Without this pool it outlives rt_metal_free_buffer in an event loop.
+    @autoreleasepool {
+        void *contents = [buf contents];
+        if (!contents) return 0;
+        memcpy(contents, (const void *)(uintptr_t)data_ptr, (size_t)size);
+    }
     return 1;
 }
 
@@ -411,9 +415,13 @@ int64_t rt_metal_buffer_download_raw(int64_t data_ptr, int64_t buf_handle, int64
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
-    const void *contents = [buf contents];
-    if (!contents) return 0;
-    memcpy((void *)(uintptr_t)data_ptr, contents, (size_t)size);
+    // -contents returns an inner pointer, so ARC autoreleases the buffer here.
+    // Without this pool it outlives rt_metal_free_buffer in an event loop.
+    @autoreleasepool {
+        const void *contents = [buf contents];
+        if (!contents) return 0;
+        memcpy((void *)(uintptr_t)data_ptr, contents, (size_t)size);
+    }
     return 1;
 }
 
