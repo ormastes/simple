@@ -1,6 +1,6 @@
 # An operator on the untested result of `pop()` uses the option, not its value
 
-**Status:** VERIFICATION PENDING (P1, silent wrong value in native code; repaired in source, no Phase 3 binary measured)
+**Status:** closed (2026-12-28) — verified on admitted Stage-2 (`native-build --backend llvm` prints `7`, RC=0) and `array_accessor_absent_native_spec` 24/24 + `array_accessor_stops_native_spec` 47/47 PASS.
 **Date:** 2026-12-24
 
 ```
