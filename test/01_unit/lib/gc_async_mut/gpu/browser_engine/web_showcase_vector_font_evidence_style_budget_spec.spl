@@ -1,0 +1,71 @@
+"""
+# Web Showcase Vector-Font-Evidence Style-Budget Prevention Spec
+
+**Bug:** `web_showcase_vector_font_evidence_style_budget_truncation_2026-08-01`
+
+Purpose: When `compute_styles_with_material()` truncated its per-node CSS
+cascade on a wall-clock budget break (`[web-style-producer] budget-break`),
+the tail `#vector-font-evidence` marker injected immediately before `</body>`
+in `examples/06_io/ui/browser_common_elements_showcase.html` kept
+`renderer_default_style()` (`sans-serif` -> `NotoSansSC[wght].ttf`, `16px`)
+instead of receiving `font-family: Bungee; font-size: 100px` (`Bungee-Regular.ttf`
+at 300 DPI `24pt -> 100px`).
+
+In `web_renderer_vulkan_4k_showcase_hardening` (`REQ-WEB4K-006` / `REQ-WEB4K-007`),
+`examples/06_io/ui/web_render_file_gui.spl` intentionally dropped Simple-only
+`web_live_evidence_html` DOM injection so Simple and Chrome render identical
+7-tab inventory fixtures while failing closed on `result.render_degraded`
+(`reason=render-degraded`, exit 8). This spec directly exercises the canonical
+showcase HTML with the tail `#vector-font-evidence` (`Bungee` @ `100px`) marker
+appended immediately before `</body>` and verifies that:
+1. The full CSS style cascade completes with `render_degraded == false`.
+2. `vector_font_identity` resolves to the pinned `Bungee-Regular.ttf` SHA-256
+   identity (`sha256=c4f5361ce120af3e6b9156d0bf379fa19cda2ea0cd18ac01fd99596c6bf66e3f;axes=static`).
+3. `vector_font_pixel_size` resolves to `100` (not the `16` CSS default).
+4. Without the tail marker (simulating an unreached tail node), the same page
+   reports the default `NotoSansSC` identity at `16px`.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_layout_engine2d_fast.spl 80%
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{read_file, file_exists}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_readback_result_with_engine2d_backend}
+
+val SHOWCASE_PATH = "examples/06_io/ui/browser_common_elements_showcase.html"
+val BUNGEE_PINNED_IDENTITY = "sha256=c4f5361ce120af3e6b9156d0bf379fa19cda2ea0cd18ac01fd99596c6bf66e3f;axes=static"
+val VECTOR_FONT_MARKER_HTML = "<div id=\"vector-font-evidence\" style=\"font-family:Bungee;font-size:100px\">Simple Web 300 DPI</div>"
+
+fn inject_tail_vector_font_marker(html: text) -> text:
+    val needle = "</body>"
+    val parts = html.split(needle)
+    if parts.len() >= 2:
+        return parts[0] + VECTOR_FONT_MARKER_HTML + "\n</body>" + parts[1]
+    html + VECTOR_FONT_MARKER_HTML
+
+describe "Web showcase tail vector-font-evidence style-budget completeness":
+    it "styles the tail Bungee 100px marker without budget truncation":
+        expect(file_exists(SHOWCASE_PATH)).to_equal(true)
+        expect(file_exists("assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf")).to_equal(true)
+        expect(file_exists("assets/fonts/google-fonts/ofl/notosanssc/NotoSansSC[wght].ttf")).to_equal(true)
+
+        val base_html = read_file(SHOWCASE_PATH)
+        val marked_html = inject_tail_vector_font_marker(base_html)
+        expect(marked_html.contains("id=\"vector-font-evidence\"")).to_equal(true)
+
+        val result = simple_web_render_html_to_readback_result_with_engine2d_backend(
+            marked_html, 640, 1200, "cpu_simd")
+        expect(result.render_degraded).to_equal(false)
+        expect(result.vector_font_identity).to_equal(BUNGEE_PINNED_IDENTITY)
+        expect(result.vector_font_pixel_size).to_equal(100)
+        expect(result.readback.pixel_count).to_equal(640 * 1200)
+        expect(result.readback.checksum != 0).to_equal(true)
+
+    it "distinguishes the tail Bungee 100px marker from default 16px body text":
+        val base_html = read_file(SHOWCASE_PATH)
+        val unmarked = simple_web_render_html_to_readback_result_with_engine2d_backend(
+            base_html, 640, 1200, "cpu_simd")
+        expect(unmarked.render_degraded).to_equal(false)
+        expect(unmarked.vector_font_identity == BUNGEE_PINNED_IDENTITY).to_equal(false)
+        expect(unmarked.vector_font_pixel_size).to_equal(16)
