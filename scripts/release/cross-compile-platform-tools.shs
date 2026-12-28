@@ -1014,7 +1014,27 @@ EOF
   grep -Fqx 'tool_ok_count: 2' "$_end" && grep -Fqx 'tool_fail_count: 0' "$_end" &&
     grep -Fqx 'tool_total_count: 2' "$_end" && grep -Fqx 'overall_status: ok' "$_end" || {
     echo "SELFTEST FAIL: completed receipt must report 2 of 2 tools, ok" >&2; exit 1; }
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 20 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + per-tool receipt verified)"
+  # Verify Windows MinGW tool archives stage libunwind.dll from the matching sysroot.
+  mkdir -p "$_st_tmp/mock-mingw/bin" "$_st_tmp/mock-mingw/x86_64-w64-mingw32/bin" "$_st_tmp/mock-mingw/aarch64-w64-mingw32/bin"
+  cp "$_st_tmp/mock-llvm/bin/clang" "$_st_tmp/mock-mingw/bin/clang"
+  cp "$_st_tmp/mock-llvm/bin/clang" "$_st_tmp/mock-llvm/bin/ld.lld"
+  printf 'dll-x86_64\n' > "$_st_tmp/mock-mingw/x86_64-w64-mingw32/bin/libunwind.dll"
+  printf 'dll-aarch64\n' > "$_st_tmp/mock-mingw/aarch64-w64-mingw32/bin/libunwind.dll"
+  for _wpair in windows-x86_64:x86_64-w64-mingw32 windows-aarch64:aarch64-w64-mingw32; do
+    _wplat=${_wpair%%:*}
+    _wtriple=${_wpair#*:}
+    sh "$_self_abs" \
+      --platform "$_wplat" \
+      --compiler "$_st_tmp/mock-darwin-compiler" \
+      --out "$_st_tmp/out-$_wplat" \
+      --tools spm \
+      --llvm-bin "$_st_tmp/mock-llvm/bin" \
+      --llvm-mingw "$_st_tmp/mock-mingw" >/dev/null || {
+      echo "SELFTEST FAIL: $_wplat mock tool build failed" >&2; exit 1; }
+    cmp -s "$_st_tmp/mock-mingw/$_wtriple/bin/libunwind.dll" "$_st_tmp/out-$_wplat/bin/libunwind.dll" || {
+      echo "SELFTEST FAIL: $_wplat libunwind.dll was not staged into bin/" >&2; exit 1; }
+  done
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 20 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + per-tool receipt + windows libunwind.dll staging verified)"
   exit 0
 }
 
@@ -1657,6 +1677,25 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   } >> "$TOOL_ROWS"
   write_receipt
 done
+
+stage_mingw_libunwind() {
+  case "$T_PLATFORM" in
+    windows-x86_64) _sml_triple="x86_64-w64-mingw32" ;;
+    windows-aarch64) _sml_triple="aarch64-w64-mingw32" ;;
+    *) return 0 ;;
+  esac
+  _sml_mingw=$(discover_llvm_mingw 2>/dev/null || true)
+  [ -n "$_sml_mingw" ] || return 0
+  _sml_dll="$_sml_mingw/$_sml_triple/bin/libunwind.dll"
+  if [ -f "$_sml_dll" ]; then
+    cp -f "$_sml_dll" "$OUT_DIR/bin/libunwind.dll"
+    echo "staged libunwind.dll for $T_PLATFORM from $_sml_dll"
+  fi
+}
+
+if [ "$TOOLS_OK" -gt 0 ]; then
+  stage_mingw_libunwind
+fi
 
 cat "$OUT_DIR/receipt.sdn"
 if [ "$OVERALL_STATUS" != "ok" ]; then
