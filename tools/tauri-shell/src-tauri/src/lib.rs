@@ -1915,7 +1915,12 @@ pub fn run() {
                 .title("Simple Window Manager")
                 .inner_size(1280.0, 720.0);
             let _win = builder.build()?;
+            #[cfg(target_os = "ios")]
+            eprintln!(
+                "[tauri-shell] ios renderer context: backend=WKWebView metal_expected=true metal_layer=CAMetalLayer"
+            );
             if let Some(ref html) = initial_inline_html {
+                eprintln!("[tauri-shell] render, html_len={}", html.len());
                 let js = inline_shell_document_script(html);
                 match _win.eval(&js) {
                     Ok(_) => eprintln!("[tauri-shell] inline shell eval OK"),
@@ -1928,6 +1933,12 @@ pub fn run() {
                 let delayed_html = html.clone();
                 thread::spawn(move || {
                     thread::sleep(std::time::Duration::from_millis(1200));
+                    if MDI_OPEN_WINDOW_COUNT.load(Ordering::SeqCst) > 0 {
+                        eprintln!(
+                            "[tauri-shell] delayed inline shell eval skipped reason=mdi-opened"
+                        );
+                        return;
+                    }
                     if let Some(win) = delayed_handle.get_webview_window("main") {
                         let js = inline_shell_document_script(&delayed_html);
                         match win.eval(&js) {

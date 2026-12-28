@@ -46,6 +46,14 @@ use std.nogc_sync_mut.package.mobile.ios_adapter.{
     render_ios_metal_view_controller_swift
 }
 use std.nogc_sync_mut.package.mobile.validator.{validate_mobile_package_plan}
+use std.nogc_sync_mut.package.mobile.app_catalog.{
+    MobileAppCatalogEntry,
+    mobile_app_catalog_entries,
+    mobile_app_catalog_lookup,
+    mobile_app_manifest_for_entry,
+    mobile_app_catalog_format_table
+}
+use std.io_runtime.{env_get}
 
 struct MobileCliResult:
     exit_code: i64
@@ -63,6 +71,9 @@ struct MobileCliResult:
     summary: text
 
 struct _MobileCliOverrides:
+    app_id: text
+    all_apps: bool
+    list_apps: bool
     entry_override: text
     id_override: text
     name_override: text
@@ -92,6 +103,9 @@ fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBui
     var manifest_path = "mobile.sdn"
     var out_dir = "build/mobile"
     var allow_unsigned_dev = false
+    var app_id = ""
+    var all_apps = false
+    var list_apps = false
     var entry_override = ""
     var id_override = ""
     var name_override = ""
@@ -103,6 +117,14 @@ fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBui
         val arg = args[i]
         if arg == "--help" or arg == "-h":
             show_help = true
+            i = i + 1
+            continue
+        if arg == "--list-apps":
+            list_apps = true
+            i = i + 1
+            continue
+        if arg == "--all-apps":
+            all_apps = true
             i = i + 1
             continue
         if arg == "--release":
@@ -176,6 +198,8 @@ fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBui
             manifest_path = flag_val
         elif flag_name == "--out-dir":
             out_dir = flag_val
+        elif flag_name == "--app":
+            app_id = flag_val
         elif flag_name == "--entry":
             entry_override = flag_val
         elif flag_name == "--id":
@@ -192,16 +216,19 @@ fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBui
         else:
             return Err("Unknown mobile package option: {flag_name}")
 
-    if show_help:
+    if show_help or list_apps:
         val help_req = default_mobile_build_request(target)
         val help_ov = _MobileCliOverrides(
+            app_id: app_id,
+            all_apps: all_apps,
+            list_apps: list_apps,
             entry_override: entry_override,
             id_override: id_override,
             name_override: name_override,
             version_override: version_override,
             device_family_override: device_family_override,
             stage_only: stage_only,
-            show_help: true
+            show_help: show_help
         )
         return Ok((help_req, format, help_ov))
 
@@ -233,6 +260,9 @@ fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBui
     req.out_dir = out_dir
     req.allow_unsigned_dev = allow_unsigned_dev
     val overrides = _MobileCliOverrides(
+        app_id: app_id,
+        all_apps: all_apps,
+        list_apps: false,
         entry_override: entry_override,
         id_override: id_override,
         name_override: name_override,
@@ -256,6 +286,9 @@ Options:
   --gpu <auto|metal|vulkan|software> GPU backend (default: auto)
   --device-family <phone|tablet|universal>
                                      iOS device family (default: universal = iPhone + iPad)
+  --app <app-id>                     Package a registered Simple app (see --list-apps)
+  --all-apps                         Package/stage/dry-run every app in the Simple mobile app catalog
+  --list-apps                        List all registered Simple mobile apps and exit
   --entry <path.spl|path.ui.sdn>     Override app entry file (auto-generates static entry for .ui.sdn)
   --id <bundle.id>                   Override application bundle identifier
   --name <App Name>                  Override application display name
@@ -295,15 +328,43 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
             summary: mobile_package_usage()
         )
 
-    val manifest_res = _load_manifest_for_request(req, spm_plan)
-    if manifest_res.is_err():
-        val err_msg = match manifest_res:
-            Ok(_): "manifest load failed"
-            Err(e): e
-        return _err_result(req.dry_run, [err_msg])
-    var manifest = match manifest_res:
-        Ok(v): v
-        Err(e): return _err_result(req.dry_run, [e])
+    if ov.list_apps:
+        return MobileCliResult(
+            exit_code: 0,
+            ok: true,
+            dry_run: true,
+            platform_label: "",
+            backend_label: "",
+            execution_label: "",
+            output_artifact: "",
+            generated_files: [],
+            staged_source_files: [],
+            commands: [],
+            errors: [],
+            warnings: [],
+            summary: mobile_app_catalog_format_table()
+        )
+
+    if ov.all_apps:
+        return _run_mobile_package_all_apps(args, req, ov)
+
+    var manifest = default_mobile_manifest()
+    if ov.app_id != "":
+        match mobile_app_catalog_lookup(ov.app_id):
+            case Some(entry):
+                manifest = mobile_app_manifest_for_entry(entry)
+            case None:
+                return _err_result(req.dry_run, ["Unknown mobile app '{ov.app_id}'; run with --list-apps to see available apps"])
+    else:
+        val manifest_res = _load_manifest_for_request(req, spm_plan)
+        if manifest_res.is_err():
+            val err_msg = match manifest_res:
+                Ok(_): "manifest load failed"
+                Err(e): e
+            return _err_result(req.dry_run, [err_msg])
+        manifest = match manifest_res:
+            Ok(v): v
+            Err(e): return _err_result(req.dry_run, [e])
 
     if ov.entry_override != "" or ov.id_override != "" or ov.name_override != "" or ov.version_override != "":
         var app_spec = manifest.application
@@ -467,6 +528,13 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
             summary: stage_summary
         )
 
+    if plan.platform == MobilePlatformTarget.Ios and manifest.application.entry.trim().ends_with(".ui.sdn"):
+        val entry_sdn = manifest.application.entry.trim()
+        if file_exists(entry_sdn):
+            val rendered_ppms = _render_ios_app_ppm_frames(stage_dir, entry_sdn)
+            for p in rendered_ppms:
+                staged_sources.push(p)
+
     val exec_err = _execute_platform_build(plan.platform, stage_dir, planned_cmds, req.release)
     if exec_err != "":
         return MobileCliResult(
@@ -548,7 +616,7 @@ fn _consume_kv_flag(args: [text], idx: i64) -> (bool, text, text, i64):
     val arg = args[idx]
     val known = [
         "--target", "--gui", "--renderer", "--format", "--gpu",
-        "--manifest", "--out-dir", "--entry", "--id", "--name",
+        "--manifest", "--out-dir", "--app", "--entry", "--id", "--name",
         "--version", "--device-family"
     ]
     for prefix in known:
@@ -561,6 +629,118 @@ fn _consume_kv_flag(args: [text], idx: i64) -> (bool, text, text, i64):
             val val_part = arg[eq_prefix.len():]
             return (true, prefix, val_part, idx + 1)
     (false, "", "", idx)
+
+fn _strip_all_apps_and_out_dir_args(args: [text]) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--all-apps" or a == "--list-apps":
+            i = i + 1
+        elif a == "--app" or a == "--out-dir":
+            i = i + 2
+        elif a.starts_with("--app=") or a.starts_with("--out-dir="):
+            i = i + 1
+        else:
+            out.push(a)
+            i = i + 1
+    out
+
+fn _run_mobile_package_all_apps(args: [text], req: MobileBuildRequest, ov: _MobileCliOverrides) -> MobileCliResult:
+    val base_args = _strip_all_apps_and_out_dir_args(args)
+    val entries = mobile_app_catalog_entries()
+    var all_gen: [text] = []
+    var all_staged: [text] = []
+    var all_cmds: [text] = []
+    var all_errs: [text] = []
+    var all_warns: [text] = []
+    var passed = 0
+    var failed = 0
+    var plat_lbl = mobile_platform_target_label(req.target)
+    var backend_lbl = ""
+    var exec_lbl = ""
+
+    for entry in entries:
+        var sub_args: [text] = []
+        for a in base_args:
+            sub_args.push(a)
+        sub_args.push("--app")
+        sub_args.push(entry.app_id)
+        sub_args.push("--out-dir")
+        sub_args.push("{req.out_dir}/{entry.app_id}")
+        val r = run_mobile_package_cli(sub_args)
+        if backend_lbl == "" and r.backend_label != "":
+            backend_lbl = r.backend_label
+        if exec_lbl == "" and r.execution_label != "":
+            exec_lbl = r.execution_label
+        if r.ok:
+            passed = passed + 1
+        else:
+            failed = failed + 1
+            for e in r.errors:
+                all_errs.push("{entry.app_id}: {e}")
+        for gf in r.generated_files:
+            all_gen.push(gf)
+        for sf in r.staged_source_files:
+            all_staged.push(sf)
+        for c in r.commands:
+            all_cmds.push(c)
+        for w in r.warnings:
+            all_warns.push("{entry.app_id}: {w}")
+
+    val mode_kind = if req.dry_run then "dry-run" elif ov.stage_only then "stage-only" else "build"
+    val summary = "mobile-package-all ({mode_kind}): target={plat_lbl} backend={backend_lbl} apps={entries.len()} passed={passed} failed={failed}"
+    MobileCliResult(
+        exit_code: if failed == 0 then 0 else 1,
+        ok: failed == 0,
+        dry_run: req.dry_run,
+        platform_label: plat_lbl,
+        backend_label: backend_lbl,
+        execution_label: exec_lbl,
+        output_artifact: req.out_dir,
+        generated_files: all_gen,
+        staged_source_files: all_staged,
+        commands: all_cmds,
+        errors: all_errs,
+        warnings: all_warns,
+        summary: summary
+    )
+
+fn _resolve_simple_runtime_bin() -> text:
+    val env_bin = env_get("SIMPLE_BIN")
+    if env_bin != "" and file_exists(env_bin):
+        return env_bin
+    if file_exists("bin/simple"):
+        return "bin/simple"
+    if file_exists("bin/local/simple"):
+        return "bin/local/simple"
+    ""
+
+fn _render_one_ios_ppm(entry_sdn: text, device_name: text, out_path: text) -> bool:
+    val simple_bin = _resolve_simple_runtime_bin()
+    if simple_bin == "":
+        return false
+    val (_, _, code) = process_run(simple_bin, [
+        "run",
+        "src/app/ui.ios_metal/main.spl",
+        "--file", entry_sdn,
+        "--device", device_name,
+        "--export-ppm", out_path
+    ])
+    code == 0 and file_exists(out_path)
+
+fn _render_ios_app_ppm_frames(stage_dir: text, entry_sdn: text) -> [text]:
+    val res_dir = "{stage_dir}/Resources"
+    if not dir_create_all(res_dir):
+        return []
+    var rendered: [text] = []
+    val phone_ppm = "{res_dir}/frame_phone.ppm"
+    if _render_one_ios_ppm(entry_sdn, "iphone", phone_ppm):
+        rendered.push(phone_ppm)
+    val tablet_ppm = "{res_dir}/frame_tablet.ppm"
+    if _render_one_ios_ppm(entry_sdn, "ipad_pro_11", tablet_ppm):
+        rendered.push(tablet_ppm)
+    rendered
 
 fn _basename(path: text) -> text:
     val norm = path.replace("\\", "/")
