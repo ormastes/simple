@@ -1,6 +1,6 @@
 # Native: min/max of an empty list stops also where the result is tested
 
-**Status:** verification_pending
+**Status:** CLOSED (2026-12-28)
 **Severity:** P1
 **Found:** 2026-12-24
 

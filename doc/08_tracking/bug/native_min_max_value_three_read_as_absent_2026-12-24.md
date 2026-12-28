@@ -1,6 +1,6 @@
 # Native: min/max with the value 3 on [u32] and [u8] is read as absent
 
-**Status:** verification_pending
+**Status:** CLOSED (2026-12-28)
 **Severity:** P1
 **Found:** 2026-12-24
 

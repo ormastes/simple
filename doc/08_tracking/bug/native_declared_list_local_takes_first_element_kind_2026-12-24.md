@@ -57,3 +57,7 @@ Spec: `test/01_unit/compiler/mir/list_declared_native_spec.spl`.
 - `val d: list = [1.5, 2]` gives 2 for `d[1]`; the interpreter makes a float array of it, 2.0.
 - a literal as a branch value (`val d: list = if c: [true, 1] else: ..`) and in an enum payload is typed by its first element.
 - an unannotated `val d = [1, "x", true]` has a row of its own, `native_unannotated_mixed_literal_takes_first_element_kind_2026-12-24`.
+
+## Status: CLOSED (2026-12-28)
+- Verified on `5407e3c33b06fda94360bc71ab92a393a2433cd6` (`native`/`llvm`/`stage2`): list_declared_native_spec 11/11, declared_list_u64_prevention_spec 2/2, Stage-2 native list_declared.spl LIST_DIFF=0 PASS.
+- `close_evidence reproducer=test/01_unit/compiler/mir/list_declared_native_spec.spl prevention=test/01_unit/compiler/mir/declared_list_u64_prevention_spec.spl`

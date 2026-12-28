@@ -1,6 +1,6 @@
 # Native: [x, "a"] with an optional number gives wrong elements
 
-**Status:** verification_pending
+**Status:** CLOSED (2026-12-28)
 **Severity:** P1
 **Found:** 2026-12-24
 
