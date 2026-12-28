@@ -1,0 +1,1495 @@
+# Pure-Simple QUIC v1 (RFC 9000) Packet, Frame & Stream-Mux Transport
+#
+# Resolves GAP-H3-2 by providing a complete, deterministic pure-Simple QUIC v1
+# packet/frame codec, stream multiplexer, out-of-order STREAM reassembler,
+# connection + per-stream flow-control state machine, BbrController packet
+# pacing integration, and injectable in-memory UDP datagram loopback pipe
+# wired cleanly to `h3_frame.spl`, `h3_stream.spl`, `h3_conn.spl`, and QPACK.
+#
+# Reference: RFC 9000 (§2, §3, §4, §12, §16, §17, §19), RFC 9114 (§6, §7)
+
+use std.nogc_sync_mut.http.h3.h3_frame.{
+    H3VarintResult, H3FrameResult, H3Frame, H3DataFrame, H3HeadersFrame,
+    H3_FRAME_DATA, H3_FRAME_HEADERS, H3_MAX_VARINT,
+    h3_varint_encode, h3_varint_decode, h3_write_frame, h3_frame_parse
+}
+use std.nogc_sync_mut.http.h3.h3_stream.{
+    H3StreamState, H3StreamEvent, H3StreamTransitionResult,
+    h3_stream_transition, h3_stream_id_is_client_initiated, h3_stream_id_is_bidi
+}
+use std.nogc_sync_mut.http.h3.h3_conn.{
+    H3ConnState, H3ConnEvent, H3ConnTransitionResult, h3_conn_transition
+}
+use std.nogc_sync_mut.http.h3.qpack_encoder.{
+    QpackHeader, qpack_encode_prefixed_int, qpack_encode_header_block_prefix,
+    qpack_encode_indexed_static
+}
+use std.nogc_sync_mut.http.h3.qpack_decoder.{
+    QpackDecodedHeader, QpackDecodeBlockResult, qpack_decode_header_block
+}
+use std.nogc_sync_mut.http.h3.quic_bbr.{BbrController}
+
+# ============================================================================
+# RFC 9000 protocol constants
+# ============================================================================
+
+pub val QUIC_VERSION_1: i64 = 0x00000001
+pub val QUIC_MAX_CID_LEN: i64 = 20
+
+# Packet header kinds (RFC 9000 §17.2, §17.3)
+pub val QUIC_PKT_INITIAL: i64 = 0x00
+pub val QUIC_PKT_ZERO_RTT: i64 = 0x01
+pub val QUIC_PKT_HANDSHAKE: i64 = 0x02
+pub val QUIC_PKT_RETRY: i64 = 0x03
+pub val QUIC_PKT_SHORT_1RTT: i64 = 0x04
+
+# Frame type identifiers (RFC 9000 §19)
+pub val QUIC_FRAME_PADDING: i64 = 0x00
+pub val QUIC_FRAME_PING: i64 = 0x01
+pub val QUIC_FRAME_ACK: i64 = 0x02
+pub val QUIC_FRAME_RESET_STREAM: i64 = 0x04
+pub val QUIC_FRAME_STOP_SENDING: i64 = 0x05
+pub val QUIC_FRAME_STREAM_BASE: i64 = 0x08
+pub val QUIC_STREAM_BIT_FIN: i64 = 0x01
+pub val QUIC_STREAM_BIT_LEN: i64 = 0x02
+pub val QUIC_STREAM_BIT_OFF: i64 = 0x04
+pub val QUIC_FRAME_MAX_DATA: i64 = 0x10
+pub val QUIC_FRAME_MAX_STREAM_DATA: i64 = 0x11
+pub val QUIC_FRAME_CONNECTION_CLOSE_QUIC: i64 = 0x1c
+pub val QUIC_FRAME_CONNECTION_CLOSE_APP: i64 = 0x1d
+
+# Default flow-control and stream buffer bounds
+pub val QUIC_DEFAULT_CONN_MAX_DATA: i64 = 1048576
+pub val QUIC_DEFAULT_STREAM_MAX_DATA: i64 = 262144
+pub val QUIC_DEFAULT_MAX_STREAM_BUF_BYTES: i64 = 262144
+
+# ============================================================================
+# Internal byte & ASCII helpers
+# ============================================================================
+
+fn _q_concat_bytes(a: [u8], b: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    val na = a.len()
+    # cpu-lane-loop-ok: bounded QUIC byte buffer prefix copy
+    while i < na:
+        out.push(a[i])
+        i = i + 1
+    var j: i64 = 0
+    val nb = b.len()
+    # cpu-lane-loop-ok: bounded QUIC byte buffer suffix copy
+    while j < nb:
+        out.push(b[j])
+        j = j + 1
+    out
+
+fn _q_u32_be_bytes(value: i64) -> [u8]:
+    var out: [u8] = []
+    out.push(((value >> 24) & 0xff).to_u8())
+    out.push(((value >> 16) & 0xff).to_u8())
+    out.push(((value >> 8) & 0xff).to_u8())
+    out.push((value & 0xff).to_u8())
+    out
+
+fn _q_read_u32_be(buf: [u8], pos: i64) -> i64:
+    val b0 = buf[pos].to_i64() & 0xff
+    val b1 = buf[pos + 1].to_i64() & 0xff
+    val b2 = buf[pos + 2].to_i64() & 0xff
+    val b3 = buf[pos + 3].to_i64() & 0xff
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+
+fn _q_slice_bytes(src: [u8], start_idx: i64, end_excl: i64) -> [u8]:
+    var out: [u8] = []
+    var i = if start_idx < 0: 0 else: start_idx
+    val lim = if end_excl > src.len(): src.len() else: end_excl
+    # cpu-lane-loop-ok: bounded QUIC datagram/frame payload slice copy
+    while i < lim:
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _q_ascii_to_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    val n = s.byte_len()
+    var i: i64 = 0
+    # cpu-lane-loop-ok: bounded CONNECTION_CLOSE reason phrase encode
+    while i < n:
+        val ch = s.slice(i, i + 1)
+        out.push((_q_char_to_ascii(ch) & 0xff).to_u8())
+        i = i + 1
+    out
+
+fn _q_bytes_to_ascii(buf: [u8]) -> text:
+    var out = ""
+    var i: i64 = 0
+    val n = buf.len()
+    # cpu-lane-loop-ok: bounded CONNECTION_CLOSE reason phrase decode
+    while i < n:
+        out = out + _q_ascii_to_char(buf[i].to_i64() & 0xff)
+        i = i + 1
+    out
+
+fn _q_char_to_ascii(ch: text) -> i64:
+    val table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    val idx = table.index_of(ch)
+    if idx >= 0:
+        return 32 + idx
+    return 63
+
+fn _q_ascii_to_char(code: i64) -> text:
+    val table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    if code >= 32 and code <= 126:
+        val off = code - 32
+        return table.slice(off, off + 1)
+    "?"
+
+fn _q_qpack_static_exact(name: text, value: text) -> i64:
+    if name == ":method" and value == "GET": return 17
+    if name == ":method" and value == "POST": return 20
+    if name == ":method" and value == "HEAD": return 18
+    if name == ":scheme" and value == "http": return 22
+    if name == ":scheme" and value == "https": return 23
+    if name == ":status" and value == "200": return 25
+    if name == ":status" and value == "404": return 27
+    if name == ":status" and value == "503": return 28
+    if name == ":path" and value == "/": return 1
+    if name == "accept" and value == "*/*": return 29
+    return -1
+
+fn _q_qpack_encode_header_block_safe(headers: [QpackHeader]) -> [u8]:
+    """Encode RFC 9204 static-only QPACK header block using byte-safe ASCII encoding."""
+    var out = qpack_encode_header_block_prefix()
+    var i: i64 = 0
+    val n = headers.len()
+    # cpu-lane-loop-ok: bounded HTTP/3 QPACK header list serialization
+    while i < n:
+        val h = headers[i]
+        val exact = _q_qpack_static_exact(h.name, h.value)
+        if exact >= 0:
+            out = _q_concat_bytes(out, qpack_encode_indexed_static(exact))
+        else:
+            # RFC 9204 §4.5.6 literal field line without name reference (0b0010xxxx, H=0)
+            val name_bytes = _q_ascii_to_bytes(h.name)
+            val val_bytes = _q_ascii_to_bytes(h.value)
+            out = _q_concat_bytes(out, qpack_encode_prefixed_int(name_bytes.len(), 3, 0x20))
+            out = _q_concat_bytes(out, name_bytes)
+            out = _q_concat_bytes(out, qpack_encode_prefixed_int(val_bytes.len(), 7, 0x00))
+            out = _q_concat_bytes(out, val_bytes)
+        i = i + 1
+    out
+
+# ============================================================================
+# QUIC v1 Frame Types (RFC 9000 §19)
+# ============================================================================
+
+# reason: RFC 9000 §19.3.1 additional ACK range block carries varint gap and range length
+@allow(primitive_api)
+pub class QuicAckRange:
+    gap: i64
+    ack_range_len: i64
+
+# reason: RFC 9000 §19.3 ACK frame carries packet number and microsecond delay varints
+@allow(primitive_api)
+pub class QuicAckFrame:
+    largest_acked: i64
+    ack_delay: i64
+    first_ack_range: i64
+    extra_ranges: [QuicAckRange]
+
+# reason: RFC 9000 §19.4 RESET_STREAM carries stream ID, app error code, and final byte size
+@allow(primitive_api)
+pub class QuicResetStreamFrame:
+    stream_id: i64
+    app_error_code: i64
+    final_size: i64
+
+# reason: RFC 9000 §19.5 STOP_SENDING carries stream ID and application protocol error code
+@allow(primitive_api)
+pub class QuicStopSendingFrame:
+    stream_id: i64
+    app_error_code: i64
+
+# reason: RFC 9000 §19.8 STREAM frame carries stream ID, byte offset, FIN/LEN/OFF flags, and payload
+@allow(primitive_api)
+pub class QuicStreamFrame:
+    stream_id: i64
+    offset: i64
+    has_offset: bool
+    has_length: bool
+    fin: bool
+    data: [u8]
+
+# reason: RFC 9000 §19.10 MAX_STREAM_DATA carries stream ID and maximum byte credit
+@allow(primitive_api)
+pub class QuicMaxStreamDataFrame:
+    stream_id: i64
+    max_stream_data: i64
+
+# reason: RFC 9000 §19.19 CONNECTION_CLOSE carries error code, triggering frame type, and reason
+@allow(primitive_api)
+pub class QuicConnectionCloseFrame:
+    is_app_error: bool
+    error_code: i64
+    frame_type: i64
+    reason: text
+
+pub enum QuicFrame:
+    """RFC 9000 §19 QUIC transport frames."""
+    Padding(count: i64)
+    Ping
+    Ack(QuicAckFrame)
+    ResetStream(QuicResetStreamFrame)
+    StopSending(QuicStopSendingFrame)
+    Stream(QuicStreamFrame)
+    MaxData(max_data: i64)
+    MaxStreamData(QuicMaxStreamDataFrame)
+    ConnectionClose(QuicConnectionCloseFrame)
+
+# reason: parsed frame result pairs decoded QuicFrame with next byte offset in packet payload
+@allow(primitive_api)
+pub class QuicDecodedFrame:
+    frame: QuicFrame
+    next_offset: i64
+
+# ============================================================================
+# QUIC v1 Frame Encoder / Decoder (RFC 9000 §19)
+# ============================================================================
+
+pub fn quic_encode_frame(frame: QuicFrame) -> [u8]:
+    """Serialize one RFC 9000 QUIC frame to wire bytes."""
+    var out: [u8] = []
+    match frame:
+        case Padding(count):
+            val n = if count > 0: count else: 1
+            var i: i64 = 0
+            # cpu-lane-loop-ok: bounded PADDING byte emission
+            while i < n:
+                out.push((0).to_u8())
+                i = i + 1
+            return out
+        case Ping:
+            out.push(QUIC_FRAME_PING.to_u8())
+            return out
+        case Ack(ack):
+            out = _q_concat_bytes(out, h3_varint_encode(QUIC_FRAME_ACK))
+            out = _q_concat_bytes(out, h3_varint_encode(ack.largest_acked))
+            out = _q_concat_bytes(out, h3_varint_encode(ack.ack_delay))
+            out = _q_concat_bytes(out, h3_varint_encode(ack.extra_ranges.len()))
+            out = _q_concat_bytes(out, h3_varint_encode(ack.first_ack_range))
+            var i: i64 = 0
+            val rc = ack.extra_ranges.len()
+            # cpu-lane-loop-ok: bounded ACK extra range serialization
+            while i < rc:
+                val r = ack.extra_ranges[i]
+                out = _q_concat_bytes(out, h3_varint_encode(r.gap))
+                out = _q_concat_bytes(out, h3_varint_encode(r.ack_range_len))
+                i = i + 1
+            return out
+        case ResetStream(rs):
+            out = _q_concat_bytes(out, h3_varint_encode(QUIC_FRAME_RESET_STREAM))
+            out = _q_concat_bytes(out, h3_varint_encode(rs.stream_id))
+            out = _q_concat_bytes(out, h3_varint_encode(rs.app_error_code))
+            out = _q_concat_bytes(out, h3_varint_encode(rs.final_size))
+            return out
+        case StopSending(ss):
+            out = _q_concat_bytes(out, h3_varint_encode(QUIC_FRAME_STOP_SENDING))
+            out = _q_concat_bytes(out, h3_varint_encode(ss.stream_id))
+            out = _q_concat_bytes(out, h3_varint_encode(ss.app_error_code))
+            return out
+        case Stream(sf):
+            var ftype = QUIC_FRAME_STREAM_BASE
+            val emit_off = sf.has_offset or sf.offset > 0
+            if emit_off:
+                ftype = ftype | QUIC_STREAM_BIT_OFF
+            if sf.has_length:
+                ftype = ftype | QUIC_STREAM_BIT_LEN
+            if sf.fin:
+                ftype = ftype | QUIC_STREAM_BIT_FIN
+            out = _q_concat_bytes(out, h3_varint_encode(ftype))
+            out = _q_concat_bytes(out, h3_varint_encode(sf.stream_id))
+            if emit_off:
+                out = _q_concat_bytes(out, h3_varint_encode(sf.offset))
+            if sf.has_length:
+                out = _q_concat_bytes(out, h3_varint_encode(sf.data.len()))
+            out = _q_concat_bytes(out, sf.data)
+            return out
+        case MaxData(md):
+            out = _q_concat_bytes(out, h3_varint_encode(QUIC_FRAME_MAX_DATA))
+            out = _q_concat_bytes(out, h3_varint_encode(md))
+            return out
+        case MaxStreamData(msd):
+            out = _q_concat_bytes(out, h3_varint_encode(QUIC_FRAME_MAX_STREAM_DATA))
+            out = _q_concat_bytes(out, h3_varint_encode(msd.stream_id))
+            out = _q_concat_bytes(out, h3_varint_encode(msd.max_stream_data))
+            return out
+        case ConnectionClose(cc):
+            val ftype = if cc.is_app_error:
+                QUIC_FRAME_CONNECTION_CLOSE_APP
+            else:
+                QUIC_FRAME_CONNECTION_CLOSE_QUIC
+            out = _q_concat_bytes(out, h3_varint_encode(ftype))
+            out = _q_concat_bytes(out, h3_varint_encode(cc.error_code))
+            if not cc.is_app_error:
+                out = _q_concat_bytes(out, h3_varint_encode(cc.frame_type))
+            val reason_bytes = _q_ascii_to_bytes(cc.reason)
+            out = _q_concat_bytes(out, h3_varint_encode(reason_bytes.len()))
+            out = _q_concat_bytes(out, reason_bytes)
+            return out
+    out
+
+# reason: decodes one RFC 9000 frame starting at byte offset in payload
+@allow(primitive_api)
+pub fn quic_decode_frame(payload: [u8], offset: i64) -> Result<QuicDecodedFrame, text>:
+    """Decode one RFC 9000 QUIC frame from `payload` starting at `offset`."""
+    val total = payload.len()
+    if offset < 0 or offset >= total:
+        return Err("quic: frame offset {offset} out of range (len={total})")
+
+    # Fast coalesce for PADDING (0x00) runs
+    if (payload[offset].to_i64() & 0xff) == 0:
+        var p = offset
+        # cpu-lane-loop-ok: bounded PADDING run coalescing within single UDP datagram
+        while p < total and (payload[p].to_i64() & 0xff) == 0:
+            p = p + 1
+        return Ok(QuicDecodedFrame(
+            frame: QuicFrame.Padding(count: p - offset),
+            next_offset: p
+        ))
+
+    val type_res = h3_varint_decode(payload, offset)
+    var ftype: i64 = 0
+    var pos: i64 = offset
+    match type_res:
+        case Err(msg):
+            return Err("quic: frame type varint: {msg}")
+        case Ok(tv):
+            ftype = tv.value
+            pos = offset + tv.consumed
+
+    if ftype == QUIC_FRAME_PING:
+        return Ok(QuicDecodedFrame(frame: QuicFrame.Ping, next_offset: pos))
+
+    if ftype == QUIC_FRAME_ACK:
+        val r_largest = _decode_varint_pair(payload, pos, "ack.largest")?
+        pos = r_largest.next_pos
+        val r_delay = _decode_varint_pair(payload, pos, "ack.delay")?
+        pos = r_delay.next_pos
+        val r_count = _decode_varint_pair(payload, pos, "ack.range_count")?
+        pos = r_count.next_pos
+        val r_first = _decode_varint_pair(payload, pos, "ack.first_range")?
+        pos = r_first.next_pos
+        if r_count.value > 64:
+            return Err("quic: ACK range count {r_count.value} exceeds safety bound")
+        var extras: [QuicAckRange] = []
+        var k: i64 = 0
+        # cpu-lane-loop-ok: bounded ACK extra range decode (<= 64 blocks)
+        while k < r_count.value:
+            val r_gap = _decode_varint_pair(payload, pos, "ack.gap")?
+            pos = r_gap.next_pos
+            val r_len = _decode_varint_pair(payload, pos, "ack.range_len")?
+            pos = r_len.next_pos
+            extras.push(QuicAckRange(gap: r_gap.value, ack_range_len: r_len.value))
+            k = k + 1
+        return Ok(QuicDecodedFrame(
+            frame: QuicFrame.Ack(QuicAckFrame(
+                largest_acked: r_largest.value,
+                ack_delay: r_delay.value,
+                first_ack_range: r_first.value,
+                extra_ranges: extras
+            )),
+            next_offset: pos
+        ))
+
+    if ftype == QUIC_FRAME_RESET_STREAM:
+        val r_sid = _decode_varint_pair(payload, pos, "reset.stream_id")?
+        pos = r_sid.next_pos
+        val r_err = _decode_varint_pair(payload, pos, "reset.error_code")?
+        pos = r_err.next_pos
+        val r_fin = _decode_varint_pair(payload, pos, "reset.final_size")?
+        pos = r_fin.next_pos
+        return Ok(QuicDecodedFrame(
+            frame: QuicFrame.ResetStream(QuicResetStreamFrame(
+                stream_id: r_sid.value,
+                app_error_code: r_err.value,
+                final_size: r_fin.value
+            )),
+            next_offset: pos
+        ))
+
+    if ftype == QUIC_FRAME_STOP_SENDING:
+        val r_sid = _decode_varint_pair(payload, pos, "stop_sending.stream_id")?
+        pos = r_sid.next_pos
+        val r_err = _decode_varint_pair(payload, pos, "stop_sending.error_code")?
+        pos = r_err.next_pos
+        return Ok(QuicDecodedFrame(
+            frame: QuicFrame.StopSending(QuicStopSendingFrame(
+                stream_id: r_sid.value,
+                app_error_code: r_err.value
+            )),
+            next_offset: pos
+        ))
+
+    if ftype >= 0x08 and ftype <= 0x0f:
+        val has_off = (ftype & QUIC_STREAM_BIT_OFF) != 0
+        val has_len = (ftype & QUIC_STREAM_BIT_LEN) != 0
+        val has_fin = (ftype & QUIC_STREAM_BIT_FIN) != 0
+        val r_sid = _decode_varint_pair(payload, pos, "stream.stream_id")?
+        pos = r_sid.next_pos
+        var stream_off: i64 = 0
+        if has_off:
+            val r_off = _decode_varint_pair(payload, pos, "stream.offset")?
+            stream_off = r_off.value
+            pos = r_off.next_pos
+        var data_len = total - pos
+        if has_len:
+            val r_len = _decode_varint_pair(payload, pos, "stream.length")?
+            data_len = r_len.value
+            pos = r_len.next_pos
+        if data_len < 0 or pos + data_len > total:
+            return Err("quic: STREAM data truncated (need {data_len}, avail {total - pos})")
+        val stream_bytes = _q_slice_bytes(payload, pos, pos + data_len)
+        return Ok(QuicDecodedFrame(
+            frame: QuicFrame.Stream(QuicStreamFrame(
+                stream_id: r_sid.value,
+                offset: stream_off,
+                has_offset: has_off,
+                has_length: has_len,
+                fin: has_fin,
+                data: stream_bytes
+            )),
+            next_offset: pos + data_len
+        ))
+
+    if ftype == QUIC_FRAME_MAX_DATA:
+        val r_md = _decode_varint_pair(payload, pos, "max_data")?
+        return Ok(QuicDecodedFrame(
+            frame: QuicFrame.MaxData(max_data: r_md.value),
+            next_offset: r_md.next_pos
+        ))
+
+    if ftype == QUIC_FRAME_MAX_STREAM_DATA:
+        val r_sid = _decode_varint_pair(payload, pos, "max_stream_data.stream_id")?
+        pos = r_sid.next_pos
+        val r_msd = _decode_varint_pair(payload, pos, "max_stream_data.max")?
+        return Ok(QuicDecodedFrame(
+            frame: QuicFrame.MaxStreamData(QuicMaxStreamDataFrame(
+                stream_id: r_sid.value,
+                max_stream_data: r_msd.value
+            )),
+            next_offset: r_msd.next_pos
+        ))
+
+    if ftype == QUIC_FRAME_CONNECTION_CLOSE_QUIC or ftype == QUIC_FRAME_CONNECTION_CLOSE_APP:
+        val is_app = ftype == QUIC_FRAME_CONNECTION_CLOSE_APP
+        val r_err = _decode_varint_pair(payload, pos, "close.error_code")?
+        pos = r_err.next_pos
+        var trig_ft: i64 = 0
+        if not is_app:
+            val r_ft = _decode_varint_pair(payload, pos, "close.frame_type")?
+            trig_ft = r_ft.value
+            pos = r_ft.next_pos
+        val r_rlen = _decode_varint_pair(payload, pos, "close.reason_len")?
+        pos = r_rlen.next_pos
+        if r_rlen.value < 0 or pos + r_rlen.value > total:
+            return Err("quic: CONNECTION_CLOSE reason truncated")
+        val rbytes = _q_slice_bytes(payload, pos, pos + r_rlen.value)
+        return Ok(QuicDecodedFrame(
+            frame: QuicFrame.ConnectionClose(QuicConnectionCloseFrame(
+                is_app_error: is_app,
+                error_code: r_err.value,
+                frame_type: trig_ft,
+                reason: _q_bytes_to_ascii(rbytes)
+            )),
+            next_offset: pos + r_rlen.value
+        ))
+
+    Err("quic: unsupported frame type 0x{ftype}")
+
+pub fn quic_decode_frames(payload: [u8]) -> Result<[QuicFrame], text>:
+    """Decode all RFC 9000 frames contained in a packet payload."""
+    var frames: [QuicFrame] = []
+    var pos: i64 = 0
+    val total = payload.len()
+    # cpu-lane-loop-ok: bounded QUIC packet payload frame sequence parse
+    while pos < total:
+        val decoded = quic_decode_frame(payload, pos)?
+        frames.push(decoded.frame)
+        pos = decoded.next_offset
+    Ok(frames)
+
+class _VarintPair:
+    value: i64
+    next_pos: i64
+
+fn _decode_varint_pair(buf: [u8], pos: i64, label: text) -> Result<_VarintPair, text>:
+    match h3_varint_decode(buf, pos):
+        case Ok(v):
+            Ok(_VarintPair(value: v.value, next_pos: pos + v.consumed))
+        case Err(msg):
+            Err("quic: {label}: {msg}")
+
+# ============================================================================
+# QUIC v1 Long & Short Packet Header Codec (RFC 9000 §17.2, §17.3)
+# ============================================================================
+
+# reason: QUIC v1 packet header exposes RFC 9000 version, packet kind, and 62-bit packet number
+@allow(primitive_api)
+pub class QuicPacketHeader:
+    is_long: bool
+    packet_kind: i64
+    version: i64
+    dcid: [u8]
+    scid: [u8]
+    token: [u8]
+    packet_number: i64
+
+# reason: decoded QUIC packet bundles header and frame payload bytes
+@allow(primitive_api)
+pub class QuicPacket:
+    header: QuicPacketHeader
+    payload: [u8]
+
+# reason: encodes RFC 9000 §17.2 Long Header packet (Initial/0-RTT/Handshake)
+@allow(primitive_api)
+pub fn quic_encode_long_packet(
+    packet_kind: i64,
+    version: i64,
+    dcid: [u8],
+    scid: [u8],
+    token: [u8],
+    packet_number: i64,
+    payload: [u8]
+) -> Result<[u8], text>:
+    if dcid.len() > QUIC_MAX_CID_LEN or scid.len() > QUIC_MAX_CID_LEN:
+        return Err("quic: CID exceeds 20-byte RFC 9000 limit")
+    var out: [u8] = []
+    # Form=1 (0x80), Fixed=1 (0x40), Type=(packet_kind & 0x03)<<4, PN len=4 bytes (0x03)
+    val first_byte = 0xc0 | ((packet_kind & 0x03) << 4) | 0x03
+    out.push(first_byte.to_u8())
+    out = _q_concat_bytes(out, _q_u32_be_bytes(version))
+    out.push(dcid.len().to_u8())
+    out = _q_concat_bytes(out, dcid)
+    out.push(scid.len().to_u8())
+    out = _q_concat_bytes(out, scid)
+
+    if (packet_kind & 0x03) == QUIC_PKT_INITIAL:
+        out = _q_concat_bytes(out, h3_varint_encode(token.len()))
+        out = _q_concat_bytes(out, token)
+
+    # Length covers 4-byte packet number + payload
+    val rem_len = 4 + payload.len()
+    out = _q_concat_bytes(out, h3_varint_encode(rem_len))
+    out = _q_concat_bytes(out, _q_u32_be_bytes(packet_number))
+    out = _q_concat_bytes(out, payload)
+    Ok(out)
+
+# reason: encodes RFC 9000 §17.3 1-RTT Short Header packet
+@allow(primitive_api)
+pub fn quic_encode_short_packet(
+    dcid: [u8],
+    packet_number: i64,
+    payload: [u8]
+) -> Result<[u8], text>:
+    if dcid.len() > QUIC_MAX_CID_LEN:
+        return Err("quic: DCID exceeds 20-byte RFC 9000 limit")
+    var out: [u8] = []
+    # Form=0 (0x00), Fixed=1 (0x40), PN len=4 bytes (0x03)
+    val first_byte = 0x43
+    out.push(first_byte.to_u8())
+    out = _q_concat_bytes(out, dcid)
+    out = _q_concat_bytes(out, _q_u32_be_bytes(packet_number))
+    out = _q_concat_bytes(out, payload)
+    Ok(out)
+
+# reason: decodes RFC 9000 Long or Short Header packet using known short-header DCID length
+@allow(primitive_api)
+pub fn quic_decode_packet(datagram: [u8], short_dcid_len: i64) -> Result<QuicPacket, text>:
+    val total = datagram.len()
+    if total < 5:
+        return Err("quic: datagram too short ({total} bytes)")
+    val first = datagram[0].to_i64() & 0xff
+    if (first & 0x40) == 0:
+        return Err("quic: fixed bit (0x40) must be 1 per RFC 9000 §17.2")
+
+    val is_long = (first & 0x80) != 0
+    val pn_len = (first & 0x03) + 1
+    if pn_len != 4:
+        return Err("quic: unsupported packet number width {pn_len}")
+
+    if not is_long:
+        if short_dcid_len < 0 or short_dcid_len > QUIC_MAX_CID_LEN:
+            return Err("quic: invalid short-header DCID length {short_dcid_len}")
+        val hdr_end = 1 + short_dcid_len + 4
+        if total < hdr_end:
+            return Err("quic: short-header packet truncated")
+        val dcid = _q_slice_bytes(datagram, 1, 1 + short_dcid_len)
+        val pn = _q_read_u32_be(datagram, 1 + short_dcid_len)
+        val payload = _q_slice_bytes(datagram, hdr_end, total)
+        return Ok(QuicPacket(
+            header: QuicPacketHeader(
+                is_long: false,
+                packet_kind: QUIC_PKT_SHORT_1RTT,
+                version: QUIC_VERSION_1,
+                dcid: dcid,
+                scid: [],
+                token: [],
+                packet_number: pn
+            ),
+            payload: payload
+        ))
+
+    if total < 7:
+        return Err("quic: long-header packet truncated before CID lengths")
+    val long_kind = (first >> 4) & 0x03
+    val version = _q_read_u32_be(datagram, 1)
+    if version != QUIC_VERSION_1:
+        return Err("quic: unsupported QUIC version 0x{version}")
+
+    var pos: i64 = 5
+    val dcid_len = datagram[pos].to_i64() & 0xff
+    pos = pos + 1
+    if dcid_len > QUIC_MAX_CID_LEN or pos + dcid_len >= total:
+        return Err("quic: invalid long-header DCID length {dcid_len}")
+    val dcid = _q_slice_bytes(datagram, pos, pos + dcid_len)
+    pos = pos + dcid_len
+
+    val scid_len = datagram[pos].to_i64() & 0xff
+    pos = pos + 1
+    if scid_len > QUIC_MAX_CID_LEN or pos + scid_len > total:
+        return Err("quic: invalid long-header SCID length {scid_len}")
+    val scid = _q_slice_bytes(datagram, pos, pos + scid_len)
+    pos = pos + scid_len
+
+    var token: [u8] = []
+    if long_kind == QUIC_PKT_INITIAL:
+        val tok_len_r = _decode_varint_pair(datagram, pos, "initial.token_len")?
+        pos = tok_len_r.next_pos
+        if tok_len_r.value < 0 or pos + tok_len_r.value > total:
+            return Err("quic: Initial token truncated")
+        token = _q_slice_bytes(datagram, pos, pos + tok_len_r.value)
+        pos = pos + tok_len_r.value
+
+    val len_r = _decode_varint_pair(datagram, pos, "long.length")?
+    pos = len_r.next_pos
+    if len_r.value < 4 or pos + len_r.value > total:
+        return Err("quic: long-header payload length {len_r.value} truncated")
+
+    val pn = _q_read_u32_be(datagram, pos)
+    val payload_start = pos + 4
+    val payload_end = pos + len_r.value
+    val payload = _q_slice_bytes(datagram, payload_start, payload_end)
+    Ok(QuicPacket(
+        header: QuicPacketHeader(
+            is_long: true,
+            packet_kind: long_kind,
+            version: version,
+            dcid: dcid,
+            scid: scid,
+            token: token,
+            packet_number: pn
+        ),
+        payload: payload
+    ))
+
+# ============================================================================
+# Out-of-order STREAM Reassembly & Per-Stream Flow Control (RFC 9000 §2, §4)
+# ============================================================================
+
+# reason: out-of-order STREAM segment holds byte offset and buffered payload slice
+@allow(primitive_api)
+pub class QuicRecvSegment:
+    offset: i64
+    data: [u8]
+
+# reason: QUIC stream endpoint tracks RFC 9000 offsets, flow-control limits, and bounded reassembly state
+@allow(primitive_api)
+pub class QuicStreamEndpoint:
+    stream_id: i64
+    state: H3StreamState
+    send_offset: i64
+    send_max_data: i64
+    send_queue: [u8]
+    send_fin_queued: bool
+    fin_sent: bool
+    read_offset: i64
+    contiguous_buf: [u8]
+    ooo_segments: [QuicRecvSegment]
+    highest_recv_offset: i64
+    recv_max_data: i64
+    recv_window_size: i64
+    recv_consumed_since_update: i64
+    max_stream_buf_bytes: i64
+    fin_received: bool
+    final_recv_size: i64
+    reset_error_code: i64
+    stop_sending_code: i64
+
+    # reason: constructs QUIC stream endpoint with initial send/receive flow-control credits and buffer cap
+    @allow(primitive_api)
+    static fn create(
+        stream_id: i64,
+        send_max_data: i64,
+        recv_max_data: i64,
+        max_buf_bytes: i64
+    ) -> QuicStreamEndpoint:
+        QuicStreamEndpoint(
+            stream_id: stream_id,
+            state: H3StreamState.Open,
+            send_offset: 0,
+            send_max_data: send_max_data,
+            send_queue: [],
+            send_fin_queued: false,
+            fin_sent: false,
+            read_offset: 0,
+            contiguous_buf: [],
+            ooo_segments: [],
+            highest_recv_offset: 0,
+            recv_max_data: recv_max_data,
+            recv_window_size: recv_max_data,
+            recv_consumed_since_update: 0,
+            max_stream_buf_bytes: max_buf_bytes,
+            fin_received: false,
+            final_recv_size: -1,
+            reset_error_code: -1,
+            stop_sending_code: -1
+        )
+
+    # reason: returns total unread buffered bytes (contiguous + out-of-order) on this stream
+    @allow(primitive_api)
+    fn buffered_unread_bytes() -> i64:
+        var total = self.contiguous_buf.len()
+        var i: i64 = 0
+        val n = self.ooo_segments.len()
+        # cpu-lane-loop-ok: bounded out-of-order segment list sum
+        while i < n:
+            total = total + self.ooo_segments[i].data.len()
+            i = i + 1
+        total
+
+    # reason: returns true once all stream bytes up to FIN are contiguously reassembled
+    @allow(primitive_api)
+    fn is_complete_for_read() -> bool:
+        self.fin_received and (self.read_offset + self.contiguous_buf.len() == self.final_recv_size)
+
+# ============================================================================
+# HTTP/3 Decoded Message Pair over QUIC
+# ============================================================================
+
+# reason: decoded HTTP/3 exchange carries QPACK headers, DATA payload, and FIN completion flag
+@allow(primitive_api)
+pub class QuicH3Message:
+    headers: [QpackDecodedHeader]
+    body: [u8]
+    fin_complete: bool
+
+# ============================================================================
+# Injectable In-Memory UDP Datagram Loopback Pipe
+# ============================================================================
+
+# reason: simulated UDP datagram carries direction, microsecond delivery timestamp, and wire bytes
+@allow(primitive_api)
+pub class QuicUdpDatagram:
+    to_client: bool
+    deliver_at_us: i64
+    sent_at_us: i64
+    bytes: [u8]
+
+# reason: injectable in-memory UDP datagram loopback pipe with configurable propagation latency
+@allow(primitive_api)
+pub class QuicLoopbackPipe:
+    one_way_delay_us: i64
+    queue: [QuicUdpDatagram]
+    datagrams_sent: i64
+    bytes_sent: i64
+
+    # reason: creates loopback UDP pipe with one-way latency in microseconds
+    @allow(primitive_api)
+    static fn new(one_way_delay_us: i64) -> QuicLoopbackPipe:
+        val safe_delay = if one_way_delay_us >= 0: one_way_delay_us else: 0
+        QuicLoopbackPipe(
+            one_way_delay_us: safe_delay,
+            queue: [],
+            datagrams_sent: 0,
+            bytes_sent: 0
+        )
+
+    # reason: injects one UDP datagram onto the pipe toward client or server
+    @allow(primitive_api)
+    me send_datagram(from_client: bool, now_us: i64, bytes: [u8]):
+        self.datagrams_sent = self.datagrams_sent + 1
+        self.bytes_sent = self.bytes_sent + bytes.len()
+        self.queue.push(QuicUdpDatagram(
+            to_client: not from_client,
+            deliver_at_us: now_us + self.one_way_delay_us,
+            sent_at_us: now_us,
+            bytes: bytes
+        ))
+
+    # reason: drains all UDP datagrams ready for endpoint at now_us
+    @allow(primitive_api)
+    me poll_ready(for_client: bool, now_us: i64) -> [QuicUdpDatagram]:
+        var ready: [QuicUdpDatagram] = []
+        var pending: [QuicUdpDatagram] = []
+        var i: i64 = 0
+        val n = self.queue.len()
+        # cpu-lane-loop-ok: bounded in-flight UDP loopback datagram queue partition
+        while i < n:
+            val d = self.queue[i]
+            if d.to_client == for_client and d.deliver_at_us <= now_us:
+                ready.push(d)
+            else:
+                pending.push(d)
+            i = i + 1
+        self.queue = pending
+        ready
+
+# ============================================================================
+# QUIC v1 Connection & Stream Multiplexer State Machine
+# ============================================================================
+
+# reason: QUIC v1 connection exposes RFC 9000 stream IDs, flow-control byte counters, and BBR pacer
+@allow(primitive_api)
+pub class QuicConnection:
+    is_client: bool
+    local_cid: [u8]
+    remote_cid: [u8]
+    handshake_complete: bool
+    h3_state: H3ConnState
+    bbr: BbrController
+    next_packet_number: i64
+    lowest_unacked_recv_pn: i64
+    largest_recv_packet_number: i64
+    ack_pending: bool
+    conn_send_offset: i64
+    conn_send_max_data: i64
+    conn_recv_highest_total: i64
+    conn_recv_max_data: i64
+    conn_recv_window_size: i64
+    conn_recv_consumed_since_update: i64
+    stream_initial_max_data: i64
+    max_stream_buf_bytes: i64
+    next_local_bidi_id: i64
+    next_local_uni_id: i64
+    streams: [QuicStreamEndpoint]
+    pending_control_frames: [QuicFrame]
+    is_closed: bool
+    closed_error_code: i64
+    closed_reason: text
+
+    # reason: constructs client or server QUIC v1 endpoint with CIDs and initial flow-control bounds
+    @allow(primitive_api)
+    static fn create(
+        is_client: bool,
+        local_cid: [u8],
+        remote_cid: [u8],
+        conn_max_data: i64,
+        stream_max_data: i64,
+        max_stream_buf_bytes: i64
+    ) -> QuicConnection:
+        val safe_conn_max = if conn_max_data > 0: conn_max_data else: QUIC_DEFAULT_CONN_MAX_DATA
+        val safe_stream_max = if stream_max_data > 0: stream_max_data else: QUIC_DEFAULT_STREAM_MAX_DATA
+        val safe_buf_max = if max_stream_buf_bytes > 0: max_stream_buf_bytes else: QUIC_DEFAULT_MAX_STREAM_BUF_BYTES
+        # RFC 9000 §2.1 low 2 bits: client bidi=0, server bidi=1, client uni=2, server uni=3
+        val first_bidi = if is_client: 0 else: 1
+        val first_uni = if is_client: 2 else: 3
+        QuicConnection(
+            is_client: is_client,
+            local_cid: local_cid,
+            remote_cid: remote_cid,
+            handshake_complete: true,
+            h3_state: H3ConnState.Open,
+            bbr: BbrController.new(),
+            next_packet_number: 0,
+            lowest_unacked_recv_pn: -1,
+            largest_recv_packet_number: -1,
+            ack_pending: false,
+            conn_send_offset: 0,
+            conn_send_max_data: safe_conn_max,
+            conn_recv_highest_total: 0,
+            conn_recv_max_data: safe_conn_max,
+            conn_recv_window_size: safe_conn_max,
+            conn_recv_consumed_since_update: 0,
+            stream_initial_max_data: safe_stream_max,
+            max_stream_buf_bytes: safe_buf_max,
+            next_local_bidi_id: first_bidi,
+            next_local_uni_id: first_uni,
+            streams: [],
+            pending_control_frames: [],
+            is_closed: false,
+            closed_error_code: 0,
+            closed_reason: ""
+        )
+
+    # reason: allocates next local RFC 9000 bidirectional stream ID (0, 4, 8... or 1, 5, 9...)
+    @allow(primitive_api)
+    me open_bidi_stream() -> i64:
+        val sid = self.next_local_bidi_id
+        self.next_local_bidi_id = self.next_local_bidi_id + 4
+        val _ = self._ensure_stream_index(sid)
+        sid
+
+    # reason: allocates next local RFC 9000 unidirectional stream ID (2, 6, 10... or 3, 7, 11...)
+    @allow(primitive_api)
+    me open_uni_stream() -> i64:
+        val sid = self.next_local_uni_id
+        self.next_local_uni_id = self.next_local_uni_id + 4
+        val _ = self._ensure_stream_index(sid)
+        sid
+
+    # reason: queues application or HTTP/3 frame bytes for transmission on stream_id
+    @allow(primitive_api)
+    me write_stream(stream_id: i64, data: [u8], fin: bool) -> Result<i64, text>:
+        if self.is_closed:
+            return Err("quic: connection closed")
+        val idx = self._ensure_stream_index(stream_id)
+        var s = self.streams[idx]
+        if s.fin_sent or s.send_fin_queued:
+            return Err("quic: cannot write after FIN on stream {stream_id}")
+        s.send_queue = _q_concat_bytes(s.send_queue, data)
+        if fin:
+            s.send_fin_queued = true
+        self.streams[idx] = s
+        Ok(data.len())
+
+    # reason: reads up to max_bytes of contiguous reassembled payload from stream_id and replenishes flow control
+    @allow(primitive_api)
+    me read_stream(stream_id: i64, max_bytes: i64) -> Result<[u8], text>:
+        val idx = self._find_stream_index(stream_id)
+        if idx < 0:
+            return Err("quic: unknown stream {stream_id}")
+        if max_bytes <= 0:
+            return Ok([])
+
+        var s = self.streams[idx]
+        val avail = s.contiguous_buf.len()
+        if avail == 0:
+            return Ok([])
+
+        val take = if max_bytes < avail: max_bytes else: avail
+        val out = _q_slice_bytes(s.contiguous_buf, 0, take)
+        s.contiguous_buf = _q_slice_bytes(s.contiguous_buf, take, avail)
+        s.read_offset = s.read_offset + take
+        s.recv_consumed_since_update = s.recv_consumed_since_update + take
+        self.conn_recv_consumed_since_update = self.conn_recv_consumed_since_update + take
+
+        # Emit MAX_STREAM_DATA once >= half stream window consumed
+        if (not s.fin_received) and (s.recv_consumed_since_update * 2 >= s.recv_window_size):
+            s.recv_max_data = s.recv_max_data + s.recv_consumed_since_update
+            s.recv_consumed_since_update = 0
+            self.pending_control_frames.push(QuicFrame.MaxStreamData(QuicMaxStreamDataFrame(
+                stream_id: stream_id,
+                max_stream_data: s.recv_max_data
+            )))
+
+        # Emit connection MAX_DATA once >= half connection window consumed
+        if self.conn_recv_consumed_since_update * 2 >= self.conn_recv_window_size:
+            self.conn_recv_max_data = self.conn_recv_max_data + self.conn_recv_consumed_since_update
+            self.conn_recv_consumed_since_update = 0
+            self.pending_control_frames.push(QuicFrame.MaxData(max_data: self.conn_recv_max_data))
+
+        self.streams[idx] = s
+        Ok(out)
+
+    # reason: cancels outbound stream transmission with RESET_STREAM and application error code
+    @allow(primitive_api)
+    me reset_stream(stream_id: i64, app_error_code: i64) -> Result<bool, text>:
+        val idx = self._find_stream_index(stream_id)
+        if idx < 0:
+            return Err("quic: unknown stream {stream_id}")
+        var s = self.streams[idx]
+        s.send_queue = []
+        s.reset_error_code = app_error_code
+        match h3_stream_transition(s.state, H3StreamEvent.Reset):
+            case Ok(tr):
+                s.state = tr.next
+            case Err(_):
+                s.state = H3StreamState.Closed
+        val final_sz = s.send_offset
+        self.streams[idx] = s
+        self.pending_control_frames.push(QuicFrame.ResetStream(QuicResetStreamFrame(
+            stream_id: stream_id,
+            app_error_code: app_error_code,
+            final_size: final_sz
+        )))
+        Ok(true)
+
+    # reason: requests peer cease transmission on stream_id via STOP_SENDING frame
+    @allow(primitive_api)
+    me stop_sending(stream_id: i64, app_error_code: i64) -> Result<bool, text>:
+        val idx = self._find_stream_index(stream_id)
+        if idx < 0:
+            return Err("quic: unknown stream {stream_id}")
+        var s = self.streams[idx]
+        s.stop_sending_code = app_error_code
+        s.contiguous_buf = []
+        s.ooo_segments = []
+        self.streams[idx] = s
+        self.pending_control_frames.push(QuicFrame.StopSending(QuicStopSendingFrame(
+            stream_id: stream_id,
+            app_error_code: app_error_code
+        )))
+        Ok(true)
+
+    # reason: initiates graceful or error connection close via CONNECTION_CLOSE frame
+    @allow(primitive_api)
+    me close_connection(is_app_error: bool, error_code: i64, reason: text):
+        self.is_closed = true
+        self.closed_error_code = error_code
+        self.closed_reason = reason
+        match h3_conn_transition(self.h3_state, H3ConnEvent.ConnectionClosed):
+            case Ok(tr):
+                self.h3_state = tr.next
+            case Err(_):
+                self.h3_state = H3ConnState.Closed
+        self.pending_control_frames.push(QuicFrame.ConnectionClose(QuicConnectionCloseFrame(
+            is_app_error: is_app_error,
+            error_code: error_code,
+            frame_type: 0,
+            reason: reason
+        )))
+
+    # reason: serializes HTTP/3 HEADERS + DATA frames onto a QUIC bidirectional stream
+    @allow(primitive_api)
+    me send_h3_headers_and_data(
+        stream_id: i64,
+        headers: [QpackHeader],
+        body: [u8],
+        fin: bool
+    ) -> Result<i64, text>:
+        val qpack_block = _q_qpack_encode_header_block_safe(headers)
+        var wire = h3_write_frame(H3Frame.Headers(H3HeadersFrame(encoded_fields: qpack_block)))
+        if body.len() > 0:
+            val data_wire = h3_write_frame(H3Frame.Data(H3DataFrame(payload: body)))
+            wire = _q_concat_bytes(wire, data_wire)
+        self.write_stream(stream_id, wire, fin)
+
+    # reason: decodes HTTP/3 HEADERS + DATA frames reassembled on QUIC stream_id
+    @allow(primitive_api)
+    me read_h3_message(stream_id: i64) -> Result<QuicH3Message, text>:
+        val idx = self._find_stream_index(stream_id)
+        if idx < 0:
+            return Err("quic: unknown stream {stream_id}")
+        val s = self.streams[idx]
+        val fin_ready = s.is_complete_for_read()
+        val raw = self.read_stream(stream_id, s.contiguous_buf.len())?
+        var decoded_headers: [QpackDecodedHeader] = []
+        var body: [u8] = []
+        var offset: i64 = 0
+        val total = raw.len()
+        # cpu-lane-loop-ok: bounded HTTP/3 frame stream parse over reassembled QUIC stream buffer
+        while offset < total:
+            match h3_frame_parse(raw, offset):
+                case Err(msg):
+                    return Err("h3 frame parse error on stream {stream_id}: {msg}")
+                case Ok(f_ok):
+                    offset = f_ok.new_offset
+                    if f_ok.frame_type == H3_FRAME_HEADERS:
+                        match qpack_decode_header_block(f_ok.payload):
+                            case Err(qerr):
+                                return Err("qpack decode error: {qerr}")
+                            case Ok(q_ok):
+                                var hi: i64 = 0
+                                val hn = q_ok.headers.len()
+                                # cpu-lane-loop-ok: bounded QPACK decoded header copy
+                                while hi < hn:
+                                    decoded_headers.push(q_ok.headers[hi])
+                                    hi = hi + 1
+                    elif f_ok.frame_type == H3_FRAME_DATA:
+                        body = _q_concat_bytes(body, f_ok.payload)
+        Ok(QuicH3Message(
+            headers: decoded_headers,
+            body: body,
+            fin_complete: fin_ready
+        ))
+
+    # reason: packetizes pending control/ACK/STREAM frames into MTU-sized QUIC v1 UDP datagrams gated by BbrController
+    @allow(primitive_api)
+    me poll_outbound_datagrams(now_us: i64) -> [[u8]]:
+        var datagrams: [[u8]] = []
+
+        # Emit immediate ACK covering contiguous received span if needed
+        if self.ack_pending and self.largest_recv_packet_number >= 0:
+            val low_pn = if self.lowest_unacked_recv_pn >= 0:
+                self.lowest_unacked_recv_pn
+            else:
+                self.largest_recv_packet_number
+            val span = if self.largest_recv_packet_number >= low_pn:
+                self.largest_recv_packet_number - low_pn
+            else:
+                0
+            self.pending_control_frames.push(QuicFrame.Ack(QuicAckFrame(
+                largest_acked: self.largest_recv_packet_number,
+                ack_delay: 0,
+                first_ack_range: span,
+                extra_ranges: []
+            )))
+            self.lowest_unacked_recv_pn = -1
+            self.ack_pending = false
+
+        # Flush pending control frames first (ACK, MAX_DATA, MAX_STREAM_DATA, RESET_STREAM, CONNECTION_CLOSE)
+        if self.pending_control_frames.len() > 0:
+            var ctrl_payload: [u8] = []
+            var ci: i64 = 0
+            val cn = self.pending_control_frames.len()
+            # cpu-lane-loop-ok: bounded QUIC control frame coalescing
+            while ci < cn:
+                ctrl_payload = _q_concat_bytes(ctrl_payload, quic_encode_frame(self.pending_control_frames[ci]))
+                ci = ci + 1
+            self.pending_control_frames = []
+            val pn = self.next_packet_number
+            self.next_packet_number = self.next_packet_number + 1
+            match quic_encode_short_packet(self.remote_cid, pn, ctrl_payload):
+                case Ok(pkt_bytes):
+                    datagrams.push(pkt_bytes)
+                case Err(_):
+                    pass_do_nothing
+
+        # Packetize stream data respecting BBR pacing/cwnd AND connection/stream flow-control credit
+        val max_chunk_payload = self.bbr.mss_bytes - 32
+        var si: i64 = 0
+        val sn = self.streams.len()
+        # cpu-lane-loop-ok: bounded QUIC stream send scheduler loop
+        while si < sn:
+            # Inner loop drains ready chunks on stream si while BBR + flow control allow
+            # cpu-lane-loop-ok: bounded MTU packetization of stream send_queue under cwnd & flow control
+            while true:
+                var s = self.streams[si]
+                val queued_len = s.send_queue.len()
+                val need_fin_only = (queued_len == 0) and s.send_fin_queued and (not s.fin_sent)
+                if queued_len == 0 and (not need_fin_only):
+                    break
+
+                val conn_credit = self.conn_send_max_data - self.conn_send_offset
+                val stream_credit = s.send_max_data - s.send_offset
+                var allowed = if conn_credit < stream_credit: conn_credit else: stream_credit
+                if allowed < 0:
+                    allowed = 0
+                if queued_len > 0 and allowed == 0:
+                    break
+
+                var chunk_len = if queued_len < allowed: queued_len else: allowed
+                if chunk_len > max_chunk_payload:
+                    chunk_len = max_chunk_payload
+
+                val est_wire = chunk_len + 24
+                if not self.bbr.can_send(now_us, est_wire):
+                    break
+
+                val chunk_bytes = _q_slice_bytes(s.send_queue, 0, chunk_len)
+                s.send_queue = _q_slice_bytes(s.send_queue, chunk_len, queued_len)
+                val is_last_bytes = s.send_queue.len() == 0
+                val emit_fin = is_last_bytes and s.send_fin_queued and (not s.fin_sent)
+                val frame_offset = s.send_offset
+
+                s.send_offset = s.send_offset + chunk_len
+                self.conn_send_offset = self.conn_send_offset + chunk_len
+                if emit_fin:
+                    s.fin_sent = true
+                    s.send_fin_queued = false
+                    match h3_stream_transition(s.state, H3StreamEvent.LocalFinished):
+                        case Ok(tr):
+                            s.state = tr.next
+                        case Err(_):
+                            pass_do_nothing
+                self.streams[si] = s
+
+                val sf = QuicFrame.Stream(QuicStreamFrame(
+                    stream_id: s.stream_id,
+                    offset: frame_offset,
+                    has_offset: frame_offset > 0,
+                    has_length: true,
+                    fin: emit_fin,
+                    data: chunk_bytes
+                ))
+                val frame_bytes = quic_encode_frame(sf)
+                val pn = self.next_packet_number
+                self.next_packet_number = self.next_packet_number + 1
+                match quic_encode_short_packet(self.remote_cid, pn, frame_bytes):
+                    case Ok(pkt_bytes):
+                        self.bbr.on_packet_sent(pn, pkt_bytes.len(), now_us)
+                        datagrams.push(pkt_bytes)
+                    case Err(_):
+                        break
+
+                # After one paced packet, if BBR schedules next_send_time_us > now_us, loop exits cleanly
+                if not self.bbr.can_send(now_us, 32):
+                    break
+            si = si + 1
+
+        datagrams
+
+    # reason: processes one inbound QUIC v1 UDP datagram, updating BBR, flow control, and out-of-order stream buffers
+    @allow(primitive_api)
+    me receive_datagram(datagram: [u8], now_us: i64, rtt_sample_us: i64) -> Result<i64, text>:
+        val pkt = quic_decode_packet(datagram, self.local_cid.len())?
+        if self.lowest_unacked_recv_pn < 0 or pkt.header.packet_number < self.lowest_unacked_recv_pn:
+            self.lowest_unacked_recv_pn = pkt.header.packet_number
+        if pkt.header.packet_number > self.largest_recv_packet_number:
+            self.largest_recv_packet_number = pkt.header.packet_number
+
+        val frames = quic_decode_frames(pkt.payload)?
+        var ack_eliciting = false
+        var fi: i64 = 0
+        val fn_count = frames.len()
+        # cpu-lane-loop-ok: bounded QUIC frame dispatch per received UDP datagram
+        while fi < fn_count:
+            val fr = frames[fi]
+            match fr:
+                case Padding(_):
+                    pass_do_nothing
+                case Ping:
+                    ack_eliciting = true
+                case Ack(ack):
+                    val low_acked = if ack.largest_acked >= ack.first_ack_range:
+                        ack.largest_acked - ack.first_ack_range
+                    else:
+                        0
+                    self.bbr.on_ack_range(low_acked, ack.largest_acked, rtt_sample_us, now_us)
+                case MaxData(md):
+                    if md > self.conn_send_max_data:
+                        self.conn_send_max_data = md
+                    ack_eliciting = true
+                case MaxStreamData(msd):
+                    val sidx = self._ensure_stream_index(msd.stream_id)
+                    var s = self.streams[sidx]
+                    if msd.max_stream_data > s.send_max_data:
+                        s.send_max_data = msd.max_stream_data
+                    self.streams[sidx] = s
+                    ack_eliciting = true
+                case ResetStream(rs):
+                    val sidx = self._ensure_stream_index(rs.stream_id)
+                    var s = self.streams[sidx]
+                    s.reset_error_code = rs.app_error_code
+                    s.contiguous_buf = []
+                    s.ooo_segments = []
+                    match h3_stream_transition(s.state, H3StreamEvent.Reset):
+                        case Ok(tr):
+                            s.state = tr.next
+                        case Err(_):
+                            s.state = H3StreamState.Closed
+                    self.streams[sidx] = s
+                    ack_eliciting = true
+                case StopSending(ss):
+                    val sidx = self._ensure_stream_index(ss.stream_id)
+                    var s = self.streams[sidx]
+                    s.stop_sending_code = ss.app_error_code
+                    s.send_queue = []
+                    self.streams[sidx] = s
+                    ack_eliciting = true
+                case ConnectionClose(cc):
+                    self.is_closed = true
+                    self.closed_error_code = cc.error_code
+                    self.closed_reason = cc.reason
+                    self.h3_state = H3ConnState.Closed
+                case Stream(sf):
+                    ack_eliciting = true
+                    self._ingest_stream_frame(sf)?
+            fi = fi + 1
+
+        if ack_eliciting:
+            self.ack_pending = true
+        Ok(fn_count)
+
+    # reason: returns unread contiguous reassembled byte count available on stream_id
+    @allow(primitive_api)
+    fn stream_readable_bytes(stream_id: i64) -> i64:
+        val idx = self._find_stream_index(stream_id)
+        if idx < 0:
+            return 0
+        self.streams[idx].contiguous_buf.len()
+
+    # reason: returns total unread bytes (contiguous + out-of-order) buffered on stream_id
+    @allow(primitive_api)
+    fn stream_buffered_bytes(stream_id: i64) -> i64:
+        val idx = self._find_stream_index(stream_id)
+        if idx < 0:
+            return 0
+        self.streams[idx].buffered_unread_bytes()
+
+    me _ingest_stream_frame(sf: QuicStreamFrame) -> Result<bool, text>:
+        val sidx = self._ensure_stream_index(sf.stream_id)
+        var s = self.streams[sidx]
+        if s.reset_error_code >= 0:
+            return Ok(false)
+
+        val seg_end = sf.offset + sf.data.len()
+        if seg_end > s.recv_max_data:
+            return Err("quic: FLOW_CONTROL_ERROR on stream {sf.stream_id} (end {seg_end} > max {s.recv_max_data})")
+
+        val new_high_delta = if seg_end > s.highest_recv_offset:
+            seg_end - s.highest_recv_offset
+        else:
+            0
+        if self.conn_recv_highest_total + new_high_delta > self.conn_recv_max_data:
+            return Err("quic: connection FLOW_CONTROL_ERROR ({self.conn_recv_highest_total + new_high_delta} > {self.conn_recv_max_data})")
+
+        val frontier = s.read_offset + s.contiguous_buf.len()
+        if seg_end > frontier:
+            val trim_front = if sf.offset < frontier: frontier - sf.offset else: 0
+            val trimmed_data = if trim_front > 0:
+                _q_slice_bytes(sf.data, trim_front, sf.data.len())
+            else:
+                sf.data
+            val trimmed_off = sf.offset + trim_front
+
+            if trimmed_off == frontier:
+                var candidate = s
+                candidate.contiguous_buf = _q_concat_bytes(candidate.contiguous_buf, trimmed_data)
+                candidate = _coalesce_ooo_segments(candidate)
+                if candidate.buffered_unread_bytes() > candidate.max_stream_buf_bytes:
+                    return Err("quic: stream {sf.stream_id} receive buffer cap ({s.max_stream_buf_bytes}) exceeded")
+                s = candidate
+            else:
+                val net_new_bytes = trimmed_data.len()
+                if s.buffered_unread_bytes() + net_new_bytes > s.max_stream_buf_bytes:
+                    return Err("quic: stream {sf.stream_id} receive buffer cap ({s.max_stream_buf_bytes}) exceeded")
+                s.ooo_segments.push(QuicRecvSegment(
+                    offset: trimmed_off,
+                    data: trimmed_data
+                ))
+
+        if new_high_delta > 0:
+            s.highest_recv_offset = seg_end
+            self.conn_recv_highest_total = self.conn_recv_highest_total + new_high_delta
+
+        if sf.fin:
+            if s.fin_received and s.final_recv_size != seg_end:
+                return Err("quic: FINAL_SIZE_ERROR on stream {sf.stream_id}")
+            s.fin_received = true
+            s.final_recv_size = seg_end
+
+        if s.fin_received and (s.read_offset + s.contiguous_buf.len() == s.final_recv_size):
+            match h3_stream_transition(s.state, H3StreamEvent.RemoteFinished):
+                case Ok(tr):
+                    s.state = tr.next
+                case Err(_):
+                    pass_do_nothing
+
+        self.streams[sidx] = s
+        Ok(true)
+
+    fn _find_stream_index(stream_id: i64) -> i64:
+        var i: i64 = 0
+        val n = self.streams.len()
+        # cpu-lane-loop-ok: bounded QUIC stream table lookup
+        while i < n:
+            if self.streams[i].stream_id == stream_id:
+                return i
+            i = i + 1
+        return -1
+
+    me _ensure_stream_index(stream_id: i64) -> i64:
+        val existing = self._find_stream_index(stream_id)
+        if existing >= 0:
+            return existing
+        val created = QuicStreamEndpoint.create(
+            stream_id,
+            self.stream_initial_max_data,
+            self.stream_initial_max_data,
+            self.max_stream_buf_bytes
+        )
+        self.streams.push(created)
+        self.streams.len() - 1
+
+fn _coalesce_ooo_segments(stream: QuicStreamEndpoint) -> QuicStreamEndpoint:
+    var s = stream
+    var progressed = true
+    # cpu-lane-loop-ok: bounded out-of-order QUIC STREAM segment coalescing pass
+    while progressed:
+        progressed = false
+        val frontier = s.read_offset + s.contiguous_buf.len()
+        var remaining: [QuicRecvSegment] = []
+        var i: i64 = 0
+        val n = s.ooo_segments.len()
+        # cpu-lane-loop-ok: bounded out-of-order segment scan
+        while i < n:
+            val seg = s.ooo_segments[i]
+            val seg_end = seg.offset + seg.data.len()
+            if seg_end <= frontier:
+                # Already covered by contiguous prefix; drop duplicate
+                progressed = true
+            elif seg.offset <= frontier:
+                val overlap = frontier - seg.offset
+                val tail = _q_slice_bytes(seg.data, overlap, seg.data.len())
+                s.contiguous_buf = _q_concat_bytes(s.contiguous_buf, tail)
+                progressed = true
+            else:
+                remaining.push(seg)
+            i = i + 1
+        s.ooo_segments = remaining
+    s
+
+# ============================================================================
+# End-to-End Client <-> Server Loopback Harness over QuicLoopbackPipe
+# ============================================================================
+
+# reason: pairs client & server QUIC endpoints over an in-memory UDP datagram loopback pipe
+@allow(primitive_api)
+pub class QuicLoopbackPair:
+    client: QuicConnection
+    server: QuicConnection
+    pipe: QuicLoopbackPipe
+
+    # reason: constructs client/server QUIC v1 pair with specified one-way delay and flow-control bounds
+    @allow(primitive_api)
+    static fn create(
+        one_way_delay_us: i64,
+        conn_max_data: i64,
+        stream_max_data: i64,
+        max_stream_buf_bytes: i64
+    ) -> QuicLoopbackPair:
+        val c_cid: [u8] = [(0xca).to_u8(), (0xfe).to_u8(), (0x01).to_u8(), (0x02).to_u8()]
+        val s_cid: [u8] = [(0xbe).to_u8(), (0xef).to_u8(), (0x03).to_u8(), (0x04).to_u8()]
+        QuicLoopbackPair(
+            client: QuicConnection.create(true, c_cid, s_cid, conn_max_data, stream_max_data, max_stream_buf_bytes),
+            server: QuicConnection.create(false, s_cid, c_cid, conn_max_data, stream_max_data, max_stream_buf_bytes),
+            pipe: QuicLoopbackPipe.new(one_way_delay_us)
+        )
+
+    # reason: pumps outbound datagrams and delivers arrived UDP datagrams across loopback pipe up to steps rounds
+    @allow(primitive_api)
+    me pump(start_us: i64, step_us: i64, rounds: i64) -> Result<i64, text>:
+        var now_us = start_us
+        val dt = if step_us > 0: step_us else: 1000
+        var delivered_count: i64 = 0
+        var r: i64 = 0
+        # cpu-lane-loop-ok: bounded deterministic UDP loopback simulation rounds
+        while r < rounds:
+            val c_out = self.client.poll_outbound_datagrams(now_us)
+            var ci: i64 = 0
+            # cpu-lane-loop-ok: bounded client datagram burst enqueue
+            while ci < c_out.len():
+                self.pipe.send_datagram(true, now_us, c_out[ci])
+                ci = ci + 1
+
+            val s_out = self.server.poll_outbound_datagrams(now_us)
+            var si: i64 = 0
+            # cpu-lane-loop-ok: bounded server datagram burst enqueue
+            while si < s_out.len():
+                self.pipe.send_datagram(false, now_us, s_out[si])
+                si = si + 1
+
+            now_us = now_us + dt
+            val rtt_est = if self.pipe.one_way_delay_us > 0:
+                self.pipe.one_way_delay_us * 2
+            else:
+                dt
+
+            val for_server = self.pipe.poll_ready(false, now_us)
+            var fsi: i64 = 0
+            # cpu-lane-loop-ok: bounded server inbound UDP datagram delivery
+            while fsi < for_server.len():
+                val _ = self.server.receive_datagram(for_server[fsi].bytes, now_us, rtt_est)?
+                delivered_count = delivered_count + 1
+                fsi = fsi + 1
+
+            val for_client = self.pipe.poll_ready(true, now_us)
+            var fci: i64 = 0
+            # cpu-lane-loop-ok: bounded client inbound UDP datagram delivery
+            while fci < for_client.len():
+                val _ = self.client.receive_datagram(for_client[fci].bytes, now_us, rtt_est)?
+                delivered_count = delivered_count + 1
+                fci = fci + 1
+
+            r = r + 1
+        Ok(delivered_count)

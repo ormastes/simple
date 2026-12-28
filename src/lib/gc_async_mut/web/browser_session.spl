@@ -128,6 +128,7 @@ use std.gc_async_mut.web.browser_session_context.{
     browser_csp_header_sandbox, browser_session_is_loopback_http,
     browser_session_is_secure_context
 }
+use std.gc_async_mut.web.browser_media_mse.{BrowserMseSessionEngine}
 
 val BROWSER_RUNTIME_FLUSH_ROUND_LIMIT: i32 = 8
 val BROWSER_DOM_BRIDGE_MAX_ELEMENTS: i32 = 4096
@@ -364,6 +365,702 @@ function __simple_canvas_snapshot() {
   }
   return out.join('\n');
 }
+// W3C Media Source Extensions (MSE) + HTMLMediaElement (<video>/<audio>) runtime bridge.
+// Accessors (Object.defineProperty) are installed lazily ONLY when a page creates a
+// <video>, <audio>, or MediaSource instance so non-media pages pay zero overhead.
+if (typeof DOMException === 'undefined') {
+  var DOMException = function(message, name) {
+    this.message = message === undefined ? '' : String(message);
+    this.name = name === undefined ? 'Error' : String(name);
+    this.code = this.name === 'QuotaExceededError' ? 22 : (this.name === 'InvalidStateError' ? 11 : (this.name === 'NotSupportedError' ? 9 : (this.name === 'IndexSizeError' ? 1 : (this.name === 'InvalidAccessError' ? 15 : 0))));
+  };
+  DOMException.prototype = Object.create(Error.prototype);
+  DOMException.prototype.constructor = DOMException;
+  DOMException.INDEX_SIZE_ERR = 1;
+  DOMException.NOT_SUPPORTED_ERR = 9;
+  DOMException.INVALID_STATE_ERR = 11;
+  DOMException.INVALID_ACCESS_ERR = 15;
+  DOMException.QUOTA_EXCEEDED_ERR = 22;
+  window.DOMException = DOMException;
+}
+var __simple_mse_state = {
+  msSeq: 0,
+  elSeq: 0,
+  msById: {},
+  elByKey: {},
+  urlToMs: {},
+  hex256: null,
+  pendingTasks: []
+};
+function __simple_mse_emit(line) {
+  document.__simple_media_ops_text = (document.__simple_media_ops_text || '') + line + '\n';
+  document.__simple_media_dirty = true;
+}
+function __simple_mse_hex(view, len) {
+  if (!__simple_mse_state.hex256) {
+    var digits = '0123456789abcdef';
+    var tbl = [];
+    for (var hi = 0; hi < 16; hi = hi + 1) {
+      for (var lo = 0; lo < 16; lo = lo + 1) {
+        tbl.push(digits.slice(hi, hi + 1) + digits.slice(lo, lo + 1));
+      }
+    }
+    __simple_mse_state.hex256 = tbl;
+  }
+  var t = __simple_mse_state.hex256;
+  var out = [];
+  for (var i = 0; i < len; i = i + 1) {
+    out.push(t[(Number(view[i]) || 0) & 255]);
+  }
+  return out.join('');
+}
+function __simple_mse_init_ev(obj) {
+  obj.__mse_ls = {};
+  obj.addEventListener = function(type, fn) {
+    var k = String(type);
+    if (typeof fn !== 'function') { return; }
+    if (!this.__mse_ls[k]) { this.__mse_ls[k] = []; }
+    var ls = this.__mse_ls[k];
+    for (var i = 0; i < ls.length; i = i + 1) { if (ls[i] === fn) { return; } }
+    ls.push(fn);
+  };
+  obj.removeEventListener = function(type, fn) {
+    var k = String(type);
+    var ls = this.__mse_ls[k];
+    if (!ls) { return; }
+    var kept = [];
+    for (var i = 0; i < ls.length; i = i + 1) { if (ls[i] !== fn) { kept.push(ls[i]); } }
+    this.__mse_ls[k] = kept;
+  };
+  obj.dispatchEvent = function(ev) {
+    if (!ev || !ev.type) { return true; }
+    ev.target = this;
+    ev.currentTarget = this;
+    var ls = this.__mse_ls[String(ev.type)];
+    if (ls) {
+      var snap = ls.slice(0);
+      for (var i = 0; i < snap.length; i = i + 1) {
+        if (ev.immediatePropagationStopped) { break; }
+        snap[i].call(this, ev);
+      }
+    }
+    var onh = this['on' + String(ev.type)];
+    if (typeof onh === 'function' && !ev.immediatePropagationStopped) {
+      onh.call(this, ev);
+    }
+    return !ev.defaultPrevented;
+  };
+}
+function __simple_mse_codec_ok(codec, container) {
+  var c = String(codec || '').trim().toLowerCase();
+  if (c === '') { return false; }
+  var fmt = '';
+  if (c === 'vp9' || c.indexOf('vp09.') === 0) { fmt = 'vp9'; }
+  else if (c === 'av1' || c.indexOf('av01.') === 0) { fmt = 'av1'; }
+  else if (c === 'opus') { fmt = 'opus'; }
+  else if (c === 'flac') { fmt = 'flac'; }
+  else if (c === 'vorbis') { fmt = 'vorbis'; }
+  else { return false; }
+  if (container === 'video/webm') { return fmt === 'vp9' || fmt === 'av1' || fmt === 'opus' || fmt === 'vorbis'; }
+  if (container === 'audio/webm') { return fmt === 'opus' || fmt === 'vorbis'; }
+  if (container === 'video/mp4') { return fmt === 'av1' || fmt === 'vp9' || fmt === 'opus' || fmt === 'flac'; }
+  if (container === 'audio/mp4') { return fmt === 'opus' || fmt === 'flac'; }
+  if (container === 'audio/ogg') { return fmt === 'opus' || fmt === 'vorbis'; }
+  return false;
+}
+function __simple_mse_is_type_supported(mime) {
+  if (mime === undefined || mime === null) { return false; }
+  var s = String(mime).trim();
+  if (s === '') { return false; }
+  var dq = 0;
+  for (var qi = 0; qi < s.length; qi = qi + 1) { if (s.slice(qi, qi + 1) === '"') { dq = dq + 1; } }
+  if (dq % 2 !== 0) { return false; }
+  var semi = s.indexOf(';');
+  if (semi < 0) { return false; }
+  var container = s.slice(0, semi).trim().toLowerCase();
+  if (container !== 'video/webm' && container !== 'audio/webm' && container !== 'video/mp4' && container !== 'audio/mp4' && container !== 'audio/ogg') {
+    return false;
+  }
+  var rest = s.slice(semi + 1).trim();
+  if (rest === '') { return false; }
+  var parts = rest.split(';');
+  var codecs = '';
+  var hasCodecs = false;
+  for (var pi = 0; pi < parts.length; pi = pi + 1) {
+    var p = parts[pi].trim();
+    if (p === '') { return false; }
+    var eq = p.indexOf('=');
+    if (eq <= 0) { return false; }
+    var k = p.slice(0, eq).trim().toLowerCase();
+    var v = p.slice(eq + 1).trim();
+    if (v.length >= 2 && ((v.slice(0, 1) === '"' && v.slice(v.length - 1) === '"') || (v.slice(0, 1) === "'" && v.slice(v.length - 1) === "'"))) {
+      v = v.slice(1, v.length - 1).trim();
+    }
+    if (k === 'codecs') { codecs = v; hasCodecs = true; }
+  }
+  if (!hasCodecs || codecs === '') { return false; }
+  var toks = codecs.split(',');
+  if (toks.length === 0) { return false; }
+  for (var ti = 0; ti < toks.length; ti = ti + 1) {
+    if (!__simple_mse_codec_ok(toks[ti], container)) { return false; }
+  }
+  return true;
+}
+function __simple_mse_can_play_type(mime) {
+  if (mime === undefined || mime === null) { return ''; }
+  var s = String(mime).trim();
+  if (s === '') { return ''; }
+  if (__simple_mse_is_type_supported(s)) { return 'probably'; }
+  var lower = s.toLowerCase();
+  if (lower === 'video/webm' || lower === 'audio/webm' || lower === 'video/mp4' || lower === 'audio/mp4' || lower === 'audio/ogg') {
+    return 'maybe';
+  }
+  return '';
+}
+function TimeRanges(rangesMs) {
+  var r = rangesMs || [];
+  this._ranges = r;
+  this.length = r.length;
+}
+TimeRanges.prototype.start = function(index) {
+  var idx = Number(index);
+  if (isNaN(idx) || idx < 0 || idx >= this._ranges.length) {
+    throw new DOMException('TimeRanges.start index out of bounds', 'IndexSizeError');
+  }
+  return this._ranges[Math.floor(idx)][0] / 1000;
+};
+TimeRanges.prototype.end = function(index) {
+  var idx = Number(index);
+  if (isNaN(idx) || idx < 0 || idx >= this._ranges.length) {
+    throw new DOMException('TimeRanges.end index out of bounds', 'IndexSizeError');
+  }
+  return this._ranges[Math.floor(idx)][1] / 1000;
+};
+window.TimeRanges = TimeRanges;
+function __simple_mse_evictable_bytes(segMeta, playheadMs, keepBehindMs, keepAheadMs, needBytes) {
+  if (!segMeta || segMeta.length === 0 || needBytes <= 0) { return 0; }
+  var kfIdx = -1;
+  for (var i = 0; i < segMeta.length; i = i + 1) {
+    if (segMeta[i][3] === 1 && segMeta[i][0] <= playheadMs) {
+      if (kfIdx < 0 || segMeta[i][0] >= segMeta[kfIdx][0]) { kfIdx = i; }
+    }
+  }
+  var gopStart = -1;
+  var gopEnd = -1;
+  if (kfIdx >= 0) {
+    gopStart = segMeta[kfIdx][0];
+    gopEnd = 9007199254740991;
+    for (var j = 0; j < segMeta.length; j = j + 1) {
+      if (j !== kfIdx && segMeta[j][3] === 1 && segMeta[j][0] > playheadMs && segMeta[j][0] > gopStart) {
+        if (segMeta[j][0] < gopEnd) { gopEnd = segMeta[j][0]; }
+      }
+    }
+  } else {
+    for (var m = 0; m < segMeta.length; m = m + 1) {
+      if (playheadMs >= segMeta[m][0] && playheadMs < segMeta[m][0] + segMeta[m][1]) {
+        gopStart = segMeta[m][0]; gopEnd = segMeta[m][0] + segMeta[m][1]; break;
+      }
+    }
+  }
+  var used = [];
+  for (var u = 0; u < segMeta.length; u = u + 1) { used.push(false); }
+  var freed = 0;
+  var behindCutoff = playheadMs - keepBehindMs;
+  while (freed < needBytes) {
+    var best = -1;
+    for (var b = 0; b < segMeta.length; b = b + 1) {
+      if (used[b]) { continue; }
+      var s = segMeta[b];
+      var inGop = gopStart >= 0 && s[0] >= gopStart && s[0] < gopEnd;
+      if (!inGop && (s[0] + s[1]) <= behindCutoff) {
+        if (best < 0 || s[0] < segMeta[best][0]) { best = b; }
+      }
+    }
+    if (best < 0) { break; }
+    used[best] = true;
+    freed = freed + segMeta[best][2];
+  }
+  var aheadCutoff = playheadMs + keepAheadMs;
+  while (freed < needBytes) {
+    var far = -1;
+    for (var a = 0; a < segMeta.length; a = a + 1) {
+      if (used[a]) { continue; }
+      var sa = segMeta[a];
+      var inGopA = gopStart >= 0 && sa[0] >= gopStart && sa[0] < gopEnd;
+      if (!inGopA && sa[0] >= aheadCutoff) {
+        if (far < 0 || sa[0] > segMeta[far][0]) { far = a; }
+      }
+    }
+    if (far < 0) { break; }
+    used[far] = true;
+    freed = freed + segMeta[far][2];
+  }
+  return freed;
+}
+function SourceBuffer(ms, sbIndex, mime, maxBytes, keepBehindMs, keepAheadMs) {
+  __simple_mse_init_ev(this);
+  this.__ms = ms;
+  this.__sbIndex = sbIndex;
+  this.mimeType = mime;
+  this.__mode = 'segments';
+  this.__updating = false;
+  this.__timestampOffsetMs = 0;
+  this.__appendWindowStartMs = 0;
+  this.__appendWindowEndMs = 9007199254740991;
+  this.__maxBytes = maxBytes;
+  this.__keepBehindMs = keepBehindMs;
+  this.__keepAheadMs = keepAheadMs;
+  this.__totalBytes = 0;
+  this.__evictedBytes = 0;
+  this.__evictedSegments = 0;
+  this.__rangesMs = [];
+  this.__segMeta = [];
+  this.__abortSeq = 0;
+  this.onupdatestart = null;
+  this.onupdate = null;
+  this.onupdateend = null;
+  this.onerror = null;
+  this.onabort = null;
+  var self = this;
+  Object.defineProperty(this, 'mode', {
+    get: function() { return self.__mode; },
+    set: function(v) {
+      if (self.__updating) { throw new DOMException('SourceBuffer is updating', 'InvalidStateError'); }
+      var s = String(v);
+      if (s !== 'segments' && s !== 'sequence') { throw new TypeError('Invalid SourceBuffer mode: ' + s); }
+      self.__mode = s;
+      self.__syncCfg();
+    },
+    configurable: true
+  });
+  Object.defineProperty(this, 'updating', { get: function() { return self.__updating; }, configurable: true });
+  Object.defineProperty(this, 'buffered', { get: function() { return new TimeRanges(self.__rangesMs.slice(0)); }, configurable: true });
+  Object.defineProperty(this, 'timestampOffset', {
+    get: function() { return self.__timestampOffsetMs / 1000; },
+    set: function(v) {
+      if (self.__updating) { throw new DOMException('SourceBuffer is updating', 'InvalidStateError'); }
+      var n = Number(v);
+      if (isNaN(n) || !isFinite(n)) { throw new TypeError('Invalid timestampOffset'); }
+      self.__timestampOffsetMs = Math.round(n * 1000);
+      self.__syncCfg();
+    },
+    configurable: true
+  });
+  Object.defineProperty(this, 'appendWindowStart', {
+    get: function() { return self.__appendWindowStartMs / 1000; },
+    set: function(v) {
+      if (self.__updating) { throw new DOMException('SourceBuffer is updating', 'InvalidStateError'); }
+      var n = Number(v);
+      if (isNaN(n) || n < 0 || Math.round(n * 1000) >= self.__appendWindowEndMs) { throw new TypeError('Invalid appendWindowStart'); }
+      self.__appendWindowStartMs = Math.round(n * 1000);
+      self.__syncCfg();
+    },
+    configurable: true
+  });
+  Object.defineProperty(this, 'appendWindowEnd', {
+    get: function() { return self.__appendWindowEndMs >= 9007199254740991 ? Infinity : (self.__appendWindowEndMs / 1000); },
+    set: function(v) {
+      if (self.__updating) { throw new DOMException('SourceBuffer is updating', 'InvalidStateError'); }
+      var n = Number(v);
+      if (isNaN(n) || n <= (self.__appendWindowStartMs / 1000)) { throw new TypeError('Invalid appendWindowEnd'); }
+      self.__appendWindowEndMs = n === Infinity ? 9007199254740991 : Math.round(n * 1000);
+      self.__syncCfg();
+    },
+    configurable: true
+  });
+  Object.defineProperty(this, 'totalBytes', { get: function() { return self.__totalBytes; }, configurable: true });
+  Object.defineProperty(this, 'evictedBytes', { get: function() { return self.__evictedBytes; }, configurable: true });
+  Object.defineProperty(this, 'evictedSegments', { get: function() { return self.__evictedSegments; }, configurable: true });
+}
+SourceBuffer.prototype.__syncCfg = function() {
+  __simple_mse_emit('sb_cfg|' + this.__ms.__mseId + '|' + this.__sbIndex + '|' + this.__mode + '|' + this.__timestampOffsetMs + '|' + this.__appendWindowStartMs + '|' + this.__appendWindowEndMs + '|' + this.__maxBytes + '|' + this.__keepBehindMs + '|' + this.__keepAheadMs);
+};
+SourceBuffer.prototype.setQuotaConfig = function(opts) {
+  if (!opts || typeof opts !== 'object') { return; }
+  if (opts.maxBytes !== undefined) { this.__maxBytes = Math.max(1, Math.floor(Number(opts.maxBytes))); }
+  if (opts.keepBehindSec !== undefined) { this.__keepBehindMs = Math.max(0, Math.round(Number(opts.keepBehindSec) * 1000)); }
+  if (opts.keepBehindMs !== undefined) { this.__keepBehindMs = Math.max(0, Math.floor(Number(opts.keepBehindMs))); }
+  if (opts.keepAheadSec !== undefined) { this.__keepAheadMs = Math.max(1, Math.round(Number(opts.keepAheadSec) * 1000)); }
+  if (opts.keepAheadMs !== undefined) { this.__keepAheadMs = Math.max(1, Math.floor(Number(opts.keepAheadMs))); }
+  this.__syncCfg();
+};
+SourceBuffer.prototype.appendBuffer = function(data) {
+  if (this.__updating) { throw new DOMException('SourceBuffer is still updating', 'InvalidStateError'); }
+  if (!this.__ms || this.__ms.__readyState === 'closed' || this.__removed) {
+    throw new DOMException('MediaSource is not open', 'InvalidStateError');
+  }
+  if (!data || typeof data !== 'object') { throw new TypeError('appendBuffer requires BufferSource'); }
+  var view = data;
+  if (data.__simple_array_buffer === true || (typeof data.byteLength === 'number' && data.length === undefined)) {
+    view = (typeof data.buffer === 'object' && data.buffer) ? new Uint8Array(data.buffer, Number(data.byteOffset || 0), Number(data.byteLength || 0)) : new Uint8Array(data);
+  }
+  var byteLen = Number(view.length || 0);
+  var playheadMs = (this.__ms.__mediaEl && typeof this.__ms.__mediaEl.__currentTimeMs === 'number') ? this.__ms.__mediaEl.__currentTimeMs : 0;
+  if (this.__totalBytes + byteLen > this.__maxBytes) {
+    var need = (this.__totalBytes + byteLen) - this.__maxBytes;
+    var evictable = __simple_mse_evictable_bytes(this.__segMeta, playheadMs, this.__keepBehindMs, this.__keepAheadMs, need);
+    if ((this.__totalBytes - evictable) + byteLen > this.__maxBytes) {
+      throw new DOMException('SourceBuffer quota exceeded (' + this.__totalBytes + ' + ' + byteLen + ' > ' + this.__maxBytes + ')', 'QuotaExceededError');
+    }
+  }
+  if (this.__ms.__readyState === 'ended') { this.__ms.__readyState = 'open'; }
+  this.__updating = true;
+  var seq = this.__abortSeq;
+  var hex = __simple_mse_hex(view, byteLen);
+  __simple_mse_emit('sb_append|' + this.__ms.__mseId + '|' + this.__sbIndex + '|' + playheadMs + '|' + hex);
+  this.dispatchEvent(new Event('updatestart'));
+  __simple_mse_state.pendingTasks.push(['sb_done', this, seq]);
+};
+SourceBuffer.prototype.remove = function(startSec, endSec) {
+  if (this.__updating) { throw new DOMException('SourceBuffer is still updating', 'InvalidStateError'); }
+  if (!this.__ms || this.__ms.__readyState !== 'open' || this.__removed) {
+    throw new DOMException('MediaSource is not open', 'InvalidStateError');
+  }
+  var s = Number(startSec);
+  var e = Number(endSec);
+  if (isNaN(s) || isNaN(e) || s < 0 || e <= s) {
+    throw new TypeError('Invalid SourceBuffer.remove range');
+  }
+  this.__updating = true;
+  var seq = this.__abortSeq;
+  var sMs = Math.round(s * 1000);
+  var eMs = e === Infinity ? 9007199254740991 : Math.round(e * 1000);
+  __simple_mse_emit('sb_remove|' + this.__ms.__mseId + '|' + this.__sbIndex + '|' + sMs + '|' + eMs);
+  this.dispatchEvent(new Event('updatestart'));
+  __simple_mse_state.pendingTasks.push(['sb_done', this, seq]);
+};
+SourceBuffer.prototype.abort = function() {
+  if (!this.__ms || this.__ms.__readyState !== 'open' || this.__removed) {
+    throw new DOMException('MediaSource is not open', 'InvalidStateError');
+  }
+  this.__abortSeq = this.__abortSeq + 1;
+  __simple_mse_emit('sb_abort|' + this.__ms.__mseId + '|' + this.__sbIndex);
+  if (this.__updating) {
+    this.__updating = false;
+    this.dispatchEvent(new Event('abort'));
+    this.dispatchEvent(new Event('updateend'));
+  }
+};
+window.SourceBuffer = SourceBuffer;
+function MediaSource(opts) {
+  __simple_mse_init_ev(this);
+  __simple_mse_state.msSeq = __simple_mse_state.msSeq + 1;
+  this.__simple_is_media_source = true;
+  this.__mseId = __simple_mse_state.msSeq;
+  this.__readyState = 'closed';
+  this.__durationMs = -1;
+  this.__buffers = [];
+  this.__mediaEl = null;
+  var vMax = (opts && opts.videoMaxBytes) ? Number(opts.videoMaxBytes) : (window.__SIMPLE_MSE_VIDEO_MAX_BYTES ? Number(window.__SIMPLE_MSE_VIDEO_MAX_BYTES) : 50331648);
+  var aMax = (opts && opts.audioMaxBytes) ? Number(opts.audioMaxBytes) : (window.__SIMPLE_MSE_AUDIO_MAX_BYTES ? Number(window.__SIMPLE_MSE_AUDIO_MAX_BYTES) : 8388608);
+  this.__videoMaxBytes = Math.max(1, Math.floor(vMax));
+  this.__audioMaxBytes = Math.max(1, Math.floor(aMax));
+  this.__keepBehindMs = window.__SIMPLE_MSE_KEEP_BEHIND_MS !== undefined ? Math.max(0, Math.floor(Number(window.__SIMPLE_MSE_KEEP_BEHIND_MS))) : 15000;
+  this.__keepAheadMs = window.__SIMPLE_MSE_KEEP_AHEAD_MS !== undefined ? Math.max(1, Math.floor(Number(window.__SIMPLE_MSE_KEEP_AHEAD_MS))) : 30000;
+  this.onsourceopen = null;
+  this.onsourceended = null;
+  this.onsourceclose = null;
+  __simple_mse_state.msById[String(this.__mseId)] = this;
+  __simple_mse_emit('ms_new|' + this.__mseId + '|' + this.__videoMaxBytes + '|' + this.__audioMaxBytes);
+  var self = this;
+  Object.defineProperty(this, 'readyState', { get: function() { return self.__readyState; }, configurable: true });
+  Object.defineProperty(this, 'sourceBuffers', { get: function() { return self.__buffers; }, configurable: true });
+  Object.defineProperty(this, 'activeSourceBuffers', { get: function() { return self.__buffers; }, configurable: true });
+  Object.defineProperty(this, 'duration', {
+    get: function() { return self.__durationMs < 0 ? NaN : (self.__durationMs / 1000); },
+    set: function(v) {
+      if (self.__readyState !== 'open') { throw new DOMException('MediaSource is not open', 'InvalidStateError'); }
+      for (var i = 0; i < self.__buffers.length; i = i + 1) {
+        if (self.__buffers[i].__updating) { throw new DOMException('SourceBuffer is updating', 'InvalidStateError'); }
+      }
+      var n = Number(v);
+      if (isNaN(n) || n < 0) { throw new TypeError('Invalid MediaSource.duration'); }
+      self.__durationMs = n === Infinity ? 9007199254740991 : Math.round(n * 1000);
+      __simple_mse_emit('ms_duration|' + self.__mseId + '|' + self.__durationMs);
+    },
+    configurable: true
+  });
+}
+MediaSource.isTypeSupported = __simple_mse_is_type_supported;
+MediaSource.prototype.addSourceBuffer = function(mime) {
+  if (this.__readyState !== 'open') { throw new DOMException('MediaSource is not open', 'InvalidStateError'); }
+  var m = mime === undefined || mime === null ? '' : String(mime).trim();
+  if (m === '') { throw new TypeError('MIME type must not be empty'); }
+  if (!__simple_mse_is_type_supported(m)) { throw new DOMException('Unsupported MSE type: ' + m, 'NotSupportedError'); }
+  if (this.__buffers.length >= 8) { throw new DOMException('SourceBuffer limit reached', 'QuotaExceededError'); }
+  var isVid = m.toLowerCase().indexOf('video/') === 0;
+  var cap = isVid ? this.__videoMaxBytes : this.__audioMaxBytes;
+  var sbIdx = this.__buffers.length;
+  var sb = new SourceBuffer(this, sbIdx, m, cap, this.__keepBehindMs, this.__keepAheadMs);
+  this.__buffers.push(sb);
+  __simple_mse_emit('sb_add|' + this.__mseId + '|' + sbIdx + '|' + m + '|' + cap + '|' + this.__keepBehindMs + '|' + this.__keepAheadMs);
+  return sb;
+};
+MediaSource.prototype.endOfStream = function(errorKind) {
+  if (this.__readyState !== 'open') { throw new DOMException('MediaSource is not open', 'InvalidStateError'); }
+  for (var i = 0; i < this.__buffers.length; i = i + 1) {
+    if (this.__buffers[i].__updating) { throw new DOMException('SourceBuffer is updating', 'InvalidStateError'); }
+  }
+  var err = errorKind === undefined || errorKind === null ? '' : String(errorKind);
+  if (err !== '' && err !== 'network' && err !== 'decode') { throw new TypeError('Invalid endOfStream error: ' + err); }
+  this.__readyState = 'ended';
+  __simple_mse_emit('ms_eos|' + this.__mseId + '|' + err);
+  __simple_mse_state.pendingTasks.push(['sourceended', this, 0]);
+};
+window.MediaSource = MediaSource;
+function __simple_media_fire(el, evName) {
+  var ev = new Event(evName);
+  if (typeof el.dispatchEvent === 'function') { el.dispatchEvent(ev); }
+  var onh = el['on' + evName];
+  if (typeof onh === 'function') { onh.call(el, ev); }
+}
+function __simple_install_media_el(el) {
+  if (!el || el.__simple_media_ready) { return el; }
+  el.__simple_media_ready = true;
+  var tag = String(el.tagName || 'VIDEO').toUpperCase();
+  var ord = __simple_mse_state.elSeq;
+  __simple_mse_state.elSeq = ord + 1;
+  var key = el.id ? String(el.id) : ('media_' + ord);
+  el.__mediaKey = key;
+  el.__mediaOrdinal = ord;
+  el.__src = el.__attrs && el.__attrs.src !== undefined ? String(el.__attrs.src) : '';
+  el.__poster = el.__attrs && el.__attrs.poster !== undefined ? String(el.__attrs.poster) : '';
+  el.__currentTimeMs = 0;
+  el.__durationMs = -1;
+  el.__paused = true;
+  el.__ended = false;
+  el.__readyState = 0;
+  el.__volumeMilli = 1000;
+  el.__muted = el.__attrs && el.__attrs.muted !== undefined;
+  el.__playbackRateMilli = 1000;
+  el.__videoWidth = 0;
+  el.__videoHeight = 0;
+  el.__renderedFrames = 0;
+  el.__droppedFrames = 0;
+  el.__rangesMs = [];
+  el.__attachedMs = null;
+  __simple_mse_state.elByKey[key] = el;
+  __simple_mse_emit('el_init|' + key + '|' + (el.id ? String(el.id) : '') + '|' + ord + '|' + tag + '|' + el.__poster);
+  function attachSrc(nextSrc) {
+    var u = nextSrc === undefined || nextSrc === null ? '' : String(nextSrc);
+    el.__src = u;
+    if (el.__attrs) { el.__attrs.src = u === '' ? undefined : u; }
+    var ms = __simple_mse_state.urlToMs[u];
+    if (ms) {
+      el.__attachedMs = ms;
+      ms.__mediaEl = el;
+      if (el.id && el.__mediaKey !== String(el.id)) {
+        delete __simple_mse_state.elByKey[el.__mediaKey];
+        el.__mediaKey = String(el.id);
+        __simple_mse_state.elByKey[el.__mediaKey] = el;
+      }
+      if (ms.__readyState === 'closed') {
+        ms.__readyState = 'open';
+        __simple_mse_emit('ms_attach|' + el.__mediaKey + '|' + (el.id ? String(el.id) : '') + '|' + ms.__mseId + '|' + u);
+        __simple_mse_state.pendingTasks.push(['sourceopen', ms, 0]);
+      }
+    }
+  }
+  Object.defineProperty(el, 'src', {
+    get: function() { return el.__src; },
+    set: function(v) { attachSrc(v); document.__simple_js_dom_dirty = true; },
+    configurable: true
+  });
+  if (tag === 'VIDEO') {
+    Object.defineProperty(el, 'poster', {
+      get: function() { return el.__poster; },
+      set: function(v) {
+        var p = v === undefined || v === null ? '' : String(v);
+        el.__poster = p;
+        if (el.__attrs) { el.__attrs.poster = p === '' ? undefined : p; }
+        __simple_mse_emit('media_poster|' + el.__mediaKey + '|' + p);
+        document.__simple_js_dom_dirty = true;
+      },
+      configurable: true
+    });
+    Object.defineProperty(el, 'videoWidth', { get: function() { return el.__videoWidth; }, configurable: true });
+    Object.defineProperty(el, 'videoHeight', { get: function() { return el.__videoHeight; }, configurable: true });
+  }
+  Object.defineProperty(el, 'currentTime', {
+    get: function() { return el.__currentTimeMs / 1000; },
+    set: function(v) {
+      var n = Number(v);
+      if (isNaN(n) || !isFinite(n)) { return; }
+      var msVal = Math.max(0, Math.round(n * 1000));
+      if (el.__durationMs >= 0 && msVal > el.__durationMs) { msVal = el.__durationMs; }
+      el.__currentTimeMs = msVal;
+      el.__ended = false;
+      __simple_mse_emit('media_seek|' + el.__mediaKey + '|' + msVal);
+    },
+    configurable: true
+  });
+  Object.defineProperty(el, 'duration', {
+    get: function() { return el.__durationMs < 0 ? NaN : (el.__durationMs / 1000); },
+    configurable: true
+  });
+  Object.defineProperty(el, 'paused', { get: function() { return el.__paused; }, configurable: true });
+  Object.defineProperty(el, 'ended', { get: function() { return el.__ended; }, configurable: true });
+  Object.defineProperty(el, 'readyState', { get: function() { return el.__readyState; }, configurable: true });
+  Object.defineProperty(el, 'buffered', { get: function() { return new TimeRanges(el.__rangesMs.slice(0)); }, configurable: true });
+  Object.defineProperty(el, 'volume', {
+    get: function() { return el.__volumeMilli / 1000; },
+    set: function(v) {
+      var n = Number(v);
+      if (isNaN(n) || n < 0 || n > 1) { throw new DOMException('Volume must be in [0, 1]', 'IndexSizeError'); }
+      el.__volumeMilli = Math.round(n * 1000);
+      __simple_mse_emit('media_vol|' + el.__mediaKey + '|' + el.__volumeMilli);
+      __simple_media_fire(el, 'volumechange');
+    },
+    configurable: true
+  });
+  Object.defineProperty(el, 'muted', {
+    get: function() { return el.__muted; },
+    set: function(v) {
+      el.__muted = !!v;
+      __simple_mse_emit('media_mute|' + el.__mediaKey + '|' + (el.__muted ? '1' : '0'));
+      __simple_media_fire(el, 'volumechange');
+    },
+    configurable: true
+  });
+  Object.defineProperty(el, 'playbackRate', {
+    get: function() { return el.__playbackRateMilli / 1000; },
+    set: function(v) {
+      var n = Number(v);
+      if (isNaN(n) || n <= 0) { return; }
+      el.__playbackRateMilli = Math.round(n * 1000);
+      __simple_mse_emit('media_rate|' + el.__mediaKey + '|' + el.__playbackRateMilli);
+      __simple_media_fire(el, 'ratechange');
+    },
+    configurable: true
+  });
+  var origSetAttr = el.setAttribute;
+  el.setAttribute = function(name, value) {
+    var k = String(name).toLowerCase();
+    origSetAttr.call(this, name, value);
+    if (k === 'id' && value) {
+      var nk = String(value);
+      if (this.__mediaKey !== nk) {
+        delete __simple_mse_state.elByKey[this.__mediaKey];
+        this.__mediaKey = nk;
+        __simple_mse_state.elByKey[nk] = this;
+      }
+    } else if (k === 'src') {
+      attachSrc(value);
+    } else if (k === 'poster' && tag === 'VIDEO') {
+      this.__poster = String(value);
+      __simple_mse_emit('media_poster|' + this.__mediaKey + '|' + this.__poster);
+    }
+  };
+  return el;
+}
+function __simple_hydrate_media_elements() {
+  var all = document.__simple_elements || [];
+  for (var i = 0; i < all.length; i = i + 1) {
+    var el = all[i];
+    if (el && !el.__simple_media_ready) {
+      var t = String(el.tagName || '').toUpperCase();
+      if (t === 'VIDEO' || t === 'AUDIO') {
+        __simple_install_media_el(el);
+      }
+    }
+  }
+}
+window.__simple_media_apply_host_snap = function() {
+  var snap = document.__simple_media_host_snap;
+  if (!snap || typeof snap !== 'string') { return; }
+  document.__simple_media_host_snap = '';
+  var lines = snap.split('\n');
+  for (var i = 0; i < lines.length; i = i + 1) {
+    var line = lines[i];
+    if (!line) { continue; }
+    var f = line.split('|');
+    var kind = f[0];
+    if (kind === 'ms' && f.length >= 4) {
+      var ms = __simple_mse_state.msById[f[1]];
+      if (ms) {
+        ms.__readyState = f[2];
+        ms.__durationMs = Number(f[3]);
+      }
+    } else if (kind === 'sb' && f.length >= 9) {
+      var ms2 = __simple_mse_state.msById[f[1]];
+      var sbIdx = Number(f[2]);
+      if (ms2 && ms2.__buffers[sbIdx]) {
+        var sb = ms2.__buffers[sbIdx];
+        sb.__totalBytes = Number(f[3]);
+        sb.__evictedBytes = Number(f[4]);
+        sb.__evictedSegments = Number(f[5]);
+        sb.__timestampOffsetMs = Number(f[6]);
+        var rOut = [];
+        if (f[7] !== '') {
+          var rParts = f[7].split(',');
+          for (var ri = 0; ri < rParts.length; ri = ri + 1) {
+            var se = rParts[ri].split(':');
+            if (se.length === 2) { rOut.push([Number(se[0]), Number(se[1])]); }
+          }
+        }
+        sb.__rangesMs = rOut;
+        var mOut = [];
+        if (f[8] !== '') {
+          var mParts = f[8].split(',');
+          for (var mi = 0; mi < mParts.length; mi = mi + 1) {
+            var mf = mParts[mi].split(':');
+            if (mf.length === 4) { mOut.push([Number(mf[0]), Number(mf[1]), Number(mf[2]), Number(mf[3])]); }
+          }
+        }
+        sb.__segMeta = mOut;
+      }
+    } else if (kind === 'el' && f.length >= 12) {
+      var el = __simple_mse_state.elByKey[f[1]];
+      if (el) {
+        el.__currentTimeMs = Number(f[2]);
+        el.__durationMs = Number(f[3]);
+        el.__readyState = Number(f[4]);
+        el.__paused = f[5] === '1';
+        el.__ended = f[6] === '1';
+        el.__videoWidth = Number(f[7]);
+        el.__videoHeight = Number(f[8]);
+        el.__renderedFrames = Number(f[9]);
+        el.__droppedFrames = Number(f[10]);
+        var erOut = [];
+        if (f[11] !== '') {
+          var erParts = f[11].split(',');
+          for (var eri = 0; eri < erParts.length; eri = eri + 1) {
+            var ese = erParts[eri].split(':');
+            if (ese.length === 2) { erOut.push([Number(ese[0]), Number(ese[1])]); }
+          }
+        }
+        el.__rangesMs = erOut;
+      }
+    } else if (kind === 'ev' && f.length >= 3) {
+      var evEl = __simple_mse_state.elByKey[f[1]];
+      if (evEl && f[2] !== '') {
+        var evs = f[2].split(',');
+        for (var evi = 0; evi < evs.length; evi = evi + 1) {
+          if (evs[evi] !== '') { __simple_media_fire(evEl, evs[evi]); }
+        }
+      }
+    }
+  }
+  if (__simple_mse_state.pendingTasks.length > 0) {
+    var tasks = __simple_mse_state.pendingTasks.slice(0);
+    __simple_mse_state.pendingTasks = [];
+    for (var ti = 0; ti < tasks.length; ti = ti + 1) {
+      var tk = tasks[ti];
+      if (tk[0] === 'sourceopen' && tk[1]) {
+        tk[1].dispatchEvent(new Event('sourceopen'));
+      } else if (tk[0] === 'sourceended' && tk[1]) {
+        tk[1].dispatchEvent(new Event('sourceended'));
+      } else if (tk[0] === 'sb_done' && tk[1]) {
+        var tSb = tk[1];
+        if (tSb.__abortSeq === tk[2] && tSb.__updating) {
+          tSb.__updating = false;
+          tSb.dispatchEvent(new Event('update'));
+          tSb.dispatchEvent(new Event('updateend'));
+        }
+      }
+    }
+  }
+};
 """
 
 val BROWSER_DOM_LINK_TREE_JS: text = "document.activeElement = document.body || null; __simple_link_tree();"
@@ -483,6 +1180,13 @@ fn _browser_source_needs_dom_bridge(source: text) -> bool:
         source.contains("getContext") or
         source.contains("new Image") or
         source.contains("new Audio") or
+        source.contains("MediaSource") or
+        source.contains("SourceBuffer") or
+        source.contains("TimeRanges") or
+        source.contains("HTMLMediaElement") or
+        source.contains("HTMLVideoElement") or
+        source.contains("HTMLAudioElement") or
+        source.contains("createObjectURL") or
         source.contains("eval(") or
         source.contains("Function(") or
         source.contains("window[") or
@@ -565,7 +1269,7 @@ val BROWSER_DOM_BOOTSTRAP_STATIC_JS: text = (
     "var __simple_el_proto = \{ ownerDocument: document, namespaceURI: 'http://www.w3.org/1999/xhtml', closest: __simple_el_closest, matches: __simple_el_matches, remove: __simple_el_remove, click: __simple_el_click, contains: __simple_el_contains, cloneNode: __simple_el_clone, getElementsByTagName: __simple_el_get_by_tag, getElementsByClassName: __simple_el_get_by_cls, getAttribute: __simple_el_get_attr, hasAttribute: __simple_el_has_attr, setAttribute: __simple_el_set_attr, removeAttribute: __simple_el_rm_attr, toggleAttribute: __simple_el_toggle_attr, getAttributeNames: __simple_el_get_attr_names, hasAttributes: __simple_el_has_attrs, hasChildNodes: __simple_el_has_child_nodes, appendChild: __simple_el_append_child, insertBefore: __simple_el_insert_before, removeChild: __simple_el_remove_child, replaceChild: __simple_el_replace_child, append: __simple_el_append, prepend: __simple_el_prepend, before: __simple_el_before, after: __simple_el_after, replaceWith: __simple_el_replace_with, insertAdjacentElement: __simple_el_insert_adj_el, insertAdjacentText: __simple_el_insert_adj_txt, querySelector: __simple_el_qs, querySelectorAll: __simple_el_qsa, focus: __simple_el_focus, blur: __simple_el_blur \}; " +
     "var __simple_tag_protos = \{\}; " +
     "function __simple_proto_for_tag(tag) \{ var tp = __simple_tag_protos[String(tag || '').toUpperCase()]; return tp || __simple_el_proto; \} " +
-    "function __simple_dom_install(el, skipKids) \{ if (!el || el.__simple_dom_ready) \{ if (el) \{ var __instP = __simple_proto_for_tag(el.tagName); if (el.__proto__ === __simple_el_proto && __instP !== __simple_el_proto) \{ el.__proto__ = __instP; \} \} return el; \} el.__simple_dom_ready = true; el.__proto__ = __simple_proto_for_tag(el.tagName); if (!el.__attrs) \{ el.__attrs = \{\}; \} if (!el.localName) \{ el.localName = String(el.tagName || 'div').toLowerCase(); \} if (!el.attributes) \{ if (el.__simple_has_attrs === false) \{ el.attributes = []; el.dataset = \{\}; \} else \{ __simple_sync_attrs(el); \} \} var __domTag = String(el.tagName || '').toUpperCase(); if (__domTag === 'CANVAS') \{ el.getContext = __simple_canvas_get_context; \} if (__domTag === 'FORM') \{ if (el.action === undefined) \{ el.action = el.__attrs.action !== undefined ? String(el.__attrs.action) : ''; \} if (el.method === undefined) \{ el.method = el.__attrs.method !== undefined ? String(el.__attrs.method) : 'get'; \} el.__simple_init_action = el.action; el.__simple_init_method = el.method; el.submit = __simple_form_submit; \} if (!skipKids) \{ if (!el.children) \{ el.children = []; \} if (!el.childNodes) \{ el.childNodes = el.children; \} if (el.parentNode === undefined) \{ el.parentNode = null; \} __simple_sync_kids(el); \} if (el.hidden === undefined) \{ el.hidden = el.__attrs.hidden !== undefined; \} if (el.tabIndex === undefined) \{ el.tabIndex = el.__attrs.tabindex !== undefined ? Number(el.__attrs.tabindex) : ((__domTag === 'BUTTON' || __domTag === 'INPUT' || __domTag === 'SELECT' || __domTag === 'TEXTAREA' || __domTag === 'A') ? 0 : -1); \} if (el.scrollTop === undefined) \{ el.scrollTop = Number(el.__attrs['data-scroll-top'] || 0); \} if (el.scrollLeft === undefined) \{ el.scrollLeft = Number(el.__attrs['data-scroll-left'] || 0); \} if (!el.addEventListener) \{ el.addEventListener = document.addEventListener; el.removeEventListener = document.removeEventListener; el.dispatchEvent = document.dispatchEvent; \} if (__domTag === 'DETAILS' || __domTag === 'DIALOG') \{ el.open = el.__attrs.open !== undefined && el.__attrs.open !== null; \} if (__domTag === 'DIALOG') \{ el.returnValue = ''; el.show = __simple_dialog_show; el.showModal = __simple_dialog_show; el.close = __simple_dialog_close; \} if (el.style) \{ el.style.__proto__ = __simple_style_proto; \} " +
+    "function __simple_dom_install(el, skipKids) \{ if (!el || el.__simple_dom_ready) \{ if (el) \{ var __instP = __simple_proto_for_tag(el.tagName); if (el.__proto__ === __simple_el_proto && __instP !== __simple_el_proto) \{ el.__proto__ = __instP; \} var __eTag = String(el.tagName || '').toUpperCase(); if ((__eTag === 'VIDEO' || __eTag === 'AUDIO') && !el.__simple_media_ready) \{ __simple_install_media_el(el); \} \} return el; \} el.__simple_dom_ready = true; el.__proto__ = __simple_proto_for_tag(el.tagName); if (!el.__attrs) \{ el.__attrs = \{\}; \} if (!el.localName) \{ el.localName = String(el.tagName || 'div').toLowerCase(); \} if (!el.attributes) \{ if (el.__simple_has_attrs === false) \{ el.attributes = []; el.dataset = \{\}; \} else \{ __simple_sync_attrs(el); \} \} var __domTag = String(el.tagName || '').toUpperCase(); if (__domTag === 'CANVAS') \{ el.getContext = __simple_canvas_get_context; \} if (__domTag === 'VIDEO' || __domTag === 'AUDIO') \{ __simple_install_media_el(el); \} if (__domTag === 'FORM') \{ if (el.action === undefined) \{ el.action = el.__attrs.action !== undefined ? String(el.__attrs.action) : ''; \} if (el.method === undefined) \{ el.method = el.__attrs.method !== undefined ? String(el.__attrs.method) : 'get'; \} el.__simple_init_action = el.action; el.__simple_init_method = el.method; el.submit = __simple_form_submit; \} if (!skipKids) \{ if (!el.children) \{ el.children = []; \} if (!el.childNodes) \{ el.childNodes = el.children; \} if (el.parentNode === undefined) \{ el.parentNode = null; \} __simple_sync_kids(el); \} if (el.hidden === undefined) \{ el.hidden = el.__attrs.hidden !== undefined; \} if (el.tabIndex === undefined) \{ el.tabIndex = el.__attrs.tabindex !== undefined ? Number(el.__attrs.tabindex) : ((__domTag === 'BUTTON' || __domTag === 'INPUT' || __domTag === 'SELECT' || __domTag === 'TEXTAREA' || __domTag === 'A') ? 0 : -1); \} if (el.scrollTop === undefined) \{ el.scrollTop = Number(el.__attrs['data-scroll-top'] || 0); \} if (el.scrollLeft === undefined) \{ el.scrollLeft = Number(el.__attrs['data-scroll-left'] || 0); \} if (!el.addEventListener) \{ el.addEventListener = document.addEventListener; el.removeEventListener = document.removeEventListener; el.dispatchEvent = document.dispatchEvent; \} if (__domTag === 'DETAILS' || __domTag === 'DIALOG') \{ el.open = el.__attrs.open !== undefined && el.__attrs.open !== null; \} if (__domTag === 'DIALOG') \{ el.returnValue = ''; el.show = __simple_dialog_show; el.showModal = __simple_dialog_show; el.close = __simple_dialog_close; \} if (el.style) \{ el.style.__proto__ = __simple_style_proto; \} " +
     "el.classList = \{ __proto__: __simple_cl_proto, __el: el, length: el.className ? __simple_split_ws(el.className).length : 0 \}; " +
     "if (document.__simple_layout_bind && !__simple_el_proto.__simple_layout_bound) \{ document.__simple_layout_bind(el); \} " +
     "return el; \} " +
@@ -591,6 +1295,10 @@ val BROWSER_DOM_BOOTSTRAP_STATIC_JS: text = (
     "var HTMLSelectElement = __simple_def_html_ctor('HTMLSelectElement', ['SELECT']); " +
     "var HTMLTextAreaElement = __simple_def_html_ctor('HTMLTextAreaElement', ['TEXTAREA']); " +
     "var SVGElement = __simple_def_html_ctor('SVGElement', ['SVG', 'PATH', 'G', 'RECT', 'CIRCLE', 'ELLIPSE', 'LINE', 'POLYLINE', 'POLYGON', 'USE', 'DEFS', 'STOP']); " +
+    "if (typeof HTMLMediaElement === 'undefined') \{ var HTMLMediaElement = function() \{\}; HTMLMediaElement.prototype = Object.create(__simple_el_proto); HTMLMediaElement.prototype.constructor = HTMLMediaElement; HTMLMediaElement.HAVE_NOTHING = 0; HTMLMediaElement.HAVE_METADATA = 1; HTMLMediaElement.HAVE_CURRENT_DATA = 2; HTMLMediaElement.HAVE_FUTURE_DATA = 3; HTMLMediaElement.HAVE_ENOUGH_DATA = 4; HTMLMediaElement.prototype.HAVE_NOTHING = 0; HTMLMediaElement.prototype.HAVE_METADATA = 1; HTMLMediaElement.prototype.HAVE_CURRENT_DATA = 2; HTMLMediaElement.prototype.HAVE_FUTURE_DATA = 3; HTMLMediaElement.prototype.HAVE_ENOUGH_DATA = 4; HTMLMediaElement.prototype.canPlayType = __simple_mse_can_play_type; HTMLMediaElement.prototype.play = function() \{ __simple_install_media_el(this); if (this.__ended) \{ this.__currentTimeMs = 0; this.__ended = false; \} this.__paused = false; __simple_mse_emit('media_play|' + this.__mediaKey); return typeof Promise === 'function' && Promise.resolve ? Promise.resolve() : undefined; \}; HTMLMediaElement.prototype.pause = function() \{ __simple_install_media_el(this); if (!this.__paused) \{ this.__paused = true; __simple_mse_emit('media_pause|' + this.__mediaKey); \} \}; HTMLMediaElement.prototype.load = function() \{ __simple_install_media_el(this); this.__currentTimeMs = 0; this.__paused = true; this.__ended = false; \}; window.HTMLMediaElement = HTMLMediaElement; \} " +
+    "if (typeof HTMLVideoElement === 'undefined') \{ var HTMLVideoElement = function() \{\}; HTMLVideoElement.prototype = Object.create(HTMLMediaElement.prototype); HTMLVideoElement.prototype.constructor = HTMLVideoElement; HTMLVideoElement.prototype.getVideoPlaybackQuality = function() \{ __simple_install_media_el(this); var nowVal = (typeof performance === 'object' && performance && typeof performance.now === 'function') ? performance.now() : 0; return \{ creationTime: nowVal, totalVideoFrames: (this.__renderedFrames || 0) + (this.__droppedFrames || 0), droppedVideoFrames: this.__droppedFrames || 0, corruptedVideoFrames: 0 \}; \}; __simple_tag_protos['VIDEO'] = HTMLVideoElement.prototype; window.HTMLVideoElement = HTMLVideoElement; \} " +
+    "if (typeof HTMLAudioElement === 'undefined') \{ var HTMLAudioElement = function() \{\}; HTMLAudioElement.prototype = Object.create(HTMLMediaElement.prototype); HTMLAudioElement.prototype.constructor = HTMLAudioElement; __simple_tag_protos['AUDIO'] = HTMLAudioElement.prototype; window.HTMLAudioElement = HTMLAudioElement; \} " +
+    "if (typeof Audio === 'undefined') \{ var Audio = function(src) \{ var a = document.createElement('audio'); if (src !== undefined) \{ a.src = String(src); \} return a; \}; Audio.prototype = HTMLAudioElement.prototype; window.Audio = Audio; \} " +
     "if (typeof Image === 'undefined') \{ var Image = function(w, h) \{ var img = document.createElement('img'); if (w !== undefined) \{ img.width = Number(w); \} if (h !== undefined) \{ img.height = Number(h); \} return img; \}; Image.prototype = HTMLImageElement.prototype; window.Image = Image; \} " +
     "if (typeof DocumentFragment === 'undefined') { var DocumentFragment = function() {}; DocumentFragment.prototype = {}; window.DocumentFragment = DocumentFragment; } " +
     "if (typeof MutationObserver === 'undefined') { var MutationObserver = function(cb) { this.__cb = cb; this.__records = []; }; MutationObserver.prototype.observe = function() {}; MutationObserver.prototype.disconnect = function() {}; MutationObserver.prototype.takeRecords = function() { var r = this.__records; this.__records = []; return r; }; window.MutationObserver = MutationObserver; } " +
@@ -602,6 +1310,7 @@ val BROWSER_DOM_BOOTSTRAP_STATIC_JS: text = (
     "if (typeof queueMicrotask === 'undefined') { var queueMicrotask = function(fn) { if (typeof Promise !== 'undefined' && Promise.resolve) { Promise.resolve().then(fn); } else if (typeof setTimeout === 'function') { setTimeout(fn, 0); } }; window.queueMicrotask = queueMicrotask; } " +
     "if (typeof requestIdleCallback === 'undefined') { var requestIdleCallback = function(cb) { return setTimeout(function() { cb({ didTimeout: false, timeRemaining: function() { return 50; } }); }, 0); }; var cancelIdleCallback = function(id) { clearTimeout(id); }; window.requestIdleCallback = requestIdleCallback; window.cancelIdleCallback = cancelIdleCallback; } " +
     "if (typeof URL === 'undefined') { var URL = function(input, base) { var raw = String(input || ''); if (base !== undefined && base !== null && raw.indexOf('://') < 0) { var b = String(base); var bi = b.indexOf('://'); if (bi > 0) { var sEnd = b.indexOf('/', bi + 3); var origin = sEnd > 0 ? b.slice(0, sEnd) : b; if (raw.slice(0, 1) === '/') { raw = origin + raw; } else { var ls = b.lastIndexOf('/'); raw = (ls > bi + 2 ? b.slice(0, ls + 1) : origin + '/') + raw; } } } var hashIdx = raw.indexOf('#'); this.hash = hashIdx >= 0 ? raw.slice(hashIdx) : ''; var noHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw; var qIdx = noHash.indexOf('?'); this.search = qIdx >= 0 ? noHash.slice(qIdx) : ''; var noQ = qIdx >= 0 ? noHash.slice(0, qIdx) : noHash; var pIdx = noQ.indexOf('://'); this.protocol = pIdx >= 0 ? noQ.slice(0, pIdx + 1).toLowerCase() : 'https:'; var rest = pIdx >= 0 ? noQ.slice(pIdx + 3) : noQ; var slash = rest.indexOf('/'); this.host = slash >= 0 ? rest.slice(0, slash) : rest; this.pathname = slash >= 0 ? rest.slice(slash) : '/'; var colon = this.host.indexOf(':'); this.hostname = colon >= 0 ? this.host.slice(0, colon) : this.host; this.port = colon >= 0 ? this.host.slice(colon + 1) : ''; this.origin = this.protocol + '//' + this.host; this.href = this.origin + this.pathname + this.search + this.hash; this.searchParams = typeof URLSearchParams === 'function' ? new URLSearchParams(this.search) : null; }; URL.prototype.toString = function() { return this.href; }; URL.prototype.toJSON = function() { return this.href; }; URL.canParse = function(u, b) { try { new URL(u, b); return true; } catch (e) { return false; } }; window.URL = URL; } " +
+    "(function() \{ if (!URL.__simple_mse_wrapped) \{ URL.__simple_mse_wrapped = true; var __origCreate = URL.createObjectURL; var __origRevoke = URL.revokeObjectURL; URL.createObjectURL = function(obj) \{ if (obj && obj.__simple_is_media_source === true) \{ var orig = (typeof location === 'object' && location && location.origin && location.origin !== 'null') ? String(location.origin) : 'https://simple.local'; var id = 'blob:' + orig + '/mse-' + obj.__mseId; __simple_mse_state.urlToMs[id] = obj; obj.__objectUrl = id; return id; \} if (typeof __origCreate === 'function') \{ return __origCreate(obj); \} URL.__blobSeq = (URL.__blobSeq || 0) + 1; var bid = 'blob:https://simple.local/' + URL.__blobSeq; if (!URL.__blobStore) \{ URL.__blobStore = \{\}; \} URL.__blobStore[bid] = (obj && obj._text !== undefined) ? obj._text : String(obj); return bid; \}; URL.revokeObjectURL = function(u) \{ var k = String(u); delete __simple_mse_state.urlToMs[k]; if (typeof __origRevoke === 'function') \{ __origRevoke(u); \} else if (URL.__blobStore) \{ URL.__blobStore[k] = undefined; \} \}; \} \})(); " +
     "if (typeof crypto === 'undefined' || !window.crypto) { var crypto = { getRandomValues: function(arr) { if (arr && arr.length) { for (var i = 0; i < arr.length; i = i + 1) { arr[i] = Math.floor(Math.random() * 256); } } return arr; }, randomUUID: function() { var h = '0123456789abcdef'; var out = ''; for (var i = 0; i < 36; i = i + 1) { if (i === 8 || i === 13 || i === 18 || i === 23) { out = out + '-'; } else if (i === 14) { out = out + '4'; } else { var r = Math.floor(Math.random() * 16); out = out + h.slice(r, r + 1); } } return out; } }; window.crypto = crypto; } " +
     "if (typeof structuredClone === 'undefined') { var structuredClone = function(v) { if (v === null || v === undefined || typeof v !== 'object') { return v; } return JSON.parse(JSON.stringify(v)); }; window.structuredClone = structuredClone; } " +
     "if (typeof getSelection === 'undefined') { var getSelection = function() { return { toString: function() { return ''; }, rangeCount: 0, removeAllRanges: function() {}, addRange: function() {} }; }; window.getSelection = getSelection; document.getSelection = getSelection; } " +
@@ -4656,6 +5365,9 @@ impl BrowserRuntimeState:
             if be_dom_find_by_tag(root, "canvas").len() > 0:
                 if val Err(_) = runtime.eval(page_canvas_metrics_js()):
                     return false
+            if be_dom_find_by_tag(root, "video").len() > 0 or be_dom_find_by_tag(root, "audio").len() > 0:
+                if val Err(_) = runtime.eval("__simple_hydrate_media_elements();"):
+                    return false
         var interpreter = runtime.interpreter
         interpreter.host_dom_element_list_id = self.dom_element_list_id
         interpreter.host_dom_element_ids = self.dom_element_ids
@@ -5634,6 +6346,7 @@ class BrowserSession:
     module_eval_stack: [text]
     wasm_modules: [BrowserWasmModuleRecord]
     image_resources: [SimpleOsHostGpuImageResource]
+    mse_engine: BrowserMseSessionEngine?
     admitted_image_sources: [BrowserImageSource]
     # Monotonic per-session source of `simple-render-image:<n>` and
     # `simple-blocked-image:<n>` numbers. Never derived from a list length
@@ -5778,6 +6491,7 @@ class BrowserSession:
             module_eval_stack: [],
             wasm_modules: [],
             image_resources: [],
+            mse_engine: None,
             admitted_image_sources: [],
             next_image_render_key_id: 0,
             home_url: "about:blank",
@@ -6602,6 +7316,8 @@ impl BrowserSession:
                         progress = true
                 if self._drain_runtime_async_requests():
                     progress = true
+                if self._sync_media_mse_from_js():
+                    progress = true
                 if val Some(loop_state) = self.runtime_state:
                     var runtime = loop_state.runtime
                     var interpreter = runtime.interpreter
@@ -6609,6 +7325,7 @@ impl BrowserSession:
                         runtime.interpreter = interpreter
                         loop_state.runtime = runtime
                         self.runtime_state = Some(loop_state)
+                        val _ = self._sync_media_mse_from_js()
                         progress = true
                 if val Some(timer_state) = self.runtime_state:
                     var runtime = timer_state.runtime

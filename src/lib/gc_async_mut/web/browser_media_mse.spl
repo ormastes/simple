@@ -1,0 +1,2682 @@
+# Pure-Simple W3C Media Source Extensions (MSE) Engine & Bounded A/V Sync Surface
+#
+# Implements Item 2 of the YouTube Rendering & Adaptive Streaming Carbon Plan:
+# - MediaTimeRange / MseTimeRanges interval coalesce, subtract, and intersection
+# - MseSourceBuffer with bounded encoded byte budgets (48 MiB video / 8 MiB audio
+#   desktop defaults; 6 MiB / 2 MiB strict embedded) and W3C MSE QuotaExceededError
+#   automatic behind-playhead + far-ahead GOP-preserving eviction
+# - ISO-BMFF fMP4 (moov/mdhd/trex + moof/traf/tfhd/tfdt/trun + mdat) and
+#   Matroska/WebM (Segment/Info/Cluster/SimpleBlock) container timestamp & sample
+#   extraction via std.common.media.container
+# - MseMediaSource lifecycle (closed/open/ended) and LIC-001 royalty-free codec
+#   admission (VP9/vp09, AV1/av01, Opus, Vorbis, FLAC; rejects ProviderOnly H.264/AAC)
+# - BrowserVideoSurfaceState bounded <=1080p ARGB frame presentation slot, <=6-frame
+#   decode ring, audio-master playback clock, >32ms late frame dropping, and
+#   BrowserMseSessionEngine host synchronization for BrowserSession & DrawIR.
+
+use std.common.media.container.{
+    BmffBox, BmffRunSampleLimit, BmffTrackExtendsDefaults,
+    EbmlElementCount, WebmByteCount, WebmClusterBudget, WebmPacketCount, WebmSegmentInfoBudget,
+    bmff_decode_tfdt, bmff_decode_tfhd, bmff_decode_trex, bmff_decode_trun,
+    bmff_encode_box, bmff_walk_boxes_bounded,
+    ebml_encode_element, ebml_encode_simple_block, ebml_parse_elements_bounded,
+    webm_decode_simple_cluster_bounded, webm_decode_timestamp_scale_bounded
+}
+use std.common.media.core.{ImplementationKind, lookup_format_policy}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{
+    SimpleOsHostGpuImageResource, simpleos_host_gpu_image_resource
+}
+
+pub val MSE_DEFAULT_VIDEO_MAX_BYTES: i64 = 50331648
+pub val MSE_DEFAULT_AUDIO_MAX_BYTES: i64 = 8388608
+pub val MSE_EMBEDDED_VIDEO_MAX_BYTES: i64 = 6291456
+pub val MSE_EMBEDDED_AUDIO_MAX_BYTES: i64 = 2097152
+pub val MSE_DEFAULT_KEEP_BEHIND_MS: i64 = 15000
+pub val MSE_DEFAULT_KEEP_AHEAD_MS: i64 = 30000
+pub val MSE_APPEND_WINDOW_INF_MS: i64 = 9007199254740991
+pub val MSE_MAX_VIDEO_FRAME_PIXELS: i64 = 2073600
+pub val MSE_MAX_DECODED_FRAME_RING: i64 = 6
+pub val MSE_MAX_SOURCE_BUFFERS: i64 = 8
+pub val MSE_AV_LATE_DROP_THRESHOLD_MS: i64 = 32
+pub val MSE_ENOUGH_DATA_AHEAD_MS: i64 = 2000
+
+pub val HAVE_NOTHING: i32 = 0
+pub val HAVE_METADATA: i32 = 1
+pub val HAVE_CURRENT_DATA: i32 = 2
+pub val HAVE_FUTURE_DATA: i32 = 3
+pub val HAVE_ENOUGH_DATA: i32 = 4
+
+pub enum MseError:
+    TypeError(message: text)
+    NotSupportedError(message: text)
+    InvalidStateError(message: text)
+    InvalidAccessError(message: text)
+    QuotaExceededError(message: text)
+    IndexSizeError(message: text)
+    DecodeError(message: text)
+
+impl MseError:
+    pub fn dom_name() -> text:
+        match self:
+            case MseError.TypeError(_): "TypeError"
+            case MseError.NotSupportedError(_): "NotSupportedError"
+            case MseError.InvalidStateError(_): "InvalidStateError"
+            case MseError.InvalidAccessError(_): "InvalidAccessError"
+            case MseError.QuotaExceededError(_): "QuotaExceededError"
+            case MseError.IndexSizeError(_): "IndexSizeError"
+            case MseError.DecodeError(_): "EncodingError"
+
+    pub fn message_text() -> text:
+        match self:
+            case MseError.TypeError(m): m
+            case MseError.NotSupportedError(m): m
+            case MseError.InvalidStateError(m): m
+            case MseError.InvalidAccessError(m): m
+            case MseError.QuotaExceededError(m): m
+            case MseError.IndexSizeError(m): m
+            case MseError.DecodeError(m): m
+
+# ============================================================================
+# MediaTimeRange & MseTimeRanges (W3C TimeRanges)
+# ============================================================================
+
+# reason: W3C TimeRanges millisecond interval start and end timestamps
+@allow(primitive_api)
+pub struct MediaTimeRange:
+    start_ms: i64
+    end_ms: i64
+
+# reason: W3C TimeRanges interval coalescing over millisecond MediaTimeRange slices
+@allow(primitive_api)
+pub fn mse_time_ranges_coalesce(raw: [MediaTimeRange]) -> [MediaTimeRange]:
+    var valid: [MediaTimeRange] = []
+    var i: i64 = 0
+    while i < raw.len():
+        val r = raw[i]
+        if r.end_ms > r.start_ms:
+            valid.push(r)
+        i = i + 1
+    if valid.len() <= 1:
+        return valid
+
+    # Insertion sort by start_ms (segment count per SourceBuffer is bounded)
+    var sorted: [MediaTimeRange] = []
+    i = 0
+    while i < valid.len():
+        val item = valid[i]
+        sorted.push(item)
+        var j = sorted.len() - 1
+        while j > 0 and sorted[j - 1].start_ms > sorted[j].start_ms:
+            val prev = sorted[j - 1]
+            sorted[j - 1] = sorted[j]
+            sorted[j] = prev
+            j = j - 1
+        i = i + 1
+
+    var merged: [MediaTimeRange] = []
+    var cur = sorted[0]
+    i = 1
+    while i < sorted.len():
+        val nxt = sorted[i]
+        if nxt.start_ms <= cur.end_ms:
+            val next_end = if nxt.end_ms > cur.end_ms: nxt.end_ms else: cur.end_ms
+            cur = MediaTimeRange(start_ms: cur.start_ms, end_ms: next_end)
+        else:
+            merged.push(cur)
+            cur = nxt
+        i = i + 1
+    merged.push(cur)
+    merged
+
+# reason: W3C SourceBuffer.remove interval subtraction in milliseconds
+@allow(primitive_api)
+pub fn mse_time_ranges_subtract(
+    ranges: [MediaTimeRange],
+    remove_start_ms: i64,
+    remove_end_ms: i64
+) -> [MediaTimeRange]:
+    val coalesced = mse_time_ranges_coalesce(ranges)
+    if remove_end_ms <= remove_start_ms:
+        return coalesced
+    var out: [MediaTimeRange] = []
+    var i: i64 = 0
+    while i < coalesced.len():
+        val r = coalesced[i]
+        if r.end_ms <= remove_start_ms or r.start_ms >= remove_end_ms:
+            out.push(r)
+        else:
+            if r.start_ms < remove_start_ms:
+                out.push(MediaTimeRange(start_ms: r.start_ms, end_ms: remove_start_ms))
+            if r.end_ms > remove_end_ms:
+                out.push(MediaTimeRange(start_ms: remove_end_ms, end_ms: r.end_ms))
+        i = i + 1
+    out
+
+# reason: W3C HTMLMediaElement.buffered multi-track range intersection
+@allow(primitive_api)
+pub fn mse_time_ranges_intersect(
+    left: [MediaTimeRange],
+    right: [MediaTimeRange]
+) -> [MediaTimeRange]:
+    val a = mse_time_ranges_coalesce(left)
+    val b = mse_time_ranges_coalesce(right)
+    var out: [MediaTimeRange] = []
+    var ia: i64 = 0
+    var ib: i64 = 0
+    while ia < a.len() and ib < b.len():
+        val ra = a[ia]
+        val rb = b[ib]
+        val s = if ra.start_ms > rb.start_ms: ra.start_ms else: rb.start_ms
+        val e = if ra.end_ms < rb.end_ms: ra.end_ms else: rb.end_ms
+        if e > s:
+            out.push(MediaTimeRange(start_ms: s, end_ms: e))
+        if ra.end_ms < rb.end_ms:
+            ia = ia + 1
+        else:
+            ib = ib + 1
+    out
+
+pub struct MseTimeRanges:
+    ranges: [MediaTimeRange]
+
+impl MseTimeRanges:
+    pub static fn empty() -> MseTimeRanges:
+        MseTimeRanges(ranges: [])
+
+    pub static fn from_raw(raw: [MediaTimeRange]) -> MseTimeRanges:
+        MseTimeRanges(ranges: mse_time_ranges_coalesce(raw))
+
+    # reason: W3C TimeRanges.length integer count
+    @allow(primitive_api)
+    pub fn length() -> i64:
+        self.ranges.len()
+
+    # reason: W3C TimeRanges.start(index) millisecond accessor
+    @allow(primitive_api)
+    pub fn start(index: i64) -> Result<i64, MseError>:
+        if index < 0 or index >= self.ranges.len():
+            return Err(MseError.IndexSizeError("TimeRanges.start index {index} out of bounds"))
+        Ok(self.ranges[index].start_ms)
+
+    # reason: W3C TimeRanges.end(index) millisecond accessor
+    @allow(primitive_api)
+    pub fn end(index: i64) -> Result<i64, MseError>:
+        if index < 0 or index >= self.ranges.len():
+            return Err(MseError.IndexSizeError("TimeRanges.end index {index} out of bounds"))
+        Ok(self.ranges[index].end_ms)
+
+    # reason: playhead containment check in milliseconds
+    @allow(primitive_api)
+    pub fn contains_ms(time_ms: i64) -> bool:
+        var i: i64 = 0
+        while i < self.ranges.len():
+            val r = self.ranges[i]
+            if time_ms >= r.start_ms and time_ms <= r.end_ms:
+                return true
+            i = i + 1
+        false
+
+    # reason: buffered lookahead duration in milliseconds from playhead
+    @allow(primitive_api)
+    pub fn buffered_ahead_ms(time_ms: i64) -> i64:
+        var i: i64 = 0
+        while i < self.ranges.len():
+            val r = self.ranges[i]
+            if time_ms >= r.start_ms and time_ms <= r.end_ms:
+                return r.end_ms - time_ms
+            if time_ms == 0 and r.start_ms > 0 and r.start_ms <= 50 and r.end_ms > 0:
+                return r.end_ms
+            i = i + 1
+        0
+
+# ============================================================================
+# LIC-001 MIME & Codec Support Policy
+# ============================================================================
+
+fn _mse_strip_quotes(raw: text) -> text:
+    val s = raw.trim()
+    val blen = s.byte_len()
+    if blen >= 2:
+        val first = s.byte_at(0)
+        val last = s.byte_at(blen - 1)
+        if (first == 34 and last == 34) or (first == 39 and last == 39):
+            return s.substring(1, blen - 1).trim()
+    s
+
+fn _mse_has_balanced_quotes(raw: text) -> bool:
+    var dq: i64 = 0
+    var i: i64 = 0
+    val blen = raw.byte_len()
+    while i < blen:
+        if raw.byte_at(i) == 34:
+            dq = dq + 1
+        i = i + 1
+    (dq % 2) == 0
+
+fn _mse_codec_format_id(codec_tok: text, container: text) -> text:
+    val c = codec_tok.trim().lower()
+    if c == "":
+        return ""
+    if c == "vp9" or c.starts_with("vp09."):
+        return "vp9"
+    if c == "av1" or c.starts_with("av01."):
+        return "av1"
+    if c == "opus":
+        return "opus"
+    if c == "flac":
+        return "flac"
+    if c == "vorbis" and (container == "audio/webm" or container == "video/webm" or container == "audio/ogg"):
+        return "vorbis_open"
+    if c.starts_with("avc1") or c.starts_with("avc3"):
+        return "h264"
+    if c.starts_with("hev1") or c.starts_with("hvc1"):
+        return "hevc"
+    if c.starts_with("mp4a"):
+        return "aac_lc"
+    ""
+
+fn _mse_codec_allowed_for_container(codec_tok: text, container: text) -> bool:
+    val fmt = _mse_codec_format_id(codec_tok, container)
+    if fmt == "":
+        return false
+    if fmt == "vorbis_open":
+        return true
+    if val Some(policy) = lookup_format_policy(fmt):
+        if policy.impl_kind == ImplementationKind.ProviderOnly:
+            return false
+    else:
+        return false
+
+    if container == "video/webm":
+        return fmt == "vp9" or fmt == "av1" or fmt == "opus"
+    if container == "audio/webm":
+        return fmt == "opus"
+    if container == "video/mp4":
+        return fmt == "av1" or fmt == "vp9" or fmt == "opus" or fmt == "flac"
+    if container == "audio/mp4":
+        return fmt == "opus" or fmt == "flac"
+    if container == "audio/ogg":
+        return fmt == "opus"
+    false
+
+# reason: W3C MediaSource.isTypeSupported boolean capability predicate
+@allow(primitive_api)
+pub fn mse_is_type_supported(mime: text) -> bool:
+    val trimmed = mime.trim()
+    if trimmed == "" or not _mse_has_balanced_quotes(trimmed):
+        return false
+    val semi = trimmed.index_of(";")
+    if semi < 0:
+        return false
+    val container = trimmed.substring(0, semi).trim().lower()
+    if (container != "video/webm" and container != "audio/webm" and
+        container != "video/mp4" and container != "audio/mp4" and
+        container != "audio/ogg"):
+        return false
+    val params_raw = trimmed.substring(semi + 1, trimmed.byte_len()).trim()
+    if params_raw == "":
+        return false
+    var codecs_val = ""
+    var found_codecs = false
+    for part in params_raw.split(";"):
+        val p = part.trim()
+        if p == "":
+            return false
+        val eq = p.index_of("=")
+        if eq <= 0:
+            return false
+        val k = p.substring(0, eq).trim().lower()
+        val v = _mse_strip_quotes(p.substring(eq + 1, p.byte_len()))
+        if k == "codecs":
+            codecs_val = v
+            found_codecs = true
+    if not found_codecs or codecs_val == "":
+        return false
+    var codec_count: i64 = 0
+    for tok in codecs_val.split(","):
+        val ct = tok.trim()
+        if ct == "":
+            return false
+        if not _mse_codec_allowed_for_container(ct, container):
+            return false
+        codec_count = codec_count + 1
+    codec_count > 0
+
+pub fn mse_can_play_type(mime: text) -> text:
+    val trimmed = mime.trim()
+    if trimmed == "" or not _mse_has_balanced_quotes(trimmed):
+        return ""
+    if mse_is_type_supported(trimmed):
+        return "probably"
+    val lower = trimmed.lower()
+    if (lower == "video/webm" or lower == "audio/webm" or
+        lower == "video/mp4" or lower == "audio/mp4" or lower == "audio/ogg"):
+        return "maybe"
+    ""
+
+# ============================================================================
+# Binary Helpers & Segment Builders / Container Parsers (fMP4 & WebM)
+# ============================================================================
+
+fn _u16_be_at(data: [u8], off: i64) -> i64:
+    ((data[off] as i64) << 8) | (data[off + 1] as i64)
+
+fn _u32_be_at(data: [u8], off: i64) -> i64:
+    ((data[off] as i64) << 24) |
+        ((data[off + 1] as i64) << 16) |
+        ((data[off + 2] as i64) << 8) |
+        (data[off + 3] as i64)
+
+fn _u32_be_u32_at(data: [u8], off: i64) -> u32:
+    (((data[off] as u32) << 24) |
+        ((data[off + 1] as u32) << 16) |
+        ((data[off + 2] as u32) << 8) |
+        (data[off + 3] as u32))
+
+fn _push_u16_be_bytes(mut buf: [u8], v: i64) -> [u8]:
+    buf.push(((v >> 8) & 0xFF) as u8)
+    buf.push((v & 0xFF) as u8)
+    buf
+
+fn _push_u32_be_bytes(mut buf: [u8], v: i64) -> [u8]:
+    buf.push(((v >> 24) & 0xFF) as u8)
+    buf.push(((v >> 16) & 0xFF) as u8)
+    buf.push(((v >> 8) & 0xFF) as u8)
+    buf.push((v & 0xFF) as u8)
+    buf
+
+fn _push_u64_be_bytes(mut buf: [u8], v: i64) -> [u8]:
+    var sh: i64 = 56
+    while sh >= 0:
+        buf.push(((v >> sh) & 0xFF) as u8)
+        sh = sh - 8
+    buf
+
+fn _concat_u8(mut dst: [u8], src: [u8]) -> [u8]:
+    var i: i64 = 0
+    while i < src.len():
+        dst.push(src[i])
+        i = i + 1
+    dst
+
+fn _slice_u8(src: [u8], start: i64, count: i64) -> [u8]:
+    if start < 0 or count <= 0 or start >= src.len():
+        return []
+    val limit = if start + count > src.len(): src.len() - start else: count
+    var out: [u8] = [0u8; limit]
+    var i: i64 = 0
+    while i < limit:
+        out[i] = src[start + i]
+        i = i + 1
+    out
+
+# Encode a compact pure-Simple visual frame payload ("SVF1") for container samples:
+# Magic "SVF1" (4B) + width u16 BE (2B) + height u16 BE (2B) + primary ARGB u32 BE (4B)
+# + secondary accent ARGB u32 BE (4B) + optional padding bytes for byte-budget testing.
+# reason: test/stream frame payload encoder with pixel dimensions and ARGB colors
+@allow(primitive_api)
+pub fn mse_encode_svf1_frame_payload(
+    width: i32,
+    height: i32,
+    primary_argb: u32,
+    accent_argb: u32,
+    pad_bytes: i64
+) -> [u8]:
+    var out: [u8] = [0x53u8, 0x56u8, 0x46u8, 0x31u8]
+    out = _push_u16_be_bytes(out, width as i64)
+    out = _push_u16_be_bytes(out, height as i64)
+    out = _push_u32_be_bytes(out, primary_argb as i64)
+    out = _push_u32_be_bytes(out, accent_argb as i64)
+    var k: i64 = 0
+    while k < pad_bytes:
+        out.push(((k * 31 + 17) & 0xFF) as u8)
+        k = k + 1
+    out
+
+# Build a spec-compliant ISO-BMFF fMP4 initialization segment (ftyp + moov[trak/mdia/mdhd + mvex/trex]).
+# reason: fMP4 init segment builder taking timescale, default duration, and video dimensions
+@allow(primitive_api)
+pub fn mse_encode_fmp4_init_segment(
+    track_id: i64,
+    timescale: i64,
+    default_sample_duration_ticks: i64,
+    width: i32,
+    height: i32
+) -> Result<[u8], text>:
+    var ftyp_payload: [u8] = [
+        0x69u8, 0x73u8, 0x6Fu8, 0x6Du8, # "isom"
+        0u8, 0u8, 0u8, 1u8,             # minor_version = 1
+        0x69u8, 0x73u8, 0x6Fu8, 0x36u8, # "iso6"
+        0x61u8, 0x76u8, 0x30u8, 0x31u8  # "av01"
+    ]
+    val ftyp_r = bmff_encode_box("ftyp", ftyp_payload, false)
+    if val Err(e) = ftyp_r:
+        return Err(e)
+
+    # mdhd version 0: 4B ver/flags + 4B creation + 4B mod + 4B timescale + 4B duration + 4B lang/predef
+    var mdhd_payload: [u8] = []
+    mdhd_payload = _push_u32_be_bytes(mdhd_payload, 0)
+    mdhd_payload = _push_u32_be_bytes(mdhd_payload, 0)
+    mdhd_payload = _push_u32_be_bytes(mdhd_payload, 0)
+    mdhd_payload = _push_u32_be_bytes(mdhd_payload, if timescale > 0: timescale else: 1000)
+    mdhd_payload = _push_u32_be_bytes(mdhd_payload, 0)
+    mdhd_payload = _push_u32_be_bytes(mdhd_payload, 0)
+    val mdhd_r = bmff_encode_box("mdhd", mdhd_payload, false)
+    if val Err(e) = mdhd_r:
+        return Err(e)
+    val mdia_r = bmff_encode_box("mdia", mdhd_r.unwrap(), false)
+    if val Err(e) = mdia_r:
+        return Err(e)
+
+    # tkhd version 0 minimal 84-byte box storing track_id and 16.16 fixed-point width/height
+    var tkhd_payload: [u8] = [0u8; 84]
+    tkhd_payload[3] = 3u8
+    tkhd_payload[12] = ((track_id >> 24) & 0xFF) as u8
+    tkhd_payload[13] = ((track_id >> 16) & 0xFF) as u8
+    tkhd_payload[14] = ((track_id >> 8) & 0xFF) as u8
+    tkhd_payload[15] = (track_id & 0xFF) as u8
+    val w_fp = (width as i64) << 16
+    val h_fp = (height as i64) << 16
+    tkhd_payload[76] = ((w_fp >> 24) & 0xFF) as u8
+    tkhd_payload[77] = ((w_fp >> 16) & 0xFF) as u8
+    tkhd_payload[78] = ((w_fp >> 8) & 0xFF) as u8
+    tkhd_payload[79] = (w_fp & 0xFF) as u8
+    tkhd_payload[80] = ((h_fp >> 24) & 0xFF) as u8
+    tkhd_payload[81] = ((h_fp >> 16) & 0xFF) as u8
+    tkhd_payload[82] = ((h_fp >> 8) & 0xFF) as u8
+    tkhd_payload[83] = (h_fp & 0xFF) as u8
+    val tkhd_r = bmff_encode_box("tkhd", tkhd_payload, false)
+    if val Err(e) = tkhd_r:
+        return Err(e)
+
+    var trak_body = _concat_u8(tkhd_r.unwrap(), mdia_r.unwrap())
+    val trak_r = bmff_encode_box("trak", trak_body, false)
+    if val Err(e) = trak_r:
+        return Err(e)
+
+    # trex: version/flags (4) + track_id (4) + desc_idx (4) + default_dur (4) + default_size (4) + default_flags (4)
+    var trex_payload: [u8] = []
+    trex_payload = _push_u32_be_bytes(trex_payload, 0)
+    trex_payload = _push_u32_be_bytes(trex_payload, if track_id > 0: track_id else: 1)
+    trex_payload = _push_u32_be_bytes(trex_payload, 1)
+    trex_payload = _push_u32_be_bytes(trex_payload, default_sample_duration_ticks)
+    trex_payload = _push_u32_be_bytes(trex_payload, 0)
+    trex_payload = _push_u32_be_bytes(trex_payload, 0)
+    val trex_r = bmff_encode_box("trex", trex_payload, false)
+    if val Err(e) = trex_r:
+        return Err(e)
+    val mvex_r = bmff_encode_box("mvex", trex_r.unwrap(), false)
+    if val Err(e) = mvex_r:
+        return Err(e)
+
+    val moov_body = _concat_u8(trak_r.unwrap(), mvex_r.unwrap())
+    val moov_r = bmff_encode_box("moov", moov_body, false)
+    if val Err(e) = moov_r:
+        return Err(e)
+
+    Ok(_concat_u8(ftyp_r.unwrap(), moov_r.unwrap()))
+
+# Build a spec-compliant ISO-BMFF fMP4 media segment (moof[mfhd + traf[tfhd + tfdt + trun]] + mdat).
+# reason: fMP4 media segment builder taking sequence number, decode timestamp, duration, keyframe flag, and sample payloads
+@allow(primitive_api)
+pub fn mse_encode_fmp4_media_segment(
+    sequence_number: i64,
+    track_id: i64,
+    base_decode_ticks: i64,
+    sample_duration_ticks: i64,
+    first_is_keyframe: bool,
+    samples: [[u8]]
+) -> Result<[u8], text>:
+    var mfhd_payload: [u8] = []
+    mfhd_payload = _push_u32_be_bytes(mfhd_payload, 0)
+    mfhd_payload = _push_u32_be_bytes(mfhd_payload, sequence_number)
+    val mfhd_r = bmff_encode_box("mfhd", mfhd_payload, false)
+    if val Err(e) = mfhd_r:
+        return Err(e)
+
+    # tfhd with default-base-is-moof (0x020000) | default-sample-duration-present (0x000008)
+    var tfhd_payload: [u8] = []
+    tfhd_payload = _push_u32_be_bytes(tfhd_payload, 0x020008)
+    tfhd_payload = _push_u32_be_bytes(tfhd_payload, if track_id > 0: track_id else: 1)
+    tfhd_payload = _push_u32_be_bytes(tfhd_payload, sample_duration_ticks)
+    val tfhd_r = bmff_encode_box("tfhd", tfhd_payload, false)
+    if val Err(e) = tfhd_r:
+        return Err(e)
+
+    # tfdt version 1 (64-bit baseMediaDecodeTime)
+    var tfdt_payload: [u8] = [1u8, 0u8, 0u8, 0u8]
+    tfdt_payload = _push_u64_be_bytes(tfdt_payload, base_decode_ticks)
+    val tfdt_r = bmff_encode_box("tfdt", tfdt_payload, false)
+    if val Err(e) = tfdt_r:
+        return Err(e)
+
+    # trun version 0: flags = 0x000100 (sample_duration) | 0x000200 (sample_size) | 0x000400 (sample_flags)
+    var trun_payload: [u8] = []
+    trun_payload = _push_u32_be_bytes(trun_payload, 0x000700)
+    trun_payload = _push_u32_be_bytes(trun_payload, samples.len())
+    var mdat_payload: [u8] = []
+    var si: i64 = 0
+    while si < samples.len():
+        val sample = samples[si]
+        val is_kf = (si == 0 and first_is_keyframe)
+        # ISO 14496-12 sample_flags: 0x02000000 (depends_on=2, sync) vs 0x01010000 (non-sync)
+        val sflags = if is_kf: 0x02000000 else: 0x01010000
+        trun_payload = _push_u32_be_bytes(trun_payload, sample_duration_ticks)
+        trun_payload = _push_u32_be_bytes(trun_payload, sample.len())
+        trun_payload = _push_u32_be_bytes(trun_payload, sflags)
+        mdat_payload = _concat_u8(mdat_payload, sample)
+        si = si + 1
+    val trun_r = bmff_encode_box("trun", trun_payload, false)
+    if val Err(e) = trun_r:
+        return Err(e)
+
+    var traf_body = _concat_u8(tfhd_r.unwrap(), tfdt_r.unwrap())
+    traf_body = _concat_u8(traf_body, trun_r.unwrap())
+    val traf_r = bmff_encode_box("traf", traf_body, false)
+    if val Err(e) = traf_r:
+        return Err(e)
+
+    val moof_body = _concat_u8(mfhd_r.unwrap(), traf_r.unwrap())
+    val moof_r = bmff_encode_box("moof", moof_body, false)
+    if val Err(e) = moof_r:
+        return Err(e)
+    val mdat_r = bmff_encode_box("mdat", mdat_payload, false)
+    if val Err(e) = mdat_r:
+        return Err(e)
+
+    Ok(_concat_u8(moof_r.unwrap(), mdat_r.unwrap()))
+
+# Build a spec-compliant Matroska/WebM Cluster element (0x1F43B675) containing Timestamp (0xE7) + SimpleBlocks (0xA3).
+# reason: WebM Cluster segment builder taking cluster base timestamp, step, keyframe flag, and frame payloads
+@allow(primitive_api)
+pub fn mse_encode_webm_cluster_segment(
+    track_number: i64,
+    cluster_timestamp_ms: i64,
+    frame_step_ms: i64,
+    first_is_keyframe: bool,
+    frames: [[u8]]
+) -> Result<[u8], text>:
+    var ts_bytes: [u8] = []
+    ts_bytes = _push_u32_be_bytes(ts_bytes, cluster_timestamp_ms)
+    val ts_elem_r = ebml_encode_element(0xE7, ts_bytes)
+    if val Err(e) = ts_elem_r:
+        return Err(e)
+    var cluster_payload = ts_elem_r.unwrap()
+    var fi: i64 = 0
+    while fi < frames.len():
+        val rel_tc = fi * frame_step_ms
+        val flags: u8 = if fi == 0 and first_is_keyframe: 0x80u8 else: 0x00u8
+        val sb_r = ebml_encode_simple_block(
+            if track_number > 0: track_number else: 1,
+            rel_tc,
+            flags,
+            frames[fi]
+        )
+        if val Err(e) = sb_r:
+            return Err(e)
+        cluster_payload = _concat_u8(cluster_payload, sb_r.unwrap())
+        fi = fi + 1
+    ebml_encode_element(0x1F43B675, cluster_payload)
+
+struct _ParsedFrameVisual:
+    present: bool
+    width: i32
+    height: i32
+    primary_argb: u32
+    accent_argb: u32
+
+fn _decode_visual_from_sample_payload(payload: [u8], pts_ms: i64, fallback_w: i32, fallback_h: i32) -> _ParsedFrameVisual:
+    if payload.len() >= 16:
+        # "SVF1" frame header: exact width, height, primary & accent ARGB
+        if (payload[0] == 0x53u8 and payload[1] == 0x56u8 and
+            payload[2] == 0x46u8 and payload[3] == 0x31u8):
+            var w = _u16_be_at(payload, 4) as i32
+            var h = _u16_be_at(payload, 6) as i32
+            if w <= 0:
+                w = if fallback_w > 0: fallback_w else: 320
+            if h <= 0:
+                h = if fallback_h > 0: fallback_h else: 180
+            if (w as i64) * (h as i64) > MSE_MAX_VIDEO_FRAME_PIXELS:
+                w = 1920
+                h = 1080
+            val p_argb = _u32_be_u32_at(payload, 8)
+            val a_argb = _u32_be_u32_at(payload, 12)
+            return _ParsedFrameVisual(
+                present: true,
+                width: w,
+                height: h,
+                primary_argb: p_argb,
+                accent_argb: a_argb
+            )
+    if payload.len() >= 7:
+        # VP9 keyframe uncompressed header: marker 0b10 in top bits + sync code 0x49 0x83 0x42
+        if ((payload[0] & 0xC0u8) == 0x80u8 and
+            payload[1] == 0x49u8 and payload[2] == 0x83u8 and payload[3] == 0x42u8):
+            val r = payload[4] as u32
+            val g = payload[5] as u32
+            val b = payload[6] as u32
+            val color = 0xFF000000u32 | (r << 16) | (g << 8) | b
+            val fw = if fallback_w > 0: fallback_w else: 320
+            val fh = if fallback_h > 0: fallback_h else: 180
+            return _ParsedFrameVisual(
+                present: true,
+                width: fw,
+                height: fh,
+                primary_argb: color,
+                accent_argb: color
+            )
+    if payload.len() >= 4:
+        # AV1 OBU / generic compressed video packet fallback: deterministic ARGB from payload bytes
+        val r = payload[0] as u32
+        val g = payload[1] as u32
+        val b = payload[2] as u32
+        val color = 0xFF000000u32 | (r << 16) | (g << 8) | b
+        val fw = if fallback_w > 0: fallback_w else: 320
+        val fh = if fallback_h > 0: fallback_h else: 180
+        return _ParsedFrameVisual(
+            present: true,
+            width: fw,
+            height: fh,
+            primary_argb: color,
+            accent_argb: color
+        )
+    _ParsedFrameVisual(present: false, width: 0, height: 0, primary_argb: 0u32, accent_argb: 0u32)
+
+fn _synthesize_bounded_frame_pixels(
+    width: i32,
+    height: i32,
+    primary_argb: u32,
+    accent_argb: u32
+) -> [u32]:
+    if width <= 0 or height <= 0:
+        return []
+    val count = (width as i64) * (height as i64)
+    if count <= 0 or count > MSE_MAX_VIDEO_FRAME_PIXELS:
+        return []
+    var pixels: [u32] = [primary_argb; count]
+    if accent_argb != primary_argb and width >= 8 and height >= 8:
+        # Paint a crisp bottom-right accent badge (quarter box) so spatial rendering & scaling are verifiable
+        val bx0 = (width * 3) / 4
+        val by0 = (height * 3) / 4
+        var y = by0
+        while y < height:
+            val row_off = (y as i64) * (width as i64)
+            var x = bx0
+            while x < width:
+                pixels[row_off + (x as i64)] = accent_argb
+                x = x + 1
+            y = y + 1
+    pixels
+
+# ============================================================================
+# MseSegment & MseSourceBuffer
+# ============================================================================
+
+# reason: MSE coded segment entry storing millisecond timing, byte length, keyframe flag, and frame metadata
+@allow(primitive_api)
+pub struct MseSegment:
+    pts_ms: i64
+    duration_ms: i64
+    byte_len: i64
+    is_keyframe: bool
+    width: i32
+    height: i32
+    primary_argb: u32
+    accent_argb: u32
+    has_visual_frame: bool
+    data: [u8]
+
+# reason: MSE append_buffer summary metrics for tests and session synchronization
+@allow(primitive_api)
+pub struct MseAppendOutcome:
+    appended_segments: i64
+    appended_bytes: i64
+    evicted_segments: i64
+    evicted_bytes: i64
+    total_bytes: i64
+
+# reason: W3C MSE SourceBuffer state with configurable byte quota and eviction windows
+@allow(primitive_api)
+pub class MseSourceBuffer:
+    mime_type: text
+    is_video: bool
+    mode: text
+    updating: bool
+    timestamp_offset_ms: i64
+    append_window_start_ms: i64
+    append_window_end_ms: i64
+    max_bytes: i64
+    keep_behind_ms: i64
+    keep_ahead_ms: i64
+    total_bytes: i64
+    evicted_bytes_total: i64
+    evicted_segments_total: i64
+    has_init_segment: bool
+    track_timescale: i64
+    default_sample_duration_ticks: i64
+    webm_ns_per_tick: i64
+    init_width: i32
+    init_height: i32
+    sequence_next_pts_ms: i64
+    segments: [MseSegment]
+
+    # reason: construct a SourceBuffer with explicit byte quota
+    @allow(primitive_api)
+    pub static fn create(mime_type: text, max_bytes: i64) -> MseSourceBuffer:
+        val lower = mime_type.trim().lower()
+        val is_vid = lower.starts_with("video/")
+        val default_cap = if is_vid: MSE_DEFAULT_VIDEO_MAX_BYTES else: MSE_DEFAULT_AUDIO_MAX_BYTES
+        val cap = if max_bytes > 0: max_bytes else: default_cap
+        MseSourceBuffer(
+            mime_type: mime_type,
+            is_video: is_vid,
+            mode: "segments",
+            updating: false,
+            timestamp_offset_ms: 0,
+            append_window_start_ms: 0,
+            append_window_end_ms: MSE_APPEND_WINDOW_INF_MS,
+            max_bytes: cap,
+            keep_behind_ms: MSE_DEFAULT_KEEP_BEHIND_MS,
+            keep_ahead_ms: MSE_DEFAULT_KEEP_AHEAD_MS,
+            total_bytes: 0,
+            evicted_bytes_total: 0,
+            evicted_segments_total: 0,
+            has_init_segment: false,
+            track_timescale: 1000,
+            default_sample_duration_ticks: 33,
+            webm_ns_per_tick: 1000000,
+            init_width: 0,
+            init_height: 0,
+            sequence_next_pts_ms: 0,
+            segments: []
+        )
+
+    pub fn clone_buffer() -> MseSourceBuffer:
+        var cloned_segs: [MseSegment] = []
+        var i: i64 = 0
+        while i < self.segments.len():
+            cloned_segs.push(self.segments[i])
+            i = i + 1
+        MseSourceBuffer(
+            mime_type: self.mime_type,
+            is_video: self.is_video,
+            mode: self.mode,
+            updating: self.updating,
+            timestamp_offset_ms: self.timestamp_offset_ms,
+            append_window_start_ms: self.append_window_start_ms,
+            append_window_end_ms: self.append_window_end_ms,
+            max_bytes: self.max_bytes,
+            keep_behind_ms: self.keep_behind_ms,
+            keep_ahead_ms: self.keep_ahead_ms,
+            total_bytes: self.total_bytes,
+            evicted_bytes_total: self.evicted_bytes_total,
+            evicted_segments_total: self.evicted_segments_total,
+            has_init_segment: self.has_init_segment,
+            track_timescale: self.track_timescale,
+            default_sample_duration_ticks: self.default_sample_duration_ticks,
+            webm_ns_per_tick: self.webm_ns_per_tick,
+            init_width: self.init_width,
+            init_height: self.init_height,
+            sequence_next_pts_ms: self.sequence_next_pts_ms,
+            segments: cloned_segs
+        )
+
+    # reason: set W3C SourceBufferAppendMode ('segments' or 'sequence')
+    @allow(primitive_api)
+    pub me set_mode(next_mode: text) -> Result<bool, MseError>:
+        if self.updating:
+            return Err(MseError.InvalidStateError("Cannot change SourceBuffer.mode while updating"))
+        if next_mode != "segments" and next_mode != "sequence":
+            return Err(MseError.TypeError("Invalid SourceBufferAppendMode: {next_mode}"))
+        if next_mode == "sequence" and self.segments.len() > 0:
+            val br = self.buffered()
+            if br.ranges.len() > 0:
+                self.sequence_next_pts_ms = br.ranges[br.ranges.len() - 1].end_ms
+        self.mode = next_mode
+        Ok(true)
+
+    # reason: configure behind-playhead and far-ahead eviction thresholds and byte cap
+    @allow(primitive_api)
+    pub me configure_quota(max_bytes: i64, keep_behind_ms: i64, keep_ahead_ms: i64):
+        if max_bytes > 0:
+            self.max_bytes = max_bytes
+        if keep_behind_ms >= 0:
+            self.keep_behind_ms = keep_behind_ms
+        if keep_ahead_ms > 0:
+            self.keep_ahead_ms = keep_ahead_ms
+
+    pub fn buffered() -> MseTimeRanges:
+        var raw: [MediaTimeRange] = []
+        var i: i64 = 0
+        while i < self.segments.len():
+            val seg = self.segments[i]
+            if seg.duration_ms > 0:
+                raw.push(MediaTimeRange(
+                    start_ms: seg.pts_ms,
+                    end_ms: seg.pts_ms + seg.duration_ms
+                ))
+            i = i + 1
+        MseTimeRanges.from_raw(raw)
+
+    fn _ticks_to_ms(ticks: i64) -> i64:
+        val ts = if self.track_timescale > 0: self.track_timescale else: 1000
+        (ticks * 1000) / ts
+
+    fn _webm_ticks_to_ms(ticks: i64) -> i64:
+        val ns = if self.webm_ns_per_tick > 0: self.webm_ns_per_tick else: 1000000
+        (ticks * ns) / 1000000
+
+    # Identify indices [gop_start, gop_end) belonging to the active keyframe GOP covering playhead_ms
+    fn _protected_gop_bounds(playhead_ms: i64) -> (i64, i64):
+        if self.segments.len() == 0:
+            return (-1, -1)
+        var kf_idx: i64 = -1
+        var i: i64 = 0
+        while i < self.segments.len():
+            val seg = self.segments[i]
+            if seg.is_keyframe and seg.pts_ms <= playhead_ms:
+                if kf_idx < 0 or seg.pts_ms >= self.segments[kf_idx].pts_ms:
+                    kf_idx = i
+            i = i + 1
+        if kf_idx < 0:
+            # Playhead is before first keyframe; protect the segment containing playhead if any
+            i = 0
+            while i < self.segments.len():
+                val seg = self.segments[i]
+                if playhead_ms >= seg.pts_ms and playhead_ms < seg.pts_ms + seg.duration_ms:
+                    return (i, i + 1)
+                i = i + 1
+            return (-1, -1)
+        val kf_pts = self.segments[kf_idx].pts_ms
+        var next_kf_idx = self.segments.len()
+        i = 0
+        while i < self.segments.len():
+            val seg = self.segments[i]
+            if i != kf_idx and seg.is_keyframe and seg.pts_ms > playhead_ms and seg.pts_ms > kf_pts:
+                if next_kf_idx == self.segments.len() or seg.pts_ms < self.segments[next_kf_idx].pts_ms:
+                    next_kf_idx = i
+            i = i + 1
+        # Collect exact PTS range [kf_pts, end_pts) of the active GOP
+        val gop_end_pts = if next_kf_idx < self.segments.len():
+            self.segments[next_kf_idx].pts_ms
+        else:
+            MSE_APPEND_WINDOW_INF_MS
+        (kf_pts, gop_end_pts)
+
+    fn _segment_in_protected_gop(seg: MseSegment, gop_start_pts: i64, gop_end_pts: i64) -> bool:
+        if gop_start_pts < 0:
+            return false
+        seg.pts_ms >= gop_start_pts and seg.pts_ms < gop_end_pts
+
+    # W3C MSE §3.5.4 Coded Frame Eviction:
+    # 1. Evict oldest segments strictly behind `playhead_ms - keep_behind_ms`
+    # 2. Evict farthest-future segments >= `playhead_ms + keep_ahead_ms`
+    # Always preserves the current keyframe GOP covering `playhead_ms`.
+    me _evict_for_incoming(incoming_bytes: i64, playhead_ms: i64) -> (i64, i64):
+        if self.total_bytes + incoming_bytes <= self.max_bytes:
+            return (0, 0)
+        val (gop_start_pts, gop_end_pts) = self._protected_gop_bounds(playhead_ms)
+        val behind_cutoff = playhead_ms - self.keep_behind_ms
+        val ahead_cutoff = playhead_ms + self.keep_ahead_ms
+        var evicted_segs: i64 = 0
+        var evicted_bytes: i64 = 0
+
+        # Phase 1: Evict oldest segments strictly behind playhead_ms - keep_behind_ms
+        var searching_behind = true
+        while searching_behind and self.total_bytes + incoming_bytes > self.max_bytes:
+            var oldest_idx: i64 = -1
+            var i: i64 = 0
+            while i < self.segments.len():
+                val seg = self.segments[i]
+                val seg_end = seg.pts_ms + seg.duration_ms
+                if seg_end <= behind_cutoff and not self._segment_in_protected_gop(seg, gop_start_pts, gop_end_pts):
+                    if oldest_idx < 0 or seg.pts_ms < self.segments[oldest_idx].pts_ms:
+                        oldest_idx = i
+                i = i + 1
+            if oldest_idx >= 0:
+                val dropped = self.segments[oldest_idx]
+                self.total_bytes = self.total_bytes - dropped.byte_len
+                evicted_bytes = evicted_bytes + dropped.byte_len
+                evicted_segs = evicted_segs + 1
+                var kept: [MseSegment] = []
+                var k: i64 = 0
+                while k < self.segments.len():
+                    if k != oldest_idx:
+                        kept.push(self.segments[k])
+                    k = k + 1
+                self.segments = kept
+            else:
+                searching_behind = false
+
+        # Phase 2: Evict farthest-future segments beyond playhead_ms + keep_ahead_ms
+        var searching_ahead = true
+        while searching_ahead and self.total_bytes + incoming_bytes > self.max_bytes:
+            var farthest_idx: i64 = -1
+            var i: i64 = 0
+            while i < self.segments.len():
+                val seg = self.segments[i]
+                if seg.pts_ms >= ahead_cutoff and not self._segment_in_protected_gop(seg, gop_start_pts, gop_end_pts):
+                    if farthest_idx < 0 or seg.pts_ms > self.segments[farthest_idx].pts_ms:
+                        farthest_idx = i
+                i = i + 1
+            if farthest_idx >= 0:
+                val dropped = self.segments[farthest_idx]
+                self.total_bytes = self.total_bytes - dropped.byte_len
+                evicted_bytes = evicted_bytes + dropped.byte_len
+                evicted_segs = evicted_segs + 1
+                var kept: [MseSegment] = []
+                var k: i64 = 0
+                while k < self.segments.len():
+                    if k != farthest_idx:
+                        kept.push(self.segments[k])
+                    k = k + 1
+                self.segments = kept
+            else:
+                searching_ahead = false
+
+        self.evicted_bytes_total = self.evicted_bytes_total + evicted_bytes
+        self.evicted_segments_total = self.evicted_segments_total + evicted_segs
+        (evicted_segs, evicted_bytes)
+
+    me _parse_bmff_moov(moov_payload: [u8]):
+        val children_r = bmff_walk_boxes_bounded(moov_payload, 32, moov_payload.len())
+        if val Ok(children) = children_r:
+            var ci: i64 = 0
+            while ci < children.len():
+                val child = children[ci]
+                if child.box_type == "trak":
+                    if val Ok(trak_boxes) = bmff_walk_boxes_bounded(child.payload, 16, child.payload.len()):
+                        var ti: i64 = 0
+                        while ti < trak_boxes.len():
+                            val tb = trak_boxes[ti]
+                            if tb.box_type == "tkhd" and tb.payload.len() >= 84 and tb.payload[0] == 0u8:
+                                val w = (_u32_be_at(tb.payload, 76) >> 16) as i32
+                                val h = (_u32_be_at(tb.payload, 80) >> 16) as i32
+                                if w > 0 and h > 0:
+                                    self.init_width = w
+                                    self.init_height = h
+                            elif tb.box_type == "mdia":
+                                if val Ok(mdia_boxes) = bmff_walk_boxes_bounded(tb.payload, 16, tb.payload.len()):
+                                    var mi: i64 = 0
+                                    while mi < mdia_boxes.len():
+                                        val mb = mdia_boxes[mi]
+                                        if mb.box_type == "mdhd":
+                                            if mb.payload.len() >= 16 and mb.payload[0] == 0u8:
+                                                val ts = _u32_be_at(mb.payload, 12)
+                                                if ts > 0:
+                                                    self.track_timescale = ts
+                                            elif mb.payload.len() >= 24 and mb.payload[0] == 1u8:
+                                                val ts = _u32_be_at(mb.payload, 20)
+                                                if ts > 0:
+                                                    self.track_timescale = ts
+                                        mi = mi + 1
+                            ti = ti + 1
+                elif child.box_type == "mvex":
+                    if val Ok(mvex_boxes) = bmff_walk_boxes_bounded(child.payload, 16, child.payload.len()):
+                        var xi: i64 = 0
+                        while xi < mvex_boxes.len():
+                            val xb = mvex_boxes[xi]
+                            if xb.box_type == "trex":
+                                if val Ok(trex) = bmff_decode_trex(xb):
+                                    if trex.sample_duration.track_ticks > 0:
+                                        self.default_sample_duration_ticks = trex.sample_duration.track_ticks
+                            xi = xi + 1
+                ci = ci + 1
+        self.has_init_segment = true
+
+    me _try_parse_bmff_segments(data: [u8]) -> Option<[MseSegment]>:
+        if data.len() < 8:
+            return None
+        val boxes_r = bmff_walk_boxes_bounded(data, 64, data.len())
+        if val Err(_) = boxes_r:
+            return None
+        val top_boxes = boxes_r.unwrap()
+        if top_boxes.len() == 0:
+            return None
+        var saw_bmff = false
+        var mdat_payloads: [[u8]] = []
+        var bi: i64 = 0
+        while bi < top_boxes.len():
+            val b = top_boxes[bi]
+            if (b.box_type == "ftyp" or b.box_type == "styp" or
+                b.box_type == "moov" or b.box_type == "moof" or
+                b.box_type == "mdat" or b.box_type == "sidx"):
+                saw_bmff = true
+            if b.box_type == "moov":
+                self._parse_bmff_moov(b.payload)
+            elif b.box_type == "mdat":
+                mdat_payloads.push(b.payload)
+            bi = bi + 1
+        if not saw_bmff:
+            return None
+
+        var parsed: [MseSegment] = []
+        var mdat_idx: i64 = 0
+        bi = 0
+        while bi < top_boxes.len():
+            val b = top_boxes[bi]
+            if b.box_type == "moof":
+                var base_ticks: i64 = 0
+                var def_dur_ticks = self.default_sample_duration_ticks
+                var def_flags: i64 = 0x02000000
+                var sample_durs: [i64] = []
+                var sample_sizes: [i64] = []
+                var sample_kf: [bool] = []
+                var sample_comp: [i64] = []
+                if val Ok(moof_children) = bmff_walk_boxes_bounded(b.payload, 32, b.payload.len()):
+                    var mc: i64 = 0
+                    while mc < moof_children.len():
+                        val traf = moof_children[mc]
+                        if traf.box_type == "traf":
+                            if val Ok(traf_children) = bmff_walk_boxes_bounded(traf.payload, 32, traf.payload.len()):
+                                var tc: i64 = 0
+                                while tc < traf_children.len():
+                                    val tb = traf_children[tc]
+                                    if tb.box_type == "tfhd":
+                                        if val Ok(tfhd) = bmff_decode_tfhd(tb):
+                                            if val Some(sd) = tfhd.default_sample_duration:
+                                                if sd.track_ticks > 0:
+                                                    def_dur_ticks = sd.track_ticks
+                                            if val Some(sf) = tfhd.default_sample_flags:
+                                                def_flags = sf.bits
+                                    elif tb.box_type == "tfdt":
+                                        if val Ok(tfdt) = bmff_decode_tfdt(tb):
+                                            base_ticks = tfdt.track_ticks
+                                    elif tb.box_type == "trun":
+                                        if val Ok(trun) = bmff_decode_trun(tb, BmffRunSampleLimit(value: 4096)):
+                                            var first_flags = def_flags
+                                            if val Some(ff) = trun.first_sample_flags:
+                                                first_flags = ff.bits
+                                            var si: i64 = 0
+                                            while si < trun.samples.len():
+                                                val s = trun.samples[si]
+                                                val dur_t = match s.duration:
+                                                    case Some(d): d.track_ticks
+                                                    case None: def_dur_ticks
+                                                val sz_b = match s.size:
+                                                    case Some(sz): sz.bytes
+                                                    case None: 0
+                                                val flg = match s.flags:
+                                                    case Some(f): f.bits
+                                                    case None:
+                                                        if si == 0: first_flags else: def_flags
+                                                val comp_t = match s.composition_offset:
+                                                    case Some(co): co.track_ticks
+                                                    case None: 0
+                                                sample_durs.push(if dur_t > 0: dur_t else: def_dur_ticks)
+                                                sample_sizes.push(sz_b)
+                                                sample_kf.push((flg & 0x010000) == 0)
+                                                sample_comp.push(comp_t)
+                                                si = si + 1
+                                    tc = tc + 1
+                        mc = mc + 1
+
+                val mdat_bytes: [u8] = if mdat_idx < mdat_payloads.len():
+                    val mb = mdat_payloads[mdat_idx]
+                    mdat_idx = mdat_idx + 1
+                    mb
+                else:
+                    []
+
+                if sample_durs.len() == 0:
+                    val pts = self._ticks_to_ms(base_ticks)
+                    val dur = self._ticks_to_ms(def_dur_ticks)
+                    val vis = if self.is_video:
+                        _decode_visual_from_sample_payload(mdat_bytes, pts, self.init_width, self.init_height)
+                    else:
+                        _ParsedFrameVisual(present: false, width: 0, height: 0, primary_argb: 0u32, accent_argb: 0u32)
+                    parsed.push(MseSegment(
+                        pts_ms: pts,
+                        duration_ms: if dur > 0: dur else: 40,
+                        byte_len: data.len(),
+                        is_keyframe: true,
+                        width: vis.width,
+                        height: vis.height,
+                        primary_argb: vis.primary_argb,
+                        accent_argb: vis.accent_argb,
+                        has_visual_frame: vis.present,
+                        data: data
+                    ))
+                else:
+                    # Allocate byte_len proportionally across trun samples so total_bytes == data.len() exactly
+                    var running_ticks = base_ticks
+                    var mdat_cursor: i64 = 0
+                    val sample_count = sample_durs.len()
+                    val base_share = data.len() / sample_count
+                    val rem_share = data.len() - (base_share * sample_count)
+                    var si: i64 = 0
+                    while si < sample_count:
+                        val dur_ticks = sample_durs[si]
+                        val pts_ticks = running_ticks + sample_comp[si]
+                        val pts_ms = self._ticks_to_ms(pts_ticks)
+                        var end_ms = self._ticks_to_ms(pts_ticks + dur_ticks)
+                        if end_ms <= pts_ms:
+                            end_ms = pts_ms + 1
+                        val s_sz = sample_sizes[si]
+                        val sample_slice: [u8] = if s_sz > 0 and mdat_cursor + s_sz <= mdat_bytes.len():
+                            val sl = _slice_u8(mdat_bytes, mdat_cursor, s_sz)
+                            mdat_cursor = mdat_cursor + s_sz
+                            sl
+                        else:
+                            mdat_bytes
+                        val vis = if self.is_video:
+                            _decode_visual_from_sample_payload(sample_slice, pts_ms, self.init_width, self.init_height)
+                        else:
+                            _ParsedFrameVisual(present: false, width: 0, height: 0, primary_argb: 0u32, accent_argb: 0u32)
+                        val share = if si == 0: base_share + rem_share else: base_share
+                        parsed.push(MseSegment(
+                            pts_ms: pts_ms,
+                            duration_ms: end_ms - pts_ms,
+                            byte_len: share,
+                            is_keyframe: sample_kf[si],
+                            width: vis.width,
+                            height: vis.height,
+                            primary_argb: vis.primary_argb,
+                            accent_argb: vis.accent_argb,
+                            has_visual_frame: vis.present,
+                            data: if si == 0: data else: []
+                        ))
+                        running_ticks = running_ticks + dur_ticks
+                        si = si + 1
+                self.has_init_segment = true
+            bi = bi + 1
+        Some(parsed)
+
+    me _decode_webm_cluster_payload_to_segments(cluster_payload: [u8], raw_total_bytes: i64, attach_raw: [u8]) -> Option<[MseSegment]>:
+        val budget = WebmClusterBudget(
+            max_cluster_bytes: WebmByteCount(value: cluster_payload.len() + 64),
+            max_elements: EbmlElementCount(value: 2048),
+            max_packets: WebmPacketCount(value: 2048)
+        )
+        val pkts_r = webm_decode_simple_cluster_bounded(cluster_payload, budget)
+        if val Err(_) = pkts_r:
+            return None
+        val pkts = pkts_r.unwrap()
+        if pkts.len() == 0:
+            return Some([])
+        self.has_init_segment = true
+        val count = pkts.len()
+        var default_step_ms: i64 = 33
+        if count >= 2:
+            val t0 = self._webm_ticks_to_ms(pkts[0].block_timestamp_ticks.value)
+            val t1 = self._webm_ticks_to_ms(pkts[1].block_timestamp_ticks.value)
+            if t1 > t0:
+                default_step_ms = t1 - t0
+        val base_share = raw_total_bytes / count
+        val rem_share = raw_total_bytes - (base_share * count)
+        var out: [MseSegment] = []
+        var i: i64 = 0
+        while i < count:
+            val pkt = pkts[i]
+            val pts_ms = self._webm_ticks_to_ms(pkt.block_timestamp_ticks.value)
+            var dur_ms = default_step_ms
+            if i + 1 < count:
+                val next_pts = self._webm_ticks_to_ms(pkts[i + 1].block_timestamp_ticks.value)
+                if next_pts > pts_ms:
+                    dur_ms = next_pts - pts_ms
+            if dur_ms <= 0:
+                dur_ms = 33
+            val is_kf = ((pkt.block_flags.value as i64) & 0x80) != 0
+            val vis = if self.is_video:
+                _decode_visual_from_sample_payload(pkt.payload, pts_ms, self.init_width, self.init_height)
+            else:
+                _ParsedFrameVisual(present: false, width: 0, height: 0, primary_argb: 0u32, accent_argb: 0u32)
+            val share = if i == 0: base_share + rem_share else: base_share
+            out.push(MseSegment(
+                pts_ms: pts_ms,
+                duration_ms: dur_ms,
+                byte_len: share,
+                is_keyframe: is_kf,
+                width: vis.width,
+                height: vis.height,
+                primary_argb: vis.primary_argb,
+                accent_argb: vis.accent_argb,
+                has_visual_frame: vis.present,
+                data: if i == 0: attach_raw else: []
+            ))
+            i = i + 1
+        Some(out)
+
+    me _try_parse_webm_segments(data: [u8]) -> Option<[MseSegment]>:
+        if data.len() < 4:
+            return None
+        # Direct Cluster payload starting with Cluster Timestamp ID 0xE7
+        if data[0] == 0xE7u8:
+            return self._decode_webm_cluster_payload_to_segments(data, data.len(), data)
+
+        val elems_r = ebml_parse_elements_bounded(data, 64, data.len())
+        if val Err(_) = elems_r:
+            return None
+        val top_elems = elems_r.unwrap()
+        if top_elems.len() == 0:
+            return None
+
+        var flat_elems = top_elems
+        var saw_webm = false
+        var ei: i64 = 0
+        while ei < top_elems.len():
+            val e = top_elems[ei]
+            if e.element_id == 0x1A45DFA3:
+                saw_webm = true
+                self.has_init_segment = true
+            elif e.element_id == 0x18538067:
+                saw_webm = true
+                self.has_init_segment = true
+                if val Ok(inner) = ebml_parse_elements_bounded(e.payload, 64, e.payload.len()):
+                    var ii: i64 = 0
+                    while ii < inner.len():
+                        flat_elems.push(inner[ii])
+                        ii = ii + 1
+            elif e.element_id == 0x1F43B675 or e.element_id == 0x1549A966 or e.element_id == 0x1654AE6B:
+                saw_webm = true
+            ei = ei + 1
+        if not saw_webm:
+            return None
+
+        var clusters: [[u8]] = []
+        ei = 0
+        while ei < flat_elems.len():
+            val fe = flat_elems[ei]
+            if fe.element_id == 0x1549A966:
+                self.has_init_segment = true
+                val info_budget = WebmSegmentInfoBudget(
+                    max_info_bytes: WebmByteCount(value: fe.payload.len() + 16),
+                    max_elements: EbmlElementCount(value: 32)
+                )
+                if val Ok(scale) = webm_decode_timestamp_scale_bounded(fe.payload, info_budget):
+                    self.webm_ns_per_tick = scale.nanoseconds_per_tick
+            elif fe.element_id == 0x1654AE6B:
+                self.has_init_segment = true
+            elif fe.element_id == 0x1F43B675:
+                clusters.push(fe.payload)
+            ei = ei + 1
+
+        if clusters.len() == 0:
+            return Some([])
+        var all_segs: [MseSegment] = []
+        val c_count = clusters.len()
+        val base_c_bytes = data.len() / c_count
+        val rem_c_bytes = data.len() - (base_c_bytes * c_count)
+        var ci: i64 = 0
+        while ci < c_count:
+            val share = if ci == 0: base_c_bytes + rem_c_bytes else: base_c_bytes
+            val attach: [u8] = if ci == 0: data else: []
+            if val Some(csegs) = self._decode_webm_cluster_payload_to_segments(clusters[ci], share, attach):
+                var k: i64 = 0
+                while k < csegs.len():
+                    all_segs.push(csegs[k])
+                    k = k + 1
+            else:
+                return None
+            ci = ci + 1
+        Some(all_segs)
+
+    me _insert_or_replace_segment(seg: MseSegment):
+        # W3C Coded Frame Processing overlap replacement: remove existing frames whose start lies inside [seg.pts_ms, seg.pts_ms + seg.duration_ms)
+        val new_start = seg.pts_ms
+        val new_end = seg.pts_ms + seg.duration_ms
+        var kept: [MseSegment] = []
+        var i: i64 = 0
+        while i < self.segments.len():
+            val old = self.segments[i]
+            val overlaps = old.pts_ms >= new_start and old.pts_ms < new_end
+            if overlaps:
+                self.total_bytes = self.total_bytes - old.byte_len
+            else:
+                kept.push(old)
+            i = i + 1
+        kept.push(seg)
+        # Keep segments sorted by pts_ms
+        var j = kept.len() - 1
+        while j > 0 and kept[j - 1].pts_ms > kept[j].pts_ms:
+            val tmp = kept[j - 1]
+            kept[j - 1] = kept[j]
+            kept[j] = tmp
+            j = j - 1
+        self.segments = kept
+        self.total_bytes = self.total_bytes + seg.byte_len
+
+    # Append an encoded fMP4 / WebM (or raw media) chunk with automatic quota-aware eviction.
+    # reason: W3C SourceBuffer.appendBuffer entry taking raw media bytes and current playhead timestamp
+    @allow(primitive_api)
+    pub me append_buffer(data: [u8], playhead_ms: i64) -> Result<MseAppendOutcome, MseError>:
+        if self.updating:
+            return Err(MseError.InvalidStateError("SourceBuffer is currently updating"))
+        val incoming_bytes = data.len()
+        if incoming_bytes == 0:
+            return Ok(MseAppendOutcome(
+                appended_segments: 0,
+                appended_bytes: 0,
+                evicted_segments: 0,
+                evicted_bytes: 0,
+                total_bytes: self.total_bytes
+            ))
+
+        val (ev_segs, ev_bytes) = self._evict_for_incoming(incoming_bytes, playhead_ms)
+        if self.total_bytes + incoming_bytes > self.max_bytes:
+            return Err(MseError.QuotaExceededError(
+                "SourceBuffer quota exceeded: {self.total_bytes} + {incoming_bytes} > {self.max_bytes}"
+            ))
+
+        self.updating = true
+        var raw_parsed: [MseSegment] = []
+        var matched_container = false
+        if val Some(bmff_segs) = self._try_parse_bmff_segments(data):
+            raw_parsed = bmff_segs
+            matched_container = true
+        elif val Some(webm_segs) = self._try_parse_webm_segments(data):
+            raw_parsed = webm_segs
+            matched_container = true
+
+        if not matched_container:
+            # Fallback raw frame packet when neither BMFF boxes nor EBML elements are wrapping the sample
+            self.has_init_segment = true
+            val fallback_pts = self.sequence_next_pts_ms
+            val vis = if self.is_video:
+                _decode_visual_from_sample_payload(data, fallback_pts, self.init_width, self.init_height)
+            else:
+                _ParsedFrameVisual(present: false, width: 0, height: 0, primary_argb: 0u32, accent_argb: 0u32)
+            raw_parsed = [MseSegment(
+                pts_ms: fallback_pts,
+                duration_ms: 1000,
+                byte_len: incoming_bytes,
+                is_keyframe: true,
+                width: vis.width,
+                height: vis.height,
+                primary_argb: vis.primary_argb,
+                accent_argb: vis.accent_argb,
+                has_visual_frame: vis.present,
+                data: data
+            )]
+
+        if raw_parsed.len() == 0:
+            # Init-only segment (ftyp+moov or EBML+Tracks+Info): retain metadata without timed media range
+            self.updating = false
+            return Ok(MseAppendOutcome(
+                appended_segments: 0,
+                appended_bytes: 0,
+                evicted_segments: ev_segs,
+                evicted_bytes: ev_bytes,
+                total_bytes: self.total_bytes
+            ))
+
+        if self.mode == "sequence":
+            self.timestamp_offset_ms = self.sequence_next_pts_ms - raw_parsed[0].pts_ms
+
+        var added_count: i64 = 0
+        var added_bytes: i64 = 0
+        var idx: i64 = 0
+        while idx < raw_parsed.len():
+            val rseg = raw_parsed[idx]
+            var adj_pts = rseg.pts_ms + self.timestamp_offset_ms
+            if adj_pts < 0:
+                adj_pts = 0
+            val adj_end = adj_pts + rseg.duration_ms
+            self.sequence_next_pts_ms = adj_end
+            # W3C appendWindowStart / appendWindowEnd filtering
+            if adj_end > self.append_window_start_ms and adj_pts < self.append_window_end_ms:
+                val win_pts = if adj_pts < self.append_window_start_ms: self.append_window_start_ms else: adj_pts
+                val win_end = if adj_end > self.append_window_end_ms: self.append_window_end_ms else: adj_end
+                if win_end > win_pts:
+                    val final_seg = MseSegment(
+                        pts_ms: win_pts,
+                        duration_ms: win_end - win_pts,
+                        byte_len: rseg.byte_len,
+                        is_keyframe: rseg.is_keyframe,
+                        width: rseg.width,
+                        height: rseg.height,
+                        primary_argb: rseg.primary_argb,
+                        accent_argb: rseg.accent_argb,
+                        has_visual_frame: rseg.has_visual_frame,
+                        data: rseg.data
+                    )
+                    self._insert_or_replace_segment(final_seg)
+                    added_count = added_count + 1
+                    added_bytes = added_bytes + final_seg.byte_len
+            idx = idx + 1
+
+        self.updating = false
+        Ok(MseAppendOutcome(
+            appended_segments: added_count,
+            appended_bytes: added_bytes,
+            evicted_segments: ev_segs,
+            evicted_bytes: ev_bytes,
+            total_bytes: self.total_bytes
+        ))
+
+    # W3C SourceBuffer.remove(start, end)
+    # reason: remove coded frames overlapping [start_ms, end_ms) and return freed byte count
+    @allow(primitive_api)
+    pub me remove(start_ms: i64, end_ms: i64) -> Result<i64, MseError>:
+        if self.updating:
+            return Err(MseError.InvalidStateError("SourceBuffer is currently updating"))
+        if start_ms < 0 or end_ms <= start_ms:
+            return Err(MseError.InvalidAccessError("Invalid SourceBuffer.remove range [{start_ms}, {end_ms})"))
+        self.updating = true
+        var kept: [MseSegment] = []
+        var next_total: i64 = 0
+        var removed_bytes: i64 = 0
+        var i: i64 = 0
+        while i < self.segments.len():
+            val seg = self.segments[i]
+            val seg_end = seg.pts_ms + seg.duration_ms
+            if seg_end <= start_ms or seg.pts_ms >= end_ms:
+                kept.push(seg)
+                next_total = next_total + seg.byte_len
+            elif seg.pts_ms >= start_ms and seg_end <= end_ms:
+                removed_bytes = removed_bytes + seg.byte_len
+            else:
+                # Partial trim/split of a multi-millisecond segment
+                if seg.pts_ms < start_ms:
+                    val left_dur = start_ms - seg.pts_ms
+                    val left_bytes = (seg.byte_len * left_dur) / seg.duration_ms
+                    kept.push(MseSegment(
+                        pts_ms: seg.pts_ms,
+                        duration_ms: left_dur,
+                        byte_len: left_bytes,
+                        is_keyframe: seg.is_keyframe,
+                        width: seg.width,
+                        height: seg.height,
+                        primary_argb: seg.primary_argb,
+                        accent_argb: seg.accent_argb,
+                        has_visual_frame: seg.has_visual_frame,
+                        data: seg.data
+                    ))
+                    next_total = next_total + left_bytes
+                    removed_bytes = removed_bytes + (seg.byte_len - left_bytes)
+                if seg_end > end_ms:
+                    val right_dur = seg_end - end_ms
+                    val right_bytes = (seg.byte_len * right_dur) / seg.duration_ms
+                    kept.push(MseSegment(
+                        pts_ms: end_ms,
+                        duration_ms: right_dur,
+                        byte_len: right_bytes,
+                        is_keyframe: seg.is_keyframe,
+                        width: seg.width,
+                        height: seg.height,
+                        primary_argb: seg.primary_argb,
+                        accent_argb: seg.accent_argb,
+                        has_visual_frame: seg.has_visual_frame,
+                        data: []
+                    ))
+                    next_total = next_total + right_bytes
+            i = i + 1
+        self.segments = kept
+        self.total_bytes = next_total
+        self.updating = false
+        Ok(removed_bytes)
+
+    # reason: W3C SourceBuffer.abort parser reset
+    @allow(primitive_api)
+    pub me abort() -> Result<bool, MseError>:
+        self.updating = false
+        Ok(true)
+
+# ============================================================================
+# MseMediaSource
+# ============================================================================
+
+# reason: W3C MediaSource container managing readyState, duration, object_url, and SourceBuffers
+@allow(primitive_api)
+pub class MseMediaSource:
+    ms_id: i64
+    ready_state: text
+    duration_ms: i64
+    source_buffers: [MseSourceBuffer]
+    object_url: text
+    video_max_bytes: i64
+    audio_max_bytes: i64
+
+    pub static fn create() -> MseMediaSource:
+        MseMediaSource.create_with_id(1, MSE_DEFAULT_VIDEO_MAX_BYTES, MSE_DEFAULT_AUDIO_MAX_BYTES)
+
+    # reason: construct MediaSource with explicit ID and per-track byte caps
+    @allow(primitive_api)
+    pub static fn create_with_id(ms_id: i64, video_max_bytes: i64, audio_max_bytes: i64) -> MseMediaSource:
+        MseMediaSource(
+            ms_id: ms_id,
+            ready_state: "closed",
+            duration_ms: -1,
+            source_buffers: [],
+            object_url: "",
+            video_max_bytes: if video_max_bytes > 0: video_max_bytes else: MSE_DEFAULT_VIDEO_MAX_BYTES,
+            audio_max_bytes: if audio_max_bytes > 0: audio_max_bytes else: MSE_DEFAULT_AUDIO_MAX_BYTES
+        )
+
+    pub fn clone_source() -> MseMediaSource:
+        var sbs: [MseSourceBuffer] = []
+        var i: i64 = 0
+        while i < self.source_buffers.len():
+            sbs.push(self.source_buffers[i].clone_buffer())
+            i = i + 1
+        MseMediaSource(
+            ms_id: self.ms_id,
+            ready_state: self.ready_state,
+            duration_ms: self.duration_ms,
+            source_buffers: sbs,
+            object_url: self.object_url,
+            video_max_bytes: self.video_max_bytes,
+            audio_max_bytes: self.audio_max_bytes
+        )
+
+    # reason: static W3C MediaSource.isTypeSupported capability check
+    @allow(primitive_api)
+    pub static fn is_type_supported(mime: text) -> bool:
+        mse_is_type_supported(mime)
+
+    pub me attach_object_url(url: text):
+        self.object_url = url
+        if self.ready_state == "closed":
+            self.ready_state = "open"
+
+    # reason: W3C MediaSource.addSourceBuffer returning new SourceBuffer index
+    @allow(primitive_api)
+    pub me add_source_buffer(mime: text) -> Result<i64, MseError>:
+        if self.ready_state != "open":
+            return Err(MseError.InvalidStateError("MediaSource readyState is '{self.ready_state}', expected 'open'"))
+        if mime.trim() == "":
+            return Err(MseError.TypeError("SourceBuffer MIME type must not be empty"))
+        if not mse_is_type_supported(mime):
+            return Err(MseError.NotSupportedError("Unsupported MSE MIME/codec profile: {mime}"))
+        if self.source_buffers.len() >= MSE_MAX_SOURCE_BUFFERS:
+            return Err(MseError.QuotaExceededError("Exceeded maximum SourceBuffer count"))
+        val is_vid = mime.trim().lower().starts_with("video/")
+        val cap = if is_vid: self.video_max_bytes else: self.audio_max_bytes
+        val sb = MseSourceBuffer.create(mime, cap)
+        self.source_buffers.push(sb)
+        Ok(self.source_buffers.len() - 1)
+
+    # reason: update MediaSource duration in milliseconds
+    @allow(primitive_api)
+    pub me set_duration_ms(next_duration_ms: i64) -> Result<bool, MseError>:
+        if self.ready_state != "open":
+            return Err(MseError.InvalidStateError("MediaSource is not open"))
+        var i: i64 = 0
+        while i < self.source_buffers.len():
+            if self.source_buffers[i].updating:
+                return Err(MseError.InvalidStateError("SourceBuffer is updating"))
+            i = i + 1
+        if next_duration_ms < 0:
+            return Err(MseError.TypeError("MediaSource duration must be non-negative"))
+        self.duration_ms = next_duration_ms
+        Ok(true)
+
+    # reason: W3C MediaSource.endOfStream transition
+    @allow(primitive_api)
+    pub me end_of_stream(error_kind: text) -> Result<bool, MseError>:
+        if self.ready_state != "open":
+            return Err(MseError.InvalidStateError("MediaSource is not open"))
+        var max_end: i64 = 0
+        var has_any = false
+        var i: i64 = 0
+        while i < self.source_buffers.len():
+            if self.source_buffers[i].updating:
+                return Err(MseError.InvalidStateError("SourceBuffer is updating"))
+            val br = self.source_buffers[i].buffered()
+            if br.ranges.len() > 0:
+                val last_end = br.ranges[br.ranges.len() - 1].end_ms
+                if not has_any or last_end > max_end:
+                    max_end = last_end
+                    has_any = true
+            i = i + 1
+        if error_kind != "" and error_kind != "network" and error_kind != "decode":
+            return Err(MseError.TypeError("Unknown endOfStream error: {error_kind}"))
+        self.ready_state = "ended"
+        if has_any and (self.duration_ms < 0 or max_end > self.duration_ms):
+            self.duration_ms = max_end
+        Ok(true)
+
+    pub fn effective_buffered() -> MseTimeRanges:
+        var active_ranges: [[MediaTimeRange]] = []
+        var i: i64 = 0
+        while i < self.source_buffers.len():
+            val br = self.source_buffers[i].buffered()
+            if br.ranges.len() > 0:
+                active_ranges.push(br.ranges)
+            i = i + 1
+        if active_ranges.len() == 0:
+            return MseTimeRanges.empty()
+        var acc = active_ranges[0]
+        i = 1
+        while i < active_ranges.len():
+            acc = mse_time_ranges_intersect(acc, active_ranges[i])
+            i = i + 1
+        MseTimeRanges.from_raw(acc)
+
+    # reason: maximum buffered end timestamp in milliseconds across active SourceBuffers
+    @allow(primitive_api)
+    pub fn max_buffered_end_ms() -> i64:
+        var max_end: i64 = -1
+        var i: i64 = 0
+        while i < self.source_buffers.len():
+            val br = self.source_buffers[i].buffered()
+            if br.ranges.len() > 0:
+                val e = br.ranges[br.ranges.len() - 1].end_ms
+                if e > max_end:
+                    max_end = e
+            i = i + 1
+        max_end
+
+    # reason: inspect whether any SourceBuffer has received an initialization segment
+    @allow(primitive_api)
+    pub fn has_any_metadata() -> bool:
+        if self.duration_ms >= 0:
+            return true
+        var i: i64 = 0
+        while i < self.source_buffers.len():
+            if self.source_buffers[i].has_init_segment or self.source_buffers[i].segments.len() > 0:
+                return true
+            i = i + 1
+        false
+
+# ============================================================================
+# BrowserDecodedVideoFrame & BrowserVideoSurfaceState (Bounded <=1080p & A/V Sync)
+# ============================================================================
+
+# reason: bounded decoded video frame slot (<= 1920x1080 ARGB pixels)
+@allow(primitive_api)
+pub struct BrowserDecodedVideoFrame:
+    pts_ms: i64
+    duration_ms: i64
+    width: i32
+    height: i32
+    argb_pixels: [u32]
+    consumed: bool
+
+# reason: playback advance step result carrying fired media events and frame-change status
+@allow(primitive_api)
+pub struct MsePlaybackStepResult:
+    events: [text]
+    frame_changed: bool
+    ready_state: i32
+    current_time_ms: i64
+
+# reason: bounded video presentation state and audio-master A/V sync clock
+@allow(primitive_api)
+pub class BrowserVideoSurfaceState:
+    element_key: text
+    element_id_attr: text
+    video_ordinal: i32
+    render_uri: text
+    is_audio_only: bool
+    src: text
+    poster: text
+    attached_ms_id: i64
+    current_time_ms: i64
+    duration_ms: i64
+    paused: bool
+    ended: bool
+    stalled_waiting: bool
+    playback_rate_milli: i64
+    volume_milli: i64
+    muted: bool
+    ready_state: i32
+    video_width: i32
+    video_height: i32
+    dropped_frames: i64
+    rendered_frames: i64
+    active_frame_pts_ms: i64
+    active_frame_width: i32
+    active_frame_height: i32
+    active_frame_pixels: [u32]
+    frame_dirty: bool
+    frame_ring: [BrowserDecodedVideoFrame]
+    seen_segment_pts: [i64]
+
+    pub static fn create(element_key: text) -> BrowserVideoSurfaceState:
+        BrowserVideoSurfaceState.create_full(element_key, element_key, 0, false)
+
+    # reason: construct media presentation surface for a DOM <video> or <audio> element
+    @allow(primitive_api)
+    pub static fn create_full(
+        element_key: text,
+        element_id_attr: text,
+        video_ordinal: i32,
+        is_audio_only: bool
+    ) -> BrowserVideoSurfaceState:
+        BrowserVideoSurfaceState(
+            element_key: element_key,
+            element_id_attr: element_id_attr,
+            video_ordinal: video_ordinal,
+            render_uri: "simple-video-frame:" + element_key,
+            is_audio_only: is_audio_only,
+            src: "",
+            poster: "",
+            attached_ms_id: -1,
+            current_time_ms: 0,
+            duration_ms: -1,
+            paused: true,
+            ended: false,
+            stalled_waiting: false,
+            playback_rate_milli: 1000,
+            volume_milli: 1000,
+            muted: false,
+            ready_state: HAVE_NOTHING,
+            video_width: 0,
+            video_height: 0,
+            dropped_frames: 0,
+            rendered_frames: 0,
+            active_frame_pts_ms: -1,
+            active_frame_width: 0,
+            active_frame_height: 0,
+            active_frame_pixels: [],
+            frame_dirty: false,
+            frame_ring: [],
+            seen_segment_pts: []
+        )
+
+    pub fn clone_surface() -> BrowserVideoSurfaceState:
+        var ring_copy: [BrowserDecodedVideoFrame] = []
+        var i: i64 = 0
+        while i < self.frame_ring.len():
+            ring_copy.push(self.frame_ring[i])
+            i = i + 1
+        var seen_copy: [i64] = []
+        i = 0
+        while i < self.seen_segment_pts.len():
+            seen_copy.push(self.seen_segment_pts[i])
+            i = i + 1
+        BrowserVideoSurfaceState(
+            element_key: self.element_key,
+            element_id_attr: self.element_id_attr,
+            video_ordinal: self.video_ordinal,
+            render_uri: self.render_uri,
+            is_audio_only: self.is_audio_only,
+            src: self.src,
+            poster: self.poster,
+            attached_ms_id: self.attached_ms_id,
+            current_time_ms: self.current_time_ms,
+            duration_ms: self.duration_ms,
+            paused: self.paused,
+            ended: self.ended,
+            stalled_waiting: self.stalled_waiting,
+            playback_rate_milli: self.playback_rate_milli,
+            volume_milli: self.volume_milli,
+            muted: self.muted,
+            ready_state: self.ready_state,
+            video_width: self.video_width,
+            video_height: self.video_height,
+            dropped_frames: self.dropped_frames,
+            rendered_frames: self.rendered_frames,
+            active_frame_pts_ms: self.active_frame_pts_ms,
+            active_frame_width: self.active_frame_width,
+            active_frame_height: self.active_frame_height,
+            active_frame_pixels: self.active_frame_pixels,
+            frame_dirty: self.frame_dirty,
+            frame_ring: ring_copy,
+            seen_segment_pts: seen_copy
+        )
+
+    # reason: boolean predicate indicating whether a decoded ARGB video frame is ready to blit
+    @allow(primitive_api)
+    pub fn has_active_frame() -> bool:
+        (not self.is_audio_only and
+            self.active_frame_width > 0 and
+            self.active_frame_height > 0 and
+            self.active_frame_pixels.len() == (self.active_frame_width as i64) * (self.active_frame_height as i64))
+
+    # reason: totalVideoFrames count for HTMLVideoElement.getVideoPlaybackQuality()
+    @allow(primitive_api)
+    pub fn total_video_frames() -> i64:
+        self.rendered_frames + self.dropped_frames
+
+    # Push a bounded decoded video frame (<= 1920x1080) into the <=6-slot ring.
+    # reason: direct decoded video frame ring enqueue enforcing <=1920x1080 pixel budget
+    @allow(primitive_api)
+    pub me push_decoded_frame(
+        pts_ms: i64,
+        duration_ms: i64,
+        width: i32,
+        height: i32,
+        argb_pixels: [u32]
+    ) -> Result<bool, MseError>:
+        if width <= 0 or height <= 0:
+            return Err(MseError.InvalidAccessError("Invalid video frame dimensions {width}x{height}"))
+        val px_count = (width as i64) * (height as i64)
+        if px_count > MSE_MAX_VIDEO_FRAME_PIXELS:
+            return Err(MseError.QuotaExceededError("Decoded video frame {width}x{height} exceeds 1080p budget"))
+        if argb_pixels.len() != px_count:
+            return Err(MseError.InvalidAccessError("Frame pixel buffer length mismatch"))
+
+        self.video_width = width
+        self.video_height = height
+        if self.ready_state < HAVE_METADATA:
+            self.ready_state = HAVE_METADATA
+
+        # Replace existing slot at same PTS or evict oldest consumed/earliest slot when ring reaches 6 frames
+        var kept: [BrowserDecodedVideoFrame] = []
+        var i: i64 = 0
+        while i < self.frame_ring.len():
+            if self.frame_ring[i].pts_ms != pts_ms:
+                kept.push(self.frame_ring[i])
+            i = i + 1
+        if kept.len() >= MSE_MAX_DECODED_FRAME_RING:
+            var drop_idx: i64 = 0
+            var found_consumed = false
+            i = 0
+            while i < kept.len():
+                if kept[i].consumed and not found_consumed:
+                    drop_idx = i
+                    found_consumed = true
+                elif not found_consumed and kept[i].pts_ms < kept[drop_idx].pts_ms:
+                    drop_idx = i
+                i = i + 1
+            var trimmed: [BrowserDecodedVideoFrame] = []
+            i = 0
+            while i < kept.len():
+                if i != drop_idx:
+                    trimmed.push(kept[i])
+                i = i + 1
+            kept = trimmed
+
+        val entry = BrowserDecodedVideoFrame(
+            pts_ms: pts_ms,
+            duration_ms: if duration_ms > 0: duration_ms else: 33,
+            width: width,
+            height: height,
+            argb_pixels: argb_pixels,
+            consumed: false
+        )
+        kept.push(entry)
+        var j = kept.len() - 1
+        while j > 0 and kept[j - 1].pts_ms > kept[j].pts_ms:
+            val tmp = kept[j - 1]
+            kept[j - 1] = kept[j]
+            kept[j] = tmp
+            j = j - 1
+        self.frame_ring = kept
+        val _ = self._select_frame_for_clock(false)
+        Ok(true)
+
+    me _populate_frame_ring_from_mse(ms: MseMediaSource):
+        if self.is_audio_only:
+            return
+        var sbi: i64 = 0
+        while sbi < ms.source_buffers.len():
+            val sb = ms.source_buffers[sbi]
+            if sb.is_video:
+                if sb.init_width > 0 and sb.init_height > 0 and self.video_width == 0:
+                    self.video_width = sb.init_width
+                    self.video_height = sb.init_height
+                # Materialize up to MSE_MAX_DECODED_FRAME_RING visual frames around current_time_ms
+                var candidates: [MseSegment] = []
+                var si: i64 = 0
+                while si < sb.segments.len():
+                    val seg = sb.segments[si]
+                    if seg.has_visual_frame:
+                        val seg_end = seg.pts_ms + seg.duration_ms
+                        if seg_end >= self.current_time_ms - 200 and candidates.len() < MSE_MAX_DECODED_FRAME_RING:
+                            candidates.push(seg)
+                    si = si + 1
+                var ci: i64 = 0
+                while ci < candidates.len():
+                    val cseg = candidates[ci]
+                    var already_in_ring = false
+                    var ri: i64 = 0
+                    while ri < self.frame_ring.len():
+                        if self.frame_ring[ri].pts_ms == cseg.pts_ms:
+                            already_in_ring = true
+                        ri = ri + 1
+                    var already_seen = false
+                    var sei: i64 = 0
+                    while sei < self.seen_segment_pts.len():
+                        if self.seen_segment_pts[sei] == cseg.pts_ms:
+                            already_seen = true
+                        sei = sei + 1
+                    if not already_in_ring and not already_seen:
+                        val pixels = _synthesize_bounded_frame_pixels(
+                            cseg.width, cseg.height, cseg.primary_argb, cseg.accent_argb
+                        )
+                        if pixels.len() > 0:
+                            val _ = self.push_decoded_frame(
+                                cseg.pts_ms, cseg.duration_ms, cseg.width, cseg.height, pixels
+                            )
+                    ci = ci + 1
+            sbi = sbi + 1
+
+    me _record_seen_pts(pts_ms: i64):
+        var i: i64 = 0
+        while i < self.seen_segment_pts.len():
+            if self.seen_segment_pts[i] == pts_ms:
+                return
+            i = i + 1
+        if self.seen_segment_pts.len() >= 128:
+            var trimmed: [i64] = []
+            var k: i64 = 1
+            while k < self.seen_segment_pts.len():
+                trimmed.push(self.seen_segment_pts[k])
+                k = k + 1
+            self.seen_segment_pts = trimmed
+        self.seen_segment_pts.push(pts_ms)
+
+    # Drop unconsumed frames > 32ms behind the audio-master clock when a newer frame is ready,
+    # then select the exact frame covering `self.current_time_ms`.
+    me _select_frame_for_clock(count_drops: bool) -> bool:
+        if self.is_audio_only or self.frame_ring.len() == 0:
+            return false
+        var chosen_idx: i64 = -1
+        var i: i64 = 0
+        while i < self.frame_ring.len():
+            val f = self.frame_ring[i]
+            if f.pts_ms <= self.current_time_ms:
+                chosen_idx = i
+            elif chosen_idx < 0 and self.current_time_ms == 0 and f.pts_ms <= 50:
+                chosen_idx = i
+            i = i + 1
+
+        if chosen_idx < 0:
+            return false
+
+        if count_drops:
+            var di: i64 = 0
+            while di < chosen_idx:
+                val early = self.frame_ring[di]
+                if not early.consumed and early.pts_ms != self.active_frame_pts_ms:
+                    val lateness_ms = self.current_time_ms - early.pts_ms
+                    if lateness_ms > MSE_AV_LATE_DROP_THRESHOLD_MS:
+                        self.dropped_frames = self.dropped_frames + 1
+                        self.frame_ring[di] = BrowserDecodedVideoFrame(
+                            pts_ms: early.pts_ms,
+                            duration_ms: early.duration_ms,
+                            width: early.width,
+                            height: early.height,
+                            argb_pixels: early.argb_pixels,
+                            consumed: true
+                        )
+                        self._record_seen_pts(early.pts_ms)
+                di = di + 1
+
+        val chosen = self.frame_ring[chosen_idx]
+        if chosen.pts_ms == self.active_frame_pts_ms and self.active_frame_pixels.len() > 0:
+            return false
+
+        self.active_frame_pts_ms = chosen.pts_ms
+        self.active_frame_width = chosen.width
+        self.active_frame_height = chosen.height
+        self.active_frame_pixels = chosen.argb_pixels
+        self.video_width = chosen.width
+        self.video_height = chosen.height
+        self.frame_dirty = true
+        if not chosen.consumed:
+            self.rendered_frames = self.rendered_frames + 1
+            self.frame_ring[chosen_idx] = BrowserDecodedVideoFrame(
+                pts_ms: chosen.pts_ms,
+                duration_ms: chosen.duration_ms,
+                width: chosen.width,
+                height: chosen.height,
+                argb_pixels: chosen.argb_pixels,
+                consumed: true
+            )
+            self._record_seen_pts(chosen.pts_ms)
+        true
+
+    me _recompute_ready_state(ms_opt: Option<MseMediaSource>, events: [text]) -> [text]:
+        var next_events = events
+        val old_rs = self.ready_state
+        var next_rs = HAVE_NOTHING
+        if val Some(ms) = ms_opt:
+            val br = ms.effective_buffered()
+            val max_end = ms.max_buffered_end_ms()
+            if ms.duration_ms >= 0:
+                self.duration_ms = ms.duration_ms
+            elif max_end > self.duration_ms:
+                self.duration_ms = max_end
+            val has_meta = ms.has_any_metadata() or self.video_width > 0 or self.frame_ring.len() > 0
+            if br.contains_ms(self.current_time_ms) or (self.current_time_ms == 0 and br.buffered_ahead_ms(0) > 0):
+                val ahead = br.buffered_ahead_ms(self.current_time_ms)
+                if ahead >= MSE_ENOUGH_DATA_AHEAD_MS or (ms.ready_state == "ended" and ahead >= 0):
+                    next_rs = HAVE_ENOUGH_DATA
+                elif ahead > 0:
+                    next_rs = HAVE_FUTURE_DATA
+                else:
+                    next_rs = HAVE_CURRENT_DATA
+            elif has_meta:
+                next_rs = HAVE_METADATA
+        else:
+            if self.frame_ring.len() > 0:
+                var max_f_end: i64 = 0
+                var covered = false
+                var ahead: i64 = 0
+                var fi: i64 = 0
+                while fi < self.frame_ring.len():
+                    val fr = self.frame_ring[fi]
+                    val fend = fr.pts_ms + fr.duration_ms
+                    if fend > max_f_end:
+                        max_f_end = fend
+                    if self.current_time_ms >= fr.pts_ms and self.current_time_ms <= fend:
+                        covered = true
+                    fi = fi + 1
+                if self.duration_ms < 0 and max_f_end > 0:
+                    self.duration_ms = max_f_end
+                if covered:
+                    ahead = max_f_end - self.current_time_ms
+                    if ahead >= MSE_ENOUGH_DATA_AHEAD_MS:
+                        next_rs = HAVE_ENOUGH_DATA
+                    elif ahead > 0:
+                        next_rs = HAVE_FUTURE_DATA
+                    else:
+                        next_rs = HAVE_CURRENT_DATA
+                else:
+                    next_rs = HAVE_METADATA
+
+        self.ready_state = next_rs
+        if old_rs < HAVE_METADATA and next_rs >= HAVE_METADATA:
+            next_events.push("loadedmetadata")
+        if old_rs < HAVE_CURRENT_DATA and next_rs >= HAVE_CURRENT_DATA:
+            next_events.push("loadeddata")
+        if old_rs < HAVE_FUTURE_DATA and next_rs >= HAVE_FUTURE_DATA:
+            next_events.push("canplay")
+        if old_rs < HAVE_ENOUGH_DATA and next_rs >= HAVE_ENOUGH_DATA:
+            next_events.push("canplaythrough")
+        next_events
+
+    pub me sync_after_buffer_update(ms_opt: Option<MseMediaSource>) -> MsePlaybackStepResult:
+        var events: [text] = []
+        if val Some(ms) = ms_opt:
+            self._populate_frame_ring_from_mse(ms)
+        val changed = self._select_frame_for_clock(false)
+        events = self._recompute_ready_state(ms_opt, events)
+        if self.stalled_waiting and not self.paused and self.ready_state >= HAVE_FUTURE_DATA:
+            self.stalled_waiting = false
+            events.push("playing")
+        MsePlaybackStepResult(
+            events: events,
+            frame_changed: changed,
+            ready_state: self.ready_state,
+            current_time_ms: self.current_time_ms
+        )
+
+    pub me play(ms_opt: Option<MseMediaSource>) -> MsePlaybackStepResult:
+        var events: [text] = []
+        if self.ended:
+            self.current_time_ms = 0
+            self.ended = false
+            self.seen_segment_pts = []
+            var i: i64 = 0
+            while i < self.frame_ring.len():
+                val f = self.frame_ring[i]
+                self.frame_ring[i] = BrowserDecodedVideoFrame(
+                    pts_ms: f.pts_ms,
+                    duration_ms: f.duration_ms,
+                    width: f.width,
+                    height: f.height,
+                    argb_pixels: f.argb_pixels,
+                    consumed: false
+                )
+                i = i + 1
+        if self.paused:
+            self.paused = false
+            events.push("play")
+        events = self._recompute_ready_state(ms_opt, events)
+        if self.ready_state >= HAVE_FUTURE_DATA:
+            self.stalled_waiting = false
+            events.push("playing")
+        else:
+            self.stalled_waiting = true
+            events.push("waiting")
+        val changed = self._select_frame_for_clock(false)
+        MsePlaybackStepResult(
+            events: events,
+            frame_changed: changed,
+            ready_state: self.ready_state,
+            current_time_ms: self.current_time_ms
+        )
+
+    pub me pause() -> MsePlaybackStepResult:
+        var events: [text] = []
+        if not self.paused:
+            self.paused = true
+            self.stalled_waiting = false
+            events.push("pause")
+        MsePlaybackStepResult(
+            events: events,
+            frame_changed: false,
+            ready_state: self.ready_state,
+            current_time_ms: self.current_time_ms
+        )
+
+    # reason: seek playhead to exact target millisecond timestamp
+    @allow(primitive_api)
+    pub me seek_to(target_ms: i64, ms_opt: Option<MseMediaSource>) -> MsePlaybackStepResult:
+        var clamped = if target_ms < 0: 0 else: target_ms
+        if self.duration_ms >= 0 and clamped > self.duration_ms:
+            clamped = self.duration_ms
+        self.current_time_ms = clamped
+        self.ended = false
+        self.seen_segment_pts = []
+        self.frame_ring = []
+        self.active_frame_pts_ms = -1
+        var events: [text] = ["seeking"]
+        if val Some(ms) = ms_opt:
+            self._populate_frame_ring_from_mse(ms)
+        val changed = self._select_frame_for_clock(false)
+        events = self._recompute_ready_state(ms_opt, events)
+        events.push("seeked")
+        events.push("timeupdate")
+        if not self.paused and self.ready_state < HAVE_FUTURE_DATA:
+            self.stalled_waiting = true
+            events.push("waiting")
+        MsePlaybackStepResult(
+            events: events,
+            frame_changed: changed,
+            ready_state: self.ready_state,
+            current_time_ms: self.current_time_ms
+        )
+
+    # Advance playback along buffered ranges using the audio-master clock.
+    # reason: tick media playhead by delta_ms milliseconds and apply >32ms late frame drop policy
+    @allow(primitive_api)
+    pub me advance_playback(delta_ms: i64, ms_opt: Option<MseMediaSource>) -> MsePlaybackStepResult:
+        var events: [text] = []
+        if delta_ms <= 0 or self.paused or self.ended:
+            if val Some(ms) = ms_opt:
+                self._populate_frame_ring_from_mse(ms)
+            val changed = self._select_frame_for_clock(false)
+            events = self._recompute_ready_state(ms_opt, events)
+            return MsePlaybackStepResult(
+                events: events,
+                frame_changed: changed,
+                ready_state: self.ready_state,
+                current_time_ms: self.current_time_ms
+            )
+
+        val rate = if self.playback_rate_milli > 0: self.playback_rate_milli else: 1000
+        val scaled_delta = (delta_ms * rate) / 1000
+        if scaled_delta <= 0:
+            return MsePlaybackStepResult(
+                events: events,
+                frame_changed: false,
+                ready_state: self.ready_state,
+                current_time_ms: self.current_time_ms
+            )
+
+        val target_ms = self.current_time_ms + scaled_delta
+        var stream_ended = false
+        var br = MseTimeRanges.empty()
+        if val Some(ms) = ms_opt:
+            br = ms.effective_buffered()
+            stream_ended = ms.ready_state == "ended"
+        else:
+            var f_ranges: [MediaTimeRange] = []
+            var fi: i64 = 0
+            while fi < self.frame_ring.len():
+                val fr = self.frame_ring[fi]
+                f_ranges.push(MediaTimeRange(start_ms: fr.pts_ms, end_ms: fr.pts_ms + fr.duration_ms))
+                fi = fi + 1
+            br = MseTimeRanges.from_raw(f_ranges)
+
+        val ahead = br.buffered_ahead_ms(self.current_time_ms)
+        if ahead <= 0:
+            if stream_ended and self.duration_ms >= 0 and self.current_time_ms >= self.duration_ms:
+                self.ended = true
+                self.paused = true
+                self.stalled_waiting = false
+                events.push("ended")
+            elif not self.stalled_waiting:
+                self.stalled_waiting = true
+                events.push("waiting")
+        else:
+            if self.stalled_waiting:
+                self.stalled_waiting = false
+                events.push("playing")
+            val range_end = self.current_time_ms + ahead
+            if target_ms <= range_end:
+                self.current_time_ms = target_ms
+                events.push("timeupdate")
+                if stream_ended and self.duration_ms >= 0 and self.current_time_ms >= self.duration_ms:
+                    self.current_time_ms = self.duration_ms
+                    self.ended = true
+                    self.paused = true
+                    events.push("ended")
+            else:
+                self.current_time_ms = range_end
+                events.push("timeupdate")
+                if stream_ended or (self.duration_ms >= 0 and range_end >= self.duration_ms and stream_ended):
+                    self.ended = true
+                    self.paused = true
+                    events.push("ended")
+                else:
+                    self.stalled_waiting = true
+                    events.push("waiting")
+
+        if val Some(ms) = ms_opt:
+            self._populate_frame_ring_from_mse(ms)
+        val frame_changed = self._select_frame_for_clock(true)
+        events = self._recompute_ready_state(ms_opt, events)
+        MsePlaybackStepResult(
+            events: events,
+            frame_changed: frame_changed,
+            ready_state: self.ready_state,
+            current_time_ms: self.current_time_ms
+        )
+
+    pub fn to_image_resource() -> Option<SimpleOsHostGpuImageResource>:
+        if not self.has_active_frame():
+            return None
+        Some(simpleos_host_gpu_image_resource(
+            self.render_uri,
+            self.active_frame_width,
+            self.active_frame_height,
+            self.active_frame_pixels
+        ))
+
+# ============================================================================
+# BrowserMseSessionEngine (Session-Level Coordinator for BrowserSession)
+# ============================================================================
+
+fn _mse_hex_nibble_code(byte_code: i64) -> i64:
+    if byte_code >= 48 and byte_code <= 57:
+        return byte_code - 48
+    if byte_code >= 97 and byte_code <= 102:
+        return byte_code - 87
+    if byte_code >= 65 and byte_code <= 70:
+        return byte_code - 55
+    -1
+
+pub fn mse_decode_hex_bytes(hex_text: text) -> [u8]:
+    val blen = hex_text.byte_len()
+    val pair_count = blen / 2
+    if pair_count <= 0:
+        return []
+    var out: [u8] = [0u8; pair_count]
+    var i: i64 = 0
+    while i < pair_count:
+        val hi = _mse_hex_nibble_code(hex_text.byte_at(i * 2))
+        val lo = _mse_hex_nibble_code(hex_text.byte_at(i * 2 + 1))
+        val v = if hi >= 0 and lo >= 0: (hi << 4) | lo else: 0
+        out[i] = v as u8
+        i = i + 1
+    out
+
+fn _ranges_to_csv(tr: MseTimeRanges) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < tr.ranges.len():
+        val r = tr.ranges[i]
+        parts.push("{r.start_ms}:{r.end_ms}")
+        i = i + 1
+    parts.join(",")
+
+fn _segments_meta_to_csv(segs: [MseSegment]) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < segs.len():
+        val s = segs[i]
+        val kf = if s.is_keyframe: 1 else: 0
+        parts.push("{s.pts_ms}:{s.duration_ms}:{s.byte_len}:{kf}")
+        i = i + 1
+    parts.join(",")
+
+# reason: session-scoped MSE & HTMLMediaElement coordinator owned lazily by BrowserSession
+@allow(primitive_api)
+pub class BrowserMseSessionEngine:
+    media_sources: [MseMediaSource]
+    surfaces: [BrowserVideoSurfaceState]
+    pending_events_by_key: [text]
+
+    pub static fn new() -> BrowserMseSessionEngine:
+        BrowserMseSessionEngine(
+            media_sources: [],
+            surfaces: [],
+            pending_events_by_key: []
+        )
+
+    pub fn clone_engine() -> BrowserMseSessionEngine:
+        var ms_copy: [MseMediaSource] = []
+        var i: i64 = 0
+        while i < self.media_sources.len():
+            ms_copy.push(self.media_sources[i].clone_source())
+            i = i + 1
+        var surf_copy: [BrowserVideoSurfaceState] = []
+        i = 0
+        while i < self.surfaces.len():
+            surf_copy.push(self.surfaces[i].clone_surface())
+            i = i + 1
+        var ev_copy: [text] = []
+        i = 0
+        while i < self.pending_events_by_key.len():
+            ev_copy.push(self.pending_events_by_key[i])
+            i = i + 1
+        BrowserMseSessionEngine(
+            media_sources: ms_copy,
+            surfaces: surf_copy,
+            pending_events_by_key: ev_copy
+        )
+
+    # reason: fast check whether any <video> element has an active decoded ARGB frame
+    @allow(primitive_api)
+    pub fn has_active_video_frames() -> bool:
+        var i: i64 = 0
+        while i < self.surfaces.len():
+            if self.surfaces[i].has_active_frame():
+                return true
+            i = i + 1
+        false
+
+    # reason: check whether any <video> or <audio> surface is actively playing
+    @allow(primitive_api)
+    pub fn has_playing_media() -> bool:
+        var i: i64 = 0
+        while i < self.surfaces.len():
+            if not self.surfaces[i].paused and not self.surfaces[i].ended:
+                return true
+            i = i + 1
+        false
+
+    # reason: look up video surface by DOM id attribute or <video> document ordinal
+    @allow(primitive_api)
+    pub fn find_video_surface_for_dom(id_attr: text, video_ordinal: i32) -> Option<BrowserVideoSurfaceState>:
+        if id_attr != "":
+            var i: i64 = 0
+            while i < self.surfaces.len():
+                val s = self.surfaces[i]
+                if not s.is_audio_only and (s.element_id_attr == id_attr or s.element_key == id_attr):
+                    return Some(s)
+                i = i + 1
+        var i: i64 = 0
+        while i < self.surfaces.len():
+            val s = self.surfaces[i]
+            if not s.is_audio_only and s.video_ordinal == video_ordinal and s.element_id_attr == "":
+                return Some(s)
+            i = i + 1
+        None
+
+    fn _find_ms_index(ms_id: i64) -> i64:
+        var i: i64 = 0
+        while i < self.media_sources.len():
+            if self.media_sources[i].ms_id == ms_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_surface_index(el_key: text) -> i64:
+        var i: i64 = 0
+        while i < self.surfaces.len():
+            if self.surfaces[i].element_key == el_key:
+                return i
+            i = i + 1
+        -1
+
+    me _ensure_surface(el_key: text, id_attr: text, ordinal: i32, is_audio: bool) -> i64:
+        val existing = self._find_surface_index(el_key)
+        if existing >= 0:
+            if id_attr != "" and self.surfaces[existing].element_id_attr == "":
+                self.surfaces[existing].element_id_attr = id_attr
+            return existing
+        val created = BrowserVideoSurfaceState.create_full(el_key, id_attr, ordinal, is_audio)
+        self.surfaces.push(created)
+        self.surfaces.len() - 1
+
+    me _queue_events(el_key: text, events: [text]):
+        if events.len() == 0:
+            return
+        self.pending_events_by_key.push(el_key + "|" + events.join(","))
+
+    fn _ms_for_surface(surf: BrowserVideoSurfaceState) -> Option<MseMediaSource>:
+        if surf.attached_ms_id < 0:
+            return None
+        val idx = self._find_ms_index(surf.attached_ms_id)
+        if idx < 0:
+            return None
+        Some(self.media_sources[idx])
+
+    me _sync_surfaces_for_ms(ms_id: i64):
+        val ms_idx = self._find_ms_index(ms_id)
+        if ms_idx < 0:
+            return
+        val ms = self.media_sources[ms_idx]
+        var si: i64 = 0
+        while si < self.surfaces.len():
+            if self.surfaces[si].attached_ms_id == ms_id:
+                var surf = self.surfaces[si]
+                val step_res = surf.sync_after_buffer_update(Some(ms))
+                self.surfaces[si] = surf
+                self._queue_events(surf.element_key, step_res.events)
+            si = si + 1
+
+    pub me apply_js_ops_text(ops_text: text):
+        if ops_text == "":
+            return
+        for raw_line in ops_text.split("\n"):
+            val line = raw_line.trim()
+            if line == "":
+                continue
+            val f = line.split("|")
+            if f.len() == 0:
+                continue
+            val op = f[0]
+            if op == "el_init" and f.len() >= 6:
+                val el_key = f[1]
+                val id_attr = f[2]
+                val ord = (f[3].parse_i64() ?? 0) as i32
+                val is_audio = f[4] == "AUDIO"
+                val poster_val = f[5]
+                val sidx = self._ensure_surface(el_key, id_attr, ord, is_audio)
+                self.surfaces[sidx].poster = poster_val
+            elif op == "ms_new" and f.len() >= 4:
+                val ms_id = f[1].parse_i64() ?? 1
+                val vmax = f[2].parse_i64() ?? MSE_DEFAULT_VIDEO_MAX_BYTES
+                val amax = f[3].parse_i64() ?? MSE_DEFAULT_AUDIO_MAX_BYTES
+                if self._find_ms_index(ms_id) < 0:
+                    self.media_sources.push(MseMediaSource.create_with_id(ms_id, vmax, amax))
+            elif op == "ms_attach" and f.len() >= 5:
+                val el_key = f[1]
+                val id_attr = f[2]
+                val ms_id = f[3].parse_i64() ?? -1
+                val blob_url = f[4]
+                val sidx = self._ensure_surface(el_key, id_attr, 0, false)
+                self.surfaces[sidx].attached_ms_id = ms_id
+                self.surfaces[sidx].src = blob_url
+                val midx = self._find_ms_index(ms_id)
+                if midx >= 0:
+                    self.media_sources[midx].attach_object_url(blob_url)
+                    self._sync_surfaces_for_ms(ms_id)
+            elif op == "ms_duration" and f.len() >= 3:
+                val ms_id = f[1].parse_i64() ?? -1
+                val dur_ms = f[2].parse_i64() ?? -1
+                val midx = self._find_ms_index(ms_id)
+                if midx >= 0 and dur_ms >= 0:
+                    val _ = self.media_sources[midx].set_duration_ms(dur_ms)
+                    self._sync_surfaces_for_ms(ms_id)
+            elif op == "ms_eos" and f.len() >= 3:
+                val ms_id = f[1].parse_i64() ?? -1
+                val err_kind = f[2]
+                val midx = self._find_ms_index(ms_id)
+                if midx >= 0:
+                    val _ = self.media_sources[midx].end_of_stream(err_kind)
+                    self._sync_surfaces_for_ms(ms_id)
+            elif op == "sb_add" and f.len() >= 7:
+                val ms_id = f[1].parse_i64() ?? -1
+                val mime = f[3]
+                val max_b = f[4].parse_i64() ?? 0
+                val kb_ms = f[5].parse_i64() ?? MSE_DEFAULT_KEEP_BEHIND_MS
+                val ka_ms = f[6].parse_i64() ?? MSE_DEFAULT_KEEP_AHEAD_MS
+                val midx = self._find_ms_index(ms_id)
+                if midx >= 0:
+                    var ms = self.media_sources[midx]
+                    if val Ok(sb_idx) = ms.add_source_buffer(mime):
+                        ms.source_buffers[sb_idx].configure_quota(max_b, kb_ms, ka_ms)
+                    self.media_sources[midx] = ms
+            elif op == "sb_cfg" and f.len() >= 10:
+                val ms_id = f[1].parse_i64() ?? -1
+                val sb_idx = f[2].parse_i64() ?? -1
+                val mode_val = f[3]
+                val ts_off = f[4].parse_i64() ?? 0
+                val win_s = f[5].parse_i64() ?? 0
+                val win_e = f[6].parse_i64() ?? MSE_APPEND_WINDOW_INF_MS
+                val max_b = f[7].parse_i64() ?? 0
+                val kb_ms = f[8].parse_i64() ?? MSE_DEFAULT_KEEP_BEHIND_MS
+                val ka_ms = f[9].parse_i64() ?? MSE_DEFAULT_KEEP_AHEAD_MS
+                val midx = self._find_ms_index(ms_id)
+                if midx >= 0 and sb_idx >= 0 and sb_idx < self.media_sources[midx].source_buffers.len():
+                    var sb = self.media_sources[midx].source_buffers[sb_idx]
+                    val _ = sb.set_mode(mode_val)
+                    sb.timestamp_offset_ms = ts_off
+                    sb.append_window_start_ms = win_s
+                    sb.append_window_end_ms = win_e
+                    sb.configure_quota(max_b, kb_ms, ka_ms)
+                    self.media_sources[midx].source_buffers[sb_idx] = sb
+            elif op == "sb_append" and f.len() >= 5:
+                val ms_id = f[1].parse_i64() ?? -1
+                val sb_idx = f[2].parse_i64() ?? -1
+                val playhead_ms = f[3].parse_i64() ?? 0
+                val raw_bytes = mse_decode_hex_bytes(f[4])
+                val midx = self._find_ms_index(ms_id)
+                if midx >= 0 and sb_idx >= 0 and sb_idx < self.media_sources[midx].source_buffers.len():
+                    if self.media_sources[midx].ready_state == "ended":
+                        self.media_sources[midx].ready_state = "open"
+                    var sb = self.media_sources[midx].source_buffers[sb_idx]
+                    val _ = sb.append_buffer(raw_bytes, playhead_ms)
+                    self.media_sources[midx].source_buffers[sb_idx] = sb
+                    self._sync_surfaces_for_ms(ms_id)
+            elif op == "sb_remove" and f.len() >= 5:
+                val ms_id = f[1].parse_i64() ?? -1
+                val sb_idx = f[2].parse_i64() ?? -1
+                val start_ms = f[3].parse_i64() ?? 0
+                val end_ms = f[4].parse_i64() ?? 0
+                val midx = self._find_ms_index(ms_id)
+                if midx >= 0 and sb_idx >= 0 and sb_idx < self.media_sources[midx].source_buffers.len():
+                    var sb = self.media_sources[midx].source_buffers[sb_idx]
+                    val _ = sb.remove(start_ms, end_ms)
+                    self.media_sources[midx].source_buffers[sb_idx] = sb
+                    self._sync_surfaces_for_ms(ms_id)
+            elif op == "sb_abort" and f.len() >= 3:
+                val ms_id = f[1].parse_i64() ?? -1
+                val sb_idx = f[2].parse_i64() ?? -1
+                val midx = self._find_ms_index(ms_id)
+                if midx >= 0 and sb_idx >= 0 and sb_idx < self.media_sources[midx].source_buffers.len():
+                    var sb = self.media_sources[midx].source_buffers[sb_idx]
+                    val _ = sb.abort()
+                    self.media_sources[midx].source_buffers[sb_idx] = sb
+            elif op == "media_play" and f.len() >= 2:
+                val sidx = self._find_surface_index(f[1])
+                if sidx >= 0:
+                    val ms_opt = self._ms_for_surface(self.surfaces[sidx])
+                    var surf = self.surfaces[sidx]
+                    val res = surf.play(ms_opt)
+                    self.surfaces[sidx] = surf
+                    self._queue_events(surf.element_key, res.events)
+            elif op == "media_pause" and f.len() >= 2:
+                val sidx = self._find_surface_index(f[1])
+                if sidx >= 0:
+                    var surf = self.surfaces[sidx]
+                    val res = surf.pause()
+                    self.surfaces[sidx] = surf
+                    self._queue_events(surf.element_key, res.events)
+            elif op == "media_seek" and f.len() >= 3:
+                val sidx = self._find_surface_index(f[1])
+                val target_ms = f[2].parse_i64() ?? 0
+                if sidx >= 0:
+                    val ms_opt = self._ms_for_surface(self.surfaces[sidx])
+                    var surf = self.surfaces[sidx]
+                    val res = surf.seek_to(target_ms, ms_opt)
+                    self.surfaces[sidx] = surf
+                    self._queue_events(surf.element_key, res.events)
+            elif op == "media_rate" and f.len() >= 3:
+                val sidx = self._find_surface_index(f[1])
+                if sidx >= 0:
+                    self.surfaces[sidx].playback_rate_milli = f[2].parse_i64() ?? 1000
+            elif op == "media_vol" and f.len() >= 3:
+                val sidx = self._find_surface_index(f[1])
+                if sidx >= 0:
+                    self.surfaces[sidx].volume_milli = f[2].parse_i64() ?? 1000
+            elif op == "media_mute" and f.len() >= 3:
+                val sidx = self._find_surface_index(f[1])
+                if sidx >= 0:
+                    self.surfaces[sidx].muted = f[2] == "1"
+            elif op == "media_poster" and f.len() >= 3:
+                val sidx = self._find_surface_index(f[1])
+                if sidx >= 0:
+                    self.surfaces[sidx].poster = f[2]
+
+    # Advance all active playing surfaces by delta_ms and return whether any state/frame changed.
+    # reason: tick all active session media clocks by delta_ms milliseconds
+    @allow(primitive_api)
+    pub me tick_all(delta_ms: i64) -> bool:
+        if delta_ms <= 0:
+            return false
+        var any_changed = false
+        var i: i64 = 0
+        while i < self.surfaces.len():
+            if not self.surfaces[i].paused and not self.surfaces[i].ended:
+                val ms_opt = self._ms_for_surface(self.surfaces[i])
+                var surf = self.surfaces[i]
+                val res = surf.advance_playback(delta_ms, ms_opt)
+                self.surfaces[i] = surf
+                self._queue_events(surf.element_key, res.events)
+                any_changed = true
+            i = i + 1
+        any_changed
+
+    # Publish dirty video frame bitmaps into `existing_resources` in place, returning (updated_list, any_frame_updated).
+    # reason: synchronize active decoded video frame slots into BrowserSession.image_resources
+    @allow(primitive_api)
+    pub me sync_image_resources(
+        existing_resources: [SimpleOsHostGpuImageResource]
+    ) -> ([SimpleOsHostGpuImageResource], bool):
+        var dirty_uris: [text] = []
+        var fresh_resources: [SimpleOsHostGpuImageResource] = []
+        var i: i64 = 0
+        while i < self.surfaces.len():
+            if self.surfaces[i].frame_dirty:
+                if val Some(res) = self.surfaces[i].to_image_resource():
+                    dirty_uris.push(self.surfaces[i].render_uri)
+                    fresh_resources.push(res)
+                self.surfaces[i].frame_dirty = false
+            i = i + 1
+        if dirty_uris.len() == 0:
+            return (existing_resources, false)
+
+        var out: [SimpleOsHostGpuImageResource] = []
+        var ei: i64 = 0
+        while ei < existing_resources.len():
+            val item = existing_resources[ei]
+            var replaced = false
+            var di: i64 = 0
+            while di < dirty_uris.len():
+                if item.image_uri == dirty_uris[di]:
+                    replaced = true
+                di = di + 1
+            if not replaced:
+                out.push(item)
+            ei = ei + 1
+        var fi: i64 = 0
+        while fi < fresh_resources.len():
+            out.push(fresh_resources[fi])
+            fi = fi + 1
+        (out, true)
+
+    pub me drain_js_sync_snapshot() -> text:
+        var lines: [text] = []
+        var mi: i64 = 0
+        while mi < self.media_sources.len():
+            val ms = self.media_sources[mi]
+            lines.push("ms|{ms.ms_id}|{ms.ready_state}|{ms.duration_ms}")
+            var sbi: i64 = 0
+            while sbi < ms.source_buffers.len():
+                val sb = ms.source_buffers[sbi]
+                val rcsv = _ranges_to_csv(sb.buffered())
+                val mcsv = _segments_meta_to_csv(sb.segments)
+                lines.push("sb|{ms.ms_id}|{sbi}|{sb.total_bytes}|{sb.evicted_bytes_total}|{sb.evicted_segments_total}|{sb.timestamp_offset_ms}|{rcsv}|{mcsv}")
+                sbi = sbi + 1
+            mi = mi + 1
+
+        var si: i64 = 0
+        while si < self.surfaces.len():
+            val surf = self.surfaces[si]
+            val ms_opt = self._ms_for_surface(surf)
+            val br = match ms_opt:
+                case Some(ms): ms.effective_buffered()
+                case None: MseTimeRanges.empty()
+            val rcsv = _ranges_to_csv(br)
+            val p_flag = if surf.paused: 1 else: 0
+            val e_flag = if surf.ended: 1 else: 0
+            lines.push("el|{surf.element_key}|{surf.current_time_ms}|{surf.duration_ms}|{surf.ready_state}|{p_flag}|{e_flag}|{surf.video_width}|{surf.video_height}|{surf.rendered_frames}|{surf.dropped_frames}|{rcsv}")
+            si = si + 1
+
+        var ei: i64 = 0
+        while ei < self.pending_events_by_key.len():
+            lines.push("ev|" + self.pending_events_by_key[ei])
+            ei = ei + 1
+        self.pending_events_by_key = []
+        lines.join("\n")
