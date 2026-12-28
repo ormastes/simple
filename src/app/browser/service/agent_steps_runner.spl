@@ -15,7 +15,7 @@
 use std.common.json.{json_escape_string}
 use common.image.png_encode.{encode_argb_to_png}
 use common.ui.access.{UiAccessNode, WinTextActionRequest}
-use common.ui.key_code.{CANON_ENTER}
+use common.ui.key_code.{CANON_BACKSPACE, CANON_ENTER}
 use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_get_attr, be_dom_get_text_content
@@ -26,7 +26,7 @@ use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use app.browser.browser_types.{
     BrowserBackendPreference, BrowserCoord, BrowserFlag,
     BrowserLoadStatus, BrowserPortNumber,
-    BrowserScrollOffset, BrowserShellConfig, BrowserViewportExtent
+    BrowserScrollOffset, BrowserShellConfig, BrowserTabIndex, BrowserViewportExtent
 }
 use app.browser.interactive_shell.{BrowserShellSession}
 use app.browser.live_runtime_coordinator.{LiveBrowserRuntimeCoordinator}
@@ -37,7 +37,7 @@ use app.browser.render_lane.{
 val AGENT_MAX_SCRIPT_BYTES: i64 = 1048576
 val AGENT_MAX_FIXTURE_BYTES: i64 = 4194304
 
-@allow(primitive_api)  # CLI viewport dimensions, output format, and offscreen capture configuration
+@allow(primitive_api)  # CLI viewport dimensions, output format, offscreen capture, and live fetch configuration
 pub struct AgentStepOptions:
     script_path: text
     output_format: text
@@ -47,6 +47,7 @@ pub struct AgentStepOptions:
     width: i32
     height: i32
     show_help: bool
+    live_fetch: bool
 
 @allow(primitive_api)  # Script line number and parsed SDN key-value command record
 pub struct AgentStepCommand:
@@ -101,6 +102,7 @@ pub fn agent_steps_usage_text() -> text:
         "  --theme=<theme_id>           Studio theme (default: aqua_light)",
         "  --width=<px>                 Viewport width in px (default: 1280)",
         "  --height=<px>                Viewport height in px (default: 720)",
+        "  --live                       Enable live HTTP/HTTPS network fetches (default: offline)",
         "  -h, --help                   Show run-steps usage"
     ]
     lines.join("\n")
@@ -114,6 +116,7 @@ pub fn parse_agent_step_options(args: [text]) -> Result<AgentStepOptions, text>:
     var width: i32 = 1280
     var height: i32 = 720
     var show_help = false
+    var live_fetch = false
 
     var i = 0
     while i < args.len():
@@ -123,6 +126,9 @@ pub fn parse_agent_step_options(args: [text]) -> Result<AgentStepOptions, text>:
             continue
         if arg == "-h" or arg == "--help":
             show_help = true
+            i = i + 1
+        elif arg == "--live":
+            live_fetch = true
             i = i + 1
         elif arg.starts_with("--format="):
             output_format = arg.slice(9, arg.byte_len()).trim().lower()
@@ -190,7 +196,8 @@ pub fn parse_agent_step_options(args: [text]) -> Result<AgentStepOptions, text>:
         theme_id: theme_id,
         width: width,
         height: height,
-        show_help: show_help
+        show_help: show_help,
+        live_fetch: live_fetch
     ))
 
 pub fn agent_scrub_sensitive_url(raw_url: text) -> text:
@@ -407,6 +414,14 @@ fn _resolve_fixture_index(urls: [text], target: text) -> i64:
         i = i + 1
     -1
 
+fn _commit_fixture_url(
+    shell: BrowserShellSession,
+    fixture_urls: [text],
+    fixture_htmls: [text],
+    raw_url: text
+) -> (BrowserShellSession, Result<BrowserFlag, text>):
+    _open_fixture_or_live_url(shell, fixture_urls, fixture_htmls, raw_url)
+
 fn _ensure_parent_dir(path: text):
     val slash = path.last_index_of("/") ?? -1
     if slash > 0:
@@ -414,7 +429,29 @@ fn _ensure_parent_dir(path: text):
         if dir != "":
             val _ = mkdir_p(dir)
 
-fn _commit_fixture_url(
+fn _resolve_tab_index(shell: BrowserShellSession, idx_s: text, tab_id: text) -> i32:
+    val clean_id = tab_id.trim()
+    if clean_id != "":
+        var i: i32 = 0
+        while i < shell.tabs_find.tabs.len().to_i32():
+            if shell.tabs_find.tabs[i].tab_id == clean_id:
+                return i
+            i = i + 1
+        return -1
+    if idx_s.trim() == "":
+        return shell.tabs_find.active_index.value
+    (idx_s.trim().to_int() ?? -1).to_i32()
+
+fn _sync_active_tab(shell: BrowserShellSession) -> BrowserShellSession:
+    var s = shell
+    s.tabs_find.sync_active_tab(
+        s.controller.session.current_url,
+        s.controller.session.current_title,
+        s.scroll_y
+    )
+    s
+
+fn _open_fixture_or_live_url(
     shell: BrowserShellSession,
     fixture_urls: [text],
     fixture_htmls: [text],
@@ -425,6 +462,8 @@ fn _commit_fixture_url(
     if fidx < 0:
         val out = s.controller.navigate_to(raw_url)
         if out.accepted == BrowserFlag.Off:
+            return (s, Err(out.message))
+        if s.controller.live_fetch_enabled == BrowserFlag.On and s.controller.load_status == BrowserLoadStatus.Failed:
             return (s, Err(out.message))
         s.scroll_y = BrowserScrollOffset(value: 0)
         s.refresh_page_view()
@@ -524,13 +563,15 @@ pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> Agent
         theme_id: opts.theme_id,
         reduced_motion: BrowserFlag.Off
     )
-    var shell = match BrowserShellSession.create_headless(
-        shell_cfg,
-        BrowserViewportExtent(width: BrowserCoord(value: opts.width), height: BrowserCoord(value: opts.height))
-    ):
+    val extent = BrowserViewportExtent(width: BrowserCoord(value: opts.width), height: BrowserCoord(value: opts.height))
+    val shell_res = if opts.live_fetch:
+        BrowserShellSession.create_live(shell_cfg, extent)
+    else:
+        BrowserShellSession.create_headless(shell_cfg, extent)
+    var shell = match shell_res:
         Ok(s): s
         Err(e):
-            return _report_error(opts, "LAB_ERROR", "failed creating headless shell: {e}", "", "", 0, 0, 0, 0, [])
+            return _report_error(opts, "LAB_ERROR", "failed creating shell: {e}", "", "", 0, 0, 0, 0, [])
 
     var fixture_urls: [text] = []
     var fixture_htmls: [text] = []
@@ -665,9 +706,15 @@ pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> Agent
                 var navigated = false
                 if t == "address":
                     val target_u = shell.controller.current_display_address()
-                    val (next_shell, _) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, target_u)
+                    val (next_shell, enter_res) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, target_u)
                     shell = next_shell
-                    navigated = true
+                    match enter_res:
+                        Ok(_):
+                            shell = _sync_active_tab(shell)
+                            navigated = true
+                        Err(e):
+                            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: e))
+                            return _report_error(opts, "PRODUCT_FAIL", e, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
                 else:
                     val action_base = _find_first_form_action(shell.controller.session.current_dom)
                     if action_base != "":
@@ -680,7 +727,9 @@ pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> Agent
                         val (next_shell, press_res) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, resolved_url)
                         shell = next_shell
                         match press_res:
-                            Ok(_): navigated = true
+                            Ok(_):
+                                shell = _sync_active_tab(shell)
+                                navigated = true
                             Err(e):
                                 traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: e))
                                 return _report_error(opts, "PRODUCT_FAIL", e, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
@@ -696,8 +745,43 @@ pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> Agent
                     traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "EXTERNAL_BLOCK", detail: "challenge_dom_detected:{marker}"))
                     return _report_error(opts, "EXTERNAL_BLOCK", "challenge_dom_detected:{marker}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
                 traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "press=Enter navigated={navigated}"))
+            elif key_l == "backspace":
+                var edited = false
+                var detail_val = ""
+                if t == "address":
+                    edited = shell.controller.backspace_address() == BrowserFlag.On
+                    detail_val = agent_scrub_sensitive_url(shell.controller.current_display_address())
+                elif t == "find":
+                    edited = shell.tabs_find.backspace_find_text(shell.page_html) == BrowserFlag.On
+                    find_matches = shell.tabs_find.find_bar.total_matches.value.to_i64()
+                    detail_val = "matches={find_matches}"
+                elif val Some(dom_node) = _find_dom_element_by_selector(shell.controller.session.current_dom, t):
+                    val _ = shell.controller.session.dispatch_dom_keyboard_code_event(
+                        Some(DomNodeRoute(generation: shell.controller.session.document_generation(), node_id: dom_node.node_id)),
+                        CANON_BACKSPACE, true, false
+                    )
+                    shell.refresh_page_view()
+                    edited = true
+                    detail_val = "dom_backspace"
+                else:
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: "backspace target not found: {t}"))
+                    return _report_error(opts, "PRODUCT_FAIL", "backspace target not found: {t}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "press=Backspace changed={edited} value={detail_val}"))
+            elif key_l == "escape":
+                var detail_val = ""
+                if t == "address":
+                    shell.controller.revert_address_bar()
+                    detail_val = agent_scrub_sensitive_url(shell.controller.current_display_address())
+                elif t == "find":
+                    shell.tabs_find.close_find_bar()
+                    detail_val = "find_closed"
+                else:
+                    shell.controller.session.clear_dom_focus()
+                    detail_val = "dom_focus_cleared"
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "press=Escape value={detail_val}"))
             else:
-                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "press={key}"))
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: "unsupported key: {key}"))
+                return _report_error(opts, "LAB_ERROR", "unsupported key: {key}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
             continue
 
         if verb == "click":
@@ -706,13 +790,54 @@ pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> Agent
                 val _ = shell.controller.go_back()
                 shell.scroll_y = shell.controller.current_scroll_offset()
                 shell.refresh_page_view()
+                shell = _sync_active_tab(shell)
                 traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "clicked back"))
                 continue
             if t == "forward":
                 val _ = shell.controller.go_forward()
                 shell.scroll_y = shell.controller.current_scroll_offset()
                 shell.refresh_page_view()
+                shell = _sync_active_tab(shell)
                 traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "clicked forward"))
+                continue
+            if t == "reload":
+                val _ = shell.controller.reload()
+                shell.refresh_page_view()
+                shell = _sync_active_tab(shell)
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "clicked reload"))
+                continue
+            if t == "home":
+                val _ = shell.controller.navigate_to("simple://home")
+                shell.scroll_y = BrowserScrollOffset(value: 0)
+                shell.refresh_page_view()
+                shell = _sync_active_tab(shell)
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "clicked home"))
+                continue
+            if t == "go":
+                val target_u = shell.controller.current_display_address()
+                val (next_shell, go_res) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, target_u)
+                shell = next_shell
+                match go_res:
+                    Ok(_):
+                        shell = _sync_active_tab(shell)
+                        traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "clicked go url={agent_scrub_sensitive_url(shell.controller.session.current_url)}"))
+                    Err(e):
+                        traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: e))
+                        return _report_error(opts, "PRODUCT_FAIL", e, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+                continue
+            if t == "bookmark":
+                val added = shell.controller.toggle_current_bookmark() == BrowserFlag.On
+                val bcount = shell.controller.bookmarks().len()
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "bookmarked={added} count={bcount}"))
+                continue
+            if t == "new_tab":
+                shell = _sync_active_tab(shell)
+                val tab_idx = shell.tabs_find.open_new_tab("simple://home", "New Tab")
+                val _ = shell.controller.navigate_to("simple://home")
+                shell.scroll_y = BrowserScrollOffset(value: 0)
+                shell.refresh_page_view()
+                val tab_id = shell.tabs_find.tabs[tab_idx.value].tab_id
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "tab_id={tab_id} index={tab_idx.value} count={shell.tabs_find.tabs.len()}"))
                 continue
             var clicked = false
             if val Some(dom_node) = _find_dom_element_by_selector(shell.controller.session.current_dom, t):
@@ -784,7 +909,103 @@ pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> Agent
         if verb == "reload":
             val _ = shell.controller.reload()
             shell.refresh_page_view()
+            shell = _sync_active_tab(shell)
             traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "history", status: "PASS", detail: "reloaded"))
+            continue
+
+        if verb == "home":
+            val out = shell.controller.navigate_to("simple://home")
+            if out.accepted == BrowserFlag.Off:
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "home", status: "FAIL", detail: out.message))
+                return _report_error(opts, "PRODUCT_FAIL", out.message, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            shell.scroll_y = BrowserScrollOffset(value: 0)
+            shell.refresh_page_view()
+            shell = _sync_active_tab(shell)
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "home", status: "PASS", detail: "url={shell.controller.session.current_url}"))
+            continue
+
+        if verb == "go":
+            val target_u = if _cmd_get(cmd, "url") != "": _cmd_get(cmd, "url") else: shell.controller.current_display_address()
+            val (next_shell, go_res) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, target_u)
+            shell = next_shell
+            match go_res:
+                Ok(_):
+                    shell = _sync_active_tab(shell)
+                    val marker = agent_detect_challenge_marker(shell.controller.session.current_url, shell.page_html)
+                    if marker != "":
+                        traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "address", status: "EXTERNAL_BLOCK", detail: "challenge_dom_detected:{marker}"))
+                        return _report_error(opts, "EXTERNAL_BLOCK", "challenge_dom_detected:{marker}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "address", status: "PASS", detail: "url={agent_scrub_sensitive_url(shell.controller.session.current_url)}"))
+                Err(e):
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "address", status: "FAIL", detail: e))
+                    return _report_error(opts, "PRODUCT_FAIL", e, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            continue
+
+        if verb == "bookmark":
+            val added = shell.controller.toggle_current_bookmark() == BrowserFlag.On
+            val bcount = shell.controller.bookmarks().len()
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: agent_scrub_sensitive_url(shell.controller.session.current_url), status: "PASS", detail: "bookmarked={added} count={bcount}"))
+            continue
+
+        if verb == "tab_new":
+            shell = _sync_active_tab(shell)
+            val target_u = if _cmd_get(cmd, "url") != "": _cmd_get(cmd, "url") else: "simple://home"
+            val tab_title = if _cmd_get(cmd, "title") != "": _cmd_get(cmd, "title") else: "New Tab"
+            val tab_idx = shell.tabs_find.open_new_tab(target_u, tab_title)
+            val (next_shell, tab_res) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, target_u)
+            shell = next_shell
+            match tab_res:
+                Ok(_):
+                    shell = _sync_active_tab(shell)
+                    val tab_id = shell.tabs_find.tabs[tab_idx.value].tab_id
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: tab_id, status: "PASS", detail: "index={tab_idx.value} count={shell.tabs_find.tabs.len()} url={agent_scrub_sensitive_url(shell.controller.session.current_url)}"))
+                Err(e):
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "tab", status: "FAIL", detail: e))
+                    return _report_error(opts, "PRODUCT_FAIL", e, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            continue
+
+        if verb == "tab_switch":
+            shell = _sync_active_tab(shell)
+            val idx_i32 = _resolve_tab_index(shell, _cmd_get(cmd, "index"), _cmd_get(cmd, "tab_id"))
+            if idx_i32 < 0 or idx_i32 >= shell.tabs_find.tabs.len().to_i32():
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "tab", status: "FAIL", detail: "invalid tab target"))
+                return _report_error(opts, "PRODUCT_FAIL", "invalid tab target", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            val _ = shell.tabs_find.select_tab(BrowserTabIndex(value: idx_i32))
+            val target_u = shell.tabs_find.active_tab_url()
+            val saved_scroll = shell.tabs_find.active_tab_scroll()
+            val (next_shell, tab_res) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, target_u)
+            shell = next_shell
+            match tab_res:
+                Ok(_):
+                    shell.scroll_y = saved_scroll
+                    shell.refresh_page_view()
+                    val tab_id = shell.tabs_find.tabs[idx_i32].tab_id
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: tab_id, status: "PASS", detail: "index={idx_i32} count={shell.tabs_find.tabs.len()} url={agent_scrub_sensitive_url(shell.controller.session.current_url)}"))
+                Err(e):
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "tab", status: "FAIL", detail: e))
+                    return _report_error(opts, "PRODUCT_FAIL", e, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            continue
+
+        if verb == "tab_close":
+            val idx_i32 = _resolve_tab_index(shell, _cmd_get(cmd, "index"), _cmd_get(cmd, "tab_id"))
+            if idx_i32 < 0 or idx_i32 >= shell.tabs_find.tabs.len().to_i32():
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "tab", status: "FAIL", detail: "invalid tab target"))
+                return _report_error(opts, "PRODUCT_FAIL", "invalid tab target", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            val closed_id = shell.tabs_find.tabs[idx_i32].tab_id
+            val next_idx = shell.tabs_find.close_tab_at(BrowserTabIndex(value: idx_i32))
+            val target_u = shell.tabs_find.active_tab_url()
+            val saved_scroll = shell.tabs_find.active_tab_scroll()
+            val (next_shell, tab_res) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, target_u)
+            shell = next_shell
+            match tab_res:
+                Ok(_):
+                    shell.scroll_y = saved_scroll
+                    shell.refresh_page_view()
+                    val active_id = shell.tabs_find.tabs[next_idx.value].tab_id
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: closed_id, status: "PASS", detail: "active={active_id} index={next_idx.value} count={shell.tabs_find.tabs.len()} url={agent_scrub_sensitive_url(shell.controller.session.current_url)}"))
+                Err(e):
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: closed_id, status: "FAIL", detail: e))
+                    return _report_error(opts, "PRODUCT_FAIL", e, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
             continue
 
         if verb == "find":
