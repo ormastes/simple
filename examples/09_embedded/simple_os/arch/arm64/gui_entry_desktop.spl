@@ -38,7 +38,7 @@ use os.compositor.arm64_virtio_input_backend.{Arm64VirtioInputBackend}
 use os.compositor.compositor.{Compositor}
 use os.compositor.cursor.{CursorShape, CURSOR_WIDTH, CURSOR_HEIGHT, cursor_bitmap}
 use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
-use os.desktop.shell_types.{APP_ID_SHELL, APP_ID_EDITOR, APP_ID_CALCULATOR, APP_ID_FILE_MANAGER}
+use os.desktop.shell_types.{APP_ID_SHELL, APP_ID_EDITOR, APP_ID_CALCULATOR, APP_ID_FILE_MANAGER, APP_ID_SIMPLE_BROWSER}
 
 use arch.arm64.desktop_platform.{
     arm64_desktop_bind_scanout, arm64_desktop_idle,
@@ -59,6 +59,7 @@ use os.services.wm.wm_service_protocol.{wm_key_log_enable}
 use os.sosix.simpleos_process_launch_backend.{sosix_simpleos_process_launch_install_quiet}
 use os.desktop.font_bootstrap.{simpleos_desktop_register_selected_fonts_from_vfs, simpleos_desktop_registered_font_count, simpleos_desktop_selected_font_count, simpleos_desktop_font_failure_summary, simpleos_desktop_default_font_registered}
 use os.services.vfs.vfs_init.{vfs_boot_init_virtio_fat32, g_vfs_read_file_text}
+use os.services.netstack.netstack_init.{net_boot_init_arm64_mmio}
 use os.kernel.ipc.host_gpu_ivshmem_map.{
     map_qemu_host_gpu_ivshmem_bar2,
     qemu_host_gpu_ivshmem_window_base
@@ -139,7 +140,8 @@ fn _arm64_focused_is_text_tool(compositor: Compositor) -> bool:
     val app_id = compositor.surfaces[idx].app_id
     (app_id == "terminal" or app_id == APP_ID_SHELL or
      app_id == "editor" or app_id == APP_ID_EDITOR or
-     app_id == "calculator" or app_id == APP_ID_CALCULATOR)
+     app_id == "calculator" or app_id == APP_ID_CALCULATOR or
+     app_id == "browser" or app_id == APP_ID_SIMPLE_BROWSER)
 
 fn arm64_emit_ramfb_visual_commit(
     input_sequence: i64,
@@ -277,6 +279,14 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
     val _sosix_launch_cap = sosix_simpleos_process_launch_install_quiet()
     var shell = DesktopShell.new(compositor)
     shell.init_baremetal()
+    val net_ready = net_boot_init_arm64_mmio()
+    if net_ready:
+        uart_writeln("[desktop-gui-arm64] virtio-net ready (slirp-proxy=10.0.2.2:8080 tls=stub dns=absent)")
+    else:
+        uart_writeln("[desktop-gui-arm64] virtio-net unavailable; continuing offline")
+    var init_browser = shell.browser_tool
+    init_browser.set_network_ready(net_ready)
+    shell.browser_tool = init_browser
 
     boot_monotonic_prepare()
     val mapped_slot = map_qemu_host_gpu_ivshmem_bar2()
@@ -396,6 +406,7 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
     var event_count = 0
     var observed_key_sequence: i64 = 0
     var observed_pointer_sequence: i64 = 0
+    var meta_held = false
     var showcase_animation_tick: i64 = 0
     var showcase_animation_next_us = boot_monotonic_now_us() + 16667
     var cursor_saved_patch: [u32] = [0u32; CURSOR_WIDTH * CURSOR_HEIGHT]
@@ -444,6 +455,7 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
         var key_alt = false
         var key_chord = ""
         var tool_key_char = ""
+        var launch_browser_pending = false
         var animation_event_pending = false
 
         if virtio_input_enabled:
@@ -458,6 +470,8 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
                 key_shift = input_backend.shift_held()
                 key_ctrl = input_backend.ctrl_held()
                 key_alt = input_backend.alt_held()
+                if key_code == 125u16 or key_code == 126u16:
+                    meta_held = key_value != 0u32
                 if (key_value != 0u32 and key_code == 15u16 and
                     key_ctrl and key_alt):
                     key_chord = "ctrl-alt-tab"
@@ -508,13 +522,20 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
                         # Compositor._apply_host_event. Mark changed=true so we
                         # re-render once instead of closing a second window.
                         changed = true
-                    elif text_tool_focused and not key_alt and not key_ctrl:
-                        match key_event:
-                            case KeyEvent.Press(pressed_key):
-                                if val Some(ch) = input_backend.key_to_char(pressed_key):
-                                    tool_key_char = ch
-                            case KeyEvent.Release(_k):
-                                pass
+                    elif key_value != 0u32 and meta_held and key_code == 17u16:
+                        # Meta+w opens/focuses Simple Browser (matches shell_types.spl)
+                        launch_browser_pending = true
+                        changed = true
+                    elif text_tool_focused and not key_alt and not key_ctrl and not meta_held:
+                        if key_value != 0u32 and key_code == 1u16:
+                            tool_key_char = "\x1b"
+                        else:
+                            match key_event:
+                                case KeyEvent.Press(pressed_key):
+                                    if val Some(ch) = input_backend.key_to_char(pressed_key):
+                                        tool_key_char = ch
+                                case KeyEvent.Release(_k):
+                                    pass
                     else:
                         action = arm64_wm_action_from_virtio_key(key_event)
             if input_backend.delivered_mouse_sequence > observed_pointer_sequence:
@@ -610,6 +631,9 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
             if pointer_event_pending or key_event_pending:
                 event_count = event_count + 1
             shell.compositor = input_compositor
+            if launch_browser_pending:
+                if shell.open_builtin_primitive_tool("Simple Browser"):
+                    changed = true
             if tool_key_char != "":
                 if shell.handle_focused_tool_key(tool_key_char):
                     changed = true
