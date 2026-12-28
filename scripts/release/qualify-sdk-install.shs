@@ -79,6 +79,14 @@ sdn_field() {
   sed -n "s/^$2:[[:space:]]*//p" "$1" | head -n 1 | tr -d '\r'
 }
 
+tar_bin() {
+  if [ "$(host_os 2>/dev/null || echo unknown)" = "windows" ] && [ -x "/c/Windows/System32/tar.exe" ]; then
+    printf '%s\n' "/c/Windows/System32/tar.exe"
+  else
+    printf '%s\n' "tar"
+  fi
+}
+
 verify_archive_sha256() {
   _vas_archive=$1
   _vas_sha_file=$2
@@ -110,7 +118,8 @@ verify_archive_sha256() {
 
 check_tar_safety() {
   _cts_archive=$1
-  _cts_entries=$(tar -tf "$_cts_archive" | sed 's#\\#/#g; s#^\./##')
+  _cts_tar=$(tar_bin)
+  _cts_entries=$("$_cts_tar" -tf "$_cts_archive" | tr -d '\r' | sed 's#\\#/#g; s#^\./##')
   _cts_top=""
   for _e in $_cts_entries; do
     case "$_e" in
@@ -127,7 +136,7 @@ check_tar_safety() {
       return 1
     fi
   done
-  if tar -tvf "$_cts_archive" | grep -Eq '^[hl]'; then
+  if "$_cts_tar" -tvf "$_cts_archive" | grep -Eq '^[hl]'; then
     echo "qualify-sdk-install: archive contains forbidden symlink or hardlink entries" >&2
     return 1
   fi
@@ -217,7 +226,7 @@ qualify_archive() {
 
   mkdir -p "$_tmp_work/install" "$_tmp_work/work"
   _archive_abs="$(CDPATH= cd -- "$(dirname -- "$_archive")" && pwd -P)/$(basename -- "$_archive")"
-  tar -xzf "$_archive_abs" -C "$_tmp_work/install"
+  "$(tar_bin)" -xzf "$_archive_abs" -C "$_tmp_work/install"
   _prefix="$_tmp_work/install/$_top_dir"
   [ -d "$_prefix" ] || { echo "qualify-sdk-install: extracted prefix missing: $_prefix" >&2; exit 1; }
 
@@ -478,7 +487,7 @@ EOF
       printf 'pub fn ping() -> text:\n    "pong"\n' > "$_tmp_work/work/g2/src_pkg/simple-fixture-libs-1.0.0/src/lib/fixture/ping.spl"
       printf 'schema: simple-libs-bundle/1\nversion: 1.0.0\nplatform: noarch\n' > "$_tmp_work/work/g2/src_pkg/simple-fixture-libs-1.0.0/lib-manifest.sdn"
       _fix_arc="$_tmp_work/work/g2/simple-libs-1.0.0-noarch.tar.gz"
-      tar -czf "$_fix_arc" -C "$_tmp_work/work/g2/src_pkg" "simple-fixture-libs-1.0.0"
+      "$(tar_bin)" -czf "$_fix_arc" -C "$_tmp_work/work/g2/src_pkg" "simple-fixture-libs-1.0.0"
       _fix_sha=$(host_sha256_file "$_fix_arc")
       printf '%s  %s\n' "$_fix_sha" "simple-libs-1.0.0-noarch.tar.gz" > "${_fix_arc}.sha256"
 
@@ -504,6 +513,17 @@ EOF
         _standalone_dir="$_tmp_work/work/g2/standalone"
         _standalone_spm="$_standalone_dir/spm${_exe}"
         mkdir -p "$_standalone_dir"
+        copy_standalone_spm() {
+          cp -p "$_prefix/bin/spm${_exe}" "$_standalone_spm" || return 1
+          if [ -n "$_exe" ]; then
+            for _dll in "$_prefix/bin"/*.dll; do
+              if [ -f "$_dll" ]; then
+                cp -p "$_dll" "$_standalone_dir/" || return 1
+              fi
+            done
+          fi
+          return 0
+        }
         if [ "$(sdn_field "$_prefix/SDK_INVENTORY.sdn" cap_spm)" != "bin/spm${_exe}" ] ||
            [ ! -f "$_prefix/bin/spm${_exe}" ] || [ ! -s "$_prefix/bin/spm${_exe}" ]; then
           echo "FAIL: SDK must declare and include bin/spm${_exe}"
@@ -511,7 +531,7 @@ EOF
         elif (PATH="$_standalone_path"; command -v simple >/dev/null 2>&1); then
           echo "FAIL: qualification host has a Simple command on the system PATH"
           _g2_ok=0
-        elif cp -p "$_prefix/bin/spm${_exe}" "$_standalone_spm" &&
+        elif copy_standalone_spm &&
              _spm_version=$(run_spm --version 2>&1) &&
              ! text_has_seed_banner "$_spm_version" &&
              printf '%s\n' "$_spm_version" | grep -Eq '^spm[[:space:]]+v?[0-9]+\.[0-9]+\.[0-9]+'; then
@@ -643,7 +663,14 @@ EOF
         [ ! -f "$_prefix/bin/$_r${_exe}" ] || { _g3_compiler="$_prefix/bin/$_r${_exe}"; break; }
       done
       # The manifest is a file, so MSYS converts none of the paths in it.
-      g3_path() { if [ -n "$_exe" ]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+      g3_path() {
+        if [ -n "$_exe" ] && command -v cygpath >/dev/null 2>&1; then
+          cygpath -m "$1"
+        else
+          printf '%s\n' "$1"
+        fi
+      }
+      _g3_out="main.out${_exe}"
       _g3_csha=$(host_sha256_file "$_g3_compiler")
       _g3_rsha=$(host_sha256_file "$_g3_runner")
       # The task context pins the exact environment of the runner and its child.
@@ -658,6 +685,24 @@ EOF
       for _r in SDKROOT MACOSX_DEPLOYMENT_TARGET; do
         eval "_v=\${$_r:-}"; [ -z "$_v" ] || printf '%s=%s\n' "$_r" "$_v" >> "$_tmp_work/work/g3/env"
       done
+      case "$_platform" in
+        windows-*)
+          for _r in INCLUDE LIB LIBPATH CC LD SIMPLE_LLVM_PATH SIMPLE_WINDOWS_ABI \
+            SIMPLE_LINKER_FLAVOR SIMPLE_MINGW_ROOT MSYS2_ENV_CONV_EXCL TEMP TMP SystemRoot WINDIR; do
+            eval "_v=\${$_r:-}"
+            case "$_r:$_v" in
+              SystemRoot:) _v=${SYSTEMROOT:-} ;;
+              WINDIR:) _v=${windir:-} ;;
+            esac
+            [ -z "$_v" ] || printf '%s=%s\n' "$_r" "$_v" >> "$_tmp_work/work/g3/env"
+          done
+          ;;
+        darwin-*)
+          for _r in CC SIMPLE_CC DYLD_LIBRARY_PATH; do
+            eval "_v=\${$_r:-}"; [ -z "$_v" ] || printf '%s=%s\n' "$_r" "$_v" >> "$_tmp_work/work/g3/env"
+          done
+          ;;
+      esac
       # Every Windows process has this one; the compiler reads the host OS from it.
       [ -z "$_exe" ] || echo "OS=Windows_NT" >> "$_tmp_work/work/g3/env"
       mkdir -p "$_tmp_work/work/g3/home"
@@ -668,13 +713,13 @@ EOF
       )
       # A native Windows program gets converted paths and MSYSTEM, SYSTEMROOT and
       # WINDIR on top. Hash what it sees; the three dropped names are cmd's own.
-      if [ -n "$_exe" ]; then
+      if [ -n "$_exe" ] && [ -x /c/Windows/System32/cmd.exe ]; then
         g3_env_run /c/Windows/System32/cmd.exe //c set | tr -d '\r' | \
           grep -vE '^(COMSPEC|PATHEXT|PROMPT)=' > "$_tmp_work/work/g3/env.seen"
       else
         cp "$_tmp_work/work/g3/env" "$_tmp_work/work/g3/env.seen"
       fi
-      { cat "$_tmp_work/work/g3/env.seen"
+      { grep -vE '^(SIMPLE_NATIVE_BUILD_CACHE_DIR|SIMPLE_RT_OBJ_CACHE_DIR|SIMPLE_HIR_CACHE_DIR|SIMPLE_FRONTEND_CACHE_DIR|TEMP|TMP|TMPDIR|SIMPLE_NO_STUB_FALLBACK)=' "$_tmp_work/work/g3/env.seen" || true
         for _r in SIMPLE_NATIVE_BUILD_CACHE_DIR:native SIMPLE_RT_OBJ_CACHE_DIR:runtime SIMPLE_HIR_CACHE_DIR:hir \
           SIMPLE_FRONTEND_CACHE_DIR:frontend TEMP:temp TMP:temp TMPDIR:temp; do
           printf '%s=@OWNED-CACHE@/%s\n' "${_r%%:*}" "${_r#*:}"
@@ -700,9 +745,9 @@ EOF
         _isha=$(host_sha256_file "$_tmp_work/work/g3/inputs$_n")
         { printf '%s\n' SIMPLE-BUILD-RUN-5 1 1 1 local local '' "$(g3_path "$_tmp_work/work/g3/ws")" "$(g3_path "$_g3_runner")" "$_g3_rsha" 1 1 \
             compile 1 module "$_g3_csha" "$_isha" "$_g3_csha" "$(g3_path "$_g3_compiler")" "$_isha" 600000 8589934592 0 \
-            10 native-build --source src --entry src/main.spl --backend llvm --output main.out --entry-closure "$(($# + 1))"
+            10 native-build --source src --entry src/main.spl --backend llvm --output "$_g3_out" --entry-closure "$(($# + 1))"
           cat "$_tmp_work/work/g3/inputs$_n"
-          printf '%s\n' 0 1 main.out monitor
+          printf '%s\n' 0 1 "$_g3_out" monitor
         } > "$_tmp_work/work/g3/manifest$_n.sdn"
         (cd "$_tmp_work/work/g3" && g3_env_run "$_g3_runner" run \
           --manifest "$_tmp_work/work/g3/manifest$_n.sdn" --state "$_g3_state/$_n" \
@@ -714,7 +759,7 @@ EOF
       }
       # g3_expect <state no> <text>: the built program must run and print it.
       g3_expect() {
-        _got=$("$_tmp_work/work/g3/out$1/main.out" 2>&1) || { echo "FAIL: build $1 program exited $?"; _g3_ok=0; }
+        _got=$("$_tmp_work/work/g3/out$1/$_g3_out" 2>&1) || { echo "FAIL: build $1 program exited $?"; _g3_ok=0; }
         [ "$_got" = "$2" ] || { echo "FAIL: build $1 printed '$_got', expected '$2'"; _g3_ok=0; }
       }
 
@@ -731,7 +776,7 @@ EOF
       [ -n "$_snap_before" ] || { echo "FAIL: no SCV session written in state 1"; _g3_ok=0; }
 
       # 3b. Warm repeat -> identity preserved, published output restored
-      rm -f "$_tmp_work/work/g3/out1/main.out"
+      rm -f "$_tmp_work/work/g3/out1/$_g3_out"
       if g3_build 1 src/main.spl; then
         g3_expect 1 scv-v1
         [ "$_snap_before" = "$(host_sha256_file "$_g3_state/1/scv-session.sdn")" ] || {
@@ -910,8 +955,12 @@ describe "sdk negative probe":
         expect(1 + 1).to_equal(3)
 EOF
       git_project_fixture "$_tmp_work/work/g5"
+      _g5_simple="$_prefix/bin/simple${_exe}"
+      if [ ! -f "$_g5_simple" ] && [ -f "$_prefix/bin/simple-debug${_exe}" ]; then
+        _g5_simple="$_prefix/bin/simple-debug${_exe}"
+      fi
       # 5a. Passing spec -> exit 0, no seed banner, no SPipe plugin
-      _tp_out=$(cd "$_tmp_work/work/g5" && SIMPLE_BINARY="$_prefix/bin/simple${_exe}" "$_tr_cmd" "src/pass_spec.spl" --mode=interpreter 2>&1) || {
+      _tp_out=$(cd "$_tmp_work/work/g5" && SIMPLE_BINARY="$_g5_simple" "$_tr_cmd" "src/pass_spec.spl" --mode=interpreter 2>&1) || {
         echo "FAIL: passing spec exited non-zero"
         echo "$_tp_out"
         _g5_ok=0
@@ -929,7 +978,7 @@ EOF
 
       # 5b. Failing spec -> exit non-zero, valid failure diagnostic
       _tf_rc=0
-      _tf_out=$(cd "$_tmp_work/work/g5" && SIMPLE_BINARY="$_prefix/bin/simple${_exe}" "$_tr_cmd" "src/fail_spec.spl" --mode=interpreter 2>&1) || _tf_rc=$?
+      _tf_out=$(cd "$_tmp_work/work/g5" && SIMPLE_BINARY="$_g5_simple" "$_tr_cmd" "src/fail_spec.spl" --mode=interpreter 2>&1) || _tf_rc=$?
       echo "$_tf_out"
       if [ "$_tf_rc" -eq 0 ]; then
         echo "FAIL: intentionally failing spec exited 0"
@@ -1173,9 +1222,17 @@ if [ "${1:-}" = "run" ]; then
     printf 'scv_plan_sha=%s\n' "$(cksum < "$scv" | awk '{print $1}')" > "$state/scv-session.sdn"
   fi
   _msg=$(sed -n 's/.*print "\(.*\)"$/\1/p' "$src_root/src/main.spl" | sed 's/{extra()}/7/')
-  printf '#!/bin/sh\necho "%s"\n' "$_msg" > "$out_root/main.out"; chmod +x "$out_root/main.out"
-  [ "$MOCK_MODE" != br_crash ] || echo 'kill -SEGV $$' >> "$out_root/main.out"
-  [ "$MOCK_MODE" != br_stale ] || printf '#!/bin/sh\necho scv-v1\n' > "$out_root/main.out"
+  _out_name=$(awk 'prev == "--output" { print; exit } { prev = $0 }' "$manifest")
+  [ -n "$_out_name" ] || _out_name="main.out"
+  printf '#!/bin/sh\necho "%s"\n' "$_msg" > "$out_root/$_out_name"; chmod +x "$out_root/$_out_name"
+  [ "$MOCK_MODE" != br_crash ] || echo 'kill -SEGV $$' >> "$out_root/$_out_name"
+  [ "$MOCK_MODE" != br_stale ] || printf '#!/bin/sh\necho scv-v1\n' > "$out_root/$_out_name"
+  if [ "$MOCK_MODE" = "env_probe" ]; then
+    for _ek in INCLUDE LIB LIBPATH CC SIMPLE_CC LD DYLD_LIBRARY_PATH SIMPLE_LLVM_PATH SIMPLE_WINDOWS_ABI SIMPLE_LINKER_FLAVOR SIMPLE_MINGW_ROOT MSYS2_ENV_CONV_EXCL TEMP TMP SystemRoot WINDIR; do
+      eval "_ev=\${$_ek:-}"
+      [ -z "$_ev" ] || printf 'G3_ENV_%s=%s\n' "$_ek" "$_ev"
+    done
+  fi
   printf 'status: OK\n' > "$state/receipts/compile.sdn"
   exit 0
 fi
@@ -1299,7 +1356,7 @@ cap_scv_local: $_scv_val
 cap_check_fmt_lint_doc: embedded:cli
 cap_doctor: embedded:doctor
 EOF
-    tar -czf "$_bms_dir/pkg_out/${_pkg}.spk" -C "$_bms_dir/raw" "$_pkg"
+    "$(tar_bin)" -czf "$_bms_dir/pkg_out/${_pkg}.spk" -C "$_bms_dir/raw" "$_pkg"
     printf '%s  %s\n' "$(host_sha256_file "$_bms_dir/pkg_out/${_pkg}.spk")" "${_pkg}.spk" > "$_bms_dir/pkg_out/${_pkg}.spk.sha256"
   fi
 }
@@ -1498,7 +1555,203 @@ run_selftest() {
     echo "SELFTEST FAIL: Gate 4a2 --entry-closure failure log missing" >&2; exit 1
   }
 
-  echo "PASS — qualify-sdk-install selftest (6/6 clean-install gates passed; corrupt SHA-256, missing cap_scv_local, seed warning, Gate 4a2 --entry-closure failure rejected)"
+  # 5. Windows Gate 2 sibling DLL copy, Gate 3 env preservation (win + macOS), Gate 5 debug fallback.
+  _st_tar=$(tar_bin)
+  _win_pkg="simple-sdk-1.0.0-rc.77-windows-x86_64"
+  _win_raw="$_st_tmp/win_env/raw/$_win_pkg"
+  mkdir -p "$_win_raw/bin" "$_win_raw/lib/core" "$_win_raw/src/lib/core" "$_st_tmp/win_env/pkg_out"
+  build_mock_sdk_archive "$_st_tmp/win_env_src" "1.0.0-rc.77" "linux-x86_64" "$_sha" "env_probe"
+  cp "$_st_tmp/win_env_src/bin/simple" "$_win_raw/bin/simple.exe"
+  cp "$_st_tmp/win_env_src/bin/simple_build_runner" "$_win_raw/bin/simple_build_runner.exe"
+  cat > "$_win_raw/bin/simple_test_runner.exe" <<'EOF'
+#!/bin/sh
+spec=${1:-}
+echo "G5_SIMPLE_BINARY=${SIMPLE_BINARY:-}"
+[ -n "${SIMPLE_BINARY:-}" ] && [ -f "$SIMPLE_BINARY" ] || { echo "missing SIMPLE_BINARY"; exit 2; }
+if grep -Fq "fails intentionally" "$spec"; then
+  echo "SPEC FILE VERDICT: $spec outcome=ERROR declared>=1 executed=1 passed=0 failed=1" >&2
+  exit 1
+fi
+echo "SPEC FILE VERDICT: $spec outcome=OK declared>=1 executed=1 passed=1 failed=0"
+exit 0
+EOF
+  cat > "$_win_raw/bin/spm.exe" <<'EOF'
+#!/bin/sh
+[ -f "$(dirname -- "$0")/libunwind.dll" ] || { echo "missing sibling libunwind.dll" >&2; exit 1; }
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "--version" ]; then echo "spm 1.0.0"; exit 0; fi
+if [ "${1:-}" = "install" ]; then
+  shift
+  archive=""; sha_file=""; install_dir=""
+  for arg in "$@"; do
+    case "$arg" in
+      --archive=*) archive=${arg#*=} ;;
+      --sha256-file=*) sha_file=${arg#*=} ;;
+      --install-dir=*) install_dir=${arg#*=} ;;
+    esac
+  done
+  exp=$(awk 'NR == 1 { print $1 }' "$sha_file")
+  . "$MOCK_SOURCE_ROOT/scripts/lib/host.shs"
+  act=$(host_sha256_file "$archive") || exit 1
+  [ "$exp" = "$act" ] || exit 1
+  mkdir -p "$install_dir"
+  tar -xzf "$archive" --strip-components=1 -C "$install_dir" || exit 1
+  printf '{archive_sha256: "%s", archive_url: ""}\n' "$act" > "$install_dir/tools-install.sdn"
+  exit 0
+fi
+exit 0
+EOF
+  cp "$_st_tmp/win_env_src/bin/spm" "$_win_raw/bin/simple_smf_run.exe"
+  chmod +x "$_win_raw/bin/"*.exe
+  printf 'dll-unwind\n' > "$_win_raw/bin/libunwind.dll"
+  printf 'rt\n' > "$_win_raw/lib/core/libsimple_rt.a"
+  printf 'pub fn ok() -> i64:\n    1\n' > "$_win_raw/src/lib/core/core.spl"
+  cp "$DEFAULT_SOURCE_ROOT/LICENSE" "$_win_raw/LICENSE"
+  cp "$DEFAULT_SOURCE_ROOT/THIRD_PARTY_NOTICES.md" "$_win_raw/THIRD_PARTY_NOTICES.md"
+  printf '4\n' > "$_win_raw/PHASE"
+  printf 'release\n' > "$_win_raw/BUILD_VARIANT"
+  printf 'simple-rt-win-gnu-v1\n' > "$_win_raw/RUNTIME_ABI"
+  cat > "$_win_raw/SDK_INVENTORY.sdn" <<EOF
+schema: simple-sdk-inventory/1
+product_id: simple-sdk
+profile: sdk
+version: 1.0.0-rc.77
+platform: windows-x86_64
+triple: x86_64-pc-windows-gnu
+abi: gnu
+tier: stable
+variant: release
+phase: 4
+runtime_abi: simple-rt-win-gnu-v1
+stdlib_id: core-1.0.0-rc.77
+source_revision: $_sha
+producer_digest: $_prod
+cap_compiler: bin/simple.exe
+cap_interpreter: embedded:simple-interp
+cap_loader: bin/simple_smf_run.exe
+cap_runtime_stdlib: lib/core
+cap_build_runner: bin/simple_build_runner.exe
+cap_test_runner: bin/simple_test_runner.exe
+cap_spm: bin/spm.exe
+cap_scv_local: embedded:buildrunner-scv
+cap_check_fmt_lint_doc: embedded:cli
+cap_doctor: embedded:doctor
+EOF
+  "$_st_tar" -czf "$_st_tmp/win_env/pkg_out/${_win_pkg}.spk" -C "$_st_tmp/win_env/raw" "$_win_pkg"
+  printf '%s  %s\n' "$(host_sha256_file "$_st_tmp/win_env/pkg_out/${_win_pkg}.spk")" "${_win_pkg}.spk" > "$_st_tmp/win_env/pkg_out/${_win_pkg}.spk.sha256"
+  env INCLUDE=inc_val LIB=lib_val LIBPATH=libpath_val CC=cc_val LD=ld_val \
+    SIMPLE_LLVM_PATH=llvm_val SIMPLE_WINDOWS_ABI=gnu SIMPLE_LINKER_FLAVOR=lld \
+    SIMPLE_MINGW_ROOT=mingw_val MSYS2_ENV_CONV_EXCL=CL= \
+    TEMP=temp_val TMP=tmp_val SystemRoot=sysroot_val WINDIR=windir_val \
+    sh "$0" \
+      --archive "$_st_tmp/win_env/pkg_out/${_win_pkg}.spk" \
+      --sha256-file "$_st_tmp/win_env/pkg_out/${_win_pkg}.spk.sha256" \
+      --platform "windows-x86_64" \
+      --abi "gnu" \
+      --source-revision "$_sha" \
+      --producer-digest "$_prod" \
+      --require-standalone-spm \
+      --out-dir "$_st_tmp/out_win_env" >/dev/null
+  grep -Fq 'relocated SPM identity: spm 1.0.0' "$_st_tmp/out_win_env/logs/spm_install.log" || {
+    echo "SELFTEST FAIL: Gate 2 did not copy sibling libunwind.dll for standalone spm.exe" >&2; exit 1; }
+  for _want_kv in \
+    G3_ENV_INCLUDE=inc_val G3_ENV_LIB=lib_val G3_ENV_LIBPATH=libpath_val \
+    G3_ENV_CC=cc_val G3_ENV_LD=ld_val G3_ENV_SIMPLE_LLVM_PATH=llvm_val \
+    G3_ENV_SIMPLE_WINDOWS_ABI=gnu G3_ENV_SIMPLE_LINKER_FLAVOR=lld \
+    G3_ENV_SIMPLE_MINGW_ROOT=mingw_val G3_ENV_MSYS2_ENV_CONV_EXCL=CL= \
+    G3_ENV_TEMP=temp_val G3_ENV_TMP=tmp_val G3_ENV_SystemRoot=sysroot_val G3_ENV_WINDIR=windir_val; do
+    grep -Fqx "$_want_kv" "$_st_tmp/out_win_env/logs/scv_build_runner.log" || {
+      echo "SELFTEST FAIL: Gate 3 dropped Windows env var ($_want_kv)" >&2; exit 1; }
+  done
+
+  # 5b. macOS Gate 3 env preservation
+  _mac_pkg="simple-sdk-1.0.0-rc.77-darwin-arm64"
+  _mac_raw="$_st_tmp/mac_env/raw/$_mac_pkg"
+  mkdir -p "$_mac_raw/bin" "$_mac_raw/lib/core" "$_mac_raw/src/lib/core" "$_st_tmp/mac_env/pkg_out"
+  cp "$_st_tmp/win_env_src/bin/simple" "$_mac_raw/bin/simple"
+  cp "$_st_tmp/win_env_src/bin/simple_build_runner" "$_mac_raw/bin/simple_build_runner"
+  cp "$_st_tmp/win_env_src/bin/simple_test_runner" "$_mac_raw/bin/simple_test_runner"
+  cp "$_st_tmp/win_env_src/bin/spm" "$_mac_raw/bin/spm"
+  chmod +x "$_mac_raw/bin/"*
+  printf 'rt\n' > "$_mac_raw/lib/core/libsimple_rt.a"
+  printf 'pub fn ok() -> i64:\n    1\n' > "$_mac_raw/src/lib/core/core.spl"
+  cp "$DEFAULT_SOURCE_ROOT/LICENSE" "$_mac_raw/LICENSE"
+  cp "$DEFAULT_SOURCE_ROOT/THIRD_PARTY_NOTICES.md" "$_mac_raw/THIRD_PARTY_NOTICES.md"
+  printf '4\n' > "$_mac_raw/PHASE"
+  printf 'release\n' > "$_mac_raw/BUILD_VARIANT"
+  printf 'simple-rt-macho-v1\n' > "$_mac_raw/RUNTIME_ABI"
+  cat > "$_mac_raw/SDK_INVENTORY.sdn" <<EOF
+schema: simple-sdk-inventory/1
+product_id: simple-sdk
+profile: sdk
+version: 1.0.0-rc.77
+platform: darwin-arm64
+triple: aarch64-apple-darwin
+abi: macho
+tier: stable
+variant: release
+phase: 4
+runtime_abi: simple-rt-macho-v1
+stdlib_id: core-1.0.0-rc.77
+source_revision: $_sha
+producer_digest: $_prod
+cap_compiler: bin/simple
+cap_interpreter: embedded:simple-interp
+cap_loader: embedded:loader
+cap_runtime_stdlib: lib/core
+cap_build_runner: bin/simple_build_runner
+cap_test_runner: bin/simple_test_runner
+cap_spm: bin/spm
+cap_scv_local: embedded:buildrunner-scv
+cap_check_fmt_lint_doc: embedded:cli
+cap_doctor: embedded:doctor
+EOF
+  "$_st_tar" -czf "$_st_tmp/mac_env/pkg_out/${_mac_pkg}.spk" -C "$_st_tmp/mac_env/raw" "$_mac_pkg"
+  printf '%s  %s\n' "$(host_sha256_file "$_st_tmp/mac_env/pkg_out/${_mac_pkg}.spk")" "${_mac_pkg}.spk" > "$_st_tmp/mac_env/pkg_out/${_mac_pkg}.spk.sha256"
+  env CC=mac_cc SIMPLE_CC=mac_simple_cc DYLD_LIBRARY_PATH=mac_dyld \
+    sh "$0" \
+      --archive "$_st_tmp/mac_env/pkg_out/${_mac_pkg}.spk" \
+      --sha256-file "$_st_tmp/mac_env/pkg_out/${_mac_pkg}.spk.sha256" \
+      --platform "darwin-arm64" \
+      --abi "macho" \
+      --source-revision "$_sha" \
+      --producer-digest "$_prod" \
+      --out-dir "$_st_tmp/out_mac_env" >/dev/null
+  for _want_kv in G3_ENV_CC=mac_cc G3_ENV_SIMPLE_CC=mac_simple_cc G3_ENV_DYLD_LIBRARY_PATH=mac_dyld; do
+    grep -Fqx "$_want_kv" "$_st_tmp/out_mac_env/logs/scv_build_runner.log" || {
+      echo "SELFTEST FAIL: Gate 3 dropped macOS env var ($_want_kv)" >&2; exit 1; }
+  done
+
+  # 5c. Windows debug SDK Gate 5 fallback to bin/simple-debug.exe
+  _wdbg_pkg="simple-sdk-1.0.0-rc.77-windows-x86_64-debug"
+  _wdbg_raw="$_st_tmp/win_dbg/raw/$_wdbg_pkg"
+  mkdir -p "$_st_tmp/win_dbg/raw" "$_st_tmp/win_dbg/pkg_out"
+  cp -R "$_win_raw" "$_wdbg_raw"
+  rm -f "$_wdbg_raw/bin/simple.exe"
+  cp "$_st_tmp/win_env_src/bin/simple" "$_wdbg_raw/bin/simple-debug.exe"
+  printf '#!/bin/sh\nexec "$(dirname -- "$0")/simple-debug.exe" "$@"\n' > "$_wdbg_raw/bin/simple.bat"
+  chmod +x "$_wdbg_raw/bin/simple-debug.exe" "$_wdbg_raw/bin/simple.bat"
+  printf 'debug\n' > "$_wdbg_raw/BUILD_VARIANT"
+  sed -e 's/^variant: release$/variant: debug/' -e 's|^cap_compiler: bin/simple.exe$|cap_compiler: bin/simple.bat|' "$_win_raw/SDK_INVENTORY.sdn" > "$_wdbg_raw/SDK_INVENTORY.sdn"
+  mkdir -p "$_st_tmp/win_dbg/pkg_out"
+  "$_st_tar" -czf "$_st_tmp/win_dbg/pkg_out/${_wdbg_pkg}.spk" -C "$_st_tmp/win_dbg/raw" "$_wdbg_pkg"
+  printf '%s  %s\n' "$(host_sha256_file "$_st_tmp/win_dbg/pkg_out/${_wdbg_pkg}.spk")" "${_wdbg_pkg}.spk" > "$_st_tmp/win_dbg/pkg_out/${_wdbg_pkg}.spk.sha256"
+  sh "$0" \
+    --archive "$_st_tmp/win_dbg/pkg_out/${_wdbg_pkg}.spk" \
+    --sha256-file "$_st_tmp/win_dbg/pkg_out/${_wdbg_pkg}.spk.sha256" \
+    --platform "windows-x86_64" \
+    --abi "gnu" \
+    --variant "debug" \
+    --source-revision "$_sha" \
+    --producer-digest "$_prod" \
+    --require-standalone-spm \
+    --out-dir "$_st_tmp/out_win_dbg" >/dev/null 2>&1 || true
+  grep -Eq '^G5_SIMPLE_BINARY=.*/bin/simple-debug\.exe$' "$_st_tmp/out_win_dbg/logs/test_runner_sspec.log" || {
+    echo "SELFTEST FAIL: Gate 5 did not fall back to bin/simple-debug.exe" >&2; exit 1; }
+  grep -Eq 'criterion: test_runner_sspec' "$_st_tmp/out_win_dbg/receipts.sdn" && \
+    ! awk '/criterion: test_runner_sspec/{f=1} f && /result:/{print; exit}' "$_st_tmp/out_win_dbg/receipts.sdn" | grep -Fq 'fail' || {
+    echo "SELFTEST FAIL: Gate 5 did not pass with debug binary fallback" >&2; exit 1; }
+
+  echo "PASS — qualify-sdk-install selftest (6/6 clean-install gates passed; corrupt SHA-256, missing cap_scv_local, seed warning, Gate 4a2 --entry-closure failure rejected; Gate 2 DLL copy, Gate 3 win/macOS env preservation, Gate 5 debug binary fallback passed)"
 }
 
 ARCHIVE=""

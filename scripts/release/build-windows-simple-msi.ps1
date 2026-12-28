@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}$')][string]$Version,
     [Parameter(Mandatory)][string]$Payload,
     [Parameter(Mandatory)][string]$Output,
-    [string]$Wix = 'wix'
+    [string]$Wix = 'wix',
+    [ValidateSet('', 'windows-x86_64', 'windows-x86_64-msvc')][string]$Platform = ''
 )
 
 Set-StrictMode -Version Latest
@@ -52,10 +53,25 @@ function Assert-X64Executable([string]$Path) {
     }
 }
 
+if ($Platform -ne '') {
+    if ($Product -eq 'sdk-msvc' -and $Platform -ne 'windows-x86_64-msvc') {
+        throw "Product sdk-msvc does not match Platform '$Platform'."
+    }
+    if ($Product -eq 'sdk-gnu' -and $Platform -ne 'windows-x86_64') {
+        throw "Product sdk-gnu does not match Platform '$Platform'."
+    }
+}
+
 $productName, $installName, $upgradeCode, $pathGuid = switch ($Product) {
     'sdk-msvc' { 'Simple SDK (x64 MSVC)', 'SDK-msvc', '40BA7449-8927-4A31-ADA4-9A5344772395', '51BF669F-ED77-4A59-8059-B43B96BB09FB' }
     'sdk-gnu' { 'Simple SDK (x64 GNU)', 'SDK-gnu', 'F93B28E1-7A34-497E-AD26-D5FF579AFA78', '22F677CA-EAA1-48B7-96CA-8A69E309582C' }
-    'spm' { 'Simple Package Manager (x64)', 'SPM', '33E15105-4279-42DC-A483-852809355727', 'C602C0BD-1219-48E7-ACD4-20DE6A2B0F04' }
+    'spm' {
+        if ($Platform -eq 'windows-x86_64-msvc') {
+            'Simple Package Manager (x64 MSVC)', 'SPM-MSVC', '7B8E4E2A-9D5F-4C61-B3A0-6E2F9A4D81C5', '9E4C7A1F-3B2D-4F86-A510-D8C3E6B29471'
+        } else {
+            'Simple Package Manager (x64)', 'SPM', '33E15105-4279-42DC-A483-852809355727', 'C602C0BD-1219-48E7-ACD4-20DE6A2B0F04'
+        }
+    }
 }
 
 # Rebuilding the same release retains its Windows Installer product identity.
@@ -111,6 +127,14 @@ if ($Product -eq 'spm') {
     Assert-X64Executable $payloadItem.FullName
     $lines.Add('<Directory Id="INSTALLBIN" Name="bin">')
     Add-PayloadFile $payloadItem 'spm.exe'
+    $siblingLibunwind = Join-Path $payloadItem.DirectoryName 'libunwind.dll'
+    if (Test-Path -LiteralPath $siblingLibunwind -PathType Leaf) {
+        $libunwindItem = Get-Item -LiteralPath $siblingLibunwind
+        if ($libunwindItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "The payload cannot contain a reparse point: $($libunwindItem.FullName)"
+        }
+        Add-PayloadFile $libunwindItem 'libunwind.dll'
+    }
     $lines.Add('</Directory>')
 } else {
     if (-not $payloadItem.PSIsContainer) {

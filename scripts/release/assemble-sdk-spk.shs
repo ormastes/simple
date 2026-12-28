@@ -571,9 +571,10 @@ assemble_sdk() {
   fi
   # Windows has no libunwind.dll: ship the copy that the compiler package (or the
   # tools build) put next to its binary.
-  if [ "$_platform" = windows-x86_64 ]; then
+  if [ "$_platform" = windows-x86_64 ] || [ "$_platform" = windows-aarch64 ]; then
     for _bin in "$_pkg/bin"/*.exe; do
-      sh "$SCRIPT_DIR/../bootstrap/lib/place-libunwind.shs" "$_bin" "$(dirname "$_compiler")" \
+      [ -f "$_bin" ] || continue
+      sh "$SCRIPT_DIR/../bootstrap/lib/place-libunwind.shs" --platform "$_platform" "$_bin" "$(dirname "$_compiler")" \
         ${_tools_dir:+"$_tools_dir/bin" "$_tools_dir"} || \
         fail_refuse "missing capability cap_compiler: ${_bin##*/} needs libunwind.dll, and none is beside the compiler or the tools"
     done
@@ -1043,20 +1044,21 @@ EOF
   mkdir -p "$_st_tmp/lib_status/backends"; printf 'backend_c=failed\n' > "$_st_tmp/lib_status/backends/STATUS"
   st_assemble "runtime lib/ directory is empty" "$_st_tmp/tools" --lib-dir "$_st_tmp/lib_status"
 
-  # 8. A Windows compiler that imports libunwind.dll ships with it or is refused.
-  mkdir -p "$_st_tmp/win" "$_st_tmp/tools_win" "$_st_tmp/inspect_win"
-  printf 'MZ\000libunwind.dll\000' > "$_st_tmp/win/simple.exe"
-  for _req in simple_lint simple_doc_coverage; do cp "$_st_tmp/tools/$_req" "$_st_tmp/tools_win/$_req.exe"; done
-  st_assemble_win() {
-    st_assemble "$1" "$_st_tmp/tools_win" --lib-dir "$_st_tmp/lib" --platform windows-x86_64 \
-      --probe-mode metadata --compiler "$_st_tmp/win/simple.exe"
-  }
-  st_assemble_win "simple.exe needs libunwind.dll"
-  printf 'dll\n' > "$_st_tmp/win/libunwind.dll"
-  st_assemble_win ""
-  tar -xzf "$_st_tmp/out_st/simple-sdk-1.0.0-rc.77-windows-x86_64.spk" -C "$_st_tmp/inspect_win"
-  cmp -s "$_st_tmp/win/libunwind.dll" "$_st_tmp/inspect_win/simple-sdk-1.0.0-rc.77-windows-x86_64/bin/libunwind.dll" || {
-    echo "SELFTEST FAIL: libunwind.dll was not packaged next to simple.exe" >&2; exit 1; }
+  # 8. A Windows compiler (x86_64 or aarch64) that imports libunwind.dll ships with it or is refused.
+  for _wplat in windows-x86_64 windows-aarch64; do
+    rm -rf "$_st_tmp/win_$_wplat" "$_st_tmp/tools_win_$_wplat" "$_st_tmp/inspect_win_$_wplat" "$_st_tmp/out_st"
+    mkdir -p "$_st_tmp/win_$_wplat" "$_st_tmp/tools_win_$_wplat" "$_st_tmp/inspect_win_$_wplat"
+    printf 'MZ\000libunwind.dll\000' > "$_st_tmp/win_$_wplat/simple.exe"
+    for _req in simple_lint simple_doc_coverage; do cp "$_st_tmp/tools/$_req" "$_st_tmp/tools_win_$_wplat/$_req.exe"; done
+    st_assemble "simple.exe needs libunwind.dll" "$_st_tmp/tools_win_$_wplat" --lib-dir "$_st_tmp/lib" --platform "$_wplat" \
+      --probe-mode metadata --compiler "$_st_tmp/win_$_wplat/simple.exe"
+    printf 'dll-%s\n' "$_wplat" > "$_st_tmp/win_$_wplat/libunwind.dll"
+    st_assemble "" "$_st_tmp/tools_win_$_wplat" --lib-dir "$_st_tmp/lib" --platform "$_wplat" \
+      --probe-mode metadata --compiler "$_st_tmp/win_$_wplat/simple.exe"
+    tar -xzf "$_st_tmp/out_st/simple-sdk-1.0.0-rc.77-$_wplat.spk" -C "$_st_tmp/inspect_win_$_wplat"
+    cmp -s "$_st_tmp/win_$_wplat/libunwind.dll" "$_st_tmp/inspect_win_$_wplat/simple-sdk-1.0.0-rc.77-$_wplat/bin/libunwind.dll" || {
+      echo "SELFTEST FAIL: $_wplat libunwind.dll was not packaged next to simple.exe" >&2; exit 1; }
+  done
 
   # 9. cap_loader derived from payload presence / waiver, optional simple-lsp bundled, and compiler_source provenance emitted.
   mkdir -p "$_st_tmp/tools_smf" "$_st_tmp/out_smf" "$_st_tmp/out_waived" "$_st_tmp/inspect_smf"
