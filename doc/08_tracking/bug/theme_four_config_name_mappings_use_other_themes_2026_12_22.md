@@ -2,8 +2,7 @@
 
 - **Found:** 2026-12-22, by reading the source at 78dee85e2e1e5 (window manager lane); not seen in a picture.
 - **Severity:** P2. `glass_light` gets dark tokens.
-- **Status:** fix implemented on `work/rel100-theme-css-followup-20261222`, verification pending (native run of
-  `test/01_unit/lib/common/ui/theme_four_config_name_mapping_spec.spl`).
+- **Status:** CLOSED (2026-12-28)
 
 ## Fault
 

@@ -1,6 +1,6 @@
 # HTTP/2 servers: no limit for frames that cost the client nothing, and the client's windows were not respected
 
-**Status:** VERIFICATION_PENDING (P2, repaired in source)
+**Status:** CLOSED (2026-12-28)
 
 Follows `http_streams_limits_and_whole_requests_2026-12-25`. All results were measured on the seed.
 
