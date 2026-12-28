@@ -9440,6 +9440,55 @@ int64_t rt_any_add(int64_t a, int64_t b)
     return simpleos_int_result(a, b, (uint64_t)rt_value_as_int(a) + (uint64_t)rt_value_as_int(b));
 }
 
+/* Compiler-admitted RuntimeValue addition, matching src/runtime/runtime_native.c.
+ * Both operands are proven tagged values, never raw numeric/pointer words. */
+int64_t rt_tagged_add(int64_t left, int64_t right)
+{
+    if (decode_string(left) || decode_string(right)) {
+        return rt_string_concat(IS_NIL(left) ? left : rt_value_to_string(left),
+                                IS_NIL(right) ? right : rt_value_to_string(right));
+    }
+    int left_uint = simpleos_is_wide_unsigned(left);
+    int right_uint = simpleos_is_wide_unsigned(right);
+    int left_signed = IS_INT(left) || (simpleos_is_wide_int(left) && !left_uint);
+    int right_signed = IS_INT(right) || (simpleos_is_wide_int(right) && !right_uint);
+    int left_integer = left_signed || left_uint;
+    int right_integer = right_signed || right_uint;
+    int left_float = IS_FLOAT(left);
+    int right_float = IS_FLOAT(right);
+    if (left_integer && right_integer) {
+        if (left_uint || right_uint) {
+            uint64_t lhs = (uint64_t)rt_value_as_int(left);
+            uint64_t rhs = (uint64_t)rt_value_as_int(right);
+            uint64_t bits = lhs + rhs;
+            RuntimeValue boxed = rt_value_u64((RuntimeValue)bits);
+            if ((uint64_t)rt_value_as_int(boxed) == bits &&
+                (simpleos_is_wide_unsigned(boxed) || IS_INT(boxed))) {
+                return boxed;
+            }
+            rt_panic(rt_string_from_cstr("rt_tagged_add: lossless unsigned integer boxing failed"));
+            return NIL_VALUE;
+        }
+        int64_t lhs = rt_value_as_int(left);
+        int64_t rhs = rt_value_as_int(right);
+        uint64_t bits = (uint64_t)lhs + (uint64_t)rhs;
+        int64_t sum;
+        __builtin_memcpy(&sum, &bits, sizeof(sum));
+        RuntimeValue boxed = rt_value_int((RuntimeValue)sum);
+        if ((simpleos_is_wide_int(boxed) || IS_INT(boxed)) && rt_value_as_int(boxed) == sum) {
+            return boxed;
+        }
+        rt_panic(rt_string_from_cstr("rt_tagged_add: lossless integer boxing failed"));
+        return NIL_VALUE;
+    }
+    if ((left_integer || left_float) && (right_integer || right_float)) {
+        double sum = _number(left) + _number(right);
+        return rt_value_float(sum);
+    }
+    rt_panic(rt_string_from_cstr("rt_tagged_add: operands require signed integer, float or text"));
+    return NIL_VALUE;
+}
+
 RuntimeValue rt_add(RuntimeValue a, RuntimeValue b)
 {
     return rt_any_add(a, b);
