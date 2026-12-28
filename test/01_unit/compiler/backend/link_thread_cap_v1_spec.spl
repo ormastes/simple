@@ -1,0 +1,68 @@
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_remove}
+use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_compile_workers_v1}
+use compiler.backend.linker.linker_wrapper.{NativeLinkConfig, shared_mingw_link_args}
+use app.cli.worker_hir_profile_v1.{worker_hir_environment_key_admitted_v1}
+
+fn _restore_env_v1(key: text, prev: text?):
+    match prev:
+        case Some(v): env_set(key, v)
+        case None: env_remove(key)
+
+fn _mingw_test_config_v1() -> NativeLinkConfig:
+    var cfg = NativeLinkConfig.default()
+    cfg.target_triple = "x86_64-pc-windows-gnu"
+    cfg.runtime_path = "none"
+    cfg
+
+describe "link-phase thread cap (SIMPLE_LINK_THREADS)":
+    it "caps pre-link runtime C compile workers to SIMPLE_LINK_THREADS when compile threads are higher":
+        val prev_nt = env_get("SIMPLE_NATIVE_BUILD_THREADS")
+        val prev_lt = env_get("SIMPLE_LINK_THREADS")
+        env_set("SIMPLE_NATIVE_BUILD_THREADS", "8")
+        env_set("SIMPLE_LINK_THREADS", "1")
+        val capped = runtime_c_compile_workers_v1(8)
+        _restore_env_v1("SIMPLE_NATIVE_BUILD_THREADS", prev_nt)
+        _restore_env_v1("SIMPLE_LINK_THREADS", prev_lt)
+        expect(capped).to_equal(1)
+
+    it "emits -Wl,--threads=1 when SIMPLE_LINK_THREADS=1 on LLD shared link":
+        val prev_lt = env_get("SIMPLE_LINK_THREADS")
+        env_set("SIMPLE_LINK_THREADS", "1")
+        val args = shared_mingw_link_args(["a.o", "b.o"], "out.dll", _mingw_test_config_v1())
+        _restore_env_v1("SIMPLE_LINK_THREADS", prev_lt)
+        expect(args.contains("-Wl,--threads=1")).to_equal(true)
+
+    it "omits --threads when SIMPLE_LINK_THREADS=0 (explicit uncapped)":
+        val prev_lt = env_get("SIMPLE_LINK_THREADS")
+        env_set("SIMPLE_LINK_THREADS", "0")
+        val args = shared_mingw_link_args(["a.o", "b.o"], "out.dll", _mingw_test_config_v1())
+        _restore_env_v1("SIMPLE_LINK_THREADS", prev_lt)
+        var found_threads = false
+        for a in args:
+            if a.contains("--threads"):
+                found_threads = true
+        expect(found_threads).to_equal(false)
+
+    it "defaults large >64-object LLD links to -Wl,--threads=2 when SIMPLE_LINK_THREADS is unset":
+        val prev_lt = env_get("SIMPLE_LINK_THREADS")
+        env_remove("SIMPLE_LINK_THREADS")
+        var objs: [text] = []
+        var i = 0
+        while i < 65:
+            objs.push("m{i}.o")
+            i = i + 1
+        val args = shared_mingw_link_args(objs, "out.dll", _mingw_test_config_v1())
+        _restore_env_v1("SIMPLE_LINK_THREADS", prev_lt)
+        expect(args.contains("-Wl,--threads=2")).to_equal(true)
+
+    it "admits link-thread and release link-guard keys in worker HIR profile":
+        for key in [
+            "SIMPLE_LINK_THREADS",
+            "SIMPLE_LINK_JOBS",
+            "SIMPLE_RELEASE_LINK_JOBS",
+            "SIMPLE_RELEASE_LINK_THREADS",
+            "SIMPLE_RELEASE_LINK_GUARD",
+            "SIMPLE_RELEASE_LINK_LOCK_DIR"
+        ]:
+            expect(worker_hir_environment_key_admitted_v1(key)).to_equal(true)

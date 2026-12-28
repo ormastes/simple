@@ -788,13 +788,20 @@ fn link_native_unix_with_engine(object_files: [text], output: text, config: Nati
     val direct_kind = if linker_type == LinkerType.Lld: LINKER_KIND_LLD_V1 elif linker_type == LinkerType.Mold: LINKER_KIND_MOLD_V1 else: LINKER_KIND_NATIVE_V1
     val resolved_strategy = link_resolve_strategy_v1(
         config.link_strategy, env_get("SIMPLE_LINK_STRATEGY") ?? "", object_files.len())
-    var has_threads_flag = false
-    for f in config.extra_flags:
-        if f.contains("--threads"):
-            has_threads_flag = true
+    val has_threads_flag = _native_has_threads_flag_v1(config.extra_flags)
     if not has_threads_flag:
-        for sf in link_strategy_linker_flags_v1(resolved_strategy, direct_kind):
-            args.push(sf)
+        val link_threads = _native_configured_link_threads_v1()
+        if link_threads > 0 and direct_kind == LINKER_KIND_LLD_V1:
+            args.push("--threads={link_threads}")
+        elif link_threads > 0 and direct_kind == LINKER_KIND_MOLD_V1:
+            args.push("--thread-count={link_threads}")
+        elif link_threads < 0 and object_files.len() > 64 and direct_kind == LINKER_KIND_LLD_V1:
+            args.push("--threads=2")
+        elif link_threads < 0 and object_files.len() > 64 and direct_kind == LINKER_KIND_MOLD_V1:
+            args.push("--thread-count=2")
+        elif link_threads != 0:
+            for sf in link_strategy_linker_flags_v1(resolved_strategy, direct_kind):
+                args.push(sf)
     record_link_command(output, execution_linker_path, args, config.verbose)
     val link_t0_us = time_now_unix_micros()
     val exec_result = execute_linker(execution_linker_path, args)
@@ -3136,6 +3143,12 @@ fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) 
         var args = native_retained_symbol_cc_args(config.retained_symbols, link_os)
         if requested_fuse_ld != "":
             args.push(requested_fuse_ld)
+        if (requested_fuse_ld == "" or _native_is_lld_selector_v1(requested_fuse_ld)) and cc.lower().contains("clang") and not _native_has_threads_flag_v1(config.extra_flags):
+            val fbsd_lt = _native_configured_link_threads_v1()
+            if fbsd_lt > 0:
+                args.push("-Wl,--threads={fbsd_lt}")
+            elif fbsd_lt < 0 and object_files.len() > 64:
+                args.push("-Wl,--threads=2")
         for obj in cc_fallback_object_args(object_files):
             args.push(obj)
         if not config.pie:
@@ -3181,10 +3194,20 @@ fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) 
                 args.push(target_arg)
         # An explicit SIMPLE_LINKER request wins over this arm's historical
         # default. With neither set, behaviour is byte-identical to before.
+        var using_lld = false
         if requested_fuse_ld != "":
             args.push(requested_fuse_ld)
+            if _native_is_lld_selector_v1(requested_fuse_ld):
+                using_lld = true
         elif not hosted_cross or (link_os == "freebsd" and cc.lower().contains("clang")):
             args.push("-fuse-ld=lld")
+            using_lld = true
+        if using_lld and not _native_has_threads_flag_v1(config.extra_flags):
+            val cc_link_threads = _native_configured_link_threads_v1()
+            if cc_link_threads > 0:
+                args.push("-Wl,--threads={cc_link_threads}")
+            elif cc_link_threads < 0 and object_files.len() > 64:
+                args.push("-Wl,--threads=2")
         if not config.pie:
             args.push("-no-pie")
         val retained_target = if target != "": target else: config.target_triple
@@ -3646,6 +3669,12 @@ fn _link_native_msvc_with_engine(object_files: [text], output: text, config: Nat
             return Err("native-link-reproduce-receipt-reservation-failed")
         msvc_config.extra_args.push("/reproduce:{reproduce_path}")
         msvc_config.extra_args.push("/lldmap:{reproduce_path}.map")
+    if executed_path.lower().contains("lld-link") and not _native_has_threads_flag_v1(msvc_config.extra_args):
+        val msvc_link_threads = _native_configured_link_threads_v1()
+        if msvc_link_threads > 0:
+            msvc_config.extra_args.push("/threads:{msvc_link_threads}")
+        elif msvc_link_threads < 0 and object_files.len() > 64:
+            msvc_config.extra_args.push("/threads:2")
     val linker = MsvcLinker.new(msvc_config)
     val result = linker.link(output, object_files)
     match result:
@@ -3660,6 +3689,33 @@ fn _link_native_msvc_with_engine(object_files: [text], output: text, config: Nat
     @else:
     Err(COFF_NOT_BUILT_ERROR)
     @end
+
+fn _native_configured_link_threads_v1() -> i64:
+    val raw = (env_get("SIMPLE_LINK_THREADS") ?? "").trim()
+    if raw == "":
+        return -1
+    if raw == "0":
+        return 0
+    val n = raw.to_int() ?? -1
+    if n > 0: n else: -1
+
+fn _native_has_threads_flag_v1(flags: [text]) -> bool:
+    for f in flags:
+        val low = f.lower()
+        if low.contains("--threads") or low.contains("--thread-count") or low.starts_with("/threads:") or low.starts_with("-threads:"):
+            return true
+    false
+
+fn _native_is_lld_selector_v1(selector: text) -> bool:
+    var raw = selector.trim()
+    if raw.starts_with("-fuse-ld="):
+        raw = raw.slice(9, raw.len())
+    val norm = raw.replace("\\", "/").lower()
+    val parts = norm.split("/")
+    var exe = if parts.len() > 0: parts[parts.len() - 1] else: norm
+    if exe.ends_with(".exe"):
+        exe = exe.slice(0, exe.len() - 4)
+    exe == "lld" or exe == "ld.lld" or exe.starts_with("lld-") or exe.starts_with("ld.lld-")
 
 fn native_msvc_extra_args(extra_flags: [text]) -> [text]:
     """Drop Unix rpath and compiler-driver LTO/split-dwarf flags before invoking an MSVC/COFF linker."""
