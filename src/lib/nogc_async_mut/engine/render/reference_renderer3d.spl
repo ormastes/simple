@@ -1,0 +1,358 @@
+# Reference 3D renderer — per-pixel CPU path in scene-linear HDR
+#
+# Renders the same scene graph as ForwardRenderer3D into three targets:
+#   color      scene-linear HDR, before bloom and the display transform
+#   depth      0 at the near plane, 1 at the far plane, not linear in distance
+#   object id  the scene node that owns each pixel
+#
+# PBR materials use the glTF BRDF with all texture slots. Unlit materials write
+# their base colour. Phong materials keep the untextured ForwardRenderer3D
+# formula, evaluated per pixel. Every colour factor counts as linear, light
+# intensity is irradiance, and ambient light reaches the diffuse lobe only.
+# Surfaces are opaque and two-sided.
+#
+# Usage:
+#   var r = ReferenceRenderer3D.create(16, 16)
+#   r.textures = [base_texture, normal_texture]
+#   r.render_scene(nodes, components, camera_id)
+#   val hit = r.pick(8, 8, r.generation)
+
+use std.common.engine.ids.{NodeId}
+use std.common.engine.math3d.{Vec3, Vec4, Mat4}
+use std.common.math.math.{math_lerp, math_max, math_min}
+use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_async_mut.engine.component.mesh.{MeshData, Vertex3D}
+use std.nogc_async_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
+use std.nogc_async_mut.engine.render.material3d.{Material3D, MaterialType3D}
+use std.nogc_async_mut.engine.render.material_sampling3d.{LinearRgb, material_sample}
+use std.nogc_async_mut.engine.render.pbr_shading3d.{
+    SurfaceTangent3D, pbr_diffuse_albedo, pbr_reflect, perturb_normal, triangle_tangent
+}
+use std.nogc_async_mut.engine.render.post_process.{HdrImage3D}
+use std.nogc_async_mut.engine.render.renderer3d.{
+    LightInstance, collect_light_instances, light_incidence, _shade_vertex_world
+}
+use std.nogc_async_mut.engine.render.software_backend3d.{CpuTexture}
+use std.nogc_async_mut.engine.render.types.{DrawStats}
+use std.nogc_async_mut.engine.scene.node3d.{NodeStore3D, get_world_transform_3d}
+
+# ============================================================================
+# Picking
+# ============================================================================
+
+struct TargetGeneration3D:
+    """Names one allocation of the render targets. Every resize makes a new one."""
+    value: i64
+
+struct PickHit3D:
+    node: NodeId
+    depth: f64
+
+enum PickError3D:
+    # The targets were resized after the caller read the generation.
+    StaleTarget
+    OutsideTarget
+
+# ============================================================================
+# Internal pipeline records
+# ============================================================================
+
+class _RefVertex:
+    clip: Vec4
+    world: Vec3
+    normal: Vec3
+    u: f64
+    v: f64
+
+class _RefView:
+    view_proj: Mat4
+    position: Vec3
+    # Set for orthographic cameras, whose view direction is the same everywhere.
+    fixed_to_view: Vec3?
+
+class _RefDraw:
+    material: Material3D
+    object_slot: i64
+    lights: [LightInstance]
+    view: _RefView
+    # Per triangle
+    tangent: SurfaceTangent3D?
+    face_normal: Vec3
+
+# ============================================================================
+# ReferenceRenderer3D
+# ============================================================================
+
+class ReferenceRenderer3D:
+    width: i64
+    height: i64
+    generation: TargetGeneration3D
+    color: HdrImage3D
+    depth: [f64]
+    # Index into `objects`, or -1 where nothing was drawn.
+    object_slots: [i64]
+    objects: [NodeId]
+    # Searched by TextureId.raw.
+    textures: [CpuTexture]
+    ambient: LinearRgb
+    background: LinearRgb
+
+impl ReferenceRenderer3D:
+    static fn create(width: i64, height: i64) -> ReferenceRenderer3D:
+        """Black background and the 0.1 ambient of ForwardRenderer3D."""
+        var renderer = ReferenceRenderer3D(
+            width: width,
+            height: height,
+            generation: TargetGeneration3D(value: 1),
+            color: HdrImage3D.filled(0, 0, LinearRgb.black()),
+            depth: [],
+            object_slots: [],
+            objects: [],
+            textures: [],
+            ambient: LinearRgb.gray(0.1),
+            background: LinearRgb.black()
+        )
+        renderer.clear()
+        renderer
+
+    me clear():
+        """Reset all three targets. The generation does not change."""
+        self.color = HdrImage3D.filled(self.width, self.height, self.background)
+        self.objects = []
+        var depth: [f64] = []
+        var slots: [i64] = []
+        for _i in 0..(self.width * self.height):
+            depth.push(1.0)
+            slots.push(-1)
+        self.depth = depth
+        self.object_slots = slots
+
+    me resize(width: i64, height: i64):
+        """Reallocate the targets and invalidate earlier generations."""
+        self.width = width
+        self.height = height
+        self.generation = TargetGeneration3D(value: self.generation.value + 1)
+        self.clear()
+
+    fn pick(x: i64, y: i64, generation: TargetGeneration3D) -> Result<PickHit3D?, PickError3D>:
+        """The object drawn at one pixel, or None over the background.
+
+        Pass the `generation` that was current when the pixel position was
+        taken. A position from before a resize is rejected.
+        """
+        if generation.value != self.generation.value:
+            return Err(PickError3D.StaleTarget)
+        if x < 0 or y < 0 or x >= self.width or y >= self.height:
+            return Err(PickError3D.OutsideTarget)
+        val at = y * self.width + x
+        val slot = self.object_slots[at]
+        if slot < 0:
+            return Ok(None)
+        Ok(Some(PickHit3D(node: self.objects[slot], depth: self.depth[at])))
+
+    me render_scene(nodes: NodeStore3D, components: ComponentRegistry3D, camera_node_id: NodeId) -> DrawStats:
+        """Clear the targets and draw every mesh whose node is alive."""
+        self.clear()
+        var stats = DrawStats.zero()
+        if val Some(camera) = components.get_camera(camera_node_id):
+            val view = _ref_view(nodes, camera, camera_node_id)
+            val lights = collect_light_instances(nodes, components)
+            for key in components.entries.keys():
+                if key < nodes.nodes.len():
+                    if val Some(node) = nodes.nodes[key]:
+                        val model = get_world_transform_3d(nodes, node.id).to_mat4()
+                        for comp in components.entries[key]:
+                            match comp:
+                                Component3D.Mesh(mesh, material):
+                                    self.objects.push(node.id)
+                                    val draw = _RefDraw(
+                                        material: material,
+                                        object_slot: self.objects.len() - 1,
+                                        lights: lights,
+                                        view: view,
+                                        tangent: None,
+                                        face_normal: Vec3.zero()
+                                    )
+                                    self._draw_mesh(mesh, model, draw)
+                                    stats = DrawStats(
+                                        draw_calls: stats.draw_calls + 1,
+                                        triangles: stats.triangles + mesh.indices.len() / 3,
+                                        vertices: stats.vertices + mesh.vertices.len()
+                                    )
+                                _:
+                                    pass_dn
+        stats
+
+    me _draw_mesh(mesh: MeshData, model: Mat4, draw: _RefDraw):
+        var verts: [_RefVertex] = []
+        for v in mesh.vertices:
+            verts.push(_ref_vertex(v, model, draw.view.view_proj))
+        var i = 0
+        while i + 2 < mesh.indices.len():
+            val i0 = mesh.indices[i]
+            val i1 = mesh.indices[i + 1]
+            val i2 = mesh.indices[i + 2]
+            val a = verts[i0]
+            val b = verts[i1]
+            val c = verts[i2]
+            val normal_sum = a.normal.add(b.normal).add(c.normal)
+            var face = b.world.sub(a.world).cross(c.world.sub(a.world))
+            if face.dot(normal_sum) < 0.0:
+                face = face.negate()
+            draw.face_normal = face
+            draw.tangent = None
+            if draw.material.normal_texture.is_valid():
+                draw.tangent = triangle_tangent(
+                    a.world, b.world, c.world,
+                    mesh.vertices[i0], mesh.vertices[i1], mesh.vertices[i2],
+                    normal_sum.normalize()
+                )
+            val polygon = _clip_to_near([a, b, c])
+            var k = 2
+            while k < polygon.len():
+                self._raster_triangle(polygon[0], polygon[k - 1], polygon[k], draw)
+                k = k + 1
+            i = i + 3
+
+    me _raster_triangle(a: _RefVertex, b: _RefVertex, c: _RefVertex, draw: _RefDraw):
+        val w = self.width.to_f64()
+        val h = self.height.to_f64()
+        val ax = (a.clip.x / a.clip.w * 0.5 + 0.5) * w
+        val ay = (0.5 - a.clip.y / a.clip.w * 0.5) * h
+        val bx = (b.clip.x / b.clip.w * 0.5 + 0.5) * w
+        val by = (0.5 - b.clip.y / b.clip.w * 0.5) * h
+        val cx = (c.clip.x / c.clip.w * 0.5 + 0.5) * w
+        val cy = (0.5 - c.clip.y / c.clip.w * 0.5) * h
+        val area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if area == 0.0:
+            return
+        val x0 = math_max(math_min(ax, math_min(bx, cx)), 0.0).to_i64()
+        val y0 = math_max(math_min(ay, math_min(by, cy)), 0.0).to_i64()
+        val x1 = math_min(math_max(ax, math_max(bx, cx)) + 1.0, w).to_i64()
+        val y1 = math_min(math_max(ay, math_max(by, cy)) + 1.0, h).to_i64()
+        for py in y0..y1:
+            for px in x0..x1:
+                val x = px.to_f64() + 0.5
+                val y = py.to_f64() + 0.5
+                val wa = ((cx - bx) * (y - by) - (cy - by) * (x - bx)) / area
+                val wb = ((ax - cx) * (y - cy) - (ay - cy) * (x - cx)) / area
+                val wc = 1.0 - wa - wb
+                if wa >= 0.0 and wb >= 0.0 and wc >= 0.0:
+                    val ndc_z = a.clip.z / a.clip.w * wa + b.clip.z / b.clip.w * wb + c.clip.z / c.clip.w * wc
+                    val z = ndc_z * 0.5 + 0.5
+                    val at = py * self.width + px
+                    if z < self.depth[at]:
+                        self.depth[at] = z
+                        self.object_slots[at] = draw.object_slot
+                        # Attributes are linear in 3D, not on screen.
+                        val pa = wa / a.clip.w
+                        val pb = wb / b.clip.w
+                        val pc = wc / c.clip.w
+                        val sum = pa + pb + pc
+                        self.color.texels[at] = self._shade(a, b, c, pa / sum, pb / sum, pc / sum, draw)
+
+    fn _shade(a: _RefVertex, b: _RefVertex, c: _RefVertex, wa: f64, wb: f64, wc: f64, draw: _RefDraw) -> LinearRgb:
+        val world = a.world.scale(wa).add(b.world.scale(wb)).add(c.world.scale(wc))
+        val smooth = a.normal.scale(wa).add(b.normal.scale(wb)).add(c.normal.scale(wc)).normalize()
+        val u = a.u * wa + b.u * wb + c.u * wc
+        val v = a.v * wa + b.v * wb + c.v * wc
+        val material = draw.material
+        match material.material_type:
+            MaterialType3D.Phong:
+                return LinearRgb.from_factor(_shade_vertex_world(world, smooth, material, draw.lights, draw.view.position))
+            _:
+                pass_dn
+        val surface = material_sample(material, self.textures, u, v)
+        match material.material_type:
+            MaterialType3D.Unlit:
+                return surface.base_color
+            _:
+                pass_dn
+
+        val to_view = draw.view.fixed_to_view ?? draw.view.position.sub(world).normalize()
+        var normal = smooth
+        if val Some(texel) = surface.normal_texel:
+            if val Some(tangent) = draw.tangent:
+                normal = perturb_normal(texel, tangent, smooth)
+        # glTF: the back of a two-sided surface shades with the reversed normal.
+        if draw.face_normal.dot(to_view) < 0.0:
+            normal = normal.negate()
+
+        val diffuse = pbr_diffuse_albedo(surface.base_color, surface.metallic)
+        var total = surface.emissive.add(self.ambient.mul(diffuse).scale(surface.occlusion))
+        for light in draw.lights:
+            val incidence = light_incidence(light, world)
+            val irradiance = LinearRgb.from_factor(light.data.color).scale(incidence.strength)
+            total = total.add(pbr_reflect(surface, normal, to_view, incidence.to_light).mul(irradiance))
+        total
+
+# ============================================================================
+# Geometry helpers
+# ============================================================================
+
+fn _ref_view(nodes: NodeStore3D, camera: Camera3DData, camera_id: NodeId) -> _RefView:
+    val pose = get_world_transform_3d(nodes, camera_id)
+    val fixed: Vec3? = if camera.is_orthographic: Some(pose.forward().negate()) else: None
+    _RefView(
+        view_proj: camera.projection_matrix().mul(camera.view_matrix(pose)),
+        position: pose.position,
+        fixed_to_view: fixed
+    )
+
+fn _ref_vertex(v: Vertex3D, model: Mat4, view_proj: Mat4) -> _RefVertex:
+    val world = model.transform_point(v.position)
+    _RefVertex(
+        clip: Vec4(
+            x: _row_dot(view_proj, 0, world),
+            y: _row_dot(view_proj, 1, world),
+            z: _row_dot(view_proj, 2, world),
+            w: _row_dot(view_proj, 3, world)
+        ),
+        world: world,
+        normal: _normal_to_world(model, v.normal),
+        u: v.uv_x,
+        v: v.uv_y
+    )
+
+fn _row_dot(m: Mat4, row: i64, p: Vec3) -> f64:
+    m.get(row, 0) * p.x + m.get(row, 1) * p.y + m.get(row, 2) * p.z + m.get(row, 3)
+
+fn _normal_to_world(model: Mat4, normal: Vec3) -> Vec3:
+    """Apply the inverse transpose, which keeps normals perpendicular under
+    non-uniform scale. The cofactor matrix equals it up to the determinant."""
+    val r0 = Vec3(x: model.get(0, 0), y: model.get(0, 1), z: model.get(0, 2))
+    val r1 = Vec3(x: model.get(1, 0), y: model.get(1, 1), z: model.get(1, 2))
+    val r2 = Vec3(x: model.get(2, 0), y: model.get(2, 1), z: model.get(2, 2))
+    val n = Vec3(x: r1.cross(r2).dot(normal), y: r2.cross(r0).dot(normal), z: r0.cross(r1).dot(normal)).normalize()
+    if r0.dot(r1.cross(r2)) < 0.0: n.negate() else: n
+
+fn _clip_to_near(polygon: [_RefVertex]) -> [_RefVertex]:
+    """Cut away the part in front of the near plane, where z < -w."""
+    var out: [_RefVertex] = []
+    val n = polygon.len()
+    for i in 0..n:
+        val a = polygon[i]
+        val b = polygon[(i + 1) % n]
+        val da = a.clip.z + a.clip.w
+        val db = b.clip.z + b.clip.w
+        if da >= 0.0:
+            out.push(a)
+        if (da >= 0.0) != (db >= 0.0):
+            out.push(_lerp_vertex(a, b, da / (da - db)))
+    out
+
+fn _lerp_vertex(a: _RefVertex, b: _RefVertex, t: f64) -> _RefVertex:
+    _RefVertex(
+        clip: Vec4(
+            x: math_lerp(a.clip.x, b.clip.x, t),
+            y: math_lerp(a.clip.y, b.clip.y, t),
+            z: math_lerp(a.clip.z, b.clip.z, t),
+            w: math_lerp(a.clip.w, b.clip.w, t)
+        ),
+        world: a.world.scale(1.0 - t).add(b.world.scale(t)),
+        normal: a.normal.scale(1.0 - t).add(b.normal.scale(t)),
+        u: math_lerp(a.u, b.u, t),
+        v: math_lerp(a.v, b.v, t)
+    )
+
+export ReferenceRenderer3D, TargetGeneration3D, PickHit3D, PickError3D

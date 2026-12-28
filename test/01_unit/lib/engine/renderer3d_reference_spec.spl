@@ -1,0 +1,306 @@
+# ReferenceRenderer3D tests
+
+"""
+## Purpose and audience
+Verifies the per-pixel CPU reference path: linear HDR colour, depth and
+object-ID targets, texture-driven PBR shading and picking.
+Audience: engineers comparing accelerated renderers with the CPU reference.
+
+## Compatibility and limitations
+Covers the CPU path only. It makes no claim about any GPU backend.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{NodeId, TextureId}
+use std.common.engine.math3d.{Vec3}
+use std.common.engine.units.{Angle}
+use std.common.math.math.{math_abs}
+use std.nogc_sync_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_sync_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
+use std.nogc_sync_mut.engine.component.mesh.{Vertex3D, MeshData, directional_light}
+use std.nogc_sync_mut.engine.render.material3d.{Material3D, pbr_material, phong_material, unlit_material}
+use std.nogc_sync_mut.engine.render.material_sampling3d.{LinearRgb}
+use std.nogc_sync_mut.engine.render.reference_renderer3d.{ReferenceRenderer3D, PickHit3D, PickError3D}
+use std.nogc_sync_mut.engine.render.software_backend3d.{CpuTexture}
+use std.nogc_sync_mut.engine.scene.node3d.{NodeStore3D}
+
+val _EPS = 0.000001
+val _GREY = EngineColor(r: 0.5, g: 0.5, b: 0.5, a: 1.0)
+val _FORWARD = Vec3(x: 0.0, y: 0.0, z: 1.0)
+
+fn expect_near(actual: f64, expected: f64):
+    expect(math_abs(actual - expected)).to_be_less_than(_EPS)
+
+fn quad(corners: [Vec3], us: [f64], vs: [f64], normal: Vec3) -> MeshData:
+    var verts: [Vertex3D] = []
+    for i in 0..4:
+        verts.push(Vertex3D.create(corners[i], normal, us[i], vs[i]))
+    MeshData(vertices: verts, indices: [0, 1, 2, 0, 2, 3], aabb_min: Vec3.zero(), aabb_max: Vec3.zero())
+
+# Rectangle facing the camera (normal -Z). v grows downward. `u_left` is the u
+# at x0 and `u_right` the u at x1.
+fn wall(x0: f64, x1: f64, y0: f64, y1: f64, z: f64, u_left: f64, u_right: f64) -> MeshData:
+    quad(
+        [Vec3(x: x0, y: y0, z: z), Vec3(x: x1, y: y0, z: z), Vec3(x: x1, y: y1, z: z), Vec3(x: x0, y: y1, z: z)],
+        [u_left, u_right, u_right, u_left],
+        [1.0, 1.0, 0.0, 0.0],
+        Vec3(x: 0.0, y: 0.0, z: -1.0)
+    )
+
+fn full_wall(z: f64) -> MeshData:
+    wall(-1.0, 1.0, -1.0, 1.0, z, 0.0, 1.0)
+
+# Camera at the origin looking along +Z with an orthographic half height of 1.
+# World +X appears on the LEFT of the image.
+class Stage:
+    nodes: NodeStore3D
+    parts: ComponentRegistry3D
+    camera: NodeId
+
+    static fn with_camera(data: Camera3DData) -> Stage:
+        var nodes = NodeStore3D.create()
+        var parts = ComponentRegistry3D.create()
+        val camera = nodes.create_node("camera")
+        parts.attach(camera, Component3D.Camera(data: data))
+        Stage(nodes: nodes, parts: parts, camera: camera)
+
+    static fn ortho() -> Stage:
+        Stage.with_camera(Camera3DData.orthographic(1.0, 1.0, 0.1, 10.0))
+
+    static fn right_angle() -> Stage:
+        # 90 degree field of view: a point at (x, y, z) lands on ndc -x/z, y/z
+        Stage.with_camera(Camera3DData.perspective(Angle(radians: 1.5707963267948966), 1.0, 0.5, 20.0))
+
+    me sun(direction: Vec3, intensity: f64):
+        val id = self.nodes.create_node("sun")
+        self.parts.attach(id, Component3D.Light(data: directional_light(direction, EngineColor.white(), intensity)))
+
+    me add(mesh: MeshData, material: Material3D) -> NodeId:
+        val id = self.nodes.create_node("mesh")
+        self.parts.attach(id, Component3D.Mesh(mesh: mesh, material: material))
+        id
+
+    fn draw(size: i64, textures: [CpuTexture]) -> ReferenceRenderer3D:
+        var renderer = ReferenceRenderer3D.create(size, size)
+        renderer.textures = textures
+        renderer.render_scene(self.nodes, self.parts, self.camera)
+        renderer
+
+fn picked_node(result: Result<PickHit3D?, PickError3D>) -> i64:
+    match result:
+        Ok(hit):
+            if val Some(h) = hit:
+                return h.node.raw
+            -1
+        Err(_): -2
+
+fn pick_error(result: Result<PickHit3D?, PickError3D>) -> text:
+    match result:
+        Ok(_): "none"
+        Err(PickError3D.StaleTarget): "stale"
+        Err(PickError3D.OutsideTarget): "outside"
+
+# @req: REQ-ENGINE-Renderer3d-002
+describe "Reference colour target":
+    it "writes PBR radiance in linear light without clamping":
+        step("Light a rough grey wall head on with irradiance 100")
+        var stage = Stage.ortho()
+        stage.sun(_FORWARD, 100.0)
+        stage.add(full_wall(2.0), pbr_material(_GREY, 0.0, 1.0))
+        val r = stage.draw(4, [])
+        # oracle: ambient 0.1 * 0.5 + 100 * ((1 - 0.04)*0.5/pi + 0.04/(4*pi))
+        # = 0.05 + 15.5971844. The view is orthographic, so all pixels agree.
+        for texel in r.color.texels:
+            expect_near(texel.g, 15.6471844)
+
+    it "adds emission above one":
+        step("Render an emissive black wall without lights")
+        var stage = Stage.ortho()
+        var mat = pbr_material(EngineColor.black(), 0.0, 1.0)
+        mat.emissive = EngineColor(r: 1.0, g: 0.5, b: 0.0, a: 1.0)
+        mat.emissive_intensity = 6.0
+        stage.add(full_wall(2.0), mat)
+        val c = stage.draw(2, []).color.at(1, 1)
+        expect_near(c.r, 6.0)
+        expect_near(c.g, 3.0)
+
+    it "varies roughness per pixel from the map":
+        step("Drive a 4 pixel wall with a rough half and a half-rough half")
+        var stage = Stage.ortho()
+        stage.sun(_FORWARD, 1.0)
+        var mat = pbr_material(_GREY, 0.0, 1.0)
+        mat.metallic_roughness_texture = TextureId(raw: 1)
+        stage.add(full_wall(2.0), mat)
+        # Green 255 = roughness 1 for u < 0.5, 51 = roughness 0.2 above it.
+        val map = CpuTexture(id: 1, width: 4, height: 1, data: [
+            0, 255, 0, 255, 0, 255, 0, 255, 0, 51, 0, 255, 0, 51, 0, 255
+        ])
+        val r = stage.draw(4, [map])
+        # oracle: rough = 0.05 + 0.1559718. Roughness 0.2 has alpha 0.04, peak
+        # D = 1/(pi*0.0016) = 198.9436789, so 0.05 + 0.1527887 + D*0.25*0.04.
+        # u = 0 is at world x = -1, on the right of the image.
+        expect_near(r.color.at(3, 0).r, 0.2059718)
+        expect_near(r.color.at(2, 0).r, 0.2059718)
+        expect_near(r.color.at(1, 0).r, 2.1922255)
+        expect_near(r.color.at(0, 0).r, 2.1922255)
+
+    it "darkens only the ambient term with occlusion":
+        step("Occlude a lit wall fully")
+        var stage = Stage.ortho()
+        stage.sun(_FORWARD, 1.0)
+        var mat = pbr_material(_GREY, 0.0, 1.0)
+        mat.occlusion_texture = TextureId(raw: 1)
+        stage.add(full_wall(2.0), mat)
+        val r = stage.draw(1, [CpuTexture(id: 1, width: 1, height: 1, data: [0, 0, 0, 255])])
+        expect_near(r.color.at(0, 0).r, 0.1559718)
+
+    it "bends lighting with a normal map the same way on mirrored uvs":
+        step("Put a mirrored and a regular wall side by side")
+        var mat = pbr_material(_GREY, 0.0, 1.0)
+        mat.normal_texture = TextureId(raw: 1)
+        val map = [CpuTexture(id: 1, width: 1, height: 1, data: [128, 204, 230, 255])]
+        # Texel (0.00392, 0.6, 0.80392): the bump leans toward image up (+Y).
+        # oracle: with the light 0.6 up and 0.8 toward the viewer the BRDF gives
+        # 0.1563211; from below it gives 0.0447826. The flat wall would give
+        # 0.1250604 both times. Ambient adds 0.05.
+        for from_above in [true, false]:
+            var stage = Stage.ortho()
+            stage.sun(Vec3(x: 0.0, y: if from_above: -0.6 else: 0.6, z: 0.8), 1.0)
+            stage.add(wall(-1.0, 0.0, -1.0, 1.0, 2.0, 0.0, 1.0), mat)
+            stage.add(wall(0.0, 1.0, -1.0, 1.0, 2.0, 1.0, 0.0), mat)
+            val r = stage.draw(2, map)
+            val want = if from_above: 0.2063211 else: 0.0947826
+            expect_near(r.color.at(0, 0).g, want)
+            expect_near(r.color.at(1, 0).g, want)
+
+    it "keeps normals perpendicular under non-uniform scale":
+        step("Stretch a 45 degree slope to twice its height")
+        var stage = Stage.ortho()
+        stage.sun(_FORWARD, 1.0)
+        # Slope y = -z + const with normal (0, -1, -1)/sqrt(2)
+        val slope = quad(
+            [Vec3(x: -1.0, y: -1.0, z: 1.0), Vec3(x: 1.0, y: -1.0, z: 1.0), Vec3(x: 1.0, y: 1.0, z: -1.0), Vec3(x: -1.0, y: 1.0, z: -1.0)],
+            [0.0, 1.0, 1.0, 0.0], [1.0, 1.0, 0.0, 0.0],
+            Vec3(x: 0.0, y: -0.7071067811865476, z: -0.7071067811865476)
+        )
+        val id = stage.add(slope, pbr_material(_GREY, 0.0, 1.0))
+        stage.nodes.set_position(id, Vec3(x: 0.0, y: 0.0, z: 3.0))
+        stage.nodes.set_scale(id, Vec3(x: 1.0, y: 2.0, z: 1.0))
+        # oracle: the true normal is (0, -0.5, -1)/sqrt(1.25), NdotL = 0.8944272,
+        # 0.1527887 * 0.8944272 + 0.0031831 + 0.05 ambient = 0.1898415.
+        # Scaling the normal like a direction would give NdotL = 0.4472136.
+        expect_near(stage.draw(1, []).color.at(0, 0).r, 0.1898415)
+
+    it "lights the back of a surface with the reversed normal":
+        step("Turn the vertex normal away from the camera")
+        var stage = Stage.ortho()
+        stage.sun(_FORWARD, 1.0)
+        val back = quad(
+            [Vec3(x: -1.0, y: -1.0, z: 2.0), Vec3(x: 1.0, y: -1.0, z: 2.0), Vec3(x: 1.0, y: 1.0, z: 2.0), Vec3(x: -1.0, y: 1.0, z: 2.0)],
+            [0.0, 1.0, 1.0, 0.0], [1.0, 1.0, 0.0, 0.0], _FORWARD
+        )
+        stage.add(back, pbr_material(_GREY, 0.0, 1.0))
+        expect_near(stage.draw(1, []).color.at(0, 0).r, 0.2059718)
+
+    it "keeps the declared models for Unlit and Phong materials":
+        step("Render both next to each other")
+        var stage = Stage.ortho()
+        stage.sun(_FORWARD, 0.5)
+        stage.add(wall(-1.0, 0.0, -1.0, 1.0, 2.0, 0.0, 1.0), unlit_material(_GREY))
+        stage.add(wall(0.0, 1.0, -1.0, 1.0, 2.0, 0.0, 1.0), phong_material(_GREY, 32.0))
+        val r = stage.draw(2, [])
+        # oracle: Phong = 0.5 * (0.1 + 0.5) = 0.3
+        expect_near(r.color.at(1, 0).r, 0.5)
+        expect_near(r.color.at(0, 0).r, 0.3)
+
+describe "Reference rasterization":
+    it "interpolates texture coordinates in perspective":
+        step("View a wall receding from z = 1 to z = 3 through one pixel")
+        var stage = Stage.right_angle()
+        var mat = unlit_material(EngineColor.white())
+        mat.albedo_texture = TextureId(raw: 1)
+        stage.add(quad(
+            [Vec3(x: -1.0, y: -1.0, z: 1.0), Vec3(x: 3.0, y: -3.0, z: 3.0), Vec3(x: 3.0, y: 3.0, z: 3.0), Vec3(x: -1.0, y: 1.0, z: 1.0)],
+            [0.0, 1.0, 1.0, 0.0], [0.5, 0.5, 0.5, 0.5], Vec3(x: 0.0, y: 0.0, z: -1.0)
+        ), mat)
+        val ramp = CpuTexture(id: 1, width: 2, height: 1, data: [0, 0, 0, 255, 255, 255, 255, 255])
+        # oracle: the centre ray meets x = -1 + 4u = 0 at u = 0.25, the centre of
+        # the black texel. Screen-linear interpolation gives u = 0.5, value 0.5.
+        expect_near(stage.draw(1, [ramp]).color.at(0, 0).r, 0.0)
+
+    it "clips geometry that passes behind the camera":
+        step("Stand on a floor that extends behind the camera")
+        var stage = Stage.right_angle()
+        val floor = quad(
+            [Vec3(x: -30.0, y: -1.0, z: -10.0), Vec3(x: 30.0, y: -1.0, z: -10.0), Vec3(x: 30.0, y: -1.0, z: 10.0), Vec3(x: -30.0, y: -1.0, z: 10.0)],
+            [0.0, 1.0, 1.0, 0.0], [1.0, 1.0, 0.0, 0.0], Vec3.up()
+        )
+        val id = stage.add(floor, unlit_material(EngineColor.white()))
+        val r = stage.draw(4, [])
+        # oracle: rows 2 and 3 look down at slopes 0.25 and 0.75, hitting the
+        # floor at z = 4 and z = 1.33. Rows 0 and 1 look above the horizon.
+        for x in 0..4:
+            expect(picked_node(r.pick(x, 0, r.generation))).to_equal(-1)
+            expect(picked_node(r.pick(x, 1, r.generation))).to_equal(-1)
+            expect(picked_node(r.pick(x, 2, r.generation))).to_equal(id.raw)
+            expect(picked_node(r.pick(x, 3, r.generation))).to_equal(id.raw)
+
+describe "Depth and object-ID targets":
+    it "keeps the nearest object in every target":
+        step("Cover the left half of a far wall with a near one")
+        var stage = Stage.ortho()
+        val near_id = stage.add(wall(0.0, 1.0, -1.0, 1.0, 2.0, 0.0, 1.0), unlit_material(EngineColor.red()))
+        val far_id = stage.add(full_wall(5.0), unlit_material(EngineColor.green()))
+        val r = stage.draw(2, [])
+        expect(picked_node(r.pick(0, 0, r.generation))).to_equal(near_id.raw)
+        expect(picked_node(r.pick(1, 0, r.generation))).to_equal(far_id.raw)
+        expect_near(r.color.at(0, 0).r, 1.0)
+        expect_near(r.color.at(1, 0).g, 1.0)
+        # oracle: orthographic depth = (z - near)/(far - near): 1.9/9.9, 4.9/9.9
+        expect_near(r.depth[0], 0.1919192)
+        expect_near(r.depth[1], 0.4949495)
+
+    it "reports the background as no object":
+        step("Pick an empty scene")
+        val r = Stage.ortho().draw(2, [])
+        expect(picked_node(r.pick(1, 1, r.generation))).to_equal(-1)
+        expect(r.depth[3]).to_equal(1.0)
+
+    it "forgets removed objects on the next frame":
+        step("Detach the mesh and render again")
+        var stage = Stage.ortho()
+        val id = stage.add(full_wall(2.0), unlit_material(EngineColor.white()))
+        var r = stage.draw(2, [])
+        expect(picked_node(r.pick(0, 0, r.generation))).to_equal(id.raw)
+        stage.parts.detach_all(id)
+        r.render_scene(stage.nodes, stage.parts, stage.camera)
+        expect(picked_node(r.pick(0, 0, r.generation))).to_equal(-1)
+
+    it "rejects a pick made before a resize":
+        step("Resize between reading the generation and picking")
+        var stage = Stage.ortho()
+        val id = stage.add(full_wall(2.0), unlit_material(EngineColor.white()))
+        var r = stage.draw(4, [])
+        val before = r.generation
+        r.resize(2, 2)
+        r.render_scene(stage.nodes, stage.parts, stage.camera)
+        expect(pick_error(r.pick(0, 0, before))).to_equal("stale")
+        expect(picked_node(r.pick(0, 0, r.generation))).to_equal(id.raw)
+        expect(r.color.texels.len()).to_equal(4)
+        expect(r.depth.len()).to_equal(4)
+
+    it "rejects a resize back to the same size as well":
+        step("Resize away and back")
+        var r = Stage.ortho().draw(4, [])
+        val before = r.generation
+        r.resize(8, 8)
+        r.resize(4, 4)
+        expect(pick_error(r.pick(0, 0, before))).to_equal("stale")
+
+    it "rejects pixels outside the target":
+        step("Pick one past each edge")
+        val r = Stage.ortho().draw(2, [])
+        expect(pick_error(r.pick(2, 0, r.generation))).to_equal("outside")
+        expect(pick_error(r.pick(0, 2, r.generation))).to_equal("outside")
+        expect(pick_error(r.pick(-1, 0, r.generation))).to_equal("outside")
