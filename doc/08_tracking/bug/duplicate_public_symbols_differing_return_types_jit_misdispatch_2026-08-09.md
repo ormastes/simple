@@ -8,7 +8,7 @@ instruction.
 > **CLAIMED-OFFHOST 2026-08-17** — do not work locally; assigned to a second host. See doc/03_plan/infra/priority_bug.md
 
 **Date:** 2026-08-09 (rewritten same day after measurement disproved the first version)
-Status: FIXED (P1, 2026-12-27 T1-L7 ADR-007 single-owner consolidation: `action_key_spec.spl` co-compiled collisions reduced 183 → 12, 0 duplicate implementations remaining; 4 intentionally distinct same-named contract families deferred to ADR-008 module-qualified symbol mangling)
+Status: CLOSED (P1, 2026-12-28 Wave 1D-Seed: re-verified 5/5 acceptance criteria on rebuilt Rust seed `bb5668539aaa64c751060858f82138a55f6cb5c2dfca253e6be86461ea6ed395` — 4 interpreter specs 1/1, 3/3, 3/3, 3/3 PASS + `action_key_spec.spl` 32/32 PASS under `SIMPLE_JIT_STRICT=1 SIMPLE_JIT_SPEC_ENTRY=1` with 8 ADR-008 deferred warnings and 0 duplicate implementations)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 **Severity:** silent wrong-body dispatch; the same-signature class can make importing specs **vacuous**
 

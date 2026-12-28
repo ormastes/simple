@@ -1,0 +1,47 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: plain functions still reject missing required arguments in seed HIR
+
+Prevention spec for `seed_inject_call_refused_before_injection_2026-12-25`:
+Skipping inject-marked parameters in `check_positional_call_arity_with_inject`
+must NEVER weaken arity enforcement for plain (non-`@inject`) functions in
+strict JIT HIR lowering.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete}
+
+fn run_strict_jit_probe(tag: text, src: text) -> (i64, text, text):
+    val path = "/tmp/seed_inject_arity_prev_{tag}.spl"
+    file_write(path, src)
+    val (out, err, code) = process_run("env", ["SIMPLE_JIT_STRICT=1", simple_binary(), "run", path])
+    file_delete(path)
+    (code, out.trim(), err.trim())
+
+describe "Rust seed plain call arity enforcement alongside @inject (prevention)":
+    it "still refuses a plain function missing its required argument in strict JIT mode":
+        val src =
+            "fn plain_service(config: i64) -> i64:\n" +
+            "    return config\n" +
+            "fn main() -> i64:\n" +
+            "    val _ = plain_service()\n" +
+            "    0\n"
+        val (code, _out, err) = run_strict_jit_probe("plain_zero", src)
+        expect(code).to_be_greater_than(0)
+        expect(err).to_contain("requires argument(s) config, but 0 were provided")
+
+    it "still refuses a plain 2-arg function given only 1 arg even when an @inject sibling exists":
+        val src =
+            "@inject\n" +
+            "fn injected_service(config: i64) -> i64:\n" +
+            "    return config\n" +
+            "fn plain_pair(first: i64, second: i64) -> i64:\n" +
+            "    return first + second\n" +
+            "fn main() -> i64:\n" +
+            "    val _ = injected_service()\n" +
+            "    val _ = plain_pair(1)\n" +
+            "    0\n"
+        val (code, _out, err) = run_strict_jit_probe("plain_sibling", src)
+        expect(code).to_be_greater_than(0)
+        expect(err).to_contain("requires argument(s) second, but 1 were provided")

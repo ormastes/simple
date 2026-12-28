@@ -1,0 +1,59 @@
+# @cover src/compiler_rust/compiler/src/interpreter_helpers/args.rs
+# @cover src/compiler_rust/compiler/src/interpreter_helpers/method_dispatch.rs
+# @cover src/compiler_rust/compiler/src/interpreter_helpers/patterns.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: callable-triggered module-global publication in builtin methods
+
+Prevention spec for `seed_builtin_method_publishes_globals_for_field_arguments_2026-12-26`:
+Removing speculative pre-dispatch publication for non-callable field/element
+arguments must NEVER regress module-global visibility for direct or chained
+higher-order builtin methods (`map`, `filter`, `slice.map`, `filter.map(h.f)`,
+`first.or_else`, `Option.map`) receiving callables from functions, struct fields,
+or local closures after a module-global mutation.
+"""
+use std.spec.{describe, it, expect}
+
+struct FnHolder:
+    f: fn(i64) -> i64
+
+var g_delta: i64 = 1
+
+fn add_g_delta(x: i64) -> i64:
+    x + g_delta
+
+fn is_positive(x: i64) -> bool:
+    x > 0
+
+describe "Rust seed callable-triggered module-global publication (prevention)":
+    it "publishes live module globals for direct map and chained slice.map":
+        g_delta = 5
+        val direct = [10, 20].map(add_g_delta)
+        expect(direct[0]).to_equal(15)
+        expect(direct[1]).to_equal(25)
+
+        g_delta = 8
+        val chained = [1, 2, 3].slice(0, 2).map(add_g_delta)
+        expect(chained[0]).to_equal(9)
+        expect(chained[1]).to_equal(10)
+
+    it "publishes live module globals for chained filter.map with callable struct field":
+        val h = FnHolder(f: \x: x + g_delta)
+        g_delta = 7
+        val xs = [-3, 2, 4]
+        val ys = xs.filter(is_positive).map(h.f)
+        expect(ys.len()).to_equal(2)
+        expect(ys[0]).to_equal(9)
+        expect(ys[1]).to_equal(11)
+
+    it "publishes live module globals for chained first.or_else and Option.map":
+        val fb = \: g_delta * 10
+        g_delta = 9
+        val empty: [i64] = []
+        val fallback_val = empty.first().or_else(fb)
+        expect(fallback_val).to_equal(90)
+
+        g_delta = 12
+        val opt_val: i64? = Some(3)
+        val mapped = opt_val.map(add_g_delta)
+        expect(mapped.unwrap()).to_equal(15)
