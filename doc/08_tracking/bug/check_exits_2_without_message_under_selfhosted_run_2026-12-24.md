@@ -1,6 +1,6 @@
 # `check` ends with exit 2 and no message under `run` of a self-hosted compiler
 
-- Status: verification_pending
+- Status: closed (verified 2026-12-29 on admitted Stage-2 `7c03b4d0...`)
 - Severity: P1
 - Found by: lane l1, 2026-12-24, linux_aarch64, Stage 2 `e5941fe64de1` built from `52511d7e419`
 
