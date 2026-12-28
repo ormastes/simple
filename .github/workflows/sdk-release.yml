@@ -132,14 +132,15 @@ jobs:
           TOOLS_RC_TAG="$INPUT_TOOLS_RC_TAG"
           if [ -z "$TOOLS_RC_TAG" ]; then
             rank_tools_tags_desc() {
-              awk -v _re="$1" '
-                $0 ~ _re {
+              _re="$1" awk '
+                $0 ~ ENVIRON["_re"] {
                   t = $0
                   if (seen[t]++) next
                   v = t
                   sub(/^(tools-v|tools-)/, "", v)
-                  rc_num = 0; rc_sub = 0
+                  is_stable = 1; rc_num = 0; rc_sub = 0
                   if (v ~ /-rc\./) {
+                    is_stable = 0
                     split(v, parts, "-rc\\.")
                     base = parts[1]
                     split(parts[2], rcs, "\\.")
@@ -149,21 +150,21 @@ jobs:
                     base = v
                   }
                   split(base, nums, "\\.")
-                  printf "%06d.%06d.%06d.%06d.%06d\t%s\n", nums[1]+0, nums[2]+0, nums[3]+0, rc_num, rc_sub, t
+                  printf "%06d.%06d.%06d.%d.%06d.%06d\t%s\n", nums[1]+0, nums[2]+0, nums[3]+0, is_stable, rc_num, rc_sub, t
                 }
               ' | LC_ALL=C sort -r | awk -F '\t' '{ print $2 }'
             }
             TOOLS_RC_TAG=$(printf '%s\n' "$ALL_RELEASE_TAGS" \
-              | rank_tools_tags_desc "^(tools-${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?|tools-v${BASE_VER_RE}(-rc\\.[0-9]+)?)$" \
+              | rank_tools_tags_desc "^(tools-${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?|tools-v${BASE_VER_RE}(-rc\\.[0-9]+(\\.[0-9]+)?)?)$" \
               | head -n 1 || true)
             if [ -z "$TOOLS_RC_TAG" ] && [ "$INPUT_CHANNEL" = "rc" ]; then
               TOOLS_RC_TAG=$(printf '%s\n' "$ALL_RELEASE_TAGS" \
-                | rank_tools_tags_desc "^(tools-${BASE_MM_RE}\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|tools-v${BASE_MM_RE}\\.[0-9]+(-rc\\.[0-9]+)?)$" \
+                | rank_tools_tags_desc "^(tools-${BASE_MM_RE}\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|tools-v${BASE_MM_RE}\\.[0-9]+(-rc\\.[0-9]+(\\.[0-9]+)?)?)$" \
                 | head -n 1 || true)
             fi
             if [ -z "$TOOLS_RC_TAG" ]; then
               TOOLS_RC_TAG=$(printf '%s\n' "$ALL_RELEASE_TAGS" \
-                | rank_tools_tags_desc '^(tools-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|tools-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$' \
+                | rank_tools_tags_desc '^(tools-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|tools-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+(\.[0-9]+)?)?)$' \
                 | head -n 1 || true)
             fi
           fi
@@ -267,7 +268,7 @@ jobs:
     name: Assemble SDK (${{ matrix.target.platform }})
     needs: select
     runs-on: ${{ matrix.target.asm_runner }}
-    timeout-minutes: 240
+    timeout-minutes: 340
     continue-on-error: ${{ matrix.target.tier != 'stable' || (needs.select.outputs.channel == 'rc' && matrix.target.platform == 'windows-x86_64-msvc') }}
     strategy:
       fail-fast: false
@@ -831,23 +832,33 @@ jobs:
               --allow-receipt-root "$PWD/build/platform-tools" \
               --receipt "$PWD/build/platform-tools/evidence/symlinks.sdn" "$PWD"
           fi
+      - name: Restore tools incremental cache (fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: build/platform-tools/cache-${{ matrix.target.platform }}
+          key: platform-tools-v1-${{ matrix.target.platform }}-${{ needs.select.outputs.variant }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+          # The tools workflow saves one cache per shard; the unsharded name is legacy.
+          restore-keys: |
+            platform-tools-v1-${{ matrix.target.platform }}-s1-${{ needs.select.outputs.variant }}-
+            platform-tools-v1-${{ matrix.target.platform }}-s2-${{ needs.select.outputs.variant }}-
+            platform-tools-v1-${{ matrix.target.platform }}-s3-${{ needs.select.outputs.variant }}-
+            platform-tools-v1-${{ matrix.target.platform }}-${{ needs.select.outputs.variant }}-
       - name: Install Rust nightly toolchain (windows-x86_64-msvc cold compiler fallback)
         if: steps.dl.outputs.need_compiler_build == 'true' && matrix.target.platform == 'windows-x86_64-msvc'
         uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-09-15
           targets: x86_64-pc-windows-msvc
-      - name: Cache Cargo registry and bootstrap target (windows-x86_64-msvc cold compiler fallback)
+      - name: Cache Windows bootstrap Cargo target (windows-x86_64-msvc cold compiler fallback)
         if: steps.dl.outputs.need_compiler_build == 'true' && matrix.target.platform == 'windows-x86_64-msvc'
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src/compiler_rust/target
-          key: windows-msvc-sdk-bootstrap-${{ hashFiles('src/compiler_rust/Cargo.lock') }}
+          path: build/c
+          key: windows-msvc-sdk-cargo-v1-${{ hashFiles('src/compiler_rust/Cargo.lock', 'src/compiler_rust/**/*.rs', 'src/runtime/**') }}
           restore-keys: |
-            windows-msvc-sdk-bootstrap-
+            windows-msvc-sdk-cargo-v1-${{ hashFiles('src/compiler_rust/Cargo.lock') }}-
+            windows-msvc-sdk-cargo-v1-
       - name: Compile windows-x86_64-msvc compiler (cold fallback)
         id: fallback_compiler
         if: steps.dl.outputs.need_compiler_build == 'true' && matrix.target.platform == 'windows-x86_64-msvc'
@@ -911,21 +922,11 @@ jobs:
             --verify
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --reuse-bin "$bin" --phase 2
+          else
+            set -- "$@" --phase 3
           fi
           sh scripts/release/native-platform-rc.shs "$@"
           echo "compiler_dir=$compiler_out" >> "$GITHUB_OUTPUT"
-      - name: Restore tools incremental cache (fallback SDK build)
-        if: steps.dl.outputs.need_fallback_build == 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: build/platform-tools/cache-${{ matrix.target.platform }}
-          key: platform-tools-v1-${{ matrix.target.platform }}-${{ needs.select.outputs.variant }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
-          # The tools workflow saves one cache per shard; the unsharded name is legacy.
-          restore-keys: |
-            platform-tools-v1-${{ matrix.target.platform }}-s1-${{ needs.select.outputs.variant }}-
-            platform-tools-v1-${{ matrix.target.platform }}-s2-${{ needs.select.outputs.variant }}-
-            platform-tools-v1-${{ matrix.target.platform }}-s3-${{ needs.select.outputs.variant }}-
-            platform-tools-v1-${{ matrix.target.platform }}-${{ needs.select.outputs.variant }}-
       - name: Compile mandatory SDK binaries and backend plugin (fallback)
         id: fallback_tools
         if: steps.dl.outputs.need_fallback_build == 'true'
