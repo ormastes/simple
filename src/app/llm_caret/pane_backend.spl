@@ -1015,6 +1015,13 @@ fn _pane_backend_enter(use_tmux: bool, session: text, pane_id: text) -> Result<b
         return Err("tmux_enter_write_failed")
     Ok(false)
 
+# True when the pane's child is gone. smux still takes bytes for an exited child
+# until its PTY is closed, so a send must ask before it reports delivery.
+fn _smux_child_exited(session: text, pane_id: text) -> bool:
+    val scope = _smux_scope(session)
+    val alive = smux_pane_alive(scope.session_id, scope.window_id, pane_id)
+    alive.is_ok() and not alive.unwrap()
+
 # Typed pane send returning a structured delivery receipt with capability-driven
 # sequencing and optional generation checking.
 fn pane_send_typed(
@@ -1030,6 +1037,9 @@ fn pane_send_typed(
     if expected_generation > 0 and cur_gen == 0:
         return _pane_delivery_reject(kind, session, pane_id, 0, "pane_generation_unknown")
     val use_tmux = _use_tmux()
+    val generation_ok = expected_generation <= 0 or cur_gen == expected_generation
+    if generation_ok and not use_tmux and _smux_child_exited(session, pane_id):
+        return _pane_delivery_reject(kind, session, pane_id, cur_gen, "pane_child_exited")
     val write_fn = \k, txt: _pane_backend_write(use_tmux, session, pane_id, caps, k, txt)
     val enter_fn = \: _pane_backend_enter(use_tmux, session, pane_id)
     pane_send_typed_with_port(session, pane_id, expected_generation, cur_gen, kind, body, submit_enter, caps, write_fn, enter_fn)
@@ -1049,6 +1059,8 @@ fn pane_send_raw(session: text, pane_id: text, body: text) -> bool:
     if session == "" or pane_id == "" or body == "":
         return false
     if not _use_tmux():
+        if _smux_child_exited(session, pane_id):
+            return false
         val scope = _smux_scope(session)
         return smux_send_text(scope.session_id, scope.window_id, pane_id, body).is_ok()
     _tmux_ok(pane_send_literal_argv(pane_id, body))
@@ -1102,6 +1114,8 @@ fn pane_send_key(session: text, pane_id: text, key: text) -> bool:
     if session == "" or pane_id == "" or pane_key_bytes(key) == "":
         return false
     if not _use_tmux():
+        if _smux_child_exited(session, pane_id):
+            return false
         val scope = _smux_scope(session)
         return smux_send_text(scope.session_id, scope.window_id, pane_id, pane_key_bytes(key)).is_ok()
     _tmux_ok(["send-keys", "-t", pane_id, pane_key_tmux_name(key)])

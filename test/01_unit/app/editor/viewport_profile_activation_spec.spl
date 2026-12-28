@@ -1,0 +1,98 @@
+# The zero-cost rule for text and Caret.
+
+use std.spec
+use std.spec.step
+use std.editor.core.session.{EditSession}
+use std.editor.extensions.host.*
+use std.editor.extensions.viewport_admission.{viewport_open_document}
+use std.editor.extensions.viewport_lease.*
+use app.editor.editor_controller.{EditorController}
+use app.editor.gui_shell.{gui_shell_new, gui_shell_apply_profile}
+use app.editor.tui_shell.{editor_tui_apply_profile}
+use app.editor.profile_plan.{profile_names, profile_activation_plan, profile_apply_host}
+
+fn _activity(host: ExtensionHost) -> [i64]:
+    val a = host.viewport_activity()
+    [a.activations.value, a.provider_lookups.value, a.device_inits.value]
+
+fn _session(path: text) -> EditSession:
+    var session = EditSession.new()
+    if path == "":
+        session.open_empty()
+    else:
+        session.open_file(path)
+    session
+
+fn _open_text(host: ExtensionHost, path: text, content: text) -> text:
+    match viewport_open_document(host, "pane:1", path, content, None, ViewportRevision(value: 1u64)):
+        case Ok(lease): lease.viewport_id
+        case Err(reason): viewport_refusal_text(reason)
+
+describe "profiles and viewports":
+
+    it "keeps the editor, caret and studio plans":
+        expect(profile_activation_plan("editor").steps).to_equal(["language:simple", "event:onProfile:editor"])
+        expect(profile_activation_plan("").steps).to_equal(["language:simple", "event:onProfile:editor"])
+        expect(profile_activation_plan("caret").steps).to_equal(["language:simple", "event:onProfile:caret"])
+        expect(profile_activation_plan("studio").steps).to_equal(["language:simple", "event:onProfile:studio"])
+
+    it "adds objects and names it in the unknown profile error":
+        expect(profile_names()).to_equal(["editor", "caret", "studio", "objects"])
+        expect(profile_activation_plan("objects").steps).to_equal(["language:simple", "event:onProfile:objects"])
+        expect(profile_activation_plan("media").error).to_equal("unknown profile 'media' (expected editor, caret, studio or objects)")
+
+    it "starts editor, caret and studio with no viewport work":
+        for name in ["editor", "caret", "studio"]:
+            step("apply {name}")
+            val host = extension_host_with_builtin_handlers()
+            expect(profile_apply_host(host, _session(""), name).ok).to_equal(true)
+            expect(host.is_active("simple-language")).to_equal(true)
+            expect(host.is_active("draw-sdd")).to_equal(false)
+            expect(_activity(host)).to_equal([0, 0, 0])
+
+    it "starts the editor on a generic .sdn file with no viewport work":
+        val host = extension_host_with_builtin_handlers()
+        profile_apply_host(host, _session("simple.sdn"), "editor")
+        val before = host.active_count()
+        expect(_open_text(host, "simple.sdn", "package:\n  name: demo\n")).to_equal("document stays on the text route")
+        expect(host.active_count()).to_equal(before)
+        expect(_activity(host)).to_equal([0, 0, 0])
+
+    it "activates exactly one viewport extension for an SDD document":
+        val host = extension_host_with_builtin_handlers()
+        profile_apply_host(host, _session(""), "editor")
+        val before = host.active_count()
+        expect(_open_text(host, "billing.sdn", "graph: billing\n")).to_equal("draw.sdd.viewport")
+        expect(host.active_count()).to_equal(before + 1)
+        expect(host.is_active("draw-sdd")).to_equal(true)
+        expect(_activity(host)).to_equal([1, 1, 0])
+
+    it "counts a device only when a viewport owns one":
+        val host = extension_host_with_builtin_handlers()
+        val lease = viewport_open_document(host, "pane:1", "a.sdn", "graph: a\n", None, ViewportRevision(value: 1u64)).unwrap()
+        host.own_viewport_resource(lease, ViewportResourceKind.Tool, "t", \id: pass_do_nothing).unwrap()
+        expect(_activity(host)).to_equal([1, 1, 0])
+        host.own_viewport_resource(lease, ViewportResourceKind.Device, "gpu", \id: pass_do_nothing).unwrap()
+        expect(_activity(host)).to_equal([1, 1, 1])
+
+    it "makes the Draw viewport reachable from objects before a document is open":
+        val host = extension_host_with_builtin_handlers()
+        profile_apply_host(host, _session(""), "objects")
+        expect(host.is_active("draw-sdd")).to_equal(true)
+        expect(_activity(host)).to_equal([1, 0, 0])
+
+describe "shell start and viewports":
+
+    it "starts the TUI and GUI shells with no viewport work, then opens one SDD viewport":
+        for name in ["editor", "caret"]:
+            step("start the {name} profile in both shells")
+            val tui = EditorController.new(_session(""))
+            editor_tui_apply_profile(tui, name)
+            val gui = gui_shell_new(_session(""))
+            gui_shell_apply_profile(gui, name)
+            for host in [tui.extension_host, gui.ctrl.extension_host]:
+                expect(host.is_active("simple-language")).to_equal(true)
+                expect(_activity(host)).to_equal([0, 0, 0])
+                step("the same host counts once a diagram opens")
+                expect(_open_text(host, "billing.sdn", "graph: billing\n")).to_equal("draw.sdd.viewport")
+                expect(_activity(host)).to_equal([1, 1, 0])

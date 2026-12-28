@@ -1,6 +1,6 @@
 # Native: an element of a `list` parameter is untagged twice
 
-**Status:** OPEN (P1), again since 2026-12-24: an element in a typed tuple, in a nested tuple or in a tuple passed to a generic function is still eight times too large on release ca5a4ad4bfa (`test/fixtures/repro/vpclean_r2d/list_element_in_tuple.spl`). Measure again when `native_optional_list_print_eightfold_2026-12-24` is repaired: the factor is the same, a link was not checked.
+**Status:** CLOSED (P1) — verified 2026-12-28 on Stage-2 `stage2-84423ba4/simple` (`1a6d7cd03374`, LLVM): `list_element_in_tuple.spl` (`200 200 200 (200, 1)`), `list_param.spl` (`i64/u64/i32/u8:200|308|200 100|true|200`), and `list_param_element_erased_spec.spl` (5/5 PASS counting `rt_any_cast_int + rt_any_cast_int_checked`) all PASS (`blk_list_element_in_tuple` and `blk_stage2_with_fix` cleared; `1f26b7d7003` ancestor of `84423ba4377a`).
 **Date:** 2026-12-23
 
 ```

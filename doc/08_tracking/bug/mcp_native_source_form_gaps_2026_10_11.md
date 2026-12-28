@@ -1,6 +1,6 @@
 # MCP native source-form lowering gaps
 
-Status: VERIFICATION_PENDING (updated 2026-12-27: all 4 compiler source forms including named-fn `Result.map`/`Result.map_err` in `mcp_result_map_fn.spl` verified natively on `p4a-seed-eecfd67a/simple-debug` and 9 unit/integration specs 26/26 PASS in `doc/08_tracking/evidence/w1_parseshard_mcp_abi_p1_2026-12-27.md`; full `src/app/mcp/main.spl` native-build + stdio smoke on admitted Stage 2/P3b and retirement of 3 `WORKAROUND` tags in `src/app/mcp/` remain). Canonical ID: `mcp_native_source_form_gaps_2026_10_11`.
+Status: CLOSED (2026-12-29: all 3 `WORKAROUND(...)` tags in `src/app/mcp/` retired by `d514c3fa9384`; full `src/app/mcp/main.spl` native-built on admitted Stage-2 `7c03b4d0` LLVM with 957 modules / 877 objects, `--probe` ok (`version=4.0.0 tools=189`), JSON-RPC `initialize` + `tools/list` ok (`simple-mcp-full 4.0.0`), `mcp_stdio_integration_spec.spl` 16/16 PASS, and `mcp_native_source_forms_retired_spec.spl` 3/3 PASS via Stage-2 `run`; see `doc/08_tracking/evidence/rel100_close_mcp_2026-12-29.md`). Canonical ID: `mcp_native_source_form_gaps_2026_10_11`.
 
 ## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
 
