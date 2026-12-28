@@ -1370,6 +1370,7 @@ jobs:
       - name: Download darwin-x86_64 assembled SDK
         if: >-
           contains(needs.select.outputs.matrix_json, '"platform": "darwin-x86_64"')
+        continue-on-error: true
         uses: actions/download-artifact@v7
         with:
           name: sdk-spk-darwin-x86_64
@@ -1377,11 +1378,13 @@ jobs:
       - name: Download darwin-x86_64 qualification evidence
         if: >-
           contains(needs.select.outputs.matrix_json, '"platform": "darwin-x86_64"')
+        continue-on-error: true
         uses: actions/download-artifact@v7
         with:
           name: sdk-qualify-darwin-x86_64
           path: build/sdk/macos-inputs/sdk-qualify-darwin-x86_64
       - name: Assemble macOS .pkg installer candidates
+        id: pkg
         env:
           PLATFORMS: ${{ needs.select.outputs.platforms_csv }}
           SDK_VERSION: ${{ needs.select.outputs.version }}
@@ -1422,26 +1425,60 @@ jobs:
           built_count=0
           for platform in darwin-arm64 darwin-x86_64; do
             case ",$PLATFORMS," in *",$platform,"*) ;; *) continue ;; esac
+            is_exp=0
+            [ "$platform" = "darwin-x86_64" ] && is_exp=1
+            skip_or_fail() {
+              if [ "$is_exp" -eq 1 ]; then
+                echo "::warning::Skipping experimental $platform .pkg build: $1"
+                return 0
+              fi
+              echo "$1" >&2
+              exit 1
+            }
             arch="${platform#darwin-}"
             archive_dir="build/sdk/macos-inputs/sdk-spk-$platform"
             summary="build/sdk/macos-inputs/sdk-qualify-$platform/qualification_summary.sdn"
-            [ -d "$archive_dir" ] || { echo "Missing assembled SDK artifact directory '$archive_dir'" >&2; exit 1; }
+            if [ ! -d "$archive_dir" ]; then
+              skip_or_fail "Missing assembled SDK artifact directory '$archive_dir'"
+              continue
+            fi
             archive=$(find "$archive_dir" -maxdepth 1 -type f -name 'simple-sdk-*.spk' -print -quit)
-            [ -n "$archive" ] && [ -f "${archive}.sha256" ] || { echo "Missing archive or sidecar in '$archive_dir'" >&2; exit 1; }
+            if [ -z "$archive" ] || [ ! -f "${archive}.sha256" ]; then
+              skip_or_fail "Missing archive or sidecar in '$archive_dir'"
+              continue
+            fi
             archive_name=$(basename "$archive")
             expected_sha=$(awk 'NR == 1 { print tolower($1) }' "${archive}.sha256")
             actual_sha=$(shasum -a 256 "$archive" | awk '{ print tolower($1) }')
-            [ "$actual_sha" = "$expected_sha" ] || { echo "SHA-256 mismatch for '$archive': expected $expected_sha, got $actual_sha" >&2; exit 1; }
-            [ -f "$summary" ] || { echo "Missing qualification summary '$summary'" >&2; exit 1; }
-            assert_sdn_field "$summary" schema simple-sdk-qualification-summary/1 "$platform"
-            assert_sdn_field "$summary" state qualified "$platform"
-            assert_sdn_field "$summary" gates_passed 6 "$platform"
-            assert_sdn_field "$summary" gates_failed 0 "$platform"
-            assert_sdn_field "$summary" platform "$platform" "$platform"
-            assert_sdn_field "$summary" variant release "$platform"
-            assert_sdn_field "$summary" source_revision "$SOURCE_REVISION" "$platform"
-            assert_sdn_field "$summary" archive_name "$archive_name" "$platform"
-            assert_sdn_field "$summary" archive_sha256 "$actual_sha" "$platform"
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              skip_or_fail "SHA-256 mismatch for '$archive': expected $expected_sha, got $actual_sha"
+              continue
+            fi
+            if [ ! -f "$summary" ]; then
+              skip_or_fail "Missing qualification summary '$summary'"
+              continue
+            fi
+            summary_ok=1
+            for kv in \
+              "schema=simple-sdk-qualification-summary/1" \
+              "state=qualified" \
+              "gates_passed=6" \
+              "gates_failed=0" \
+              "platform=$platform" \
+              "variant=release" \
+              "source_revision=$SOURCE_REVISION" \
+              "archive_name=$archive_name" \
+              "archive_sha256=$actual_sha"; do
+              k="${kv%%=*}"
+              v="${kv#*=}"
+              actual=$(sdn_field "$summary" "$k" || true)
+              if [ "$actual" != "$v" ]; then
+                skip_or_fail "Qualification summary '$k' mismatch for $platform: expected '$v', got '${actual:-<missing>}'"
+                summary_ok=0
+                break
+              fi
+            done
+            [ "$summary_ok" -eq 1 ] || continue
             out_dir="$PWD/build/sdk/macos-installers/$platform"
             mkdir -p "$out_dir"
             work_tmp=$(mktemp -d "${TMPDIR:-/tmp}/simple-macos-pkg.XXXXXX")
@@ -1471,13 +1508,20 @@ jobs:
               sh scripts/release/build-macos-spm-pkg.shs \
                 --product sdk --input "$sdk_root" --arch "$arch" --version "$SDK_VERSION" \
                 --stage-root "$work_tmp/stage-sdk"
+              for bin_name in simple simple-runtime spm simple_build_runner simple_test_runner; do
+                staged_bin="$work_tmp/stage-sdk/usr/local/lib/simple-sdk/bin/$bin_name"
+                [ -f "$staged_bin" ] && lipo -verify_arch "$arch" "$staged_bin"
+              done
               pkgbuild --root "$work_tmp/stage-sdk" --install-location / \
                 --identifier "org.simple-lang.simple-sdk" --version "$pkg_ver" "$sdk_pkg"
               sh scripts/release/build-macos-spm-pkg.shs \
                 --product spm --input "$spm_bin" --arch "$arch" --version "$SDK_VERSION" \
                 --stage-root "$work_tmp/stage-spm"
+              lipo -verify_arch "$arch" "$work_tmp/stage-spm/usr/local/lib/simple-spm/bin/spm"
               pkgbuild --root "$work_tmp/stage-spm" --install-location / \
                 --identifier "org.simple-lang.simple-spm" --version "$pkg_ver" "$spm_pkg"
+              pkgutil --payload-files "$sdk_pkg" >/dev/null
+              pkgutil --payload-files "$spm_pkg" >/dev/null
               signing_status="unsigned"
             fi
             for pkg in "$sdk_pkg" "$spm_pkg"; do
@@ -1491,8 +1535,22 @@ jobs:
             trap - EXIT
             built_count=$((built_count + 1))
           done
-          [ "$built_count" -gt 0 ] || { echo "No macOS .pkg installer candidates were built for PLATFORMS='$PLATFORMS'" >&2; exit 1; }
+          if [ "$built_count" -eq 0 ]; then
+            case ",$PLATFORMS," in
+              *,darwin-arm64,*)
+                echo "No macOS .pkg installer candidates were built for PLATFORMS='$PLATFORMS'" >&2
+                exit 1
+                ;;
+              *)
+                echo "::warning::No macOS .pkg installer candidates built (only experimental darwin-x86_64 selected and unavailable/unqualified)"
+                echo "has_pkgs=false" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+            esac
+          fi
+          echo "has_pkgs=true" >> "$GITHUB_OUTPUT"
       - name: Upload macOS .pkg installer candidates
+        if: steps.pkg.outputs.has_pkgs == 'true'
         uses: actions/upload-artifact@v6
         with:
           name: macos-sdk-and-spm-pkg-candidates
@@ -1737,21 +1795,34 @@ jobs:
                 pkg_ver=""
                 ;;
             esac
-            if [ -n "$pkg_plat" ] && [ -d "build/sdk/macos-installers/$pkg_plat" ]; then
+            if [ -n "$pkg_plat" ]; then
               pkg_dir="build/sdk/macos-installers/$pkg_plat"
-              pkg_sign=$(sed -n 's/^signing_status:[[:space:]]*//p' "$pkg_dir/signing_status.sdn" 2>/dev/null | head -n 1 || echo "unknown")
-              if [ "$CHANNEL" = "stable" ] && [ "$pkg_sign" != "signed" ]; then
-                echo "::warning::Refusing to promote unsigned macOS .pkg installer candidates on stable channel (signing_status=$pkg_sign): $asset"
+              if [ ! -d "$pkg_dir" ]; then
+                if [ "$pkg_plat" = "darwin-arm64" ]; then
+                  echo "Missing expected macOS .pkg installer directory for qualified $pkg_plat: $pkg_dir" >&2
+                  exit 1
+                fi
+                echo "::warning::No macOS .pkg installer candidates found for experimental $pkg_plat ($pkg_dir); skipping"
               else
-                for pkg_name in "simple-sdk-${pkg_ver}-${pkg_plat}.pkg" "simple-spm-${pkg_ver}-${pkg_plat}.pkg"; do
-                  if [ ! -f "$pkg_dir/$pkg_name" ] || [ ! -f "$pkg_dir/${pkg_name}.sha256" ]; then
-                    echo "Missing expected macOS .pkg or sidecar: $pkg_dir/$pkg_name" >&2
+                pkg_sign=$(sed -n 's/^signing_status:[[:space:]]*//p' "$pkg_dir/signing_status.sdn" 2>/dev/null | head -n 1 || echo "unknown")
+                if [ "$CHANNEL" = "stable" ] && [ "$pkg_sign" != "signed" ]; then
+                  if [ "$SKIP_UNSIGNED_MSI_ON_STABLE" = "true" ]; then
+                    echo "::warning::Skipping unsigned macOS .pkg installer candidates on stable channel (signing_status=$pkg_sign, skip_unsigned_msi_on_stable=true): $asset"
+                  else
+                    echo "Refusing to promote unsigned macOS .pkg installer candidates on stable channel (signing_status=$pkg_sign): $asset" >&2
                     exit 1
                   fi
-                  (cd "$pkg_dir" && sha256sum -c "${pkg_name}.sha256")
-                  cp "$pkg_dir/$pkg_name" "$pkg_dir/${pkg_name}.sha256" build/sdk/stage/
-                  qualified_pkgs="${qualified_pkgs:+$qualified_pkgs }$pkg_name"
-                done
+                else
+                  for pkg_name in "simple-sdk-${pkg_ver}-${pkg_plat}.pkg" "simple-spm-${pkg_ver}-${pkg_plat}.pkg"; do
+                    if [ ! -f "$pkg_dir/$pkg_name" ] || [ ! -f "$pkg_dir/${pkg_name}.sha256" ]; then
+                      echo "Missing expected macOS .pkg or sidecar: $pkg_dir/$pkg_name" >&2
+                      exit 1
+                    fi
+                    (cd "$pkg_dir" && sha256sum -c "${pkg_name}.sha256")
+                    cp "$pkg_dir/$pkg_name" "$pkg_dir/${pkg_name}.sha256" build/sdk/stage/
+                    qualified_pkgs="${qualified_pkgs:+$qualified_pkgs }$pkg_name"
+                  done
+                fi
               fi
             fi
           done
