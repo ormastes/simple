@@ -1,7 +1,7 @@
 # Native Stage 2 code: `==` on a generic integer is false
 
-**Status:** OPEN (P1)
-**Date:** 2026-12-23
+**Status:** CLOSED (P1) — verified on admitted Stage-2 (`7c03b4d0...`, LLVM + Cranelift) for both `generic_integer_equality.spl` and `sorted_map_get.spl`.
+**Date:** 2026-12-23 (closed 2026-12-28)
 
 ```simple
 struct Box<K, V>:
