@@ -1,0 +1,50 @@
+"""
+Two real processes race for the same notices. Each notice must be claimed by
+exactly one of them, so a GUI, a TUI and a CLI opened together show it once.
+
+Run with the compiler's `run` command: the workers are started with the same
+binary. Both workers wait for each other before the first claim.
+"""
+# @cover src/app/spm/updates/state_store.spl
+
+use std.spec.{describe, it, expect}
+use app.spm.updates.state_store.{read_notice_claims}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val NAMES: i64 = 40
+val WORKER: text = "test/02_integration/app/spm/updates/notice_claim_race_worker.spl"
+
+fn _wins(root: text, id: text) -> [text]:
+    var out: [text] = []
+    for line in file_read("{root}/won-{id}").split("\n"):
+        if line.trim() != "":
+            out.push(line.trim())
+    out
+
+describe "notice claims across processes":
+    it "gives every notice to exactly one process":
+        val root = secure_temp_dir("/tmp", "spm-race-").unwrap()
+        val exe = self_exe_path().unwrap()
+        val a = process_spawn_async(exe, ["run", WORKER, root, "a", "b", "{NAMES}"])
+        val b = process_spawn_async(exe, ["run", WORKER, root, "b", "a", "{NAMES}"])
+        expect(process_wait(a, 300000)).to_equal(0)
+        expect(process_wait(b, 300000)).to_equal(0)
+        val won_a = _wins(root, "a")
+        val won_b = _wins(root, "b")
+        expect(won_a.len() + won_b.len()).to_equal(NAMES)
+        for name in won_a:
+            expect(won_b.contains(name)).to_be(false)
+        # The files on disk agree with what the winners were told.
+        val claims = read_notice_claims(root)
+        expect(claims.len()).to_equal(NAMES)
+        var by_a = 0
+        for c in claims:
+            if c.session_id == "a":
+                by_a = by_a + 1
+        expect(by_a).to_equal(won_a.len())
+        print "race: a={won_a.len()} b={won_b.len()}"
+        val _ = dir_remove_all(root)

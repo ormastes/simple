@@ -1,0 +1,216 @@
+"""
+Pure update policy with an injected clock and session: when a cached offer may
+be shown, which occurrence it consumes, and when a new check is due.
+"""
+# @cover src/app/spm/updates/policy.spl
+
+use std.spec.{describe, it, expect}
+use app.spm.updates.policy.{check_gate, evaluate_offer, next_check_delay_us, ordering_problem, version_is_newer}
+use app.spm.updates.settings.{apply_update_setting, default_update_settings}
+use app.spm.updates.types.{
+    CheckRecord, InstalledIdentity, NetworkState, NoticeClaim, OfferDecision, OfferKind, SessionClock,
+    US_PER_DAY, US_PER_HOUR, US_PER_SECOND, UpdateSettings, UserChoice, empty_user_choice
+}
+
+val T0: i64 = 1000000 * 1000000
+val PREFIX: text = "notice-x"
+
+fn _identity() -> InstalledIdentity:
+    InstalledIdentity(pkg_id: "demo", owner: "fake", build: "1.0.0@g1", version: "1.0.0",
+        channel: "stable", install_root: "/apps/demo")
+
+# Produced by session A at T0, confirmed one second later.
+fn _record() -> CheckRecord:
+    CheckRecord(pkg_id: "demo", owner: "fake", channel: "stable", installed_build: "1.0.0@g1",
+        kind: OfferKind.Release, release_id: "demo@1.1.0", version: "1.1.0",
+        observed_us: T0, confirmed_us: T0 + US_PER_SECOND, valid_until_us: T0 + 90 * US_PER_DAY,
+        producer_session: "A", boot_id: "boot1", last_check_us: T0, retry_after_us: 0, failures: 0, last_error: "")
+
+# Session `id` that started `start` us after T0 and asks 1 s later.
+fn _clock(id: text, start: i64) -> SessionClock:
+    SessionClock(session_id: id, session_start_us: T0 + start, boot_id: "boot1",
+        boot_start_us: T0 - US_PER_DAY, now_us: T0 + start + US_PER_SECOND)
+
+fn _mode(name: text) -> UpdateSettings:
+    apply_update_setting(default_update_settings(), "notification", name).unwrap()
+
+fn _claim(name: text, session: text, at: i64) -> NoticeClaim:
+    NoticeClaim(name: name, offer_key: "release:demo@1.1.0", channel: "stable", session_id: session, at_us: at)
+
+fn _decide(s: UpdateSettings, c: SessionClock, r: CheckRecord, u: UserChoice, claims: [NoticeClaim]) -> OfferDecision:
+    evaluate_offer(s, _identity(), c, r, u, claims, PREFIX)
+
+fn _reason(c: SessionClock, r: CheckRecord) -> text:
+    val d = _decide(_mode("once"), c, r, empty_user_choice(), [])
+    if d.show: "SHOW" else: d.reason
+
+describe "reopen ordering":
+    it "shows an offer confirmed before this session started":
+        expect(_reason(_clock("B", US_PER_HOUR), _record())).to_equal("SHOW")
+
+    it "never shows in the session that produced the offer":
+        expect(_reason(_clock("A", US_PER_HOUR), _record())).to_equal("same-session")
+
+    it "refuses a check that finished at or after the session start":
+        expect(_reason(_clock("B", 0), _record())).to_equal("not-before-session")
+        # exact tie
+        expect(_reason(_clock("B", US_PER_SECOND), _record())).to_equal("not-before-session")
+        expect(_reason(_clock("B", US_PER_SECOND + 1), _record())).to_equal("SHOW")
+
+    it "refuses missing confirmation, unknown start and a clock that ran backwards":
+        var r = _record()
+        r.confirmed_us = 0
+        expect(_reason(_clock("B", US_PER_HOUR), r)).to_equal("unconfirmed")
+        var c = _clock("B", US_PER_HOUR)
+        c.session_start_us = 0
+        expect(_reason(c, _record())).to_equal("session-start-unknown")
+        c = _clock("B", US_PER_HOUR)
+        c.now_us = T0 - US_PER_HOUR
+        expect(_reason(c, _record())).to_equal("clock-rollback")
+        c = _clock("B", US_PER_HOUR)
+        c.now_us = T0 + US_PER_SECOND * 2
+        expect(ordering_problem(c, _record())).to_equal("clock-rollback")
+
+    it "accepts another boot only when the confirmation precedes that boot":
+        var c = _clock("B", US_PER_DAY)
+        c.boot_id = "boot2"
+        c.boot_start_us = T0 + US_PER_HOUR
+        expect(_reason(c, _record())).to_equal("SHOW")
+        c.boot_start_us = T0
+        expect(_reason(c, _record())).to_equal("other-boot-unproven")
+        c.boot_start_us = 0
+        expect(_reason(c, _record())).to_equal("other-boot-unproven")
+        c.boot_id = ""
+        expect(_reason(c, _record())).to_equal("other-boot-unproven")
+
+describe "offer validity":
+    it "drops expired, installed, withdrawn and foreign offers":
+        val c = _clock("B", US_PER_HOUR)
+        var r = _record()
+        r.valid_until_us = c.now_us
+        expect(_reason(c, r)).to_equal("expired")
+        r = _record()
+        r.version = "1.0.0"
+        expect(_reason(c, r)).to_equal("already-installed")
+        r = _record()
+        r.kind = OfferKind.NoOffer
+        expect(_reason(c, r)).to_equal("no-offer")
+        r = _record()
+        r.channel = "rc"
+        expect(_reason(c, r)).to_equal("channel-changed")
+        r = _record()
+        r.pkg_id = "other"
+        expect(_reason(c, r)).to_equal("identity-changed")
+        r = _record()
+        r.installed_build = "0.9.0@g0"
+        expect(_reason(c, r)).to_equal("build-changed")
+
+    it "orders versions by SemVer and never trusts an unparsable one":
+        expect(version_is_newer("1.10.0", "1.9.0")).to_be(true)
+        expect(version_is_newer("1.0.0", "1.0.0-rc.1")).to_be(true)
+        expect(version_is_newer("1.0.0-rc.1", "1.0.0")).to_be(false)
+        expect(version_is_newer("latest", "1.0.0")).to_be(false)
+
+describe "notice occurrences":
+    it "consumes a release once in once mode":
+        val first = _decide(_mode("once"), _clock("B", US_PER_HOUR), _record(), empty_user_choice(), [])
+        expect(first.claim_name).to_equal("notice-x-policy-1")
+        val again = _decide(_mode("once"), _clock("C", 60 * US_PER_DAY), _record(), empty_user_choice(), [_claim("notice-x-policy-1", "B", T0)])
+        expect(again.show).to_be(false)
+        expect(again.reason).to_equal("already-notified")
+
+    it "reminds after reminder_days in repeat mode, under a new claim":
+        val claims = [_claim("notice-x-policy-1", "B", T0 + US_PER_HOUR)]
+        expect(_decide(_mode("repeat"), _clock("C", 30 * US_PER_DAY), _record(), empty_user_choice(), claims).reason).to_equal("reminder-not-due")
+        val due = _decide(_mode("repeat"), _clock("C", 31 * US_PER_DAY), _record(), empty_user_choice(), claims)
+        expect(due.show).to_be(true)
+        expect(due.claim_name).to_equal("notice-x-policy-2")
+
+    it "honors remind-me-later once, even in once mode":
+        val key = "release:demo@1.1.0"
+        val at = T0 + US_PER_HOUR
+        val u = UserChoice(skip_version: "", later_offer: key, later_at_us: at, later_until_us: at + 30 * US_PER_DAY, handoff_version: "", handoff_at_us: 0)
+        val used = [_claim("notice-x-policy-1", "B", at)]
+        expect(_decide(_mode("once"), _clock("C", 10 * US_PER_DAY), _record(), u, used).reason).to_equal("snoozed")
+        val due = _decide(_mode("once"), _clock("D", 31 * US_PER_DAY), _record(), u, used)
+        expect(due.show).to_be(true)
+        val both = used + [_claim(due.claim_name, "D", T0 + 31 * US_PER_DAY)]
+        expect(_decide(_mode("once"), _clock("E", 80 * US_PER_DAY), _record(), u, both).reason).to_equal("already-notified")
+
+    it "skips exactly up to the skipped release":
+        var u = empty_user_choice()
+        u.skip_version = "1.1.0"
+        expect(_decide(_mode("repeat"), _clock("B", US_PER_HOUR), _record(), u, []).reason).to_equal("skipped")
+        var higher = _record()
+        higher.version = "1.2.0"
+        higher.release_id = "demo@1.2.0"
+        expect(_decide(_mode("once"), _clock("B", US_PER_HOUR), higher, u, []).show).to_be(true)
+
+    it "gives at most one notice per session across releases":
+        var higher = _record()
+        higher.version = "1.2.0"
+        higher.release_id = "demo@1.2.0"
+        val d = _decide(_mode("repeat"), _clock("B", US_PER_HOUR), higher, empty_user_choice(), [_claim("notice-y-policy-1", "B", T0)])
+        expect(d.reason).to_equal("session-already-notified")
+
+    it "keys an owner-managed notice by installed build":
+        var g = _record()
+        g.kind = OfferKind.Generic
+        g.version = ""
+        g.release_id = ""
+        val d = _decide(_mode("once"), _clock("B", US_PER_HOUR), g, empty_user_choice(), [])
+        expect(d.show).to_be(true)
+        expect(d.offer_key).to_equal("generic:1.0.0@g1")
+
+    it "stays silent when disabled or off":
+        val off = _decide(_mode("off"), _clock("B", US_PER_HOUR), _record(), empty_user_choice(), [])
+        expect(off.reason).to_equal("notification-off")
+        val disabled = apply_update_setting(_mode("once"), "enabled", "false").unwrap()
+        expect(_decide(disabled, _clock("B", US_PER_HOUR), _record(), empty_user_choice(), []).reason).to_equal("disabled")
+
+fn _gate(s: UpdateSettings, c: SessionClock, net: NetworkState, explicit: bool, r: Option<CheckRecord>) -> text:
+    val g = check_gate(s, _identity(), c, net, true, explicit, r)
+    if g.due: "DUE {g.reason}" else: g.reason
+
+describe "check cadence":
+    it "checks every interval, plus bounded jitter":
+        val online = NetworkState(offline: false, metered: false)
+        expect(_gate(_mode("once"), _clock("B", 0), online, false, None)).to_equal("DUE first-check")
+        expect(_gate(_mode("once"), _clock("B", 23 * US_PER_HOUR), online, false, Some(_record()))).to_equal("not-due")
+        expect(_gate(_mode("once"), _clock("B", 27 * US_PER_HOUR), online, false, Some(_record()))).to_equal("DUE due")
+        val delay = next_check_delay_us(_mode("once"), 0, "seed")
+        expect(delay >= 24 * US_PER_HOUR and delay <= 27 * US_PER_HOUR).to_be(true)
+        expect(next_check_delay_us(_mode("once"), 0, "seed-2") == delay).to_be(false)
+
+    it "backs off after failures up to the interval":
+        val one = next_check_delay_us(_mode("once"), 1, "s")
+        val two = next_check_delay_us(_mode("once"), 2, "s")
+        val many = next_check_delay_us(_mode("once"), 50, "s")
+        expect(one >= 900 * US_PER_SECOND and one <= 1125 * US_PER_SECOND).to_be(true)
+        expect(two >= 1800 * US_PER_SECOND and two <= 2250 * US_PER_SECOND).to_be(true)
+        expect(many >= 24 * US_PER_HOUR and many <= 30 * US_PER_HOUR).to_be(true)
+
+    it "honors offline, metered, throttling and opt-out; explicit overrides all but offline":
+        val offline = NetworkState(offline: true, metered: false)
+        val metered = NetworkState(offline: false, metered: true)
+        val online = NetworkState(offline: false, metered: false)
+        val c = _clock("B", 48 * US_PER_HOUR)
+        expect(_gate(_mode("once"), c, offline, false, None)).to_equal("offline")
+        expect(_gate(_mode("once"), c, offline, true, None)).to_equal("offline")
+        expect(_gate(_mode("once"), c, metered, false, None)).to_equal("metered")
+        val allowed = apply_update_setting(_mode("once"), "allow_metered", "true").unwrap()
+        expect(_gate(allowed, c, metered, false, None)).to_equal("DUE first-check")
+        expect(_gate(_mode("off"), c, online, false, None)).to_equal("notification-off")
+        expect(_gate(_mode("off"), c, metered, true, Some(_record()))).to_equal("DUE explicit")
+        var throttled = _record()
+        throttled.retry_after_us = c.now_us + 1
+        expect(_gate(_mode("once"), c, online, false, Some(throttled))).to_equal("provider-throttled")
+
+    it "needs new evidence after a clock rollback or an identity change":
+        val online = NetworkState(offline: false, metered: false)
+        var c = _clock("B", 0)
+        c.now_us = T0 - US_PER_HOUR
+        expect(_gate(_mode("once"), c, online, false, Some(_record()))).to_equal("DUE clock-rollback")
+        var r = _record()
+        r.channel = "rc"
+        expect(_gate(_mode("once"), _clock("B", US_PER_HOUR), online, false, Some(r))).to_equal("DUE identity-changed")

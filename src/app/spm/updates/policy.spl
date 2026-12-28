@@ -1,0 +1,207 @@
+# reason: pure policy arithmetic over microsecond clocks and attempt counters
+#![allow(primitive_api)]
+# Pure update policy. No clock, file, environment or network access: the caller
+# injects the session, the clock and everything read from durable state.
+
+use app.spm.updates.types.{
+    CheckGate, CheckRecord, InstalledIdentity, NetworkState, NoticeClaim, NotificationMode,
+    OfferDecision, OfferKind, SessionClock, US_PER_DAY, US_PER_HOUR, US_PER_SECOND,
+    UpdateSettings, UserChoice
+}
+use std.nogc_sync_mut.package.semver.{parse_version, version_compare}
+
+val RETRY_BASE_US: i64 = 900000000
+
+# True only when both parse and `candidate` is strictly newer.
+pub fn version_is_newer(candidate: text, installed: text) -> bool:
+    val (cand_ok, cand, _) = parse_version(candidate)
+    val (inst_ok, inst, _) = parse_version(installed)
+    if not cand_ok or not inst_ok:
+        return false
+    if val c = cand:
+        if val i = inst:
+            return version_compare(c, i) > 0
+    false
+
+# Identity of one offer for claims and snoozes.
+pub fn offer_key(record: CheckRecord) -> text:
+    match record.kind:
+        case OfferKind.Release: "release:{record.release_id}"
+        case OfferKind.Generic: "generic:{record.installed_build}"
+        case OfferKind.NoOffer: ""
+
+# "" when the record is a live offer for this installation, else why not.
+# Manual status uses exactly this; the automatic path adds ordering and policy.
+pub fn offer_problem(identity: InstalledIdentity, clock: SessionClock, record: CheckRecord) -> text:
+    if record.pkg_id != identity.pkg_id or record.owner != identity.owner:
+        return "identity-changed"
+    if record.channel != identity.channel:
+        return "channel-changed"
+    if record.kind == OfferKind.NoOffer:
+        return "no-offer"
+    if record.kind == OfferKind.Release and not version_is_newer(record.version, identity.version):
+        return "already-installed"
+    if record.installed_build != identity.build:
+        return "build-changed"
+    if clock.now_us < record.observed_us:
+        return "clock-rollback"
+    if clock.now_us >= record.valid_until_us:
+        return "expired"
+    ""
+
+# "" when the offer was provably durable before this session started.
+pub fn ordering_problem(clock: SessionClock, record: CheckRecord) -> text:
+    if record.producer_session == "" or clock.session_id == "" or record.producer_session == clock.session_id:
+        return "same-session"
+    if record.confirmed_us <= 0 or record.confirmed_us < record.observed_us:
+        return "unconfirmed"
+    if clock.session_start_us <= 0:
+        return "session-start-unknown"
+    if clock.session_start_us > clock.now_us or record.confirmed_us > clock.now_us:
+        return "clock-rollback"
+    if record.confirmed_us >= clock.session_start_us:
+        return "not-before-session"
+    if record.boot_id == "" or clock.boot_id == "" or record.boot_id != clock.boot_id:
+        # Another boot: the confirmation must also precede this boot.
+        if clock.boot_start_us <= 0 or clock.boot_start_us > clock.session_start_us or
+                record.confirmed_us >= clock.boot_start_us:
+            return "other-boot-unproven"
+    ""
+
+fn _silent(reason: text, key: text) -> OfferDecision:
+    OfferDecision(show: false, reason: reason, offer_key: key, claim_name: "")
+
+fn _show(reason: text, key: text, claim: text) -> OfferDecision:
+    OfferDecision(show: true, reason: reason, offer_key: key, claim_name: claim)
+
+fn _has_claim(claims: [NoticeClaim], name: text) -> bool:
+    for c in claims:
+        if c.name == name:
+            return true
+    false
+
+# Decide whether this session may show the cached offer, and under which claim.
+# `claim_prefix` names the (channel, offer) pair; claims are create-exclusive,
+# so two processes that both get `show` still display it once.
+pub fn evaluate_offer(
+    settings: UpdateSettings,
+    identity: InstalledIdentity,
+    clock: SessionClock,
+    record: CheckRecord,
+    choice: UserChoice,
+    claims: [NoticeClaim],
+    claim_prefix: text
+) -> OfferDecision:
+    val key = offer_key(record)
+    if not settings.enabled:
+        return _silent("disabled", key)
+    if settings.notification == NotificationMode.Off:
+        return _silent("notification-off", key)
+    val problem = offer_problem(identity, clock, record)
+    if problem != "":
+        return _silent(problem, key)
+    val order = ordering_problem(clock, record)
+    if order != "":
+        return _silent(order, key)
+    for c in claims:
+        if c.session_id == clock.session_id:
+            return _silent("session-already-notified", key)
+    if choice.skip_version != "" and record.kind == OfferKind.Release and
+            not version_is_newer(record.version, choice.skip_version):
+        return _silent("skipped", key)
+
+    if choice.later_offer != "" and choice.later_offer == key:
+        val later_claim = "{claim_prefix}-later-{choice.later_at_us}"
+        if clock.now_us < choice.later_at_us:
+            return _silent("clock-rollback", key)
+        if clock.now_us < choice.later_until_us:
+            return _silent("snoozed", key)
+        if not _has_claim(claims, later_claim):
+            return _show("later", key, later_claim)
+
+    # Policy occurrences are numbered; `last` includes a "later" reminder so
+    # repeat mode never follows one immediately.
+    var ordinal: i64 = 1
+    var last: i64 = 0
+    var seen = false
+    for c in claims:
+        if c.offer_key == key and c.channel == identity.channel:
+            seen = true
+            if c.at_us > last:
+                last = c.at_us
+            if c.name.starts_with("{claim_prefix}-policy-"):
+                ordinal = ordinal + 1
+    val claim = "{claim_prefix}-policy-{ordinal}"
+    if not seen:
+        return _show("first", key, claim)
+    if settings.notification == NotificationMode.Once:
+        return _silent("already-notified", key)
+    if clock.now_us < last:
+        return _silent("clock-rollback", key)
+    if clock.now_us - last < settings.reminder_days * US_PER_DAY:
+        return _silent("reminder-not-due", key)
+    _show("reminder", key, claim)
+
+# Stable 0..span-1 spread so installations do not check in lockstep.
+fn _jitter(seed: text, span: i64) -> i64:
+    if span <= 0:
+        return 0
+    var acc: i64 = 7
+    var i = 0
+    while i < seed.byte_len():
+        acc = (acc * 31 + (seed.byte_at(i) as i64)) % 1000003
+        i = i + 1
+    acc * (span / 1000003)
+
+# Delay after the last check: the interval plus up to 10%, or for failures
+# 15 min doubling up to the interval plus up to 25%.
+pub fn next_check_delay_us(settings: UpdateSettings, failures: i64, seed: text) -> i64:
+    val interval = settings.check_interval_hours * US_PER_HOUR
+    if failures <= 0:
+        return interval + _jitter(seed, interval / 10)
+    var delay = RETRY_BASE_US
+    var n = 1
+    while n < failures and delay < interval:
+        delay = delay * 2
+        n = n + 1
+    if delay > interval:
+        delay = interval
+    delay + _jitter("{seed}:{failures}", delay / 4)
+
+# Automatic cadence. `record` is None before the first (readable) check.
+pub fn check_gate(
+    settings: UpdateSettings,
+    identity: InstalledIdentity,
+    clock: SessionClock,
+    network: NetworkState,
+    needs_network: bool,
+    explicit: bool,
+    record: Option<CheckRecord>
+) -> CheckGate:
+    if needs_network and network.offline:
+        return CheckGate(due: false, reason: "offline")
+    if explicit:
+        return CheckGate(due: true, reason: "explicit")
+    if not settings.enabled:
+        return CheckGate(due: false, reason: "disabled")
+    if settings.notification == NotificationMode.Off:
+        return CheckGate(due: false, reason: "notification-off")
+    if needs_network and network.metered and not settings.allow_metered:
+        return CheckGate(due: false, reason: "metered")
+    match record:
+        case None: CheckGate(due: true, reason: "first-check")
+        case Some(r):
+            if r.pkg_id != identity.pkg_id or r.owner != identity.owner or
+                    r.channel != identity.channel or r.installed_build != identity.build:
+                return CheckGate(due: true, reason: "identity-changed")
+            if clock.now_us < r.last_check_us:
+                return CheckGate(due: true, reason: "clock-rollback")
+            if clock.now_us < r.retry_after_us:
+                return CheckGate(due: false, reason: "provider-throttled")
+            val delay = next_check_delay_us(settings, r.failures, "{identity.install_root}:{r.last_check_us}")
+            if clock.now_us - r.last_check_us < delay:
+                return CheckGate(due: false, reason: "not-due")
+            CheckGate(due: true, reason: "due")
+
+export version_is_newer, offer_key, offer_problem, ordering_problem, evaluate_offer
+export next_check_delay_us, check_gate

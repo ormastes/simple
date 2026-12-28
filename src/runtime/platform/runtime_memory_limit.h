@@ -53,7 +53,14 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE /* <libproc.h> is private there: use the mach call */
+#include <mach/mach_init.h>
+#include <mach/task.h>
+#include <mach/task_info.h>
+#else
 #include <libproc.h>
+#endif
 #elif defined(__FreeBSD__)
 #include <sys/sysctl.h>
 #include <sys/user.h>
@@ -138,6 +145,11 @@ static SPL_MEM_LIMIT_MAYBE_UNUSED uint64_t spl_mem_limit_read_rss_bytes(void) {
         return 0;
     }
     return (uint64_t)pmc.WorkingSetSize;
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (uint64_t)info.resident_size;
 #elif defined(__APPLE__)
     struct proc_taskinfo ti;
     memset(&ti, 0, sizeof(ti));
