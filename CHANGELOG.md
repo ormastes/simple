@@ -1,3 +1,11 @@
+## [1.0.1] - 2026-12-28
+First patch release of the **1.0 line**, superseding immutable tag `v1.0.0` (`23f7f3dfa5ac`).
+
+### Fixed
+- **Release CI & Windows runtime (`PR #21780`):** Moved `rt_host_commit_headroom_bytes_v1` from `runtime_native.c` into `runtime_memory_headroom.c` (with `<psapi.h>`, `runtime.h` declaration, and `core-c-bootstrap` single-provider check) so Windows Rust-seed `stage1/simple.exe` no longer stubs and aborts on `native-build`; raised default `SIMPLE_SIZE_BUDGET_SIMPLE` from `80000000` to `200000000` for pure-Simple self-hosted compiler binaries; aligned `.github/workflows/release.yml` `selfhost_threads` and `SIMPLE_BUILD_MEMORY_RESERVE_BYTES` with `phase-ladder-rung.yml` and dropped the unstripped intermediate path from the packaged size-budget check.
+- **npm publish workflow (`PR #21760`):** Removed 3 non-existent registry matrix entries and changed automatic trigger from tag push to published non-prerelease `v*` releases.
+- **Codegen/OOM & RC/SDK qualification:** Includes `PR #21758` and `PR #21772` (MirLowering/codegen OOM fixes) and `PR #21768`, `PR #21770`, and `PR #21776` (Windows/macOS RC and SDK qualification fixes).
+
 ## [1.0.0] - 2026-12-28
 First stable release of the **1.0.0 line**.
 
