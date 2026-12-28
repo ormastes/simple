@@ -1153,6 +1153,7 @@ impl MirLowering:
         var freed_copy_sids: [i64] = []
         var freed_copy_inner: [[i64]] = []
         var freed_copy_layouts: [text] = []
+        var freed_copy_cloned_containers: [bool] = []
         var entry_copied_param_syms: Dict<i64, bool> = {}
         if trace_enabled:
             print "[mir-lower] lower_function:param-map-start {fn_.name} count={fn_.params.len()}"
@@ -1472,6 +1473,7 @@ impl MirLowering:
                                 freed_copy_sids.push(param_symbol_id)
                                 freed_copy_inner.push(self.rsf_intersect_inner_trees_v1(copy_plan.1, actual_copy_inner))
                                 freed_copy_layouts.push(param_layout)
+                                freed_copy_cloned_containers.push(entry_clone_containers)
                 case _:
                     ()
             pli = pli + 1
@@ -1846,6 +1848,7 @@ impl MirLowering:
             var kept_words: [LocalId] = []
             var kept_inner: [[i64]] = []
             var kept_layouts: [text] = []
+            var kept_cloned_containers: [bool] = []
             var fci = 0
             while fci < freed_copy_words.len():
                 if self.param_copy_lends_confirmed_v1(freed_copy_sids[fci]):
@@ -1853,9 +1856,10 @@ impl MirLowering:
                     kept_words.push(freed_copy_words[fci])
                     kept_inner.push(freed_copy_inner[fci])
                     kept_layouts.push(freed_copy_layouts[fci])
+                    kept_cloned_containers.push(freed_copy_cloned_containers[fci])
                 fci = fci + 1
             if kept_words.len() > 0 and not fn_is_noalloc:
-                self.emit_param_copy_frees_v1(kept_incoming, kept_words, kept_inner, kept_layouts)
+                self.emit_param_copy_frees_v1(kept_incoming, kept_words, kept_inner, kept_layouts, kept_cloned_containers)
 
         var bldr3 = self.builder
         if bootstrap_trace:
@@ -2080,7 +2084,7 @@ impl MirLowering:
             return MirType.ptr(self.lower_type(element), param.is_mutable)
         self.lower_type(param.type_)
 
-    me emit_param_copy_frees_v1(incoming_words: [LocalId], copy_words: [LocalId], inner_lists: [[i64]], copy_layouts: [text] = []):
+    me emit_param_copy_frees_v1(incoming_words: [LocalId], copy_words: [LocalId], inner_lists: [[i64]], copy_layouts: [text] = [], copy_cloned_containers: [bool] = []):
         """Site-J free-on-exit, twin of the seed's emit_param_copy_frees
         (lowering_core.rs). Rewrites every block whose terminator is Ret, so
         early returns and every tail form are covered without per-exit hooks;
@@ -2124,6 +2128,7 @@ impl MirLowering:
                 b.switch_to_block(free_block)
                 val rc3_on = (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
                 val copy_layout = if ci < copy_layouts.len(): copy_layouts[ci] else: ""
+                val containers_cloned = if ci < copy_cloned_containers.len(): copy_cloned_containers[ci] else: true
                 if inner_lists[ci].len() > 0:
                     self.builder = b
                     val eff_copy = if rc3_on: self.rsf_effective_struct_layout_v1(copy_layout) else: ""
@@ -2148,7 +2153,7 @@ impl MirLowering:
                         val rc_word = b.emit_get_field(mir_operand_copy(copy_words[ci]), rc_fi, MirType.i64())
                         _ = b.emit_call(rsf_rt_operand_v1("rt_rc_release_value", [MirType.i64()], MirType.i64()),
                             [mir_operand_copy(rc_word)], MirType.i64())
-                elif self.m6_value_ownership_enabled_v1() and copy_layout != "":
+                elif containers_cloned and self.m6_value_ownership_enabled_v1() and copy_layout != "":
                     self.builder = b
                     self.m6_emit_copied_struct_container_field_frees_v1(copy_words[ci], copy_layout)
                     b = self.builder
