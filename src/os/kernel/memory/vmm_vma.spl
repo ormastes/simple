@@ -17,7 +17,7 @@ use os.kernel.memory.vmm_core.{
     _pml4_index, _pdpt_index, _pd_index, _pt_index,
     vmm_unmap_page, vmm_read_pte, _vmm_invalidate_tlb
 }
-use os.kernel.memory.vmm_address_space.{vmm_map_page_in, vmm_cow_clone_pages, _cow_ref_leaf_pages, vmm_zero_phys_range}
+use os.kernel.memory.vmm_address_space.{vmm_map_page_in, vmm_cow_clone_pages, vmm_read_pte_in, vmm_zero_phys_range}
 use os.kernel.memory.pmm.{pmm_alloc_page_raw, pmm_free_page_raw, pmm_unref_page}
 use os.kernel.memory.vmm_shared.{vmm_shared_unmap}
 
@@ -406,8 +406,8 @@ fn vmm_cow_clone(mut parent_space: ProcessVmSpace) -> ProcessVmSpace:
 
         i = i + 1
 
-    _cow_ref_leaf_pages(parent_space.pml4, 3)
-
+    # vmm_cow_clone_pages owns refcount increments on shared tables (and
+    # _privatize_entry propagates refcounts to child tables/leaves on COW split).
     child
 
 # ============================================================================
@@ -427,10 +427,11 @@ fn vmm_handle_cow_fault(mut space: ProcessVmSpace, fault_vaddr: u64) -> i32:
         if new_pa == 0:
             return -12  # -ENOMEM
 
-        # Copy old page content via HHDM
+        # Copy old page content via HHDM from the faulting address space (not kernel CR3).
+        val as_handle = AddressSpace(phys_root: space.pml4, id: space.id)
         val page_base = _align_down(fault_vaddr, PAGE_SIZE)
-        val old_pte = vmm_read_pte(VirtAddr(addr: page_base))
-        val old_pa = old_pte & PTE_ADDR_MASK
+        val old_pte = vmm_read_pte_in(as_handle, VirtAddr(addr: page_base))
+        val old_pa = if (old_pte & PTE_PRESENT) != 0: old_pte & PTE_ADDR_MASK else: 0
         if old_pa != 0:
             val old_virt = _phys_to_virt(old_pa)
             val new_virt = _phys_to_virt(new_pa)
@@ -443,7 +444,8 @@ fn vmm_handle_cow_fault(mut space: ProcessVmSpace, fault_vaddr: u64) -> i32:
             vmm_zero_phys_range(new_pa, PAGE_SIZE)
 
         # Map the new page as RW+NX in the faulting address space.
-        val as_handle = AddressSpace(phys_root: space.pml4, id: space.id)
+        # _privatize_entry splits any fork-shared PDPT/PD/PT along the walk and
+        # increments leaf refcounts in the cloned PT before replacing this slot.
         val map_flags = VmFlags(bits: 39)   # VM_PRESENT | VM_WRITABLE | VM_USER | VM_NO_EXECUTE
         val mapped = vmm_map_page_in(
             as_handle,
@@ -472,10 +474,10 @@ fn vmm_handle_cow_fault(mut space: ProcessVmSpace, fault_vaddr: u64) -> i32:
                 break
             i = i + 1
 
-        # Drop the reference on the old page (may free it if last holder)
-        if old_pa != 0:
-            val remaining = pmm_unref_page(old_pa)
-            if remaining == 0:
+        # Drop the reference on the old owned user page (zero & free if last holder).
+        if old_pa != 0 and (old_pte & PTE_USER) != 0 and (old_pte & PTE_CACHE_DISABLE) == 0:
+            if pmm_get_refcount(old_pa) != 0 and pmm_unref_page(old_pa) == 0:
+                vmm_zero_phys_range(old_pa, PAGE_SIZE)
                 pmm_free_page_raw(old_pa)
 
         return 0

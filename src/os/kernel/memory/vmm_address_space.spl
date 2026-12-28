@@ -210,14 +210,40 @@ fn vmm_kernel_low_identity_mapped_in(user_phys_root: u64) -> bool:
     _pte_is_present(kernel_pde0) and _pte_is_present(user_pde0) and
         _pte_phys_addr(kernel_pde0) == _pte_phys_addr(user_pde0)
 
-fn _privatize_entry(table_virt: u64, index: u64) -> u64:
+fn _is_owned_user_leaf(entry: u64) -> bool:
+    _pte_is_present(entry) and (entry & PTE_USER) != 0 and (entry & PTE_CACHE_DISABLE) == 0
+
+fn _mark_children_shared_and_ref(table_virt: u64, child_level: u32):
+    """Increment refcounts for every owned child pointed to by a freshly cloned table.
+
+    Ownership invariant: every present PTE_USER table entry holds 1 ref on its
+    child table, and every present PTE_USER non-uncached leaf entry holds 1 ref
+    on its physical frame. When a table is duplicated, the duplicate gains its
+    own reference to every owned child; intermediate child entries are also
+    marked PTE_SHARED_TABLE in the table so later writes privatize them."""
+    var k: u64 = 0
+    while k < ENTRIES_PER_TABLE:
+        val e = _read_pte(table_virt, k)
+        if child_level == 0:
+            if _is_owned_user_leaf(e):
+                pmm_ref_page(_pte_phys_addr(e))
+        elif _vmm_entry_is_private_table(e):
+            val marked = e | PTE_SHARED_TABLE
+            _write_pte(table_virt, k, marked)
+            pmm_ref_page(_pte_phys_addr(e))
+        k = k + 1
+
+fn _privatize_entry(table_virt: u64, index: u64, child_level: u32) -> u64:
     """Ensure table_virt[index] points at a PRIVATE next-level table this AS
-    owns, privatizing shared kernel structure copy-on-map:
-      - not present            -> allocate fresh (zeroed) table
-      - present, US=0, not PS  -> shared kernel table: clone all 512 entries
-      - present, US=0, PS set  -> kernel 2MiB identity page: split into a
-                                  private PT of 512 4K kernel-perm entries
-      - present, US=1          -> already private (created by this walk)
+    owns, privatizing shared kernel or fork-shared structure copy-on-map:
+      - not present                  -> allocate fresh (zeroed) table
+      - present, US=0, not PS        -> shared kernel table: clone all 512 entries
+      - present, US=0, PS set        -> kernel 2MiB identity page: split into a
+                                        private PT of 512 4K kernel-perm entries
+      - present, US=1, SHARED set    -> fork-shared table:
+                                        if sole remaining ref (rc<=1), clear flag;
+                                        else clone, ref children, unref old table
+      - present, US=1, SHARED clear  -> already private (created by this walk)
     Returns the next-level table's VIRTUAL address, or 0 on failure.
     Convention: private intermediate entries carry PTE_USER; boot/kernel
     structure never does (crt0.s builds tables with P|W only)."""
@@ -229,7 +255,29 @@ fn _privatize_entry(table_virt: u64, index: u64) -> u64:
         _write_pte(table_virt, index, new_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER)
         return _phys_to_virt(new_phys)
     if (entry & PTE_USER) != 0:
-        return _phys_to_virt(_pte_phys_addr(entry))
+        val old_phys = _pte_phys_addr(entry)
+        val old_virt = _phys_to_virt(old_phys)
+        if (entry & PTE_SHARED_TABLE) == 0:
+            return old_virt
+        val rc = pmm_get_refcount(old_phys)
+        if rc <= 1:
+            _write_pte(table_virt, index, (entry & ~PTE_SHARED_TABLE) | PTE_WRITABLE)
+            return old_virt
+        val clone_phys = _clone_table(old_virt)
+        if clone_phys == 0:
+            return 0
+        val clone_virt = _phys_to_virt(clone_phys)
+        _mark_children_shared_and_ref(old_virt, child_level)
+        if child_level > 0:
+            var k: u64 = 0
+            while k < ENTRIES_PER_TABLE:
+                val ce = _read_pte(clone_virt, k)
+                if _vmm_entry_is_private_table(ce):
+                    _write_pte(clone_virt, k, ce | PTE_SHARED_TABLE)
+                k = k + 1
+        _write_pte(table_virt, index, clone_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER)
+        val _rem = pmm_unref_page(old_phys)
+        return clone_virt
     if (entry & PTE_HUGE_PAGE) != 0:
         # Split a kernel 2MiB identity page into a private PT: 512 4K entries
         # reproducing the identity mapping with the kernel's P|W perms (US=0),
@@ -273,13 +321,13 @@ fn vmm_map_user_low_page(space: AddressSpace, virt: VirtAddr, phys: PhysAddr, fl
         safe_flags = VmFlags(bits: flags.bits | VM_NO_EXECUTE)
 
     val pml4_virt = _phys_to_virt(space.phys_root)
-    val pdpt_virt = _privatize_entry(pml4_virt, _pml4_index(vaddr))
+    val pdpt_virt = _privatize_entry(pml4_virt, _pml4_index(vaddr), 2)
     if pdpt_virt == 0:
         return false
-    val pd_virt = _privatize_entry(pdpt_virt, _pdpt_index(vaddr))
+    val pd_virt = _privatize_entry(pdpt_virt, _pdpt_index(vaddr), 1)
     if pd_virt == 0:
         return false
-    val pt_virt = _privatize_entry(pd_virt, _pd_index(vaddr))
+    val pt_virt = _privatize_entry(pd_virt, _pd_index(vaddr), 0)
     if pt_virt == 0:
         return false
     val pte_flags = _flags_to_pte_bits(safe_flags)
@@ -320,13 +368,13 @@ fn _vmm_map_user_page_impl(space: AddressSpace, virt: VirtAddr, phys: PhysAddr, 
         return false
     val paddr = phys_addr_value(phys)
     val pml4_virt = _phys_to_virt(space.phys_root)
-    val pdpt_virt = _privatize_entry(pml4_virt, _pml4_index(vaddr))
+    val pdpt_virt = _privatize_entry(pml4_virt, _pml4_index(vaddr), 2)
     if pdpt_virt == 0:
         return false
-    val pd_virt = _privatize_entry(pdpt_virt, _pdpt_index(vaddr))
+    val pd_virt = _privatize_entry(pdpt_virt, _pdpt_index(vaddr), 1)
     if pd_virt == 0:
         return false
-    val pt_virt = _privatize_entry(pd_virt, _pd_index(vaddr))
+    val pt_virt = _privatize_entry(pd_virt, _pd_index(vaddr), 0)
     if pt_virt == 0:
         return false
     _write_pte(pt_virt, _pt_index(vaddr), (paddr & PTE_ADDR_MASK) | _user_leaf_pte_bits(writable))
@@ -358,12 +406,14 @@ pub fn vmm_cow_clone_pages(pml4_phys: u64) -> u64:
     val new_pml4_virt = _phys_to_virt(new_pml4_phys)
     val src_pml4_virt = _phys_to_virt(pml4_phys)
 
-    # User-half (0..255): copy present entries then deep-walk to clear writable
+    # User-half (0..255): share present private PDPTs with refcount + PTE_SHARED_TABLE,
+    # then clear writable on user leaf PTEs so either writer traps into COW.
     var i: u64 = 0
     while i < 256:
         var entry = _read_pte(src_pml4_virt, i)
         if _vmm_entry_is_private_table(entry):
-            # Nobody counts who uses these tables: neither space may free them.
+            val pdpt_phys = _pte_phys_addr(entry)
+            pmm_ref_page(pdpt_phys)
             entry = entry | PTE_SHARED_TABLE
             _write_pte(src_pml4_virt, i, entry)
             # PML4[0] carries the kernel's low identity map and stacks; keep it
@@ -548,15 +598,15 @@ pub fn vmm_map_page_in(space: AddressSpace, virt: VirtAddr, phys: PhysAddr, flag
 
     val pml4_virt = _phys_to_virt(space.phys_root)
 
-    val pdpt_virt = _privatize_entry(pml4_virt, _pml4_index(vaddr))
+    val pdpt_virt = _privatize_entry(pml4_virt, _pml4_index(vaddr), 2)
     if pdpt_virt == 0:
         return false
 
-    val pd_virt = _privatize_entry(pdpt_virt, _pdpt_index(vaddr))
+    val pd_virt = _privatize_entry(pdpt_virt, _pdpt_index(vaddr), 1)
     if pd_virt == 0:
         return false
 
-    val pt_virt = _privatize_entry(pd_virt, _pd_index(vaddr))
+    val pt_virt = _privatize_entry(pd_virt, _pd_index(vaddr), 0)
     if pt_virt == 0:
         return false
 
@@ -625,45 +675,47 @@ fn _release_user_pages(pt_virt: u64):
                 pmm_free_page_raw(phys)
         i = i + 1
 
+fn _release_table_subtree(table_phys: u64, level: u32, free_pages: bool):
+    """Drop one reference on a private intermediate table (`level`: 2=PDPT, 1=PD, 0=PT).
+
+    Only descends and frees the table (and its owned children / user leaf pages)
+    when its refcount drops to 0. If another forked address space still holds a
+    reference, the subtree stays intact."""
+    val rc = pmm_get_refcount(table_phys)
+    if rc > 0:
+        val rem = pmm_unref_page(table_phys)
+        if rem > 0:
+            return
+    val table_virt = _phys_to_virt(table_phys)
+    if level == 0:
+        if free_pages:
+            _release_user_pages(table_virt)
+    else:
+        var k: u64 = 0
+        while k < ENTRIES_PER_TABLE:
+            val child_entry = _read_pte(table_virt, k)
+            if _vmm_entry_is_private_table(child_entry):
+                _release_table_subtree(_pte_phys_addr(child_entry), level - 1, free_pages)
+            k = k + 1
+    val frame = PageFrame.from_phys_addr(PhysAddr(addr: table_phys))
+    pmm_free_page(frame)
+
 fn _free_user_half_subtree(pml4_virt: u64, free_pages: bool):
-    """Free the intermediate tables THIS address space owns in its user half,
+    """Release the intermediate tables THIS address space owns in its user half,
     and with `free_pages` the program's pages too.
 
     Only entries with PTE_USER are private (see _privatize_entry). The rest of
     PML4[0] is the kernel's: shared page directories and 2 MiB identity pages,
     whose frames must never reach the allocator.
 
-    Tables that a fork shares stay too, with the pages below them: lost, because
-    nobody knows whether the other space still uses them."""
+    Fork-shared tables carry refcounts (see vmm_cow_clone_pages and
+    _privatize_entry): the first exiting space decrements the count and leaves
+    the table alive; the last exiting space frees the tables and user pages."""
     var i: u64 = 0
     while i < 256:
         val pdpt_entry = _read_pte(pml4_virt, i)
-        if (pdpt_entry & PTE_SHARED_TABLE) != 0:
-            log_raw_println("[vmm] tables shared by a fork: not given back")
-        elif _vmm_entry_is_private_table(pdpt_entry):
-            val pdpt_phys = _pte_phys_addr(pdpt_entry)
-            val pdpt_virt = _phys_to_virt(pdpt_phys)
-            var j: u64 = 0
-            while j < ENTRIES_PER_TABLE:
-                val pd_entry = _read_pte(pdpt_virt, j)
-                if _vmm_entry_is_private_table(pd_entry):
-                    val pd_phys = _pte_phys_addr(pd_entry)
-                    val pd_virt = _phys_to_virt(pd_phys)
-                    var k: u64 = 0
-                    while k < ENTRIES_PER_TABLE:
-                        val pt_entry = _read_pte(pd_virt, k)
-                        if _vmm_entry_is_private_table(pt_entry):
-                            val pt_phys = _pte_phys_addr(pt_entry)
-                            if free_pages:
-                                _release_user_pages(_phys_to_virt(pt_phys))
-                            val pt_frame = PageFrame.from_phys_addr(PhysAddr(addr: pt_phys))
-                            pmm_free_page(pt_frame)
-                        k = k + 1
-                    val pd_frame = PageFrame.from_phys_addr(PhysAddr(addr: pd_phys))
-                    pmm_free_page(pd_frame)
-                j = j + 1
-            val pdpt_frame = PageFrame.from_phys_addr(PhysAddr(addr: pdpt_phys))
-            pmm_free_page(pdpt_frame)
+        if _vmm_entry_is_private_table(pdpt_entry):
+            _release_table_subtree(_pte_phys_addr(pdpt_entry), 2, free_pages)
         i = i + 1
 
 # ============================================================================

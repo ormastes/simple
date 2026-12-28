@@ -1,0 +1,134 @@
+"""
+## Purpose and audience
+Regression spec for refcounted fork page tables and COW fault isolation in
+`vmm_address_space.spl` and `vmm_vma.spl`.
+
+Verifies that:
+- `vmm_cow_clone_pages` shares intermediate tables with refcounts (no UAF, no leak)
+- `vmm_handle_cow_fault` reads the faulting address space (not kernel CR3)
+- Writing after fork privatizes shared PDPT/PD/PT tables and isolates parent/child data
+- Both exit orders (child-first, parent-first) reclaim every table and owned user page
+- Three-way fork reclaims cleanly after all spaces exit
+"""
+# @cover src/os/kernel/memory/vmm_address_space.spl 30%
+# @cover src/os/kernel/memory/vmm_vma.spl 20%
+use std.spec.{describe, it, expect}
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read8, mmio_write8}
+use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_get_manager, pmm_alloc_page_raw, pmm_free_pages, pmm_get_refcount}
+use os.kernel.memory.vmm.{vmm_init_sparse_for_test}
+use os.kernel.memory.vmm_address_space.{create_user_address_space, destroy_loaded_user_address_space, vmm_map_page_in, vmm_read_pte_in, vmm_new_process_space}
+use os.kernel.memory.vmm_vma.{vmm_cow_clone, vmm_handle_cow_fault}
+use os.kernel.memory.vmm_core.{VMM_VMA_ANON, PTE_ADDR_MASK, PTE_PRESENT, PTE_WRITABLE}
+use os.kernel.types.memory_types.{PhysAddr, VirtAddr, VmFlags}
+use os.kernel.types.task_types.{AddressSpace}
+use os.kernel.types.vmspace_types.{ProcessVmSpace, VmArea}
+
+val STACK_VA: u64 = 0x8000000000
+val PAGE_LEN: u64 = 4096
+
+fn _boot_mm():
+    mmio_reset_for_test()
+    expect(pmm_init_identity_range(64 * 1024 * 1024, 1024 * 1024, 2 * 1024 * 1024)).to_equal(true)
+    expect(vmm_init_sparse_for_test(pmm_get_manager(), 0)).to_equal(true)
+
+fn _make_parent_with_stack(initial_byte: u8) -> ProcessVmSpace:
+    val as_handle = create_user_address_space()
+    val page = pmm_alloc_page_raw()
+    expect(page != 0).to_equal(true)
+    mmio_write8(page, initial_byte)
+    expect(vmm_map_page_in(as_handle, VirtAddr(addr: STACK_VA), PhysAddr(addr: page), VmFlags.user_rw())).to_equal(true)
+    var p = vmm_new_process_space(as_handle.phys_root, as_handle.id)
+    p.areas.push(VmArea(
+        start: STACK_VA,
+        len: PAGE_LEN,
+        kind: VMM_VMA_ANON,
+        flags: 3,   # read | write
+        backing: 0,
+        backing_offset: 0
+    ))
+    p.vma_count = 1
+    p
+
+fn _phys_of(space: ProcessVmSpace) -> u64:
+    val pte = vmm_read_pte_in(AddressSpace(phys_root: space.pml4, id: space.id), VirtAddr(addr: STACK_VA))
+    expect((pte & PTE_PRESENT) != 0).to_equal(true)
+    pte & PTE_ADDR_MASK
+
+fn _check_both_write_and_exit(child_first: bool):
+    _boot_mm()
+    val before = pmm_free_pages()
+    var parent = _make_parent_with_stack(11u8)
+    val orig_pa = _phys_of(parent)
+    var child = vmm_cow_clone(parent)
+    expect(child.pml4 != 0).to_equal(true)
+    expect(_phys_of(child)).to_equal(orig_pa)
+    # Writes must fault initially (writable cleared on fork)
+    val pte_after_fork = vmm_read_pte_in(AddressSpace(phys_root: child.pml4, id: child.id), VirtAddr(addr: STACK_VA))
+    expect((pte_after_fork & PTE_WRITABLE) == 0).to_equal(true)
+
+    # Child writes to its stack via COW fault
+    expect(vmm_handle_cow_fault(child, STACK_VA)).to_equal(0)
+    val child_pa = _phys_of(child)
+    expect(child_pa != orig_pa).to_equal(true)
+    expect(mmio_read8(child_pa) as i64).to_equal(11)
+    mmio_write8(child_pa, 22u8)
+    expect(mmio_read8(orig_pa) as i64).to_equal(11)
+
+    # Parent writes to its stack via COW fault
+    expect(vmm_handle_cow_fault(parent, STACK_VA)).to_equal(0)
+    val parent_pa = _phys_of(parent)
+    expect(parent_pa != child_pa).to_equal(true)
+    expect(mmio_read8(parent_pa) as i64).to_equal(11)
+    mmio_write8(parent_pa, 33u8)
+    expect(mmio_read8(child_pa) as i64).to_equal(22)
+
+    if child_first:
+        destroy_loaded_user_address_space(AddressSpace(phys_root: child.pml4, id: child.id))
+        expect(mmio_read8(parent_pa) as i64).to_equal(33)
+        destroy_loaded_user_address_space(AddressSpace(phys_root: parent.pml4, id: parent.id))
+    else:
+        destroy_loaded_user_address_space(AddressSpace(phys_root: parent.pml4, id: parent.id))
+        expect(mmio_read8(child_pa) as i64).to_equal(22)
+        destroy_loaded_user_address_space(AddressSpace(phys_root: child.pml4, id: child.id))
+
+    expect(pmm_free_pages()).to_equal(before)
+
+describe "x86_64 fork refcounted page tables and COW faults":
+    it "isolates parent and child stack writes and frees all pages when child exits first":
+        _check_both_write_and_exit(true)
+
+    it "isolates parent and child stack writes and frees all pages when parent exits first":
+        _check_both_write_and_exit(false)
+
+    it "preserves parent page when child COW-writes and exits first":
+        _boot_mm()
+        val before = pmm_free_pages()
+        var parent = _make_parent_with_stack(77u8)
+        val orig_pa = _phys_of(parent)
+        var child = vmm_cow_clone(parent)
+        expect(vmm_handle_cow_fault(child, STACK_VA)).to_equal(0)
+        val child_pa = _phys_of(child)
+        expect(child_pa != orig_pa).to_equal(true)
+        mmio_write8(child_pa, 99u8)
+        destroy_loaded_user_address_space(AddressSpace(phys_root: child.pml4, id: child.id))
+        expect(_phys_of(parent)).to_equal(orig_pa)
+        expect(mmio_read8(orig_pa) as i64).to_equal(77)
+        expect(pmm_get_refcount(orig_pa) as i64).to_equal(1)
+        destroy_loaded_user_address_space(AddressSpace(phys_root: parent.pml4, id: parent.id))
+        expect(pmm_free_pages()).to_equal(before)
+
+    it "reclaims all shared tables and pages across a three-way fork":
+        _boot_mm()
+        val before = pmm_free_pages()
+        var parent = _make_parent_with_stack(55u8)
+        val orig_pa = _phys_of(parent)
+        var child1 = vmm_cow_clone(parent)
+        var child2 = vmm_cow_clone(parent)
+        expect(vmm_handle_cow_fault(child1, STACK_VA)).to_equal(0)
+        mmio_write8(_phys_of(child1), 66u8)
+        destroy_loaded_user_address_space(AddressSpace(phys_root: child1.pml4, id: child1.id))
+        expect(mmio_read8(orig_pa) as i64).to_equal(55)
+        destroy_loaded_user_address_space(AddressSpace(phys_root: child2.pml4, id: child2.id))
+        expect(mmio_read8(orig_pa) as i64).to_equal(55)
+        destroy_loaded_user_address_space(AddressSpace(phys_root: parent.pml4, id: parent.id))
+        expect(pmm_free_pages()).to_equal(before)

@@ -8474,6 +8474,27 @@ int64_t rt_pci_read_bar0(int64_t index)
     return (int64_t)inl(0xCFC);
 }
 
+int64_t rt_pci_enable_memory_bus_master(int64_t index)
+{
+    if (_pci_cache_count < 0) _pci_scan();
+    if (index < 0 || index >= _pci_cache_count) return 0;
+    int i = (int)index;
+    uint32_t pci_addr = 0x80000000u
+        | ((uint32_t)_pci_cache[i].bus << 16)
+        | ((uint32_t)_pci_cache[i].dev << 11)
+        | ((uint32_t)_pci_cache[i].func << 8)
+        | 0x04u;
+    outl(0xCF8, pci_addr);
+    uint32_t cmd_status = inl(0xCFC);
+    /* Set Memory Space (bit 1) + Bus Master (bit 2); write 0 to status bits (upper 16). */
+    uint32_t desired = (cmd_status | 0x0006u) & 0x0000FFFFu;
+    outl(0xCF8, pci_addr);
+    outl(0xCFC, desired);
+    outl(0xCF8, pci_addr);
+    uint32_t readback = inl(0xCFC);
+    return ((readback & 0x0006u) == 0x0006u) ? 1 : 0;
+}
+
 static void _serial_init(void)
 {
     /* Disable interrupts */
