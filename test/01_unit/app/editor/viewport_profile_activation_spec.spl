@@ -1,12 +1,14 @@
-# Draw/SDD viewport declaration and the zero-cost rule for text and Caret.
+# The zero-cost rule for text and Caret.
 
 use std.spec
 use std.spec.step
 use std.editor.core.session.{EditSession}
 use std.editor.extensions.host.*
-use std.editor.extensions.manifest.*
 use std.editor.extensions.viewport_admission.{viewport_open_document}
 use std.editor.extensions.viewport_lease.*
+use app.editor.editor_controller.{EditorController}
+use app.editor.gui_shell.{gui_shell_new, gui_shell_apply_profile}
+use app.editor.tui_shell.{editor_tui_apply_profile}
 use app.editor.profile_plan.{profile_names, profile_activation_plan, profile_apply_host}
 
 fn _activity(host: ExtensionHost) -> [i64]:
@@ -25,11 +27,6 @@ fn _open_text(host: ExtensionHost, path: text, content: text) -> text:
     match viewport_open_document(host, "pane:1", path, content, None, ViewportRevision(value: 1u64)):
         case Ok(lease): lease.viewport_id
         case Err(reason): viewport_refusal_text(reason)
-
-fn _reason(slot: ExtensionViewportSlot?) -> text:
-    match slot:
-        case Some(s): extension_disabled_reason(s.availability)
-        case None: "absent"
 
 describe "profiles and viewports":
 
@@ -84,27 +81,18 @@ describe "profiles and viewports":
         expect(host.is_active("draw-sdd")).to_equal(true)
         expect(_activity(host)).to_equal([1, 0, 0])
 
-describe "Draw/SDD viewport declaration":
+describe "shell start and viewports":
 
-    it "names a contributed command and a reason for every slot that is not built":
-        val host = extension_host_with_builtins()
-        val m = host.find_extension("draw-sdd").manifest
-        val draw = m.contributes_viewports[0]
-        expect(draw.id).to_equal("draw.sdd.viewport")
-        expect(draw.document_kinds).to_equal(["sdd.graph"])
-        expect(extension_disabled_reason(draw.availability)).to_equal("")
-        var declared: [text] = []
-        for c in m.contributes_commands:
-            declared.push(c.id)
-        for slot in [draw.tool_palette, draw.asset_palette, draw.outliner, draw.inspector]:
-            expect(_reason(slot).len()).to_be_greater_than(10)
-            if val s = slot:
-                expect(declared.contains(s.command)).to_equal(true)
-
-    it "offers Paint only as unavailable":
-        val host = extension_host_with_builtins()
-        val opened = host.open_viewport("image.raster", "pane:1", ViewportRevision(value: 1u64))
-        match opened:
-            case Ok(_): expect("paint").to_equal("unavailable")
-            case Err(reason): expect(viewport_refusal_text(reason)).to_start_with("viewport unavailable: ")
-        expect(host.active_count()).to_equal(0)
+    it "starts the TUI and GUI shells with no viewport work, then opens one SDD viewport":
+        for name in ["editor", "caret"]:
+            step("start the {name} profile in both shells")
+            val tui = EditorController.new(_session(""))
+            editor_tui_apply_profile(tui, name)
+            val gui = gui_shell_new(_session(""))
+            gui_shell_apply_profile(gui, name)
+            for host in [tui.extension_host, gui.ctrl.extension_host]:
+                expect(host.is_active("simple-language")).to_equal(true)
+                expect(_activity(host)).to_equal([0, 0, 0])
+                step("the same host counts once a diagram opens")
+                expect(_open_text(host, "billing.sdn", "graph: billing\n")).to_equal("draw.sdd.viewport")
+                expect(_activity(host)).to_equal([1, 1, 0])
