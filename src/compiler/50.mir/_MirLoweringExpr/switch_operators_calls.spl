@@ -13861,6 +13861,7 @@ impl MirLowering:
             wanted.push(err_param)
         var bound: Dict<text, HirType> = {}
         var payload_through_dict = false
+        var saw_result_param = false
         var index = 0
         while index < args.len() and index < call_param_types.len():
             val call_arg: HirCallArg = args[index]
@@ -13936,6 +13937,49 @@ impl MirLowering:
                     if bound.has(slot_param):
                         if not hir_types_equal(bound[slot_param], candidate): return result
                     bound[slot_param] = candidate
+            elif enum_name == "Result":
+                # Wave2d2 encodes concrete scalar Ok/Err payloads of Result<T, E>
+                # arguments via encode_erased_scalar_result_arg_v1 before entering
+                # an erased generic body; recover the same bindings here so
+                # Result<T, E> passthrough results decode symmetrically.
+                match declared_param.kind:
+                    case HirTypeKind.Result(ok_p, err_p):
+                        val ok_tp = self.erased_type_param_name_v1(ok_p)
+                        val err_tp = self.erased_type_param_name_v1(err_p)
+                        if wanted.contains(ok_tp) or wanted.contains(err_tp):
+                            saw_result_param = true
+                            if source_locals.contains(index):
+                                val res_arg_local = LocalId(id: source_locals[index])
+                                var actual_res: HirType? = self.find_local_hir_type(res_arg_local.id)
+                                if actual_res == None or self.hir_type_mentions_type_param(actual_res.unwrap(), self.symbols):
+                                    actual_res = self.enum_match_expr_type(call_arg.value)
+                                var ok_cand: HirType? = None
+                                var err_cand: HirType? = None
+                                if val ar = actual_res:
+                                    match ar.kind:
+                                        case HirTypeKind.Result(a_ok, a_err):
+                                            if not self.hir_type_mentions_type_param(a_ok, self.symbols):
+                                                ok_cand = Some(a_ok)
+                                            if not self.hir_type_mentions_type_param(a_err, self.symbols):
+                                                err_cand = Some(a_err)
+                                        case _: ()
+                                if ok_cand == None and self.untyped_ok_ctor_payload_types.contains(res_arg_local.id):
+                                    ok_cand = known_ctor_payload_type(self.untyped_ok_ctor_payload_types[res_arg_local.id])
+                                if err_cand == None and self.untyped_err_ctor_payload_types.contains(res_arg_local.id):
+                                    err_cand = known_ctor_payload_type(self.untyped_err_ctor_payload_types[res_arg_local.id])
+                                if ok_tp != "" and wanted.contains(ok_tp):
+                                    if val oc = ok_cand:
+                                        if not self.hir_type_mentions_type_param(oc, self.symbols):
+                                            if bound.has(ok_tp):
+                                                if not hir_types_equal(bound[ok_tp], oc): return result
+                                            bound[ok_tp] = oc
+                                if err_tp != "" and wanted.contains(err_tp):
+                                    if val ec = err_cand:
+                                        if not self.hir_type_mentions_type_param(ec, self.symbols):
+                                            if bound.has(err_tp):
+                                                if not hir_types_equal(bound[err_tp], ec): return result
+                                            bound[err_tp] = ec
+                    case _: ()
             elif enum_name == "Option":
                 var fn_slot_param = ""
                 match declared_param.kind:
@@ -13967,7 +14011,7 @@ impl MirLowering:
         # before this branch, and keep the declared typing, so the call
         # behaves exactly as before (b05u, f04, f05).
         val compat_dict_decode = payload_through_dict and not bound.has(payload_param)
-        if not compat_dict_decode and enum_name == "Option" and call_type_args.len() > 0:
+        if not compat_dict_decode and (enum_name == "Option" or saw_result_param) and call_type_args.len() > 0:
             for wanted_name in wanted:
                 if not bound.has(wanted_name):
                     if val t_arg = self.resolve_callee_type_param_binding_v1(callee, wanted_name, call_type_args):
@@ -16884,7 +16928,7 @@ impl MirLowering:
                         case _:
                             ()
                 val scalar_call_result = self.decode_erased_scalar_call_payload(result, direct_symbol, source_call_args, source_call_types, arg_source_locals, call_type_args, erased_opt_callable_inners)
-                val decoded_call_result = self.decode_erased_user_enum_call_payload_v1(scalar_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
+                val decoded_call_result = self.decode_erased_user_enum_call_payload_v1(scalar_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals, call_type_args)
                 val tuple_or_raw_result = self.tuple_bound_call_result_v1(decoded_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
                 final_call_result = self.decode_erased_unit_call_result_v1(tuple_or_raw_result, direct_symbol, source_call_args, source_call_types, arg_source_locals, call_type_args)
             if not self.verification_capture_enabled:
