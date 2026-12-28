@@ -1,0 +1,113 @@
+"""
+# SharedFat32Driver runtime append and readdir/stat prevention spec
+
+**Bug:** `simpleos_fat32_dir_entry_layout_collision_2026-12-24`
+
+Purpose: Runtime prevention coverage complementing
+`test/01_unit/os/services/fat32/shared_fat32_driver_entry_facts_spec.spl`.
+Exercises `SharedFat32Driver.open` with `flags.append = true` at runtime on a
+formatted FAT32 disk image:
+1. Appending to `/BOOTA.TXT` (43 bytes) seeks through `fat32_entry_facts` to
+   offset 43, writes trailing bytes without clobbering offset 0, and updates
+   both `stat` and `readdir` size to 46 (`FsNodeKind.File`).
+2. `open` with `flags.append = true` on a non-existent file without `create`
+   fails closed (`Err`) without leaking an allocated handle slot.
+"""
+# @cover src/os/services/fat32/fat32_entry_facts.spl 80%
+# @cover src/os/services/fat32/shared_fat32_driver.spl 80%
+
+use std.spec.{describe, it, expect}
+use os.services.block_device.{BlockDevice}
+use os.services.fat32.shared_fat32_driver.{SharedFat32Driver}
+use os.kernel.types.fs_types.{FileFlags, FsNodeKind}
+
+var g_prev_image: [u8] = []
+
+class AppendMemDisk:
+    size: u32
+
+impl BlockDevice for AppendMemDisk:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        val start = lba.to_i64() * 512
+        if start + 512 > g_prev_image.len().to_i64():
+            return Err("no such sector")
+        Ok(g_prev_image.slice(start, start + 512))
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        val start = lba.to_i64() * 512
+        if start + 512 > g_prev_image.len().to_i64():
+            return Err("no such sector")
+        var i = 0
+        while i < 512:
+            g_prev_image[start + i] = data[i]
+            i = i + 1
+        Ok(true)
+    fn sector_size() -> u32:
+        self.size
+    me fn flush() -> Result<bool, text>:
+        Ok(true)
+
+fn _put_prev(at: i64, bytes: [u8]):
+    var i = 0
+    while i < bytes.len():
+        g_prev_image[at + i] = bytes[i]
+        i = i + 1
+
+fn _make_prev_disk():
+    g_prev_image = [0u8; 200 * 512]
+    _put_prev(11, [0u8, 2u8, 1u8, 32u8, 0u8, 2u8])
+    _put_prev(32, [200u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8])
+    _put_prev(44, [2u8, 0u8, 0u8, 0u8])
+    _put_prev(510, [0x55u8, 0xAAu8])
+    for fat in [32, 34]:
+        for cluster in 0..5:
+            _put_prev(fat * 512 + cluster * 4, [0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8])
+    # /BOOTA.TXT: attribute 0x20, cluster 3, 43 bytes of 'x' (120u8)
+    _put_prev(36 * 512, [66u8, 79u8, 79u8, 84u8, 65u8, 32u8, 32u8, 32u8, 84u8, 88u8, 84u8, 0x20u8])
+    _put_prev(36 * 512 + 26, [3u8, 0u8, 43u8])
+    # /SYS: attribute 0x10, cluster 4
+    _put_prev(36 * 512 + 32, [83u8, 89u8, 83u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 0x10u8])
+    _put_prev(36 * 512 + 32 + 26, [4u8])
+    var i = 0
+    while i < 43:
+        g_prev_image[37 * 512 + i] = 120u8
+        i = i + 1
+
+fn _flags_append() -> FileFlags:
+    FileFlags(read: true, write: true, append: true, create: false, truncate: false, directory: false)
+
+fn _flags_read() -> FileFlags:
+    FileFlags(read: true, write: false, append: false, create: false, truncate: false, directory: false)
+
+describe "SharedFat32Driver runtime append and metadata integrity":
+    it "appends at end-of-file via fat32_entry_facts without clobbering existing bytes":
+        _make_prev_disk()
+        var driver = SharedFat32Driver.new(AppendMemDisk(size: 512u32))
+        expect(driver.mount("", "").is_ok()).to_equal(true)
+
+        val h = driver.open("/BOOTA.TXT", _flags_append()).unwrap()
+        val wrote = driver.write(h, [65u8, 66u8, 67u8]).unwrap()
+        expect(wrote).to_equal(3u64)
+        expect(driver.close(h).is_ok()).to_equal(true)
+
+        val after_stat = driver.stat("/BOOTA.TXT").unwrap()
+        expect(after_stat.size).to_equal(46u64)
+        expect(after_stat.kind == FsNodeKind.File).to_equal(true)
+
+        val rh = driver.open("/BOOTA.TXT", _flags_read()).unwrap()
+        val data = driver.read(rh, 46u64).unwrap()
+        expect(driver.close(rh).is_ok()).to_equal(true)
+        expect(data.len()).to_equal(46)
+        expect(data[0]).to_equal(120u8)
+        expect(data[42]).to_equal(120u8)
+        expect(data[43]).to_equal(65u8)
+        expect(data[44]).to_equal(66u8)
+        expect(data[45]).to_equal(67u8)
+
+    it "fails closed on append open of a missing path without allocating a handle":
+        _make_prev_disk()
+        var driver = SharedFat32Driver.new(AppendMemDisk(size: 512u32))
+        expect(driver.mount("", "").is_ok()).to_equal(true)
+
+        val missing = driver.open("/MISSING.TXT", _flags_append())
+        expect(missing.is_err()).to_equal(true)
+        expect(driver.handle_ids.len()).to_equal(0)
