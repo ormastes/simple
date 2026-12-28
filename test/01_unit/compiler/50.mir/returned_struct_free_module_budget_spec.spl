@@ -1,0 +1,187 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+"""
+# Returned-struct-free split module budget and runtime parity
+
+`returned_struct_free_v1.spl` grew past 8,900 lines / 350 methods in one module,
+causing Stage-2 MIR lowering (`file -> obj`) to retain the entire module's
+transient arena simultaneously and exceed memory caps.
+
+Splitting it into 4 cohesive `_MirLowering/` modules keeps every module bounded
+(<= 3,000 lines and <= 120 functions/methods) while preserving all facade
+exports and MIR release lowering behavior across structs, arrays, objects,
+and M6 summaries.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir.mir_instructions.*
+
+val RSF_MAX_LINES_PER_MODULE: i64 = 3000
+val RSF_MAX_FNS_PER_MODULE: i64 = 120
+
+val RSF_SPLIT_FILES: [text] = [
+    "src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl",
+    "src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl",
+    "src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl",
+    "src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl"
+]
+
+fn rsf_budget_is_fn_header(line: text) -> bool:
+    if line.starts_with("fn ") or line.starts_with("pub fn ") or line.starts_with("me ") or line.starts_with("pub me ") or line.starts_with("static fn ") or line.starts_with("pub static fn "):
+        return true
+    if line.starts_with("    fn ") or line.starts_with("    pub fn ") or line.starts_with("    me ") or line.starts_with("    pub me ") or line.starts_with("    static fn ") or line.starts_with("    pub static fn "):
+        return true
+    false
+
+fn rsf_budget_measure_file(path: text) -> (i64, i64):
+    val src = file_read(path) ?? ""
+    if src == "":
+        return (0, 0)
+    val lines = src.split("\n")
+    var fn_count: i64 = 0
+    for line in lines:
+        if rsf_budget_is_fn_header(line):
+            fn_count = fn_count + 1
+    (lines.len(), fn_count)
+
+val SPLIT_RUNTIME_FIXTURE: text = [
+    "struct Boxed:",
+    "    x: i64",
+    "",
+    "class Cell:",
+    "    v: i64",
+    "",
+    "val G_RES: Result<Boxed, i64> = Ok(Boxed(x: 1))",
+    "",
+    "fn make_boxed(n: i64) -> Boxed:",
+    "    Boxed(x: n)",
+    "",
+    "fn make_fresh_res(n: i64) -> Result<Boxed, i64>:",
+    "    if n < 0:",
+    "        return Err(-1)",
+    "    Ok(Boxed(x: n))",
+    "",
+    "fn alias_res() -> Result<Boxed, i64>:",
+    "    G_RES",
+    "",
+    "fn make_nums(n: i64) -> [i64]:",
+    "    [n, n + 1]",
+    "",
+    "fn make_cell(n: i64) -> Cell:",
+    "    Cell(v: n)",
+    "",
+    "fn use_boxed(n: i64) -> i64:",
+    "    val b = make_boxed(n)",
+    "    b.x",
+    "",
+    "fn use_nums(n: i64) -> i64:",
+    "    val xs = make_nums(n)",
+    "    xs.len()",
+    "",
+    "fn use_cell(n: i64) -> i64:",
+    "    val c = make_cell(n)",
+    "    c.v",
+    ""
+].join("\n")
+
+fn rsf_budget_call_name(inst: MirInst) -> text:
+    match inst.kind:
+        case Call(_, func, _):
+            match func.kind:
+                case Const(Str(name), _): name
+                case _: ""
+        case _: ""
+
+fn rsf_budget_count_calls(mir: MirModule, fn_suffix: text, callee: text) -> i64:
+    var count: i64 = 0
+    for f in mir.functions.values():
+        if f.name == fn_suffix or f.name.ends_with(fn_suffix):
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    if rsf_budget_call_name(inst) == callee:
+                        count = count + 1
+    count
+
+describe "returned_struct_free split module budget and runtime parity":
+    it "keeps all 4 split modules within line and function budgets":
+        var total_fns: i64 = 0
+        for path in RSF_SPLIT_FILES:
+            val (line_count, fn_count) = rsf_budget_measure_file(path)
+            expect(line_count > 0).to_equal(true)
+            expect(line_count <= RSF_MAX_LINES_PER_MODULE).to_equal(true)
+            expect(fn_count > 0).to_equal(true)
+            expect(fn_count <= RSF_MAX_FNS_PER_MODULE).to_equal(true)
+            total_fns = total_fns + fn_count
+        expect(total_fns >= 300).to_equal(true)
+
+    it "preserves cohesive module ownership across the 4 split files":
+        val core_src = file_read("src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl") ?? ""
+        val structs_src = file_read("src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl") ?? ""
+        val arrays_src = file_read("src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl") ?? ""
+        val objects_src = file_read("src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl") ?? ""
+        expect(core_src.contains("pub fn rsf_makes_every_result_v1")).to_equal(true)
+        expect(core_src.contains("me compute_struct_return_releases_v1")).to_equal(true)
+        expect(structs_src.contains("me compute_fresh_struct_returns_v1")).to_equal(true)
+        expect(arrays_src.contains("me scan_array_release_let_v1")).to_equal(true)
+        expect(objects_src.contains("me compute_object_borrow_summaries_v1")).to_equal(true)
+        expect(objects_src.contains("me compute_m6_extra_summaries_v1")).to_equal(true)
+
+    it "exercises split helpers and lowers struct, array, and object releases":
+        expect(mir_param_is_me_receiver_v1(true, true, false, 0, "self")).to_equal(true)
+        expect(mir_param_is_me_receiver_v1(false, true, false, 0, "self")).to_equal(false)
+        expect(mir_param_is_me_receiver_v1(true, true, false, 1, "x")).to_equal(false)
+        expect(mir_param_is_me_receiver_v1(true, true, true, 0, "x")).to_equal(false)
+
+        val ast = parse_full_frontend(SPLIT_RUNTIME_FIXTURE, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: SPLIT_RUNTIME_FIXTURE, module_name: "app.main")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hir_lowering = hirlowering_for_module("app.main", surfaces)
+        val hir = hir_lowering.lower_module(ast)
+
+        var saw_fresh_res = false
+        var saw_alias_res = false
+        for fn_def in hir.functions.values():
+            if fn_def.name == "make_fresh_res":
+                saw_fresh_res = true
+                expect(rsf_makes_every_result_v1(fn_def, Some(hir.symbols))).to_equal(true)
+            elif fn_def.name == "alias_res":
+                saw_alias_res = true
+                expect(rsf_makes_every_result_v1(fn_def, Some(hir.symbols))).to_equal(false)
+        expect(saw_fresh_res).to_equal(true)
+        expect(saw_alias_res).to_equal(true)
+
+        var providers: Dict<text, HirModule> = {}
+        providers["app.main"] = hir
+        var mir_lowering = MirLowering.new(hir.symbols)
+        mir_lowering.free_returned_structs = true
+        mir_lowering.prescan_module_struct_names(providers, "app.main")
+        val mir = mir_lowering.lower_module(hir)
+
+        expect(mir_lowering.errors.len()).to_equal(0)
+        expect(mir_lowering.fresh_struct_returns.len() > 0).to_equal(true)
+        expect(mir_lowering.fresh_array_returns.len() > 0).to_equal(true)
+        expect(rsf_budget_count_calls(mir, "use_boxed", "rt_free") > 0).to_equal(true)
+        expect(rsf_budget_count_calls(mir, "use_nums", "rt_array_free") > 0).to_equal(true)
