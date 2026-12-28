@@ -36,6 +36,7 @@ Optional:
   --variant <release|debug>    Expected variant checked against inventory
   --producer-digest <64-hex>   Expected producer digest checked against inventory
   --source-root <dir>          Repo root for simpleos_sdk_verify (default: repo root)
+  --skip-cross-link            Skip cross-link smoke (e.g. synthetic stub selftests)
   --qemu-smoke                 Run optional QEMU smoke hook if os/ image is present
   --selftest                   Run isolated self-tests (all 3 arches + negative cases)
   --help, -h                   Show this help
@@ -85,7 +86,8 @@ verify_archive_sha256() {
   _vas_exp=$(awk 'NR == 1 { print tolower($1) }' "$_vas_sha_file" | tr -d '\r')
   _vas_rec=$(awk 'NR == 1 { print $2 }' "$_vas_sha_file" | sed 's/^\*//' | tr -d '\r')
   printf '%s\n' "$_vas_exp" | grep -Eq '^[0-9a-f]{64}$' || fail_qualify "invalid sha256 format in $_vas_sha_file"
-  if [ -n "$_vas_rec" ] && [ "$_vas_rec" != "$(basename -- "$_vas_archive")" ]; then
+  [ -n "$_vas_rec" ] || fail_qualify "missing filename in sha256 sidecar: $_vas_sha_file"
+  if [ "$_vas_rec" != "$(basename -- "$_vas_archive")" ]; then
     fail_qualify "sha256 filename mismatch (recorded=$_vas_rec actual=$(basename -- "$_vas_archive"))"
   fi
   _vas_act=$(host_sha256_file "$_vas_archive" | tr 'A-F' 'a-f')
@@ -96,8 +98,9 @@ verify_archive_sha256() {
 check_tar_safety() {
   _cts_archive=$1
   _cts_tar=$(tar_bin)
-  _cts_entries=$("$_cts_tar" -tf "$_cts_archive" | tr -d '\r' | sed 's#\\#/#g; s#^\./##') || \
+  _cts_raw=$("$_cts_tar" -tf "$_cts_archive") || \
     fail_qualify "cannot list archive: $_cts_archive"
+  _cts_entries=$(printf '%s\n' "$_cts_raw" | tr -d '\r' | sed 's#\\#/#g; s#^\./##')
   [ -n "$_cts_entries" ] || fail_qualify "empty archive: $_cts_archive"
   _cts_top=""
   while IFS= read -r _e; do
@@ -116,8 +119,10 @@ check_tar_safety() {
   done <<EOF
 $_cts_entries
 EOF
-  if "$_cts_tar" -tvf "$_cts_archive" | grep -Eq '^[hl]'; then
-    fail_qualify "archive contains forbidden symlink or hardlink entries"
+  _cts_list=$("$_cts_tar" -tvf "$_cts_archive") || \
+    fail_qualify "cannot inspect archive entry types: $_cts_archive"
+  if ! printf '%s\n' "$_cts_list" | tr -d '\r' | awk 'NF > 0 && $0 !~ /^[-d]/ { bad = 1 } END { exit bad }'; then
+    fail_qualify "archive contains forbidden non-regular/non-directory entry (symlink/hardlink/special)"
   fi
   printf '%s\n' "$_cts_top"
 }
@@ -127,6 +132,12 @@ run_cross_link_smoke() {
   _rcls_triple=$2
   _rcls_arch=$3
   _rcls_work=$4
+  _rcls_skip=${5:-0}
+  if [ "$_rcls_skip" -eq 1 ]; then
+    echo "qualify-simpleos-sdk: cross_link: skipped (requested)" >&2
+    printf '%s\n' skipped
+    return 0
+  fi
   if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
     echo "qualify-simpleos-sdk: cross_link: skipped (clang or ld.lld not available)" >&2
     printf '%s\n' skipped
@@ -139,15 +150,28 @@ run_cross_link_smoke() {
   fi
   mkdir -p "$_rcls_work"
   cat > "$_rcls_work/smoke.c" <<'EOF'
-void _start(void) {
-  for (;;) {}
+int main(void) {
+  return 0;
 }
 EOF
-  if ! clang --target="$_rcls_triple" -ffreestanding -fno-builtin -c \
+  _rcls_arch_flags=""
+  case "$_rcls_arch" in
+    x86_64) _rcls_arch_flags="-mno-red-zone" ;;
+    riscv64) _rcls_arch_flags="-march=rv64gc -mabi=lp64d -mcmodel=medany" ;;
+  esac
+  _rcls_fallback_triple="${_rcls_arch}-unknown-none-elf"
+  # shellcheck disable=SC2086
+  if ! clang --target="$_rcls_triple" -ffreestanding -fno-builtin $_rcls_arch_flags \
+    -isystem "$_rcls_sysroot/include" -c \
     "$_rcls_work/smoke.c" -o "$_rcls_work/smoke.o" >"$_rcls_work/compile.log" 2>&1; then
-    echo "qualify-simpleos-sdk: cross_link: skipped (clang does not support target $_rcls_triple)" >&2
-    printf '%s\n' skipped
-    return 0
+    # shellcheck disable=SC2086
+    if ! clang --target="$_rcls_fallback_triple" -ffreestanding -fno-builtin $_rcls_arch_flags \
+      -isystem "$_rcls_sysroot/include" -c \
+      "$_rcls_work/smoke.c" -o "$_rcls_work/smoke.o" >>"$_rcls_work/compile.log" 2>&1; then
+      echo "qualify-simpleos-sdk: cross_link: skipped (clang does not support target $_rcls_triple or $_rcls_fallback_triple)" >&2
+      printf '%s\n' skipped
+      return 0
+    fi
   fi
   if ! ld.lld -nostdlib -T "$_rcls_sysroot/share/simpleos/simpleos.ld" \
     "$_rcls_sysroot/lib/crt0.o" "$_rcls_work/smoke.o" "$_rcls_sysroot/lib/libsimpleos_c.a" \
@@ -173,14 +197,14 @@ run_qemu_smoke_hook() {
     printf '%s\n' skipped
     return 0
   fi
-  _qemu_img=$(find "$_rqsh_root/os" -maxdepth 3 -type f \( -name '*.img' -o -name '*.elf' -o -name '*.iso' -o -name '*.bin' \) | head -n 1 || true)
+  _qemu_img=$(find "$_rqsh_root/os" -maxdepth 3 -type f \( -name '*.img' -o -name '*.img.zst' -o -name '*.elf' -o -name '*.iso' -o -name '*.bin' \) | head -n 1 || true)
   if [ -z "$_qemu_img" ]; then
     echo "qualify-simpleos-sdk: qemu_smoke: skipped (no OS image found under os/)" >&2
     printf '%s\n' skipped
     return 0
   fi
   if [ -n "${SIMPLEOS_QEMU_SMOKE_CMD:-}" ]; then
-    SIMPLEOS_QEMU_IMAGE="$_qemu_img" SIMPLEOS_QEMU_ARCH="$_rqsh_arch" sh -c "$SIMPLEOS_QEMU_SMOKE_CMD" || \
+    SIMPLEOS_QEMU_IMAGE="$_qemu_img" SIMPLEOS_QEMU_ARCH="$_rqsh_arch" sh -c "$SIMPLEOS_QEMU_SMOKE_CMD" >&2 || \
       fail_qualify "QEMU smoke hook failed for $_rqsh_arch"
     printf '%s\n' pass
     return 0
@@ -201,6 +225,7 @@ qualify_simpleos_sdk() {
   _out_dir=$9
   shift 9
   _qemu_smoke=$1
+  _skip_cross_link=${2:-0}
 
   [ -n "$_archive" ] && [ -n "$_sha_file" ] && [ -n "$_plat" ] && [ -n "$_source_rev" ] && [ -n "$_out_dir" ] || {
     usage >&2
@@ -224,9 +249,9 @@ qualify_simpleos_sdk() {
   _root="$_tmp/extract/$_top"
   [ -d "$_root" ] || fail_qualify "missing extracted directory: $_root"
 
-  # Reject symlinks anywhere in extracted package
-  if find "$_root" -type l -print -quit | grep -q .; then
-    fail_qualify "extracted package contains forbidden symlink"
+  # Reject symlinks and special files anywhere in extracted package
+  if find "$_root" ! -type d ! -type f -print -quit | grep -q .; then
+    fail_qualify "extracted package contains forbidden symlink or special file"
   fi
 
   # Required files
@@ -258,9 +283,13 @@ qualify_simpleos_sdk() {
   _inv_abi=$(sdn_field "$_inv" abi || true)
   _inv_tier=$(sdn_field "$_inv" tier || true)
   _inv_var=$(sdn_field "$_inv" variant || true)
+  _inv_phase=$(sdn_field "$_inv" phase || true)
+  _inv_rt_abi=$(sdn_field "$_inv" runtime_abi || true)
   _inv_rev=$(sdn_field "$_inv" source_revision || true)
   _inv_pd=$(sdn_field "$_inv" producer_digest || true)
   _inv_rs=$(sdn_field "$_inv" sysroot_receipt_sha256 || true)
+  _inv_has_guest=$(sdn_field "$_inv" has_guest_simple || true)
+  _inv_has_os=$(sdn_field "$_inv" has_os_metadata || true)
 
   [ "$_inv_schema" = "simple-sdk-inventory/1" ] || fail_qualify "invalid inventory schema: '${_inv_schema:-missing}'"
   [ "$_inv_prod_id" = "simple-sdk" ] || fail_qualify "invalid inventory product_id: '${_inv_prod_id:-missing}'"
@@ -272,6 +301,24 @@ qualify_simpleos_sdk() {
   [ "$_inv_rev" = "$_source_rev" ] || fail_qualify "inventory source_revision mismatch: '${_inv_rev:-missing}' != '$_source_rev'"
   [ -n "$_variant" ] && [ "$_inv_var" != "$_variant" ] && fail_qualify "inventory variant mismatch: '$_inv_var' != '$_variant'"
   [ -n "$_producer_dig" ] && [ "$_inv_pd" != "$_producer_dig" ] && fail_qualify "inventory producer_digest mismatch: '$_inv_pd' != '$_producer_dig'"
+
+  # Cross-check sidecar metadata files against SDK_INVENTORY.sdn
+  _file_phase=$(tr -d '\r\n' < "$_root/PHASE")
+  _file_variant=$(tr -d '\r\n' < "$_root/BUILD_VARIANT")
+  _file_rt_abi=$(tr -d '\r\n' < "$_root/RUNTIME_ABI")
+  [ "$_file_phase" = "$_inv_phase" ] || fail_qualify "PHASE ('$_file_phase') != inventory phase ('$_inv_phase')"
+  [ "$_file_variant" = "$_inv_var" ] || fail_qualify "BUILD_VARIANT ('$_file_variant') != inventory variant ('$_inv_var')"
+  [ "$_file_rt_abi" = "$_inv_rt_abi" ] || fail_qualify "RUNTIME_ABI ('$_file_rt_abi') != inventory runtime_abi ('$_inv_rt_abi')"
+
+  # Cross-check optional payload flags against actual package contents
+  _actual_has_guest="false"
+  [ -f "$_root/bin/simple" ] && _actual_has_guest="true"
+  [ "$_inv_has_guest" = "$_actual_has_guest" ] || \
+    fail_qualify "inventory has_guest_simple='${_inv_has_guest:-missing}' != actual '$_actual_has_guest'"
+  _actual_has_os="false"
+  [ -d "$_root/os" ] && _actual_has_os="true"
+  [ "$_inv_has_os" = "$_actual_has_os" ] || \
+    fail_qualify "inventory has_os_metadata='${_inv_has_os:-missing}' != actual '$_actual_has_os'"
 
   _actual_rs=$(host_sha256_file "$_root/sysroot/share/simpleos/sysroot-receipt.sdn" | tr 'A-F' 'a-f')
   [ "$_inv_rs" = "$_actual_rs" ] || fail_qualify "inventory sysroot_receipt_sha256 mismatch: '$_inv_rs' != '$_actual_rs'"
@@ -288,7 +335,7 @@ qualify_simpleos_sdk() {
       fail_qualify "ELF magic/e_machine check failed for guest bin/simple ($_arch)"
   fi
 
-  _cross_link=$(run_cross_link_smoke "$_root/sysroot" "$_triple" "$_arch" "$_tmp/cross")
+  _cross_link=$(run_cross_link_smoke "$_root/sysroot" "$_triple" "$_arch" "$_tmp/cross" "$_skip_cross_link")
   _qemu_result=$(run_qemu_smoke_hook "$_root" "$_arch" "$_qemu_smoke")
 
   mkdir -p "$_out_dir"
@@ -474,6 +521,7 @@ run_selftest() {
       --platform "simpleos-$_arch" \
       --source-revision "$_st_rev" \
       --source-root "$_root" \
+      --skip-cross-link \
       --out-dir "$_q_out" >/dev/null || {
         echo "SELFTEST FAIL: qualification failed for simpleos-$_arch" >&2
         exit 1
@@ -560,6 +608,7 @@ PRODUCER_DIGEST=""
 SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
 OUT_DIR=""
 QEMU_SMOKE=0
+SKIP_CROSS_LINK=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -582,6 +631,7 @@ while [ "$#" -gt 0 ]; do
     --source-root=*) SOURCE_ROOT=${1#*=}; shift ;;
     --out-dir) OUT_DIR=${2:?}; shift 2 ;;
     --out-dir=*) OUT_DIR=${1#*=}; shift ;;
+    --skip-cross-link) SKIP_CROSS_LINK=1; shift ;;
     --qemu-smoke) QEMU_SMOKE=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "qualify-simpleos-sdk: unknown option '$1'" >&2; usage >&2; exit 2 ;;
@@ -590,4 +640,4 @@ done
 
 qualify_simpleos_sdk \
   "$ARCHIVE" "$SHA256_FILE" "$PLATFORM" "$ABI" "$VARIANT" \
-  "$SOURCE_REVISION" "$PRODUCER_DIGEST" "$SOURCE_ROOT" "$OUT_DIR" "$QEMU_SMOKE"
+  "$SOURCE_REVISION" "$PRODUCER_DIGEST" "$SOURCE_ROOT" "$OUT_DIR" "$QEMU_SMOKE" "$SKIP_CROSS_LINK"

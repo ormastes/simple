@@ -1838,7 +1838,7 @@ jobs:
           # Collect ONLY qualified SDK assets listed in manifest (and matching Windows MSIs)
           mkdir -p build/sdk/stage
           cp "$manifest" "$json_manifest" "$index_file" build/sdk/stage/
-          qualified_assets=$(awk '
+          qualified_sdk_assets=$(awk '
             /^  - id: / { in_r = 1; prof = ""; st = ""; aname = "" }
             in_r && /^    profile:/ { prof = $2 }
             in_r && /^    state:/ { st = $2 }
@@ -1850,11 +1850,29 @@ jobs:
               in_r = 0
             }
           ' "$manifest")
-          [ -n "$qualified_assets" ] || { echo "Refusing to promote 0 qualified SDK assets" >&2; exit 1; }
+          [ -n "$qualified_sdk_assets" ] || { echo "Refusing to promote 0 qualified host SDK assets" >&2; exit 1; }
+          qualified_target_sdk_assets=$(awk '
+            /^  - id: / { in_r = 1; prof = ""; st = ""; aname = "" }
+            in_r && /^    profile:/ { prof = $2 }
+            in_r && /^    state:/ { st = $2 }
+            in_r && /^    asset_name:/ { aname = $2 }
+            in_r && /^    cap_doctor:/ {
+              if (prof == "target-sdk" && st == "qualified" && aname != "" && aname != "none") {
+                print aname
+              }
+              in_r = 0
+            }
+          ' "$manifest")
+          qualified_assets="$qualified_sdk_assets"
           qualified_msis=""
           qualified_debs=""
           qualified_pkgs=""
-          for asset in $qualified_assets; do
+          for asset in $qualified_target_sdk_assets; do
+            found=$(find build/sdk/archives -type f -name "$asset" | head -n 1 || true)
+            [ -n "$found" ] && [ -f "${found}.sha256" ] || { echo "Missing qualified target-SDK archive or sidecar: $asset" >&2; exit 1; }
+            cp "$found" "${found}.sha256" build/sdk/stage/
+          done
+          for asset in $qualified_sdk_assets; do
             found=$(find build/sdk/archives -type f -name "$asset" | head -n 1 || true)
             [ -n "$found" ] && [ -f "${found}.sha256" ] || { echo "Missing qualified archive or sidecar: $asset" >&2; exit 1; }
             cp "$found" "${found}.sha256" build/sdk/stage/
@@ -1963,7 +1981,7 @@ jobs:
           # Read back uploaded assets from GitHub release and verify SHA-256 before advancing index
           mkdir -p build/sdk/readback
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" -D build/sdk/readback
-          for asset in $qualified_assets $qualified_msis $qualified_debs $qualified_pkgs; do
+          for asset in $qualified_assets $qualified_target_sdk_assets $qualified_msis $qualified_debs $qualified_pkgs; do
             (cd build/sdk/readback && sha256sum -c "${asset}.sha256")
           done
           cmp -s "$index_file" "build/sdk/readback/simple-downloads-index-v1.sdn" || {

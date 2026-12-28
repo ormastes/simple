@@ -19,9 +19,9 @@ non-blocking SDK artifact distinct from host Developer SDKs:
 
 Each assembled target outputs three files:
 
-- `simple-sdk-<ver>-simpleos-<arch>.spk` (tar.gz archive)
-- `simple-sdk-<ver>-simpleos-<arch>.spk.sha256` (`<sha256>  <filename>`)
-- `simple-sdk-<ver>-simpleos-<arch>.inventory.sdn` (sidecar copy of `SDK_INVENTORY.sdn`)
+- `simple-sdk-<ver>-simpleos-<arch>[-debug].spk` (tar.gz archive)
+- `simple-sdk-<ver>-simpleos-<arch>[-debug].spk.sha256` (`<sha256>  <filename>`)
+- `simple-sdk-<ver>-simpleos-<arch>[-debug].inventory.sdn` (sidecar copy of `SDK_INVENTORY.sdn`)
 
 ## Archive Layout
 

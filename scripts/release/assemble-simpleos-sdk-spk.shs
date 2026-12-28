@@ -87,7 +87,8 @@ verify_sha256_file() {
   _vsf_exp=$(awk 'NR == 1 { print tolower($1) }' "$_vsf_sidecar" | tr -d '\r')
   _vsf_rec=$(awk 'NR == 1 { print $2 }' "$_vsf_sidecar" | sed 's/^\*//' | tr -d '\r')
   printf '%s\n' "$_vsf_exp" | grep -Eq '^[0-9a-f]{64}$' || fail_refuse "invalid sha256 format in $_vsf_sidecar"
-  if [ -n "$_vsf_rec" ] && [ "$_vsf_rec" != "$(basename -- "$_vsf_file")" ]; then
+  [ -n "$_vsf_rec" ] || fail_refuse "missing filename in sha256 sidecar: $_vsf_sidecar"
+  if [ "$_vsf_rec" != "$(basename -- "$_vsf_file")" ]; then
     fail_refuse "sha256 filename mismatch (recorded=$_vsf_rec actual=$(basename -- "$_vsf_file"))"
   fi
   _vsf_act=$(host_sha256_file "$_vsf_file" | tr 'A-F' 'a-f')
@@ -97,8 +98,9 @@ verify_sha256_file() {
 check_tar_entries_safe() {
   _cte_archive=$1
   _cte_tar=$(tar_bin)
-  _cte_entries=$("$_cte_tar" -tf "$_cte_archive" | tr -d '\r' | sed 's#\\#/#g; s#^\./##') || \
+  _cte_raw=$("$_cte_tar" -tf "$_cte_archive") || \
     fail_refuse "unable to list archive: $_cte_archive"
+  _cte_entries=$(printf '%s\n' "$_cte_raw" | tr -d '\r' | sed 's#\\#/#g; s#^\./##')
   [ -n "$_cte_entries" ] || fail_refuse "empty archive: $_cte_archive"
   while IFS= read -r _e; do
     [ -n "$_e" ] || continue
@@ -110,15 +112,17 @@ check_tar_entries_safe() {
   done <<EOF
 $_cte_entries
 EOF
-  if "$_cte_tar" -tvf "$_cte_archive" | grep -Eq '^[hl]'; then
-    fail_refuse "archive contains forbidden symlink or hardlink entries: $_cte_archive"
+  _cte_list=$("$_cte_tar" -tvf "$_cte_archive") || \
+    fail_refuse "unable to inspect archive entry types: $_cte_archive"
+  if ! printf '%s\n' "$_cte_list" | tr -d '\r' | awk 'NF > 0 && $0 !~ /^[-d]/ { bad = 1 } END { exit bad }'; then
+    fail_refuse "archive contains forbidden non-regular/non-directory entry (symlink/hardlink/special): $_cte_archive"
   fi
 }
 
 check_dir_no_symlinks() {
   _cdn_dir=$1
-  if find "$_cdn_dir" -type l -print -quit | grep -q .; then
-    fail_refuse "directory contains forbidden symlink: $_cdn_dir"
+  if find "$_cdn_dir" ! -type d ! -type f -print -quit | grep -q .; then
+    fail_refuse "directory contains forbidden symlink or special file: $_cdn_dir"
   fi
 }
 
@@ -247,7 +251,9 @@ assemble_simpleos_sdk() {
     fail_refuse "producer_digest must be 64-hex (got '$_producer_dig')"
 
   # Stage package tree
-  _pkg_name="simple-sdk-${_ver}-${_plat}"
+  _var_sfx=""
+  [ "$_variant" = "debug" ] && _var_sfx="-debug"
+  _pkg_name="simple-sdk-${_ver}-${_plat}${_var_sfx}"
   _stage="$_tmp/$_pkg_name"
   mkdir -p "$_stage/sysroot/include" "$_stage/sysroot/lib" "$_stage/sysroot/share/simpleos"
 
@@ -263,6 +269,13 @@ assemble_simpleos_sdk() {
   printf '%s\n' "$_phase" > "$_stage/PHASE"
   printf '%s\n' "$_variant" > "$_stage/BUILD_VARIANT"
   printf '%s\n' "$_runtime_abi" > "$_stage/RUNTIME_ABI"
+
+  if [ -z "$_guest_simple" ]; then
+    _auto_guest="$(dirname -- "$_sysroot_dir")/bin/simple"
+    if [ -e "$_auto_guest" ] || [ -L "$_auto_guest" ]; then
+      _guest_simple="$_auto_guest"
+    fi
+  fi
 
   _has_guest="false"
   if [ -n "$_guest_simple" ]; then
@@ -289,10 +302,17 @@ assemble_simpleos_sdk() {
         verify_sha256_file "$_os_meta" "${_os_meta}.sha256"
       fi
       extract_safe_archive "$_os_meta" "$_tmp/os-extract"
-      cp -R "$_tmp/os-extract/." "$_stage/os/"
+      _os_src="$_tmp/os-extract"
+      _os_top_count=$(find "$_os_src" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
+      _os_only_dir=$(find "$_os_src" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)
+      if [ "$_os_top_count" = "1" ] && [ -n "$_os_only_dir" ]; then
+        _os_src="$_os_only_dir"
+      fi
+      cp -R "$_os_src/." "$_stage/os/"
     else
       fail_refuse "os metadata input not found: $_os_meta"
     fi
+    rm -f "$_stage/os/LICENSE" "$_stage/os/THIRD_PARTY_NOTICES.md"
     _has_os="true"
   fi
 
@@ -457,15 +477,22 @@ run_selftest() {
     _extra_args=""
     _sysroot_arg="$_sysroot"
     if [ "$_arch" = "x86_64" ]; then
-      # Exercise tar.gz sysroot input + optional guest bin/simple + os/ metadata
-      _selftest_write_elf64_stub "$_st_tmp/guest_simple_x86_64" x86_64
-      mkdir -p "$_st_tmp/os_meta_x86_64"
-      printf 'kernel: simpleos-x86_64\n' > "$_st_tmp/os_meta_x86_64/manifest.sdn"
-      "$_st_tar" -czf "$_st_tmp/sysroot_x86_64.tar.gz" -C "$_st_tmp" "sysroot_x86_64"
+      # Exercise tar.gz sysroot input + auto-discovered guest bin/simple + wrapped os/ tar.gz metadata
+      mkdir -p "$_st_tmp/pkg_x86_64/bin" "$_st_tmp/pkg_x86_64/sysroot"
+      cp -R "$_st_tmp/sysroot_x86_64/." "$_st_tmp/pkg_x86_64/sysroot/"
+      _selftest_write_elf64_stub "$_st_tmp/pkg_x86_64/bin/simple" x86_64
+      "$_st_tar" -czf "$_st_tmp/sysroot_x86_64.tar.gz" -C "$_st_tmp" "pkg_x86_64"
       _sys_sha=$(host_sha256_file "$_st_tmp/sysroot_x86_64.tar.gz")
       printf '%s  sysroot_x86_64.tar.gz\n' "$_sys_sha" > "$_st_tmp/sysroot_x86_64.tar.gz.sha256"
+      mkdir -p "$_st_tmp/os_wrap/simple-os-1.0.0-rc.1-simpleos-x86_64"
+      printf 'kernel: simpleos-x86_64\n' > "$_st_tmp/os_wrap/simple-os-1.0.0-rc.1-simpleos-x86_64/manifest.sdn"
+      printf 'dup-license\n' > "$_st_tmp/os_wrap/simple-os-1.0.0-rc.1-simpleos-x86_64/LICENSE"
+      printf 'dup-notices\n' > "$_st_tmp/os_wrap/simple-os-1.0.0-rc.1-simpleos-x86_64/THIRD_PARTY_NOTICES.md"
+      "$_st_tar" -czf "$_st_tmp/os_meta_x86_64.tar.gz" -C "$_st_tmp/os_wrap" "simple-os-1.0.0-rc.1-simpleos-x86_64"
+      _os_sha=$(host_sha256_file "$_st_tmp/os_meta_x86_64.tar.gz")
+      printf '%s  os_meta_x86_64.tar.gz\n' "$_os_sha" > "$_st_tmp/os_meta_x86_64.tar.gz.sha256"
       _sysroot_arg="$_st_tmp/sysroot_x86_64.tar.gz"
-      _extra_args="--guest-simple $_st_tmp/guest_simple_x86_64 --os-metadata $_st_tmp/os_meta_x86_64"
+      _extra_args="--os-metadata $_st_tmp/os_meta_x86_64.tar.gz"
     fi
 
     # shellcheck disable=SC2086
@@ -501,13 +528,36 @@ run_selftest() {
         echo "SELFTEST FAIL: expected guest_simple and os_metadata flags true for x86_64" >&2
         exit 1
       }
-      "$_st_tar" -tf "$_spk" | grep -Fq 'bin/simple' &&
-      "$_st_tar" -tf "$_spk" | grep -Fq 'os/manifest.sdn' || {
-        echo "SELFTEST FAIL: missing bin/simple or os/manifest.sdn inside x86_64 spk" >&2
+      _spk_list=$("$_st_tar" -tf "$_spk")
+      printf '%s\n' "$_spk_list" | grep -Fq 'bin/simple' &&
+      printf '%s\n' "$_spk_list" | grep -Fq 'os/manifest.sdn' &&
+      ! printf '%s\n' "$_spk_list" | grep -Fq 'os/simple-os-' &&
+      ! printf '%s\n' "$_spk_list" | grep -Fq 'os/LICENSE' &&
+      ! printf '%s\n' "$_spk_list" | grep -Fq 'os/THIRD_PARTY_NOTICES.md' || {
+        echo "SELFTEST FAIL: unexpected bin/simple or os/ layout inside x86_64 spk" >&2
         exit 1
       }
     fi
   done
+
+  # Debug variant naming check (-debug suffix)
+  sh "$0" \
+    --version "1.0.0-rc.1" \
+    --platform "simpleos-x86_64" \
+    --variant "debug" \
+    --sysroot "$_st_tmp/sysroot_x86_64" \
+    --source-root "$_st_tmp/src_x86_64" \
+    --source-revision "$_st_rev" \
+    --out-dir "$_st_tmp/out_dbg" >/dev/null || {
+      echo "SELFTEST FAIL: debug variant assembly failed for simpleos-x86_64" >&2
+      exit 1
+    }
+  [ -f "$_st_tmp/out_dbg/simple-sdk-1.0.0-rc.1-simpleos-x86_64-debug.spk" ] &&
+  [ -f "$_st_tmp/out_dbg/simple-sdk-1.0.0-rc.1-simpleos-x86_64-debug.spk.sha256" ] &&
+  [ -f "$_st_tmp/out_dbg/simple-sdk-1.0.0-rc.1-simpleos-x86_64-debug.inventory.sdn" ] || {
+    echo "SELFTEST FAIL: expected -debug suffixed artifacts for debug variant" >&2
+    exit 1
+  }
 
   # Negative 1: missing crt0.o
   cp -R "$_st_tmp/sysroot_x86_64" "$_st_tmp/sysroot_neg_crt0"
