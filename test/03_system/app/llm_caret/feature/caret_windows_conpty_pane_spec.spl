@@ -22,7 +22,8 @@ liveness is read back with `tasklist`, not from the pane backend.
 
 ## Not covered
 IME composition (needs a real GUI input session), painted pixels, and the
-Caret A2UI host's detach/stop actions, which do not own a PTY.
+Caret A2UI host detach/stop actions, which do not own a PTY. A pane whose owner
+never polls is not covered either: input is sent and output drained by polling.
 """
 # @manual_section: caret-windows-conpty
 # @req PH-13 PH-14
@@ -38,7 +39,7 @@ use os.apps.smux.api.{smux_reset_for_test, smux_list_sessions, smux_list_windows
     smux_input_status, smux_pane_bracketed_paste, smux_poll_output}
 use app.llm_caret.pane_backend.{Pane, PaneSendKind, PaneDeliveryState, PaneDeliveryReceipt,
     pane_submit_capabilities_default, pane_spawn_at, pane_send_typed, pane_send,
-    pane_send_raw, pane_send_key, pane_capture, pane_resize, pane_list, pane_kill,
+    pane_send_raw, pane_send_key, pane_capture, pane_resize, pane_list, pane_kill, pane_select,
     pane_current_generation}
 
 # Reads console input in VT mode without line editing and prints each byte as
@@ -202,7 +203,7 @@ describe "Caret Suite panes on a live Windows ConPTY":
         expect(pane_kill(session, pane.pane_id)).to_equal(true)
         expect(await_os_exit(pane.pid)).to_equal(true)
 
-    it "keeps one child through detach, unattended work, a slow observer and rejoin":
+    it "keeps one child through detach, late output and rejoin while only the owner polls":
         # @req PH-14
         smux_reset_for_test()
         val session = "conpty-detach"
@@ -233,7 +234,7 @@ describe "Caret Suite panes on a live Windows ConPTY":
         expect(panes.len()).to_equal(1)
         expect(panes[0].pid).to_equal(pane.pid)
         expect(pane_current_generation(session, pane.pane_id)).to_equal(generation)
-        step("Detach again and flood: only the owner's poll drains, no observer captures")
+        step("Detach again and print 600 rows: the owner poll alone drains them")
         expect(smux_detach("second")).to_equal(true)
         run_line(session, pane, "(for /L %i in (1,1,600) do @echo ROW_%i_%WHO%_0123456789012345678901234567890123456789)& echo done>\"" + dir + "\\flood.txt\"")
         attempt = 0
@@ -324,7 +325,12 @@ describe "Caret Suite panes on a live Windows ConPTY":
         expect(pane_kill(session, stopped.pane_id)).to_equal(true)
         expect(await_os_exit(stopped.pid)).to_equal(true)
         expect(await_os_exit(grandchild)).to_equal(true)
-        step("The neighbour still answers")
+        step("Focus moves to the neighbour, which still answers")
+        expect(pane_select(session, neighbour.pane_id)).to_equal(true)
+        val left = pane_list(session)
+        expect(left.len()).to_equal(1)
+        expect(left[0].pid).to_equal(neighbour.pid)
+        expect(left[0].active).to_equal(true)
         run_line(session, neighbour, "set /a 19*19")
         val _alive = await_screen(session, neighbour.pane_id, "\n361\n")
         expect(pane_kill(session, neighbour.pane_id)).to_equal(true)
