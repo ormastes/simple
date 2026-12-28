@@ -12,6 +12,8 @@ use std.common.drawing.document.{BlendMode, DrawingDocument, DrawingLayer}
 val PAINT_ENTRY_BYTES: i64 = 64
 # 64 MiB: about 2.8 million changed pixels.
 val PAINT_HISTORY_DEFAULT_BYTES: i64 = 67108864
+# Largest RGBA word: opaque white.
+pub val PAINT_MAX_WORD: i64 = 4294967295
 
 # ============================================================================
 # Errors
@@ -31,6 +33,7 @@ pub enum PaintError:
     Malformed(text)
     NewerVersion(i64)
     FileFailed(text)
+    UnsavedChanges
 
 impl PaintError:
     fn message(self) -> text:
@@ -47,6 +50,7 @@ impl PaintError:
             case Malformed(what): "malformed paint document: {what}"
             case NewerVersion(version): "paint document version {version} is newer than this program supports"
             case FileFailed(what): "file operation failed: {what}"
+            case UnsavedChanges: "the drawing has unsaved changes"
 
 # ============================================================================
 # Layer property changes
@@ -172,11 +176,13 @@ fn _restore_pixels(doc: DrawingDocument, patch: PixelPatch, values: [i64]) -> Re
         case Some(layer):
             if layer.locked:
                 return Err(PaintError.LayerLocked(layer.layer_id))
+            if values.len() != patch.indices.len():
+                return Err(PaintError.InvalidValue("history does not fit the document"))
             var pixels = layer.pixels
             var i = 0
             while i < patch.indices.len():
                 val index = patch.indices[i]
-                if index >= pixels.len():
+                if index < 0 or index >= pixels.len():
                     return Err(PaintError.InvalidValue("history does not fit the document"))
                 pixels[index] = values[i]
                 i = i + 1
@@ -221,8 +227,9 @@ pub class PaintHistory:
     """Undo/redo entries, oldest first, within one byte budget.
 
     Undone entries still count, because undo and redo only move them. When a
-    new entry does not fit, the oldest entries go first; an entry larger than
-    the whole budget is not kept, so that edit cannot be undone.
+    new entry does not fit, the oldest entries go first. An entry larger than
+    the whole budget is not kept and neither is any older one: an entry holds
+    only what it changed, so it cannot be undone across a missing one.
     """
     done: [PaintEntry]
     undone: [PaintEntry]

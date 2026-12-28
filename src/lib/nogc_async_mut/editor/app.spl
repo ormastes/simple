@@ -16,6 +16,8 @@ use std.nogc_async_mut.editor.panels.hierarchy.{HierarchyPanel, build_hierarchy_
 use std.nogc_async_mut.editor.panels.inspector.{InspectorPanel}
 use std.nogc_async_mut.editor.panels.asset_browser.{AssetBrowserPanel}
 use std.nogc_async_mut.editor.panels.audio_mixer.{AudioMixerPanel}
+use std.common.drawing.paint_edit.{PaintError}
+use std.nogc_async_mut.drawing.paint_file.{save_paint_file}
 use std.nogc_async_mut.drawing.tool_app.{DrawingToolApp}
 
 # ============================================================================
@@ -147,18 +149,40 @@ impl EditorApp:
     # Drawing tool integration (Phase 5)
     # ------------------------------------------------------------------
 
-    me open_drawing_tool(texture_path: text):
-        self.drawing_tool = DrawingToolApp.new(512, 512)
+    me open_drawing_tool(texture_path: text) -> Result<(), PaintError>:
+        """Open a blank drawing. Refused while the open one has unsaved edits."""
+        self.close_drawing_tool()?
+        self.drawing_tool = Some(DrawingToolApp.new(512, 512))
         self.event_queue.push(EditorEvent.AssetOpened(
             asset_path: texture_path,
             asset_type: "texture"
         ))
+        Ok(())
 
-    me close_drawing_tool():
+    me close_drawing_tool() -> Result<(), PaintError>:
+        """Close the drawing. Refused while it has unsaved edits or a stroke in
+        progress; save_drawing_tool or discard_drawing_tool resolves that."""
         if val Some(dt) = self.drawing_tool:
-            if dt.is_dirty():
-                self.event_queue.push(EditorEvent.TextureSaved(asset_path: ""))
-        self.drawing_tool = nil
+            if dt.is_dirty() or dt.is_drawing:
+                return Err(PaintError.UnsavedChanges)
+        self.drawing_tool = None
+        Ok(())
+
+    me discard_drawing_tool():
+        """Close the drawing and drop its unsaved edits."""
+        self.drawing_tool = None
+
+    me save_drawing_tool(path: text) -> Result<(), PaintError>:
+        """Write the layered drawing and report TextureSaved once it is on disk."""
+        match self.drawing_tool:
+            case None: Err(PaintError.InvalidValue("no drawing is open"))
+            case Some(dt):
+                if dt.is_drawing:
+                    return Err(PaintError.StrokeActive)
+                save_paint_file(path, dt.document)?
+                dt.mark_saved()
+                self.event_queue.push(EditorEvent.TextureSaved(asset_path: path))
+                Ok(())
 
     fn has_drawing_tool(self) -> bool:
         if val Some(_) = self.drawing_tool:
@@ -225,9 +249,11 @@ impl EditorApp:
         match event:
             EditorEvent.AssetOpened(asset_path, asset_type) =>
                 if asset_type == "texture":
-                    self.open_drawing_tool(asset_path)
+                    # Refused with unsaved edits: the open drawing stays.
+                    val _ = self.open_drawing_tool(asset_path)
             EditorEvent.TextureSaved(asset_path) =>
-                self.close_drawing_tool()
+                # Edits made after the save keep the drawing open.
+                val _ = self.close_drawing_tool()
             EditorEvent.SelectionChanged(node_ids) =>
                 if node_ids.len() > 0:
                     val first = node_ids[0]
