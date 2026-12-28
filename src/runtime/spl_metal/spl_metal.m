@@ -260,8 +260,10 @@ int64_t rt_metal_device_memory(int64_t device) {
     @autoreleasepool {
         id<MTLDevice> dev = resolve_device_locked(device);
         if (dev != nil) {
-            uint64_t wset = [dev recommendedMaxWorkingSetSize];
-            mem = (wset > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)wset;
+            if (@available(macOS 10.12, iOS 16.0, *)) {
+                uint64_t wset = [dev recommendedMaxWorkingSetSize];
+                mem = (wset > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)wset;
+            }
         }
     }
     pthread_mutex_unlock(&g_lock);
@@ -327,7 +329,7 @@ int64_t rt_metal_device_supports_metal3(int64_t device) {
     @autoreleasepool {
         id<MTLDevice> dev = resolve_device_locked(device);
         if (dev != nil) {
-            if (@available(macOS 13.0, *)) {
+            if (@available(macOS 13.0, iOS 16.0, *)) {
                 supported = [dev supportsFamily:MTLGPUFamilyMetal3] ? 1 : 0;
             }
         }

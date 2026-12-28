@@ -170,3 +170,15 @@ Every Carbon (`Model: "pro"`) audit of Dock, Launcher, Toolbar, Sidebar, Titleba
 ![Analytical Spring & C^1 Retargeting Strip](../../06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/spring_strip_6frame.png)
 ![4-Way Extreme Backdrop WCAG AAA Scrim Stress Proof](../../06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/backdrop_stress_scrim_4way.png)
 ![24-Bit TrueColor TUI 4-Theme Companion](../../06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/tui_4themes.png)
+
+---
+
+## 9. Mobile GUI Dev Environment & Default Verification Tools
+
+When developing and verifying Simple GUI apps on **phones and tablets**, use these default host tools alongside Pure-Simple Engine2D captures:
+
+| Target | Default Tool | Local Install & Usage |
+|--------|--------------|-----------------------|
+| **Android Phone & Tablet** | **Google ARTEMIS** (`google/artemis`) — autonomous multimodal mobile agent + native MCP server | Clone to `~/.local/share/artemis`, sync via `uv sync`, install `adb` + `scrcpy` + `ffmpeg`, mount MCP with `uv run artemis mcp --install antigravity\|claude\|codex`, and run `artemis doctor` / `artemis run "<prompt>" --profile flash\|pro` / `artemis ui`. (Android only.) |
+| **iOS iPhone & iPad** | **Apple Xcode 27+ iOS Simulator** (`xcodegen`, `xcodebuild`, `xcrun simctl`) + `simple ui ios` | Stage Universal (`TARGETED_DEVICE_FAMILY: "1,2"`, `iOS >= 15.0`, `UIApplicationSceneManifest` + `SimpleSceneDelegate`) builds, launch on iPhone & iPad Simulators (`xcrun simctl install\|launch`), and visually inspect PNGs from `xcrun simctl io <udid> screenshot`. |
+| **Cross-Platform Headless / CI** | `simple ui ios --export-ppm` & Chrome CDP mobile emulation | Render Engine2D iOS presets (`iphone`, `ipad`, `ipad_split_half`, portrait/landscape) or Tauri mobile HTML (`tauri_entry.spl --html-out`) when Xcode or an Android device is unavailable. |

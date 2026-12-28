@@ -1638,9 +1638,21 @@ fn inline_shell_document_script(html: &str) -> String {
     format!(
         r#"(function() {{
             var parsed = new DOMParser().parseFromString(`{}`, 'text/html');
+            if (parsed.documentElement && document.documentElement) {{
+                for (var i = 0; i < parsed.documentElement.attributes.length; i++) {{
+                    var attr = parsed.documentElement.attributes[i];
+                    document.documentElement.setAttribute(attr.name, attr.value);
+                }}
+            }}
             if (parsed.title) document.title = parsed.title;
             if (parsed.head) document.head.innerHTML = parsed.head.innerHTML;
-            if (parsed.body) document.body.innerHTML = parsed.body.innerHTML;
+            if (parsed.body && document.body) {{
+                for (var j = 0; j < parsed.body.attributes.length; j++) {{
+                    var battr = parsed.body.attributes[j];
+                    document.body.setAttribute(battr.name, battr.value);
+                }}
+                document.body.innerHTML = parsed.body.innerHTML;
+            }}
         }})();"#,
         js_escape(html)
     )
@@ -1746,10 +1758,12 @@ pub fn run() {
             .unwrap_or(false);
 
         if use_in_process {
+            let prebuilt_html =
+                MOBILE_PREBUILT_HTML.and_then(|bytes| std::str::from_utf8(bytes).ok());
             let mut bridge = embedded_runtime::EmbeddedRuntimeBridge::from_entry(
                 "com.simple.ui",
                 entry_file.as_deref(),
-                None,
+                prebuilt_html,
             );
             let initial_html = bridge.initial_render_html(mdi_shell_html());
             eprintln!(
