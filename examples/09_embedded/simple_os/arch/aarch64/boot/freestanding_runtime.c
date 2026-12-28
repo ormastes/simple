@@ -2226,6 +2226,94 @@ spl_i64 rt_value_u64(spl_i64 bits) {
     return bits << 3;
 }
 
+/* rt_value_u64_compact: same tag bridge as rt_value_u64 on this lane (no
+ * wide-int heap object). */
+spl_i64 rt_value_u64_compact(spl_i64 bits) {
+    return rt_value_u64(bits);
+}
+
+/* Real AArch64 system register and barrier primitives matching
+ * src/os/kernel/arch/arm64/cpu.spl (never constant-return stubs). */
+spl_u64 rt_arm64_mrs_currentel(void) {
+    spl_u64 value;
+    __asm__ volatile("mrs %0, CurrentEL" : "=r"(value));
+    return value;
+}
+
+void rt_arm64_msr_vbar_el1(spl_u64 value) {
+    __asm__ volatile("msr vbar_el1, %0" :: "r"(value) : "memory");
+}
+
+void rt_arm64_msr_ttbr0_el1(spl_u64 value) {
+    __asm__ volatile("msr ttbr0_el1, %0" :: "r"(value) : "memory");
+}
+
+void rt_arm64_msr_ttbr1_el1(spl_u64 value) {
+    __asm__ volatile("msr ttbr1_el1, %0" :: "r"(value) : "memory");
+}
+
+spl_u64 rt_arm64_mrs_ttbr0_el1(void) {
+    spl_u64 value;
+    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(value));
+    return value;
+}
+
+spl_u64 rt_arm64_mrs_ttbr1_el1(void) {
+    spl_u64 value;
+    __asm__ volatile("mrs %0, ttbr1_el1" : "=r"(value));
+    return value;
+}
+
+void rt_arm64_msr_tcr_el1(spl_u64 value) {
+    __asm__ volatile("msr tcr_el1, %0" :: "r"(value) : "memory");
+}
+
+void rt_arm64_msr_mair_el1(spl_u64 value) {
+    __asm__ volatile("msr mair_el1, %0" :: "r"(value) : "memory");
+}
+
+void rt_arm64_msr_sctlr_el1(spl_u64 value) {
+    __asm__ volatile("msr sctlr_el1, %0" :: "r"(value) : "memory");
+}
+
+void rt_arm64_isb(void) {
+    __asm__ volatile("isb" ::: "memory");
+}
+
+void rt_arm64_dsb(void) {
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void rt_arm64_dmb(void) {
+    __asm__ volatile("dmb sy" ::: "memory");
+}
+
+void rt_arm64_wfi(void) {
+    __asm__ volatile("wfi" ::: "memory");
+}
+
+void rt_arm64_tlbi_alle1(void) {
+    __asm__ volatile("tlbi alle1" ::: "memory");
+}
+
+void rt_arm64_tlbi_vae1(spl_u64 page_va) {
+    __asm__ volatile("tlbi vae1, %0" :: "r"(page_va) : "memory");
+}
+
+void rt_arm64_daif_set(spl_u64 mask) {
+    spl_u64 daif;
+    __asm__ volatile("mrs %0, daif" : "=r"(daif));
+    daif |= (mask & 0xFULL) << 6;
+    __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
+}
+
+void rt_arm64_daif_clr(spl_u64 mask) {
+    spl_u64 daif;
+    __asm__ volatile("mrs %0, daif" : "=r"(daif));
+    daif &= ~((mask & 0xFULL) << 6);
+    __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
+}
+
 /* rt_enum_check_variant: twin of runtime_native.c / baremetal_stubs.c.
  * enum_id 0 is the legacy untyped lane (including Result) and matches any id. */
 spl_i64 rt_enum_check_variant(spl_i64 value, spl_i64 expected_enum_id, spl_i64 expected_discriminant) {
