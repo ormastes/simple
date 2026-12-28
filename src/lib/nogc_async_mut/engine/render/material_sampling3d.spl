@@ -1,0 +1,168 @@
+# Material sampling — CPU texel lookup for Material3D texture slots
+#
+# Follows the glTF 2.0 metallic-roughness conventions:
+#   base colour        RGB, sRGB encoded     missing map -> 1
+#   normal             RGB, linear           missing map -> geometric normal
+#   metallic-roughness roughness in G, metallic in B, linear -> 1
+#   occlusion          R, linear             missing map -> 1
+#   emissive           RGB, sRGB encoded     missing map -> 1
+# Every map multiplies its material factor. Factors are linear values.
+# Texel (0, 0) sits at uv (0, 0), v grows downward and coordinates repeat.
+# Filtering is bilinear on decoded values. There are no mipmaps.
+#
+# Usage:
+#   val s = material_sample(material, textures, 0.25, 0.75)
+
+use std.common.color.lab_xyz.{srgb_channel_to_linear}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{TextureId}
+use std.common.math.math.{math_lerp}
+use std.nogc_async_mut.engine.render.material3d.{Material3D}
+use std.nogc_async_mut.engine.render.software_backend3d.{CpuTexture}
+
+# ============================================================================
+# LinearRgb — scene-linear colour, not limited to [0, 1]
+# ============================================================================
+
+struct LinearRgb:
+    r: f64
+    g: f64
+    b: f64
+
+impl LinearRgb:
+    static fn black() -> LinearRgb:
+        LinearRgb(r: 0.0, g: 0.0, b: 0.0)
+
+    static fn gray(value: f64) -> LinearRgb:
+        LinearRgb(r: value, g: value, b: value)
+
+    static fn from_factor(color: EngineColor) -> LinearRgb:
+        """Read a material or light colour as linear components."""
+        LinearRgb(r: color.r, g: color.g, b: color.b)
+
+    fn add(other: LinearRgb) -> LinearRgb:
+        LinearRgb(r: self.r + other.r, g: self.g + other.g, b: self.b + other.b)
+
+    fn scale(factor: f64) -> LinearRgb:
+        LinearRgb(r: self.r * factor, g: self.g * factor, b: self.b * factor)
+
+    fn mul(other: LinearRgb) -> LinearRgb:
+        LinearRgb(r: self.r * other.r, g: self.g * other.g, b: self.b * other.b)
+
+    fn lerp(other: LinearRgb, t: f64) -> LinearRgb:
+        LinearRgb(
+            r: math_lerp(self.r, other.r, t),
+            g: math_lerp(self.g, other.g, t),
+            b: math_lerp(self.b, other.b, t)
+        )
+
+# ============================================================================
+# Slots
+# ============================================================================
+
+enum TextureColorSpace3D:
+    Srgb
+    Linear
+
+enum MaterialSlot3D:
+    BaseColor
+    Normal
+    MetallicRoughness
+    Occlusion
+    Emissive
+
+impl MaterialSlot3D:
+    fn color_space() -> TextureColorSpace3D:
+        """How texels bound to this slot are encoded."""
+        match self:
+            case BaseColor: TextureColorSpace3D.Srgb
+            case Emissive: TextureColorSpace3D.Srgb
+            case Normal: TextureColorSpace3D.Linear
+            case MetallicRoughness: TextureColorSpace3D.Linear
+            case Occlusion: TextureColorSpace3D.Linear
+
+    fn texture_of(material: Material3D) -> TextureId:
+        match self:
+            case BaseColor: material.albedo_texture
+            case Normal: material.normal_texture
+            case MetallicRoughness: material.metallic_roughness_texture
+            case Occlusion: material.occlusion_texture
+            case Emissive: material.emissive_texture
+
+# ============================================================================
+# Sampling
+# ============================================================================
+
+struct MaterialSample3D:
+    base_color: LinearRgb
+    metallic: f64
+    roughness: f64
+    occlusion: f64
+    emissive: LinearRgb
+    # Undecoded [0, 1] texel of the normal map, None without a usable map.
+    normal_texel: LinearRgb?
+
+fn material_sample(material: Material3D, textures: [CpuTexture], u: f64, v: f64) -> MaterialSample3D:
+    """Evaluate every material input at one texture coordinate.
+
+    `textures` is searched by `TextureId.raw`. An id without a complete RGBA8
+    texture counts as a missing map.
+    """
+    val white = LinearRgb.gray(1.0)
+    val base = _sample_slot(MaterialSlot3D.BaseColor, material, textures, u, v) ?? white
+    val rough_metal = _sample_slot(MaterialSlot3D.MetallicRoughness, material, textures, u, v) ?? white
+    val occlusion = _sample_slot(MaterialSlot3D.Occlusion, material, textures, u, v) ?? white
+    val emissive = _sample_slot(MaterialSlot3D.Emissive, material, textures, u, v) ?? white
+    MaterialSample3D(
+        base_color: LinearRgb.from_factor(material.albedo).mul(base),
+        metallic: material.metallic * rough_metal.b,
+        roughness: material.roughness * rough_metal.g,
+        occlusion: occlusion.r,
+        emissive: LinearRgb.from_factor(material.emissive).scale(material.emissive_intensity).mul(emissive),
+        normal_texel: _sample_slot(MaterialSlot3D.Normal, material, textures, u, v)
+    )
+
+fn _sample_slot(slot: MaterialSlot3D, material: Material3D, textures: [CpuTexture], u: f64, v: f64) -> LinearRgb?:
+    val id = slot.texture_of(material)
+    if not id.is_valid():
+        return None
+    for tex in textures:
+        if tex.id == id.raw and tex.width > 0 and tex.height > 0 and tex.data.len() >= tex.width * tex.height * 4:
+            return Some(_sample_bilinear(tex, slot.color_space(), u, v))
+    None
+
+fn _sample_bilinear(tex: CpuTexture, space: TextureColorSpace3D, u: f64, v: f64) -> LinearRgb:
+    # Texel centres lie at (i + 0.5) / size.
+    val x = u * tex.width.to_f64() - 0.5
+    val y = v * tex.height.to_f64() - 0.5
+    val x0 = _floor_i64(x)
+    val y0 = _floor_i64(y)
+    val fx = x - x0.to_f64()
+    val fy = y - y0.to_f64()
+    val top = _texel(tex, space, x0, y0).lerp(_texel(tex, space, x0 + 1, y0), fx)
+    val bottom = _texel(tex, space, x0, y0 + 1).lerp(_texel(tex, space, x0 + 1, y0 + 1), fx)
+    top.lerp(bottom, fy)
+
+fn _texel(tex: CpuTexture, space: TextureColorSpace3D, x: i64, y: i64) -> LinearRgb:
+    val at = (_wrap(y, tex.height) * tex.width + _wrap(x, tex.width)) * 4
+    LinearRgb(
+        r: _decode_channel(tex.data[at], space),
+        g: _decode_channel(tex.data[at + 1], space),
+        b: _decode_channel(tex.data[at + 2], space)
+    )
+
+fn _decode_channel(byte: u8, space: TextureColorSpace3D) -> f64:
+    val code = byte.to_f64()
+    match space:
+        case Srgb: srgb_channel_to_linear(code)
+        case Linear: code / 255.0
+
+fn _wrap(i: i64, size: i64) -> i64:
+    val m = i % size
+    if m < 0: m + size else: m
+
+fn _floor_i64(x: f64) -> i64:
+    val t = x.to_i64()
+    if t.to_f64() > x: t - 1 else: t
+
+export LinearRgb, TextureColorSpace3D, MaterialSlot3D, MaterialSample3D, material_sample
