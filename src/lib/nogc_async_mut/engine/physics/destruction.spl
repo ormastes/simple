@@ -1,5 +1,7 @@
 # Destruction System — mesh fracturing and fragment physics
 
+use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{rotation_matrix_3d}
+
 struct Fragment:
     id: i32
     center_x: f64
@@ -104,3 +106,179 @@ impl Destructible:
                 mass: old.mass, active: true
             )
             i = i + 1
+
+# ----------------------------------------------------------------------------
+# Pre-fractured cluster
+# ----------------------------------------------------------------------------
+
+# A chunk's centre is given in the cluster's own (unrotated) frame.
+struct ClusterChunk:
+    x: f64
+    y: f64
+    z: f64
+    mass: f64
+    attached: bool
+
+struct ClusterBond:
+    chunk_a: i64
+    chunk_b: i64
+    break_impulse: f64
+    intact: bool
+
+# Rigid motion of one body: centre of mass, rotation quaternion, linear and
+# angular velocity, all in world axes.
+struct ClusterMotion:
+    x: f64
+    y: f64
+    z: f64
+    rot_w: f64
+    rot_x: f64
+    rot_y: f64
+    rot_z: f64
+    vel_x: f64
+    vel_y: f64
+    vel_z: f64
+    ang_x: f64
+    ang_y: f64
+    ang_z: f64
+
+struct ClusterPiece:
+    chunks: [i64]
+    mass: f64
+    motion: ClusterMotion
+
+# Chunks held together by breakable bonds and moving as one rigid body. It only
+# decides which bonds break and how the body divides; the caller owns the bodies.
+class ChunkCluster:
+    chunks: [ClusterChunk]
+    bonds: [ClusterBond]
+
+    static fn create() -> ChunkCluster:
+        ChunkCluster(chunks: [], bonds: [])
+
+    # `mass` must be positive.
+    me add_chunk(x: f64, y: f64, z: f64, mass: f64) -> i64:
+        self.chunks.push(ClusterChunk(x: x, y: y, z: z, mass: mass, attached: true))
+        self.chunks.len() - 1
+
+    # False when an index is unknown, both ends are the same chunk or the
+    # threshold is not positive.
+    me add_bond(chunk_a: i64, chunk_b: i64, break_impulse: f64) -> bool:
+        val n = self.chunks.len()
+        if chunk_a < 0 or chunk_a >= n or chunk_b < 0 or chunk_b >= n or chunk_a == chunk_b:
+            return false
+        if not (break_impulse > 0.0):
+            return false
+        self.bonds.push(ClusterBond(chunk_a: chunk_a, chunk_b: chunk_b, break_impulse: break_impulse, intact: true))
+        true
+
+    # Breaks every bond of the struck chunk whose threshold is below the impulse
+    # magnitude. Returns the number of bonds broken.
+    me strike(chunk: i64, impulse: f64) -> i64:
+        var broken = 0
+        var i = 0
+        while i < self.bonds.len():
+            val b = self.bonds[i]
+            if b.intact and (b.chunk_a == chunk or b.chunk_b == chunk) and impulse > b.break_impulse:
+                self.bonds[i] = ClusterBond(chunk_a: b.chunk_a, chunk_b: b.chunk_b, break_impulse: b.break_impulse, intact: false)
+                broken = broken + 1
+            i = i + 1
+        broken
+
+    # Divides the body into its connected components. The first piece stays with
+    # the original body and holds the lowest attached chunk; at most
+    # `max_new_bodies` further pieces follow in order of their lowest chunk and
+    # are detached. Components over the cap stay in the first piece and are
+    # released by later calls, so no mass or momentum is lost. Every piece keeps
+    # the velocity field of the body.
+    me split(motion: ClusterMotion, max_new_bodies: i64) -> [ClusterPiece]:
+        val label = self._component_labels()
+        var members: [[i64]] = []
+        var piece_of_label: Dict<i64, i64> = {}
+        var i = 0
+        while i < self.chunks.len():
+            if self.chunks[i].attached:
+                var piece = 0
+                if piece_of_label.contains_key(label[i]):
+                    piece = piece_of_label[label[i]]
+                elif members.len() == 0 or members.len() <= max_new_bodies:
+                    piece = members.len()
+                    members.push([])
+                    piece_of_label[label[i]] = piece
+                else:
+                    piece_of_label[label[i]] = 0
+                var chunks = members[piece]
+                chunks.push(i)
+                members[piece] = chunks
+            i = i + 1
+        if members.len() == 0:
+            return []
+
+        var attached: [i64] = []
+        for group in members:
+            for chunk in group:
+                attached.push(chunk)
+        val center = self._mass_center(attached)
+        val rot = rotation_matrix_3d(motion.rot_w, motion.rot_x, motion.rot_y, motion.rot_z)
+        var pieces: [ClusterPiece] = []
+        for group in members:
+            val c = self._mass_center(group)
+            val lx = c.1 - center.1
+            val ly = c.2 - center.2
+            val lz = c.3 - center.3
+            val rx = rot[0] * lx + rot[1] * ly + rot[2] * lz
+            val ry = rot[3] * lx + rot[4] * ly + rot[5] * lz
+            val rz = rot[6] * lx + rot[7] * ly + rot[8] * lz
+            pieces.push(ClusterPiece(
+                chunks: group,
+                mass: c.0,
+                motion: ClusterMotion(
+                    x: motion.x + rx, y: motion.y + ry, z: motion.z + rz,
+                    rot_w: motion.rot_w, rot_x: motion.rot_x, rot_y: motion.rot_y, rot_z: motion.rot_z,
+                    vel_x: motion.vel_x + motion.ang_y * rz - motion.ang_z * ry,
+                    vel_y: motion.vel_y + motion.ang_z * rx - motion.ang_x * rz,
+                    vel_z: motion.vel_z + motion.ang_x * ry - motion.ang_y * rx,
+                    ang_x: motion.ang_x, ang_y: motion.ang_y, ang_z: motion.ang_z
+                )
+            ))
+        var p = 1
+        while p < members.len():
+            for chunk in members[p]:
+                val old = self.chunks[chunk]
+                self.chunks[chunk] = ClusterChunk(x: old.x, y: old.y, z: old.z, mass: old.mass, attached: false)
+            p = p + 1
+        pieces
+
+    # The lowest chunk index each chunk can reach over intact bonds.
+    fn _component_labels() -> [i64]:
+        var label: [i64] = []
+        var i = 0
+        while i < self.chunks.len():
+            label.push(i)
+            i = i + 1
+        var changed = true
+        while changed:
+            changed = false
+            for b in self.bonds:
+                val la = label[b.chunk_a]
+                val lb = label[b.chunk_b]
+                if b.intact and la != lb:
+                    val low = if la < lb: la else: lb
+                    label[b.chunk_a] = low
+                    label[b.chunk_b] = low
+                    changed = true
+        label
+
+    # (mass, x, y, z) of a group of chunks in the cluster frame.
+    fn _mass_center(group: [i64]) -> (f64, f64, f64, f64):
+        var mass = 0.0
+        var x = 0.0
+        var y = 0.0
+        var z = 0.0
+        for i in group:
+            val c = self.chunks[i]
+            mass = mass + c.mass
+            x = x + c.x * c.mass
+            y = y + c.y * c.mass
+            z = z + c.z * c.mass
+        (mass, x / mass, y / mass, z / mass)
