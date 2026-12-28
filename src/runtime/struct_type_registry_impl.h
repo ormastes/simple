@@ -413,6 +413,22 @@ static void rt_struct_type_unregister_batch(uint8_t** ptrs, size_t count) {
             rt_struct_type_unregister_locked(ptrs[i]);
         }
     }
+    if (rt_struct_type_cap > 4096) {
+        if (rt_struct_type_len == 0) {
+            free(rt_struct_types);
+            rt_struct_types = NULL;
+            rt_struct_type_cap = 0;
+            rt_struct_type_tombs = 0;
+        } else if ((rt_struct_type_len + 1) * 8 < rt_struct_type_cap) {
+            size_t target_cap = 4096;
+            while (target_cap < rt_struct_type_len * 4 && target_cap < rt_struct_type_cap) {
+                target_cap *= 2;
+            }
+            if (target_cap < rt_struct_type_cap) {
+                (void)rt_struct_type_resize(target_cap);
+            }
+        }
+    }
     rt_struct_type_wrunlock();
 }
 

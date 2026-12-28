@@ -440,6 +440,36 @@ fn llvm_emit_trace_inst_count(blocks: [MirBlock]) -> i64:
         i = i + 1
     n
 
+fn llvm_bootstrap_ssa_blocks(
+    fn_: MirFunction,
+    bootstrap_mode: bool
+) -> [MirBlock]:
+    val trace_path = llvm_emit_trace_path()
+    if trace_path == "":
+        return llvm_bootstrap_ssa_blocks_impl(fn_, bootstrap_mode)
+    val t0 = llvm_emit_trace_now()
+    val out = llvm_bootstrap_ssa_blocks_impl(fn_, bootstrap_mode)
+    llvm_emit_trace_record(trace_path, "ssa", fn_.name, fn_.blocks.len(), llvm_emit_trace_inst_count(fn_.blocks), t0)
+    out
+
+fn llvm_bootstrap_ssa_blocks_impl(
+    fn_: MirFunction,
+    bootstrap_mode: bool
+) -> [MirBlock]:
+    if fn_.blocks.len() == 0:
+        return fn_.blocks
+    val alloca_rewritten = ssa_alloca_transform_blocks(fn_.blocks, fn_.locals, fn_.entry_block)
+    if alloca_rewritten.applied:
+        return alloca_rewritten.blocks
+    if alloca_rewritten.reason != "no slotted locals" and alloca_rewritten.reason != "empty function":
+        print "[llvm-ssa] fn={fn_.name} alloca-transform rejected: {alloca_rewritten.reason}"
+    if bootstrap_mode:
+        return fn_.blocks
+    val rewritten = ssa_var_transform_blocks(fn_.blocks)
+    if rewritten.applied:
+        return rewritten.blocks
+    fn_.blocks
+
 fn llvm_bootstrap_ssa_function(
     fn_: MirFunction,
     bootstrap_mode: bool
@@ -928,13 +958,20 @@ impl MirTextCodegen for MirToLlvm:
                 self.remember_function_param_types_from_signature(fn_name, fn_.signature)
             val emit_trace_path = llvm_emit_trace_path()
             for fn_ in sorted_funcs:
-                val body = MirBody.from_function(llvm_bootstrap_ssa_function(
-                    fn_, self.bootstrap_mode_enabled()))
+                val ssa_blocks = llvm_bootstrap_ssa_blocks(fn_, self.bootstrap_mode_enabled())
                 val fn_name = self.llvm_function_symbol_name(fn_.name)
                 if emit_trace_path == "":
-                    self.translate_function_with_ir_handle_impl(fn_name, body, fn_.span, -1, -1)
+                    self.translate_function_parts_v1(
+                        fn_name, fn_.locals, ssa_blocks,
+                        fn_.signature.params.len(), fn_.signature.return_type,
+                        fn_.span, -1, -1)
                 else:
-                    self.translate_function(fn_name, body, fn_.span)
+                    val t0 = llvm_emit_trace_now()
+                    self.translate_function_parts_v1(
+                        fn_name, fn_.locals, ssa_blocks,
+                        fn_.signature.params.len(), fn_.signature.return_type,
+                        fn_.span, -1, -1)
+                    llvm_emit_trace_record(emit_trace_path, "translate", fn_name, ssa_blocks.len(), llvm_emit_trace_inst_count(ssa_blocks), t0)
 
         if self.unknown_func_decls.keys().len() > 0:
             self.builder.emit("")
@@ -1106,9 +1143,11 @@ impl MirTextCodegen for MirToLlvm:
         type: a float slot is seeded with integer 0, converted at the store."""
         var slot_types: Dict<i64, text> = {}
         var constants: Dict<i64, bool> = {}
-        for block in blocks:
-            for inst in block.instructions:
-                match inst.kind:
+        var bi = 0
+        while bi < blocks.len():
+            var ii = 0
+            while ii < blocks[bi].instructions.len():
+                match blocks[bi].instructions[ii].kind:
                     case Alloc(slot, elem_type):
                         val elem_ty: text = self.llvm_type_text(elem_type)
                         if is_float_type(elem_ty) or (elem_ty == "i64" and self.native_int() != "i64"):
@@ -1117,11 +1156,15 @@ impl MirTextCodegen for MirToLlvm:
                         constants[self.local_id_value(dest)] = true
                     case _:
                         ()
+                ii = ii + 1
+            bi = bi + 1
         if slot_types.len() == 0:
             return
-        for block in blocks:
-            for inst in block.instructions:
-                match inst.kind:
+        bi = 0
+        while bi < blocks.len():
+            var ii = 0
+            while ii < blocks[bi].instructions.len():
+                match blocks[bi].instructions[ii].kind:
                     case Store(ptr, value):
                         val slot_id = self.slot_copy_local(ptr)
                         val temp_id = self.slot_copy_local(value)
@@ -1130,6 +1173,8 @@ impl MirTextCodegen for MirToLlvm:
                                 self.local_types[temp_id] = slot_types[slot_id]
                     case _:
                         ()
+                ii = ii + 1
+            bi = bi + 1
 
     fn slot_copy_local(operand: MirOperand) -> i64:
         match operand.kind:
@@ -1137,6 +1182,11 @@ impl MirTextCodegen for MirToLlvm:
             case _: -1
 
     me translate_function_with_ir_handle_impl(name: text, body: MirBody, span: Span, module_index: i64, ir_handle: i64):
+        self.translate_function_parts_v1(
+            name, body.locals, body.blocks, body.arg_count,
+            body.bootstrap_return_type(), span, module_index, ir_handle)
+
+    me translate_function_parts_v1(name: text, locals: [MirLocal], blocks: [MirBlock], arg_count: i64, declared_return_ty: MirType, span: Span, module_index: i64, ir_handle: i64):
         """Translate a MIR function with optimization attributes.
 
         Renames 'main' to '__simple_main' so the entry point wrapper
@@ -1162,8 +1212,8 @@ impl MirTextCodegen for MirToLlvm:
         # flag onto an unrelated i32 local id N in the next function.
         var local_i = 0
         var return_slot_id = -1
-        while local_i < body.locals.len():
-            val local: MirLocal = body.locals[local_i]
+        while local_i < locals.len():
+            val local: MirLocal = locals[local_i]
             val llvm_ty: text = self.llvm_type_text(local.type_)
             val local_id = self.local_id_value(local.id)
             self.local_types[local_id] = llvm_ty
@@ -1192,7 +1242,7 @@ impl MirTextCodegen for MirToLlvm:
                 case _:
                     ()
             local_i = local_i + 1
-        self.remember_slot_temps(body.blocks)
+        self.remember_slot_temps(blocks)
         if bootstrap_debug:
             print "[mir-to-llvm] function:locals {name}"
 
@@ -1200,8 +1250,8 @@ impl MirTextCodegen for MirToLlvm:
         var param_types: [text] = []
         var arg_buckets: Dict<i64, [i64]> = {}
         var param_local_i = 0
-        while param_local_i < body.locals.len():
-            val local: MirLocal = body.locals[param_local_i]
+        while param_local_i < locals.len():
+            val local: MirLocal = locals[param_local_i]
             match local.kind:
                 case Arg(index):
                     val local_id = self.local_id_value(local.id)
@@ -1215,7 +1265,7 @@ impl MirTextCodegen for MirToLlvm:
                     ()
             param_local_i = param_local_i + 1
         var arg_i = 0
-        while arg_i < body.arg_count:
+        while arg_i < arg_count:
             if arg_buckets.contains_key(arg_i):
                 val bucket = arg_buckets[arg_i]
                 var bi = 0
@@ -1245,7 +1295,7 @@ impl MirTextCodegen for MirToLlvm:
             self.bootstrap_return_abi_unsigned = false
             self.bootstrap_return_abi_active = false
         else:
-            var body_return_ty = body.bootstrap_return_type()
+            var body_return_ty = declared_return_ty
             # Untyped fns lower to Unit while their bodies still return
             # values (crc32_finalize/crc32_chunked/crc32_verify in
             # lib.nogc_sync_mut.compression.gzip.crc, params untyped): the
@@ -1259,11 +1309,11 @@ impl MirTextCodegen for MirToLlvm:
             # always also has a local value return.
             if body_return_ty.kind == MirTypeKind.Unit:
                 var infer_blk_i = 0
-                while infer_blk_i < body.blocks.len():
-                    val infer_ret_kind = body.blocks[infer_blk_i].bootstrap_ret_kind()
+                while infer_blk_i < blocks.len():
+                    val infer_ret_kind = blocks[infer_blk_i].bootstrap_ret_kind()
                     if infer_ret_kind == 1 or infer_ret_kind == 2:
                         body_return_ty = MirType.i64()
-                        infer_blk_i = body.blocks.len()
+                        infer_blk_i = blocks.len()
                     infer_blk_i = infer_blk_i + 1
             ret_ty = self.llvm_type_text(body_return_ty)
             ret_unsigned = self.is_unsigned_mir_kind(body_return_ty.kind)
@@ -1275,8 +1325,8 @@ impl MirTextCodegen for MirToLlvm:
         var has_call = false
         var inst_count = 0
         var scan_block_i = 0
-        while scan_block_i < body.blocks.len():
-            val block = body.blocks[scan_block_i]
+        while scan_block_i < blocks.len():
+            val block = blocks[scan_block_i]
             var scan_inst_i = 0
             while scan_inst_i < block.instructions.len():
                 val inst = block.instructions[scan_inst_i]
@@ -1462,17 +1512,17 @@ impl MirTextCodegen for MirToLlvm:
 
         val is_start = name == "_start"
         var block_i = 0
-        if self.xray_flag_guard and xray_mode > 0 and self.xray_site.has(name) and not placement_naked and body.blocks.len() > 0:
+        if self.xray_flag_guard and xray_mode > 0 and self.xray_site.has(name) and not placement_naked and blocks.len() > 0:
             self.builder.emit_label("xray_entry")
-            self.emit_xray_flag_guard(name, 0, "bb{body.blocks[0].bootstrap_block_id_value()}")
+            self.emit_xray_flag_guard(name, 0, "bb{blocks[0].bootstrap_block_id_value()}")
         if placement_naked:
             # Design A.2 `@naked`: never run the generic block translator --
             # it materialises locals/params as allocas inside a prologue-free
             # `naked` define (invalid code). Seed parity: compile_naked_function.
-            self.translate_naked_body(name, body)
-            block_i = body.blocks.len()
-        while block_i < body.blocks.len():
-            self.translate_block_at(body.blocks, block_i, effective_ret_ty, is_start, return_slot_id, module_index, ir_handle)
+            self.translate_naked_blocks_v1(name, blocks)
+            block_i = blocks.len()
+        while block_i < blocks.len():
+            self.translate_block_at(blocks, block_i, effective_ret_ty, is_start, return_slot_id, module_index, ir_handle)
             block_i = block_i + 1
 
         # Validate against the complete MIR body after every block has been
@@ -1480,7 +1530,7 @@ impl MirTextCodegen for MirToLlvm:
         # while rejecting a Call destination whose definition was silently
         # lost by staged payload dispatch before external LLVM assembly sees
         # malformed `%lN` text.
-        val missing_call_destination = self.first_unemitted_call_destination_blocks(body.blocks)
+        val missing_call_destination = self.first_unemitted_call_destination_blocks(blocks)
         if missing_call_destination >= 0:
             self.codegen_error("LLVM Call destination %l{missing_call_destination} was not emitted")
 
@@ -1655,6 +1705,9 @@ impl MirTextCodegen for MirToLlvm:
             self.builder.emit_label(continue_label)
 
     me translate_naked_body(name: text, body: MirBody):
+        self.translate_naked_blocks_v1(name, body.blocks)
+
+    me translate_naked_blocks_v1(name: text, blocks: [MirBlock]):
         """Design A.2 `@naked` (seed parity with compile_naked_function): the
         body MUST be exactly one raw `asm { }` block with no bound operands and
         no clobbers(...), falling through to `Ret(nil)`/`Unreachable`. Nothing
@@ -1666,8 +1719,8 @@ impl MirTextCodegen for MirToLlvm:
         var asm_blocks = 0
         var violation = ""
         var block_i = 0
-        while block_i < body.blocks.len() and violation == "":
-            val block = body.blocks[block_i]
+        while block_i < blocks.len() and violation == "":
+            val block = blocks[block_i]
             var inst_i = 0
             while inst_i < block.instructions.len() and violation == "":
                 val inst = block.instructions[inst_i]
@@ -2326,7 +2379,7 @@ impl MirTextCodegen for MirToLlvm:
         # signed sources). See is_unsigned_mir_kind.
         self.emit_value_type_conversion(value, src_ty, dst_ty, src_unsigned, dst_unsigned)
 
-    me get_operand_unsigned(operand: MirOperand) -> bool:
+    fn get_operand_unsigned(operand: MirOperand) -> bool:
         """Best-effort MIR-level signedness for an operand: true for a Const
         of an unsigned MirType, or a Copy/Move of a local whose declared
         type was recorded as unsigned (see translate_alloc/translate_load).
@@ -3645,7 +3698,7 @@ impl MirTextCodegen for MirToLlvm:
 
     # === Required: helpers ===
 
-    me llvm_type_text_at(types: [MirType], index: i64) -> text:
+    fn llvm_type_text_at(types: [MirType], index: i64) -> text:
         val ty = types[index]
         match ty.kind:
             case MirTypeKind.I64 | MirTypeKind.U64: "i64"
@@ -3717,7 +3770,7 @@ impl MirTextCodegen for MirToLlvm:
                     case Struct(_): "zeroinitializer  ; struct"
             case _: "0"
 
-    me get_operand_type_at(operands: [MirOperand], index: i64) -> text:
+    fn get_operand_type_at(operands: [MirOperand], index: i64) -> text:
         val operand = operands[index]
         match operand.kind:
             case Copy(local): self.get_local_type(self.local_id_value(local))
@@ -3727,7 +3780,7 @@ impl MirTextCodegen for MirToLlvm:
                 self.llvm_type_text_at(types, 0)
             case _: self.native_int()
 
-    me get_operand_unsigned_at(operands: [MirOperand], index: i64) -> bool:
+    fn get_operand_unsigned_at(operands: [MirOperand], index: i64) -> bool:
         val operand = operands[index]
         match operand.kind:
             case Copy(local) | Move(local):
@@ -3911,7 +3964,7 @@ impl MirTextCodegen for MirToLlvm:
         """
         self.get_local(id)
 
-    me get_local_type(id: i64) -> text:
+    fn get_local_type(id: i64) -> text:
         """Get LLVM type for a local variable, falling back to native int type."""
         if self.ptr_locals.contains_key(id):
             return "ptr"
@@ -4010,13 +4063,13 @@ impl MirTextCodegen for MirToLlvm:
         self.local_types[id] = "ptr"
         self.ptr_locals[id] = true
 
-    me valid_llvm_type(ty: text) -> text:
+    fn valid_llvm_type(ty: text) -> text:
         if ty == "" or ty == "nil":
             self.native_int()
         else:
             ty
 
-    me get_operand_type(operand: MirOperand) -> text:
+    fn get_operand_type(operand: MirOperand) -> text:
         """Get the LLVM type string for an operand."""
         match operand.kind:
             case Copy(local):
@@ -4063,7 +4116,7 @@ impl MirTextCodegen for MirToLlvm:
         self.alloca_elem_unsigned[dest_id] = elem_unsigned
         self.builder.emit_alloca(dest_name, llvm_ty)
 
-    me operand_alloca_elem_type(ptr: MirOperand) -> text:
+    fn operand_alloca_elem_type(ptr: MirOperand) -> text:
         """Element type of the alloca slot behind `ptr`, or "" if unknown."""
         # MEASURED 2026-08-06: this local-id-keyed lookup is UNRELIABLE under
         # the native-built stage2 -- it returns "" for slots alloca'd earlier
@@ -4080,7 +4133,7 @@ impl MirTextCodegen for MirToLlvm:
             case _:
                 ""
 
-    me alloca_elem_type_for_value(ptr_val: text) -> text:
+    fn alloca_elem_type_for_value(ptr_val: text) -> text:
         """Element type of the alloca slot emitted as `ptr_val` (e.g. "%l112"),
         or "" if unknown.
 
@@ -4096,7 +4149,7 @@ impl MirTextCodegen for MirToLlvm:
         else:
             ""
 
-    me operand_alloca_elem_unsigned(ptr: MirOperand) -> bool:
+    fn operand_alloca_elem_unsigned(ptr: MirOperand) -> bool:
         """Unsigned bit of the alloca slot behind `ptr` (see translate_alloc).
         Defaults to false (signed) when the slot is unknown."""
         match ptr.kind:
