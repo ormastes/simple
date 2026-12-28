@@ -221,3 +221,24 @@ Create an SDN baseline inventory keyed by source SHA, installed binary digest, h
 - **Caret Suite · PH-13/14.** Switch panes, detach and rejoin. Compare the session, child process identity and retained draft before and after detach. Record explicit stop as its own action.
 
 Wave 0 hands off three installed-host baseline records and any reproducible gaps. Use a controlled child-process fixture for PH-08 in Wave 1 and qualify deployed providers in Wave 3. Apply the existing N05 limits and treat N01–N04 and N06–N07 as provisional pending baseline review.
+
+## 10. Shared drawable workspaces
+
+28 December 2026 KST · Add Draw/SDD and Paint as the first two providers for the Simple Drawable Foundation. Use Simple Object Workbench as the general 2D/3D authoring app. CAD, Media, Game Studio and simulation grow through the same viewport and panel seams with their own models and acceptance checks.
+
+| Scope | Plan update |
+|---|---|
+| Workbench and SDK | Extend the existing profile, manifest and document registries with an optional viewport and scoped tool/asset palette, outliner and inspector contributions. Reuse SDK rendering, input, focus and device APIs. Keep generic SDN buffers on the text route unless the declared content kind or an explicit association selects Draw. |
+| Drawable and application ownership | Use the proposed `simple-drawable` package for stable authoring IDs, selections, revisioned edits, viewport tools and draw/pick projections. The domain owns edits and file formats. Use document revision and viewport generation to reject stale results. Text transactions continue to use the existing editor document service. |
+| Activation and presentation | Preserve `editor`, `caret` and `studio`. Introduce `objects` and the planned `media` profile through optional composition. Ordinary editor and Caret startup records zero Drawable activations, provider scans and GPU/device initialization. Keep camera, pointer capture and popup-menu state scoped to the surface. |
+| First installed proof | Edit an SDD connector, undo, reopen and export SVG. In Paint, verify the brush changes real layer pixels, undo/redo, reopen and export transparent PNG. Follow with isolated 2D/3D Play Here in Studio and a diagram edit in Slides. Test invoke/cancel/close, DPI, keyboard access, CPU fallback and current Office/Caret launch paths. |
+
+[Foundation, app inventory and migration plan](../../app/drawable_cad_office/simple_drawable_foundation_and_app_implementation_plan.md) · [Simple IDE repository plan update](https://github.com/ormastes/simple-ide/pull/35)
+
+### 3D and simulation integration
+
+Simple IDE provides scoped viewport slots, tool and material palettes, editable stroke layers, inspector commands and diagnostics. The SDK owns render-target generations, depth/ID passes, PBR and physics. Simple Drawable binds authoring IDs, selection and revisions to those providers. Standard viewport activation is optional and scoped to an active 3D document, with a CPU reference provider and an explicit accelerated profile.
+
+Verify an object-anchored stroke and a revisioned material/transform edit through the normal host. A failed collider resize must preserve both visible and collision state. Picking results from closed, resized or edited views expire. Play Here uses a committed source revision and publishes runtime changes through a fixed-step boundary. Gate IDE loading on the existing cold-start, cancellation, input and disposal checks.
+
+See §8 of the foundation and app implementation plan linked above for the full effect tiers, forest and 144-view bake, render targets, contact-driven marks, fast physics and release measurements.
