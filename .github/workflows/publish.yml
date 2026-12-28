@@ -1,27 +1,23 @@
 # Publish all MCP server npm packages
-# Triggers on version tags (e.g., v1.0.0) or manual dispatch
+# Triggers on published stable releases (e.g., v1.0.0) or manual dispatch
 #
-# Publishes 5 packages:
+# Publishes 2 packages:
 #   @simple-lang/mcp-server         (simple-mcp)
 #   @simple-lang/lsp-mcp-server     (simple-lsp-mcp)
-#   @simple-lang/t32-mcp-server     (t32-mcp)
-#   @simple-lang/t32-lsp-mcp-server (t32-lsp-mcp)
-#   @simple-lang/obsidian-search    (obsidian-search)
 
 name: Publish npm Packages
 
 on:
-  push:
-    tags:
-      - 'v*.*.*'
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to publish (e.g., 1.0.0). Leave empty to use tag version.'
+        description: 'Version to publish (e.g., 1.0.0). Leave empty to use release/tag version.'
         required: false
         type: string
       packages:
-        description: 'Packages to publish (all, mcp, lsp-mcp, t32-mcp, t32-lsp-mcp, obsidian-search)'
+        description: 'Packages to publish (all, mcp, lsp-mcp)'
         required: false
         default: 'all'
         type: choice
@@ -29,13 +25,10 @@ on:
           - all
           - mcp
           - lsp-mcp
-          - t32-mcp
-          - t32-lsp-mcp
-          - obsidian-search
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ inputs.version || github.event.release.tag_name || github.ref }}
+  cancel-in-progress: false
 
 permissions:
   packages: write
@@ -43,8 +36,15 @@ permissions:
 
 jobs:
   publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'release' &&
+       github.event.release.prerelease == false &&
+       github.event.release.draft == false &&
+       startsWith(github.event.release.tag_name, 'v'))
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - name: mcp
@@ -53,15 +53,6 @@ jobs:
           - name: lsp-mcp
             dir: tools/lsp-mcp-registry
             pkg: "@simple-lang/lsp-mcp-server"
-          - name: t32-mcp
-            dir: tools/t32-mcp-registry
-            pkg: "@simple-lang/t32-mcp-server"
-          - name: t32-lsp-mcp
-            dir: tools/t32-lsp-mcp-registry
-            pkg: "@simple-lang/t32-lsp-mcp-server"
-          - name: obsidian-lsp-mcp
-            dir: tools/obsidian-lsp-mcp-registry
-            pkg: "@simple-lang/obsidian-lsp-mcp-server"
 
     steps:
       - uses: actions/checkout@v4
@@ -89,10 +80,13 @@ jobs:
         run: |
           if [ -n "${{ inputs.version }}" ]; then
             VERSION="${{ inputs.version }}"
+          elif [ "${{ github.event_name }}" = "release" ] && [[ "${{ github.event.release.tag_name }}" == v* ]]; then
+            VERSION="${{ github.event.release.tag_name }}"
+            VERSION="${VERSION#v}"
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
           else
-            echo "::error::No version provided and not triggered by a tag (GITHUB_REF=${GITHUB_REF}). Specify the 'version' input on workflow_dispatch." >&2
+            echo "::error::No version provided and not triggered by a v* release/tag (event=${{ github.event_name }}, GITHUB_REF=${GITHUB_REF}). Specify the 'version' input on workflow_dispatch." >&2
             exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
