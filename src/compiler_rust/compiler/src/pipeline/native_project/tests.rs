@@ -458,7 +458,7 @@ fn pure_simple_lambda_inline_helper_has_both_callers() {
 
 #[test]
 fn folded_global_scalar_type_calls_keep_mir_lowering_receiver_ownership() {
-    let dispatch = include_str!("../../../../../compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl");
+    let dispatch = include_str!("../../../../../compiler/50.mir/_MirLoweringExpr/expr_field_provenance_v1.spl");
     assert!(dispatch.contains("fn folded_global_scalar_type(constant: MirConstant) -> MirType:"));
     // The helper is module-level (8e84e2fa086): callers resolve it directly,
     // and a `self.` call would look for a method that does not exist.
