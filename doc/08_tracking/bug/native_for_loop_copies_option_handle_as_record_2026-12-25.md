@@ -1,6 +1,6 @@
 # Native: a loop over a list of optional records copies the option handle as if it were the record
 
-- **Status:** verification_pending (fixed in source; needs a Phase 2 compiler built from the fix)
+- **Status:** CLOSED (2026-12-28) — verified on Stage-2 (`OPT_DIFF=0 MAT_DIFF=0`) and `for_loop_optional_record_copy_spec` 12/12 + `optional_list_loop_native_spec` 2/2 PASS.
 - **Severity:** P1 (a Phase 2 compiler built from release cannot build Phase 3)
 - **Found:** 2026-12-25, run 51678186201 rung 1 (job 159780460098), linux-x86_64, source `41e57b90b8e1`
 - **Area:** MIR lowering, `lower_for_array_indexed`
