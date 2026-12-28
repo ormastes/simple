@@ -8,7 +8,7 @@
 # simple_web_textarea_overlay_review_hard_stop_2026-07-27, blocker 1).
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_text_control.{html_image_fit_size, input_uses_accent_color, input_is_checked, input_paints_text, input_text_for_paint, InputTextPaintPlan, input_value_vector_x, input_text_glyph_advance}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout.{LayoutResult, style_text_advance, style_space_advance, style_line_h, style_text_line_advance_width_with, text_line_aligned_x, text_line_needs_paint_width, text_rtl_run_starts_box, text_line_box_dx, text_line_box_w, style_run_byte_advances, compute_style_wrap_ranges, compute_wrap_ranges, ellipsize_text_for_width, text_starts_with_collapsible_space, text_ends_with_collapsible_space}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{font_milli_round_px, spaced_advances_milli, spaced_extra_milli, spaced_glyph_xs_milli, backdrop_blur_milli, HNode, font_milli_of, web_argb, attr_value, parse_color, parse_color_any, parse_int, decl_get, svg_number_milli, svg_view_box_milli, simple_web_backdrop_admission, _wsc_on, _wsc_now_us, _wlay_add, attr_present, web_font_style_trace_enabled}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{font_milli_round_px, spaced_advances_milli, spaced_extra_milli, spaced_glyph_xs_milli, backdrop_blur_milli, HNode, font_milli_of, web_argb, attr_value, parse_color, parse_color_any, parse_int, decl_get, svg_number_milli, svg_view_box_milli, simple_web_backdrop_admission, _wsc_on, _wsc_now_us, _wlay_add, attr_present, web_font_style_trace_enabled, object_position_x_pct, object_position_y_pct}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, SIMPLE_WEB_STICKY_TOP_AUTO, _html_text_language, split_top_level_commas, text_indent_exact_milli, text_indent_round_px, html_resolved_text}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_types.{renderer_default_style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_css_box_effects.{parse_box_shadow_layers}
@@ -18,7 +18,7 @@ use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_langu
 use std.common.encoding.sfnt_kern.{sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.utf8.{text_codepoint_len, text_codepoints}
 use common.string_builder.{StringBuilder}
-use common.ui.draw_ir.{DrawIrBatch, DrawIrCommand, DrawIrComposition, DrawIrPoint, DrawIrRect, DrawIrStyleProp, draw_ir_box_with_style, draw_ir_path_command, draw_ir_rect_bounds, draw_ir_rect_clipped, draw_ir_rect_translate, draw_ir_style_prop, draw_ir_text_styled_clipped}
+use common.ui.draw_ir.{DrawIrBatch, DrawIrCommand, DrawIrComposition, DrawIrPoint, DrawIrRect, DrawIrStyleProp, draw_ir_box_with_style, draw_ir_image_command, draw_ir_path_command, draw_ir_rect_bounds, draw_ir_rect_clipped, draw_ir_rect_translate, draw_ir_style_prop, draw_ir_text_styled_clipped}
 use common.ui.draw_ir_device_scale.{draw_ir_font_device_size_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_at, lead_space_exact_milli, sized_button_outer_milli, input_button_label_width_milli_px, box_line_start_err_at, box_right_edge_err_at, box_device_dx_at, box_frac_w_at, BOX_FRAC_W_UNSET, layout_unit_ceil_milli, layout_device_scale, box_device_dx_total, inline_sole_text_run, inline_content_area_height, centred_line_css_top, centred_line_device_dy, input_value_line_device_dy, box_device_extra_h_at, box_device_extra_w_at, svg_exact_content_size_milli, layout_root_font_px, text_line_frac_dy, text_device_content_area, SELECT_ARROW_WIDTH_PX, SELECT_LABEL_INLINE_START_PX}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
@@ -4074,11 +4074,73 @@ fn _html_draw_ir_replaced_media_commands(
     val surface_rect = ClipRect(
         x0: box_x, y0: box_y, x1: box_x + box_w, y1: box_y + box_h
     )
+    var has_live_video_frame = false
+    if node.tag == "video":
+        val video_frame_uri = attr_value(node.attrs_raw, "data-simple-video-src").trim()
+        if video_frame_uri != "":
+            val raw_fw = parse_int(attr_value(node.attrs_raw, "data-simple-video-w"))
+            val raw_fh = parse_int(attr_value(node.attrs_raw, "data-simple-video-h"))
+            val frame_w = if raw_fw > 0: raw_fw else: box_w
+            val frame_h = if raw_fh > 0: raw_fh else: box_h
+            val eff_fit = if st.object_fit == "fill" and not node.style_attr.lower().contains("object-fit"):
+                "contain"
+            else:
+                st.object_fit
+            val (draw_w, draw_h) = _html_draw_ir_fit_size(
+                eff_fit, box_w, box_h, frame_w, frame_h
+            )
+            val video_clip = clip_intersect(
+                clip, box_x, box_y, box_x + box_w, box_y + box_h
+            )
+            if draw_w > 0 and draw_h > 0 and video_clip.x1 > video_clip.x0 and video_clip.y1 > video_clip.y0:
+                val draw_x = box_x + (
+                    (box_w.to_i64() - draw_w.to_i64()) *
+                    object_position_x_pct(st.object_position).to_i64() / 100
+                ).to_i32()
+                val draw_y = box_y + (
+                    (box_h.to_i64() - draw_h.to_i64()) *
+                    object_position_y_pct(st.object_position).to_i64() / 100
+                ).to_i32()
+                var frame_cmd = draw_ir_image_command(
+                    component_id + "_video_frame",
+                    draw_x, draw_y, draw_w, draw_h, video_frame_uri,
+                    _html_draw_ir_style_props(node, st)
+                )
+                frame_cmd.parent_id = component_id
+                frame_cmd.clip_rect = draw_ir_rect_bounds(
+                    video_clip.x0, video_clip.y0,
+                    video_clip.x1 - video_clip.x0, video_clip.y1 - video_clip.y0
+                )
+                commands.push(frame_cmd)
+                has_live_video_frame = true
     if not attr_present(node.attrs_raw, "controls"):
         # Chrome 159: without the controls widget both elements paint nothing
-        # (a media-less <video> is transparent; a bare <audio> has no box).
+        # when no media frame is loaded (a media-less <video> is transparent; a bare <audio> has no box).
         return commands
     if node.tag == "video":
+        if has_live_video_frame:
+            # Active decoded video frame behind native <video controls>: keep upper video
+            # unobstructed and draw a translucent bottom control scrim under the Chrome spans.
+            val bar_top = box_y + box_h * 64 / 100
+            if box_y + box_h > bar_top:
+                var bar_scrim = _html_draw_ir_overlay_rect(
+                    component_id + "_video_live_scrim",
+                    ClipRect(x0: box_x, y0: bar_top, x1: box_x + box_w, y1: box_y + box_h),
+                    0x88000000u32, clip
+                )
+                bar_scrim.parent_id = component_id
+                bar_scrim.computed_style = [
+                    draw_ir_style_prop("replaced-media-part", "video-scrim")
+                ]
+                commands.push(bar_scrim)
+            # cpu-lane-loop-ok: the vector part rects of one <video controls>; bound is its span count
+            for part in _html_draw_ir_chrome_span_commands(
+                component_id + "_video_part", component_id,
+                chrome_video_control_spans(box_w, box_h, layout_device_scale()),
+                box_x, box_y, 0, 0, layout_device_scale(), clip
+            ):
+                commands.push(part)
+            return commands
         # Chrome 159 media controls over a video with no video data: a solid
         # #333333 panel for the top 30% of the box, darkening to black by 92%
         # (measured on a 120x150 box: #333333 down to y=44, #272727 at y=75,

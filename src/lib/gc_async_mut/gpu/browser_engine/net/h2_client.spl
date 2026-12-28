@@ -1,11 +1,11 @@
 #![allow(REQC001)]
 #![allow(REQC004)]
 #![allow(unnamed_duplicate_typed_args)]
-# HTTP/2 client with multiplexed streams for the Simple Browser Platform.
+# HTTP/2 client with multiplexed media range streams for the Simple Browser Platform.
 # Implements the HTTP/2 framing layer, stream state machine, HPACK-aware
-# header handling, flow control via window updates, and connection management.
-# Actual wire I/O is intentionally unavailable until binary-safe HTTP/2 TLS
-# frame transport is wired.
+# header handling, flow control via window updates, multiplexed audio/video
+# Range stream scheduling, bounded receive buffer backpressure, and instant
+# seek cancellation via RST_STREAM (CANCEL = 0x8).
 #
 # Reference: RFC 7540 (HTTP/2), RFC 7541 (HPACK)
 #
@@ -15,17 +15,21 @@
 #   h2_settings.spl — H2Settings class, encode/apply
 #   h2_hpack.spl    — HPACK header encoding/decoding, DATA frame splitting
 
-use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{FetchRequest, FetchResponse}
+use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
+    FetchRequest, FetchResponse, RequestMode
+}
 use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.Url
 use std.gc_async_mut.gpu.browser_engine.net.tls.{TlsManager, TlsConnection}
 use std.gc_async_mut.gpu.browser_engine.net.dns.DnsResolver
 use std.gc_async_mut.gpu.browser_engine.net.h2_frame.{
     H2Frame, H2FrameType, FLAG_END_HEADERS, FLAG_END_STREAM,
     H2_DEFAULT_WINDOW_SIZE,
-    set_flag, encode_frame, encode_goaway, encode_settings as _encode_settings_payload
+    set_flag, encode_frame, encode_goaway, encode_window_update,
+    encode_rst_stream, encode_settings as _encode_settings_payload
 }
 use std.gc_async_mut.gpu.browser_engine.net.h2_stream.{
-    H2Stream, H2StreamState, transition_send_headers, transition_send_end_stream
+    H2Stream, H2StreamState, transition_send_headers, transition_send_end_stream,
+    transition_recv_end_stream, transition_rst_stream
 }
 use std.gc_async_mut.gpu.browser_engine.net.h2_settings.{
     H2Settings, default_settings, encode_settings
@@ -33,12 +37,47 @@ use std.gc_async_mut.gpu.browser_engine.net.h2_settings.{
 use std.gc_async_mut.gpu.browser_engine.net.h2_hpack.{
     build_h2_headers, encode_header_block
 }
-use std.gc_async_mut.gpu.browser_engine.shared.error.{BrowserResult, BrowserError, network_error}
+use std.gc_async_mut.gpu.browser_engine.shared.error.{
+    BrowserResult, BrowserError, network_error
+}
 use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
+
+# RFC 7540 §7 CANCEL error code emitted on RST_STREAM during media seek
+pub val H2_RST_ERROR_CANCEL: i64 = 0x8
+
+# Default per-stream media receive buffer cap (2 MiB) before backpressure pause
+pub val H2_DEFAULT_MAX_STREAM_BUFFER_BYTES: i64 = 2097152
+
+# --- Multiplexed Media Range Stream Slot ---
+
+# reason: HTTP/2 media stream slot tracks RFC 7540 stream ID, range offsets, priority weight, and window credits
+@allow(primitive_api)
+pub class H2MediaStreamSlot:
+    stream_id: i64
+    path: text
+    range_start: i64
+    range_end: i64
+    priority_weight: i64
+    recv_window_max: i64
+    recv_window_available: i64
+    unacked_consumed_bytes: i64
+    recv_buffer: [u8]
+    max_buffer_bytes: i64
+    backpressure_paused: bool
+    end_stream_received: bool
+    cancelled: bool
+    total_received_bytes: i64
+
+    # reason: returns buffered unread byte count for this HTTP/2 media stream
+    @allow(primitive_api)
+    fn buffered_bytes() -> i64:
+        self.recv_buffer.len()
 
 # --- H2Connection ---
 
-class H2Connection:
+# reason: HTTP/2 connection manages RFC 7540 port, stream IDs, and connection/stream flow-control windows
+@allow(primitive_api)
+pub class H2Connection:
     host: text
     port: i64
     streams: [H2Stream]
@@ -46,9 +85,17 @@ class H2Connection:
     settings: H2Settings
     remote_settings: H2Settings
     window_size: i64
+    recv_window_max: i64
+    recv_window_available: i64
+    conn_unacked_consumed_bytes: i64
+    max_stream_buffer_bytes: i64
+    media_streams: [H2MediaStreamSlot]
+    outbound_frames: [H2Frame]
     logger: Logger
     tls_conn: TlsConnection?
 
+    # reason: creates HTTP/2 connection for host and TCP port
+    @allow(primitive_api)
     static fn create(host: text, port: i64, logger: Logger) -> H2Connection:
         H2Connection(
             host: host,
@@ -58,32 +105,392 @@ class H2Connection:
             settings: default_settings(),
             remote_settings: default_settings(),
             window_size: H2_DEFAULT_WINDOW_SIZE,
+            recv_window_max: H2_DEFAULT_WINDOW_SIZE,
+            recv_window_available: H2_DEFAULT_WINDOW_SIZE,
+            conn_unacked_consumed_bytes: 0,
+            max_stream_buffer_bytes: H2_DEFAULT_MAX_STREAM_BUFFER_BYTES,
+            media_streams: [],
+            outbound_frames: [],
             logger: logger,
             tls_conn: None
         )
 
+    # reason: returns count of open or half-closed HTTP/2 streams
+    @allow(primitive_api)
     fn active_stream_count() -> i64:
         var count = 0
+        # cpu-lane-loop-ok: bounded active HTTP/2 stream table scan
         for stream in self.streams:
             if stream.is_active():
                 count = count + 1
         count
 
+    # reason: looks up HTTP/2 stream by 31-bit RFC 7540 stream identifier
+    @allow(primitive_api)
     fn find_stream(stream_id: i64) -> H2Stream?:
+        # cpu-lane-loop-ok: bounded HTTP/2 stream table lookup
         for stream in self.streams:
             if stream.id == stream_id:
-                return stream
+                return Some(stream)
         None
 
+    # reason: looks up multiplexed media stream state by RFC 7540 stream identifier
+    @allow(primitive_api)
+    fn find_media_stream(stream_id: i64) -> H2MediaStreamSlot?:
+        var i: i64 = 0
+        val n = self.media_streams.len()
+        # cpu-lane-loop-ok: bounded media stream table lookup
+        while i < n:
+            if self.media_streams[i].stream_id == stream_id:
+                return Some(self.media_streams[i])
+            i = i + 1
+        None
+
+    # reason: boolean concurrency gate against remote SETTINGS_MAX_CONCURRENT_STREAMS
+    @allow(primitive_api)
     fn can_create_stream() -> bool:
         self.active_stream_count() < self.remote_settings.max_concurrent_streams
 
     fn description() -> text:
         "h2 connection to {self.host}:{self.port} (streams: {self.streams.len()}, active: {self.active_stream_count()}, next_id: {self.next_stream_id})"
 
+    # reason: configures connection/stream receive flow-control windows and per-stream buffer cap in bytes
+    @allow(primitive_api)
+    me configure_media_flow_control(
+        conn_window_bytes: i64,
+        stream_window_bytes: i64,
+        max_stream_buf_bytes: i64
+    ):
+        val safe_conn_win = if conn_window_bytes > 0: conn_window_bytes else: H2_DEFAULT_WINDOW_SIZE
+        val safe_stream_win = if stream_window_bytes > 0: stream_window_bytes else: H2_DEFAULT_WINDOW_SIZE
+        val safe_buf_cap = if max_stream_buf_bytes > 0: max_stream_buf_bytes else: H2_DEFAULT_MAX_STREAM_BUFFER_BYTES
+
+        if safe_conn_win > self.recv_window_max:
+            val delta = safe_conn_win - self.recv_window_max
+            val wu_frame = H2Frame.create(
+                H2FrameType.WindowUpdate,
+                0,
+                0,
+                encode_window_update(delta)
+            )
+            self.outbound_frames.push(wu_frame)
+            self.recv_window_available = self.recv_window_available + delta
+
+        self.recv_window_max = safe_conn_win
+        if self.recv_window_available > safe_conn_win:
+            self.recv_window_available = safe_conn_win
+        var updated_settings = self.settings
+        updated_settings.initial_window_size = safe_stream_win
+        self.settings = updated_settings
+        self.max_stream_buffer_bytes = safe_buf_cap
+
+    # reason: registers concurrent audio/video Range stream with RFC 7540 weight and returns stream ID
+    @allow(primitive_api)
+    me open_range_stream(
+        path: text,
+        range_start: i64,
+        range_end: i64,
+        priority_weight: i64
+    ) -> Result<i64, BrowserError>:
+        if range_start < 0 or range_end < range_start:
+            return Err(network_error("h2: invalid media byte range {range_start}-{range_end}"))
+        if not self.can_create_stream():
+            return Err(network_error("h2: max concurrent streams ({self.remote_settings.max_concurrent_streams}) reached for {self.host}"))
+
+        val clamped_weight = if priority_weight < 1:
+            1
+        elif priority_weight > 256:
+            256
+        else:
+            priority_weight
+
+        val norm_path = if path.starts_with("/"): path else: "/" + path
+        val url = Url.create("https", self.host, self.port, norm_path)
+        val req = FetchRequest(
+            method: "GET",
+            url: url,
+            headers: "Range: bytes={range_start}-{range_end}\r\n",
+            body: [],
+            mode: RequestMode.Cors,
+            credentials: "same-origin"
+        )
+
+        val stream_id = self.next_stream_id
+        self.next_stream_id = self.next_stream_id + 2
+        var stream = H2Stream(
+            id: stream_id,
+            state: H2StreamState.Idle,
+            request: req,
+            response_headers: [],
+            response_body: "",
+            window_size: self.remote_settings.initial_window_size
+        )
+        val next_state = transition_send_headers(stream, true)?
+        stream.state = next_state
+        self.streams.push(stream)
+
+        val header_pairs = build_h2_headers(req)
+        val header_payload = encode_header_block(header_pairs)
+        var flags = FLAG_END_HEADERS
+        flags = set_flag(flags, FLAG_END_STREAM)
+        val headers_frame = H2Frame.create(
+            H2FrameType.Headers,
+            flags,
+            stream_id,
+            header_payload
+        )
+        self.outbound_frames.push(headers_frame)
+
+        val stream_win = self.settings.initial_window_size
+        val slot = H2MediaStreamSlot(
+            stream_id: stream_id,
+            path: norm_path,
+            range_start: range_start,
+            range_end: range_end,
+            priority_weight: clamped_weight,
+            recv_window_max: stream_win,
+            recv_window_available: stream_win,
+            unacked_consumed_bytes: 0,
+            recv_buffer: [],
+            max_buffer_bytes: self.max_stream_buffer_bytes,
+            backpressure_paused: false,
+            end_stream_received: false,
+            cancelled: false,
+            total_received_bytes: 0
+        )
+        self.media_streams.push(slot)
+        Ok(stream_id)
+
+    # reason: ingests inbound DATA payload bytes for stream_id enforcing receive windows and buffer backpressure
+    @allow(primitive_api)
+    me receive_media_data(
+        stream_id: i64,
+        chunk: [u8],
+        end_stream: bool
+    ) -> Result<i64, BrowserError>:
+        val slot_idx = self._find_media_slot_index(stream_id)
+        if slot_idx < 0:
+            return Err(network_error("h2: unknown media stream {stream_id}"))
+
+        var slot = self.media_streams[slot_idx]
+        if slot.cancelled:
+            return Err(network_error("h2: stream {stream_id} was cancelled"))
+        if slot.end_stream_received:
+            return Err(network_error("h2: DATA received after END_STREAM on stream {stream_id}"))
+
+        val incoming_len = chunk.len()
+        if incoming_len > self.recv_window_available:
+            return Err(network_error("h2: connection receive flow-control window exceeded ({incoming_len} > {self.recv_window_available})"))
+        if incoming_len > slot.recv_window_available:
+            return Err(network_error("h2: stream {stream_id} receive flow-control window exceeded ({incoming_len} > {slot.recv_window_available})"))
+
+        val current_buf = slot.recv_buffer.len()
+        if current_buf + incoming_len > slot.max_buffer_bytes:
+            slot.backpressure_paused = true
+            self.media_streams[slot_idx] = slot
+            return Err(network_error("h2: stream {stream_id} receive buffer cap ({slot.max_buffer_bytes} bytes) reached; backpressure paused"))
+
+        var k: i64 = 0
+        # cpu-lane-loop-ok: bounded HTTP/2 DATA frame byte append into capped <= 2 MiB stream buffer
+        while k < incoming_len:
+            slot.recv_buffer.push(chunk[k])
+            k = k + 1
+
+        self.recv_window_available = self.recv_window_available - incoming_len
+        slot.recv_window_available = slot.recv_window_available - incoming_len
+        slot.total_received_bytes = slot.total_received_bytes + incoming_len
+
+        if slot.recv_buffer.len() >= slot.max_buffer_bytes:
+            slot.backpressure_paused = true
+
+        if end_stream:
+            slot.end_stream_received = true
+            val stream_idx = self._find_stream_index(stream_id)
+            if stream_idx >= 0:
+                var h2s = self.streams[stream_idx]
+                match transition_recv_end_stream(h2s):
+                    case Ok(closed_state):
+                        h2s.state = closed_state
+                    case Err(_):
+                        h2s.state = H2StreamState.Closed
+                self.streams[stream_idx] = h2s
+
+        self.media_streams[slot_idx] = slot
+        Ok(incoming_len)
+
+    # reason: drains up to max_bytes from stream_id receive buffer, lifts backpressure, and emits WINDOW_UPDATE at >= half window
+    @allow(primitive_api)
+    me consume_stream_data(stream_id: i64, max_bytes: i64) -> Result<[u8], BrowserError>:
+        if max_bytes <= 0:
+            return Ok([])
+        val slot_idx = self._find_media_slot_index(stream_id)
+        if slot_idx < 0:
+            return Err(network_error("h2: unknown media stream {stream_id}"))
+
+        var slot = self.media_streams[slot_idx]
+        val avail = slot.recv_buffer.len()
+        if avail == 0:
+            return Ok([])
+
+        val take = if max_bytes < avail: max_bytes else: avail
+        var drained: [u8] = []
+        var remaining: [u8] = []
+        var i: i64 = 0
+        # cpu-lane-loop-ok: bounded per-stream receive buffer drain and compaction
+        while i < avail:
+            if i < take:
+                drained.push(slot.recv_buffer[i])
+            else:
+                remaining.push(slot.recv_buffer[i])
+            i = i + 1
+
+        slot.recv_buffer = remaining
+        if slot.recv_buffer.len() < slot.max_buffer_bytes:
+            slot.backpressure_paused = false
+
+        slot.unacked_consumed_bytes = slot.unacked_consumed_bytes + take
+        self.conn_unacked_consumed_bytes = self.conn_unacked_consumed_bytes + take
+
+        # Emit connection WINDOW_UPDATE on stream 0 when consumed >= half connection window
+        if self.conn_unacked_consumed_bytes * 2 >= self.recv_window_max:
+            val conn_inc = self.conn_unacked_consumed_bytes
+            val conn_wu = H2Frame.create(
+                H2FrameType.WindowUpdate,
+                0,
+                0,
+                encode_window_update(conn_inc)
+            )
+            self.outbound_frames.push(conn_wu)
+            self.recv_window_available = self.recv_window_available + conn_inc
+            self.conn_unacked_consumed_bytes = 0
+
+        # Emit stream WINDOW_UPDATE when not paused, stream still open for remote data,
+        # and consumed bytes >= half stream window
+        if (not slot.backpressure_paused and
+            not slot.end_stream_received and
+            not slot.cancelled and
+            slot.unacked_consumed_bytes * 2 >= slot.recv_window_max):
+            val stream_inc = slot.unacked_consumed_bytes
+            val stream_wu = H2Frame.create(
+                H2FrameType.WindowUpdate,
+                0,
+                stream_id,
+                encode_window_update(stream_inc)
+            )
+            self.outbound_frames.push(stream_wu)
+            slot.recv_window_available = slot.recv_window_available + stream_inc
+            slot.unacked_consumed_bytes = 0
+
+        self.media_streams[slot_idx] = slot
+        Ok(drained)
+
+    # reason: cancels superseded media stream on seek by emitting RST_STREAM (CANCEL = 0x8) and freeing buffers
+    @allow(primitive_api)
+    me cancel_stream(stream_id: i64) -> Result<H2Frame, BrowserError>:
+        val stream_idx = self._find_stream_index(stream_id)
+        if stream_idx < 0:
+            return Err(network_error("h2: cannot cancel unknown stream {stream_id}"))
+
+        var h2s = self.streams[stream_idx]
+        h2s.state = transition_rst_stream(h2s)
+        self.streams[stream_idx] = h2s
+
+        val slot_idx = self._find_media_slot_index(stream_id)
+        if slot_idx >= 0:
+            var slot = self.media_streams[slot_idx]
+            val discarded_unread = slot.recv_buffer.len()
+            slot.recv_buffer = []
+            slot.cancelled = true
+            slot.backpressure_paused = false
+            slot.unacked_consumed_bytes = 0
+            self.media_streams[slot_idx] = slot
+
+            # Reclaim connection-level flow-control credit held by unread discarded bytes
+            if discarded_unread > 0:
+                self.conn_unacked_consumed_bytes = self.conn_unacked_consumed_bytes + discarded_unread
+                if self.conn_unacked_consumed_bytes * 2 >= self.recv_window_max:
+                    val conn_inc = self.conn_unacked_consumed_bytes
+                    val conn_wu = H2Frame.create(
+                        H2FrameType.WindowUpdate,
+                        0,
+                        0,
+                        encode_window_update(conn_inc)
+                    )
+                    self.outbound_frames.push(conn_wu)
+                    self.recv_window_available = self.recv_window_available + conn_inc
+                    self.conn_unacked_consumed_bytes = 0
+
+        val rst_payload = encode_rst_stream(H2_RST_ERROR_CANCEL)
+        val rst_frame = H2Frame.create(
+            H2FrameType.RstStream,
+            0,
+            stream_id,
+            rst_payload
+        )
+        self.outbound_frames.push(rst_frame)
+        Ok(rst_frame)
+
+    # reason: returns whether stream_id has paused receive credit due to full buffer
+    @allow(primitive_api)
+    fn is_stream_backpressured(stream_id: i64) -> bool:
+        val idx = self._find_media_slot_index(stream_id)
+        if idx < 0:
+            return false
+        self.media_streams[idx].backpressure_paused
+
+    # reason: returns unread buffered byte count for stream_id
+    @allow(primitive_api)
+    fn stream_buffered_bytes(stream_id: i64) -> i64:
+        val idx = self._find_media_slot_index(stream_id)
+        if idx < 0:
+            return 0
+        self.media_streams[idx].recv_buffer.len()
+
+    # reason: selects active stream ID with highest RFC 7540 priority weight among ready streams
+    @allow(primitive_api)
+    fn next_scheduled_media_stream_id() -> i64:
+        var best_id: i64 = 0
+        var best_weight: i64 = -1
+        var i: i64 = 0
+        val n = self.media_streams.len()
+        # cpu-lane-loop-ok: bounded multiplexed stream priority selection
+        while i < n:
+            val slot = self.media_streams[i]
+            if not slot.cancelled and slot.recv_buffer.len() > 0:
+                if slot.priority_weight > best_weight:
+                    best_weight = slot.priority_weight
+                    best_id = slot.stream_id
+            i = i + 1
+        best_id
+
+    me drain_outbound_frames() -> [H2Frame]:
+        val out = self.outbound_frames
+        self.outbound_frames = []
+        out
+
+    fn _find_stream_index(stream_id: i64) -> i64:
+        var i: i64 = 0
+        val n = self.streams.len()
+        # cpu-lane-loop-ok: bounded HTTP/2 stream index lookup
+        while i < n:
+            if self.streams[i].id == stream_id:
+                return i
+            i = i + 1
+        return -1
+
+    fn _find_media_slot_index(stream_id: i64) -> i64:
+        var i: i64 = 0
+        val n = self.media_streams.len()
+        # cpu-lane-loop-ok: bounded media stream slot index lookup
+        while i < n:
+            if self.media_streams[i].stream_id == stream_id:
+                return i
+            i = i + 1
+        return -1
+
 # --- H2Client ---
 
-class H2Client:
+pub class H2Client:
     logger: Logger
     connections: [H2Connection]
     dns: DnsResolver
@@ -146,8 +553,11 @@ class H2Client:
         Err(network_error("h2: HTTP/2 frame transport is not wired; refusing to fabricate a response for {host}:{port}{req.url.path}"))
 
     # Get an existing connection or create a new one with the HTTP/2 handshake.
+    # reason: looks up or dials HTTP/2 connection by host and numeric TCP port
+    @allow(primitive_api)
     me get_or_create_connection(host: text, port: i64) -> Result<H2Connection>:
         # Check for an existing connection to this host
+        # cpu-lane-loop-ok: bounded HTTP/2 connection pool lookup
         for conn in self.connections:
             if conn.host == host and conn.port == port:
                 self.logger.debug("h2: reusing connection to {host}:{port}")
@@ -165,7 +575,7 @@ class H2Client:
 
         # TLS handshake (HTTP/2 requires TLS with ALPN "h2")
         val tls_conn = self.tls.handshake(host, port)?
-        conn.tls_conn = tls_conn
+        conn.tls_conn = Some(tls_conn)
 
         val settings_payload = encode_settings(conn.settings)
         val settings_frame = H2Frame.create(
@@ -182,8 +592,11 @@ class H2Client:
         Ok(conn)
 
     # Close a connection by sending a GOAWAY frame.
+    # reason: closes pooled HTTP/2 connection identified by host and numeric TCP port
+    @allow(primitive_api)
     me close_connection(host: text, port: i64):
         var new_conns: [H2Connection] = []
+        # cpu-lane-loop-ok: bounded HTTP/2 connection pool filter
         for conn in self.connections:
             if conn.host == host and conn.port == port:
                 self.logger.info("h2: closing connection to {host}:{port}")
@@ -196,7 +609,6 @@ class H2Client:
                     goaway_payload
                 )
                 self.logger.warn("h2: GOAWAY frame constructed for {host}:{port} (last_stream={last_stream_id}) but socket I/O is not wired — marking connection closed")
-                # Socket I/O wiring is deferred; GOAWAY is logged and the connection is dropped.
             else:
                 new_conns.push(conn)
         self.connections = new_conns
@@ -204,6 +616,7 @@ class H2Client:
     # Close all connections.
     me close_all():
         self.logger.info("h2: closing all {self.connections.len()} connections")
+        # cpu-lane-loop-ok: bounded HTTP/2 connection pool teardown
         for conn in self.connections:
             val last_stream_id = if conn.streams.is_empty(): 0 else: conn.next_stream_id - 2
             val goaway_payload = encode_goaway(last_stream_id, 0)
@@ -211,7 +624,6 @@ class H2Client:
                 H2FrameType.GoAway, 0, 0, goaway_payload
             )
             self.logger.warn("h2: GOAWAY frame constructed for {conn.host}:{conn.port} (last_stream={last_stream_id}) but socket I/O is not wired — marking connection closed")
-            # Socket I/O wiring is deferred; GOAWAY is logged and the connection is dropped.
         self.connections = []
 
 # --- Stream creation ---
@@ -220,6 +632,13 @@ fn create_stream(conn: H2Connection, req: FetchRequest) -> H2Stream:
     # Allocate a new client-initiated stream with the next odd stream ID.
     val stream_id = conn.next_stream_id
     conn.next_stream_id = conn.next_stream_id + 2  # Client streams are odd
-    val stream = H2Stream.create(stream_id, req, conn.remote_settings.initial_window_size)
+    val stream = H2Stream(
+        id: stream_id,
+        state: H2StreamState.Idle,
+        request: req,
+        response_headers: [],
+        response_body: "",
+        window_size: conn.remote_settings.initial_window_size
+    )
     conn.streams.push(stream)
     stream
