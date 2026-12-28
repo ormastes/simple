@@ -1,6 +1,6 @@
 # A bare `T` field of a generic struct: raw word stored, tagged word read
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** CLOSED (P1)
 **Date:** 2026-12-23
 
 ```simple
