@@ -15,6 +15,8 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 # shellcheck source=../lib/host.shs
 . "$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs"
+# shellcheck source=./lib/cc-link-guard.shs
+. "$SCRIPT_DIR/lib/cc-link-guard.shs"
 
 ALL_NATIVE_PLATFORMS="darwin-arm64 darwin-x86_64 windows-x86_64-msvc"
 
@@ -321,7 +323,7 @@ EOF
   grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_CC from LLVM_PREFIX" >&2; exit 1; }
   grep -Fq "PATH=$_mock_llvm_abs/bin:" "$_mac_prefix_env" || { echo "SELFTEST FAIL: PATH missing LLVM_PREFIX/bin prefix" >&2; exit 1; }
   grep -Eq '^MACOSX_DEPLOYMENT_TARGET=.+' "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
-  grep -Fqx "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=" "$_mac_prefix_env" || { echo "SELFTEST FAIL: expected empty SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB when unset" >&2; exit 1; }
+  grep -Eq '^SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=[0-9]+$' "$_mac_prefix_env" || { echo "SELFTEST FAIL: expected auto-scaled numeric SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB when unset for multi-thread build" >&2; exit 1; }
   grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_ID=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_ID when unset" >&2; exit 1; }
   grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_EXEC=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_EXEC when unset" >&2; exit 1; }
   grep -Fqx "SIMPLE_BOOTSTRAP_RSS_CAP_MODE=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_RSS_CAP_MODE when unset" >&2; exit 1; }
@@ -748,6 +750,10 @@ run_native_build() {
   if [ "$THREADS" -le 1 ]; then
     _single_low_mem="SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
   fi
+  _tree_budget_kib="${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}"
+  if [ -z "$_tree_budget_kib" ] && [ "$THREADS" -gt 1 ]; then
+    _tree_budget_kib=$(resolve_release_tree_memory_budget_kib)
+  fi
   _msvc_mode_env="SIMPLE_FILE_WORKERS=1 SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH:-64}"
   if [ "${SIMPLE_HIR_SHARDING:-}" = "0" ]; then
     _msvc_mode_env="$_msvc_mode_env SIMPLE_HIR_SHARDING=0"
@@ -761,8 +767,8 @@ run_native_build() {
       _np_tmp=$(native_path "$OUT_DIR/tmp/$_label")
       _np_src=$(native_path "$SOURCE_ROOT/src")
       _np_cdir=$(native_path "$_cdir")
-      _np_fe=$(native_path "$_cdir/frontend")
-      _np_hir=$(native_path "$_cdir/hir")
+      _np_fe=$(native_path "${SIMPLE_FRONTEND_CACHE_DIR:-$CACHE_DIR/frontend}")
+      _np_hir=$(native_path "${SIMPLE_HIR_CACHE_DIR:-$CACHE_DIR/hir}")
       # Clean env -i with ONLY HIR-profile-admitted Windows MSVC keys (LIB, INCLUDE,
       # SYSTEMROOT, WINDIR, COMSPEC, PATHEXT, CC, SIMPLE_LLVM_PATH, etc.).
       # Windows lacks POSIX wait4 process observation (worker_hir_owner_v1.spl), so
@@ -807,7 +813,7 @@ run_native_build() {
         SIMPLE_STAGE3_STREAMING_SURFACES="1" \
         SIMPLE_MIR_SHARD_WORKER_KB="4194304" \
         SIMPLE_SHARD_MEM_CLAMP="1" \
-        ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
+        ${_tree_budget_kib:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$_tree_budget_kib} \
         ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
         ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
         ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
@@ -840,6 +846,12 @@ run_native_build() {
       elif [ -z "$_darwin_cc" ] && command -v clang >/dev/null 2>&1; then
         _darwin_cc=$(command -v clang)
       fi
+      if [ -n "$_darwin_cc" ] && [ -n "${SIMPLE_RELEASE_LINK_JOBS:-}${SIMPLE_RELEASE_LINK_THREADS:-}${SIMPLE_RELEASE_LINK_GUARD:-}" ]; then
+        _darwin_cc_wrap="$OUT_DIR/toolchain/darwin-clang"
+        write_guarded_cc_wrapper "$_darwin_cc_wrap" "${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}" \
+          "${SIMPLE_RELEASE_LINK_JOBS:-1}" "${SIMPLE_RELEASE_LINK_THREADS:-1}" darwin "$_darwin_cc"
+        _darwin_cc="$_darwin_cc_wrap"
+      fi
       _darwin_path="$PATH"
       [ -n "$_darwin_llvm_bin" ] && _darwin_path="$_darwin_llvm_bin:$_darwin_path"
       env -i \
@@ -858,9 +870,9 @@ run_native_build() {
         SIMPLE_LIB="$SOURCE_ROOT/src" \
         SIMPLE_CACHE_SCOPE="$_scope" \
         SIMPLE_FRONTEND_CACHE="1" \
-        SIMPLE_FRONTEND_CACHE_DIR="$_cdir/frontend" \
+        SIMPLE_FRONTEND_CACHE_DIR="${SIMPLE_FRONTEND_CACHE_DIR:-$CACHE_DIR/frontend}" \
         SIMPLE_HIR_CACHE="1" \
-        SIMPLE_HIR_CACHE_DIR="$_cdir/hir" \
+        SIMPLE_HIR_CACHE_DIR="${SIMPLE_HIR_CACHE_DIR:-$CACHE_DIR/hir}" \
         SIMPLE_HIR_SHARD_CLAIM_LIMIT="${SIMPLE_HIR_SHARD_CLAIM_LIMIT:-0}" \
         SIMPLE_NATIVE_ARENA_DECLS="1" \
         SIMPLE_NO_STUB_FALLBACK="1" \
@@ -869,7 +881,7 @@ run_native_build() {
         SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
         SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cdir" \
         SIMPLE_SHARD_MEM_CLAMP="1" \
-        ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
+        ${_tree_budget_kib:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$_tree_budget_kib} \
         ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
         ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
         ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \

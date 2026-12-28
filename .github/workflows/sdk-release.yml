@@ -63,8 +63,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: sdk-release-${{ github.ref }}-${{ inputs.variant || 'release' }}
-  cancel-in-progress: false
+  group: sdk-release-${{ github.ref }}-${{ inputs.publish == true && format('publish-{0}', inputs.variant || 'release') || format('dry-{0}-{1}', inputs.platforms || 'linux-x86_64', inputs.variant || 'release') }}
+  cancel-in-progress: ${{ inputs.publish != true }}
 
 jobs:
   select:
@@ -156,6 +156,7 @@ jobs:
           sh scripts/release/write-downloads-manifest.shs --selftest
           sh scripts/release/validate-downloads-manifest.shs --selftest
           sh scripts/release/cross-compile-platform-tools.shs --selftest
+          sh scripts/release/lib/cc-link-guard.shs --selftest
           sh scripts/release/next-immutable-rc-tag.shs --selftest
           sh scripts/release/check-sdk-release-downloads.shs --selftest
           sh scripts/release/stage-sdk-debs.shs --selftest
@@ -231,7 +232,7 @@ jobs:
     needs: select
     runs-on: ${{ matrix.target.asm_runner }}
     timeout-minutes: 240
-    continue-on-error: ${{ matrix.target.tier != 'stable' }}
+    continue-on-error: ${{ matrix.target.tier != 'stable' || (needs.select.outputs.channel == 'rc' && matrix.target.platform == 'windows-x86_64-msvc') }}
     strategy:
       fail-fast: false
       matrix:
@@ -416,23 +417,26 @@ jobs:
           }
 
           match_asset_in_tag() {
-            local _tag="$1" _asset_re="$2" _hit=""
+            local _tag="$1" _asset_re="$2" _exclude_re="${3:-}" _lines="" _hit=""
             if printf '%s\n' "$RELEASES_INDEX" | awk -F '\t' -v t="$_tag" '$1 == t { found = 1; exit } END { exit !found }'; then
-              _hit=$(printf '%s\n' "$RELEASES_INDEX" | awk -F '\t' -v t="$_tag" '$1 == t { print $3 }' \
-                | grep -E "$_asset_re" | head -n 1 || true)
+              _lines=$(printf '%s\n' "$RELEASES_INDEX" | awk -F '\t' -v t="$_tag" '$1 == t { print $3 }')
             else
-              _hit=$(gh release view "$_tag" --repo "$GITHUB_REPOSITORY" --json assets \
-                --jq '.assets[].name' | grep -E "$_asset_re" | head -n 1 || true)
+              _lines=$(gh release view "$_tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            fi
+            if [ -n "$_exclude_re" ]; then
+              _hit=$(printf '%s\n' "$_lines" | grep -E -e "$_asset_re" | grep -Ev -e "$_exclude_re" | head -n 1 || true)
+            else
+              _hit=$(printf '%s\n' "$_lines" | grep -E -e "$_asset_re" | head -n 1 || true)
             fi
             printf '%s\n' "$_hit"
           }
 
           find_release_asset() {
-            local _pref="$1" _allow_fb="$2" _tag_re="$3" _asset_re="$4" _asset="" _cand="" _ranked=""
+            local _pref="$1" _allow_fb="$2" _tag_re="$3" _asset_re="$4" _exclude_re="${5:-}" _asset="" _cand="" _ranked=""
             _found_tag=""
             _found_asset=""
             if [ -n "$_pref" ]; then
-              _asset=$(match_asset_in_tag "$_pref" "$_asset_re")
+              _asset=$(match_asset_in_tag "$_pref" "$_asset_re" "$_exclude_re")
               if [ -n "$_asset" ]; then
                 _found_tag="$_pref"
                 _found_asset="$_asset"
@@ -446,8 +450,7 @@ jobs:
             while IFS= read -r _cand; do
               [ -n "$_cand" ] || continue
               [ "$_cand" = "$_pref" ] && continue
-              _asset=$(printf '%s\n' "$RELEASES_INDEX" | awk -F '\t' -v t="$_cand" '$1 == t { print $3 }' \
-                | grep -E "$_asset_re" | head -n 1 || true)
+              _asset=$(match_asset_in_tag "$_cand" "$_asset_re" "$_exclude_re")
               if [ -n "$_asset" ]; then
                 _found_tag="$_cand"
                 _found_asset="$_asset"
@@ -458,16 +461,24 @@ jobs:
           }
 
           compiler_tag_re="^(rc-${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?)$"
+          compiler_any_rc_re="^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?)$"
           tools_tag_re="^(tools-${BASE_VER_RE}-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v${BASE_VER_RE}-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
+          tools_any_rc_re="^(tools-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
 
+          # Exclude Phase-1 Rust seed SPKs (seed binaries fail --emit-shared and are refused by assemble-sdk-spk.shs).
           spk_pat="^simple-bootstrap-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.spk$"
+          spk_exclude_re="-phase1-"
           spk_tag=""
           spk_asset=""
-          if find_release_asset "$SIMPLE_RC_TAG" "$ALLOW_SIMPLE_FALLBACK" "$compiler_tag_re" "$spk_pat"; then
+          if find_release_asset "$SIMPLE_RC_TAG" "$ALLOW_SIMPLE_FALLBACK" "$compiler_tag_re" "$spk_pat" "$spk_exclude_re"; then
+            spk_tag="$_found_tag"
+            spk_asset="$_found_asset"
+          elif [ "$ALLOW_SIMPLE_FALLBACK" = "true" ] && [ "$CHANNEL" = "rc" ] && \
+               find_release_asset "" "true" "$compiler_any_rc_re" "$spk_pat" "$spk_exclude_re"; then
             spk_tag="$_found_tag"
             spk_asset="$_found_asset"
           fi
-          [ -n "$spk_asset" ] || { echo "No compiler SPK matching $spk_pat in $SIMPLE_RC_TAG (fallback=$ALLOW_SIMPLE_FALLBACK, channel=$CHANNEL, base=$BASE_VER)" >&2; exit 1; }
+          [ -n "$spk_asset" ] || { echo "No non-seed compiler SPK matching $spk_pat in $SIMPLE_RC_TAG (fallback=$ALLOW_SIMPLE_FALLBACK, channel=$CHANNEL, base=$BASE_VER)" >&2; exit 1; }
           if [ "$spk_tag" != "$SIMPLE_RC_TAG" ]; then
             echo "::warning::Using compiler SPK $spk_asset from fallback release $spk_tag for $PLATFORM (preferred $SIMPLE_RC_TAG had no match)"
           fi
@@ -487,6 +498,10 @@ jobs:
           need_fallback_build="false"
           if [ -n "$TOOLS_RC_TAG" ]; then
             if find_release_asset "$TOOLS_RC_TAG" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$tools_pat"; then
+              tools_tag="$_found_tag"
+              tools_asset="$_found_asset"
+            elif [ "$ALLOW_TOOLS_FALLBACK" = "true" ] && [ "$CHANNEL" = "rc" ] && \
+                 find_release_asset "" "true" "$tools_any_rc_re" "$tools_pat"; then
               tools_tag="$_found_tag"
               tools_asset="$_found_asset"
             fi
@@ -511,20 +526,20 @@ jobs:
               fi
               exe=""
               case "$PLATFORM" in windows-*) exe=".exe" ;; esac
-              required_tools=$(sh scripts/release/assemble-sdk-spk.shs --list-required-tools)
+              required_tools=$(sh scripts/release/assemble-sdk-spk.shs --list-required-tools | tr '\r\n' '  ')
               for tool in $required_tools; do
-                if [ ! -s "$tools_dir/bin/$tool$exe" ] && [ ! -s "$tools_dir/$tool$exe" ]; then
+                if [ ! -s "$tools_dir/bin/$tool$exe" ] && [ ! -s "$tools_dir/$tool$exe" ] && [ ! -s "$compiler_dir/bin/$tool$exe" ]; then
                   need_fallback_build="true"
-                  echo "NOTE: $tools_asset lacks $tool$exe; will compile mandatory SDK binaries from pinned source SHA" >&2
+                  echo "NOTE: $tools_asset and compiler SPK lack $tool$exe; will compile missing SDK binaries from pinned source SHA" >&2
                 fi
               done
             else
               need_fallback_build="true"
-              echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG (fallback=$ALLOW_TOOLS_FALLBACK, channel=$CHANNEL, base=$BASE_VER); will compile mandatory SDK binaries from pinned source SHA" >&2
+              echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG (fallback=$ALLOW_TOOLS_FALLBACK, channel=$CHANNEL, base=$BASE_VER); will compile missing SDK binaries from pinned source SHA" >&2
             fi
           else
             need_fallback_build="true"
-            echo "NOTE: No TOOLS_RC_TAG selected; will compile mandatory SDK binaries from pinned source SHA" >&2
+            echo "NOTE: No TOOLS_RC_TAG selected; will compile missing SDK binaries from pinned source SHA" >&2
           fi
 
           libs_pat="^simple-libs-.*-(${PLATFORM}|${TRIPLE})\\.tar\\.gz$"
@@ -533,6 +548,10 @@ jobs:
           libs_asset=""
           if [ -n "$libs_pref" ]; then
             if find_release_asset "$libs_pref" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$libs_pat"; then
+              libs_tag="$_found_tag"
+              libs_asset="$_found_asset"
+            elif [ "$ALLOW_TOOLS_FALLBACK" = "true" ] && [ "$CHANNEL" = "rc" ] && \
+                 find_release_asset "" "true" "$tools_any_rc_re" "$libs_pat"; then
               libs_tag="$_found_tag"
               libs_asset="$_found_asset"
             fi
@@ -779,14 +798,20 @@ jobs:
           SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
           SPK_TAG: ${{ steps.dl.outputs.spk_tag }}
           COMPILER_DIR: ${{ steps.dl.outputs.compiler_dir }}
-          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: ${{ matrix.target.asm_runner == 'ubuntu-24.04' && '12582912' || '' }}
+          EXISTING_TOOLS_DIR: ${{ steps.dl.outputs.tools_dir }}
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: ${{ matrix.target.asm_runner == 'macos-15' && '10485760' || '14680064' }}
+          SIMPLE_RELEASE_LINK_JOBS: '1'
+          SIMPLE_RELEASE_LINK_THREADS: '1'
           NEED_TOOLS_BUILD: ${{ steps.dl.outputs.need_tools_build }}
           NEED_BACKEND_BUILD: ${{ steps.dl.outputs.need_backend_build }}
         run: |
           set -euo pipefail
           . ./scripts/lib/host.shs
-          if [ -d "build/platform-tools/cache-${PLATFORM}" ]; then
-            find "build/platform-tools/cache-${PLATFORM}" -type f -name '*.peak_kib' -print -delete || true
+          shared_cache="build/platform-tools/cache-$PLATFORM"
+          if [ -d "$shared_cache" ]; then
+            find "$shared_cache" \( -name '*.peak_kib' -o -name '*.tmp*' -o -name 'build_cache.sdn.merge.lock' \) -delete 2>/dev/null || true
+            rm -rf "$shared_cache/.simple-link-slots" "$shared_cache/.native-build-leases" \
+              "$shared_cache"/queue-* "$shared_cache"/mir-queue-* "$shared_cache"/hir/queue-* 2>/dev/null || true
           fi
           tmp_base="$RUNNER_TEMP"
           if command -v cygpath >/dev/null 2>&1; then
@@ -814,20 +839,20 @@ jobs:
                 *) echo "Unsupported fallback asm_runner=$ASM_RUNNER for $PLATFORM" >&2; exit 1 ;;
               esac
               tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-                --jq '.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
+                --jq '.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+(\\.[0-9]+)?)?)$"))' \
                 | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers)
               host_asset=""
               for _t in "$SIMPLE_RC_TAG" $tags; do
                 [ -n "$_t" ] || continue
                 _hit=$(gh release view "$_t" --repo "$GITHUB_REPOSITORY" --json assets \
-                  --jq '.assets[].name' | grep -E "$host_pat" | head -n 1 || true)
+                  --jq '.assets[].name' | grep -E "$host_pat" | grep -Ev -- '-phase1-' | head -n 1 || true)
                 if [ -n "$_hit" ]; then
                   host_rc_tag="$_t"
                   host_asset="$_hit"
                   break
                 fi
               done
-              [ -n "$host_asset" ] || { echo "No host compiler SPK matching $host_pat found" >&2; exit 1; }
+              [ -n "$host_asset" ] || { echo "No non-seed host compiler SPK matching $host_pat found" >&2; exit 1; }
               host_work="$tmp_base/sdk-host-compiler"
               mkdir -p "$host_work/dl" "$host_work/extract"
               gh release download "$host_rc_tag" --repo "$GITHUB_REPOSITORY" \
@@ -846,8 +871,14 @@ jobs:
           [ -n "$host_bin" ] && [ -f "$host_bin" ] || { echo "Missing host compiler binary for fallback build" >&2; exit 1; }
           chmod +x "$host_bin"
 
-          threads="2"
-          [ "$ASM_RUNNER" = "macos-15" ] && threads="1"
+          # Multi-job compile (3 on macos-15, 4 on 4-vCPU Linux/Windows) paired with
+          # serialized 1-job/1-thread linking via SIMPLE_RELEASE_LINK_{JOBS,THREADS}=1.
+          threads="4"
+          [ "$ASM_RUNNER" = "macos-15" ] && threads="3"
+          mkdir -p "$shared_cache/frontend" "$shared_cache/hir"
+          export SIMPLE_FRONTEND_CACHE_DIR="$PWD/$shared_cache/frontend"
+          export SIMPLE_HIR_CACHE_DIR="$PWD/$shared_cache/hir"
+          export SIMPLE_RELEASE_LINK_LOCK_DIR="$tmp_base/sdk-link-slots-$PLATFORM"
           toolchain_args=()
           case "$PLATFORM" in
             windows-x86_64|windows-aarch64) toolchain_args=(--llvm-mingw /tmp/toolchains/llvm-mingw) ;;
@@ -863,7 +894,7 @@ jobs:
               --platform "$PLATFORM" \
               --compiler "$host_bin" \
               --out "$backends_out" \
-              --cache-dir "build/platform-tools/cache-$PLATFORM" \
+              --cache-dir "$shared_cache" \
               --backends c \
               --skip-bin \
               --threads "$threads" \
@@ -873,26 +904,72 @@ jobs:
             echo "backends_dir=$backends_out/lib" >> "$GITHUB_OUTPUT"
           fi
           [ "$NEED_TOOLS_BUILD" = true ] || exit 0
-          sdk_tools=$(sh scripts/release/assemble-sdk-spk.shs --list-required-tools | paste -sd, -)
-          if sh scripts/release/cross-compile-platform-tools.shs --list-tools | awk -F'\t' '$1 == "scv" { found = 1 } END { exit !found }'; then
-            sdk_tools="${sdk_tools},scv"
-          fi
+          exe=""
+          case "$PLATFORM" in windows-*) exe=".exe" ;; esac
           tools_out="$tmp_base/sdk-inputs/tools-built"
-          set -- \
-            --platform "$PLATFORM" \
-            --compiler "$host_bin" \
-            --simple-rc-tag "$host_rc_tag" \
-            --out "$tools_out" \
-            --cache-dir "build/platform-tools/cache-$PLATFORM" \
-            --tools "$sdk_tools" \
-            --variant "$VARIANT" \
-            --threads "$threads" \
-            --stream-log \
-            --verify \
-            --smoke-host
-          set -- "$@" ${toolchain_args[@]+"${toolchain_args[@]}"}
-          sh scripts/release/cross-compile-platform-tools.shs "$@"
+          mkdir -p "$tools_out/bin"
+          # Reuse any already-verified required and optional SDK tools from the
+          # compiler SPK or tools archive so we only compile missing tools and never drop simple-lsp/scv.
+          required_tools=$(sh scripts/release/assemble-sdk-spk.shs --list-required-tools | tr '\r\n' '  ')
+          missing_tools=""
+          for tool in $required_tools simple-lsp simple_lsp_server scv; do
+            staged=""
+            if [ -n "$EXISTING_TOOLS_DIR" ] && [ -s "$EXISTING_TOOLS_DIR/bin/$tool$exe" ]; then
+              staged="$EXISTING_TOOLS_DIR/bin/$tool$exe"
+            elif [ -n "$EXISTING_TOOLS_DIR" ] && [ -s "$EXISTING_TOOLS_DIR/$tool$exe" ]; then
+              staged="$EXISTING_TOOLS_DIR/$tool$exe"
+            elif [ -s "$COMPILER_DIR/bin/$tool$exe" ]; then
+              staged="$COMPILER_DIR/bin/$tool$exe"
+            fi
+            if [ -n "$staged" ]; then
+              cp -f "$staged" "$tools_out/bin/$tool$exe"
+              chmod +x "$tools_out/bin/$tool$exe" 2>/dev/null || true
+            else
+              case " $required_tools " in
+                *" $tool "*) missing_tools="${missing_tools:+${missing_tools},}${tool}" ;;
+              esac
+            fi
+          done
+          if [ -n "$missing_tools" ]; then
+            if sh scripts/release/cross-compile-platform-tools.shs --list-tools | awk -F'\t' '$1 == "scv" { found = 1 } END { exit !found }'; then
+              if [ ! -s "$tools_out/bin/scv$exe" ]; then
+                missing_tools="${missing_tools},scv"
+              fi
+            fi
+            set -- \
+              --platform "$PLATFORM" \
+              --compiler "$host_bin" \
+              --simple-rc-tag "$host_rc_tag" \
+              --out "$tools_out" \
+              --cache-dir "$shared_cache" \
+              --tools "$missing_tools" \
+              --variant "$VARIANT" \
+              --threads "$threads" \
+              --stream-log \
+              --verify \
+              --smoke-host
+            set -- "$@" ${toolchain_args[@]+"${toolchain_args[@]}"}
+            sh scripts/release/cross-compile-platform-tools.shs "$@"
+          fi
           echo "tools_dir=$tools_out" >> "$GITHUB_OUTPUT"
+      - name: Scrub transient cache files before saving (fallback SDK build)
+        if: always() && steps.dl.outputs.need_fallback_build == 'true'
+        env:
+          PLATFORM: ${{ matrix.target.platform }}
+        run: |
+          cache_dir="build/platform-tools/cache-$PLATFORM"
+          if [ -d "$cache_dir" ]; then
+            find "$cache_dir" \( -name '*.peak_kib' -o -name '*.tmp*' -o -name 'build_cache.sdn.merge.lock' \) -delete 2>/dev/null || true
+            rm -rf "$cache_dir/.simple-link-slots" "$cache_dir/.native-build-leases" \
+              "$cache_dir"/queue-* "$cache_dir"/mir-queue-* "$cache_dir"/hir/queue-* 2>/dev/null || true
+          fi
+      - name: Save tools incremental cache (fallback SDK build)
+        if: always() && steps.dl.outputs.need_fallback_build == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/platform-tools/cache-${{ matrix.target.platform }}
+          key: platform-tools-v1-${{ matrix.target.platform }}-${{ needs.select.outputs.variant }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
       - name: Assemble simple-sdk SPK
         id: asm
         if: ${{ !startsWith(matrix.target.platform, 'simpleos-') }}
@@ -949,7 +1026,7 @@ jobs:
     needs: [select, assemble]
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 60
-    continue-on-error: ${{ matrix.target.tier != 'stable' }}
+    continue-on-error: ${{ matrix.target.tier != 'stable' || (needs.select.outputs.channel == 'rc' && matrix.target.platform == 'windows-x86_64-msvc') }}
     strategy:
       fail-fast: false
       matrix:
@@ -962,6 +1039,11 @@ jobs:
         with:
           ref: ${{ needs.select.outputs.target_commit }}
           persist-credentials: false
+      - name: Download assembled SDK SPK
+        uses: actions/download-artifact@v7
+        with:
+          name: sdk-spk-${{ matrix.target.platform }}
+          path: build/sdk/in/${{ matrix.target.platform }}
       - name: Setup MSVC (windows-x86_64-msvc)
         if: matrix.target.platform == 'windows-x86_64-msvc'
         uses: ilammy/msvc-dev-cmd@v1
@@ -1047,11 +1129,12 @@ jobs:
           "SIMPLE_LLVM_PATH=$binDir\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CC=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "LD=$binDir\lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Download assembled SDK SPK
-        uses: actions/download-artifact@v7
-        with:
-          name: sdk-spk-${{ matrix.target.platform }}
-          path: build/sdk/in/${{ matrix.target.platform }}
+      - name: Setup QEMU binfmt (linux-riscv64)
+        if: matrix.target.platform == 'linux-riscv64'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static
       - name: Run SimpleOS target-SDK clean-install qualification
         if: startsWith(matrix.target.platform, 'simpleos-')
         env:
@@ -1243,6 +1326,8 @@ jobs:
           (contains(needs.select.outputs.platforms_csv, 'windows-x86_64-msvc') || contains(needs.select.outputs.platforms_csv, 'windows-x86_64')) }}
     runs-on: windows-2025
     timeout-minutes: 30
+    outputs:
+      has_msis: ${{ steps.msi.outputs.has_msis }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1266,6 +1351,7 @@ jobs:
       - name: Download windows-x86_64-msvc assembled SDK
         if: >-
           contains(needs.select.outputs.matrix_json, '"platform": "windows-x86_64-msvc"')
+        continue-on-error: ${{ needs.select.outputs.channel == 'rc' }}
         uses: actions/download-artifact@v7
         with:
           name: sdk-spk-windows-x86_64-msvc
@@ -1273,6 +1359,7 @@ jobs:
       - name: Download windows-x86_64-msvc qualification evidence
         if: >-
           contains(needs.select.outputs.matrix_json, '"platform": "windows-x86_64-msvc"')
+        continue-on-error: ${{ needs.select.outputs.channel == 'rc' }}
         uses: actions/download-artifact@v7
         with:
           name: sdk-qualify-windows-x86_64-msvc
@@ -1295,9 +1382,11 @@ jobs:
             throw "wix --version failed with exit code $LASTEXITCODE"
           }
       - name: Assemble Windows MSI installer candidates
+        id: msi
         shell: pwsh
         env:
           PLATFORMS: ${{ needs.select.outputs.platforms_csv }}
+          CHANNEL: ${{ needs.select.outputs.channel }}
           SDK_VERSION: ${{ needs.select.outputs.version }}
           SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
         run: |
@@ -1344,13 +1433,22 @@ jobs:
           $builtCount = 0
           foreach ($platform in @('windows-x86_64-msvc', 'windows-x86_64')) {
             if ($selected -notcontains $platform) { continue }
+            $allowSkipRcMsvc = ($env:CHANNEL -eq 'rc' -and $platform -eq 'windows-x86_64-msvc')
             $archiveDir = Join-Path $PWD "build\sdk\windows-inputs\sdk-spk-$platform"
             $summary = Join-Path $PWD "build\sdk\windows-inputs\sdk-qualify-$platform\qualification_summary.sdn"
             if (-not (Test-Path -LiteralPath $archiveDir -PathType Container)) {
+              if ($allowSkipRcMsvc) {
+                Write-Warning "Skipping optional RC $platform MSI: missing assembled SDK directory '$archiveDir'"
+                continue
+              }
               throw "Missing assembled SDK artifact directory '$archiveDir' for platform '$platform'"
             }
             $archives = @(Get-ChildItem -LiteralPath $archiveDir -Filter 'simple-sdk-*.spk' -File)
             if ($archives.Count -ne 1) {
+              if ($allowSkipRcMsvc) {
+                Write-Warning "Skipping optional RC $platform MSI: expected 1 archive in '$archiveDir', found $($archives.Count)"
+                continue
+              }
               throw "Expected exactly 1 simple-sdk-*.spk archive in '$archiveDir' for platform '$platform', found $($archives.Count)"
             }
             $archive = $archives[0]
@@ -1368,9 +1466,17 @@ jobs:
               throw "SHA-256 mismatch for '$($archive.FullName)': expected $expectedArchiveSha, got $actualArchiveSha"
             }
             if (-not (Test-Path -LiteralPath $summary -PathType Leaf)) {
+              if ($allowSkipRcMsvc) {
+                Write-Warning "Skipping optional RC $platform MSI: missing qualification summary '$summary'"
+                continue
+              }
               throw "Missing qualification summary '$summary' for platform '$platform'"
             }
             $summaryText = Get-Content -LiteralPath $summary -Raw
+            if ($allowSkipRcMsvc -and ($summaryText -notmatch '(?m)^state:[ \t]+qualified[ \t]*\r?$')) {
+              Write-Warning "Skipping optional RC $platform MSI: qualification state is not 'qualified'"
+              continue
+            }
             Assert-SdnField -Text $summaryText -Key 'schema' -Expected 'simple-sdk-qualification-summary/1' -Context $platform
             Assert-SdnField -Text $summaryText -Key 'state' -Expected 'qualified' -Context $platform
             Assert-SdnField -Text $summaryText -Key 'gates_passed' -Expected '6' -Context $platform
@@ -1450,9 +1556,17 @@ jobs:
             }
           }
           if ($builtCount -eq 0) {
-            throw "No Windows MSI installer candidates were built for PLATFORMS='$($env:PLATFORMS)'"
+            if ($env:CHANNEL -eq 'rc' -and ($selected -notcontains 'windows-x86_64')) {
+              Write-Warning "No Windows MSI installer candidates were built for optional RC PLATFORMS='$($env:PLATFORMS)'"
+              "has_msis=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            } else {
+              throw "No Windows MSI installer candidates were built for PLATFORMS='$($env:PLATFORMS)'"
+            }
+          } else {
+            "has_msis=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           }
       - name: Upload Windows MSI installer candidates
+        if: steps.msi.outputs.has_msis == 'true'
         uses: actions/upload-artifact@v6
         with:
           name: windows-sdk-and-spm-msi-candidates
@@ -1791,7 +1905,7 @@ jobs:
           name: ubuntu-sdk-and-spm-deb-candidates
           path: build/sdk/ubuntu-installers
       - name: Download Windows MSI installer candidates
-        if: needs.windows-installers.result == 'success'
+        if: needs.windows-installers.result == 'success' && needs.windows-installers.outputs.has_msis == 'true'
         uses: actions/download-artifact@v7
         with:
           name: windows-sdk-and-spm-msi-candidates

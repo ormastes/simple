@@ -23,6 +23,8 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 # shellcheck source=../lib/host.shs
 . "$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs"
+# shellcheck source=./lib/cc-link-guard.shs
+. "$SCRIPT_DIR/lib/cc-link-guard.shs"
 
 ALL_CROSS_PLATFORMS="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
 EXTENDED_CROSS_PLATFORMS="$ALL_CROSS_PLATFORMS linux-i686 linux-armv7"
@@ -296,6 +298,9 @@ write_cc_wrapper() {
   _wrapper=$1
   _llvm_bin=$2
   _host_plat=$(host_linux_platform)
+  _lock_root="${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}"
+  _ljobs="${SIMPLE_RELEASE_LINK_JOBS:-1}"
+  _lthreads="${SIMPLE_RELEASE_LINK_THREADS:-1}"
   mkdir -p "$(dirname -- "$_wrapper")"
   case "$T_FAMILY" in
     windows-mingw)
@@ -303,11 +308,8 @@ write_cc_wrapper() {
         echo "cross-compile-platform-rc: missing llvm-mingw UCRT toolchain for $T_PLATFORM (pass --llvm-mingw or set SIMPLE_LLVM_MINGW)" >&2
         return 1
       }
-      cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_mingw/bin/clang" --target=$T_CLANG_TRIPLE -fuse-ld=lld "\$@"
-EOF
-      chmod +x "$_wrapper"
+      write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+        "$_mingw/bin/clang" "--target=$T_CLANG_TRIPLE" -fuse-ld=lld
       CC_PATH_PREFIX="$_mingw/bin:$_llvm_bin"
       ;;
     freebsd)
@@ -315,20 +317,15 @@ EOF
         echo "cross-compile-platform-rc: missing FreeBSD sysroot for $T_PLATFORM (pass --freebsd-sysroot <dir> with extracted base.txz)" >&2
         return 1
       }
-      cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" --target=$T_CLANG_TRIPLE $T_EXTRA_CFLAGS --sysroot="$_fbsd_sr" -fuse-ld=lld "\$@"
-EOF
-      chmod +x "$_wrapper"
+      # shellcheck disable=SC2086
+      write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+        "$_llvm_bin/clang" "--target=$T_CLANG_TRIPLE" $T_EXTRA_CFLAGS "--sysroot=$_fbsd_sr" -fuse-ld=lld
       CC_PATH_PREFIX="$_llvm_bin"
       ;;
     linux)
       if [ "$_host_plat" = "$T_PLATFORM" ]; then
-        cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" -fuse-ld=lld "\$@"
-EOF
-        chmod +x "$_wrapper"
+        write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+          "$_llvm_bin/clang" -fuse-ld=lld
         CC_PATH_PREFIX="$_llvm_bin"
       else
         _sr=$(discover_linux_sysroot) || {
@@ -348,11 +345,11 @@ EOF
         if [ -n "$_gccdir" ]; then
           _gcc_flags="-B$_gccdir -L$_gccdir"
         fi
-        cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" --target=$T_CLANG_TRIPLE $T_EXTRA_CFLAGS -fuse-ld=lld $_sr_flag -B$_sr_prefix/usr/$T_GNU_MULTIARCH/lib $_gcc_flags -L$_sr_prefix/usr/$T_GNU_MULTIARCH/lib -isystem $_sr_prefix/usr/$T_GNU_MULTIARCH/include "\$@"
-EOF
-        chmod +x "$_wrapper"
+        # shellcheck disable=SC2086
+        write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+          "$_llvm_bin/clang" "--target=$T_CLANG_TRIPLE" $T_EXTRA_CFLAGS -fuse-ld=lld $_sr_flag \
+          "-B$_sr_prefix/usr/$T_GNU_MULTIARCH/lib" $_gcc_flags \
+          "-L$_sr_prefix/usr/$T_GNU_MULTIARCH/lib" -isystem "$_sr_prefix/usr/$T_GNU_MULTIARCH/include"
         CC_PATH_PREFIX="$_llvm_bin"
       fi
       ;;
@@ -1184,6 +1181,8 @@ run_clean_native_build() {
   _budget_env=""
   if [ -n "${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}" ]; then
     _budget_env="SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB}"
+  elif [ "$THREADS" -gt 1 ]; then
+    _budget_env="SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$(resolve_release_tree_memory_budget_kib)"
   fi
   # Opt-in MIR batch reclaim knobs (mir_shard_staged_batch_rss_growth bug doc):
   # forwarded only when set, never defaulted.
@@ -1237,9 +1236,9 @@ run_clean_native_build() {
         SIMPLE_LIB="$SOURCE_ROOT/src" \
         SIMPLE_CACHE_SCOPE="$_scope" \
         SIMPLE_FRONTEND_CACHE="1" \
-        SIMPLE_FRONTEND_CACHE_DIR="$_cdir/frontend" \
+        SIMPLE_FRONTEND_CACHE_DIR="${SIMPLE_FRONTEND_CACHE_DIR:-$CACHE_DIR/frontend}" \
         SIMPLE_HIR_CACHE="1" \
-        SIMPLE_HIR_CACHE_DIR="$_cdir/hir" \
+        SIMPLE_HIR_CACHE_DIR="${SIMPLE_HIR_CACHE_DIR:-$CACHE_DIR/hir}" \
         SIMPLE_HIR_SHARD_CLAIM_LIMIT="${SIMPLE_HIR_SHARD_CLAIM_LIMIT:-0}" \
         SIMPLE_NATIVE_ARENA_DECLS="1" \
         SIMPLE_NO_STUB_FALLBACK="1" \
@@ -1281,9 +1280,9 @@ run_clean_native_build() {
         SIMPLE_LIB="$SOURCE_ROOT/src" \
         SIMPLE_CACHE_SCOPE="$_scope" \
         SIMPLE_FRONTEND_CACHE="1" \
-        SIMPLE_FRONTEND_CACHE_DIR="$_cdir/frontend" \
+        SIMPLE_FRONTEND_CACHE_DIR="${SIMPLE_FRONTEND_CACHE_DIR:-$CACHE_DIR/frontend}" \
         SIMPLE_HIR_CACHE="1" \
-        SIMPLE_HIR_CACHE_DIR="$_cdir/hir" \
+        SIMPLE_HIR_CACHE_DIR="${SIMPLE_HIR_CACHE_DIR:-$CACHE_DIR/hir}" \
         SIMPLE_HIR_SHARD_CLAIM_LIMIT="${SIMPLE_HIR_SHARD_CLAIM_LIMIT:-0}" \
         SIMPLE_NATIVE_ARENA_DECLS="1" \
         SIMPLE_NO_STUB_FALLBACK="1" \
