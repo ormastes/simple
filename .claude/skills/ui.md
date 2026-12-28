@@ -88,7 +88,11 @@ Two rendering paths for mobile targets:
 - `doc/07_guide/platform/mobile/wasm_gui_guide.md` — WASM native surface contract
 - `doc/07_guide/platform/mobile/tauri_mobile_guide.md` — Tauri shell for both platforms
 
-**Testing on Linux** (no device): run contract-level spec (`test/01_unit/app/ui/web_wm_modern_shell_spec.spl`), WASM artifact evidence (`src/lib/common/ui/wasm_hello_gui.spl`), or open preview HTML in browser DevTools mobile emulation.
+**Default Mobile GUI Dev & Verification Tools**:
+- **Android (phone & tablet) — Google ARTEMIS (`google/artemis`)**: Default autonomous phone-as-a-tool testing agent & MCP server (`~/.local/share/artemis`, CLI `artemis doctor` / `artemis run` / `artemis ui`, MCP mounted via `uv run artemis mcp --install antigravity|claude|codex`; requires `adb`, `scrcpy`, `ffmpeg`, `uv`). Android only.
+- **iOS (iPhone & iPad) — Xcode 27+ Simulator (`xcrun simctl` + `xcodegen` + `xcodebuild`) & `simple ui ios`**: Always include `UIApplicationSceneManifest` (`UIScene` lifecycle required on iOS 27+), `deploymentTarget.iOS >= 15.0`, and `TARGETED_DEVICE_FAMILY: "1,2"` (Universal phone + tablet). Inspect real Simulator screenshots via `xcrun simctl io <udid> screenshot`.
+
+**Testing on Linux** (no device): run contract-level spec (`test/01_unit/app/ui/web_wm_modern_shell_spec.spl`), WASM artifact evidence (`src/lib/common/ui/wasm_hello_gui.spl`), `simple ui ios --export-ppm`, or open preview HTML in browser DevTools mobile emulation.
 
 ## Outputs
 | Artifact | Location |

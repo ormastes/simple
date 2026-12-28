@@ -171,6 +171,39 @@ responsive CSS provide the baseline. A Material Design theme
 (`android_light` / `android_dark`) with Material You tokens is a follow-up:
 see `src/lib/common/ui/ios/` for the iOS equivalent to model against.
 
+## 6b. Default Android Agent & MCP Testing Tool — Google ARTEMIS
+
+[Google ARTEMIS](https://github.com/google/artemis) is the default local Android phone/emulator GUI testing tool and MCP server for AI IDEs (Antigravity, Claude Code, Codex). It drives real Android phones (via USB Debugging) and Android emulators using multimodal screen perception, accessibility trees, screenshots, and `logcat` without brittle selectors. Note: ARTEMIS supports **Android** only (use Xcode `simctl` for iOS).
+
+### Local Installation (macOS / Linux)
+
+```sh
+# 1. Install system toolchains (macOS Homebrew example)
+brew install --cask android-platform-tools
+brew install scrcpy ffmpeg
+
+# 2. Clone and sync ARTEMIS with uv
+git clone https://github.com/google/artemis.git ~/.local/share/artemis
+cd ~/.local/share/artemis && uv sync
+
+# 3. Optional global CLI wrapper (~/.local/bin/artemis)
+# exec uv --directory ~/.local/share/artemis run artemis "$@"
+
+# 4. Register ARTEMIS MCP server & testing rules in your AI IDEs
+uv run artemis mcp --install antigravity
+uv run artemis mcp --install claude
+uv run artemis mcp --install codex
+```
+
+### Usage
+
+```sh
+artemis doctor                                            # Verify Python, ADB, scrcpy/FFmpeg, API key, connected devices
+artemis init                                              # Configure GEMINI_API_KEY / provider credentials
+artemis run "Launch Simple UI, verify phone layout" --profile flash
+artemis ui                                                # Local web visual console (http://localhost:8000)
+```
+
 ## 7. Testing on Linux (No Device)
 
 Without a physical device or macOS-hosted emulator:

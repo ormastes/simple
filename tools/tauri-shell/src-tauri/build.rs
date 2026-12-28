@@ -98,6 +98,11 @@ fn write_mobile_runtime_assets(out_dir: &Path) {
         ),
         runtime_include_line("SIMPLE_IOS_RUNTIME_X86_64_SIM", "IOS_RUNTIME_X86_64_SIM"),
         runtime_include_line("SIMPLE_MOBILE_ENTRY_SOURCE", "MOBILE_ENTRY_SOURCE"),
+        runtime_include_line_with_file_default(
+            "SIMPLE_MOBILE_PREBUILT_HTML",
+            "MOBILE_PREBUILT_HTML",
+            "mobile_app.html",
+        ),
         ui_bundle_include_line("MOBILE_UI_BUNDLE"),
     ]
     .join("");
