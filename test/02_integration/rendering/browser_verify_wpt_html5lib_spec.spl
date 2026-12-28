@@ -1,0 +1,580 @@
+# Purpose and audience: executable specification evidence for Pillar 2 (Web, CSS & HTML5lib Conformance) of the Simple Browser Four-Pillar Verification & Hardening Platform.
+# @req REQ-BROWSER-VERIFY-WPT-HTML5LIB
+
+use std.spec.step
+use std.spec.*
+
+use std.common.base_encoding.base64.{base64_decode_bytes, base64_encode}
+use std.common.json.field_scan.{json_scan_field, json_scan_field_raw}
+use std.gc_async_mut.web.verify.html5lib_runner.{
+    HTML5LIB_REPORT_SCHEMA,
+    parse_html5lib_dat,
+    parse_html_for_html5lib,
+    serialize_dom_to_html5lib,
+    run_html5lib_dat,
+    format_html5lib_report_sdn,
+    format_html5lib_report_json
+}
+use std.gc_async_mut.web.verify.wpt_runner.{
+    WPT_REPORT_SCHEMA,
+    classify_wpt_tier,
+    classify_wpt_tier_name,
+    extract_wpt_reftest_metadata,
+    parse_wpt_fuzzy_content,
+    run_wpt_testharness_html,
+    run_wpt_reftest,
+    summarize_wpt_results,
+    format_wpt_report_sdn,
+    format_wpt_fyi_json
+}
+use std.gc_async_mut.web.verify.webdriver_stub.{
+    WebDriverServerStub
+}
+
+describe "Simple Browser Pillar 2 — html5lib-tests, WPT testharness/reftest, and WebDriver router":
+
+    context "html5lib-tests .dat parser, tree serializer, and real HTML5 parser runner":
+
+        it "parses multi-case .dat blocks including #errors, #new-errors, #document-fragment, and #script-on/#script-off":
+            step("Parse a multi-case html5lib .dat payload with metadata sections")
+            val dat = """#data
+<!DOCTYPE html><p>Alpha</p>
+#errors
+(1,1): sample-parse-error
+#new-errors
+(1,5): sample-new-error
+#script-on
+#document
+| <!DOCTYPE html>
+| <html>
+|   <head>
+|   <body>
+|     <p>
+|       "Alpha"
+
+#data
+<span>Fragment child</span>
+#errors
+#document-fragment
+div
+#script-off
+#document
+| <span>
+|   "Fragment child"
+"""
+            val cases = parse_html5lib_dat(dat)
+            expect(cases.len()).to_equal(2)
+            expect(cases[0].case_index).to_equal(0)
+            expect(cases[0].data).to_equal("<!DOCTYPE html><p>Alpha</p>")
+            expect(cases[0].errors.len()).to_equal(1)
+            expect(cases[0].new_errors.len()).to_equal(1)
+            expect(cases[0].script_mode).to_equal("on")
+            expect(cases[0].document_fragment).to_equal("")
+            expect(cases[1].case_index).to_equal(1)
+            expect(cases[1].document_fragment).to_equal("div")
+            expect(cases[1].script_mode).to_equal("off")
+
+        it "verifies real HTML5 tree construction across implicit tags, void tags, sorted attributes, fragments, and adoption agency":
+            step("Run 6 real html5lib tree-construction vectors against Simple's HTML parser")
+            val dat = """#data
+<!DOCTYPE HTML><p>Hello HTML5
+#errors
+#document
+| <!DOCTYPE html>
+| <html>
+|   <head>
+|   <body>
+|     <p>
+|       "Hello HTML5"
+
+#data
+<div id="main" class="card primary" data-role="banner"><img src="hero.png" alt="Hero"><br><span>ok</span></div>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <div>
+|       class="card primary"
+|       data-role="banner"
+|       id="main"
+|       <img>
+|         alt="Hero"
+|         src="hero.png"
+|       <br>
+|       <span>
+|         "ok"
+
+#data
+<ul><li>one<li>two</ul><p>before<div>after</div>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <ul>
+|       <li>
+|         "one"
+|       <li>
+|         "two"
+|     <p>
+|       "before"
+|     <div>
+|       "after"
+
+#data
+<b>1<i>2</b>3</i>4
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <b>
+|       "1"
+|       <i>
+|         "2"
+|     <i>
+|       "3"
+|     "4"
+
+#data
+<!--lead comment--><!DOCTYPE html><section>Body</section>
+#errors
+#document
+| <!-- lead comment -->
+| <!DOCTYPE html>
+| <html>
+|   <head>
+|   <body>
+|     <section>
+|       "Body"
+
+#data
+<em>frag</em><b>bold</b>
+#errors
+#document-fragment
+div
+#document
+| <em>
+|   "frag"
+| <b>
+|   "bold"
+"""
+            val report = run_html5lib_dat(dat, "html5lib-core-suite")
+            expect(report.schema).to_equal(HTML5LIB_REPORT_SCHEMA)
+            expect(report.total_cases).to_equal(6)
+            expect(report.passed_cases).to_equal(6)
+            expect(report.failed_cases).to_equal(0)
+            expect(report.ok).to_equal(true)
+
+            val sdn = format_html5lib_report_sdn(report)
+            expect(sdn).to_contain(r"html5lib_run_report {")
+            expect(sdn).to_contain("total_cases: 6")
+            expect(sdn).to_contain("passed_cases: 6")
+
+            val json = format_html5lib_report_json(report)
+            expect(json).to_contain("\"suite_name\":\"html5lib-core-suite\"")
+            expect(json).to_contain("\"passed_cases\":6")
+
+        it "accurately flags tree-construction mismatches with line-level diff summaries":
+            step("Verify failing html5lib vector produces FAIL status and diff line")
+            val mismatch_dat = """#data
+<p>Actual text</p>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <p>
+|       "Expected different text"
+"""
+            val report = run_html5lib_dat(mismatch_dat, "html5lib-negative-check")
+            expect(report.ok).to_equal(false)
+            expect(report.total_cases).to_equal(1)
+            expect(report.passed_cases).to_equal(0)
+            expect(report.failed_cases).to_equal(1)
+            expect(report.results[0].status).to_equal("FAIL")
+            expect(report.results[0].diff_summary).to_contain("Expected different text")
+            expect(report.results[0].diff_summary).to_contain("Actual text")
+
+    context "WPT Tier 1-4 classifier and headless testharness.js execution":
+
+        it "classifies WPT paths into Tiers 1 through 4 and unclassified":
+            step("Verify all Tier 1-4 WPT priority directory prefixes")
+            expect(classify_wpt_tier("html/syntax/parsing/tree.html")).to_equal(1)
+            expect(classify_wpt_tier("/dom/nodes/Document-createElement.html")).to_equal(1)
+            expect(classify_wpt_tier("css/CSS2/box-display/block.html")).to_equal(1)
+            expect(classify_wpt_tier("css/css-box/margin-collapse.html")).to_equal(1)
+            expect(classify_wpt_tier("css/css-display/display-contents.html")).to_equal(1)
+            expect(classify_wpt_tier("css/css-position/position-absolute.html")).to_equal(1)
+
+            expect(classify_wpt_tier("css/css-flexbox/flex-direction-row.html")).to_equal(2)
+            expect(classify_wpt_tier("css/css-grid/grid-template.html")).to_equal(2)
+            expect(classify_wpt_tier("css/css-sizing/box-sizing.html")).to_equal(2)
+            expect(classify_wpt_tier("css/css-values/calc-length.html")).to_equal(2)
+            expect(classify_wpt_tier("css/css-cascade/cascade-order.html")).to_equal(2)
+
+            expect(classify_wpt_tier("FileAPI/blob/Blob-constructor.any.html")).to_equal(3)
+            expect(classify_wpt_tier("fetch/api/basic/request.html")).to_equal(3)
+            expect(classify_wpt_tier("xhr/open-send.htm")).to_equal(3)
+            expect(classify_wpt_tier("url/url-constructor.any.html")).to_equal(3)
+            expect(classify_wpt_tier("encoding/textdecoder-utf8.html")).to_equal(3)
+            expect(classify_wpt_tier("webstorage/storage_local.html")).to_equal(3)
+            expect(classify_wpt_tier("html/webappapis/scripting/event-loops/microtask.html")).to_equal(3)
+
+            expect(classify_wpt_tier("css/css-transforms/transform-rotate.html")).to_equal(4)
+            expect(classify_wpt_tier("css/css-transitions/transition-opacity.html")).to_equal(4)
+            expect(classify_wpt_tier("svg/shapes/rect-01.svg")).to_equal(4)
+            expect(classify_wpt_tier("html/canvas/element/fillRect.html")).to_equal(4)
+            expect(classify_wpt_tier_name("css/css-flexbox/gap.html")).to_equal("tier-2")
+
+            expect(classify_wpt_tier("webrtc/RTCPeerConnection.html")).to_equal(0)
+            expect(classify_wpt_tier_name("webrtc/RTCPeerConnection.html")).to_equal("unclassified")
+
+        it "executes WPT testharness.js sync and async DOM/JS subtests and reports PASS, FAIL, and TIMEOUT":
+            step("Execute passing WPT testharness document with sync + async assertions")
+            val pass_wpt_html = """<!DOCTYPE html>
+<html>
+<head>
+  <title>WPT DOM & Assertion Conformance</title>
+  <script src="/resources/testharness.js"></script>
+  <script src="/resources/testharnessreport.js"></script>
+</head>
+<body>
+  <div id="box" class="item" data-count="3">alpha</div>
+  <script>
+    test(function() {
+      var el = document.getElementById("box");
+      assert_true(el !== null, "box exists");
+      assert_false(el.classList.contains("missing"), "class absent");
+      assert_equals(el.dataset.count, "3", "dataset value");
+      assert_equals(NaN, NaN, "SameValue NaN");
+      assert_not_equals(el.textContent, "beta", "distinct text");
+      assert_approx_equals(3.14159, 3.14, 0.01, "pi approx");
+      assert_array_equals([10, 20, 30], [10, 20, 30], "array equality");
+      el.classList.add("ready");
+      assert_true(el.classList.contains("ready"), "class added");
+    }, "DOM queries, mutations, and core assertions");
+
+    test(function() {
+      assert_throws_js(TypeError, function() {
+        throw new TypeError("expected type failure");
+      }, "TypeError caught");
+    }, "assert_throws_js validates error constructor");
+
+    async_test(function(t) {
+      setTimeout(t.step_func_done(function() {
+        var el = document.getElementById("box");
+        el.textContent = "async-updated";
+        assert_equals(document.getElementById("box").textContent, "async-updated");
+      }), 10);
+    }, "async_test settles via timer step_func_done");
+  </script>
+</body>
+</html>"""
+            val pass_res = run_wpt_testharness_html("dom/nodes/element-assertions.html", pass_wpt_html, 50)
+            expect(pass_res.tier).to_equal(1)
+            expect(pass_res.kind).to_equal("testharness")
+            expect(pass_res.status).to_equal("OK")
+            expect(pass_res.passed).to_equal(true)
+            expect(pass_res.subtests.len()).to_equal(3)
+            expect(pass_res.subtests[0].status).to_equal("PASS")
+            expect(pass_res.subtests[1].status).to_equal("PASS")
+            expect(pass_res.subtests[2].status).to_equal("PASS")
+
+            step("Execute mixed WPT testharness document with intentional FAIL and TIMEOUT subtests")
+            val mixed_wpt_html = """<!DOCTYPE html>
+<html>
+<head><script src="/resources/testharness.js"></script></head>
+<body>
+  <script>
+    test(function() {
+      assert_equals(2 + 2, 4);
+    }, "passing math subtest");
+
+    test(function() {
+      assert_equals("actual-val", "expected-val", "deliberate mismatch");
+    }, "failing assertion subtest");
+
+    async_test(function(t) {
+      t.step(function() {
+        assert_true(true);
+      });
+    }, "hanging async subtest without done()");
+  </script>
+</body>
+</html>"""
+            val mixed_res = run_wpt_testharness_html("html/webappapis/scripting/mixed.html", mixed_wpt_html, 50)
+            expect(mixed_res.tier).to_equal(3)
+            expect(mixed_res.status).to_equal("OK")
+            expect(mixed_res.passed).to_equal(false)
+            expect(mixed_res.subtests.len()).to_equal(3)
+            expect(mixed_res.subtests[0].status).to_equal("PASS")
+            expect(mixed_res.subtests[1].status).to_equal("FAIL")
+            expect(mixed_res.subtests[1].message).to_contain("assert_equals")
+            expect(mixed_res.subtests[2].status).to_equal("TIMEOUT")
+
+    context "WPT reftest pixel comparator, fuzzy metadata tolerance, and SDN / wpt.fyi JSON reports":
+
+        it "evaluates rel=match, rel=mismatch, intentional visual regression, and <meta name=fuzzy> pixel tolerance":
+            step("Verify rel=match PASS for flexbox vs equivalent block layout rendering identical pixels")
+            val match_test_html = """<!DOCTYPE html>
+<html>
+<head>
+  <link rel="match" href="flex-two-col-ref.html">
+</head>
+<body style="margin:0;background:#ffffff;">
+  <div style="display:flex;width:120px;height:64px;">
+    <div style="width:60px;height:64px;background:#cc2222;"></div>
+    <div style="width:60px;height:64px;background:#2244cc;"></div>
+  </div>
+</body>
+</html>"""
+            val match_ref_html = """<!DOCTYPE html>
+<html>
+<body style="margin:0;background:#ffffff;">
+  <div style="position:relative;width:120px;height:64px;">
+    <div style="position:absolute;left:0px;top:0px;width:60px;height:64px;background:#cc2222;"></div>
+    <div style="position:absolute;left:60px;top:0px;width:60px;height:64px;background:#2244cc;"></div>
+  </div>
+</body>
+</html>"""
+            val match_res = run_wpt_reftest(
+                "css/css-flexbox/flex-two-col.html",
+                match_test_html,
+                match_ref_html,
+                120,
+                64
+            )
+            expect(match_res.tier).to_equal(2)
+            expect(match_res.kind).to_equal("reftest")
+            expect(match_res.reftest_relation).to_equal("match")
+            expect(match_res.status).to_equal("PASS")
+            expect(match_res.passed).to_equal(true)
+            expect(match_res.diff_pixels).to_equal(0)
+            expect(match_res.max_channel_diff).to_equal(0)
+
+            step("Verify rel=mismatch PASS when rendered pixels differ")
+            val mismatch_test_html = """<!DOCTYPE html>
+<html>
+<head><link rel="mismatch" href="solid-red-ref.html"></head>
+<body style="margin:0;background:#118833;"></body>
+</html>"""
+            val mismatch_ref_html = """<!DOCTYPE html>
+<html>
+<body style="margin:0;background:#cc1122;"></body>
+</html>"""
+            val mismatch_res = run_wpt_reftest(
+                "css/css-box/background-mismatch.html",
+                mismatch_test_html,
+                mismatch_ref_html,
+                96,
+                64
+            )
+            expect(mismatch_res.reftest_relation).to_equal("mismatch")
+            expect(mismatch_res.status).to_equal("PASS")
+            expect(mismatch_res.passed).to_equal(true)
+            expect(mismatch_res.diff_pixels).to_be_greater_than(0)
+
+            step("Verify rel=match FAIL on intentional layout/color regression")
+            val regressed_ref_html = """<!DOCTYPE html>
+<html>
+<body style="margin:0;background:#ffffff;">
+  <div style="width:60px;height:64px;background:#00aa44;"></div>
+</body>
+</html>"""
+            val fail_res = run_wpt_reftest(
+                "css/css-flexbox/flex-regression.html",
+                match_test_html,
+                regressed_ref_html,
+                120,
+                64
+            )
+            expect(fail_res.status).to_equal("FAIL")
+            expect(fail_res.passed).to_equal(false)
+            expect(fail_res.diff_pixels).to_be_greater_than(0)
+            expect(fail_res.max_channel_diff).to_be_greater_than(0)
+
+            step("Verify <meta name=fuzzy> passes minor channel deltas within bounds and fails without fuzzy allowance")
+            val fuzzy_meta = parse_wpt_fuzzy_content("maxDifference=0-12;totalPixels=0-400")
+            expect(fuzzy_meta.min_channel_diff).to_equal(0)
+            expect(fuzzy_meta.max_channel_diff).to_equal(12)
+            expect(fuzzy_meta.min_diff_pixels).to_equal(0)
+            expect(fuzzy_meta.max_diff_pixels).to_equal(400)
+
+            val fuzzy_test_html = """<!DOCTYPE html>
+<html>
+<head>
+  <link rel="match" href="fuzzy-box-ref.html">
+  <meta name="fuzzy" content="maxDifference=0-12;totalPixels=0-400">
+</head>
+<body style="margin:0;background:#ffffff;">
+  <div style="width:16px;height:16px;background:#204060;"></div>
+</body>
+</html>"""
+            val fuzzy_ref_html = """<!DOCTYPE html>
+<html>
+<body style="margin:0;background:#ffffff;">
+  <div style="width:16px;height:16px;background:#264568;"></div>
+</body>
+</html>"""
+            val extracted = extract_wpt_reftest_metadata(fuzzy_test_html)
+            expect(extracted.has_reftest).to_equal(true)
+            expect(extracted.links.len()).to_equal(1)
+            expect(extracted.fuzzy_rules.len()).to_equal(1)
+
+            val fuzzy_pass = run_wpt_reftest(
+                "css/css-values/fuzzy-color.html",
+                fuzzy_test_html,
+                fuzzy_ref_html,
+                64,
+                64
+            )
+            expect(fuzzy_pass.status).to_equal("PASS")
+            expect(fuzzy_pass.passed).to_equal(true)
+            expect(fuzzy_pass.diff_pixels).to_equal(256)
+            expect(fuzzy_pass.max_channel_diff).to_equal(8)
+
+            val strict_no_fuzzy_html = """<!DOCTYPE html>
+<html>
+<head><link rel="match" href="fuzzy-box-ref.html"></head>
+<body style="margin:0;background:#ffffff;">
+  <div style="width:16px;height:16px;background:#204060;"></div>
+</body>
+</html>"""
+            val strict_fail = run_wpt_reftest(
+                "css/css-values/strict-color.html",
+                strict_no_fuzzy_html,
+                fuzzy_ref_html,
+                64,
+                64
+            )
+            expect(strict_fail.status).to_equal("FAIL")
+            expect(strict_fail.passed).to_equal(false)
+
+        it "emits canonical SDN and wpt.fyi-compatible JSON reports":
+            step("Summarize testharness and reftest results and verify SDN + wpt.fyi JSON emitters")
+            val th = run_wpt_testharness_html(
+                "dom/simple-subtest.html",
+                r"<!DOCTYPE html><html><body><script>test(function(){ assert_equals(3 * 7, 21); }, 'mul');</script></body></html>",
+                20
+            )
+            val rf = run_wpt_reftest(
+                "css/css-display/solid-box.html",
+                "<!DOCTYPE html><html><head><link rel='match' href='ref.html'></head><body style='margin:0;background:#1e293b;'></body></html>",
+                "<!DOCTYPE html><html><body style='margin:0;background:#1e293b;'></body></html>",
+                64,
+                48
+            )
+            val suite = summarize_wpt_results([th, rf])
+            expect(suite.schema).to_equal(WPT_REPORT_SCHEMA)
+            expect(suite.ok).to_equal(true)
+            expect(suite.total_tests).to_equal(2)
+            expect(suite.passed_tests).to_equal(2)
+            expect(suite.failed_tests).to_equal(0)
+            expect(suite.total_subtests).to_equal(1)
+            expect(suite.passed_subtests).to_equal(1)
+
+            val sdn = format_wpt_report_sdn(suite)
+            expect(sdn).to_contain(r"wpt_run_report {")
+            expect(sdn).to_contain("total_tests: 2")
+            expect(sdn).to_contain("dom/simple-subtest.html")
+            expect(sdn).to_contain("css/css-display/solid-box.html")
+
+            val fyi_json = format_wpt_fyi_json(suite)
+            expect(fyi_json).to_contain("\"results\":[")
+            expect(fyi_json).to_contain("\"test\":\"/dom/simple-subtest.html\"")
+            expect(fyi_json).to_contain("\"status\":\"OK\"")
+            expect(fyi_json).to_contain(r"""{"name":"mul","status":"PASS","message":null}""")
+            expect(fyi_json).to_contain("\"test\":\"/css/css-display/solid-box.html\"")
+            expect(fyi_json).to_contain("\"status\":\"PASS\"")
+
+    context "WebDriverServerStub W3C WebDriver lifecycle over real BrowserSession":
+
+        it "executes POST /session -> POST /url -> GET /title -> POST /execute/sync -> POST /window/rect -> GET /screenshot -> DELETE /session":
+            step("Create WebDriver session and verify /status and capabilities")
+            var wd = WebDriverServerStub.new()
+            val status_resp = wd.handle_request("GET", "/status", "")
+            expect(status_resp.status_code).to_equal(200)
+            expect(status_resp.body_json).to_contain("\"ready\":true")
+
+            val create_resp = wd.handle_request("POST", "/session", r"""{"capabilities":{}}""")
+            expect(create_resp.status_code).to_equal(200)
+            val value_obj = json_scan_field_raw(create_resp.body_json, "value")
+            val sid = json_scan_field(value_obj, "sessionId")
+            expect(sid).to_start_with("wd-session-")
+            expect(wd.active_session_count()).to_equal(1)
+
+            step("Navigate via data:text/html;base64 URL and read document title")
+            val page_html = "<!DOCTYPE html><html><head><title>WD Initial</title></head><body style=\"margin:0;background:#0f172a;\"><div id=\"banner\" style=\"width:80px;height:40px;background:#ef4444;\">Ready</div></body></html>"
+            val data_url = "data:text/html;base64," + base64_encode(page_html)
+            val lb = r"{"
+            val rb = r"}"
+            val nav_resp = wd.handle_request("POST", "/session/" + sid + "/url", lb + "\"url\":\"" + data_url + "\"" + rb)
+            expect(nav_resp.status_code).to_equal(200)
+
+            val title_resp = wd.handle_request("GET", "/session/" + sid + "/title", "")
+            expect(title_resp.status_code).to_equal(200)
+            expect(json_scan_field(title_resp.body_json, "value")).to_equal("WD Initial")
+
+            step("Execute synchronous JS with arguments mutating DOM and title")
+            val exec_body = r"""{"script":"var el = document.getElementById('banner'); el.textContent = arguments[0]; document.title = 'WD ' + arguments[0] + ' ' + String(arguments[1]); return el.textContent + ':' + String(arguments[1] * 2);","args":["Updated",21]}"""
+            val exec_resp = wd.handle_request("POST", "/session/" + sid + "/execute/sync", exec_body)
+            expect(exec_resp.status_code).to_equal(200)
+            expect(json_scan_field(exec_resp.body_json, "value")).to_equal("Updated:42")
+
+            val updated_title_resp = wd.handle_request("GET", "/session/" + sid + "/title", "")
+            expect(json_scan_field(updated_title_resp.body_json, "value")).to_equal("WD Updated 21")
+
+            step("Resize window rect to 160x120 and verify viewport dimensions in JS and screenshot PNG")
+            val rect_set_resp = wd.handle_request(
+                "POST",
+                "/session/" + sid + "/window/rect",
+                r"""{"x":10,"y":20,"width":160,"height":120}"""
+            )
+            expect(rect_set_resp.status_code).to_equal(200)
+            expect(rect_set_resp.body_json).to_contain("\"width\":160")
+            expect(rect_set_resp.body_json).to_contain("\"height\":120")
+
+            val rect_get_resp = wd.handle_request("GET", "/session/" + sid + "/window/rect", "")
+            expect(rect_get_resp.status_code).to_equal(200)
+            expect(rect_get_resp.body_json).to_contain("\"x\":10")
+            expect(rect_get_resp.body_json).to_contain("\"y\":20")
+
+            val vw_resp = wd.handle_request(
+                "POST",
+                "/session/" + sid + "/execute/sync",
+                r"""{"script":"return window.innerWidth + 'x' + window.innerHeight;","args":[]}"""
+            )
+            expect(vw_resp.status_code).to_equal(200)
+            expect(json_scan_field(vw_resp.body_json, "value")).to_equal("160x120")
+
+            val shot_resp = wd.handle_request("GET", "/session/" + sid + "/screenshot", "")
+            expect(shot_resp.status_code).to_equal(200)
+            expect(shot_resp.body_json).to_contain("\"width\":160")
+            expect(shot_resp.body_json).to_contain("\"height\":120")
+            expect(shot_resp.body_json).to_contain("\"format\":\"png\"")
+            val b64_png = json_scan_field(shot_resp.body_json, "value")
+            expect(b64_png).to_start_with("iVBORw0KGgo")
+            val png_bytes = base64_decode_bytes(b64_png)
+            expect(png_bytes.len()).to_be_greater_than(57)
+            expect(png_bytes[0]).to_equal(137u8)
+            expect(png_bytes[1]).to_equal(80u8)
+            expect(png_bytes[2]).to_equal(78u8)
+            expect(png_bytes[3]).to_equal(71u8)
+            val px_hash = json_scan_field(shot_resp.body_json, "pixelHash")
+            expect(px_hash.byte_len()).to_equal(16)
+
+            step("Verify raw HTTP/1.1 wire dispatch and DELETE /session cleanup")
+            val raw_http = "GET /session/" + sid + "/title HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            val raw_wire_resp = wd.handle_raw_http(raw_http)
+            expect(raw_wire_resp).to_start_with("HTTP/1.1 200 OK")
+            expect(raw_wire_resp).to_contain("WD Updated 21")
+
+            val del_resp = wd.handle_request("DELETE", "/session/" + sid, "")
+            expect(del_resp.status_code).to_equal(200)
+            expect(wd.active_session_count()).to_equal(0)
+
+            val after_del = wd.handle_request("GET", "/session/" + sid + "/title", "")
+            expect(after_del.status_code).to_equal(404)
+            expect(after_del.body_json).to_contain("invalid session id")

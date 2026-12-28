@@ -1,0 +1,293 @@
+# @cover src/lib/common/browser_verify/golden_diff.spl 85%
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.common.browser_verify.golden_diff.{
+    GOLDEN60_CAT_STATIC_DOCS,
+    GOLDEN60_CAT_MODERN_CSS,
+    GOLDEN60_CAT_HEAVY_SPA,
+    GOLDEN60_CAT_ECOMMERCE,
+    GOLDEN60_CAT_GRAPHICS,
+    GOLDEN60_CAT_I18N,
+    DEFAULT_RECT_TOLERANCE_PX,
+    parse_golden60_manifest,
+    validate_golden60_manifest,
+    deterministic_replay_prelude_js,
+    is_blocked_noise_domain,
+    dom_geometry_dumper_js,
+    dom_box_record_new,
+    dom_box_stable_key,
+    compare_dom_geometry,
+    compare_dom_geometry_default,
+    compute_ssim_argb,
+    compare_pixels_aa_aware,
+    evaluate_golden_page_diff,
+    format_golden_diff_sdn,
+    format_golden_diff_json
+}
+
+fn _make_solid_image(w: i32, h: i32, color: u32) -> [u32]:
+    var px: [u32] = []
+    val total = (w as i64) * (h as i64)
+    var i: i64 = 0
+    while i < total:
+        px = px.push(color)
+        i = i + 1
+    px
+
+fn _make_edge_image_with_aa(w: i32, h: i32, with_aa_column: bool) -> [u32]:
+    var px: [u32] = []
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            if x < 16:
+                px = px.push(0xFF101010u32)
+            elif x == 16 and with_aa_column:
+                px = px.push(0xFFC0C0C0u32)
+            else:
+                px = px.push(0xFFF0F0F0u32)
+            x = x + 1
+        y = y + 1
+    px
+
+fn _make_solid_block_patch(w: i32, h: i32, bg: u32, fg: u32, bx0: i32, by0: i32, bw: i32, bh: i32) -> [u32]:
+    var px: [u32] = []
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            val inside_x = x >= bx0 and x < (bx0 + bw)
+            val inside_y = y >= by0 and y < (by0 + bh)
+            if inside_x and inside_y:
+                px = px.push(fg)
+            else:
+                px = px.push(bg)
+            x = x + 1
+        y = y + 1
+    px
+
+fn _make_checkerboard(w: i32, h: i32, inverted: bool) -> [u32]:
+    var px: [u32] = []
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            val parity = ((x + y) % 2) == 0
+            val dark = if inverted: not parity else: parity
+            if dark:
+                px = px.push(0xFF000000u32)
+            else:
+                px = px.push(0xFFFFFFFFu32)
+            x = x + 1
+        y = y + 1
+    px
+
+# ============================================================================
+# 1. Golden 60 SDN Manifest Validation
+# ============================================================================
+
+describe "Golden 60 manifest parser and 6x10 category validator":
+    it "parses config/browser_verify/golden60_manifest.sdn with 60 entries and 10 per category":
+        val sdn = file_read_text("config/browser_verify/golden60_manifest.sdn")
+        val report = validate_golden60_manifest(sdn)
+        expect(report.valid).to_equal(true)
+        expect(report.errors.len()).to_equal(0)
+        expect(report.total_entries).to_equal(60)
+        expect(report.static_docs_count).to_equal(10)
+        expect(report.modern_css_editorial_count).to_equal(10)
+        expect(report.heavy_spa_js_count).to_equal(10)
+        expect(report.ecommerce_forms_count).to_equal(10)
+        expect(report.graphics_svg_canvas_count).to_equal(10)
+        expect(report.i18n_edge_layouts_count).to_equal(10)
+
+    it "rejects malformed SDN rows with mismatched column counts":
+        val bad_sdn = "golden60_pages |id, category, name, url, viewport_w, viewport_h, rect_tolerance_px, min_ssim, archive_slug, notes|\n" +
+            "    g60_static_01, static_docs, \"Only Nine Columns\", \"https://example.com\", 1280, 800, 4.0, 0.96, slug_one\n"
+        val parsed = parse_golden60_manifest(bad_sdn)
+        var got_err = false
+        var err_msg = ""
+        match parsed:
+            case Ok(_):
+                got_err = false
+            case Err(msg):
+                got_err = true
+                err_msg = msg
+        expect(got_err).to_equal(true)
+        expect(err_msg).to_contain("expected 10 columns")
+
+# ============================================================================
+# 2. Deterministic Replay Prelude & Ad/Analytics Domain Filter
+# ============================================================================
+
+describe "Golden 60 deterministic replay prelude and noise domain filter":
+    it "emits deterministic overrides for Date.now, Math.random, performance.now, and requestAnimationFrame":
+        val js = deterministic_replay_prelude_js(1700000000000, 424242)
+        expect(js).to_contain("1700000000000")
+        expect(js).to_contain("424242")
+        expect(js).to_contain("Date.now")
+        expect(js).to_contain("Math.random")
+        expect(js).to_contain("performance.now")
+        expect(js).to_contain("requestAnimationFrame")
+
+        val dumper = dom_geometry_dumper_js()
+        expect(dumper).to_contain("getBoundingClientRect")
+        expect(dumper).to_contain("computedDisplay")
+        expect(dumper).to_contain("visibility")
+
+    it "blocks nondeterministic ad, analytics, and telemetry domains while allowing real content hosts":
+        expect(is_blocked_noise_domain("doubleclick.net")).to_equal(true)
+        expect(is_blocked_noise_domain("pagead2.googlesyndication.com")).to_equal(true)
+        expect(is_blocked_noise_domain("https://www.google-analytics.com/analytics.js")).to_equal(true)
+        expect(is_blocked_noise_domain("www.googletagmanager.com")).to_equal(true)
+        expect(is_blocked_noise_domain("connect.facebook.net")).to_equal(true)
+        expect(is_blocked_noise_domain("analytics.publisher.example")).to_equal(true)
+        expect(is_blocked_noise_domain("ads.news-portal.example")).to_equal(true)
+        expect(is_blocked_noise_domain("script.hotjar.com")).to_equal(true)
+        expect(is_blocked_noise_domain("cdn.segment.io")).to_equal(true)
+        expect(is_blocked_noise_domain("o450.ingest.sentry.io")).to_equal(true)
+
+        expect(is_blocked_noise_domain("en.wikipedia.org")).to_equal(false)
+        expect(is_blocked_noise_domain("developer.mozilla.org")).to_equal(false)
+        expect(is_blocked_noise_domain("github.com")).to_equal(false)
+        expect(is_blocked_noise_domain("react.dev")).to_equal(false)
+        expect(is_blocked_noise_domain("adsabs.harvard.edu")).to_equal(false)
+        expect(is_blocked_noise_domain("readthedocs.io")).to_equal(false)
+
+# ============================================================================
+# 3. Layer A — Differential Layout / Bounding-Box Geometry Comparator
+# ============================================================================
+
+describe "Golden 60 Layer A DOM bounding-box geometry comparator":
+    it "passes when font-metric jitter stays within ±3px under default ±4px tolerance":
+        expect(DEFAULT_RECT_TOLERANCE_PX).to_equal(4.0)
+        val ref_boxes = [
+            dom_box_record_new("header", "top", "nav", 0, 0.0, 0.0, 1280.0, 60.0, "flex", "visible"),
+            dom_box_record_new("main", "content", "article-body", 1, 0.0, 60.0, 920.0, 740.0, "block", "visible"),
+            dom_box_record_new("aside", "sidebar", "right-rail", 2, 920.0, 60.0, 360.0, 740.0, "block", "visible")
+        ]
+        val actual_boxes = [
+            dom_box_record_new("header", "top", "nav", 0, 0.0, 0.0, 1280.0, 63.0, "flex", "visible"),
+            dom_box_record_new("main", "content", "article-body", 1, 0.0, 63.0, 917.0, 738.0, "block", "visible"),
+            dom_box_record_new("aside", "sidebar", "right-rail", 2, 917.0, 63.0, 363.0, 742.0, "block", "visible")
+        ]
+        val report = compare_dom_geometry_default(ref_boxes, actual_boxes)
+        expect(report.passed).to_equal(true)
+        expect(report.matched).to_equal(3)
+        expect(report.mismatches.len()).to_equal(0)
+        expect(report.missing_in_actual.len()).to_equal(0)
+        expect(report.max_delta_px).to_equal(3.0)
+
+    it "fails with exact dy=800 when a sidebar drops below main content":
+        val ref_boxes = [
+            dom_box_record_new("main", "content", "article-body", 0, 0.0, 60.0, 920.0, 800.0, "block", "visible"),
+            dom_box_record_new("aside", "sidebar", "right-rail", 1, 920.0, 60.0, 360.0, 600.0, "block", "visible")
+        ]
+        val actual_boxes = [
+            dom_box_record_new("main", "content", "article-body", 0, 0.0, 60.0, 920.0, 800.0, "block", "visible"),
+            dom_box_record_new("aside", "sidebar", "right-rail", 1, 920.0, 860.0, 360.0, 600.0, "block", "visible")
+        ]
+        val report = compare_dom_geometry(ref_boxes, actual_boxes, 4.0)
+        expect(report.passed).to_equal(false)
+        expect(report.mismatches.len()).to_equal(1)
+        expect(report.mismatches[0].key).to_equal("aside#sidebar")
+        expect(report.mismatches[0].dy).to_equal(800.0)
+        expect(report.mismatches[0].severity).to_equal("critical")
+        expect(report.max_delta_px).to_equal(800.0)
+
+    it "detects missing elements and elements hidden via display or visibility":
+        val fallback_box = dom_box_record_new("div", "", "card hero", 4, 10.0, 20.0, 300.0, 120.0, "block", "visible")
+        expect(dom_box_stable_key(fallback_box)).to_equal("div.card.hero[4]")
+
+        val ref_boxes = [
+            dom_box_record_new("nav", "primary-nav", "", 0, 0.0, 0.0, 1280.0, 48.0, "flex", "visible"),
+            dom_box_record_new("section", "hero-banner", "", 1, 0.0, 48.0, 1280.0, 320.0, "block", "visible")
+        ]
+        val actual_boxes = [
+            dom_box_record_new("section", "hero-banner", "", 1, 0.0, 48.0, 1280.0, 0.0, "none", "visible")
+        ]
+        val report = compare_dom_geometry_default(ref_boxes, actual_boxes)
+        expect(report.passed).to_equal(false)
+        expect(report.missing_in_actual.len()).to_equal(1)
+        expect(report.missing_in_actual[0]).to_equal("nav#primary-nav")
+        expect(report.mismatches.len()).to_equal(1)
+        expect(report.mismatches[0].key).to_equal("section#hero-banner")
+        expect(report.mismatches[0].severity).to_equal("critical")
+
+# ============================================================================
+# 4. Layer B — Perceptual SSIM & AA-Aware Pixel Comparator
+# ============================================================================
+
+describe "Golden 60 Layer B perceptual SSIM and AA-aware pixel comparator":
+    it "returns 1.0 on identical buffers, >0.95 on subtle 1px AA edge shift, and <0.5 on inverted blocks":
+        val ref_edge = _make_edge_image_with_aa(32, 32, false)
+        val same_edge = _make_edge_image_with_aa(32, 32, false)
+        val ssim_identical = compute_ssim_argb(ref_edge, same_edge, 32, 32)
+        expect(ssim_identical).to_be_greater_than(0.9999)
+        expect(ssim_identical).to_be_less_than(1.0001)
+
+        val aa_edge = _make_edge_image_with_aa(32, 32, true)
+        val ssim_aa = compute_ssim_argb(ref_edge, aa_edge, 32, 32)
+        expect(ssim_aa).to_be_greater_than(0.95)
+        expect(ssim_aa).to_be_less_than(1.0)
+
+        val chk_a = _make_checkerboard(32, 32, false)
+        val chk_b = _make_checkerboard(32, 32, true)
+        val ssim_inverted = compute_ssim_argb(chk_a, chk_b, 32, 32)
+        expect(ssim_inverted).to_be_less_than(0.5)
+
+        val solid_black = _make_solid_image(16, 16, 0xFF000000u32)
+        val solid_white = _make_solid_image(16, 16, 0xFFFFFFFFu32)
+        val ssim_bw = compute_ssim_argb(solid_black, solid_white, 16, 16)
+        expect(ssim_bw).to_be_less_than(0.1)
+
+    it "distinguishes 3x3 high-contrast AA edge pixels from solid block pixel regressions":
+        val sharp_edge = _make_edge_image_with_aa(32, 32, false)
+        val blended_edge = _make_edge_image_with_aa(32, 32, true)
+        val aa_metrics = compare_pixels_aa_aware(sharp_edge, blended_edge, 32, 32, 8)
+        expect(aa_metrics.total_pixels).to_equal(1024)
+        expect(aa_metrics.aa_ignored_pixels).to_be_greater_than(24)
+        expect(aa_metrics.diff_pixels).to_be_less_than(4)
+        expect(aa_metrics.ssim).to_be_greater_than(0.95)
+
+        val base_bg = _make_solid_image(32, 32, 0xFF101010u32)
+        val block_diff = _make_solid_block_patch(32, 32, 0xFF101010u32, 0xFFF03030u32, 8, 8, 8, 8)
+        val solid_metrics = compare_pixels_aa_aware(base_bg, block_diff, 32, 32, 8)
+        expect(solid_metrics.total_pixels).to_equal(1024)
+        expect(solid_metrics.diff_pixels).to_equal(64)
+        expect(solid_metrics.aa_ignored_pixels).to_equal(0)
+        expect(solid_metrics.diff_pct).to_be_greater_than(6.0)
+
+# ============================================================================
+# 5. SDN & JSON Report Formatting
+# ============================================================================
+
+describe "Golden 60 SDN and JSON report formatters":
+    it "emits SDN table report by default and valid JSON export for external dashboards":
+        val ref_boxes = [
+            dom_box_record_new("main", "article", "", 0, 0.0, 0.0, 960.0, 600.0, "block", "visible")
+        ]
+        val ok_geom = compare_dom_geometry_default(ref_boxes, ref_boxes)
+        val img = _make_solid_image(16, 16, 0xFF204060u32)
+        val ok_px = compare_pixels_aa_aware(img, img, 16, 16, 4)
+        val res = evaluate_golden_page_diff(
+            "g60_static_01",
+            GOLDEN60_CAT_STATIC_DOCS,
+            ok_geom,
+            ok_px,
+            0.96,
+            1.0
+        )
+        expect(res.passed).to_equal(true)
+
+        val sdn_out = format_golden_diff_sdn([res])
+        expect(sdn_out).to_contain("schema: simple-browser-golden60-diff/1")
+        expect(sdn_out).to_contain("overall_passed: true")
+        expect(sdn_out).to_contain("golden60_diff_results |page_id, category, passed")
+        expect(sdn_out).to_contain("g60_static_01, static_docs, true")
+
+        val json_out = format_golden_diff_json([res])
+        expect(json_out).to_start_with('{"schema":"simple-browser-golden60-diff/1"')
+        expect(json_out).to_end_with('}')
+        expect(json_out).to_contain('"pageId":"g60_static_01"')
+        expect(json_out).to_contain('"passed":true')
+        expect(json_out).to_contain('"ssim":1.0000')

@@ -1,0 +1,474 @@
+# @cover src/lib/common/browser_verify/smoke_invariants.spl
+# @cover src/lib/common/browser_verify/html_minimizer.spl
+# @tag: unit, browser_engine, verification, smoke, minimizer
+# @evidence-display: links
+
+"""
+# Browser Engine Pillar 4 — Live Smoke Crawler, 7 Health Invariants & Delta Minimizer Specification
+
+Verifies:
+1. Tranco CSV ingestion filtering CDN/API/malware domains, Stage 1-4 scaling configurations,
+   same-origin deep-link selection, and balanced deterministic worker sharding.
+2. All 7 automated browser health invariants individually triggered and verified against real
+   `BrowserSession` execution and real painted ARGB pixel buffers.
+3. Missing Web API normalization and cross-site frequency ranking (`navigator.locks`,
+   `ResizeObserver`, `window.matchMedia`, `IntersectionObserver`).
+4. SDN telemetry report, explicit JSON export, and standalone HTML dashboard rendering.
+5. Zeller `ddmin` HTML/CSS/JS test-case minimizer shrinking a 25-block fixture with 1 buried
+   trigger down to a minimal WPT-style repro (`>70%` byte reduction) while preserving the failure predicate.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_software_pixels_with_images
+}
+use std.common.browser_verify.smoke_invariants.{
+    SmokeStageKind,
+    DomainHrefs,
+    LayoutBoxSample,
+    InteractionProbeReport,
+    SmokeInvariantThresholds,
+    SiteSmokeTelemetry,
+    is_non_html_tranco_domain,
+    ingest_tranco_csv,
+    smoke_stage_config,
+    smoke_stage_config_by_number,
+    pick_same_origin_deep_link,
+    extract_anchor_hrefs,
+    plan_staged_crawl_urls,
+    plan_crawl_shards,
+    compute_argb_non_bg_metrics,
+    has_non_finite_layout_boxes,
+    normalize_js_missing_api,
+    evaluate_site_invariants,
+    rank_missing_web_apis,
+    summarize_smoke_crawl,
+    format_smoke_report_sdn,
+    format_smoke_report_json,
+    render_smoke_dashboard_html
+}
+use std.common.browser_verify.html_minimizer.{
+    minimize_html_repro
+}
+
+fn _render_real_painted_argb(html: text, width: i32, height: i32) -> [u32]:
+    var session = BrowserSession.new()
+    val _ = session.open_html("https://example.org/", html)
+    val doc_html = session.render_html_document()
+    simple_web_layout_render_html_software_pixels_with_images(
+        doc_html, width, height, session.render_image_resources(doc_html, 1)
+    )
+
+fn _build_25_block_html_fixture() -> text:
+    var out = "<!DOCTYPE html>\n<html>\n<head>\n"
+    out = out + "<style>\n"
+    out = out + r".banner { background: #0f172a; color: #f8fafc; padding: 12px; }" + "\n"
+    out = out + r".article-card { border: 1px solid #cbd5e1; margin: 8px; padding: 10px; }" + "\n"
+    out = out + r".sidebar-note { color: #475569; font-size: 13px; }" + "\n"
+    out = out + r".fatal-flex-cycle { display: flex; min-width: 99999px; }" + "\n"
+    out = out + r".footer-links { padding: 16px; background: #e2e8f0; }" + "\n"
+    out = out + "</style>\n"
+    out = out + "<script>\n"
+    out = out + "var analyticsLoaded = true;\n"
+    out = out + "var pageTheme = 'light';\n"
+    out = out + "</script>\n"
+    out = out + "</head>\n<body>\n"
+    var b: i64 = 1
+    while b <= 23:
+        if b == 17:
+            out = out + "<div id=\"block-17\" class=\"article-card fatal-flex-cycle\" data-analytics=\"slot-17\" title=\"crash-card\"><span>Fatal layout trigger token: CRASH_FLEX_OVERFLOW_17</span></div>\n"
+        elif b % 3 == 0:
+            out = out + "<section id=\"sec-{b}\" class=\"article-card\" data-index=\"{b}\"><p>Editorial section {b} with realistic multi-sentence prose to inflate byte size for delta debugging verification.</p></section>\n"
+        elif b % 3 == 1:
+            out = out + "<div id=\"div-{b}\" class=\"sidebar-note\" data-widget=\"promo-{b}\"><ul><li>Navigation link A-{b}</li><li>Navigation link B-{b}</li></ul></div>\n"
+        else:
+            out = out + "<p id=\"para-{b}\" class=\"article-card\" data-paragraph=\"{b}\">Standard document paragraph {b} containing benign typography and spacing rules.</p>\n"
+        b = b + 1
+    out = out + "</body>\n</html>\n"
+    out
+
+fn _pred_single_buried_trigger(candidate: text) -> bool:
+    candidate.contains("fatal-flex-cycle") and candidate.contains("CRASH_FLEX_OVERFLOW_17")
+
+describe "Pillar 4 — Tranco List Ingestor, Staged Scaling & Shard Planner":
+
+    it "ingests Tranco CSV while filtering CDN, API, telemetry, and infrastructure suffixes":
+        step("Parse Tranco CSV containing mixed real HTML domains and CDN/API suffixes")
+        val csv =
+            "# Tranco top sites snapshot\n" +
+            "rank,domain\n" +
+            "1,wikipedia.org\n" +
+            "2,fonts.googleapis.com\n" +
+            "3,d12345.cloudfront.net\n" +
+            "4,developer.mozilla.org\n" +
+            "5,e99.akamaiedge.net\n" +
+            "6,ssl.gstatic.com\n" +
+            "7,github.com\n" +
+            "8,wikipedia.org\n" +
+            "9,s3.amazonaws.com\n" +
+            "10,bbc.com\n"
+        val entries = ingest_tranco_csv(csv, 100)
+        expect(is_non_html_tranco_domain("fonts.googleapis.com")).to_equal(true)
+        expect(is_non_html_tranco_domain("d12345.cloudfront.net")).to_equal(true)
+        expect(is_non_html_tranco_domain("e99.akamaiedge.net")).to_equal(true)
+        expect(is_non_html_tranco_domain("gstatic.com")).to_equal(true)
+        expect(is_non_html_tranco_domain("wikipedia.org")).to_equal(false)
+
+        expect(entries.len()).to_equal(4)
+        expect(entries[0].rank).to_equal(1)
+        expect(entries[0].domain).to_equal("wikipedia.org")
+        expect(entries[0].homepage_url).to_equal("https://wikipedia.org/")
+        expect(entries[1].domain).to_equal("developer.mozilla.org")
+        expect(entries[2].domain).to_equal("github.com")
+        expect(entries[3].domain).to_equal("bbc.com")
+
+    it "configures Stage 1 through Stage 4 scaling tiers matching the verification plan":
+        step("Verify Stage1Top100, Stage2Top1000, Stage3Top5000, and Stage4Top10000 parameters")
+        val s1 = smoke_stage_config(SmokeStageKind.Stage1Top100)
+        expect(s1.max_sites).to_equal(100)
+        expect(s1.pages_per_site).to_equal(1)
+        expect(s1.include_same_origin_deep_link).to_equal(false)
+        expect(s1.worker_count).to_equal(8)
+        expect(s1.page_timeout_ms).to_equal(20000)
+
+        val s2 = smoke_stage_config_by_number(2)
+        expect(s2.stage_name).to_equal("Stage2Top1000")
+        expect(s2.max_sites).to_equal(1000)
+        expect(s2.pages_per_site).to_equal(2)
+        expect(s2.include_same_origin_deep_link).to_equal(true)
+        expect(s2.expected_url_budget).to_equal(2000)
+        expect(s2.worker_count).to_equal(16)
+
+        val s3 = smoke_stage_config_by_number(3)
+        expect(s3.max_sites).to_equal(5000)
+        expect(s3.pages_per_site).to_equal(1)
+        expect(s3.include_same_origin_deep_link).to_equal(false)
+
+        val s4 = smoke_stage_config_by_number(4)
+        expect(s4.max_sites).to_equal(10000)
+        expect(s4.pages_per_site).to_equal(1)
+
+    it "selects the first substantive same-origin deep link while skipping anchors, auth, external origins, and static assets":
+        step("Extract hrefs from HTML and select same-origin content deep link")
+        val nav_html =
+            "<nav>" +
+            "<a href=\"#main-content\">Skip</a>" +
+            "<a href=\"javascript:void(0)\">Menu</a>" +
+            "<a href=\"mailto:info@mozilla.org\">Email</a>" +
+            "<a href=\"https://external.example.com/news/story\">External</a>" +
+            "<a href=\"/login?next=/dashboard\">Sign In</a>" +
+            "<a href=\"/auth/oauth2\">OAuth</a>" +
+            "<a href=\"/static/hero.png\">Hero PNG</a>" +
+            "<a href=\"/assets/app.js\">Bundle</a>" +
+            "<a href=\"/styles/site.css\">CSS</a>" +
+            "<a href=\"/whitepaper.pdf\">PDF</a>" +
+            "<a href=\"/\">Home</a>" +
+            "<a href=\"/en-US/docs/Web/CSS/CSS_Grid_Layout#intro\">CSS Grid Guide</a>" +
+            "<a href=\"/en-US/docs/Web/API\">Web APIs</a>" +
+            "</nav>"
+        val hrefs = extract_anchor_hrefs(nav_html)
+        expect(hrefs.len()).to_equal(13)
+        val picked = pick_same_origin_deep_link("https://mozilla.org/", hrefs)
+        expect(picked.is_some()).to_equal(true)
+        expect(picked.unwrap()).to_equal("https://mozilla.org/en-US/docs/Web/CSS/CSS_Grid_Layout")
+
+        step("Verify Stage 2 URL planner emits homepage + same-origin deep link")
+        val sites = ingest_tranco_csv("1,mozilla.org\n2,github.com\n", 10)
+        val urls = plan_staged_crawl_urls(
+            sites,
+            smoke_stage_config(SmokeStageKind.Stage2Top1000),
+            [
+                DomainHrefs(domain: "mozilla.org", hrefs: hrefs),
+                DomainHrefs(domain: "github.com", hrefs: ["/login", "/explore"])
+            ]
+        )
+        expect(urls.len()).to_equal(4)
+        expect(urls[0]).to_equal("https://mozilla.org/")
+        expect(urls[1]).to_equal("https://mozilla.org/en-US/docs/Web/CSS/CSS_Grid_Layout")
+        expect(urls[2]).to_equal("https://github.com/")
+        expect(urls[3]).to_equal("https://github.com/explore")
+
+    it "partitions crawl URLs across workers deterministically with balanced shard sizes":
+        step("Shard 10 URLs across 4 workers and verify balance and determinism")
+        var urls: [text] = []
+        var i: i64 = 1
+        while i <= 10:
+            urls.push("https://site-{i}.example.org/")
+            i = i + 1
+        val shards_a = plan_crawl_shards(urls, 4)
+        val shards_b = plan_crawl_shards(urls, 4)
+        expect(shards_a.len()).to_equal(4)
+        expect(shards_a[0].urls.len()).to_equal(3)
+        expect(shards_a[1].urls.len()).to_equal(3)
+        expect(shards_a[2].urls.len()).to_equal(2)
+        expect(shards_a[3].urls.len()).to_equal(2)
+        expect(shards_a[0].urls[0]).to_equal(shards_b[0].urls[0])
+        expect(shards_a[1].urls[1]).to_equal("https://site-6.example.org/")
+
+describe "Pillar 4 — Automated 7-Invariant Health Evaluator & Missing Web API Ranker":
+
+    it "passes all 7 invariants on a real painted ARGB buffer from BrowserSession and fails each invariant individually":
+        val thresholds = SmokeInvariantThresholds.default_thresholds()
+
+        step("Render real HTML through BrowserSession into ARGB pixels and verify healthy baseline")
+        val painted_pixels = _render_real_painted_argb(
+            "<!DOCTYPE html><html><head><style>" +
+            r"body { background: #ffffff; margin: 0; }" +
+            r"#card { background: #1e3a8a; color: #ffffff; width: 80px; height: 32px; padding: 6px; }" +
+            "</style></head><body><div id=\"card\">Healthy Render</div></body></html>",
+            96,
+            64
+        )
+        val frame_metrics = compute_argb_non_bg_metrics(painted_pixels)
+        expect(frame_metrics.total_pixels).to_equal(96 * 64)
+        expect(frame_metrics.non_bg_pixel_pct).to_be_greater_than(1.0)
+
+        val healthy = SiteSmokeTelemetry.healthy_baseline(
+            "https://healthy.example.org/",
+            "healthy.example.org",
+            painted_pixels,
+            14
+        )
+        val ok_verdict = evaluate_site_invariants(healthy, thresholds)
+        expect(ok_verdict.overall_healthy).to_equal(true)
+        expect(ok_verdict.hard_survival_ok).to_equal(true)
+        expect(ok_verdict.failed_invariants.len()).to_equal(0)
+
+        step("Invariant 1: Zero Process Crashes / Panics triggers on non-zero exit or crash flag")
+        var inv1_tel = healthy
+        inv1_tel.exit_code = 139
+        inv1_tel.crashed = true
+        val v1 = evaluate_site_invariants(inv1_tel, thresholds)
+        expect(v1.zero_crash_ok).to_equal(false)
+        expect(v1.hard_survival_ok).to_equal(false)
+        expect(v1.failed_invariants).to_contain("inv1_zero_crashes")
+
+        step("Invariant 2: Zero Render/JS Hangs triggers on load timeout and infinite ResizeObserver/Flexbox reflow loop")
+        var inv2_reflow = healthy
+        inv2_reflow.reflow_count = 96
+        val v2a = evaluate_site_invariants(inv2_reflow, thresholds)
+        expect(v2a.zero_hang_ok).to_equal(false)
+        expect(v2a.hard_survival_ok).to_equal(false)
+        expect(v2a.failed_invariants).to_contain("inv2_zero_hangs")
+
+        var inv2_timeout = healthy
+        inv2_timeout.load_ms = 19000
+        val v2b = evaluate_site_invariants(inv2_timeout, thresholds)
+        expect(v2b.zero_hang_ok).to_equal(false)
+
+        step("Invariant 3: Memory Ceiling & about:blank Cleanup triggers on RSS peak and post-blank leak")
+        var inv3_peak = healthy
+        inv3_peak.peak_rss_mb = 1800
+        val v3a = evaluate_site_invariants(inv3_peak, thresholds)
+        expect(v3a.memory_ok).to_equal(false)
+        expect(v3a.failed_invariants).to_contain("inv3_memory_ceiling")
+
+        var inv3_leak = healthy
+        inv3_leak.post_blank_rss_mb = 420
+        val v3b = evaluate_site_invariants(inv3_leak, thresholds)
+        expect(v3b.memory_ok).to_equal(false)
+
+        step("Invariant 4: Non-Blank Visual Output fails on solid-color <1% frame or zero glyphs")
+        var solid_white: [u32] = [0xFFFFFFFFu32; 1000]
+        solid_white[10] = 0xFF000000u32
+        solid_white[20] = 0xFF000000u32
+        solid_white[30] = 0xFF000000u32
+        val near_blank_metrics = compute_argb_non_bg_metrics(solid_white)
+        expect(near_blank_metrics.non_bg_pixel_pct).to_be_less_than(1.0)
+
+        var inv4_blank = healthy
+        inv4_blank.argb_pixels = solid_white
+        val v4a = evaluate_site_invariants(inv4_blank, thresholds)
+        expect(v4a.visual_non_blank_ok).to_equal(false)
+        expect(v4a.failed_invariants).to_contain("inv4_non_blank_output")
+
+        var inv4_no_glyphs = healthy
+        inv4_no_glyphs.rendered_glyph_count = 0
+        val v4b = evaluate_site_invariants(inv4_no_glyphs, thresholds)
+        expect(v4b.visual_non_blank_ok).to_equal(false)
+
+        step("Invariant 5: Layout Sanity Heuristics fails on 50000px horizontal overflow and NaN/Infinity coordinates")
+        var inv5_overflow = healthy
+        inv5_overflow.scroll_width = 50000
+        val v5a = evaluate_site_invariants(inv5_overflow, thresholds)
+        expect(v5a.layout_sanity_ok).to_equal(false)
+        expect(v5a.failed_invariants).to_contain("inv5_layout_sanity")
+
+        val big = 1.0e308
+        val pos_inf = big * 10.0
+        val nan_coord = pos_inf - pos_inf
+        expect(has_non_finite_layout_boxes([
+            LayoutBoxSample(box_id: "nan-box", x: nan_coord, y: 10.0, width: 100.0, height: 20.0)
+        ])).to_equal(true)
+        expect(has_non_finite_layout_boxes([
+            LayoutBoxSample(box_id: "inf-box", x: 0.0, y: 0.0, width: pos_inf, height: 20.0)
+        ])).to_equal(true)
+
+        var inv5_nan = healthy
+        inv5_nan.layout_boxes = [
+            LayoutBoxSample(box_id: "nan-box", x: nan_coord, y: 4.0, width: 80.0, height: 24.0)
+        ]
+        val v5b = evaluate_site_invariants(inv5_nan, thresholds)
+        expect(v5b.has_non_finite_coords).to_equal(true)
+        expect(v5b.layout_sanity_ok).to_equal(false)
+
+        step("Invariant 6: Uncaught JS Exception Tracking extracts normalized missing APIs from real BrowserSession execution")
+        var js_session = BrowserSession.new()
+        val _ = js_session.open_html(
+            "https://spa.example.org/",
+            r"<html><body><script>if (!navigator.locks) { throw 'TypeError: navigator.locks is undefined'; }</script><script>if (typeof WebSocket === 'undefined') { throw 'ReferenceError: WebSocket is not defined'; }</script></body></html>"
+        )
+        var inv6_tel = healthy
+        inv6_tel.uncaught_js_exceptions = js_session.warnings
+        val v6 = evaluate_site_invariants(inv6_tel, thresholds)
+        expect(v6.js_exception_clean).to_equal(false)
+        expect(v6.hard_survival_ok).to_equal(true)
+        expect(v6.missing_apis).to_contain("navigator.locks")
+        expect(v6.missing_apis).to_contain("WebSocket")
+        expect(v6.failed_invariants).to_contain("inv6_uncaught_js_exceptions")
+
+        step("Invariant 7: Synthetic Interaction Probe fails when scroll, hover, or non-nav toggle click fails")
+        var inv7_tel = healthy
+        inv7_tel.interaction_probe = InteractionProbeReport(
+            scroll_down_1000px_ok: true,
+            hover_center_ok: false,
+            click_non_nav_toggle_ok: true,
+            probe_crashed: false,
+            probe_hung: false,
+            probe_detail: "hover dispatch hung"
+        )
+        val v7 = evaluate_site_invariants(inv7_tel, thresholds)
+        expect(v7.interaction_probe_ok).to_equal(false)
+        expect(v7.failed_invariants).to_contain("inv7_interaction_probe")
+
+    it "groups and ranks missing Web APIs across sites in descending affected-site frequency order and renders SDN, JSON, and HTML reports":
+        val thresholds = SmokeInvariantThresholds.default_thresholds()
+        var dummy_pixels: [u32] = [0xFFFFFFFFu32; 200]
+        var p: i64 = 0
+        while p < 20:
+            dummy_pixels[p] = 0xFF1E293Bu32
+            p = p + 1
+        val base = SiteSmokeTelemetry.healthy_baseline("https://s1.org/", "s1.org", dummy_pixels, 10)
+
+        step("Verify signature normalization across diverse TypeError and ReferenceError shapes")
+        expect(normalize_js_missing_api("TypeError: navigator.locks is undefined").unwrap()).to_equal("navigator.locks")
+        expect(normalize_js_missing_api("TypeError: navigator.locks.request is not a function").unwrap()).to_equal("navigator.locks")
+        expect(normalize_js_missing_api("ReferenceError: ResizeObserver is not defined").unwrap()).to_equal("ResizeObserver")
+        expect(normalize_js_missing_api("TypeError: window.ResizeObserver is not a constructor").unwrap()).to_equal("ResizeObserver")
+        expect(normalize_js_missing_api("TypeError: window.matchMedia is not a function").unwrap()).to_equal("window.matchMedia")
+        expect(normalize_js_missing_api("ReferenceError: matchMedia is not defined").unwrap()).to_equal("window.matchMedia")
+
+        step("Aggregate across 4 crawled sites: navigator.locks (4 sites), ResizeObserver (3 sites), window.matchMedia (2 sites), IntersectionObserver (1 site)")
+        var s1 = base
+        s1.url = "https://site1.org/"
+        s1.domain = "site1.org"
+        s1.uncaught_js_exceptions = [
+            "TypeError: navigator.locks is undefined",
+            "TypeError: navigator.locks.request is not a function",
+            "ReferenceError: ResizeObserver is not defined",
+            "TypeError: window.matchMedia is not a function"
+        ]
+
+        var s2 = base
+        s2.url = "https://site2.org/"
+        s2.domain = "site2.org"
+        s2.uncaught_js_exceptions = [
+            "TypeError: Cannot read properties of undefined (reading 'locks')",
+            "TypeError: window.ResizeObserver is not a constructor",
+            "ReferenceError: matchMedia is not defined"
+        ]
+
+        var s3 = base
+        s3.url = "https://site3.org/"
+        s3.domain = "site3.org"
+        s3.uncaught_js_exceptions = [
+            "TypeError: navigator.locks is undefined",
+            "ReferenceError: ResizeObserver is not defined",
+            "ReferenceError: IntersectionObserver is not defined"
+        ]
+
+        var s4 = base
+        s4.url = "https://site4.org/"
+        s4.domain = "site4.org"
+        s4.uncaught_js_exceptions = [
+            "TypeError: navigator.locks is undefined"
+        ]
+
+        val verdicts = [
+            evaluate_site_invariants(s1, thresholds),
+            evaluate_site_invariants(s2, thresholds),
+            evaluate_site_invariants(s3, thresholds),
+            evaluate_site_invariants(s4, thresholds)
+        ]
+        val ranked = rank_missing_web_apis(verdicts, 10)
+        expect(ranked.len()).to_equal(4)
+        expect(ranked[0].rank).to_equal(1)
+        expect(ranked[0].api_signature).to_equal("navigator.locks")
+        expect(ranked[0].affected_sites).to_equal(4)
+        expect(ranked[0].total_occurrences).to_equal(5)
+
+        expect(ranked[1].rank).to_equal(2)
+        expect(ranked[1].api_signature).to_equal("ResizeObserver")
+        expect(ranked[1].affected_sites).to_equal(3)
+
+        expect(ranked[2].rank).to_equal(3)
+        expect(ranked[2].api_signature).to_equal("window.matchMedia")
+        expect(ranked[2].affected_sites).to_equal(2)
+
+        expect(ranked[3].rank).to_equal(4)
+        expect(ranked[3].api_signature).to_equal("IntersectionObserver")
+        expect(ranked[3].affected_sites).to_equal(1)
+
+        step("Verify SDN report, JSON export, and HTML dashboard contain survival rate and Top missing Web APIs")
+        val summary = summarize_smoke_crawl("Stage2Top1000", verdicts, 20)
+        expect(summary.total_urls).to_equal(4)
+        expect(summary.survived_urls).to_equal(4)
+        expect(summary.survival_rate_pct).to_equal(100.0)
+
+        val sdn = format_smoke_report_sdn(summary)
+        expect(sdn).to_contain("# Browser Smoke Crawl Telemetry Report")
+        expect(sdn).to_contain("survival_rate_pct: 100.00")
+        expect(sdn).to_contain("top_missing_apis |rank, api_signature, affected_sites, total_occurrences, sample_domain|")
+        expect(sdn).to_contain("1, navigator.locks, 4, 5")
+
+        val json = format_smoke_report_json(summary)
+        expect(json).to_start_with(r"{")
+        expect(json).to_contain("\"survival_rate_pct\":100.00")
+        expect(json).to_contain("\"api_signature\":\"navigator.locks\"")
+
+        val html = render_smoke_dashboard_html(summary)
+        expect(html).to_start_with("<!DOCTYPE html>")
+        expect(html).to_contain("Survival Rate")
+        expect(html).to_contain("100.00%")
+        expect(html).to_contain("Top-20 Missing DOM / CSS / Web APIs")
+        expect(html).to_contain("navigator.locks")
+        expect(html).to_contain("ResizeObserver")
+        expect(html).to_contain("window.matchMedia")
+
+describe "Pillar 4 — Delta-Debugging HTML/CSS/JS Test-Case Minimizer (ddmin)":
+
+    it "reduces a 25-block HTML/CSS/JS fixture with 1 buried trigger by >70% into a minimal WPT-style repro":
+        step("Build 25-block HTML/CSS/JS fixture with 1 buried trigger at block #17")
+        val large_fixture = _build_25_block_html_fixture()
+        expect(_pred_single_buried_trigger(large_fixture)).to_equal(true)
+        expect(large_fixture.byte_len()).to_be_greater_than(2000)
+
+        step("Run ddmin structural + rule + attribute minimization")
+        val res = minimize_html_repro(large_fixture, _pred_single_buried_trigger, 160)
+        expect(res.preserved_failure).to_equal(true)
+        expect(res.minimized_bytes).to_be_less_than(res.original_bytes)
+        expect(res.reduction_pct).to_be_greater_than(70.0)
+        expect(_pred_single_buried_trigger(res.minimized_html)).to_equal(true)
+        expect(res.minimized_html.contains("Editorial section 3")).to_equal(false)
+        expect(res.minimized_html.contains("analyticsLoaded")).to_equal(false)
+        expect(res.minimized_html.contains("data-analytics")).to_equal(false)
+
+        step("Verify standalone WPT-style repro wrapper preserves the failure predicate")
+        expect(res.wpt_repro_html).to_start_with("<!DOCTYPE html>")
+        expect(res.wpt_repro_html).to_contain("<meta charset=\"utf-8\">")
+        expect(res.wpt_repro_html).to_contain("<link rel=\"help\"")
+        expect(_pred_single_buried_trigger(res.wpt_repro_html)).to_equal(true)

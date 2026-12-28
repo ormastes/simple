@@ -1,0 +1,347 @@
+# Pure-Simple Expectation Manifest & Baseline Pass-Rate Ratchet Engine
+#
+# SDN-by-default expectation tracking (Firefox/Servo `.ini` equivalent in SDN)
+# with optional JSON export for `wpt.fyi` / Test262 external dashboards.
+# Zero OS/IO/FFI imports — safe for `std.common.browser_verify`.
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.parser.{parse}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+pub enum ExpectationStatus:
+    Pass
+    Fail
+    Crash
+    Timeout
+    Skip
+
+# reason: Converts ExpectationStatus enum into canonical uppercase manifest token text
+@allow(primitive_api)
+pub fn expectation_status_to_text(status: ExpectationStatus) -> text:
+    match status:
+        case ExpectationStatus.Pass: "PASS"
+        case ExpectationStatus.Fail: "FAIL"
+        case ExpectationStatus.Crash: "CRASH"
+        case ExpectationStatus.Timeout: "TIMEOUT"
+        case ExpectationStatus.Skip: "SKIP"
+
+# reason: Parses raw manifest/CLI expectation token text into ExpectationStatus
+@allow(primitive_api)
+pub fn expectation_status_from_text(raw: text) -> Result<ExpectationStatus, text>:
+    val norm: text = raw.trim().to_upper()
+    if norm == "PASS" or norm == "OK":
+        return Ok(ExpectationStatus.Pass)
+    if norm == "FAIL" or norm == "ERROR":
+        return Ok(ExpectationStatus.Fail)
+    if norm == "CRASH" or norm == "PANIC":
+        return Ok(ExpectationStatus.Crash)
+    if norm == "TIMEOUT" or norm == "HANG":
+        return Ok(ExpectationStatus.Timeout)
+    if norm == "SKIP" or norm == "SKIPPED":
+        return Ok(ExpectationStatus.Skip)
+    Err("unknown expectation status: " + raw)
+
+# reason: Equality predicate on ExpectationStatus returning boolean verdict
+@allow(primitive_api)
+pub fn expectation_status_eq(a: ExpectationStatus, b: ExpectationStatus) -> bool:
+    expectation_status_to_text(a) == expectation_status_to_text(b)
+
+# reason: Manifest entry record storing test identifier, suite, tier, and triage note
+@allow(primitive_api)
+pub struct ExpectationEntry:
+    test_id: text
+    expected: ExpectationStatus
+    suite: text
+    tier: text
+    note: text
+
+# reason: Top-level expectation manifest record carrying suite name and baseline pass-rate percentage
+@allow(primitive_api)
+pub struct ExpectationManifest:
+    suite_name: text
+    baseline_pass_rate_pct: f64
+    entries: [ExpectationEntry]
+
+# reason: Outcome of a single conformance test execution with wall-clock duration in milliseconds
+@allow(primitive_api)
+pub struct TestRunOutcome:
+    test_id: text
+    actual: ExpectationStatus
+    duration_ms: i64
+    message: text
+
+# reason: Ratchet evaluation summary comparing actual test outcomes against baseline manifest expectations
+@allow(primitive_api)
+pub struct RatchetDiff:
+    regressions: [text]
+    unexpected_passes: [text]
+    expected_failures: [text]
+    passed: i64
+    total: i64
+    pass_rate_pct: f64
+    baseline_pass_rate_pct: f64
+    gate_passed: bool
+
+# reason: Constructs an ExpectationManifest from suite label, baseline percentage, and entry list
+@allow(primitive_api)
+pub fn expectation_manifest_new(
+    suite_name: text,
+    baseline_pass_rate_pct: f64,
+    entries: [ExpectationEntry]
+) -> ExpectationManifest:
+    ExpectationManifest(
+        suite_name: suite_name,
+        baseline_pass_rate_pct: baseline_pass_rate_pct,
+        entries: entries
+    )
+
+# reason: Looks up a test identifier in an ExpectationManifest
+@allow(primitive_api)
+pub fn expectation_manifest_lookup(manifest: ExpectationManifest, test_id: text) -> ExpectationEntry?:
+    var i = 0
+    val count = manifest.entries.len()
+    while i < count:
+        val entry = manifest.entries[i]
+        if entry.test_id == test_id:
+            return Some(entry)
+        i = i + 1
+    None
+
+fn _status_is_worse_crash_or_timeout(actual: ExpectationStatus) -> bool:
+    match actual:
+        case ExpectationStatus.Crash: true
+        case ExpectationStatus.Timeout: true
+        case _: false
+
+fn _status_is_failure_family(status: ExpectationStatus) -> bool:
+    match status:
+        case ExpectationStatus.Fail: true
+        case ExpectationStatus.Crash: true
+        case ExpectationStatus.Timeout: true
+        case _: false
+
+# Evaluate actual test outcomes against an ExpectationManifest.
+#
+# Gate fails (`gate_passed == false`) when:
+#   1. ANY previously passing test (listed `Pass` or unlisted default `Pass`)
+#      regresses to `Fail`, `Crash`, or `Timeout`, OR a listed `Fail` escalates
+#      to `Crash`/`Timeout`, OR
+#   2. `pass_rate_pct` drops below `manifest.baseline_pass_rate_pct`.
+#
+# Unexpected improvements (`Fail`/`Crash`/`Timeout` -> `Pass`) are recorded in
+# `unexpected_passes` so manifests are ratcheted upward and kept tight.
+pub fn evaluate_ratchet(manifest: ExpectationManifest, outcomes: [TestRunOutcome]) -> RatchetDiff:
+    var regressions: [text] = []
+    var unexpected_passes: [text] = []
+    var expected_failures: [text] = []
+    var passed: i64 = 0
+    var total: i64 = 0
+
+    var i = 0
+    val n = outcomes.len()
+    while i < n:
+        val outcome = outcomes[i]
+        var expected = ExpectationStatus.Pass
+        if val Some(found) = expectation_manifest_lookup(manifest, outcome.test_id):
+            expected = found.expected
+
+        val both_skip = expectation_status_eq(expected, ExpectationStatus.Skip) and
+            expectation_status_eq(outcome.actual, ExpectationStatus.Skip)
+
+        if not both_skip:
+            total = total + 1
+            if expectation_status_eq(outcome.actual, ExpectationStatus.Pass):
+                passed = passed + 1
+                if _status_is_failure_family(expected):
+                    unexpected_passes.push(outcome.test_id)
+            else:
+                if expectation_status_eq(expected, ExpectationStatus.Pass):
+                    regressions.push(outcome.test_id)
+                elif expectation_status_eq(expected, ExpectationStatus.Skip):
+                    if _status_is_failure_family(outcome.actual):
+                        regressions.push(outcome.test_id)
+                elif expectation_status_eq(expected, ExpectationStatus.Fail):
+                    if _status_is_worse_crash_or_timeout(outcome.actual):
+                        regressions.push(outcome.test_id)
+                    else:
+                        expected_failures.push(outcome.test_id)
+                else:
+                    expected_failures.push(outcome.test_id)
+        i = i + 1
+
+    var pass_rate_pct = 0.0
+    if total > 0:
+        pass_rate_pct = (passed as f64) * 100.0 / (total as f64)
+
+    val meets_baseline = (pass_rate_pct + 0.000001) >= manifest.baseline_pass_rate_pct
+    val gate_passed = regressions.len() == 0 and meets_baseline
+
+    RatchetDiff(
+        regressions: regressions,
+        unexpected_passes: unexpected_passes,
+        expected_failures: expected_failures,
+        passed: passed,
+        total: total,
+        pass_rate_pct: pass_rate_pct,
+        baseline_pass_rate_pct: manifest.baseline_pass_rate_pct,
+        gate_passed: gate_passed
+    )
+
+# reason: Serializes an ExpectationManifest into canonical SDN text
+@allow(primitive_api)
+pub fn format_expectation_manifest_sdn(manifest: ExpectationManifest) -> text:
+    var entry_vals: [SdnValue] = []
+    var i = 0
+    val count = manifest.entries.len()
+    while i < count:
+        val e = manifest.entries[i]
+        var row: Dict<text, SdnValue> = {}
+        row["test_id"] = SdnValue.String(e.test_id)
+        row["expected"] = SdnValue.String(expectation_status_to_text(e.expected))
+        row["suite"] = SdnValue.String(e.suite)
+        row["tier"] = SdnValue.String(e.tier)
+        row["note"] = SdnValue.String(e.note)
+        entry_vals.push(SdnValue.Dict(row))
+        i = i + 1
+
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String("simple.browser_verify.expectation_manifest.v1")
+    root["suite_name"] = SdnValue.String(manifest.suite_name)
+    root["baseline_pass_rate_pct"] = SdnValue.Float(manifest.baseline_pass_rate_pct)
+    root["entries"] = SdnValue.Array(entry_vals)
+    sdn_encode_canonical(SdnValue.Dict(root))
+
+fn _sdn_dict_text(d: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not d.contains_key(key):
+        return Err("missing required SDN field: " + key)
+    match d[key]:
+        case SdnValue.String(s): Ok(s)
+        case _: Err("expected text for SDN field: " + key)
+
+fn _sdn_dict_opt_text(d: Dict<text, SdnValue>, key: text, fallback: text) -> text:
+    if not d.contains_key(key):
+        return fallback
+    match d[key]:
+        case SdnValue.String(s): s
+        case _: fallback
+
+fn _sdn_dict_f64(d: Dict<text, SdnValue>, key: text) -> Result<f64, text>:
+    if not d.contains_key(key):
+        return Err("missing required numeric SDN field: " + key)
+    match d[key]:
+        case SdnValue.Float(f): Ok(f)
+        case SdnValue.Int(n): Ok(n as f64)
+        case _: Err("expected float/int for SDN field: " + key)
+
+# reason: Parses an ExpectationManifest from canonical or block-mapping SDN text
+@allow(primitive_api)
+pub fn parse_expectation_manifest_sdn(sdn_text: text) -> Result<ExpectationManifest, text>:
+    val parsed = parse(sdn_text)
+    match parsed:
+        case Err(msg):
+            return Err("SDN parse error: " + msg)
+        case Ok(root_val):
+            match root_val:
+                case SdnValue.Dict(root):
+                    val suite_name = _sdn_dict_text(root, "suite_name")?
+                    val baseline_pct = _sdn_dict_f64(root, "baseline_pass_rate_pct")?
+                    var entries: [ExpectationEntry] = []
+                    if root.contains_key("entries"):
+                        match root["entries"]:
+                            case SdnValue.Array(items):
+                                var i = 0
+                                val count = items.len()
+                                while i < count:
+                                    match items[i]:
+                                        case SdnValue.Dict(ed):
+                                            val tid = _sdn_dict_text(ed, "test_id")?
+                                            val exp_raw = _sdn_dict_text(ed, "expected")?
+                                            val exp_status = expectation_status_from_text(exp_raw)?
+                                            val suite = _sdn_dict_opt_text(ed, "suite", suite_name)
+                                            val tier = _sdn_dict_opt_text(ed, "tier", "tier-1")
+                                            val note = _sdn_dict_opt_text(ed, "note", "")
+                                            entries.push(ExpectationEntry(
+                                                test_id: tid,
+                                                expected: exp_status,
+                                                suite: suite,
+                                                tier: tier,
+                                                note: note
+                                            ))
+                                        case _:
+                                            return Err("manifest entries[" + i.to_text() + "] must be a dict")
+                                    i = i + 1
+                            case _:
+                                return Err("manifest entries field must be an array")
+                    Ok(ExpectationManifest(
+                        suite_name: suite_name,
+                        baseline_pass_rate_pct: baseline_pct,
+                        entries: entries
+                    ))
+                case _:
+                    Err("expectation manifest SDN root must be a dict/mapping")
+
+fn _text_list_to_sdn(items: [text]) -> SdnValue:
+    var out: [SdnValue] = []
+    var i = 0
+    val n = items.len()
+    while i < n:
+        out.push(SdnValue.String(items[i]))
+        i = i + 1
+    SdnValue.Array(out)
+
+# reason: Formats a RatchetDiff report in canonical SDN (default reporting format)
+@allow(primitive_api)
+pub fn format_ratchet_report_sdn(diff: RatchetDiff) -> text:
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String("simple.browser_verify.ratchet_report.v1")
+    root["gate_passed"] = SdnValue.Bool(diff.gate_passed)
+    root["passed"] = SdnValue.Int(diff.passed)
+    root["total"] = SdnValue.Int(diff.total)
+    root["pass_rate_pct"] = SdnValue.Float(diff.pass_rate_pct)
+    root["baseline_pass_rate_pct"] = SdnValue.Float(diff.baseline_pass_rate_pct)
+    root["regressions"] = _text_list_to_sdn(diff.regressions)
+    root["unexpected_passes"] = _text_list_to_sdn(diff.unexpected_passes)
+    root["expected_failures"] = _text_list_to_sdn(diff.expected_failures)
+    sdn_encode_canonical(SdnValue.Dict(root))
+
+fn _json_escape(raw: text) -> text:
+    var out = raw.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\r", "\\r")
+    out = out.replace("\t", "\\t")
+    out
+
+fn _json_quote(raw: text) -> text:
+    "\"" + _json_escape(raw) + "\""
+
+fn _json_float(v: f64) -> text:
+    val s = v.to_text()
+    if s.contains(".") or s.contains("e") or s.contains("E"):
+        return s
+    s + ".0"
+
+fn _json_text_array(items: [text]) -> text:
+    var parts: [text] = []
+    var i = 0
+    val n = items.len()
+    while i < n:
+        parts.push(_json_quote(items[i]))
+        i = i + 1
+    "[" + parts.join(", ") + "]"
+
+# reason: Formats a RatchetDiff report as explicit JSON for external wpt.fyi / Test262 dashboards
+@allow(primitive_api)
+pub fn format_ratchet_report_json(diff: RatchetDiff) -> text:
+    val gate_str = if diff.gate_passed: "true" else: "false"
+    var fields: [text] = []
+    fields.push(_json_quote("schema") + ": " + _json_quote("simple.browser_verify.ratchet_report.v1"))
+    fields.push(_json_quote("gate_passed") + ": " + gate_str)
+    fields.push(_json_quote("passed") + ": " + diff.passed.to_text())
+    fields.push(_json_quote("total") + ": " + diff.total.to_text())
+    fields.push(_json_quote("pass_rate_pct") + ": " + _json_float(diff.pass_rate_pct))
+    fields.push(_json_quote("baseline_pass_rate_pct") + ": " + _json_float(diff.baseline_pass_rate_pct))
+    fields.push(_json_quote("regressions") + ": " + _json_text_array(diff.regressions))
+    fields.push(_json_quote("unexpected_passes") + ": " + _json_text_array(diff.unexpected_passes))
+    fields.push(_json_quote("expected_failures") + ": " + _json_text_array(diff.expected_failures))
+    "{" + fields.join(", ") + "}"
