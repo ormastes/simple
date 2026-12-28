@@ -14,9 +14,9 @@ Verifies that:
 # @cover src/os/kernel/memory/vmm_vma.spl 20%
 use std.spec.{describe, it, expect}
 use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read8, mmio_write8}
-use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_get_manager, pmm_alloc_page_raw, pmm_free_pages, pmm_get_refcount}
+use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_get_manager, pmm_alloc_page_raw, pmm_free_pages, pmm_get_refcount, pmm_unref_page}
 use os.kernel.memory.vmm.{vmm_init_sparse_for_test}
-use os.kernel.memory.vmm_address_space.{create_user_address_space, destroy_loaded_user_address_space, vmm_map_page_in, vmm_read_pte_in, vmm_new_process_space}
+use os.kernel.memory.vmm_address_space.{create_user_address_space, destroy_loaded_user_address_space, vmm_map_page_in, vmm_read_pte_in, vmm_replace_pte_in, vmm_unmap_page_in, vmm_new_process_space}
 use os.kernel.memory.vmm_vma.{vmm_cow_clone, vmm_handle_cow_fault}
 use os.kernel.memory.vmm_core.{VMM_VMA_ANON, PTE_ADDR_MASK, PTE_PRESENT, PTE_WRITABLE}
 use os.kernel.types.memory_types.{PhysAddr, VirtAddr, VmFlags}
@@ -131,4 +131,46 @@ describe "x86_64 fork refcounted page tables and COW faults":
         destroy_loaded_user_address_space(AddressSpace(phys_root: child2.pml4, id: child2.id))
         expect(mmio_read8(orig_pa) as i64).to_equal(55)
         destroy_loaded_user_address_space(AddressSpace(phys_root: parent.pml4, id: parent.id))
+        expect(pmm_free_pages()).to_equal(before)
+
+    it "privatizes fork-shared tables on vmm_replace_pte_in without mutating sibling":
+        _boot_mm()
+        val before = pmm_free_pages()
+        var parent = _make_parent_with_stack(44u8)
+        val orig_pa = _phys_of(parent)
+        var child = vmm_cow_clone(parent)
+        val child_as = AddressSpace(phys_root: child.pml4, id: child.id)
+        val parent_as = AddressSpace(phys_root: parent.pml4, id: parent.id)
+        val old_pte = vmm_read_pte_in(child_as, VirtAddr(addr: STACK_VA))
+        expect((old_pte & PTE_WRITABLE) == 0).to_equal(true)
+        val replacement_pte = old_pte | PTE_WRITABLE
+        expect(vmm_replace_pte_in(child_as, VirtAddr(addr: STACK_VA), old_pte, replacement_pte)).to_equal(true)
+        expect(vmm_read_pte_in(child_as, VirtAddr(addr: STACK_VA))).to_equal(replacement_pte)
+        expect(vmm_read_pte_in(parent_as, VirtAddr(addr: STACK_VA))).to_equal(old_pte)
+        expect(pmm_get_refcount(orig_pa) as i64).to_equal(2)
+        destroy_loaded_user_address_space(child_as)
+        expect(_phys_of(parent)).to_equal(orig_pa)
+        expect(mmio_read8(orig_pa) as i64).to_equal(44)
+        expect(pmm_get_refcount(orig_pa) as i64).to_equal(1)
+        destroy_loaded_user_address_space(parent_as)
+        expect(pmm_free_pages()).to_equal(before)
+
+    it "privatizes fork-shared tables on vmm_unmap_page_in without unmapping sibling":
+        _boot_mm()
+        val before = pmm_free_pages()
+        var parent = _make_parent_with_stack(88u8)
+        val orig_pa = _phys_of(parent)
+        var child = vmm_cow_clone(parent)
+        val child_as = AddressSpace(phys_root: child.pml4, id: child.id)
+        val parent_as = AddressSpace(phys_root: parent.pml4, id: parent.id)
+        expect(vmm_unmap_page_in(child_as, VirtAddr(addr: STACK_VA))).to_equal(true)
+        expect(pmm_unref_page(orig_pa) as i64).to_equal(1)
+        expect(vmm_read_pte_in(child_as, VirtAddr(addr: STACK_VA))).to_equal(0)
+        expect(_phys_of(parent)).to_equal(orig_pa)
+        expect(mmio_read8(orig_pa) as i64).to_equal(88)
+        expect(pmm_get_refcount(orig_pa) as i64).to_equal(1)
+        destroy_loaded_user_address_space(child_as)
+        expect(_phys_of(parent)).to_equal(orig_pa)
+        expect(mmio_read8(orig_pa) as i64).to_equal(88)
+        destroy_loaded_user_address_space(parent_as)
         expect(pmm_free_pages()).to_equal(before)
