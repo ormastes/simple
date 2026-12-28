@@ -502,6 +502,9 @@ pub struct MirLowerer<'a> {
     pub(super) fresh_wrapped_array_returns: HashMap<String, TypeId>,
     /// Functions returning `f64?` / `f32?` whose every return leaf is fresh.
     pub(super) fresh_float_opt_returns: std::collections::HashSet<String>,
+    /// Functions returning typed scalar `Option<T>` / `T?` whose every return
+    /// leaf is fresh (`compute_fresh_scalar_option_returns`).
+    pub(super) fresh_scalar_opt_returns: HashMap<String, TypeId>,
     /// `fresh_struct_returns` members whose result's listed inner value-struct
     /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
     pub(super) fresh_inner_fields: HashMap<String, Vec<super::returned_struct_free::InnerFree>>,
@@ -908,6 +911,7 @@ impl<'a> MirLowerer<'a> {
             fresh_wrapped_returns: HashMap::new(),
             fresh_wrapped_array_returns: HashMap::new(),
             fresh_float_opt_returns: std::collections::HashSet::new(),
+            fresh_scalar_opt_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
             fresh_struct_array_fields: HashMap::new(),
             fresh_scalar_arrays: HashMap::new(),
@@ -1067,6 +1071,7 @@ impl<'a> MirLowerer<'a> {
             fresh_wrapped_returns: HashMap::new(),
             fresh_wrapped_array_returns: HashMap::new(),
             fresh_float_opt_returns: std::collections::HashSet::new(),
+            fresh_scalar_opt_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
             fresh_struct_array_fields: HashMap::new(),
             fresh_scalar_arrays: HashMap::new(),
@@ -6986,7 +6991,7 @@ impl<'a> MirLowerer<'a> {
         };
         self.fresh_float_opt_returns = if hir.aop_advices.is_empty()
             && self.struct_releases
-            && self.block_array_release
+            && (self.block_array_release || self.snapshot_captured_arrays)
             && !variant_tests_shadowed
             && !option_payload_helpers_shadowed
         {
@@ -6997,6 +7002,16 @@ impl<'a> MirLowerer<'a> {
             }
         } else {
             std::collections::HashSet::new()
+        };
+        self.fresh_scalar_opt_returns = if self.scalar_option_releases {
+            let this = &self;
+            super::returned_struct_free::compute_fresh_scalar_option_returns(
+                &hir.functions,
+                &excluded,
+                &|ty| this.scalar_option_payload(ty),
+            )
+        } else {
+            HashMap::new()
         };
         self.literal_releases = hir.aop_advices.is_empty() && self.struct_releases;
         // A literal local may be lent to an entry-copy position or a leaf
@@ -7335,12 +7350,14 @@ impl<'a> MirLowerer<'a> {
         // Typed `f64?` / `f32?` locals become an inline (tag, bits) pair; see
         // `mir::float_option_inline`. Same choke point, same reason.
         if let Some(registry) = self.type_registry {
-            let allow_lifetime = self.struct_releases && self.block_array_release;
+            let allow_borrow = self.struct_releases && self.block_array_release;
+            let allow_fresh_returns =
+                self.struct_releases && (self.block_array_release || self.snapshot_captured_arrays);
             let inline_stats = crate::mir::float_option_inline::apply_float_option_inline_with_lifetime(
                 &mut module.functions,
                 registry,
-                allow_lifetime.then_some(&self.borrow_summary),
-                allow_lifetime.then_some(&self.fresh_float_opt_returns),
+                allow_borrow.then_some(&self.borrow_summary),
+                allow_fresh_returns.then_some(&self.fresh_float_opt_returns),
             );
             if inline_stats.locals_inlined > 0 {
                 tracing::debug!(
@@ -7521,6 +7538,14 @@ impl<'a> MirLowerer<'a> {
                 &self.fresh_array_returns,
                 &|ty| if self.literal_releases { self.release_array_elem(ty) } else { None },
                 &self.fresh_wrapped_array_returns,
+                &|ty| {
+                    if self.literal_releases && !self.variant_tests_shadowed && !self.option_payload_helpers_shadowed {
+                        self.wrapped_release_array(ty)
+                    } else {
+                        None
+                    }
+                },
+                &self.fresh_scalar_opt_returns,
                 &|ty| ty != TypeId::ANY && self.slot_holds_tagged_optional(ty),
                 !self.array_push_returns_header,
                 self.scalar_option_releases && !super::array_move::stmts_have_bdd_example(&func.body),

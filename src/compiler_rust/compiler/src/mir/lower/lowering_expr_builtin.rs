@@ -327,6 +327,9 @@ impl<'a> MirLowerer<'a> {
         if !self.scalar_option_releases {
             return Ok(None);
         }
+        if self.is_plain_fresh_scalar_option_call(operand, reg) {
+            return Ok(Some(reg));
+        }
         let HirExprKind::Cast { expr, target } = &operand.kind else {
             return Ok(None);
         };

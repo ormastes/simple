@@ -956,6 +956,157 @@ pub(crate) fn compute_fresh_float_option_returns(
     }
 }
 
+/// Functions returning a typed scalar `Option<T>` / `T?` (`i64?`, `u64?`,
+/// `bool?`, narrow integers, etc.) whose every return leaf allocates a fresh
+/// `Some(scalar)` box (or returns `None`/`nil`, or forwards another fresh
+/// scalar-option callee, or returns an unescaped private local bound solely to
+/// such leaves). Callers can release the returned box via
+/// `rt_option_release_local` once the local is proven private.
+pub(crate) fn compute_fresh_scalar_option_returns(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    scalar_option_inner: &dyn Fn(TypeId) -> Option<TypeId>,
+) -> HashMap<String, TypeId> {
+    fn is_fresh_leaf(
+        e: &HirExpr,
+        def: &HirFunction,
+        ret: TypeId,
+        leaves: &[&HirExpr],
+        fresh: &HashMap<String, TypeId>,
+        scalar_option_inner: &dyn Fn(TypeId) -> Option<TypeId>,
+        visited_locals: &mut HashSet<usize>,
+    ) -> bool {
+        if is_direct_scalar_some(e) || is_direct_scalar_none(e) || is_match_exhausted_panic(e) {
+            return true;
+        }
+        match &e.kind {
+            HirExprKind::Cast { expr, target } => {
+                (*target == ret || scalar_option_inner(*target).is_some())
+                    && is_fresh_leaf(expr, def, ret, leaves, fresh, scalar_option_inner, visited_locals)
+            }
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                is_fresh_leaf(then_branch, def, ret, leaves, fresh, scalar_option_inner, visited_locals)
+                    && is_fresh_leaf(else_branch, def, ret, leaves, fresh, scalar_option_inner, visited_locals)
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
+                Some(HirStmt::Expr(tail)) => {
+                    is_fresh_leaf(tail, def, ret, leaves, fresh, scalar_option_inner, visited_locals)
+                }
+                _ => false,
+            },
+            HirExprKind::LetIn { body, .. } => {
+                is_fresh_leaf(body, def, ret, leaves, fresh, scalar_option_inner, visited_locals)
+            }
+            HirExprKind::Call { func, .. } => {
+                matches!(&func.kind, HirExprKind::Global(name) if fresh.get(name.as_str()) == Some(&e.ty))
+            }
+            HirExprKind::Local(idx) if *idx >= def.params.len() => {
+                if !visited_locals.insert(*idx) {
+                    return false;
+                }
+                let mut writes = 0usize;
+                let mut all_ok = true;
+                visit_lists(&def.body, &mut |list| {
+                    for stmt in list {
+                        match stmt {
+                            HirStmt::Let {
+                                local_index,
+                                value,
+                                ..
+                            } if *local_index == *idx => {
+                                writes += 1;
+                                if let Some(v) = value {
+                                    all_ok &=
+                                        is_fresh_leaf(v, def, ret, leaves, fresh, scalar_option_inner, visited_locals);
+                                } else {
+                                    all_ok = false;
+                                }
+                            }
+                            HirStmt::Assign { target, value }
+                                if matches!(target.kind, HirExprKind::Local(l) if l == *idx) =>
+                            {
+                                writes += 1;
+                                all_ok &= is_fresh_leaf(
+                                    value,
+                                    def,
+                                    ret,
+                                    leaves,
+                                    fresh,
+                                    scalar_option_inner,
+                                    visited_locals,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                let total_mentions: usize = def.body.iter().map(|s| count_mentions_stmt(s, *idx)).sum();
+                let leaf_mentions = leaves
+                    .iter()
+                    .filter(|leaf| matches!(leaf.kind, HirExprKind::Local(l) if l == *idx))
+                    .count();
+                visited_locals.remove(idx);
+                writes > 0 && all_ok && total_mentions == writes + leaf_mentions
+            }
+            _ => false,
+        }
+    }
+
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut candidates: Vec<(&str, TypeId)> = Vec::new();
+    for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let ret = defs[0].return_type;
+        if scalar_option_inner(ret).is_none() {
+            continue;
+        }
+        if defs.iter().all(|d| {
+            d.return_type == ret
+                && !d.params.iter().any(|p| p.name == "self")
+                && !d.has_suspension
+                && !has_defer(&d.body)
+                && borrow_summary_def_ok_with(d, &|a| a == "representation_boundary")
+        }) {
+            candidates.push((*name, ret));
+        }
+    }
+    let mut fresh = HashMap::new();
+    loop {
+        let mut changed = false;
+        for &(name, ret) in &candidates {
+            if fresh.contains_key(name) {
+                continue;
+            }
+            let defs = &by_name[name];
+            let ok = defs.iter().all(|def| {
+                super::array_move::return_leaves_with_tail_if(&def.body).is_some_and(|leaves| {
+                    !leaves.is_empty()
+                        && leaves.iter().all(|leaf| {
+                            let mut visited = HashSet::new();
+                            is_fresh_leaf(leaf, def, ret, &leaves, &fresh, scalar_option_inner, &mut visited)
+                        })
+                })
+            });
+            if ok {
+                fresh.insert(name.to_string(), ret);
+                changed = true;
+            }
+        }
+        if !changed {
+            return fresh;
+        }
+    }
+}
+
 /// Payload types whose boxed form is never a heap handle (`BoxInt` shifts,
 /// `bool` is a special), so a heap-tag check on the payload word can only
 /// match an `Ok`/`Some` struct block.
@@ -1681,6 +1832,38 @@ pub(super) fn fresh_call_name<'e>(e: &'e HirExpr, fresh: &HashMap<String, TypeId
     (fresh.get(name.as_str()) == Some(&e.ty)).then_some(name.as_str())
 }
 
+fn is_fresh_wrapped_array_literal(
+    e: &HirExpr,
+    slot_ty: TypeId,
+    wrapped_array_shape: &dyn Fn(TypeId) -> Option<WrappedStruct>,
+    array_elem: ArrayElemInfo<'_>,
+    fresh_structs: &HashMap<String, TypeId>,
+) -> bool {
+    let Some(shape) = wrapped_array_shape(slot_ty) else {
+        return false;
+    };
+    let Some((elem_ty, value)) = array_elem(shape.payload) else {
+        return false;
+    };
+    let prim = release_primitive_elem(elem_ty);
+    if !value && !prim {
+        return false;
+    }
+    let payload = match wrapper_ctor(e) {
+        Some(("Ok", [x])) if !shape.is_option => x,
+        Some(("Some", [x])) if shape.is_option => x,
+        _ => return false,
+    };
+    let HirExprKind::Array(elems) = &payload.kind else {
+        return false;
+    };
+    !elems.is_empty()
+        && array_elem(payload.ty).map(|(e, _)| e) == Some(elem_ty)
+        && (prim
+            || (0..elems.len())
+                .all(|i| array_element_owned(elems, i, elem_ty, fresh_structs, &HashSet::new())))
+}
+
 /// Build the per-function plan. `func` must be the exact tree that is
 /// lowered (statement addresses are the keys).
 pub(crate) fn compute_struct_return_releases(
@@ -1702,6 +1885,8 @@ pub(crate) fn compute_struct_return_releases(
     fresh_arrays: &HashMap<String, TypeId>,
     array_elem: ArrayElemInfo<'_>,
     wrapped_arrays: &HashMap<String, TypeId>,
+    wrapped_array_shape: &dyn Fn(TypeId) -> Option<WrappedStruct>,
+    fresh_scalar_options: &HashMap<String, TypeId>,
     is_tagged_optional: &dyn Fn(TypeId) -> bool,
     push_chains: bool,
     scalar_options: bool,
@@ -1924,13 +2109,14 @@ pub(crate) fn compute_struct_return_releases(
                     if option_releases_ok
                         && scalar_options
                         && !super::array_move::is_module_init_function(&func.name)
-                        && scalar_option_write_kind(v).is_some_and(|(init_some, _)| {
+                        && scalar_option_write_kind(v, fresh_scalar_options).is_some_and(|(init_some, _)| {
                             scalar_option_local_is_private(
                                 func.return_type,
                                 &func.body,
                                 &list[i + 1..],
                                 l,
                                 init_some == 0,
+                                fresh_scalar_options,
                                 is_tagged_optional,
                             )
                         })
@@ -2024,12 +2210,13 @@ pub(crate) fn compute_struct_return_releases(
                         continue;
                     }
                     // `Option<[S]>` / `Result<[S], E>` from a fresh wrapped-array
-                    // callee, read only by variant tests. A bound payload
-                    // (`if val`, `match`, `unwrap`, `?`) is an escape.
-                    if fresh_call_name(v, wrapped_arrays).is_some() {
-                        if local.ty != v.ty {
-                            continue;
-                        }
+                    // callee OR a direct `Some([...])` / `Ok([...])` array literal,
+                    // read only by variant tests. A bound payload (`if val`,
+                    // `match`, `unwrap`, `?`) is an escape.
+                    let is_wrapped_array_init = (fresh_call_name(v, wrapped_arrays).is_some() && local.ty == v.ty)
+                        || (!super::array_move::is_module_init_function(&func.name)
+                            && is_fresh_wrapped_array_literal(v, local.ty, wrapped_array_shape, array_elem, fresh));
+                    if is_wrapped_array_init {
                         let tests = variant_test_exempt(&func.body, l);
                         let n_tests = tests.len();
                         let ex = EscapeExempt {
@@ -2432,8 +2619,11 @@ pub(super) fn is_match_exhausted_panic(e: &HirExpr) -> bool {
 
 /// Classify a scalar `Option` RHS as `(some_arms, none_arms)`, recursing
 /// through `if`/`else`, tail-expression block, and `match` (`LetIn`) arms.
-pub(super) fn scalar_option_write_kind(e: &HirExpr) -> Option<(usize, usize)> {
-    if is_direct_scalar_some(e) {
+pub(super) fn scalar_option_write_kind(
+    e: &HirExpr,
+    fresh_scalar_options: &HashMap<String, TypeId>,
+) -> Option<(usize, usize)> {
+    if is_direct_scalar_some(e) || fresh_call_name(e, fresh_scalar_options).is_some() {
         return Some((1, 0));
     }
     if is_direct_scalar_none(e) {
@@ -2448,15 +2638,15 @@ pub(super) fn scalar_option_write_kind(e: &HirExpr) -> Option<(usize, usize)> {
             else_branch: Some(else_branch),
             ..
         } => {
-            let (ts, tn) = scalar_option_write_kind(then_branch)?;
-            let (es, en) = scalar_option_write_kind(else_branch)?;
+            let (ts, tn) = scalar_option_write_kind(then_branch, fresh_scalar_options)?;
+            let (es, en) = scalar_option_write_kind(else_branch, fresh_scalar_options)?;
             Some((ts + es, tn + en))
         }
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
-            Some(HirStmt::Expr(tail)) => scalar_option_write_kind(tail),
+            Some(HirStmt::Expr(tail)) => scalar_option_write_kind(tail, fresh_scalar_options),
             _ => None,
         },
-        HirExprKind::LetIn { body, .. } => scalar_option_write_kind(body),
+        HirExprKind::LetIn { body, .. } => scalar_option_write_kind(body, fresh_scalar_options),
         _ => None,
     }
 }
@@ -3047,6 +3237,7 @@ fn scalar_option_local_is_private(
     after_binding: &[HirStmt],
     local: usize,
     require_some_write: bool,
+    fresh_scalar_options: &HashMap<String, TypeId>,
     is_tagged_optional: &dyn Fn(TypeId) -> bool,
 ) -> bool {
     let safe_unwrap_or_calls = collect_safe_scalar_unwrap_or_calls(func_return_type, body, after_binding, local);
@@ -3101,7 +3292,7 @@ fn scalar_option_local_is_private(
         for (idx, stmt) in list.iter().enumerate() {
             if let HirStmt::Assign { target, value } = stmt {
                 if matches!(target.kind, HirExprKind::Local(i) if i == local) {
-                    if let Some((s, _n)) = scalar_option_write_kind(value) {
+                    if let Some((s, _n)) = scalar_option_write_kind(value, fresh_scalar_options) {
                         assign_targets += 1;
                         some_writes += s;
                     }

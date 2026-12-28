@@ -71,7 +71,13 @@ fn run_native_with_rss(backend: &str, label: &str, source: &str, expected_stdout
     let (temporary, executable) = build_native(backend, source);
     let rss_file = temporary.path().join("rss_kib.txt");
 
-    let run = if std::path::Path::new("/usr/bin/time").exists() {
+    let run = if cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/time").exists() {
+        std::process::Command::new("/usr/bin/time")
+            .arg("-l")
+            .arg(&executable)
+            .output()
+            .expect("run compiled binary via macOS /usr/bin/time -l")
+    } else if std::path::Path::new("/usr/bin/time").exists() {
         std::process::Command::new("/usr/bin/time")
             .arg("-f")
             .arg("%M")
@@ -99,10 +105,29 @@ fn run_native_with_rss(backend: &str, label: &str, source: &str, expected_stdout
         "{backend} {label}: stdout mismatch"
     );
 
-    std::fs::read_to_string(&rss_file)
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .unwrap_or(0)
+    if cfg!(target_os = "macos") {
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        stderr
+            .lines()
+            .find_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.ends_with("maximum resident set size") {
+                    trimmed
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .map(|bytes| bytes / 1024)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+    } else {
+        std::fs::read_to_string(&rss_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
 }
 
 fn wide_scalar_option_source(iters: usize) -> String {
@@ -608,4 +633,346 @@ fn escaped_surviving_owners_cranelift() {
 #[test]
 fn escaped_surviving_owners_llvm() {
     run_escaped_surviving_owners("llvm");
+}
+
+fn returned_and_local_option_source(iters: usize) -> String {
+    format!(
+        r#"fn wide(i: i64) -> i64?:
+    if i < 0:
+        return nil
+    Some(i + (1 << 62))
+
+fn mk_float_opt(i: i64) -> f64?:
+    if i < 0:
+        return nil
+    Some(1.5 + (i as f64))
+
+fn mk_list_opt(i: i64) -> [i64]?:
+    if i < 0:
+        return nil
+    Some([i, i + 1, i + 2, i + 3])
+
+fn main():
+    var i: i64 = 0
+    var hits: i64 = 0
+    while i < {iters}:
+        val o = wide(i)
+        if o.is_some():
+            hits = hits + 1
+        val fo = mk_float_opt(i)
+        if fo.is_some():
+            hits = hits + 1
+        val lo = mk_list_opt(i)
+        if lo.is_some():
+            hits = hits + 1
+        val llo: [i64]? = Some([i, i + 1, i + 2, i + 3])
+        if llo.is_some():
+            hits = hits + 1
+        i = i + 1
+    print "{{hits}}"
+"#
+    )
+}
+
+fn run_returned_and_local_option_bounded_rss(backend: &str) {
+    let src_200k = returned_and_local_option_source(200_000);
+    let src_1m = returned_and_local_option_source(1_000_000);
+    let rss_200k = run_native_with_rss(backend, "returned-local-opt-200k", &src_200k, "800000");
+    let rss_1m = run_native_with_rss(backend, "returned-local-opt-1m", &src_1m, "4000000");
+    eprintln!("[{backend}] returned wide/float/list + local list Option RSS: 200k={rss_200k} KiB, 1M={rss_1m} KiB");
+    if rss_200k > 0 && rss_1m > 0 {
+        let growth = rss_1m.saturating_sub(rss_200k);
+        assert!(
+            growth < 16 * 1024,
+            "[{backend}] returned/local Option RSS grew unboundedly: 200k={rss_200k} KiB -> 1M={rss_1m} KiB (delta={growth} KiB)"
+        );
+    }
+}
+
+#[test]
+fn returned_wide_float_and_local_list_option_bounded_rss_cranelift() {
+    run_returned_and_local_option_bounded_rss("cranelift");
+}
+
+#[cfg(feature = "llvm")]
+#[test]
+fn returned_wide_float_and_local_list_option_bounded_rss_llvm() {
+    run_returned_and_local_option_bounded_rss("llvm");
+}
+
+/// Live native `simple_core` behavioral harness (`crit_native_simple_core_harness`):
+/// compiles `src/runtime/simple_core/core_enum.spl` and `core_values.spl` into
+/// native archives (`no_mangle`, `emit_archive`), links them against a minimal C
+/// driver (no `runtime_native.c`), and verifies exact allocation reclamation,
+/// RC-root preservation, active/paused transient-scope refusal, and flat RSS
+/// across 200,000 wide-integer and float Option allocations.
+#[cfg(unix)]
+#[test]
+fn simple_core_native_wide_and_float_option_flat_rss() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = repo_root();
+    let simple_core_dir = repo.join("src/runtime/simple_core");
+    let temporary = tempfile::tempdir().expect("tempdir");
+    let _environment = BootstrapEnvironment::enter();
+
+    let build_archive = |name: &str, entry_file: &str| -> PathBuf {
+        let out = temporary.path().join(format!("{name}.a"));
+        let res = NativeProjectBuilder::new(repo.clone(), out.clone())
+            .config(NativeBuildConfig {
+                backend: "cranelift".to_string(),
+                runtime_bundle: "core-c-bootstrap".to_string(),
+                entry_closure: true,
+                no_mangle: true,
+                emit_archive: true,
+                parallel: false,
+                num_threads: Some(1),
+                cache_dir: Some(temporary.path().join(format!("cache-{name}"))),
+                ..NativeBuildConfig::default()
+            })
+            .source_dir(simple_core_dir.clone())
+            .entry_file(simple_core_dir.join(entry_file))
+            .build()
+            .unwrap_or_else(|e| panic!("simple_core {entry_file} archive build failed: {e:?}"));
+        assert_eq!(res.failed, 0, "simple_core {entry_file} failed units");
+        out
+    };
+
+    let enum_a = build_archive("core_enum", "core_enum.spl");
+    let values_a = build_archive("core_values", "core_values.spl");
+
+    let unpack_objs = |archive: &PathBuf, sub: &str| -> Vec<PathBuf> {
+        let dir = temporary.path().join(sub);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let status = std::process::Command::new("ar")
+            .arg("x")
+            .arg(archive)
+            .current_dir(&dir)
+            .status()
+            .expect("ar x");
+        assert!(status.success(), "ar x {archive:?} failed");
+        std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension().and_then(|s| s.to_str()) == Some("o")
+                    && p.file_name().and_then(|s| s.to_str()) != Some("_init_all.o")
+            })
+            .collect()
+    };
+
+    let mut objs = unpack_objs(&enum_a, "obj_enum");
+    objs.extend(unpack_objs(&values_a, "obj_values"));
+    assert!(!objs.is_empty(), "expected extracted simple_core object files");
+
+    let probe_c = temporary.path().join("simple_core_option_probe.c");
+    std::fs::write(
+        &probe_c,
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+
+extern int64_t rt_value_int(int64_t v);
+extern int64_t rt_value_as_int(int64_t v);
+extern int64_t rt_value_u64(int64_t bits);
+extern int64_t rt_value_as_u64(int64_t v);
+extern int64_t rt_enum_new(int32_t id, int32_t disc, int64_t payload);
+extern int64_t rt_option_release_local(int64_t value);
+extern int64_t rt_option_float_tag(int64_t value);
+extern int64_t rt_option_float_bits(int64_t value);
+extern int64_t rt_option_float_pack(int64_t cached, int64_t tag, double value);
+extern int64_t rt_float_option_release_word(int64_t value);
+extern int64_t core_enum_mark_rc_rooted_v1(int64_t value);
+extern int64_t core_enum_release_rc_root_v1(int64_t value);
+extern int64_t core_values_mark_rc_rooted_v1(int64_t value);
+extern int64_t core_values_release_rc_root_v1(int64_t value);
+
+static int64_t g_scope_state = 0;
+
+void rt_free(void *ptr) {
+    free(ptr);
+}
+
+int64_t spl_load_i64(int64_t ptr, int64_t offset) {
+    int64_t v = 0;
+    memcpy(&v, (const char *)(uintptr_t)(ptr + offset), sizeof(v));
+    return v;
+}
+int64_t spl_load_u8(int64_t ptr, int64_t offset) {
+    return (int64_t)(*(const uint8_t *)(uintptr_t)(ptr + offset));
+}
+void spl_store_i64(int64_t ptr, int64_t offset, int64_t value) {
+    memcpy((char *)(uintptr_t)(ptr + offset), &value, sizeof(value));
+}
+void spl_store_u8(int64_t ptr, int64_t offset, int64_t value) {
+    *(uint8_t *)(uintptr_t)(ptr + offset) = (uint8_t)(value & 0xff);
+}
+int64_t spl_f64_to_bits(double value) {
+    int64_t bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+double spl_bits_to_f64(int64_t bits) {
+    double v = 0.0;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+int64_t rt_simple_core_transient_note(int64_t ptr, int64_t kind) {
+    (void)ptr; (void)kind;
+    return 0;
+}
+int64_t rt_allocation_owner_identity_v1(void) { return 0; }
+int64_t rt_transient_array_scope_state_v1(void) { return g_scope_state; }
+int64_t snapshot_owner_record(int64_t owner, int64_t value, int64_t kind) {
+    (void)owner; (void)value; (void)kind;
+    return 0;
+}
+int core_runtime_metadata_lock_ready_v1(void) { return 0; }
+int core_runtime_metadata_lock_v1(int64_t s) { (void)s; return 1; }
+int core_runtime_metadata_unlock_v1(int64_t s) { (void)s; return 1; }
+int core_runtime_allocation_generation_ready_v1(void) { return 0; }
+int64_t core_runtime_allocation_generation_register_v1(int64_t a) { (void)a; return 0; }
+int64_t core_runtime_allocation_generation_live_v1(int64_t a) { (void)a; return 0; }
+int core_runtime_allocation_generation_matches_locked_v1(int64_t a, int64_t e) { (void)a; (void)e; return 0; }
+int64_t core_runtime_allocation_generation_claim_v1(int64_t a, int64_t e) { (void)a; (void)e; return 0; }
+int core_runtime_allocation_generation_cancel_v1(int64_t a, int64_t c) { (void)a; (void)c; return 0; }
+int core_runtime_allocation_generation_finish_v1(int64_t a, int64_t c) { (void)a; (void)c; return 0; }
+
+static long maxrss_kib(void) {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+#ifdef __APPLE__
+    return ru.ru_maxrss / 1024;
+#else
+    return ru.ru_maxrss;
+#endif
+}
+
+int main(void) {
+    const int64_t N = 200000;
+    const int64_t WIDE_BASE = (int64_t)1 << 62;
+
+    /* Warm up internal registries once before measuring RSS */
+    for (int64_t i = 0; i < 4096; i++) {
+        int64_t wb = rt_value_int(WIDE_BASE + i);
+        int64_t opt = rt_enum_new(1, 0, wb);
+        if (rt_option_release_local(opt) != 1) { fprintf(stderr, "FAIL warmup wide\n"); return 1; }
+        int64_t fopt = rt_option_float_pack(0, 1, 1.5 + (double)i);
+        if (rt_float_option_release_word(fopt) != 1) { fprintf(stderr, "FAIL warmup float\n"); return 2; }
+    }
+    long r0 = maxrss_kib();
+
+    /* 1. 200,000 wide i64 Option boxes */
+    for (int64_t i = 0; i < N; i++) {
+        int64_t expected = WIDE_BASE + i;
+        int64_t wb = rt_value_int(expected);
+        if (rt_value_as_int(wb) != expected) { fprintf(stderr, "FAIL wide i64 val\n"); return 3; }
+        int64_t opt = rt_enum_new(1, 0, wb);
+        if (rt_option_release_local(opt) != 1) { fprintf(stderr, "FAIL wide i64 release\n"); return 4; }
+        if (rt_option_release_local(opt) != 0) { fprintf(stderr, "FAIL wide i64 double-free\n"); return 5; }
+    }
+    long r1 = maxrss_kib();
+
+    /* 2. 200,000 wide u64 Option boxes */
+    for (int64_t i = 0; i < N; i++) {
+        int64_t expected = WIDE_BASE + i + 7;
+        int64_t ub = rt_value_u64(expected);
+        if (rt_value_as_u64(ub) != expected) { fprintf(stderr, "FAIL wide u64 val\n"); return 6; }
+        int64_t opt = rt_enum_new(1, 0, ub);
+        if (rt_option_release_local(opt) != 1) { fprintf(stderr, "FAIL wide u64 release\n"); return 7; }
+        if (rt_option_release_local(opt) != 0) { fprintf(stderr, "FAIL wide u64 double-free\n"); return 8; }
+    }
+    long r2 = maxrss_kib();
+
+    /* 3. 200,000 raw-f64 Option boxes (tag=1) + boxed-float Options (tag=3) + HeapFloat (tag=2) */
+    for (int64_t i = 0; i < N; i++) {
+        double d = 1.25 + (double)i;
+        int64_t f1 = rt_option_float_pack(0, 1, d);
+        if (rt_option_float_tag(f1) != 1 || rt_option_float_bits(f1) != spl_f64_to_bits(d)) {
+            fprintf(stderr, "FAIL float tag1\n"); return 9;
+        }
+        if (rt_float_option_release_word(f1) != 1) { fprintf(stderr, "FAIL float tag1 release\n"); return 10; }
+        if (rt_float_option_release_word(f1) != 0) { fprintf(stderr, "FAIL float tag1 double-free\n"); return 11; }
+
+        int64_t f3 = rt_option_float_pack(0, 3, d);
+        if (rt_float_option_release_word(f3) != 1) { fprintf(stderr, "FAIL float tag3 release\n"); return 12; }
+
+        int64_t f2 = rt_option_float_pack(0, 2, d);
+        if (rt_float_option_release_word(f2) != 1) { fprintf(stderr, "FAIL float tag2 release\n"); return 13; }
+    }
+    long r3 = maxrss_kib();
+
+    /* 4. RC-rooted preservation + explicit RC-root release */
+    int64_t rwb = rt_value_int(WIDE_BASE + 12345);
+    int64_t ropt = rt_enum_new(1, 0, rwb);
+    if (core_enum_mark_rc_rooted_v1(ropt) != 1) { fprintf(stderr, "FAIL mark rc enum\n"); return 14; }
+    if (rt_option_release_local(ropt) != 0) { fprintf(stderr, "FAIL rooted enum freed early\n"); return 15; }
+    if (core_enum_release_rc_root_v1(ropt) != 1) { fprintf(stderr, "FAIL release rc enum\n"); return 16; }
+
+    int64_t rval = rt_value_int(WIDE_BASE + 54321);
+    if (core_values_mark_rc_rooted_v1(rval) != 1) { fprintf(stderr, "FAIL mark rc value\n"); return 17; }
+    int64_t ropt2 = rt_enum_new(1, 0, rval);
+    if (rt_option_release_local(ropt2) != 1) { fprintf(stderr, "FAIL unrooted wrapper over rooted value\n"); return 18; }
+    if (rt_value_as_int(rval) != WIDE_BASE + 54321) { fprintf(stderr, "FAIL rooted value corrupted\n"); return 19; }
+    if (core_values_release_rc_root_v1(rval) != 1) { fprintf(stderr, "FAIL release rc value\n"); return 20; }
+
+    /* 5. Active/paused transient-scope refusal on rt_float_option_release_word */
+    int64_t sf = rt_option_float_pack(0, 1, 9.5);
+    g_scope_state = 1;
+    if (rt_float_option_release_word(sf) != 0) { fprintf(stderr, "FAIL active scope refused\n"); return 21; }
+    g_scope_state = 2;
+    if (rt_float_option_release_word(sf) != 0) { fprintf(stderr, "FAIL paused scope refused\n"); return 22; }
+    g_scope_state = 0;
+    if (rt_float_option_release_word(sf) != 1) { fprintf(stderr, "FAIL unscoped float release\n"); return 23; }
+
+    long delta = r3 - r0;
+    printf("PASS simple_core_native r0=%ld r1=%ld r2=%ld r3=%ld delta=%ld\n", r0, r1, r2, r3, delta);
+    if (delta > 16384) {
+        fprintf(stderr, "FAIL RSS grew by %ld KiB\n", delta);
+        return 24;
+    }
+    return 0;
+}
+"#,
+    )
+    .expect("write probe C");
+
+    let probe_bin = temporary.path().join("simple_core_option_probe");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "clang".to_string());
+    let mut cmd = std::process::Command::new(&cc);
+    cmd.arg("-O1").arg("-w").arg(&probe_c);
+    for obj in &objs {
+        cmd.arg(obj);
+    }
+    cmd.arg("-lm").arg("-lpthread");
+    if cfg!(target_os = "linux") {
+        cmd.arg("-ldl");
+    }
+    cmd.arg("-o").arg(&probe_bin);
+    let link = cmd.output().expect("link simple_core probe");
+    assert!(
+        link.status.success(),
+        "simple_core probe link failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&link.stdout),
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    let run = std::process::Command::new(&probe_bin)
+        .output()
+        .expect("run simple_core probe");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "simple_core probe failed: status={} stdout={} stderr={}",
+        run.status,
+        stdout,
+        stderr
+    );
+    assert!(
+        stdout.contains("PASS simple_core_native"),
+        "unexpected simple_core probe output: {stdout}"
+    );
+    eprintln!("{}", stdout.trim());
 }

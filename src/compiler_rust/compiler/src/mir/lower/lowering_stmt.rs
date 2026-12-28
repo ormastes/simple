@@ -881,10 +881,12 @@ impl<'a> MirLowerer<'a> {
                         self.struct_release_ready.insert(local_idx);
                     }
                     // ...or the `Option<[S]>` / `Result<[S], E>` the plain call
-                    // to a fresh wrapped-array callee returned.
+                    // to a fresh wrapped-array callee returned, or a direct
+                    // `Some([...])` / `Ok([...])` array literal.
                     if vreg == raw_vreg
                         && self.struct_return_releases.wrapped_array_locals.contains(&local_idx)
-                        && self.is_plain_wrapped_array_call(val, vreg)
+                        && (self.is_plain_wrapped_array_call(val, vreg)
+                            || self.is_fresh_wrapped_array_literal_reg(val, vreg)?)
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
@@ -4376,6 +4378,9 @@ impl<'a> MirLowerer<'a> {
         if super::returned_struct_free::is_direct_scalar_some(expr) {
             return self.is_fresh_option_reg(reg);
         }
+        if self.is_plain_fresh_scalar_option_call(expr, reg) {
+            return Ok(true);
+        }
         if allow_none && self.is_confirmed_none_option_expr(expr, reg)? {
             return Ok(true);
         }
@@ -5531,6 +5536,56 @@ impl<'a> MirLowerer<'a> {
             self.set_current_block(join)?;
         }
         Ok(())
+    }
+
+    /// `expr` is a direct call to a `fresh_scalar_opt_returns` function that
+    /// lowered through the plain call arm into exactly `result`.
+    pub(super) fn is_plain_fresh_scalar_option_call(&self, expr: &HirExpr, result: VReg) -> bool {
+        let HirExprKind::Call { func, .. } = &expr.kind else {
+            return false;
+        };
+        let HirExprKind::Global(name) = &func.kind else {
+            return false;
+        };
+        self.fresh_scalar_opt_returns.get(name) == Some(&expr.ty)
+            && self
+                .last_plain_call
+                .as_ref()
+                .is_some_and(|(n, r)| n == name && *r == result)
+    }
+
+    /// `expr` is a direct `Some([...])` / `Option.Some([...])` / `Ok([...])` /
+    /// `Result.Ok([...])` literal whose `OptionSome` / `EnumWith` instruction
+    /// wrapped a freshly allocated array literal in the current block.
+    fn is_fresh_wrapped_array_literal_reg(&mut self, expr: &HirExpr, result: VReg) -> MirLowerResult<bool> {
+        let Some((ctor, [payload_expr])) = super::returned_struct_free::wrapper_ctor(expr) else {
+            return Ok(false);
+        };
+        if !matches!(ctor, "Some" | "Ok") || !matches!(payload_expr.kind, HirExprKind::Array(_)) {
+            return Ok(false);
+        }
+        let payload_reg = self.with_func(|func, current_block| {
+            func.block_mut(current_block).and_then(|block| match block.instructions.last() {
+                Some(MirInst::OptionSome { dest, value }) if *dest == result && ctor == "Some" => Some(*value),
+                Some(MirInst::ResultOk { dest, value }) if *dest == result && ctor == "Ok" => Some(*value),
+                Some(MirInst::EnumWith {
+                    dest,
+                    variant_name,
+                    payload,
+                    ..
+                }) if *dest == result
+                    && ((ctor == "Some" && matches!(variant_name.as_str(), "Some" | "some"))
+                        || (ctor == "Ok" && variant_name == "Ok")) =>
+                {
+                    Some(*payload)
+                }
+                _ => None,
+            })
+        })?;
+        match payload_reg {
+            Some(reg) => self.fresh_array_stored(payload_expr, reg),
+            None => Ok(false),
+        }
     }
 
     /// `expr` is a direct call to a `fresh_wrapped_array_returns` function that
