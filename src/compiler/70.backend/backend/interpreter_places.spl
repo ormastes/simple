@@ -467,6 +467,32 @@ pub fn interp_type_has_unsigned_int(t: HirType) -> bool:
             false
         case _: false
 
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter f32 format type query
+pub fn interp_type_has_f32(t: HirType) -> bool:
+    if not rt_heap_ref_wellformed(t):
+        return false
+    match t.kind:
+        case HirTypeKind.Float(bits): bits == 32
+        case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem): interp_type_has_f32(elem)
+        case HirTypeKind.Optional(inner): interp_type_has_f32(inner)
+        case HirTypeKind.Dict(kt, vt): interp_type_has_f32(kt) or interp_type_has_f32(vt)
+        case HirTypeKind.Result(ok_t, err_t): interp_type_has_f32(ok_t) or interp_type_has_f32(err_t)
+        case HirTypeKind.Tuple(elems):
+            for el in elems:
+                if interp_type_has_f32(el):
+                    return true
+            false
+        case HirTypeKind.Named(_, targs):
+            for ta in targs:
+                if interp_type_has_f32(ta):
+                    return true
+            false
+        case _: false
+
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter runtime format type query
+pub fn interp_type_needs_format_type(t: HirType) -> bool:
+    interp_type_has_unsigned_int(t) or interp_type_has_f32(t)
+
 fn interp_type_is_built_in(t: HirType) -> bool:
     """Whether `t` names no declared type. The symbol of a declared type counts
     only in the module that wrote it."""
@@ -501,6 +527,7 @@ fn interp_builtin_method_type(rt: HirType, method: text, span: Span) -> HirType?
         case HirTypeKind.Dict(kt, vt):
             match method:
                 case "copy" | "filter" | "clear" | "extend": Some(rt)
+                case "get": Some(HirType(kind: HirTypeKind.Optional(vt), span: span))
                 case "keys": Some(HirType(kind: HirTypeKind.Array(kt, None), span: span))
                 case "values": Some(HirType(kind: HirTypeKind.Array(vt, None), span: span))
                 case _: None
@@ -509,9 +536,20 @@ fn interp_builtin_method_type(rt: HirType, method: text, span: Span) -> HirType?
                 case "min" | "max": Some(rt)
                 case "to_text" | "to_string": Some(HirType(kind: HirTypeKind.Str, span: span))
                 case _: None
+        case HirTypeKind.Float(_):
+            match method:
+                case "abs" | "sqrt" | "sin" | "cos" | "tan" | "floor" | "ceil" | "round" | "trunc" | "truncate" | "min" | "max": Some(rt)
+                case "to_text" | "to_string": Some(HirType(kind: HirTypeKind.Str, span: span))
+                case _: None
         case HirTypeKind.Optional(inner):
             match method:
                 case "unwrap" | "expect" | "unwrap_or": Some(inner)
+                case _: None
+        case HirTypeKind.Result(ok_t, err_t):
+            match method:
+                case "ok": Some(HirType(kind: HirTypeKind.Optional(ok_t), span: span))
+                case "err": Some(HirType(kind: HirTypeKind.Optional(err_t), span: span))
+                case "unwrap" | "expect" | "unwrap_or": Some(ok_t)
                 case _: None
         case _: None
 
@@ -533,6 +571,7 @@ fn interp_value_needs_type_for_format(v: Value) -> bool:
     up for it."""
     match v:
         case Value.Int(n): n < 0
+        case Value.Float(_): true
         case Value.Struct(_, _): true
         case Value.Option(inner):
             if val payload = inner: interp_value_needs_type_for_format(payload)
@@ -2162,6 +2201,16 @@ impl InterpreterBackendImpl:
                     if suf == "f32": return Some(HirType(kind: HirTypeKind.Float(32), span: expr.span))
                     if suf == "f64": return Some(HirType(kind: HirTypeKind.Float(64), span: expr.span))
                 None
+            case HirExprKind.Unary(uop, uinner):
+                match uop:
+                    case HirUnaryOp.Neg:
+                        if val ut = self.resolve_expr_hir_type_depth(uinner, ctx, depth + 1):
+                            val eff_ut = interp_subst_env_type(ut, ctx)
+                            match eff_ut.kind:
+                                case HirTypeKind.Float(_) | HirTypeKind.Int(_, _): return Some(eff_ut)
+                                case _: ()
+                    case _: ()
+                None
             case _: None
 
     fn declared_result_type(fn_: HirFunction, own: bool) -> HirType?:
@@ -2752,7 +2801,7 @@ impl InterpreterBackendImpl:
                 var next_vty: HirType? = None
                 if val rv_ty = self.resolve_expr_hir_type(value, ctx) ?? assign_ret_vty:
                     val eff_rv = interp_subst_env_type(rv_ty, ctx)
-                    if interp_type_is_concrete(eff_rv) and interp_type_has_unsigned_int(eff_rv):
+                    if interp_type_is_concrete(eff_rv) and interp_type_needs_format_type(eff_rv):
                         next_vty = Some(eff_rv)
                 ctx.env.assign_value_type(tgt_name, next_vty)
             # First real write clears the strict-mem uninit mark

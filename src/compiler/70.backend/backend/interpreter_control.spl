@@ -20,11 +20,11 @@ use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
-use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_block_tail_expr, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
+use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_block_tail_expr, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, interp_f32_to_text, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_mixed_order, interp_repeat_text, interp_u64_order}
 use compiler.backend.interpreter_optional.{interp_goes_to_optional_place, interp_is_accessor_call, interp_is_option, interp_mark_opens_element, interp_open_accessor, interp_open_number, interp_open_operand, interp_open_scalar, interp_present_inner, interp_read_accessor, interp_read_option, interp_absent, interp_hir_type_name, enum_pattern_takes_present_v1}
 use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
-use compiler.backend.interpreter_places.{INTERP_DICT_KEY_ROOT, interp_pinned_index_key_expr, interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call, interp_untyped_sources, interp_type_is_concrete, interp_type_has_unsigned_int}
+use compiler.backend.interpreter_places.{INTERP_DICT_KEY_ROOT, interp_pinned_index_key_expr, interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call, interp_untyped_sources, interp_type_is_concrete, interp_type_has_unsigned_int, interp_type_needs_format_type}
 use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
 use std.common.encoding.external_text.{bytes_to_text_checked}
@@ -1530,11 +1530,11 @@ impl InterpreterBackendImpl:
                 var rv_out: HirType? = None
                 if val rv_ty = self.resolve_expr_hir_type(value.unwrap(), ctx):
                     val eff_rv_ty = interp_subst_env_type(rv_ty, ctx)
-                    if interp_type_is_concrete(eff_rv_ty) and interp_type_has_unsigned_int(eff_rv_ty):
+                    if interp_type_is_concrete(eff_rv_ty) and interp_type_needs_format_type(eff_rv_ty):
                         rv_out = Some(eff_rv_ty)
                 elif val rev = ret_eval_vty:
                     val eff_rev = interp_subst_env_type(rev, ctx)
-                    if interp_type_is_concrete(eff_rev) and interp_type_has_unsigned_int(eff_rev):
+                    if interp_type_is_concrete(eff_rev) and interp_type_needs_format_type(eff_rev):
                         rv_out = Some(eff_rev)
                 ctx.env.set_last_return_value_type(rv_out)
         else:
@@ -2654,6 +2654,9 @@ impl InterpreterBackendImpl:
                                 case _: ()
                         case _: ()
             case Value.Float(f):
+                if a.len() == 0 and (method_name == "to_text" or method_name == "to_string"):
+                    if self.expr_is_f32(receiver, ctx):
+                        return Ok(backend_value_string_v1(interp_f32_to_text(f)))
                 if val float_res = _eval_float_builtin_method(f, recv, method_name, a, span):
                     return float_res
             case Value.Bool(b):
@@ -3648,6 +3651,20 @@ impl InterpreterBackendImpl:
                     match inner.kind:
                         case HirTypeKind.Int(_, signed):
                             return not signed
+                        case _: ()
+                case _: ()
+        false
+
+    fn expr_is_f32(expr: HirExpr, ctx: EvalContext) -> bool:
+        if val ty = self.resolve_expr_hir_type(expr, ctx):
+            val eff_ty = interp_subst_env_type(ty, ctx)
+            match eff_ty.kind:
+                case HirTypeKind.Float(32):
+                    return true
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Float(32):
+                            return true
                         case _: ()
                 case _: ()
         false
