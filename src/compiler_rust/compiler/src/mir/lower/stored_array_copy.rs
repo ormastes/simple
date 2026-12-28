@@ -3796,7 +3796,11 @@ impl<'a> MirLowerer<'a> {
                     && !self.private_dup_overloads.contains_key(callee)
                     && !self.hir_functions_by_name.contains_key(callee)
                     && !self.function_value_globals.contains(callee)
-                    && (self.extern_fn_name_set.contains(callee) || !self.imported_function_names.contains(callee))
+                    && !self.extern_link_names.contains(callee)
+                    && registry.lookup(callee).is_none()
+                    && (self.extern_fn_name_set.contains(callee)
+                        || (!self.imported_function_names.contains(callee)
+                            && !self.global_types.contains_key(callee)))
                     && is_runtime_release_callee(callee)
             },
             struct_arrays: &|ty| self.value_struct_array_paths(ty),

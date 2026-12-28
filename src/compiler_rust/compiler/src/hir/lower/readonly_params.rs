@@ -34,6 +34,31 @@ fn is_readonly_builtin_method(method: &str, arg_count: usize) -> bool {
         || (arg_count == 1 && READONLY_ONE_ARG_METHODS.contains(&method))
 }
 
+fn collect_pattern_idents(pattern: &Pattern, out: &mut HashSet<String>) {
+    match pattern {
+        Pattern::Identifier(name) | Pattern::MutIdentifier(name) | Pattern::MoveIdentifier(name) => {
+            out.insert(name.clone());
+        }
+        Pattern::Typed { pattern, .. } => collect_pattern_idents(pattern, out),
+        Pattern::Tuple(items) | Pattern::Array(items) | Pattern::Or(items) => {
+            for item in items {
+                collect_pattern_idents(item, out);
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, field_pat) in fields {
+                collect_pattern_idents(field_pat, out);
+            }
+        }
+        Pattern::Enum { payload: Some(items), .. } => {
+            for item in items {
+                collect_pattern_idents(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Exact bare runtime FFI deallocators whose sole effect on argument 0 is
 /// releasing a sole-held handle (`rt_array_free`, `rt_array_free_deep`,
 /// `rt_dict_free`, `rt_string_free`, `rt_free`, `rt_rc_release_value`).
@@ -94,6 +119,27 @@ impl FileReadonlyIndex {
                 Node::Extern(e) => {
                     *idx.fn_counts.entry(e.name.clone()).or_insert(0) += 1;
                     idx.shadowed_builtins.insert(e.name.clone());
+                    if crate::hir::lower::module_lowering::extern_attribute_link_target(&e.attributes)
+                        .is_some_and(|t| t != e.name)
+                    {
+                        idx.local_fns.insert(e.name.clone());
+                    }
+                }
+                Node::Let(ls) => {
+                    collect_pattern_idents(&ls.pattern, &mut idx.local_fns);
+                    collect_pattern_idents(&ls.pattern, &mut idx.shadowed_builtins);
+                }
+                Node::Const(c) => {
+                    idx.local_fns.insert(c.name.clone());
+                    idx.shadowed_builtins.insert(c.name.clone());
+                }
+                Node::Static(s) => {
+                    idx.local_fns.insert(s.name.clone());
+                    idx.shadowed_builtins.insert(s.name.clone());
+                }
+                Node::Macro(m) => {
+                    idx.local_fns.insert(m.name.clone());
+                    idx.shadowed_builtins.insert(m.name.clone());
                 }
                 Node::Struct(s) => {
                     idx.local_type_names.insert(s.name.clone());
@@ -167,6 +213,7 @@ impl FileReadonlyIndex {
                     }
                 }
                 Node::UseStmt(u) => idx.record_import_target(&u.target),
+                Node::ExportUseStmt(u) => idx.record_import_target(&u.target),
                 Node::CommonUseStmt(u) => idx.record_import_target(&u.target),
                 Node::MultiUse(mu) => {
                     for (_, target) in &mu.imports {
@@ -478,6 +525,7 @@ impl FileReadonlyIndex {
                     if !is_runtime_release_callee(callee_name)
                         || self.local_fns.contains(callee_name)
                         || self.imported_names.contains(callee_name)
+                        || self.local_type_names.contains(callee_name)
                         || args.len() != 1
                         || args[0].name.is_some()
                     {
@@ -1071,5 +1119,42 @@ pub fn wrap_imported_rt(xs: [u32]):
     rt_array_free(xs)
 "#;
         assert_eq!(analyze(imported_rt, "wrap_imported_rt"), vec![false]);
+
+        // Non-fn shadowing: val/const/static/export-use/link-aliased extern/struct ctor.
+        let val_shadow = r#"
+fn clobber(xs: [u32]):
+    xs[0] = 99 as u32
+val rt_array_free = clobber
+
+pub fn wrap_val_shadow(xs: [u32]):
+    rt_array_free(xs)
+"#;
+        assert_eq!(analyze(val_shadow, "wrap_val_shadow"), vec![false]);
+
+        let export_use_shadow = r#"
+export use evil.{rt_array_free}
+
+pub fn wrap_export_use(xs: [u32]):
+    rt_array_free(xs)
+"#;
+        assert_eq!(analyze(export_use_shadow, "wrap_export_use"), vec![false]);
+
+        let link_alias_shadow = r#"
+@extern("runtime", "rt_array_clear")
+extern fn rt_array_free(xs: [u32])
+
+pub fn wrap_link_alias(xs: [u32]):
+    rt_array_free(xs)
+"#;
+        assert_eq!(analyze(link_alias_shadow, "wrap_link_alias"), vec![false]);
+
+        let struct_ctor_shadow = r#"
+struct rt_array_free:
+    buf: [u32]
+
+pub fn wrap_ctor_shadow(xs: [u32]):
+    rt_array_free(xs)
+"#;
+        assert_eq!(analyze(struct_ctor_shadow, "wrap_ctor_shadow"), vec![false]);
     }
 }

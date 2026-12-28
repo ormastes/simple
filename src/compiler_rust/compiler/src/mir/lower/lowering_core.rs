@@ -686,6 +686,8 @@ pub struct MirLowerer<'a> {
     pub(super) private_dup_overloads: HashMap<String, Vec<(Vec<TypeId>, String)>>,
     /// Extern fn names for the module being lowered (dup-overload fallback).
     pub(super) extern_fn_name_set: HashSet<String>,
+    /// Extern fn names redirected to a different link symbol (`@extern(..., "target")`).
+    pub(super) extern_link_names: HashSet<String>,
     /// Types of HIR globals, used to recover method calls parsed as `GLOBAL.method`.
     pub(super) global_types: HashMap<String, TypeId>,
     /// Globals proven to be compile-time immutable primitives (scalars, strings,
@@ -968,6 +970,7 @@ impl<'a> MirLowerer<'a> {
             imported_readonly_params: HashMap::new(),
             private_dup_overloads: HashMap::new(),
             extern_fn_name_set: HashSet::new(),
+            extern_link_names: HashSet::new(),
             global_types: HashMap::new(),
             const_primitive_globals: HashSet::new(),
             function_value_globals: HashSet::new(),
@@ -1126,6 +1129,7 @@ impl<'a> MirLowerer<'a> {
             imported_readonly_params: HashMap::new(),
             private_dup_overloads: HashMap::new(),
             extern_fn_name_set: HashSet::new(),
+            extern_link_names: HashSet::new(),
             global_types: HashMap::new(),
             const_primitive_globals: HashSet::new(),
             function_value_globals: HashSet::new(),
@@ -6455,6 +6459,7 @@ impl<'a> MirLowerer<'a> {
         self.function_param_types.clear();
         self.imported_function_names = hir.imported_function_names.iter().cloned().collect();
         self.imported_readonly_params = hir.imported_readonly_params.clone();
+        self.extern_link_names = hir.extern_link_names.keys().cloned().collect();
         self.hir_functions_by_name.clear();
         self.pending_specializations.clear();
         self.specialization_cache.clear();
