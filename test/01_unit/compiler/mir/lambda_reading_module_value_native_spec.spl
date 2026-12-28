@@ -1,0 +1,76 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Named lambda reading module-level values compiles and runs natively (repro)
+
+Reproducer for `selfhosted_lambda_reading_module_value_segfaults_2026-12-23`:
+1. `test/fixtures/repro/bugclose_c1/lambda_reads_module_val.spl` compiles and
+   prints `h1 10 want 10`.
+2. Named lambdas reading module `val`s (`i64`, `f64`, `text`, `struct`), module
+   `var`s mutated between calls, mixed local-snapshot + module values, typed
+   function slots, and early-returning lambda bodies execute without crashing.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+val LAMBDA_MODULE_VAL_EXTENDED = r"""struct Offset:
+    delta: i64
+
+val BASE: i64 = 9
+val SCALE: f64 = 2.5
+val TAG: text = "tag:"
+val CFG = Offset(delta: 30)
+var COUNTER: i64 = 4
+
+fn apply_i64(f: fn(i64) -> i64, x: i64) -> i64:
+    f(x)
+
+fn apply_text(f: fn(text) -> text, s: text) -> text:
+    f(s)
+
+fn main() -> i64:
+    val g_val = \y: y + BASE
+    val g_var = \y: y + COUNTER
+    var local_bias = 3
+    val g_mixed = \y: y + local_bias + BASE
+    local_bias = 100
+    val g_text = \s: TAG + s
+    val g_rec = \y: y + CFG.delta
+    val g_f64 = \x: x * SCALE
+    val g_leave = \y:
+        if y < 0:
+            return BASE
+        y + COUNTER
+
+    val a1 = g_val(1)
+    val a2 = g_var(1)
+    COUNTER = 10
+    val a3 = g_var(1)
+    val a4 = g_mixed(2)
+    val a5 = apply_i64(g_val, 5)
+    val a6 = apply_text(g_text, "ok")
+    val a7 = g_rec(2)
+    val a8 = g_f64(2.0)
+    val a9 = g_leave(-1)
+    val a10 = g_leave(2)
+    print "h1 {a1} {a2} {a3} {a4} {a5} {a6} {a7} {a8} {a9} {a10}"
+    0
+"""
+
+describe "Named lambda reading module-level values (repro, native)":
+    if host_os() != "linux":
+        skip("compiles and runs lambda_reads_module_val.spl natively", "the link line uses Linux linker flags")
+    else:
+        it "compiles and runs lambda_reads_module_val.spl natively":
+            step("Compile and execute lambda_reads_module_val.spl")
+            val out = native_program_output(file_read("test/fixtures/repro/bugclose_c1/lambda_reads_module_val.spl"), "lrmv_repro_fixture")
+            expect(out.trim()).to_equal("h1 10 want 10")
+
+        it "handles module val, mutated module var, local snapshot plus module val, slot lift, and early return":
+            step("Compile and execute extended module-value lambda shapes")
+            val out = native_program_output(LAMBDA_MODULE_VAL_EXTENDED, "lrmv_repro_extended")
+            expect(out.trim()).to_equal("h1 10 5 11 14 14 tag:ok 32 5.0 9 12")

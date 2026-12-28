@@ -1,0 +1,126 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/generic_method_result_args_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic struct field integer equality and sorted-map generic lookup (repro, native)
+
+Reproducer for `native_generic_integer_equality_false_2026-12-23`:
+1. `test/fixtures/repro/bugclose_c2/generic_integer_equality.spl`: `b.key == key`
+   in `fn same<K, V>(b: Box<K, V>, key: K) -> bool` returns `true` for equal
+   integers and texts, and `value_opt` / `value_plain` preserve `text` and `i64`
+   payloads without leaking raw pointers.
+2. Multi-module generic LLRB sorted-map lookup (`SortedMap.of_ints().set(5, "five")`)
+   preserving type arguments across chained generic class methods and optional
+   generic struct node traversal (`RbNode<K, V>?`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val SORTED_MAP_NODE_MOD = r"""pub struct RbNode<K, V>:
+    color: i64
+    key: K
+    value: V
+    left: RbNode<K, V>?
+    right: RbNode<K, V>?
+
+pub fn rb_get<K, V>(node: RbNode<K, V>?, key: K, compare: fn(K, K) -> i64) -> V?:
+    var current = node
+    while current != None:
+        val cmp = compare(key, current.key)
+        if cmp == 0:
+            return current.value
+        if cmp < 0:
+            current = current.left
+        else:
+            current = current.right
+    None
+
+pub fn rb_contains<K, V>(node: RbNode<K, V>?, key: K, compare: fn(K, K) -> i64) -> bool:
+    var current = node
+    while current != None:
+        val cmp = compare(key, current.key)
+        if cmp == 0:
+            return true
+        if cmp < 0:
+            current = current.left
+        else:
+            current = current.right
+    false
+
+pub fn rb_insert<K, V>(node: RbNode<K, V>?, key: K, value: V, compare: fn(K, K) -> i64) -> RbNode<K, V>:
+    if val cur = node:
+        val cmp = compare(key, cur.key)
+        if cmp == 0:
+            return RbNode(color: cur.color, key: cur.key, value: value, left: cur.left, right: cur.right)
+        if cmp < 0:
+            val nl = rb_insert(cur.left, key, value, compare)
+            return RbNode(color: cur.color, key: cur.key, value: cur.value, left: Some(nl), right: cur.right)
+        val nr = rb_insert(cur.right, key, value, compare)
+        return RbNode(color: cur.color, key: cur.key, value: cur.value, left: cur.left, right: Some(nr))
+    RbNode(color: 0, key: key, value: value, left: None, right: None)
+"""
+
+val SORTED_MAP_CLASS_MOD = r"""use sm_repro.node.{RbNode, rb_get, rb_contains, rb_insert}
+
+pub fn compare_ints(a: i64, b: i64) -> i64:
+    if a < b:
+        return -1
+    if a > b:
+        return 1
+    0
+
+pub class SortedMap<K, V>:
+    root: RbNode<K, V>?
+    size: i64
+    _compare: fn(K, K) -> i64
+
+    static fn empty(compare: fn(K, K) -> i64) -> SortedMap<K, V>:
+        SortedMap(root: None, size: 0, _compare: compare)
+
+    static fn of_ints() -> SortedMap<K, V>:
+        SortedMap.empty(compare_ints)
+
+    fn len() -> i64:
+        self.size
+
+    fn get(key: K) -> V?:
+        rb_get(self.root, key, self._compare)
+
+    fn set(key: K, value: V) -> SortedMap<K, V>:
+        val exists = rb_contains(self.root, key, self._compare)
+        val next_root = rb_insert(self.root, key, value, self._compare)
+        val next_size = if exists: self.size else: self.size + 1
+        SortedMap(root: Some(next_root), size: next_size, _compare: self._compare)
+"""
+
+val SORTED_MAP_APP_MOD = r"""use sm_repro.map.{SortedMap}
+
+fn main() -> i64:
+    val m = SortedMap.of_ints().set(5, "five")
+    print("{m.len()}")
+    print("{m.get(5) ?? "none"}")
+    0
+"""
+
+describe "Generic field integer equality and sorted-map lookup (repro, native)":
+    if host_os() != "linux":
+        skip("matches expected native output on generic_integer_equality.spl", "the link line uses Linux linker flags")
+    else:
+        it "matches expected native output on generic_integer_equality.spl":
+            step("Compile and execute generic_integer_equality.spl natively")
+            val out = native_program_output(file_read("test/fixtures/repro/bugclose_c2/generic_integer_equality.spl"), "gie_repro_fixture")
+            expect(out).to_equal("same=true\nplain=five\nopt=five\nsame=true\nopt=9\n")
+
+        it "preserves text value readback on chained generic sorted-map set and get":
+            step("Compile and execute multi-module generic sorted-map lookup natively")
+            val out = native_modules_output(
+                ["sm_repro.node", "sm_repro.map", "sm_repro.app"],
+                [SORTED_MAP_NODE_MOD, SORTED_MAP_CLASS_MOD, SORTED_MAP_APP_MOD],
+                "gie_sorted_map_repro"
+            )
+            expect(out).to_equal("1\nfive\n")
