@@ -599,6 +599,8 @@ pub struct ThreadHandle {
     worker: Mutex<Option<(JoinHandle<RuntimeValue>, Arc<WorkerInputs>)>>,
     /// Set when the worker is done
     done: Arc<AtomicBool>,
+    /// Error text captured when the worker panics (read non-blockingly by rt_thread_error)
+    error: Arc<Mutex<Option<String>>>,
     /// Only for a resource-limited thread
     limits: Option<LimitState>,
 }
@@ -761,6 +763,16 @@ impl Drop for WorkerInputs {
     }
 }
 
+/// Publishes `done = true` strictly when dropped outside `catch_unwind` so any
+/// recorded panic message in `ThreadHandle.error` is visible before `is_done`.
+struct DoneGuard(Arc<AtomicBool>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// One accepted spawn: what the worker calls and what it is given.
 struct WorkerCall {
     callable: NativeCallable,
@@ -769,12 +781,6 @@ struct WorkerCall {
     inputs: Arc<WorkerInputs>,
     /// Told when the worker is done, also when it panicked.
     done: Arc<AtomicBool>,
-}
-
-impl Drop for WorkerCall {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-    }
 }
 
 impl WorkerCall {
@@ -814,16 +820,36 @@ impl WorkerCall {
         let id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
         let inputs = Arc::clone(&self.inputs);
         let done = Arc::clone(&self.done);
+        let worker_done = Arc::clone(&done);
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let worker_error = Arc::clone(&error);
         let worker = thread::Builder::new()
             .name(format!("simple-{kind}-{id}"))
             .spawn(move || {
-                setup();
-                self.run()
+                let _done_guard = DoneGuard(worker_done);
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    setup();
+                    self.run()
+                })) {
+                    Ok(value) => value,
+                    Err(payload) => {
+                        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                            (*s).to_string()
+                        } else if let Some(s) = payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            format!("isolated thread {id} panicked")
+                        };
+                        *worker_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                        std::panic::resume_unwind(payload);
+                    }
+                }
             })
             .expect("Failed to spawn isolated thread");
         let thread = ThreadHandle {
             worker: Mutex::new(Some((worker, inputs))),
             done,
+            error,
             limits,
         };
         THREADS
@@ -1296,6 +1322,22 @@ pub extern "C" fn rt_thread_is_done(handle: u64) -> i64 {
     thread_of(handle).is_none_or(|thread| thread.is_done()) as i64
 }
 
+/// Non-blocking query for the error text that ended a failed isolated thread.
+///
+/// Returns an empty string while the thread is still running, when it ended
+/// without an error, or when the handle is invalid / already freed.
+#[no_mangle]
+pub extern "C" fn rt_thread_error(handle: u64) -> RuntimeValue {
+    let msg = thread_of(handle)
+        .and_then(|thread| thread.error.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    match msg {
+        Some(text) if !text.is_empty() => unsafe {
+            crate::value::rt_string_new(text.as_ptr(), text.len() as u64)
+        },
+        _ => unsafe { crate::value::rt_string_new(std::ptr::null(), 0) },
+    }
+}
+
 /// Get the thread ID of an isolated thread.
 #[no_mangle]
 pub extern "C" fn rt_thread_id(handle: u64) -> i64 {
@@ -1536,6 +1578,12 @@ pub extern "C" fn rt_thread_get_violation_value(handle: u64) -> i64 {
 #[no_mangle]
 pub extern "C" fn rt_thread_is_done_limited(handle: u64) -> i64 {
     rt_thread_is_done(handle)
+}
+
+/// Non-blocking error query for a limited thread.
+#[no_mangle]
+pub extern "C" fn rt_thread_error_limited(handle: u64) -> RuntimeValue {
+    rt_thread_error(handle)
 }
 
 /// Get the thread ID of a limited thread.

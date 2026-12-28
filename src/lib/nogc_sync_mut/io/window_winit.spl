@@ -105,7 +105,84 @@ pub val EVT_IME_PREEDIT: i64 = 12
 val EVT_MOUSE_BUTTON: i64 = 20
 val EVT_MOUSE_MOVED: i64 = 21
 val EVT_MOUSE_WHEEL: i64 = 22
+pub val EVT_INPUT_OVERFLOW: i64 = 23
 val WINT_I64_MIN: i64 = -9223372036854775808
+
+# Held-input resynchronisation on EVT_INPUT_OVERFLOW (event kind 23).
+# Mirrors GuiHeldInput in gui_renderer.spl so callers using the free-function
+# WinitLoop wrapper also release held buttons (at -1, -1) and held keys when
+# spl_winit drops queued input after 1024 pending events.
+val WINIT_HELD_BUTTONS_MAX: i64 = 8
+val WINIT_HELD_KEYS_MAX: i64 = 32
+
+class WinitHeldInput:
+    buttons: [i64]
+    keys: [i64]
+
+impl WinitHeldInput:
+    static fn empty() -> WinitHeldInput:
+        WinitHeldInput(buttons: [], keys: [])
+
+    me note_key(keycode: i64, pressed: bool):
+        var held = false
+        for k in self.keys:
+            if k == keycode:
+                held = true
+        if pressed:
+            if not held and self.keys.len() < WINIT_HELD_KEYS_MAX:
+                self.keys.push(keycode)
+        elif held:
+            var kept: [i64] = []
+            for k in self.keys:
+                if k != keycode:
+                    kept.push(k)
+            self.keys = kept
+
+    me note_button(button: i64, pressed: bool):
+        var held = false
+        for b in self.buttons:
+            if b == button:
+                held = true
+        if pressed:
+            if not held and self.buttons.len() < WINIT_HELD_BUTTONS_MAX:
+                self.buttons.push(button)
+        elif held:
+            var kept: [i64] = []
+            for b in self.buttons:
+                if b != button:
+                    kept.push(b)
+            self.buttons = kept
+
+    me drain_overflow_into(
+        mut events_out: [WinitInputEvent], mut event_kinds_out: [i64],
+        mut click_buttons: [i64], mut click_pressed: [bool],
+        mut click_x: [f64], mut click_y: [f64]
+    ):
+        var bi = self.buttons.len() - 1
+        while bi >= 0:
+            val btn = self.buttons[bi]
+            winit_input_event_record_into(
+                events_out, event_kinds_out, EVT_MOUSE_BUTTON, 0, false, "")
+            click_buttons.push(btn)
+            click_pressed.push(false)
+            click_x.push(-1.0)
+            click_y.push(-1.0)
+            bi = bi - 1
+        self.buttons = []
+        var ki = self.keys.len() - 1
+        while ki >= 0:
+            val kc = self.keys[ki]
+            winit_input_event_record_into(
+                events_out, event_kinds_out, EVT_KEYBOARD, kc, false, "")
+            ki = ki - 1
+        self.keys = []
+
+var _winit_held_by_loop: Dict<i64, WinitHeldInput> = {}
+
+fn _winit_held_for(loop_handle: i64) -> WinitHeldInput:
+    if not _winit_held_by_loop.contains_key(loop_handle):
+        _winit_held_by_loop[loop_handle] = WinitHeldInput.empty()
+    _winit_held_by_loop[loop_handle]
 
 # Native surface kinds returned by rt_winit_window_surface_kind.
 pub val WINIT_SURFACE_UNKNOWN: i64 = 0
@@ -149,6 +226,8 @@ fn winit_loop_new() -> WinitLoop:
 
 fn winit_loop_free(lp: WinitLoop) -> bool:
     if lp.is_valid:
+        if _winit_held_by_loop.contains_key(lp.handle):
+            _winit_held_by_loop.remove(lp.handle)
         var released = false
         unsafe(capabilities: [ffi]):
             released = rt_winit_event_loop_free(lp.handle)
@@ -515,6 +594,8 @@ fn winit_poll_input_into(
             focus_kind = kind
             focused = kind == EVT_FOCUSED
         elif kind == EVT_KEYBOARD:
+            var held_state = _winit_held_for(lp.handle)
+            held_state.note_key(keycode, pressed)
             if pressed:
                 keys = keys.push(keycode)
         elif kind == EVT_MOUSE_MOVED:
@@ -522,12 +603,19 @@ fn winit_poll_input_into(
             mouse_y = mouse_y_milli.to_f64() / 1000.0
             mouse_moves = mouse_moves + 1
         elif kind == EVT_MOUSE_BUTTON:
+            val btn_down = button_pressed_raw != 0
+            var held_state = _winit_held_for(lp.handle)
+            held_state.note_button(button, btn_down)
             click_buttons = click_buttons.push(button)
-            click_pressed = click_pressed.push(button_pressed_raw != 0)
+            click_pressed = click_pressed.push(btn_down)
             click_x = click_x.push(mouse_x)
             click_y = click_y.push(mouse_y)
         elif kind == EVT_MOUSE_WHEEL:
             scroll_y = scroll_y + wheel_y_milli.to_f64() / 1000.0
+        elif kind == EVT_INPUT_OVERFLOW:
+            var held_state = _winit_held_for(lp.handle)
+            held_state.drain_overflow_into(
+                events_out, event_kinds, click_buttons, click_pressed, click_x, click_y)
         unsafe(capabilities: [ffi]):
             ev = rt_winit_event_loop_poll_events(lp.handle, 1)
     WinitInput(is_valid: ev >= 0, close: close_requested, focus_events: focus_events,
@@ -629,6 +717,8 @@ fn winit_wait_input_into(
             focus_kind = kind
             focused = kind == EVT_FOCUSED
         elif kind == EVT_KEYBOARD:
+            var held_state = _winit_held_for(lp.handle)
+            held_state.note_key(keycode, pressed)
             if pressed:
                 keys = keys.push(keycode)
         elif kind == EVT_MOUSE_MOVED:
@@ -636,12 +726,19 @@ fn winit_wait_input_into(
             mouse_y = mouse_y_milli.to_f64() / 1000.0
             mouse_moves = mouse_moves + 1
         elif kind == EVT_MOUSE_BUTTON:
+            val btn_down = button_pressed_raw != 0
+            var held_state = _winit_held_for(lp.handle)
+            held_state.note_button(button, btn_down)
             click_buttons = click_buttons.push(button)
-            click_pressed = click_pressed.push(button_pressed_raw != 0)
+            click_pressed = click_pressed.push(btn_down)
             click_x = click_x.push(mouse_x)
             click_y = click_y.push(mouse_y)
         elif kind == EVT_MOUSE_WHEEL:
             scroll_y = scroll_y + wheel_y_milli.to_f64() / 1000.0
+        elif kind == EVT_INPUT_OVERFLOW:
+            var held_state = _winit_held_for(lp.handle)
+            held_state.drain_overflow_into(
+                events_out, event_kinds, click_buttons, click_pressed, click_x, click_y)
         unsafe(capabilities: [ffi]):
             ev = rt_winit_event_loop_poll_events(lp.handle, 1)
     WinitInput(is_valid: ev >= 0, close: close_requested, focus_events: focus_events,

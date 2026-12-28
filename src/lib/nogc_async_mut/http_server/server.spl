@@ -195,6 +195,10 @@ fn _bg_supervisor_loop(state: _BgSupervisorState):
                         i = i + 1
                     val h1 = if srv.h1_live_evidence: "1" else: "0"
                     reply_ch.send("reports|{h1}|{srv.evidence_identity}")
+                elif cmd == "last_worker_error":
+                    reply_ch.send("err_text|{srv.last_worker_error_text}")
+                elif cmd == "last_worker_error_line":
+                    reply_ch.send("err_line|{srv.last_worker_error_line}")
                 elif cmd.starts_with("supervise "):
                     val now_ms = cmd.slice(10, cmd.byte_len()).to_int() ?? _http_time_now_ms()
                     srv.supervise(now_ms)
@@ -370,6 +374,8 @@ class HttpServer:
     restarted_at: [i64]
     restart_refusal_said: bool
     left_open: i64
+    last_worker_error_text: text
+    last_worker_error_line: text
     bg_supervisor_handle: i64
     bg_supervisor_slot: i64
     bg_cmd_ch: Channel?
@@ -408,6 +414,8 @@ class HttpServer:
             restarted_at: [],
             restart_refusal_said: false,
             left_open: 0,
+            last_worker_error_text: "",
+            last_worker_error_line: "",
             bg_supervisor_handle: 0,
             bg_supervisor_slot: -1,
             bg_cmd_ch: None,
@@ -472,6 +480,8 @@ class HttpServer:
         self.watches = []
         self.restarted_at = []
         self.restart_refusal_said = false
+        self.last_worker_error_text = ""
+        self.last_worker_error_line = ""
         self.bind_identity = ""
         self.probe_identity = ""
         self.evidence_identity = ""
@@ -568,6 +578,8 @@ class HttpServer:
             restarted_at: self.restarted_at,
             restart_refusal_said: self.restart_refusal_said,
             left_open: self.left_open,
+            last_worker_error_text: self.last_worker_error_text,
+            last_worker_error_line: self.last_worker_error_line,
             bg_supervisor_handle: 0,
             bg_supervisor_slot: -1,
             bg_cmd_ch: None,
@@ -620,6 +632,8 @@ class HttpServer:
     me _stop_bg_supervisor(mode: text) -> bool:
         if self.bg_supervisor_handle <= 0:
             return false
+        self.last_worker_error_text = self.last_worker_error()
+        self.last_worker_error_line = self.last_worker_error_message()
         val handle = self.bg_supervisor_handle
         val slot = self.bg_supervisor_slot
         val reply = self._bg_rpc(mode)
@@ -929,6 +943,7 @@ class HttpServer:
         """The thread of this worker is done. Not joined: that would raise its
         error here."""
         var thread = self._thread_of(index)
+        val worker_error = thread.error()
         thread.free()
         self.workers[index].is_alive = false
         self._read_reports(index)
@@ -949,7 +964,31 @@ class HttpServer:
                 tcp_backend_close(fd)
         self.watches[index].sockets = {}
         self.watches[index].wanted = true
-        print "[SimpleServer] worker {index} ended with an error{left}"
+        self.last_worker_error_text = worker_error
+        val line = if worker_error != "":
+            "[SimpleServer] worker {index} ended with an error: {worker_error}{left}"
+        else:
+            "[SimpleServer] worker {index} ended with an error{left}"
+        self.last_worker_error_line = line
+        print line
+
+    fn last_worker_error() -> text:
+        """Error text that ended the most recently failed worker, or "" when none."""
+        if self.bg_supervisor_handle > 0:
+            val reply = self._bg_rpc("last_worker_error")
+            if val line = reply:
+                if line.starts_with("err_text|"):
+                    return line.slice(9, line.byte_len())
+        self.last_worker_error_text
+
+    fn last_worker_error_message() -> text:
+        """Formatted log line emitted for the most recently failed worker, or "" when none."""
+        if self.bg_supervisor_handle > 0:
+            val reply = self._bg_rpc("last_worker_error_line")
+            if val line = reply:
+                if line.starts_with("err_line|"):
+                    return line.slice(9, line.byte_len())
+        self.last_worker_error_line
 
     fn sockets_left_open() -> i64:
         """Sockets of failed workers that nobody closed, at least."""

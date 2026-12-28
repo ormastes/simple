@@ -34,7 +34,7 @@ type InterpreterMutex = Arc<(Mutex<bool>, Condvar)>;
 
 // Global storage for thread handles, channels, and results
 lazy_static::lazy_static! {
-    static ref THREAD_HANDLES: Arc<Mutex<HashMap<i64, thread::JoinHandle<Result<Value, CompileError>>>>> =
+    static ref THREAD_HANDLES: Arc<Mutex<HashMap<i64, (thread::JoinHandle<Result<Value, CompileError>>, Arc<Mutex<Option<String>>>)>>> =
         Arc::new(Mutex::new(HashMap::new()));
     static ref THREAD_RESULTS: Arc<Mutex<HashMap<i64, Value>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -551,34 +551,62 @@ fn spawn_isolated_worker(
     let mut classes = classes.clone();
     let enums = enums.clone();
     let impl_methods = impl_methods.clone();
+    let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let worker_error = Arc::clone(&error_slot);
     let worker = thread::Builder::new()
         .name(format!("simple-isolated-{handle_id}"))
         .stack_size(ISOLATED_THREAD_STACK)
         .spawn(move || {
-            state.install();
-            // Run the body as its defining module, as a closure call on the
-            // spawner does: the copied CURRENT_EXEC_MODULE names whoever
-            // called `rt_thread_spawn_isolated` (e.g. std.concurrent.thread),
-            // and a `use lazy` name of the closure's module must resolve
-            // through that module's lazy imports.
-            let _closure_origin =
-                crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&local_env);
-            let body_value = evaluate_expr(&body, &mut local_env, &mut functions, &mut classes, &enums, &impl_methods)?;
-            match &body_value {
-                Value::BlockClosure { .. } => exec_block_value(
-                    body_value.clone(),
-                    &mut local_env,
-                    &mut functions,
-                    &mut classes,
-                    &enums,
-                    &impl_methods,
-                ),
-                _ => Ok(body_value),
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                state.install();
+                // Run the body as its defining module, as a closure call on the
+                // spawner does: the copied CURRENT_EXEC_MODULE names whoever
+                // called `rt_thread_spawn_isolated` (e.g. std.concurrent.thread),
+                // and a `use lazy` name of the closure's module must resolve
+                // through that module's lazy imports.
+                let _closure_origin =
+                    crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&local_env);
+                let body_value =
+                    evaluate_expr(&body, &mut local_env, &mut functions, &mut classes, &enums, &impl_methods)?;
+                match &body_value {
+                    Value::BlockClosure { .. } => exec_block_value(
+                        body_value.clone(),
+                        &mut local_env,
+                        &mut functions,
+                        &mut classes,
+                        &enums,
+                        &impl_methods,
+                    ),
+                    _ => Ok(body_value),
+                }
+            }));
+            match outcome {
+                Ok(Ok(val)) => Ok(val),
+                Ok(Err(err)) => {
+                    *worker_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.to_string());
+                    Err(err)
+                }
+                Err(payload) => {
+                    let detail = if let Some(msg) = payload.downcast_ref::<&str>() {
+                        (*msg).to_string()
+                    } else if let Some(msg) = payload.downcast_ref::<String>() {
+                        msg.clone()
+                    } else {
+                        String::new()
+                    };
+                    let message = if detail.is_empty() {
+                        format!("isolated thread {handle_id} panicked")
+                    } else {
+                        format!("isolated thread {handle_id} panicked: {detail}")
+                    };
+                    *worker_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+                    std::panic::resume_unwind(payload);
+                }
             }
         })
         .map_err(|e| CompileError::Runtime(format!("{what}: spawn failed: {e}")))?;
 
-    THREAD_HANDLES.lock().unwrap().insert(handle_id, worker);
+    THREAD_HANDLES.lock().unwrap().insert(handle_id, (worker, error_slot));
     Ok(())
 }
 
@@ -587,7 +615,7 @@ const ISOLATED_THREAD_STACK: usize = 64 * 1024 * 1024;
 
 /// Join a real isolated worker thread if `handle_id` names one.
 fn join_isolated_thread(handle_id: i64) -> Option<Result<Value, CompileError>> {
-    let worker = THREAD_HANDLES.lock().unwrap().remove(&handle_id)?;
+    let (worker, _error_slot) = THREAD_HANDLES.lock().unwrap().remove(&handle_id)?;
     Some(match worker.join() {
         Ok(result) => result,
         Err(payload) => {
@@ -609,7 +637,21 @@ fn join_isolated_thread(handle_id: i64) -> Option<Result<Value, CompileError>> {
 }
 
 fn isolated_thread_is_done(handle_id: i64) -> Option<bool> {
-    THREAD_HANDLES.lock().unwrap().get(&handle_id).map(|w| w.is_finished())
+    THREAD_HANDLES
+        .lock()
+        .unwrap()
+        .get(&handle_id)
+        .map(|(w, _)| w.is_finished())
+}
+
+fn isolated_thread_error(handle_id: i64) -> Option<String> {
+    let slot = THREAD_HANDLES
+        .lock()
+        .unwrap()
+        .get(&handle_id)
+        .map(|(_, err)| Arc::clone(err))?;
+    let msg = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Some(msg.unwrap_or_default())
 }
 
 /// Join a thread and get its result
@@ -682,6 +724,30 @@ pub fn rt_thread_is_done(args: &[Value]) -> Result<Value, CompileError> {
 
     // For now, always return true (thread is done)
     Ok(Value::Int(1))
+}
+
+/// Non-blocking query for the error text that ended a failed thread.
+/// Returns `""` while the thread is running, when it ended without an error,
+/// or when the handle is invalid / already freed. Never raises the worker error
+/// in the caller and never waits for the thread.
+pub fn rt_thread_error(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 1 {
+        return Err(CompileError::Runtime(
+            "rt_thread_error expects 1 argument (handle)".to_string(),
+        ));
+    }
+    let handle_id = match &args[0] {
+        Value::Int(id) => *id,
+        _ => {
+            return Err(CompileError::Runtime(
+                "rt_thread_error expects integer handle".to_string(),
+            ))
+        }
+    };
+    if let Some(msg) = isolated_thread_error(handle_id) {
+        return Ok(Value::Str(msg.into()));
+    }
+    Ok(Value::Str(String::new().into()))
 }
 
 /// Zero-arg current-thread id backing for `spl_thread_current_id`.
@@ -1661,6 +1727,34 @@ mod backend_aware_spawn_tests {
     }
 
     #[test]
+    fn rt_thread_error_reports_worker_failure_without_blocking_or_raising() {
+        let _guard = lock_test_registry();
+        clear_concurrency_registries();
+        // Invalid handle returns empty string without error.
+        assert_eq!(rt_thread_error(&[Value::Int(99999)]).unwrap(), Value::text(String::new()));
+
+        // Spawn a worker whose slot records a runtime error.
+        let handle_id = alloc_thread_handle_id();
+        let err_slot = Arc::new(Mutex::new(None));
+        let worker_err = Arc::clone(&err_slot);
+        let worker = thread::spawn(move || {
+            *worker_err.lock().unwrap() = Some("division by zero".to_string());
+            Err(CompileError::Runtime("division by zero".to_string()))
+        });
+        THREAD_HANDLES.lock().unwrap().insert(handle_id, (worker, err_slot));
+        while rt_thread_is_done(&[Value::Int(handle_id)]).unwrap() == Value::Int(0) {
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let got = rt_thread_error(&[Value::Int(handle_id)]).expect("rt_thread_error must not raise");
+        assert_eq!(got, Value::text("division by zero".to_string()));
+        // Querying does not consume the handle.
+        let again = rt_thread_error(&[Value::Int(handle_id)]).expect("rt_thread_error must be repeatable");
+        assert_eq!(again, Value::text("division by zero".to_string()));
+        rt_thread_free(&[Value::Int(handle_id)]).unwrap();
+        assert_eq!(rt_thread_error(&[Value::Int(handle_id)]).unwrap(), Value::text(String::new()));
+    }
+
+    #[test]
     fn sffi_mutex_handles_are_checked_and_stateful() {
         let _guard = lock_test_registry();
         clear_concurrency_registries();
@@ -1684,7 +1778,10 @@ mod backend_aware_spawn_tests {
         let worker = std::thread::spawn(move || -> Result<Value, CompileError> {
             std::panic::panic_any("worker boom");
         });
-        THREAD_HANDLES.lock().unwrap().insert(handle_id, worker);
+        THREAD_HANDLES
+            .lock()
+            .unwrap()
+            .insert(handle_id, (worker, Arc::new(Mutex::new(None))));
         let err = rt_thread_join(&[Value::Int(handle_id)]).expect_err("panicking worker must return Err");
         let payload = err
             .panic_payload()

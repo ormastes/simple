@@ -465,6 +465,8 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_array_set_text" => value::rt_array_set_text as *const () as usize,
         "rt_byte_array_new" => simple_runtime::rt_byte_array_new as *const () as usize,
         "rt_byte_array_new_len" => simple_runtime::rt_byte_array_new_len as *const () as usize,
+        "rt_byte_array_from_hex" => value::rt_byte_array_from_hex as *const () as usize,
+        "rt_array_from_hex_bytes" => value::rt_array_from_hex_bytes as *const () as usize,
         "rt_array_fill_span" => value::rt_array_fill_span as *const () as usize,
         "rt_array_new_with_cap_u64" => value::rt_array_new_with_cap_u64 as *const () as usize,
         "rt_array_new_with_cap_f64" => value::rt_array_new_with_cap_f64 as *const () as usize,
@@ -775,6 +777,9 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
 
         // Async/concurrency operations
         "rt_wait" => simple_runtime::rt_wait as *const () as usize,
+        "rt_thread_error" => simple_runtime::rt_thread_error as *const () as usize,
+        "rt_thread_error_limited" => simple_runtime::rt_thread_error_limited as *const () as usize,
+        "rt_get_host_target_code" => value::rt_get_host_target_code as *const () as usize,
         "rt_future_new" => simple_runtime::rt_future_new as *const () as usize,
         "rt_future_await" => simple_runtime::rt_future_await as *const () as usize,
         "rt_actor_spawn" => simple_runtime::rt_actor_spawn as *const () as usize,
@@ -1250,5 +1255,18 @@ mod tests {
     #[test]
     fn resolves_cranelift_emit_object_raw() {
         assert!(resolve_runtime_symbol("rt_cranelift_emit_object_raw").unwrap_or(0) != 0);
+    }
+
+    #[test]
+    fn resolves_wave2c10_runtime_symbols() {
+        for symbol in [
+            "rt_byte_array_from_hex",
+            "rt_array_from_hex_bytes",
+            "rt_thread_error",
+            "rt_thread_error_limited",
+            "rt_get_host_target_code",
+        ] {
+            assert!(resolve_runtime_symbol(symbol).unwrap_or(0) != 0, "{symbol}");
+        }
     }
 }

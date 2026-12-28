@@ -902,6 +902,74 @@ fn test_isolated_thread_is_done() {
 }
 
 #[test]
+fn test_isolated_thread_error_non_blocking_and_captures_panic() {
+    extern "C" fn clean_work(_closure: u64, v: RuntimeValue) -> RuntimeValue {
+        v
+    }
+
+    let ok_closure = native_closure_record(clean_work as *const ());
+    let ok_handle =
+        rt_thread_spawn_isolated_kind(RT_WORKER_CLOSURE_ADDRESS, ok_closure.as_ptr() as u64, RuntimeValue::from_int(7));
+    let _ = rt_thread_join(ok_handle);
+    let ok_err = rt_thread_error(ok_handle);
+    assert_eq!(crate::value::rt_string_len(ok_err), 0);
+    rt_thread_free(ok_handle);
+
+    // Exercise the real `WorkerCall::spawn()` panic path across multiple tight
+    // iterations, verifying that `DoneGuard` publishes `done = true` strictly
+    // AFTER `worker_error` is populated so `rt_thread_error(h)` is non-empty
+    // the exact instant `rt_thread_is_done(h) == 1`.
+    for iter in 0..16 {
+        let call = WorkerCall::prepare(
+            RT_WORKER_CLOSURE_ADDRESS,
+            ok_closure.as_ptr() as u64,
+            &[RuntimeValue::from_int(iter)],
+        )
+        .expect("WorkerCall::prepare should succeed for clean_work");
+        let bad_id = call.spawn("panic-order-test", None, move || {
+            panic!("runtime worker panic sentinel 20261227 iter={iter}");
+        });
+        while rt_thread_is_done(bad_id) == 0 {
+            std::hint::spin_loop();
+        }
+        let err_val = rt_thread_error(bad_id);
+        let err_len = crate::value::rt_string_len(err_val) as usize;
+        assert!(
+            err_len > 0,
+            "iter {iter}: expected non-empty error immediately when rt_thread_is_done == 1"
+        );
+        let err_ptr = crate::value::rt_string_data(err_val);
+        let err_str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(err_ptr, err_len)) };
+        let expected = format!("runtime worker panic sentinel 20261227 iter={iter}");
+        assert!(
+            err_str.contains(&expected),
+            "iter {iter}: unexpected error text: {err_str}"
+        );
+        rt_thread_free(bad_id);
+        assert_eq!(crate::value::rt_string_len(rt_thread_error(bad_id)), 0);
+    }
+}
+
+#[test]
+fn test_byte_array_from_hex_and_boxed_array_from_hex() {
+    let hex_str = "00010f7f80feff";
+    let hex_rv = unsafe { crate::value::rt_string_new(hex_str.as_ptr(), hex_str.len() as u64) };
+    let packed = crate::value::rt_byte_array_from_hex(hex_rv);
+    assert_eq!(crate::value::rt_array_len(packed), 7);
+    assert_eq!(crate::value::rt_bytes_u8_at(packed, 0), 0x00);
+    assert_eq!(crate::value::rt_bytes_u8_at(packed, 3), 0x7F);
+    assert_eq!(crate::value::rt_bytes_u8_at(packed, 4), 0x80);
+    assert_eq!(crate::value::rt_bytes_u8_at(packed, 6), 0xFF);
+
+    let boxed = crate::value::rt_array_from_hex_bytes(hex_rv);
+    assert_eq!(crate::value::rt_array_len(boxed), 7);
+    assert_eq!(crate::value::rt_array_get(boxed, 0).as_int(), 0x00);
+    assert_eq!(crate::value::rt_array_get(boxed, 3).as_int(), 0x7F);
+    assert_eq!(crate::value::rt_array_get(boxed, 4).as_int(), 0x80);
+    assert_eq!(crate::value::rt_array_get(boxed, 6).as_int(), 0xFF);
+}
+
+#[test]
 fn test_thread_available_parallelism() {
     let cores = rt_thread_available_parallelism();
     assert!(cores >= 1);

@@ -773,6 +773,8 @@ int64_t   rt_dict_free_deep(int64_t value);
 int64_t   rt_free_deep(int64_t value);
 SplArray* rt_byte_array_new(uint64_t cap);
 SplArray* rt_byte_array_new_len(uint64_t len);
+SplArray* rt_byte_array_from_hex(int64_t hex_text);
+SplArray* rt_array_from_hex_bytes(int64_t hex_text);
 int64_t   rt_random_bytes_c(uint64_t count);
 int64_t   rt_entropy_fill(uint64_t count);
 double    rt_random_random(void);

@@ -77,6 +77,7 @@ pub fn tier_of(name: &str) -> RuntimeFuncTier {
         || name.starts_with("rt_get_args")
         || name == "sys_get_args"
         || name.starts_with("rt_platform_name")
+        || name == "rt_get_host_target_code"
         || name.starts_with("rt_term_enable_ansi")
         || name.starts_with("rt_term_get_size")
         || name.starts_with("rt_exit")
@@ -476,6 +477,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_string_release_fresh", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_byte_array_new", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_byte_array_new_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_byte_array_from_hex", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_from_hex_bytes", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_bytes_to_text", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_tls_wire_from_bytes", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_char_from_code", &[I64], &[I64]),
@@ -1205,6 +1208,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_thread_spawn_isolated_with_args", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_thread_join", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_thread_is_done", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_error", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_thread_id", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_thread_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_thread_local_new", &[], &[I64]),
@@ -2665,6 +2669,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_get_args", &[], &[I64]), // () -> RuntimeValue (array of args)
     RuntimeFuncSpec::new("sys_get_args", &[], &[I64]), // () -> RuntimeValue (array of args)
     RuntimeFuncSpec::new("rt_platform_name", &[], &[I64]), // () -> RuntimeValue
+    RuntimeFuncSpec::new("rt_get_host_target_code", &[], &[I64]), // () -> i64 host arch code
     RuntimeFuncSpec::new("rt_term_enable_ansi", &[], &[I64]), // () -> RuntimeValue (bool)
     RuntimeFuncSpec::new("rt_term_get_size", &[], &[I64]), // () -> RuntimeValue (tuple of i32, i32)
     RuntimeFuncSpec::new("rt_terminal_get_size", &[], &[I64]), // () -> RuntimeValue (tuple of i64, i64)
@@ -3683,6 +3688,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_thread_get_violation_type", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_thread_get_violation_value", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_thread_is_done_limited", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_error_limited", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_thread_id_limited", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_thread_free_limited", &[I64], &[]),
     // Concurrent map/queue/stack handles (`sffi/concurrent/{map,queue,stack}.rs` == `std/src/infra/concurrent.spl`).
@@ -5394,6 +5400,7 @@ mod tests {
             ("rt_thread_get_violation_type", &[I64], &[I64], Async),
             ("rt_thread_get_violation_value", &[I64], &[I64], Async),
             ("rt_thread_is_done_limited", &[I64], &[I64], Async),
+            ("rt_thread_error_limited", &[I64], &[I64], Async),
             ("rt_thread_id_limited", &[I64], &[I64], Async),
             ("rt_thread_free_limited", &[I64], &[], Async),
             ("rt_concurrent_map_new", &[], &[I64], Core),

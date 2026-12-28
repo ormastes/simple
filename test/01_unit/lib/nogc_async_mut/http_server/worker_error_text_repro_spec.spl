@@ -1,0 +1,86 @@
+"""Reproducer for http_failed_worker_message_has_no_error_text_2026-12-26.
+
+When a runtime error (index out of bounds, division by zero, or panic) ends an
+async HTTP server worker, supervise() must include the real error text in the
+logged failure message and expose it via last_worker_error() without raising
+the error in the supervisor thread.
+"""
+
+use std.spec.{describe, it, expect}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.server.{HttpServer}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_response_data, default_server_config}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.concurrent.thread.{thread_sleep}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+val REPRO_WAIT_MS = 3000
+
+fn repro_handler(request: HttpRequestData, location: LocationConfig) -> HttpResponseData:
+    val empty: [i64] = []
+    val zero = empty.len()
+    if request.path == "/app/index":
+        return default_response_data(200, "OK", "got {empty[zero + 3]}")
+    if request.path == "/app/div":
+        return default_response_data(200, "OK", "got {10 / zero}")
+    if request.path == "/app/panic":
+        panic("worker handler boom 20261227")
+    default_response_data(200, "OK", "ok")
+
+fn start_repro_server() -> HttpServer:
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var config = default_server_config()
+    config.listen_addr = listener.local_addr().unwrap()
+    listener.close()
+    config.worker_count = 1
+    config.max_connections = 16
+    config.drain_timeout_ms = 1000
+    config.auto_supervise = false
+    config.locations = [LocationConfig(pattern: "/app", match_type: "prefix", handler_type: "app", root: "", proxy_pass: "", middlewares: [])]
+    var registry = HandlerRegistry.new()
+    registry.register("app", repro_handler)
+    var server = HttpServer.new(config)
+    server.set_handler_registry(registry)
+    expect(server.start().is_ok()).to_equal(true)
+    server
+
+fn trigger_fault_and_supervise(fault: text) -> (text, text):
+    var server = start_repro_server()
+    val client = TcpStream.connect(server.config.listen_addr).unwrap()
+    client.set_read_timeout(REPRO_WAIT_MS)
+    client.write_all("GET /app/{fault} HTTP/1.1\r\nHost: a\r\n\r\n".bytes())
+    val limit = current_time_ms() + REPRO_WAIT_MS
+    while server.is_ready() and current_time_ms() < limit:
+        thread_sleep(20)
+    expect(server.is_ready()).to_equal(false)
+    server.supervise(current_time_ms())
+    val err_text = server.last_worker_error()
+    val err_line = server.last_worker_error_message()
+    client.close()
+    server.stop()
+    (err_text, err_line)
+
+describe "HttpServer failed worker error message":
+    it "names the error when a handler panics":
+        val pair = trigger_fault_and_supervise("panic")
+        val err_text = pair[0]
+        val err_line = pair[1]
+        expect(err_text.contains("worker handler boom 20261227")).to_equal(true)
+        expect(err_line.contains("worker 0 ended with an error: ")).to_equal(true)
+        expect(err_line.contains("worker handler boom 20261227")).to_equal(true)
+
+    it "names the error when a handler hits index out of bounds":
+        val pair = trigger_fault_and_supervise("index")
+        val err_text = pair[0]
+        val err_line = pair[1]
+        expect(err_text.len() > 0).to_equal(true)
+        expect(err_line.contains("worker 0 ended with an error: ")).to_equal(true)
+        expect(err_line.contains(err_text)).to_equal(true)
+
+    it "names the error when a handler divides by zero":
+        val pair = trigger_fault_and_supervise("div")
+        val err_text = pair[0]
+        val err_line = pair[1]
+        expect(err_text.len() > 0).to_equal(true)
+        expect(err_line.contains("worker 0 ended with an error: ")).to_equal(true)
+        expect(err_line.contains(err_text)).to_equal(true)

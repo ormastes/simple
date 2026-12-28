@@ -814,6 +814,8 @@ bool spl_thread_join(spl_thread_handle handle) {
 #define rt_thread_spawn_isolated_with_args_kind spl_c_thread_spawn_isolated_with_args_kind
 #define rt_thread_join spl_c_thread_join
 #define rt_thread_is_done spl_c_thread_is_done
+#define rt_thread_error spl_c_thread_error
+#define rt_thread_error_limited spl_c_thread_error_limited
 #define rt_thread_id spl_c_thread_id
 #define rt_thread_free spl_c_thread_free
 #define rt_phase_cell_wait_u32_v1 spl_c_phase_cell_wait_u32_v1
@@ -866,6 +868,7 @@ typedef struct {
     int64_t          data2;
     int              arity;
     int64_t          result;
+    char*            error_msg;
     SplThreadFlag    done;
     SplThreadFlag    joined;
     /* Owners: the worker, the public handle, and each call that is using td.
@@ -909,6 +912,7 @@ static RtThreadData* spl_thread_data_acquire(int64_t handle) {
 /* Frees td and drops the worker pin on its closure, exactly once. */
 static void spl_thread_data_free(RtThreadData* td) {
     if (td->pinned_closure) rt_closure_release(td->pinned_closure);
+    if (td->error_msg) SPL_FREE(td->error_msg);
 #ifdef SPL_THREAD_WINDOWS
     if (td->thread) CloseHandle(td->thread);
 #endif
@@ -1126,6 +1130,7 @@ static int64_t spl_thread_start(RtThreadData* td) {
         return 0;
     }
     td->result      = 0;
+    td->error_msg   = NULL;
     td->done        = 0;
     td->joined      = 0;
     td->refs        = 2;
@@ -1224,6 +1229,19 @@ int64_t rt_thread_is_done(int64_t handle) {
     return done ? 1 : 0;
 }
 
+int64_t rt_thread_error(int64_t handle) {
+    RtThreadData* td = spl_thread_data_acquire(handle);
+    if (!td) return rt_cstring_to_text("");
+    const int done = spl_thread_flag_load_acquire(&td->done);
+    int64_t out = (done && td->error_msg) ? rt_cstring_to_text(td->error_msg) : rt_cstring_to_text("");
+    spl_thread_data_unref(td);
+    return out;
+}
+
+int64_t rt_thread_error_limited(int64_t handle) {
+    return rt_thread_error(handle);
+}
+
 int64_t rt_thread_id(int64_t handle) {
     RtThreadData* td = spl_thread_data_acquire(handle);
     if (!td) return 0;
@@ -1256,6 +1274,8 @@ void rt_thread_free(int64_t handle) {
 #undef rt_thread_spawn_isolated_with_args_kind
 #undef rt_thread_join
 #undef rt_thread_is_done
+#undef rt_thread_error
+#undef rt_thread_error_limited
 #undef rt_thread_id
 #undef rt_thread_free
 #endif

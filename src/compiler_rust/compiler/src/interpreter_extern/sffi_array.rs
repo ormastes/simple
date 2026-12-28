@@ -91,6 +91,61 @@ pub fn rt_byte_array_new_len_fn(args: &[Value]) -> Result<Value, CompileError> {
     interp_byte_array_with_len("rt_byte_array_new_len", args, false)
 }
 
+/// `rt_byte_array_from_hex(hex)` — decode an even-length ASCII hex string into packed `[u8]`.
+pub fn rt_byte_array_from_hex_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let hex = match args.first() {
+        Some(Value::Str(s)) => s.as_bytes(),
+        _ => {
+            return Err(CompileError::semantic_with_context(
+                "rt_byte_array_from_hex expects 1 text argument".to_string(),
+                ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+            ))
+        }
+    };
+    let nibble = |b: u8| -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => 0,
+        }
+    };
+    let byte_len = hex.len() / 2;
+    let mut bytes = Vec::with_capacity(byte_len);
+    for i in 0..byte_len {
+        bytes.push((nibble(hex[i * 2]) << 4) | nibble(hex[i * 2 + 1]));
+    }
+    Ok(Value::byte_array(bytes))
+}
+
+/// `rt_array_from_hex_bytes(hex)` — decode an even-length ASCII hex string into boxed `[i64]`.
+pub fn rt_array_from_hex_bytes_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let hex = match args.first() {
+        Some(Value::Str(s)) => s.as_bytes(),
+        _ => {
+            return Err(CompileError::semantic_with_context(
+                "rt_array_from_hex_bytes expects 1 text argument".to_string(),
+                ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+            ))
+        }
+    };
+    let nibble = |b: u8| -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => 0,
+        }
+    };
+    let byte_len = hex.len() / 2;
+    let mut items = Vec::with_capacity(byte_len);
+    for i in 0..byte_len {
+        let b = (nibble(hex[i * 2]) << 4) | nibble(hex[i * 2 + 1]);
+        items.push(Value::Int(b as i64));
+    }
+    Ok(Value::array(items))
+}
+
 /// Set array length when the interpreter already materialized the requested size.
 pub fn rt_array_set_len_known_fn(_args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Int(1))

@@ -2159,6 +2159,78 @@ pub extern "C" fn rt_byte_array_new_len(len: u64) -> RuntimeValue {
     array
 }
 
+/// Construct a packed `[u8]` array directly from an even-length ASCII hex string.
+/// Used by MIR lowering for large constant byte-array literals (e.g. SPIR-V blobs)
+/// so Cranelift compiles 2 instructions instead of tens of thousands of per-byte pushes.
+#[no_mangle]
+pub extern "C" fn rt_byte_array_from_hex(hex: RuntimeValue) -> RuntimeValue {
+    let str_ptr = as_typed_ptr!(hex, HeapObjectType::String, RuntimeString, RuntimeValue::NIL);
+    let src = unsafe {
+        let len = (*str_ptr).len as usize;
+        let data = (str_ptr as *const u8).add(std::mem::size_of::<RuntimeString>());
+        std::slice::from_raw_parts(data, len)
+    };
+    let byte_len = src.len() / 2;
+    let array = rt_byte_array_new_len(byte_len as u64);
+    if array.is_nil() || byte_len == 0 {
+        return array;
+    }
+    let arr_ptr = as_typed_ptr!(mut array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
+    #[inline(always)]
+    fn hex_nibble(b: u8) -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => 0,
+        }
+    }
+    unsafe {
+        let dst = (*arr_ptr).data as *mut u8;
+        for i in 0..byte_len {
+            *dst.add(i) = (hex_nibble(src[i * 2]) << 4) | hex_nibble(src[i * 2 + 1]);
+        }
+    }
+    array
+}
+
+/// Construct a boxed `[i64]`/`[u8]` RuntimeArray whose elements are `RuntimeValue::from_int(b)`
+/// decoded from an even-length ASCII hex string. Mirrors `MirInst::ArrayLit` of boxed 0..=255
+/// integer literals without emitting 2*N MIR instructions into a single Cranelift basic block.
+#[no_mangle]
+pub extern "C" fn rt_array_from_hex_bytes(hex: RuntimeValue) -> RuntimeValue {
+    let str_ptr = as_typed_ptr!(hex, HeapObjectType::String, RuntimeString, RuntimeValue::NIL);
+    let src = unsafe {
+        let len = (*str_ptr).len as usize;
+        let data = (str_ptr as *const u8).add(std::mem::size_of::<RuntimeString>());
+        std::slice::from_raw_parts(data, len)
+    };
+    let byte_len = src.len() / 2;
+    let array = rt_array_new(byte_len as u64);
+    if array.is_nil() || byte_len == 0 {
+        return array;
+    }
+    let arr_ptr = as_typed_ptr!(mut array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
+    #[inline(always)]
+    fn hex_nibble(b: u8) -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => 0,
+        }
+    }
+    unsafe {
+        let dst = (*arr_ptr).data;
+        for i in 0..byte_len {
+            let b = (hex_nibble(src[i * 2]) << 4) | hex_nibble(src[i * 2 + 1]);
+            *dst.add(i) = RuntimeValue::from_int(b as i64);
+        }
+        (*arr_ptr).len = byte_len as u64;
+    }
+    array
+}
+
 /// Second lane (rt-dual-implementation ratchet) of the C `rt_core_zero_array_alloc`
 /// static helper in `src/runtime/runtime_native.c`: allocate a typed Simple
 /// array and fill every slot with numeric zero (float zero when `floating`,

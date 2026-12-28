@@ -224,6 +224,33 @@ fn retain_reachable_ast_functions_impl(
     Some(((before, items.len() + kept_methods), matched))
 }
 
+fn is_pure_literal_expr(expr: &simple_parser::ast::Expr) -> bool {
+    use simple_parser::ast::{Expr, FStringPart};
+    match expr {
+        Expr::Integer(_)
+        | Expr::Float(_)
+        | Expr::TypedInteger(_, _)
+        | Expr::TypedFloat(_, _)
+        | Expr::String(_)
+        | Expr::TypedString(_, _)
+        | Expr::Bool(_)
+        | Expr::Nil => true,
+        Expr::FString { parts, .. } => parts.iter().all(|p| matches!(p, FStringPart::Literal(_))),
+        Expr::Unary { operand, .. } => is_pure_literal_expr(operand),
+        Expr::Array(elems) | Expr::Tuple(elems) => elems.iter().all(is_pure_literal_expr),
+        _ => false,
+    }
+}
+
+fn is_pure_literal_binding_node(node: &Node) -> bool {
+    match node {
+        Node::Const(c) => is_pure_literal_expr(&c.value),
+        Node::Static(s) => is_pure_literal_expr(&s.value),
+        Node::Let(l) => l.value.as_ref().is_none_or(is_pure_literal_expr),
+        _ => false,
+    }
+}
+
 fn is_import_metadata_node(node: &Node) -> bool {
     match node {
         Node::UseStmt(_) => true,
@@ -310,7 +337,16 @@ fn reachable_items(
             continue;
         }
         let text = if i < n_items {
-            format!("{:?}", items[i])
+            if is_pure_literal_binding_node(&items[i]) {
+                match &items[i] {
+                    Node::Const(c) => format!("{:?}", c.ty),
+                    Node::Static(s) => format!("{:?}", s.ty),
+                    Node::Let(l) => format!("{:?}", l.ty),
+                    _ => String::new(),
+                }
+            } else {
+                format!("{:?}", items[i])
+            }
         } else {
             format!("{:?}", taken[i - n_items].method)
         };
@@ -667,5 +703,44 @@ fn never_named():
         assert!(kept.contains(&"inner_f".to_string()), "alias source kept: {kept:?}");
         assert!(kept.contains(&"chained_f".to_string()), "facade alias chain kept: {kept:?}");
         assert!(!kept.contains(&"never_named".to_string()), "unrelated fn still pruned: {kept:?}");
+    }
+
+    /// Pure-literal module constants (such as embedded JavaScript strings in
+    /// `browser_session_layout_js.spl`) must not wake unrelated imported
+    /// functions whose names merely appear as English/JS words inside the
+    /// string literal.
+    #[test]
+    fn pure_literal_string_const_does_not_wake_unrelated_functions() {
+        let src = r#"
+const EMBEDDED_JS = r"function render() { parse(); layout(); draw(); compile(); }"
+
+fn main():
+    0
+
+fn render():
+    1
+
+fn parse():
+    2
+
+fn layout():
+    3
+
+fn draw():
+    4
+
+fn compile():
+    5
+"#;
+        let mut module = simple_parser::Parser::new(src).parse().expect("parse");
+        for item in module.items.iter_mut() {
+            if let Node::Function(f) = item {
+                let owner = if f.name == "main" { "/entry.spl" } else { "/lib/x.spl" };
+                crate::interpreter::tag_function_module_owner(f, owner);
+            }
+        }
+        retain_reachable_ast_functions(&mut module.items, Path::new("/entry.spl")).expect("has main");
+        let kept = names(&module.items);
+        assert_eq!(kept, vec!["main".to_string()], "JS string words must not wake dead fns: {kept:?}");
     }
 }
