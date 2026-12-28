@@ -449,7 +449,7 @@ fn simpleos_entry_closure_compatibility_owners_are_explicit() {
 
 #[test]
 fn pure_simple_lambda_inline_helper_has_both_callers() {
-    let lowering = include_str!("../../../../../compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl");
+    let lowering = include_str!("../../../../../compiler/50.mir/_MirLoweringExpr/calls_lambda_capture_v1.spl");
     let methods = include_str!("../../../../../compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl");
     assert!(lowering.contains("me lower_inline_lambda_with_locals("));
     assert!(lowering.contains("self.lower_inline_lambda_with_locals(params, body, arg_locals)"));

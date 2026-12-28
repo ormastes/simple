@@ -1,0 +1,1600 @@
+# Lambda free-variable capture analysis, inline lambda lowering, any-callable
+# lowering, and erased callback binding collection split from
+# switch_operators_calls.spl to keep per-module MIR lowering RSS bounded.
+
+use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.frontend.core.unit_constraint.{unit_constraint_find}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1}
+use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_ledger_child, mir_symbol_write_ledger_adopt}
+use compiler.mir._MirLoweringExpr.enum_semantic_capture_v1.*
+use compiler.mir._MirLoweringExpr.enum_pattern_expansion_v1.*
+use compiler.mir._MirLowering.verification_calls_v1.*
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirBinOp}
+use compiler.mir.mir_instruction_support.{MirOperand, MirOperandKind}
+use compiler.mir.mir_instruction_graph.{MirInst}
+use compiler.mir.mir_types.{LocalId, MirType, MirConstValue}
+use compiler.mir.mir_lowering_stmts.{mir_stmts_unambiguous_array_hir_type, hir_type_is_declared_float_slot, hir_unsuffixed_int_literal_value, mir_expected_join_type_v1, mir_join_slot_is_payloadless, mir_join_slot_is_unit, mir_merge_arm_types, mir_block_unsuffixed_int_lit_v1, mir_narrow_int_literal_join_v1}
+use compiler.mir._MirLowering.declaration_enum_metadata_v1.*
+use compiler.mir._MirLoweringExpr.optional_record_owner.*
+use compiler.mir._MirLowering.declaration_providers_v1.*
+use compiler.mir._MirLowering.resident_default_global_owner.*
+use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use compiler.mir._MirLoweringExpr.lambda_abi.{lambda_abi_type_resolved, lambda_scalar_source_signature_v1}
+use compiler.mir._MirLoweringExpr.leaving_lambda_v1.{lambda_body_leaves_v1}
+use compiler.mir._MirLoweringExpr.lambda_match_scope.{lambda_match_pattern_scope_v1, lambda_match_bound_union_v1}
+use compiler.mir.nominal_owner_diagnostics.{mir_nominal_profile_take_receipt}
+use compiler.mir._MirLoweringExpr.function_signature_owner.*
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_exists_places_v1.*
+use compiler.hir.hir_types.{SymbolKind}
+use compiler.hir.hir_kind_carrier.{hir_type_kind_discriminant}
+use compiler.hir.return_type_interface_v1.*
+use compiler.mir._MirLoweringExpr.result_tuple_payload.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLowering.native_trait_conversion.*
+use compiler.mir._MirLowering.native_trait_registration.*
+use compiler.mir.array_move.rc_retain_v1.{native_text_rc_v1}
+use compiler.mir.array_move.mir_m6_ownership_v1.{m6_callee_is_pointer_identity_v1}
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.generic_struct_spec_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.text_static_builtins.*
+use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
+use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_nominal_kind}
+use compiler.mir._MirLowering.global_initializer_guard.*
+use compiler.mir._MirLowering.named_call_arguments_v1.*
+use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
+use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_roots}
+use compiler.mir.mir_data.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_definitions.{hir_narrow_int_code}
+use compiler.hir.ownership_types.{hir_type_requires_move, hir_type_ownership_is_known}
+use compiler.common.diagnostics.span.{Span}
+use compiler.blocks.value.BlockValue
+use compiler.mir.mir_instructions.{MirPlace}
+use compiler.hir.presence_tested_symbols_v1.{hir_value_is_nil_v1}
+use compiler.mir._MirLoweringExpr.result_tuple_payload.{narrow_integer_slot_type_v1}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, JoinArmsV1, MirAdaptedFileWriteBytesExternReceiptV1, mir_error_is_fatal, MirMutRefArgWriteback}
+use compiler.mir.text_extern_abi.{text_arg_indices, text_extern_semantic_arity, boxed_text_arg_indices, boxed_text_copy_freed_after_call, tagged_text_value_arg_indices, tagged_text_value_arg_is_identity, byte_array_data_ptr_arg_indices, file_write_bytes_array_alias_target}
+use compiler.semantics.match_exhaustiveness.{build_match_coverage, match_coverage_profile_is_critical, match_coverage_critical_missing_ids, match_coverage_requires_hard_error}
+use compiler.mir._MirLowering.bootstrap_globals.{bootstrap_mir_logical_module_name}
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_provider_callable_identity}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use compiler.semantics.rt_hal_tag.{rt_hal_compilation_requires_finalize}
+use compiler.mir.mir_rt_hal_boundary.{inject_rt_hal_worker_complete}
+use std.io_runtime.{env_get_opt}
+use compiler.common.value_access.{compiler_value_discriminant}
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_types_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_deep_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_flat_v1.*
+use compiler.mir._MirLoweringExpr.switch_try_construct_v1.*
+use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
+use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
+
+impl MirLowering:
+    me lookup_local_type(local: LocalId) -> MirType:
+        """Find `local`'s declared MirType through the builder's canonical
+        indexed lookup. Defaults to i64 -- every local this pipeline currently
+        snapshots for capture-by-value is an i64-ABI value or fnptr word."""
+        self.builder.local_type(local) ?? MirType.i64()
+
+    me collect_free_var_syms(body: HirExpr, param_syms: [i64], acc: [i64]) -> [i64]:
+        """Collect free-variable symbol ids referenced by a lambda body that
+        needs a by-value capture snapshot at bind time (see
+        `snapshot_lambda_capture`). Mirrors the exact expression shapes
+        `lambda_body_captures` already recognizes; unrecognized shapes are
+        conservatively left untouched (no new free vars reported) rather than
+        guessed at -- an uncollected free var just keeps today's (pre-existing,
+        already-documented) live-read behavior for that one uncommon shape,
+        never something worse.
+        """
+        match body.kind:
+            case MatchCase(scrutinee, arms):
+                var collected = self.collect_free_var_syms(scrutinee, param_syms, acc)
+                for arm in arms:
+                    val scope = lambda_match_pattern_scope_v1(arm.pattern)
+                    for expression in scope.expressions:
+                        collected = self.collect_free_var_syms(expression, param_syms, collected)
+                    val arm_bound = lambda_match_bound_union_v1(param_syms, scope.bindings)
+                    if arm.has_guard:
+                        collected = self.collect_free_var_syms(arm.guard, arm_bound, collected)
+                    val body_bound = self.hir_block_bound_syms(arm.body.stmts, arm_bound)
+                    collected = self.hir_block_stmts_free_syms(arm.body.stmts, body_bound, collected)
+                    if arm.body.has:
+                        collected = self.collect_free_var_syms(arm.body.value, body_bound, collected)
+                collected
+            case Var(symbol):
+                val sid = mir_expr_symbol_id_value(symbol)
+                # A record constructor names a declaration, not a runtime
+                # binding captured from the enclosing activation. Retain the
+                # exact symbol owner; never classify by a bare name.
+                # Likewise a function or variant constructor (`Ok(x)`).
+                val is_record_declaration = self.symbols.record_owner_identity_scalar_raw(sid) != "" or enum_payload_nominal_kind(SymbolId(id: sid), self.symbols) == 3 or self.symbols.symbol_is_callable_declaration_scalar_raw(sid)
+                if sid >= 0 and not is_record_declaration and not int_list_contains(param_syms, sid) and not int_list_contains(acc, sid):
+                    var out = acc
+                    out.push(sid)
+                else:
+                    acc
+            case NamedVar(symbol, name):
+                val sid = mir_expr_symbol_id_value(symbol)
+                val is_record_declaration = self.symbols.record_owner_identity_scalar_raw(sid) != "" or enum_payload_nominal_kind(SymbolId(id: sid), self.symbols) == 3 or self.symbols.symbol_is_callable_declaration_scalar_raw(sid)
+                if sid >= 0 and not is_record_declaration and not int_list_contains(param_syms, sid) and not self.is_known_top_level_function(name, symbol) and not int_list_contains(acc, sid):
+                    var out = acc
+                    out.push(sid)
+                else:
+                    acc
+            case Binary(_, left, right):
+                val acc1 = self.collect_free_var_syms(left, param_syms, acc)
+                self.collect_free_var_syms(right, param_syms, acc1)
+            case Unary(_, operand):
+                self.collect_free_var_syms(operand, param_syms, acc)
+            case Field(base, _, _):
+                self.collect_free_var_syms(base, param_syms, acc)
+            case Index(base, index):
+                val acc1 = self.collect_free_var_syms(base, param_syms, acc)
+                self.collect_free_var_syms(index, param_syms, acc1)
+            case TupleIndex(base, _):
+                self.collect_free_var_syms(base, param_syms, acc)
+            case Cast(expr, _):
+                self.collect_free_var_syms(expr, param_syms, acc)
+            case As(expr, _):
+                self.collect_free_var_syms(expr, param_syms, acc)
+            case ConvertCall(expr, _):
+                self.collect_free_var_syms(expr, param_syms, acc)
+            case Call(callee, call_args, _):
+                var acc1 = self.collect_free_var_syms(callee, param_syms, acc)
+                var i = 0
+                while i < call_args.len():
+                    acc1 = self.collect_free_var_syms(call_args[i].value, param_syms, acc1)
+                    i = i + 1
+                acc1
+            case MethodCall(receiver, _, call_args, _):
+                var acc1 = self.collect_free_var_syms(receiver, param_syms, acc)
+                var i = 0
+                while i < call_args.len():
+                    acc1 = self.collect_free_var_syms(call_args[i].value, param_syms, acc1)
+                    i = i + 1
+                acc1
+            # `bound` widens param_syms with every `Let` name introduced
+            # anywhere in the block (see hir_block_bound_syms), so a
+            # body-local name is never reported as a free/captured
+            # variable. Statement forms (Expr/Let/Assign/nested Block) are
+            # walked by hir_block_stmts_free_syms -- an Assign statement's
+            # TARGET is scanned exactly like its value, so a body that only
+            # ever REASSIGNS an outer variable (never reads it) still gets
+            # that variable registered for the bind-time capture snapshot.
+            # Separate arms: the Rust seed mistypes an or-pattern binding whose variants name the payload field differently (block vs body), failing Stage 2 with `Array.stmts`.
+            case Block(block):
+                self.lambda_block_free_syms(block, param_syms, acc)
+            case UnsafeBlock(body):
+                self.lambda_block_free_syms(body, param_syms, acc)
+            case While(condition, loop_body, _):
+                val condition_acc = self.collect_free_var_syms(condition, param_syms, acc)
+                # A loop body's declarations are bound only inside that body;
+                # they must not hide a capture read by the condition.
+                val loop_bound = self.hir_block_bound_syms(loop_body.stmts, param_syms)
+                val body_acc = self.hir_block_stmts_free_syms(loop_body.stmts, loop_bound, condition_acc)
+                if loop_body.has:
+                    self.collect_free_var_syms(loop_body.value, loop_bound, body_acc)
+                else:
+                    body_acc
+            case If(condition, then_block, else_block):
+                var if_acc = self.collect_free_var_syms(condition, param_syms, acc)
+                if_acc = self.lambda_block_free_syms(then_block, param_syms, if_acc)
+                if val present_else = else_block:
+                    if_acc = self.lambda_block_free_syms(present_else, param_syms, if_acc)
+                if_acc
+            case IfChain(if_arms, else_block):
+                var chain_acc = acc
+                for if_arm in if_arms:
+                    chain_acc = self.collect_free_var_syms(if_arm.cond, param_syms, chain_acc)
+                    chain_acc = self.lambda_block_free_syms(if_arm.then_, param_syms, chain_acc)
+                if val present_else = else_block:
+                    chain_acc = self.lambda_block_free_syms(present_else, param_syms, chain_acc)
+                chain_acc
+            case EnumLit(_, _, payload):
+                var payload_acc = acc
+                for payload_value in lambda_enum_payload_values(payload):
+                    payload_acc = self.collect_free_var_syms(payload_value, param_syms, payload_acc)
+                payload_acc
+            case Lambda(nested_params, nested_body, _):
+                var combined = param_syms
+                var nlpi = 0
+                while nlpi < nested_params.len():
+                    val nsid = mir_expr_symbol_id_value(nested_params[nlpi].symbol)
+                    if nsid >= 0 and not int_list_contains(combined, nsid):
+                        combined = combined.push(nsid)
+                    nlpi = nlpi + 1
+                self.collect_free_var_syms(nested_body, combined, acc)
+            case ArrayLit(elements, _):
+                self.lambda_exprs_free_syms(elements, param_syms, acc)
+            case TupleLit(elements):
+                self.lambda_exprs_free_syms(elements, param_syms, acc)
+            case SetLit(elements, _):
+                self.lambda_exprs_free_syms(elements, param_syms, acc)
+            case ArrayRepeat(value, count, _):
+                val repeat_acc = self.collect_free_var_syms(value, param_syms, acc)
+                self.collect_free_var_syms(count, param_syms, repeat_acc)
+            case DictLit(entries, _, _):
+                var dict_acc = acc
+                for entry in entries:
+                    dict_acc = self.collect_free_var_syms(entry.0, param_syms, dict_acc)
+                    dict_acc = self.collect_free_var_syms(entry.1, param_syms, dict_acc)
+                dict_acc
+            case OptionalChain(base, _):
+                self.collect_free_var_syms(base, param_syms, acc)
+            case ExistsCheck(base):
+                self.collect_free_var_syms(base, param_syms, acc)
+            case Unwrap(base):
+                self.collect_free_var_syms(base, param_syms, acc)
+            case NullCoalesce(left, right):
+                val coalesce_acc = self.collect_free_var_syms(left, param_syms, acc)
+                self.collect_free_var_syms(right, param_syms, coalesce_acc)
+            case StaticCall(_, _, call_args, _):
+                var static_acc = acc
+                for call_arg in call_args:
+                    static_acc = self.collect_free_var_syms(call_arg.value, param_syms, static_acc)
+                static_acc
+            case StructLit(_, fields):
+                var struct_acc = acc
+                for field_entry in fields:
+                    struct_acc = self.collect_free_var_syms(field_entry.1, param_syms, struct_acc)
+                struct_acc
+            case Range(start, range_end, _, step):
+                var range_acc = acc
+                if val present_start = start:
+                    range_acc = self.collect_free_var_syms(present_start, param_syms, range_acc)
+                if val present_end = range_end:
+                    range_acc = self.collect_free_var_syms(present_end, param_syms, range_acc)
+                if val present_step = step:
+                    range_acc = self.collect_free_var_syms(present_step, param_syms, range_acc)
+                range_acc
+            case Try(inner):
+                self.collect_free_var_syms(inner, param_syms, acc)
+            case Return(value):
+                if val present_value = value:
+                    self.collect_free_var_syms(present_value, param_syms, acc)
+                else:
+                    acc
+            case Break(_, value):
+                if val present_value = value:
+                    self.collect_free_var_syms(present_value, param_syms, acc)
+                else:
+                    acc
+            case Continue(_):
+                acc
+            case Loop(loop_body, _):
+                self.lambda_block_free_syms(loop_body, param_syms, acc)
+            case For(loop_var, iter, loop_body, _):
+                # The iterable is evaluated outside the loop variable's scope.
+                val iter_acc = self.collect_free_var_syms(iter, param_syms, acc)
+                self.lambda_block_free_syms(loop_body, lambda_match_bound_union_v1(param_syms, [mir_expr_symbol_id_value(loop_var)]), iter_acc)
+            case With(items, with_body):
+                var with_acc = acc
+                var with_bound = param_syms
+                for item in items:
+                    with_acc = self.collect_free_var_syms(item.context_expr, with_bound, with_acc)
+                    if item.has_target:
+                        with_bound = lambda_match_bound_union_v1(with_bound, [mir_expr_symbol_id_value(item.target)])
+                self.lambda_block_free_syms(with_body, with_bound, with_acc)
+            case Comprehension(_, comp_expr, comp_clauses):
+                var comp_acc = acc
+                var comp_bound = param_syms
+                for comp_clause in comp_clauses:
+                    match comp_clause.kind:
+                        case HirCompClauseKind.For(comp_var, comp_iter):
+                            comp_acc = self.collect_free_var_syms(comp_iter, comp_bound, comp_acc)
+                            comp_bound = lambda_match_bound_union_v1(comp_bound, [mir_expr_symbol_id_value(comp_var)])
+                        case HirCompClauseKind.If(comp_cond):
+                            comp_acc = self.collect_free_var_syms(comp_cond, comp_bound, comp_acc)
+                self.collect_free_var_syms(comp_expr, comp_bound, comp_acc)
+            case StringLit(_, interps):
+                if val its = interps:
+                    self.string_interps_free_syms(its, param_syms, acc)
+                else:
+                    acc
+            case _:
+                acc
+
+    me string_interps_free_syms(interps: [HirInterpolation], param_syms: [i64], acc: [i64]) -> [i64]:
+        var acc1 = acc
+        var i = 0
+        while i < interps.len():
+            acc1 = self.collect_free_var_syms(interps[i].expr, param_syms, acc1)
+            i = i + 1
+        acc1
+
+    me hir_block_stmts_free_syms(stmts: [HirStmt], bound: [i64], acc: [i64]) -> [i64]:
+        """Accumulate free-variable symbol ids referenced anywhere in a lambda
+        block body's statements (mirrors `collect_free_var_syms`'s coverage,
+        extended to statement forms). An `Assign` statement contributes BOTH
+        its target and its value -- a target-only reference (`count = count +
+        1` where `count` is a free outer variable) must still be captured, not
+        just a target that is also read."""
+        var acc1 = acc
+        var i = 0
+        while i < stmts.len():
+            match stmts[i].kind:
+                case Expr(e):
+                    acc1 = self.collect_free_var_syms(e, bound, acc1)
+                case Let(_, _, init):
+                    acc1 = self.collect_free_var_syms(init, bound, acc1)
+                case Assign(target, _, value):
+                    acc1 = self.collect_free_var_syms(target, bound, acc1)
+                    acc1 = self.collect_free_var_syms(value, bound, acc1)
+                case Block(inner):
+                    val inner_bound = self.hir_block_bound_syms(inner.stmts, bound)
+                    acc1 = self.hir_block_stmts_free_syms(inner.stmts, inner_bound, acc1)
+                    if inner.has:
+                        acc1 = self.collect_free_var_syms(inner.value, inner_bound, acc1)
+                case _:
+                    pass
+            i = i + 1
+        acc1
+
+    fn lambda_binding_local(symbol_id: i64) -> LocalId:
+        """Resolve a lambda's free variable to its live local."""
+        self.find_local(symbol_id)
+
+    me snapshot_lambda_capture(lam: HirExpr) -> Dict<i64, LocalId>:
+        """Bind-time by-value capture snapshot for `val f = \\x: ...`.
+
+        For every free variable the body actually references, copies its
+        CURRENT value (not just its symbol->LocalId mapping -- `var` locals
+        are mutable slots in this pipeline, so a later reassignment mutates
+        the existing LocalId's storage in place, not just local_map) into a
+        brand-new frozen temp local. Later calls to this lambda
+        (try_inline_lambda_call) read the frozen temp instead of the live,
+        possibly-since-mutated slot, matching the oracle's by-value capture
+        semantics for `var n = 5; val f = \\x: x+n; n = 100; f(3)` -> 8, not 103.
+        """
+        match lam.kind:
+            case Lambda(params, body, _captures):
+                var param_syms: [i64] = []
+                var pi = 0
+                while pi < params.len():
+                    param_syms = param_syms.push(mir_expr_symbol_id_value(params[pi].symbol))
+                    pi = pi + 1
+                val free_syms: [i64] = self.collect_free_var_syms(body, param_syms, [])
+                var snap: Dict<i64, LocalId> = {}
+                var fi = 0
+                while fi < free_syms.len():
+                    val fsid = free_syms[fi]
+                    var live_local = self.lambda_binding_local(fsid)
+                    if live_local.id >= 0:
+                        # `r.s = x` on a `var` record after this must not show here.
+                        if self.symbol_is_reassignable(fsid) and self.struct_value_syms.contains(live_local.id):
+                            if val own_record = self.maybe_copy_struct_value(live_local, Some(self.struct_value_syms[live_local.id]), true):
+                                live_local = own_record
+                        elif self.m6_value_ownership_enabled_v1() and self.symbol_is_reassignable(fsid) and self.local_is_runtime_array(live_local):
+                            val live_arr_ty = self.lookup_local_type(live_local)
+                            if val own_array = self.maybe_copy_array_value(live_local, live_arr_ty, true):
+                                self.m6_copied_array_locals[own_array.id] = true
+                                live_local = own_array
+                        val ty = self.lookup_local_type(live_local)
+                        var b = self.builder
+                        val frozen = b.new_temp(ty)
+                        b.emit_copy(frozen, live_local)
+                        self.builder = b
+                        self.copy_local_hir_type_metadata(live_local.id, frozen.id)
+                        if self.runtime_array_locals.contains(live_local.id):
+                            self.runtime_array_locals[frozen.id] = true
+                        if self.array_element_struct_syms.contains(live_local.id):
+                            self.array_element_struct_syms[frozen.id] = self.array_element_struct_syms[live_local.id]
+                        # The copy of a record is a record: `r.s` finds its field.
+                        if self.struct_value_syms.contains(live_local.id):
+                            self.struct_value_syms[frozen.id] = self.struct_value_syms[live_local.id]
+                        if self.bitfield_value_syms.contains(live_local.id):
+                            self.bitfield_value_syms[frozen.id] = self.bitfield_value_syms[live_local.id]
+                        if self.generic_instance_field_types.has(live_local.id):
+                            self.generic_instance_field_types[frozen.id] = self.generic_instance_field_types[live_local.id]
+                        if self.generic_instance_field_struct_names.has(live_local.id):
+                            self.generic_instance_field_struct_names[frozen.id] = self.generic_instance_field_struct_names[live_local.id]
+                        # The frozen word needs its presence bit: a present 3
+                        # is the nil word.
+                        val live_bit = self.presence_scalar_word_bit(live_local)
+                        if live_bit >= 0:
+                            var b_bit = self.builder
+                            val frozen_bit = b_bit.new_local(None, MirType.bool(), LocalKind.Var)
+                            b_bit.emit_copy(frozen_bit, LocalId(id: live_bit))
+                            self.builder = b_bit
+                            self.presence_word_locals[frozen.id] = frozen_bit.id
+                        # The copy of a tagged word is a tagged word.
+                        if self.is_runtime_value_local(live_local.id):
+                            self.mark_runtime_value_local(frozen.id)
+                        # The copy of an Option handle is an Option handle: `p ?? 9` opens it.
+                        if self.option_value_locals.contains(live_local.id):
+                            self.option_value_locals[frozen.id] = true
+                        snap[fsid] = frozen
+                    fi = fi + 1
+                snap
+            case _:
+                {}
+
+    me try_inline_lambda_call(symbol: SymbolId, args: [HirCallArg]) -> LocalId?:
+        """Inline a direct call to a val-bound lambda by beta-reduction.
+
+        `val f = \x: x + 1` records the Lambda in lambda_bindings; a later
+        `f(6)` binds each parameter symbol to its lowered argument local and
+        lowers the lambda body in the current scope. Non-capturing lambdas work
+        directly; capture-by-read works incidentally (outer locals remain in
+        local_map). Lambdas used as first-class values are not handled here.
+        """
+        val sid = mir_expr_symbol_id_value(symbol)
+        if sid < 0:
+            return None
+        if not self.lambda_bindings.has(sid):
+            return None
+        val lam: HirExpr = self.lambda_bindings[sid]
+        match lam.kind:
+            case Lambda(params, body, _):
+                # Lower each argument expression FIRST, in the caller's live
+                # (current) scope -- an argument like `f(outer_var)` must
+                # resolve `outer_var` against the call site, never the
+                # lambda's bind-time snapshot.
+                var arg_locals: [LocalId] = []
+                var ai = 0
+                while ai < params.len():
+                    if ai < args.len():
+                        arg_locals = arg_locals.push(self.lower_expr(args[ai].value))
+                    ai = ai + 1
+                # By-value capture: swap in the local_map snapshot taken at
+                # `val f = \x: ...` bind time so free-variable references in
+                # `body` resolve to their bind-time LocalId, matching the
+                # oracle's by-value semantics, instead of the live (possibly
+                # SSA-reassigned-since-bind) ambient map. The live map is
+                # restored after the body is lowered so the rest of the
+                # enclosing scope keeps seeing current values.
+                # The binding store is the parallel-array pair behind
+                # bind_local/find_local; save a value copy, overlay the
+                # frozen snapshot and the params, lower, and restore.
+                var snap: Dict<i64, LocalId> = {}
+                if self.lambda_capture_snapshot.has(sid):
+                    snap = self.lambda_capture_snapshot[sid]
+                Some(self.lower_inline_lambda_body_with_locals(params, body, arg_locals, args, snap))
+            case _:
+                None
+
+    me lower_predicate_body_v1(body: HirExpr) -> LocalId:
+        """Lower a predicate callback body (`filter`, `any`, `all`, `count`,
+        `find`) in condition position so `x.?` yields its presence bool rather
+        than the raw payload-or-nil word (`RT_NIL` = 3, which tested nonzero)."""
+        val bool_ty = HirType(kind: HirTypeKind.Bool, span: body.span)
+        val typed_body = exists_result_typed_v1(body, bool_ty)
+        if hir_join_has_exists_arm_v1(typed_body):
+            return self.lower_bool_place_join_v1(typed_body, bool_ty)
+        self.kept_exists_bool_slot_v1(self.lower_cond_operand(typed_body), bool_ty)
+
+    me lower_inline_lambda_with_locals(params: [HirParam], body: HirExpr, arg_locals: [LocalId]) -> LocalId:
+        """Lower a lambda body at its call site with already-lowered args."""
+        self.lower_inline_lambda_body_with_locals(params, body, arg_locals, [], {})
+
+    me lower_inline_predicate_with_locals(params: [HirParam], body: HirExpr, arg_locals: [LocalId]) -> LocalId:
+        """Lower a predicate lambda body at its call site in condition position."""
+        self.lower_inline_lambda_body_with_locals(params, body, arg_locals, [], {}, true)
+
+    me bind_lambda_snapshot_v1(params: [HirParam], body: HirExpr, snap: Dict<i64, LocalId>):
+        """Bind each free variable of a lambda to its copy in `snap`."""
+        # Re-derive the free-variable list instead of iterating
+        # `snap.keys()`: under the seed interpreter dict keys come
+        # back as strings, and bind_local compares ids as i64.
+        var param_syms: [i64] = []
+        for param in params:
+            param_syms = param_syms.push(mir_expr_symbol_id_value(param.symbol))
+        for free_sid in self.collect_free_var_syms(body, param_syms, []):
+            if snap.has(free_sid):
+                # The frozen copy has its own bit; bind_local drops the bit
+                # of a `var`, whose slot it would otherwise share.
+                val snap_local = snap[free_sid]
+                val snap_bit = self.presence_word_bit(snap_local.id)
+                self.bind_local(free_sid, snap_local)
+                if snap_bit >= 0:
+                    self.presence_word_locals[snap_local.id] = snap_bit
+
+    me lower_inline_lambda_body_with_locals(
+        params: [HirParam],
+        body: HirExpr,
+        arg_locals: [LocalId],
+        arg_exprs: [HirCallArg],
+        snap: Dict<i64, LocalId>,
+        as_predicate: bool = false
+    ) -> LocalId:
+        """Bind capture snapshot (if any) and parameters, snapshotting mutable/escaping
+        value-struct parameters so caller storage keeps value semantics (todo 900),
+        lower the body, restore local bindings, and free non-escaping param snapshots."""
+        val saved_ids = self.local_symbol_ids
+        val saved_values = self.local_symbol_values
+        val saved_index_slots = self.local_symbol_index_slots
+        # `snap` is a plain Dict on purpose: unwrapped from a `Dict?`, the seed lost
+        # its type and compiled snap.has() as an unrelated class's `has`.
+        if snap.len() > 0:
+            self.bind_lambda_snapshot_v1(params, body, snap)
+        if lambda_body_leaves_v1(body):
+            val called = self.call_leaving_lambda_v1(params, body, arg_locals)
+            self.local_symbol_ids = saved_ids
+            self.local_symbol_values = saved_values
+            self.local_symbol_index_slots = saved_index_slots
+            return called
+        var copy_pids: [i64] = []
+        var copy_locals: [LocalId] = []
+        var copy_layouts: [text] = []
+        var copy_actual_inners: [[i64]] = []
+        var pi = 0
+        while pi < params.len():
+            if pi < arg_locals.len():
+                val pid = mir_expr_symbol_id_value(params[pi].symbol)
+                var bound_local = arg_locals[pi]
+                if pid >= 0:
+                    var layout_key = ""
+                    if self.struct_value_syms.contains(bound_local.id):
+                        layout_key = self.struct_value_syms[bound_local.id]
+                    if layout_key == "":
+                        layout_key = self.rsf_value_struct_layout_key_v1(params[pi].type_)
+                    if layout_key == "" and pi < arg_exprs.len() and arg_exprs[pi].value.has_type_:
+                        layout_key = self.rsf_value_struct_layout_key_v1(arg_exprs[pi].value.type_)
+                    if layout_key != "" and not self.class_type_names.has(layout_key):
+                        if not self.rsf_inline_lambda_param_is_readonly_v1(body, pid, layout_key):
+                            if val copied = self.maybe_copy_struct_value(bound_local, Some(layout_key), true):
+                                if copied.id != bound_local.id:
+                                    bound_local = copied
+                                    copy_pids.push(pid)
+                                    copy_locals.push(copied)
+                                    copy_layouts.push(layout_key)
+                                    copy_actual_inners.push(self.rsf_last_copied_struct_inner_tree_v1())
+                    self.bind_local(pid, bound_local)
+            pi = pi + 1
+        val result = if as_predicate:
+            self.lower_predicate_body_v1(body)
+        else:
+            self.lower_expr(body)
+        self.local_symbol_ids = saved_ids
+        self.local_symbol_values = saved_values
+        self.local_symbol_index_slots = saved_index_slots
+        if self.free_param_struct_copies and copy_locals.len() > 0:
+            var ci = 0
+            while ci < copy_locals.len():
+                val clocal = copy_locals[ci]
+                if clocal.id != result.id:
+                    val free_plan = self.rsf_inline_lambda_param_can_free_v1(body, copy_pids[ci], copy_layouts[ci])
+                    if free_plan.0:
+                        self.emit_guarded_struct_free_with_inner_v1(clocal, self.rsf_intersect_inner_trees_v1(free_plan.1, copy_actual_inners[ci]))
+                ci = ci + 1
+        result
+
+    me lower_iife_call(params: [HirParam], body: HirExpr, args: [HirCallArg]) -> LocalId:
+        """Lower an Immediately-Invoked Function Expression: a raw lambda
+        literal used directly as a call callee, `(\x: x + 1)(5)`.
+
+        Unlike `try_inline_lambda_call` (which replays a `val f = \x: ...`
+        binding's bind-time by-value snapshot), there is no bound name and no
+        snapshot to replay here -- the lambda is defined and invoked at the
+        exact same point, so free variables in `body` should simply resolve
+        against the CURRENT live scope. This mirrors `try_inline_lambda_call`'s
+        param-binding step (copy local_map, bind params to lowered arg locals,
+        lower the body, restore local_map) minus the capture-snapshot swap.
+        """
+        var arg_locals: [LocalId] = []
+        var ai = 0
+        while ai < params.len():
+            if ai < args.len():
+                arg_locals = arg_locals.push(self.lower_expr(args[ai].value))
+            ai = ai + 1
+        self.lower_inline_lambda_with_locals(params, body, arg_locals)
+
+    me lambda_body_captures(body: HirExpr, param_syms: [i64]) -> bool:
+        """Conservative free-variable scan for a lambda body being lifted to a
+        top-level function.
+
+        Returns true if the body references anything that would need to be
+        CAPTURED from the enclosing scope (a free variable) -- i.e. any
+        `Var`/`NamedVar` whose symbol is neither one of the lambda's own
+        parameters nor a known top-level function. Non-capturing lambdas lift
+        cleanly to a plain function pointer; capturing ones need a heap
+        environment (Phase C, out of scope) and MUST loud-fail rather than lift
+        to a function that reads garbage for the captured value.
+
+        The scan is deliberately CONSERVATIVE: any expression form it does not
+        explicitly know how to fully traverse returns true (treated as
+        capturing), so an unrecognized body fails the build loudly instead of
+        silently lifting an incompletely-analyzed lambda. This upholds the
+        no-silent-wrong invariant for first-class function values.
+        """
+        match body.kind:
+            case MatchCase(scrutinee, arms):
+                if self.lambda_body_captures(scrutinee, param_syms): return true
+                for arm in arms:
+                    val scope = lambda_match_pattern_scope_v1(arm.pattern)
+                    # The lift's refusal gate is conditional on captures.
+                    # Unsupported patterns must reach that gate even when
+                    # their bodies have no known free variables.
+                    if not scope.supported: return true
+                    for expression in scope.expressions:
+                        if self.lambda_body_captures(expression, param_syms): return true
+                    val arm_bound = lambda_match_bound_union_v1(param_syms, scope.bindings)
+                    if arm.has_guard and self.lambda_body_captures(arm.guard, arm_bound): return true
+                    val body_bound = self.hir_block_bound_syms(arm.body.stmts, arm_bound)
+                    if self.hir_block_stmts_capture(arm.body.stmts, body_bound): return true
+                    if arm.body.has and self.lambda_body_captures(arm.body.value, body_bound): return true
+                false
+            case IntLit(_, _): false
+            case FloatLit(_, _): false
+            case FloatLexeme(_, _): false
+            case BoolLit(_): false
+            case CharLit(_): false
+            case UnitLit: false
+            case NilLit: false
+            case StringLit(_, interps):
+                # Interpolations embed arbitrary sub-expressions; only a plain
+                # (non-interpolated) string literal is capture-free for sure.
+                if interps.?: true else: false
+            case Var(symbol):
+                val sid = mir_expr_symbol_id_value(symbol)
+                not int_list_contains(param_syms, sid)
+            case NamedVar(symbol, name):
+                val sid = mir_expr_symbol_id_value(symbol)
+                if int_list_contains(param_syms, sid):
+                    false
+                elif self.is_known_top_level_function(name, symbol):
+                    false
+                else:
+                    true
+            case Binary(_, left, right):
+                self.lambda_body_captures(left, param_syms) or self.lambda_body_captures(right, param_syms)
+            case Unary(_, operand):
+                self.lambda_body_captures(operand, param_syms)
+            case Field(base, _, _):
+                self.lambda_body_captures(base, param_syms)
+            case Index(base, index):
+                self.lambda_body_captures(base, param_syms) or self.lambda_body_captures(index, param_syms)
+            case TupleIndex(base, _):
+                self.lambda_body_captures(base, param_syms)
+            case Cast(expr, _):
+                self.lambda_body_captures(expr, param_syms)
+            case As(expr, _):
+                self.lambda_body_captures(expr, param_syms)
+            case ConvertCall(expr, _):
+                self.lambda_body_captures(expr, param_syms)
+            case Call(callee, call_args, _):
+                if self.lambda_body_captures(callee, param_syms):
+                    true
+                else:
+                    self.call_args_capture(call_args, param_syms)
+            case MethodCall(receiver, _, call_args, _):
+                if self.lambda_body_captures(receiver, param_syms):
+                    true
+                else:
+                    self.call_args_capture(call_args, param_syms)
+            # Block-bodied lambda (`\v:` + indented statements). Let-bound
+            # names introduced anywhere in the block are treated as bound
+            # for the WHOLE block (a real program never references a
+            # `val`/`var` before its own declaration, so this is a safe,
+            # conservative over-approximation -- it can only avoid a FALSE
+            # capture report for a body-local name, never hide a genuine
+            # outer capture).
+            # Separate arms: the Rust seed mistypes an or-pattern binding whose variants name the payload field differently (block vs body), failing Stage 2 with `Array.stmts`.
+            case Block(block):
+                self.lambda_block_captures(block, param_syms)
+            case UnsafeBlock(body):
+                self.lambda_block_captures(body, param_syms)
+            case While(condition, loop_body, _):
+                val loop_bound = self.hir_block_bound_syms(loop_body.stmts, param_syms)
+                if self.lambda_body_captures(condition, param_syms):
+                    true
+                elif self.hir_block_stmts_capture(loop_body.stmts, loop_bound):
+                    true
+                elif loop_body.has:
+                    self.lambda_body_captures(loop_body.value, loop_bound)
+                else:
+                    false
+            case If(condition, then_block, else_block):
+                if self.lambda_body_captures(condition, param_syms): return true
+                if self.lambda_block_captures(then_block, param_syms): return true
+                if val present_else = else_block:
+                    return self.lambda_block_captures(present_else, param_syms)
+                false
+            case IfChain(if_arms, else_block):
+                for if_arm in if_arms:
+                    if self.lambda_body_captures(if_arm.cond, param_syms): return true
+                    if self.lambda_block_captures(if_arm.then_, param_syms): return true
+                if val present_else = else_block:
+                    return self.lambda_block_captures(present_else, param_syms)
+                false
+            case EnumLit(_, _, payload):
+                for payload_value in lambda_enum_payload_values(payload):
+                    if self.lambda_body_captures(payload_value, param_syms): return true
+                false
+            case ArrayLit(elements, _):
+                self.lambda_exprs_capture(elements, param_syms)
+            case TupleLit(elements):
+                self.lambda_exprs_capture(elements, param_syms)
+            case SetLit(elements, _):
+                self.lambda_exprs_capture(elements, param_syms)
+            case ArrayRepeat(value, count, _):
+                self.lambda_body_captures(value, param_syms) or self.lambda_body_captures(count, param_syms)
+            case DictLit(entries, _, _):
+                for entry in entries:
+                    if self.lambda_body_captures(entry.0, param_syms): return true
+                    if self.lambda_body_captures(entry.1, param_syms): return true
+                false
+            case OptionalChain(base, _):
+                self.lambda_body_captures(base, param_syms)
+            case ExistsCheck(base):
+                self.lambda_body_captures(base, param_syms)
+            case Unwrap(base):
+                self.lambda_body_captures(base, param_syms)
+            case NullCoalesce(left, right):
+                self.lambda_body_captures(left, param_syms) or self.lambda_body_captures(right, param_syms)
+            case StaticCall(_, _, call_args, _):
+                self.call_args_capture(call_args, param_syms)
+            case StructLit(_, fields):
+                for field_entry in fields:
+                    if self.lambda_body_captures(field_entry.1, param_syms): return true
+                false
+            case Range(start, range_end, _, step):
+                if val present_start = start:
+                    if self.lambda_body_captures(present_start, param_syms): return true
+                if val present_end = range_end:
+                    if self.lambda_body_captures(present_end, param_syms): return true
+                if val present_step = step:
+                    if self.lambda_body_captures(present_step, param_syms): return true
+                false
+            case Try(inner):
+                self.lambda_body_captures(inner, param_syms)
+            case Return(value):
+                if val present_value = value:
+                    return self.lambda_body_captures(present_value, param_syms)
+                false
+            case Break(_, value):
+                if val present_value = value:
+                    return self.lambda_body_captures(present_value, param_syms)
+                false
+            case Continue(_):
+                false
+            case Loop(loop_body, _):
+                self.lambda_block_captures(loop_body, param_syms)
+            case For(loop_var, iter, loop_body, _):
+                if self.lambda_body_captures(iter, param_syms): return true
+                self.lambda_block_captures(loop_body, lambda_match_bound_union_v1(param_syms, [mir_expr_symbol_id_value(loop_var)]))
+            case With(items, with_body):
+                var with_bound = param_syms
+                for item in items:
+                    if self.lambda_body_captures(item.context_expr, with_bound): return true
+                    if item.has_target:
+                        with_bound = lambda_match_bound_union_v1(with_bound, [mir_expr_symbol_id_value(item.target)])
+                self.lambda_block_captures(with_body, with_bound)
+            case Comprehension(_, comp_expr, comp_clauses):
+                var comp_bound = param_syms
+                for comp_clause in comp_clauses:
+                    match comp_clause.kind:
+                        case HirCompClauseKind.For(comp_var, comp_iter):
+                            if self.lambda_body_captures(comp_iter, comp_bound): return true
+                            comp_bound = lambda_match_bound_union_v1(comp_bound, [mir_expr_symbol_id_value(comp_var)])
+                        case HirCompClauseKind.If(comp_cond):
+                            if self.lambda_body_captures(comp_cond, comp_bound): return true
+                self.lambda_body_captures(comp_expr, comp_bound)
+            case Lambda(nested_params, nested_body, _):
+                # A lambda literal nested inside another lambda's body (e.g. an
+                # inline lambda arg passed to a call made from within the outer
+                # lambda). The nested lambda's own parameters are bound within
+                # ITS body; anything else it references is a free variable of
+                # the OUTER lambda too, so union the two parameter sets rather
+                # than failing closed on the mere presence of a nested Lambda
+                # node (Call/MethodCall args already recurse here).
+                var combined = param_syms
+                var nlpi = 0
+                while nlpi < nested_params.len():
+                    val nsid = mir_expr_symbol_id_value(nested_params[nlpi].symbol)
+                    if nsid >= 0 and not int_list_contains(combined, nsid):
+                        combined = combined.push(nsid)
+                    nlpi = nlpi + 1
+                self.lambda_body_captures(nested_body, combined)
+            case _:
+                # Unknown / unsupported body form -- fail closed.
+                true
+
+    me hir_block_bound_syms(stmts: [HirStmt], base: [i64]) -> [i64]:
+        """Collect every `Let`-introduced symbol id anywhere in a statement
+        list, added to `base`. Used to widen the lambda-capture "bound" set
+        for a block body so a body-local `val`/`var` is never mistaken for a
+        free (captured) outer variable."""
+        var bound = base
+        var i = 0
+        while i < stmts.len():
+            match stmts[i].kind:
+                case Let(symbol, _, _):
+                    val sid = mir_expr_symbol_id_value(symbol)
+                    if sid >= 0 and not int_list_contains(bound, sid):
+                        bound = bound.push(sid)
+                case Block(inner):
+                    bound = self.hir_block_bound_syms(inner.stmts, bound)
+                case _:
+                    pass
+            i = i + 1
+        bound
+
+    me hir_block_stmts_capture(stmts: [HirStmt], bound: [i64]) -> bool:
+        """Scan every statement in a lambda block body for a capture of a
+        variable outside `bound` (mirrors `lambda_body_captures`'s coverage,
+        extended to statement forms: `Expr`, `Let`, `Assign`, nested `Block`).
+        An assignment TARGET is scanned exactly like a read (via the same
+        `lambda_body_captures` dispatch, which already recognizes `Var`/
+        `NamedVar`/`Field`/`Index`/`TupleIndex` base forms) so a body that
+        REASSIGNS a captured outer variable is correctly flagged as capturing,
+        not just one that reads it."""
+        var i = 0
+        while i < stmts.len():
+            val stmt_captures = match stmts[i].kind:
+                case Expr(e):
+                    self.lambda_body_captures(e, bound)
+                case Let(_, _, init):
+                    self.lambda_body_captures(init, bound)
+                case Assign(target, _, value):
+                    if self.lambda_body_captures(target, bound):
+                        true
+                    else:
+                        self.lambda_body_captures(value, bound)
+                case Block(inner):
+                    val inner_bound = self.hir_block_bound_syms(inner.stmts, bound)
+                    if self.hir_block_stmts_capture(inner.stmts, inner_bound):
+                        true
+                    elif inner.has:
+                        self.lambda_body_captures(inner.value, inner_bound)
+                    else:
+                        false
+                case _:
+                    # AsmAssert or unknown statement form -- fail closed.
+                    true
+            if stmt_captures:
+                return true
+            i = i + 1
+        false
+
+    me call_args_capture(call_args: [HirCallArg], param_syms: [i64]) -> bool:
+        var i = 0
+        while i < call_args.len():
+            if self.lambda_body_captures(call_args[i].value, param_syms):
+                return true
+            i = i + 1
+        false
+
+    me lambda_capture_scan_supported(body: HirExpr) -> bool:
+        """True when collect_free_var_syms traverses the whole expression."""
+        match body.kind:
+            case MatchCase(scrutinee, arms):
+                if not self.lambda_capture_scan_supported(scrutinee): return false
+                for arm in arms:
+                    val scope = lambda_match_pattern_scope_v1(arm.pattern)
+                    if not scope.supported: return false
+                    for expression in scope.expressions:
+                        if not self.lambda_capture_scan_supported(expression): return false
+                    if arm.has_guard and not self.lambda_capture_scan_supported(arm.guard): return false
+                    if not self.hir_block_stmts_scan_supported(arm.body.stmts): return false
+                    if arm.body.has and not self.lambda_capture_scan_supported(arm.body.value): return false
+                true
+            case IntLit(_, _) | FloatLit(_, _) | FloatLexeme(_, _) | BoolLit(_) | CharLit(_) | UnitLit | NilLit | Var(_) | NamedVar(_, _): true
+            case StringLit(_, interps):
+                if val its = interps:
+                    self.string_interps_capture_scan_supported(its)
+                else:
+                    true
+            case Binary(_, left, right):
+                self.lambda_capture_scan_supported(left) and self.lambda_capture_scan_supported(right)
+            case Unary(_, operand): self.lambda_capture_scan_supported(operand)
+            case Field(base, _, _): self.lambda_capture_scan_supported(base)
+            case Index(base, index):
+                self.lambda_capture_scan_supported(base) and self.lambda_capture_scan_supported(index)
+            case TupleIndex(base, _): self.lambda_capture_scan_supported(base)
+            case Cast(expr, _) | As(expr, _) | ConvertCall(expr, _): self.lambda_capture_scan_supported(expr)
+            case Call(callee, call_args, _):
+                self.lambda_capture_scan_supported(callee) and self.call_args_capture_scan_supported(call_args)
+            case MethodCall(receiver, _, call_args, _):
+                self.lambda_capture_scan_supported(receiver) and self.call_args_capture_scan_supported(call_args)
+            case Block(block):
+                self.lambda_block_scan_supported(block)
+            case UnsafeBlock(body):
+                self.lambda_block_scan_supported(body)
+            case While(condition, loop_body, _):
+                self.lambda_capture_scan_supported(condition) and self.lambda_loop_body_scan_supported(loop_body)
+            case If(condition, then_block, else_block):
+                if not self.lambda_capture_scan_supported(condition): return false
+                if not self.lambda_block_scan_supported(then_block): return false
+                if val present_else = else_block:
+                    return self.lambda_block_scan_supported(present_else)
+                true
+            case IfChain(if_arms, else_block):
+                for if_arm in if_arms:
+                    if not self.lambda_capture_scan_supported(if_arm.cond): return false
+                    if not self.lambda_block_scan_supported(if_arm.then_): return false
+                if val present_else = else_block:
+                    return self.lambda_block_scan_supported(present_else)
+                true
+            case EnumLit(_, _, payload):
+                for payload_value in lambda_enum_payload_values(payload):
+                    if not self.lambda_capture_scan_supported(payload_value): return false
+                true
+            case ArrayLit(elements, _): self.lambda_exprs_scan_supported(elements)
+            case TupleLit(elements): self.lambda_exprs_scan_supported(elements)
+            case SetLit(elements, _): self.lambda_exprs_scan_supported(elements)
+            case ArrayRepeat(value, count, _):
+                self.lambda_capture_scan_supported(value) and self.lambda_capture_scan_supported(count)
+            case DictLit(entries, _, _):
+                for entry in entries:
+                    if not self.lambda_capture_scan_supported(entry.0): return false
+                    if not self.lambda_capture_scan_supported(entry.1): return false
+                true
+            case OptionalChain(base, _): self.lambda_capture_scan_supported(base)
+            case ExistsCheck(base): self.lambda_capture_scan_supported(base)
+            case Unwrap(base): self.lambda_capture_scan_supported(base)
+            case NullCoalesce(left, right):
+                self.lambda_capture_scan_supported(left) and self.lambda_capture_scan_supported(right)
+            case StaticCall(_, _, call_args, _): self.call_args_capture_scan_supported(call_args)
+            case StructLit(_, fields):
+                for field_entry in fields:
+                    if not self.lambda_capture_scan_supported(field_entry.1): return false
+                true
+            case Range(start, range_end, _, step):
+                if val present_start = start:
+                    if not self.lambda_capture_scan_supported(present_start): return false
+                if val present_end = range_end:
+                    if not self.lambda_capture_scan_supported(present_end): return false
+                if val present_step = step:
+                    if not self.lambda_capture_scan_supported(present_step): return false
+                true
+            case Try(inner): self.lambda_capture_scan_supported(inner)
+            case Return(value):
+                if val present_value = value:
+                    return self.lambda_capture_scan_supported(present_value)
+                true
+            case Break(_, value):
+                # Lifted bodies lower with an empty loop stack, where a stray
+                # `break` would silently compile to a no-op: refuse it.
+                if self.lambda_scan_loop_depth == 0: return false
+                if val present_value = value:
+                    return self.lambda_capture_scan_supported(present_value)
+                true
+            case Continue(_): self.lambda_scan_loop_depth > 0
+            case Loop(loop_body, _): self.lambda_loop_body_scan_supported(loop_body)
+            case For(_, iter, loop_body, _):
+                self.lambda_capture_scan_supported(iter) and self.lambda_loop_body_scan_supported(loop_body)
+            case With(items, with_body):
+                for item in items:
+                    if not self.lambda_capture_scan_supported(item.context_expr): return false
+                self.lambda_block_scan_supported(with_body)
+            case Comprehension(_, comp_expr, comp_clauses):
+                for comp_clause in comp_clauses:
+                    match comp_clause.kind:
+                        case HirCompClauseKind.For(_, comp_iter):
+                            if not self.lambda_capture_scan_supported(comp_iter): return false
+                        case HirCompClauseKind.If(comp_cond):
+                            if not self.lambda_capture_scan_supported(comp_cond): return false
+                self.lambda_capture_scan_supported(comp_expr)
+            case Lambda(_, nested_body, _):
+                # A nested lambda lifts separately: its loops are its own.
+                val saved_loop_depth = self.lambda_scan_loop_depth
+                self.lambda_scan_loop_depth = 0
+                val nested_ok = self.lambda_capture_scan_supported(nested_body)
+                self.lambda_scan_loop_depth = saved_loop_depth
+                nested_ok
+            case _: false
+
+    # Expression-list helpers shared by the collection arms of the three
+    # lambda traversals.
+    me lambda_exprs_capture(exprs: [HirExpr], param_syms: [i64]) -> bool:
+        for expression in exprs:
+            if self.lambda_body_captures(expression, param_syms): return true
+        false
+
+    me lambda_exprs_scan_supported(exprs: [HirExpr]) -> bool:
+        for expression in exprs:
+            if not self.lambda_capture_scan_supported(expression): return false
+        true
+
+    me lambda_exprs_free_syms(exprs: [HirExpr], param_syms: [i64], acc: [i64]) -> [i64]:
+        var collected = acc
+        for expression in exprs:
+            collected = self.collect_free_var_syms(expression, param_syms, collected)
+        collected
+
+    # Block helpers shared by the If/IfChain arms of the three lambda
+    # traversals: a block's own `val`/`var` names are bound only inside it.
+    me lambda_block_captures(block: HirBlock, param_syms: [i64]) -> bool:
+        val bound = self.hir_block_bound_syms(block.stmts, param_syms)
+        if self.hir_block_stmts_capture(block.stmts, bound): return true
+        block.has and self.lambda_body_captures(block.value, bound)
+
+    me lambda_loop_body_scan_supported(block: HirBlock) -> bool:
+        self.lambda_scan_loop_depth = self.lambda_scan_loop_depth + 1
+        val ok = self.lambda_block_scan_supported(block)
+        self.lambda_scan_loop_depth = self.lambda_scan_loop_depth - 1
+        ok
+
+    me lambda_block_scan_supported(block: HirBlock) -> bool:
+        self.hir_block_stmts_scan_supported(block.stmts) and (not block.has or self.lambda_capture_scan_supported(block.value))
+
+    me lambda_block_free_syms(block: HirBlock, param_syms: [i64], acc: [i64]) -> [i64]:
+        val bound = self.hir_block_bound_syms(block.stmts, param_syms)
+        val acc1 = self.hir_block_stmts_free_syms(block.stmts, bound, acc)
+        if block.has:
+            self.collect_free_var_syms(block.value, bound, acc1)
+        else:
+            acc1
+
+    me hir_block_stmts_scan_supported(stmts: [HirStmt]) -> bool:
+        """Mirrors `lambda_capture_scan_supported`'s coverage for the
+        statement forms a lambda block body can contain."""
+        var i = 0
+        while i < stmts.len():
+            val ok = match stmts[i].kind:
+                case Expr(e): self.lambda_capture_scan_supported(e)
+                case Let(_, _, init): self.lambda_capture_scan_supported(init)
+                case Assign(target, _, value):
+                    self.lambda_capture_scan_supported(target) and self.lambda_capture_scan_supported(value)
+                case Block(inner):
+                    self.hir_block_stmts_scan_supported(inner.stmts) and (not inner.has or self.lambda_capture_scan_supported(inner.value))
+                case _:
+                    false
+            if not ok:
+                return false
+            i = i + 1
+        true
+
+    me call_args_capture_scan_supported(call_args: [HirCallArg]) -> bool:
+        var i = 0
+        while i < call_args.len():
+            if not self.lambda_capture_scan_supported(call_args[i].value):
+                return false
+            i = i + 1
+        true
+
+    me string_interps_capture_scan_supported(interps: [HirInterpolation]) -> bool:
+        var i = 0
+        while i < interps.len():
+            if not self.lambda_capture_scan_supported(interps[i].expr):
+                return false
+            i = i + 1
+        true
+
+    me is_known_top_level_function(name: text, symbol: SymbolId = SymbolId(id: -1)) -> bool:
+        var resolved = symbol
+        if resolved.id < 0:
+            resolved = self.symbols.lookup_or_invalid(name)
+            if resolved.id < 0 and self.symbols.exact_symbols.has(name):
+                resolved = SymbolId(id: self.symbols.exact_symbols[name])
+        var callable_name = name
+        if resolved.id >= 0:
+            if val present_info = self.symbols.get_symbol_raw(resolved.id):
+                val info: HirSymbol = present_info
+                match info.kind:
+                    case SymbolKind.Function | SymbolKind.Method: ()
+                    case _: return false
+            if self.provider_callable_has_link(resolved): return true
+            callable_name = self.provider_callable_symbol_name(resolved, name)
+        for fn_name in self.current_function_names:
+            if fn_name == callable_name:
+                return true
+        false
+
+    me callable_has_any_word_abi(type_: HirType) -> bool:
+        match type_.kind:
+            case HirTypeKind.Function(params, result, effects):
+                if effects.len() != 0: return false
+                if result.kind != HirTypeKind.Any: return false
+                for param in params:
+                    if param.kind != HirTypeKind.Any: return false
+                return true
+            case _: return false
+
+    me any_callable_scalar_type_supported(type_: HirType) -> bool:
+        match type_.kind:
+            case HirTypeKind.Int(64, true) | HirTypeKind.Float(64) | HirTypeKind.Bool | HirTypeKind.Any: true
+            case _: false
+
+    me any_callable_lambda_body_supported(body: HirExpr, allow_unit: bool = false) -> bool:
+        # Admit the scalar expression forms used by the contextual lambda
+        # bridge, including calls with a proven scalar signature and no
+        # effects. Throws/await/assignments need separate protocol admission.
+        match body.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.NilLit:
+                true
+            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+                if val type_ = self.enum_match_expr_type(body):
+                    match type_.kind:
+                        case HirTypeKind.Function(_, _, _): return false
+                        case _: ()
+                true
+            case HirExprKind.StringLit(_, interps):
+                if val interpolation_items = interps:
+                    val typed_items: [HirInterpolation] = interpolation_items
+                    var index = 0
+                    while index < typed_items.len():
+                        val item: HirInterpolation = typed_items[index]
+                        if not self.any_callable_lambda_body_supported(item.expr): return false
+                        index = index + 1
+                true
+            case HirExprKind.Binary(op, left, right):
+                match op:
+                    case Add | Eq | NotEq:
+                        self.any_callable_lambda_body_supported(left) and self.any_callable_lambda_body_supported(right)
+                    case _: false
+            case HirExprKind.Call(callee, args, _):
+                if val callable = self.enum_match_expr_type(callee):
+                    match callable.kind:
+                        case HirTypeKind.Function(params, result, effects):
+                            if effects.len() != 0 or params.len() != args.len(): return false
+                            if not self.any_callable_scalar_type_supported(result) and not (allow_unit and result.kind == HirTypeKind.Unit): return false
+                            for param in params:
+                                if not self.any_callable_scalar_type_supported(param): return false
+                            for arg in args:
+                                if arg.has_name or not self.any_callable_lambda_body_supported(arg.value): return false
+                            return true
+                        case _: ()
+                false
+            case _: false
+
+    fn any_callable_unit_body_v1(call: HirExpr) -> HirExpr:
+        # A call without a result has no word to box: run it, then yield nil.
+        val nil_value = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: call.span), span: call.span)
+        val block = HirBlock(stmts: [HirStmt(kind: HirStmtKind.Expr(call), span: call.span)], has: true, value: nil_value, span: call.span)
+        HirExpr(kind: HirExprKind.Block(block), has_type_: false, type_: nil_value.type_, span: call.span)
+
+    me lower_any_callable_argument(value: HirExpr, expected: HirType) -> MirOperand?:
+        # The expected callable supplies static arity authority. Never invoke
+        # an arbitrary Any/raw pointer as if it used this tagged ABI.
+        var expected_arity = -1
+        match expected.kind:
+            case HirTypeKind.Function(params, _, _): expected_arity = params.len()
+            case _: return None
+        match value.kind:
+            case HirExprKind.Lambda(params, body, captures):
+                if params.len() != expected_arity:
+                    self.error_fatal("dynamic callback arity differs from its inferred callable slot", Some(value.span))
+                    return None
+                if value.has_type_:
+                    match value.type_.kind:
+                        case HirTypeKind.Function(_, _, effects):
+                            if effects.len() != 0:
+                                self.error_fatal("dynamic callback effect protocol has no admitted adapter", Some(value.span))
+                                return None
+                        case _: ()
+                if not self.any_callable_lambda_body_supported(body, true):
+                    self.error_fatal("dynamic callback lambda body has no admitted scalar effect adapter", Some(value.span))
+                    return None
+                for param in params:
+                    match param.type_.kind:
+                        case HirTypeKind.Infer(_, _): ()
+                        case _:
+                            if not self.any_callable_scalar_type_supported(param.type_):
+                                self.error_fatal("dynamic callback parameter type has no admitted tagged scalar adapter", Some(value.span))
+                                return None
+                match body.kind:
+                    case HirExprKind.Call(callee, _, _):
+                        if val body_callable = self.enum_match_expr_type(callee):
+                            match body_callable.kind:
+                                case HirTypeKind.Function(_, body_result, _):
+                                    if body_result.kind == HirTypeKind.Unit:
+                                        val unit_lambda = HirExpr(kind: HirExprKind.Lambda(params, self.any_callable_unit_body_v1(body), captures),
+                                            has_type_: value.has_type_, type_: value.type_, span: value.span)
+                                        return self.lower_lambda_value(unit_lambda, true)
+                                case _: ()
+                    case _: ()
+                return self.lower_lambda_value(value, true)
+            case _: ()
+        val actual_type = self.enum_match_expr_type(value)
+        if val callable_type = actual_type:
+            match callable_type.kind:
+                case HirTypeKind.Function(params, result, effects):
+                    if effects.len() != 0:
+                        self.error_fatal("dynamic callback effect protocol has no admitted adapter", Some(value.span))
+                        return None
+                    if params.len() != expected_arity:
+                        self.error_fatal("dynamic callback arity differs from its inferred callable slot", Some(value.span))
+                        return None
+                    if self.callable_has_any_word_abi(callable_type):
+                        val existing = self.lower_expr(value)
+                        return mir_operand_copy(existing)
+                    if not self.any_callable_scalar_type_supported(result) and result.kind != HirTypeKind.Unit:
+                        self.error_fatal("dynamic callback result type has no admitted tagged scalar adapter", Some(value.span))
+                        return None
+                    var adapter_params: [HirParam] = []
+                    var adapter_args: [HirCallArg] = []
+                    var index = 0
+                    while index < params.len():
+                        if not self.any_callable_scalar_type_supported(params[index]):
+                            self.error_fatal("dynamic callback parameter type has no admitted tagged scalar adapter", Some(value.span))
+                            return None
+                        val lift_peek = _mir_lambda_lift_peek_index(self.current_module_id)
+                        val symbol = SymbolId(id: 1060000000 + lift_peek * 1024 + index)
+                        val arg_expr = HirExpr(kind: HirExprKind.Var(symbol), has_type_: true, type_: params[index], span: value.span)
+                        adapter_params = adapter_params.push(HirParam(symbol: symbol, name: "__any_arg_{index}", type_: params[index], has_default: false, default: arg_expr, span: value.span, is_mutable: false))
+                        adapter_args = adapter_args.push(HirCallArg(has_name: false, name: "", value: arg_expr, span: value.span))
+                        index = index + 1
+                    var body = HirExpr(kind: HirExprKind.Call(value, adapter_args, []), has_type_: true, type_: result, span: value.span)
+                    if result.kind == HirTypeKind.Unit: body = self.any_callable_unit_body_v1(body)
+                    val adapter = HirExpr(kind: HirExprKind.Lambda(adapter_params, body, []), has_type_: false, type_: expected, span: value.span)
+                    return self.lower_lambda_value(adapter, true)
+                case _: ()
+        self.error_fatal("dynamic callback requires a callable with proven arity and tagged ABI", Some(value.span))
+        None
+
+    me erased_type_param_name_v1(hir_type: HirType) -> text:
+        """Return type-parameter name for either `TypeParam` or `Named`
+        wrapping a `SymbolKind.TypeParam` declaration."""
+        if hir_type == None:
+            return ""
+        match hir_type.kind:
+            case HirTypeKind.TypeParam(binder_name, _):
+                return binder_name
+            case HirTypeKind.Named(sym, _):
+                val optional_sym: HirSymbol? = self.symbols.get_symbol_raw(sym.id)
+                if val present_sym = optional_sym:
+                    val sym_info: HirSymbol = present_sym
+                    if sym_info.kind == SymbolKind.TypeParam:
+                        return sym_info.name
+            case _: ()
+        ""
+
+    me erased_hir_binding_promotable_v1(hir_type: HirType) -> bool:
+        """True when a lambda parameter bound from a generic receiver should
+        receive its concrete HIR type (`Result`, `Optional`, aggregate/enum)
+        rather than staying `TypeParam` for scalar erased RuntimeValue decode."""
+        if hir_type == None or self.erased_type_param_name_v1(hir_type) != "":
+            return false
+        match hir_type.kind:
+            case HirTypeKind.Result(_, _) | HirTypeKind.Optional(_) | HirTypeKind.Tuple(_) |
+                    HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) |
+                    HirTypeKind.Union(_) | HirTypeKind.Function(_, _, _):
+                true
+            case HirTypeKind.Named(sym, _):
+                val u_lay = self.struct_symbol_layout_v1(sym)
+                if self.layout_is_unit_v1(u_lay):
+                    return self.erased_hir_binding_promotable_v1(self.struct_field_hir_type[u_lay][0])
+                not self.bitfield_map.has(sym.id) and custom_primitive_tag_of_bound_symbol_v1(self.symbols, sym.id) < 0
+            case _:
+                false
+
+    me struct_type_param_names_for_receiver_v1(receiver_local: LocalId, receiver_hir: HirType) -> [text]:
+        """Resolve declared type-parameter names for an instantiated generic
+        method receiver (`Future` -> `["T"]`)."""
+        var candidates: [text] = []
+        if self.struct_value_syms.contains(receiver_local.id):
+            val owner_key = self.struct_value_syms[receiver_local.id]
+            if owner_key != "":
+                candidates.push(owner_key)
+        val layout_key = self.optional_payload_struct_name(receiver_hir)
+        if layout_key != "":
+            candidates.push(layout_key)
+        match receiver_hir.kind:
+            case HirTypeKind.Named(recv_sym, _):
+                val canonical_key = mir_class_identity_raw(self.symbols, recv_sym.id)
+                if canonical_key != "":
+                    candidates.push(canonical_key)
+                val optional_sym: HirSymbol? = self.symbols.get_symbol_raw(recv_sym.id)
+                if val recv_symbol_info = optional_sym:
+                    val sym_info: HirSymbol = recv_symbol_info
+                    if sym_info.name != "":
+                        candidates.push(sym_info.name)
+            case _: ()
+        for candidate in candidates:
+            if self.struct_type_param_names.has(candidate):
+                val names = self.struct_type_param_names[candidate]
+                if names.len() > 0:
+                    return names
+            val colon_bare = layout_key_bare_name(candidate)
+            val dot_parts = colon_bare.split(".")
+            if dot_parts.len() > 0:
+                val bare = dot_parts[dot_parts.len() - 1]
+                if self.struct_type_param_names.has(bare):
+                    val names = self.struct_type_param_names[bare]
+                    if names.len() > 0:
+                        return names
+        []
+
+    me method_receiver_erased_hir_bindings_v1(receiver_local: LocalId, receiver_expr: HirExpr?, param_types: [HirType]) -> Dict<text, HirType>:
+        """Bind erased generic class/struct type parameters from the concrete
+        method receiver alone so lambda arguments get their receiver's types
+        without leaking outer enclosing-call bindings."""
+        var candidate_hirs: [HirType] = []
+        if val local_hir = self.find_local_hir_type(receiver_local.id):
+            candidate_hirs.push(local_hir)
+        if val rx = receiver_expr:
+            if rx.has_type_ and rx.type_ != None:
+                candidate_hirs.push(rx.type_)
+        for rh in candidate_hirs:
+            match rh.kind:
+                case HirTypeKind.Named(_, actual_args):
+                    if actual_args.len() > 0:
+                        val type_param_names = self.struct_type_param_names_for_receiver_v1(receiver_local, rh)
+                        if type_param_names.len() > 0:
+                            var recv_bindings: Dict<text, HirType> = {}
+                            if param_types.len() > 0:
+                                recv_bindings = self.bind_struct_type_params(param_types[0], rh, type_param_names, recv_bindings)
+                            var idx = 0
+                            while idx < type_param_names.len() and idx < actual_args.len():
+                                val pname = type_param_names[idx]
+                                val actual_arg: HirType = actual_args[idx]
+                                if (not recv_bindings.contains(pname) and
+                                        erased_hir_binding_actual_ready_v1(actual_arg) and
+                                        self.erased_type_param_name_v1(actual_arg) == ""):
+                                    recv_bindings[pname] = actual_arg
+                                idx = idx + 1
+                            if recv_bindings.len() > 0:
+                                return recv_bindings
+                case _: ()
+        {}
+
+    me lower_lambda_value(lam: HirExpr, runtime_any_abi: bool = false, param_records: [text] = [], predicate_return: bool = false) -> MirOperand?:
+        # Builtin word callbacks and contextual tagged callbacks have distinct
+        # boundaries. Declaration-owned slots use the typed entry below.
+        self.lower_lambda_value_for_type(lam, None, runtime_any_abi, param_records, None, false, -1, false, predicate_return)
+
+    me erased_callback_record_bindings_for_call(args: [HirCallArg], call_param_types: [HirType], lowered: [MirOperand]) -> Dict<text, text>:
+        """Binder name -> struct layout key, from every positional argument
+        whose declared parameter type is a bare `T` and whose value is
+        statically a known record: the HIR `Named` type when the expression
+        carries one, else the struct identity of its already-lowered local
+        (`lowered` holds the operands of the arguments before this one).
+        Conflicting evidence drops the binder."""
+        var bindings: Dict<text, text> = {}
+        var conflicted: [text] = []
+        val trace = (_mir_expr_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1"
+        var index = 0
+        while index < args.len() and index < call_param_types.len():
+            val call_arg: HirCallArg = args[index]
+            if not call_arg.has_name:
+                val declared_param: HirType = call_param_types[index]
+                # A bare `T` binds from the record argument; a `[T]` binds
+                # from the array argument's element identity (`array_sort_by
+                # (records, \l, r: l.key - r.key)`).
+                var binder_name = ""
+                var element_binder = false
+                match declared_param.kind:
+                    case HirTypeKind.TypeParam(bare_binder, _):
+                        binder_name = bare_binder
+                    case HirTypeKind.Array(array_member, _) | HirTypeKind.Slice(array_member):
+                        match array_member.kind:
+                            case HirTypeKind.TypeParam(member_binder, _):
+                                binder_name = member_binder
+                                element_binder = true
+                            case _: ()
+                    case _: ()
+                if binder_name != "":
+                    val arg_expr: HirExpr = call_arg.value
+                    var record = ""
+                    if arg_expr.has_type_ and arg_expr.type_ != None:
+                        val arg_hir: HirType = arg_expr.type_
+                        if element_binder:
+                            match arg_hir.kind:
+                                case HirTypeKind.Array(arg_member, _) | HirTypeKind.Slice(arg_member):
+                                    record = self.optional_payload_struct_name(arg_member)
+                                case _: ()
+                        else:
+                            record = self.optional_payload_struct_name(arg_hir)
+                    if record == "" and index < lowered.len():
+                        val lowered_operand: MirOperand = lowered[index]
+                        match lowered_operand.kind:
+                            case MirOperandKind.Copy(lowered_local) | MirOperandKind.Move(lowered_local):
+                                if element_binder:
+                                    if self.array_element_struct_syms.contains(lowered_local.id):
+                                        record = self.array_element_struct_syms[lowered_local.id]
+                                elif self.struct_value_syms.contains(lowered_local.id):
+                                    record = self.struct_value_syms[lowered_local.id]
+                            case _: ()
+                    if trace:
+                        print "[erased-callback-binding] arg={index} binder={binder_name} record={record} has_type={arg_expr.has_type_}"
+                    if record != "":
+                        if bindings.contains(binder_name) and bindings[binder_name] != record:
+                            conflicted = conflicted.push(binder_name)
+                        elif not bindings.contains(binder_name):
+                            bindings[binder_name] = record
+                else:
+                    # Any other shape (`Dict<text, (text, T)>`, `T?`, `(A, T)`,
+                    # `Result<T, E>`): walk the declared and actual types
+                    # together and bind every binder that meets a record.
+                    var actual: HirType? = None
+                    val arg_expr: HirExpr = call_arg.value
+                    if arg_expr.has_type_ and arg_expr.type_ != None:
+                        actual = Some(arg_expr.type_)
+                    if actual == None and index < lowered.len():
+                        val lowered_operand: MirOperand = lowered[index]
+                        match lowered_operand.kind:
+                            case MirOperandKind.Copy(lowered_local) | MirOperandKind.Move(lowered_local):
+                                actual = self.find_local_hir_type(lowered_local.id)
+                            case _: ()
+                    if trace:
+                        print "[erased-callback-binding] arg={index} structural actual={actual != None} has_type={arg_expr.has_type_}"
+                    if val actual_type = actual:
+                        val (walked, walked_conflicts) = self.bind_record_binders(declared_param, actual_type, bindings, conflicted)
+                        bindings = walked
+                        conflicted = walked_conflicts
+            index = index + 1
+        # Dict.remove differs between lanes (see mir_lowering_types.spl):
+        # rebuild without the conflicted binders instead.
+        var agreed: Dict<text, text> = {}
+        for binder_name in bindings.keys():
+            if not conflicted.contains(binder_name):
+                agreed[binder_name] = bindings[binder_name]
+        agreed
+
+    me erased_callback_hir_bindings_for_call_v1(args: [HirCallArg], call_param_types: [HirType], lowered: [MirOperand], source_locals: Dict<i64, i64> = {}) -> Dict<text, HirType>:
+        """Binder name -> concrete HIR type from positional sibling arguments
+        in a free call (`thread_spawn_with_args(20, 22, \\a, b: a + b)`), so
+        erased generic callback parameters decode scalar args cleanly."""
+        var bindings: Dict<text, HirType> = {}
+        var conflicted: [text] = []
+        var index = 0
+        while index < args.len() and index < call_param_types.len():
+            val call_arg: HirCallArg = args[index]
+            if not call_arg.has_name:
+                val declared_param: HirType = call_param_types[index]
+                var binder_name = self.erased_type_param_name_v1(declared_param)
+                var element_binder = false
+                if binder_name == "":
+                    match declared_param.kind:
+                        case HirTypeKind.Array(array_member, _) | HirTypeKind.Slice(array_member):
+                            val member_binder = self.erased_type_param_name_v1(array_member)
+                            if member_binder != "":
+                                binder_name = member_binder
+                                element_binder = true
+                        case _: ()
+                if binder_name != "":
+                    val arg_expr: HirExpr = call_arg.value
+                    var actual_hir: HirType? = None
+                    if arg_expr.has_type_ and arg_expr.type_ != None:
+                        var candidate_opt: HirType? = None
+                        if element_binder:
+                            val arg_hir: HirType = arg_expr.type_
+                            match arg_hir.kind:
+                                case HirTypeKind.Array(arg_member, _) | HirTypeKind.Slice(arg_member):
+                                    candidate_opt = Some(arg_member)
+                                case _: ()
+                        else:
+                            candidate_opt = Some(arg_expr.type_)
+                        if val candidate = candidate_opt:
+                            if erased_hir_binding_actual_ready_v1(candidate) and self.erased_type_param_name_v1(candidate) == "":
+                                actual_hir = Some(candidate)
+                    var arg_local_id = -1
+                    if source_locals.contains(index):
+                        arg_local_id = source_locals[index]
+                    elif index < lowered.len():
+                        val lowered_operand: MirOperand = lowered[index]
+                        match lowered_operand.kind:
+                            case MirOperandKind.Copy(lowered_local) | MirOperandKind.Move(lowered_local):
+                                arg_local_id = lowered_local.id
+                            case _: ()
+                    if actual_hir == None and arg_local_id >= 0:
+                        if val local_hir = self.find_local_hir_type(arg_local_id):
+                            var candidate_opt: HirType? = None
+                            if element_binder:
+                                match local_hir.kind:
+                                    case HirTypeKind.Array(local_member, _) | HirTypeKind.Slice(local_member):
+                                        candidate_opt = Some(local_member)
+                                    case _: ()
+                            else:
+                                candidate_opt = Some(local_hir)
+                            if val candidate = candidate_opt:
+                                if erased_hir_binding_actual_ready_v1(candidate) and self.erased_type_param_name_v1(candidate) == "":
+                                    actual_hir = Some(candidate)
+                    # A tuple literal (or array of tuple literals) such as
+                    # `ap((s, 1.5), \p: (p.0, p.1 + 1.0))` may lack a remembered
+                    # HIR type on its lowered local; prove its element types from
+                    # the literal and lowered MIR type so the callback parameter
+                    # recovers float/text slots instead of reading raw bits.
+                    # Bug: native_generic_tuple_other_results_2026-12-24
+                    if actual_hir == None and arg_local_id >= 0:
+                        if val lowered_mir = self.local_mir_type_of(LocalId(id: arg_local_id)):
+                            if val tuple_lit_hir = self.tuple_literal_hir_type_v1(arg_expr, lowered_mir):
+                                if element_binder:
+                                    match tuple_lit_hir.kind:
+                                        case HirTypeKind.Array(lit_member, _) | HirTypeKind.Slice(lit_member):
+                                            if erased_hir_binding_actual_ready_v1(lit_member) and self.erased_type_param_name_v1(lit_member) == "":
+                                                actual_hir = Some(lit_member)
+                                        case _: ()
+                                elif erased_hir_binding_actual_ready_v1(tuple_lit_hir) and self.erased_type_param_name_v1(tuple_lit_hir) == "":
+                                    actual_hir = Some(tuple_lit_hir)
+                    if actual_hir == None and not element_binder:
+                        match arg_expr.kind:
+                            case HirExprKind.IntLit(_, suffix):
+                                if val s = suffix:
+                                    if val prim = mir_scalar_suffix_type_kind_v1(s):
+                                        actual_hir = Some(HirType(kind: prim, span: arg_expr.span))
+                                if actual_hir == None:
+                                    actual_hir = Some(HirType(kind: HirTypeKind.Int(64, true), span: arg_expr.span))
+                            case HirExprKind.FloatLit(_, suffix) | HirExprKind.FloatLexeme(_, suffix):
+                                if val s = suffix:
+                                    if val prim = mir_scalar_suffix_type_kind_v1(s):
+                                        actual_hir = Some(HirType(kind: prim, span: arg_expr.span))
+                                if actual_hir == None:
+                                    actual_hir = Some(HirType(kind: HirTypeKind.Float(64), span: arg_expr.span))
+                            case HirExprKind.BoolLit(_):
+                                actual_hir = Some(HirType(kind: HirTypeKind.Bool, span: arg_expr.span))
+                            case HirExprKind.CharLit(_):
+                                actual_hir = Some(HirType(kind: HirTypeKind.Char, span: arg_expr.span))
+                            case HirExprKind.StringLit(_, _):
+                                actual_hir = Some(HirType(kind: HirTypeKind.Str, span: arg_expr.span))
+                            case _: ()
+                    if val resolved_hir = actual_hir:
+                        if bindings.contains(binder_name):
+                            val existing_hir: HirType = bindings[binder_name]
+                            if compiler_value_discriminant<HirTypeKind>(existing_hir.kind) != compiler_value_discriminant<HirTypeKind>(resolved_hir.kind) or self.optional_payload_struct_name(existing_hir) != self.optional_payload_struct_name(resolved_hir):
+                                conflicted = conflicted.push(binder_name)
+                        else:
+                            bindings[binder_name] = resolved_hir
+            index = index + 1
+        var agreed: Dict<text, HirType> = {}
+        for binder_name in bindings.keys():
+            if not conflicted.contains(binder_name):
+                agreed[binder_name] = bindings[binder_name]
+        agreed
+
+    me bind_record_binders(declared: HirType, actual: HirType, bindings: Dict<text, text>, conflicted: [text]) -> (Dict<text, text>, [text]):
+        """Structural walk of a declared parameter type against the actual
+        argument type: a binder meeting a known record layout is bound;
+        a second, different record for the same binder conflicts it."""
+        var out = bindings
+        var out_conflicts = conflicted
+        match declared.kind:
+            case HirTypeKind.TypeParam(binder_name, _):
+                val record = self.optional_payload_struct_name(actual)
+                if record != "":
+                    if out.contains(binder_name) and out[binder_name] != record:
+                        out_conflicts = out_conflicts.push(binder_name)
+                    elif not out.contains(binder_name):
+                        out[binder_name] = record
+            case HirTypeKind.Array(declared_member, _) | HirTypeKind.Slice(declared_member):
+                match actual.kind:
+                    case HirTypeKind.Array(actual_member, _) | HirTypeKind.Slice(actual_member):
+                        val (walked, walked_conflicts) = self.bind_record_binders(declared_member, actual_member, out, out_conflicts)
+                        out = walked
+                        out_conflicts = walked_conflicts
+                    case _: ()
+            case HirTypeKind.Optional(declared_member):
+                match actual.kind:
+                    case HirTypeKind.Optional(actual_member):
+                        val (walked, walked_conflicts) = self.bind_record_binders(declared_member, actual_member, out, out_conflicts)
+                        out = walked
+                        out_conflicts = walked_conflicts
+                    case _: ()
+            case HirTypeKind.Dict(declared_key, declared_value):
+                match actual.kind:
+                    case HirTypeKind.Dict(actual_key, actual_value):
+                        val (walked_key, key_conflicts) = self.bind_record_binders(declared_key, actual_key, out, out_conflicts)
+                        val (walked, walked_conflicts) = self.bind_record_binders(declared_value, actual_value, walked_key, key_conflicts)
+                        out = walked
+                        out_conflicts = walked_conflicts
+                    case _: ()
+            case HirTypeKind.Result(declared_ok, declared_err):
+                match actual.kind:
+                    case HirTypeKind.Result(actual_ok, actual_err):
+                        val (walked_ok, ok_conflicts) = self.bind_record_binders(declared_ok, actual_ok, out, out_conflicts)
+                        val (walked, walked_conflicts) = self.bind_record_binders(declared_err, actual_err, walked_ok, ok_conflicts)
+                        out = walked
+                        out_conflicts = walked_conflicts
+                    case _: ()
+            case HirTypeKind.Tuple(declared_members):
+                match actual.kind:
+                    case HirTypeKind.Tuple(actual_members):
+                        var member_index = 0
+                        while member_index < declared_members.len() and member_index < actual_members.len():
+                            val declared_member: HirType = declared_members[member_index]
+                            val actual_member: HirType = actual_members[member_index]
+                            val (walked, walked_conflicts) = self.bind_record_binders(declared_member, actual_member, out, out_conflicts)
+                            out = walked
+                            out_conflicts = walked_conflicts
+                            member_index = member_index + 1
+                    case _: ()
+            case _: ()
+        (out, out_conflicts)
+

@@ -1,0 +1,2041 @@
+# Direct call ABI adapters (text/byte-array/file_write_bytes/default-arg
+# padding), lower_call, lower_call_with_value, and function-value call
+# emission split from switch_operators_calls.spl to keep per-module MIR
+# lowering RSS bounded.
+
+use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.frontend.core.unit_constraint.{unit_constraint_find}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1}
+use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_ledger_child, mir_symbol_write_ledger_adopt}
+use compiler.mir._MirLoweringExpr.enum_semantic_capture_v1.*
+use compiler.mir._MirLoweringExpr.enum_pattern_expansion_v1.*
+use compiler.mir._MirLowering.verification_calls_v1.*
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirBinOp}
+use compiler.mir.mir_instruction_support.{MirOperand, MirOperandKind}
+use compiler.mir.mir_instruction_graph.{MirInst}
+use compiler.mir.mir_types.{LocalId, MirType, MirConstValue}
+use compiler.mir.mir_lowering_stmts.{mir_stmts_unambiguous_array_hir_type, hir_type_is_declared_float_slot, hir_unsuffixed_int_literal_value, mir_expected_join_type_v1, mir_join_slot_is_payloadless, mir_join_slot_is_unit, mir_merge_arm_types, mir_block_unsuffixed_int_lit_v1, mir_narrow_int_literal_join_v1}
+use compiler.mir._MirLowering.declaration_enum_metadata_v1.*
+use compiler.mir._MirLoweringExpr.optional_record_owner.*
+use compiler.mir._MirLowering.declaration_providers_v1.*
+use compiler.mir._MirLowering.resident_default_global_owner.*
+use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use compiler.mir._MirLoweringExpr.lambda_abi.{lambda_abi_type_resolved, lambda_scalar_source_signature_v1}
+use compiler.mir._MirLoweringExpr.leaving_lambda_v1.{lambda_body_leaves_v1}
+use compiler.mir._MirLoweringExpr.lambda_match_scope.{lambda_match_pattern_scope_v1, lambda_match_bound_union_v1}
+use compiler.mir.nominal_owner_diagnostics.{mir_nominal_profile_take_receipt}
+use compiler.mir._MirLoweringExpr.function_signature_owner.*
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_exists_places_v1.*
+use compiler.hir.hir_types.{SymbolKind}
+use compiler.hir.hir_kind_carrier.{hir_type_kind_discriminant}
+use compiler.hir.return_type_interface_v1.*
+use compiler.mir._MirLoweringExpr.result_tuple_payload.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLowering.native_trait_conversion.*
+use compiler.mir._MirLowering.native_trait_registration.*
+use compiler.mir.array_move.rc_retain_v1.{native_text_rc_v1}
+use compiler.mir.array_move.mir_m6_ownership_v1.{m6_callee_is_pointer_identity_v1}
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.generic_struct_spec_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.text_static_builtins.*
+use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
+use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_nominal_kind}
+use compiler.mir._MirLowering.global_initializer_guard.*
+use compiler.mir._MirLowering.named_call_arguments_v1.*
+use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
+use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_roots}
+use compiler.mir.mir_data.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_definitions.{hir_narrow_int_code}
+use compiler.hir.ownership_types.{hir_type_requires_move, hir_type_ownership_is_known}
+use compiler.common.diagnostics.span.{Span}
+use compiler.blocks.value.BlockValue
+use compiler.mir.mir_instructions.{MirPlace}
+use compiler.hir.presence_tested_symbols_v1.{hir_value_is_nil_v1}
+use compiler.mir._MirLoweringExpr.result_tuple_payload.{narrow_integer_slot_type_v1}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, JoinArmsV1, MirAdaptedFileWriteBytesExternReceiptV1, mir_error_is_fatal, MirMutRefArgWriteback}
+use compiler.mir.text_extern_abi.{text_arg_indices, text_extern_semantic_arity, boxed_text_arg_indices, boxed_text_copy_freed_after_call, tagged_text_value_arg_indices, tagged_text_value_arg_is_identity, byte_array_data_ptr_arg_indices, file_write_bytes_array_alias_target}
+use compiler.semantics.match_exhaustiveness.{build_match_coverage, match_coverage_profile_is_critical, match_coverage_critical_missing_ids, match_coverage_requires_hard_error}
+use compiler.mir._MirLowering.bootstrap_globals.{bootstrap_mir_logical_module_name}
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_provider_callable_identity}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use compiler.semantics.rt_hal_tag.{rt_hal_compilation_requires_finalize}
+use compiler.mir.mir_rt_hal_boundary.{inject_rt_hal_worker_complete}
+use std.io_runtime.{env_get_opt}
+use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
+use compiler.common.value_access.{compiler_value_discriminant}
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_types_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_deep_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_flat_v1.*
+use compiler.mir._MirLoweringExpr.switch_try_construct_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_capture_v1.*
+use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
+
+impl MirLowering:
+    me direct_call_extern_name(func: MirOperand) -> text:
+        """Extract the callee's symbol name from a direct-call `func`
+        operand, if it is the `Const(Str(name), FuncPtr(_))` shape
+        `symbol_to_operand`/`named_function_operand` produce for a named
+        (extern or ordinary) function reference. Anything else (an indirect
+        call through a computed function pointer, a lambda value, ...)
+        returns "" so callers treat it as "no registry match"."""
+        match func.kind:
+            case MirOperandKind.Const(value, type_):
+                var name = ""
+                match value:
+                    case MirConstValue.Str(n):
+                        name = n
+                    case _: ()
+                if name != "":
+                    match type_.kind:
+                        case MirTypeKind.FuncPtr(_):
+                            return name
+                        case _: ()
+                ""
+            case _:
+                ""
+
+    me text_extern_abi_helper_operand(name: text) -> MirOperand:
+        MirOperand(call_origin: MirCallOrigin.Runtime, kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ))
+
+    me emit_text_ptr_len_pair(operand: MirOperand) -> (LocalId, LocalId)?:
+        """Emit calls to the existing, already-relied-upon `rt_string_data`/
+        `rt_string_len` externs to pull a raw (ptr, len) pair out of a
+        `text`-typed operand -- reusing the SAME single-collapsed-operand
+        call convention `.len()` already lowers through everywhere else in
+        this compiler (see the fix plan's §4.3: "the split must reuse that
+        path, not invent a new one"), rather than inventing a new
+        aggregate-unpacking mechanism that would need its own per-backend
+        special case."""
+        var reused = operand
+        match operand.kind:
+            case MirOperandKind.Move(local):
+                reused = mir_operand_copy(local)
+            case _: ()
+        var b = self.builder
+        val ptr_local = b.emit_call(self.text_extern_abi_helper_operand("rt_string_data"), [reused], MirType.i64())
+        val len_local = b.emit_call(self.text_extern_abi_helper_operand("rt_string_len"), [reused], MirType.i64())
+        self.builder = b
+        if val p = ptr_local:
+            if val l = len_local:
+                return Some((p, l))
+        None
+
+    me expand_text_abi_args(func: MirOperand, args: [MirOperand]) -> [MirOperand]:
+        """Registry-driven (ptr, len) split for known text-extern-ABI
+        functions (see `text_extern_abi.spl`). Applied once, here, at the
+        single shared call-lowering choke point so all three native backends
+        (LLVM `.spl`, Cranelift `.spl`, x86_64 isel) see the already-split
+        `(ptr: i64, len: i64)` pair and their existing generic
+        one-word-per-operand `Call` lowering becomes correct for free --
+        mirroring the already-working manual `rt_mem_attr_set_owner`
+        `.ptr()`/`.len()` split pattern in `interpreter_calls.spl`, but
+        data-driven instead of hand-written per call site."""
+        val callee_name = self.direct_call_extern_name(func)
+        if callee_name == "":
+            return args
+        val maybe_indices = text_arg_indices(callee_name)
+        if not maybe_indices.?:
+            return args
+        # Some runtime symbols have both a semantic text facade and a raw
+        # machine-word bridge. Split only the facade arity: otherwise the raw
+        # four-word rt_env_set bridge is expanded again into six operands and
+        # integer words are passed to rt_string_data/rt_string_len. This is a
+        # constant-time, allocation-free guard on the existing hot path.
+        if val expected = text_extern_semantic_arity(callee_name):
+            if args.len() != expected:
+                return args
+        # Out-of-range indices are skipped, exactly like the seed's
+        # expand_text_args: rt_dir_glob lists [0, 1] for its (dir, pattern)
+        # facade but the one-text (pattern) facade must still split index 0.
+        var indices: [i64] = []
+        for idx in maybe_indices ?? []:
+            if idx < args.len():
+                indices = indices.push(idx)
+        if indices.len() == 0:
+            return args
+        var result: [MirOperand] = []
+        var i = 0
+        while i < args.len():
+            if int_list_contains(indices, i):
+                val original = args[i]
+                val split = self.emit_text_ptr_len_pair(original)
+                if val pair = split:
+                    result = result.push(mir_operand_copy(pair.0))
+                    result = result.push(mir_operand_copy(pair.1))
+                else:
+                    # Split failed (builder rejected the call) -- keep the
+                    # original operand rather than silently dropping it.
+                    result = result.push(original)
+            else:
+                result = result.push(args[i])
+            i = i + 1
+        result
+
+    me lower_byte_array_data_ptr_abi_args(func: MirOperand, args: [MirOperand]) -> [MirOperand]:
+        """Registry-driven `[u8]` -> `rt_array_bytes_basis_ptr` lowering for
+        externs taking raw `uint8_t*` / `const uint8_t*` buffers paired with a
+        length word (see `text_extern_abi.spl`). Unpacked `[u8]` arrays yield
+        NULL (0) so the C/Rust owners fail closed instead of reading or
+        overwriting 8-byte tagged word slots."""
+        val callee_name = self.direct_call_extern_name(func)
+        if callee_name == "":
+            return args
+        val maybe_indices = byte_array_data_ptr_arg_indices(callee_name)
+        if not maybe_indices.?:
+            return args
+        var indices: [i64] = []
+        for idx in maybe_indices ?? []:
+            if idx < args.len():
+                indices = indices.push(idx)
+        if indices.len() == 0:
+            return args
+        var result: [MirOperand] = []
+        var i = 0
+        while i < args.len():
+            if int_list_contains(indices, i):
+                val original = args[i]
+                var b = self.builder
+                val ptr_local = b.emit_call(
+                    self.text_extern_abi_helper_operand("rt_array_bytes_basis_ptr"),
+                    [original],
+                    MirType.i64()
+                )
+                self.builder = b
+                if val resolved_ptr = ptr_local:
+                    result = result.push(mir_operand_copy(resolved_ptr))
+                else:
+                    result = result.push(original)
+            else:
+                result = result.push(args[i])
+            i = i + 1
+        result
+
+    me box_text_abi_args(func: MirOperand, args: [MirOperand]) -> ([MirOperand], [LocalId]):
+        """Box the text args of a boxed-text extern into fresh `rt_string_new`
+        copies. Also returns the copies the caller frees after the call
+        (`boxed_text_copy_freed_after_call`, todo 878)."""
+        val callee_name = self.direct_call_extern_name(func)
+        val maybe_indices = boxed_text_arg_indices(callee_name)
+        var freed: [LocalId] = []
+        if not maybe_indices.?:
+            return (args, freed)
+        val indices = maybe_indices ?? []
+        val free_after = boxed_text_copy_freed_after_call(callee_name)
+        var result: [MirOperand] = []
+        var i = 0
+        while i < args.len():
+            if int_list_contains(indices, i):
+                val split = self.emit_text_ptr_len_pair(args[i])
+                if val pair = split:
+                    var b = self.builder
+                    val boxed = b.emit_call(
+                        self.text_extern_abi_helper_operand("rt_string_new"),
+                        [mir_operand_copy(pair.0), mir_operand_copy(pair.1)],
+                        MirType.i64()
+                    )
+                    self.builder = b
+                    if val boxed_local = boxed:
+                        result = result.push(mir_operand_copy(boxed_local))
+                        if free_after:
+                            freed = freed.push(boxed_local)
+                    else:
+                        result = result.push(args[i])
+                else:
+                    result = result.push(args[i])
+            else:
+                result = result.push(args[i])
+            i = i + 1
+        (result, freed)
+
+    me direct_call_struct_return_shape(func: MirOperand) -> text:
+        val call_name = self.direct_call_extern_name(func)
+        if call_name == "":
+            return ""
+        if val registered = bootstrap_fn_ret_shape_lookup(call_name):
+            val shape = registered
+            if shape != "" and shape != "__runtime_array__":
+                self.provider_layout_demand_v1(shape)
+            if shape != "__runtime_array__" and not self.mir_layout_or_runtime_key_is_enum(shape):
+                return self.declared_struct_layout_key(shape)
+        ""
+
+    me repair_direct_struct_return_type(func: MirOperand, return_type: MirType) -> MirType:
+        match return_type.kind:
+            case MirTypeKind.Struct(struct_symbol):
+                if struct_symbol != None:
+                    return return_type
+                val shape = self.direct_call_struct_return_shape(func)
+                if shape != "":
+                    val canonical_key = shape.replace("::", ".")
+                    return MirType(kind: MirTypeKind.Struct(self.canonical_mir_type_symbol_for_key_v1(canonical_key)))
+                val call_name = self.direct_call_extern_name(func)
+                self.error_fatal("missing struct return type identity for direct call '{call_name}'", None)
+                MirType.i64()
+            case _:
+                return_type
+
+    me direct_call_operand_with_return_type(func: MirOperand, return_type: MirType) -> MirOperand:
+        match func.kind:
+            case MirOperandKind.Const(value, type_):
+                match type_.kind:
+                    case MirTypeKind.FuncPtr(signature):
+                        return MirOperand(kind: MirOperandKind.Const(
+                            value,
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                                params: signature.params,
+                                return_type: return_type,
+                                is_variadic: signature.is_variadic,
+                                params_known: signature.params_known,
+                                declared_params: signature.declared_params,
+                                declared_params_known: signature.declared_params_known,
+                                int_literal_coerced_params: signature.int_literal_coerced_params
+                            )))
+                        ), call_origin: func.call_origin)
+                    case _: ()
+            case _: ()
+        func
+
+    fn direct_call_is_variadic_v1(func: MirOperand) -> bool:
+        match func.kind:
+            case MirOperandKind.Const(_, ty):
+                match ty.kind:
+                    case MirTypeKind.FuncPtr(sig): sig.is_variadic
+                    case _: false
+            case _: false
+
+    fn resolve_owned_param_defaults_v1(callee_name: text, resolved_symbol: SymbolId?) -> ([HirParam]?, text):
+        if val sym_id = resolved_symbol:
+            if sym_id != None and sym_id.id >= 0:
+                val optional_sym: HirSymbol? = self.symbols.get_symbol_raw(sym_id.id)
+                if val present_sym = optional_sym:
+                    val sym: HirSymbol = present_sym
+                    val is_callable = match sym.kind:
+                        case SymbolKind.Function | SymbolKind.Method: true
+                        case _: false
+                    if is_callable:
+                        val owner = mir_layout_canonical_module_name(self.canonical_module_owner_v1(sym.defining_module ?? ""))
+                        if owner != "":
+                            val candidates: [text] = [
+                                callee_name,
+                                callee_name.replace("-", "_"),
+                                sym.name,
+                                sym.name.replace("::", ".")
+                            ]
+                            for cand in candidates:
+                                if cand != "":
+                                    val hit = bootstrap_fn_param_defaults_lookup_owned(owner, cand)
+                                    if hit.?:
+                                        return (hit, "{owner}#{cand}")
+        (None, "")
+
+    me pad_trailing_default_args(func: MirOperand, args_in: [MirOperand],
+            resolved_symbol: SymbolId? = None) -> [MirOperand]:
+        """Append the declared default for every omitted TRAILING parameter.
+
+        Without this the short call was emitted as-is and the callee read an
+        uninitialized register/stack slot -- garbage, not the declared default
+        (doc/08_tracking/bug/native_trailing_default_param_reads_uninitialized_2026-08-09.md).
+        `_MirToLlvm/core_codegen.spl:1681` merely *reconciles the signature* on
+        an arity mismatch; it does not supply the missing value.
+
+        This sits in `emit_resolved_direct_call`, the single choke point every
+        resolved direct call reaches -- same-module free functions, CROSS-MODULE
+        callees, and instance/static METHODS (method_calls_literals.spl:2424 /
+        :2493) alike. The predecessor fix in `35.semantics/resolve.spl` covered
+        only same-module free functions and is not even on this lane.
+
+        Defaults are lowered as EXPRESSIONS via `lower_expr`, so a default that
+        is a call, a const reference or any other expression works, not just a
+        literal. The pad is all-or-nothing: if any omitted slot lacks a
+        declared default, an owner-proven Source call reports a lowering error
+        instead of silently emitting a short call, while an unproven/ambient
+        lookup leaves the argument list untouched."""
+        # The verified source path cannot consult process-global name rows,
+        # including method routes that reach this helper before final emit.
+        if self.verification_capture_enabled:
+            self.verification_call_error_v1("FV2-E-CALL-SOURCE-BOUNDARY: unscoped default-argument route in verified source lowering")
+            return args_in
+        val callee_name = self.direct_call_extern_name(func)
+        if callee_name == "":
+            return args_in
+        if self.declaration_repository != None:
+            return self.pad_declaration_default_call_args_v1(callee_name, args_in, resolved_symbol, func.call_origin)
+        val (owned_params, owned_key) = self.resolve_owned_param_defaults_v1(callee_name, resolved_symbol)
+        val owner_proven = owned_params.?
+        val lookup_key = if owner_proven: owned_key else: callee_name
+        val maybe_params = if owner_proven: owned_params else: bootstrap_fn_param_defaults_lookup(callee_name)
+        if not maybe_params.?:
+            if (_mir_expr_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
+                eprint("[mir-default-pad-miss] case=lookup_none callee={callee_name} given={args_in.len()}\n")
+            return args_in
+        val params = maybe_params ?? []
+        if args_in.len() >= params.len():
+            return args_in
+        var probe = args_in.len()
+        while probe < params.len():
+            if not params[probe].has_default:
+                if (_mir_expr_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
+                    eprint("[mir-default-pad-miss] case=no_default callee={callee_name} given={args_in.len()} arity={params.len()} missing_slot={probe}\n")
+                if owner_proven and func.call_origin == MirCallOrigin.Source and not self.direct_call_is_variadic_v1(func):
+                    self.error_fatal("MIR lowering error: call to '{callee_name}' omits required parameter '{params[probe].name}' at slot {probe} (given {args_in.len()}, expected {params.len()})", None)
+                return args_in
+            probe = probe + 1
+        var result = args_in
+        var i = args_in.len()
+        while i < params.len():
+            val default_expr = self.bind_resident_default_global_v1(lookup_key, params[i].default)
+            var default_local = self.lower_outside_body_v1(default_expr, params[i].type_)
+            match params[i].type_.kind:
+                case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                    default_local = self.box_runtime_value(default_local)
+                case _: ()
+            result = result.push(mir_operand_copy(default_local))
+            i = i + 1
+        if (_mir_expr_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
+            eprint("[mir-default-pad] callee={callee_name} given={args_in.len()} arity={params.len()}\n")
+        result
+
+    me checked_array_record_layout(shape: text) -> text:
+        if shape != "":
+            self.provider_layout_demand_v1(shape)
+        val owner = self.declared_struct_layout_key(shape)
+        val identity = result_err_layout_identity(owner)
+        if identity == "" or not self.composite_layout_digests.contains(identity) or (self.composite_layout_owner_counts.get(identity) ?? 0) != 1 or not self.struct_field_order.contains(owner) or not self.struct_field_hir_type.contains(owner):
+            self.error_fatal("array return record element has no unique provider layout: {shape}", None)
+            return ""
+        # A byte layout alone cannot distinguish equal-sized semantic fields.
+        # The complete zero-field snapshot is "fields[]", so it passes; an
+        # absent, conflicting, or unsupported signature is the empty string.
+        if (self.result_err_layout_types.get(identity) ?? "") == "":
+            self.error_fatal("array return record element has conflicting or unknown provider field types: {owner}", None)
+            return ""
+        owner
+
+    me canonical_array_record_element_type(owner: text) -> MirType:
+        # This symbol belongs to the MIR module's canonical namespace, not a
+        # provider or consumer HIR SymbolTable. The exact layout was checked
+        # before its owner was attached to the array return value.
+        val checked = self.checked_array_record_layout(owner)
+        if checked == "": return MirType.unit()
+        val key = result_err_layout_identity(checked).replace("::", ".")
+        MirType(kind: MirTypeKind.Struct(self.canonical_mir_type_symbol_for_key_v1(key)))
+
+    me emit_file_write_bytes_native_call(name: text, params: [MirType], result: MirType, args: [MirOperand]) -> LocalId:
+        val sig = MirSignature(params: params, return_type: result, is_variadic: false, params_known: true)
+        val func = MirOperand(call_origin: MirCallOrigin.Runtime, kind: MirOperandKind.Const(
+            MirConstValue.Str(name), MirType(kind: MirTypeKind.FuncPtr(sig))))
+        self.builder.emit_call_value(func, args, result)
+
+    me emit_adapted_file_write_bytes_call(path: MirOperand, source: MirOperand) -> LocalId:
+        # The C writer reads packed byte storage. Validate all [u8] values,
+        # forward packed arrays directly, and copy slot-backed arrays into a
+        # temporary packed owner that is freed after the synchronous write.
+        val i64_type = MirType.i64()
+        val bool_type = MirType.bool()
+        val u8_type = MirType(kind: MirTypeKind.U8)
+        val i8_type = MirType(kind: MirTypeKind.I8)
+        val array_type = MirType(kind: MirTypeKind.Array(u8_type, 0))
+        val raw_ptr_type = MirType(kind: MirTypeKind.Ptr(u8_type, false))
+        val zero = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), i64_type))
+        var b = self.builder
+        val result = b.emit_const_bool(false)
+        val validate_data = b.emit_cast(source, i64_type)
+        self.builder = b
+        val count = self.emit_file_write_bytes_native_call(
+            "rt_array_bytes_validate", [i64_type], i64_type, [mir_operand_copy(validate_data)])
+        b = self.builder
+        val valid_count = b.emit_binop(MirBinOp.Ge, mir_operand_copy(count), zero, bool_type)
+        val basis_block = b.new_block(Some("file_bytes_basis"))
+        val merge_block = b.new_block(Some("file_bytes_merge"))
+        b.terminate_if(mir_operand_copy(valid_count), basis_block, merge_block)
+        b.switch_to_block(basis_block)
+
+        self.builder = b
+        val source_basis = self.emit_file_write_bytes_native_call(
+            "rt_array_bytes_basis_len", [array_type], i64_type, [source])
+        b = self.builder
+        val is_packed = b.emit_binop(MirBinOp.Eq, mir_operand_copy(source_basis), mir_operand_copy(count), bool_type)
+        val fast_block = b.new_block(Some("file_bytes_packed"))
+        val generic_probe = b.new_block(Some("file_bytes_generic_probe"))
+        b.terminate_if(mir_operand_copy(is_packed), fast_block, generic_probe)
+
+        b.switch_to_block(generic_probe)
+        val source_not_packed = b.emit_binop(MirBinOp.Lt, mir_operand_copy(source_basis), zero, bool_type)
+        val generic_block = b.new_block(Some("file_bytes_generic"))
+        b.terminate_if(mir_operand_copy(source_not_packed), generic_block, merge_block)
+
+        b.switch_to_block(fast_block)
+        self.builder = b
+        val packed_source_ptr = self.emit_file_write_bytes_native_call(
+            "rt_array_bytes_basis_ptr", [array_type], i64_type, [source])
+        b = self.builder
+        val empty_count = b.emit_binop(MirBinOp.Eq, mir_operand_copy(count), zero, bool_type)
+        val nonzero_ptr = b.emit_binop(MirBinOp.Ne, mir_operand_copy(packed_source_ptr), zero, bool_type)
+        val fast_valid = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(empty_count), mir_operand_copy(nonzero_ptr), bool_type)
+        val fast_write = b.new_block(Some("file_bytes_fast_write"))
+        b.terminate_if(mir_operand_copy(fast_valid), fast_write, merge_block)
+        b.switch_to_block(fast_write)
+        val source_word = b.emit_cast(source, i64_type)
+        self.builder = b
+        val fast_written_i8 = self.emit_file_write_bytes_native_call(
+            "rt_file_write_bytes_array", [i64_type, i64_type], i8_type,
+            [path, mir_operand_copy(source_word)])
+        b = self.builder
+        val fast_written = b.emit_binop(MirBinOp.Ne, mir_operand_copy(fast_written_i8),
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), i8_type)), bool_type)
+        b.emit_copy(result, fast_written)
+        b.terminate_goto(merge_block)
+
+        b.switch_to_block(generic_block)
+        self.builder = b
+        val scratch = self.emit_file_write_bytes_native_call(
+            "rt_byte_array_new_len", [i64_type], array_type, [mir_operand_copy(count)])
+        b = self.builder
+        self.runtime_array_locals[scratch.id] = true
+        self.mark_runtime_value_local(scratch.id)
+        val scratch_word = b.emit_cast(mir_operand_copy(scratch), i64_type)
+        val scratch_nonnull = b.emit_binop(MirBinOp.Ne, mir_operand_copy(scratch_word), zero, bool_type)
+        val inspect_scratch = b.new_block(Some("file_bytes_scratch_check"))
+        val scratch_cleanup = b.new_block(Some("file_bytes_scratch_cleanup"))
+        b.terminate_if(mir_operand_copy(scratch_nonnull), inspect_scratch, merge_block)
+        b.switch_to_block(inspect_scratch)
+        self.builder = b
+        val scratch_basis = self.emit_file_write_bytes_native_call(
+            "rt_array_bytes_basis_len", [array_type], i64_type, [mir_operand_copy(scratch)])
+        b = self.builder
+        val scratch_basis_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(scratch_basis), mir_operand_copy(count), bool_type)
+        val get_scratch_ptr = b.new_block(Some("file_bytes_scratch_ptr"))
+        b.terminate_if(mir_operand_copy(scratch_basis_ok), get_scratch_ptr, scratch_cleanup)
+        b.switch_to_block(get_scratch_ptr)
+        self.builder = b
+        val scratch_ptr_i64 = self.emit_file_write_bytes_native_call(
+            "rt_array_bytes_basis_ptr", [array_type], i64_type, [mir_operand_copy(scratch)])
+        b = self.builder
+        val scratch_ptr_nonzero = b.emit_binop(MirBinOp.Ne, mir_operand_copy(scratch_ptr_i64), zero, bool_type)
+        val copy_block = b.new_block(Some("file_bytes_copy"))
+        val scratch_zero_count = b.emit_binop(MirBinOp.Eq, mir_operand_copy(count), zero, bool_type)
+        val scratch_ptr_valid = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(scratch_zero_count), mir_operand_copy(scratch_ptr_nonzero), bool_type)
+        b.terminate_if(mir_operand_copy(scratch_ptr_valid), copy_block, scratch_cleanup)
+        b.switch_to_block(copy_block)
+        val scratch_ptr = b.emit_cast(mir_operand_copy(scratch_ptr_i64), raw_ptr_type)
+        self.builder = b
+        val copied = self.emit_file_write_bytes_native_call(
+            "rt_array_bytes_copy_checked", [i64_type, raw_ptr_type, i64_type], i64_type,
+            [mir_operand_copy(validate_data), mir_operand_copy(scratch_ptr), mir_operand_copy(count)])
+        b = self.builder
+        val copy_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(copied), mir_operand_copy(count), bool_type)
+        val generic_write = b.new_block(Some("file_bytes_generic_write"))
+        b.terminate_if(mir_operand_copy(copy_ok), generic_write, scratch_cleanup)
+        b.switch_to_block(generic_write)
+        val packed_word = b.emit_cast(mir_operand_copy(scratch), i64_type)
+        self.builder = b
+        val written_i8 = self.emit_file_write_bytes_native_call(
+            "rt_file_write_bytes_array", [i64_type, i64_type], i8_type,
+            [path, mir_operand_copy(packed_word)])
+        b = self.builder
+        val written = b.emit_binop(MirBinOp.Ne, mir_operand_copy(written_i8),
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), i8_type)), bool_type)
+        b.emit_copy(result, written)
+        b.terminate_goto(scratch_cleanup)
+
+        b.switch_to_block(scratch_cleanup)
+        b.emit_call(self.runtime_file_array_free_operand(array_type), [mir_operand_copy(scratch)], MirType.unit())
+        b.terminate_goto(merge_block)
+        b.switch_to_block(merge_block)
+        self.builder = b
+        result
+
+    me runtime_file_array_free_operand(array_type: MirType) -> MirOperand:
+        val sig = MirSignature(params: [array_type], return_type: MirType.unit(), is_variadic: false, params_known: true)
+        MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_free"), MirType(kind: MirTypeKind.FuncPtr(sig))), call_origin: MirCallOrigin.Runtime)
+
+    me remember_direct_array_return_element(local: LocalId, call_name: text):
+        # The return's MIR Array type preserves storage, but field projection
+        # also needs the defining module's element layout name. Do not resolve
+        # its SymbolId against the caller's unrelated symbol table.
+        if val element_shape = bootstrap_fn_ret_array_element_shape_lookup(call_name):
+            if element_shape != "__no_struct_element__" and not self.mir_layout_or_runtime_key_is_enum(element_shape):
+                self.provider_layout_demand_v1(element_shape)
+                val owner = self.checked_array_record_layout(element_shape)
+                if owner != "": self.array_element_struct_syms[local.id] = owner
+
+    me emit_resolved_direct_call(func: MirOperand, args_in_raw: [MirOperand], return_type: MirType,
+            resolved_symbol: SymbolId? = None,
+            adapted_file_write_receipt: MirAdaptedFileWriteBytesExternReceiptV1? = None) -> LocalId:
+        val args_in = if self.verification_capture_enabled:
+            self.verification_pad_default_args_v1(resolved_symbol, args_in_raw)
+        else:
+            self.pad_trailing_default_args(func, args_in_raw, resolved_symbol)
+        val abi_func = self.direct_file_write_bytes_array_alias(func, args_in.len(), adapted_file_write_receipt)
+        val (boxed_args, freed_text_copies) = self.box_text_abi_args(abi_func, args_in)
+        val expanded_args = self.expand_text_abi_args(abi_func, boxed_args)
+        val args = self.lower_byte_array_data_ptr_abi_args(abi_func, expanded_args)
+        val effective_return_type = self.repair_direct_struct_return_type(func, return_type)
+        val legacy_func = self.direct_call_operand_with_return_type(abi_func, effective_return_type)
+        val effective_func = if self.verification_capture_enabled:
+            self.verification_call_operand_v1(legacy_func, resolved_symbol, args.len())
+        else:
+            legacy_func
+        # Predicates and self calls run before the builder take: an early
+        # return or a self call inside the window made the copy planner keep a
+        # whole-builder copy per call site. verification_capture_site_v1 reads
+        # only current_function/current_block/instructions.len(), none of which
+        # new_temp changes, so it can run first.
+        if val admitted_file_write = adapted_file_write_receipt:
+            if admitted_file_write.link_name == self.direct_call_extern_name(func) and self.direct_call_extern_name(abi_func) == "rt_file_write_bytes_array" and args.len() == 2:
+                return self.emit_adapted_file_write_bytes_call(args[0], args[1])
+        if self.verification_capture_enabled:
+            self.verification_capture_site_v1(resolved_symbol)
+        if effective_return_type.kind != MirTypeKind.Unit:
+            var b = self.builder
+            val dest = b.new_temp(effective_return_type)
+            val optional_dest: LocalId? = dest
+            b.emit(MirInst(kind: MirInstKind.Call(optional_dest, effective_func, args),
+                span: if self.verification_capture_enabled: b.current_span else: None))
+            self.builder = b
+            self.emit_boxed_text_copy_frees(freed_text_copies)
+            self.remember_optional_record_owner(dest, self.direct_call_extern_name(func))
+            match effective_return_type.kind:
+                case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
+                    self.runtime_array_locals[dest.id] = true
+                    self.mark_runtime_value_local(dest.id)
+                    self.remember_direct_array_return_element(dest, self.direct_call_extern_name(func))
+                case MirTypeKind.Struct(struct_symbol):
+                    # A direct call whose declared return type is a Named
+                    # struct (`fn make() -> P: ...`) yields a struct value
+                    # with no HIR type annotation on the Call expr itself (this
+                    # pipeline runs no expression type-inference pass -- see
+                    # struct_value_syms's own field comment). Without this,
+                    # `make(5).y` / `val p = make(5); p.y` fell through
+                    # resolve_field_index's lookup chain and silently
+                    # defaulted to field index 0, reading `x` instead of `y`.
+                    # Record the call result local -> struct NAME here,
+                    # mirroring how lower_struct_construct/function params
+                    # already register direct constructions and typed
+                    # parameters into the same map.
+                    val registered_shape = self.direct_call_struct_return_shape(func)
+                    if struct_symbol != None and self.bitfield_map.has(struct_symbol.id):
+                        self.bitfield_value_syms[dest.id] = struct_symbol.id
+                    elif registered_shape != "":
+                        self.struct_value_syms[dest.id] = registered_shape
+                    elif struct_symbol != None:
+                        # Presence alone does not unwrap HirSymbol?: the .name
+                        # read needs the concrete payload (ABI defect class
+                        # 4710b22a991).
+                        if val present_struct_sym = self.symbols.get_symbol_raw(struct_symbol.id):
+                            val struct_sym: HirSymbol = present_struct_sym
+                            # Declaring-module key, not the leaf: a local
+                            # `self._parse() -> Fat32Bpb` shares its leaf with
+                            # other modules (mir_result_ok_payload_bare_owner_2026-11-22).
+                            self.struct_value_syms[dest.id] = if struct_sym.kind == SymbolKind.Struct: self.struct_value_provenance_key(struct_sym) else: struct_sym.name
+                case _: ()
+            return dest
+        var bu = self.builder
+        val optional_dest: LocalId? = None
+        bu.emit(MirInst(kind: MirInstKind.Call(optional_dest, effective_func, args),
+            span: if self.verification_capture_enabled: bu.current_span else: None))
+        val temp = bu.new_temp(MirType.unit())
+        self.builder = bu
+        self.emit_boxed_text_copy_frees(freed_text_copies)
+        temp
+
+    me emit_boxed_text_copy_frees(copies: [LocalId]):
+        """`rt_string_free` each boxed text copy right after the call that
+        read it. `rt_string_builder_push` copies the bytes into its own
+        buffer, so the copy has no other holder (seed #14486, todo 878);
+        `rt_string_free` leaves shared cache strings alone."""
+        if copies.len() == 0:
+            return
+        val free_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_free"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        for copy in copies:
+            b.emit_call(free_fn, [mir_operand_copy(copy)], MirType.i64())
+        self.builder = b
+
+    me direct_file_write_bytes_array_alias(func: MirOperand, argument_count: i64,
+            receipt: MirAdaptedFileWriteBytesExternReceiptV1?) -> MirOperand:
+        if val admitted = receipt:
+            match func.kind:
+                case MirOperandKind.Const(value, type_):
+                    match (value, type_.kind):
+                        case (MirConstValue.Str(name), MirTypeKind.FuncPtr(_)):
+                            if name != admitted.link_name: return func
+                            if val target = file_write_bytes_array_alias_target(name, admitted.signature, argument_count):
+                                val tagged_signature = MirSignature(
+                                    params: [MirType.i64(), MirType.i64()],
+                                    return_type: MirType.bool(),
+                                    is_variadic: false,
+                                    params_known: true
+                                )
+                                return MirOperand(kind: MirOperandKind.Const(
+                                    MirConstValue.Str(target),
+                                    MirType(kind: MirTypeKind.FuncPtr(tagged_signature))
+                                ), call_origin: func.call_origin)
+                        case _: ()
+                case _: ()
+        func
+
+    me adapted_file_write_bytes_receipt_for_call_v1(symbol: SymbolId, resolved_name: text) -> MirAdaptedFileWriteBytesExternReceiptV1?:
+        if not self.adapted_file_write_bytes_externs.has(symbol.id):
+            return None
+        val receipt = self.adapted_file_write_bytes_externs[symbol.id]
+        if receipt.link_name != resolved_name:
+            return None
+        val optional_info: HirSymbol? = self.symbols.get_symbol_raw(symbol.id)
+        if val present_info = optional_info:
+            val info: HirSymbol = present_info
+            var owner = info.defining_module ?? ""
+            if owner == "": owner = self.current_module_id
+            if mir_provider_callable_key(owner, "") == receipt.owner:
+                return Some(receipt)
+        None
+
+
+    me call_has_thread_transfer_boundary(name: text, symbol: SymbolId) -> bool:
+        if name != "spawn" and name != "spawn_actor":
+            return false
+        # An aliased import keeps its declaration name (`spawn`), so spelling
+        # alone also matches std.sys.pty.spawn. That owner launches a child
+        # process using a PTY handle and command line; neither argument is a
+        # task/actor payload. Use the resolved declaration owner, never the
+        # local alias. Preserve the existing transfer contract for all other
+        # spawn calls, including unresolved builtin symbols.
+        if name == "spawn":
+            val owner = self.symbols.symbol_defining_module_scalar_raw(symbol.id)
+            if mir_layout_canonical_module_name(owner) == "lib.sys.pty":
+                return false
+        true
+
+    me lower_call(callee: HirExpr, args: [HirCallArg], call_type_args: [HirType] = []) -> LocalId:
+        val is_ptr_id = m6_callee_is_pointer_identity_v1(callee, self.symbols)
+        if is_ptr_id:
+            self.m6_pointer_identity_depth = self.m6_pointer_identity_depth + 1
+        val call_result = self.lower_call_with_value(callee, args, None, call_type_args)
+        if is_ptr_id:
+            self.m6_pointer_identity_depth = self.m6_pointer_identity_depth - 1
+        if self.object_lend_expected.len() > 0:
+            self.confirm_object_lends_after_call_v1(callee, args, call_result)
+        call_result
+
+    me lower_call_with_value(callee: HirExpr, args: [HirCallArg], prelowered_callee: LocalId?, call_type_args: [HirType] = []) -> LocalId:
+        """Lower function call.
+
+        Handles both direct calls (Var) and indirect calls (closures, function pointers).
+        Intercepts GPU intrinsic calls (gpu_global_id, etc.) and emits MIR GPU instructions.
+        """
+        if not prelowered_callee.?:
+            val bitfield_construct = self.try_lower_bitfield_construct(callee, args)
+            if val bf_local = bitfield_construct:
+                return bf_local
+
+        val callee_disc = compiler_value_discriminant(callee.kind)
+        val fallback_symbol = SymbolId(id: -1)
+        var direct_symbol = fallback_symbol
+        var direct_name = ""
+        var is_direct = false
+        if not prelowered_callee.? and callee_disc == compiler_value_discriminant(HirExprKind.Var(fallback_symbol)):
+            match callee.kind:
+                case HirExprKind.Var(symbol):
+                    direct_symbol = symbol
+                    # Presence alone (.?:) does not unwrap HirSymbol?: read
+                    # .name on the concrete payload.
+                    var direct_sym_name = ""
+                    if val present_sym = self.symbols.get_symbol_raw(symbol.id):
+                        val sym: HirSymbol = present_sym
+                        direct_sym_name = sym.name
+                    direct_name = direct_sym_name
+                    is_direct = true
+                case _:
+                    self.payload_decode_failed("HirExprKind.Var", callee.span)
+        elif not prelowered_callee.? and callee_disc == compiler_value_discriminant(HirExprKind.NamedVar(fallback_symbol, "")):
+            match callee.kind:
+                case HirExprKind.NamedVar(symbol, name):
+                    # `name` already carries a --entry-closure cross-module
+                    # imported function's qualified `module.function` name
+                    # when applicable -- baked into this HIR node's payload
+                    # at HIR-lowering time (expressions.spl's `ExprKind.Ident`
+                    # case), NOT looked up here via `self.symbols` a second
+                    # time: a symbol-table rename applied during HIR lowering
+                    # does not survive the trip through the bootstrap
+                    # entry-HIR-module global into this later, separate MIR
+                    # lowering pass (the interpreter's known "mutating a
+                    # class held inside a value-type struct across a pass
+                    # boundary" landmine), even though the SAME rename is
+                    # visible to a same-pass HIR-time lookup. See
+                    # module_lowering.spl's `qualify_imported_function_symbol`
+                    # and its Ident-lowering call site (bug
+                    # bootstrap_stage2_empty_mir_bodies_2026-07-05, Probe B).
+                    direct_symbol = symbol
+                    direct_name = name
+                    is_direct = true
+                case _:
+                    self.payload_decode_failed("HirExprKind.NamedVar", callee.span)
+        elif not prelowered_callee.? and callee_disc == compiler_value_discriminant(HirExprKind.Lambda([], callee, [])):
+            # IIFE: a raw lambda literal used directly as the call callee,
+            # `(\x: x + 1)(5)`. try_inline_lambda_call below only fires for a
+            # `Var`/`NamedVar` callee resolved through `lambda_bindings` (a
+            # `val f = \x: ...` binding); a bare literal callee never reaches
+            # it, so this was previously falling through to the generic
+            # `self.lower_expr(callee)` path and hitting the loud
+            # `unsupported MIR expression: Lambda` failure. Beta-reduce it
+            # directly here instead -- no bind-time snapshot is needed since
+            # the lambda is defined and invoked at the same point, so free
+            # variables should simply see the current live scope.
+            match callee.kind:
+                case HirExprKind.Lambda(params, body, _captures):
+                    return self.lower_iife_call(params, body, args)
+                case _:
+                    pass
+
+        if is_direct:
+            self.ensure_imported_global_initialized(direct_symbol.id)
+
+        # A callee naming a per-function LOCAL or PARAMETER (`fn apply(f: fn(i64)
+        # -> i64, x: i64): f(x)`) is a value call, not a symbol call. Locals and
+        # params are bound through `bind_local` into `local_symbol_ids`, NOT
+        # `local_map` (which only a few pattern-binding sites write), so
+        # consulting `local_map` alone left a fn-typed param `is_direct` and the
+        # native link died with `undefined symbol: f`. Bug
+        # stage1_lexer_hir_fatals_eprint_and_generic_len_helper_2026-08-22.
+        # A `val f = \x: ...` binding stays on the direct path so
+        # try_inline_lambda_call below keeps beta-reducing it as before.
+        if is_direct:
+            val callee_sid = mir_expr_symbol_id_value(direct_symbol)
+            if self.find_local(callee_sid).id >= 0 and not self.lambda_bindings.has(callee_sid):
+                is_direct = false
+
+        # A module-global function-pointer SLOT is not a call target bound at
+        # lowering time: `var cleanup: fn() = default_cleanup` followed by
+        # `cleanup = replacement_cleanup` in another function must be observed
+        # by `cleanup()`. The local-variable demotion above covers only
+        # per-function SSA locals, so a global slot stayed `is_direct` and
+        # reached `emit_resolved_direct_call`, freezing the callee at its
+        # initializer. Demote when the callee names a module global that has
+        # backing static storage AND is not itself a top-level function -- a
+        # plain `foo()` call is a known function name and keeps its direct
+        # call unchanged. Bug
+        # module_global_fn_pointer_lowered_as_direct_call_2026-08-21.
+        if is_direct and not self.is_known_top_level_function(direct_name, direct_symbol):
+            val slot_symbol_id = mir_expr_symbol_id_value(direct_symbol)
+            if slot_symbol_id >= 0 and self.global_symbol_ids.contains(slot_symbol_id):
+                if self.find_global_static(slot_symbol_id).? or self.global_const_exprs.contains(slot_symbol_id):
+                    is_direct = false
+
+        if is_direct:
+            # Inline a val-bound lambda `f(args)` by beta-reduction (lambda-lift).
+            val inl = self.try_inline_lambda_call(direct_symbol, args)
+            if inl.?:
+                return inl.unwrap()
+            # Built-in Result construction: `Ok(v)` / `Err(e)` -> rt_enum_new with
+            # Result's discriminants (Ok=0, Err=1, registered in enum_variant_index).
+            if (direct_name == "Ok" or direct_name == "Err") and self.enum_variant_index.has("Result"):
+                return self.lower_enum_construct_named("Result", direct_name, args)
+            if direct_name == "Some" or direct_name == "None":
+                if not self.enum_variant_index.has("Option"):
+                    self.enum_variant_index["Option"] = ["Some", "None"]
+                    self.enum_variant_discriminants["Option"] = [0, 1]
+                return self.lower_enum_construct_named("Option", direct_name, args)
+
+        if is_direct:
+            # `print` MUST newline-terminate. The interpreter treats print and
+            # println identically -- both go through the host `print` statement,
+            # which appends a newline (95.interp/mir_interpreter.spl:1162-1171)
+            # -- so the native lane mapping `print` to the non-newline rt_print
+            # diverged from the language semantics the interpreter defines.
+            # Measured: the Stage-2 gate fixture calls print() three times and
+            # expects three LINES; the native binary emitted all three values
+            # correctly but run together as
+            # "app.cli.bootstrap_maincompiler.driver.driverapp.cli.main",
+            # failing the gate on formatting alone once every value was right.
+            # `_cli_eprint` is defined in `app.io.cli_ops` as stderr_write +
+            # trailing newline; previously this intercepted ALL calls to stdout
+            # `rt_print` without a newline
+            # (native_cli_eprint_writes_stdout_without_newline_2026-12-24).
+            # Call the real definition when in scope, and fall back to
+            # `rt_eprintln` (stderr + newline) only when unresolved/extern.
+            if direct_name == "print":
+                return self.lower_bootstrap_print_call(args, "rt_println")
+            if direct_name == "_cli_eprint" and not self.is_known_top_level_function(direct_name, direct_symbol):
+                return self.lower_bootstrap_print_call(args, "rt_eprintln")
+            if direct_name == "eprint" and not self.is_known_top_level_function(direct_name, direct_symbol):
+                return self.lower_bootstrap_print_call(args, "rt_eprintln")
+            if direct_name == "println":
+                return self.lower_bootstrap_print_call(args, "rt_println")
+            if direct_name == "panic":
+                return self.lower_bootstrap_panic_call(args)
+            if direct_name == "exit" and not self.is_known_top_level_function(direct_name, direct_symbol):
+                # prelude_builtins_rebindable_by_transitive_import_2026-08-10 (Fable decision 7):
+                # Route bare unimported `exit(code)` straight to `rt_exit` and diverge,
+                # so a transitively loaded `fn exit` cannot hijack process termination.
+                # Same-module and explicitly imported `exit` (e.g. kernel cstart.spl,
+                # `use std.io_runtime.{exit}`) satisfy `is_known_top_level_function`.
+                var exit_code_local = LocalId(id: 0)
+                if args.len() > 0:
+                    exit_code_local = self.lower_expr(args[0].value)
+                else:
+                    var b_zero = self.builder
+                    val zero_loc = b_zero.new_temp(MirType.i64())
+                    b_zero.emit_const(zero_loc, MirConstValue.Int(0), MirType.i64())
+                    self.builder = b_zero
+                    exit_code_local = zero_loc
+                var b_exit = self.builder
+                val exit_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_exit"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                b_exit.emit_call(exit_op, [mir_operand_copy(exit_code_local)], MirType.unit())
+                val exit_res = b_exit.new_temp(MirType.unit())
+                b_exit.terminate_abort("explicit exit() -- diverging, must not fall through")
+                val after_exit = b_exit.new_block(Some("after_exit"))
+                b_exit.switch_to_block(after_exit)
+                self.builder = b_exit
+                return exit_res
+            if direct_name == "__assert":
+                return self.lower_bootstrap_assert_call(args)
+            # Task #178 (text3 lane): `int("42")` -- the global value-parsing
+            # builtin call form, distinct from `i64(x)`-style fixed-width
+            # numeric casts (see primitive_cast_type_kind's comment: "int/
+            # float/bool remain calls"). Previously had NO MIR intercept at
+            # all: is_interp_builtin_fn (expressions.spl) didn't list "int"
+            # either, so HIR lowering hard-errored "unresolved name: int"
+            # before MIR lowering was ever reached. Both gaps are now closed
+            # together (that HIR-side allowlist addition is this same
+            # change). rt_string_to_int_any (runtime_native.c) normalizes a
+            # tagged-or-raw text argument via rt_interp_cstr before parsing,
+            # so this is correct whether the argument is a literal (raw) or a
+            # runtime-produced string (tagged).
+            # `str(x)` global conversion builtin (same class as `int(x)` just
+            # below): scalars render via coerce_concat_operand's shared
+            # rt_raw_*_to_string dispatch (a TAGGED heap string, exactly what
+            # rt_strcat_tagged concat consumers expect); an already-str local
+            # passes through; any other (any-typed, tagged at runtime) value
+            # routes to rt_value_to_string (tagged in, tagged out).
+            if (direct_name == "str" or direct_name == "text") and args.len() == 1 and not self.is_known_top_level_function(direct_name, direct_symbol):
+                val str_arg_local = self.lower_expr(args[0].value)
+                if self.local_is_str(str_arg_local):
+                    return str_arg_local
+                val str_src = self.coerce_concat_operand(str_arg_local)
+                val str_rendered: LocalId? = match str_src.kind:
+                    case MirOperandKind.Copy(str_sl):
+                        if str_sl.id != str_arg_local.id:
+                            Some(str_sl)
+                        else:
+                            None
+                    case _: None
+                if val str_done = str_rendered:
+                    return str_done
+                val str_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_value_to_string"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: self.bootstrap_text_type(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_str = self.builder
+                val str_res = b_str.emit_call(str_op, [mir_operand_copy(str_arg_local)], self.bootstrap_text_type())
+                self.builder = b_str
+                if val str_local = str_res:
+                    # rt_value_to_string is tagged-in/tagged-out. Preserve its
+                    # result marker through existing copy/assignment owners.
+                    self.mark_tagged_text_local(str_local.id)
+                    return str_local
+                return str_arg_local
+            if direct_name == "int" and args.len() == 1 and not self.is_known_top_level_function(direct_name, direct_symbol):
+                val int_arg_local = self.lower_expr(args[0].value)
+                val int_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_string_to_int_any"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_int = self.builder
+                val int_res = b_int.emit_call(int_op, [mir_operand_copy(int_arg_local)], MirType.i64())
+                self.builder = b_int
+                if val int_local = int_res:
+                    # This exact builtin calls the owned total raw-i64 parser:
+                    # invalid text is zero, and raw three is a present scalar.
+                    # Do not extend this provenance to arbitrary runtime/extern calls.
+                    self.static_scalar_locals[int_local.id] = true
+                    return int_local
+                return int_arg_local
+            # `len(x)` free-function form (2026-10-11): the seed accepts it
+            # natively and the HIR interpreter dispatches it by name, but the
+            # MIR lane had no intercept, so every UI/TUI module using the
+            # free form failed to build. Re-dispatch as a MethodCall on the
+            # argument -- NOT a raw rt_len call -- so the call reuses the
+            # method arm's full receiver-provenanced lowering (runtime array
+            # handle, tagged text, dict) instead of guessing from a bare
+            # name. MethodResolution.Unresolved lets the arm run its normal
+            # recovery (rt_len / rt_string_len / rt_dict_len discrimination).
+            # A resolved symbol is the program's own `len` and is called as is.
+            if direct_name == "len" and args.len() == 1 and mir_expr_symbol_id_value(direct_symbol) < 0:
+                val len_receiver = args[0].value
+                val len_method_expr = HirExpr(
+                    kind: HirExprKind.MethodCall(len_receiver, "len", [], MethodResolution.Unresolved),
+                    has_type_: false,
+                    type_: HirType(kind: HirTypeKind.Int(64, true), span: len_receiver.span),
+                    span: len_receiver.span)
+                return self.lower_method_call(len_method_expr, "len", [], MethodResolution.Unresolved, "", -1)
+            if is_gpu_intrinsic(direct_name):
+                return self.lower_gpu_intrinsic_call(direct_name, args)
+            # A class constructor's source spelling can collide across
+            # imports.  Its resolved symbol retains the defining owner, so
+            # select the owner-qualified metadata key before falling back to
+            # the legacy bare struct name.
+            var constructor_name = direct_name
+            var constructor_is_non_record = false
+            if mir_expr_symbol_id_value(direct_symbol) >= 0:
+                if val present_constructor_info = self.symbols.get_symbol_raw(direct_symbol.id):
+                    val constructor_info: HirSymbol = present_constructor_info
+                    # Resolve Struct metadata in the shared constructor before
+                    # any bare-name gate can borrow another provider's row.
+                    if constructor_info.kind == SymbolKind.Struct:
+                        return self.lower_struct_construct_with_type_args_v1(direct_symbol, direct_name, args, call_type_args)
+                    val candidate = mir_class_identity_raw(self.symbols, direct_symbol.id)
+                    if constructor_info.kind == SymbolKind.Class:
+                        self.provider_layout_demand_v1(constructor_info.name)
+                        constructor_name = candidate
+                        if not self.class_type_names.has(candidate) or not self.struct_field_order.has(candidate):
+                            # Fail closed with a DEFINED placeholder. `return nil`
+                            # from this non-optional `-> LocalId` method aborted
+                            # the seed-run compiler ("nil is forbidden by the
+                            # non-optional return contract of 'lower_call'") and
+                            # is an undefined local on the native lane; the
+                            # fatal diagnostic above is what stops the build.
+                            self.error_fatal("missing class provider metadata for {candidate}", Some(callee.span))
+                            var b_missing_class = self.builder
+                            val missing_class_local = b_missing_class.new_temp(MirType.i64())
+                            b_missing_class.emit_const(missing_class_local, MirConstValue.Int(0), MirType.i64())
+                            self.builder = b_missing_class
+                            return missing_class_local
+                    else:
+                        constructor_is_non_record = true
+            if not constructor_is_non_record and self.struct_field_order.has(constructor_name):
+                return self.lower_struct_construct_with_type_args_v1(direct_symbol, constructor_name, args, call_type_args)
+
+        # TODO(LANE ISO1, switch_operators_calls.spl:3105-3182): call arguments
+        # are lowered straight to a `mir_operand_copy(arg_local)` MirOperand
+        # (line 3182) -- an operand reference, not an emit_copy/emit_move
+        # INSTRUCTION -- so there is no existing copy-instruction to swap for
+        # a move here the way mir_lowering_stmts.spl's let-binding fallback
+        # does. Wiring a real move fact for an iso-typed argument would mean
+        # inserting a synthetic emit_move(fresh_local, arg_local) ahead of
+        # the call for every iso-typed arg across this call-lowering path's
+        # several callee shapes (direct/indirect/lambda/bitfield) -- not
+        # attempted in this lane; scoped out per binding-transfer-only.
+        var arg_operands: [MirOperand] = []
+        # Operand index -> the argument local as LOWERED, before the erased-
+        # slot boxing below replaces it: the use-site instance typing of a
+        # generic call result reads the argument's own word (text vs literal).
+        var arg_source_locals: Dict<i64, i64> = {}
+        var erased_opt_callable_inners: Dict<i64, HirType> = {}
+        val is_thread_boundary = is_direct and self.call_has_thread_transfer_boundary(direct_name, direct_symbol)
+        var call_param_types: [HirType] = []
+        var independent_call_params_known = false
+        # A Var/NamedVar callee keeps its resolved symbol even when it names a
+        # local function value and therefore is not a direct call. Recover the
+        # declared parameter types from that symbol too, so `f(3)` can promote
+        # raw payload 3 to the canonical Option handle before the callee sees
+        # it. The callee expression type remains a fallback for symbol-less
+        # function values.
+        if mir_expr_symbol_id_value(direct_symbol) >= 0:
+            if val declared_params = self.independent_call_hir_param_types_v1(direct_symbol):
+                call_param_types = declared_params
+                independent_call_params_known = true
+            else:
+                call_param_types = self.resolved_call_hir_param_types(direct_symbol)
+            val direct_is_extern = if self.extern_fn_symbols_alt < 0: self.extern_fn_symbols.contains(direct_symbol.id) else: site_alt_i64_bool_has_v1(self.extern_fn_symbols_alt, direct_symbol.id)
+            if call_param_types.len() == 0 and not direct_is_extern and self.module_fn_params.contains(direct_symbol.id):
+                var is_free_fn = false
+                if val direct_sym_row = self.symbols.get_symbol_raw(direct_symbol.id):
+                    is_free_fn = direct_sym_row.kind == SymbolKind.Function
+                if is_free_fn:
+                    val mod_params: [HirParam] = self.module_fn_params[direct_symbol.id]
+                    if mod_params.len() > 0:
+                        var mod_param_tys: [HirType] = []
+                        for mp in mod_params:
+                            mod_param_tys.push(mp.type_)
+                        call_param_types = mod_param_tys
+        if independent_call_params_known and call_param_types.len() == 0 and args.len() > 0:
+            self.error_fatal("call argument count differs from known zero-parameter declaration", Some(callee.span))
+            return self.builder.emit_const_int(0)
+        # Name-keyed prescan registry fallback: a wildcard-imported callee can
+        # carry an INVALID symbol id here, so the symbol path yields nothing
+        # and every arg erased to i64 — on rv32 the caller then marshaled a
+        # mixed (i32, i64) signature as all-i64 register pairs while the
+        # callee read the declared layout (band/policy/dram/target failures,
+        # 2026-07-24).
+        if not independent_call_params_known and call_param_types.len() == 0 and direct_name != "":
+            if val reg_param_tys = bootstrap_fn_param_hir_types_lookup(direct_name):
+                call_param_types = reg_param_tys
+        if not independent_call_params_known and call_param_types.len() == 0 and callee.has_type_:
+            # Nil-guard (stage4 lane): `has_type_` can be spuriously true
+            # while `type_` is nil on this lane -- reading `.kind` off it
+            # crashed with "field access on nil receiver". Same nil-tolerant
+            # read idiom as lower_expr's FloatLit inferred_type guard.
+            val callee_type_val = callee.type_
+            if callee_type_val != None:
+                match callee_type_val.kind:
+                    case HirTypeKind.Function(params, _, _):
+                        call_param_types = params
+                    case _:
+                        ()
+        var indirect_return: HirType? = None
+        # The declared callable signature of a typed binding or field chain
+        # (`(port.execute_fn)(x)`). Retained whole: the projected callee local
+        # may reach emission without a HIR type and enum_match_expr_type has
+        # no Field arm, so this is the only proof of the field's signature and
+        # of its aggregate return owner (bug runner_callback_field_owner_2026_10_11).
+        var declared_callable: HirType? = None
+        if not is_direct:
+            if val callable_type = self.receiver_declared_type(callee):
+                match callable_type.kind:
+                    case HirTypeKind.Function(typed_params, typed_return, _):
+                        if not lambda_abi_type_resolved(callable_type):
+                            self.error_fatal("indirect function call has an unresolved ABI type", Some(callee.span))
+                            return self.builder.emit_const_int(0)
+                        if typed_params.len() != args.len():
+                            self.error_fatal("indirect function call argument count differs from its declaration", Some(callee.span))
+                            return self.builder.emit_const_int(0)
+                        call_param_types = typed_params
+                        indirect_return = Some(typed_return)
+                        declared_callable = Some(callable_type)
+                    case _: ()
+        if not is_direct and indirect_return == None:
+            if val callable_type = self.enum_match_expr_type(callee):
+                match callable_type.kind:
+                    case HirTypeKind.Function(typed_params, typed_return, _):
+                        if not lambda_abi_type_resolved(callable_type):
+                            self.error_fatal("indirect function call has an unresolved ABI type", Some(callee.span))
+                            return self.builder.emit_const_int(0)
+                        if typed_params.len() != args.len():
+                            self.error_fatal("indirect callable argument count differs from declared signature", Some(callee.span))
+                            return self.builder.emit_const_int(0)
+                        call_param_types = typed_params
+                        indirect_return = Some(typed_return)
+                    case HirTypeKind.Any:
+                        self.error_fatal("dynamic callable requires proven arity before indirect emission", Some(callee.span))
+                        return self.builder.emit_const_int(0)
+                    case _: ()
+        # Plan before effects; source order and declared slots are distinct.
+        var named_slots: [i64] = []
+        var named_binding_name = ""
+        var has_named_arguments = false
+        for argument in args:
+            if argument.has_name:
+                has_named_arguments = true
+                break
+        if is_direct and has_named_arguments:
+            named_binding_name = self.provider_callable_symbol_name(direct_symbol, direct_name)
+            match self.named_call_slots_v1(named_binding_name, args, direct_symbol):
+                case Ok(slots): named_slots = slots
+                case Err(reason):
+                    self.error_fatal(reason, Some(callee.span))
+                    return self.builder.emit_const_int(0)
+        var source_call_args = args
+        var source_call_types = call_param_types
+        if named_slots.len() > 0:
+            if named_slots.len() < call_param_types.len() and self.provider_callable_call_origin_v1(direct_symbol) != MirCallOrigin.Source:
+                self.error_fatal("named omitted defaults require a source callable owner", Some(callee.span))
+                return self.builder.emit_const_int(0)
+            source_call_args = []
+            source_call_types = []
+            var source_index = 0
+            while source_index < args.len():
+                val slot = named_slots[source_index]
+                if slot >= call_param_types.len():
+                    self.error_fatal("named call lacks declared parameter types", Some(callee.span))
+                    return self.builder.emit_const_int(0)
+                val original = args[source_index]
+                source_call_args.push(HirCallArg(has_name: false, name: "", value: original.value, span: original.span))
+                source_call_types.push(mir_hir_type_at_v1(call_param_types, slot))
+                source_index = source_index + 1
+        val supplied_semantic_arity = if named_slots.len() > 0: call_param_types.len() else: args.len()
+        var direct_runtime_value_abi: i64 = 0
+        if is_direct and self.runtime_value_extern_abis.has(direct_symbol.id):
+            direct_runtime_value_abi = self.runtime_value_extern_abis[direct_symbol.id]
+        var direct_text_pointer_bridge = false
+        var direct_pair_text_indices: [i64] = []
+        var direct_boxed_text_indices: [i64] = []
+        var direct_tagged_text_indices: [i64] = []
+        var direct_identity_tagged_text_indices: [i64] = []
+        if is_direct and not self.provider_callable_accepts_text_value(direct_symbol):
+            val text_boundary_name = self.provider_callable_symbol_name(direct_symbol, direct_name)
+            # These registered externs already derive ptr+len or box the whole
+            # text value at emit_resolved_direct_call. Do not strip it first.
+            direct_pair_text_indices = text_arg_indices(text_boundary_name) ?? []
+            direct_boxed_text_indices = boxed_text_arg_indices(text_boundary_name) ?? []
+            # Tagged-value consumers take the text handle, never the pointer
+            # bridge. Their operand is still normalized below: a text local of
+            # unknown representation may hold a raw char*.
+            # Tagged-value rows are valid only for an extern whose declaration
+            # provenance is recorded in the provider registry. Unknown or
+            # source-defined same-name symbols must keep their own ABI.
+            if self.provider_callable_call_origin_v1(direct_symbol) == MirCallOrigin.Foreign:
+                val tagged_identity_only = tagged_text_value_arg_is_identity(text_boundary_name)
+                for tagged_index in tagged_text_value_arg_indices(text_boundary_name) ?? []:
+                    if tagged_identity_only:
+                        direct_identity_tagged_text_indices = direct_identity_tagged_text_indices.push(tagged_index)
+                    elif not int_list_contains(direct_boxed_text_indices, tagged_index):
+                        direct_tagged_text_indices = direct_tagged_text_indices.push(tagged_index)
+                    direct_boxed_text_indices = direct_boxed_text_indices.push(tagged_index)
+            # Match the pair expander's applicability guards, including raw
+            # machine-word overloads with a different semantic arity.
+            if val pair_arity = text_extern_semantic_arity(text_boundary_name):
+                if supplied_semantic_arity != pair_arity:
+                    direct_pair_text_indices = []
+            var in_range_pair_indices: [i64] = []
+            for pair_index in direct_pair_text_indices:
+                if pair_index < supplied_semantic_arity: in_range_pair_indices = in_range_pair_indices.push(pair_index)
+            direct_pair_text_indices = in_range_pair_indices
+            direct_text_pointer_bridge = true
+        # Generic free fn with a value-struct `T`: call its `$__spec_N` clone (generic_struct_spec_v1.spl);
+        # the clone's entry copy replaces the call-site copy for the substituted parameters.
+        var generic_spec_link_name = ""
+        var generic_spec_skip: [i64] = []
+        var generic_spec_concrete_return: HirType? = None
+        if is_direct and self.generic_spec_active and not has_named_arguments and named_slots.len() == 0 and not is_thread_boundary and args.len() > 0:
+            val spec_source_name = if direct_name != "": direct_name else: self.bootstrap_resolved_call_name(direct_symbol)
+            val (spec_link, spec_skip) = self.generic_spec_plan_v1(direct_symbol, self.provider_callable_symbol_name(direct_symbol, spec_source_name), args)
+            generic_spec_link_name = spec_link
+            generic_spec_skip = spec_skip
+            if generic_spec_link_name != "":
+                val spec_param_types = self.generic_spec_param_types_v1(generic_spec_link_name)
+                if spec_param_types.len() == args.len():
+                    call_param_types = spec_param_types
+                if val spec_ret_hir = self.generic_spec_return_type_v1(generic_spec_link_name):
+                    if not self.hir_type_mentions_type_param(spec_ret_hir, self.symbols):
+                        generic_spec_concrete_return = Some(spec_ret_hir)
+        var direct_arg_index = 0
+        # Indices of args this call coerced from an unsuffixed int literal
+        # into a declared float slot (lower_literal_for_typed_slot, via
+        # lower_expr_for_slot above). Recorded on the emitted call's
+        # MirSignature.int_literal_coerced_params so the Cranelift import
+        # check can honor the no-implicit-coercion cross-module contract even
+        # though the coercion runs before any module split (the operand types
+        # alone read f64 == f64 afterwards).
+        var int_literal_coerced_arg_indices: [i64] = []
+        var mut_ref_writebacks: [MirMutRefArgWriteback] = []
+        # Fresh struct call-argument temporaries (`f(g(x))`), freed after the call by
+        # release_struct_arg_temps_v1: HIR position, register and producer link of each.
+        var arg_temp_positions: [i64] = []
+        var arg_temp_regs: [i64] = []
+        var arg_temp_producers: [text] = []
+        # Unbound object temporaries (`take(Pt(..))`, `take(make(..))`, todo 611 slice 4).
+        var call_temp_positions: [i64] = []
+        var call_temp_regs: [i64] = []
+        var call_temp_syms: [i64] = []
+        # Unbound value-struct literal arguments (`f(Cap(value: i))`, native RC stage 3), freed after
+        # the call by release_literal_arg_temps_v1: HIR position, register, layout key, and inner tree of each.
+        var lit_temp_positions: [i64] = []
+        var lit_temp_regs: [i64] = []
+        var lit_temp_layouts: [text] = []
+        var lit_temp_inners: [[i64]] = []
+        # Planned site-J entry-copy lends (`relay(m)`, #13963 twin), confirmed after the call by
+        # confirm_param_copy_lends_v1: HIR position, register and param symbol of each.
+        var lend_positions: [i64] = []
+        var lend_regs: [i64] = []
+        var lend_sids: [i64] = []
+        for arg in args:
+            val current_arg_index = if named_slots.len() > 0: named_slots[direct_arg_index] else: direct_arg_index
+            direct_arg_index = direct_arg_index + 1
+            val arg_value: HirExpr = arg.value
+            val arg_kind: HirExprKind = arg_value.kind
+            if current_arg_index < call_param_types.len(): self.refuse_open_module_lambda_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index))
+            if current_arg_index < call_param_types.len() and self.callable_has_any_word_abi(mir_hir_type_at_v1(call_param_types, current_arg_index)):
+                if val adapted = self.lower_any_callable_argument(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)):
+                    arg_operands = arg_operands.push(adapted)
+                    continue
+                self.error_fatal("unable to materialize admitted dynamic callback adapter", Some(arg_value.span))
+                return self.lower_expr(HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: true, type_: HirType(kind: HirTypeKind.Int(64, true), span: arg_value.span), span: arg_value.span))
+            if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0):
+                val (adapted_opt_fn_opt, adapted_opt_inner_opt) = self.adapt_erased_opt_callable_arg_with_inner_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index), is_direct, direct_symbol, call_type_args, source_call_args, source_call_types, arg_operands)
+                if val adapted_opt_inner = adapted_opt_inner_opt:
+                    erased_opt_callable_inners[arg_operands.len()] = adapted_opt_inner
+                if val adapted_opt_fn = adapted_opt_fn_opt:
+                    arg_operands = arg_operands.push(adapted_opt_fn)
+                    continue
+            if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0) and not (is_direct and self.is_class_erased_container_fn_v1(false, direct_symbol)):
+                if val adapted_tp_fn = self.adapt_erased_typeparam_callable_arg_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)):
+                    arg_operands = arg_operands.push(adapted_tp_fn)
+                    continue
+            val fallback_arg_symbol = SymbolId(id: -1)
+            val named_var_disc = compiler_value_discriminant(HirExprKind.NamedVar(fallback_arg_symbol, ""))
+            var emitted_function = false
+            if compiler_value_discriminant(arg_kind) == named_var_disc:
+                match arg_kind:
+                    case HirExprKind.NamedVar(symbol, name):
+                        if self.find_local(mir_expr_symbol_id_value(symbol)).id < 0:
+                            val function_operand = self.named_function_operand(name)
+                            if function_operand != None:
+                                arg_operands = arg_operands.push(function_operand.unwrap())
+                                emitted_function = true
+                    case _:
+                        pass
+            if emitted_function:
+                continue
+            # A lambda passed as a first-class VALUE (`apply(\x: x+1, 5)`):
+            # materialize a raw lifted fnptr or a closure handle.
+            val lambda_disc = compiler_value_discriminant(HirExprKind.Lambda([], arg_value, []))
+            if compiler_value_discriminant(arg_kind) == lambda_disc:
+                val expected_lambda_type: HirType? = if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0):
+                    Some(mir_hir_type_at_v1(call_param_types, current_arg_index))
+                else: None
+                # `callback_compare(a, z, \l, r: l.value - r.value)`: the
+                # callee's `fn(T, T) -> i64` slot says nothing about the
+                # record behind `T`, but the sibling arguments do. Bind the
+                # binder's record identity for the lift so the lambda's field
+                # reads resolve against the real layout instead of index 0.
+                val saved_callback_bindings = self.erased_callback_record_bindings
+                self.erased_callback_record_bindings = self.erased_callback_record_bindings_for_call(source_call_args, source_call_types, arg_operands)
+                val call_hir_bindings = self.erased_callback_hir_bindings_for_call_v1(source_call_args, source_call_types, arg_operands, arg_source_locals)
+                val prev_call_hir_bindings = if call_hir_bindings.len() > 0:
+                    erased_callback_hir_bindings_swap_v1(call_hir_bindings)
+                else:
+                    {}
+                val lambda_operand = self.lower_lambda_value_for_type(arg_value, expected_lambda_type)
+                if call_hir_bindings.len() > 0:
+                    val _restored_call_hir_bindings = erased_callback_hir_bindings_swap_v1(prev_call_hir_bindings)
+                self.erased_callback_record_bindings = saved_callback_bindings
+                if lambda_operand != None:
+                    arg_operands = arg_operands.push(lambda_operand.unwrap())
+                    continue
+            # `x: mut <primitive>` param: pass a stack-slot address and write back
+            # (bug mut_param_annotation_no_reference_propagation_2026-07-20).
+            if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0 or not is_direct):
+                val mut_ref_prep = self.prepare_mut_ref_primitive_expr_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index), None)
+                if mut_ref_prep.matched:
+                    arg_operands = arg_operands.push(mut_ref_prep.operand)
+                    if mut_ref_prep.has_writeback:
+                        mut_ref_writebacks = mut_ref_writebacks.push(mut_ref_prep.writeback)
+                    continue
+            var arg_local = if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0):
+                self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(exists_in_bool_place_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)), mir_hir_type_at_v1(call_param_types, current_arg_index)), mir_hir_type_at_v1(call_param_types, current_arg_index))
+            elif current_arg_index < call_param_types.len():
+                # Named free-call args are passed in SOURCE order (HIR
+                # call_arity rejects a misbinding positional), so this slot's
+                # declared type is the one the value lands in: `takef(x: 3)`
+                # with `x: f64` is the float 3.0, not an i64 word.
+                self.lower_literal_for_typed_slot(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)) ?? self.lower_expr(self.int_slot_value_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)))
+            else:
+                self.lower_expr(arg_value)
+            if current_arg_index < call_param_types.len():
+                if hir_unsuffixed_int_literal_value(arg_value) != None and hir_type_is_declared_float_slot(mir_hir_type_at_v1(call_param_types, current_arg_index)):
+                    int_literal_coerced_arg_indices = int_literal_coerced_arg_indices.push(current_arg_index)
+                # Before option_scalar_payload_of below erases the evidence.
+                if val optional_refusal = self.call_arg_optional_into_non_optional_message(direct_name, current_arg_index, mir_hir_type_at_v1(call_param_types, current_arg_index), arg_value, arg_local):
+                    self.error_fatal(optional_refusal, Some(arg_value.span))
+                if self.hir_is_untyped_list_v1(mir_hir_type_at_v1(call_param_types, current_arg_index)):
+                    match arg_value.kind:
+                        case HirExprKind.ArrayLit(_, _): ()
+                        case _:
+                            if val arg_arr_hir = self.find_local_hir_type(arg_local.id):
+                                match arg_arr_hir.kind:
+                                    case HirTypeKind.Array(elem_hir, _) | HirTypeKind.Slice(elem_hir):
+                                        val rec_name = self.record_name_for_any_element_v1(elem_hir)
+                                        if rec_name != "":
+                                            self.warn_any_record_element_v1(rec_name, "list argument", Some(arg_value.span))
+                                    case _: ()
+            if is_direct and not has_named_arguments and named_slots.len() == 0 and self.arg_temp_enabled:
+                val arg_temp_producer = self.rsf_expr_fresh_call_link_v1(arg_value)
+                if arg_temp_producer != "" and self.is_plain_fresh_struct_call_v1(arg_value, arg_local):
+                    arg_temp_positions.push(direct_arg_index - 1)
+                    arg_temp_regs.push(arg_local.id)
+                    arg_temp_producers.push(arg_temp_producer)
+            if is_direct and (not has_named_arguments or named_slots.len() == args.len()) and call_type_args.len() == 0 and self.lit_arg_temp_enabled:
+                # The literal's own Aggregate dest, read before any later argument resets it.
+                # For named calls, `current_arg_index` is the resolved callee parameter slot.
+                val lit_temp_layout = self.rsf_fresh_ctor_layout_key_v1(arg_value)
+                if lit_temp_layout != "" and arg_local.id >= 0 and self.last_literal_object_local == arg_local.id:
+                    lit_temp_positions.push(current_arg_index)
+                    lit_temp_regs.push(arg_local.id)
+                    lit_temp_layouts.push(lit_temp_layout)
+                    lit_temp_inners.push(self.rsf_leaf_inner_indices_v1(arg_value, lit_temp_layout))
+            if is_direct and not has_named_arguments and named_slots.len() == 0 and call_type_args.len() == 0 and self.object_temp_enabled:
+                val call_temp_sym = self.rsf_temp_object_confirmed_v1(arg_value, arg_local)
+                if call_temp_sym >= 0:
+                    call_temp_positions.push(direct_arg_index - 1)
+                    call_temp_regs.push(arg_local.id)
+                    call_temp_syms.push(call_temp_sym)
+            if is_direct and not has_named_arguments and named_slots.len() == 0 and self.param_copy_lend_planned.len() > 0:
+                val lend_sid = self.rsf_planned_lend_sid_v1(arg_value)
+                if lend_sid >= 0:
+                    lend_positions.push(direct_arg_index - 1)
+                    lend_regs.push(arg_local.id)
+                    lend_sids.push(lend_sid)
+            arg_source_locals[arg_operands.len()] = arg_local.id
+            # A struct bound to a callee `T` parameter: the callee's entry copy
+            # cannot see it through the erased slot (#13438 twin).
+            if is_direct and not has_named_arguments and named_slots.len() == 0 and not is_thread_boundary:
+                if not int_list_contains(generic_spec_skip, direct_arg_index - 1):
+                    arg_local = self.copy_struct_arg_for_generic_param_v1(direct_symbol, direct_arg_index - 1, arg_value, arg_local)
+            var boundary_transfer_mode = MirTransferMode.Copy
+            var boundary_transfer_payload = MirTransferPayload.InlineCopy
+            var boundary_runtime_classify = true
+            var sffi_field: HirType? = None
+            if is_direct and current_arg_index < call_param_types.len():
+                val unit_param = mir_hir_type_at_v1(call_param_types, current_arg_index)
+                sffi_field = self.sffi_unit_field_v1(direct_symbol, Some(unit_param))
+                if sffi_field.is_some():
+                    arg_local = self.unit_word_v1(arg_local, self.unit_layout_of_type_v1(unit_param))
+            if current_arg_index < call_param_types.len():
+                val declared_param_type = sffi_field ?? mir_hir_type_at_v1(call_param_types, current_arg_index)
+                self.refuse_struct_key_generic_call_v1(direct_name, direct_symbol, call_param_types, current_arg_index, arg_value, arg_local)
+                arg_local = self.coerce_native_trait_object(arg_local, arg_value, declared_param_type)
+                # A scalar Optional passed where the plain scalar is declared
+                # (`g(v)` after `if v != nil:`) hands over the payload, not
+                # the Option handle.
+                if hir_type_is_plain_scalar(declared_param_type):
+                    arg_local = self.option_scalar_payload_via(arg_local, "rt_unwrap_or_trap")
+                    if val argument_hir = self.find_local_hir_type(arg_local.id):
+                        # Tagged `T`/Any word into a declared scalar slot:
+                        # decode (the x8 class of PR #5661).
+                        if self.local_needs_erased_decode(arg_local.id, argument_hir):
+                            arg_local = self.decode_erased_word_v1(arg_local, self.lower_type(declared_param_type), true)
+                else:
+                    # A nil-checked `T?` text/collection/tuple into a declared
+                    # plain `T` parameter hands over the unwrapped payload
+                    # before text pointer/tagged bridging inspects the slot.
+                    arg_local = self.option_non_scalar_payload_argument_v1(arg_value, arg_local, declared_param_type)
+                # Internal Simple text parameters accept the complete text
+                # value. Unwrapping a tagged handle here discards its length.
+                # Keep the existing pointer bridge at extern/unknown owners;
+                # dedicated extern pair/boxed argument expansion stays intact.
+                if direct_runtime_value_abi == 0 and direct_text_pointer_bridge and not int_list_contains(direct_pair_text_indices, current_arg_index) and not int_list_contains(direct_boxed_text_indices, current_arg_index):
+                    arg_local = self.bridge_tagged_text_direct_arg(arg_local, declared_param_type)
+                # Bug stage3_selfbuild_raw_text_strict_extern_2026-11-18: a
+                # `for key in keys` binder, a literal, or a `text` parameter
+                # fed from either holds a RAW char*. Strict tagged decoders
+                # (rt_core_as_string) reject it: rt_hash_text returned 0
+                # for every key and the Stage 3 compiler's selected-export
+                # table missed every lookup. Keep a tagged handle (statically
+                # proven: no code; otherwise one rt_interp_cstr word compare)
+                # and box only a raw operand.
+                if direct_runtime_value_abi == 0 and int_list_contains(direct_tagged_text_indices, current_arg_index):
+                    match declared_param_type.kind:
+                        case HirTypeKind.Str: arg_local = self.ensure_tagged_str(arg_local)
+                        case _: ()
+                match declared_param_type.kind:
+                    case HirTypeKind.Float(_):
+                        boundary_transfer_mode = MirTransferMode.Copy
+                        boundary_runtime_classify = false
+                    case HirTypeKind.Bool:
+                        boundary_transfer_mode = MirTransferMode.Copy
+                        boundary_runtime_classify = false
+                    case HirTypeKind.Char:
+                        boundary_transfer_mode = MirTransferMode.Copy
+                        boundary_runtime_classify = false
+                    case HirTypeKind.Unit:
+                        boundary_transfer_mode = MirTransferMode.Copy
+                        boundary_runtime_classify = false
+                    case HirTypeKind.Never:
+                        boundary_transfer_mode = MirTransferMode.Copy
+                        boundary_runtime_classify = false
+                    case HirTypeKind.Int(declared_width, _):
+                        boundary_transfer_mode = MirTransferMode.Copy
+                        boundary_runtime_classify = false
+                        # Narrow to the DECLARED width at the call boundary:
+                        # untyped literal/expr args lower as i64, and on rv32
+                        # ilp32 an i64 operand marshals as a REGISTER PAIR —
+                        # an `fn f(a: i32, b: i64)` callee then read shifted
+                        # registers for every later param (band/policy/dram/
+                        # target NVMe fw failures, 2026-07-24).
+                        if declared_width < 64:
+                            val declared_mir_ty = self.lower_type(declared_param_type)
+                            val optional_arg_op_ty: MirType? = self.local_mir_type_of(arg_local)
+                            if optional_arg_op_ty != None:
+                                if val present_arg_op_ty = optional_arg_op_ty:
+                                    val arg_op_ty: MirType = present_arg_op_ty
+                                    if arg_op_ty.kind == MirTypeKind.I64 or arg_op_ty.kind == MirTypeKind.U64:
+                                        var b_narrow = self.builder
+                                        arg_local = b_narrow.emit_cast(mir_operand_copy(arg_local), declared_mir_ty)
+                                        self.builder = b_narrow
+                    case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                        # any_slot_holds_untagged_scalar_2026-08-05 (pure-Simple
+                        # parity gap): a scalar argument passed into an
+                        # `Any`-typed parameter must be tagged into a
+                        # RuntimeValue at the call boundary, mirroring the
+                        # proven dict-key/array-element box_runtime_value call
+                        # sites (literals.spl:79,108,163,174). Without this the
+                        # callee's `Any` param holds a raw untagged bit
+                        # pattern and every consumer (`.to_text()`, `==`, ...)
+                        # misreads it. box_runtime_value no-ops for an
+                        # already-tagged/str/array/dict local. An erased
+                        # generic `T` parameter is the same slot (generics =
+                        # one erased body, 2026-10-31): i64 outside the
+                        # 61-bit range goes through the wide heap box, f64
+                        # through rt_value_float, a record pointer passes.
+                        #
+                        # A text argument keeps its IDENTITY (bug
+                        # s2-transient-promote-dangle, 2026-11-16): plain
+                        # box_runtime_value copies any text local without a
+                        # static tagged note (every call result) through
+                        # rt_string_new, so `transient_promote<text>(digest)`
+                        # / `rt_transient_heap_promote<T>(digest)` retained a
+                        # persistent COPY while the caller returned the
+                        # original, freed at scope end. The dictionary-key
+                        # boxer asks rt_string_data at run time and copies
+                        # only a borrowed char*; non-text locals fall through
+                        # to box_runtime_value unchanged. A borrowed char*
+                        # that is a heap string's own data buffer is not
+                        # copied either: the generic-argument boxer hands
+                        # over its owner (2026-11-18, defect 2 of
+                        # stage3_selfbuild_raw_text_strict_extern).
+                        # Identity-tagged-text foreign externs (rt_rc_*, rt_string_free,
+                        # rt_heap_ref_wellformed) must receive the original text operand
+                        # unchanged rather than boxing or copying a raw operand.
+                        if direct_runtime_value_abi == 0 and int_list_contains(direct_identity_tagged_text_indices, current_arg_index) and self.local_is_str(arg_local):
+                            ()
+                        else:
+                            if declared_param_type.kind == HirTypeKind.Any:
+                                arg_local = self.scalar_option_word_v1(arg_local, false)
+                                arg_local = self.box_unit_for_any_v1(arg_local)
+                            elif self.scalar_option_handle_type_v1(arg_local).is_some():
+                                arg_local = self.scalar_option_word_v1(arg_local, false)
+                            elif self.hir_type_is_bare_type_param(declared_param_type) and not (is_direct and self.is_class_erased_container_fn_v1(false, direct_symbol)):
+                                arg_local = self.box_unit_for_any_v1(arg_local)
+                            arg_local = self.box_runtime_generic_argument_v1(arg_local)
+                    case HirTypeKind.Optional(opt_inner):
+                        if self.hir_type_is_bare_type_param(opt_inner):
+                            var expected_opt_inner: HirType? = None
+                            if is_direct and call_type_args.len() > 0:
+                                expected_opt_inner = self.resolve_callee_type_param_binding_v1(direct_symbol, self.erased_type_param_name_v1(opt_inner), call_type_args)
+                            arg_local = self.encode_erased_scalar_opt_arg_v1(arg_local, arg_value, call_type_args, expected_opt_inner)
+                        else:
+                            # Producer-side provenance is the only authority that
+                            # can distinguish raw payload 3 from the nil sentinel.
+                            arg_local = self.ensure_option_handle(arg_local, declared_param_type)
+                    case HirTypeKind.Result(res_ok_inner, res_err_inner):
+                        if is_direct and (self.hir_type_is_bare_type_param(res_ok_inner) or self.hir_type_is_bare_type_param(res_err_inner)):
+                            arg_local = self.encode_erased_scalar_result_arg_v1(arg_local, arg_value, res_ok_inner, res_err_inner, call_type_args, direct_symbol)
+                    case HirTypeKind.Isolated(_):
+                        boundary_transfer_mode = MirTransferMode.OwnedMove
+                        boundary_transfer_payload = MirTransferPayload.OwnedRegion
+                        boundary_runtime_classify = false
+                        # WP-M (2026-08-06): an iso-typed call argument is an
+                        # ownership TRANSFER into the callee, same as the
+                        # iso-typed variable-to-variable let-binding site
+                        # (mir_lowering_stmts.spl's mir_hir_type_is_isolated
+                        # wiring). Prior to this, every call argument reached
+                        # arg_operands as a bare `mir_operand_copy(arg_local)`
+                        # OPERAND reference with no MIR instruction backing it
+                        # at all (see the TODO comment above this function),
+                        # so the NLL borrow checker never saw a Move fact for
+                        # `f(a)` and a subsequent `val c = a` use-after-move
+                        # went undetected. Insert a synthetic
+                        # emit_move(fresh, arg_local) ahead of the call so the
+                        # checker's moved_now forward-propagation
+                        # (borrow_graph.spl:459) picks it up, then pass the
+                        # fresh local as the argument. Scoped to this
+                        # direct-call arg loop only -- indirect/lambda callee
+                        # shapes (arg_operands.push at lines 4104/4116 above)
+                        # are unaffected and remain open gaps (filed).
+                        if not is_thread_boundary:
+                            var b_move = self.builder
+                            val moved_ty = self.local_mir_type_of(arg_local) ?? MirType.i64()
+                            val moved_local = b_move.new_temp(moved_ty)
+                            b_move.emit_move(moved_local, arg_local)
+                            self.builder = b_move
+                            arg_local = moved_local
+                    case HirTypeKind.Named(named_param_sym, named_param_args):
+                        # A nil-checked `T?` record into a declared `T`
+                        # parameter hands over the record, not the box.
+                        arg_local = self.option_record_argument_payload_v1(arg_value, arg_local, declared_param_type)
+                        if is_direct and named_param_args.len() > 0 and self.hir_type_mentions_type_param(declared_param_type, self.symbols):
+                            val named_enum_owner = self.enum_constructor_symbol_owner(named_param_sym)
+                            if named_enum_owner != "" and self.is_generic_enum_constructor_owner(named_enum_owner):
+                                arg_local = self.encode_erased_generic_enum_arg_v1(arg_local, arg_value, named_enum_owner, declared_param_type, call_type_args, direct_symbol)
+                    case _:
+                        ()
+                if direct_runtime_value_abi == 1 and current_arg_index == 1:
+                    arg_local = self.box_dict_key_v1(arg_local)
+                if direct_runtime_value_abi == 2:
+                    match declared_param_type.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                            arg_local = self.box_runtime_value(arg_local)
+                        case HirTypeKind.Named(primitive_owner, _):
+                            if self.layout_is_unit_v1(self.struct_symbol_layout_v1(primitive_owner)) or custom_primitive_tag_of_bound_symbol_v1(self.symbols, primitive_owner.id) >= 0:
+                                arg_local = self.box_runtime_value(arg_local)
+                        case _: ()
+                # Mode 2 preserves heap owner words. Semantic primitive values
+                # still need tags: raw integer 17 otherwise masquerades as a
+                # heap pointer. Fixed-i64 raw declarations never enter this path.
+                # SF1 (c), 2026-07-28 — flag-gated, DEFAULT OFF: under
+                # SIMPLE_BORROW_REF_CALL_ARGS=1 record the by-reference
+                # nature of a class-typed argument as a Mutable MIR Ref so
+                # the NLL borrow checker receives borrow input from
+                # ordinary calls (today only explicit unary `&`/`&mut`
+                # produce Ref). Default-off because s19 semantics make
+                # EVERY class param mutable-by-design (write-through — see
+                # _MirLowering/function_lowering.spl class-param binding):
+                # emitting honest Mutable refs unconditionally would flag
+                # existing valid aliasing (the same object passed twice) as
+                # a borrow conflict. Opt-in until the checker models
+                # shared-mutation semantics.
+                if (_mir_expr_sffi_env_get("SIMPLE_BORROW_REF_CALL_ARGS") ?? "") == "1":
+                    match declared_param_type.kind:
+                        case HirTypeKind.Named(cls_sym, _):
+                            # Presence alone (.?:) does not unwrap HirSymbol?:
+                            # read .name on the concrete payload.
+                            var cls_name = ""
+                            if val present_cls_rec = self.symbols.get_symbol_raw(cls_sym.id):
+                                val cls_rec: HirSymbol = present_cls_rec
+                                cls_name = cls_rec.name
+                            if cls_name != "" and self.class_type_names.has(cls_name):
+                                var b_ref = self.builder
+                                val ref_ty = self.local_mir_type_of(arg_local) ?? MirType.i64()
+                                b_ref.emit_ref(MirPlace.local_place(arg_local), MirBorrowKind.Mutable, ref_ty)
+                                self.builder = b_ref
+                        case _:
+                            ()
+            if is_thread_boundary:
+                var b_transfer = self.builder
+                val transfer_ty = self.local_mir_type_of(arg_local) ?? MirType.i64()
+                val transfer_dest = b_transfer.new_temp(transfer_ty)
+                b_transfer.emit(MirInst(kind: MirInstKind.TransferOut(
+                    transfer_dest, arg_local, MirExecutionDomain.Thread,
+                    boundary_transfer_mode, boundary_transfer_payload,
+                    boundary_runtime_classify), span: Some(arg_value.span)))
+                self.builder = b_transfer
+                arg_operands = arg_operands.push(mir_operand_copy(transfer_dest))
+            else:
+                arg_operands = arg_operands.push(mir_operand_copy(arg_local))
+
+        val source_arg_operands = arg_operands
+        if named_slots.len() > 0:
+            arg_operands = self.complete_named_call_operands_v1(named_binding_name, arg_operands, named_slots, direct_symbol)
+
+        if is_direct:
+            # A bare, unimported interpreter builtin (`env_get` without a `use`)
+            # reaches here as HIR's module-less fallback symbol: it has no
+            # native owner, so its origin is Unknown and every backend would
+            # abort on it (Phase 3 run-21 SIGABRT, driver_pipeline_lowering).
+            # Reject at the call site instead; never map it to an extern.
+            if self.provider_callable_is_builtin_fallback_v1(direct_symbol):
+                val builtin_name = if direct_name != "": direct_name else: self.bootstrap_resolved_call_name(direct_symbol)
+                self.error_fatal("interpreter-only builtin `{builtin_name}` has no native lowering: it is called without an import (MIR call origin unproven); import its std accessor (e.g. env_get_nullable from std.io_runtime)", Some(callee.span))
+                var rejected_builtin_builder = self.builder
+                val rejected_builtin_local = rejected_builtin_builder.new_temp(MirType.i64())
+                self.builder = rejected_builtin_builder
+                return rejected_builtin_local
+            val source_name = if direct_name != "": direct_name else: self.bootstrap_resolved_call_name(direct_symbol)
+            val resolved_name = self.provider_callable_symbol_name(direct_symbol, source_name)
+            var return_type = self.bootstrap_resolved_call_return_type(direct_symbol, resolved_name)
+            # A stamped `fn(..) -> R` on the callee node types the call when
+            # R carries no module-table SymbolId; a nominal R is resolved
+            # through the name-keyed cross-module return-shape registry.
+            var stamped_return: HirType? = None
+            var stamped_struct_name = ""
+            if callee.has_type_:
+                match callee.type_.kind:
+                    case HirTypeKind.Function(_, stamped_ret, _):
+                        val sr: HirType = stamped_ret
+                        if hir_type_metadata_symbol_free(sr):
+                            return_type = self.lower_type(sr)
+                            stamped_return = sr
+                        else:
+                            match sr.kind:
+                                case HirTypeKind.Named(_, _):
+                                    # A struct/enum/class R names its type by
+                                    # a SymbolId of the DEFINING module's
+                                    # table, which this table may not share;
+                                    # a colliding id of another module must
+                                    # never lend its layout, so use the
+                                    # name-keyed return-shape registry.
+                                    var sr_shape: text = bootstrap_fn_ret_shape_lookup(source_name) ?? ""
+                                    if sr_shape == "" or sr_shape == "__runtime_array__":
+                                        sr_shape = bootstrap_fn_ret_shape_lookup(resolved_name) ?? ""
+                                    if sr_shape != "" and sr_shape != "__runtime_array__":
+                                        self.provider_layout_demand_v1(sr_shape)
+                                    val sr_layout = self.declared_struct_layout_key(sr_shape)
+                                    if sr_shape != "" and sr_shape != "__runtime_array__" and not self.mir_layout_or_runtime_key_is_enum(sr_shape) and self.struct_field_order.has(sr_layout):
+                                        val sr_bare = layout_key_bare_name(sr_layout)
+                                        var sr_mir_sym: SymbolId? = None
+                                        if val sr_sym = self.struct_symbol_for_layout_key(sr_layout):
+                                            sr_mir_sym = Some(self.canonical_mir_type_symbol(sr_sym))
+                                        elif sr_layout.contains("::"):
+                                            sr_mir_sym = Some(self.canonical_mir_type_symbol_for_key_v1(sr_layout.replace("::", ".")))
+                                        elif sr_layout.contains(".") and self.class_type_names.has(sr_layout):
+                                            sr_mir_sym = Some(self.canonical_mir_type_symbol_for_key_v1(sr_layout))
+                                        else:
+                                            val sr_by_name = self.symbols.lookup_or_invalid(sr_bare)
+                                            if sr_by_name.is_valid():
+                                                if val sr_info = self.symbols.get_symbol_raw(sr_by_name.id):
+                                                    if sr_info.kind == SymbolKind.Struct or sr_info.kind == SymbolKind.Class:
+                                                        sr_mir_sym = Some(self.canonical_mir_type_symbol(sr_by_name))
+                                        if val final_sr_sym = sr_mir_sym:
+                                            return_type = MirType(kind: MirTypeKind.Struct(final_sr_sym))
+                                            stamped_struct_name = sr_layout
+                                    elif sr_shape != "" and self.mir_layout_or_runtime_key_is_enum(sr_shape):
+                                        stamped_struct_name = sr_shape
+                                case _:
+                                    ()
+                    case _:
+                        ()
+            val declared_return = self.resolved_call_hir_return_type(direct_symbol)
+            val sffi_return = self.sffi_unit_field_v1(direct_symbol, declared_return)
+            if val returned_field = sffi_return:
+                return_type = self.lower_type(returned_field)
+            if val spec_ret = generic_spec_concrete_return:
+                return_type = self.lower_type(spec_ret)
+                stamped_return = None
+                stamped_struct_name = ""
+            var direct_signature = MirSignature(params: [], return_type: return_type, is_variadic: false)
+            if independent_call_params_known or call_param_types.len() > 0:
+                # The callee's DECLARED parameter types (symbol or cross-module
+                # prescan registry above), for backends that must declare the
+                # import themselves (Cranelift). Never the caller's operands.
+                var declared_param_mir: [MirType] = []
+                for declared_param_hir in call_param_types:
+                    declared_param_mir = declared_param_mir.push(self.lower_type(self.sffi_unit_field_v1(direct_symbol, Some(declared_param_hir)) ?? declared_param_hir))
+                var coerced_param_marks: [bool] = []
+                var coerced_mark_i = 0
+                while coerced_mark_i < declared_param_mir.len():
+                    coerced_param_marks = coerced_param_marks.push(int_list_contains(int_literal_coerced_arg_indices, coerced_mark_i))
+                    coerced_mark_i = coerced_mark_i + 1
+                direct_signature = MirSignature(params: [], return_type: return_type, is_variadic: false,
+                    declared_params: declared_param_mir, declared_params_known: true,
+                    int_literal_coerced_params: coerced_param_marks)
+            elif arg_operands.len() > 0 and resolved_name != "":
+                # No declared types reached this call: the callee has no `->`
+                # (nil surface type) and a nominal param keeps its plain param
+                # record rejected. Its ABI param record still states every
+                # register class, so the import is declared from it instead of
+                # staying unknown (which refuses any float argument). The
+                # arguments above were lowered without declared slots; a class
+                # mismatch is reported by the backend, never coerced.
+                val abi_declared = self.callable_abi_declared_params_v1(resolved_name)
+                if abi_declared.len() > 0:
+                    direct_signature = MirSignature(params: [], return_type: return_type, is_variadic: false,
+                        declared_params: abi_declared, declared_params_known: true)
+            if val declared_signature = self.exact_extern_signatures.get(mir_expr_symbol_id_value(direct_symbol)):
+                if declared_signature.params.len() != arg_operands.len():
+                    self.error_fatal("fixed extern call argument count differs from its declaration", None)
+                    var rejected_builder = self.builder
+                    val rejected_local = rejected_builder.new_temp(declared_signature.return_type)
+                    self.builder = rejected_builder
+                    return rejected_local
+                direct_signature = declared_signature
+                return_type = declared_signature.return_type
+            val func_operand = if resolved_name != "":
+                MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str(if generic_spec_link_name != "": generic_spec_link_name else: resolved_name),
+                    MirType(kind: MirTypeKind.FuncPtr(direct_signature))
+                ), call_origin: self.provider_callable_call_origin_v1(direct_symbol))
+            else:
+                self.symbol_to_operand(direct_symbol)
+            val adapted_receipt = self.adapted_file_write_bytes_receipt_for_call_v1(direct_symbol, resolved_name)
+            var result = self.emit_resolved_direct_call(func_operand, arg_operands, return_type, direct_symbol, adapted_receipt)
+            self.emit_mut_ref_primitive_writebacks_v1(mut_ref_writebacks)
+            if val returned_field = sffi_return:
+                if val returned_unit = declared_return:
+                    self.remember_local_hir_type(result.id, returned_field, 0, 0)
+                    return self.unit_of_word_v1(result, returned_unit)
+            if direct_runtime_value_abi != 0 and return_type.kind == MirTypeKind.I8:
+                var abi_builder = self.builder
+                val wide_result = abi_builder.emit_cast(mir_operand_copy(result), MirType.i64())
+                val zero_result = abi_builder.emit_const_int(0)
+                result = abi_builder.emit_binop(MirBinOp.Ne, mir_operand_copy(wide_result), mir_operand_copy(zero_result), MirType.bool())
+                self.builder = abi_builder
+            result = self.extern_runtime_tuple_array_to_native(result, direct_symbol)
+            var final_call_result = result
+            if val spec_ret = generic_spec_concrete_return:
+                self.remember_call_hir_return_with_override_v1(result, direct_symbol, Some(spec_ret))
+            else:
+                self.remember_call_hir_return(result, direct_symbol)
+                self.infer_erased_call_result_records(result, direct_symbol, source_call_args, source_call_types, source_arg_operands, arg_source_locals)
+                self.remember_erased_scalar_call_result(result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
+                if stamped_struct_name != "" and not self.struct_value_syms.contains(result.id):
+                    self.struct_value_syms[result.id] = stamped_struct_name
+                if stamped_return != None:
+                    val stamped_t: HirType = stamped_return
+                    self.remember_local_hir_type(result.id, stamped_t, 0, 0)
+                    match stamped_t.kind:
+                        case HirTypeKind.Optional(_):
+                            self.option_value_locals[result.id] = true
+                            self.mark_runtime_value_local(result.id)
+                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                            self.runtime_array_locals[result.id] = true
+                            self.mark_runtime_value_local(result.id)
+                        case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                            self.mark_runtime_value_local(result.id)
+                        case _:
+                            ()
+                val scalar_call_result = self.decode_erased_scalar_call_payload(result, direct_symbol, source_call_args, source_call_types, arg_source_locals, call_type_args, erased_opt_callable_inners)
+                val decoded_call_result = self.decode_erased_user_enum_call_payload_v1(scalar_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals, call_type_args)
+                val tuple_or_raw_result = self.tuple_bound_call_result_v1(decoded_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
+                final_call_result = self.decode_erased_unit_call_result_v1(tuple_or_raw_result, direct_symbol, source_call_args, source_call_types, arg_source_locals, call_type_args)
+            if not self.verification_capture_enabled:
+                # A redirected generic call is published under its clone's link name: only that name reaches
+                # `fresh_*_returns`, so a call that stayed on the erased (aliasing) body is never released.
+                self.last_plain_struct_call_name = if generic_spec_link_name != "": generic_spec_link_name else: resolved_name
+                self.last_plain_struct_call_local = final_call_result.id
+                if generic_spec_link_name != "":
+                    val spec_return: HirType? = self.generic_spec_return_type_v1(generic_spec_link_name)
+                    if val spec_type = spec_return:
+                        self.remember_local_hir_type(final_call_result.id, spec_type, 0, 0)
+                        match spec_type.kind:
+                            case HirTypeKind.Array(_, _):
+                                self.runtime_array_locals[final_call_result.id] = true
+                                self.mark_runtime_value_local(final_call_result.id)
+                            case _: ()
+                self.note_plain_factory_object_v1(final_call_result, resolved_name)
+            self.release_struct_arg_temps_v1(resolved_name, args, arg_temp_positions, arg_temp_regs, arg_temp_producers, final_call_result)
+            self.release_call_temp_objects_v1(resolved_name, args, call_temp_positions, call_temp_regs, call_temp_syms, final_call_result)
+            self.release_literal_arg_temps_v1(resolved_name, args, lit_temp_positions, lit_temp_regs, lit_temp_layouts, lit_temp_inners, final_call_result)
+            self.confirm_param_copy_lends_v1(resolved_name, args, lend_positions, lend_regs, lend_sids, final_call_result)
+            return final_call_result
+
+        # Field-method fallback can supply the projected callable so its
+        # receiver is not evaluated a second time. Argument lowering above
+        # remains shared with ordinary calls.
+        var callee_local = LocalId(id: -1)
+        if prelowered_callee.?:
+            callee_local = prelowered_callee.unwrap()
+        else:
+            callee_local = self.lower_expr(callee)
+        var function_type = self.find_local_hir_type(callee_local.id)
+        if not function_type.?:
+            function_type = self.enum_match_expr_type(callee)
+        # A projected callback field whose local carries no callable type
+        # (or an erased word type) calls under its declared field signature;
+        # that is what proves the indirect return owner for `.status` reads.
+        var callee_type_is_callable = false
+        if val recovered_callable = function_type:
+            match recovered_callable.kind:
+                case HirTypeKind.Function(_, _, _): callee_type_is_callable = true
+                case HirTypeKind.Optional(recovered_inner):
+                    match recovered_inner.kind:
+                        case HirTypeKind.Function(_, _, _): callee_type_is_callable = true
+                        case _: ()
+                case _: ()
+        if not callee_type_is_callable and declared_callable.?:
+            function_type = declared_callable
+        # `if val cb = self.opt_fn:` binds the raw Option word and keeps its
+        # declared `Option<fn(..) -> R>` type; the present edge already ran.
+        # Call the payload under the inner signature (rt_unwrap_or_self reads
+        # both the boxed and the flat Option lane).
+        if val optional_callable = function_type:
+            match optional_callable.kind:
+                case HirTypeKind.Optional(optional_inner):
+                    match optional_inner.kind:
+                        case HirTypeKind.Function(_, _, _):
+                            callee_local = self.option_payload_or_self(callee_local)
+                            function_type = Some(optional_inner)
+                        case _: ()
+                case _: ()
+        val indirect_call_result = self.emit_typed_function_value_call(callee_local, arg_operands, function_type, callee.span, indirect_return, call_param_types, arg_operands.len())
+        self.emit_mut_ref_primitive_writebacks_v1(mut_ref_writebacks)
+        indirect_call_result
+
+    me emit_typed_function_value_call(callee_local: LocalId, arg_operands: [MirOperand], function_type: HirType?, call_span: Span, indirect_return: HirType?, call_param_types: [HirType], args_len: i64) -> LocalId:
+        # The helper proves the signature from the declared function type;
+        # the caller's parameter/return bindings are outside this method's scope.
+        var param_types: [MirType] = []
+        var ret_type = MirType.i64()
+        var indirect_hir_return: HirType? = None
+        var indirect_signature_proven = false
+        var indirect_scalar_source_proven = false
+        if val declared_type = function_type:
+            match declared_type.kind:
+                case HirTypeKind.Function(declared_params, declared_return, _):
+                    if not lambda_abi_type_resolved(declared_return):
+                        self.error_fatal("indirect callable has an unresolved declared return type", Some(call_span))
+                        return self.builder.emit_const_int(0)
+                    if not lambda_abi_type_resolved(declared_type):
+                        self.error_fatal("indirect callable has an unresolved declared parameter type", Some(call_span))
+                        return self.builder.emit_const_int(0)
+                    if declared_params.len() != arg_operands.len():
+                        self.error_fatal("indirect callable argument count differs from declared signature", Some(call_span))
+                        return self.builder.emit_const_int(0)
+                    var indirect_param_index = 0
+                    while indirect_param_index < declared_params.len():
+                        param_types.push(self.lower_type(declared_params[indirect_param_index]))
+                        indirect_param_index = indirect_param_index + 1
+                    ret_type = self.lower_type(declared_return)
+                    indirect_hir_return = Some(declared_return)
+                    indirect_scalar_source_proven = lambda_scalar_source_signature_v1(declared_type)
+                    indirect_signature_proven = true
+                case _: ()
+        if not indirect_signature_proven and not self.nogc_strict:
+            if val callee_mir = self.local_mir_type_of(callee_local):
+                match callee_mir.kind:
+                    case MirTypeKind.FuncPtr(legacy_signature):
+                        if legacy_signature.params_known and legacy_signature.params.len() == args_len and not legacy_signature.is_variadic:
+                            param_types = legacy_signature.params
+                            ret_type = legacy_signature.return_type
+                            indirect_signature_proven = true
+                    case _: ()
+        if not indirect_signature_proven:
+            self.error_fatal("indirect callable lacks a proven function signature", Some(call_span))
+            return self.builder.emit_const_int(0)
+        # Retain the conservative legacy unknown marker for erased/reference
+        # source types. Only a scalar HIR declaration grants scalar admission.
+        val sig = MirSignature(params: param_types, return_type: ret_type, is_variadic: false, params_known: indirect_scalar_source_proven)
+        val indirect_result = self.emit_function_value_call(callee_local, arg_operands, sig, ret_type)
+        if val result_hir = indirect_hir_return:
+            self.remember_local_hir_type(indirect_result.id, result_hir, 0, 0)
+            match result_hir.kind:
+                case HirTypeKind.Named(owner, _):
+                    if val declaration = self.symbols.get_symbol_raw(owner.id):
+                        if declaration.kind == SymbolKind.Struct or declaration.kind == SymbolKind.Class:
+                            val layout_key = self.declared_struct_layout_key(self.composite_layout_key(declaration))
+                            if self.struct_field_order.has(layout_key):
+                                self.struct_value_syms[indirect_result.id] = layout_key
+                        elif declaration.kind == SymbolKind.Enum:
+                            val enum_key = self.struct_value_provenance_key(declaration)
+                            if enum_key != "":
+                                self.struct_value_syms[indirect_result.id] = enum_key
+                case HirTypeKind.Optional(_):
+                    self.option_value_locals[indirect_result.id] = true
+                    self.mark_runtime_value_local(indirect_result.id)
+                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                    self.runtime_array_locals[indirect_result.id] = true
+                    self.mark_runtime_value_local(indirect_result.id)
+                case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                    self.mark_runtime_value_local(indirect_result.id)
+                case _: ()
+        indirect_result
+
+    me emit_function_value_call(callee_local: LocalId, arg_operands: [MirOperand], sig: MirSignature, ret_type: MirType) -> LocalId:
+        """Call a function-typed VALUE (a local holding either a raw function
+        pointer or a capturing closure handle) with already-lowered operands
+        matching the supplied signature. A lifted closure receives its
+        word-sized environment before those operands. Shared by indirect
+        calls and builtin callbacks such as `arr.filter(predicate)`."""
+        # A function-typed value can be either the existing raw function
+        # pointer or a capturing closure handle. Keep raw ABI compatibility,
+        # but call a closure's lifted target with its environment first.
+        val closure_target_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_closure_func_ptr"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val closure_target_result = b.emit_call(closure_target_fn, [mir_operand_copy(callee_local)], MirType.i64())
+        if closure_target_result == None:
+            val fallback = b.emit_call_indirect(mir_operand_copy(callee_local), arg_operands, sig, ret_type)
+            self.builder = b
+            if fallback != None:
+                return fallback.unwrap()
+            val unit_local = b.new_temp(MirType.unit())
+            self.builder = b
+            return unit_local
+        val closure_target = closure_target_result.unwrap()
+        val zero = b.emit_const_int(0)
+        val is_closure = b.emit_binop(MirBinOp.Ne, mir_operand_copy(closure_target), mir_operand_copy(zero), MirType.bool())
+        val closure_block = b.new_block(Some("closure_call"))
+        val raw_block = b.new_block(Some("raw_fn_call"))
+        val merge_block = b.new_block(Some("indirect_call_merge"))
+        # The two arms join on ONE result. Writing a shared temp from both
+        # arms (emit_copy) is a multi-def SSA local that neither SSA
+        # transform repairs here (the alloca pass refuses value-returning
+        # functions, the phi pass leaves later uses of the old local
+        # unrewritten), so llc failed with "multiple definition of local
+        # value". Merge through an explicit entry-block Alloc slot instead:
+        # Store per arm, one Load at the join -- the exact instruction shape
+        # the alloca transform itself emits, so the backend already handles
+        # it. Bug stage1_lexer_hir_fatals_eprint_and_generic_len_helper_2026-08-22.
+        val result_slot: LocalId? = if ret_type.kind != MirTypeKind.Unit: Some(b.emit_entry_alloc(ret_type)) else: None
+        b.terminate_if(mir_operand_copy(is_closure), closure_block, raw_block)
+        self.builder = b
+
+        var closure_b = self.builder
+        closure_b.switch_to_block(closure_block)
+        var closure_params: [MirType] = [MirType.i64()]
+        # Normalize the compiler-owned environment to its existing word ABI.
+        # Cast preserves loan provenance; this grants no reference-call contract.
+        val closure_environment = closure_b.emit_cast(mir_operand_copy(callee_local), MirType.i64())
+        var closure_args: [MirOperand] = [mir_operand_copy(closure_environment)]
+        var closure_arg_index = 0
+        for arg_op in arg_operands:
+            closure_params = closure_params.push(if closure_arg_index < sig.params.len(): sig.params[closure_arg_index] else: MirType.i64())
+            closure_args = closure_args.push(arg_op)
+            closure_arg_index = closure_arg_index + 1
+        val closure_sig = MirSignature(params: closure_params, return_type: ret_type, is_variadic: false,
+            params_known: sig.params_known and not sig.is_variadic and sig.params.len() == arg_operands.len())
+        val closure_call_result = closure_b.emit_call_indirect(mir_operand_copy(closure_target), closure_args, closure_sig, ret_type)
+        if closure_call_result != None and result_slot != None:
+            closure_b.emit_store(mir_operand_copy(result_slot.unwrap()), mir_operand_copy(closure_call_result.unwrap()))
+        closure_b.terminate_goto(merge_block)
+        self.builder = closure_b
+
+        var raw_b = self.builder
+        raw_b.switch_to_block(raw_block)
+        val raw_call_result = raw_b.emit_call_indirect(mir_operand_copy(callee_local), arg_operands, sig, ret_type)
+        if raw_call_result != None and result_slot != None:
+            raw_b.emit_store(mir_operand_copy(result_slot.unwrap()), mir_operand_copy(raw_call_result.unwrap()))
+        raw_b.terminate_goto(merge_block)
+        self.builder = raw_b
+
+        var merge_b = self.builder
+        merge_b.switch_to_block(merge_block)
+        if result_slot != None:
+            val merged = merge_b.emit_load(mir_operand_copy(result_slot.unwrap()), ret_type)
+            self.builder = merge_b
+            return merged
+        val unit_local = merge_b.new_temp(MirType.unit())
+        self.builder = merge_b
+        unit_local
+
+    me is_mutating_method(name: text) -> bool:
+        """Allow-list of methods that mutate `self`.
+
+        Used by `lower_method_call` to trigger a post-call write-back when the
+        receiver is an indexed slot (`stack[i]`) or a field (`obj.child`). For
+        reference-semantics receivers the write-back is an idempotent re-store
+        of the same pointer; for value-semantics receivers it is the fix for
+        the lost mutation. See Rust seed bug #28.
+        """
+        match name:
+            case "push": true
+            case "write_span": true
+            case "fill_span": true
+            case "pop": true
+            case "insert": true
+            case "remove": true
+            case "clear": true
+            case "extend": true
+            # Desugared `x.f = x.f + y` (collection_desugar Pattern B) becomes
+            # `x.f.__plus_merge__(y)`; its scalar/text/record arms produce a NEW value, so
+            # a field receiver must be stored back (native_method_result_overwrites_receiver_slot_2026_10_21).
+            # A user-written array `.merge(..)` is kept for in-place extend.
+            case "__plus_merge__": true
+            case "merge": true
+            case "sort": true
+            case "sort_by": true
+            case "reverse": true
+            case "set": true
+            case "delete": true
+            case "append": true
+            case "prepend": true
+            case "splice": true
+            case "drain": true
+            case "truncate": true
+            case "resize": true
+            case "fill": true
+            case "swap": true
+            case "update": true
+            case "replace": true
+            case "init": true
+            case "reset": true
+            case "inc": true
+            case "dec": true
+            case _: false
