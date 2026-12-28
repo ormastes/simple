@@ -315,40 +315,57 @@ pub fn llvm_first_duplicate_ssa_def(ir: text) -> text:
     # the shape of
     # doc/08_tracking/bug/class_instances_copy_on_bind_and_for_loop_drops_mutation_2026-08-04.md.
     # A guard that silently stops recording is worse than no guard.
-    val lines = ir.split("\n")
-    var li = 0
-    while li < lines.len():
-        val raw_line = lines[li]
-        li = li + 1
-        # Fast-skip lines that cannot be a `define ` header or `%name = ...` SSA
-        # definition before allocating trimmed/split strings.
-        if raw_line == "" or raw_line.starts_with(";") or raw_line.starts_with("@") or raw_line.starts_with("declare ") or raw_line.starts_with("}") or raw_line.starts_with("  br ") or raw_line.starts_with("  store ") or raw_line.starts_with("  ret ") or raw_line.starts_with("  call "):
+    # Single-pass O(N) byte scan without allocating `ir.split("\n")` or tail
+    # substrings: only allocates tiny `%name` / `@fn` slices on definition lines.
+    val total_len = ir.byte_len()
+    var pos = 0
+    while pos < total_len:
+        val line_start = pos
+        var line_end = pos
+        while line_end < total_len and (ir.byte_at(line_end) as i64) != 10:
+            line_end = line_end + 1
+        pos = line_end + 1
+        var trim_end = line_end
+        if trim_end > line_start and (ir.byte_at(trim_end - 1) as i64) == 13:
+            trim_end = trim_end - 1
+        var tok_start = line_start
+        while tok_start < trim_end:
+            val ch = ir.byte_at(tok_start) as i64
+            if ch != 32 and ch != 9:
+                break
+            tok_start = tok_start + 1
+        if tok_start >= trim_end:
             continue
-        val trimmed = raw_line.trim()
-        if trimmed.starts_with("define "):
-            seen = {}
-            # Same reason as the value-name extraction below: take the `@name(`
-            # token by splitting, not by slicing. On run 24 the native lane's
-            # slice produced an EMPTY function name, which is exactly the piece
-            # of the diagnostic that matters.
-            current_fn = trimmed
-            val toks = trimmed.split(" ")
-            var ti = 0
-            while ti < toks.len():
-                val tok = toks[ti]
-                ti = ti + 1
-                if tok.starts_with("@"):
-                    current_fn = tok.split("(")[0]
+        val first_b = ir.byte_at(tok_start) as i64
+        if first_b == 100 and (trim_end - tok_start) >= 7:
+            if ir.substring(tok_start, tok_start + 7) == "define ":
+                seen = {}
+                val trimmed = ir.substring(tok_start, trim_end).trim()
+                current_fn = trimmed
+                val toks = trimmed.split(" ")
+                var ti = 0
+                while ti < toks.len():
+                    val tok = toks[ti]
+                    ti = ti + 1
+                    if tok.starts_with("@"):
+                        current_fn = tok.split("(")[0]
+                continue
+        if first_b != 37:
             continue
-        if not trimmed.starts_with("%"):
+        # Match `%name ... = ...`: locate ` = ` within this line without slicing RHS.
+        var eq_pos = -1
+        var scan = tok_start + 1
+        while scan + 2 < trim_end:
+            if (ir.byte_at(scan) as i64) == 32 and (ir.byte_at(scan + 1) as i64) == 61 and (ir.byte_at(scan + 2) as i64) == 32:
+                eq_pos = scan
+                break
+            scan = scan + 1
+        if eq_pos < 0:
             continue
-        # Split at " = " rather than scanning with index_of + splitting every RHS
-        # space token (calls/aggregates often have 15-30 RHS space tokens).
-        val eq_parts = trimmed.split(" = ")
-        if eq_parts.len() < 2:
-            continue
-        val lhs = eq_parts[0]
-        val name = if lhs.contains(" "): lhs.split(" ")[0] else: lhs
+        var name_end = tok_start + 1
+        while name_end < eq_pos and (ir.byte_at(name_end) as i64) != 32:
+            name_end = name_end + 1
+        val name = ir.substring(tok_start, name_end)
         if seen.has(name):
             return "{current_fn}:{name}"
         seen[name] = true
@@ -888,31 +905,18 @@ impl MirTextCodegen for MirToLlvm:
                 bootstrap_fni = bootstrap_fni + 1
         else:
             for fn_ in sorted_funcs:
-                # Signature discovery needs no rewritten blocks. Both SSA
-                # transforms return MirFunction.with_blocks, which preserves
-                # the signature; lower the body once in the emission loop.
-                val body = MirBody.from_function(fn_)
+                # Signature discovery needs no MirBody deep-copy or rewritten
+                # blocks: read fn_.signature.return_type and fn_.blocks directly.
                 val fn_name = self.llvm_function_symbol_name(fn_.name)
-                var body_return_ty = body.bootstrap_return_type()
-                # Untyped fns lower to Unit here while their bodies still
-                # return values (crc32_finalize/crc32_chunked/crc32_verify in
-                # lib.nogc_sync_mut.compression.gzip.crc, params untyped):
-                # the Ret terminators then hit "unsupported LLVM value
-                # conversion <t> to void" and the whole module ICEs. The seed
-                # infers an untyped fn's return from its body; mirror that
-                # minimally -- a Unit-declared body whose Ret terminators
-                # return a local operand becomes word-returning (the canonical
-                # erased/int width). Const-only returns (ret_kind 3) stay
-                # Unit: `return 0` in a genuinely void fn must not change its
-                # ABI, and the crc family always has a local value return too.
+                var body_return_ty = fn_.signature.return_type
                 if body_return_ty.kind == MirTypeKind.Unit:
                     var blk_i = 0
-                    while blk_i < body.blocks.len():
-                        val blk_item: MirBlock = self.block_at(body.blocks, blk_i)
+                    while blk_i < fn_.blocks.len():
+                        val blk_item: MirBlock = self.block_at(fn_.blocks, blk_i)
                         val ret_kind = blk_item.bootstrap_ret_kind()
                         if ret_kind == 1 or ret_kind == 2:
                             body_return_ty = MirType.i64()
-                            blk_i = body.blocks.len()
+                            blk_i = fn_.blocks.len()
                         blk_i = blk_i + 1
                 val ret_ty = self.llvm_type_text(body_return_ty)
                 self.remember_function_return_type(fn_.name, ret_ty)
@@ -922,11 +926,15 @@ impl MirTextCodegen for MirToLlvm:
                 self.remember_function_return_unsigned(fn_name, ret_unsigned)
                 self.remember_function_param_types_from_signature(fn_.name, fn_.signature)
                 self.remember_function_param_types_from_signature(fn_name, fn_.signature)
+            val emit_trace_path = llvm_emit_trace_path()
             for fn_ in sorted_funcs:
                 val body = MirBody.from_function(llvm_bootstrap_ssa_function(
                     fn_, self.bootstrap_mode_enabled()))
                 val fn_name = self.llvm_function_symbol_name(fn_.name)
-                self.translate_function(fn_name, body, fn_.span)
+                if emit_trace_path == "":
+                    self.translate_function_with_ir_handle_impl(fn_name, body, fn_.span, -1, -1)
+                else:
+                    self.translate_function(fn_name, body, fn_.span)
 
         if self.unknown_func_decls.keys().len() > 0:
             self.builder.emit("")
@@ -1472,7 +1480,7 @@ impl MirTextCodegen for MirToLlvm:
         # while rejecting a Call destination whose definition was silently
         # lost by staged payload dispatch before external LLVM assembly sees
         # malformed `%lN` text.
-        val missing_call_destination = self.first_unemitted_call_destination(body)
+        val missing_call_destination = self.first_unemitted_call_destination_blocks(body.blocks)
         if missing_call_destination >= 0:
             self.codegen_error("LLVM Call destination %l{missing_call_destination} was not emitted")
 
@@ -1689,12 +1697,15 @@ impl MirTextCodegen for MirToLlvm:
         self.builder.emit("  unreachable")
 
     me first_unemitted_call_destination(body: MirBody) -> i64:
+        self.first_unemitted_call_destination_blocks(body.blocks)
+
+    me first_unemitted_call_destination_blocks(blocks: [MirBlock]) -> i64:
         """Return the first MIR Call destination without an emitted LLVM SSA
         definition, or -1 when every value-producing Call was emitted."""
         val call_disc = _sffi_mir_inst_kind_discriminant(MirInstKind.Call(None, mir_operand_const_int(0), []))
         var block_i = 0
-        while block_i < body.blocks.len():
-            val instructions = body.blocks[block_i].instructions
+        while block_i < blocks.len():
+            val instructions = blocks[block_i].instructions
             var instruction_i = 0
             while instruction_i < instructions.len():
                 val inst = instructions[instruction_i]
