@@ -12,6 +12,7 @@ One map for one directional light. Cascades remain configuration only.
 
 use std.spec.{describe, it, expect, step}
 use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{TextureId}
 use std.common.engine.math3d.{Vec3}
 use std.common.math.math.{math_abs}
 use std.nogc_sync_mut.engine.component.camera3d.{Camera3DData}
@@ -20,6 +21,7 @@ use std.nogc_sync_mut.engine.component.mesh.{Vertex3D, MeshData, directional_lig
 use std.nogc_sync_mut.engine.render.material3d.{pbr_material}
 use std.nogc_sync_mut.engine.render.reference_renderer3d.{ReferenceRenderer3D}
 use std.nogc_sync_mut.engine.render.shadow_map.{ShadowMapConfig, DirectionalShadowMap3D}
+use std.nogc_sync_mut.engine.render.software_backend3d.{CpuTexture}
 use std.nogc_sync_mut.engine.scene.node3d.{NodeStore3D}
 
 val _EPS = 0.000001
@@ -147,6 +149,34 @@ describe "ReferenceRenderer3D shadows":
             expect_near(renderer.color.at(1, y).r, 0.05)
             expect_near(renderer.color.at(2, y).r, 0.1606748)
             expect_near(renderer.color.at(3, y).r, 0.1606748)
+
+    it "keeps light from behind the surface off a bumpy front":
+        step("Light a normal-mapped wall from behind and above")
+        var nodes = NodeStore3D.create()
+        var parts = ComponentRegistry3D.create()
+        val camera = nodes.create_node("camera")
+        parts.attach(camera, Component3D.Camera(data: Camera3DData.orthographic(1.0, 1.0, 0.1, 10.0)))
+        val sun = nodes.create_node("sun")
+        # Travels down and toward the camera, so it reaches the wall's back.
+        val travel = Vec3(x: 0.0, y: -0.96, z: -0.28)
+        parts.attach(sun, Component3D.Light(data: directional_light(travel, EngineColor.white(), 1.0)))
+        var bumpy = pbr_material(EngineColor(r: 0.5, g: 0.5, b: 0.5, a: 1.0), 0.0, 1.0)
+        bumpy.normal_texture = TextureId(raw: 1)
+        val wall = nodes.create_node("wall")
+        parts.attach(wall, Component3D.Mesh(mesh: strip(-1.0, 1.0, 5.0), material: bumpy))
+        var renderer = ReferenceRenderer3D.create(4, 4)
+        # The texel leans the normal to about (0, 0.8, -0.6), toward the sun:
+        # NdotL = 0.77 - 0.17 = 0.6 although the wall itself has NdotL = -0.28.
+        renderer.textures = [CpuTexture(id: 1, width: 1, height: 1, data: [128, 230, 204, 255])]
+        renderer.render_scene(nodes, parts, camera)
+        expect(renderer.color.at(1, 1).r).to_be_greater_than(0.1)
+        step("Enable the shadow map with each kind of bias")
+        for normal_bias in [0.0, 0.5]:
+            renderer.shadow = Some(ShadowMapConfig(resolution: 16, bias: 0.5, normal_bias: normal_bias, soft_shadows: false))
+            renderer.render_scene(nodes, parts, camera)
+            # oracle: the wall blocks the sun, so 0.1 * 0.5 ambient remains
+            for texel in renderer.color.texels:
+                expect_near(texel.r, 0.05)
 
 fn strip(x0: f64, x1: f64, z: f64) -> MeshData:
     val n = Vec3(x: 0.0, y: 0.0, z: -1.0)

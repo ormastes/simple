@@ -22,6 +22,7 @@ use std.nogc_sync_mut.engine.component.mesh.{Vertex3D, MeshData, directional_lig
 use std.nogc_sync_mut.engine.render.material3d.{Material3D, pbr_material, phong_material, unlit_material}
 use std.nogc_sync_mut.engine.render.material_sampling3d.{LinearRgb}
 use std.nogc_sync_mut.engine.render.reference_renderer3d.{ReferenceRenderer3D, PickHit3D, PickError3D}
+use std.nogc_sync_mut.engine.render.renderer3d.{collect_light_instances}
 use std.nogc_sync_mut.engine.render.software_backend3d.{CpuTexture}
 use std.nogc_sync_mut.engine.scene.node3d.{NodeStore3D}
 
@@ -260,6 +261,31 @@ describe "Depth and object-ID targets":
         # oracle: orthographic depth = (z - near)/(far - near): 1.9/9.9, 4.9/9.9
         expect_near(r.depth[0], 0.1919192)
         expect_near(r.depth[1], 0.4949495)
+
+    it "gives a depth tie to the earlier node, whatever the attach order":
+        step("Attach the later node's coplanar wall first")
+        var stage = Stage.ortho()
+        val early = stage.nodes.create_node("early")
+        val late = stage.nodes.create_node("late")
+        stage.parts.attach(late, Component3D.Mesh(mesh: full_wall(2.0), material: unlit_material(EngineColor.red())))
+        stage.parts.attach(early, Component3D.Mesh(mesh: full_wall(2.0), material: unlit_material(EngineColor.green())))
+        val r = stage.draw(2, [])
+        expect(r.objects[0].raw).to_equal(early.raw)
+        expect(r.objects[1].raw).to_equal(late.raw)
+        expect(picked_node(r.pick(1, 1, r.generation))).to_equal(early.raw)
+        expect_near(r.color.at(1, 1).g, 1.0)
+
+    it "takes lights in node order, which decides the shadow-casting sun":
+        step("Attach the later sun first")
+        var stage = Stage.ortho()
+        val early = stage.nodes.create_node("early")
+        val late = stage.nodes.create_node("late")
+        stage.parts.attach(late, Component3D.Light(data: directional_light(_FORWARD, EngineColor.white(), 2.0)))
+        stage.parts.attach(early, Component3D.Light(data: directional_light(_FORWARD, EngineColor.white(), 1.0)))
+        val lights = collect_light_instances(stage.nodes, stage.parts)
+        expect(lights.len()).to_equal(2)
+        expect(lights[0].data.intensity).to_equal(1.0)
+        expect(lights[1].data.intensity).to_equal(2.0)
 
     it "reports the background as no object":
         step("Pick an empty scene")
