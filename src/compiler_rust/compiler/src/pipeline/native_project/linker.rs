@@ -548,7 +548,15 @@ fn msvc_has_threads_flag(args: &[String]) -> bool {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_clang_cl_driver(is_msvc: bool, cc: &str) -> bool {
-    is_msvc && cc.to_ascii_lowercase().contains("clang-cl")
+    if !is_msvc {
+        return false;
+    }
+    let name = cc
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(cc)
+        .to_ascii_lowercase();
+    name == "clang-cl" || name == "clang-cl.exe"
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -5861,6 +5869,8 @@ mod linker_tests {
     #[test]
     fn msvc_lld_link_default_clang_cl_detection_case_insensitive() {
         assert!(is_clang_cl_driver(true, "C:\\LLVM\\bin\\CLANG-CL.EXE"));
+        assert!(is_clang_cl_driver(true, "C:/llvm/bin/clang-cl"));
+        assert!(!is_clang_cl_driver(true, "C:\\clang-cl-dir\\cl.exe"));
         assert!(!is_clang_cl_driver(true, "C:\\VS\\bin\\cl.exe"));
         assert!(!is_clang_cl_driver(false, "clang-cl"));
 
