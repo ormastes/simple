@@ -8,7 +8,8 @@ use std.common.drawing.document.{DrawingDocument, DrawingLayer}
 use std.common.drawing.selection.{DrawingSelection, MutableSelection}
 use std.common.drawing.vector.{SkPoint}
 use std.common.drawing.paint_edit.{
-    LayerChange, PaintEdit, PaintError, PaintHistory, PixelPatch, paint_change_layer, paint_properties_edit
+    LayerChange, LayerMove, PaintEdit, PaintError, PaintHistory, PixelPatch,
+    paint_change_layer, paint_move_layer, paint_properties_edit
 }
 use std.nogc_sync_mut.drawing.brush.{BrushConfig}
 use std.nogc_sync_mut.drawing.rasterizer.{StampPoint}
@@ -232,8 +233,22 @@ class DrawingToolApp:
                 self.dirty = true
                 Ok(())
 
+    me move_layer(layer_id: i64, position: i64) -> Result<(), PaintError>:
+        """Move a layer to a position counted from the bottom, as one history
+        entry. A move to its own position records nothing."""
+        if self.stroke.is_some():
+            return Err(PaintError.StrokeActive)
+        match self.document.layer_position(layer_id):
+            case None: Err(PaintError.LayerMissing(layer_id))
+            case Some(before):
+                self.document = paint_move_layer(self.document, layer_id, position)?
+                if before != position:
+                    self.history.record("Layer order", PaintEdit.Order(LayerMove(layer_id: layer_id, before: before, after: position)))
+                    self.dirty = true
+                Ok(())
+
     me undo() -> Result<(), PaintError>:
-        """Undo the newest stroke or layer change."""
+        """Undo the newest pixel or layer edit."""
         if self.stroke.is_some():
             return Err(PaintError.StrokeActive)
         self.document = self.history.undo(self.document)?
@@ -241,7 +256,7 @@ class DrawingToolApp:
         Ok(())
 
     me redo() -> Result<(), PaintError>:
-        """Redo the stroke or layer change undone last."""
+        """Redo the pixel or layer edit undone last."""
         if self.stroke.is_some():
             return Err(PaintError.StrokeActive)
         self.document = self.history.redo(self.document)?
