@@ -151,7 +151,7 @@ use compiler.driver.driver_hir_cache.{HirEncodedBodyV1, hir_encoded_body_v1}
 use compiler.driver.driver_hir_cache.{hir_cache_misses, hir_cache_adoption_receipt_v1}
 use compiler.driver.driver_hir_worker_surface_v1.{driver_hir_worker_skeleton_selected_v1,
     driver_hir_worker_parse_failed_row_v1}
-use compiler.driver.driver_hir_cache.{hir_cache_promote_diagnostic_owner_v1, hir_module_encode_retained_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_promote_diagnostic_owner_v1, hir_module_encode_retained_v1, hir_cache_prune_projected_interface_v1}
 use compiler.driver.driver_source_receipt_index_v1.{
     driver_source_receipt_pair_key_v1, driver_source_receipt_index_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_unit_active_v1, native_file_worker_only_paths_from_env_v1}
@@ -924,10 +924,21 @@ impl CompilerDriver:
                     self.ctx, source.module_name, hir_module, {}))
                 # Drop bodies only once the cache holds them: the claim loop's
                 # reload (hir_cache_reload_body_v1) has no re-lower fallback.
+                # Apply the same dead-weight and imported-callable symbol
+                # pruning as decoded cache hits, and reset lowering.symbols so
+                # the unpruned SymbolTable containers die with this transient
+                # scope instead of being promoted below.
+                val keep_forwarders = not mir_shard_hir_residency_armed_v1()
                 if miss_cache_stored:
-                    val (projected_hir, dropped_count) = hir_module_interface_only_v1(hir_module, not mir_shard_hir_residency_armed_v1())
-                    hir_module = projected_hir
-                    miss_dropped_bodies = if dropped_count < 0: 0 else: dropped_count
+                    val (projected_hir, dropped_count) = hir_module_interface_only_v1(hir_module, keep_forwarders)
+                    if dropped_count >= 0:
+                        hir_module = hir_cache_prune_projected_interface_v1(
+                            projected_hir, keep_forwarders, keep_forwarders)
+                        lowering.symbols.reset_module()
+                        miss_dropped_bodies = dropped_count
+                    else:
+                        hir_module = projected_hir
+                        miss_dropped_bodies = 0
                 miss_interface_applied = true
         # Keep the scope active through the complete lowering. The reparsed AST
         # and all lowering scratch graphs are transient; only the canonical HIR,

@@ -1,6 +1,6 @@
 # HIR phase RSS grows ~6 MiB per module at scale (compiler_cli_build exit 88)
 
-- **Status:** open since 2026-12-24 (two full builds are over the budget, see the log lines of the row) — bodies part fixed in `51d4f0bf563` (MIR shard interface-only HIR default on, `hir_rss_slope_budget.shs --selftest` 17/17 PASS); remaining symbol-table slope tracked in `hir_mir_shard_retention_symbol_tables_2026-12-07.md`; full `compiler_cli_build` phase-log slope run pending.
+- **Status:** `verification_pending` since 2026-12-28 (cold-miss dead-weight + symbol pruning and `lowering.symbols.reset_module()` fix landed in `p1fix-lane8`; awaiting Stage-3 rebuild and full `compiler_cli_build` `SIMPLE_PHASE_RSS=1` measurement). Previously open since 2026-12-24 (bodies part fixed in `51d4f0bf563`); remaining symbol-table slope tracked in `hir_mir_shard_retention_symbol_tables_2026-12-07.md`.
 - **Found:** 2026-11-19, phase 2 bootstrap at `2cf8e62e41f`
 - **Severity:** P1. Blocks phase 2 admission (`stage2-compiler-tests` row `compiler_cli_build`)
 - **Budget check (failing spec):** `test/05_perf/compiler/hir/hir_rss_slope_budget.shs`
@@ -114,7 +114,37 @@ Nothing below explains that slope, and the budget gate is NOT re-based.
   per-phase owners (symbol table, phase memos, frontend registries) sized
   separately.
 
-## Update (2026-12-07, Batch A1-7)
+## Update (2026-12-28, p1fix-lane8)
 
-- Verified `sh test/05_perf/compiler/hir/hir_rss_slope_budget.shs --selftest` PASS (17 fixtures) after `51d4f0bf563` / `592bdfeb4b7`.
-- Pending verification: full `compiler_cli_build` `SIMPLE_PHASE_RSS` slope measurement `< 1600 KiB/module` (remaining symbol-table growth tracked in `hir_mir_shard_retention_symbol_tables_2026-12-07.md`).
+- **Cold-miss interface retention fix:** `lower_streaming_surface_source`
+  (`src/compiler/80.driver/driver_hir_pipeline_lowering.spl`) previously ran only
+  `hir_module_interface_only_v1` on cold cache misses and then unconditionally
+  called `lowering.promote_symbol_table_transient_owners()`, promoting the
+  unpruned 11-dict `SymbolTable` graph (dead private functions, docstrings,
+  nested scopes, imported layouts, unreferenced locals/provenance, and
+  imported-callable replicas) into the persistent heap. Extracted
+  `hir_cache_prune_projected_interface_v1` in
+  `src/compiler/80.driver/driver_hir_cache.spl` (shared with
+  `hir_cache_finish_decoded_projection_v1`) so cold misses run the exact same
+  dead-weight and imported-callable symbol pruning as cache hits, and call
+  `lowering.symbols.reset_module()` before pausing the transient scope so the
+  unpruned containers die with the scope.
+- **Tests:** Fixed two stale fixture bugs in
+  `test/01_unit/compiler/driver/interface_hir_dead_weight_pruning_regression_spec.spl`
+  (`LayoutAttr.default()` -> `layoutattr_default_()`, `symbols.next_scope_id = 2`)
+  and added a regression test for `hir_cache_prune_projected_interface_v1`.
+  `hir_rss_slope_budget.shs --selftest` PASS (28 fixtures); `simple-seed`
+  `--mode=interpreter`: `hir_rss_slope_worker_batch_spec` 2/2,
+  `interface_hir_dead_weight_pruning_regression_spec` 3/3,
+  `hir_decode_lines_and_prune_cost_spec` 3/3, `mir_shard_symbol_prune_spec`
+  31/31, `mir_shard_hir_residency_spec` 31/33 (`wires the call-site gate` PASS;
+  2 pre-existing unrelated failures).
+- **Pre-fix `stage2-84423ba4/simple` probe:** `SIMPLE_PHASE_RSS=1` on
+  `src/app/test_runner_new/main.spl` (`file -> obj`, `--threads 1`,
+  `--low-memory`, cold cache, `timeout 240`) reached `phase3:hir_typecheck:start`
+  at `+180981ms` (`rss_kib=1815236`, `peak_kib=2014936`, `unit picked=71`,
+  closure 81/2370, `hir-residency refused reason=file-worker-unit`, 0
+  `phase3:hir:file:start` lines before timeout). `SIMPLE_MIR_SHARD_COUNT=8` is
+  refused by strict `file -> obj` enforcement (rc=2).
+- **Status:** `verification_pending` — rebuild Stage-3 compiler with this fix
+  and run `SIMPLE_PHASE_RSS=1` full `compiler_cli_build` measurement.
