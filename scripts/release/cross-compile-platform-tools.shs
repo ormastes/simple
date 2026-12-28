@@ -39,10 +39,13 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 # shellcheck source=../lib/host.shs
 . "$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs"
+# shellcheck source=./lib/cc-link-guard.shs
+. "$SCRIPT_DIR/lib/cc-link-guard.shs"
 
 ALL_PLATFORMS="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 windows-x86_64-msvc darwin-arm64 darwin-x86_64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
 MCP_TOOLS="simple_mcp_server,simple_lsp_mcp_server,serial_mcp,t32_mcp,t32_lsp_mcp"
-CORE_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple-lsp,simple_test_runner,simple_build_runner,simple_interpreter,spm"
+CORE_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple-lsp,simple_test_runner,simple_build_runner,simple_interpreter,spm,simple_smf_run"
+SDK_TOOLS="simple_build_runner,simple_test_runner,spm,simple_lint,simple_doc_coverage,simple_smf_run"
 CARET_TOOLS="caret,caret_suite,cs"
 DEVHUB_TOOLS="devhub"
 CARET_DEVHUB_TOOLS="caret,caret_suite,cs,devhub"
@@ -50,7 +53,7 @@ IDE_LIB_TOOLS="libsimple_editor,libsimple_gui,libsimple_skia,libsimple_tooling_k
 CARET_SUITE_TOOLS="caret_suite,cs"
 CARET_SUITE_FULL_TOOLS="caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,simple_browser,$IDE_LIB_TOOLS"
 MACOS_SANDBOX_TOOLS="macos_sandbox_worker,macos_sandbox_host"
-ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple-lsp,simple_test_runner,simple_build_runner,simple_interpreter,spm,simple_lint,simple_doc_coverage,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,$IDE_LIB_TOOLS"
+ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple-lsp,simple_test_runner,simple_build_runner,simple_interpreter,spm,simple_lint,simple_doc_coverage,simple_smf_run,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,$IDE_LIB_TOOLS"
 
 usage() {
   cat <<'EOF'
@@ -234,6 +237,7 @@ resolve_tools_csv() {
     case "$_tok" in
       all) _exp="$ALL_TOOLS" ;;
       core) _exp="$CORE_TOOLS" ;;
+      sdk) _exp="$SDK_TOOLS" ;;
       mcp) _exp="$MCP_TOOLS" ;;
       caret) _exp="$CARET_TOOLS" ;;
       devhub) _exp="$DEVHUB_TOOLS" ;;
@@ -420,6 +424,10 @@ resolve_tool() {
       TOOL_ENTRY="src/app/stats/doc_coverage_dynamic.spl"
       TOOL_KIND="cli"
       ;;
+    simple_smf_run)
+      TOOL_ENTRY="src/app/smf_run/main.spl"
+      TOOL_KIND="cli"
+      ;;
     simple_browser)
       # Backend-only by default: text/json render needs no window; the winit
       # GUI library is dlopen'd only for --open.
@@ -591,6 +599,9 @@ write_linux_cc_wrapper() {
   _wrapper=$1
   _llvm_bin=$2
   _host_plat=$(host_platform_id)
+  _lock_root="${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}"
+  _ljobs="${SIMPLE_RELEASE_LINK_JOBS:-1}"
+  _lthreads="${SIMPLE_RELEASE_LINK_THREADS:-1}"
   mkdir -p "$(dirname -- "$_wrapper")"
   case "$T_FAMILY" in
     windows-mingw)
@@ -598,11 +609,8 @@ write_linux_cc_wrapper() {
         echo "cross-compile-platform-tools: missing llvm-mingw UCRT toolchain for $T_PLATFORM" >&2
         return 1
       }
-      cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_mingw/bin/clang" --target=$T_CLANG_TRIPLE -fuse-ld=lld "\$@"
-EOF
-      chmod +x "$_wrapper"
+      write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+        "$_mingw/bin/clang" "--target=$T_CLANG_TRIPLE" -fuse-ld=lld
       CC_PATH_PREFIX="$_mingw/bin:$_llvm_bin"
       ;;
     freebsd)
@@ -610,20 +618,15 @@ EOF
         echo "cross-compile-platform-tools: missing FreeBSD sysroot for $T_PLATFORM" >&2
         return 1
       }
-      cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" --target=$T_CLANG_TRIPLE $T_EXTRA_CFLAGS --sysroot="$_fbsd_sr" -fuse-ld=lld "\$@"
-EOF
-      chmod +x "$_wrapper"
+      # shellcheck disable=SC2086
+      write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+        "$_llvm_bin/clang" "--target=$T_CLANG_TRIPLE" $T_EXTRA_CFLAGS "--sysroot=$_fbsd_sr" -fuse-ld=lld
       CC_PATH_PREFIX="$_llvm_bin"
       ;;
     linux)
       if [ "$_host_plat" = "$T_PLATFORM" ]; then
-        cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" -fuse-ld=lld "\$@"
-EOF
-        chmod +x "$_wrapper"
+        write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+          "$_llvm_bin/clang" -fuse-ld=lld
         CC_PATH_PREFIX="$_llvm_bin"
       else
         _sr=$(discover_linux_sysroot) || {
@@ -639,11 +642,11 @@ EOF
         [ "$_sr" = "/" ] || _sr_flag="--sysroot=$_sr"
         _gcc_flags=""
         [ -z "$_gccdir" ] || _gcc_flags="-B$_gccdir -L$_gccdir"
-        cat > "$_wrapper" <<EOF
-#!/bin/sh
-exec "$_llvm_bin/clang" --target=$T_CLANG_TRIPLE $T_EXTRA_CFLAGS -fuse-ld=lld $_sr_flag -B$_sr_prefix/usr/$T_GNU_MULTIARCH/lib $_gcc_flags -L$_sr_prefix/usr/$T_GNU_MULTIARCH/lib -isystem $_sr_prefix/usr/$T_GNU_MULTIARCH/include "\$@"
-EOF
-        chmod +x "$_wrapper"
+        # shellcheck disable=SC2086
+        write_guarded_cc_wrapper "$_wrapper" "$_lock_root" "$_ljobs" "$_lthreads" lld \
+          "$_llvm_bin/clang" "--target=$T_CLANG_TRIPLE" $T_EXTRA_CFLAGS -fuse-ld=lld $_sr_flag \
+          "-B$_sr_prefix/usr/$T_GNU_MULTIARCH/lib" $_gcc_flags \
+          "-L$_sr_prefix/usr/$T_GNU_MULTIARCH/lib" -isystem "$_sr_prefix/usr/$T_GNU_MULTIARCH/include"
         CC_PATH_PREFIX="$_llvm_bin"
       fi
       ;;
@@ -1296,6 +1299,10 @@ run_tool_build() {
   mkdir -p "$_tcdir" "$OUT_DIR/tmp/$_tlabel"
   _single_low_mem=""
   [ "$THREADS" -le 1 ] && _single_low_mem="SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
+  _tree_budget_kib="${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}"
+  if [ -z "$_tree_budget_kib" ] && [ "$THREADS" -gt 1 ]; then
+    _tree_budget_kib=$(resolve_release_tree_memory_budget_kib)
+  fi
   _msvc_mode_env="SIMPLE_FILE_WORKERS=1 SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH:-64}"
   if [ "${SIMPLE_HIR_SHARDING:-}" = "0" ]; then
     _msvc_mode_env="$_msvc_mode_env SIMPLE_HIR_SHARDING=0"
@@ -1352,7 +1359,7 @@ run_tool_build() {
           SIMPLE_LIB="$_np_src" \
           SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
           ${SIMPLE_NATIVE_TEXT_RC:+SIMPLE_NATIVE_TEXT_RC=$SIMPLE_NATIVE_TEXT_RC} \
-          ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
+          ${_tree_budget_kib:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$_tree_budget_kib} \
           ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
           ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
           ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
@@ -1401,6 +1408,12 @@ run_tool_build() {
         elif [ -z "$_darwin_cc" ] && command -v clang >/dev/null 2>&1; then
           _darwin_cc=$(command -v clang)
         fi
+        if [ -n "$_darwin_cc" ] && [ -n "${SIMPLE_RELEASE_LINK_JOBS:-}${SIMPLE_RELEASE_LINK_THREADS:-}${SIMPLE_RELEASE_LINK_GUARD:-}" ]; then
+          _darwin_cc_wrap="$OUT_DIR/toolchain/darwin-clang"
+          write_guarded_cc_wrapper "$_darwin_cc_wrap" "${SIMPLE_RELEASE_LINK_LOCK_DIR:-$OUT_DIR/tmp/.simple-link-slots}" \
+            "${SIMPLE_RELEASE_LINK_JOBS:-1}" "${SIMPLE_RELEASE_LINK_THREADS:-1}" darwin "$_darwin_cc"
+          _darwin_cc="$_darwin_cc_wrap"
+        fi
         _darwin_path="$PATH"
         [ -n "$_darwin_llvm_bin" ] && _darwin_path="$_darwin_llvm_bin:$_darwin_path"
         (
@@ -1423,7 +1436,7 @@ run_tool_build() {
             SIMPLE_LIB="$SOURCE_ROOT/src" \
             SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
             ${SIMPLE_NATIVE_TEXT_RC:+SIMPLE_NATIVE_TEXT_RC=$SIMPLE_NATIVE_TEXT_RC} \
-            ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
+            ${_tree_budget_kib:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$_tree_budget_kib} \
             ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
             ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
             ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
@@ -1463,7 +1476,7 @@ run_tool_build() {
           SIMPLE_LIB="$SOURCE_ROOT/src" \
           SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
           ${SIMPLE_NATIVE_TEXT_RC:+SIMPLE_NATIVE_TEXT_RC=$SIMPLE_NATIVE_TEXT_RC} \
-          ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
+          ${_tree_budget_kib:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$_tree_budget_kib} \
           ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
           ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
           ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
@@ -1516,7 +1529,9 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     TOOLS_TOTAL=$((TOOLS_TOTAL + 1))
   fi
 done
-rm -f "$CACHE_DIR/hir/"*.peak_kib 2>/dev/null || true
+if [ "${SIMPLE_CLEAR_PEAK_KIB:-0}" = "1" ]; then
+  rm -f "$CACHE_DIR/hir/"*.peak_kib 2>/dev/null || true
+fi
 
 # Rewritten before the first tool and after every tool, so a run that is killed
 # mid-build (CI step time limit) leaves a receipt for what it finished.
