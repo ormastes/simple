@@ -1,6 +1,6 @@
 # Stage 2 `compile --backend=llvm` fails and prints an empty error
 
-Status: open. Found 2026-12-23 (linux_aarch64).
+Status: closed (fixed). Found 2026-12-23 (linux_aarch64); verified on admitted Stage 2 `rc.86` 2026-12-27 (linux_x86_64).
 
 ## Reproducer
 

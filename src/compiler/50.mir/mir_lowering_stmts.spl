@@ -1616,7 +1616,7 @@ impl MirLowering:
             self.generic_instance_field_struct_names[result.id] = self.generic_instance_field_struct_names[init_local.id]
         (result, copied_inner_tree)
 
-    me maybe_copy_struct_value(init_local: LocalId, struct_sym: text?, init_is_place: bool, allow_container_record_copy: bool = false) -> LocalId?:
+    me maybe_copy_struct_value(init_local: LocalId, struct_sym: text?, init_is_place: bool, allow_container_record_copy: bool = false, copy_chain: [text] = []) -> LocalId?:
         """Bug #177 (native struct local-alias copy missing): `var b = a` /
         `val b = a` for a struct-typed `a` used to alias the binding's
         symbol straight to `a`'s own local (the same `bf_sym != None or
@@ -1642,6 +1642,8 @@ impl MirLowering:
             return None
         val struct_type_name = struct_sym ?? ""
         if struct_type_name == "" or self.class_type_names.contains(struct_type_name):
+            return None
+        if copy_chain.contains(struct_type_name):
             return None
         if self.mir_layout_or_runtime_key_is_enum(struct_type_name):
             return None
@@ -1714,7 +1716,11 @@ impl MirLowering:
                                     self.generic_instance_field_struct_names[copy_source.id] = self.generic_instance_field_struct_names[init_local.id]
             case _: ()
         if val type_symbol = verified_struct_symbol:
-            val copied = self.copy_struct_value_recursive(copy_source, struct_type_name, type_symbol, [struct_type_name])
+            var next_chain: [text] = []
+            for seen_name in copy_chain:
+                next_chain.push(seen_name)
+            next_chain.push(struct_type_name)
+            val copied = self.copy_struct_value_recursive(copy_source, struct_type_name, type_symbol, next_chain)
             self.last_struct_value_copy_local = copied.id
             return copied
         None
@@ -1761,7 +1767,7 @@ impl MirLowering:
                 return Some(candidate)
         None
 
-    me maybe_copy_array_value(init_local: LocalId, effective_type: MirType, init_is_place: bool, as_list: bool = false) -> LocalId?:
+    me maybe_copy_array_value(init_local: LocalId, effective_type: MirType, init_is_place: bool, as_list: bool = false, copy_chain: [text] = []) -> LocalId?:
         """Bug #186 (native array local-alias copy missing): sibling to Bug
         #177's struct local-alias fix (maybe_copy_struct_value above), for
         runtime arrays' separate rt_array mechanism -- struct_value_syms /
@@ -1950,9 +1956,9 @@ impl MirLowering:
             if val copied_word = stored_word:
                 b_get.emit_copy(elem_tagged, copied_word)
         self.builder = b_get
-        if self.m6_value_ownership_enabled_v1() and not as_list and not copy_is_u8_array and self.m6_array_copy_depth < 4:
+        if self.m6_value_ownership_enabled_v1() and not as_list and not copy_is_u8_array and self.m6_array_copy_depth < 2:
             self.m6_array_copy_depth = self.m6_array_copy_depth + 1
-            elem_tagged = self.m6_deep_clone_array_element_word_v1(init_local, elem_tagged)
+            elem_tagged = self.m6_deep_clone_array_element_word_v1(init_local, elem_tagged, copy_chain)
             self.m6_array_copy_depth = self.m6_array_copy_depth - 1
 
         var b_push = self.builder
@@ -2220,7 +2226,7 @@ impl MirLowering:
             return copied
         ret_local
 
-    me m6_deep_clone_array_element_word_v1(source_arr: LocalId, elem_word: LocalId) -> LocalId:
+    me m6_deep_clone_array_element_word_v1(source_arr: LocalId, elem_word: LocalId, copy_chain: [text] = []) -> LocalId:
         """Deep-clone one raw element word read during `maybe_copy_array_value` when
         the element is itself a nested runtime array or a value struct (`[S1]`)."""
         var elem_hir_opt: HirType? = None
@@ -2232,22 +2238,24 @@ impl MirLowering:
         if val eh = elem_hir_opt:
             match eh.kind:
                 case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
-                    return self.m6_guarded_clone_array_word_v1(elem_word, eh)
+                    return self.m6_guarded_clone_array_word_v1(elem_word, eh, copy_chain)
                 case HirTypeKind.Dict(_, _):
-                    return self.m6_guarded_clone_dict_word_v1(elem_word, eh)
+                    return self.m6_guarded_clone_dict_word_v1(elem_word, eh, copy_chain)
                 case _: ()
         var elem_struct = self.array_element_struct_syms.get(source_arr.id) ?? ""
         if elem_struct == "" and elem_hir_opt.is_some():
             elem_struct = self.optional_payload_struct_name(elem_hir_opt.unwrap())
-        if elem_struct != "" and elem_struct != "__runtime_array__" and not self.class_type_names.contains(elem_struct) and not self.mir_layout_or_runtime_key_is_enum(elem_struct) and self.struct_field_order.contains(elem_struct):
+        if elem_struct != "" and elem_struct != "__runtime_array__" and not copy_chain.contains(elem_struct) and not self.class_type_names.contains(elem_struct) and not self.mir_layout_or_runtime_key_is_enum(elem_struct) and self.struct_field_order.contains(elem_struct):
             if val eh = elem_hir_opt:
                 self.remember_local_hir_type(elem_word.id, eh, 0, 0)
             self.struct_value_syms[elem_word.id] = elem_struct
-            if val copied_rec = self.maybe_copy_struct_value(elem_word, Some(elem_struct), true, true):
+            if val copied_rec = self.maybe_copy_struct_value(elem_word, Some(elem_struct), true, true, copy_chain):
                 return self.stored_element_word_v1(copied_rec)
         elem_word
 
-    me m6_guarded_clone_array_word_v1(raw_word: LocalId, arr_hir: HirType) -> LocalId:
+    me m6_guarded_clone_array_word_v1(raw_word: LocalId, arr_hir: HirType, copy_chain: [text] = []) -> LocalId:
+        if self.m6_array_copy_depth >= 2:
+            return raw_word
         var b = self.builder
         val slot = b.emit_entry_alloc(MirType.i64())
         b.emit_store(mir_operand_copy(slot), mir_operand_copy(raw_word))
@@ -2276,7 +2284,7 @@ impl MirLowering:
                 if eo != "" and not self.class_type_names.contains(eo):
                     self.array_element_struct_syms[typed_src.id] = eo
             case _: ()
-        val cloned = self.maybe_copy_array_value(typed_src, arr_mir, true, self.hir_is_untyped_list_v1(arr_hir)) ?? typed_src
+        val cloned = self.maybe_copy_array_value(typed_src, arr_mir, true, self.hir_is_untyped_list_v1(arr_hir), copy_chain) ?? typed_src
         var b2 = self.builder
         val cloned_word = match (self.local_mir_type_of(cloned) ?? MirType.i64()).kind:
             case MirTypeKind.I64: cloned
@@ -2288,7 +2296,9 @@ impl MirLowering:
         self.builder = b2
         out
 
-    me m6_guarded_clone_dict_word_v1(raw_word: LocalId, dict_hir: HirType) -> LocalId:
+    me m6_guarded_clone_dict_word_v1(raw_word: LocalId, dict_hir: HirType, copy_chain: [text] = []) -> LocalId:
+        if self.m6_array_copy_depth >= 2:
+            return raw_word
         var val_hir_opt: HirType? = None
         match dict_hir.kind:
             case HirTypeKind.Dict(_, vh): val_hir_opt = Some(vh)
@@ -2337,7 +2347,9 @@ impl MirLowering:
         var val_w = b.emit_call(dget_op, [mir_operand_copy(raw_word), mir_operand_copy(key_w)], MirType.i64()) ?? zero
         self.builder = b
         if val vh = val_hir_opt:
-            val_w = self.m6_deep_clone_struct_field_value_v1(val_w, vh, [])
+            self.m6_array_copy_depth = self.m6_array_copy_depth + 1
+            val_w = self.m6_deep_clone_struct_field_value_v1(val_w, vh, copy_chain)
+            self.m6_array_copy_depth = self.m6_array_copy_depth - 1
         var b_set = self.builder
         _ = b_set.emit_call(dset_op, [mir_operand_copy(new_d), mir_operand_copy(key_w), mir_operand_copy(val_w)], MirType(kind: MirTypeKind.I8))
         val next_i = b_set.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_copy(one), MirType.i64())
@@ -2356,12 +2368,12 @@ impl MirLowering:
 
     me m6_deep_clone_struct_field_value_v1(field_val: LocalId, field_hir: HirType, copy_chain: [text]) -> LocalId:
         if self.hir_is_untyped_list_v1(field_hir):
-            return self.m6_guarded_clone_array_word_v1(field_val, field_hir)
+            return self.m6_guarded_clone_array_word_v1(field_val, field_hir, copy_chain)
         match field_hir.kind:
             case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
-                return self.m6_guarded_clone_array_word_v1(field_val, field_hir)
+                return self.m6_guarded_clone_array_word_v1(field_val, field_hir, copy_chain)
             case HirTypeKind.Dict(_, _):
-                return self.m6_guarded_clone_dict_word_v1(field_val, field_hir)
+                return self.m6_guarded_clone_dict_word_v1(field_val, field_hir, copy_chain)
             case HirTypeKind.Named(sym, _):
                 if val info = self.symbols.get_symbol_raw(sym.id):
                     if info.kind == SymbolKind.Struct:
@@ -2369,10 +2381,10 @@ impl MirLowering:
                         if layout != "" and not self.class_type_names.contains(layout) and not self.mir_layout_or_runtime_key_is_enum(layout) and not custom_primitive_bound_or_key_v1(self.symbols, sym.id, layout) and not self.layout_is_unit_v1(layout) and self.struct_field_order.contains(layout) and not copy_chain.contains(layout):
                             self.remember_local_hir_type(field_val.id, field_hir, 2, 0)
                             self.struct_value_syms[field_val.id] = layout
-                            if val copied_rec = self.maybe_copy_struct_value(field_val, Some(layout), true, true):
+                            if val copied_rec = self.maybe_copy_struct_value(field_val, Some(layout), true, true, copy_chain):
                                 return self.stored_element_word_v1(copied_rec)
             case HirTypeKind.Tuple(telems):
-                if telems.len() > 0:
+                if telems.len() > 0 and self.m6_array_copy_depth < 2:
                     var has_mutable_member = false
                     for te in telems:
                         if self.hir_is_untyped_list_v1(te):
@@ -2401,6 +2413,7 @@ impl MirLowering:
                         self.builder = b
                         var elem_ops: [MirOperand] = []
                         var ti = 0
+                        self.m6_array_copy_depth = self.m6_array_copy_depth + 1
                         while ti < telems.len():
                             val te_mir = self.lower_type(telems[ti])
                             var bt = self.builder
@@ -2409,6 +2422,7 @@ impl MirLowering:
                             te_val = self.m6_deep_clone_struct_field_value_v1(te_val, telems[ti], copy_chain)
                             elem_ops.push(mir_operand_copy(te_val))
                             ti = ti + 1
+                        self.m6_array_copy_depth = self.m6_array_copy_depth - 1
                         var ba = self.builder
                         val new_tup = ba.emit_aggregate(AggregateKind.Tuple, elem_ops, tup_mir)
                         val new_tup_w = ba.emit_bitcast(mir_operand_copy(new_tup), MirType.i64())

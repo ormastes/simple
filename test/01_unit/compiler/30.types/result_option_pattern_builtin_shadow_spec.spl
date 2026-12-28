@@ -1,0 +1,97 @@
+# Regression spec for Result/Option fallback pattern payload binding shadowing.
+#
+# HmInferContext.with_builtins() pre-binds polymorphic builtin functions such as
+# `identity`, `print`, and `len` in `self.env`. When `infer_result_pattern_strict`
+# or `infer_option_pattern_with_owner` accepts a pattern via a fallback scrutinee
+# shape (e.g. `Int` with `enforce_non_result=false` under bootstrap erasure,
+# bare `Named("Result", [])`/`Named("Option", [])`, or `Any`), every payload
+# binding leaf must still be bound under its symbol id as a fresh type variable
+# so arm body reads do not fall back to the builtin function scheme
+# (`E-TYPE-FN-VALUE`).
+
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind}
+use compiler.hir.hir_definitions.{HirPattern, HirPatternKind, HirPatternPayload}
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.inference_control.*
+
+fn _sp() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "test.spl", length: 0)
+
+fn _unit_ty() -> HirType:
+    HirType(kind: HirTypeKind.Unit, span: _sp())
+
+fn _binding_pat(sym_id: i64) -> HirPattern:
+    HirPattern(
+        kind: HirPatternKind.Binding(SymbolId(id: sym_id), false),
+        has_type_: false,
+        type_: _unit_ty(),
+        span: _sp()
+    )
+
+fn _is_function_ty(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Function(_, _, _): true
+        case _: false
+
+fn _is_infer_ty(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Infer(_, _): true
+        case _: false
+
+describe "Result/Option fallback pattern payload binding shadowing":
+    it "binds Ok(identity) fresh on non-Result Int scrutinee when non-strict":
+        var ctx = HmInferContext.with_builtins()
+        val payload = Some(HirPatternPayload.Tuple([_binding_pat(901)]))
+        val int_ty = HirType(kind: HirTypeKind.Int(64, true), span: _sp())
+        val res = ctx.infer_result_pattern_strict(false, "Ok", payload, int_ty, _sp(), false)
+        expect(res.is_ok()).to_equal(true)
+        val looked = ctx.lookup_local_or_name(901, "identity", _sp())
+        expect(looked.is_ok()).to_equal(true)
+        val resolved = ctx.resolve(looked.unwrap())
+        expect(_is_function_ty(resolved)).to_equal(false)
+        expect(_is_infer_ty(resolved)).to_equal(true)
+
+    it "binds Ok(identity) fresh on bare Named Result and Any scrutinees":
+        var ctx = HmInferContext.with_builtins()
+        ctx.symbol_names[50] = "Result"
+        val bare_res_ty = HirType(kind: HirTypeKind.Named(SymbolId(id: 50), []), span: _sp())
+        val r1 = ctx.infer_result_pattern_strict(false, "Ok", Some(HirPatternPayload.Tuple([_binding_pat(902)])), bare_res_ty, _sp(), true)
+        expect(r1.is_ok()).to_equal(true)
+        val l1 = ctx.resolve(ctx.lookup_local_or_name(902, "identity", _sp()).unwrap())
+        expect(_is_function_ty(l1)).to_equal(false)
+        expect(_is_infer_ty(l1)).to_equal(true)
+
+        val any_ty = HirType(kind: HirTypeKind.Any, span: _sp())
+        val r2 = ctx.infer_result_pattern_strict(false, "Err", Some(HirPatternPayload.Tuple([_binding_pat(903)])), any_ty, _sp(), true)
+        expect(r2.is_ok()).to_equal(true)
+        val l2 = ctx.resolve(ctx.lookup_local_or_name(903, "print", _sp()).unwrap())
+        expect(_is_function_ty(l2)).to_equal(false)
+        expect(_is_infer_ty(l2)).to_equal(true)
+
+    it "binds Some(identity) fresh on bare Named Option and Any scrutinees":
+        var ctx = HmInferContext.with_builtins()
+        ctx.symbol_names[60] = "Option"
+        val bare_opt_ty = HirType(kind: HirTypeKind.Named(SymbolId(id: 60), []), span: _sp())
+        val r1 = ctx.infer_option_pattern_with_owner(false, "Some", Some(HirPatternPayload.Tuple([_binding_pat(904)])), bare_opt_ty, _sp())
+        expect(r1.is_ok()).to_equal(true)
+        val l1 = ctx.resolve(ctx.lookup_local_or_name(904, "identity", _sp()).unwrap())
+        expect(_is_function_ty(l1)).to_equal(false)
+        expect(_is_infer_ty(l1)).to_equal(true)
+
+        val any_ty = HirType(kind: HirTypeKind.Any, span: _sp())
+        val nested_tuple = HirPattern(
+            kind: HirPatternKind.Tuple([_binding_pat(905), _binding_pat(906)]),
+            has_type_: false,
+            type_: _unit_ty(),
+            span: _sp()
+        )
+        val r2 = ctx.infer_option_pattern_with_owner(false, "Some", Some(HirPatternPayload.Tuple([nested_tuple])), any_ty, _sp())
+        expect(r2.is_ok()).to_equal(true)
+        val l2 = ctx.resolve(ctx.lookup_local_or_name(905, "identity", _sp()).unwrap())
+        val l3 = ctx.resolve(ctx.lookup_local_or_name(906, "len", _sp()).unwrap())
+        expect(_is_function_ty(l2)).to_equal(false)
+        expect(_is_function_ty(l3)).to_equal(false)
+        expect(_is_infer_ty(l2)).to_equal(true)
+        expect(_is_infer_ty(l3)).to_equal(true)
