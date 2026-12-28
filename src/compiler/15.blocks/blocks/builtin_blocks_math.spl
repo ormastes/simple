@@ -81,31 +81,32 @@ fn _math_parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, B
     """Shared parse_payload: math-mode blocks return raw payload."""
     Ok(BlockValue.Raw(payload))
 
+fn _math_is_op_code(c: i64) -> bool:
+    c == 94 or c == 39 or c == 64 or c == 43 or c == 45 or c == 42 or c == 47
+
 fn _math_highlight(payload: text) -> [HighlightToken]:
     """Shared highlighting for math expressions: operators and numbers."""
     var tokens: [HighlightToken] = []
     var i = 0
-    while i < payload.len():
-        val c = payload[i]
-        match c:
-            case '^' | '\'' | '@' | '+' | '-' | '*' | '/':
-                tokens = tokens.push(HighlightToken(
-                    start: i,
-                    end: i + 1,
-                    kind: HighlightKind.Operator
-                ))
-            case '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9':
-                val start = i
-                while i < payload.len() and block_text_is_digit_v17(payload[i]):
-                    i = i + 1
-                tokens = tokens.push(HighlightToken(
-                    start: start,
-                    end: i,
-                    kind: HighlightKind.Number
-                ))
-                continue
-            case _:
-                pass
+    val n = payload.byte_len()
+    while i < n:
+        val c = payload.byte_at(i)
+        if _math_is_op_code(c):
+            tokens = tokens.push(HighlightToken(
+                start: i,
+                end: i + 1,
+                kind: HighlightKind.Operator
+            ))
+        elif c >= 48 and c <= 57:
+            val start = i
+            while i < n and block_text_is_digit_v17(payload.substring(i, i + 1)):
+                i = i + 1
+            tokens = tokens.push(HighlightToken(
+                start: start,
+                end: i,
+                kind: HighlightKind.Number
+            ))
+            continue
         i = i + 1
     tokens
 
@@ -113,54 +114,55 @@ fn _math_lex(payload: text, pre_lex: PreLexInfo, ctx: BlockContext) -> Result<[B
     """Shared sub-lexer for math-mode blocks. Tokenizes identifiers, numbers, operators."""
     var tokens: [BlockToken] = []
     var i = 0
-    while i < payload.len():
+    val n = payload.byte_len()
+    while i < n:
         # Skip whitespace
-        if block_text_is_whitespace_v17(payload[i]):
+        if block_text_is_whitespace_v17(payload.substring(i, i + 1)):
             val start = i
-            while i < payload.len() and block_text_is_whitespace_v17(payload[i]):
+            while i < n and block_text_is_whitespace_v17(payload.substring(i, i + 1)):
                 i = i + 1
-            tokens = tokens.push(BlockToken.new(BlockTokenKind.Whitespace, start, i, payload[start:i]))
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Whitespace, start, i, payload.substring(start, i)))
             continue
 
         # Skip positions inside pre-scanned comments
         if pre_lex.is_in_comment(i):
             val start = i
-            while i < payload.len() and pre_lex.is_in_comment(i):
+            while i < n and pre_lex.is_in_comment(i):
                 i = i + 1
-            tokens = tokens.push(BlockToken.new(BlockTokenKind.Comment, start, i, payload[start:i]))
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Comment, start, i, payload.substring(start, i)))
             continue
 
         # Numbers
-        if block_text_is_digit_v17(payload[i]):
+        if block_text_is_digit_v17(payload.substring(i, i + 1)):
             val start = i
-            while i < payload.len() and (block_text_is_digit_v17(payload[i]) or payload[i] == '.'):
+            while i < n and (block_text_is_digit_v17(payload.substring(i, i + 1)) or payload.byte_at(i) == 46):
                 i = i + 1
-            tokens = tokens.push(BlockToken.new(BlockTokenKind.Number, start, i, payload[start:i]))
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Number, start, i, payload.substring(start, i)))
             continue
 
         # Identifiers
-        if block_text_is_alphabetic_v17(payload[i]) or payload[i] == '_':
+        if block_text_is_alphabetic_v17(payload.substring(i, i + 1)) or payload.byte_at(i) == 95:
             val start = i
-            while i < payload.len() and (block_text_is_alphanumeric_v17(payload[i]) or payload[i] == '_'):
+            while i < n and (block_text_is_alphanumeric_v17(payload.substring(i, i + 1)) or payload.byte_at(i) == 95):
                 i = i + 1
-            tokens = tokens.push(BlockToken.new(BlockTokenKind.Identifier, start, i, payload[start:i]))
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Identifier, start, i, payload.substring(start, i)))
             continue
 
         # Operators: ^ ' @ + - * / . = < > ! ( )
-        val c = payload[i]
-        if c == '^' or c == '\'' or c == '@' or c == '+' or c == '-' or c == '*' or c == '/':
-            tokens = tokens.push(BlockToken.new(BlockTokenKind.Operator, i, i + 1, payload[i:i+1]))
+        val c = payload.byte_at(i)
+        if _math_is_op_code(c):
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Operator, i, i + 1, payload.substring(i, i + 1)))
             i = i + 1
             continue
 
         # Punctuation: ( ) , ;
-        if c == '(' or c == ')' or c == ',' or c == ';':
-            tokens = tokens.push(BlockToken.new(BlockTokenKind.Punctuation, i, i + 1, payload[i:i+1]))
+        if c == 40 or c == 41 or c == 44 or c == 59:
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Punctuation, i, i + 1, payload.substring(i, i + 1)))
             i = i + 1
             continue
 
         # Everything else
-        tokens = tokens.push(BlockToken.new(BlockTokenKind.Error, i, i + 1, payload[i:i+1]))
+        tokens = tokens.push(BlockToken.new(BlockTokenKind.Error, i, i + 1, payload.substring(i, i + 1)))
         i = i + 1
 
     Ok(tokens)
@@ -169,17 +171,18 @@ fn _math_treesitter_outline(kind: text, payload: text, pre_lex: PreLexInfo) -> B
     """Shared outline extraction for math-mode blocks. Takes kind to set on the result."""
     var identifiers: [text] = []
     var i = 0
-    while i < payload.len():
+    val n = payload.byte_len()
+    while i < n:
         # Skip protected regions
         if pre_lex.is_protected(i):
             i = i + 1
             continue
 
-        if block_text_is_alphabetic_v17(payload[i]) or payload[i] == '_':
+        if block_text_is_alphabetic_v17(payload.substring(i, i + 1)) or payload.byte_at(i) == 95:
             val start = i
-            while i < payload.len() and (block_text_is_alphanumeric_v17(payload[i]) or payload[i] == '_'):
+            while i < n and (block_text_is_alphanumeric_v17(payload.substring(i, i + 1)) or payload.byte_at(i) == 95):
                 i = i + 1
-            val ident = payload[start:i]
+            val ident = payload.substring(start, i)
             if not (ident in identifiers):
                 identifiers = identifiers.push(ident)
             continue

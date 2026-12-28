@@ -29,15 +29,19 @@
 # Operates on the compiler's arena-based AST (expr_owner_tag(), expr_owner_left(), etc.).
 # Applied to each call argument after parsing.
 
-use compiler.frontend.core._AstExpr.nodes.{expr_owner_args, expr_owner_extra, expr_owner_int, expr_owner_left, expr_owner_len, expr_owner_right, expr_owner_stmts, expr_owner_str, expr_owner_tag}
+use compiler.frontend.core._AstExpr.nodes.{expr_owner_args, expr_owner_extra, expr_owner_int, expr_owner_left, expr_owner_left_set, expr_owner_len, expr_owner_right, expr_owner_stmts, expr_owner_str, expr_owner_tag}
 use compiler.core.ast_expr.{
-    EXPR_IDENT, EXPR_BINARY, EXPR_UNARY, EXPR_CALL, EXPR_METHOD_CALL,
-    EXPR_FIELD_ACCESS, EXPR_INDEX, EXPR_IF, EXPR_BLOCK, EXPR_ARRAY_LIT, EXPR_DICT_LIT,
-    EXPR_NULL_COALESCE, EXPR_CAST, EXPR_SPREAD, EXPR_LAMBDA, EXPR_TUPLE,
+    EXPR_STRING_LIT, EXPR_IDENT, EXPR_BINARY, EXPR_UNARY, EXPR_CALL, EXPR_METHOD_CALL,
+    EXPR_FIELD_ACCESS, EXPR_INDEX, EXPR_IF, EXPR_BLOCK, EXPR_ARRAY_LIT, EXPR_ARRAY_REPEAT, EXPR_DICT_LIT,
+    EXPR_NULL_COALESCE, EXPR_OPTIONAL_CHAIN, EXPR_RANGE, EXPR_STRUCT_LIT,
+    EXPR_EXISTS_CHECK, EXPR_FORCE_UNWRAP, EXPR_TRY,
+    EXPR_CAST, EXPR_SPREAD, EXPR_LAMBDA, EXPR_TUPLE,
     EXPR_SLICE, EXPR_MATCH, EXPR_INTERPOLATED_STRING,
     expr_ident, expr_binary, expr_unary, expr_call, expr_method_call,
-    expr_field_access, expr_index, expr_if_expr, expr_block, expr_array_lit, expr_dict_lit,
-    expr_null_coalesce, expr_cast, expr_spread, expr_lambda, expr_tuple, expr_slice,
+    expr_field_access, expr_index, expr_if_expr, expr_block, expr_array_lit, expr_array_repeat, expr_dict_lit,
+    expr_null_coalesce, expr_optional_chain, expr_range, expr_struct_lit,
+    expr_exists_check, expr_force_unwrap, expr_try,
+    expr_cast, expr_spread, expr_lambda, expr_tuple, expr_slice,
     expr_match_expr, expr_get_arg_names, expr_call_args_set, expr_get_span, expr_set_span
 }
 use compiler.frontend.core._AstExpr.accessors.{expr_interpolated_string, expr_interpolated_string_with_text}
@@ -193,13 +197,22 @@ fn placeholder_child_exprs(eid: i64) -> [i64]:
     val tag = expr_owner_tag(eid)
     var children: [i64] = []
     if (tag == EXPR_CALL or tag == EXPR_METHOD_CALL or tag == EXPR_BINARY or tag == EXPR_UNARY or
-            tag == EXPR_FIELD_ACCESS or tag == EXPR_INDEX or tag == EXPR_SLICE or tag == EXPR_IF or
-            tag == EXPR_NULL_COALESCE or tag == EXPR_CAST or tag == EXPR_SPREAD or tag == EXPR_MATCH):
-        children.push(expr_owner_left(eid))
-    if tag == EXPR_BINARY or tag == EXPR_INDEX or tag == EXPR_SLICE or tag == EXPR_IF or tag == EXPR_NULL_COALESCE:
-        children.push(expr_owner_right(eid))
+            tag == EXPR_FIELD_ACCESS or tag == EXPR_OPTIONAL_CHAIN or tag == EXPR_INDEX or tag == EXPR_SLICE or
+            tag == EXPR_RANGE or tag == EXPR_ARRAY_REPEAT or tag == EXPR_IF or
+            tag == EXPR_NULL_COALESCE or tag == EXPR_CAST or tag == EXPR_SPREAD or
+            tag == EXPR_EXISTS_CHECK or tag == EXPR_FORCE_UNWRAP or tag == EXPR_TRY or tag == EXPR_MATCH):
+        val left = expr_owner_left(eid)
+        if left >= 0:
+            children.push(left)
+    if (tag == EXPR_BINARY or tag == EXPR_INDEX or tag == EXPR_SLICE or tag == EXPR_RANGE or
+            tag == EXPR_ARRAY_REPEAT or tag == EXPR_IF or tag == EXPR_NULL_COALESCE):
+        val right = expr_owner_right(eid)
+        if right >= 0:
+            children.push(right)
     if tag == EXPR_SLICE or tag == EXPR_IF:
-        children.push(expr_owner_extra(eid))
+        val extra = expr_owner_extra(eid)
+        if extra >= 0:
+            children.push(extra)
     if tag == EXPR_BLOCK and placeholder_block_is_expr_only(eid):
         val tail = expr_owner_left(eid)
         if tail >= 0:
@@ -207,7 +220,7 @@ fn placeholder_child_exprs(eid: i64) -> [i64]:
         for sid in expr_owner_stmts(eid):
             children.push(stmt_get_expr(sid))
     if (tag == EXPR_CALL or tag == EXPR_METHOD_CALL or tag == EXPR_ARRAY_LIT or tag == EXPR_TUPLE or
-            tag == EXPR_INTERPOLATED_STRING or tag == EXPR_DICT_LIT):
+            tag == EXPR_INTERPOLATED_STRING or tag == EXPR_DICT_LIT or tag == EXPR_STRUCT_LIT):
         for part in expr_owner_args(eid):
             children.push(part)
     if tag == EXPR_DICT_LIT:
@@ -242,24 +255,114 @@ fn is_numbered_placeholder(name: text) -> bool:
         i = i + 1
     true
 
+fn _unescape_inner_template_quote(raw: text) -> text:
+    if not raw.contains("\\"):
+        return raw
+    var out: [text] = []
+    var start = 0
+    var i = 0
+    val n = raw.byte_len()
+    while i < n:
+        if (raw.byte_at(i) as i64) == 92 and i + 1 < n:
+            out.push(raw.substring(start, i))
+            val next = raw.byte_at(i + 1) as i64
+            if next == 34:
+                out.push("\"")
+            elif next == 39:
+                out.push("'")
+            elif next == 92:
+                out.push("\\")
+            else:
+                out.push(raw.substring(i, i + 2))
+            i = i + 2
+            start = i
+        else:
+            i = i + 1
+    out.push(raw.substring(start, n))
+    out.join("")
+
 @allow(primitive_api)  # reason: raw literal text in, one yes/no answer out
 pub fn placeholder_in_template_text(value: text) -> bool:
     """Whether a `{...}` region of a string literal names `_` or `_N`."""
+    if not value.contains("_"):
+        return false
     var depth = 0
     var word_start = 0
     var i = 0
-    while i < value.byte_len():
+    val n = value.byte_len()
+    while i < n:
         val code = value.byte_at(i) as i64
+        if depth == 0:
+            if code == 123:
+                if i + 1 < n and (value.byte_at(i + 1) as i64) == 123:
+                    i = i + 2
+                    word_start = i
+                    continue
+                depth = 1
+                word_start = i + 1
+            elif code == 125 and i + 1 < n and (value.byte_at(i + 1) as i64) == 125:
+                i = i + 2
+                word_start = i
+                continue
+            else:
+                word_start = i + 1
+            i = i + 1
+            continue
         val is_word = (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or code == 95 or (code >= 97 and code <= 122) or code >= 128
         if not is_word:
-            if depth > 0 and word_start < i and placeholder_ident_name(value.substring(word_start, i)):
+            if word_start < i and placeholder_ident_name(value.substring(word_start, i)):
                 return true
-            word_start = i + 1
-            if code == 123:
-                depth = depth + 1
-            elif code == 125 and depth > 0:
-                depth = depth - 1
+            if code == 39:
+                i = i + 1
+                while i < n:
+                    val qc = value.byte_at(i) as i64
+                    if qc == 92 and i + 1 < n:
+                        i = i + 2
+                    elif qc == 39:
+                        break
+                    else:
+                        i = i + 1
+                word_start = i + 1
+            elif code == 34:
+                val q_start = i + 1
+                i = q_start
+                while i < n:
+                    val qc = value.byte_at(i) as i64
+                    if qc == 92 and i + 1 < n:
+                        i = i + 2
+                    elif qc == 34:
+                        break
+                    else:
+                        i = i + 1
+                if i > q_start:
+                    val inner_lit = _unescape_inner_template_quote(value.substring(q_start, i))
+                    if inner_lit.contains("_") and placeholder_in_template_text(inner_lit):
+                        return true
+                word_start = i + 1
+            else:
+                word_start = i + 1
+                if code == 123:
+                    depth = depth + 1
+                elif code == 125:
+                    depth = depth - 1
         i = i + 1
+    false
+
+fn expr_has_unexpanded_placeholder_template(eid: i64) -> bool:
+    """True when `eid` (within the current lambda/match-scrutinee boundary)
+    still holds an unexpanded `EXPR_STRING_LIT` whose `{...}` holes contain `_`
+    or `_N`. Pass-1 `transform_placeholder_lambda` defers wrapping `eid` until
+    `expand_string_interpolations` promotes every template hole into AST nodes."""
+    if eid < 0 or eid >= expr_owner_len():
+        return false
+    val tag = expr_owner_tag(eid)
+    if tag == EXPR_LAMBDA:
+        return false
+    if tag == EXPR_STRING_LIT:
+        return expr_owner_int(eid) == 0 and placeholder_in_template_text(expr_owner_str(eid))
+    for child in placeholder_child_exprs(eid):
+        if expr_has_unexpanded_placeholder_template(child):
+            return true
     false
 
 fn placeholder_ident_name(name: text) -> bool:
@@ -325,11 +428,11 @@ fn detect_placeholder_mode(eid: i64) -> ():
             ci = ci + 1
         return
 
-    if tag == EXPR_FIELD_ACCESS:
+    if tag == EXPR_FIELD_ACCESS or tag == EXPR_OPTIONAL_CHAIN:
         detect_placeholder_mode(expr_owner_left(eid))
         return
 
-    if tag == EXPR_INDEX:
+    if tag == EXPR_INDEX or tag == EXPR_RANGE or tag == EXPR_ARRAY_REPEAT:
         detect_placeholder_mode(expr_owner_left(eid))
         detect_placeholder_mode(expr_owner_right(eid))
         return
@@ -383,16 +486,20 @@ fn detect_placeholder_mode(eid: i64) -> ():
             i = i + 1
         return
 
+    if tag == EXPR_STRUCT_LIT:
+        val entries = expr_owner_args(eid)
+        var i = 0
+        while i < entries.len():
+            detect_placeholder_mode(entries[i])
+            i = i + 1
+        return
+
     if tag == EXPR_NULL_COALESCE:
         detect_placeholder_mode(expr_owner_left(eid))
         detect_placeholder_mode(expr_owner_right(eid))
         return
 
-    if tag == EXPR_CAST:
-        detect_placeholder_mode(expr_owner_left(eid))
-        return
-
-    if tag == EXPR_SPREAD:
+    if tag == EXPR_CAST or tag == EXPR_SPREAD or tag == EXPR_EXISTS_CHECK or tag == EXPR_FORCE_UNWRAP or tag == EXPR_TRY:
         detect_placeholder_mode(expr_owner_left(eid))
         return
 
@@ -425,6 +532,8 @@ fn transform_placeholder_lambda(eid: i64) -> i64:
     Returns the original expression unchanged if no placeholders are found.
     """
     if _ph_suppress_transform:
+        return eid
+    if expr_has_unexpanded_placeholder_template(eid):
         return eid
 
     # Detect mode
@@ -560,6 +669,18 @@ fn placeholder_call_is_higher_order(eid: i64) -> bool:
         return placeholder_callee_name_is_higher_order(expr_owner_str(eid))
     expr_owner_tag(eid) == EXPR_CALL and placeholder_callee_expr_is_higher_order(expr_owner_left(eid))
 
+fn placeholder_call_has_pipe_callee_placeholder(eid: i64, limit: i64) -> bool:
+    if expr_owner_tag(eid) != EXPR_CALL or _ph_inside_ho_marks[eid]:
+        return false
+    val callee = expr_owner_left(eid)
+    if callee < 0 or callee >= limit:
+        return false
+    val ctag = expr_owner_tag(callee)
+    if (ctag == EXPR_LAMBDA or ctag == EXPR_FIELD_ACCESS or ctag == EXPR_OPTIONAL_CHAIN or
+            ctag == EXPR_INDEX or expr_is_bare_placeholder(callee)):
+        return false
+    expr_has_placeholder(callee)
+
 fn placeholder_bind_call(eid: i64, limit: i64) -> ():
     """Apply the rule of transform_placeholder_call_arg to the arguments of
     `eid`, after the calls inside them."""
@@ -570,6 +691,8 @@ fn placeholder_bind_call(eid: i64, limit: i64) -> ():
         placeholder_bind_call(child, limit)
     if expr_owner_tag(eid) != EXPR_CALL and expr_owner_tag(eid) != EXPR_METHOD_CALL:
         return
+    if placeholder_call_has_pipe_callee_placeholder(eid, limit):
+        expr_owner_left_set(eid, transform_placeholder_lambda(expr_owner_left(eid)))
     val higher_order = placeholder_call_is_higher_order(eid)
     var new_args: [i64] = []
     var changed = false
@@ -614,7 +737,7 @@ fn placeholder_bind_calls_in_range(start_expr: i64, limit: i64) -> ():
         eid = eid + 1
     eid = start_expr
     while eid < limit:
-        if not _ph_pattern_node_marks[eid] and placeholder_call_has_placeholder_arg(eid):
+        if not _ph_pattern_node_marks[eid] and (placeholder_call_has_placeholder_arg(eid) or placeholder_call_has_pipe_callee_placeholder(eid, limit)):
             placeholder_bind_call(eid, limit)
         eid = eid + 1
     _ph_inside_ho_marks = []
@@ -714,10 +837,10 @@ fn count_placeholders(eid: i64) -> i64:
             ci = ci + 1
         return call_total
 
-    if tag == EXPR_FIELD_ACCESS:
+    if tag == EXPR_FIELD_ACCESS or tag == EXPR_OPTIONAL_CHAIN:
         return count_placeholders(expr_owner_left(eid))
 
-    if tag == EXPR_INDEX:
+    if tag == EXPR_INDEX or tag == EXPR_RANGE or tag == EXPR_ARRAY_REPEAT:
         val l = count_placeholders(expr_owner_left(eid))
         val r = count_placeholders(expr_owner_right(eid))
         return l + r
@@ -775,15 +898,21 @@ fn count_placeholders(eid: i64) -> i64:
             i = i + 1
         return total
 
+    if tag == EXPR_STRUCT_LIT:
+        var total = 0
+        val entries = expr_owner_args(eid)
+        var i = 0
+        while i < entries.len():
+            total = total + count_placeholders(entries[i])
+            i = i + 1
+        return total
+
     if tag == EXPR_NULL_COALESCE:
         val l = count_placeholders(expr_owner_left(eid))
         val r = count_placeholders(expr_owner_right(eid))
         return l + r
 
-    if tag == EXPR_CAST:
-        return count_placeholders(expr_owner_left(eid))
-
-    if tag == EXPR_SPREAD:
+    if tag == EXPR_CAST or tag == EXPR_SPREAD or tag == EXPR_EXISTS_CHECK or tag == EXPR_FORCE_UNWRAP or tag == EXPR_TRY:
         return count_placeholders(expr_owner_left(eid))
 
     if tag == EXPR_INTERPOLATED_STRING:
@@ -871,10 +1000,26 @@ fn replace_placeholders(eid: i64) -> i64:
         val new_base = replace_placeholders(expr_owner_left(eid))
         return placeholder_retain_span(eid, expr_field_access(new_base, expr_owner_str(eid), 0))
 
+    if tag == EXPR_OPTIONAL_CHAIN:
+        val new_base = replace_placeholders(expr_owner_left(eid))
+        return placeholder_retain_span(eid, expr_optional_chain(new_base, expr_owner_str(eid), 0))
+
     if tag == EXPR_INDEX:
         val new_base = replace_placeholders(expr_owner_left(eid))
         val new_index = replace_placeholders(expr_owner_right(eid))
         return placeholder_retain_span(eid, expr_index(new_base, new_index, 0))
+
+    if tag == EXPR_RANGE:
+        val old_start = expr_owner_left(eid)
+        val old_end = expr_owner_right(eid)
+        val new_start = if old_start >= 0: replace_placeholders(old_start) else: old_start
+        val new_end = if old_end >= 0: replace_placeholders(old_end) else: old_end
+        return placeholder_retain_span(eid, expr_range(new_start, new_end, expr_owner_int(eid), 0))
+
+    if tag == EXPR_ARRAY_REPEAT:
+        val new_val = replace_placeholders(expr_owner_left(eid))
+        val new_cnt = replace_placeholders(expr_owner_right(eid))
+        return placeholder_retain_span(eid, expr_array_repeat(new_val, new_cnt, 0))
 
     if tag == EXPR_SLICE:
         val new_base = replace_placeholders(expr_owner_left(eid))
@@ -935,6 +1080,15 @@ fn replace_placeholders(eid: i64) -> i64:
             i = i + 1
         return placeholder_retain_span(eid, expr_dict_lit(new_keys, new_vals, 0))
 
+    if tag == EXPR_STRUCT_LIT:
+        val old_entries = expr_owner_args(eid)
+        var new_entries: [i64] = []
+        var i = 0
+        while i < old_entries.len():
+            new_entries.push(replace_placeholders(old_entries[i]))
+            i = i + 1
+        return placeholder_retain_span(eid, expr_struct_lit(expr_owner_str(eid), new_entries, expr_owner_stmts(eid), 0))
+
     if tag == EXPR_NULL_COALESCE:
         val new_left = replace_placeholders(expr_owner_left(eid))
         val new_right = replace_placeholders(expr_owner_right(eid))
@@ -947,6 +1101,18 @@ fn replace_placeholders(eid: i64) -> i64:
     if tag == EXPR_SPREAD:
         val new_inner = replace_placeholders(expr_owner_left(eid))
         return placeholder_retain_span(eid, expr_spread(new_inner, 0))
+
+    if tag == EXPR_EXISTS_CHECK:
+        val new_base = replace_placeholders(expr_owner_left(eid))
+        return placeholder_retain_span(eid, expr_exists_check(new_base, 0))
+
+    if tag == EXPR_FORCE_UNWRAP:
+        val new_base = replace_placeholders(expr_owner_left(eid))
+        return placeholder_retain_span(eid, expr_force_unwrap(new_base, 0))
+
+    if tag == EXPR_TRY:
+        val new_base = replace_placeholders(expr_owner_left(eid))
+        return placeholder_retain_span(eid, expr_try(new_base, 0))
 
     if tag == EXPR_INTERPOLATED_STRING:
         # See the matching note in count_placeholders's
@@ -1044,10 +1210,26 @@ fn replace_placeholders_fixed_slot(eid: i64, slot: i64) -> i64:
         val new_base = replace_placeholders_fixed_slot(expr_owner_left(eid), slot)
         return placeholder_retain_span(eid, expr_field_access(new_base, expr_owner_str(eid), 0))
 
+    if tag == EXPR_OPTIONAL_CHAIN:
+        val new_base = replace_placeholders_fixed_slot(expr_owner_left(eid), slot)
+        return placeholder_retain_span(eid, expr_optional_chain(new_base, expr_owner_str(eid), 0))
+
     if tag == EXPR_INDEX:
         val new_base = replace_placeholders_fixed_slot(expr_owner_left(eid), slot)
         val new_index = replace_placeholders_fixed_slot(expr_owner_right(eid), slot)
         return placeholder_retain_span(eid, expr_index(new_base, new_index, 0))
+
+    if tag == EXPR_RANGE:
+        val old_start = expr_owner_left(eid)
+        val old_end = expr_owner_right(eid)
+        val new_start = if old_start >= 0: replace_placeholders_fixed_slot(old_start, slot) else: old_start
+        val new_end = if old_end >= 0: replace_placeholders_fixed_slot(old_end, slot) else: old_end
+        return placeholder_retain_span(eid, expr_range(new_start, new_end, expr_owner_int(eid), 0))
+
+    if tag == EXPR_ARRAY_REPEAT:
+        val new_val = replace_placeholders_fixed_slot(expr_owner_left(eid), slot)
+        val new_cnt = replace_placeholders_fixed_slot(expr_owner_right(eid), slot)
+        return placeholder_retain_span(eid, expr_array_repeat(new_val, new_cnt, 0))
 
     if tag == EXPR_SLICE:
         val new_base = replace_placeholders_fixed_slot(expr_owner_left(eid), slot)
@@ -1108,6 +1290,15 @@ fn replace_placeholders_fixed_slot(eid: i64, slot: i64) -> i64:
             i = i + 1
         return placeholder_retain_span(eid, expr_dict_lit(new_keys, new_vals, 0))
 
+    if tag == EXPR_STRUCT_LIT:
+        val old_entries = expr_owner_args(eid)
+        var new_entries: [i64] = []
+        var i = 0
+        while i < old_entries.len():
+            new_entries.push(replace_placeholders_fixed_slot(old_entries[i], slot))
+            i = i + 1
+        return placeholder_retain_span(eid, expr_struct_lit(expr_owner_str(eid), new_entries, expr_owner_stmts(eid), 0))
+
     if tag == EXPR_NULL_COALESCE:
         val new_left = replace_placeholders_fixed_slot(expr_owner_left(eid), slot)
         val new_right = replace_placeholders_fixed_slot(expr_owner_right(eid), slot)
@@ -1120,6 +1311,18 @@ fn replace_placeholders_fixed_slot(eid: i64, slot: i64) -> i64:
     if tag == EXPR_SPREAD:
         val new_inner = replace_placeholders_fixed_slot(expr_owner_left(eid), slot)
         return placeholder_retain_span(eid, expr_spread(new_inner, 0))
+
+    if tag == EXPR_EXISTS_CHECK:
+        val new_base = replace_placeholders_fixed_slot(expr_owner_left(eid), slot)
+        return placeholder_retain_span(eid, expr_exists_check(new_base, 0))
+
+    if tag == EXPR_FORCE_UNWRAP:
+        val new_base = replace_placeholders_fixed_slot(expr_owner_left(eid), slot)
+        return placeholder_retain_span(eid, expr_force_unwrap(new_base, 0))
+
+    if tag == EXPR_TRY:
+        val new_base = replace_placeholders_fixed_slot(expr_owner_left(eid), slot)
+        return placeholder_retain_span(eid, expr_try(new_base, 0))
 
     if tag == EXPR_INTERPOLATED_STRING:
         val old_parts = expr_owner_args(eid)
