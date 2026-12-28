@@ -1224,17 +1224,19 @@ impl<'a> MirLowerer<'a> {
         // (seed_aot_optional_unwrap_or_and_expect_wrong_2026-12-24).
         if method == "expect" && args.len() == 1 {
             let effective_ty = receiver_local_ty.unwrap_or(receiver.ty);
-            let is_result = self.enum_has_variant_for_method_receiver(receiver.ty, "Ok")
-                || self.enum_has_variant_for_method_receiver(effective_ty, "Ok")
-                || self.type_registry.is_some_and(|registry| {
-                    registry.get_type_name(receiver.ty) == Some("Result")
+            let is_source_opt = self.receiver_is_source_optional(receiver.ty, effective_ty);
+            let is_result = !is_source_opt
+                && self.type_registry.is_some_and(|registry| {
+                    matches!(registry.get(receiver.ty), Some(HirType::Enum { name, .. }) if name == "Result")
+                        || matches!(registry.get(effective_ty), Some(HirType::Enum { name, .. }) if name == "Result")
+                        || registry.get_type_name(receiver.ty) == Some("Result")
                         || registry.get_type_name(effective_ty) == Some("Result")
                 });
-            let is_explicit_option = self.enum_has_variant_for_method_receiver(receiver.ty, "Some")
-                || self.enum_has_variant_for_method_receiver(effective_ty, "Some")
-                || self.receiver_is_source_optional(receiver.ty, effective_ty)
+            let is_explicit_option = is_source_opt
                 || self.type_registry.is_some_and(|registry| {
-                    registry.get_type_name(receiver.ty) == Some("Option")
+                    matches!(registry.get(receiver.ty), Some(HirType::Enum { name, .. }) if name == "Option")
+                        || matches!(registry.get(effective_ty), Some(HirType::Enum { name, .. }) if name == "Option")
+                        || registry.get_type_name(receiver.ty) == Some("Option")
                         || registry.get_type_name(effective_ty) == Some("Option")
                 });
             let is_option = is_explicit_option

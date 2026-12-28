@@ -596,6 +596,14 @@ fn try_exec_ufcs_method(
     if !crate::interpreter::interpreter_call::ufcs_receiver_accepted(&func, recv_val, classes, enums) {
         return Ok(None);
     }
+    if matches!(
+        method,
+        "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "is_some" | "is_none"
+    ) && !func.params.iter().any(|p| p.variadic)
+        && 1 + args.len() > func.params.len()
+    {
+        return Ok(None);
+    }
     crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
     if let Some(rest) = func.params.get(1..) {
         crate::interpreter::interpreter_call::reject_accessor_args(&func.name, rest, args, env, classes, enums)?;

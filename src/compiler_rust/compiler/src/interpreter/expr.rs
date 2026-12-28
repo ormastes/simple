@@ -605,6 +605,20 @@ pub(crate) fn evaluate_expr(
         // Null coalescing: expr ?? default
         Expr::Coalesce { expr: inner, default } => {
             let val = evaluate_expr(inner, env, functions, classes, enums, impl_methods)?;
+            // Decision 21: `[Result<T, E>].pop()/first()/last()/get()/remove()`
+            // yields `Option<Result<T, E>>`. In the seed interpreter a present
+            // element arrives unwrapped as `Value::Enum { enum_name: "Result" }`
+            // (and an empty array yields `Value::Nil`), so a present `Err(..)`
+            // element must stay present when coalesced with a `Result` fallback.
+            let is_accessor_expr = matches!(
+                inner.as_ref(),
+                Expr::MethodCall { method, args, .. }
+                    if (args.is_empty() && matches!(method.as_str(), "pop" | "first" | "last" | "min" | "max"))
+                        || (args.len() == 1 && matches!(method.as_str(), "get" | "remove" | "at"))
+            );
+            if is_accessor_expr && matches!(&val, Value::Enum { enum_name, .. } if enum_name == "Result") {
+                return Ok(val);
+            }
             // Owner decision 2026-11-06: `??` must agree with pure Simple, where
             // `x ?? d` takes `d` exactly when `x.?` is absent. A nil payload
             // (`Some(nil)` / `Ok(nil)`) is absence -- nil is only ever `T?`

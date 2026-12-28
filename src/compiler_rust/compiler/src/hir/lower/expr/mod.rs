@@ -5059,6 +5059,139 @@ impl Lowerer {
                     ty: float,
                 }));
             }
+            if !self.has_declared_user_method(receiver.ty, "expect") {
+                // Slot-yielding array accessor (`parts.last().expect(msg)`,
+                // `r.last().expect(msg)`, `b.pop().expect(msg)`, `os.pop().expect(msg)`):
+                // the runtime slot already holds the bare element (or nil when
+                // empty), and HIR types the accessor as the element `T`. Keep
+                // the `.expect(msg)` expression typed as `receiver.ty` so
+                // chained field/method reads (`parts.last().expect("none").n`)
+                // resolve statically instead of falling through to `ANY`, and
+                // user enums declaring `Ok`/`Err` (`Reply.Err(5)`) are returned
+                // unchanged rather than misrouted as `Result`.
+                // Bug: seed_unwrap_of_array_accessor_reads_user_enum_payload_2026-12-25.
+                let is_non_result_array_accessor = self.is_slot_yielding_array_accessor(&receiver)
+                    && !matches!(
+                        self.module.types.get(receiver.ty),
+                        Some(HirType::Enum { name, .. }) if name == "Result"
+                    )
+                    && !matches!(
+                        receiver.ty,
+                        TypeId::I8
+                            | TypeId::I16
+                            | TypeId::I32
+                            | TypeId::I64
+                            | TypeId::U8
+                            | TypeId::U16
+                            | TypeId::U32
+                            | TypeId::U64
+                            | TypeId::F32
+                            | TypeId::F64
+                            | TypeId::BOOL
+                    );
+                if is_non_result_array_accessor {
+                    let subject_idx = ctx.add_local(
+                        "$expect_accessor_subject".to_string(),
+                        receiver.ty,
+                        simple_parser::ast::Mutability::Immutable,
+                    );
+                    let subject_ref = HirExpr {
+                        kind: HirExprKind::Local(subject_idx),
+                        ty: receiver.ty,
+                    };
+                    return Ok(Some(HirExpr {
+                        kind: HirExprKind::LetIn {
+                            local_idx: subject_idx,
+                            value: Box::new(receiver.clone()),
+                            body: Box::new(HirExpr {
+                                kind: HirExprKind::If {
+                                    condition: Box::new(HirExpr {
+                                        kind: HirExprKind::BuiltinCall {
+                                            name: "rt_is_some".to_string(),
+                                            args: vec![subject_ref.clone()],
+                                        },
+                                        ty: TypeId::BOOL,
+                                    }),
+                                    then_branch: Box::new(subject_ref),
+                                    else_branch: Some(Box::new(HirExpr {
+                                        kind: HirExprKind::BuiltinCall {
+                                            name: "rt_panic".to_string(),
+                                            args: hir_args.clone(),
+                                        },
+                                        ty: receiver.ty,
+                                    })),
+                                },
+                                ty: receiver.ty,
+                            }),
+                        },
+                        ty: receiver.ty,
+                    }));
+                }
+
+                // Non-scalar source optional `T?` (`maybe_part().expect(msg).n`,
+                // `maybe_reply().expect(msg)`): preserve payload type `T` in HIR
+                // instead of erasing to `ANY`.
+                if let Some(inner) = self.module.types.optional_inner(receiver.ty).filter(|ty| {
+                    !matches!(
+                        *ty,
+                        TypeId::ANY
+                            | TypeId::I8
+                            | TypeId::I16
+                            | TypeId::I32
+                            | TypeId::I64
+                            | TypeId::U8
+                            | TypeId::U16
+                            | TypeId::U32
+                            | TypeId::U64
+                            | TypeId::F32
+                            | TypeId::F64
+                            | TypeId::BOOL
+                    )
+                }) {
+                    let subject_idx = ctx.add_local(
+                        "$expect_opt_subject".to_string(),
+                        receiver.ty,
+                        simple_parser::ast::Mutability::Immutable,
+                    );
+                    let subject_ref = HirExpr {
+                        kind: HirExprKind::Local(subject_idx),
+                        ty: receiver.ty,
+                    };
+                    return Ok(Some(HirExpr {
+                        kind: HirExprKind::LetIn {
+                            local_idx: subject_idx,
+                            value: Box::new(receiver.clone()),
+                            body: Box::new(HirExpr {
+                                kind: HirExprKind::If {
+                                    condition: Box::new(HirExpr {
+                                        kind: HirExprKind::BuiltinCall {
+                                            name: "rt_is_some".to_string(),
+                                            args: vec![subject_ref.clone()],
+                                        },
+                                        ty: TypeId::BOOL,
+                                    }),
+                                    then_branch: Box::new(HirExpr {
+                                        kind: HirExprKind::BuiltinCall {
+                                            name: "rt_unwrap_or_self".to_string(),
+                                            args: vec![subject_ref],
+                                        },
+                                        ty: inner,
+                                    }),
+                                    else_branch: Some(Box::new(HirExpr {
+                                        kind: HirExprKind::BuiltinCall {
+                                            name: "rt_panic".to_string(),
+                                            args: hir_args.clone(),
+                                        },
+                                        ty: inner,
+                                    })),
+                                },
+                                ty: inner,
+                            }),
+                        },
+                        ty: inner,
+                    }));
+                }
+            }
         }
 
         if args.is_empty() {
