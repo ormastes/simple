@@ -1537,12 +1537,18 @@ pub(super) fn is_transient_scope_call(name: &str) -> bool {
 }
 
 pub(super) fn expr_has_transient_scope_call(e: &HirExpr) -> bool {
-    if let HirExprKind::Call { func, .. } = &e.kind {
-        if let HirExprKind::Global(name) = &func.kind {
-            if is_transient_scope_call(name) {
-                return true;
+    match &e.kind {
+        HirExprKind::Call { func, .. } => {
+            if let HirExprKind::Global(name) = &func.kind {
+                if is_transient_scope_call(name) {
+                    return true;
+                }
             }
         }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            return has_transient_scope_control(stmts);
+        }
+        _ => {}
     }
     let mut children = Vec::new();
     expr_children(e, &mut children);

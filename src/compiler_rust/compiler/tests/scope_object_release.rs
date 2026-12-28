@@ -3104,24 +3104,39 @@ fn close_in_lambda() -> i64:
     val _ = closer()
     n
 
+fn close_in_block_lambda() -> i64:
+    val tmp = [4, 5, 6, 7]
+    val n = tmp.len()
+    val closer = \:
+        val ok = rt_transient_array_scope_end()
+        ok
+    val _ = closer()
+    n
+
 fn main() -> i64:
     if not rt_transient_array_scope_begin():
         return -1
-    close_in_lambda()
+    val a = close_in_lambda()
+    if not rt_transient_array_scope_begin():
+        return -2
+    val b = close_in_block_lambda()
+    a + b
 "#;
     let jit = compile(source, true, |module| {
-        let f = module.functions.iter().find(|f| f.name == "close_in_lambda").unwrap();
-        let array_frees = f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.instructions)
-            .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_array_free"))
-            .count();
-        assert_eq!(
-            array_frees, 0,
-            "lambda body invoking rt_transient_array_scope_end must mark has_transient_scope"
-        );
+        for fn_name in ["close_in_lambda", "close_in_block_lambda"] {
+            let f = module.functions.iter().find(|f| f.name == fn_name).unwrap();
+            let array_frees = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_array_free"))
+                .count();
+            assert_eq!(
+                array_frees, 0,
+                "{fn_name}: lambda body invoking rt_transient_array_scope_end must mark has_transient_scope"
+            );
+        }
     })
     .unwrap();
-    assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 3);
+    assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 7);
 }
