@@ -12,6 +12,9 @@ use std.editor.services.sdn_graph.{SdnGraph, SdnGraphNode, SdnGraphEdge, SdnGrap
 use std.editor.services.sdn_graph_layout.{SdnGraphBox, sdn_graph_layout, sdn_graph_with_implicit_nodes}
 use std.editor.services.sdn_graph_svg.{sdn_graph_render_svg}
 
+# Undo steps a session keeps; the oldest step is forgotten first.
+pub val SDN_SESSION_MAX_UNDO = 100
+
 pub struct SdnGraphRevision:
     """Counts the changes of a session, undo and redo included."""
     value: i64
@@ -59,7 +62,8 @@ pub struct SdnGraphSession:
     revision: SdnGraphRevision
     selected_nodes: [text]
     selected_edges: [text]
-    # The graph as read, before IDs and nodes were filled in.
+    # What a save writes when nothing is left to undo: the graph as read, before
+    # IDs and nodes were filled in, or the oldest state after steps were forgotten.
     opened: SdnGraph
     undo_stack: [SdnGraph]
     redo_stack: [SdnGraph]
@@ -117,7 +121,13 @@ pub fn sdn_session_apply(session: SdnGraphSession, expected: SdnGraphRevision, c
         return Err(SdnGraphEditError.StaleRevision(expected: expected, current: session.revision))
     match _sge_edit(session.graph, command):
         case Ok(graph):
-            return Ok(_sge_commit(session, graph, _sge_push(session.undo_stack, session.graph), []))
+            val undo_stack = _sge_push(session.undo_stack, session.graph)
+            var next = _sge_commit(session, graph, undo_stack, [])
+            # A save with nothing left to undo writes `opened`, so once a step
+            # is forgotten that must be the oldest state still reachable.
+            if session.undo_stack.len() >= SDN_SESSION_MAX_UNDO:
+                next.opened = undo_stack[0]
+            return Ok(next)
         case Err(error):
             return Err(error)
 
@@ -327,9 +337,9 @@ fn _sge_place(graph: SdnGraph, ids: [text], points: [SdnGraphPoint]) -> Result<S
     Ok(sdn_graph_with(graph, nodes, graph.edges))
 
 fn _sge_push(stack: [SdnGraph], graph: SdnGraph) -> [SdnGraph]:
-    var out: [SdnGraph] = []
-    for step in stack:
-        out.push(step)
+    # Redo steps come only from undo steps, so the same limit bounds both.
+    val first = if stack.len() >= SDN_SESSION_MAX_UNDO then stack.len() - SDN_SESSION_MAX_UNDO + 1 else: 0
+    var out = stack.slice(first, stack.len())
     out.push(graph)
     out
 
