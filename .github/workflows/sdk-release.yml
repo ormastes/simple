@@ -53,6 +53,10 @@ on:
         description: "Advance channel index pointer after read-back SHA-256 verification (requires publish=true)"
         type: boolean
         default: false
+      skip_unsigned_msi_on_stable:
+        description: "On channel=stable, skip unsigned Windows MSI installers instead of failing promote (never promotes unsigned MSIs)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -868,16 +872,21 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
       - name: Setup Homebrew LLVM & Apple SDK (macOS)
         if: startsWith(matrix.target.platform, 'darwin-')
+        env:
+          PLATFORM: ${{ matrix.target.platform }}
         run: |
           set -euo pipefail
           HOMEBREW_NO_AUTO_UPDATE=1 brew list llvm >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+          HOMEBREW_NO_AUTO_UPDATE=1 brew list coreutils >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install coreutils
           llvm_prefix=$(brew --prefix llvm)
           sdkroot=$(xcrun --sdk macosx --show-sdk-path)
           macos_target=$(xcrun --sdk macosx --show-sdk-version)
           [ -n "$sdkroot" ] && [ -d "$sdkroot" ] || { echo "Missing macOS SDKROOT: '$sdkroot'" >&2; exit 1; }
           [ -n "$macos_target" ] || { echo "Missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
           echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
-          echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          if [ "$PLATFORM" != "darwin-x86_64" ]; then
+            echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          fi
           echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
       - name: Setup MinGW UCRT toolchain (windows-x86_64)
@@ -987,7 +996,7 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
       - name: Use the package as the install guide says
-        if: startsWith(matrix.target.platform, 'linux-')
+        if: startsWith(matrix.target.platform, 'linux-') || startsWith(matrix.target.platform, 'darwin-')
         # Not blocking yet. Remove continue-on-error once one real x86_64
         # package has passed (row package_launcher_fails_through_symlink_2026-12-23).
         continue-on-error: true
@@ -997,6 +1006,23 @@ jobs:
         run: |
           spk=$(find "build/sdk/in/$PLATFORM" -maxdepth 1 -type f -name "simple-sdk-*.spk" | head -n 1)
           sh scripts/release/test-installed-package.shs --package "$spk"
+      - name: Check Windows MSVC SDK static contract
+        if: matrix.target.platform == 'windows-x86_64-msvc'
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          PLATFORM: ${{ matrix.target.platform }}
+        run: |
+          set -euo pipefail
+          spk=$(find "build/sdk/in/$PLATFORM" -maxdepth 1 -type f -name "simple-sdk-*.spk" | head -n 1)
+          [ -n "$spk" ] || { echo "Missing downloaded SPK in build/sdk/in/$PLATFORM" >&2; exit 1; }
+          work_dir="build/sdk/msvc-check/$PLATFORM"
+          rm -rf "$work_dir"
+          sh scripts/release/check-windows-msvc-sdk-install.shs \
+            --spk "$spk" \
+            --sha256-file "${spk}.sha256" \
+            --work-dir "$work_dir" \
+            --static-only
 
   ubuntu-installers:
     name: Build Ubuntu SDK and standalone SPM installer candidates
@@ -1312,6 +1338,222 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  macos-installers:
+    name: Build macOS SDK and standalone SPM .pkg installer candidates
+    needs: [select, assemble, install-and-qualify]
+    if: >-
+      ${{ !cancelled() && needs.select.result == 'success' &&
+          needs.assemble.result == 'success' && needs.install-and-qualify.result == 'success' &&
+          needs.select.outputs.variant == 'release' &&
+          (contains(needs.select.outputs.platforms_csv, 'darwin-arm64') || contains(needs.select.outputs.platforms_csv, 'darwin-x86_64')) }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    outputs:
+      has_pkgs: ${{ steps.pkg.outputs.has_pkgs }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.select.outputs.target_commit }}
+          persist-credentials: false
+      - name: Download darwin-arm64 assembled SDK
+        if: >-
+          contains(needs.select.outputs.matrix_json, '"platform": "darwin-arm64"')
+        uses: actions/download-artifact@v7
+        with:
+          name: sdk-spk-darwin-arm64
+          path: build/sdk/macos-inputs/sdk-spk-darwin-arm64
+      - name: Download darwin-arm64 qualification evidence
+        if: >-
+          contains(needs.select.outputs.matrix_json, '"platform": "darwin-arm64"')
+        uses: actions/download-artifact@v7
+        with:
+          name: sdk-qualify-darwin-arm64
+          path: build/sdk/macos-inputs/sdk-qualify-darwin-arm64
+      - name: Download darwin-x86_64 assembled SDK
+        if: >-
+          contains(needs.select.outputs.matrix_json, '"platform": "darwin-x86_64"')
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: sdk-spk-darwin-x86_64
+          path: build/sdk/macos-inputs/sdk-spk-darwin-x86_64
+      - name: Download darwin-x86_64 qualification evidence
+        if: >-
+          contains(needs.select.outputs.matrix_json, '"platform": "darwin-x86_64"')
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: sdk-qualify-darwin-x86_64
+          path: build/sdk/macos-inputs/sdk-qualify-darwin-x86_64
+      - name: Assemble macOS .pkg installer candidates
+        id: pkg
+        env:
+          PLATFORMS: ${{ needs.select.outputs.platforms_csv }}
+          SDK_VERSION: ${{ needs.select.outputs.version }}
+          SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
+          MACOS_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
+          MACOS_INSTALLER_IDENTITY: ${{ secrets.MACOS_INSTALLER_IDENTITY }}
+          MACOS_NOTARY_PROFILE: ${{ secrets.MACOS_NOTARY_PROFILE }}
+        run: |
+          set -euo pipefail
+          pkg_ver=$(python3 - "$SDK_VERSION" <<'PY'
+          import re, sys
+          ver = sys.argv[1]
+          m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?", ver)
+          if not m:
+              raise SystemExit(f"Cannot derive monotonic numeric package version from SDK_VERSION='{ver}'")
+          major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+          if minor > 99 or patch > 999:
+              raise SystemExit(f"SDK_VERSION='{ver}' exceeds numeric package version bounds (minor<=99, patch<=999)")
+          if m.group(4):
+              rc = int(m.group(4))
+              if rc < 1 or rc > 998:
+                  raise SystemExit(f"RC number {rc} outside 1..998")
+          else:
+              rc = 999
+          print((major * 100000000) + (minor * 1000000) + (patch * 1000) + rc)
+          PY
+          )
+          sdn_field() {
+            awk -v k="$2:" '$1 == k { print $2; count++ } END { if (count != 1) exit 1 }' "$1"
+          }
+          built_count=0
+          for platform in darwin-arm64 darwin-x86_64; do
+            case ",$PLATFORMS," in *",$platform,"*) ;; *) continue ;; esac
+            is_exp=0
+            [ "$platform" = "darwin-x86_64" ] && is_exp=1
+            skip_or_fail() {
+              if [ "$is_exp" -eq 1 ]; then
+                echo "::warning::Skipping experimental $platform .pkg build: $1"
+                return 0
+              fi
+              echo "$1" >&2
+              exit 1
+            }
+            arch="${platform#darwin-}"
+            archive_dir="build/sdk/macos-inputs/sdk-spk-$platform"
+            summary="build/sdk/macos-inputs/sdk-qualify-$platform/qualification_summary.sdn"
+            if [ ! -d "$archive_dir" ]; then
+              skip_or_fail "Missing assembled SDK artifact directory '$archive_dir'"
+              continue
+            fi
+            archive=$(find "$archive_dir" -maxdepth 1 -type f -name 'simple-sdk-*.spk' -print -quit)
+            if [ -z "$archive" ] || [ ! -f "${archive}.sha256" ]; then
+              skip_or_fail "Missing archive or sidecar in '$archive_dir'"
+              continue
+            fi
+            archive_name=$(basename "$archive")
+            expected_sha=$(awk 'NR == 1 { print tolower($1) }' "${archive}.sha256")
+            actual_sha=$(shasum -a 256 "$archive" | awk '{ print tolower($1) }')
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              skip_or_fail "SHA-256 mismatch for '$archive': expected $expected_sha, got $actual_sha"
+              continue
+            fi
+            if [ ! -f "$summary" ]; then
+              skip_or_fail "Missing qualification summary '$summary'"
+              continue
+            fi
+            summary_ok=1
+            for kv in \
+              "schema=simple-sdk-qualification-summary/1" \
+              "state=qualified" \
+              "gates_passed=6" \
+              "gates_failed=0" \
+              "platform=$platform" \
+              "variant=release" \
+              "source_revision=$SOURCE_REVISION" \
+              "archive_name=$archive_name" \
+              "archive_sha256=$actual_sha"; do
+              k="${kv%%=*}"
+              v="${kv#*=}"
+              actual=$(sdn_field "$summary" "$k" || true)
+              if [ "$actual" != "$v" ]; then
+                skip_or_fail "Qualification summary '$k' mismatch for $platform: expected '$v', got '${actual:-<missing>}'"
+                summary_ok=0
+                break
+              fi
+            done
+            [ "$summary_ok" -eq 1 ] || continue
+            out_dir="$PWD/build/sdk/macos-installers/$platform"
+            mkdir -p "$out_dir"
+            work_tmp=$(mktemp -d "${TMPDIR:-/tmp}/simple-macos-pkg.XXXXXX")
+            trap 'rm -rf "$work_tmp"' EXIT
+            tar -xzf "$archive" -C "$work_tmp"
+            inv=$(find "$work_tmp" -mindepth 2 -maxdepth 2 -type f -name 'SDK_INVENTORY.sdn' -print -quit)
+            [ -n "$inv" ] || { echo "Missing top-level SDK_INVENTORY.sdn in extracted archive for $platform" >&2; exit 1; }
+            sdk_root=$(dirname "$inv")
+            spm_bin="$sdk_root/bin/spm"
+            [ -x "$spm_bin" ] || { echo "Missing standalone executable bin/spm in '$sdk_root'" >&2; exit 1; }
+            sdk_pkg="$out_dir/simple-sdk-${SDK_VERSION}-${platform}.pkg"
+            spm_pkg="$out_dir/simple-spm-${SDK_VERSION}-${platform}.pkg"
+            if [ -n "$MACOS_TEAM_ID" ] && [ -n "$MACOS_INSTALLER_IDENTITY" ] && [ -n "$MACOS_NOTARY_PROFILE" ]; then
+              sh scripts/release/build-macos-spm-pkg.shs \
+                --product sdk --input "$sdk_root" --arch "$arch" --version "$SDK_VERSION" \
+                --package-version "$pkg_ver" --output "$sdk_pkg" \
+                --team-id "$MACOS_TEAM_ID" --installer-identity "$MACOS_INSTALLER_IDENTITY" \
+                --notary-profile "$MACOS_NOTARY_PROFILE"
+              sh scripts/release/build-macos-spm-pkg.shs \
+                --product spm --input "$spm_bin" --arch "$arch" --version "$SDK_VERSION" \
+                --package-version "$pkg_ver" --output "$spm_pkg" \
+                --team-id "$MACOS_TEAM_ID" --installer-identity "$MACOS_INSTALLER_IDENTITY" \
+                --notary-profile "$MACOS_NOTARY_PROFILE"
+              signing_status="signed"
+            else
+              echo "::warning::MACOS_TEAM_ID/MACOS_INSTALLER_IDENTITY/MACOS_NOTARY_PROFILE not configured; staging and building unsigned macOS .pkg candidates for $platform (must not be promoted on stable)"
+              sh scripts/release/build-macos-spm-pkg.shs \
+                --product sdk --input "$sdk_root" --arch "$arch" --version "$SDK_VERSION" \
+                --stage-root "$work_tmp/stage-sdk"
+              [ -x "$work_tmp/stage-sdk/usr/local/lib/simple-sdk/bin/simple" ] || { echo "Missing executable bin/simple launcher in staged SDK" >&2; exit 1; }
+              for bin_name in simple-runtime spm simple_build_runner simple_test_runner; do
+                staged_bin="$work_tmp/stage-sdk/usr/local/lib/simple-sdk/bin/$bin_name"
+                [ -f "$staged_bin" ] && lipo -verify_arch "$arch" "$staged_bin"
+              done
+              pkgbuild --root "$work_tmp/stage-sdk" --install-location / \
+                --identifier "org.simple-lang.simple-sdk" --version "$pkg_ver" "$sdk_pkg"
+              sh scripts/release/build-macos-spm-pkg.shs \
+                --product spm --input "$spm_bin" --arch "$arch" --version "$SDK_VERSION" \
+                --stage-root "$work_tmp/stage-spm"
+              lipo -verify_arch "$arch" "$work_tmp/stage-spm/usr/local/lib/simple-spm/bin/spm"
+              pkgbuild --root "$work_tmp/stage-spm" --install-location / \
+                --identifier "org.simple-lang.simple-spm" --version "$pkg_ver" "$spm_pkg"
+              pkgutil --payload-files "$sdk_pkg" >/dev/null
+              pkgutil --payload-files "$spm_pkg" >/dev/null
+              signing_status="unsigned"
+            fi
+            for pkg in "$sdk_pkg" "$spm_pkg"; do
+              name=$(basename "$pkg")
+              (cd "$out_dir" && shasum -a 256 "$name" > "${name}.sha256")
+            done
+            printf 'signing_status: %s\nplatform: %s\nversion: %s\npackage_version: %s\n' \
+              "$signing_status" "$platform" "$SDK_VERSION" "$pkg_ver" > "$out_dir/signing_status.sdn"
+            cp "$summary" "$out_dir/qualification_summary.sdn"
+            rm -rf "$work_tmp"
+            trap - EXIT
+            built_count=$((built_count + 1))
+          done
+          if [ "$built_count" -eq 0 ]; then
+            case ",$PLATFORMS," in
+              *,darwin-arm64,*)
+                echo "No macOS .pkg installer candidates were built for PLATFORMS='$PLATFORMS'" >&2
+                exit 1
+                ;;
+              *)
+                echo "::warning::No macOS .pkg installer candidates built (only experimental darwin-x86_64 selected and unavailable/unqualified)"
+                echo "has_pkgs=false" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+            esac
+          fi
+          echo "has_pkgs=true" >> "$GITHUB_OUTPUT"
+      - name: Upload macOS .pkg installer candidates
+        if: steps.pkg.outputs.has_pkgs == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-sdk-and-spm-pkg-candidates
+          path: build/sdk/macos-installers
+          retention-days: 14
+          if-no-files-found: error
+
   build-manifest:
     name: Build & Validate Downloads Manifest
     needs: [select, assemble, install-and-qualify]
@@ -1392,7 +1634,7 @@ jobs:
 
   promote:
     name: Promote Immutable SDK Release & Verify Read-Back
-    needs: [select, assemble, install-and-qualify, build-manifest, ubuntu-installers, windows-installers]
+    needs: [select, assemble, install-and-qualify, build-manifest, ubuntu-installers, windows-installers, macos-installers]
     if: >-
       ${{ !cancelled() && inputs.publish == true &&
           needs.select.result == 'success' &&
@@ -1400,7 +1642,8 @@ jobs:
           needs.install-and-qualify.result == 'success' &&
           needs.build-manifest.result == 'success' &&
           (needs.ubuntu-installers.result == 'success' || needs.ubuntu-installers.result == 'skipped') &&
-          (needs.windows-installers.result == 'success' || needs.windows-installers.result == 'skipped') }}
+          (needs.windows-installers.result == 'success' || needs.windows-installers.result == 'skipped') &&
+          (needs.macos-installers.result == 'success' || needs.macos-installers.result == 'skipped') }}
     environment: release-approval
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -1431,6 +1674,12 @@ jobs:
         with:
           name: windows-sdk-and-spm-msi-candidates
           path: build/sdk/windows-installers
+      - name: Download macOS .pkg installer candidates
+        if: needs.macos-installers.result == 'success' && needs.macos-installers.outputs.has_pkgs == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: macos-sdk-and-spm-pkg-candidates
+          path: build/sdk/macos-installers
       - uses: actions/download-artifact@v7
         with:
           name: sdk-downloads-manifest
@@ -1443,6 +1692,7 @@ jobs:
           CHANNEL: ${{ needs.select.outputs.channel }}
           SDK_VERSION: ${{ needs.select.outputs.version }}
           ADVANCE_INDEX: ${{ inputs.advance_index == true }}
+          SKIP_UNSIGNED_MSI_ON_STABLE: ${{ inputs.skip_unsigned_msi_on_stable == true }}
         run: |
           set -euo pipefail
           manifest="build/sdk/manifest/simple-downloads-v1.sdn"
@@ -1481,6 +1731,7 @@ jobs:
           [ -n "$qualified_assets" ] || { echo "Refusing to promote 0 qualified SDK assets" >&2; exit 1; }
           qualified_msis=""
           qualified_debs=""
+          qualified_pkgs=""
           for asset in $qualified_assets; do
             found=$(find build/sdk/archives -type f -name "$asset" | head -n 1 || true)
             [ -n "$found" ] && [ -f "${found}.sha256" ] || { echo "Missing qualified archive or sidecar: $asset" >&2; exit 1; }
@@ -1505,19 +1756,70 @@ jobs:
             esac
             if [ -n "$msi_plat" ]; then
               if [ "$CHANNEL" = "stable" ]; then
-                echo "Refusing to promote unsigned Windows MSI installer candidates on stable channel: $asset" >&2
-                exit 1
-              fi
-              msi_dir="build/sdk/windows-installers/$msi_plat"
-              for msi_name in "simple-sdk-${msi_ver}-${msi_plat}.msi" "simple-spm-${msi_ver}-${msi_plat}.msi"; do
-                if [ ! -f "$msi_dir/$msi_name" ] || [ ! -f "$msi_dir/${msi_name}.sha256" ]; then
-                  echo "Missing expected Windows MSI or sidecar: $msi_dir/$msi_name" >&2
+                if [ "$SKIP_UNSIGNED_MSI_ON_STABLE" = "true" ]; then
+                  echo "::warning::Skipping unsigned Windows MSI installer candidates on stable channel (skip_unsigned_msi_on_stable=true): $asset"
+                else
+                  echo "Refusing to promote unsigned Windows MSI installer candidates on stable channel: $asset" >&2
                   exit 1
                 fi
-                (cd "$msi_dir" && sha256sum -c "${msi_name}.sha256")
-                cp "$msi_dir/$msi_name" "$msi_dir/${msi_name}.sha256" build/sdk/stage/
-                qualified_msis="${qualified_msis:+$qualified_msis }$msi_name"
-              done
+              else
+                msi_dir="build/sdk/windows-installers/$msi_plat"
+                for msi_name in "simple-sdk-${msi_ver}-${msi_plat}.msi" "simple-spm-${msi_ver}-${msi_plat}.msi"; do
+                  if [ ! -f "$msi_dir/$msi_name" ] || [ ! -f "$msi_dir/${msi_name}.sha256" ]; then
+                    echo "Missing expected Windows MSI or sidecar: $msi_dir/$msi_name" >&2
+                    exit 1
+                  fi
+                  (cd "$msi_dir" && sha256sum -c "${msi_name}.sha256")
+                  cp "$msi_dir/$msi_name" "$msi_dir/${msi_name}.sha256" build/sdk/stage/
+                  qualified_msis="${qualified_msis:+$qualified_msis }$msi_name"
+                done
+              fi
+            fi
+            case "$asset" in
+              simple-sdk-*-darwin-arm64.spk)
+                pkg_plat="darwin-arm64"
+                pkg_ver="${asset#simple-sdk-}"
+                pkg_ver="${pkg_ver%-darwin-arm64.spk}"
+                ;;
+              simple-sdk-*-darwin-x86_64.spk)
+                pkg_plat="darwin-x86_64"
+                pkg_ver="${asset#simple-sdk-}"
+                pkg_ver="${pkg_ver%-darwin-x86_64.spk}"
+                ;;
+              *)
+                pkg_plat=""
+                pkg_ver=""
+                ;;
+            esac
+            if [ -n "$pkg_plat" ]; then
+              pkg_dir="build/sdk/macos-installers/$pkg_plat"
+              if [ ! -d "$pkg_dir" ]; then
+                if [ "$pkg_plat" = "darwin-arm64" ]; then
+                  echo "Missing expected macOS .pkg installer directory for qualified $pkg_plat: $pkg_dir" >&2
+                  exit 1
+                fi
+                echo "::warning::No macOS .pkg installer candidates found for experimental $pkg_plat ($pkg_dir); skipping"
+              else
+                pkg_sign=$(sed -n 's/^signing_status:[[:space:]]*//p' "$pkg_dir/signing_status.sdn" 2>/dev/null | head -n 1 || echo "unknown")
+                if [ "$CHANNEL" = "stable" ] && [ "$pkg_sign" != "signed" ]; then
+                  if [ "$SKIP_UNSIGNED_MSI_ON_STABLE" = "true" ]; then
+                    echo "::warning::Skipping unsigned macOS .pkg installer candidates on stable channel (signing_status=$pkg_sign, skip_unsigned_msi_on_stable=true): $asset"
+                  else
+                    echo "Refusing to promote unsigned macOS .pkg installer candidates on stable channel (signing_status=$pkg_sign): $asset" >&2
+                    exit 1
+                  fi
+                else
+                  for pkg_name in "simple-sdk-${pkg_ver}-${pkg_plat}.pkg" "simple-spm-${pkg_ver}-${pkg_plat}.pkg"; do
+                    if [ ! -f "$pkg_dir/$pkg_name" ] || [ ! -f "$pkg_dir/${pkg_name}.sha256" ]; then
+                      echo "Missing expected macOS .pkg or sidecar: $pkg_dir/$pkg_name" >&2
+                      exit 1
+                    fi
+                    (cd "$pkg_dir" && sha256sum -c "${pkg_name}.sha256")
+                    cp "$pkg_dir/$pkg_name" "$pkg_dir/${pkg_name}.sha256" build/sdk/stage/
+                    qualified_pkgs="${qualified_pkgs:+$qualified_pkgs }$pkg_name"
+                  done
+                fi
+              fi
             fi
           done
 
@@ -1539,7 +1841,7 @@ jobs:
           # Read back uploaded assets from GitHub release and verify SHA-256 before advancing index
           mkdir -p build/sdk/readback
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" -D build/sdk/readback
-          for asset in $qualified_assets $qualified_msis $qualified_debs; do
+          for asset in $qualified_assets $qualified_msis $qualified_debs $qualified_pkgs; do
             (cd build/sdk/readback && sha256sum -c "${asset}.sha256")
           done
           cmp -s "$index_file" "build/sdk/readback/simple-downloads-index-v1.sdn" || {
