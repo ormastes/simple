@@ -16,6 +16,53 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf 'bootstrap_root=%s\n' "$bootstrap_root" >> "$GITHUB_OUTPUT"
 fi
 
+# Opt-in fast path: deploy the published pure-Simple linux-x86_64 RC binary
+# instead of running a from-scratch Stage 1-4 bootstrap. Defaults to 0 so
+# callers requiring stage3/*/stage2-admitted/simple + admission.env (e.g.
+# simpleos-build.yml toolchain_artifacts_phase2 and simpleos-native-build*.shs)
+# always receive an admitted local builder. Set
+# SIMPLEOS_CI_HOST_ALLOW_RC_DEPLOY=1 for OS-image/smoke-only callers. Any RC
+# deploy failure or Rust seed banner falls back cleanly to the from-scratch
+# bootstrap.
+allow_rc_deploy=${SIMPLEOS_CI_HOST_ALLOW_RC_DEPLOY:-0}
+if [ "$allow_rc_deploy" = "1" ]; then
+  host_kernel=$(uname -s 2>/dev/null || echo unknown)
+  host_machine=$(uname -m 2>/dev/null || echo unknown)
+  case "$host_kernel:$host_machine" in
+    Linux:x86_64|Linux:amd64)
+      set -- --platform linux-x86_64 --root "$repo_root"
+      if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+        set -- "$@" --repo "$GITHUB_REPOSITORY"
+      fi
+      if sh scripts/release/deploy-gh-rc-local.shs "$@"; then
+        if sh scripts/setup/setup.shs && [ -x bin/simple ]; then
+          if rc_ver=$(bin/simple --version 2>&1); then
+            case "$rc_ver" in
+              ""|*"WARNING: this Rust-built Simple binary is a bootstrap seed"*|*"bootstrap seed only"*|simple-bootstrap*)
+                echo "prepare-simpleos-ci-host: RC deployed bin/simple failed non-seed check ($rc_ver); falling back to from-scratch bootstrap" >&2
+                ;;
+              *)
+                echo "prepare-simpleos-ci-host: fast-path deployed pure-Simple linux-x86_64 RC"
+                printf '%s\n' "$rc_ver"
+                exit 0
+                ;;
+            esac
+          else
+            echo "prepare-simpleos-ci-host: RC deployed bin/simple --version exited non-zero; falling back to from-scratch bootstrap" >&2
+          fi
+        else
+          echo "prepare-simpleos-ci-host: setup.shs failed after RC deploy; falling back to from-scratch bootstrap" >&2
+        fi
+      else
+        echo "prepare-simpleos-ci-host: RC deploy failed; falling back to from-scratch bootstrap" >&2
+      fi
+      ;;
+    *)
+      echo "prepare-simpleos-ci-host: RC fast-path targets Linux x86_64 (got ${host_kernel}:${host_machine}); falling back to from-scratch bootstrap" >&2
+      ;;
+  esac
+fi
+
 SIMPLE_NO_STUB_FALLBACK=1
 export SIMPLE_NO_STUB_FALLBACK
 
