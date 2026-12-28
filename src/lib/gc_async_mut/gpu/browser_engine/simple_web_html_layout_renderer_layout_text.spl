@@ -7,7 +7,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_pr
 use std.common.layout.text_metrics.{codepoint_cells, text_cell_width}
 use std.common.encoding.utf8.{text_codepoints}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_is_monospace}
-use std.nogc_sync_mut.text_layout.font_renderer.{browser_normal_line_height_px, browser_normal_line_height_milli_px, browser_face_ascent_descent_milli_px, browser_face_ascent_descent_device_px, browser_used_face_line_ascent_descent_device_px}
+use std.nogc_sync_mut.text_layout.font_renderer.{browser_normal_line_height_px, browser_normal_line_height_milli_px, browser_face_ascent_descent_milli_px, browser_face_ascent_descent_device_px, browser_used_face_line_ascent_descent_device_px, browser_face_line_units}
 use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language, resolve_font_metrics_with_language_milli}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{svg_view_box_milli, font_milli_of, spaced_extra_milli}
@@ -131,11 +131,46 @@ fn style_line_h(st: Style) -> i32:
 # keeps the strut only (a 40px Devanagari line is 40 in Chrome), and so does a
 # style with no used face. Answers [ascent, descent] in px at device scale k
 # (k = 1: CSS px), or [] when the strut alone applies.
+val NOTO_SANS_SC_SHA_PREFIX: text = "sha256=a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da"
+val NOTO_SERIF_SC_SHA_PREFIX: text = "sha256=050080d9255a86808f2945bffac582b31ef32bc36411ce29563b4961670c66f9"
+
+fn _style_effective_used_face_units(st: Style) -> [i64]:
+    if st.used_face_units.len() == 4:
+        return st.used_face_units
+    val id = st.resolved_font_identity
+    if id == "":
+        return []
+    var fallback_family = ""
+    if id.starts_with(NOTO_SANS_SC_SHA_PREFIX):
+        fallback_family = "Noto Sans SC"
+    elif id.starts_with(NOTO_SERIF_SC_SHA_PREFIX):
+        fallback_family = "Noto Serif SC"
+    elif id.starts_with("unmanaged="):
+        val id_blen = id.byte_len()
+        val rest = id.slice(10, id_blen)
+        val semi = rest.index_of(";")
+        val spec = if semi > 0: rest.slice(0, semi) else: rest
+        val low = spec.lower()
+        if low.contains("notosanscjk") or low.contains("notoserifcjk") or low.contains("applesdgothic") or low.contains("applegothic") or low.contains("malgun"):
+            fallback_family = "__simple_font_face__|" + spec + "|sans-serif"
+    if fallback_family == "":
+        return []
+    val used_units = browser_face_line_units(fallback_family, false, false)
+    if used_units.len() != 4:
+        return []
+    val primary_units = browser_face_line_units(st.font_family, st.bold, st.font_style_italic)
+    if used_units == primary_units:
+        return []
+    used_units
+
 fn style_used_face_line(st: Style, k: i32) -> [i32]:
-    if st.used_face_units.len() == 0 or st.line_height_px != 0 or st.line_height_em_milli != 0:
+    if st.line_height_px != 0 or st.line_height_em_milli != 0:
+        return []
+    val units = _style_effective_used_face_units(st)
+    if units.len() == 0:
         return []
     val size_milli = font_milli_of(st.font_size, st.font_size_milli)
-    val used = browser_used_face_line_ascent_descent_device_px(st.used_face_units, size_milli, k)
+    val used = browser_used_face_line_ascent_descent_device_px(units, size_milli, k)
     if used.len() != 2:
         return []
     val primary = if k > 1:
@@ -909,6 +944,22 @@ fn _lay_intrinsic_text_width_inner(nodes: [HNode], styles: [Style], child_index:
             return IntrinsicWidthResult(width: g_lay_iw[i], widths: [])
     elif widths[i] >= 0:
         return IntrinsicWidthResult(width: widths[i], widths: widths)
+    if nodes[i].tag == "#text":
+        val txt: text = nodes[i].text_trimmed
+        val txt_w = if txt.len() == 0:
+            0
+        elif styles[i].resolved_font_width > 0:
+            styles[i].resolved_font_width
+        else:
+            val glyph_w = style_char_w(styles[i])
+            val ink_w = if glyph_w > 1: glyph_w - 1 else: glyph_w
+            (text_cell_width(txt) as i32) * ink_w
+        if g_lay_iw_active:
+            g_lay_iw[i] = txt_w
+            return IntrinsicWidthResult(width: txt_w, widths: [])
+        var tw_out = widths
+        tw_out[i] = txt_w
+        return IntrinsicWidthResult(width: txt_w, widths: tw_out)
     # A textarea's value wraps inside its own box, so it never widens the
     # control: the textarea is as wide as its `cols` (Chrome 159 keeps a
     # textarea holding a 71-column value on its label's line).
@@ -1227,6 +1278,15 @@ pub fn summary_marker_inline_milli_k1(font_size: i32) -> i64:
     (device_64 * 1000 + 63) / 64
 
 fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
+    if nodes[i].tag == "#text":
+        val txt: text = nodes[i].text_trimmed
+        if txt.len() == 0:
+            return 0
+        if styles[i].resolved_font_width > 0:
+            return styles[i].resolved_font_width
+        val glyph_w = style_char_w(styles[i])
+        val ink_w = if glyph_w > 1: glyph_w - 1 else: glyph_w
+        return (text_cell_width(txt) as i32) * ink_w
     if nodes[i].tag == "textarea" or nodes[i].tag == "input":
         if styles[i].width_px > 0:
             return constrained_outer_width(nodes[i], styles[i], css_outer_width(nodes[i], styles[i], styles[i].width_px))
@@ -1504,6 +1564,8 @@ fn _table_text_min_content_width(txt: text, cst: Style) -> i32:
     var i = 0
     while i < nb:  # cpu-lane-loop-ok: one pass over a cell's text during table column sizing, not on any paint path
         val b = tb[i]
+        if i > 0 and wrap_cjk_break_at_byte(tb, i, nb):
+            cur = 0
         if b == 32 or b == 9 or b == 10:
             cur = 0
         else:
@@ -1965,7 +2027,8 @@ fn compute_style_wrap_ranges_float_band(txt: text, full_w: i32, line_boxes: [i32
                 # Width of the word that would open this line.
                 var word_w = 0
                 var word_i = start
-                while word_i < n and tb[word_i] != 32:
+                val word_stop = word_end_byte(tb, start, n)
+                while word_i < word_stop:
                     word_w = word_w + by[word_i]
                     word_i = word_i + 1
                 if word_w > max_width:
@@ -1976,12 +2039,16 @@ fn compute_style_wrap_ranges_float_band(txt: text, full_w: i32, line_boxes: [i32
             var used = 0
             var last_space = -1
             while endv < n and used + by[endv] <= max_width:
+                if endv > start and wrap_cjk_break_at_byte(tb, endv, n):
+                    last_space = endv
                 used = used + by[endv]
                 if tb[endv] == 32:
                     last_space = endv
                 elif wrap_hyphen_break_after(tb, endv, n):
                     last_space = endv + 1
                 endv = endv + 1
+            if endv > start and endv < n and wrap_cjk_break_at_byte(tb, endv, n):
+                last_space = endv
             # As in the normal wrap: break at the last space that fits; with
             # no break opportunity on the line the whole word is taken and
             # OVERFLOWS (overflow-wrap: normal), it is not chopped.
@@ -2113,10 +2180,17 @@ fn wrap_back_off_exact(txt: text, tb: [u8], by: [i32], start: i32, endv: i32, wi
     val lu64 = (m.width_milli * 64 + 999) / 1000
     if lu64 * 1000 <= avail_milli * 64:
         return endv
+    val n = tb.len() as i32
     var p = endv - 1
-    while p > start and tb[p] != 32:
+    while p > start:
+        if tb[p] == 32:
+            return p
+        if wrap_hyphen_break_after(tb, p - 1, n):
+            return p
+        if wrap_cjk_break_at_byte(tb, p, n):
+            return p
         p = p - 1
-    if p > start: p else: endv
+    endv
 
 fn _lay_compute_style_wrap_ranges_first_inner(txt: text, first_width: i32, max_width: i32, st: Style, fallback_cpl: i32, frac_milli: i32, first_frac_milli: i32) -> LineWrapRanges:
     # Cheap gates first: building `by` decodes the whole run, so it must not run
@@ -2146,12 +2220,16 @@ fn _lay_compute_style_wrap_ranges_first_inner(txt: text, first_width: i32, max_w
         # that may still fit the exact width; wrap_back_off_exact decides.
         val fit_width = (((line_width as i64) * 1000 + (line_frac as i64) + 999) / 1000) as i32
         while endv < n and used + by[endv] <= fit_width:
+            if endv > start and wrap_cjk_break_at_byte(tb, endv, n):
+                last_space = endv
             used = used + by[endv]
             if tb[endv] == 32:
                 last_space = endv
             elif wrap_hyphen_break_after(tb, endv, n):
                 last_space = endv + 1
             endv = endv + 1
+        if endv > start and endv < n and wrap_cjk_break_at_byte(tb, endv, n):
+            last_space = endv
         # CSS Text 3 `overflow-wrap: normal` (the initial value) forbids a break
         # INSIDE a word: a word wider than the line OVERFLOWS it, it is not
         # chopped. Measured against Chrome on an 80 px box:
@@ -2242,6 +2320,95 @@ fn wrap_hyphen_break_after(tb: [u8], p: i32, n: i32) -> bool:
 # may break after, or `n` when the run has neither. Used by the
 # `overflow-wrap: normal` arm above, where a piece that does not fit the line
 # must overflow it whole rather than be cut.
+fn _codepoint_is_cjk_breakable(cp: i64) -> bool:
+    if cp < 0x1100:
+        return false
+    if cp == 0x3099 or cp == 0x309A:
+        return false
+    if cp >= 0x1100 and cp <= 0x11FF:
+        return true
+    if cp >= 0x2E80 and cp <= 0x33FF:
+        return true
+    if cp >= 0x3400 and cp <= 0x4DBF:
+        return true
+    if cp >= 0x4E00 and cp <= 0x9FFF:
+        return true
+    if cp >= 0xA000 and cp <= 0xA4CF:
+        return true
+    if cp >= 0xA960 and cp <= 0xA97F:
+        return true
+    if cp >= 0xAC00 and cp <= 0xD7FF:
+        return true
+    if cp >= 0xF900 and cp <= 0xFAFF:
+        return true
+    if cp >= 0xFE30 and cp <= 0xFE4F:
+        return true
+    if cp >= 0xFF01 and cp <= 0xFF60:
+        return true
+    if cp >= 0xFFE0 and cp <= 0xFFE6:
+        return true
+    if cp >= 0x20000 and cp <= 0x3FFFD:
+        return true
+    false
+
+fn _codepoint_is_cjk_no_start(cp: i64) -> bool:
+    if cp < 0x3000:
+        return false
+    if cp == 0x3001 or cp == 0x3002 or cp == 0x3005 or cp == 0x3009 or cp == 0x300B or cp == 0x300D or cp == 0x300F or cp == 0x3011 or cp == 0x3015:
+        return true
+    if cp == 0x3099 or cp == 0x309A or cp == 0x309B or cp == 0x309C or cp == 0x30FC or cp == 0x30FD or cp == 0x30FE:
+        return true
+    if cp == 0x3041 or cp == 0x3043 or cp == 0x3045 or cp == 0x3047 or cp == 0x3049 or cp == 0x3063 or cp == 0x3083 or cp == 0x3085 or cp == 0x3087 or cp == 0x308E:
+        return true
+    if cp == 0x30A1 or cp == 0x30A3 or cp == 0x30A5 or cp == 0x30A7 or cp == 0x30A9 or cp == 0x30C3 or cp == 0x30E3 or cp == 0x30E5 or cp == 0x30E7 or cp == 0x30EE or cp == 0x30F5 or cp == 0x30F6:
+        return true
+    if cp == 0xFF01 or cp == 0xFF09 or cp == 0xFF0C or cp == 0xFF0E or cp == 0xFF1A or cp == 0xFF1B or cp == 0xFF1F or cp == 0xFF3D or cp == 0xFF5D:
+        return true
+    false
+
+fn _codepoint_is_cjk_no_end(cp: i64) -> bool:
+    if cp < 0x3008:
+        return false
+    cp == 0x3008 or cp == 0x300A or cp == 0x300C or cp == 0x300E or cp == 0x3010 or cp == 0x3014 or cp == 0xFF08 or cp == 0xFF3B or cp == 0xFF5B
+
+fn _prev_codepoint_start_bytes(tb: [u8], pos: i32) -> i32:
+    var i = pos - 1
+    while i > 0 and tb[i] >= 128 and tb[i] < 192:
+        i = i - 1
+    if i < 0: 0 else: i
+
+# True when UAX #14 / CSS Text 3 §5.1 permits a soft wrap break AT UTF-8
+# codepoint boundary `pos` (`0 < pos < n`) due to a CJK character before or
+# after `pos`, respecting kinsoku line-start / line-end prohibitions and
+# cluster extenders.
+# reason: UTF-8 byte buffer and byte offset scalars shared across layout wrap helpers
+# @allow(primitive_api)
+pub fn wrap_cjk_break_at_byte(tb: [u8], pos: i32, n: i32) -> bool:
+    if pos <= 0 or pos >= n:
+        return false
+    val b_next = tb[pos]
+    if b_next >= 128 and b_next < 192:
+        return false
+    val prev_pos = _prev_codepoint_start_bytes(tb, pos)
+    val b_prev = tb[prev_pos]
+    if b_prev < 225 and b_next < 225:
+        return false
+    if b_next == 32 or b_next == 9 or b_next == 10 or b_next == 13:
+        return false
+    if b_next == 41 or b_next == 93 or b_next == 125 or b_next == 44 or b_next == 46 or b_next == 33 or b_next == 63 or b_next == 58 or b_next == 59:
+        return false
+    if b_prev == 40 or b_prev == 91 or b_prev == 123:
+        return false
+    val prev_cp = _utf8_codepoint_from_bytes(tb, prev_pos, pos)
+    val next_cp = _utf8_codepoint_from_bytes(tb, pos, n)
+    if prev_cp == 0x2060 or prev_cp == 0xFEFF or next_cp == 0x2060 or next_cp == 0xFEFF or next_cp == 0x200D:
+        return false
+    if (next_cp >= 0x0300 and next_cp <= 0x036F) or (next_cp >= 0xFE00 and next_cp <= 0xFE0F):
+        return false
+    if _codepoint_is_cjk_no_start(next_cp) or _codepoint_is_cjk_no_end(prev_cp):
+        return false
+    _codepoint_is_cjk_breakable(prev_cp) or _codepoint_is_cjk_breakable(next_cp)
+
 fn word_end_byte(tb: [u8], start: i32, n: i32) -> i32:
     var k = start
     while k < n:  # cpu-lane-loop-ok: scans one word of one text run, bounded by that run's byte length
@@ -2249,6 +2416,8 @@ fn word_end_byte(tb: [u8], start: i32, n: i32) -> i32:
             return k
         if wrap_hyphen_break_after(tb, k, n):
             return k + 1
+        if k > start and wrap_cjk_break_at_byte(tb, k, n):
+            return k
         k = k + 1
     n
 

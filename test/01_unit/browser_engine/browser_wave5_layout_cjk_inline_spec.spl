@@ -1,0 +1,179 @@
+"""
+## Purpose and audience
+Purpose: Pin Wave 5 Chrome 161 layout differential fixes for CJK UAX #14 line
+breaking, fallback-face union line-box metrics, collapsed-whitespace layout text
+offsets, and inline `#text` physical union bounding-box geometry:
+1. CSS Text 3 §5.1 / UAX #14: unspaced CJK ideographic and kana runs break at
+   codepoint boundaries while respecting kinsoku non-starters/non-enders and
+   Latin-to-CJK transitions.
+2. CSS Inline Layout 3 §3: `line-height: normal` unions the primary font strut
+   with a CJK fallback face (`Noto Sans SC` / `Noto Sans CJK`), expanding line
+   height to 24px at 16px monospace and placing `#text` at half-leading `y = 4`.
+3. CSS Text 3 §4.1 & Blink `LayoutText::PhysicalLinesBoundingBox`: `#text`
+   union bounds report true overflowing word width (`07_long_word`), centered
+   LayoutUnit x/width (`09_text_align_center`), and multi-line content-area
+   union width/height (`06_inline_wrap`, `10_line_height`, `14_font_size_wrap`)
+   without disturbing `LayoutResult.bx/bw/bh` paint-time line-box allocation.
+Audience: browser-engine layout and differential-verification maintainers.
+"""
+
+"""
+Traceability: REQ-BROWSER-WAVE5-LAYOUT-CJK-INLINE-001
+"""
+# @tag: unit, browser_engine, layout, cjk, inline, wave5
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_text.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_prepare_retained, web_html_layout_tree,
+    simple_web_layout_debug_layout_by_id
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout.{
+    layout_text_node_union_box, wrap_cjk_break_at_byte
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{
+    html_resolved_text
+}
+use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
+
+fn _first_text_child_index(html: text, parent_id: text) -> [i32]:
+    val prep = simple_web_layout_prepare_retained(
+        html, 800, 600, true, -1, 0,
+        browser_text_input_overlay_empty(), [], []
+    )
+    val nodes = prep.nodes
+    val styles = prep.styles
+    val child_index = prep.child_index
+    val boxes = web_html_layout_tree(
+        nodes, styles, child_index, 0, 0, 0, 800, 800, 600,
+        [], [], [], [], [], [], []
+    )
+    var i = 0
+    val count = nodes.len() as i32
+    while i < count:
+        if nodes[i].id_attr == parent_id:
+            var c = child_index.first_child[i]
+            while c >= 0:
+                if nodes[c].tag == "#text":
+                    val ubox = layout_text_node_union_box(nodes, styles, child_index, boxes, c)
+                    val lines = boxes.wrap_starts[c].len() as i32
+                    return [ubox[0], ubox[1], ubox[2], ubox[3], lines, boxes.bx[c], boxes.bw[c], boxes.bh[c]]
+                c = child_index.next_sibling[c]
+        i = i + 1
+    [-1, -1, -1, -1, 0, -1, -1, -1]
+
+fn _wrapped_line_texts(html: text, parent_id: text) -> [text]:
+    val prep = simple_web_layout_prepare_retained(
+        html, 800, 600, true, -1, 0,
+        browser_text_input_overlay_empty(), [], []
+    )
+    val nodes = prep.nodes
+    val styles = prep.styles
+    val child_index = prep.child_index
+    val boxes = web_html_layout_tree(
+        nodes, styles, child_index, 0, 0, 0, 800, 800, 600,
+        [], [], [], [], [], [], []
+    )
+    var out: [text] = []
+    var i = 0
+    val count = nodes.len() as i32
+    while i < count:
+        if nodes[i].id_attr == parent_id:
+            var c = child_index.first_child[i]
+            while c >= 0:
+                if nodes[c].tag == "#text":
+                    val resolved = html_resolved_text(nodes[c], styles[c])
+                    val starts = boxes.wrap_starts[c]
+                    val ends = boxes.wrap_ends[c]
+                    var k = 0
+                    while k < (starts.len() as i32):
+                        out.push(resolved.substring(starts[k], ends[k]))
+                        k = k + 1
+                    return out
+                c = child_index.next_sibling[c]
+        i = i + 1
+    out
+
+describe "Wave 5 layout CJK line breaking, whitespace offsets, and inline #text union bounds":
+    it "AC-1: unspaced CJK text wraps across 3 lines of 24px union line-height and places #text at y=4, h=67":
+        val html = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>' +
+            'html,body{margin:0;padding:0}*{font-family:monospace;font-size:16px}' +
+            '</style></head><body id="body"><div id="t" style="width:120px">' +
+            '日本語のテキストは空白なしで折り返します</div></body></html>'
+        step("container #t and body stack 3 union lines of 24px = 72px")
+        expect(simple_web_layout_debug_layout_by_id(html, 800, 600, "t", "h")).to_equal("72")
+        expect(simple_web_layout_debug_layout_by_id(html, 800, 600, "body", "h")).to_equal("72")
+        val lines = _wrapped_line_texts(html, "t")
+        expect(lines.len()).to_equal(3)
+        expect(lines[0]).to_equal("日本語のテキス")
+        expect(lines[1]).to_equal("トは空白なしで")
+        expect(lines[2]).to_equal("折り返します")
+        val info = _first_text_child_index(html, "t")
+        step("#text union bounds match Chrome 161: x=0, y=4, w=112 (~111.53), h=67")
+        expect(info[0]).to_equal(0)
+        expect(info[1]).to_equal(4)
+        expect(info[2]).to_equal(112)
+        expect(info[3]).to_equal(67)
+
+    it "AC-2: UAX #14 CJK soft-break classifier honors kinsoku punctuation and Latin-to-CJK transitions":
+        val plain = "日本語".bytes()
+        val plain_n = "日本語".byte_len() as i32
+        expect(wrap_cjk_break_at_byte(plain, 3, plain_n)).to_equal(true)
+        expect(wrap_cjk_break_at_byte(plain, 6, plain_n)).to_equal(true)
+        step("prohibits breaking before CJK full stop (kinsoku non-starter) or after opening corner bracket (non-ender)")
+        val period = "日。本".bytes()
+        val period_n = "日。本".byte_len() as i32
+        expect(wrap_cjk_break_at_byte(period, 3, period_n)).to_equal(false)
+        expect(wrap_cjk_break_at_byte(period, 6, period_n)).to_equal(true)
+        val open_b = "「日".bytes()
+        val open_n = "「日".byte_len() as i32
+        expect(wrap_cjk_break_at_byte(open_b, 3, open_n)).to_equal(false)
+        step("permits breaking at Latin-to-CJK boundary")
+        val mixed = "abc日".bytes()
+        val mixed_n = "abc日".byte_len() as i32
+        expect(wrap_cjk_break_at_byte(mixed, 1, mixed_n)).to_equal(false)
+        expect(wrap_cjk_break_at_byte(mixed, 3, mixed_n)).to_equal(true)
+
+    it "AC-3: collapsed multi-space/newline/tab text resolves line slice cleanly":
+        val html = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>' +
+            'html,body{margin:0;padding:0}*{font-family:monospace;font-size:16px}' +
+            '</style></head><body id="body"><div id="t" style="width:400px">' +
+            "one   two\nthree\tfour" +
+            '</div></body></html>'
+        val lines = _wrapped_line_texts(html, "t")
+        expect(lines.len()).to_equal(1)
+        expect(lines[0]).to_equal("one two three four")
+        val info = _first_text_child_index(html, "t")
+        expect(info[2]).to_equal(173)
+        expect(info[3]).to_equal(19)
+
+    it "AC-4: inline #text union bounds match Chrome 161 for overflowing words, centered text, and leading":
+        val long_html = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>' +
+            'html,body{margin:0;padding:0}*{font-family:monospace;font-size:16px}' +
+            '</style></head><body><div id="t" style="width:100px">supercalifragilisticexpialidocious tail</div></body></html>'
+        val long_info = _first_text_child_index(long_html, "t")
+        step("07_long_word: overflowing word union width is 328 while layout allocation stays 100")
+        expect(long_info[2]).to_equal(328)
+        expect(long_info[3]).to_equal(38)
+        expect(long_info[6]).to_equal(100)
+
+        val center_html = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>' +
+            'html,body{margin:0;padding:0}*{font-family:monospace;font-size:16px}' +
+            '</style></head><body><div id="t" style="width:300px;text-align:center">centered text here</div></body></html>'
+        val center_info = _first_text_child_index(center_html, "t")
+        step("09_text_align_center: union box is x=63, w=173 while paint allocation stays bx=0, bw=300")
+        expect(center_info[0]).to_equal(63)
+        expect(center_info[2]).to_equal(173)
+        expect(center_info[5]).to_equal(0)
+        expect(center_info[6]).to_equal(300)
+
+        val lh_html = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>' +
+            'html,body{margin:0;padding:0}*{font-family:monospace;font-size:16px}' +
+            '</style></head><body><div id="t" style="width:200px;line-height:32px">aaa bbb ccc ddd eee fff ggg hhh</div></body></html>'
+        val lh_info = _first_text_child_index(lh_html, "t")
+        step("10_line_height: container stays 64px while #text union box is y=6, w=183, h=51")
+        expect(simple_web_layout_debug_layout_by_id(lh_html, 800, 600, "t", "h")).to_equal("64")
+        expect(lh_info[1]).to_equal(6)
+        expect(lh_info[2]).to_equal(183)
+        expect(lh_info[3]).to_equal(51)

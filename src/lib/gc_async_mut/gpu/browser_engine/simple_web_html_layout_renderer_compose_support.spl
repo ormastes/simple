@@ -10,14 +10,14 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{style_establishes_abs_containing_block, style_establishes_fixed_containing_block}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_surface_id}
-use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DrawIrBatch, DrawIrCommand, DrawIrComposition, DrawIrEmbeddingConfig, DrawIrSourceInfo, draw_ir_batch_with_source, draw_ir_embedding_config}
+use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DrawIrBatch, DrawIrCommand, DrawIrComposition, DrawIrEmbeddingConfig, DrawIrSourceInfo, DrawIrStyleProp, draw_ir_batch_with_source, draw_ir_embedding_config, draw_ir_style_prop}
 use std.common.web.browser_renderer_protocol.{BrowserTextInputOverlay}
 use common.render_scene.scene.{SceneCommand, scene_fill_rect}
 use common.ui.web_render_api.{WebRenderMaterialFallbackProvenance}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.color.types.{from_rgba}
 use std.common.animation.timing.{parse_timing_function}
-use std.gc_async_mut.gpu.browser_engine.style_block_parse.{KeyframeRegistry}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{KeyframeRegistry, extract_keyframes}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{BrowserCssAnimationInstance, CSSValue, browser_css_animation_capacity_available}
 
 pub struct SimpleWebInputTextHitMap:
@@ -1038,6 +1038,860 @@ fn _simple_web_layout_canvas_base(html: text, nodes: [HNode], styles: [Style]) -
         return web_argb(245, 245, 245)
     web_canvas_background_authored(html, nodes, styles, web_argb(255, 255, 255))
 
+# ============================================================================
+# Compositing / Layerization Classification & 3D Transform Matrix Evaluation
+# ============================================================================
+
+val _COMP_PI: f64 = 3.141592653589793
+val _COMP_TWO_PI: f64 = 6.283185307179586
+val _COMP_HALF_PI: f64 = 1.5707963267948966
+
+# reason: stage-6 compositing 4x4 3D transform metadata mirrors Chrome LayerTree boolean flags
+@allow(primitive_api)
+pub struct SimpleWebCompositingTransform3D:
+    present: bool
+    has_3d: bool
+    matrix: [f64]
+
+# reason: stage-6 compositing node promotion plan carries boolean promotion flags for DrawIR batching
+@allow(primitive_api)
+pub struct SimpleWebNodeCompositingPlan:
+    promoted: bool
+    reasons: [text]
+    has_trivial_3d: bool
+    transform_3d: SimpleWebCompositingTransform3D
+
+fn _comp_abs_f64(v: f64) -> f64:
+    if v < 0.0: 0.0 - v else: v
+
+fn _comp_round_milli_f64(v: f64) -> f64:
+    val scaled = if v >= 0.0:
+        ((v * 1000.0 + 0.5) as i64)
+    else:
+        0 - (((0.0 - v) * 1000.0 + 0.5) as i64)
+    if scaled == 0:
+        return 0.0
+    scaled.to_f64() / 1000.0
+
+fn _comp_sqrt_f64(v: f64) -> f64:
+    if v <= 0.0:
+        return 0.0
+    var g = if v > 1.0: v * 0.5 else: 1.0
+    var step = 0
+    while step < 16:  # cpu-lane-loop-ok: fixed 16-step Newton-Raphson sqrt for one 3D rotation axis
+        g = 0.5 * (g + v / g)
+        step = step + 1
+    g
+
+fn _comp_sin_rad(x: f64) -> f64:
+    val turns = (x / _COMP_TWO_PI).floor()
+    var r = x - turns * _COMP_TWO_PI
+    if r > _COMP_PI:
+        r = r - _COMP_TWO_PI
+    elif r < 0.0 - _COMP_PI:
+        r = r + _COMP_TWO_PI
+    if r > _COMP_HALF_PI:
+        r = _COMP_PI - r
+    elif r < 0.0 - _COMP_HALF_PI:
+        r = 0.0 - _COMP_PI - r
+    val r2 = r * r
+    var poly = 1.0 - r2 / 110.0
+    poly = 1.0 - (r2 / 72.0) * poly
+    poly = 1.0 - (r2 / 42.0) * poly
+    poly = 1.0 - (r2 / 20.0) * poly
+    poly = 1.0 - (r2 / 6.0) * poly
+    r * poly
+
+fn _comp_cos_rad(x: f64) -> f64:
+    _comp_sin_rad(x + _COMP_HALF_PI)
+
+fn _comp_mat4_identity() -> [f64]:
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0
+    ]
+
+fn _comp_mat4_mul(a: [f64], b: [f64]) -> [f64]:
+    var out: [f64] = [0.0; 16]
+    var col = 0
+    while col < 4:  # cpu-lane-loop-ok: fixed 4-column 4x4 transform matrix multiply
+        var row = 0
+        while row < 4:  # cpu-lane-loop-ok: fixed 4-row 4x4 transform matrix multiply
+            out[col * 4 + row] = (
+                a[row] * b[col * 4] +
+                a[4 + row] * b[col * 4 + 1] +
+                a[8 + row] * b[col * 4 + 2] +
+                a[12 + row] * b[col * 4 + 3]
+            )
+            row = row + 1
+        col = col + 1
+    out
+
+fn _comp_mat4_translate(tx: f64, ty: f64, tz: f64) -> [f64]:
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        tx,  ty,  tz,  1.0
+    ]
+
+fn _comp_mat4_scale(sx: f64, sy: f64, sz: f64) -> [f64]:
+    [
+        sx,  0.0, 0.0, 0.0,
+        0.0, sy,  0.0, 0.0,
+        0.0, 0.0, sz,  0.0,
+        0.0, 0.0, 0.0, 1.0
+    ]
+
+fn _comp_mat4_perspective(d: f64) -> [f64]:
+    if d <= 0.0:
+        return _comp_mat4_identity()
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0 - (1.0 / d),
+        0.0, 0.0, 0.0, 1.0
+    ]
+
+fn _comp_mat4_rotate3d(ax: f64, ay: f64, az: f64, rad: f64) -> [f64]:
+    val norm = _comp_sqrt_f64(ax * ax + ay * ay + az * az)
+    if norm <= 0.000000001:
+        return _comp_mat4_identity()
+    val nx = ax / norm
+    val ny = ay / norm
+    val nz = az / norm
+    val half = rad * 0.5
+    val sh = _comp_sin_rad(half)
+    val ch = _comp_cos_rad(half)
+    val sc = sh * ch
+    val sq = sh * sh
+    [
+        1.0 - 2.0 * (ny * ny + nz * nz) * sq,
+        2.0 * (nx * ny * sq + nz * sc),
+        2.0 * (nx * nz * sq - ny * sc),
+        0.0,
+        2.0 * (nx * ny * sq - nz * sc),
+        1.0 - 2.0 * (nx * nx + nz * nz) * sq,
+        2.0 * (ny * nz * sq + nx * sc),
+        0.0,
+        2.0 * (nx * nz * sq + ny * sc),
+        2.0 * (ny * nz * sq - nx * sc),
+        1.0 - 2.0 * (nx * nx + ny * ny) * sq,
+        0.0,
+        0.0, 0.0, 0.0, 1.0
+    ]
+
+fn _comp_parse_angle_rad(raw: text) -> f64:
+    val v = raw.trim().lower()
+    val blen = v.byte_len()
+    if blen == 0 or v == "0":
+        return 0.0
+    if v.ends_with("rad") and blen > 3:
+        return v.substring(0, blen - 3).trim().parse_f64() ?? 0.0
+    if v.ends_with("grad") and blen > 4:
+        return (v.substring(0, blen - 4).trim().parse_f64() ?? 0.0) * _COMP_PI / 200.0
+    if v.ends_with("turn") and blen > 4:
+        return (v.substring(0, blen - 4).trim().parse_f64() ?? 0.0) * _COMP_TWO_PI
+    if v.ends_with("deg") and blen > 3:
+        return (v.substring(0, blen - 3).trim().parse_f64() ?? 0.0) * _COMP_PI / 180.0
+    0.0
+
+fn _comp_parse_length_px(raw: text, basis_px: f64, font_px: f64) -> f64:
+    val v = raw.trim().lower()
+    val blen = v.byte_len()
+    if blen == 0 or v == "0":
+        return 0.0
+    if v.ends_with("%") and blen > 1:
+        return (v.substring(0, blen - 1).trim().parse_f64() ?? 0.0) * basis_px / 100.0
+    if v.ends_with("rem") and blen > 3:
+        return (v.substring(0, blen - 3).trim().parse_f64() ?? 0.0) * 16.0
+    if v.ends_with("px") and blen > 2:
+        return v.substring(0, blen - 2).trim().parse_f64() ?? 0.0
+    if v.ends_with("em") and blen > 2:
+        return (v.substring(0, blen - 2).trim().parse_f64() ?? 0.0) * font_px
+    v.parse_f64() ?? 0.0
+
+fn _comp_origin_axis_px(tok: text, axis_px: f64, font_px: f64, vertical: bool) -> f64:
+    val v = tok.trim().lower()
+    if v == "center":
+        return axis_px * 0.5
+    if v == "left" or v == "top":
+        return 0.0
+    if v == "right" or v == "bottom":
+        return axis_px
+    _comp_parse_length_px(v, axis_px, font_px)
+
+fn _comp_resolve_transform_origin(origin_raw: text, box_w: i32, box_h: i32, font_px: i32) -> (f64, f64):
+    val w = box_w.to_f64()
+    val h = box_h.to_f64()
+    val fp = font_px.to_f64()
+    val trimmed = origin_raw.trim().lower()
+    if trimmed == "" or trimmed == "center" or trimmed == "center center" or trimmed == "50% 50%":
+        return (w * 0.5, h * 0.5)
+    var toks: [text] = []
+    for part in trimmed.split(" "):  # cpu-lane-loop-ok: at most 3 tokens in transform-origin
+        val pt = part.trim()
+        if pt != "":
+            toks.push(pt)
+    if toks.len() == 0:
+        return (w * 0.5, h * 0.5)
+    if toks.len() == 1:
+        val only = toks[0]
+        if only == "top" or only == "bottom":
+            return (w * 0.5, _comp_origin_axis_px(only, h, fp, true))
+        return (_comp_origin_axis_px(only, w, fp, false), h * 0.5)
+    val t0 = toks[0]
+    val t1 = toks[1]
+    if (t0 == "top" or t0 == "bottom") and (t1 == "left" or t1 == "right" or t1 == "center"):
+        return (_comp_origin_axis_px(t1, w, fp, false), _comp_origin_axis_px(t0, h, fp, true))
+    (_comp_origin_axis_px(t0, w, fp, false), _comp_origin_axis_px(t1, h, fp, true))
+
+fn _comp_ws_nonempty(raw: text) -> [text]:
+    var out: [text] = []
+    for part in raw.trim().replace("\t", " ").split(" "):  # cpu-lane-loop-ok: splits one CSS declaration's space-separated tokens
+        val pt = part.trim()
+        if pt != "":
+            out.push(pt)
+    out
+
+# reason: queries CSS 3D transform syntax presence on a computed Style
+@allow(primitive_api)
+pub fn simple_web_style_has_3d_transform_syntax(st: Style) -> bool:
+    val tr = st.transform_raw.trim().lower()
+    if tr != "" and tr != "none":
+        if (
+            tr.contains("translatez(") or tr.contains("translate3d(") or
+            tr.contains("rotatex(") or tr.contains("rotatey(") or
+            tr.contains("rotate3d(") or tr.contains("scalez(") or
+            tr.contains("scale3d(") or tr.contains("matrix3d(") or
+            tr.contains("perspective(")
+        ):
+            return true
+    val tl = st.translate_raw.trim().lower()
+    if tl != "" and tl != "none":
+        if _comp_ws_nonempty(tl).len() >= 3:
+            return true
+    val sc = st.scale_raw.trim().lower()
+    if sc != "" and sc != "none":
+        if _comp_ws_nonempty(sc).len() >= 3:
+            return true
+    val rot = st.rotate_raw.trim().lower()
+    if rot != "" and rot != "none":
+        val rtoks = _comp_ws_nonempty(rot)
+        if rtoks.len() >= 2 and (rtoks[0] == "x" or rtoks[0] == "y" or rtoks.len() >= 4):
+            return true
+    false
+
+fn _comp_apply_transform_fn(
+    name: text, args_raw: text, w: f64, h: f64, fp: f64
+) -> [f64]:
+    val args = split_top_level_commas(args_raw)
+    if name == "translatez" and args.len() >= 1:
+        return _comp_mat4_translate(0.0, 0.0, _comp_parse_length_px(args[0], 0.0, fp))
+    if name == "translatex" and args.len() >= 1:
+        return _comp_mat4_translate(_comp_parse_length_px(args[0], w, fp), 0.0, 0.0)
+    if name == "translatey" and args.len() >= 1:
+        return _comp_mat4_translate(0.0, _comp_parse_length_px(args[0], h, fp), 0.0)
+    if name == "translate" and args.len() >= 1:
+        val tx = _comp_parse_length_px(args[0], w, fp)
+        val ty = if args.len() >= 2: _comp_parse_length_px(args[1], h, fp) else: 0.0
+        return _comp_mat4_translate(tx, ty, 0.0)
+    if name == "translate3d" and args.len() >= 3:
+        return _comp_mat4_translate(
+            _comp_parse_length_px(args[0], w, fp),
+            _comp_parse_length_px(args[1], h, fp),
+            _comp_parse_length_px(args[2], 0.0, fp)
+        )
+    if name == "rotatex" and args.len() >= 1:
+        return _comp_mat4_rotate3d(1.0, 0.0, 0.0, _comp_parse_angle_rad(args[0]))
+    if name == "rotatey" and args.len() >= 1:
+        return _comp_mat4_rotate3d(0.0, 1.0, 0.0, _comp_parse_angle_rad(args[0]))
+    if (name == "rotatez" or name == "rotate") and args.len() >= 1:
+        return _comp_mat4_rotate3d(0.0, 0.0, 1.0, _comp_parse_angle_rad(args[0]))
+    if name == "rotate3d" and args.len() >= 4:
+        return _comp_mat4_rotate3d(
+            args[0].trim().parse_f64() ?? 0.0,
+            args[1].trim().parse_f64() ?? 0.0,
+            args[2].trim().parse_f64() ?? 0.0,
+            _comp_parse_angle_rad(args[3])
+        )
+    if name == "scalex" and args.len() >= 1:
+        return _comp_mat4_scale(args[0].trim().parse_f64() ?? 1.0, 1.0, 1.0)
+    if name == "scaley" and args.len() >= 1:
+        return _comp_mat4_scale(1.0, args[0].trim().parse_f64() ?? 1.0, 1.0)
+    if name == "scalez" and args.len() >= 1:
+        return _comp_mat4_scale(1.0, 1.0, args[0].trim().parse_f64() ?? 1.0)
+    if name == "scale" and args.len() >= 1:
+        val sx = args[0].trim().parse_f64() ?? 1.0
+        val sy = if args.len() >= 2: (args[1].trim().parse_f64() ?? sx) else: sx
+        return _comp_mat4_scale(sx, sy, 1.0)
+    if name == "scale3d" and args.len() >= 3:
+        return _comp_mat4_scale(
+            args[0].trim().parse_f64() ?? 1.0,
+            args[1].trim().parse_f64() ?? 1.0,
+            args[2].trim().parse_f64() ?? 1.0
+        )
+    if name == "perspective" and args.len() >= 1:
+        return _comp_mat4_perspective(_comp_parse_length_px(args[0], 0.0, fp))
+    if name == "matrix" and args.len() >= 6:
+        val a = args[0].trim().parse_f64() ?? 1.0
+        val b = args[1].trim().parse_f64() ?? 0.0
+        val c = args[2].trim().parse_f64() ?? 0.0
+        val d = args[3].trim().parse_f64() ?? 1.0
+        val e = args[4].trim().parse_f64() ?? 0.0
+        val f = args[5].trim().parse_f64() ?? 0.0
+        return [a, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, e, f, 0.0, 1.0]
+    if name == "matrix3d" and args.len() >= 16:
+        var m3d: [f64] = []
+        var k = 0
+        while k < 16:  # cpu-lane-loop-ok: fixed 16-entry matrix3d argument parse
+            m3d.push(args[k].trim().parse_f64() ?? 0.0)
+            k = k + 1
+        return m3d
+    _comp_mat4_identity()
+
+# reason: evaluates a node's CSS 3D transform matrix against its layout box dimensions in px
+@allow(primitive_api)
+pub fn simple_web_eval_transform_3d(
+    st: Style, box_w: i32, box_h: i32
+) -> SimpleWebCompositingTransform3D:
+    val empty = SimpleWebCompositingTransform3D(present: false, has_3d: false, matrix: [])
+    val tr = st.transform_raw.trim().lower()
+    val tl = st.translate_raw.trim().lower()
+    val rot = st.rotate_raw.trim().lower()
+    val sc = st.scale_raw.trim().lower()
+    val has_tr = tr != "" and tr != "none"
+    val has_tl = tl != "" and tl != "none"
+    val has_rot = rot != "" and rot != "none"
+    val has_sc = sc != "" and sc != "none"
+    if not has_tr and not has_tl and not has_rot and not has_sc:
+        return empty
+    val w = box_w.to_f64()
+    val h = box_h.to_f64()
+    val fp = st.font_size.to_f64()
+    var m = _comp_mat4_identity()
+    if has_tl:
+        val ttoks = _comp_ws_nonempty(tl)
+        if ttoks.len() >= 1:
+            val tx = _comp_parse_length_px(ttoks[0], w, fp)
+            val ty = if ttoks.len() >= 2: _comp_parse_length_px(ttoks[1], h, fp) else: 0.0
+            val tz = if ttoks.len() >= 3: _comp_parse_length_px(ttoks[2], 0.0, fp) else: 0.0
+            m = _comp_mat4_mul(m, _comp_mat4_translate(tx, ty, tz))
+    if has_rot:
+        val rtoks = _comp_ws_nonempty(rot)
+        if rtoks.len() == 1:
+            m = _comp_mat4_mul(m, _comp_mat4_rotate3d(0.0, 0.0, 1.0, _comp_parse_angle_rad(rtoks[0])))
+        elif rtoks.len() == 2:
+            val axis = rtoks[0]
+            val ang = _comp_parse_angle_rad(rtoks[1])
+            if axis == "x":
+                m = _comp_mat4_mul(m, _comp_mat4_rotate3d(1.0, 0.0, 0.0, ang))
+            elif axis == "y":
+                m = _comp_mat4_mul(m, _comp_mat4_rotate3d(0.0, 1.0, 0.0, ang))
+            else:
+                m = _comp_mat4_mul(m, _comp_mat4_rotate3d(0.0, 0.0, 1.0, ang))
+        elif rtoks.len() >= 4:
+            m = _comp_mat4_mul(m, _comp_mat4_rotate3d(
+                rtoks[0].parse_f64() ?? 0.0,
+                rtoks[1].parse_f64() ?? 0.0,
+                rtoks[2].parse_f64() ?? 0.0,
+                _comp_parse_angle_rad(rtoks[3])
+            ))
+    if has_sc:
+        val stoks = _comp_ws_nonempty(sc)
+        if stoks.len() >= 1:
+            val sx = stoks[0].parse_f64() ?? 1.0
+            val sy = if stoks.len() >= 2: (stoks[1].parse_f64() ?? sx) else: sx
+            val sz = if stoks.len() >= 3: (stoks[2].parse_f64() ?? 1.0) else: 1.0
+            m = _comp_mat4_mul(m, _comp_mat4_scale(sx, sy, sz))
+    if has_tr:
+        val n = tr.byte_len()
+        var pos = 0
+        while pos < n:  # cpu-lane-loop-ok: scans one CSS transform declaration's function list
+            var open_at = -1
+            var scan = pos
+            while scan < n:  # cpu-lane-loop-ok: advances to next '(' in one CSS transform declaration
+                if tr.substring(scan, scan + 1) == "(":
+                    open_at = scan
+                    break
+                scan = scan + 1
+            if open_at < 0:
+                break
+            val fn_name = tr.substring(pos, open_at).trim()
+            var close_at = -1
+            var depth = 0
+            var cscan = open_at
+            while cscan < n:  # cpu-lane-loop-ok: finds matching ')' for one transform function call
+                val ch = tr.substring(cscan, cscan + 1)
+                if ch == "(":
+                    depth = depth + 1
+                elif ch == ")":
+                    depth = depth - 1
+                    if depth == 0:
+                        close_at = cscan
+                        break
+                cscan = cscan + 1
+            if close_at < 0:
+                break
+            val args_raw = tr.substring(open_at + 1, close_at)
+            m = _comp_mat4_mul(m, _comp_apply_transform_fn(fn_name, args_raw, w, h, fp))
+            pos = close_at + 1
+    val (ox, oy) = _comp_resolve_transform_origin(st.transform_origin, box_w, box_h, st.font_size)
+    val final_m = _comp_mat4_mul(
+        _comp_mat4_translate(ox, oy, 0.0),
+        _comp_mat4_mul(m, _comp_mat4_translate(0.0 - ox, 0.0 - oy, 0.0))
+    )
+    val id_m = _comp_mat4_identity()
+    var is_identity = true
+    var idx = 0
+    while idx < 16:  # cpu-lane-loop-ok: fixed 16-entry identity check on 4x4 matrix
+        if _comp_abs_f64(final_m[idx] - id_m[idx]) > 0.000001:
+            is_identity = false
+            break
+        idx = idx + 1
+    if is_identity:
+        return empty
+    val has_3d = (
+        _comp_abs_f64(final_m[2]) > 0.000001 or
+        _comp_abs_f64(final_m[6]) > 0.000001 or
+        _comp_abs_f64(final_m[8]) > 0.000001 or
+        _comp_abs_f64(final_m[9]) > 0.000001 or
+        _comp_abs_f64(final_m[11]) > 0.000001 or
+        _comp_abs_f64(final_m[14]) > 0.000001
+    )
+    var rounded: [f64] = []
+    idx = 0
+    while idx < 16:  # cpu-lane-loop-ok: fixed 16-entry 3-decimal matrix rounding
+        rounded.push(_comp_round_milli_f64(final_m[idx]))
+        idx = idx + 1
+    SimpleWebCompositingTransform3D(present: true, has_3d: has_3d, matrix: rounded)
+
+fn _comp_is_non_rendered_tag(tag: text) -> bool:
+    (
+        tag == "head" or tag == "title" or tag == "meta" or tag == "style" or
+        tag == "script" or tag == "link" or tag == "template"
+    )
+
+fn _comp_push_unique_reason(mut reasons: [text], reason: text):
+    for existing in reasons:  # cpu-lane-loop-ok: deduplicates a node's short compositing reason list (<= 10 reasons)
+        if existing == reason:
+            return
+    reasons.push(reason)
+
+fn _comp_is_ancestor_of(nodes: [HNode], anc: i32, node_idx: i32) -> bool:
+    var cur = nodes[node_idx].parent as i32
+    while cur >= 0 and cur < nodes.len():  # cpu-lane-loop-ok: walks DOM parent chain; bound is tree depth
+        if cur == anc:
+            return true
+        cur = nodes[cur].parent as i32
+    false
+
+fn _comp_extract_keyframes_from_nodes(nodes: [HNode], styles: [Style]) -> KeyframeRegistry:
+    var any_anim = false
+    var i = 0
+    while i < styles.len():  # cpu-lane-loop-ok: O(N) precheck skipping keyframe extraction when no node declares an animation
+        if styles[i].animation_name != "none" and styles[i].animation_duration_ms > 0:
+            any_anim = true
+            break
+        i = i + 1
+    if not any_anim:
+        return KeyframeRegistry.new()
+    var css_parts: [text] = []
+    i = 0
+    while i < nodes.len():  # cpu-lane-loop-ok: collects <style> text nodes once per animated document; bound is node_count
+        val p = nodes[i].parent as i32
+        if nodes[i].tag == "#text" and p >= 0 and p < nodes.len() and nodes[p].tag == "style":
+            css_parts.push(nodes[i].text_data)
+        i = i + 1
+    if css_parts.len() == 0:
+        return KeyframeRegistry.new()
+    extract_keyframes(css_parts.join("\n"))
+
+fn _comp_estimate_boxes(
+    nodes: [HNode], styles: [Style], viewport_w: i32, viewport_h: i32
+) -> ([i32], [i32], [i32], [i32]):
+    val n = nodes.len()
+    var bx: [i32] = [0; n]
+    var by: [i32] = [0; n]
+    var bw: [i32] = [0; n]
+    var bh: [i32] = [0; n]
+    var cursor_y: [i32] = [0; n]
+    var suppressed: [bool] = [false; n]
+    var i = 0
+    while i < n:  # cpu-lane-loop-ok: top-down conservative box estimate for compositing overlap/scroll checks; bound is node_count
+        val tag = nodes[i].tag
+        val p = nodes[i].parent as i32
+        val st = styles[i]
+        val parent_suppressed = p >= 0 and p < i and suppressed[p]
+        if parent_suppressed or _comp_is_non_rendered_tag(tag) or st.display == "none":
+            suppressed[i] = true
+        elif tag == "#root" or tag == "html" or tag == "body":
+            bx[i] = 0
+            by[i] = 0
+            bw[i] = viewport_w
+            bh[i] = viewport_h
+        elif tag != "#text":
+            val pw = if p >= 0 and p < i and bw[p] > 0:
+                bw[p] - styles[p].pad_l - styles[p].pad_r - styles[p].border_l - styles[p].border_r
+            else:
+                viewport_w
+            val own_w = if st.width_px > 0:
+                if st.border_box: st.width_px else: st.width_px + st.pad_l + st.pad_r + st.border_l + st.border_r
+            elif st.width_zero:
+                st.pad_l + st.pad_r + st.border_l + st.border_r
+            else:
+                pw - st.margin_l - st.margin_r
+            val own_h = if st.height_px > 0:
+                if st.border_box: st.height_px else: st.height_px + st.pad_t + st.pad_b + st.border_t + st.border_b
+            else:
+                0
+            if st.position_fixed:
+                bx[i] = if not st.left_auto: st.left_px else: 0
+                by[i] = if not st.top_auto and st.top_px != SIMPLE_WEB_STICKY_TOP_AUTO: st.top_px else: 0
+                bw[i] = if st.width_px > 0: own_w else: 0
+                bh[i] = own_h
+            elif st.position_absolute:
+                bx[i] = (if p >= 0: bx[p] else: 0) + (if not st.left_auto: st.left_px else: 0)
+                by[i] = (if p >= 0: by[p] else: 0) + (if not st.top_auto and st.top_px != SIMPLE_WEB_STICKY_TOP_AUTO: st.top_px else: 0)
+                bw[i] = if st.width_px > 0: own_w else: 0
+                bh[i] = own_h
+            else:
+                val base_x = (if p >= 0: bx[p] + styles[p].border_l + styles[p].pad_l else: 0) + st.margin_l
+                val base_y = (if p >= 0: cursor_y[p] else: 0) + st.margin_t
+                val rel_dx = if st.position_relative and not st.left_auto: st.left_px else: 0
+                val rel_dy = if st.position_relative and not st.top_auto and st.top_px != SIMPLE_WEB_STICKY_TOP_AUTO: st.top_px else: 0
+                bx[i] = base_x + rel_dx
+                by[i] = base_y + rel_dy
+                bw[i] = if own_w > 0: own_w else: 0
+                bh[i] = own_h
+                cursor_y[i] = by[i] + st.border_t + st.pad_t
+                if p >= 0 and p < i and own_h > 0:
+                    cursor_y[p] = base_y + own_h + (if st.margin_b > 0: st.margin_b else: 0)
+        i = i + 1
+    var k: i32 = (n as i32) - 1
+    while k >= 0:  # cpu-lane-loop-ok: bottom-up auto-height propagation over DOM nodes; bound is node_count
+        val tag = nodes[k].tag
+        val st = styles[k]
+        if (
+            not suppressed[k] and tag != "#root" and tag != "html" and
+            tag != "body" and tag != "#text"
+        ):
+            if st.height_px == 0 and not st.overflow_auto_y and not st.overflow_scroll_y and not st.overflow_hidden:
+                if cursor_y[k] > by[k] + st.border_t + st.pad_t:
+                    bh[k] = cursor_y[k] - by[k] + st.pad_b + st.border_b
+            val p = nodes[k].parent as i32
+            if p >= 0 and p < k and not st.position_fixed and not st.position_absolute and bh[k] > 0:
+                val child_end = by[k] + bh[k] + (if st.margin_b > 0: st.margin_b else: 0)
+                if child_end > cursor_y[p]:
+                    cursor_y[p] = child_end
+        k = k - 1
+    (bx, by, bw, bh)
+
+# reason: classifies Blink/cc compositing layer promotions and reasons across the node/box arrays
+@allow(primitive_api)
+pub fn simple_web_classify_compositing_layers(
+    nodes: [HNode], styles: [Style],
+    bx: [i32], by: [i32], bw: [i32], bh: [i32],
+    keyframes: KeyframeRegistry, paint_owners: [i32],
+    viewport_w: i32, viewport_h: i32
+) -> [SimpleWebNodeCompositingPlan]:
+    val n = nodes.len()
+    val empty_t3d = SimpleWebCompositingTransform3D(present: false, has_3d: false, matrix: [])
+    val default_plan = SimpleWebNodeCompositingPlan(
+        promoted: false, reasons: [], has_trivial_3d: false, transform_3d: empty_t3d
+    )
+    if n == 0 or styles.len() != n or bx.len() < n or by.len() < n or bw.len() < n or bh.len() < n:
+        return [default_plan; n]
+    var eligible: [bool] = [false; n]
+    var suppressed: [bool] = [false; n]
+    var doc_max_bottom: i32 = viewport_h
+    var i = 0
+    while i < n:  # cpu-lane-loop-ok: top-down eligibility & document extent pass; bound is node_count
+        val tag = nodes[i].tag
+        val p = nodes[i].parent as i32
+        val parent_suppressed = p >= 0 and p < i and suppressed[p]
+        if parent_suppressed or _comp_is_non_rendered_tag(tag) or styles[i].display == "none":
+            suppressed[i] = true
+        elif tag != "#root" and tag != "html" and tag != "body" and tag != "#text":
+            eligible[i] = true
+            val bottom = by[i] + bh[i]
+            if bottom > doc_max_bottom:
+                doc_max_bottom = bottom
+        i = i + 1
+
+    var t3d_list: [SimpleWebCompositingTransform3D] = [empty_t3d; n]
+    var trivial_3d: [bool] = [false; n]
+    i = 0
+    while i < n:  # cpu-lane-loop-ok: evaluates 3D transforms for eligible element nodes; bound is node_count
+        if eligible[i]:
+            val eval_t = simple_web_eval_transform_3d(styles[i], bw[i], bh[i])
+            t3d_list[i] = eval_t
+            if not eval_t.has_3d and simple_web_style_has_3d_transform_syntax(styles[i]):
+                trivial_3d[i] = true
+        i = i + 1
+
+    var desc_bottom: [i32] = [0; n]
+    var has_3d_desc: [bool] = [false; n]
+    var k: i32 = (n as i32) - 1
+    while k >= 0:  # cpu-lane-loop-ok: bottom-up scrollable-overflow and 3D-descendant pass; bound is node_count
+        if not suppressed[k]:
+            val own_bottom = by[k] + bh[k]
+            if own_bottom > desc_bottom[k]:
+                desc_bottom[k] = own_bottom
+            val p = nodes[k].parent as i32
+            if p >= 0 and p < k:
+                if not styles[k].position_fixed and desc_bottom[k] > desc_bottom[p]:
+                    desc_bottom[p] = desc_bottom[k]
+                val k_is_3d = eligible[k] and (t3d_list[k].has_3d or trivial_3d[k])
+                val k_passes_3d = styles[k].transform_style == "preserve-3d" and has_3d_desc[k]
+                if k_is_3d or k_passes_3d:
+                    has_3d_desc[p] = true
+        k = k - 1
+
+    var keyframes_by_name: Dict<text, i32> = {}
+    var kfi = 0
+    while kfi < keyframes.entries.len():  # cpu-lane-loop-ok: indexes @keyframes entries by name; bound is declared @keyframes count
+        keyframes_by_name[keyframes.entries[kfi].name] = kfi
+        kfi = kfi + 1
+
+    var plans: [SimpleWebNodeCompositingPlan] = [default_plan; n]
+    i = 0
+    while i < n:  # cpu-lane-loop-ok: direct CSS compositing-reason classification per node; bound is node_count
+        if eligible[i]:
+            val st = styles[i]
+            var reasons: [text] = []
+            if st.will_change != "" and st.will_change != "auto":
+                for wc_part in st.will_change.split(","):  # cpu-lane-loop-ok: comma-separated tokens of one will-change declaration
+                    val wc = wc_part.trim().lower()
+                    if (
+                        wc == "transform" or wc == "translate" or
+                        wc == "scale" or wc == "rotate" or wc == "perspective"
+                    ):
+                        _comp_push_unique_reason(reasons, "WillChangeTransform")
+                    elif wc == "opacity":
+                        _comp_push_unique_reason(reasons, "WillChangeOpacity")
+                    elif wc == "filter":
+                        _comp_push_unique_reason(reasons, "WillChangeFilter")
+                    elif wc == "backdrop-filter":
+                        _comp_push_unique_reason(reasons, "WillChangeBackdropFilter")
+            if st.transform_style == "preserve-3d" and has_3d_desc[i]:
+                _comp_push_unique_reason(reasons, "Preserve3DWith3DDescendants")
+            if t3d_list[i].has_3d:
+                _comp_push_unique_reason(reasons, "3DTransform")
+                val p = nodes[i].parent as i32
+                if p >= 0 and p < n and styles[p].transform_style == "preserve-3d" and st.transform_style != "preserve-3d":
+                    _comp_push_unique_reason(reasons, "Transform3DSceneLeaf")
+            if st.backface_visibility == "hidden":
+                _comp_push_unique_reason(reasons, "BackfaceVisibilityHidden")
+            if st.backdrop_filter_raw != "" and st.backdrop_filter_raw != "none":
+                _comp_push_unique_reason(reasons, "BackdropFilter")
+            if (
+                st.animation_name != "" and st.animation_name != "none" and
+                st.animation_duration_ms > 0 and st.animation_play_state != "paused"
+            ):
+                val kf_idx = keyframes_by_name.get(st.animation_name) ?? -1
+                if kf_idx >= 0 and kf_idx < keyframes.entries.len():
+                    val entry = keyframes.entries[kf_idx]
+                    for frame in entry.frames:  # cpu-lane-loop-ok: scans keyframes of one active @keyframes rule
+                        for decl in frame.properties:  # cpu-lane-loop-ok: scans declared properties of one keyframe
+                            val prop_name = decl.property.trim().lower()
+                            if prop_name == "opacity":
+                                _comp_push_unique_reason(reasons, "ActiveOpacityAnimation")
+                            elif (
+                                prop_name == "transform" or prop_name == "translate" or
+                                prop_name == "scale" or prop_name == "rotate"
+                            ):
+                                _comp_push_unique_reason(reasons, "ActiveTransformAnimation")
+                            elif prop_name == "filter":
+                                _comp_push_unique_reason(reasons, "ActiveFilterAnimation")
+                            elif prop_name == "backdrop-filter":
+                                _comp_push_unique_reason(reasons, "ActiveBackdropFilterAnimation")
+            val scrollable_overflow = desc_bottom[i] > by[i] + bh[i] - st.border_b
+            val wants_scroll_pos = st.will_change.lower().contains("scroll-position")
+            if (
+                st.overflow_scroll_y or st.overflow_x_raw == "scroll" or
+                ((st.overflow_auto_y or st.overflow_x_raw == "auto") and (scrollable_overflow or wants_scroll_pos))
+            ):
+                _comp_push_unique_reason(reasons, "OverflowScrolling")
+            if st.position_fixed and reasons.len() == 0 and not trivial_3d[i] and doc_max_bottom > viewport_h:
+                _comp_push_unique_reason(reasons, "Overlap")
+            val is_promoted = reasons.len() > 0 or trivial_3d[i]
+            plans[i] = SimpleWebNodeCompositingPlan(
+                promoted: is_promoted,
+                reasons: reasons,
+                has_trivial_3d: trivial_3d[i],
+                transform_3d: t3d_list[i]
+            )
+        i = i + 1
+
+    # Paint-order geometric overlap promotion (CSS 2.1 stacking/paint order as
+    # realized by `paint_owners`). An unpromoted box that paints after an
+    # already-promoted non-ancestor/non-descendant layer and intersects its
+    # bounds must be promoted (`Overlap`) so it is not occluded by that layer.
+    var seen_owner: [bool] = [false; n]
+    var promoted_boxes: [i32] = []
+    for owner in paint_owners:  # cpu-lane-loop-ok: single pass over emitted paint owners for overlap promotion; bound is command count
+        if owner >= 0 and owner < n and eligible[owner] and not seen_owner[owner]:
+            seen_owner[owner] = true
+            if plans[owner].promoted:
+                if bw[owner] > 0 and bh[owner] > 0:
+                    promoted_boxes.push(owner)
+            elif bw[owner] > 0 and bh[owner] > 0 and promoted_boxes.len() > 0:
+                val ox0 = bx[owner]
+                val oy0 = by[owner]
+                val ox1 = ox0 + bw[owner]
+                val oy1 = oy0 + bh[owner]
+                var hits_overlap = false
+                for p_idx in promoted_boxes:  # cpu-lane-loop-ok: checks candidate against prior promoted layer rects; bounded by promoted layer count
+                    if (
+                        not _comp_is_ancestor_of(nodes, p_idx, owner) and
+                        not _comp_is_ancestor_of(nodes, owner, p_idx)
+                    ):
+                        val px0 = bx[p_idx]
+                        val py0 = by[p_idx]
+                        val px1 = px0 + bw[p_idx]
+                        val py1 = py0 + bh[p_idx]
+                        if ox0 < px1 and ox1 > px0 and oy0 < py1 and oy1 > py0:
+                            hits_overlap = true
+                            break
+                if hits_overlap:
+                    plans[owner] = SimpleWebNodeCompositingPlan(
+                        promoted: true,
+                        reasons: ["Overlap"],
+                        has_trivial_3d: false,
+                        transform_3d: plans[owner].transform_3d
+                    )
+                    promoted_boxes.push(owner)
+    plans
+
+fn _comp_format_opacity_css(pct: i32) -> text:
+    if pct >= 100:
+        return "1"
+    if pct <= 0:
+        return "0"
+    if pct % 10 == 0:
+        return "0.{pct / 10}"
+    if pct < 10:
+        return "0.0{pct}"
+    "0.{pct}"
+
+fn _comp_format_contain_css(st: Style) -> text:
+    if st.contain_size and st.contain_layout and st.contain_paint:
+        return "strict"
+    var parts: [text] = []
+    if st.contain_size:
+        parts.push("size")
+    if st.contain_layout:
+        parts.push("layout")
+    if st.contain_paint:
+        parts.push("paint")
+    if parts.len() == 0:
+        return "none"
+    parts.join(" ")
+
+# Compositing trigger CSS properties carried on `Style` that are absent from
+# (or narrowed in) `_html_draw_ir_style_props`, exposed for stage-6 compositing
+# inspection without widening `WEB_OPAQUE_STYLE_KEYS`.
+pub fn simple_web_compositing_extra_trigger_props(st: Style) -> [DrawIrStyleProp]:
+    var props: [DrawIrStyleProp] = [
+        draw_ir_style_prop("backface-visibility", st.backface_visibility),
+        draw_ir_style_prop("perspective", st.perspective_raw),
+        draw_ir_style_prop("overflow-x", st.overflow_x_raw),
+        draw_ir_style_prop("overflow-y", st.overflow_y_raw),
+        draw_ir_style_prop("opacity", _comp_format_opacity_css(st.opacity_pct)),
+        draw_ir_style_prop("contain", _comp_format_contain_css(st)),
+        draw_ir_style_prop("filter", if st.filter_raw != "": st.filter_raw else: "none")
+    ]
+    if st.position_fixed:
+        props.push(draw_ir_style_prop("position", "fixed"))
+    props
+
+# reason: canonical Draw IR component_id builder shared with stage-6 compositing inspection
+@allow(primitive_api)
+pub fn simple_web_compositing_component_id(node: HNode, node_index: i32) -> text:
+    _html_draw_ir_component_id(node, node_index)
+
+fn _simple_web_compositing_only_command_roots(
+    nodes: [HNode], styles: [Style], owner_nodes: [i32]
+) -> (bool, [i32], i32, [i32]):
+    val n = nodes.len()
+    if n == 0 or owner_nodes.len() == 0:
+        return (false, [], 0, [])
+    val keyframes = _comp_extract_keyframes_from_nodes(nodes, styles)
+    val (bx, by, bw, bh) = _comp_estimate_boxes(nodes, styles, 800, 600)
+    val plans = simple_web_classify_compositing_layers(
+        nodes, styles, bx, by, bw, bh, keyframes, owner_nodes, 800, 600
+    )
+    var any_promoted = false
+    var promoted: [bool] = [false; n]
+    var i = 0
+    while i < n:  # cpu-lane-loop-ok: extracts per-node promotion mask; bound is node_count
+        if plans[i].promoted and styles[i].opacity_pct >= 100:
+            promoted[i] = true
+            any_promoted = true
+        i = i + 1
+    if not any_promoted:
+        return (false, [], 0, [])
+
+    # Build top-level compositing roots (`root_parent` remains -1 for every
+    # promoted layer so nested promoted elements emit distinct DrawIrBatches).
+    # If an inner promoted node would split an outer promoted ancestor that has
+    # trailing commands (e.g. a scroller's scrollbar track/thumb), fold the
+    # inner node into the outer batch; if any root is still non-contiguous in
+    # `owner_nodes`, demote that root cleanly.
+    var attempt = 0
+    while attempt < 4:  # cpu-lane-loop-ok: bounded <=4 demotion passes for non-contiguous compositing roots
+        var node_roots: [i32] = [-1; n]
+        var idx = 0
+        while idx < n:  # cpu-lane-loop-ok: single top-down pass assigning compositing roots; bound is node_count
+            val p = nodes[idx].parent as i32
+            val parent_root = if p >= 0 and p < idx: node_roots[p] else: -1
+            if promoted[idx]:
+                node_roots[idx] = idx
+            else:
+                node_roots[idx] = parent_root
+            idx = idx + 1
+        var command_roots: [i32] = []
+        var closed: [bool] = [false; n]
+        var opened: [bool] = [false; n]
+        var previous = -1
+        var root_count = 0
+        var conflict_root = -1
+        var prev_before_conflict = -1
+        for owner in owner_nodes:  # cpu-lane-loop-ok: validates contiguity of compositing roots over emitted commands; bound is command count
+            if owner < 0 or owner >= n:
+                return (false, [], 0, [])
+            val root = node_roots[owner]
+            if root != previous:
+                if previous >= 0:
+                    closed[previous] = true
+                if root >= 0:
+                    if closed[root]:
+                        conflict_root = root
+                        prev_before_conflict = previous
+                        break
+                    if not opened[root]:
+                        opened[root] = true
+                        root_count = root_count + 1
+                previous = root
+            command_roots.push(root)
+        if conflict_root < 0:
+            val root_parent: [i32] = [-1; n]
+            return (root_count > 0, command_roots, root_count, root_parent)
+        # If `prev_before_conflict` was a promoted descendant of `conflict_root`,
+        # demote the descendant so it rides inside `conflict_root`; otherwise
+        # demote `conflict_root` itself.
+        if (
+            prev_before_conflict >= 0 and promoted[prev_before_conflict] and
+            _comp_is_ancestor_of(nodes, conflict_root, prev_before_conflict)
+        ):
+            promoted[prev_before_conflict] = false
+        else:
+            promoted[conflict_root] = false
+        attempt = attempt + 1
+    (false, [], 0, [])
 # Deepest nested opacity root level the Draw IR producer emits: level L is
 # rendered at embed depth L, and the executor's ENGINE2D_DRAW_IR_EMBED_MAX_DEPTH
 # (3) admits depths 0..2 only.
@@ -1132,7 +1986,7 @@ fn _simple_web_fractional_opacity_command_roots(
                 chain = root_parent[chain]
         i = i + 1
     if not has_root:
-        return (false, [], 0, [])
+        return _simple_web_compositing_only_command_roots(nodes, styles, owner_nodes)
     var command_roots: [i32] = []
     var closed: [bool] = [false; nodes.len()]
     var opened: [bool] = [false; nodes.len()]
@@ -1228,6 +2082,11 @@ fn _simple_web_draw_ir_command_translatable(command: DrawIrCommand) -> bool:
         return false
     if val _affine = command.affine_transform:
         return false
+    if command.edge.is_some():
+        return false
+    for prop in command.computed_style:  # cpu-lane-loop-ok: checks one command's style props for canvas-space dash-runs or material request
+        if prop.key == "dash-runs" or prop.key == "wm-material-request":
+            return false
     (
         not command.glyph_run.valid and command.points.len() == 0 and
         not command.has_transform and
@@ -1302,9 +2161,11 @@ fn _simple_web_opacity_root_bounds(
     var r = 0
     while r < node_count:  # cpu-lane-loop-ok: clamps each root's rect to the viewport; bound is node_count, once per compose
         if painted[r] >= 2:
-            group[r] = true
-        # A root at opacity 100% is a backdrop root: always an isolated group.
-        if seen[r] and r < styles.len() and styles[r].opacity_pct >= 100:
+            if r < styles.len() and styles[r].opacity_pct < 100:
+                group[r] = true
+        # A root at opacity 100% with backdrop-filter is a backdrop root:
+        # always an isolated group. Opaque composited layers keep group=false.
+        if seen[r] and r < styles.len() and styles[r].opacity_pct >= 100 and styles[r].backdrop_filter_raw != "":
             group[r] = true
         if r < root_parent.len() and root_parent[r] >= 0:
             group[r] = true
@@ -1411,8 +2272,10 @@ fn _simple_web_layout_segment_batch(
     if opacity_root >= 0:
         val surface_id = if bounds.group[opacity_root]:
             css_opacity_group_surface_id(opacity_root)
-        else:
+        elif styles[opacity_root].opacity_pct < 100:
             "html-opacity-{opacity_root}"
+        else:
+            "html-composited-layer-{opacity_root}"
         val opacity_embedding = draw_ir_embedding_config(
             surface_id,
             _html_draw_ir_component_id(nodes[opacity_root], opacity_root),
