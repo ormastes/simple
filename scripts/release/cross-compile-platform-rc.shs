@@ -453,10 +453,19 @@ run_selftest() {
     echo "SELFTEST FAIL: cross target linux-riscv64 must not request Stage 4 capsule build" >&2
     exit 1
   }
-  _dry_l64=$(sh "$0" --platform linux-aarch64 --compiler /bin/true --out "$_st_tmp/l64" --backends none --dry-run)
+  _dry_l64=$(sh "$0" --platform "$(host_linux_platform)" --compiler /bin/true --out "$_st_tmp/l64" --backends none --dry-run)
   printf '%s\n' "$_dry_l64" | grep -Fq 'STAGE4_BIN=1' &&
     printf '%s\n' "$_dry_l64" | grep -Fq 'STAGE4_RUNTIME_PATH=missing' || {
-    echo "SELFTEST FAIL: dry-run must report a Stage 4 bin build with a missing runtime path for linux-aarch64 (and not fail)" >&2
+    echo "SELFTEST FAIL: dry-run must report a Stage 4 bin build with a missing runtime path for host platform $(host_linux_platform) (and not fail)" >&2
+    exit 1
+  }
+  case "$(host_linux_platform)" in
+    linux-aarch64) _cross_linux="linux-x86_64" ;;
+    *) _cross_linux="linux-aarch64" ;;
+  esac
+  _dry_cross=$(sh "$0" --platform "$_cross_linux" --compiler /bin/true --out "$_st_tmp/cross-linux" --backends none --dry-run)
+  printf '%s\n' "$_dry_cross" | grep -Fq 'STAGE4_BIN=0' || {
+    echo "SELFTEST FAIL: cross-host target $_cross_linux must not request Stage 4 capsule build on $(host_linux_platform)" >&2
     exit 1
   }
   _dry_fw0_err=0
@@ -1028,6 +1037,7 @@ stage4_bin_requested() {
     linux-x86_64|linux-aarch64) ;;
     *) return 1 ;;
   esac
+  [ "$T_PLATFORM" = "$(host_linux_platform)" ] || return 1
   case "$ENTRY" in
     *cli/main.spl|*os/main.spl) ;;
     *) return 1 ;;
@@ -1220,11 +1230,19 @@ run_clean_native_build() {
     *SIMPLE_BOOTSTRAP_STAGE4=1*) _runtime_env="SIMPLE_RUNTIME_PATH=$STAGE4_RUNTIME_DIR" ;;
   esac
   _rc_file="$OUT_DIR/tmp/$_label.rc"
-  rm -f "$_rc_file"
+  _rss_file="$OUT_DIR/tmp/$_label.rss_kib"
+  rm -f "$_rc_file" "$_rss_file"
+  _perf_t0=$(date +%s 2>/dev/null || echo 0)
+  _nb_rc=0
+  _time_bin=""
+  if [ -x /usr/bin/time ] && /usr/bin/time -f '%M' true >/dev/null 2>&1; then
+    _time_bin="/usr/bin/time"
+  fi
   if [ "$STREAM_LOG" -eq 1 ]; then
     (
       cd "$SOURCE_ROOT"
       set +e
+      ${_time_bin:+"$_time_bin" -f '%M' -o "$_rss_file"} \
       env -i \
         HOME="$HOME" \
         USER="${USER:-builder}" \
@@ -1263,12 +1281,12 @@ run_clean_native_build() {
     ) | tee "$_log"
     _nb_rc=$(cat "$_rc_file" 2>/dev/null || echo 1)
     rm -f "$_rc_file"
-    return "$_nb_rc"
   else
     (
       cd "$SOURCE_ROOT"
       # Clean env avoids HIR worker profile rejection of ambient shell/agent keys
       # while keeping TMPDIR isolated per target so runtime object caches never collide.
+      ${_time_bin:+"$_time_bin" -f '%M' -o "$_rss_file"} \
       env -i \
         HOME="$HOME" \
         USER="${USER:-builder}" \
@@ -1303,8 +1321,21 @@ run_clean_native_build() {
         ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER"} \
         ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256"} \
         "$COMPILER" native-build "$@"
-    ) > "$_log" 2>&1
+    ) > "$_log" 2>&1 || _nb_rc=$?
   fi
+  _perf_t1=$(date +%s 2>/dev/null || echo "$_perf_t0")
+  _perf_elapsed=$((_perf_t1 - _perf_t0))
+  _perf_peak_kib=""
+  if [ -f "$_rss_file" ]; then
+    _perf_peak_kib=$(tail -n 1 "$_rss_file" 2>/dev/null | tr -cd '0-9' || true)
+    rm -f "$_rss_file"
+  fi
+  [ -n "$_perf_peak_kib" ] || _perf_peak_kib=$(sed -n 's/.*measured worker peak commit=\([0-9][0-9]*\) kB.*/\1/p' "$_log" 2>/dev/null | sort -n | tail -n 1 || true)
+  [ -n "$_perf_peak_kib" ] || _perf_peak_kib=$(sed -n 's/.*rss_mib=\([0-9][0-9]*\).*/\1/p' "$_log" 2>/dev/null | sort -n | tail -n 1 | awk '{if($1!="") print $1*1024}' || true)
+  mkdir -p "$OUT_DIR/logs" 2>/dev/null || true
+  printf 'platform=%s label=%s rc=%s elapsed_s=%s peak_rss_kib=%s threads=%s\n' \
+    "$T_PLATFORM" "$_label" "$_nb_rc" "$_perf_elapsed" "${_perf_peak_kib:-unknown}" "$THREADS" >> "$OUT_DIR/logs/perf-metrics.log" 2>/dev/null || true
+  return "$_nb_rc"
 }
 
 # <binary>: llvm-mingw binaries import libunwind.dll, which Windows does not

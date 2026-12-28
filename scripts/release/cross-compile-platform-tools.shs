@@ -1329,7 +1329,12 @@ run_tool_build() {
   _win_env=""
   [ "$T_FAMILY" = "windows-mingw" ] && _win_env="SIMPLE_WINDOWS_ABI=gnu"
   _rc_file="$OUT_DIR/tmp/$_tlabel.rc"
-  rm -f "$_rc_file"
+  _rss_file="$OUT_DIR/tmp/$_tlabel.rss_kib"
+  rm -f "$_rc_file" "$_rss_file"
+  _time_bin=""
+  if [ -x /usr/bin/time ] && /usr/bin/time -f '%M' true >/dev/null 2>&1; then
+    _time_bin="/usr/bin/time"
+  fi
 
   _exec_tool() {
     cd "$SOURCE_ROOT"
@@ -1340,6 +1345,7 @@ run_tool_build() {
         _np_cdir=$(native_path "$_tcdir")
         _np_fe=$(native_path "$CACHE_DIR/frontend")
         _np_hir=$(native_path "$CACHE_DIR/hir")
+        ${_time_bin:+"$_time_bin" -f '%M' -o "$_rss_file"} \
         env -i \
           HOME="${HOME:-/tmp}" \
           USER="${USER:-builder}" \
@@ -1429,6 +1435,7 @@ run_tool_build() {
         [ -n "$_darwin_llvm_bin" ] && _darwin_path="$_darwin_llvm_bin:$_darwin_path"
         (
           cd "$SOURCE_ROOT" && \
+          ${_time_bin:+"$_time_bin" -f '%M' -o "$_rss_file"} \
           env -i \
             HOME="$HOME" \
             USER="${USER:-builder}" \
@@ -1476,6 +1483,7 @@ run_tool_build() {
         )
         ;;
       *)
+        ${_time_bin:+"$_time_bin" -f '%M' -o "$_rss_file"} \
         env -i \
           HOME="$HOME" \
           USER="${USER:-builder}" \
@@ -1515,6 +1523,8 @@ run_tool_build() {
     esac
   }
 
+  _perf_t0=$(date +%s 2>/dev/null || echo 0)
+  _nb_rc=0
   if [ "$STREAM_LOG" -eq 1 ]; then
     (
       set +e
@@ -1523,10 +1533,22 @@ run_tool_build() {
     ) | tee "$_tlog"
     _nb_rc=$(cat "$_rc_file" 2>/dev/null || echo 1)
     rm -f "$_rc_file"
-    return "$_nb_rc"
   else
-    _exec_tool "$@" > "$_tlog" 2>&1
+    _exec_tool "$@" > "$_tlog" 2>&1 || _nb_rc=$?
   fi
+  _perf_t1=$(date +%s 2>/dev/null || echo "$_perf_t0")
+  _perf_elapsed=$((_perf_t1 - _perf_t0))
+  _perf_peak_kib=""
+  if [ -f "$_rss_file" ]; then
+    _perf_peak_kib=$(tail -n 1 "$_rss_file" 2>/dev/null | tr -cd '0-9' || true)
+    rm -f "$_rss_file"
+  fi
+  [ -n "$_perf_peak_kib" ] || _perf_peak_kib=$(sed -n 's/.*measured worker peak commit=\([0-9][0-9]*\) kB.*/\1/p' "$_tlog" 2>/dev/null | sort -n | tail -n 1 || true)
+  [ -n "$_perf_peak_kib" ] || _perf_peak_kib=$(sed -n 's/.*rss_mib=\([0-9][0-9]*\).*/\1/p' "$_tlog" 2>/dev/null | sort -n | tail -n 1 | awk '{if($1!="") print $1*1024}' || true)
+  mkdir -p "$OUT_DIR/logs" 2>/dev/null || true
+  printf 'platform=%s tool=%s rc=%s elapsed_s=%s peak_rss_kib=%s threads=%s\n' \
+    "$T_PLATFORM" "$_tlabel" "$_nb_rc" "$_perf_elapsed" "${_perf_peak_kib:-unknown}" "$THREADS" >> "$OUT_DIR/logs/perf-metrics.log" 2>/dev/null || true
+  return "$_nb_rc"
 }
 
 TOOL_ROWS="$OUT_DIR/tmp/tool-rows.sdn"
