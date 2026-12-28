@@ -61,3 +61,7 @@ Repaired with it: a `return` inside an expression (`x ?? return 7`, `if c: retur
 Specs: test/01_unit/compiler/mir/defer_question_mark_exit_spec.spl, both lanes. Open until a Phase 3 binary built from this source runs them.
 
 Not repaired: a nested `defer` and `errdefer` are still refused by the bridge.
+
+## Status: CLOSED (2026-12-28)
+- Verified on `5407e3c33b06fda94360bc71ab92a393a2433cd6` (`native`/`llvm`/`stage2`): defer_question_mark_exit_spec 10/10, defer_question_mark_prevention_spec 2/2, Stage-2 native 6/6 fixtures diff 0 PASS.
+- `close_evidence reproducer=test/01_unit/compiler/mir/defer_question_mark_exit_spec.spl prevention=test/01_unit/compiler/interpreter/defer_question_mark_prevention_spec.spl`

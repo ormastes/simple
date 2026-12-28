@@ -1,6 +1,6 @@
 # Native: a T? as a range bound, under a minus, in a list beside a number or as a receiver is not its number
 
-**Status:** verification_pending
+**Status:** CLOSED (2026-12-28)
 **Severity:** P1
 **Found:** 2026-12-24
 
