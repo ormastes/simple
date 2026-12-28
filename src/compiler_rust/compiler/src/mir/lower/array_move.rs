@@ -1250,6 +1250,12 @@ struct Analysis<'a> {
     /// A direct field write needs the separate field-store ownership proof.
     field_mutations: HashSet<usize>,
     poisoned: bool,
+    /// Function directly calls transient-scope or session-heap lifecycle
+    /// helpers (`is_transient_scope_call`). Unlike `poisoned` (`defer`,
+    /// generators, futures, actors, `yield`, `await`), block-local object
+    /// releases guarded by `rt_object_unscoped` / `rt_object_release_ok` remain
+    /// sound; array/string/field/move passes stay disabled.
+    has_transient_scope: bool,
     /// S2: which free-function parameters only borrow their array argument.
     /// `None` (every lane but the JIT) disqualifies any call argument.
     borrow: Option<&'a BorrowSummary>,
@@ -1735,13 +1741,14 @@ pub(crate) fn compute_borrow_summary(
                 nested_snapshot_holders: HashSet::new(),
                 field_mutations: HashSet::new(),
                 poisoned: false,
+                has_transient_scope: false,
                 borrow: None,
                 span_lend,
                 text_lambdas: HashSet::new(),
             };
             // `poisoned`: defer, generator, future, actor, yield, await.
             a.scan_stmts(&def.body);
-            if a.poisoned {
+            if a.poisoned || a.has_transient_scope {
                 params.iter_mut().for_each(|p| *p = None);
                 break;
             }
@@ -1750,6 +1757,7 @@ pub(crate) fn compute_borrow_summary(
                 bad: HashSet::new(),
                 init_ok: HashSet::new(),
                 obj_init_ok: HashSet::new(),
+                literal_objects_only: false,
                 deps: Some(Vec::new()),
                 fresh: None,
                 push_copies: None,
@@ -2765,6 +2773,7 @@ fn compute_holder_mut_field_release(
                 nested_snapshot_holders: HashSet::new(),
                 field_mutations: HashSet::new(),
                 poisoned: false,
+                has_transient_scope: false,
                 borrow: Some(&trial_summary),
                 span_lend: base_summary.span_source_lend,
                 text_lambdas: HashSet::new(),
@@ -2776,7 +2785,8 @@ fn compute_holder_mut_field_release(
                 }
                 _ => a.scan_stmts(&caller.body),
             }
-            let caller_unique_locals: HashSet<usize> = if a.poisoned {
+            let caller_poisoned = a.poisoned || a.has_transient_scope;
+            let caller_unique_locals: HashSet<usize> = if caller_poisoned {
                 HashSet::new()
             } else {
                 (a.nparams..a.local_tys.len())
@@ -3275,7 +3285,7 @@ fn compute_holder_mut_field_release(
                 false,
                 true,
                 caller,
-                a.poisoned,
+                caller_poisoned,
                 &a.local_tys,
                 &caller_unique_locals,
                 registry,
@@ -4252,12 +4262,13 @@ fn compute_fresh_returns(
                 nested_snapshot_holders: HashSet::new(),
                 field_mutations: HashSet::new(),
                 poisoned: false,
+                has_transient_scope: false,
                 borrow: Some(borrow),
                 span_lend: borrow.span_source_lend,
                 text_lambdas: HashSet::new(),
             };
             a.scan_stmts(&def.body);
-            if a.poisoned {
+            if a.poisoned || a.has_transient_scope {
                 continue 'names;
             }
             let mut result_locals: Vec<usize> = Vec::new();
@@ -4285,6 +4296,7 @@ fn compute_fresh_returns(
                 bad: HashSet::new(),
                 init_ok: HashSet::new(),
                 obj_init_ok: HashSet::new(),
+                literal_objects_only: false,
                 deps: None,
                 fresh: Some(FreshScan {
                     exempt,
@@ -4544,6 +4556,7 @@ fn compute_fresh_texts(
                                 nested_snapshot_holders: HashSet::new(),
                                 field_mutations: HashSet::new(),
                                 poisoned: false,
+                                has_transient_scope: false,
                                 borrow: Some(borrow),
                                 span_lend: borrow.span_source_lend,
                 text_lambdas: HashSet::new(),
@@ -5049,6 +5062,7 @@ pub(crate) fn compute_array_move_sites(
             nested_snapshot_holders: HashSet::new(),
             field_mutations: HashSet::new(),
             poisoned: false,
+            has_transient_scope: false,
             borrow,
             span_lend: borrow.is_some_and(|b| b.span_source_lend),
             text_lambdas: text_lambdas.clone(),
@@ -5064,6 +5078,17 @@ pub(crate) fn compute_array_move_sites(
         if a.poisoned {
             return ArrayMoveSites {
                 captured_locals: a.closure_locals,
+                ..ArrayMoveSites::default()
+            };
+        }
+        if a.has_transient_scope {
+            let empty = HashSet::new();
+            let (block_release_locals, exit_release_locals, _, _) =
+                a.block_release_locals(func, &empty, &empty, true);
+            return ArrayMoveSites {
+                captured_locals: a.closure_locals,
+                block_release_locals,
+                exit_release_locals,
                 ..ArrayMoveSites::default()
             };
         }
@@ -5146,7 +5171,7 @@ pub(crate) fn compute_array_move_sites(
                 sites.exit_release_locals,
                 sites.field_store_move_stmts,
                 sites.push_copy_lets,
-            ) = a.block_release_locals(func, &sites.let_locals, &sites.field_store_locals);
+            ) = a.block_release_locals(func, &sites.let_locals, &sites.field_store_locals, false);
             sites.block_release_owned_fields = a.owned_field_plans(func, &sites.block_release_locals);
             (sites.string_overwrite_locals, sites.string_final_drop_locals) = a.string_overwrite_locals(func);
             // An S1 block-release string local is already freed at its list's
@@ -5893,6 +5918,9 @@ impl<'a> Analysis<'a> {
                 }
             }
             HirExprKind::Lambda { body, captures, .. } => {
+                if super::returned_struct_free::expr_has_transient_scope_call(body) {
+                    self.has_transient_scope = true;
+                }
                 for idx in captures {
                     self.closure_locals.insert(*idx);
                     self.disqualify(*idx);
@@ -5937,7 +5965,7 @@ impl<'a> Analysis<'a> {
                 };
                 if let Some(name) = callee_name {
                     if super::returned_struct_free::is_transient_scope_call(name) {
-                        self.poisoned = true;
+                        self.has_transient_scope = true;
                     }
                 }
                 self.scan_expr(func, Ctx::Bare);
@@ -6457,6 +6485,10 @@ struct ReleaseScan<'x, 'a> {
     /// of exactly the slot's type (`release_object_fields`). Kept apart from
     /// `init_ok` so no array verdict depends on them.
     obj_init_ok: HashSet<usize>,
+    /// When true (transient-scope-controlling functions), admit only direct
+    /// `StructInit` literals into `obj_init_ok`, never summarized factory calls
+    /// whose transitive callees could end the scope before returning.
+    literal_objects_only: bool,
     /// Summary mode (`compute_borrow_summary`): instead of consulting the
     /// summary, record each array local passed as a direct-call argument as
     /// `(local, callee, position, argument count)` and allow the mention.
@@ -6929,8 +6961,12 @@ impl ReleaseScan<'_, '_> {
                 // Todo 611: the result of a class factory every definition of
                 // which returns a fresh block of exactly the slot's type
                 // (`object_borrow::compute_fresh_objects`). Lowering confirms
-                // the stored register is that plain call's result.
+                // the stored register is that plain call's result. Excluded
+                // under `literal_objects_only` (transient-scope-controlling
+                // functions), where a factory's transitive helper could end
+                // the scope before `rt_object_unscoped` runs in the caller.
                 if self.object_mode()
+                    && !self.literal_objects_only
                     && value.ty == slot_ty
                     && self.release_object_fields(slot_ty).is_some()
                     && matches!(&value.kind, HirExprKind::Call { func, .. }
@@ -6944,6 +6980,7 @@ impl ReleaseScan<'_, '_> {
                 // slot's type. Lowering confirms the stored register is the
                 // `MethodCallStatic` of that name (`last_method_result`).
                 if self.object_mode()
+                    && !self.literal_objects_only
                     && value.ty == slot_ty
                     && self.release_object_fields(slot_ty).is_some()
                     && super::object_borrow::method_factory_key(self.a.registry, value)
@@ -7475,6 +7512,7 @@ impl Analysis<'_> {
         func: &HirFunction,
         moved: &HashSet<usize>,
         handed_over_stores: &HashSet<usize>,
+        objects_only: bool,
     ) -> (
         HashSet<usize>,
         HashMap<usize, Vec<usize>>,
@@ -7488,13 +7526,17 @@ impl Analysis<'_> {
         // expressions inside a global's initializer (an `if`/block with a
         // loop). Object locals there get the ordinary proof, where storing
         // into a global is an escape (todo 611); array and string locals
-        // keep the old gate.
-        let module_init = is_module_init_function(&func.name);
+        // keep the old gate. The same object-only filter applies when
+        // `objects_only` is set (transient-scope-controlling functions): object
+        // releases are individually guarded by `rt_object_unscoped` /
+        // `rt_object_release_ok`, whereas array/string releases are not.
+        let restrict_objects_only = objects_only || is_module_init_function(&func.name);
         let mut scan = ReleaseScan {
             a: self,
             bad: HashSet::new(),
             init_ok: HashSet::new(),
             obj_init_ok: HashSet::new(),
+            literal_objects_only: objects_only,
             deps: None,
             fresh: None,
             push_copies: Some(PushCopyScan::default()),
@@ -7521,7 +7563,7 @@ impl Analysis<'_> {
             .copied()
             .filter(|idx| {
                 *idx >= self.nparams
-                    && (!module_init || (scan.obj_init_ok.contains(idx) && !scan.init_ok.contains(idx)))
+                    && (!restrict_objects_only || (scan.obj_init_ok.contains(idx) && !scan.init_ok.contains(idx)))
                     && !scan.bad.contains(idx)
                     && !moved.contains(idx)
                     // A local the move pass hands to a field (no copy) is
@@ -7542,14 +7584,19 @@ impl Analysis<'_> {
             release_sites_in_stmts(&func.body, &candidates, &exit_ok, &total, &mut out);
         }
         let mut moves = HashMap::new();
-        field_store_moves_in_stmts(&func.body, &out, &exit_ok, &mut moves);
+        if !objects_only {
+            field_store_moves_in_stmts(&func.body, &out, &exit_ok, &mut moves);
+        }
         let (exit_sites, denied) = exit_release_sites(&func.body, &out, &exit_ok, &moves);
         out.retain(|idx| !denied.contains(idx));
         moves.retain(|_, idx| out.contains(idx));
-        let push_copy_lets = scan
-            .push_copies
-            .map(|p| p.lets.into_iter().filter(|idx| out.contains(idx)).collect())
-            .unwrap_or_default();
+        let push_copy_lets = if objects_only {
+            HashSet::new()
+        } else {
+            scan.push_copies
+                .map(|p| p.lets.into_iter().filter(|idx| out.contains(idx)).collect())
+                .unwrap_or_default()
+        };
         (out, exit_sites, moves, push_copy_lets)
     }
 
@@ -7560,7 +7607,7 @@ impl Analysis<'_> {
     /// free).
     fn string_overwrite_locals(&self, func: &HirFunction) -> (HashSet<usize>, HashSet<usize>) {
         let mut out = HashSet::new();
-        if is_module_init_function(&func.name) || self.poisoned {
+        if is_module_init_function(&func.name) || self.poisoned || self.has_transient_scope {
             return (out, HashSet::new());
         }
         struct StringOverwriteScan<'a> {

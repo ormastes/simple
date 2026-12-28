@@ -5643,6 +5643,11 @@ fn object_unscoped_answers_the_creation_owner() {
         rt_free(paused_block);
         rt_free(free_block);
     }
+    // Freed / unregistered raw pointers must fail closed with 0 both outside and inside a scope.
+    assert_eq!(super::rt_object_unscoped(raw(free_block)), 0);
+    assert!(super::rt_transient_array_scope_begin());
+    assert_eq!(super::rt_object_unscoped(raw(free_block)), 0);
+    assert!(super::rt_transient_array_scope_end());
 }
 
 #[test]
