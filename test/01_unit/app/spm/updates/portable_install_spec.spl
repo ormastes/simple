@@ -1,0 +1,54 @@
+"""
+A complete update of an app in the SPM store: install, discover, apply, roll
+back. Needs a runtime that binds rt_file_write_under_root_bytes.
+"""
+# @cover src/app/spm/updates/portable_provider.spl
+
+use std.spec.{describe, it, expect}
+use app.spm.install_descriptor.{InstallPackageKind, SpmInstallDescriptor, make_basic_descriptor}
+use app.spm.store_manager.{store_install_from_source, store_register_descriptor, store_rollback}
+use app.spm.updates.portable_provider.{PortableProvider}
+use app.spm.updates.types.{ProviderObservation, UpdateProvider, owned_feed_limits}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+
+fn _desc(root: text, version: text, channel: text) -> SpmInstallDescriptor:
+    # Validated descriptors carry only relative sources; the store resolves
+    # them from the working directory, so the payload is a repository file.
+    make_basic_descriptor("demo-app", version, InstallPackageKind.App, "types.spl", "src/app/spm/updates/types.spl",
+        channel, "Demo", "Update fixture", "app", [], "", "MIT", "")
+
+fn _provider(root: text, feed: text) -> PortableProvider:
+    PortableProvider(store_dir: root, pkg_id: "demo-app", feed_base: feed)
+
+fn _name(o: ProviderObservation) -> text:
+    match o:
+        case ProviderObservation.Release(id, version, _): "release {id} {version}"
+        case ProviderObservation.UnknownVersion: "unknown"
+        case ProviderObservation.Current: "current"
+        case ProviderObservation.Unavailable(reason, _): "unavailable {reason}"
+
+fn _setup() -> text:
+    val root = secure_temp_dir("/tmp", "spm-portable-").unwrap()
+    val _ = env_set("SIMPLE_SPM_CONFIG_DIR", root + "/config")
+    root
+
+describe "SPM portable update lifecycle":
+    it "finds, installs, verifies and can roll back a newer store release":
+        val root = _setup()
+        val p = _provider(root, "")
+        expect(p.installed().is_err()).to_be(true)
+        expect(store_install_from_source(root, _desc(root, "1.0.0", "stable"), "v1.0.0").is_ok()).to_be(true)
+        val id = p.installed().unwrap()
+        expect(id.version).to_equal("1.0.0")
+        expect(id.build).to_equal("1.0.0@v1.0.0")
+        expect(_name(p.observe(id, owned_feed_limits()))).to_equal("current")
+        expect(store_register_descriptor(root, _desc(root, "1.1.0", "stable")).is_ok()).to_be(true)
+        expect(_name(p.observe(id, owned_feed_limits()))).to_equal("release demo-app@1.1.0 1.1.0")
+        expect(p.apply(id, "1.2.0").is_err()).to_be(true)
+        expect(p.apply(id, "1.1.0").unwrap().version).to_equal("1.1.0")
+        # The store receipt still says 1.1.0 after a rollback; identity must not.
+        expect(store_rollback(root, "demo-app").unwrap()).to_equal("v1.0.0")
+        expect(p.installed().unwrap().version).to_equal("1.0.0")
+        val _ = dir_remove_all(root)

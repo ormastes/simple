@@ -1,0 +1,135 @@
+# reason: host clock facts are integer microseconds; environment switches are booleans
+#![allow(primitive_api)]
+# Host facts for one coordinator session: process start, boot, network
+# preference and opt-out. Call only after the host application is ready.
+#
+# A fact that cannot be established is reported as unknown (0 or ""), which the
+# policy treats as "order not proven": no automatic notice, manual status works.
+
+use app.spm.durable_text.{durable_write_text}
+use app.spm.prerelease_policy_store.{spm_user_config_dir_v1}
+use app.spm.updates.coordinator.{UpdateContext}
+use app.spm.updates.settings.{parse_update_settings, replace_update_settings}
+use app.spm.updates.types.{NetworkState, SessionClock, US_PER_SECOND, UpdateSettings}
+use std.io_runtime.{file_read, getpid, platform_name, time_now_unix_micros}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+val PROBE_TIMEOUT_MS: i64 = 2000
+val PROBE_MAX_BYTES: i64 = 4096
+val MAX_CONFIG_BYTES: i64 = 262144
+
+# Seconds in a POSIX `ps -o etime=` value, [[dd-]hh:]mm:ss; -1 if malformed.
+pub fn parse_elapsed_seconds(raw: text) -> i64:
+    var rest = raw.trim()
+    var days: i64 = 0
+    val dash = rest.index_of("-") ?? -1
+    if dash > 0:
+        days = rest.substring(0, dash).to_int() ?? -1
+        rest = rest.substring(dash + 1, rest.byte_len())
+    val parts = rest.split(":")
+    if days < 0 or parts.len() < 2 or parts.len() > 3:
+        return -1
+    var total: i64 = 0
+    for p in parts:
+        val n = p.to_int() ?? -1
+        if n < 0:
+            return -1
+        total = total * 60 + n
+    days * 86400 + total
+
+# Earliest possible start of this process, or 0. `etime` drops the fraction of
+# a second, so one more second is subtracted; `now_us` is sampled before.
+fn _process_start_us(now_us: i64) -> i64:
+    if platform_name() == "windows":
+        return 0
+    val r = process_run_bounded("/bin/ps", ["-o", "etime=", "-p", "{getpid()}"], PROBE_TIMEOUT_MS, PROBE_MAX_BYTES)
+    if r.2 != 0:
+        return 0
+    val elapsed = parse_elapsed_seconds(r.0)
+    if elapsed < 0:
+        return 0
+    now_us - (elapsed + 1) * US_PER_SECOND
+
+# (boot id, boot start in us); ("", 0) when the host does not publish them.
+fn _boot() -> (text, i64):
+    val os = platform_name()
+    if os == "linux":
+        if not file_exists("/proc/sys/kernel/random/boot_id"):
+            return ("", 0)
+        val id = file_read("/proc/sys/kernel/random/boot_id").trim()
+        for line in file_read("/proc/stat").split("\n"):
+            if line.starts_with("btime "):
+                return (id, (line.substring(6, line.byte_len()).trim().to_int() ?? 0) * US_PER_SECOND)
+        return (id, 0)
+    if os == "macos" or os == "darwin":
+        val r = process_run_bounded("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid", "kern.boottime"], PROBE_TIMEOUT_MS, PROBE_MAX_BYTES)
+        if r.2 != 0:
+            return ("", 0)
+        return parse_darwin_boot(r.0)
+    ("", 0)
+
+# Two lines: the boot session UUID, then "{ sec = N, usec = N } <date>".
+pub fn parse_darwin_boot(raw: text) -> (text, i64):
+    val lines = raw.split("\n")
+    if lines.len() < 2:
+        return ("", 0)
+    val at = lines[1].index_of("sec = ") ?? -1
+    if at < 0:
+        return (lines[0].trim(), 0)
+    val tail = lines[1].substring(at + 6, lines[1].byte_len())
+    val comma = tail.index_of(",") ?? -1
+    if comma <= 0:
+        return (lines[0].trim(), 0)
+    (lines[0].trim(), (tail.substring(0, comma).trim().to_int() ?? 0) * US_PER_SECOND)
+
+pub fn wall_clock_us() -> i64:
+    time_now_unix_micros()
+
+pub fn current_session_clock() -> SessionClock:
+    val now = time_now_unix_micros()
+    val start = _process_start_us(now)
+    val (boot_id, boot_start) = _boot()
+    # Pid plus start time: a reused pid is a different session.
+    val session = if start > 0: "{getpid()}-{start / US_PER_SECOND}" else: "{getpid()}-{now}"
+    SessionClock(session_id: session, session_start_us: start, boot_id: boot_id,
+        boot_start_us: boot_start, now_us: now)
+
+fn _switch(name: text) -> bool:
+    val v = env_get(name).trim().lower()
+    v != "" and v != "0" and v != "false" and v != "no"
+
+pub fn updates_opted_out() -> bool:
+    _switch("SIMPLE_NO_UPDATE_NOTIFIER")
+
+pub fn update_config_path() -> text:
+    spm_user_config_dir_v1() + "/config.sdn"
+
+fn _read_config() -> Result<text, text>:
+    if not file_exists(update_config_path()):
+        return Ok("")
+    file_read_regular_no_follow_bounded(update_config_path(), MAX_CONFIG_BYTES)
+
+pub fn load_update_settings() -> Result<UpdateSettings, text>:
+    val config = _read_config()?
+    parse_update_settings(config)
+
+pub fn save_update_settings(settings: UpdateSettings) -> Result<(), text>:
+    val config = _read_config()?
+    val dir = spm_user_config_dir_v1()
+    if not is_dir(dir) and not dir_create_all(dir):
+        return Err("cannot create '{dir}'")
+    durable_write_text(update_config_path(), replace_update_settings(config, settings))
+
+pub fn host_update_context() -> Result<UpdateContext, text>:
+    val settings = load_update_settings()?
+    Ok(UpdateContext(
+        state_root: spm_user_config_dir_v1() + "/updates", settings: settings,
+        clock: current_session_clock(),
+        network: NetworkState(offline: _switch("SIMPLE_OFFLINE"), metered: _switch("SIMPLE_METERED")),
+        opted_out: updates_opted_out()))
+
+export parse_elapsed_seconds, parse_darwin_boot, wall_clock_us, current_session_clock
+export updates_opted_out, update_config_path, load_update_settings, save_update_settings, host_update_context
