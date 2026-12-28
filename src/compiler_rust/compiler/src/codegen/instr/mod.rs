@@ -138,6 +138,19 @@ use simd_stubs::{
 };
 use units::{compile_unit_bound_check, compile_unit_narrow, compile_unit_saturate, compile_unit_widen};
 
+#[derive(Clone, Copy)]
+pub struct ReaderSourceCleanup {
+    /// Original array literal `source`; freed when `free_source && released && accepted`.
+    pub source: cranelift_codegen::ir::Value,
+    /// `i8` flag (`accepted != 0`) from `jit_literal_index_reader`.
+    pub accepted: cranelift_codegen::ir::Value,
+    /// True when `source` itself was proven dead (`dead_reader_sources`).
+    pub free_source: bool,
+    /// Private `rt_array_copy(source)` created on the `!accepted` fallback path
+    /// (0 on the fast path). Freed when `released && fallback_copy != 0`.
+    pub fallback_copy: Option<cranelift_codegen::ir::Value>,
+}
+
 /// Context for instruction compilation, holding all state needed to compile MIR instructions.
 pub struct InstrContext<'a, M: Module> {
     pub module: &'a mut M,
@@ -185,9 +198,9 @@ pub struct InstrContext<'a, M: Module> {
     /// `rt_closure_unscoped` answer taken at its creation; the block-end
     /// release is guarded by it.
     pub pinned_text: &'a mut pinned_text::FreshSlices,
-    /// A private scalar snapshot succeeded. Keep its source and success flag
-    /// until block end, when all allowed source writes have executed.
-    pub reader_sources: &'a mut HashMap<VReg, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)>,
+    /// A private scalar snapshot succeeded (or deferred its fallback copy). Keep
+    /// its cleanup state until block end, when all allowed source writes have run.
+    pub reader_sources: &'a mut HashMap<VReg, ReaderSourceCleanup>,
     pub pinned_float: &'a mut pinned_float::FreshArguments,
     pub closure_create_unscoped: &'a mut HashMap<VReg, cranelift_codegen::ir::Value>,
     /// Reverse map: VReg → local_index, for VRegs produced by Load from a local.
