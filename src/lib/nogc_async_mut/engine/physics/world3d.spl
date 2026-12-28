@@ -21,7 +21,8 @@ use std.nogc_async_mut.engine.physics.backend.{PhysicsBackend, select_backend}
 use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
 use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
 use std.nogc_async_mut.engine.physics.events3d.{ContactEvent3D, ContactPairTracker3D}
-use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{collide_sphere_sphere, collide_obb_obb_3d, collide_sphere_obb_3d, NarrowContact3D}
+use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{collide_sphere_sphere, collide_obb_obb_3d, collide_sphere_obb_3d, rotation_matrix_3d, NarrowContact3D}
+use std.nogc_async_mut.engine.physics.broadphase.sweep3d.{SweepBroadphase3D}
 use std.nogc_async_mut.engine.physics.narrowphase.capsule3d.{collide_capsule_obb_3d}
 
 enum ShapeType3D:
@@ -60,6 +61,7 @@ class PhysicsWorld3D:
     bodies: SolverBodyStore3D
     colliders: [Collider3D]
     collider_count: i64
+    broadphase: SweepBroadphase3D
     constraints: ContactConstraint3DSoA
     pair_tracker: ContactPairTracker3D
     last_events: [ContactEvent3D]
@@ -76,6 +78,7 @@ impl PhysicsWorld3D:
             bodies: SolverBodyStore3D.create(),
             colliders: [],
             collider_count: 0,
+            broadphase: SweepBroadphase3D.create(),
             constraints: ContactConstraint3DSoA.create(),
             pair_tracker: ContactPairTracker3D.create(),
             last_events: [],
@@ -210,32 +213,65 @@ impl PhysicsWorld3D:
     me events() -> [ContactEvent3D]:
         self.last_events
 
+    # Contacts of all pairs whose bounds overlap, in collider order.
     me detect_contacts():
+        self.constraints.clear()
+        self.refresh_bounds()
+        for pair in self.broadphase.candidate_pairs():
+            self.add_contact(pair.0, pair.1)
+
+    # The oracle for detect_contacts: tests every pair.
+    me detect_contacts_bruteforce():
         self.constraints.clear()
         var i = 0
         while i < self.collider_count:
             var j = i + 1
             while j < self.collider_count:
-                val ca = self.colliders[i]
-                val cb = self.colliders[j]
-                val ai = ca.body_index
-                val bi = cb.body_index
-                if self.bodies.inv_mass[ai] == 0.0 and self.bodies.inv_mass[bi] == 0.0:
-                    j = j + 1
-                    continue
-                val contact = self.collide_3d(ca, cb)
-                if contact.has_contact:
-                    self.constraints.add(
-                        ai, bi,
-                        contact.normal_x, contact.normal_y, contact.normal_z,
-                        contact.point_x, contact.point_y, contact.point_z,
-                        contact.penetration,
-                        self.config.restitution,
-                        self.config.friction,
-                        contact.feature_id_a, contact.feature_id_b
-                    )
+                if self.is_movable(self.colliders[i]) or self.is_movable(self.colliders[j]):
+                    self.add_contact(i, j)
                 j = j + 1
             i = i + 1
+
+    # Pairs that the last detect_contacts passed to the narrow phase.
+    fn broadphase_candidate_count() -> i64:
+        self.broadphase.candidate_count
+
+    fn is_movable(c: Collider3D) -> bool:
+        self.bodies.inv_mass[c.body_index] != 0.0
+
+    # World bounds of every collider as the narrow phase sees it: boxes turn with
+    # their body, capsules always stand upright.
+    me refresh_bounds():
+        self.broadphase.clear_bounds()
+        for c in self.colliders:
+            val b = c.body_index
+            var ex = c.half_x
+            var ey = c.half_y
+            var ez = c.half_z
+            if c.shape_type == ShapeType3D.Capsule:
+                ey = c.half_y + c.radius
+            elif c.shape_type == ShapeType3D.Box:
+                val r = rotation_matrix_3d(self.bodies.rot_w[b], self.bodies.rot_x[b], self.bodies.rot_y[b], self.bodies.rot_z[b])
+                ex = math_abs(r[0]) * c.half_x + math_abs(r[1]) * c.half_y + math_abs(r[2]) * c.half_z
+                ey = math_abs(r[3]) * c.half_x + math_abs(r[4]) * c.half_y + math_abs(r[5]) * c.half_z
+                ez = math_abs(r[6]) * c.half_x + math_abs(r[7]) * c.half_y + math_abs(r[8]) * c.half_z
+            self.broadphase.push_bounds(self.is_movable(c), self.bodies.pos_x[b], self.bodies.pos_y[b], self.bodies.pos_z[b], ex, ey, ez)
+
+    # Runs the narrow phase on colliders i and j and stores a contact if they touch.
+    me add_contact(i: i64, j: i64):
+        val ca = self.colliders[i]
+        val cb = self.colliders[j]
+        val contact = self.collide_3d(ca, cb)
+        if contact.has_contact:
+            self.constraints.add(
+                ca.body_index, cb.body_index,
+                contact.normal_x, contact.normal_y, contact.normal_z,
+                contact.point_x, contact.point_y, contact.point_z,
+                contact.penetration,
+                self.config.restitution,
+                self.config.friction,
+                contact.feature_id_a, contact.feature_id_b
+            )
 
     me collide_3d(ca: Collider3D, cb: Collider3D) -> NarrowContact3D:
         val ax = self.bodies.pos_x[ca.body_index]
