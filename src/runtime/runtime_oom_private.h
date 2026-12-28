@@ -18,6 +18,12 @@
 #include <io.h>
 #else
 #include <unistd.h>
+#if !(defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199506L) && \
+    !(defined(_XOPEN_SOURCE) && _XOPEN_SOURCE >= 500) && \
+    !defined(_GNU_SOURCE) && !defined(_DEFAULT_SOURCE) && \
+    !defined(__APPLE__) && !defined(__FreeBSD__)
+int ftrylockfile(FILE*);
+#endif
 #endif
 #include "runtime_alloc_observer.h"
 

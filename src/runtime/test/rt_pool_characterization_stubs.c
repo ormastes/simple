@@ -16,4 +16,5 @@ void spl_memtrack_record(void* ptr, int64_t size, const char* tag) { (void)ptr; 
 void spl_memtrack_unrecord(void* ptr) { (void)ptr; }
 void simple_note_user_threads_started(void) {}
 void worker_loop_entry(int64_t pool_id) { (void)pool_id; abort(); }
+int64_t rt_cstring_to_text(const char* s) { (void)s; return 0; }
 #endif
