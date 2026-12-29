@@ -1,0 +1,54 @@
+# Reproducer spec for question_dot_drops_result_err_2026-12-23
+# Verifies the type checker refuses `f(x)?.g()` and `r?.field` on a Result
+# receiver with [E-RESULT-OPTIONAL-CHAIN] instead of silently dropping Err.
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @cover src/compiler/80.driver/hir_typecheck_consumer_v1.spl
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, HirTypecheckReceiptV1}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+
+fn qdot_receipt(source: text) -> HirTypecheckReceiptV1:
+    val parsed = parse_full_frontend(source, "qdot_result_repro.spl", "qdot_result_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("qdot_result_repro.spl")
+    val module = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    collect_module_fn_value_receipt_v1("qdot_result_repro", module)
+
+describe "Reproducer: question_dot_drops_result_err_2026-12-23":
+    it "refuses parse_word(raw)?.trim() in the question_dot_result fixture":
+        val fixture = file_read("test/fixtures/compiler/question_dot_result/main.spl")
+        val receipt = qdot_receipt(fixture)
+        val matched = receipt.errors.filter(\m: m.contains("[E-RESULT-OPTIONAL-CHAIN]"))
+        expect(matched.len()).to_equal(1)
+
+        val sem = simple_semantic_check_source(fixture, "test/fixtures/compiler/question_dot_result/main.spl")
+        val sem_matched = sem.diagnostics.filter(\m: m.contains("[E-RESULT-OPTIONAL-CHAIN]"))
+        expect(sem_matched.len()).to_equal(1)
+
+    it "refuses direct Result method and field optional chaining":
+        val src = """
+struct Entry:
+    label: text
+
+fn fetch() -> Result<Entry, text>:
+    Ok(Entry(label: "ok"))
+
+fn bad_field() -> Result<text, text>:
+    val s = fetch()?.label
+    Ok("done")
+
+fn bad_param(r: Result<text, text>) -> Result<text, text>:
+    val s = r?.trim()
+    Ok("done")
+"""
+        val receipt = qdot_receipt(src)
+        val matched = receipt.errors.filter(\m: m.contains("[E-RESULT-OPTIONAL-CHAIN]"))
+        expect(matched.len()).to_equal(2)

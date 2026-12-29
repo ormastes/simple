@@ -1,0 +1,82 @@
+# Prevention spec for schema_type_binding_fails_on_any_warning_2026-12-24
+# Pins that all seven schema-binding diagnostic gates tolerate lowering warnings
+# on HirLowering.warnings while still failing closed on real HirLowering.errors
+# and still refusing erased Any inside concrete schema types.
+# @cover src/compiler/20.hir/data_type_binding_v1.spl
+# @cover src/compiler/20.hir/data_semantic_type_identity_v1.spl
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use compiler.common.cache_contract.generic_type_binder_v2.{GenericTypeBinderV2}
+use compiler.common.data.data_semantic_type_identity_v1.{
+    data_semantic_type_identity_equal_v1, data_semantic_type_identity_valid_v1}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.data_semantic_type_identity_v1.*
+use compiler.hir.data_type_binding_v1.*
+
+fn fresh_schema_owner_v1(source: text) -> (HirLowering, ParserModule):
+    val parsed = parse_and_build_module_checked_reference_v1(source, "pkg/schema.spl").unwrap()
+    val surfaces = module_surfaces_from_modules(
+        {"pkg.schema": parsed},
+        [SourceFile(path: "pkg/schema.spl", content: source, module_name: "pkg.schema")]
+    ).unwrap()
+    var lowering = hirlowering_for_module("pkg/schema.spl", surfaces)
+    lowering.begin_module("pkg/schema.spl")
+    (lowering, parsed)
+
+describe "Prevention: schema_type_binding_fails_on_any_warning_2026-12-24":
+    it "allows all schema binding entrypoints when coded warnings are present":
+        val source = "struct Row:\n    n: i64\n"
+        val (lowering0, parsed) = fresh_schema_owner_v1(source)
+        var lowering = lowering0
+        lowering.warning("[W-HIR-UNDECL-IMPORT-001] prior undeclared import warning", Span.empty())
+        lowering.warning("[W-IMPORT-UNLISTED] prior unlisted import warning", Span.empty())
+        expect(lowering.warnings.len()).to_equal(2)
+        expect(lowering.errors.len()).to_equal(0)
+
+        expect(lowering.data_prepare_module_type_bindings_v1(parsed).is_ok()).to_equal(true)
+        val field_ty = parsed.structs["Row"].fields[0].type_
+        val bound_from_ast = lowering.data_bind_type_identity_v1(field_ty).unwrap()
+        val bound_from_text = lowering.data_bind_type_text_identity_v1("i64", "schema.sdn").unwrap()
+        expect(data_semantic_type_identity_valid_v1(bound_from_ast)).to_equal(true)
+        expect(data_semantic_type_identity_equal_v1(bound_from_ast, bound_from_text)).to_equal(true)
+
+        val i64_hir = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        expect(lowering.data_type_identity_v1(i64_hir).is_ok()).to_equal(true)
+        expect(lowering.data_concrete_type_identity_v1(i64_hir).is_ok()).to_equal(true)
+
+        var symbols = lowering.symbols
+        val tp_sym = symbols.define("T", SymbolKind.TypeParam, None, Span.empty(), Visibility.Private, false, Some("pkg/schema.spl"))
+        lowering.symbols = symbols
+        val binder = GenericTypeBinderV2(symbol_id: tp_sym.id, source_name: "T", scope_depth: 0, index: 0, kind: "type")
+        val tp_hir = HirType(kind: HirTypeKind.TypeParam("T", []), span: Span.empty())
+        expect(lowering.generic_type_canonical_v2(tp_hir, [binder]).is_ok()).to_equal(true)
+
+    it "still fails closed when real HIR errors are recorded or when Any appears in a schema type":
+        val source = "struct Row:\n    n: i64\n"
+        val (lowering0, parsed) = fresh_schema_owner_v1(source)
+        var lowering = lowering0
+        expect(lowering.data_prepare_module_type_bindings_v1(parsed).is_ok()).to_equal(true)
+
+        # Concrete schema binding must still reject written Any even though it is only a warning in HIR.
+        val any_res = lowering.data_bind_type_text_identity_v1("any", "schema.sdn")
+        expect(any_res.is_err()).to_equal(true)
+        expect(lowering.warnings.len() > 0).to_equal(true)
+        expect(lowering.errors.len()).to_equal(0)
+
+        # A real HIR error must still fail closed on all binding and identity gates.
+        lowering.error("unresolved schema error", Span.empty())
+        val i64_hir = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        expect(lowering.data_prepare_module_type_bindings_v1(parsed).is_err()).to_equal(true)
+        expect(lowering.data_bind_type_text_identity_v1("i64", "schema.sdn").is_err()).to_equal(true)
+        expect(lowering.data_type_identity_v1(i64_hir).is_err()).to_equal(true)
+        expect(lowering.data_concrete_type_identity_v1(i64_hir).is_err()).to_equal(true)
+        expect(lowering.generic_type_canonical_v2(i64_hir, []).is_err()).to_equal(true)
