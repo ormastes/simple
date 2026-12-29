@@ -2,7 +2,6 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-owner="$root/src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl"
 provider_dir=${1:-}
 
 error() { echo "ERROR — nothing was checked ($*)" >&2; exit 2; }
@@ -11,17 +10,28 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 [ -d "$provider_dir" ] || error "provider directory is missing: $provider_dir"
 command -v nm >/dev/null 2>&1 || error "nm is unavailable"
 
+set -- \
+    "$root/src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl" \
+    "$root/src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl" \
+    "$root/src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl" \
+    "$root/src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl" \
+    "$root/src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl" \
+    "$root/src/compiler/50.mir/_MirLoweringExpr/method_calls_array_hofs_v1.spl"
+for owner in "$@"; do
+    [ -f "$owner" ] || error "compiler owner is missing: $owner"
+done
+
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/typed-text-provider.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
 # The lowering owner delegates tagged discriminants to the canonical value
 # accessor. Include its actual ABI dependency alongside any direct externs.
 access="$root/src/compiler/00.common/value_access.spl"
-grep -F 'compiler_value_discriminant<T>(value)' "$owner" >/dev/null ||
+grep -F 'compiler_value_discriminant<T>(value)' "$@" >/dev/null ||
     error "typed-text value accessor binding absent"
 grep -F 'rt_enum_discriminant(value)' "$access" >/dev/null ||
     error "value accessor implementation absent"
-sed -n 's/^[[:space:]]*extern fn \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p' "$owner" >"$tmp/direct" ||
+sed -n 's/^[[:space:]]*extern fn \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p' "$@" >"$tmp/direct" ||
     error "cannot read compiler owner"
 sed -n 's/^[[:space:]]*extern fn \(rt_enum_discriminant\)<.*/\1/p' "$access" >"$tmp/access" ||
     error "cannot read value accessor"
@@ -47,13 +57,13 @@ LC_ALL=C comm -23 "$tmp/required" "$tmp/defined" > "$tmp/missing"
     fail "typed-text compiler externs exceed admitted provider ABI"
 }
 
-! grep -Fq 'extern fn rt_text_eq_any' "$owner" ||
+! grep -Fq 'extern fn rt_text_eq_any' "$@" ||
     fail "unadmitted rt_text_eq_any dependency returned"
-! grep -Fq 'extern fn rt_text_cmp_any' "$owner" ||
+! grep -Fq 'extern fn rt_text_cmp_any' "$@" ||
     fail "LLVM-registering comparator dependency returned"
-grep -Fq 'builtin_method_tag == BUILTIN_METHOD_STR_STRIP' "$owner" ||
+grep -Fq 'builtin_method_tag == BUILTIN_METHOD_STR_STRIP' "$@" ||
     fail "scalar strip tag lowering is absent"
-grep -Fq 'builtin_method_tag == BUILTIN_METHOD_STR_LINES' "$owner" ||
+grep -Fq 'builtin_method_tag == BUILTIN_METHOD_STR_LINES' "$@" ||
     fail "scalar lines tag lowering is absent"
 
 count=$(awk 'END { print NR }' "$tmp/required") || error "cannot count symbols"

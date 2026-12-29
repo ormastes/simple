@@ -1,0 +1,2339 @@
+# Method writeback / call-arg ABI helpers and array, dict, repeat, tuple,
+# set, and constant expression literal lowering.
+# Split from method_calls_literals.spl to keep per-module MIR lowering RSS bounded.
+
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.tuple_dict_key_v1.{hir_expr_is_tuple_literal_v1}
+use compiler.mir._MirLoweringExpr.function_field_call.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.leaving_lambda_v1.{lambda_body_leaves_v1}
+use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
+use compiler.mir._MirLoweringExpr.text_static_builtins.*
+use compiler.mir._MirLoweringExpr.result_predicates.*
+use compiler.mir._MirLoweringExpr.result_tuple_payload.*
+use compiler.mir._MirLoweringExpr.optional_collection_receiver_v1.*
+use compiler.mir._MirLoweringExpr.generic_method_result_args_v1.*
+use compiler.mir._MirLowering.native_trait_registration.*
+use compiler.mir._MirLowering.native_trait_dispatch.*
+use compiler.mir._MirLowering.native_trait_conversion.*
+use compiler.mir._MirLowering.native_trait_calls.*
+use compiler.mir._MirLoweringExpr.builtin_method_extras.*
+use compiler.mir._MirLoweringExpr.collection_literal_membership.*
+use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
+use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_types_alias_equal}
+use compiler.mir.mir_data.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirMutRefArgWriteback, MirMutRefArgPrepared, MirMethodCallOperands}
+use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_scalar_trait_owner_key_v1, mir_trait_dispatch_identity, mir_scalar_trait_type_display_v1, mir_visible_scalar_traits_v1, mir_imported_module_owners_v1, mir_collect_unimported_scalar_traits_from_impls_v1, mir_format_unimported_scalar_trait_error_v1, MirUnimportedScalarTraitCandidateV1}
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.mir.mir_instruction_support.{MirBinOp}
+use compiler.hir.hir_literal_constant_v1.{HirLiteralConstantV1, hir_fold_literal_constant_v1}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir_lowering_stmts.{mir_expr_kind_is_place}
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+
+struct MirWbLoadedV1:
+    base: LocalId
+    recv: LocalId
+
+struct MirWbPreparedV1:
+    kind: i64
+    base: LocalId
+    index: LocalId
+    field_idx: i64
+    recv: LocalId
+    deferred: bool
+
+fn _mir_wb_base_is_pure_place_v1(expr: HirExpr) -> bool:
+    match expr.kind:
+        case Var(_) | NamedVar(_, _): true
+        case Field(inner, _, _): _mir_wb_base_is_pure_place_v1(inner)
+        case _: false
+
+
+impl MirLowering:
+    me bootstrap_coerce_to_raw_str(local: LocalId) -> LocalId:
+        """Bootstrap-only: coerce a lowered value to a raw char* (Opaque
+        "str"), reusing Bug #136's string-interpolation coercion scheme (see
+        `lower_string_interpolation` in expr_dispatch.spl). A string operand
+        (Opaque "str") passes straight through rt_interp_cstr unchanged. A
+        non-string operand is first rendered through the shared scalar text
+        conversion path, then rt_interp_cstr unwraps the tagged result to its
+        char* buffer. Used by string interpolation and the bootstrap `.join()`
+        fix (Task #145) to normalize array-literal
+        elements and the separator to the raw char* representation
+        `emit_raw_strcat`/rt_strcat expects.
+        """
+        val cstr_src = self.coerce_concat_operand(local)
+        val cstr_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_interp_cstr"),
+            # This is the sole scalar-renderer -> raw-C-string bridge. Its
+            # input stays i64 (tagged handle or ptr-as-i64); its result is the
+            # raw pointer representation used by rt_strcat.
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b_cstr = self.builder
+        val cstr_res = b_cstr.emit_call(cstr_op, [cstr_src], MirType(kind: MirTypeKind.Opaque("str")))
+        self.builder = b_cstr
+        if val cstr_local = cstr_res:
+            if cstr_local.id == local.id:
+                eprint("[coerce-selfref] id={cstr_local.id}")
+            cstr_local
+        else:
+            local
+
+    me len_runtime_symbol_for_hir_type(type_: HirType?) -> text:
+        """Return a concrete len helper for built-in collection types.
+
+        This avoids routing hot typed `.len()` calls through generic `rt_len`
+        while preserving custom/user-defined `len` resolution.
+        """
+        val optional_type: HirType? = type_
+        if optional_type == None:
+            return ""
+        if val present_type = optional_type:
+            val concrete_type: HirType = present_type
+            match concrete_type.kind:
+                case HirTypeKind.Str:
+                    "rt_string_char_count"
+                case Array(_, _):
+                    "rt_array_len"
+                case Slice(_):
+                    "rt_array_len"
+                case Dict(_, _):
+                    "rt_dict_len"
+                # A borrowed `&[T]` / `&mut [T]` local holds the collection
+                # handle itself (array_concat_element_authority_v1 peels the
+                # same Ref); without this `out.len()` on `out: &mut [u8]` was
+                # a fatal `unresolved method call: len route=runtime-fallback`.
+                case Ref(inner, _):
+                    self.len_runtime_symbol_for_hir_type(Some(inner))
+                case _:
+                    ""
+        else:
+            ""
+
+    me build_args_from_receiver_with_writebacks_v1(receiver_local: LocalId, args: [HirCallArg], param_types: [HirType], callee_symbol: SymbolId = SymbolId(id: -1)) -> MirMethodCallOperands:
+        """Build arg operands and `mut` primitive writebacks from a pre-lowered receiver local."""
+        var initial_operands: [MirOperand] = []
+        initial_operands = initial_operands.push(mir_operand_copy(receiver_local))
+        val prev_hir_bindings = erased_callback_hir_bindings_swap_v1(
+            self.method_receiver_erased_hir_bindings_v1(receiver_local, None, param_types))
+        val call_pack = self.lower_explicit_call_args_with_writebacks_v1(initial_operands, args, param_types, 1, callee_symbol)
+        val _restored_hir_bindings = erased_callback_hir_bindings_swap_v1(prev_hir_bindings)
+        call_pack
+
+    me build_args_from_receiver(receiver_local: LocalId, args: [HirCallArg], param_types: [HirType]) -> [MirOperand]:
+        """Build arg operands starting from a pre-lowered receiver local.
+
+        Used by the indexed/field writeback path in `lower_method_call` to
+        avoid re-lowering the receiver HIR (which would duplicate side
+        effects and re-run emit_gep/emit_load for the indexed slot).
+        """
+        val call_pack = self.build_args_from_receiver_with_writebacks_v1(receiver_local, args, param_types, SymbolId(id: -1))
+        call_pack.operands
+
+    me remember_method_return_provenance(result_local: LocalId, method_key: text):
+        """Preserve owner-qualified aggregate/array identity on method results."""
+        self.provider_method_materialize_v1(method_key)
+        if not self.struct_value_syms.contains(result_local.id) and self.struct_method_return_names.contains(method_key):
+            val result_name = self.struct_method_return_names[method_key]
+            if result_name != "":
+                self.struct_value_syms[result_local.id] = result_name
+        if self.struct_method_return_is_array.contains(method_key):
+            self.runtime_array_locals[result_local.id] = true
+        if self.struct_method_return_is_optional.contains(method_key):
+            self.option_value_locals[result_local.id] = true
+            self.mark_runtime_value_local(result_local.id)
+
+    me prepend_receiver_operand_v1(recv_local: LocalId, rest: [MirOperand]) -> [MirOperand]:
+        var out: [MirOperand] = []
+        out = out.push(mir_operand_copy(recv_local))
+        for item in rest:
+            out = out.push(item)
+        out
+
+    me copy_wb_template_provenance_v1(template_recv: LocalId, loaded: LocalId):
+        if template_recv.id == loaded.id:
+            return
+        if self.runtime_array_locals.contains(template_recv.id) and not self.runtime_array_locals.contains(loaded.id):
+            self.runtime_array_locals[loaded.id] = true
+        if self.runtime_dict_locals.contains(template_recv.id) and not self.runtime_dict_locals.contains(loaded.id):
+            self.runtime_dict_locals[loaded.id] = true
+        if self.option_value_locals.contains(template_recv.id) and not self.option_value_locals.contains(loaded.id):
+            self.option_value_locals[loaded.id] = true
+        if self.struct_value_syms.contains(template_recv.id) and not self.struct_value_syms.contains(loaded.id):
+            self.struct_value_syms[loaded.id] = self.struct_value_syms[template_recv.id]
+        if self.runtime_elem_value_type.contains(template_recv.id) and not self.runtime_elem_value_type.contains(loaded.id):
+            self.runtime_elem_value_type[loaded.id] = self.runtime_elem_value_type[template_recv.id]
+        if self.find_local_hir_type(loaded.id).is_none():
+            if val tpl_hir = self.find_local_hir_type(template_recv.id):
+                self.remember_local_hir_type(loaded.id, tpl_hir, 0, 0)
+
+    me prepare_wb_place_v1(receiver: HirExpr, receiver_type: MirType, defer_read: bool) -> MirWbPreparedV1:
+        """Decision 49 step (1): fix the place left to right, each part once
+        (owner and every index/key value). When `defer_read` is true
+        (args.len() > 0), only allocate a provenance-carrying template temp so
+        step (3) reads the current content of the place AFTER arguments run."""
+        var wb_kind: i64 = 0
+        var wb_base: LocalId = 0
+        var wb_index: LocalId = 0
+        var wb_field_idx: i64 = 0
+        var wb_receiver: LocalId = 0
+        var wb_deferred: bool = false
+        match receiver.kind:
+            case Index(base, index):
+                wb_base = self.lower_expr(base)
+                if self.local_is_runtime_dict(wb_base):
+                    wb_index = self.lower_dict_key(index, Some(base))
+                    wb_kind = 3
+                    if defer_read:
+                        val dict_val_hir = self.resolve_dict_value_hir_type_v1(base, wb_base)
+                        val dict_val_mir = self.resolve_dict_read_mir_type_v1(base, wb_base, dict_val_hir)
+                        var wb_b = self.builder
+                        wb_receiver = wb_b.new_temp(dict_val_mir)
+                        self.builder = wb_b
+                        if val dvh = dict_val_hir:
+                            self.remember_local_hir_type(wb_receiver.id, dvh, 0, 0)
+                            match dvh.kind:
+                                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                                    self.runtime_array_locals[wb_receiver.id] = true
+                                case HirTypeKind.Dict(_, _):
+                                    self.runtime_dict_locals[wb_receiver.id] = true
+                                case HirTypeKind.Named(dsym, _):
+                                    if val d_owner = self.symbols.get_symbol_raw(dsym.id):
+                                        if d_owner.kind == SymbolKind.Struct or d_owner.kind == SymbolKind.Class:
+                                            val d_ident = mir_class_identity_raw(self.symbols, dsym.id)
+                                            if d_ident != "":
+                                                self.struct_value_syms[wb_receiver.id] = d_ident
+                                case _: ()
+                        match dict_val_mir.kind:
+                            case MirTypeKind.Array(_, _):
+                                self.runtime_array_locals[wb_receiver.id] = true
+                            case MirTypeKind.Opaque(oname):
+                                if oname != "str" and not self.struct_value_syms.contains(wb_receiver.id):
+                                    self.struct_value_syms[wb_receiver.id] = oname
+                            case _: ()
+                        wb_deferred = true
+                    else:
+                        wb_receiver = self.lower_dict_runtime_get(base, wb_base, wb_index)
+                elif self.writeback_index_base_is_tuple(wb_base, base):
+                    wb_index = self.lower_expr(index)
+                    wb_kind = 4
+                    if defer_read:
+                        var wb_b = self.builder
+                        wb_receiver = wb_b.new_temp(receiver_type)
+                        self.builder = wb_b
+                        if receiver.has_type_ and receiver.type_ != None:
+                            self.remember_local_hir_type(wb_receiver.id, receiver.type_, 0, 0)
+                            match receiver.type_.kind:
+                                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                                    self.runtime_array_locals[wb_receiver.id] = true
+                                case HirTypeKind.Dict(_, _):
+                                    self.runtime_dict_locals[wb_receiver.id] = true
+                                case _: ()
+                        match receiver_type.kind:
+                            case MirTypeKind.Array(_, _):
+                                self.runtime_array_locals[wb_receiver.id] = true
+                            case _: ()
+                        wb_deferred = true
+                    else:
+                        var wb_b = self.builder
+                        val wb_ptr = wb_b.emit_gep(
+                            mir_operand_copy(wb_base),
+                            [mir_operand_copy(wb_index)],
+                            MirType.ptr(receiver_type, false)
+                        )
+                        wb_receiver = wb_b.emit_load(mir_operand_copy(wb_ptr), receiver_type)
+                        self.builder = wb_b
+                else:
+                    wb_index = self.lower_expr(index)
+                    wb_kind = 1
+                    if self.local_is_runtime_array(wb_base):
+                        val wb_float_receiver = match receiver_type.kind:
+                            case MirTypeKind.F32 | MirTypeKind.F64: true
+                            case _: false
+                        if defer_read:
+                            var wb_b = self.builder
+                            wb_receiver = wb_b.new_temp(receiver_type)
+                            self.builder = wb_b
+                            if not wb_float_receiver:
+                                self.mark_runtime_value_local(wb_receiver.id)
+                            self.remember_array_index_projection_provenance(wb_base, wb_receiver)
+                            wb_deferred = true
+                        else:
+                            val wb_base_hir = if base.has_type_ and base.type_ != None: Some(base.type_) else: self.find_local_hir_type(wb_base.id)
+                            self.emit_bounds_check_for_index(wb_base_hir, wb_base, wb_index, true)
+                            val getter = MirOperand(kind: MirOperandKind.Const(
+                                MirConstValue.Str("rt_array_get"),
+                                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                            ), call_origin: MirCallOrigin.Runtime)
+                            val wb_getter_type = if wb_float_receiver: MirType.i64() else: receiver_type
+                            var wb_b = self.builder
+                            wb_receiver = wb_b.emit_call_value(getter, [mir_operand_copy(wb_base), mir_operand_copy(wb_index)], wb_getter_type)
+                            self.builder = wb_b
+                            if wb_float_receiver:
+                                wb_receiver = self.decode_runtime_value(wb_receiver, receiver_type)
+                            else:
+                                self.mark_runtime_value_local(wb_receiver.id)
+                            self.remember_array_index_projection_provenance(wb_base, wb_receiver)
+                    else:
+                        if defer_read:
+                            var wb_b = self.builder
+                            wb_receiver = wb_b.new_temp(receiver_type)
+                            self.builder = wb_b
+                            wb_deferred = true
+                        else:
+                            var wb_b = self.builder
+                            val wb_ptr = wb_b.emit_gep(
+                                mir_operand_copy(wb_base),
+                                [mir_operand_copy(wb_index)],
+                                MirType.ptr(receiver_type, false)
+                            )
+                            wb_receiver = wb_b.emit_load(mir_operand_copy(wb_ptr), receiver_type)
+                            self.builder = wb_b
+            case Field(base, field_name, resolved):
+                wb_base = self.option_record_receiver_payload_v1(base, self.lower_expr(base))
+                wb_field_idx = self.resolve_field_index(base, wb_base, field_name, resolved)
+                wb_kind = 2
+                if defer_read:
+                    var wb_b = self.builder
+                    wb_receiver = wb_b.new_temp(receiver_type)
+                    self.builder = wb_b
+                    self.remember_field_projection_provenance(base, wb_base, wb_field_idx, wb_receiver)
+                    wb_deferred = true
+                else:
+                    var wb_b = self.builder
+                    wb_receiver = wb_b.emit_get_field(mir_operand_copy(wb_base), wb_field_idx, receiver_type)
+                    self.builder = wb_b
+                    self.remember_field_projection_provenance(base, wb_base, wb_field_idx, wb_receiver)
+            case _: ()
+        MirWbPreparedV1(kind: wb_kind, base: wb_base, index: wb_index, field_idx: wb_field_idx, recv: wb_receiver, deferred: wb_deferred)
+
+    me emit_wb_receiver_load_v1(receiver: HirExpr, wb_kind: i64, wb_base: LocalId,
+            wb_index: LocalId, wb_field_idx: i64, wb_deferred: bool,
+            template_recv: LocalId) -> MirWbLoadedV1:
+        """Decision 49 step (3): read the current content of the fixed place
+        AFTER arguments have run, performing bounds checks on array indices."""
+        if not wb_deferred or wb_kind == 0:
+            return MirWbLoadedV1(base: wb_base, recv: template_recv)
+        val recv_ty = self.local_mir_type_of(template_recv) ?? MirType.i64()
+        if wb_kind == 1:
+            match receiver.kind:
+                case Index(base, _):
+                    val fresh_base = if _mir_wb_base_is_pure_place_v1(base): self.lower_expr(base) else: wb_base
+                    if self.local_is_runtime_array(fresh_base):
+                        val base_hir = if base.has_type_ and base.type_ != None: Some(base.type_) else: self.find_local_hir_type(fresh_base.id)
+                        self.emit_bounds_check_for_index(base_hir, fresh_base, wb_index, true)
+                        val getter = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_array_get"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        val wb_float_receiver = match recv_ty.kind:
+                            case MirTypeKind.F32 | MirTypeKind.F64: true
+                            case _: false
+                        val wb_getter_type = if wb_float_receiver: MirType.i64() else: recv_ty
+                        var wb_b = self.builder
+                        var loaded = wb_b.emit_call_value(getter, [mir_operand_copy(fresh_base), mir_operand_copy(wb_index)], wb_getter_type)
+                        self.builder = wb_b
+                        if wb_float_receiver:
+                            loaded = self.decode_runtime_value(loaded, recv_ty)
+                        else:
+                            self.mark_runtime_value_local(loaded.id)
+                        self.remember_array_index_projection_provenance(fresh_base, loaded)
+                        self.copy_wb_template_provenance_v1(template_recv, loaded)
+                        return MirWbLoadedV1(base: fresh_base, recv: loaded)
+                    else:
+                        var wb_b = self.builder
+                        val wb_ptr = wb_b.emit_gep(
+                            mir_operand_copy(fresh_base),
+                            [mir_operand_copy(wb_index)],
+                            MirType.ptr(recv_ty, false)
+                        )
+                        val loaded = wb_b.emit_load(mir_operand_copy(wb_ptr), recv_ty)
+                        self.builder = wb_b
+                        self.copy_wb_template_provenance_v1(template_recv, loaded)
+                        return MirWbLoadedV1(base: fresh_base, recv: loaded)
+                case _: ()
+        elif wb_kind == 2:
+            match receiver.kind:
+                case Field(base, _, _):
+                    var wb_b = self.builder
+                    val loaded = wb_b.emit_get_field(mir_operand_copy(wb_base), wb_field_idx, recv_ty)
+                    self.builder = wb_b
+                    self.remember_field_projection_provenance(base, wb_base, wb_field_idx, loaded)
+                    self.copy_wb_template_provenance_v1(template_recv, loaded)
+                    return MirWbLoadedV1(base: wb_base, recv: loaded)
+                case _: ()
+        elif wb_kind == 3:
+            match receiver.kind:
+                case Index(base, _):
+                    val fresh_base = if _mir_wb_base_is_pure_place_v1(base): self.lower_expr(base) else: wb_base
+                    val loaded = self.lower_dict_runtime_get(base, fresh_base, wb_index)
+                    self.copy_wb_template_provenance_v1(template_recv, loaded)
+                    return MirWbLoadedV1(base: fresh_base, recv: loaded)
+                case _: ()
+        elif wb_kind == 4:
+            var wb_b = self.builder
+            val wb_ptr = wb_b.emit_gep(
+                mir_operand_copy(wb_base),
+                [mir_operand_copy(wb_index)],
+                MirType.ptr(recv_ty, false)
+            )
+            val loaded = wb_b.emit_load(mir_operand_copy(wb_ptr), recv_ty)
+            self.builder = wb_b
+            self.copy_wb_template_provenance_v1(template_recv, loaded)
+            return MirWbLoadedV1(base: wb_base, recv: loaded)
+        elif wb_kind == 5:
+            val loaded = self.lower_expr(receiver)
+            self.copy_wb_template_provenance_v1(template_recv, loaded)
+            return MirWbLoadedV1(base: wb_base, recv: loaded)
+        MirWbLoadedV1(base: wb_base, recv: template_recv)
+
+    me emit_method_writeback(wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64, receiver_value: LocalId):
+        """Emit the post-call store-back for a mutating method on an
+        indexed or field receiver. No-op when `wb_kind == 0`.
+
+        wb_kind 1: `rt_array_set(base, index, receiver)` (indexed slot)
+        wb_kind 2: `emit_set_field(base, field_idx, receiver)` (struct field)
+        wb_kind 3: `rt_dict_set` on (base, tagged_key, boxed_receiver)  (dict slot)
+        wb_kind 4: GEP+store into the tuple raw-block slot the receiver was
+                   loaded from (tuple positional field; raw word, no boxing)
+        """
+        if wb_kind == 1:
+            val boxed_receiver = self.box_runtime_value(receiver_value)
+            val func_operand = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_set"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.i64(), false), MirType.i64(), MirType.i64()], return_type: MirType.unit(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            self.builder.emit_call(func_operand, [
+                mir_operand_copy(wb_base),
+                mir_operand_copy(wb_index),
+                mir_operand_copy(boxed_receiver)
+            ], MirType.unit())
+        else if wb_kind == 2:
+            var b = self.builder
+            b.emit_set_field(mir_operand_copy(wb_base), wb_field_idx, mir_operand_copy(receiver_value))
+            self.builder = b
+        else if wb_kind == 3:
+            # Dict VALUE slot: same runtime call and boxing as `.set(k, v)`
+            # and `d[k] = v` (mir_lowering_stmts.spl Index-assign). The key
+            # was normalized by lower_dict_key at pre-lower time, so it is
+            # already in the tagged representation rt_dict_set hashes by.
+            val boxed_receiver = self.box_runtime_value(receiver_value)
+            val set_operand = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_dict_set"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b = self.builder
+            b.emit_call(set_operand, [
+                mir_operand_copy(wb_base),
+                mir_operand_copy(wb_index),
+                mir_operand_copy(boxed_receiver)
+            ], MirType.i64())
+            self.builder = b
+        else if wb_kind == 4:
+            # Tuple raw-block slot: mirror of the GEP+load the receiver was
+            # read with -- the same single-slot store the read path's
+            # else-branch implies. The receiver word (e.g. an array handle)
+            # passes through raw exactly like emit_set_field stores it.
+            var b = self.builder
+            val wb_ptr = b.emit_gep(
+                mir_operand_copy(wb_base),
+                [mir_operand_copy(wb_index)],
+                MirType.ptr(MirType.i64(), false)
+            )
+            b.emit_store(mir_operand_copy(wb_ptr), mir_operand_copy(receiver_value))
+            self.builder = b
+
+    me writeback_index_base_is_tuple(wb_base: LocalId, base_hir: HirExpr) -> bool:
+        """Whether an Index write-back receiver addresses a TUPLE positional
+        field (`a[0].1`, desugared to Index on a Tuple-typed base).
+
+        Probed HIR type first (HIR inference types the `a[0]` read), then the
+        lowered local's registered MIR type -- either is sufficient. This
+        MUST be checked before the runtime-array probe: a tuple temp whose
+        registered type was erased to the Array(i64) default would otherwise
+        mis-answer local_is_runtime_array and get routed through
+        rt_array_get/rt_array_set, which cannot address a raw tuple block
+        (its fields are not an SplArray header).
+        """
+        if base_hir.has_type_ == true and base_hir.type_ != None:
+            match base_hir.type_.kind:
+                case HirTypeKind.Tuple(_):
+                    return true
+                case _: ()
+        if val wb_base_type = self.builder.local_type(wb_base):
+            match wb_base_type.kind:
+                case MirTypeKind.Tuple(_):
+                    return true
+                case _: ()
+        false
+
+    me lower_payload_element_v1(expected: HirType, element: HirExpr, mismatch: text, float_only: bool = false) -> LocalId:
+        """An element of a container literal in an enum or constructor slot, as
+        `expected`. A trait slot takes the trait object of a record; every other
+        slot takes only its own type. The caller stops when an error was added."""
+        if self.native_trait_value_type(expected):
+            return self.option_payload_for_slot_v1(element, self.lower_expr(element), expected, float_only)
+        val errors_before = self.errors.len()
+        val local = self.lower_declared_enum_payload_expression(expected, element)
+        if self.fatal_errors_since_v1(errors_before):
+            return local
+        if not self.enum_payload_local_compatible(expected, element, local):
+            self.error_fatal(mismatch, Some(element.span))
+            return local
+        self.adapt_declared_enum_payload(expected, local, float_only)
+
+    me exprs_are_integers_v1(elements: [HirExpr]) -> bool:
+        for element in elements:
+            val kind = self.builtin_numeric_expr_kind(element)
+            if kind != 1 and kind != 2:
+                return false
+        true
+
+    me same_optional_record_v1(left: HirType, right: HirType) -> bool:
+        """`T?` and `T?` of the same record, though two symbols name it. A record
+        with type arguments is not compared: its name leaves them out."""
+        match (left.kind, right.kind):
+            case (HirTypeKind.Optional(left_inner), HirTypeKind.Optional(right_inner)):
+                match (left_inner.kind, right_inner.kind):
+                    case (HirTypeKind.Named(_, left_args), HirTypeKind.Named(_, right_args)):
+                        if left_args.len() != 0 or right_args.len() != 0:
+                            return false
+                    case _: return false
+                val left_name = self.optional_payload_struct_name(left_inner)
+                # A bare name that two layouts claim does not identify a record.
+                if left_name == "" or self.struct_field_order_conflict_warned.contains(left_name):
+                    return false
+                left_name == self.optional_payload_struct_name(right_inner)
+            case _: false
+
+    fn join_non_text_hir_kind_v1(elem: HirType) -> text:
+        match elem.kind:
+            case HirTypeKind.Int(_, _): "integer"
+            case HirTypeKind.Float(_): "float"
+            case HirTypeKind.Bool: "bool"
+            case HirTypeKind.Char: "char"
+            case HirTypeKind.Optional(_): "optional"
+            case _: ""
+
+    me join_literal_element_non_text_kind_v1(elem_expr: HirExpr, elem_local: LocalId) -> text:
+        """Known non-text element kind for one element of `[e0, e1].join(sep)`.
+        Text and unknown (`list`/Any/TypeParam/untyped) stay silent."""
+        if self.local_is_str(elem_local) or self.is_tagged_text_local(elem_local.id):
+            return ""
+        var elem_hir = self.find_local_hir_type(elem_local.id)
+        if elem_hir == None:
+            elem_hir = self.enum_match_expr_type(elem_expr)
+        if elem_hir == None and elem_expr.has_type_ and elem_expr.type_ != None:
+            elem_hir = Some(elem_expr.type_)
+        if val found_hir = elem_hir:
+            match found_hir.kind:
+                case HirTypeKind.Str: return ""
+                case HirTypeKind.Any | HirTypeKind.TypeParam(_, _): return ""
+                case _:
+                    val hir_kind = self.join_non_text_hir_kind_v1(found_hir)
+                    if hir_kind != "":
+                        return hir_kind
+        match elem_expr.kind:
+            case HirExprKind.IntLit(_, _): return "integer"
+            case HirExprKind.FloatLit(_, _): return "float"
+            case HirExprKind.BoolLit(_): return "bool"
+            case HirExprKind.CharLit(_): return "char"
+            case HirExprKind.NilLit: return "optional"
+            case _: ()
+        if self.option_value_locals.contains(elem_local.id) or self.nil_locals.contains(elem_local.id):
+            return "optional"
+        if not self.is_runtime_value_local(elem_local.id) and not self.box_runtime_value_local_is_record(elem_local) and not self.box_runtime_value_local_is_native_enum(elem_local):
+            if val elem_mir = self.local_mir_type_of(elem_local):
+                match elem_mir.kind:
+                    case MirTypeKind.Bool: return "bool"
+                    case MirTypeKind.Char: return "char"
+                    case MirTypeKind.F32 | MirTypeKind.F64: return "float"
+                    case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64: return "integer"
+                    case MirTypeKind.I64:
+                        if self.local_is_provably_scalar_payload(elem_local):
+                            return "integer"
+                    case _: ()
+        ""
+
+    me warn_join_literal_non_text_v1(receiver: HirExpr, elem_expr: HirExpr, elem_local: LocalId, already_warned: bool) -> bool:
+        """E-JOIN-NON-TEXT (decision 39, step c) for a literal receiver
+        `[e0, e1].join(sep)`: report a fatal compile error at most once on the
+        first element whose known type is a number, a bool, a char or an option."""
+        if already_warned:
+            return true
+        val kind = self.join_literal_element_non_text_kind_v1(elem_expr, elem_local)
+        if kind != "":
+            self.error_fatal("E-JOIN-NON-TEXT: join takes text elements only and this list holds {kind} elements; write `xs.map(\\x: \"\{x\}\").join(sep)`", Some(receiver.span))
+            return true
+        false
+
+    me warn_join_non_text_v1(receiver: HirExpr, arr: LocalId):
+        """E-JOIN-NON-TEXT (decision 39, step c): `xs.join(sep)` on a list whose
+        declared element type is a number, a bool, a char or an option is
+        refused at compile time. Silent when the element type is text or
+        unknown (`list`, a type parameter, or an untyped dynamic receiver),
+        where `emit_join_array_check_v1` enforces the text-only rule at runtime."""
+        var kind = ""
+        if val elem = self.builtin_array_elem_hir_type(receiver, arr):
+            kind = self.join_non_text_hir_kind_v1(elem)
+        if kind != "":
+            self.error_fatal("E-JOIN-NON-TEXT: join takes text elements only and this list holds {kind} elements; write `xs.map(\\x: \"\{x\}\").join(sep)`", Some(receiver.span))
+
+    fn expr_is_scalar_literal_v1(expr: HirExpr) -> bool:
+        match expr.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_):
+                true
+            case HirExprKind.Unary(HirUnaryOp.Neg, inner):
+                self.expr_is_scalar_literal_v1(inner)
+            case _:
+                false
+
+    fn expr_is_scalar_or_some_scalar_v1(expr: HirExpr) -> bool:
+        """True when an unannotated array literal element unambiguously establishes
+        a scalar or scalar-optional element type (never text, struct, class, or
+        arbitrary non-scalar `Some(x)`)."""
+        if self.expr_is_scalar_literal_v1(expr):
+            return true
+        if expr.has_type_:
+            if hir_type_is_plain_scalar(expr.type_) or self.is_scalar_optional_type(expr.type_):
+                return true
+        match expr.kind:
+            case HirExprKind.Call(callee, args, _):
+                var is_some = false
+                match callee.kind:
+                    case HirExprKind.NamedVar(_, cname): is_some = cname == "Some"
+                    case HirExprKind.Var(csym): is_some = self.symbols.symbol_name_scalar_raw(csym.id) == "Some"
+                    case _: ()
+                if is_some and args.len() == 1:
+                    val inner = args[0].value
+                    if self.expr_is_scalar_literal_v1(inner):
+                        return true
+                    if inner.has_type_ and hir_type_is_plain_scalar(inner.type_):
+                        return true
+                    match inner.kind:
+                        case HirExprKind.Var(isym) | HirExprKind.NamedVar(isym, _):
+                            val iloc = self.find_local(isym.id)
+                            if iloc.id >= 0:
+                                if val iht = self.find_local_hir_type(iloc.id):
+                                    return hir_type_is_plain_scalar(iht)
+                        case _: ()
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                val loc = self.find_local(sym.id)
+                if loc.id >= 0:
+                    if self.scalar_option_handle_type_v1(loc).is_some():
+                        return true
+                    if val ht = self.find_local_hir_type(loc.id):
+                        return hir_type_is_plain_scalar(ht) or self.is_scalar_optional_type(ht)
+            case _: ()
+        false
+
+    me lower_array_lit(elements: [HirExpr], element_context: HirType? = None, slot_element: HirType? = None) -> LocalId:
+        """Lower array literal. `slot_element` is the element type of the
+        slot it fills: `[7, nil]` in a `[i64?]` is an array of options, or a read
+        took the tagged word of 7 for the value."""
+        val packed_hint = if element_context.?: element_context else: slot_element
+        if val expected_ctx = packed_hint:
+            val ctx_mir = self.lower_type(expected_ctx)
+            match ctx_mir.kind:
+                case MirTypeKind.U8:
+                    if element_context.?:
+                        val arr_hir = HirType(kind: HirTypeKind.Array(expected_ctx, None), span: expected_ctx.span)
+                        val lit_hir = HirExpr(kind: HirExprKind.ArrayLit(elements, Some(expected_ctx)), has_type_: false, type_: arr_hir, span: expected_ctx.span)
+                        if val packed_u8 = self.lower_packed_u8_array_lit_v1(lit_hir, arr_hir):
+                            return packed_u8
+                case MirTypeKind.U64:
+                    # Any other element takes the checked path below when an enum
+                    # payload context is present, which refuses `["a"]`.
+                    if not element_context.? or self.exprs_are_integers_v1(elements):
+                        val arr_hir = HirType(kind: HirTypeKind.Array(expected_ctx, None), span: expected_ctx.span)
+                        val lit_hir = HirExpr(kind: HirExprKind.ArrayLit(elements, Some(expected_ctx)), has_type_: false, type_: arr_hir, span: expected_ctx.span)
+                        if val packed_u64 = self.lower_packed_u64_array_lit_v1(lit_hir, arr_hir):
+                            return packed_u64
+                case _: ()
+        var operands: [MirOperand] = []
+        var lowered_elem_type = MirType.i64()
+        var inferred_element_hir = HirType(kind: HirTypeKind.Error, span: Span.empty())
+        var complete_element_hir = true
+        var observed_element_hir = false
+        var shaped_element = false
+        val undeclared = not element_context.? and not slot_element.?
+        var first_kind = ""
+        var other_kind = ""
+        var mixes_kinds = false
+        var first_word = ""
+        var any_record_name = ""
+        var any_record_span: Span? = None
+        # Bug (array-of-structs field misread): `pts[i].y` on
+        # `[Point(x:1,y:2), Point(x:3,y:4)]` always read field 0 (x) no
+        # matter which field name was requested, because reading an array
+        # element back out (expr_dispatch.spl's Index case) has no way to
+        # learn the element's struct NAME -- resolve_field_index's fallback
+        # chain (HIR type annotation, then struct_value_syms) finds nothing
+        # for a freshly-decoded array-element local and silently defaults to
+        # index 0. Each element's own local IS registered in
+        # struct_value_syms at construction time (StructLit lowering), so
+        # capture the FIRST element's struct name here (elements of a single
+        # array literal are expected to share one struct type) and stash it
+        # keyed by the ARRAY's own local id in array_element_struct_syms; the
+        # Index case then re-attaches it to each decoded per-element result.
+        var elem_struct_name = ""
+        var elem_index = -1
+        var all_elements_owned = true
+        var elements_are_plain = array_literal_is_plain_v1(elements)
+        if val slot = slot_element:
+            match slot.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case _: elements_are_plain = self.is_plain_accessor_place_v1(slot)
+        var unann_scalar_opt_lit = false
+        if undeclared:
+            for e_chk in elements:
+                if self.expr_is_scalar_or_some_scalar_v1(e_chk):
+                    unann_scalar_opt_lit = true
+        for element in elements:
+            # A literal inside a `list` is a `list` itself.
+            val elem = self.literal_in_list_slot_v1(element, slot_element)
+            elem_index = elem_index + 1
+            # A Lambda literal element (`[\x: x+1, \x: x*2]`) is a first-class
+            # function VALUE -- `self.lower_expr` has no generic Lambda case and
+            # returns nil, which then crashed on `local.id` below (an internal
+            # "undefined field 'id' on nil" instead of a clean diagnostic).
+            # NOTE: lifting it to a fnptr via #165's `lower_lambda_value` (as
+            # the struct-field-initializer fix above does) was tried here too
+            # and made the BUILD succeed, but the resulting binary then
+            # SIGSEGV'd at runtime the first time an element was called back
+            # out of the array -- box_runtime_value/array-element tagging does
+            # not round-trip a raw fnptr constant correctly. A silent-successful
+            # build that crashes at runtime is strictly worse than today's
+            # build-time failure, so that path is NOT taken here; this is a
+            # guard-only fix (still a clean loud build failure, never a crash).
+            val errors_before = self.errors.len()
+            var local: LocalId = 0
+            var trait_elem_owned = false
+            if val expected = element_context:
+                local = self.lower_payload_element_v1(expected, elem, "enum payload array element type mismatch", true)
+            elif slot_element.?:
+                val slot_elem_check: HirType = slot_element.unwrap()
+                if slot_elem_check.kind == HirTypeKind.Char:
+                    local = self.lower_expr_for_char_slot_v1(elem)
+                else:
+                    var lowered_opt_char = false
+                    match slot_elem_check.kind:
+                        case HirTypeKind.Optional(opt_c_inner):
+                            if opt_c_inner.kind == HirTypeKind.Char:
+                                match elem.kind:
+                                    case HirExprKind.CharLit(ch_al):
+                                        local = self.emit_char_const_v1(ch_al as i64)
+                                        lowered_opt_char = true
+                                    case HirExprKind.StringLit(s_al, None):
+                                        if val cp_al = mir_single_scalar_code_point(s_al):
+                                            local = self.emit_char_const_v1(cp_al)
+                                            lowered_opt_char = true
+                                    case _: ()
+                        case _: ()
+                    if not lowered_opt_char:
+                        if elements_are_plain and array_accessor_name_v1(elem) != "":
+                            local = self.lower_plain_operand_v1(elem)
+                        else:
+                            local = self.lower_expr(elem)
+                            val before_slot = local
+                            if slot_elem_check.kind == HirTypeKind.Any and self.scalar_option_handle_type_v1(local).is_some():
+                                local = self.scalar_option_word_v1(local, false)
+                                self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Any, span: elem.span), 0, 0)
+                            elif self.is_scalar_optional_type(slot_elem_check):
+                                local = self.scalar_option_slot_word_v1(local, slot_elem_check)
+                            elif slot_elem_check.kind == HirTypeKind.Any:
+                                local = self.box_unit_for_any_v1(local)
+                            else:
+                                local = self.option_payload_for_slot_v1(elem, local, slot_elem_check, true)
+                                local = self.f32_slot_local_v1(local, slot_elem_check)
+                            if self.native_trait_value_type(slot_elem_check) and local.id != before_slot.id and (mir_expr_kind_is_place(elem.kind) or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.rsf_object_literal_symbol_v1(elem) >= 0):
+                                trait_elem_owned = true
+            elif elements_are_plain and array_accessor_name_v1(elem) != "":
+                local = self.lower_plain_operand_v1(elem)
+            else:
+                local = self.lower_expr(elem)
+                if val inferred_opt_elem = self.scalar_option_handle_type_v1(local):
+                    local = self.scalar_option_slot_word_v1(local, inferred_opt_elem)
+                    self.remember_local_hir_type(local.id, inferred_opt_elem, 0, 0)
+                elif unann_scalar_opt_lit and self.option_none_locals.contains(local.id):
+                    var b_none_slot = self.builder
+                    val nil_word = b_none_slot.emit_const_int(3)
+                    self.builder = b_none_slot
+                    self.nil_locals[nil_word.id] = true
+                    self.mark_runtime_value_local(nil_word.id)
+                    local = nil_word
+            if self.fatal_errors_since_v1(errors_before):
+                return self.builder.emit_const_int(0)
+            if local == None:
+                self.error_fatal("unsupported array element (cannot lower to a value)", None)
+                operands = operands.push(MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64())))
+            else:
+                # #14249 twin: a value struct place the literal REPEATS is snapshotted (a single-mention place
+                # aliases the original and is not owned); the parameter entry copy moves on its last mention
+                # in a returned literal.
+                val elem_before_copy = local
+                val elem_moves_entry = self.array_literal_elem_moves_v1(elements, elem_index)
+                val elem_is_dup = self.array_literal_elem_is_dup_v1(elements, elem_index)
+                local = self.copy_array_literal_place_element_v1(elem, local, elem_moves_entry, elem_is_dup)
+                if not elem_moves_entry and self.m6_value_ownership_enabled_v1() and self.local_is_runtime_array(local):
+                    local = self.m6_materialize_stored_array_v1(elem, local, None)
+                # The array alone holds the block when it is a snapshot, a moved entry copy, a struct literal or a
+                # plain fresh-struct call result (`array_lit_owned`, read by the fresh-array release).
+                if not (trait_elem_owned or elem_moves_entry or local.id != elem_before_copy.id or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.is_plain_fresh_struct_call_v1(elem, local)):
+                    all_elements_owned = false
+                if operands.len() == 0:
+                    # Bug (array_index_rw native-build failure): `local_mir_type_of`
+                    # returns `MirType?` via an explicit `Some(item.type_)`/`nil`
+                    # construction (mir_lowering_stmts.spl), not a bare
+                    # value-or-nil. A plain `if local_type != nil: lowered_elem_type
+                    # = local_type` never unwraps that Option -- `Some(...)` is
+                    # itself non-nil, so the whole `Enum{Option,Some,payload}`
+                    # got assigned straight into `lowered_elem_type` (declared
+                    # plain `MirType`, no `?`). That corrupted value then got
+                    # embedded as the array's element type
+                    # (`MirTypeKind.Array(elem_type, ...)`), and every later
+                    # `arr[i]` read/write derived its pointee type from it,
+                    # reaching `MirType.ptr(pointee, mutable)` with an
+                    # Option-wrapped `pointee` -- the interpreter's static-method
+                    # overload matcher (constructor_value_matches_type) rejects
+                    # the shape mismatch and reports the misleading "unknown
+                    # static method ptr on class MirType". Use the same `??`
+                    # unwrap already used by every other safe caller of
+                    # `local_mir_type_of` in this file (e.g. lower_dict_lit's
+                    # key_type/value_type a few dozen lines below).
+                    lowered_elem_type = self.local_mir_type_of(local) ?? lowered_elem_type
+                    val elem_vname = self.struct_value_syms.get(local.id)
+                    if elem_vname != None:
+                        elem_struct_name = elem_vname ?? ""
+                # Keep semantic metadata before boxing. A fresh nested array
+                # has no expression attribute, so its result-local metadata is
+                # the only evidence that it contains an owning value.
+                if not element_context.?:
+                    var current_hir = self.aggregate_literal_source_type(elem, local)
+                    match current_hir.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                            # Bare scalar literals register no local HIR type;
+                            # recover them (mirroring lower_tuple_lit) so nested
+                            # `[(2, [3])]` retains its full tuple/array type.
+                            match elem.kind:
+                                case HirExprKind.IntLit(_, suffix):
+                                    if suffix.is_none(): current_hir = HirType(kind: HirTypeKind.Int(64, true), span: elem.span)
+                                case HirExprKind.FloatLit(_, suffix):
+                                    if suffix.is_none(): current_hir = HirType(kind: HirTypeKind.Float(64), span: elem.span)
+                                case HirExprKind.BoolLit(_):
+                                    current_hir = HirType(kind: HirTypeKind.Bool, span: elem.span)
+                                case HirExprKind.StringLit(_, _):
+                                    current_hir = HirType(kind: HirTypeKind.Str, span: elem.span)
+                                case HirExprKind.NilLit:
+                                    current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
+                                case HirExprKind.NamedVar(_, nv_name):
+                                    if nv_name == "None": current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
+                                case HirExprKind.Var(nv_sym):
+                                    if self.symbols.symbol_name_scalar_raw(nv_sym.id) == "None": current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
+                                case _:
+                                    if self.local_is_bool(local):
+                                        current_hir = HirType(kind: HirTypeKind.Bool, span: elem.span)
+                                    elif self.local_is_str(local):
+                                        current_hir = HirType(kind: HirTypeKind.Str, span: elem.span)
+                                    elif self.local_is_provably_scalar_payload(local):
+                                        if val elem_mir = self.local_mir_type_of(local):
+                                            if val scalar_hir = mir_number_hir_type_v1(elem_mir):
+                                                current_hir = scalar_hir
+                        case _: ()
+                    if self.list_element_needs_type_v1(current_hir): shaped_element = true
+                    # `-5` or a call has no type of its own; the lowered local shows its kind.
+                    val word = self.literal_element_word_v1(local)
+                    if val slot = slot_element:
+                        match current_hir.kind:
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                                if slot.kind == HirTypeKind.Any and word == "bool":
+                                    current_hir = HirType(kind: HirTypeKind.Bool, span: elem.span)
+                            case _: ()
+                    if operands.len() == 0:
+                        first_word = word
+                    elif word != first_word:
+                        mixes_kinds = true
+                    if undeclared:
+                        val kind = self.array_literal_kind_v1(current_hir, elem, word)
+                        if first_kind == "":
+                            first_kind = kind
+                        elif other_kind == "" and self.array_literal_kinds_mix_v1(first_kind, kind):
+                            other_kind = kind
+                    if any_record_name == "":
+                        var elem_rec_name = self.record_name_for_any_element_v1(current_hir)
+                        if elem_rec_name == "":
+                            match current_hir.kind:
+                                case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                                    elem_rec_name = self.local_record_name_for_any_element_v1(local)
+                                case _: ()
+                        if elem_rec_name != "":
+                            any_record_name = elem_rec_name
+                            any_record_span = Some(elem.span)
+                    match current_hir.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                            complete_element_hir = false
+                        case _:
+                            if not observed_element_hir:
+                                inferred_element_hir = current_hir
+                                observed_element_hir = true
+                            elif not hir_types_equal(inferred_element_hir, current_hir):
+                                var cur_is_nil = false
+                                var inf_is_nil = false
+                                var cur_is_opt = false
+                                var inf_is_opt = false
+                                match current_hir.kind:
+                                    case HirTypeKind.Nil: cur_is_nil = true
+                                    case HirTypeKind.Named(cur_sym, cur_args):
+                                        if cur_args.len() == 0 and self.symbols.symbol_name_scalar_raw(cur_sym.id) == "Option":
+                                            cur_is_nil = true
+                                    case HirTypeKind.Optional(cur_inner):
+                                        match cur_inner.kind:
+                                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: cur_is_nil = true
+                                            case _: cur_is_opt = true
+                                    case _: ()
+                                match inferred_element_hir.kind:
+                                    case HirTypeKind.Nil: inf_is_nil = true
+                                    case HirTypeKind.Named(inf_sym, inf_args):
+                                        if inf_args.len() == 0 and self.symbols.symbol_name_scalar_raw(inf_sym.id) == "Option":
+                                            inf_is_nil = true
+                                    case HirTypeKind.Optional(inf_inner):
+                                        match inf_inner.kind:
+                                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: inf_is_nil = true
+                                            case _: inf_is_opt = true
+                                    case _: ()
+                                if inf_is_opt and cur_is_nil:
+                                    ()
+                                elif inf_is_nil and cur_is_opt:
+                                    inferred_element_hir = current_hir
+                                elif inferred_element_hir.kind == HirTypeKind.Any and cur_is_nil:
+                                    ()
+                                elif inf_is_nil and current_hir.kind == HirTypeKind.Any:
+                                    inferred_element_hir = current_hir
+                                elif inf_is_opt and cur_is_opt and self.same_optional_record_v1(inferred_element_hir, current_hir):
+                                    # One record under two symbols (declared here and in a provider).
+                                    ()
+                                else:
+                                    # `[l, [2, 3]]` or `[[2, 3], l]` with `l: [i64]?`:
+                                    # a plain `T` beside `T?` joins to `T?` so element
+                                    # provenance (e.g. `if val v = c[1]: v[0]`) is retained.
+                                    var opt_matches_plain = false
+                                    if inf_is_opt and not cur_is_opt:
+                                        match inferred_element_hir.kind:
+                                            case HirTypeKind.Optional(inf_payload):
+                                                if hir_types_equal(inf_payload, current_hir):
+                                                    opt_matches_plain = true
+                                            case _: ()
+                                    elif cur_is_opt and not inf_is_opt:
+                                        match current_hir.kind:
+                                            case HirTypeKind.Optional(cur_payload):
+                                                if hir_types_equal(inferred_element_hir, cur_payload):
+                                                    inferred_element_hir = current_hir
+                                                    opt_matches_plain = true
+                                            case _: ()
+                                    if not opt_matches_plain:
+                                        complete_element_hir = false
+                                        match (inferred_element_hir.kind, current_hir.kind):
+                                            case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)): ()
+                                            case (HirTypeKind.Named(_, _), HirTypeKind.Named(_, _)): ()
+                                            case _: mixes_kinds = true
+                val boxed = self.box_runtime_value(local)
+                operands = operands.push(self.aggregate_literal_operand(elem, local, boxed))
+
+        # The lowered local is authoritative. Flat HIR expression metadata may
+        # still carry the parser's default i64 for typed variables.
+        var elem_type = lowered_elem_type
+        if val expected = element_context:
+            elem_type = self.lower_type(expected)
+        if val slot = slot_element:
+            if self.is_scalar_optional_type(slot) or self.is_text_optional_type_v1(slot) or self.native_trait_value_type(slot):
+                elem_type = MirType.i64()
+                inferred_element_hir = slot
+                observed_element_hir = true
+                complete_element_hir = true
+            elif self.slot_holds_trait_array_v1(slot):
+                inferred_element_hir = slot
+                observed_element_hir = true
+                complete_element_hir = true
+            elif slot.kind == HirTypeKind.Any and mixes_kinds and not shaped_element:
+                # `[true, 1, "x"]` in a `list`: elements of any kind, not of the first one's.
+                # Elements of one kind keep it, and a tuple or option is read by its type.
+                # Bug: native_declared_list_local_takes_first_element_kind_2026-12-24
+                elem_type = MirType.i64()
+                elem_struct_name = ""
+                inferred_element_hir = slot
+                observed_element_hir = true
+                complete_element_hir = true
+            elif elements.len() > 0 and self.has_narrow_integer_elements(slot):
+                # `var a: [i32] = [1]` is an `[i32]`: a later `a = a + [wide]` wraps.
+                # An empty literal carries only the parser's placeholder type.
+                inferred_element_hir = slot
+                observed_element_hir = true
+                complete_element_hir = true
+        if other_kind != "":
+            # Decision 37: an error in a later release; until then a `list`, as in the
+            # interpreter. Typed by the first element it gave addresses.
+            self.advisory("W-ARRAY-MIXED-LITERAL", "array literal mixes {first_kind} and {other_kind}; write `val d: list = ...` or make the elements one type (nil, and an integer beside a float, do not count as mixed). A later release refuses it", Some(elements[0].span))
+            if any_record_name != "":
+                self.warn_any_record_element_v1(any_record_name, "mixed array literal", any_record_span)
+            if not shaped_element:
+                elem_type = MirType.i64()
+                elem_struct_name = ""
+                inferred_element_hir = HirType(kind: HirTypeKind.Any, span: elements[0].span)
+                observed_element_hir = true
+                complete_element_hir = true
+        elif any_record_name != "":
+            if val any_slot = slot_element:
+                if any_slot.kind == HirTypeKind.Any:
+                    self.warn_any_record_element_v1(any_record_name, "array literal", any_record_span)
+        if not element_context.? and complete_element_hir and observed_element_hir:
+            match inferred_element_hir.kind:
+                case HirTypeKind.Optional(_):
+                    elem_type = MirType.i64()
+                case _: ()
+        val array_type = MirType(kind: MirTypeKind.Array(elem_type, elements.len()))
+
+        val arr_local = self.builder.emit_aggregate(
+            AggregateKind.Array(elem_type),
+            operands,
+            array_type
+        )
+        self.array_lit_owned[arr_local.id] = all_elements_owned and operands.len() > 0
+        self.runtime_array_locals[arr_local.id] = true
+        if element_context.?:
+            self.runtime_elem_value_type[arr_local.id] = elem_type
+        self.mark_runtime_value_local(arr_local.id)
+        # Empty literals acquire a semantic element type only from an explicit
+        # declared context. Erased MIR i64 is never ownership evidence.
+        if val declared_element = element_context:
+            self.remember_local_hir_type(arr_local.id,
+                HirType(kind: HirTypeKind.Array(declared_element, None), span: declared_element.span), 0, 0)
+        elif complete_element_hir and observed_element_hir:
+            self.remember_local_hir_type(arr_local.id,
+                HirType(kind: HirTypeKind.Array(inferred_element_hir, None), span: inferred_element_hir.span), 0, 0)
+        elif elements.len() == 0:
+            self.empty_array_lit_locals[arr_local.id] = true
+        # Enum-typed struct fields (e.g. `[usage.input, usage.output]`) can carry
+        # their qualified enum key in `struct_value_syms`; exclude registered
+        # enums from `array_element_struct_syms` (matching typed-param lowering,
+        # for-loop collection lowering, and `dict.keys()`), so array iteration
+        # and indexing do not run `checked_array_record_layout` on an enum.
+        if elem_struct_name != "" and not self.mir_layout_or_runtime_key_is_enum(elem_struct_name):
+            self.array_element_struct_syms[arr_local.id] = elem_struct_name
+        arr_local
+
+    me lower_dict_key(key_expr: HirExpr, receiver: HirExpr? = None) -> LocalId:
+        """Lower a dict key to the runtime ABI (i64).
+
+        A plain string literal lowers to a RAW char* pointer (getelementptr into
+        a [N x i8] global), but the runtime dict compares keys as tagged heap
+        strings via rt_native_eq. Tag plain string-literal keys with
+        rt_string_new(ptr, rt_strlen(ptr)); pass everything else (already-tagged
+        string variables, int keys) through unchanged.
+        """
+        var key_is_char_dict = false
+        var key_is_any_dict = false
+        if val dict_expr = receiver:
+            if val dict_hir = self.receiver_declared_type(dict_expr):
+                var unwrapped_dict_hir = dict_hir
+                match unwrapped_dict_hir.kind:
+                    case HirTypeKind.Ref(ref_inner, _): unwrapped_dict_hir = ref_inner
+                    case HirTypeKind.Optional(opt_inner): unwrapped_dict_hir = opt_inner
+                    case _: ()
+                match unwrapped_dict_hir.kind:
+                    case HirTypeKind.Dict(dk_hir, _):
+                        key_is_char_dict = dk_hir.kind == HirTypeKind.Char
+                        key_is_any_dict = dk_hir.kind == HirTypeKind.Any or (self.hir_type_is_bare_type_param(dk_hir) and not self.current_fn_is_class_erased_container_method_v1())
+                    case _: ()
+        var key_local = if key_is_char_dict:
+            self.lower_expr_for_char_slot_v1(key_expr)
+        else:
+            self.lower_expr(key_expr)
+        if val dict_expr = receiver:
+            key_local = self.option_dict_key_payload_v1(dict_expr, key_expr, key_local)
+            self.refuse_struct_key_on_erased_dict_v1(dict_expr, key_local)
+        if key_is_any_dict:
+            key_local = self.box_unit_for_any_v1(key_local)
+        self.fresh_tuple_keys = []
+        self.box_dict_key_v1(key_local, hir_expr_is_tuple_literal_v1(key_expr))
+
+    me lower_dict_lit(entries: [(HirExpr, HirExpr)], key_context: HirType? = None, value_context: HirType? = None, slot_value: HirType? = None, any_key: bool = false) -> LocalId:
+        """Lower a dict literal `{k: v, ...}` to rt_dict_new + rt_dict_set calls.
+
+        The result is a tagged i64 dict handle; the local is registered in
+        runtime_dict_locals so a later `d[k]` read routes to rt_dict_get (see
+        expr_dispatch `case Index`). All keys/values use the flat i64 runtime
+        ABI; string-literal keys are tagged via lower_dict_key.
+        `slot_value` is the declared value type when the values are trait objects or scalar optionals.
+        """
+        var effective_any_key = any_key
+        if val kc = key_context:
+            if kc.kind == HirTypeKind.Any:
+                effective_any_key = true
+        val new_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_dict_new"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val cap_hint = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(entries.len()), MirType.i64()))
+        var key_type = MirType.i64()
+        if val expected = key_context:
+            key_type = self.lower_type(expected)
+        var value_type = MirType.i64()
+        if val expected = value_context:
+            value_type = self.lower_type(expected)
+        var inferred_key_hir = HirType(kind: HirTypeKind.Error, span: Span.empty())
+        var observed_key_hir = false
+        var complete_key_hir = true
+        var inferred_value_hir = HirType(kind: HirTypeKind.Error, span: Span.empty())
+        var observed_value_hir = false
+        var complete_value_hir = true
+        var first_entry = true
+        # Bug #189 sibling (dict LITERAL). A struct-valued dict learns its
+        # element struct NAME from exactly one of two places, and a literal hit
+        # neither: `lower_array_lit` records it for arrays, and
+        # `note_container_elem_type` records it at every `d[k] = v` store. A
+        # dict born fully-formed as `{"k": Point(...)}` is never stored into, so
+        # `array_element_struct_syms` stayed empty and the Index read had no
+        # name-keyed provenance to fall back on -- `{"k": P(...)}["k"].y` still
+        # read field 0 (`x`) after the store-side half of #189 was fixed.
+        var value_struct_name = ""
+        var first_word_struct_key = ""
+        var first_word_struct_span = Span.empty()
+        var b_new = self.builder
+        val new_res = b_new.emit_call(new_op, [cap_hint], MirType.i64())
+        self.builder = b_new
+        if val dict_local = new_res:
+            var collection_operands: [(LocalId, LocalId)] = []
+            val retain_collection_operands = collection_literal_keys(entries)
+            for entry in entries:
+                val (key_expr, value_expr) = entry
+                # Bug (native_dict_keys_iter_index): capture the key's type
+                # from the RAW (pre-box) lowered local, mirroring how
+                # `value_type` below already reads `value_local` BEFORE
+                # `box_runtime_value(value_local)` runs. `lower_dict_key`
+                # lowers AND boxes in one step (`self.box_runtime_value(self.
+                # lower_expr(key_expr))`), so reading its type straight off
+                # its return value picked up the BOXED representation's MIR
+                # type instead -- for a string-literal key that box step is
+                # `rt_string_new`, an `emit_call` typed i64 (the runtime
+                # symbol's declared return type), so `key_type` silently
+                # became `I64` for every string-keyed dict literal (a
+                # `Dict<text,i64>` recorded its OWN type as `Dict(I64,I64)`).
+                # That corrupted every consumer of the dict's recorded key
+                # type -- specifically `.keys()`'s result-array element type
+                # fix just above, which decoded each TAGGED heap-string key
+                # as an INTEGER (right-shift-by-3) instead of a string,
+                # producing a garbage `d[k]` lookup key and a silently-wrong
+                # sum. Lower the key raw first (capturing its true type), box
+                # it after, exactly like the value already does.
+                val errors_before = self.errors.len()
+                var key_local_raw: LocalId = 0
+                if val expected = key_context:
+                    key_local_raw = self.lower_declared_enum_payload_expression(expected, key_expr)
+                else:
+                    key_local_raw = self.lower_expr(key_expr)
+                if self.fatal_errors_since_v1(errors_before):
+                    return self.builder.emit_const_int(0)
+                if val expected = key_context:
+                    if not self.enum_payload_local_compatible(expected, key_expr, key_local_raw):
+                        self.error_fatal("enum payload dictionary key type mismatch", Some(key_expr.span))
+                        return self.builder.emit_const_int(0)
+                    key_local_raw = self.adapt_declared_enum_payload(expected, key_local_raw)
+                if first_entry and not key_context.?:
+                    key_type = self.local_mir_type_of(key_local_raw) ?? key_type
+                if not key_context.?:
+                    var current_key_hir = self.aggregate_literal_source_type(key_expr, key_local_raw)
+                    match current_key_hir.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                            if self.local_is_str(key_local_raw):
+                                current_key_hir = HirType(kind: HirTypeKind.Str, span: Span.empty())
+                            elif val enum_key_hir = self.enum_match_expr_type(key_expr):
+                                current_key_hir = enum_key_hir
+                            else:
+                                match key_expr.kind:
+                                    case HirExprKind.IntLit(_, suffix):
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_key_hir = HirType(kind: suffix_kind, span: key_expr.span)
+                                        else:
+                                            current_key_hir = HirType(kind: HirTypeKind.Int(64, true), span: key_expr.span)
+                                    case HirExprKind.FloatLit(_, suffix):
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_key_hir = HirType(kind: suffix_kind, span: key_expr.span)
+                                        else:
+                                            current_key_hir = HirType(kind: HirTypeKind.Float(64), span: key_expr.span)
+                                    case HirExprKind.BoolLit(_):
+                                        current_key_hir = HirType(kind: HirTypeKind.Bool, span: key_expr.span)
+                                    case _:
+                                        if self.builtin_numeric_expr_kind(key_expr) == 1:
+                                            current_key_hir = HirType(kind: HirTypeKind.Int(64, true), span: key_expr.span)
+                                        elif self.builtin_numeric_expr_kind(key_expr) == 3:
+                                            current_key_hir = HirType(kind: HirTypeKind.Float(64), span: key_expr.span)
+                        case _: ()
+                    match current_key_hir.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                            complete_key_hir = false
+                        case _:
+                            if not observed_key_hir:
+                                inferred_key_hir = current_key_hir
+                                observed_key_hir = true
+                            elif not hir_types_equal(inferred_key_hir, current_key_hir):
+                                complete_key_hir = false
+                var entry_key_struct = self.dict_key_optional_struct_name_v1(key_local_raw)
+                if entry_key_struct == "":
+                    entry_key_struct = self.dict_key_struct_name_v1(key_local_raw)
+                if entry_key_struct != "" and self.dict_key_struct_is_word_v1(entry_key_struct):
+                    if effective_any_key:
+                        self.error_fatal("E-MIR-STRUCT-DICT-KEY: struct type '{entry_key_struct}' keys a dict declared with key type 'any'; native code keys a single-field record or unit by its field word and loses its type (key the dict by that field or use a typed Dict key instead; module: {self.current_module_id})", Some(key_expr.span))
+                        return self.builder.emit_const_int(0)
+                    if first_word_struct_key == "":
+                        first_word_struct_key = entry_key_struct
+                        first_word_struct_span = key_expr.span
+                var key_for_box = self.declared_tuple_key_v1(key_expr, key_local_raw, key_context)
+                if effective_any_key:
+                    key_for_box = self.box_unit_for_any_v1(key_for_box)
+                val key_local = self.box_struct_or_runtime_value_key_v1(key_for_box, hir_expr_is_tuple_literal_v1(key_expr))
+                var value_local: LocalId = 0
+                if val expected = value_context:
+                    value_local = self.lower_payload_element_v1(expected, value_expr, "enum payload dictionary value type mismatch")
+                elif slot_value.?:
+                    val sv: HirType = slot_value.unwrap()
+                    if sv.kind == HirTypeKind.Char:
+                        value_local = self.lower_expr_for_char_slot_v1(value_expr)
+                    else:
+                        value_local = self.lower_expr(value_expr)
+                else:
+                    value_local = self.lower_expr(value_expr)
+                if self.fatal_errors_since_v1(errors_before):
+                    return self.builder.emit_const_int(0)
+                if val slot = slot_value:
+                    val slot_is_float = match slot.kind:
+                        case HirTypeKind.Float(_): true
+                        case _: false
+                    if self.native_trait_value_type(slot) or slot_is_float:
+                        value_local = self.option_payload_for_slot_v1(value_expr, value_local, slot)
+                        if slot_is_float:
+                            value_local = self.f32_slot_local_v1(value_local, slot)
+                if first_entry:
+                    if not value_context.?:
+                        value_type = self.local_mir_type_of(value_local) ?? value_type
+                    first_entry = false
+                if not value_context.?:
+                    var current_val_hir = self.aggregate_literal_source_type(value_expr, value_local)
+                    match current_val_hir.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                            if self.local_is_str(value_local):
+                                current_val_hir = HirType(kind: HirTypeKind.Str, span: Span.empty())
+                            elif val enum_val_hir = self.enum_match_expr_type(value_expr):
+                                current_val_hir = enum_val_hir
+                            elif val arr_val_hir = self.array_literal_type_v1(value_expr):
+                                current_val_hir = arr_val_hir
+                            else:
+                                match value_expr.kind:
+                                    case HirExprKind.IntLit(_, suffix):
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_val_hir = HirType(kind: suffix_kind, span: value_expr.span)
+                                        else:
+                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: value_expr.span)
+                                    case HirExprKind.FloatLit(_, suffix):
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_val_hir = HirType(kind: suffix_kind, span: value_expr.span)
+                                        else:
+                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: value_expr.span)
+                                    case HirExprKind.BoolLit(_):
+                                        current_val_hir = HirType(kind: HirTypeKind.Bool, span: value_expr.span)
+                                    case _:
+                                        if self.builtin_numeric_expr_kind(value_expr) == 1:
+                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: value_expr.span)
+                                        elif self.builtin_numeric_expr_kind(value_expr) == 3:
+                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: value_expr.span)
+                        case _: ()
+                    match current_val_hir.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                            complete_value_hir = false
+                        case _:
+                            if not observed_value_hir:
+                                inferred_value_hir = current_val_hir
+                                observed_value_hir = true
+                            elif not hir_types_equal(inferred_value_hir, current_val_hir):
+                                complete_value_hir = false
+                # Capture BEFORE box_runtime_value, mirroring how value_type is
+                # read off the raw local just above: struct construction
+                # registers struct_value_syms on the value local, and boxing
+                # would hand back a different local id.
+                var val_is_any_slot = false
+                if val slot_chk = slot_value:
+                    if slot_chk.kind == HirTypeKind.Any:
+                        val_is_any_slot = true
+                if val vc_chk = value_context:
+                    if vc_chk.kind == HirTypeKind.Any:
+                        val_is_any_slot = true
+                if value_struct_name == "" and not val_is_any_slot:
+                    value_struct_name = self.struct_value_syms.get(value_local.id) ?? ""
+                if self.m6_value_ownership_enabled_v1():
+                    if self.local_is_runtime_array(value_local):
+                        value_local = self.m6_materialize_stored_array_v1(value_expr, value_local, None)
+                    else:
+                        value_local = self.m6_materialize_stored_record_v1(value_expr, value_local)
+                val value_for_box = if val_is_any_slot: self.box_unit_for_any_v1(value_local) else: value_local
+                val boxed_value = self.box_runtime_value(value_for_box)
+                val set_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_dict_set"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_set = self.builder
+                val inserted = b_set.emit_call(set_op, [mir_operand_copy(dict_local),
+                    self.aggregate_literal_operand(key_expr, key_local_raw, key_local),
+                    self.aggregate_literal_operand(value_expr, value_local, boxed_value)], MirType(kind: MirTypeKind.I8))
+                if retain_collection_operands:
+                    if val insertion_result = inserted:
+                        collection_operands = collection_operands.push((key_local, insertion_result))
+                self.builder = b_set
+            if not key_context.? and not complete_key_hir and first_word_struct_key != "":
+                self.error_fatal("E-MIR-STRUCT-DICT-KEY: struct type '{first_word_struct_key}' keys a dict literal with mixed (inferred 'any') key types; native code keys a single-field record or unit by its field word and loses its type (key the dict by that field or use a typed Dict key instead; module: {self.current_module_id})", Some(first_word_struct_span))
+                return self.builder.emit_const_int(0)
+            val dict_type = MirType(kind: MirTypeKind.Dict(key_type, value_type))
+            var b_typed = self.builder
+            val typed = b_typed.new_temp(dict_type)
+            b_typed.emit_copy(typed, dict_local)
+            self.builder = b_typed
+            self.runtime_dict_locals[typed.id] = true
+            if value_context.?:
+                self.runtime_elem_value_type[typed.id] = value_type
+            if retain_collection_operands:
+                self.collection_literal_operands[typed.id] = collection_operands
+            self.mark_runtime_value_local(typed.id)
+            val resolved_key_hir: HirType? = if key_context.?: key_context elif complete_key_hir and observed_key_hir: Some(inferred_key_hir) else: None
+            var resolved_val_hir: HirType? = if value_context.?: value_context elif complete_value_hir and observed_value_hir: Some(inferred_value_hir) else: None
+            # `val d: Dict<text, f64?> = {"a": 1.5}` stays a dictionary of `f64?`: taken
+            # from its values it was one of f64, and `d.get(k)` read the tagged word as the number.
+            # Bug: native_dict_of_bare_floats_get_reads_bits_2026-12-25
+            if val declared_value = slot_value:
+                val slot_is_float_dict = match declared_value.kind:
+                    case HirTypeKind.Float(_): true
+                    case _: false
+                if self.is_scalar_optional_type(declared_value) or slot_is_float_dict:
+                    resolved_val_hir = slot_value
+                    if slot_is_float_dict:
+                        self.runtime_elem_value_type[typed.id] = self.lower_type(declared_value)
+            if val dk = resolved_key_hir:
+                if val dv = resolved_val_hir:
+                    self.remember_local_hir_type(typed.id,
+                        HirType(kind: HirTypeKind.Dict(dk, dv), span: Span.empty()), 0, 0)
+            if value_struct_name != "" and value_struct_name != "__runtime_array__":
+                self.array_element_struct_syms[typed.id] = value_struct_name
+            return typed
+        # rt_dict_new always returns a local; fall back to a const 0 handle only
+        # if the call somehow produced no result, to keep this total.
+        var b_fb = self.builder
+        val fb = b_fb.new_temp(MirType.i64())
+        b_fb.emit_const(fb, MirConstValue.Int(0), MirType.i64())
+        self.builder = b_fb
+        fb
+
+    fn repeat_literal_is_plain_v1(value: HirExpr) -> bool:
+        """Evaluating `value` again gives an equal new value and has no other effect."""
+        match value.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) |
+                 HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.NilLit |
+                 HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+                true
+            case HirExprKind.StringLit(_, interpolations): interpolations.is_none()
+            case HirExprKind.Cast(inner, _): self.repeat_literal_is_plain_v1(inner)
+            case HirExprKind.ArrayRepeat(item, count, _): self.repeat_literal_is_plain_v1(item) and self.repeat_literal_is_plain_v1(count)
+            case HirExprKind.ArrayLit(elements, _):
+                for element in elements:
+                    if not self.repeat_literal_is_plain_v1(element): return false
+                true
+            # A struct constructor; a class instance must stay shared.
+            case HirExprKind.Call(callee, args, _):
+                match callee.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        if val info = self.symbols.get_symbol_raw(symbol.id):
+                            if info.kind != SymbolKind.Struct: return false
+                            for arg in args:
+                                if not self.repeat_literal_is_plain_v1(arg.value): return false
+                            return true
+                    case _: ()
+                false
+            case HirExprKind.DictLit(entries, _, _):
+                for entry in entries:
+                    if not self.repeat_literal_is_plain_v1(entry.0) or not self.repeat_literal_is_plain_v1(entry.1): return false
+                true
+            case _: false
+
+    me repeat_type_needs_deep_copy_v1(hir_type: HirType) -> bool:
+        match hir_type.kind:
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): true
+            case HirTypeKind.Named(_, _):
+                val key = self.rsf_value_struct_layout_key_v1(hir_type)
+                key != "" and self.struct_field_order.contains(key) and not self.class_type_names.contains(key)
+            case _: false
+
+    me copy_repeat_container_v1(source: LocalId, hir_type: HirType?, depth: i64) -> LocalId:
+        """Deep-copy a repeated container variable/call result for `[value; n]`
+        using only portable runtime helpers (`rt_array_*` and `rt_dict_*`).
+        Depth-bounded to avoid infinite recursion on self-referential types."""
+        if depth > 8:
+            return source
+        var is_dict = self.local_is_runtime_dict(source)
+        var is_array = self.local_is_runtime_array(source)
+        var dict_val_hir: HirType? = None
+        var array_elem_hir: HirType? = None
+        var record_key = self.struct_value_syms.get(source.id) ?? ""
+        if val ht = hir_type:
+            match ht.kind:
+                case HirTypeKind.Dict(_, v_ty):
+                    is_dict = true
+                    is_array = false
+                    dict_val_hir = Some(v_ty)
+                case HirTypeKind.Array(e_ty, _) | HirTypeKind.Slice(e_ty):
+                    is_array = true
+                    is_dict = false
+                    array_elem_hir = Some(e_ty)
+                case HirTypeKind.Named(_, _):
+                    if record_key == "":
+                        record_key = self.rsf_value_struct_layout_key_v1(ht)
+                case _: ()
+        if is_dict:
+            val unary_i64 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            val binary_i64 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            val keys_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_dict_keys"), unary_i64), call_origin: MirCallOrigin.Runtime)
+            val len_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_len"), unary_i64), call_origin: MirCallOrigin.Runtime)
+            val elem_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_get"), binary_i64), call_origin: MirCallOrigin.Runtime)
+            val get_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_dict_get"), binary_i64), call_origin: MirCallOrigin.Runtime)
+            val dict_type = self.local_mir_type_of(source) ?? MirType(kind: MirTypeKind.Dict(MirType.i64(), MirType.i64()))
+            val new_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_dict_new"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: dict_type, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val set_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_dict_set"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b = self.builder
+            val keys_call = b.emit_call(keys_fn, [mir_operand_copy(source)], MirType.i64())
+            if keys_call == None:
+                self.builder = b
+                return source
+            val keys_local = keys_call.unwrap()
+            val len_call = b.emit_call(len_fn, [mir_operand_copy(keys_local)], MirType.i64())
+            if len_call == None:
+                self.builder = b
+                return source
+            val len_local = len_call.unwrap()
+            val new_call = b.emit_call(new_fn, [mir_operand_copy(len_local)], dict_type)
+            if new_call == None:
+                self.builder = b
+                return source
+            val fresh = new_call.unwrap()
+            val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+            val zero = b.emit_const_int(0)
+            b.emit_copy(counter, zero)
+            val one = b.emit_const_int(1)
+            val cond_block = b.new_block(Some("repeat_dict_cond"))
+            val body_block = b.new_block(Some("repeat_dict_body"))
+            val exit_block = b.new_block(Some("repeat_dict_exit"))
+            b.terminate_goto(cond_block)
+            b.switch_to_block(cond_block)
+            val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+            b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+            b.switch_to_block(body_block)
+            val key_got = b.emit_call(elem_fn, [mir_operand_copy(keys_local), mir_operand_copy(counter)], MirType.i64())
+            if val key_word = key_got:
+                val value_got = b.emit_call(get_fn, [mir_operand_copy(source), mir_operand_copy(key_word)], MirType.i64())
+                self.builder = b
+                if val value_word = value_got:
+                    var copied_val = value_word
+                    if val vh = dict_val_hir:
+                        if self.repeat_type_needs_deep_copy_v1(vh):
+                            self.remember_local_hir_type(value_word.id, vh, 0, 0)
+                            copied_val = self.copy_repeat_container_v1(value_word, Some(vh), depth + 1)
+                    elif val noted_val_mir = self.noted_runtime_elem_type(source):
+                        match noted_val_mir.kind:
+                            case MirTypeKind.Dict(_, _):
+                                self.runtime_dict_locals[value_word.id] = true
+                                copied_val = self.copy_repeat_container_v1(value_word, None, depth + 1)
+                            case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
+                                self.runtime_array_locals[value_word.id] = true
+                                copied_val = self.copy_repeat_container_v1(value_word, None, depth + 1)
+                            case _: ()
+                    var p = self.builder
+                    p.emit_call(set_fn, [mir_operand_copy(fresh), mir_operand_copy(key_word), mir_operand_copy(copied_val)], MirType(kind: MirTypeKind.I8))
+                    self.builder = p
+            else:
+                self.builder = b
+            var inc = self.builder
+            val next = inc.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
+            inc.emit_copy(counter, next)
+            inc.terminate_goto(cond_block)
+            inc.switch_to_block(exit_block)
+            self.builder = inc
+            self.mark_runtime_value_local(fresh.id)
+            return fresh
+        if is_array:
+            var need_deep = false
+            if val eh = array_elem_hir:
+                need_deep = self.repeat_type_needs_deep_copy_v1(eh)
+            if not need_deep:
+                self.runtime_array_locals[source.id] = true
+                return self.maybe_copy_array_value(source, self.local_mir_type_of(source) ?? MirType.i64(), true) ?? source
+            val arr_type = self.local_mir_type_of(source) ?? MirType.i64()
+            var b = self.builder
+            val len_call = b.emit_call(self.rt_array_len_operand(), [mir_operand_copy(source)], MirType.i64())
+            if len_call == None:
+                self.builder = b
+                return source
+            val len_local = len_call.unwrap()
+            val new_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_new"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: arr_type, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val new_call = b.emit_call(new_fn, [mir_operand_copy(len_local)], arr_type)
+            if new_call == None:
+                self.builder = b
+                return source
+            val fresh = new_call.unwrap()
+            val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+            val zero = b.emit_const_int(0)
+            b.emit_copy(counter, zero)
+            val one = b.emit_const_int(1)
+            val cond_block = b.new_block(Some("repeat_arr_cond"))
+            val body_block = b.new_block(Some("repeat_arr_body"))
+            val exit_block = b.new_block(Some("repeat_arr_exit"))
+            b.terminate_goto(cond_block)
+            b.switch_to_block(cond_block)
+            val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+            b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+            b.switch_to_block(body_block)
+            val got = b.emit_call(self.rt_array_get_operand(), [mir_operand_copy(source), mir_operand_copy(counter)], MirType.i64())
+            self.builder = b
+            if val elem_word = got:
+                var copied_elem = elem_word
+                if val eh = array_elem_hir:
+                    self.remember_local_hir_type(elem_word.id, eh, 0, 0)
+                    copied_elem = self.copy_repeat_container_v1(elem_word, Some(eh), depth + 1)
+                var p = self.builder
+                p.emit_call(self.rt_array_push_operand(), [mir_operand_copy(fresh), mir_operand_copy(copied_elem)], MirType(kind: MirTypeKind.I8))
+                self.builder = p
+            var inc = self.builder
+            val next = inc.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
+            inc.emit_copy(counter, next)
+            inc.terminate_goto(cond_block)
+            inc.switch_to_block(exit_block)
+            self.builder = inc
+            self.runtime_array_locals[fresh.id] = true
+            self.mark_runtime_value_local(fresh.id)
+            return fresh
+        if record_key != "" and self.struct_field_order.contains(record_key) and not self.class_type_names.contains(record_key):
+            self.struct_value_syms[source.id] = record_key
+            return self.maybe_copy_struct_value(source, Some(record_key), true) ?? source
+        source
+
+    me fill_repeat_slots_v1(value: HirExpr, first: LocalId, slot: HirType?, array: LocalId, count: LocalId):
+        """`rt_array_repeat` puts one word in every slot. For a value type held by
+        pointer, give each slot after the first its own copy: in `[[0; n]; n]`
+        and `[P(x: 0); n]` a write to one slot showed in all of them."""
+        var trait_slot: HirType? = None
+        if val declared = slot:
+            if self.native_trait_value_type(declared):
+                trait_slot = Some(declared)
+        val again = match value.kind:
+            case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.DictLit(_, _, _): self.repeat_literal_is_plain_v1(value)
+            case _: false
+        var record = self.struct_value_syms.get(first.id) ?? ""
+        if record == "" and value.has_type_:
+            record = self.rsf_value_struct_layout_key_v1(value.type_)
+        val is_record = record != "" and self.struct_field_order.contains(record) and not self.class_type_names.contains(record)
+        val is_array = self.local_is_runtime_array(first)
+        val is_dict = self.local_is_runtime_dict(first)
+        val is_text = self.local_is_str(first)
+        if trait_slot.is_none() and (record != "" or is_array or is_dict or is_text):
+            # `var qs = [p; n]` has no declared type: it takes that of the value.
+            if record != "":
+                self.array_element_struct_syms[array.id] = record
+            elif is_array:
+                self.array_element_struct_syms[array.id] = "__runtime_array__"
+            var known = self.find_local_hir_type(first.id)
+            if is_text:
+                known = Some(HirType(kind: HirTypeKind.Str, span: value.span))
+            if val element = known:
+                self.remember_local_hir_type(array.id, HirType(kind: HirTypeKind.Array(element, None), span: value.span), 0, 0)
+        if trait_slot.is_none() and not again and not is_record and not is_array and not is_dict:
+            return
+        # A place is still named by its variable: its first slot is a copy too.
+        val start = if mir_expr_kind_is_place(value.kind) and trait_slot.is_none(): 0 else: 1
+        var b = self.builder
+        val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val first_index = b.emit_const_int(start)
+        b.emit_copy(counter, first_index)
+        val one = b.emit_const_int(1)
+        val cond_block = b.new_block(Some("repeat_slot_cond"))
+        val body_block = b.new_block(Some("repeat_slot_body"))
+        val exit_block = b.new_block(Some("repeat_slot_exit"))
+        b.terminate_goto(cond_block)
+        b.switch_to_block(cond_block)
+        val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(count), MirType.bool())
+        b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+        b.switch_to_block(body_block)
+        self.builder = b
+        var own = first
+        if val declared = trait_slot:
+            own = self.copy_native_trait_value(first, declared)
+        elif again:
+            own = self.lower_expr(value)
+        elif is_record:
+            own = self.maybe_copy_struct_value(first, Some(record), true) ?? first
+        else:
+            var value_hir = self.find_local_hir_type(first.id)
+            if value_hir == None and value.has_type_:
+                value_hir = Some(value.type_)
+            own = self.copy_repeat_container_v1(first, value_hir, 0)
+        val word = self.box_runtime_value(own)
+        b = self.builder
+        b.emit_call(MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_set"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(array), mir_operand_copy(counter), mir_operand_copy(word)], MirType(kind: MirTypeKind.I8))
+        val next = b.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(counter, next)
+        b.terminate_goto(cond_block)
+        b.switch_to_block(exit_block)
+        self.builder = b
+
+    me lower_array_repeat(value: HirExpr, count: HirExpr, slot_element: HirType? = None) -> LocalId:
+        """Lower array-repeat `[value; count]` to `rt_array_repeat(value, count)`.
+
+        The runtime stores `count` raw i64 copies of `value` and returns a tagged
+        heap-array handle. Both operands are coerced to the i64 runtime ABI. The
+        result local is typed as an Array so later `[i]` reads route through
+        `rt_array_get` (see expr_dispatch `local_is_runtime_array`/Array-type
+        branch) rather than an inline aggregate GEP.
+        """
+        # Element type from the repeated value (default i64). Guard on has_type_
+        # (authoritative presence bit on HirExpr) before reading type_.
+        var elem_type = MirType.i64()
+        if value.has_type_:
+            val vt = value.type_
+            match vt.kind:
+                case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _):
+                    ()
+                case _:
+                    elem_type = self.lower_type(vt)
+
+        # Lower and coerce operands to the RuntimeValue array ABI.
+        var value_local = self.lower_expr(value)
+        if val slot = slot_element:
+            val repeat_is_float = match slot.kind:
+                case HirTypeKind.Float(_): true
+                case _: false
+            if self.native_trait_value_type(slot) or repeat_is_float:
+                value_local = self.option_payload_for_slot_v1(value, value_local, slot, repeat_is_float)
+                if repeat_is_float:
+                    value_local = self.f32_slot_local_v1(value_local, slot)
+                elem_type = self.lower_type(slot)
+            elif self.is_scalar_optional_type(slot):
+                value_local = self.scalar_option_slot_word_v1(value_local, slot)
+                elem_type = MirType.i64()
+        val count_local = self.lower_expr(count)
+        var cb = self.builder
+        val count_i64 = cb.emit_cast(mir_operand_copy(count_local), MirType.i64())
+        self.builder = cb
+
+        # Static size when the count is a literal, else 0. The heap array carries
+        # its own runtime length; this only annotates the MIR type for routing.
+        var static_size: i64 = 0
+        match count.kind:
+            case IntLit(cv, _): static_size = cv
+            case _: static_size = 0
+
+        if val value_mir = self.local_mir_type_of(value_local):
+            match value_mir.kind:
+                case MirTypeKind.U8: elem_type = value_mir
+                case MirTypeKind.Dict(dk, dv):
+                    match elem_type.kind:
+                        case MirTypeKind.I64:
+                            var eff_dv = dv
+                            match dv.kind:
+                                case MirTypeKind.I64:
+                                    if val noted_dv = self.noted_runtime_elem_type(value_local):
+                                        eff_dv = noted_dv
+                                case _: ()
+                            elem_type = MirType(kind: MirTypeKind.Dict(dk, eff_dv))
+                        case _: ()
+                case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
+                    match elem_type.kind:
+                        case MirTypeKind.I64: elem_type = value_mir
+                        case _: ()
+                case _: ()
+        var is_f64_elem = false
+        match elem_type.kind:
+            case MirTypeKind.F64: is_f64_elem = true
+            case _: ()
+        if not is_f64_elem and self.local_is_raw_f64_v1(value_local):
+            elem_type = MirType.f64()
+            is_f64_elem = true
+        var is_u64_elem = false
+        match elem_type.kind:
+            case MirTypeKind.U64: is_u64_elem = true
+            case _: ()
+        if val slot = slot_element:
+            match slot.kind:
+                case HirTypeKind.Int(64, false):
+                    elem_type = MirType(kind: MirTypeKind.U64)
+                    is_u64_elem = true
+                case _: ()
+            if self.is_scalar_optional_type(slot):
+                # `[1.5; n]` in a `[f64?]` keeps tagged words, not packed doubles.
+                elem_type = MirType.i64()
+                is_f64_elem = false
+                is_u64_elem = false
+        val array_type = MirType(kind: MirTypeKind.Array(elem_type, static_size))
+        if is_u64_elem and self.packed_f64_lane_target_v1():
+            var u64_elem_local = value_local
+            if self.is_runtime_value_local(u64_elem_local.id):
+                u64_elem_local = self.decode_runtime_value(u64_elem_local, MirType(kind: MirTypeKind.U64))
+            var b_u64 = self.builder
+            val u64_elem_i64 = b_u64.emit_cast(mir_operand_copy(u64_elem_local), MirType.i64())
+            val new_cap_u64_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_new_with_cap_u64"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [MirType.i64()],
+                    return_type: array_type,
+                    is_variadic: false
+                )))
+            ), call_origin: MirCallOrigin.Runtime)
+            val arr_u64_call = b_u64.emit_call(new_cap_u64_fn, [mir_operand_copy(count_i64)], array_type)
+            val arr_u64_local = arr_u64_call ?? b_u64.new_temp(array_type)
+            val u64_counter = b_u64.new_local(None, MirType.i64(), LocalKind.Var)
+            val u64_zero = b_u64.emit_const_int(0)
+            b_u64.emit_copy(u64_counter, u64_zero)
+            val u64_one = b_u64.emit_const_int(1)
+            val u64_cond_block = b_u64.new_block(Some("array_repeat_u64_cond"))
+            val u64_body_block = b_u64.new_block(Some("array_repeat_u64_body"))
+            val u64_inc_block = b_u64.new_block(Some("array_repeat_u64_inc"))
+            val u64_exit_block = b_u64.new_block(Some("array_repeat_u64_exit"))
+            b_u64.terminate_goto(u64_cond_block)
+            b_u64.switch_to_block(u64_cond_block)
+            val u64_cond_local = b_u64.emit_binop(MirBinOp.Lt, mir_operand_copy(u64_counter), mir_operand_copy(count_i64), MirType.bool())
+            b_u64.terminate_if(mir_operand_copy(u64_cond_local), u64_body_block, u64_exit_block)
+            b_u64.switch_to_block(u64_body_block)
+            val u64_push_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_typed_words_u64_push"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [MirType.ptr(MirType.i64(), false), MirType.i64()],
+                    return_type: MirType(kind: MirTypeKind.I8),
+                    is_variadic: false
+                )))
+            ), call_origin: MirCallOrigin.Runtime)
+            val u64_push_ok = b_u64.emit_call(u64_push_fn, [mir_operand_copy(arr_u64_local), mir_operand_copy(u64_elem_i64)], MirType(kind: MirTypeKind.I8))
+            if val ok_u64_local = u64_push_ok:
+                val ok_u64_i64 = b_u64.emit_cast(mir_operand_copy(ok_u64_local), MirType.i64())
+                val pushed_u64_ok = b_u64.emit_binop(MirBinOp.Ne, mir_operand_copy(ok_u64_i64), mir_operand_copy(u64_zero), MirType.bool())
+                b_u64.terminate_if(mir_operand_copy(pushed_u64_ok), u64_inc_block, u64_exit_block)
+            else:
+                b_u64.terminate_goto(u64_inc_block)
+            b_u64.switch_to_block(u64_inc_block)
+            val next_u64_counter = b_u64.emit_binop(MirBinOp.Add, mir_operand_copy(u64_counter), mir_operand_copy(u64_one), MirType.i64())
+            b_u64.emit_copy(u64_counter, next_u64_counter)
+            b_u64.terminate_goto(u64_cond_block)
+            b_u64.switch_to_block(u64_exit_block)
+            self.builder = b_u64
+            self.runtime_array_locals[arr_u64_local.id] = true
+            self.runtime_elem_value_type[arr_u64_local.id] = MirType(kind: MirTypeKind.U64)
+            self.mark_runtime_value_local(arr_u64_local.id)
+            val u64_elem_hir = HirType(kind: HirTypeKind.Int(64, false), span: value.span)
+            self.remember_local_hir_type(arr_u64_local.id,
+                HirType(kind: HirTypeKind.Array(u64_elem_hir, None), span: value.span), 0, 0)
+            return arr_u64_local
+        if is_f64_elem and self.packed_f64_lane_target_v1() and self.local_is_raw_f64_v1(value_local):
+            # Lower `[f64; count]` onto the existing packed f64 allocation +
+            # raw push lane so repeat-allocated `[f64]` buffers use unboxed
+            # doubles without introducing new externs in the Rust seed.
+            val new_cap_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_new_with_cap_f64"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [MirType.i64()],
+                    return_type: array_type,
+                    is_variadic: false
+                )))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_f64 = self.builder
+            val arr_call = b_f64.emit_call(new_cap_fn, [mir_operand_copy(count_i64)], array_type)
+            val arr_local = arr_call ?? b_f64.new_temp(array_type)
+            val counter = b_f64.new_local(None, MirType.i64(), LocalKind.Var)
+            val zero_i64 = b_f64.emit_const_int(0)
+            b_f64.emit_copy(counter, zero_i64)
+            val one_i64 = b_f64.emit_const_int(1)
+            val cond_block = b_f64.new_block(Some("array_repeat_f64_cond"))
+            val body_block = b_f64.new_block(Some("array_repeat_f64_body"))
+            val inc_block = b_f64.new_block(Some("array_repeat_f64_inc"))
+            val exit_block = b_f64.new_block(Some("array_repeat_f64_exit"))
+            b_f64.terminate_goto(cond_block)
+
+            b_f64.switch_to_block(cond_block)
+            val cond_local = b_f64.emit_binop(
+                MirBinOp.Lt,
+                mir_operand_copy(counter),
+                mir_operand_copy(count_i64),
+                MirType.bool()
+            )
+            b_f64.terminate_if(mir_operand_copy(cond_local), body_block, exit_block)
+
+            b_f64.switch_to_block(body_block)
+            val f64_push_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_typed_f64_push"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [MirType.ptr(MirType.f64(), false), MirType.f64()],
+                    return_type: MirType(kind: MirTypeKind.I8),
+                    is_variadic: false
+                )))
+            ), call_origin: MirCallOrigin.Runtime)
+            val push_ok = b_f64.emit_call(
+                f64_push_fn,
+                [mir_operand_copy(arr_local), mir_operand_copy(value_local)],
+                MirType(kind: MirTypeKind.I8)
+            )
+            if val ok_local = push_ok:
+                val ok_i64 = b_f64.emit_cast(mir_operand_copy(ok_local), MirType.i64())
+                val pushed_ok = b_f64.emit_binop(
+                    MirBinOp.Ne,
+                    mir_operand_copy(ok_i64),
+                    mir_operand_copy(zero_i64),
+                    MirType.bool()
+                )
+                b_f64.terminate_if(mir_operand_copy(pushed_ok), inc_block, exit_block)
+            else:
+                b_f64.terminate_goto(inc_block)
+
+            b_f64.switch_to_block(inc_block)
+            val next_counter = b_f64.emit_binop(
+                MirBinOp.Add,
+                mir_operand_copy(counter),
+                mir_operand_copy(one_i64),
+                MirType.i64()
+            )
+            b_f64.emit_copy(counter, next_counter)
+            b_f64.terminate_goto(cond_block)
+
+            b_f64.switch_to_block(exit_block)
+            self.builder = b_f64
+            self.runtime_array_locals[arr_local.id] = true
+            self.runtime_elem_value_type[arr_local.id] = MirType.f64()
+            self.mark_runtime_value_local(arr_local.id)
+            val elem_hir = if value.has_type_: value.type_ else: HirType(kind: HirTypeKind.Float(64), span: value.span)
+            self.remember_local_hir_type(arr_local.id,
+                HirType(kind: HirTypeKind.Array(elem_hir, None), span: value.span), 0, 0)
+            return arr_local
+
+        var fills_zero_byte = false
+        match elem_type.kind:
+            case MirTypeKind.U8:
+                match value.kind:
+                    case IntLit(fill, _): fills_zero_byte = fill == 0
+                    case Cast(inner, _):
+                        match inner.kind:
+                            case IntLit(fill, _): fills_zero_byte = fill == 0
+                            case _: ()
+                    case _: ()
+            case _: ()
+        if fills_zero_byte and self.packed_f64_lane_target_v1():
+            # `[0u8; count]` is packed storage, one byte per element, like a
+            # pushed or literal `[u8]`. A negative count is an empty array
+            # (count & (count >> 63) is the count itself when negative).
+            # ponytail: other fills keep a word per element; the simple-core
+            # runtime has no bulk byte fill to call for them.
+            var b_u8 = self.builder
+            val sign_bits = b_u8.emit_const_int(63)
+            val sign = b_u8.emit_binop(MirBinOp.Shr, mir_operand_copy(count_i64), mir_operand_copy(sign_bits), MirType.i64())
+            val below_zero = b_u8.emit_binop(MirBinOp.BitAnd, mir_operand_copy(count_i64), mir_operand_copy(sign), MirType.i64())
+            val length = b_u8.emit_binop(MirBinOp.Sub, mir_operand_copy(count_i64), mir_operand_copy(below_zero), MirType.i64())
+            val bytes_call = b_u8.emit_call(MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_byte_array_new_len"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: array_type, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(length)], array_type)
+            val bytes_local = bytes_call ?? b_u8.new_temp(array_type)
+            self.builder = b_u8
+            self.runtime_array_locals[bytes_local.id] = true
+            self.runtime_elem_value_type[bytes_local.id] = elem_type
+            self.mark_runtime_value_local(bytes_local.id)
+            return bytes_local
+
+        val value_i64 = self.box_runtime_value(value_local)
+
+        # Bug #149: the FuncPtr's declared `return_type` here is what
+        # `translate_operand`/`remember_function_return_type` registers as
+        # `rt_array_repeat`'s KNOWN return type at codegen time -- it must
+        # match `array_type` (Array kind -> "ptr"), the type this call's
+        # DESTINATION local is actually declared with below. Declaring it
+        # `i64` here (as before) registered a return type that disagreed
+        # with the destination local's MIR-declared (and therefore
+        # `ptr_locals`-primed) type, leaving the call itself emitted as
+        # `i64` while later consumers (a copy, or a `.len()`/index call
+        # argument) still saw the stale `ptr_locals` flag and treated the
+        # i64-defined value as a pointer -- invalid IR. `rt_array_repeat`
+        # genuinely returns `SplArray*` in C (same as rt_array_new), so
+        # `array_type` (-> ptr) is correct here, matching the static
+        # `declare ptr @rt_array_repeat(i64, i64)` in
+        # asm_constraints_helpers.spl's emit_runtime_declarations.
+        val repeat_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_repeat"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.i64(), MirType.i64()],
+                return_type: array_type,
+                is_variadic: false
+            )))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val result = b.emit_call(
+            repeat_fn,
+            [mir_operand_copy(value_i64), mir_operand_copy(count_i64)],
+            array_type
+        )
+        self.builder = b
+        val result_local = result ?? self.builder.new_temp(array_type)
+        self.fill_repeat_slots_v1(value, value_local, slot_element, result_local, count_i64)
+        self.runtime_array_locals[result_local.id] = true
+        self.mark_runtime_value_local(result_local.id)
+        result_local
+
+    me lower_tuple_lit(elements: [HirExpr], slot_types: [HirType] = []) -> LocalId:
+        """Lower tuple literal.
+
+        Field types are read from the JUST-LOWERED element local's own
+        MIR-registered type (`local_mir_type_of`), NOT from `elem.type_`
+        (the HIR-level type annotation). `elem.type_` is unreliably nil for
+        a tuple literal's non-first elements on this flat-HIR path -- a
+        string or bool element silently defaulted to `MirType.i64()` here,
+        which made `coerce_tuple_to_raw_str` (expr_dispatch.spl) treat the
+        field as a plain number: the string field's raw pointer got
+        rendered as a decimal integer (ASLR-varying) and the bool field
+        printed "1"/"0" instead of "true"/"false" (bug doc
+        native_pushed_tuple_into_empty_literal_list_unboxed_2026-08-02.md,
+        2026-08-07 mixed-type update). `local_mir_type_of` is reliable here
+        because every literal-lowering path (StringLit -> Opaque("str"),
+        BoolLit -> emit_const_bool -> MirType.bool(), IntLit -> MirType.i64())
+        already registers the element's real MIR type on its local via
+        `new_temp`/`emit_const` before this loop reads it back. `elem.type_`
+        is kept only as a fallback for elements whose lowering did not
+        register any type (defensive, not expected to trigger for scalar
+        literals)."""
+        if elements.len() == 0:
+            # `()` is the unit value: a constant zero word of the empty tuple
+            # type, never an `rt_alloc` per evaluation. No element is ever
+            # read through it, `rt_is_none(0)` is false (a unit is present,
+            # not nil) and freeing a null word is a no-op. Bug:
+            # doc/08_tracking/bug/unit_match_arm_allocates_tuple_2026-12-09.md
+            val unit_type = MirType(kind: MirTypeKind.Tuple([]))
+            var unit_builder = self.builder
+            val unit_local = unit_builder.new_temp(unit_type)
+            unit_builder.emit_const(unit_local, MirConstValue.Zero, unit_type)
+            self.builder = unit_builder
+            return unit_local
+        var operands: [MirOperand] = []
+        var types: [MirType] = []
+        # Retained element HIR types, kept only when EVERY element has one, so
+        # a desugared tuple match (`match (a.kind, b.kind)` -> `tmp[i]`) can
+        # recover each slot's declared enum owner.
+        var hir_elements: [HirType] = []
+        var hir_elements_complete = true
+        var hir_elements_inferred = false
+        var hir_elements_inferred_unsafe = false
+        var hir_elements_have_optional = false
+        var hir_elements_have_decoded_erased = false
+        var hir_elements_have_word = false
+        var slot_elem_idx = 0
+        for elem in elements:
+            # A presence-bit int word is stored as the Option handle its bit
+            # describes; a tuple slot has no bit to read.
+            var local = if slot_elem_idx < slot_types.len():
+                val slot_type = slot_types[slot_elem_idx]
+                if slot_type.kind == HirTypeKind.Char:
+                    self.lower_expr_for_char_slot_v1(elem)
+                elif self.native_trait_value_type(slot_type):
+                    val lowered_elem = self.lower_expr_for_slot(elem, slot_type)
+                    self.coerce_native_trait_assignment(lowered_elem, elem.kind, slot_type, elem.span)
+                elif self.tuple_needs_slot_types_v1(slot_type):
+                    self.lower_expr_for_slot(elem, slot_type)
+                else:
+                    val tuple_slot_is_float = match slot_type.kind:
+                        case HirTypeKind.Float(_): true
+                        case _: false
+                    if tuple_slot_is_float:
+                        val lowered_elem = self.lower_expr_for_slot(elem, slot_type)
+                        val decoded_elem = self.option_payload_for_slot_v1(elem, lowered_elem, slot_type)
+                        self.f32_slot_local_v1(decoded_elem, slot_type)
+                    elif hir_type_is_plain_scalar(slot_type):
+                        val lowered_elem = self.presence_optional_value_handle(self.lower_expr(elem))
+                        self.decode_erased_word_v1(lowered_elem, self.lower_type(slot_type), true)
+                    else:
+                        self.presence_optional_value_handle(self.lower_expr(elem))
+            else:
+                self.presence_optional_value_handle(self.lower_expr(elem))
+            val current_slot_idx = slot_elem_idx
+            slot_elem_idx = slot_elem_idx + 1
+            # An erased generic scalar call (`(id(5), s)`) returns a tagged
+            # RuntimeValue word while recording its concrete scalar type in
+            # `erased_scalar_result_types`. Decode it into the native tuple
+            # slot unless the slot itself expects a bare TypeParam word.
+            # Bug: native_generic_tuple_other_results_2026-12-24
+            if self.erased_scalar_result_types.contains(local.id):
+                var keep_erased_slot = false
+                if current_slot_idx < slot_types.len():
+                    if self.hir_type_is_bare_type_param(slot_types[current_slot_idx]):
+                        keep_erased_slot = true
+                if not keep_erased_slot:
+                    val erased_scalar = self.erased_scalar_result_types[local.id]
+                    val decoded_scalar = self.decode_runtime_value(local, self.lower_type(erased_scalar))
+                    self.remember_local_hir_type(decoded_scalar.id, erased_scalar, 0, 0)
+                    hir_elements_have_decoded_erased = true
+                    local = decoded_scalar
+            if self.m6_value_ownership_enabled_v1():
+                if self.local_is_runtime_array(local):
+                    local = self.m6_materialize_stored_array_v1(elem, local, None)
+                else:
+                    local = self.m6_materialize_stored_record_v1(elem, local)
+            operands = operands.push(self.aggregate_literal_operand(elem, local, local))
+            if hir_elements_complete:
+                if val elem_hir = self.find_local_hir_type(local.id):
+                    match elem_hir.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: hir_elements_complete = false
+                        case HirTypeKind.Optional(_):
+                            hir_elements_have_optional = true
+                            hir_elements = hir_elements.push(elem_hir)
+                        case _: hir_elements = hir_elements.push(elem_hir)
+                else:
+                    # A bare literal registers no type.
+                    match elem.kind:
+                        case HirExprKind.IntLit(_, suffix):
+                            val kind = if val name = suffix: mir_scalar_suffix_type_kind_v1(name) else: Some(HirTypeKind.Int(64, true))
+                            if val known = kind: hir_elements = hir_elements.push(HirType(kind: known, span: elem.span)) else: hir_elements_complete = false
+                        case HirExprKind.FloatLit(_, suffix):
+                            val kind = if val name = suffix: mir_scalar_suffix_type_kind_v1(name) else: Some(HirTypeKind.Float(64))
+                            if val known = kind: hir_elements = hir_elements.push(HirType(kind: known, span: elem.span)) else: hir_elements_complete = false
+                        case HirExprKind.BoolLit(_): hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Bool, span: elem.span))
+                        case HirExprKind.StringLit(_, _): hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Str, span: elem.span))
+                        case _:
+                            # `(d[0], n)`: beside a tagged word the slot types are
+                            # needed, or `t.1` reads the word as a plain integer.
+                            val plain_type = self.local_mir_type_of(local) ?? MirType.unit()
+                            hir_elements_inferred = true
+                            val plain_is_str = self.mir_type_is_str(plain_type)
+                            val inferred_i64_unproven = plain_type.kind == MirTypeKind.I64 and not self.static_scalar_locals.contains(local.id)
+                            if not plain_is_str and (inferred_i64_unproven or self.is_runtime_value_local(local.id) or self.option_value_locals.contains(local.id) or self.option_none_locals.contains(local.id) or self.nil_locals.contains(local.id) or self.tagged_text_locals.contains(local.id) or self.bitfield_value_syms.contains(local.id) or self.exists_scalar_word_locals.contains(local.id) or self.untyped_result_ctor_locals.contains(local.id) or self.runtime_array_locals.contains(local.id) or self.runtime_dict_locals.contains(local.id) or self.struct_value_syms.contains(local.id)):
+                                hir_elements_inferred_unsafe = true
+                            if plain_is_str:
+                                hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Str, span: elem.span))
+                            else:
+                                match plain_type.kind:
+                                    case MirTypeKind.I64: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(64, true), span: elem.span))
+                                    case MirTypeKind.F64: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Float(64), span: elem.span))
+                                    case MirTypeKind.Bool: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Bool, span: elem.span))
+                                    case MirTypeKind.Char: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Char, span: elem.span))
+                                    case MirTypeKind.F32: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Float(32), span: elem.span))
+                                    case MirTypeKind.I8: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(8, true), span: elem.span))
+                                    case MirTypeKind.I16: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(16, true), span: elem.span))
+                                    case MirTypeKind.I32: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(32, true), span: elem.span))
+                                    case MirTypeKind.U8: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(8, false), span: elem.span))
+                                    case MirTypeKind.U16: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(16, false), span: elem.span))
+                                    case MirTypeKind.U32: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(32, false), span: elem.span))
+                                    case MirTypeKind.U64: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(64, false), span: elem.span))
+                                    case _: hir_elements_complete = false
+                if self.local_is_unbound_type_param_word(local):
+                    hir_elements_have_word = true
+            var elem_ty = MirType.i64()
+            if val local_ty = self.local_mir_type_of(local):
+                elem_ty = local_ty
+            else:
+                val maybe_elem_type = elem.type_
+                if val elem_type = maybe_elem_type:
+                    if elem_type != None:
+                        elem_ty = self.lower_type(elem_type)
+            # Runtime collection indexing can return an i64 handle whose
+            # record identity lives in the local owner map. Carry that owner
+            # in the tuple field type so projection can restore it; retaining
+            # only I64 loses the layout needed by nonzero fields and methods.
+            match elem_ty.kind:
+                case MirTypeKind.I64:
+                    val owner = self.struct_value_syms.get(local.id) ?? ""
+                    if owner != "" and owner != "__runtime_array__":
+                        elem_ty = MirType(kind: MirTypeKind.Opaque(owner))
+                case _: ()
+            types = types.push(elem_ty)
+
+        val tuple_type = MirType(kind: MirTypeKind.Tuple(types))
+        val tuple_local = self.builder.emit_aggregate(AggregateKind.Tuple, operands, tuple_type)
+        val keep_inferred_optional_tuple = hir_elements_have_optional and not hir_elements_inferred_unsafe
+        val keep_inferred_decoded_tuple = hir_elements_have_decoded_erased and not hir_elements_inferred_unsafe
+        if hir_elements_complete and elements.len() > 0 and (hir_elements_have_word or not hir_elements_inferred or keep_inferred_optional_tuple or keep_inferred_decoded_tuple):
+            self.remember_local_hir_type(tuple_local.id, HirType(kind: HirTypeKind.Tuple(hir_elements), span: elements[0].span), 0, 0)
+        tuple_local
+
+    me lower_set_lit(elements: [HirExpr]) -> LocalId:
+        """Lower set literal to Set.from() call.
+
+        Transforms: s{1, 2, 3}
+        Into: Set.from([1, 2, 3])
+
+        This is simpler than Set.new() + insert() and works with current runtime.
+        Future optimization: emit direct Set.new() + insert() calls.
+        """
+        # Infer element type from first element, or default to i64
+        val elem_type = if elements.len() > 0 and elements[0].has_type_:
+            self.lower_type(elements[0].type_)
+        else:
+            MirType.i64()
+
+        # Lower elements to array literal
+        var elem_operands: [MirOperand] = []
+        for elem in elements:
+            val elem_local = self.lower_expr(elem)
+            val boxed = self.box_runtime_value(elem_local)
+            elem_operands = elem_operands.push(mir_operand_copy(boxed))
+
+        # Create array from elements
+        val array_type = MirType(kind: MirTypeKind.Array(elem_type, elements.len()))
+        val array_local = self.builder.emit_aggregate(
+            AggregateKind.Array(elem_type),
+            elem_operands,
+            array_type
+        )
+
+        # Call Set.from(array) - using runtime function placeholder
+        # In a real implementation, this would resolve Set.from symbol from symbol table
+        # For now, create a function operand that will be resolved by codegen
+        val set_from_operand = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Int(0),  # Placeholder - codegen will resolve "Set.from"
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [array_type],
+                return_type: MirType(kind: MirTypeKind.Opaque("Set")),
+                is_variadic: false
+            )))
+        ))
+
+        val set_type = MirType(kind: MirTypeKind.Opaque("Set"))
+        val result = self.builder.emit_call(
+            set_from_operand,
+            [mir_operand_copy(array_local)],
+            set_type
+        )
+
+        result ?? self.builder.new_temp(set_type)
+
+    me class_erased_raw_slot_flags_v1(method_id: SymbolId, param_types: [HirType], args: [HirCallArg], receiver_offset: i64) -> [bool]:
+        """Identify TypeParam parameter slots owned by an enclosing generic class
+        (not method-level type parameters and not #erased-dict-class slots).
+        Such generic classes (e.g. Future<T>, Cell<T>, Box<T>) share raw/bitcast
+        storage with concrete constructors, so their bare-T params must not be
+        rt_value_int_wide / rt_value_float boxed at call sites."""
+        if param_types.len() == 0:
+            return []
+        for arg in args:
+            if arg.has_name:
+                return []
+        if val found_sym = self.symbols.get_symbol_raw(method_id.id):
+            val sym: HirSymbol = found_sym
+            if sym.generic_param_count != 0:
+                return []
+            val owner = self.erased_method_owner_name_v1(sym.name)
+            if owner == "" or not self.is_class_erased_container_owner_v1(owner):
+                return []
+        else:
+            return []
+        if self.erased_method_param_types_v1(method_id, args).len() > 0:
+            return []
+        var any_raw = false
+        var flags: [bool] = []
+        var i = 0
+        while i < param_types.len():
+            var is_raw_slot = false
+            if i >= receiver_offset:
+                val param_ty: HirType = param_types[i]
+                match param_ty.kind:
+                    case HirTypeKind.TypeParam(slot_name, _):
+                        if slot_name != "__erased_scalar_slot__":
+                            is_raw_slot = true
+                    case _: ()
+            if is_raw_slot:
+                any_raw = true
+            flags.push(is_raw_slot)
+            i = i + 1
+        if not any_raw:
+            return []
+        flags
+
+    me class_erased_slot_is_optional_v1(receiver_local: LocalId, receiver_expr: HirExpr?, param_type: HirType) -> bool:
+        """The receiver's instantiated type argument for the class `T` named by
+        `param_type` is Optional (`Bx<i64?>`). False for `Bx<i64>`, a static
+        call (no receiver) and any receiver whose type arguments are unknown."""
+        var slot_name = ""
+        match param_type.kind:
+            case HirTypeKind.TypeParam(found_name, _): slot_name = found_name
+            case _: return false
+        # The declaration wins: `var b: Bx<i64?> = Bx(v: nil)` records the
+        # annotation on the symbol, while the local carries the type the
+        # constructor inferred (`Bx` with no arguments for a nil field).
+        var candidate_hirs: [HirType] = []
+        if val rx_decl = receiver_expr:
+            match rx_decl.kind:
+                case HirExprKind.Var(decl_sym) | HirExprKind.NamedVar(decl_sym, _):
+                    if val decl_row = self.symbols.get_symbol_raw(decl_sym.id):
+                        if decl_row.type_.?:
+                            val decl_ty: HirType = decl_row.type_ ?? HirType(kind: HirTypeKind.Error, span: Span.empty())
+                            candidate_hirs.push(decl_ty)
+                case _: ()
+        if receiver_local.id >= 0:
+            if val local_hir = self.find_local_hir_type(receiver_local.id):
+                candidate_hirs.push(local_hir)
+        if val rx = receiver_expr:
+            if rx.has_type_ and rx.type_ != None:
+                candidate_hirs.push(rx.type_)
+        for rh in candidate_hirs:
+            match rh.kind:
+                case HirTypeKind.Named(_, actual_args):
+                    val type_param_names = self.struct_type_param_names_for_receiver_v1(receiver_local, rh)
+                    var idx = 0
+                    while idx < type_param_names.len() and idx < actual_args.len():
+                        if type_param_names[idx] == slot_name:
+                            val actual_arg: HirType = actual_args[idx]
+                            match actual_arg.kind:
+                                case HirTypeKind.Optional(_): return true
+                                case _: return false
+                        idx = idx + 1
+                case _: ()
+        false
+
+    me class_erased_slot_is_u64_v1(receiver_local: LocalId, receiver_expr: HirExpr?, param_type: HirType) -> bool:
+        """True when a class-erased method's bare `T` parameter is instantiated
+        to `u64` by the receiver."""
+        var slot_name = ""
+        match param_type.kind:
+            case HirTypeKind.TypeParam(found_name, _): slot_name = found_name
+            case _: return false
+        var candidate_hirs: [HirType] = []
+        if val rx_decl = receiver_expr:
+            match rx_decl.kind:
+                case HirExprKind.Var(decl_sym) | HirExprKind.NamedVar(decl_sym, _):
+                    if val decl_row = self.symbols.get_symbol_raw(decl_sym.id):
+                        if decl_row.type_.?:
+                            val decl_ty: HirType = decl_row.type_ ?? HirType(kind: HirTypeKind.Error, span: Span.empty())
+                            candidate_hirs.push(decl_ty)
+                case _: ()
+        if receiver_local.id >= 0:
+            if val local_hir = self.find_local_hir_type(receiver_local.id):
+                candidate_hirs.push(local_hir)
+        if val rx = receiver_expr:
+            if rx.has_type_ and rx.type_ != None:
+                candidate_hirs.push(rx.type_)
+        for rh in candidate_hirs:
+            match rh.kind:
+                case HirTypeKind.Named(_, actual_args):
+                    val type_param_names = self.struct_type_param_names_for_receiver_v1(receiver_local, rh)
+                    var idx = 0
+                    while idx < type_param_names.len() and idx < actual_args.len():
+                        if type_param_names[idx] == slot_name:
+                            val actual_arg: HirType = actual_args[idx]
+                            match actual_arg.kind:
+                                case HirTypeKind.Int(64, false): return true
+                                case _: return false
+                        idx = idx + 1
+                case _: ()
+        false
+
+    me adapt_class_erased_raw_operands_v1(operands: [MirOperand], raw_flags: [bool], param_types: [HirType] = [], receiver_expr: HirExpr? = None) -> [MirOperand]:
+        """Normalize class-erased TypeParam call operands to the erased i64 carrier
+        without rt_value_int_wide / rt_value_float boxing: bitcast floats so
+        IEEE-754 bits survive the i64 param ABI, box nil/text handles, and keep
+        integers/bools/records raw. With `param_types` (instance calls: slot 0
+        is the receiver), a presence-bit word passed for a `T` the receiver
+        instantiates as Optional becomes its Option handle."""
+        if raw_flags.len() == 0:
+            return operands
+        var receiver_local = LocalId(id: -1)
+        if param_types.len() > 0 and operands.len() > 0:
+            match operands[0].kind:
+                case MirOperandKind.Copy(rl) | MirOperandKind.Move(rl):
+                    receiver_local = rl
+                case _: ()
+        var out: [MirOperand] = []
+        var i = 0
+        while i < operands.len():
+            var adapted: MirOperand = operands[i]
+            if i < raw_flags.len() and raw_flags[i]:
+                var local = LocalId(id: -1)
+                match adapted.kind:
+                    case MirOperandKind.Copy(l) | MirOperandKind.Move(l):
+                        local = l
+                    case _: ()
+                # A presence-bit int word (`Bx<i64?>.put(d.get(k))`) passes
+                # the Option handle its bit describes, as an `i64?` local
+                # does; a present 3 is the nil word. Only when the receiver
+                # instantiates this `T` as Optional: `Bx<i64>.put(hit)` after
+                # a nil check keeps the raw payload word. Binders stay raw.
+                var presence_handle = local
+                if local.id >= 0 and receiver_local.id >= 0 and i < param_types.len():
+                    if self.class_erased_slot_is_optional_v1(receiver_local, receiver_expr, param_types[i]):
+                        presence_handle = self.presence_optional_value_handle(local)
+                if local.id >= 0 and presence_handle.id != local.id:
+                    adapted = mir_operand_copy(presence_handle)
+                elif local.id >= 0:
+                    if self.nil_locals.contains(local.id) or self.local_is_str(local):
+                        val boxed = self.box_runtime_value(local)
+                        if boxed.id != local.id:
+                            adapted = mir_operand_copy(boxed)
+                    else:
+                        var box_u64_arg = false
+                        if val present_mt = self.local_mir_type_of(local):
+                            val mt: MirType = present_mt
+                            match mt.kind:
+                                case MirTypeKind.F64 | MirTypeKind.F32:
+                                    val bits = self.bitcast_float_enum_payload(local)
+                                    adapted = mir_operand_copy(bits)
+                                case MirTypeKind.U64:
+                                    box_u64_arg = true
+                                case _: ()
+                        if not box_u64_arg and receiver_local.id >= 0 and i < param_types.len():
+                            if self.class_erased_slot_is_u64_v1(receiver_local, receiver_expr, param_types[i]):
+                                box_u64_arg = true
+                        if box_u64_arg:
+                            val boxed_u64 = self.box_u64_runtime_value(local)
+                            adapted = mir_operand_copy(boxed_u64)
+            out.push(adapted)
+            i = i + 1
+        out
+
+    me lower_const_expr(expr: HirExpr) -> MirConstValue?:
+        """Retain MIR's literal-only constant API through the shared HIR owner."""
+        val folded: HirLiteralConstantV1? = hir_fold_literal_constant_v1(expr)
+        if folded == None:
+            return None
+        match folded.unwrap():
+            case HirLiteralConstantV1.Int(value):
+                Some(MirConstValue.Int(value))
+            case HirLiteralConstantV1.Float(value):
+                Some(MirConstValue.Float(value))
+            case HirLiteralConstantV1.FloatLexeme(value):
+                Some(MirConstValue.FloatLexeme(value))
+            case HirLiteralConstantV1.Bool(value):
+                Some(MirConstValue.Bool(value))
+            case HirLiteralConstantV1.Str(value):
+                Some(MirConstValue.Str(value))
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+# Methods are attached to MirLowering via impl block above.
+# No separate exports needed -- they are accessed through MirLowering instances.

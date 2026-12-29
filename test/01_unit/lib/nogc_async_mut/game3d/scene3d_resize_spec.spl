@@ -1,0 +1,108 @@
+# Purpose and audience: executable evidence for engine and game authors that a
+# runtime platform resize is one transaction over collision and visuals.
+# @req REQ-GAME-008
+"""
+# Scene3D — atomic platform resize
+
+`Scene3D.resize_platform` changes the box collider first and publishes the
+visual half extents only when the collider accepted them. A rejected resize
+(no box collider, or a size that is not finite and positive) returns false and
+leaves both sides at the last committed size.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.math.{math_abs}
+use std.common.game.ids.{WorldId, ObjectId}
+use std.common.game.units.{Placement3, Size3}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+use std.nogc_async_mut.game3d.prefabs3d.{Platform3D, Pickup3D}
+use std.nogc_async_mut.game3d.scene3d.{Scene3D}
+
+fn scene_with_deck() -> Scene3D:
+    var scene = Scene3D.create(WorldId.of(1))
+    val _ = scene.spawn_platform(
+        ObjectId.literal("deck"), Placement3.at_metres(0.0, 0.0, 0.0),
+        Platform3D.box(Size3.metres(4.0, 1.0, 2.0).unwrap()))
+    scene
+
+# Slot 0 / collider 0 is the deck in every scene below.
+fn expect_deck_extents(scene: Scene3D, hx: f64, hy: f64, hz: f64):
+    expect(scene.slot_half_x[0]).to_equal(hx)
+    expect(scene.slot_half_y[0]).to_equal(hy)
+    expect(scene.slot_half_z[0]).to_equal(hz)
+    expect(scene.physics.colliders[0].half_x).to_equal(hx)
+    expect(scene.physics.colliders[0].half_y).to_equal(hy)
+    expect(scene.physics.colliders[0].half_z).to_equal(hz)
+
+describe "Scene3D.resize_platform":
+    it "publishes the same extents to collider and visuals on success":
+        # @req REQ-GAME-008
+        step("Resize the 4x1x2 deck to 7x3x5")
+        var scene = scene_with_deck()
+        val ok = scene.resize_platform(ObjectId.literal("deck"), Size3.metres(7.0, 3.0, 5.0).unwrap())
+        # oracle: half of each requested edge
+        expect(ok).to_equal(true)
+        expect_deck_extents(scene, 3.5, 1.5, 2.5)
+
+    it "keeps the visual extents of a slot that has no box collider":
+        # @req REQ-GAME-008
+        step("Try to resize a pickup, which has no physics body")
+        var scene = scene_with_deck()
+        val _ = scene.spawn_pickup(ObjectId.literal("gem"), Placement3.at_metres(1.0, 1.0, 1.0), Pickup3D.coin())
+        val ok = scene.resize_platform(ObjectId.literal("gem"), Size3.metres(7.0, 3.0, 5.0).unwrap())
+        # oracle: spawn_pickup fixes the pickup half extents at 0.5
+        expect(ok).to_equal(false)
+        expect(scene.slot_half_x[1]).to_equal(0.5)
+        expect(scene.slot_half_y[1]).to_equal(0.5)
+        expect(scene.slot_half_z[1]).to_equal(0.5)
+        expect_deck_extents(scene, 2.0, 0.5, 1.0)
+
+    it "rejects zero, negative, NaN and infinite sizes on either side":
+        # @req REQ-GAME-008
+        step("Bypass Size3.metres with raw invalid sizes on each axis")
+        var scene = scene_with_deck()
+        val inf = 1.0e308 * 10.0
+        val nan = inf - inf
+        val deck = ObjectId.literal("deck")
+        expect(scene.resize_platform(deck, Size3(width: 0.0, height: 1.0, depth: 1.0))).to_equal(false)
+        expect(scene.resize_platform(deck, Size3(width: 1.0, height: -1.0, depth: 1.0))).to_equal(false)
+        expect(scene.resize_platform(deck, Size3(width: 1.0, height: 1.0, depth: nan))).to_equal(false)
+        expect(scene.resize_platform(deck, Size3(width: inf, height: 1.0, depth: 1.0))).to_equal(false)
+        # oracle: the spawn size 4x1x2 is still the committed one
+        expect_deck_extents(scene, 2.0, 0.5, 1.0)
+
+describe "PhysicsWorld3D box mass properties":
+    it "derives solid-box inertia when a box is added to and resized on a dynamic body":
+        # @req REQ-GAME-008
+        step("Add a 2x4x6 box to a 12 kg body, then resize it to a 2 m cube")
+        var world = PhysicsWorld3D.create(default_physics_config_3d())
+        val node = NodeId(raw: RawHandle.new(1, 1))
+        val body = world.add_dynamic_body(node, 0.0, 0.0, 0.0, 12.0)
+        val _ = world.add_box_collider(node, 1.0, 2.0, 3.0)
+        # oracle: I = m/3 * (sum of the other two half extents squared)
+        #   Ix = 4*(4+9)=52, Iy = 4*(1+9)=40, Iz = 4*(1+4)=20
+        expect(math_abs(world.bodies.inv_inertia_x[body] - 1.0 / 52.0) < 0.000000000001).to_equal(true)
+        expect(math_abs(world.bodies.inv_inertia_y[body] - 1.0 / 40.0) < 0.000000000001).to_equal(true)
+        expect(math_abs(world.bodies.inv_inertia_z[body] - 1.0 / 20.0) < 0.000000000001).to_equal(true)
+        val ok = world.resize_box_collider(node, 1.0, 1.0, 1.0)
+        # oracle: cube Ix = Iy = Iz = 4*(1+1) = 8; mass is unchanged
+        expect(ok).to_equal(true)
+        expect(world.bodies.inv_inertia_x[body]).to_equal(0.125)
+        expect(world.bodies.inv_inertia_y[body]).to_equal(0.125)
+        expect(world.bodies.inv_inertia_z[body]).to_equal(0.125)
+        expect(math_abs(world.bodies.inv_mass[body] - 1.0 / 12.0) < 0.000000000001).to_equal(true)
+
+    it "keeps a static box immovable after add and resize":
+        # @req REQ-GAME-008
+        step("Resize a static box")
+        var world = PhysicsWorld3D.create(default_physics_config_3d())
+        val node = NodeId(raw: RawHandle.new(1, 1))
+        val body = world.add_static_body(node, 0.0, 0.0, 0.0)
+        val _ = world.add_box_collider(node, 1.0, 2.0, 3.0)
+        expect(world.resize_box_collider(node, 2.0, 2.0, 2.0)).to_equal(true)
+        # oracle: an immovable body has zero inverse inertia
+        expect(world.bodies.inv_inertia_x[body]).to_equal(0.0)
+        expect(world.bodies.inv_inertia_y[body]).to_equal(0.0)
+        expect(world.bodies.inv_inertia_z[body]).to_equal(0.0)

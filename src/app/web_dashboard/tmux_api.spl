@@ -12,8 +12,46 @@ use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.common.binary_inspect.{percent_hex_decode_pair}
 use std.convert.{try_parse_int}
 
+val MAX_TMUX_QUERY_BYTES: i64 = 8192
+val MAX_TMUX_BODY_BYTES: i64 = 65536
+val MAX_TMUX_REQUEST_FIELDS: i64 = 12
+val MAX_TMUX_SESSION_BYTES: i64 = 256
+val MAX_TMUX_KEY_BYTES: i64 = 256
+val MAX_TMUX_INPUT_BYTES: i64 = 16384
+val MAX_TMUX_HISTORY_LINES: i64 = 10000
+val MAX_TMUX_LIST_ITEMS: i64 = 512
+val MAX_TMUX_CAPTURE_BYTES: i64 = 131072
+
 fn api_error(status: i64, message: text) -> (i64, text, text):
     (status, "application/json", "{\"error\":\"" + escape_json(message) + "\"}")
+
+fn _has_ascii_ctl(value: text) -> bool:
+    for byte in text_to_bytes(value):
+        if byte < 32 or byte == 127:
+            return true
+    false
+
+# reason: shared byte-bounded UTF-8 tail truncation helper for WS frames and API capture
+@allow(primitive_api)
+pub fn tmux_truncate_utf8_tail(value: text, max_bytes: i64) -> text:
+    if max_bytes <= 0:
+        return ""
+    val bytes = text_to_bytes(value)
+    if bytes.len() <= max_bytes:
+        return value
+    var start = bytes.len() - max_bytes
+    while start < bytes.len() and (bytes[start] & 0xC0u8) == 0x80u8:
+        start = start + 1
+    if start >= bytes.len():
+        return ""
+    var tail: [u8] = []
+    var i = start
+    while i < bytes.len():
+        tail.push(bytes[i])
+        i = i + 1
+    match validated_utf8_bytes_to_text_linear(tail):
+        case Ok(t): t
+        case Err(_): ""
 
 fn hex_digit(byte: u8) -> bool:
     (byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 70) or (byte >= 97 and byte <= 102)
@@ -34,7 +72,8 @@ fn query_decode(value: text) -> Result<text, text>:
     validated_utf8_bytes_to_text_linear(decoded)
 
 fn request_fields(method: text, query: text, body: text) -> Result<JsonValue, text>:
-    if text_to_bytes(body).len() > 65536 or text_to_bytes(query).len() > 8192:
+    val body_bytes = text_to_bytes(body)
+    if body_bytes.len() > MAX_TMUX_BODY_BYTES or text_to_bytes(query).len() > MAX_TMUX_QUERY_BYTES:
         return Err("request too large")
     var value = JsonValue.Object([], [])
     if method == "GET":
@@ -43,6 +82,8 @@ fn request_fields(method: text, query: text, body: text) -> Result<JsonValue, te
         var values: [JsonValue] = []
         if query != "":
             for pair in query.split("&"):
+                if keys.len() >= MAX_TMUX_REQUEST_FIELDS:
+                    return Err("too many request fields")
                 val at = pair.find("=")
                 if at < 0: return Err("query field requires a value")
                 val key = query_decode(pair[0:at])?
@@ -59,7 +100,7 @@ fn request_fields(method: text, query: text, body: text) -> Result<JsonValue, te
             var depth = 0
             var quoted = false
             var escaped = false
-            for byte in text_to_bytes(body):
+            for byte in body_bytes:
                 if quoted:
                     if escaped: escaped = false
                     elif byte == 92: escaped = true
@@ -69,11 +110,13 @@ fn request_fields(method: text, query: text, body: text) -> Result<JsonValue, te
                 elif byte == 123:
                     depth = depth + 1
                     if depth > 1: return Err("nested JSON is not supported")
-                elif byte == 125: depth = depth - 1
+                elif byte == 125:
+                    depth = depth - 1
+                    if depth < 0: return Err("unbalanced JSON braces")
             value = json_parse_value_strict(body)?
     match value:
         case JsonValue.Object(keys, values):
-            if keys.len() > 12: return Err("too many request fields")
+            if keys.len() > MAX_TMUX_REQUEST_FIELDS: return Err("too many request fields")
             for index in 0..keys.len():
                 if not ["name", "session", "window", "pane", "history", "keys", "text", "command", "width", "height"].contains(keys[index]):
                     return Err("unknown request field")
@@ -110,15 +153,22 @@ fn field_number(fields: JsonValue, name: text, default: i64, minimum: i64, maxim
     if number < minimum or number > maximum: return Err("out of range " + name)
     Ok(number)
 
-fn session_name(value: text) -> bool:
+# reason: shared session-name validation predicate reused by terminal_ws and unit specs
+@allow(primitive_api)
+pub fn is_valid_tmux_session_name(value: text) -> bool:
     val bytes = text_to_bytes(value)
-    if bytes.len() == 0 or bytes.len() > 256 or value.contains(":") or value.contains("."):
+    if bytes.len() == 0 or bytes.len() > MAX_TMUX_SESSION_BYTES:
+        return false
+    if value.trim() == "" or value.starts_with("-") or value.contains(":") or value.contains("."):
         return false
     for index in 0..bytes.len():
         if bytes[index] < 32 or bytes[index] == 127: return false
         if bytes[index] == 194 and index + 1 < bytes.len():
             if bytes[index + 1] >= 128 and bytes[index + 1] <= 159: return false
-    true
+    validated_utf8_bytes_to_text_linear(bytes).is_ok()
+
+fn session_name(value: text) -> bool:
+    is_valid_tmux_session_name(value)
 
 pub struct TmuxApiRequest:
     method: text
@@ -145,13 +195,22 @@ fn prepare_request(method: text, endpoint: text, query: text, body: text) -> Res
     val height = field_number(fields, "height", 24, 1, 4096)?
     var history: i64? = nil
     if json_value_get(fields, "history").is_some():
-        history = Some(field_number(fields, "history", 0, 0, 100000)?)
+        history = Some(field_number(fields, "history", 0, 0, MAX_TMUX_HISTORY_LINES)?)
     val keys = field_text(fields, "keys")?
     val literal = field_text(fields, "text")?
     val command = field_text(fields, "command")?
-    if endpoint == "/send" and ((keys == "" and literal == "") or (keys != "" and literal != "")):
-        return Err("exactly one of keys or text required")
-    if endpoint == "/send-command" and command == "": return Err("command required")
+    if text_to_bytes(keys).len() > MAX_TMUX_KEY_BYTES or _has_ascii_ctl(keys):
+        return Err("invalid keys value")
+    if text_to_bytes(literal).len() > MAX_TMUX_INPUT_BYTES:
+        return Err("text exceeds size limit")
+    if text_to_bytes(command).len() > MAX_TMUX_INPUT_BYTES or command.contains("\r") or command.contains("\n"):
+        return Err("invalid command value")
+    if endpoint == "/send":
+        if (keys == "" and literal == "") or (keys != "" and literal != ""):
+            return Err("exactly one of keys or text required")
+        if keys != "" and keys.trim() == "":
+            return Err("invalid keys value")
+    if endpoint == "/send-command" and command.trim() == "": return Err("command required")
     Ok(TmuxApiRequest(method: method, endpoint: endpoint, session: name,
         window: window, pane: pane, history: history, width: width, height: height,
         keys: keys, literal: literal, command: command))
@@ -182,8 +241,12 @@ fn execute_request(request: TmuxApiRequest) -> Result<text, text>:
         if request.endpoint == "":
             return Ok("{\"available\":true,\"server_running\":true,\"session_count\":" + str(sessions.len()) + "}")
         var parts: [text] = []
+        var count: i64 = 0
         for session in sessions:
+            if count >= MAX_TMUX_LIST_ITEMS:
+                break
             parts.push("{\"name\":\"" + escape_json(session.name) + "\",\"windows\":" + str(session.windows) + ",\"attached\":" + str(session.attached) + "}")
+            count = count + 1
         return Ok("[" + parts.join(",") + "]")
     if request.endpoint == "/sessions":
         if request.method == "POST":
@@ -194,18 +257,27 @@ fn execute_request(request: TmuxApiRequest) -> Result<text, text>:
     if request.endpoint == "/windows":
         val windows: [TmuxWindow] = tmux_list_windows_checked(request.session)?
         var parts: [text] = []
+        var count: i64 = 0
         for window in windows:
+            if count >= MAX_TMUX_LIST_ITEMS:
+                break
             parts.push("{\"index\":" + str(window.index) + ",\"name\":\"" + escape_json(window.name) + "\",\"active\":" + str(window.active) + ",\"panes\":" + str(window.panes) + "}")
+            count = count + 1
         return Ok("[" + parts.join(",") + "]")
     if request.endpoint == "/panes":
         val panes: [TmuxPane] = tmux_list_panes_checked(request.session, request.window)?
         var parts: [text] = []
+        var count: i64 = 0
         for pane in panes:
+            if count >= MAX_TMUX_LIST_ITEMS:
+                break
             parts.push("{\"index\":" + str(pane.pane_index) + ",\"active\":" + str(pane.active) + ",\"width\":" + str(pane.width) + ",\"height\":" + str(pane.height) + ",\"command\":\"" + escape_json(pane.current_command) + "\",\"pid\":" + str(pane.pid) + "}")
+            count = count + 1
         return Ok("[" + parts.join(",") + "]")
     if request.endpoint == "/capture":
         val capture: TmuxCaptureResult = tmux_capture_checked(request.session, request.window, request.pane, request.history)?
-        return Ok("{\"pane_id\":\"" + escape_json(capture.pane_id) + "\",\"rows\":" + str(capture.rows) + ",\"content\":\"" + escape_json(capture.content) + "\"}")
+        val bounded_content = tmux_truncate_utf8_tail(capture.content, MAX_TMUX_CAPTURE_BYTES)
+        return Ok("{\"pane_id\":\"" + escape_json(capture.pane_id) + "\",\"rows\":" + str(capture.rows) + ",\"content\":\"" + escape_json(bounded_content) + "\"}")
     var message: Result<text, text> = Err("Unknown tmux operation")
     if request.endpoint == "/send":
         message = tmux_send_checked(request.session, request.window, request.pane,
