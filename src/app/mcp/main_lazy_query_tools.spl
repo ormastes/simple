@@ -15,7 +15,7 @@
 use app.ponytail.audit.{ponytail_audit, ponytail_simplification_report, ponytail_debt}
 use std.common.token_budget.{smart_truncate_bytes}
 use std.io_runtime.{env_get, file_exists, file_read, process_run_bounded}
-use .main_lazy_json.{mcp_run_argv, extract_field, first_n_chars, make_tool_error, make_tool_result, shell_cmd, strip_ansi}
+use .main_lazy_json.{mcp_run_argv, extract_field, first_n_chars, make_tool_error, make_tool_result, shell_cmd, strip_ansi, mcp_is_safe_operand}
 use .pipe_search_helpers.{pipe_escape_ere_literal, pipe_build_search_pattern, pipe_scope_search_dir, pipe_search_argv, pipe_search_file, pipe_search_dir, pipe_is_missing_binary_status, pipe_has_binary_on_path}
 use .pipe_codebase_index.{pipe_codebase_search_and_symbols, pipe_codebase_workspace_symbols}
 use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
@@ -34,7 +34,7 @@ fn _mcp_json_escape(value: text) -> text:
         val b = value.byte_at(byte_off)
         val width = if b < 0x80: 1 elif b < 0xE0: 2 elif b < 0xF0: 3 else: 4
         val next_off = if byte_off + width > blen: blen else: byte_off + width
-        val ch = if b < 128: value.char_code_at(i) else: b
+        val ch = b
         if ch == 92:
             parts.push("\\\\")
         elif ch == 34:
@@ -48,7 +48,7 @@ fn _mcp_json_escape(value: text) -> text:
     parts.join("")
 
 fn _mcp_first_lines(value: text, maximum: i64) -> text:
-    var out = ""
+    var parts: [text] = []
     var count: i64 = 0
     var has_more = false
     for line in value.split("\n"):
@@ -56,10 +56,9 @@ fn _mcp_first_lines(value: text, maximum: i64) -> text:
             if line != "" or not value.ends_with("\n"):
                 has_more = true
             break
-        if count > 0:
-            out = out + "\n"
-        out = out + line
+        parts.push(line)
         count = count + 1
+    var out = parts.join("\n")
     if out != "" and (has_more or value.ends_with("\n")):
         out = out + "\n"
     out
@@ -168,11 +167,12 @@ fn handle_simple_dependencies(id: text, body: text) -> text:
         if module_name.ends_with(".mod"):
             module_name = first_n_chars(module_name, module_name.byte_len() - 4)
 
-        # One literal-argv grep for reverse dependencies.  The bounded helper
-        # replaces the old shell `head` cap without interpreting module names.
+        # One literal-argv grep -E for reverse dependencies.  Escape module_name
+        # so dots and regex metacharacters match literally (no regex injection / ReDoS).
+        val esc_mod = pipe_escape_ere_literal(module_name)
         var rev_out = ""
         var _u3: i64 = 0
-        (rev_out, _u3) = mcp_run_argv("grep", ["-r", "-n", "--include=*.spl", "--", "use.*" + module_name + "\\|import.*" + module_name, "src/"], 15000, 262144)
+        (rev_out, _u3) = mcp_run_argv("grep", ["-E", "-r", "-n", "--include=*.spl", "--", "(use|import).*" + esc_mod, "src/"], 15000, 262144)
         rev_out = _mcp_first_lines(rev_out, 30)
 
         var out_parts: [text] = []
@@ -219,6 +219,8 @@ fn handle_simple_api_diff(id: text, body: text) -> text:
     var rev = "HEAD"
     if revision != "":
         rev = revision
+    if file.contains("\u{0}") or rev.contains("\u{0}"):
+        return make_tool_error(id, -32602, "Invalid parameter: NUL byte disallowed")
 
     # Read current API in-process.  Public MCP fields must not become shell
     # syntax, even when callers pass quotes or command separators.
@@ -310,6 +312,12 @@ fn handle_simple_context(id: text, body: text) -> text:
     val sourceless_sql_query = file == "" and sql_enabled and query != ""
     if file == "" and not sourceless_sql_query:
         return make_tool_error(id, -32602, "Missing required parameter: file")
+    if file != "" and not mcp_is_safe_operand(file):
+        return make_tool_error(id, -32602, "Invalid parameter file: leading '-' or NUL byte disallowed")
+    if target != "" and not mcp_is_safe_operand(target):
+        return make_tool_error(id, -32602, "Invalid parameter target: leading '-' or NUL byte disallowed")
+    if query.contains("\u{0}") or db_path.contains("\u{0}") or source_filter.contains("\u{0}"):
+        return make_tool_error(id, -32602, "Invalid parameter: NUL byte disallowed")
     if format != "text" and format != "markdown" and format != "json":
         return make_tool_error(id, -32602, "Invalid format: " + format)
 
