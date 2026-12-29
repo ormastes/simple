@@ -21,7 +21,7 @@
 # Verdict is the LAST line of stdout and is always one of PASS / FAIL / ERROR.
 # ERROR (exit 2) means nothing was actually checked — this gate never reports a
 # vacuous pass.
-use compiler.tools.lint.main.{lint_wm_lane_boundary, wm_lane_scope_dirs}
+use compiler.tools.lint.main.{lint_wm_lane_boundary, wm_lane_baseline_keys, wm_lane_scope_dirs}
 
 use std.io_runtime.{get_args}
 use std.io_runtime.{file_exists}
@@ -67,9 +67,10 @@ fn _wmc_read_lines(path: text) -> Result<[text], text>:
             out.push(t)
     Ok(out)
 
-# One violation renders as `path:line:code`. Deliberately NOT including the
-# message: messages get reworded, and a baseline that churns on wording is a
-# baseline people delete.
+# One violation renders as `path:code:symbol:occurrence`, then ` line=N` for the
+# reader. The line is NOT part of the key (the shell gate and the comparison
+# below read the first field only), and neither is the message: a baseline that
+# churns on line drift or wording is a baseline people delete.
 fn _wmc_scan(paths: [text]) -> Result<[text], text>:
     var found: [text] = []
     for path in paths:
@@ -78,9 +79,16 @@ fn _wmc_scan(paths: [text]) -> Result<[text], text>:
         val content = match read_file_text_result(path):
             case Ok(value): value
             case Err(error): return Err("could not read {path}: {error}")
-        for w in lint_wm_lane_boundary(path, content):
-            found.push("{path}:{w.line}:{w.code}")
+        val warnings = lint_wm_lane_boundary(path, content)
+        val keys = wm_lane_baseline_keys(path, warnings)
+        var i = 0
+        while i < keys.len():
+            found.push("{keys[i]} line={warnings[i].line}")
+            i = i + 1
     Ok(found)
+
+fn _wmc_key(entry: text) -> text:
+    entry.split(" ")[0]
 
 fn main() -> Int:
     val args = _wmc_args()
@@ -109,11 +117,11 @@ fn main() -> Int:
 
     val write_to = _wmc_flag_value(args, "--write-baseline=")
     if write_to != "":
-        var body = "# WM/GUI/web/2D portable-lane violation baseline (path:line:code).\n"
+        var body = "# WM/GUI/web/2D portable-lane violation baseline (path:code:symbol:occurrence).\n"
         body = body + "# Regenerate: scripts/check/check-wm-lane-boundary.shs --write-baseline\n"
         body = body + "# This list may only SHRINK. See wm_lane_boundary_lints.spl.\n"
         for e in found:
-            body = body + e + "\n"
+            body = body + _wmc_key(e) + "\n"
         if not file_write(write_to, body):
             print("ERROR — nothing was checked: could not write {write_to}")
             return 2
@@ -134,12 +142,14 @@ fn main() -> Int:
             return 2
 
     var added: [text] = []
+    var found_keys: [text] = []
     for e in found:
-        if not _wmc_contains(baseline, e):
+        found_keys.push(_wmc_key(e))
+        if not _wmc_contains(baseline, _wmc_key(e)):
             added.push(e)
     var removed: [text] = []
     for e in baseline:
-        if not _wmc_contains(found, e):
+        if not _wmc_contains(found_keys, e):
             removed.push(e)
 
     for e in added:

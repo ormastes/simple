@@ -12,7 +12,7 @@ Exercises `lint_wm_lane_boundary` directly against real repository files and syn
 
 use std.spec.*
 use std.io_runtime.{file_read}
-use compiler.tools.lint.main.{lint_wm_lane_boundary, wm_lane_scope_dirs}
+use compiler.tools.lint.main.{lint_wm_lane_boundary, wm_lane_baseline_keys, wm_lane_scope_dirs}
 
 fn _has_code(path: text, content: text, code: text) -> bool:
     for w in lint_wm_lane_boundary(path, content):
@@ -64,6 +64,28 @@ describe "WM lane boundary lint reproducer (#176)":
         val target = "src/os/services/wm/sample_wm_service.spl"
         val bad_extern = "extern fn rt_env_get(k: text) -> text?\nfn read_k() -> text:\n    rt_env_get(\"K\") ?? \"\"\n"
         expect(_has_code(target, bad_extern, "WML002")).to_equal(true)
+
+    it "keys a baseline entry by symbol and occurrence, so moved lines are not new violations":
+        val target = "src/lib/common/ui/sample_keys.spl"
+        val first = "use std.io_runtime.{{env_get}}\nextern fn rt_env_get(k: text) -> text?\n"
+        val moved = "# one\n# two\n\n" + first
+        val keys = wm_lane_baseline_keys(target, lint_wm_lane_boundary(target, first))
+        expect(keys).to_equal([
+            "{target}:WML001:io_runtime:1",
+            "{target}:WML002:rt_env_get:1"
+        ])
+        expect(wm_lane_baseline_keys(target, lint_wm_lane_boundary(target, moved))).to_equal(keys)
+
+        # Another symbol, and a second use of the same one, are both new.
+        val swapped = first.replace("rt_env_get", "rt_env_set")
+        expect(wm_lane_baseline_keys(target, lint_wm_lane_boundary(target, swapped))).to_contain("{target}:WML002:rt_env_set:1")
+        val twice = first + "use std.io_runtime.{{file_read}}\n"
+        expect(wm_lane_baseline_keys(target, lint_wm_lane_boundary(target, twice))).to_contain("{target}:WML001:io_runtime:2")
+
+    it "does not accept SOSIX as a door: the lane may need only surface and events":
+        val target = "src/lib/common/ui/sample_sosix.spl"
+        expect(_has_code(target, "use std.nogc_sync_mut.sosix.time.{{sosix_sleep_ms}}\n", "WML001")).to_equal(true)
+        expect(_has_code(target, "use std.sosix.host.{{env_get}}\n", "WML001")).to_equal(true)
 
     it "enumerates the canonical 13 WM/GUI/web/2D scope directories":
         val dirs = wm_lane_scope_dirs()

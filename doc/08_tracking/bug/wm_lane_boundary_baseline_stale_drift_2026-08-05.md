@@ -95,3 +95,23 @@ longer holds; the set has moved with ordinary concurrent lane activity, which
 is exactly why this doc says to re-verify rather than trust a stale snapshot.
 
 Status: **closed**.
+
+## Resolved 2026-12-29: key without line numbers, complete record
+
+The baseline keyed each entry `path:line:code`. On release/1.0.0 the gate reported
+135 new violations. Compared by symbol with the tree of the last baseline commit
+(ad3295a41d): none moved since that commit, 114 were already missing from the
+record in that commit, and 21 were added after it. That record also had 49 entries
+that matched nothing. Paired by file and code, at most 42 of the 114 are old
+entries whose line had moved; at least 93 of the 135 are real.
+
+An entry is now `path:code:symbol:occurrence`. Seven violations were removed: three
+unused `rt_io_tcp_*` externs in `net/websocket_client.spl`, one in
+`net/ws_handshake.spl`, unused `env_get` imports in `play/wm/mod.spl` and
+`simple_web_html_layout_renderer_core_css_rules.spl`, and the clock import of the
+latter. The other 224 are recorded, among them `sffi.host_heap` (22 files) and
+`rt_host_gpu_queue_*` (12), which no earlier record listed under a line that existed.
+
+SOSIX is not a door of this lane: it reaches files, processes, the environment and
+clocks, which the lane may not need. `std.sosix.*` passed the rule unseen because
+only full tier paths were checked; it is a violation now (no file used it).
