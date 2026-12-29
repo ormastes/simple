@@ -50,6 +50,50 @@ impl<'a> MirLowerer<'a> {
                 dest
             })
         } else if matches!(op, BinOp::Eq | BinOp::Is | BinOp::NotEq)
+            && ((matches!(right.kind, HirExprKind::Nil)
+                && self.exists_check_value_struct_subject(left).is_some())
+                || (matches!(left.kind, HirExprKind::Nil)
+                    && self.exists_check_value_struct_subject(right).is_some()))
+        {
+            // EXISTENCE-CHECK-VS-NIL ON A VALUE STRUCT.
+            // HIR lowers `x.?` in value position to
+            //   LetIn(s, x, If(rt_is_present(s), rt_unwrap_or_self(s), Nil))
+            // whose result type is the value struct `T` itself. Comparing that
+            // directly with `None`/`nil` (`cmd.? == None`, `cmds[k].? == None`)
+            // fell past the optional-vs-nil fast path above and entered
+            // `lower_if_expr`'s `copy_mixed_shared_branch`, deep-copying `T` and
+            // its nested structs only to compare the fresh pointer against `3`
+            // (seed_struct_argument_copied_when_optional_field_read_2026-12-24).
+            // `rt_is_present` already unwraps `Some` and rejects `nil`/`None`
+            // without copying, so `x.? == None` / `is None` is `!rt_is_present(x)`
+            // and `x.? != None` is `rt_is_present(x)`.
+            let exists_expr = if matches!(right.kind, HirExprKind::Nil) { left } else { right };
+            let subject_expr = self
+                .exists_check_value_struct_subject(exists_expr)
+                .expect("checked above");
+            let subject_reg = self.lower_expr(subject_expr)?;
+            let is_negated = matches!(op, BinOp::Eq | BinOp::Is);
+            self.with_func(|func, current_block| {
+                let present = func.new_vreg();
+                let dest = is_negated.then(|| func.new_vreg());
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: Some(present),
+                    target: crate::mir::effects::CallTarget::from_name("rt_is_present"),
+                    args: vec![subject_reg],
+                });
+                if let Some(dest) = dest {
+                    block.instructions.push(MirInst::UnaryOp {
+                        dest,
+                        op: UnaryOp::Not,
+                        operand: present,
+                    });
+                    dest
+                } else {
+                    present
+                }
+            })
+        } else if matches!(op, BinOp::Eq | BinOp::Is | BinOp::NotEq)
             && ((matches!(right.kind, HirExprKind::Nil) && matches!(left.ty, TypeId::F32 | TypeId::F64))
                 || (matches!(left.kind, HirExprKind::Nil) && matches!(right.ty, TypeId::F32 | TypeId::F64)))
         {
