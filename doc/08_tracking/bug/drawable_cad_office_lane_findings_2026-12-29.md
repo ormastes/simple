@@ -1,6 +1,6 @@
 # Defects found by the drawable/CAD/Office lanes and not fixed there (2026-12-29)
 
-**Status:** items 1-9 and 12 fixed; 10, 11 and 13-16 open (after the second round,
+**Status:** items 1-9, 12 and 16 fixed; 10, 11 and 13-15 open (after the second round,
 2026-12-29). Found while implementing
 `doc/03_plan/app/drawable_cad_office/replan_2026-12-29.md`. Items 1-6 were
 confirmed by reading `release/1.0.0` at `26cd118c5cb`. The fixes brought
@@ -78,8 +78,8 @@ specs. Items 7-9 rested wholly or partly on lane reports. Items 10-11 were repro
 Three more reports from the engineering lane did not reproduce in the first run:
 `Result.map`, array `.slice` in a nested call and `"é".split("")` all worked.
 
-16. **2D restitution has no effect with two or more velocity iterations.**
-    `world2d.spl` and `solver/tgs_solver.spl` take the bounce from the current
-    speed in every iteration, so the second one cancels it. Found by reading; the
-    same defect was reproduced and fixed in the 3D world. Fix: take the bounce
-    once, before the first impulse, and recheck the 2D game specs.
+16. **2D restitution was lost, and balls sank into boxes.** `world2d` took the
+    bounce from the current speed in every iteration, and `collide_circle_aabb`
+    returned an inverted normal in three copies.
+    **Fixed:** #22016. The unused CUDA kernel text in
+    `backend_gpu/gpu_solver.spl` still has the old formula.
