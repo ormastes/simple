@@ -26,7 +26,7 @@ use app.ui.web.async_server.{AsyncWebServer, run_async_web_with_access_store}
 use app.ui.web.wm_bridge.{WmBridge}
 use app.ui.web.ui_routes.{dispatch_ui_route, ui_web_request_authorized, ui_web_resume_body_status, UiWsConnection, ui_ws_open}
 use app.ui.web.tls_serve_loop.{serve_tls, ConnStream}
-use app.ui.web.auth_params.{UI_WEB_MAX_REQUEST_HEAD_BYTES, ui_web_content_length, ui_web_body_exceeds_unauth_limit, ui_web_request_body_status, ui_web_auth_json_field, ui_web_ws_response_protocol, ui_web_ws_frame_payload_allowed, ui_web_request_id, ui_web_request_head_allowed, ui_web_request_line_allowed, ui_web_header_line_allowed, ui_web_json_security_headers, ui_web_static_script_security_headers, ui_web_html_security_headers}
+use app.ui.web.auth_params.{UI_WEB_MAX_REQUEST_HEAD_BYTES, ui_web_content_length, ui_web_body_exceeds_unauth_limit, ui_web_request_body_status, ui_web_auth_json_field, ui_web_ws_response_protocol, ui_web_ws_frame_payload_allowed, ui_web_request_id, ui_web_request_head_allowed, ui_web_request_line_allowed, ui_web_header_line_allowed, ui_web_request_head_status, ui_web_json_security_headers, ui_web_static_script_security_headers, ui_web_html_security_headers}
 use app.ui.web.taskbar_runtime.{host_taskbar_runtime_enable, host_taskbar_runtime_hides_desktop, host_taskbar_runtime_hides_taskbar, host_taskbar_runtime_mode_name, host_taskbar_runtime_native_window_html}
 use app.ui.web.json.{state_to_json, widgets_to_json}
 use app.ui.web.web_content_render.{web_content_render_request_with_active_theme}
@@ -375,16 +375,16 @@ class WebServer:
             return Err("request_head_too_large")
         val request = parse_request_line(request_line)
         var headers = ""
-        var is_ws = false
         var hi = 1
         while hi < head_line_count:
             val header_line = head_lines[hi]
             if not ui_web_header_line_allowed(header_line.byte_len()):
                 return Err("request_head_too_large")
             headers = "{headers}{header_line}\n"
-            if is_ws_upgrade_request(headers):
-                is_ws = true
             hi = hi + 1
+        if ui_web_request_head_status(request_line, headers) != "ok":
+            return Err("request_head_too_large")
+        val is_ws = is_ws_upgrade_request(headers)
         return Ok((request.0, request.1, headers, is_ws, initial_body))
 
     me handle_connection(stream: TcpStream):
@@ -671,8 +671,12 @@ fn _simple_response_with_request_id(status: i32, content_type: text, body: text,
         403: "Forbidden"
         404: "Not Found"
         405: "Method Not Allowed"
+        408: "Request Timeout"
         413: "Payload Too Large"
+        426: "Upgrade Required"
         429: "Too Many Requests"
+        431: "Request Header Fields Too Large"
+        500: "Internal Server Error"
         503: "Service Unavailable"
         _: "OK"
     var r = "HTTP/1.1 {status} {status_text}\r\n"
@@ -1003,6 +1007,8 @@ fn _wm_read_head(stream: TcpStream) -> Result<(text, text, text, text), text>:
             return Err("request_head_too_large")
         headers = "{headers}{head_lines[hi]}\n"
         hi = hi + 1
+    if ui_web_request_head_status(request_line, headers) != "ok":
+        return Err("request_head_too_large")
     return Ok((request.0, request.1, headers, initial_body))
 
 fn _wm_handle_login(stream: TcpStream, headers: text, initial_body: text, access: UiWebAccess):
@@ -1049,8 +1055,10 @@ fn _wm_handle_resume(stream: TcpStream, path: text, headers: text, body: text, a
 fn _wm_read_remaining_body(stream: TcpStream, headers: text, initial_body: text) -> text?:
     """The whole body. None: the rest of it did not arrive."""
     val content_length = ui_web_content_length(headers)
+    if content_length <= 0:
+        return Some("")
     if content_length <= initial_body.byte_len():
-        return Some(initial_body)
+        return Some(initial_body.slice(0, content_length))
     # read_exact yields bytes
     match stream.read_bytes((content_length - initial_body.byte_len()) as i32):
         Ok(b): return Some("{initial_body}{b}")

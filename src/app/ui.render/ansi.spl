@@ -71,13 +71,16 @@ val BG_WHITE: text = "\u{001b}[47m"
 # 256-Color Helpers
 # =========================================================================
 
+fn _clamp_u8(n: i32) -> i32:
+    if n < 0: 0 elif n > 255: 255 else: n
+
 pub fn fg_256(n: i32) -> text:
     """Set foreground to 256-color palette index (0-255)."""
-    return "{ESC}[38;5;{n}m"
+    return "{ESC}[38;5;{_clamp_u8(n)}m"
 
 fn bg_256(n: i32) -> text:
     """Set background to 256-color palette index (0-255)."""
-    return "{ESC}[48;5;{n}m"
+    return "{ESC}[48;5;{_clamp_u8(n)}m"
 
 # =========================================================================
 # True Color (24-bit RGB) Helpers
@@ -85,11 +88,11 @@ fn bg_256(n: i32) -> text:
 
 fn fg_rgb(r: i32, g: i32, b: i32) -> text:
     """Set foreground to 24-bit true color RGB."""
-    return "{ESC}[38;2;{r};{g};{b}m"
+    return "{ESC}[38;2;{_clamp_u8(r)};{_clamp_u8(g)};{_clamp_u8(b)}m"
 
 fn bg_rgb(r: i32, g: i32, b: i32) -> text:
     """Set background to 24-bit true color RGB."""
-    return "{ESC}[48;2;{r};{g};{b}m"
+    return "{ESC}[48;2;{_clamp_u8(r)};{_clamp_u8(g)};{_clamp_u8(b)}m"
 
 # =========================================================================
 # Utility Functions
@@ -99,23 +102,49 @@ fn colorize(text_val: text, color: text) -> text:
     """Wrap text in an ANSI color and reset."""
     return "{color}{text_val}{RESET}"
 
+fn _is_csi_final(ch: text) -> bool:
+    ch >= "@" and ch <= "~"
+
 fn strip_ansi(s: text) -> text:
-    """Remove all ANSI escape sequences from a string."""
-    var result = ""
-    var in_escape = false
-    # Use split("") to iterate by character, avoiding byte/char mismatch
+    """Remove all ANSI CSI/OSC escape sequences from a string."""
+    var parts: [text] = []
+    # State: 0 = normal, 1 = after ESC, 2 = inside CSI, 3 = inside OSC, 4 = OSC saw ESC
+    var state = 0
     val chars = s.split("")
     for ch in chars:
         if ch == "":
             pass_dn
-        elif ch == "\u{001b}":
-            in_escape = true
-        elif in_escape:
-            if ch == "m":
-                in_escape = false
-        else:
-            result = "{result}{ch}"
-    return result
+        elif state == 0:
+            if ch == "\u{001b}":
+                state = 1
+            else:
+                parts.push(ch)
+        elif state == 1:
+            if ch == "[":
+                state = 2
+            elif ch == "]":
+                state = 3
+            else:
+                # Single-char escape sequence
+                state = 0
+        elif state == 2:
+            if _is_csi_final(ch):
+                state = 0
+        elif state == 3:
+            if ch == "\u{0007}":
+                state = 0
+            elif ch == "\u{001b}":
+                state = 4
+        elif state == 4:
+            if ch == "\\":
+                state = 0
+            elif ch == "\u{0007}":
+                state = 0
+            elif ch == "\u{001b}":
+                state = 4
+            else:
+                state = 3
+    return parts.join("")
 
 # =========================================================================
 # Zero-arg code accessors (callable form: ansi_red() -> escape string)

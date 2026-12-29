@@ -10,13 +10,14 @@
 # when remote authority is absent or verification fails, and emits
 # `unit_offload_receipt.sdn` + `linker_transport_plan.sdn`.
 
-use app.io.file_ops.{file_exists, file_read, file_atomic_write}
+use app.io.file_ops.{file_exists, file_read, file_read_regular_no_follow_bounded, file_atomic_write}
 use app.io.dir_ops.{dir_create_all}
 use app.io.env_ops.{env_get}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.common.build_manager.contracts.{BuildTaskV1, BuildHostV1}
 use std.common.contracts.distributed_control_v2.{ExecutionGrantV2, OperationEnvelopeV2, ExecutionEnvironmentV2}
+use std.common.contracts.distributed_control_codec_v2.{distributed_encode_operation_v2, distributed_grant_digest_v2}
 use std.common.task_runner.compiler_service.{compiler_service_coalesce_units_v1}
 use std.nogc_sync_mut.task_runner.distributed_operation_journal_v2.{DistributedOperationJournalV2}
 use compiler.driver.driver_build.unit_action_key_v1.{
@@ -113,12 +114,25 @@ fn _uoc_unit_id_valid(unit_id: text) -> bool:
         return false
     true
 
+fn _uoc_authority_key_matches(actual: DistributedAuthorityKeyV2, expected: DistributedAuthorityKeyV2) -> bool:
+    if (actual.identity != expected.identity or actual.role != expected.role or
+            actual.revision != expected.revision or actual.public_key != expected.public_key or
+            actual.principal != expected.principal or actual.project != expected.project or
+            actual.host_id != expected.host_id or actual.operations != expected.operations or
+            actual.maximum_memory_bytes != expected.maximum_memory_bytes or
+            actual.maximum_duration_ms != expected.maximum_duration_ms or
+            actual.policy_revision != expected.policy_revision or
+            actual.revocation_epoch != expected.revocation_epoch or
+            actual.expires_at != expected.expires_at or actual.revoked != expected.revoked):
+        return false
+    true
+
 fn _uoc_auth_matches_trust_root(auth: RemoteUnitOffloadAuthV1, trust: RemoteUnitOffloadTrustRootV1) -> bool:
-    if auth.issuer.identity != trust.issuer.identity or auth.issuer.public_key != trust.issuer.public_key:
+    if not _uoc_authority_key_matches(auth.issuer, trust.issuer):
         return false
-    if auth.approver.identity != trust.approver.identity or auth.approver.public_key != trust.approver.public_key:
+    if not _uoc_authority_key_matches(auth.approver, trust.approver):
         return false
-    if auth.host_key.identity != trust.host_key.identity or auth.host_key.public_key != trust.host_key.public_key:
+    if not _uoc_authority_key_matches(auth.host_key, trust.host_key):
         return false
     if (auth.policy_revision != trust.policy_revision or
             auth.revocation_epoch != trust.revocation_epoch or
@@ -232,10 +246,11 @@ pub fn unit_offload_verify_and_admit_wal_v1(
         return Err("OFFLOAD_INVALID_UNIT_ID")
     if target_abi == "" or logical_position < 0:
         return Err("OFFLOAD_INVALID_HANDOFF_TARGET")
-    if (auth.request.id != request.id or auth.request.payload_digest != request.payload_digest or
-            auth.request.host_id != request.host_id or auth.request.operation != request.operation or
-            auth.request.environment_digest != request.environment_digest or
-            auth.signed.grant.id != grant.id or auth.signed.grant.environment_digest != grant.environment_digest or
+    val auth_req_wire = distributed_encode_operation_v2(auth.request)?
+    val caller_req_wire = distributed_encode_operation_v2(request)?
+    val auth_grant_digest = distributed_grant_digest_v2(auth.signed.grant)?
+    val caller_grant_digest = distributed_grant_digest_v2(grant)?
+    if (auth_req_wire != caller_req_wire or auth_grant_digest != caller_grant_digest or
             auth.task.id != task.id or auth.task.cache_key != task.cache_key or
             auth.task.producer_digest != task.producer_digest or
             auth.expected.host_id != host.id or auth.expected.operation_id != request.id or
@@ -350,6 +365,7 @@ pub fn unit_offload_execute_dispatch_plan_v1(
         object_handoff_policy_default_v1(false), spool_root, cas_root)
     var diagnostics: [text] = []
 
+    var remaining_remote_slots = eff_remote_slots
     for u in remote_units:
         if not _uoc_unit_id_valid(u.unit_id):
             receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
@@ -371,12 +387,19 @@ pub fn unit_offload_execute_dispatch_plan_v1(
                 continue
             diagnostics.push("cas-admit-failed:{u.unit_id}:{admitted.error}")
 
-        if not has_remote_authority or eff_remote_slots <= 0:
+        if not has_remote_authority or remaining_remote_slots <= 0:
             receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
             receipt.fallback_unit_ids.push(u.unit_id)
             val reason = if not has_remote_authority: "remote-authority-absent" else: "remote-slots-exhausted"
             diagnostics.push("local-fallback:{u.unit_id}:{reason}")
             continue
+        if trusted_authority.is_none():
+            # Fail closed: never trust remote-supplied authority keys without a pinned trust root.
+            receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+            receipt.fallback_unit_ids.push(u.unit_id)
+            diagnostics.push("local-fallback:{u.unit_id}:OFFLOAD_MISSING_TRUST_ROOT")
+            continue
+        remaining_remote_slots = remaining_remote_slots - 1
 
         val attempt = remote_fetch_fn(u, plan)
         if not attempt.available:
@@ -518,7 +541,10 @@ pub fn unit_offload_dispatch_cli_v1(args: [text]) -> i64:
             elif arg == "--max-jobs":
                 match v.to_int():
                     case Some(n):
-                        if n > 0: max_jobs = n
+                        if n <= 0:
+                            print "buildrunner: invalid --max-jobs value (must be > 0): {v}"
+                            return 2
+                        max_jobs = n
                     case None:
                         print "buildrunner: invalid --max-jobs value: {v}"
                         return 2
@@ -545,7 +571,12 @@ pub fn unit_offload_dispatch_cli_v1(args: [text]) -> i64:
     if spool_root == "":
         spool_root = "{dispatch_dir}/spool"
 
-    val plan = match unit_offload_dispatch_parse_sdn_v1(file_read(dispatch_path)):
+    val dispatch_text = match file_read_regular_no_follow_bounded(dispatch_path, 16777216):
+        case Ok(t): t
+        case Err(msg):
+            print "buildrunner: failed to read offload dispatch file: {msg}"
+            return 2
+    val plan = match unit_offload_dispatch_parse_sdn_v1(dispatch_text):
         case Ok(p): p
         case Err(msg):
             print "buildrunner: invalid unit_offload_dispatch.sdn: {msg}"

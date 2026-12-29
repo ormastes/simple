@@ -140,7 +140,10 @@ fn builder_cli_exact_repeat_ok_v1(run: BuildRunV1, config: BuilderCliV1,
     val stamp_path = config.state + "/verified_run.sdn"
     if not file_exists(stamp_path) or not file_exists(config.state + "/journal.sdn"):
         return false
-    if file_read(stamp_path) != "BUILDER_VERIFIED_RUN_V1\t{manifest_digest}\n":
+    val stamp_text = match file_read_regular_no_follow_bounded(stamp_path, 4096):
+        case Ok(v): v
+        case Err(_): return false
+    if stamp_text != "BUILDER_VERIFIED_RUN_V1\t{manifest_digest}\n":
         return false
     # A copied legacy stamp must never bypass a different journal identity.
     val expected = "BUILDER_MANAGER_V1\t{manifest_digest}\n"
@@ -405,8 +408,20 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         return 2
     val journal = config.state + "/journal.sdn"
     if file_exists(journal):
-        val wal_content = if file_exists(wal_path): file_read(wal_path) else: ""
-        match build_runner_decode_bound_with_wal_v2(run, file_read(journal), wal_content, manifest_digest):
+        val wal_content = if file_exists(wal_path):
+            match file_read_regular_no_follow_bounded(wal_path, 16777216):
+                case Ok(v): v
+                case Err(msg):
+                    print "builder: cannot read wal: {msg}"
+                    return 2
+        else:
+            ""
+        val journal_content = match file_read_regular_no_follow_bounded(journal, 16777216):
+            case Ok(v): v
+            case Err(msg):
+                print "builder: cannot read journal: {msg}"
+                return 2
+        match build_runner_decode_bound_with_wal_v2(run, journal_content, wal_content, manifest_digest):
             case Ok(restored): state = restored
             case Err(message):
                 print "builder: cannot resume: {message}"
@@ -687,6 +702,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                 state.error = "cannot persist dispatch intent"
             else:
                 state_dirty = false
+                var wave_pos = 0
                 for item in dispatch_wave:
                     val index = item.0
                     val task = item.1
@@ -701,6 +717,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                             exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
                         val cleaned = builder_cli_cancel_v1(active)
                         val unknown_cleaned = builder_cli_cancel_v1(unknown)
+                        child_exit_wait_close(exit_wait)
                         print "builder: cancelled during dispatch; worker cleanup confirmed={cleaned}; unknown cleanup={unknown_cleaned}"
                         return 130
                     if attempt.error != "":
@@ -712,6 +729,17 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                         wal_batch = task_journal_batch_push_v1(wal_batch, "ACCEPT_FAIL", state.tasks[index], index, host.id, "FAILED")
                         if state.error == "" and not builder_write_result_v1(config.state + "/receipts/" + task.id + ".sdn", failed):
                             state.error = "cannot persist launch failure"
+                        # Revert any later wave entries that were flushed as DISPATCH but never spawned.
+                        var rem_pos = wave_pos + 1
+                        while rem_pos < dispatch_wave.len():
+                            val unstarted = dispatch_wave[rem_pos]
+                            val u_idx = unstarted.0
+                            val u_task = unstarted.1
+                            val u_host = unstarted.2
+                            if u_idx >= 0 and u_idx < state.statuses.len() and state.statuses[u_idx] == "RUNNING":
+                                state.statuses[u_idx] = "PENDING"
+                                wal_batch = task_journal_batch_push_v1(wal_batch, "ACCEPT_FAIL", state.tasks[u_idx], u_idx, u_host.id, "PENDING")
+                            rem_pos = rem_pos + 1
                         print "builder: {task.id} launch failed: {attempt.error}"
                         state.error = "transport launch failed for " + task.id + ": " + attempt.error
                         state_dirty = true
@@ -721,21 +749,26 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                         active = active.push(attempt)
                         exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
                         print "builder: {task.id} dispatched host={host.id} attempt={task.attempt}"
+                    wave_pos = wave_pos + 1
         if state.error != "":
             val cleaned = builder_cli_cancel_v1(active)
+            val unknown_cleaned = builder_cli_cancel_v1(unknown)
             val flushed_err2 = builder_cli_wal_flush_v1(wal_batch, wal_path, config.trace_stages, "cleanup-wal")
             wal_batch = flushed_err2.0
             val compacted_err2 = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "cleanup")
             wal_batch = compacted_err2.0
             val saved = compacted_err2.1
-            print "builder: {state.error}; cleanup={cleaned}; journal={saved}"
+            child_exit_wait_close(exit_wait)
+            print "builder: {state.error}; cleanup={cleaned}; unknown_cleanup={unknown_cleaned}; journal={saved}"
             return 2
         if task_journal_batch_needs_checkpoint_v1(wal_batch):
             val compacted = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "checkpoint")
             wal_batch = compacted.0
             if not compacted.1:
                 val cleaned = builder_cli_cancel_v1(active)
-                print "builder: journal checkpoint failed; cleanup={cleaned}"
+                val unknown_cleaned = builder_cli_cancel_v1(unknown)
+                child_exit_wait_close(exit_wait)
+                print "builder: journal checkpoint failed; cleanup={cleaned}; unknown_cleanup={unknown_cleaned}"
                 return 2
             state_dirty = false
         elif wal_batch.pending_events.len() > 0 or state_dirty:
@@ -743,10 +776,13 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
             wal_batch = flushed.0
             if not flushed.1:
                 val cleaned = builder_cli_cancel_v1(active)
-                print "builder: journal write failed; cleanup={cleaned}"
+                val unknown_cleaned = builder_cli_cancel_v1(unknown)
+                child_exit_wait_close(exit_wait)
+                print "builder: journal write failed; cleanup={cleaned}; unknown_cleanup={unknown_cleaned}"
                 return 2
             state_dirty = false
         if active.len() == 0 and not changed and not build_runner_done(state):
+            child_exit_wait_close(exit_wait)
             print "builder: no further runnable work; unresolved owned attempts={unknown.len()}"
             return 2
         if changed:

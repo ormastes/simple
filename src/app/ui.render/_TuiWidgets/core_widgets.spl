@@ -58,6 +58,34 @@ fn _eighth_block_char(rem: i64) -> text:
     if rem == 7: return "\u{2589}"
     return "\u{2588}"
 
+val MAX_TUI_RENDER_DEPTH: i32 = 128
+
+fn _tui_strip_ctrl(s: text) -> text:
+    """Strip ESC/C0/C1 control chars so untrusted widget text cannot inject terminal sequences."""
+    var parts: [text] = []
+    for ch in s.split(""):
+        if ch == "" or ch == "\u{001b}" or ch == "\u{009b}" or ch == "\r" or ch == "\u{0007}":
+            pass_dn
+        else:
+            parts.push(ch)
+    parts.join("")
+
+fn _tui_ancestor_contains(ancestors: [text], node_id: text) -> bool:
+    if node_id == "":
+        return false
+    for existing in ancestors:
+        if existing == node_id:
+            return true
+    return false
+
+fn _tui_with_ancestor(ancestors: [text], node_id: text) -> [text]:
+    var next: [text] = []
+    for existing in ancestors:
+        next.push(existing)
+    if node_id != "":
+        next.push(node_id)
+    next
+
 fn render_tui_core_widget(screen: Screen, node: WidgetNode, rect: WidgetRect, state: UIState) -> Screen:
     """Render a single widget to the TUI screen buffer."""
     val is_focused = node.id == state.focused_id
@@ -133,21 +161,22 @@ struct TreeRenderResult:
     next_row: i32
 
 fn render_tui_tree_node_rows(screen: Screen, node: WidgetNode, x: i32, y: i32, w: i32, max_y: i32, focused: bool, depth: i32, theme: text) -> TreeRenderResult:
-    """Render a treenode and its children recursively, returning updated screen and next row."""
-    var s = screen
-    if y >= max_y:
-        return TreeRenderResult(screen: s, next_row: y)
+    var visited: [text] = []
+    return _render_tui_tree_node_rows_inner(screen, node, x, y, w, max_y, focused, depth, theme, visited)
 
-    val label = node.get_prop("label")
+fn _render_tui_tree_node_rows_inner(screen: Screen, node: WidgetNode, x: i32, y: i32, w: i32, max_y: i32, focused: bool, depth: i32, theme: text, visited: [text]) -> TreeRenderResult:
+    """Render a treenode and its children recursively with depth & cycle guards."""
+    var s = screen
+    if y >= max_y or depth > MAX_TUI_RENDER_DEPTH or _tui_ancestor_contains(visited, node.id):
+        return TreeRenderResult(screen: s, next_row: y)
+    val next_visited = _tui_with_ancestor(visited, node.id)
+
+    val label = _tui_strip_ctrl(node.get_prop("label"))
     val expanded = node.get_prop("expanded")
     val has_children = node.child_count() > 0
 
     # Build indent
-    var indent = ""
-    var d = 0
-    while d < depth:
-        indent = "{indent}  "
-        d = d + 1
+    val indent = "  ".repeat(if depth < 0: 0 else: depth)
 
     # Build marker
     var marker = "  "
@@ -168,7 +197,7 @@ fn render_tui_tree_node_rows(screen: Screen, node: WidgetNode, x: i32, y: i32, w
             if row >= max_y:
                 break
             val is_child_focused = false
-            val result = render_tui_tree_node_rows(s, child, x, row, w, max_y, is_child_focused, depth + 1, theme)
+            val result = _render_tui_tree_node_rows_inner(s, child, x, row, w, max_y, is_child_focused, depth + 1, theme, next_visited)
             s = result.screen
             row = result.next_row
 
@@ -195,7 +224,7 @@ fn render_tui_panel(screen: Screen, node: WidgetNode, rect: WidgetRect, focused:
 fn render_tui_text(screen: Screen, node: WidgetNode, rect: WidgetRect, focused: bool, theme: text) -> Screen:
     val content = node.get_prop("content")
     val label = node.get_prop("label")
-    val display = if content != "": content else: label
+    val display = _tui_strip_ctrl(if content != "": content else: label)
     if display == "":
         return screen
     var s = screen
@@ -712,7 +741,8 @@ fn render_tui_scroll(screen: Screen, node: WidgetNode, rect: WidgetRect, state: 
     var s = screen
     val theme = resolve_theme(state)
     val offset_str = node.get_prop("scroll_offset")
-    val offset = tui_int_or(offset_str, 0)
+    val raw_offset = tui_int_or(offset_str, 0)
+    val offset = if raw_offset < 0: 0 else: raw_offset
     val total_children = node.child_count()
 
     # Render visible children within the rect
@@ -720,9 +750,7 @@ fn render_tui_scroll(screen: Screen, node: WidgetNode, rect: WidgetRect, state: 
     var child_idx = offset
     while child_idx < total_children and row < rect.y + rect.h:
         val child = node.child_at(child_idx)
-        if child != nil:
-            val is_child_focused = child.id == state.focused_id
-            val child_theme = resolve_theme(state)
+        if child != nil and child.id != node.id:
             s = render_tui_core_widget(s, child, WidgetRect.new(child.id, rect.x, row, rect.w - 1, 1), state)
             row = row + 1
         child_idx = child_idx + 1

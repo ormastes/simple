@@ -4,6 +4,7 @@
 # Used by dashboard, office/sheets, llm_dashboard, and other apps.
 
 use app.dashboard.render.colors.{BOLD, RESET, DIM}
+use common.web.html_escape.{html_escape_core}
 
 # =========================================================================
 # Column Alignment
@@ -62,7 +63,7 @@ class TableBuilder:
     # Set column alignment
     fn set_alignment(column: i32, alignment: i32) -> TableBuilder:
         var new_aligns = self.alignments
-        if column < new_aligns.len():
+        if column >= 0 and column < new_aligns.len():
             new_aligns[column] = alignment
         return TableBuilder {
             headers: self.headers,
@@ -78,7 +79,7 @@ class TableBuilder:
     # Set max width for a column (0 = no limit)
     fn set_max_width(column: i32, width: i32) -> TableBuilder:
         var new_maxw = self.max_widths
-        if column < new_maxw.len():
+        if column >= 0 and column < new_maxw.len():
             new_maxw[column] = width
         return TableBuilder {
             headers: self.headers,
@@ -154,7 +155,7 @@ class TableBuilder:
 
     # Get sorted rows (simple insertion sort)
     fn get_sorted_rows() -> [[text]]:
-        if self.sort_column < 0:
+        if self.sort_column < 0 or self.rows.len() <= 1:
             return self.rows
         var sorted = self.rows
         val col = self.sort_column
@@ -186,50 +187,51 @@ class TableBuilder:
         self.calculate_widths()
         val sorted_rows = self.get_sorted_rows()
 
-        var output = ""
+        var parts: [text] = []
 
         if self.use_borders:
-            # Top border
-            output = "{output}{self.render_border()}\n"
+            parts.push(self.render_border())
+            parts.push("\n")
 
-        # Headers
-        output = "{output}{self.render_header()}\n"
+        parts.push(self.render_header())
+        parts.push("\n")
 
         if self.use_borders:
-            # Separator
-            output = "{output}{self.render_border()}\n"
+            parts.push(self.render_border())
+            parts.push("\n")
 
-        # Rows
         for row in sorted_rows:
-            output = "{output}{self.render_row(row)}\n"
+            parts.push(self.render_row(row))
+            parts.push("\n")
 
         if self.use_borders:
-            # Bottom border
-            output = "{output}{self.render_border()}\n"
+            parts.push(self.render_border())
+            parts.push("\n")
 
-        return output
+        return parts.join("")
 
     # Build HTML table
     fn build_html() -> text:
         self.calculate_widths()
         val sorted_rows = self.get_sorted_rows()
 
-        var h = "<table class=\"data-table\">"
+        var parts: [text] = ["<table class=\"data-table\"><thead><tr>"]
 
-        # Headers
-        h = "{h}<thead><tr>"
         for i in 0..self.headers.len():
-            val align_style = match self.alignments[i]:
-                1 => " style=\"text-align:right\""
-                2 => " style=\"text-align:center\""
-                _ => ""
-            h = "{h}<th{align_style}>{self.headers[i]}</th>"
-        h = "{h}</tr></thead>"
+            val align_style = if i < self.alignments.len():
+                match self.alignments[i]:
+                    1 => " style=\"text-align:right\""
+                    2 => " style=\"text-align:center\""
+                    _ => ""
+            else:
+                ""
+            parts.push("<th{align_style}>")
+            parts.push(html_escape_core(self.headers[i]))
+            parts.push("</th>")
+        parts.push("</tr></thead><tbody>")
 
-        # Body
-        h = "{h}<tbody>"
         for row in sorted_rows:
-            h = "{h}<tr>"
+            parts.push("<tr>")
             for i in 0..row.len():
                 val cell = if i < self.max_widths.len() and self.max_widths[i] > 0:
                     self.truncate_cell(row[i], self.max_widths[i])
@@ -242,45 +244,48 @@ class TableBuilder:
                         _ => ""
                 else:
                     ""
-                h = "{h}<td{align_style}>{cell}</td>"
-            h = "{h}</tr>"
-        h = "{h}</tbody></table>"
-        return h
+                parts.push("<td{align_style}>")
+                parts.push(html_escape_core(cell))
+                parts.push("</td>")
+            parts.push("</tr>")
+        parts.push("</tbody></table>")
+        return parts.join("")
 
     # Render border line
     fn render_border() -> text:
-        var line = "+"
+        var parts: [text] = ["+"]
         for width in self.column_widths:
-            line = "{line}-"
-            for i in 0..width:
-                line = "{line}-"
-            line = "{line}-+"
-        return line
+            val safe_w = if width < 0: 0 else: width
+            parts.push("-".repeat(safe_w + 2))
+            parts.push("+")
+        return parts.join("")
 
     # Render header row
     fn render_header() -> text:
-        var line = if self.use_borders: "|" else: ""
+        var parts: [text] = [if self.use_borders: "|" else: ""]
         val sep = if self.use_borders: " |" else: "  "
         val pre = if self.use_borders: " " else: ""
         for i in 0..self.headers.len():
-            val header = self.truncate_cell(self.headers[i], self.max_widths[i])
-            val width = self.column_widths[i]
-            val aligned = self.align_cell(header, width, self.alignments[i])
-            line = "{line}{pre}{BOLD}{aligned}{RESET}{sep}"
-        return line
+            val max_w = if i < self.max_widths.len(): self.max_widths[i] else: 0
+            val header = self.truncate_cell(self.headers[i], max_w)
+            val width = if i < self.column_widths.len(): self.column_widths[i] else: header.len()
+            val alignment = if i < self.alignments.len(): self.alignments[i] else: ALIGN_LEFT
+            val aligned = self.align_cell(header, width, alignment)
+            parts.push("{pre}{BOLD}{aligned}{RESET}{sep}")
+        return parts.join("")
 
     # Render data row
     fn render_row(row: [text]) -> text:
-        var line = if self.use_borders: "|" else: ""
+        var parts: [text] = [if self.use_borders: "|" else: ""]
         val sep = if self.use_borders: " |" else: "  "
         val pre = if self.use_borders: " " else: ""
         for i in 0..row.len():
             val cell = self.truncate_cell(row[i], if i < self.max_widths.len(): self.max_widths[i] else: 0)
-            val width = self.column_widths[i]
+            val width = if i < self.column_widths.len(): self.column_widths[i] else: cell.len()
             val alignment = if i < self.alignments.len(): self.alignments[i] else: ALIGN_LEFT
             val aligned = self.align_cell(cell, width, alignment)
-            line = "{line}{pre}{aligned}{sep}"
-        return line
+            parts.push("{pre}{aligned}{sep}")
+        return parts.join("")
 
 # =========================================================================
 # Helper Functions
@@ -291,22 +296,14 @@ fn pad_right(s: text, width: i32) -> text:
     val len = s.len()
     if len >= width:
         return s
-
-    var result = s
-    for i in len..width:
-        result = "{result} "
-    return result
+    return s + " ".repeat(width - len)
 
 # Pad string to the left
 fn pad_left(s: text, width: i32) -> text:
     val len = s.len()
     if len >= width:
         return s
-
-    var result = ""
-    for i in len..width:
-        result = "{result} "
-    return "{result}{s}"
+    return " ".repeat(width - len) + s
 
 # Center string
 pub fn center(s: text, width: i32) -> text:
@@ -317,14 +314,7 @@ pub fn center(s: text, width: i32) -> text:
     val padding = width - len
     val left_pad = padding / 2
     val right_pad = padding - left_pad
-
-    var result = ""
-    for i in 0..left_pad:
-        result = "{result} "
-    result = "{result}{s}"
-    for i in 0..right_pad:
-        result = "{result} "
-    return result
+    return " ".repeat(left_pad) + s + " ".repeat(right_pad)
 
 # =========================================================================
 # Convenience Functions
@@ -341,21 +331,25 @@ fn render_kv_table(pairs: [(text, text)]) -> text:
 
 # Render HTML table with row limit
 fn render_html_table_limited(headers: [text], rows: [[text]], max_rows: i32) -> text:
-    var h = "<table class=\"data-table\"><tr>"
+    var parts: [text] = ["<table class=\"data-table\"><tr>"]
     for header in headers:
-        h = "{h}<th>{header}</th>"
-    h = "{h}</tr>"
+        parts.push("<th>")
+        parts.push(html_escape_core(header))
+        parts.push("</th>")
+    parts.push("</tr>")
     var count = 0
     for row in rows:
         if count >= max_rows:
             break
-        h = "{h}<tr>"
+        parts.push("<tr>")
         for cell in row:
-            h = "{h}<td>{cell}</td>"
-        h = "{h}</tr>"
+            parts.push("<td>")
+            parts.push(html_escape_core(cell))
+            parts.push("</td>")
+        parts.push("</tr>")
         count = count + 1
-    h = "{h}</table>"
-    h
+    parts.push("</table>")
+    parts.join("")
 
 # =========================================================================
 # Exports

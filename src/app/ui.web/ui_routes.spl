@@ -413,9 +413,6 @@ fn _handle_resume_route(stream: ConnStream, path: text, headers: text, body: tex
             return
         Ok(_):
             pass_do_nothing("resume bearer verified; request handling continues")
-    val session_id = ui_web_auth_json_field(body, "session_id")
-    val rev_str = ui_web_auth_json_field(body, "snapshot_revision")
-    val seq_str = ui_web_auth_json_field(body, "last_sequence")
     val resume_status = ui_web_resume_body_status(body)
     if resume_status == "body_too_large":
         val too_large = "{\"error\": \"request_body_too_large\"}"
@@ -425,9 +422,12 @@ fn _handle_resume_route(stream: ConnStream, path: text, headers: text, body: tex
         val bad = "{\"error\": \"invalid_resume_body\"}"
         stream.write_all(_ui_json_response(400, bad))
         return
+    val session_id = ui_web_auth_json_field(body, "session_id")
+    val rev_str = ui_web_auth_json_field(body, "snapshot_revision")
+    val seq_str = ui_web_auth_json_field(body, "last_sequence")
     val rev: u64 = if rev_str == "": 0 else: _parse_u64(rev_str)
     val seq: i64 = if seq_str == "": 0 else: (seq_str.parse_i64() ?? 0)
-    val resp_json = "{\"session_id\": \"{session_id}\", \"snapshot_revision\": {rev}, \"last_sequence\": {seq}}"
+    val resp_json = "{\"session_id\": \"{escape_json_string(session_id)}\", \"snapshot_revision\": {rev}, \"last_sequence\": {seq}}"
     stream.write_all(_ui_json_response(200, resp_json))
 
 # =========================================================================
@@ -473,18 +473,23 @@ fn _read_ws_frame_conn(stream: ConnStream) -> text?:
                 return nil
 
             val opcode = byte0 & 0x0F
-            # 0x8 = connection close, 0x9 = ping, 0xA = pong
-            if opcode == 0x8:
-                return nil
+            # 0x1 = text frame; reject close (0x8) and unexpected control/binary opcodes
+            if opcode != 0x1:
+                return None
 
             val masked = (byte1 & 0x80) != 0
+            # RFC 6455 section 5.1: client-to-server frames MUST be masked
+            if not masked:
+                return None
             var payload_len: i64 = (byte1 & 0x7F) as i64
 
             if payload_len == 126:
                 match stream.read_bytes(2):
                     Err(_):
-                        return nil
+                        return None
                     Ok(ext):
+                        if ext.len() != 2:
+                            return None
                         var b0: u8 = 0
                         var b1: u8 = 0
                         var idx = 0
@@ -496,31 +501,37 @@ fn _read_ws_frame_conn(stream: ConnStream) -> text?:
             elif payload_len == 127:
                 match stream.read_bytes(8):
                     Err(_):
-                        return nil
+                        return None
                     Ok(ext):
+                        if ext.len() != 8:
+                            return None
                         var acc: i64 = 0
+                        var ei = 0
                         for b in ext:
+                            if ei < 4 and b != 0u8:
+                                return None
                             acc = acc * 256 + (b as i64)
+                            ei = ei + 1
                         payload_len = acc
             if not ui_web_ws_frame_payload_allowed(payload_len):
-                return nil
+                return None
 
             var mask_key: [u8] = []
             if masked:
                 match stream.read_bytes(4):
                     Err(_):
-                        return nil
+                        return None
                     Ok(mk):
+                        if mk.len() != 4:
+                            return None
                         mask_key = mk
 
             match stream.read_bytes(payload_len):
                 Err(_):
-                    return nil
+                    return None
                 Ok(payload_bytes):
-                    if not masked:
-                        return match bytes_to_text_checked(payload_bytes):
-                            case Ok(t): t
-                            case Err(_): None
+                    if payload_bytes.len() != payload_len:
+                        return None
                     val payload_count = payload_bytes.len()
                     if payload_count == 0:
                         return ""
@@ -551,7 +562,9 @@ fn _read_ws_frame_conn(stream: ConnStream) -> text?:
                         case Err(_): None
 
 fn _send_error(out_ch: BoundedChannel<text>, session_id: text, code: text, message: text):
-    val payload = "{\"code\": \"{code}\", \"message\": \"{message}\", \"retry_after_ms\": 0}"
+    val safe_code = escape_json_string(code)
+    val safe_msg = escape_json_string(message)
+    val payload = "{\"code\": \"{safe_code}\", \"message\": \"{safe_msg}\", \"retry_after_ms\": 0}"
     val frame = make_wire_frame("error", session_id, "null", payload)
     out_ch.send(frame)
 

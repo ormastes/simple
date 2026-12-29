@@ -3,9 +3,9 @@
 # strictly orthogonal to file_workers, compiler_threads, and io_concurrency,
 # with exact-repeat short-circuiting before graph/journal initialization,
 # tiny-task coalescing, append-only WAL batching, and pipelined/sequential parity.
-use app.io.file_ops.{file_exists, file_read, file_atomic_write, file_append, file_hash_sha256}
+use app.io.file_ops.{file_exists, file_read, file_read_regular_no_follow_bounded, file_is_regular_no_follow, file_atomic_write, file_append, file_hash_sha256}
 use app.io.dir_ops.{dir_create_all}
-use std.common.build_manager.contracts.{BuildTaskV1, BuildHostV1, BuildRunV1, builder_digest_valid_v1, builder_task_identity_v1}
+use std.common.build_manager.contracts.{BuildTaskV1, BuildHostV1, BuildRunV1, builder_digest_valid_v1, builder_relative_path_valid_v1, builder_task_identity_v1}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.task_runner.compiler_service.{
     RUNNER_MODE_OFF, RUNNER_MODE_ON_COLD, RUNNER_MODE_ON_WARM,
@@ -61,16 +61,25 @@ fn _csa_error_response(req_digest: text, mode: text, msg: text) -> CompilerServi
         diagnostics: [],
         error: msg)
 
+fn _csa_has_ctrl_or_tab(s: text) -> bool:
+    s.contains("\n") or s.contains("\r") or s.contains("\t") or s.contains("\0")
+
 pub fn compiler_service_stamp_encode_v1(stamp: CompilerServiceVerifiedStampV1) -> text:
     if not builder_digest_valid_v1(stamp.request_digest):
+        return ""
+    if _csa_has_ctrl_or_tab(stamp.runner_mode):
         return ""
     var lines: [text] = [
         "SIMPLE-COMPILER-VERIFIED-STAMP-1\t" + stamp.request_digest + "\t" + stamp.runner_mode + "\t" + str(stamp.exit_code)
     ]
     for a in stamp.artifacts:
+        if _csa_has_ctrl_or_tab(a.unit_id) or _csa_has_ctrl_or_tab(a.output_path) or not builder_relative_path_valid_v1(a.output_path) or not builder_digest_valid_v1(a.output_digest) or a.byte_len < 0:
+            return ""
         lines = lines.push("ART\t" + a.unit_id + "\t" + a.output_path + "\t" + a.output_digest + "\t" + str(a.byte_len))
     for d in stamp.diagnostics:
-        lines = lines.push("DIAG\t" + d.unit_id + "\t" + d.severity + "\t" + d.code + "\t" + d.message.replace("\n", " ").replace("\t", " "))
+        if _csa_has_ctrl_or_tab(d.unit_id) or _csa_has_ctrl_or_tab(d.severity) or _csa_has_ctrl_or_tab(d.code):
+            return ""
+        lines = lines.push("DIAG\t" + d.unit_id + "\t" + d.severity + "\t" + d.code + "\t" + d.message.replace("\n", " ").replace("\r", " ").replace("\t", " "))
     lines.join("\n") + "\n"
 
 pub fn compiler_service_stamp_decode_v1(payload: text) -> Result<CompilerServiceVerifiedStampV1, text>:
@@ -93,7 +102,7 @@ pub fn compiler_service_stamp_decode_v1(payload: text) -> Result<CompilerService
         val f = line.split("\t")
         if f[0] == "ART" and f.len() == 5:
             val blen = f[4].to_int() ?? -1
-            if blen < 0 or not builder_digest_valid_v1(f[3]):
+            if blen < 0 or not builder_digest_valid_v1(f[3]) or not builder_relative_path_valid_v1(f[2]):
                 return Err("invalid artifact row in verified stamp")
             artifacts = artifacts.push(CompilerServiceArtifactV1(
                 unit_id: f[1], output_path: f[2], output_digest: f[3], byte_len: blen))
@@ -119,8 +128,10 @@ pub fn compiler_service_verified_outputs_match_v1(
     if output_root == "":
         return true
     for a in stamp.artifacts:
+        if not builder_relative_path_valid_v1(a.output_path):
+            return false
         val full = output_root + "/" + a.output_path
-        if not file_exists(full):
+        if not file_is_regular_no_follow(full):
             return false
         val observed = file_hash_sha256(full) ?? ""
         if observed != a.output_digest:
@@ -267,29 +278,35 @@ pub fn compiler_service_buildrunner_execute_v1(
     if req.concurrency.runner_mode == RUNNER_MODE_OFF:
         var mem_stamp: CompilerServiceVerifiedStampV1? = None
         if state_dir != "" and file_exists(state_dir + "/verified_repeat.sdn"):
-            match compiler_service_stamp_decode_v1(file_read(state_dir + "/verified_repeat.sdn")):
-                case Ok(s): mem_stamp = Some(s)
+            match file_read_regular_no_follow_bounded(state_dir + "/verified_repeat.sdn", 16777216):
+                case Ok(stamp_bytes):
+                    match compiler_service_stamp_decode_v1(stamp_bytes):
+                        case Ok(s): mem_stamp = Some(s)
+                        case Err(_): ()
                 case Err(_): ()
         return compiler_service_direct_execute_v1(req, mem_stamp, output_root, execute_batch_fn)
     # Exact verified repeat short-circuits BEFORE graph/journal initialization!
     if req.concurrency.short_circuit_exact_repeat and state_dir != "" and file_exists(state_dir + "/verified_repeat.sdn"):
-        match compiler_service_stamp_decode_v1(file_read(state_dir + "/verified_repeat.sdn")):
-            case Ok(verified):
-                if compiler_service_exact_repeat_matches_v1(req, verified.request_digest) and
-                        compiler_service_verified_outputs_match_v1(verified, output_root):
-                    return CompilerServiceResponseV1(
-                        ok: verified.exit_code == 0,
-                        exit_code: verified.exit_code,
-                        request_digest: req_digest,
-                        runner_mode: req.concurrency.runner_mode,
-                        short_circuited: true,
-                        graph_initialized: false,
-                        journal_initialized: false,
-                        worker_dispatches: 0,
-                        coalesced_batches: 0,
-                        artifacts: _csa_sort_artifacts(verified.artifacts),
-                        diagnostics: _csa_sort_diagnostics(verified.diagnostics),
-                        error: "")
+        match file_read_regular_no_follow_bounded(state_dir + "/verified_repeat.sdn", 16777216):
+            case Ok(stamp_bytes):
+                match compiler_service_stamp_decode_v1(stamp_bytes):
+                    case Ok(verified):
+                        if compiler_service_exact_repeat_matches_v1(req, verified.request_digest) and
+                                compiler_service_verified_outputs_match_v1(verified, output_root):
+                            return CompilerServiceResponseV1(
+                                ok: verified.exit_code == 0,
+                                exit_code: verified.exit_code,
+                                request_digest: req_digest,
+                                runner_mode: req.concurrency.runner_mode,
+                                short_circuited: true,
+                                graph_initialized: false,
+                                journal_initialized: false,
+                                worker_dispatches: 0,
+                                coalesced_batches: 0,
+                                artifacts: _csa_sort_artifacts(verified.artifacts),
+                                diagnostics: _csa_sort_diagnostics(verified.diagnostics),
+                                error: "")
+                    case Err(_): ()
             case Err(_): ()
     val batches = compiler_service_coalesce_units_v1(
         req.units,
@@ -404,7 +421,10 @@ pub fn compiler_service_buildrunner_execute_v1(
             exit_code: code,
             artifacts: sorted_art,
             diagnostics: sorted_diag)
-        val _saved = file_atomic_write(state_dir + "/verified_repeat.sdn", compiler_service_stamp_encode_v1(stamp))
+        val encoded_stamp = compiler_service_stamp_encode_v1(stamp)
+        if encoded_stamp != "":
+            if not file_atomic_write(state_dir + "/verified_repeat.sdn", encoded_stamp):
+                return _csa_error_response(req_digest, req.concurrency.runner_mode, "failed to write verified_repeat.sdn")
     CompilerServiceResponseV1(
         ok: not has_error,
         exit_code: code,
