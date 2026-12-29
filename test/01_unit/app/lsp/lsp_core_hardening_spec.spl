@@ -1,0 +1,172 @@
+# Focused regression spec for Simple LSP core, framing, JSON, URI, sync, store,
+# bounded search, and handler hardening.
+use std.spec
+use std.spec.step
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_field, json_value_text_or, json_value_has}
+use std.common.diagnostics.diagnostic_batch.{DiagnosticActionIndex}
+use std.common.string_core.{char_from_code}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use app.lsp.nogc_sync_mut.lsp_protocol.{lsp_read_chars}
+use app.lsp.nogc_sync_mut.main_wasi.{make_initialize_response, extract_id as wasi_extract_id}
+use app.lsp.nogc_sync_mut.lsp_json.{js, jp, jo1, extract_field}
+use app.lsp.nogc_sync_mut.lsp_file_uri.{lsp_file_uri_to_path}
+use app.lsp.nogc_sync_mut.lsp_document_sync.{
+    lsp_document_open_for_client_v1,
+    lsp_document_change_for_client_v1,
+    lsp_document_close_for_client_v1,
+    lsp_document_snapshot_for_client_v1,
+    lsp_document_sync_apply_for_client_v1,
+    lsp_extract_client_id_v1
+}
+use app.lsp.nogc_sync_mut.lsp_diag_action_store.{
+    lsp_diag_action_store_record_for_client_v1,
+    lsp_diag_action_store_lookup_for_client_v1,
+    lsp_diag_action_store_clear_for_client_v1
+}
+use app.lsp.nogc_sync_mut.lsp_handlers.{
+    lsp_handle_initialize_with_body,
+    client_supports_visibility,
+    lsp_visibility_level,
+    lsp_handle_execute_command,
+    lsp_handle_semantic_tokens_range,
+    lsp_handle_refactor_closure,
+    lsp_inlay_hint_query_response
+}
+use app.lsp.nogc_sync_mut.lsp_bounded_search.{
+    LspBoundedSearchBudgetV1,
+    lsp_bounded_search_word_v1,
+    lsp_bounded_search_line_has_word_v1
+}
+
+describe "LSP core hardening regressions":
+    it "rejects non-positive and oversized lsp_read_chars counts":
+        step("Bound direct Content-Length byte reads")
+        expect(lsp_read_chars(0)).to_equal("")
+        expect(lsp_read_chars(-5)).to_equal("")
+        expect(lsp_read_chars(16777217)).to_equal("")
+
+    it "emits valid JSON from WASI make_initialize_response and handles trailing id":
+        step("Parse WASI initialize response with strict JSON parser")
+        val req = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":7}"
+        expect(wasi_extract_id(req)).to_equal("7")
+        val resp = make_initialize_response(req)
+        val parsed = json_parse_value_strict(resp)
+        expect(parsed.is_ok()).to_equal(true)
+        val root = parsed.unwrap()
+        expect(json_value_field(root, "id")).to_equal(JsonValue.Int(7))
+        val info = json_value_field(json_value_field(root, "result"), "serverInfo")
+        expect(json_value_text_or(json_value_field(info, "name"), "")).to_equal("simple-lsp-wasi")
+
+    it "escapes control bytes and object keys in lsp_json and preserves escaped quotes":
+        step("Prevent JSON injection through jp keys and control chars")
+        val nul = char_from_code(0)
+        val bel = char_from_code(7)
+        val obj = jo1(jp("a\"b\\c", js("x" + nul + bel + "y")))
+        val parsed = json_parse_value_strict(obj)
+        expect(parsed.is_ok()).to_equal(true)
+        expect(json_value_has(parsed.unwrap(), "a\"b\\c")).to_equal(true)
+        step("extract_field does not truncate on escaped quotes")
+        val msg = "{\"message\":\"hello \\\"world\\\"!\",\"code\":\"E1\"}"
+        expect(extract_field(msg, "message")).to_equal("hello \\\"world\\\"!")
+
+    it "rejects NUL-injected file URIs and normalizes localhost authority":
+        step("Decode valid URIs and reject %00")
+        expect(lsp_file_uri_to_path("file:///tmp/a%20b.spl")).to_equal("/tmp/a b.spl")
+        expect(lsp_file_uri_to_path("file://localhost/tmp/a.spl")).to_equal("/tmp/a.spl")
+        expect(lsp_file_uri_to_path("file:///C:/work/a.spl")).to_equal("C:/work/a.spl")
+        expect(lsp_file_uri_to_path("file:///tmp/evil%00.spl")).to_equal("")
+
+    it "bounds clientId length and non-default client owner table":
+        step("Reject oversized clientId")
+        val long_id = "c".repeat(129)
+        val uri = "file:///hardening-long-client.spl"
+        expect(lsp_document_open_for_client_v1(long_id, uri, 1, "x")).to_equal(false)
+        expect(lsp_document_change_for_client_v1(long_id, uri, 2, "y")).to_equal(false)
+        expect(lsp_document_sync_apply_for_client_v1(long_id, "textDocument/didOpen", "{}")).to_equal(false)
+        val long_body = "{\"clientId\":\"" + long_id + "\"}"
+        expect(lsp_extract_client_id_v1(long_body)).to_equal("default")
+
+        step("Cap distinct non-default client owners at 64")
+        var created: [text] = []
+        var i = 0
+        while i < 70:
+            val cid = "hardening-cap-" + str(i)
+            val ok = lsp_document_open_for_client_v1(cid, "file:///cap-" + str(i) + ".spl", 1, "v")
+            if ok:
+                created.push(cid)
+            i = i + 1
+        expect(created.len()).to_be_less_than(65)
+        var j = 0
+        while j < created.len():
+            val cid = created[j]
+            val idx_str = cid.replace("hardening-cap-", "")
+            val _ = lsp_document_close_for_client_v1(cid, "file:///cap-" + idx_str + ".spl")
+            j = j + 1
+
+    it "bounds lsp_diag_action_store entry count":
+        step("Record 260 entries and verify oldest entries are evicted")
+        var i = 0
+        while i < 260:
+            val uri = "file:///store-cap-" + str(i) + ".spl"
+            lsp_diag_action_store_record_for_client_v1("store-cap", uri, 1, "h", "complete", true, [], DiagnosticActionIndex.new(), [], [])
+            i = i + 1
+        expect(lsp_diag_action_store_lookup_for_client_v1("store-cap", "file:///store-cap-0.spl", 1).is_none()).to_equal(true)
+        expect(lsp_diag_action_store_lookup_for_client_v1("store-cap", "file:///store-cap-259.spl", 1).is_some()).to_equal(true)
+        var k = 0
+        while k < 260:
+            lsp_diag_action_store_clear_for_client_v1("store-cap", "file:///store-cap-" + str(k) + ".spl")
+            k = k + 1
+
+    it "strictly parses initialize capabilities, executeCommand, semanticTokens/range, refactor/closure, and inlay hints":
+        val rb = "}"
+        step("initialize parses object experimental.simpleVisibility and initializationOptions.visibility")
+        val init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"initializationOptions\":{\"visibility\":\"all\"},\"capabilities\":{\"experimental\":{\"simpleVisibility\":true" + rb + rb + rb + rb
+        val init_resp = lsp_handle_initialize_with_body("1", init_body)
+        expect(json_parse_value_strict(init_resp).is_ok()).to_equal(true)
+        expect(client_supports_visibility()).to_equal(true)
+        expect(lsp_visibility_level()).to_equal("all")
+
+        step("executeCommand strictly parses params and resets session to public")
+        val bad_json = lsp_handle_execute_command("2", "{bad")
+        expect(bad_json).to_contain("-32602")
+        val ok_cmd = lsp_handle_execute_command("3", "{\"params\":{\"command\":\"simple.setVisibility\",\"arguments\":[\"public\"]" + rb + rb)
+        expect(ok_cmd).to_contain("\"visibility\":\"public\"")
+        expect(lsp_visibility_level()).to_equal("public")
+        val unk_cmd = lsp_handle_execute_command("4", "{\"params\":{\"command\":\"other.cmd\",\"arguments\":[]" + rb + rb)
+        expect(unk_cmd).to_contain("-32601")
+
+        step("semanticTokens/range rejects malformed JSON")
+        expect(lsp_handle_semantic_tokens_range("5", "{\"params\":{\"textDocument\":{\"uri\":\"file:///a.spl\"" + rb + rb)).to_contain("-32602")
+
+        step("refactor/closure rejects oversized closure and flag-like scope globs")
+        val big_closure = "x".repeat(1048577)
+        expect(lsp_handle_refactor_closure("6", "{\"params\":{\"closure\":\"" + big_closure + "\"" + rb + rb)).to_contain("-32602")
+        expect(lsp_handle_refactor_closure("7", "{\"params\":{\"closure\":\"fn f(): 1\",\"scope\":[\"--apply\"]" + rb + rb)).to_contain("-32602")
+
+        step("inlay hints skips malformed non-numeric text lines")
+        val hint_resp = lsp_inlay_hint_query_response("8", "bad:col:label:1\n3:4:i64:1\n", 0)
+        expect(json_parse_value_strict(hint_resp).is_ok()).to_equal(true)
+        expect(hint_resp).to_contain("\"label\":\"i64\"")
+        expect(hint_resp).to_contain("\"line\":2")
+
+    it "counts bytes and normalizes trailing slash in lsp_bounded_search":
+        step("Trailing slash does not break max_depth=0 and multibyte bytes_scanned is accurate")
+        val root = secure_temp_dir(get_temp_dir(), "lsp-bounded-slash-").unwrap()
+        val path = root + "/sample.spl"
+        val content = "val note = \"héllo\" # needle\n"
+        expect(file_write(path, content)).to_equal(true)
+        val budget = LspBoundedSearchBudgetV1(
+            max_files: 10,
+            max_bytes: 10000,
+            max_depth: 0,
+            max_matches: 10,
+            max_wall_ms: 5000
+        )
+        val res = lsp_bounded_search_word_v1(root + "/", ".spl", "needle", budget)
+        dir_remove_all(root)
+        expect(res.truncated).to_equal(false)
+        expect(res.lines.len()).to_equal(1)
+        expect(res.bytes_scanned).to_equal(content.byte_len())
+        expect(lsp_bounded_search_line_has_word_v1("héllo needle", "needle")).to_equal(true)
