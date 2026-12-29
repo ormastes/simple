@@ -36,6 +36,8 @@ pub struct JsonParseLimits:
     max_tokens: i64
     max_depth: i64
 
+val _JSON_DEFAULT_MAX_DEPTH: i64 = 256
+
 pub fn json_parse_limits_default() -> JsonParseLimits:
     JsonParseLimits(max_source_bytes: 1048576, max_tokens: 65536, max_depth: 64)
 
@@ -184,6 +186,20 @@ fn _json_parse_object_at(tokens: [(text, text)], pos: i64, reject_duplicate_keys
         p = next_pos
     (false, nil, "Unclosed object", p)
 
+fn _json_parse_tokens_with_depth(tokens: [(text, text)], reject_duplicate_keys: bool, max_depth: i64) -> (bool, any, text, i64):
+    """Parse tokens into JSON value with an explicit nesting-depth limit."""
+    if tokens.len() == 0:
+        return (false, nil, "Empty input", 0)
+    val depth_err = json_token_depth_error(tokens, max_depth)
+    if depth_err != "":
+        return (false, None, depth_err, 0)
+    val result = _json_parse_value_at(tokens, 0, reject_duplicate_keys)
+    if not result.0:
+        return result
+    if result.3 != tokens.len():
+        return (false, nil, "Unexpected trailing tokens", result.3)
+    result
+
 fn _json_parse_tokens(tokens: [(text, text)], reject_duplicate_keys: bool) -> (bool, any, text, i64):
     """Parse tokens into JSON value.
 
@@ -196,14 +212,7 @@ fn _json_parse_tokens(tokens: [(text, text)], reject_duplicate_keys: bool) -> (b
     Example:
         json_parse_tokens(json_tokenize("{\"key\": 42}"))
     """
-    if tokens.len() == 0:
-        return (false, nil, "Empty input", 0)
-    val result = _json_parse_value_at(tokens, 0, reject_duplicate_keys)
-    if not result.0:
-        return result
-    if result.3 != tokens.len():
-        return (false, nil, "Unexpected trailing tokens", result.3)
-    result
+    _json_parse_tokens_with_depth(tokens, reject_duplicate_keys, _JSON_DEFAULT_MAX_DEPTH)
 
 # Return type deliberately UNANNOTATED (bug: llm_caret_json_parse_nil_contract_and_any_option_wrap_2026-08-25).
 # On the strict seed `-> any` traps the documented nil-on-failure path
@@ -278,10 +287,7 @@ pub fn json_parse_strict_bounded_with_error(text: text, limits: JsonParseLimits)
     val tok_res = json_tokenize_bounded(text, limits.max_source_bytes, limits.max_tokens)
     if not tok_res.0:
         return (None, tok_res.2)
-    val depth_err = json_token_depth_error(tok_res.1, limits.max_depth)
-    if depth_err != "":
-        return (None, depth_err)
-    val result = _json_parse_tokens(tok_res.1, true)
+    val result = _json_parse_tokens_with_depth(tok_res.1, true, limits.max_depth)
     if result.0:
         return (result.1, "")
     (None, result.2)
