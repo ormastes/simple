@@ -62,7 +62,7 @@ pub fn cuda_driver_lib_names(os: text) -> [text]:
 @allow(primitive_api)  # reason: raw CUDA driver pointers, ordinals and byte counts are untyped integers at the C ABI
 pub fn cuda_nvrtc_lib_names(os: text, nvrtc_override: text, bin_dir: text, driver_major: i64) -> [text]:
     var out: [text] = []
-    if nvrtc_override != "":
+    if nvrtc_override != "" and not nvrtc_override.contains("\0"):
         out.push(nvrtc_override)
     var all: [text] = []
     var majors: [i64] = []
@@ -78,7 +78,7 @@ pub fn cuda_nvrtc_lib_names(os: text, nvrtc_override: text, bin_dir: text, drive
         if driver_major <= 0 or majors[k] == 0 or majors[k] <= driver_major:
             bare.push(all[k])
         k = k + 1
-    if bin_dir != "":
+    if bin_dir != "" and not bin_dir.contains("\0"):
         val sep = if os == "windows": "\\" else: "/"
         for b in bare:
             out.push(bin_dir + sep + b)
@@ -139,9 +139,11 @@ pub struct CudaArgPack:
 # when the arguments do not fit the scratch layout.
 @allow(primitive_api)  # reason: raw CUDA driver pointers, ordinals and byte counts are untyped integers at the C ABI
 pub fn cuda_pack_args(base: i64, ptr_args: [i64], word_args: [i64]) -> Result<CudaArgPack, text>:
+    if base == 0:
+        return Err("CUDA: launch scratch base address is null")
     val np = ptr_args.len()
     val nw = word_args.len()
-    if np * 8 + nw * 4 > LAUNCH_PARAMS_OFF or (np + nw) * 8 > LAUNCH_CFG_OFF - LAUNCH_PARAMS_OFF:
+    if np > LAUNCH_PARAMS_OFF / 8 or nw > (LAUNCH_PARAMS_OFF - np * 8) / 4 or np + nw > (LAUNCH_CFG_OFF - LAUNCH_PARAMS_OFF) / 8:
         return Err("CUDA: too many kernel arguments")
     var argv: [u8] = []
     var params: [u8] = []
@@ -262,16 +264,22 @@ fn _read_i64(addr: i64) -> i64:
     _read_le(addr, 8)
 
 fn _host_write(dev: CudaDevice, dst: i64, bytes: [u8], offset: i64, length: i64) -> i64:
+    if dst == 0 or length <= 0:
+        return 0
     spl_wffi_call_i64_with_bytes(dev.c_memcpy, [dst], bytes, offset, length, [length])
 
 fn _cstring(dev: CudaDevice, s: text) -> i64:
     var b: [u8] = text_to_utf8_bytes(s)
     b.push(0)
     val p = spl_wffi_call_i64(dev.c_malloc, [b.len()], 1)
+    if p == 0:
+        return 0
     _host_write(dev, p, b, 0, b.len())
     p
 
 fn _text_at(addr: i64, cap: i64) -> text:
+    if addr == 0 or cap <= 0:
+        return ""
     val raw = bytes_from_raw(addr, cap)
     var out: [u8] = []
     var i: i64 = 0
@@ -447,10 +455,11 @@ pub fn cuda_open_at(ordinal: i64, bin_dir: text) -> Result<CudaDevice, text>:
     else:
         inited = _cuda_init(dev, drv, ordinal)
     if inited.is_err():
-        if dev.scratch != 0:
-            spl_wffi_call_i64(dev.c_free, [dev.scratch], 1)
-        if dev.launch_scratch != 0:
-            spl_wffi_call_i64(dev.c_free, [dev.launch_scratch], 1)
+        if dev.c_free != 0:
+            if dev.scratch != 0:
+                spl_wffi_call_i64(dev.c_free, [dev.scratch], 1)
+            if dev.launch_scratch != 0:
+                spl_wffi_call_i64(dev.c_free, [dev.launch_scratch], 1)
         spl_dlclose(rtc)
         spl_dlclose(drv)
         spl_dlclose(libc)
@@ -471,18 +480,25 @@ pub fn cuda_close(dev: CudaDevice):
     if dev.ctx != 0:
         if dev.f_setctx != 0:
             _call_rc(dev.f_setctx, [dev.ctx], 1)
-        _call_rc(dev.f_sync, [], 0)
-        for m in dev.modules:
-            _call_rc(dev.f_modunload, [m], 1)
+        if dev.f_sync != 0:
+            _call_rc(dev.f_sync, [], 0)
+        if dev.f_modunload != 0:
+            for m in dev.modules:
+                _call_rc(dev.f_modunload, [m], 1)
         dev.modules = []
         dev.kernels = {}
-        _call_rc(dev.f_release, [dev.cu_dev], 1)
+        if dev.f_release != 0:
+            _call_rc(dev.f_release, [dev.cu_dev], 1)
         dev.ctx = 0
-    if dev.scratch != 0:
-        spl_wffi_call_i64(dev.c_free, [dev.scratch], 1)
+    if dev.c_free != 0:
+        if dev.scratch != 0:
+            spl_wffi_call_i64(dev.c_free, [dev.scratch], 1)
+            dev.scratch = 0
+        if dev.launch_scratch != 0:
+            spl_wffi_call_i64(dev.c_free, [dev.launch_scratch], 1)
+            dev.launch_scratch = 0
+    else:
         dev.scratch = 0
-    if dev.launch_scratch != 0:
-        spl_wffi_call_i64(dev.c_free, [dev.launch_scratch], 1)
         dev.launch_scratch = 0
     if dev.lib_rtc != 0:
         spl_dlclose(dev.lib_rtc)
@@ -500,6 +516,12 @@ pub fn cuda_close(dev: CudaDevice):
 @allow(primitive_api)  # reason: raw CUDA driver pointers, ordinals and byte counts are untyped integers at the C ABI
 pub fn cuda_buffer_alloc(dev: CudaDevice, n_floats: i64) -> Result<i64, text>:
     _cuda_ensure_ctx(dev)?
+    if dev.scratch == 0:
+        return Err("CUDA: host scratch buffer is not allocated")
+    if n_floats < 0:
+        return Err("CUDA: buffer allocation size {n_floats} must be >= 0")
+    if n_floats > 9223372036854775807 / 4:
+        return Err("CUDA: buffer allocation size {n_floats} overflows i64")
     var bytes = n_floats * 4
     if bytes < 4:
         bytes = 4
@@ -511,6 +533,8 @@ pub fn cuda_buffer_alloc(dev: CudaDevice, n_floats: i64) -> Result<i64, text>:
 @allow(primitive_api)  # reason: raw CUDA driver pointers, ordinals and byte counts are untyped integers at the C ABI
 pub fn cuda_buffer_free(dev: CudaDevice, ptr: i64) -> Result<i64, text>:
     _cuda_ensure_ctx(dev)?
+    if ptr <= 0:
+        return Err("CUDA: invalid device buffer pointer {ptr}")
     val rc = _call_rc(dev.f_free, [ptr], 1)
     if rc != 0:
         return Err(_cu_err("cuMemFree", rc))
@@ -521,10 +545,12 @@ pub fn cuda_buffer_free(dev: CudaDevice, ptr: i64) -> Result<i64, text>:
 @allow(primitive_api)  # reason: raw CUDA driver pointers, ordinals and byte counts are untyped integers at the C ABI
 pub fn cuda_buffer_upload_bytes(dev: CudaDevice, buf: i64, bytes: [u8], offset: i64, byte_len: i64) -> Result<i64, text>:
     _cuda_ensure_ctx(dev)?
-    if offset < 0 or byte_len < 0 or offset + byte_len > bytes.len():
+    if offset < 0 or byte_len < 0 or offset > bytes.len() or byte_len > bytes.len() - offset:
         return Err("CUDA: upload range {offset}+{byte_len} outside {bytes.len()} bytes")
     if byte_len == 0:
         return Ok(0)
+    if buf == 0:
+        return Err("CUDA: upload target buffer pointer is null")
     val call_res = spl_wffi_call_i64_with_bytes_checked(dev.f_htod, [buf], bytes, offset, byte_len, [byte_len])
     if call_res.len() < 2 or call_res[0] != 0:
         val status = if call_res.len() > 0: call_res[0] else: -1
@@ -538,8 +564,14 @@ pub fn cuda_buffer_upload_bytes(dev: CudaDevice, buf: i64, bytes: [u8], offset: 
 @allow(primitive_api)  # reason: raw CUDA driver pointers, ordinals and byte counts are untyped integers at the C ABI
 pub fn cuda_buffer_download_bytes(dev: CudaDevice, buf: i64, byte_len: i64) -> Result<[u8], text>:
     _cuda_ensure_ctx(dev)?
-    if byte_len <= 0:
+    if byte_len < 0:
+        return Err("CUDA: download byte_len {byte_len} must be >= 0")
+    if byte_len == 0:
         return Ok([])
+    if buf == 0:
+        return Err("CUDA: download source buffer pointer is null")
+    if byte_len > 9223372036854775807 - 8:
+        return Err("CUDA: download byte_len {byte_len} overflows host allocation")
     val host = spl_wffi_call_i64(dev.c_malloc, [byte_len + 8], 1)
     if host == 0:
         return Err("CUDA: host allocation of {byte_len} bytes failed")
@@ -578,10 +610,18 @@ struct NvrtcImage:
 # out-parameters use scratch+16; the options pointer array sits at scratch+400.
 fn _nvrtc_image(dev: CudaDevice, kernel: text, source: text, arch: text) -> NvrtcImage:
     val s = dev.scratch
+    if s == 0:
+        return NvrtcImage(rc: 0, image: 0, msg: "CUDA: host scratch buffer is not allocated")
     val w = s + 16
     val opts = s + 400
     val c_src = _cstring(dev, source)
     val c_name = _cstring(dev, kernel + ".cu")
+    if c_src == 0 or c_name == 0:
+        if c_src != 0:
+            spl_wffi_call_i64(dev.c_free, [c_src], 1)
+        if c_name != 0:
+            spl_wffi_call_i64(dev.c_free, [c_name], 1)
+        return NvrtcImage(rc: 0, image: 0, msg: "CUDA: host allocation of NVRTC source failed")
     val rc_create = _call_rc(dev.f_rtc_create, [s, c_src, c_name, 0, 0, 0], 6)
     spl_wffi_call_i64(dev.c_free, [c_src], 1)
     spl_wffi_call_i64(dev.c_free, [c_name], 1)
@@ -593,6 +633,9 @@ fn _nvrtc_image(dev: CudaDevice, kernel: text, source: text, arch: text) -> Nvrt
         rc_compile = _call_rc(dev.f_rtc_compile, [prog, 0, 0], 3)
     else:
         val c_opt = _cstring(dev, "--gpu-architecture=" + arch)
+        if c_opt == 0:
+            spl_wffi_call_i64(dev.f_rtc_destroy, [s], 1)
+            return NvrtcImage(rc: 0, image: 0, msg: "CUDA: host allocation of NVRTC option failed")
         _host_write(dev, opts, _i64_bytes(c_opt), 0, 8)
         rc_compile = _call_rc(dev.f_rtc_compile, [prog, 1, opts], 3)
         spl_wffi_call_i64(dev.c_free, [c_opt], 1)
@@ -600,11 +643,12 @@ fn _nvrtc_image(dev: CudaDevice, kernel: text, source: text, arch: text) -> Nvrt
         var log = "(no log)"
         if _call_rc(dev.f_rtc_log_size, [prog, w], 2) == 0:
             val log_n = _read_i64(w)
-            val log_buf = spl_wffi_call_i64(dev.c_malloc, [log_n + 8], 1)
-            if log_buf != 0:
-                if _call_rc(dev.f_rtc_log, [prog, log_buf], 2) == 0:
-                    log = _text_at(log_buf, log_n)
-                spl_wffi_call_i64(dev.c_free, [log_buf], 1)
+            if log_n > 0 and log_n <= 16777216:
+                val log_buf = spl_wffi_call_i64(dev.c_malloc, [log_n + 8], 1)
+                if log_buf != 0:
+                    if _call_rc(dev.f_rtc_log, [prog, log_buf], 2) == 0:
+                        log = _text_at(log_buf, log_n)
+                    spl_wffi_call_i64(dev.c_free, [log_buf], 1)
         spl_wffi_call_i64(dev.f_rtc_destroy, [s], 1)
         return NvrtcImage(rc: rc_compile, image: 0, msg: "CUDA: nvrtc compile of {kernel} ({arch}) failed rc={rc_compile}: {log}")
     val f_size = if arch == "": dev.f_rtc_code_size else: dev.f_rtc_cubin_size
@@ -612,7 +656,7 @@ fn _nvrtc_image(dev: CudaDevice, kernel: text, source: text, arch: text) -> Nvrt
     val what = if arch == "": "nvrtcGetPTX" else: "nvrtcGetCUBIN"
     val rc_size = _call_rc(f_size, [prog, w], 2)
     val code_n = _read_i64(w)
-    if rc_size != 0 or code_n <= 0:
+    if rc_size != 0 or code_n <= 0 or code_n > 268435456:
         spl_wffi_call_i64(dev.f_rtc_destroy, [s], 1)
         return NvrtcImage(rc: 0, image: 0, msg: "CUDA: {what}Size failed rc={rc_size} size={code_n}")
     val code = spl_wffi_call_i64(dev.c_malloc, [code_n + 8], 1)
@@ -642,6 +686,8 @@ pub fn cuda_kernel(dev: CudaDevice, kernel: text, source: text) -> Result<i64, t
     val cached = dev.kernels.get(kernel)
     if cached.is_some():
         return Ok(cached.unwrap())
+    if dev.scratch == 0:
+        return Err("CUDA: host scratch buffer is not allocated")
     val w = dev.scratch + 16
     var img = NvrtcImage(rc: NVRTC_ERROR_INVALID_OPTION, image: 0, msg: "")
     if dev.cc > 0:
@@ -659,6 +705,9 @@ pub fn cuda_kernel(dev: CudaDevice, kernel: text, source: text) -> Result<i64, t
         return Err(_cu_err("cuModuleLoadData", rc_load))
     val module = _read_i64(w)
     val c_kernel = _cstring(dev, kernel)
+    if c_kernel == 0:
+        spl_wffi_call_i64(dev.f_modunload, [module], 1)
+        return Err("CUDA: host allocation of kernel name failed")
     val rc_fn = _call_rc(dev.f_getfn, [w, module, c_kernel], 3)
     spl_wffi_call_i64(dev.c_free, [c_kernel], 1)
     if rc_fn != 0:
@@ -682,6 +731,8 @@ pub fn cuda_launch(dev: CudaDevice, kfn: i64, grid_x: i64, block_x: i64, ptr_arg
         return Err("CUDA: block size {block_x} must be >= 1")
     if grid_x < 1:
         return Ok(0)
+    if kfn == 0:
+        return Err("CUDA: invalid kernel function handle")
     val base = dev.launch_scratch
     val pack = cuda_pack_args(base, ptr_args, word_args)?
     val cfg = cuda_launch_config_bytes(grid_x, block_x)

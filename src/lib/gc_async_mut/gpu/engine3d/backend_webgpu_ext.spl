@@ -38,12 +38,16 @@ impl WebGpuBackend3D:
     me copy_buffer_to_buffer(src_id: i32, src_offset: i32, dst_id: i32, dst_offset: i32, size: i32):
         # WebGPU: GPUCommandEncoder.copyBufferToBuffer(src, srcOffset, dst, dstOffset, size)
         # Read source data slice and write to destination at offset.
+        if src_offset < 0 or dst_offset < 0 or size <= 0:
+            return
         val data = emu_read_buffer(self, src_id)
-        val end_off = src_offset + size
-        val clamped_end = if end_off > data.len(): data.len() else: end_off
-        var slice: [u8] = [0u8; clamped_end - src_offset]
+        if src_offset >= data.len():
+            return
+        val avail = data.len() - src_offset
+        val copy_len = if size > avail: avail else: size
+        var slice: [u8] = [0u8; copy_len]
         var i = 0
-        while i < slice.len():
+        while i < copy_len:
             slice[i] = data[src_offset + i]
             i = i + 1
         emu_update_buffer(self, dst_id, slice)
@@ -53,6 +57,8 @@ impl WebGpuBackend3D:
     me create_timestamp_query_set(count: i32) -> i32:
         # WebGPU: device.createQuerySet({ type: "timestamp", count })
         # Returns a query-set id (stored as a virtual buffer handle).
+        if count <= 0 or count > 268435455:
+            return -1
         emu_create_storage_buffer(self, count * 8)
 
     me write_timestamp(query_set_id: i32, query_index: i32):
@@ -65,15 +71,19 @@ impl WebGpuBackend3D:
         # WebGPU: GPUCommandEncoder.resolveQuerySet(querySet, first, count, destination, offset)
         # Copies resolved timestamp values (nanoseconds) into dst_buffer_id.
         # Emulation: writes zeroed 64-bit timestamps for each resolved query slot.
+        if first_query < 0 or dst_offset < 0 or query_count <= 0 or query_count > 16777216:
+            return
         var zeroes: [u8] = [0u8; query_count * 8]
         emu_update_buffer(self, dst_buffer_id, zeroes)
 
     me read_timestamp_ns(query_set_id: i32, query_index: i32) -> i64:
         # Read a resolved 64-bit nanosecond timestamp from a query-set buffer.
         # Decodes little-endian i64 from the 8-byte slot at query_index.
+        if query_index < 0 or query_index > 268435455:
+            return 0
         val data = emu_read_buffer(self, query_set_id)
-        val off = query_index * 8
-        if (off + 8) > data.len():
+        val off = query_index.to_i64() * 8
+        if off > data.len().to_i64() - 8:
             return 0
         val b0 = data[off + 0]
         val b1 = data[off + 1]
