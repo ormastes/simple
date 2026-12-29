@@ -12,6 +12,8 @@
 # Module registry (interpreter-mode)
 # ============================================================================
 
+val GUEST_DLOPEN_MAX_MODULES: i64 = 1024
+
 var _dl_paths:   [text] = []
 var _dl_handles: [i64]  = []
 var _dl_alive:   [bool] = []
@@ -25,6 +27,24 @@ fn _dl_find_path(path: text) -> i64:
             return _dl_handles[i]
         i = i + 1
     -1
+
+fn _dl_find_dead_slot() -> i64:
+    val n = _dl_alive.len()
+    var i: i64 = 0
+    while i < n:
+        if not _dl_alive[i]:
+            return i
+        i = i + 1
+    -1
+
+fn _dl_is_alive(handle: i64) -> bool:
+    val n = _dl_handles.len()
+    var i: i64 = 0
+    while i < n:
+        if _dl_alive[i] and _dl_handles[i] == handle:
+            return true
+        i = i + 1
+    false
 
 # ============================================================================
 # Result type — uses is_some/value to match spec expectations
@@ -58,14 +78,24 @@ pub fn guest_dlopen(path: text) -> DlopenResult:
     Returns:
         DlopenResult with is_some=true and a positive value on success.
     """
+    if path == "":
+        return _dl_err("empty path")
     val existing = _dl_find_path(path)
     if existing != -1:
         return _dl_ok(existing)
+    val dead_slot = _dl_find_dead_slot()
+    if dead_slot == -1 and _dl_paths.len() >= GUEST_DLOPEN_MAX_MODULES:
+        return _dl_err("module limit exceeded")
     _dl_ctr = _dl_ctr + 1
     val handle = _dl_ctr
-    _dl_paths.push(path)
-    _dl_handles.push(handle)
-    _dl_alive.push(true)
+    if dead_slot != -1:
+        _dl_paths[dead_slot] = path
+        _dl_handles[dead_slot] = handle
+        _dl_alive[dead_slot] = true
+    else:
+        _dl_paths.push(path)
+        _dl_handles.push(handle)
+        _dl_alive.push(true)
     _dl_ok(handle)
 
 pub fn guest_dlsym(handle: i64, symbol: text) -> i64:
@@ -80,7 +110,9 @@ pub fn guest_dlsym(handle: i64, symbol: text) -> i64:
     Returns:
         Non-zero stub address on success, 0 if not found.
     """
-    if handle <= 0:
+    if handle <= 0 or symbol == "":
+        return 0
+    if not _dl_is_alive(handle):
         return 0
     # Stub address: encode handle + symbol length so different symbols differ
     val addr = handle * 0x10000 + symbol.len() as i64 + 1
