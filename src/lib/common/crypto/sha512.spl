@@ -513,19 +513,35 @@ fn sha512_family_words_to_bytes(st: [u64], n_words: i64) -> [u8]:
         p = p + 8
     out
 
-fn _sha512_digest_words(data: [u8], h_len: i64) -> [u64]:
+# Zero fill in place through the volatile `Array.fill_span`, as std.common.crypto.secure_memory does, but without
+# its read-back and report, which made a one-block hash measurably slower.
+fn _sha512_wipe_u64(mut words: [u64]):
+    words.fill_span(0, words.len() as i64, 0u64)
+
+fn _sha512_wipe_u8(mut bytes: [u8]):
+    if bytes.len() > 0:
+        bytes.fill_span(0, bytes.len() as i64, 0u8)
+
+# The digest of `data` with the IV of h_len, as h_len bytes. The input may be a
+# secret: the block words (the last input block) and the state words (the
+# digest) are wiped before return. Only the returned bytes are left, and they
+# are the caller's to wipe.
+fn _sha512_digest_bytes(data: [u8], h_len: i64) -> [u8]:
     var st = sha512_family_iv(h_len)
     var w = sha512_family_block()
     sha512_family_absorb(st, data, 0, w)
-    st
+    val out = sha512_family_words_to_bytes(st, h_len / 8)
+    _sha512_wipe_u64(st)
+    _sha512_wipe_u64(w)
+    out
 
 # SHA-512 of a byte list. Returns 64-byte list.
 pub fn sha512_bytes(data: [u8]) -> [u8]:
-    sha512_family_words_to_bytes(_sha512_digest_words(data, 64), 8)
+    _sha512_digest_bytes(data, 64)
 
 # SHA-512/256 of a byte list. Returns first 32 bytes of SHA-512 with distinct IV.
 pub fn sha512_256_bytes(data: [u8]) -> [u8]:
-    sha512_family_words_to_bytes(_sha512_digest_words(data, 32), 4)
+    _sha512_digest_bytes(data, 32)
 
 # SHA-512 of text input. Returns 128-char lowercase hex string.
 pub fn sha512_text(data: text) -> text:
@@ -554,7 +570,7 @@ fn _sha384_init() -> [u64]:
 
 # SHA-384 of a byte list. Returns 48-byte list (first 6 of 8 hash words).
 fn sha384_bytes(data: [u8]) -> [u8]:
-    sha512_family_words_to_bytes(_sha512_digest_words(data, 48), 6)
+    _sha512_digest_bytes(data, 48)
 
 
 # SHA-384 of text input. Returns 96-char lowercase hex string.
@@ -589,61 +605,75 @@ pub struct Sha512Hasher:
     block_len: i64
     prefix_len: i64
 
+    # Back to the empty message. This is also the wipe: the state is overwritten
+    # in place with the IV and the buffered input with zeros, so call it when a
+    # hasher that took a secret is no longer needed.
     me reset():
-        self.state = sha512_family_iv(64)
+        val iv = sha512_family_iv(64)
         var i = 0
-        while i < 128:
-            self.block[i] = 0u8
+        while i < 8:
+            self.state[i] = iv[i]
             i = i + 1
+        _sha512_wipe_u8(self.block)
         self.block_len = 0
         self.prefix_len = 0
 
+    # The state is updated in place and the block words are wiped, so the only
+    # traces of the input left are the state and the 128-byte buffer of self.
     me update(data: [u8]):
         val n = data.len() as i64
         if n <= 0:
             return
-        var st: [u64] = []
-        var si = 0
-        while si < 8:
-            st.push(self.state[si])
-            si = si + 1
+        if self.block_len + n < 128:
+            var k = 0
+            while k < n:
+                self.block[self.block_len] = data[k]
+                self.block_len = self.block_len + 1
+                k = k + 1
+            return
         var w = sha512_family_block()
         var i = 0
         if self.block_len > 0:
-            while i < n and self.block_len < 128:
+            while self.block_len < 128:
                 self.block[self.block_len] = data[i]
                 self.block_len = self.block_len + 1
                 i = i + 1
-            if self.block_len == 128:
-                _sha512_load_block(w, self.block, 0)
-                sha512_family_compress(st, w)
-                self.block_len = 0
-                self.prefix_len = self.prefix_len + 128
+            _sha512_load_block(w, self.block, 0)
+            sha512_family_compress(self.state, w)
+            self.block_len = 0
+            self.prefix_len = self.prefix_len + 128
         while i + 128 <= n:
             _sha512_load_block(w, data, i)
-            sha512_family_compress(st, w)
+            sha512_family_compress(self.state, w)
             self.prefix_len = self.prefix_len + 128
             i = i + 128
+        _sha512_wipe_u64(w)
         while i < n:
             self.block[self.block_len] = data[i]
             self.block_len = self.block_len + 1
             i = i + 1
-        self.state = st
 
+    # May be called again, and update may follow: self is not changed. The
+    # copies made here (state, buffered bytes, block words) are wiped; the state
+    # and the buffered bytes of self stay until reset().
     fn finalize() -> [u8]:
-        var st: [u64] = []
+        var st = sha512_family_zero_state()
         var si = 0
         while si < 8:
-            st.push(self.state[si])
+            st[si] = self.state[si]
             si = si + 1
-        var tail: [u8] = []
+        var tail: [u8] = [0u8; self.block_len]
         var ti = 0
         while ti < self.block_len:
-            tail.push(self.block[ti])
+            tail[ti] = self.block[ti]
             ti = ti + 1
         var w = sha512_family_block()
         sha512_family_absorb(st, tail, self.prefix_len, w)
-        sha512_family_words_to_bytes(st, 8)
+        val out = sha512_family_words_to_bytes(st, 8)
+        _sha512_wipe_u64(st)
+        _sha512_wipe_u64(w)
+        _sha512_wipe_u8(tail)
+        out
 
 pub fn sha512_hasher_new() -> Sha512Hasher:
     Sha512Hasher(

@@ -2,12 +2,13 @@
 
 - **Status:** fixed in `src/lib/common/crypto` on 2026-12-29; see [Still open](#still-open)
 - **Severity:** P1: under `simple run` every SHA-512-family result was wrong and one wipe cleared a copy
-- **Found:** 2026-12-29, rc-1.0.0-rc.87 linux-x86_64, `simple run --mode=interpret` and `--mode=jit`. Native builds
+- **Found:** 2026-12-29, rc-1.0.0-rc.87 linux-x86_64, `simple run --mode=interpret` and `--mode=jit` (rc.87 may
+  fall back to the interpreter in that mode, so the JIT engine itself is not proven either way). Native builds
   were right, which is why the native known-answer runs of the same day did not show it.
 
 A function that writes elements of an array parameter changes its caller's array only when the parameter is declared
 `mut`. Without `mut`, under `simple run` the write stays in the callee, while native code writes through to the caller
-(`doc/07_guide/language/value_semantics_by_engine.md`, REQ-MC-002). Measured on rc.87, same result for both modes:
+(`doc/07_guide/language/value_semantics_by_engine.md`, REQ-MC-002). Measured on rc.87, same result with both `--mode` values:
 
 | callee | caller's array after the call |
 |---|---|
@@ -34,7 +35,7 @@ A wipe helper without `mut` is the quiet case: no known-answer test sees it.
 
 Not PR #21901 and not PR #22149. `sha512.spl` as it was before each of them, before `a99894a2c2d`, and in the oldest
 commit of this repository (`7a26d97c111`, the squashed history before 2026-12-18) gives the same bare IV for "abc"
-under rc.87 `run` (interpreter for all four, JIT for the oldest and for the one before #22149). All four already wrote
+under rc.87 `run` (`--mode=interpret` for all four, also `--mode=jit` for the oldest and for the one before #22149). All four already wrote
 `st[0] = st[0] + a` to a plain `st` parameter. The compiler says so on every run
 (`[W-PARAM-WRITE-NO-MUT] ... parameter st of sha512_family_compress is changed without mut`), and
 `scripts/check/plain_param_mutation_baseline.txt` listed these sites as grandfathered. The Rust seed still lets such a

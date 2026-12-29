@@ -52,5 +52,62 @@ Still open:
   hash, clamped key and nonce all stay in memory. `src/os` is frozen here, so the fix belongs in `simple-os`.
 - The Ed25519 curve workspaces are created with `[0u64; n]`, which rc.87 does not pack. They are safe there only because
   their values stay below 2^60; the scan above found no box from them. Later compilers pack them on hosted targets.
-- Callers of `sha512_bytes` and HMAC, and the streaming hasher, do not wipe their state.
+- ~~Callers of `sha512_bytes` and HMAC, and the streaming hasher, do not wipe their state.~~ Wiped inside the
+  primitives since [the follow-up of the same day](#follow-up-2026-12-29-the-primitives-wipe-for-direct-callers).
 - The interpreter and other targets were not checked. CPU registers were not checked.
+
+## Follow-up 2026-12-29: the primitives wipe for direct callers
+
+A caller of `sha512_bytes`, an HMAC or the streaming hasher had no way to wipe what these left behind. They wipe it
+themselves now; results are unchanged.
+
+- `sha512_bytes`, `sha384_bytes`, `sha512_256_bytes`: block words and state words.
+- `hmac_sha512_bytes`, `hmac_sha384_bytes`, `hmac_sha512_256_bytes`, `hmac_sha256_bytes`: the hashed long key, the key
+  block, both pad blocks, the inner digest and its copy in the outer message. They no longer copy the caller's key
+  (`var k = key` did), and never write to it.
+- `sha256_bytes`: the padded last block, the schedule and the digest words.
+- `Sha512Hasher`: `update` compresses into the state of the hasher in place and wipes its block words; `finalize`
+  wipes its copies (state, buffered bytes, block words) and still leaves the hasher unchanged, so it may be called
+  again. `reset()` is the wipe of the hasher itself: it overwrites the state with the IV in place and zeroes the
+  buffer. No new method was needed.
+
+The wipes call the volatile `Array.fill_span` directly. Through `secure_zero_*_slots`, with its read-back and report,
+a 64-byte `sha512_bytes` took 4.2 us instead of 3.2 us and a short HMAC-SHA-512 18.6 us instead of 14.5 us; with the
+direct fill they take 3.3 us and 14.8 us (rc.87 native, best of three runs).
+
+`test/01_unit/lib/crypto/native/secret_memory.shs` has a case for each of these except a direct
+`sha256_bytes` (`hash_wipes_main.spl`). HMAC-SHA-256 covers its last block; the wipes of its schedule and digest
+words have no test. rc.87
+linux-x86_64 native: the code before this change fails 93 of 186 checks, all 93 in the new cases; with it all 186 pass.
+
+Speed, rc.87 native, best of three runs against the code before (ns): SHA-512 64 B 3178 -> 3291, HMAC-SHA-512 64 B
+14499 -> 14823, HMAC-SHA-256 64 B 36647 -> 37941, streaming SHA-512 64 B 6689 -> 5795, SHA-512 1 MB unchanged.
+Averaged over four code placements (0, 16, 32, 48 bytes of padding, minimum of two runs each): SHA-512 64 B +2.0%,
+HMAC-SHA-512 64 B +2.4%, HMAC-SHA-256 64 B +1.2%, streaming 64 B -14.9%, 1 MB +0.1%, PBKDF2 +0.3%, Ed25519 sign +1.0%
+and verify +1.1%.
+
+Ed25519 in the same benchmark binary is slower: sign 1.036 -> 1.086 ms (4.8%), verify 11.56 -> 12.33 ms (6.6%),
+PBKDF2-SHA-512 2.5%. This is mostly where the linker puts the unchanged field code. The same objects relinked with
+16 bytes of padding (the session coordinator's measurement, one core, minimum times):
+
+| objects | `_x25519_fe_mul_at` at | sign us | verify us |
+|---|---|---|---|
+| before | 0 or 32 mod 64 | 1037-1039 | 11559-11678 |
+| before | 16 or 48 mod 64 | 1085-1087 | 12412-12433 |
+| with the wipes | 16 or 48 mod 64 (as built) | 1086-1090 | 12322-12563 |
+| with the wipes | 0 or 32 mod 64 | 1057-1058 | 11886-11974 |
+
+About 2 to 3% is left at equal alignment. No instruction of the 93 Ed25519 functions differs (4 differ in data
+addresses only), so this rest is an unexplained placement effect; that is not proven.
+
+Not wiped:
+
+- The byte copy of the key or data that the text forms make: `hmac_sha256`, `hmac_sha512`, `sha512_text`,
+  `sha512_256_text`, `sha384_text`. The caller cannot reach it; use the bytes forms for secrets.
+- The copy of the caller's message that an HMAC makes behind the inner pad block. Wiping it costs a pass over every
+  message. An HMAC over the word-level SHA-512 core, as PBKDF2 has, would not make that copy.
+- HMAC-SHA-1 and HMAC-SHA3, `sha1_bytes`, the SHA-3 functions, and the other SHA-256 entry points
+  (`sha256_u8_hex`, `Sha256Hasher`, `Sha256StreamV1`).
+- A hasher that is dropped without `reset()`.
+- Under `simple run` a plain array argument is a separate value in the callee, so the interpreter holds copies of
+  inputs that library code cannot reach. Only native memory was searched.
