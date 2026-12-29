@@ -43,14 +43,18 @@ fn md_ast_to_render_blocks(ranged_ast: array, lines: [text]) -> [RenderBlock]:
     blocks
 
 
+val _MD_ADAPT_MAX_DEPTH: i64 = 64
+
 fn _adapt_heading(block: tuple, from_line: i64, to_line: i64, lines: [text], id: i64) -> RenderBlock:
-    val level = block.1
+    val raw_level = block.1
+    val level = if raw_level < 0: 0 elif raw_level > 6: 6 else: raw_level
     val content = _adapt_join_lines(lines, from_line, to_line)
-    var prefix = ""
+    var prefix_parts: [text] = []
     var h = 0
     while h < level:
-        prefix = prefix + "#"
+        prefix_parts.push("#")
         h = h + 1
+    val prefix = prefix_parts.join("")
     val tokens = block.2
     val heading_text = _adapt_extract_text(tokens)
     var rendered: [text] = []
@@ -89,7 +93,7 @@ fn _adapt_table(block: tuple, from_line: i64, to_line: i64, lines: [text], id: i
 
 
 fn _adapt_horizontal_rule(from_line: i64, lines: [text], id: i64) -> RenderBlock:
-    val content = if from_line < lines.len() then lines[from_line] else: "---"
+    val content = if from_line >= 0 and from_line < lines.len() then lines[from_line] else: "---"
     var rendered: [text] = []
     rendered.push(content)
     RenderBlock(id: id, kind: "horizontal_rule", from_line: from_line, to_line: from_line, content: content, rendered_lines: rendered, status: "ok")
@@ -104,19 +108,17 @@ fn _adapt_paragraph(block: tuple, from_line: i64, to_line: i64, lines: [text], i
 
 
 fn _adapt_join_lines(lines: [text], from: i64, to: i64) -> text:
-    var result = ""
-    var i = from
+    var parts: [text] = []
+    var i = if from < 0: 0 else: from
     while i <= to and i < lines.len():
-        if i > from:
-            result = result + "\n"
-        result = result + lines[i]
+        parts.push(lines[i])
         i = i + 1
-    result
+    parts.join("\n")
 
 
 fn _adapt_slice_lines(lines: [text], from: i64, to: i64) -> [text]:
     var result: [text] = []
-    var i = from
+    var i = if from < 0: 0 else: from
     while i <= to and i < lines.len():
         result.push(lines[i])
         i = i + 1
@@ -124,6 +126,11 @@ fn _adapt_slice_lines(lines: [text], from: i64, to: i64) -> [text]:
 
 
 fn _adapt_extract_text(tokens: array) -> text:
+    _adapt_extract_text_depth(tokens, 0)
+
+fn _adapt_extract_text_depth(tokens: array, depth: i64) -> text:
+    if depth > _MD_ADAPT_MAX_DEPTH:
+        return ""
     var parts: [text] = []
     var i = 0
     var len = tokens.len()
@@ -135,14 +142,14 @@ fn _adapt_extract_text(tokens: array) -> text:
             parts.push(content)
         elif kind == "bold" or kind == "italic" or kind == "strikethrough":
             val inner = token.1
-            val inner_text = _adapt_extract_text(inner)
+            val inner_text = _adapt_extract_text_depth(inner, depth + 1)
             parts.push(inner_text)
         elif kind == "code":
             val content = token.1
             parts.push(content)
         elif kind == "link":
             val text_tokens = token.1
-            val inner_text = _adapt_extract_text(text_tokens)
+            val inner_text = _adapt_extract_text_depth(text_tokens, depth + 1)
             parts.push(inner_text)
         elif kind == "image":
             val alt = token.1
@@ -179,11 +186,11 @@ fn _adapt_is_css_fence(lines: [text]) -> bool:
 fn _adapt_trim(value: text) -> text:
     var start = 0
     var end = value.byte_len()
-    while start < end and _adapt_is_space(value.char_at(start)):
+    while start < end and _adapt_is_space_byte(value.byte_at(start)):
         start = start + 1
-    while end > start and _adapt_is_space(value.char_at(end - 1)):
+    while end > start and _adapt_is_space_byte(value.byte_at(end - 1)):
         end = end - 1
     value.slice(start, end)
 
-fn _adapt_is_space(ch: text) -> bool:
-    ch == " " or ch == "\t" or ch == "\r" or ch == "\n"
+fn _adapt_is_space_byte(b: i64) -> bool:
+    b == 32 or b == 9 or b == 13 or b == 10

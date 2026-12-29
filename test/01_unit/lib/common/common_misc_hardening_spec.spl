@@ -1,0 +1,302 @@
+# Purpose and audience: unit regression coverage for hardening and correctness
+# invariants across the remaining small directories under src/lib/common/**.
+# @req REQ-SSPEC-UNIT
+# @tag: unit, common, hardening
+
+use std.spec.*
+use std.common.term.cell.{style_pack, style_fg, style_bg, style_attrs, glyph_with_mark, glyph_push_utf8, CELL_REPLACEMENT}
+use std.common.term.grid.{CellGrid}
+use std.common.term.screen.{TerminalScreen}
+use std.common.term.painter.{TerminalPainter}
+use std.common.term.keys.{terminal_key_bytes, KEY_SHIFT}
+use std.common.markdown.inline.{markdown_inline_text, markdown_plain_inline}
+use std.common.markdown.utilities.{markdown_heading_level, markdown_slugify}
+use std.common.markdown.block.{markdown_block_kind}
+use std.common.rich_text.attributed_text.{RichDocument, DocBlock, BlockKind, TextSpan, InlineStyle, spans_to_plain_text}
+use std.common.rich_text.track_changes.{tracked_insert, tracked_delete, tracked_delete_range, revisions_summary, final_text}
+use std.common.serialization.{write_varint, read_varint, read_bytes, pretty_print_indent, char_code_safe, parse_int_safe, get_type_tag, strip_type_tag, get_version, escape_string, unescape_string, int_to_hex, bytes_to_hex}
+use std.common.memory.packed_span.{PackedSpanRegistry, packed_span_make, PACKED_SPAN_OK, PACKED_SPAN_BAD_STRIDE}
+use std.common.diagram.{CallEventRecorder, CallType, DiagramConfig, generate_sequence, generate_class_diagram, generate_arch_diagram}
+use std.common.doctest.matcher.{wildcard_match}
+use std.common.doctest.parser.{Expected}
+use std.common.doctest.runner.{extract_examples}
+use std.common.bug.comment_policy_v1.{default_comment_policy_config_v1, comment_policy_audit_source_v1, comment_policy_render_sdn_v1}
+use std.common.bug.closure_gate_v1.{
+    BugWorkaroundCompletenessV1, BugWorkaroundViewV1, BugIdV1, SnapshotDigestV1,
+    TestCaseIdV1, ReviewerIdV1, BackendIdV1, ClosureRationaleV1,
+    BugClosureDispositionV1, BugRunPhaseV1, BugRunOutcomeV1, BugClosureVerdictV1,
+    BugClosureCandidateV1, BugRunEvidenceV1, BugClosurePolicyV1, BugTestRunV1,
+    BugTestDbViewV1, bug_closure_evaluate_v1
+}
+use std.common.testing.mocking_advanced.{RetryPolicy, BackoffStrategy, ConcurrencyController, TimeoutController, Debouncer}
+use std.common.testing.mocking_async.{AsyncSpy, PromiseSequence}
+use std.common.testing.mock.builder.{MockFunction}
+use std.common.spm.spm_rpc.{SpmRequest, SpmResponse, spm_encode_request, spm_encode_response, spm_decode_request, spm_decode_response}
+use std.common.privilege.authority_token.{AuthorityToken}
+use std.common.sffi.dyn_bytes_abi.{DYN_BYTES_ABI_MAX_LEN, DYN_BYTES_ABI_ERR_ARGS, dyn_bytes_abi_pack_lens, dyn_bytes_abi_in_len, dyn_bytes_abi_out_cap, dyn_bytes_abi_write_output}
+use std.common.platform.dedicated_host.{host_file_preload_success}
+use std.common.office.number.{office_parse_non_negative_i32, office_parse_decimal_f64_from}
+use std.common.office.search.{SearchOptions, replace_first}
+use std.common.office.undo.{UndoStack, UndoEntry}
+use std.common.office.file_ops.{RecentFileStore, RecentFile}
+use std.common.command.history.{CommandHistory}
+use std.common.pure.list.{List, list_from_array, list_len}
+use std.common.isa.a64_encode_v1.{a64_add_imm_v1, a64_sub_imm_v1, a64_stp_x_v1}
+use std.common.experiment.artifact.{artifact_new, artifact_get_meta, artifact_store_new, artifact_find, artifact_add, artifact_summary, ArtifactKind}
+use std.common.experiment.config.{config_new, config_get, config_get_int, config_get_float}
+use std.common.mcdc.model.{mcdc_mode_from_text}
+
+describe "term hardening":
+    it "masks packed style fields and rejects invalid marks and codepoints":
+        val st = style_pack(0x1FFFFFF + 5, 0x1FFFFFF + 7, 256 + 3)
+        expect(style_fg(st)).to_equal(4)
+        expect(style_bg(st)).to_equal(6)
+        expect(style_attrs(st)).to_equal(3)
+        expect(glyph_with_mark(65, -5)).to_equal(65)
+        expect(glyph_with_mark(65, 0)).to_equal(65)
+        var out: [u8] = []
+        glyph_push_utf8(out, -1)
+        expect(out.len()).to_equal(3)
+        expect(out[0]).to_equal(0xEFu8)
+        expect(out[1]).to_equal(0xBFu8)
+        expect(out[2]).to_equal(0xBDu8)
+
+    it "guards out-of-bounds grid and screen operations":
+        var grid = CellGrid.sized(10, 4, 5)
+        grid.put(-1, 0, 65, 0)
+        grid.put(99, 0, 65, 0)
+        grid.put(0, -1, 65, 0)
+        grid.put(0, 99, 65, 0)
+        grid.erase(-1, -5, 50, 0)
+        grid.insert_blanks(0, -1, 2, 0)
+        grid.delete_cells(0, 99, 2, 0)
+        grid.scroll_up(-1, 2, 1, 0, false)
+        grid.scroll_down(3, 1, 1, 0)
+        expect(grid.glyph_at(0, 0)).to_equal(32)
+
+        var scr = TerminalScreen.sized(10, 4, 5)
+        scr.feed([65u8, 66u8], 0, -5)
+        expect(scr.grid.row_text(0)).to_equal("")
+        scr.feed_text("hi")
+        expect(scr.grid.row_text(0)).to_equal("hi")
+
+        var painter = TerminalPainter.new()
+        expect(painter.run_text(scr)).to_equal("")
+        expect(painter.next(scr)).to_equal(true)
+
+    it "masks terminal key modifiers to supported bits":
+        val b = terminal_key_bytes("Up", -1, false)
+        expect(b.len()).to_equal(3)
+        expect(b[0]).to_equal(27u8)
+        val shifted = terminal_key_bytes("Up", KEY_SHIFT + 16, false)
+        expect(shifted.len()).to_equal(6)
+        expect(shifted[4]).to_equal(50u8)
+
+describe "markdown and rich_text hardening":
+    it "handles unbalanced markers linearly without dropping content":
+        var stars = ""
+        var i = 0
+        while i < 64:
+            stars = stars + "*a"
+            i = i + 1
+        val plain = markdown_plain_inline("*" + stars)
+        expect(plain.byte_len()).to_be_greater_than(0)
+        val html = markdown_inline_text("`" + stars)
+        expect(html.starts_with("`")).to_equal(true)
+        expect(markdown_heading_level("## \u{e9} title")).to_equal(2)
+        expect(markdown_slugify("  Hello--World!  ")).to_equal("hello-world")
+        expect(markdown_block_kind("| --- | :---: |")).to_equal("table")
+
+    it "guards rich_text track changes offsets and builds summaries cleanly":
+        val span = TextSpan(text: "hello world", style: InlineStyle.Normal, link_url: "", footnote_id: "", comment_id: "", revision_id: "")
+        val doc = RichDocument(title: "t", blocks: [DocBlock(kind: BlockKind.Paragraph, spans: [span])], comments: [], revisions: [])
+        expect(spans_to_plain_text([span])).to_equal("hello world")
+        val d_ins = tracked_insert(doc, 0, -5, "PRE ", "A")
+        expect(final_text(d_ins)).to_equal("PRE hello world")
+        val d_noop1 = tracked_delete(doc, 0, 5, 5, "A")
+        expect(d_noop1.revisions.len()).to_equal(0)
+        val d_noop2 = tracked_delete_range(doc, 0, 4, 0, 2, "A")
+        expect(d_noop2.revisions.len()).to_equal(0)
+        val d_del = tracked_delete(d_ins, 0, 0, 4, "B")
+        expect(revisions_summary(d_del).len()).to_equal(2)
+        expect(final_text(d_del)).to_equal("hello world")
+
+describe "serialization hardening":
+    it "round-trips varints including i64 min and rejects negative or overflowing varints":
+        val min_i64: i64 = -9223372036854775807 - 1
+        val enc_min = write_varint(min_i64)
+        val dec_min = read_varint(enc_min, 0)
+        expect(dec_min.0).to_equal(min_i64)
+        val neg_byte = read_varint([-1], 0)
+        expect(neg_byte.0).to_equal(0)
+        var long_varint: [i64] = []
+        var i = 0
+        while i < 15:
+            long_varint.push(129)
+            i = i + 1
+        long_varint.push(1)
+        val dec_ovf = read_varint(long_varint, 0)
+        expect(dec_ovf.0).to_equal(0)
+
+    it "clamps negative read_bytes count and pretty_print_indent":
+        val rb = read_bytes([1, 2, 3], 0, -4)
+        expect(rb.0.len()).to_equal(0)
+        expect(rb.1).to_equal(0)
+        expect(pretty_print_indent("x", -5)).to_equal("x")
+        expect(pretty_print_indent("x", 200).byte_len()).to_equal(257)
+
+    it "computes char_code_safe, clamps parse_int_safe overflow, masks hex, and handles tags":
+        expect(char_code_safe("A")).to_equal(65)
+        expect(char_code_safe("\t")).to_equal(9)
+        expect(char_code_safe("\u{e9}")).to_equal(0)
+        expect(parse_int_safe("999999999999999999999999")).to_equal(9223372036854775807)
+        expect(parse_int_safe("-999999999999999999999999")).to_equal(-9223372036854775807 - 1)
+        expect(int_to_hex(256 + 10)).to_equal("0a")
+        expect(int_to_hex(-1)).to_equal("ff")
+        expect(bytes_to_hex([0, 15, 255])).to_equal("000fff")
+        expect(get_type_tag("plain")).to_be_nil()
+        expect(strip_type_tag("plain")).to_equal("plain")
+        expect(get_version("bad")).to_be_nil()
+        expect(unescape_string(escape_string("a\nb\t\"\\c"))).to_equal("a\nb\t\"\\c")
+
+describe "packed_span and diagram hardening":
+    it "fails closed on negative capacity and byte_length multiplication overflow":
+        val reg = PackedSpanRegistry.create(-5)
+        expect(reg.slot_count).to_equal(0)
+        expect(reg.register(16)).to_equal(-1)
+        val bad = packed_span_make(0, 1, 0, 100000, 100000)
+        expect(bad.byte_length).to_equal(0u32)
+        var reg2 = PackedSpanRegistry.create(2)
+        val s = reg2.register(64)
+        val gen = reg2.generation_of(s)
+        expect(reg2.check(packed_span_make(s, gen, 0, 100000, 100000))).to_equal(5)
+        expect(reg2.check(packed_span_make(s, gen, 0, 4, 4))).to_equal(PACKED_SPAN_OK)
+
+    it "handles bare star wildcard filter and deduplicates diagram output":
+        var rec = CallEventRecorder.new("demo")
+        rec.record_call("foo", Some("Mod.A"), [], CallType.Method)
+        rec.record_call("foo", Some("Mod.A"), [], CallType.Method)
+        rec.record_call("bar", Some("Mod.B"), [], CallType.Method)
+        rec.record_return(None)
+        val cfg = DiagramConfig.new().with_include("*")
+        val seq = generate_sequence(rec, cfg)
+        expect(seq).to_contain("participant Mod.A")
+        expect(seq).to_contain("participant Mod.B")
+        val cls = generate_class_diagram(rec, cfg)
+        expect(cls).to_contain("Mod.A --> Mod.B : uses")
+        val arch = generate_arch_diagram(rec, cfg)
+        expect(arch).to_contain("Mod_A --> Mod_B")
+
+describe "doctest and bug policy hardening":
+    it "matches wildcards iteratively without exponential blowup":
+        expect(wildcard_match("hello world", "h...d")).to_equal(true)
+        expect(wildcard_match("hello world", "h*o*d")).to_equal(true)
+        expect(wildcard_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "*a*a*a*a*a*a*b")).to_equal(false)
+        expect(wildcard_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "...a...a...a...b")).to_equal(false)
+        expect(wildcard_match("abc", "a.c")).to_equal(true)
+        expect(Expected.Empty.get_exception_type()).to_be_nil()
+        val ex = extract_examples(">>> 1 + 1\n2\n>>> 2 + 2\n4")
+        expect(ex.len()).to_equal(2)
+
+    it "renders comment policy SDN and rejects empty head in closure gate":
+        val report = comment_policy_audit_source_v1("a.spl", "# plain note\nval x = 1\n", default_comment_policy_config_v1())
+        expect(comment_policy_render_sdn_v1(report)).to_contain("comment_audit_summary")
+        val candidate = BugClosureCandidateV1(
+            bug_id: BugIdV1(value: "B1"),
+            disposition: BugClosureDispositionV1.Fixed,
+            author: ReviewerIdV1(value: "alice"),
+            head: SnapshotDigestV1(value: ""),
+            bug_state: SnapshotDigestV1(value: "s1"),
+            rationale: ClosureRationaleV1(value: "fixed"),
+            reproducer: Some(TestCaseIdV1(value: "repro")),
+            prevention: Some(TestCaseIdV1(value: "prev")),
+            prevention_exception: None,
+            requirements: []
+        )
+        val policy = BugClosurePolicyV1(required_backends: [BackendIdV1(value: "interp")], run_evidence: BugRunEvidenceV1.Observed)
+        val run_pre = BugTestRunV1(case_id: TestCaseIdV1(value: "repro"), backend: BackendIdV1(value: "interp"), phase: BugRunPhaseV1.PreFix, outcome: BugRunOutcomeV1.Failed, source: SnapshotDigestV1(value: "old"))
+        val run_post1 = BugTestRunV1(case_id: TestCaseIdV1(value: "repro"), backend: BackendIdV1(value: "interp"), phase: BugRunPhaseV1.PostFix, outcome: BugRunOutcomeV1.Passed, source: SnapshotDigestV1(value: ""))
+        val run_post2 = BugTestRunV1(case_id: TestCaseIdV1(value: "prev"), backend: BackendIdV1(value: "interp"), phase: BugRunPhaseV1.PostFix, outcome: BugRunOutcomeV1.Passed, source: SnapshotDigestV1(value: ""))
+        val view = BugTestDbViewV1(head: SnapshotDigestV1(value: ""), bug_state: SnapshotDigestV1(value: "s1"), known_bugs: [BugIdV1(value: "B1")], known_cases: [TestCaseIdV1(value: "repro"), TestCaseIdV1(value: "prev")], known_requirements: [], runs: [run_pre, run_post1, run_post2])
+        val wr = BugWorkaroundViewV1(revision: "", complete: BugWorkaroundCompletenessV1.Complete, links: [])
+        val receipt = bug_closure_evaluate_v1(candidate, BugIdV1(value: "B1"), policy, view, wr)
+        expect(receipt.verdict).to_equal(BugClosureVerdictV1.Blocked)
+
+describe "testing mocks hardening":
+    it "caps RetryPolicy delay without i32 overflow and guards ConcurrencyController":
+        val exp = RetryPolicy.with_exponential_backoff(100, 1000)
+        expect(exp.calculate_delay(500)).to_equal(exp.max_delay_ms)
+        val lin = RetryPolicy.with_linear_backoff(1000000, 100000)
+        expect(lin.calculate_delay(1000000)).to_equal(lin.max_delay_ms)
+        var cc = ConcurrencyController.new(2)
+        expect(cc.try_start("t1")).to_equal(true)
+        cc.complete("not-running")
+        expect(cc.active_count).to_equal(1)
+        var tc = TimeoutController.new(10)
+        tc.start()
+        tc.advance(20)
+        expect(tc.complete().result).to_be_nil()
+        var db = Debouncer.new(5)
+        db.call("a")
+        db.reset()
+        expect(db.has_pending()).to_equal(false)
+
+    it "computes accurate AsyncSpy min_ms above 999999 and guards negative indices":
+        var spy = AsyncSpy.new("s")
+        spy.record_async_call("op", [], 2000000)
+        val stats = spy.get_call_timing_stats("op")
+        expect(stats.min_ms).to_equal(2000000)
+        var ps = PromiseSequence.new()
+        ps.add_promise("ok", 1)
+        ps.current_idx = -1
+        expect(ps.next_promise()).to_be_nil()
+        var mf = MockFunction.new("m")
+        mf.set_return_values(["x"])
+        mf.return_index = -1
+        expect(mf.next_return_value()).to_be_nil()
+
+describe "misc small modules hardening":
+    it "sanitizes SPM RPC header lines and enforces dyn_bytes_abi bounds":
+        val req = SpmRequest(kind: "ping\nspoof", body: [], token_hint: AuthorityToken.public())
+        val decoded_req = spm_decode_request(spm_encode_request(req))
+        expect(decoded_req.kind).to_equal("ping spoof")
+        expect(decoded_req.body.len()).to_equal(0)
+        val resp = SpmResponse.denied("bad\r\nline")
+        val decoded_resp = spm_decode_response(spm_encode_response(resp))
+        expect(decoded_resp.error).to_equal("bad  line")
+        val lens = dyn_bytes_abi_pack_lens(-3, -5)
+        expect(dyn_bytes_abi_in_len(lens)).to_equal(0)
+        expect(dyn_bytes_abi_out_cap(lens)).to_equal(0)
+        val huge_cap = dyn_bytes_abi_pack_lens(0, DYN_BYTES_ABI_MAX_LEN + 1)
+        expect(dyn_bytes_abi_write_output(0, huge_cap, [])).to_equal(DYN_BYTES_ABI_ERR_ARGS)
+
+    it "guards office, platform, command, pure list, isa, experiment, and mcdc":
+        expect(host_file_preload_success("a", [1u8, 2u8], 0, "p", "s", false).page_count).to_equal(0)
+        expect(office_parse_non_negative_i32("999999999999")).to_equal(0)
+        expect(office_parse_non_negative_i32("42")).to_equal(42)
+        expect(office_parse_decimal_f64_from("12.5", -3)).to_equal(12.5)
+        expect(replace_first("abc", "b", "X", -10, SearchOptions(case_sensitive: true))).to_equal("aXc")
+        expect(replace_first("abc", "b", "X", 100, SearchOptions(case_sensitive: true))).to_equal("abc")
+        var undo = UndoStack.new(-2)
+        undo.push(UndoEntry(id: "1", description: "d", before_snapshot: "", after_snapshot: ""))
+        expect(undo.entries.len()).to_equal(0)
+        var rfs = RecentFileStore.new(-1)
+        rfs.add(RecentFile(path: "a", title: "a", app_name: "w", timestamp: "", last_opened_at: 0))
+        expect(rfs.get_recent(-5).len()).to_equal(0)
+        var hist = CommandHistory.new(-3)
+        hist.push_command("op")
+        expect(hist.past.len()).to_equal(0)
+        expect(list_len(list_from_array([1, 2, 3, 4]))).to_equal(4)
+        expect(a64_add_imm_v1(33, 34, 4)).to_equal(a64_add_imm_v1(1, 2, 4))
+        expect(a64_sub_imm_v1(33, 34, 4)).to_equal(a64_sub_imm_v1(1, 2, 4))
+        expect(a64_stp_x_v1(33, 34, 35, 16)).to_equal(a64_stp_x_v1(1, 2, 3, 16))
+        val art = artifact_new("a", ArtifactKind.Log, "p", 10, "h", "t")
+        expect(artifact_get_meta(art, "missing")).to_be_nil()
+        val store = artifact_add(artifact_store_new(), art)
+        expect(artifact_find(store, "missing")).to_be_nil()
+        expect(artifact_summary(store)).to_contain("ArtifactStore: 1 artifact(s)")
+        val cfg = config_new("c")
+        expect(config_get(cfg, "k")).to_be_nil()
+        expect(config_get_int(cfg, "k")).to_be_nil()
+        expect(config_get_float(cfg, "k")).to_be_nil()
+        expect(mcdc_mode_from_text("unknown")).to_be_nil()
