@@ -105,22 +105,23 @@ fn select_next_parent_graph_request_v1(graph: ParentGraphRequestV1,
        capacity.fd_tokens <= 0 or capacity.memory_reserve_bytes < 0 or
        capacity.memory_reserve_bytes >= capacity.memory_bytes:
         return _graph_choice_reject_v1("graph-capacity-invalid")
+    var action_set: Dict<text, bool> = {}
+    for action in graph.actions:
+        action_set[action.action_digest] = true
     var accepted: [text] = []
     var active: [text] = []
     var cpu_left = capacity.cpu_tokens
     var memory_left = capacity.memory_bytes - capacity.memory_reserve_bytes
     var fd_left = capacity.fd_tokens
     for item in ledger.accepted:
-        for action in graph.actions:
-            if action.action_digest == item.action_digest:
-                accepted.push(item.action_digest)
+        if action_set.contains_key(item.action_digest):
+            accepted.push(item.action_digest)
     for item in ledger.attempts:
         if item.attempt_id == attempt_id:
             return _graph_choice_reject_v1("graph-attempt-id-reused")
         if item.active:
-            for action in graph.actions:
-                if action.action_digest == item.action_digest:
-                    active.push(item.action_digest)
+            if action_set.contains_key(item.action_digest):
+                active.push(item.action_digest)
             cpu_left = cpu_left - item.cpu_tokens
             memory_left = memory_left - item.memory_bytes
             fd_left = fd_left - item.fd_tokens
@@ -135,46 +136,52 @@ fn select_next_parent_graph_request_v1(graph: ParentGraphRequestV1,
         return _graph_choice_reject_v1("graph-no-ready-action")
     if scheduler_worker_busy_v1(ledger, protected_worker_id):
         return _graph_choice_reject_v1("graph-worker-busy")
+    var deterministic_failures: Dict<text, bool> = {}
+    for failure in ledger.failures:
+        if ["compiler-failure", "source-diagnostic"].contains(
+               failure.classification):
+            deterministic_failures[failure.action_digest] = true
+    var worker_request_index: Dict<text, i64> = {}
+    var req_idx: i64 = 0
+    while req_idx < graph.requests.len():
+        val req = graph.requests[req_idx]
+        if req.attempt.worker_id == protected_worker_id and
+           not worker_request_index.contains_key(req.attempt.action_digest):
+            worker_request_index[req.attempt.action_digest] = req_idx
+        req_idx = req_idx + 1
     var assigned = false
     var policy_match = false
     var fits = false
     var retry_limited = false
     for digest in plan.ready:
-        for request in graph.requests:
-            if request.attempt.action_digest == digest and
-               request.attempt.worker_id == protected_worker_id:
-                assigned = true
-                if not capabilities.target_triples.contains(
-                        request.action.toolchain.target_triple) or
-                   not capabilities.provider_abi_digests.contains(
-                        request.action.toolchain.provider_abi_digest) or
-                   request.attempt.memory_budget_bytes >
-                        capabilities.memory_capacity_bytes:
+        if worker_request_index.contains_key(digest):
+            val request = graph.requests[worker_request_index[digest]]
+            assigned = true
+            if not capabilities.target_triples.contains(
+                    request.action.toolchain.target_triple) or
+               not capabilities.provider_abi_digests.contains(
+                    request.action.toolchain.provider_abi_digest) or
+               request.attempt.memory_budget_bytes >
+                    capabilities.memory_capacity_bytes:
+                continue
+            policy_match = true
+            if request.cpu_tokens <= cpu_left and
+               request.attempt.memory_budget_bytes <= memory_left and
+               request.fd_tokens <= fd_left:
+                fits = true
+                if deterministic_failures.contains_key(digest):
                     continue
-                policy_match = true
-                if request.cpu_tokens <= cpu_left and
-                   request.attempt.memory_budget_bytes <= memory_left and
-                   request.fd_tokens <= fd_left:
-                    fits = true
-                    var deterministic_failure = false
-                    for failure in ledger.failures:
-                        if failure.action_digest == digest and
-                           ["compiler-failure", "source-diagnostic"].contains(
-                               failure.classification):
-                            deterministic_failure = true
-                    if deterministic_failure:
-                        continue
-                    val next_retry = scheduler_next_retry_number_v1(ledger,
-                        digest)
-                    if next_retry >= PARENT_GRAPH_AUTO_MAX_ATTEMPTS_V1:
-                        retry_limited = true
-                        continue
-                    val dry = admit_attempt_v1(ledger, graph.actions, digest,
-                        attempt_id, protected_worker_id, capacity, now_tick)
-                    if not dry.admitted or dry.error != "":
-                        val dry_reason = if dry.error == "": "graph-dry-run-rejected" else: dry.error
-                        return _graph_choice_reject_v1(dry_reason)
-                    return ParentGraphChoiceV1(true, "", request, next_retry)
+                val next_retry = scheduler_next_retry_number_v1(ledger,
+                    digest)
+                if next_retry >= PARENT_GRAPH_AUTO_MAX_ATTEMPTS_V1:
+                    retry_limited = true
+                    continue
+                val dry = admit_attempt_v1(ledger, graph.actions, digest,
+                    attempt_id, protected_worker_id, capacity, now_tick)
+                if not dry.admitted or dry.error != "":
+                    val dry_reason = if dry.error == "": "graph-dry-run-rejected" else: dry.error
+                    return _graph_choice_reject_v1(dry_reason)
+                return ParentGraphChoiceV1(true, "", request, next_retry)
     if not assigned:
         return _graph_choice_reject_v1("graph-no-action-for-worker")
     if not policy_match:
