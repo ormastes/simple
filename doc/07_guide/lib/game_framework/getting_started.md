@@ -1,7 +1,7 @@
 # Simple Game Framework — Author Getting Started Guide
 
 **SDK Packages:** `std.game`, `std.game2d`, `std.game3d`, `std.game_net`  
-**First-Party Examples:** [Coin Garden (2D)](../../../examples/11_advanced/game2d/coin_garden/src/main.spl) · [Sky Steps (3D)](../../../examples/11_advanced/game3d/sky_steps/src/main.spl)
+**First-Party Examples:** [Coin Garden (2D)](../../../../examples/11_advanced/game2d/coin_garden/src/main.spl) · [Sky Steps (3D)](../../../../examples/11_advanced/game3d/sky_steps/src/main.spl)
 
 ---
 
