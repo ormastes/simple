@@ -1,6 +1,6 @@
 # Web font face switch copies the face blob on every switch (2026-12-01)
 
-**Status:** fixed (PR #13361, library-side, no seed change). **Severity:** P2 (memory; every lane; unbounded per frame).
+**Status:** fixed (PR #13361 for the seed JIT; native code: see the 2026-12-29 follow-up). **Severity:** P2 (memory; every lane; unbounded per frame).
 **Found by:** `doc/10_metrics/ui/gpu_offload/4k_sweep_2026-12-01.md`.
 
 ## Symptom
@@ -88,3 +88,19 @@ store. Red/green: `test/05_perf/browser/web_font_face_switch_memory_spec.spl`
 software 17,645 -> 3,136 KB per frame. 4K web_text on seed
 `2452139b6d7fa17e`, on top of #13356: vulkan 45,839 -> 2,313 KB per frame,
 software 46,934 -> 3,408, 0 px on every frame.
+
+## Follow-up 2026-12-29: native code still copied
+
+PR #13361 fixed the seed JIT lane only. In a natively built program a named
+array stored in a record is copied and the original is never freed, so the
+face switch, `file_read_bytes` and every `parse_offset_table` call kept whole
+fonts: a 55 MB Hangul face was parsed once per new glyph, and one Word print
+preview with Korean text kept 1.8 GB.
+
+Fixed by sharing one `FontFaceBytes` holder per face, reading a file without
+the extra copies, and keeping the last 8 parsed fonts. Measured natively with
+the 55 MB face: 10 parses 556 -> 56 MB kept, 10 reads 1,664 -> 556 MB, 10
+`load_unmanaged` calls 3,325 -> 1,110 MB. Pinned by
+`test/01_unit/lib/common/encoding/sfnt_parse_memo_spec.spl` and
+`test/01_unit/lib/nogc_sync_mut/text_layout/unmanaged_face_memo_spec.spl`.
+Still open: a file read keeps one copy in native code.

@@ -233,6 +233,16 @@ impl SubpixelGlyphBitmap:
 # single loaded TTF/OTF file.
 # ============================================================================
 
+# The bytes of one selected face. A class, so a face switch moves a
+# REFERENCE: storing a `[u8]` into a field is a whole-array copy under the
+# seed JIT (410 KB per switch for Liberation Sans, never freed). Read the
+# bytes in argument position (`self.selected_outline.bytes`); binding them to
+# a `val` copies them too. The bytes are never written after construction,
+# so the unmanaged-face memo, the renderer and its rasterizer share them.
+# bug=web_font_face_switch_copies_blob_per_switch_2026-12-01
+class FontFaceBytes:
+    bytes: [u8]
+
 class FontRasterizer:
     lib_handle: i64
     init_fp: i64
@@ -254,7 +264,7 @@ class FontRasterizer:
     dylib_path: text
     font_cache_identity: text
     loaded_generation: i64
-    selected_blob: [u8]
+    face: FontFaceBytes
 
 impl FontRasterizer:
     # Sentinel for the plain-return load API below. The loaders used to
@@ -274,7 +284,7 @@ impl FontRasterizer:
             glyph_pixels_ptr_fp: 0, glyph_pixels_len_fp: 0, glyph_free_fp: 0,
             has_glyph_fp: 0, generation_fp: 0, font_path: "",
             dylib_path: "", font_cache_identity: "",
-            loaded_generation: 0, selected_blob: [],
+            loaded_generation: 0, face: FontFaceBytes(bytes: []),
         )
 
     static fn load_selected(ttf_path: text) -> FontRasterizer:
@@ -320,15 +330,15 @@ impl FontRasterizer:
             return FontRasterizer.invalid()
         val base_path = font_face_spec_path(ttf_path)
         val face_idx = font_face_spec_index(ttf_path)
-        val raw = file_read_bytes(base_path)
-        if raw == nil or raw.len() == 0:
+        val whole = FontFaceBytes(bytes: file_read_bytes(base_path))
+        if whole.bytes.len() == 0:
             return FontRasterizer.invalid()
-        if not font_runtime_unmanaged_sfnt_supported(raw, face_idx):
+        if not font_runtime_unmanaged_sfnt_supported(whole.bytes, face_idx):
             return FontRasterizer.invalid()
-        val blob = if face_idx == 0: raw else: sfnt_face_blob(raw, face_idx)
-        if blob.len() == 0:
+        val face = if face_idx == 0: whole else: FontFaceBytes(bytes: sfnt_face_blob(whole.bytes, face_idx))
+        if face.bytes.len() == 0:
             return FontRasterizer.invalid()
-        FontRasterizer.unmanaged_face(ttf_path, blob)
+        FontRasterizer.unmanaged_face(ttf_path, face)
 
     # The unmanaged lane's admission, without reading the file. Every load
     # runs it, including one served from the renderer's per-face memo of
@@ -353,10 +363,10 @@ impl FontRasterizer:
 
     # An unmanaged face over `blob`, the face's bytes ALREADY cut out of the
     # file and validated by `load_unmanaged`.
-    static fn unmanaged_face(ttf_path: text, blob: [u8]) -> FontRasterizer:
+    static fn unmanaged_face(ttf_path: text, face: FontFaceBytes) -> FontRasterizer:
         val base_path = font_face_spec_path(ttf_path)
         val face_index = font_face_spec_index(ttf_path)
-        val identity = font_unmanaged_face_identity(base_path + "#" + face_index.to_text(), blob.len())
+        val identity = font_unmanaged_face_identity(base_path + "#" + face_index.to_text(), face.bytes.len())
         FontRasterizer(
             lib_handle: 0, init_fp: 0, raster_fp: 0, subpixel_raster_fp: 0,
             metric_fp: 0, pixel_fp: 0, subpixel_pixel_fp: 0, kern_fp: 0,
@@ -364,15 +374,15 @@ impl FontRasterizer:
             glyph_pixels_ptr_fp: 0, glyph_pixels_len_fp: 0, glyph_free_fp: 0,
             has_glyph_fp: 0, generation_fp: 0, font_path: base_path,
             dylib_path: "", font_cache_identity: identity,
-            loaded_generation: _pure_simple_font_generation_for_identity(identity), selected_blob: blob,
+            loaded_generation: _pure_simple_font_generation_for_identity(identity), face: face,
         )
 
     # A managed face over `blob`, bytes `load_selected` ALREADY read from the
     # pinned asset and validated in this process (the renderer's per-face memo,
     # `_managed_face_load`). Only the registry admission is re-checked.
-    static fn selected_face(ttf_path: text, blob: [u8]) -> FontRasterizer:
+    static fn selected_face(ttf_path: text, face: FontFaceBytes) -> FontRasterizer:
         val cand_identity: text = selected_font_asset_identity_for_path(ttf_path)
-        if cand_identity == "" or blob.len() == 0:
+        if cand_identity == "" or face.bytes.len() == 0:
             return FontRasterizer.invalid()
         FontRasterizer(
             lib_handle: 0, init_fp: 0, raster_fp: 0, subpixel_raster_fp: 0,
@@ -381,7 +391,7 @@ impl FontRasterizer:
             glyph_pixels_ptr_fp: 0, glyph_pixels_len_fp: 0, glyph_free_fp: 0,
             has_glyph_fp: 0, generation_fp: 0, font_path: ttf_path,
             dylib_path: "", font_cache_identity: cand_identity,
-            loaded_generation: _pure_simple_font_generation_for_identity(cand_identity), selected_blob: blob,
+            loaded_generation: _pure_simple_font_generation_for_identity(cand_identity), face: face,
         )
 
     static fn _load_selected_bytes(ttf_path: text, blob: [u8], file_backed: bool) -> FontRasterizer:
@@ -403,7 +413,7 @@ impl FontRasterizer:
             glyph_pixels_ptr_fp: 0, glyph_pixels_len_fp: 0, glyph_free_fp: 0,
             has_glyph_fp: 0, generation_fp: 0, font_path: ttf_path,
             dylib_path: "", font_cache_identity: cand_identity,
-            loaded_generation: _pure_simple_font_generation_for_identity(cand_identity), selected_blob: blob,
+            loaded_generation: _pure_simple_font_generation_for_identity(cand_identity), face: FontFaceBytes(bytes: blob),
         )
 
     # Load libspl_fonts from `dylib_path` and initialize it with the TTF at
@@ -523,7 +533,7 @@ impl FontRasterizer:
             dylib_path: dylib_path,
             font_cache_identity: font_cache_identity,
             loaded_generation: loaded_generation,
-            selected_blob: if selected != nil: blob else: [],
+            face: FontFaceBytes(bytes: if selected != nil: blob else: []),
         )
 
     # Internal: read a single metric field for the active glyph handle.
@@ -542,15 +552,15 @@ impl FontRasterizer:
 
     @unsafe(reason: "validates selected-font output against the current foreign provider generation", capabilities: [ffi, raw_ptr])
     fn _rasterize_selected_outline(selector_kind: i64, selector_value: i64, size_px: i64) -> SffiGlyphBitmap?:
-        if self.selected_blob.len() == 0 or size_px <= 0:
+        if self.face.bytes.len() == 0 or size_px <= 0:
             return None
         var meta: [i64] = [0; 20]
-        sfnt_measure_glyph_into(self.selected_blob, selector_kind, selector_value, size_px, meta)
+        sfnt_measure_glyph_into(self.face.bytes, selector_kind, selector_value, size_px, meta)
         val count = meta[5]
         if meta[7] != 310031 or count < 0 or count > 16777216:
             return None
         var pixels: [u8] = [0u8; count]
-        sfnt_render_glyph_into(self.selected_blob, selector_kind, selector_value, size_px, meta, pixels)
+        sfnt_render_glyph_into(self.face.bytes, selector_kind, selector_value, size_px, meta, pixels)
         if meta[8] != 310032 or (count > 0 and meta[9] <= 0):
             return None
         if not self.is_current():
@@ -624,7 +634,7 @@ impl FontRasterizer:
     # The result owns its pixels and never exposes the selected face handle.
     @unsafe(reason: "validates selected-font output against the current foreign provider generation", capabilities: [ffi, raw_ptr])
     fn rasterize_glyph_index(glyph_index: i64, size_px: i64) -> SffiGlyphBitmap?:
-        if (not self.is_current() or self.selected_blob.len() == 0 or
+        if (not self.is_current() or self.face.bytes.len() == 0 or
             glyph_index <= 0 or glyph_index > 4294967295 or size_px <= 0 or size_px > 512):
             return nil
         self._rasterize_selected_outline(SFNT_GLYPH_SELECTOR_INDEX, glyph_index, size_px)
@@ -635,7 +645,7 @@ impl FontRasterizer:
             return false
         if self.lib_handle == 0:
             # Flat cross-module API (see _rasterize_selected_outline).
-            return sfnt_blob_glyph_exists(self.selected_blob, codepoint)
+            return sfnt_blob_glyph_exists(self.face.bytes, codepoint)
         var args: [i64] = []
         args = args.push(codepoint)
         val present = spl_wffi_call_i64(self.has_glyph_fp, args, 1) == 1
@@ -672,7 +682,7 @@ impl FontRasterizer:
         if self.loaded_generation <= 0:
             return 0
         if self.lib_handle == 0:
-            if self.selected_blob.len() == 0:
+            if self.face.bytes.len() == 0:
                 return 0
             return self.loaded_generation
         if self.generation_fp == 0:
@@ -812,5 +822,6 @@ impl FontRasterizer:
         self.has_glyph_fp = 0
         self.generation_fp = 0
         self.loaded_generation = 0
-        self.selected_blob = []
+        # A new holder: the memo and the renderer still read the old one.
+        self.face = FontFaceBytes(bytes: [])
         rc

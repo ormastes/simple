@@ -512,7 +512,7 @@ fn _adv_cache_store(identity: text, font_size: i32, codepoint: i32, advance: i32
     _adv_overflow_cp[_adv_overflow_cursor] = codepoint
     _adv_overflow_val[_adv_overflow_cursor] = advance
     _adv_overflow_cursor = (_adv_overflow_cursor + 1) % _ADV_OVERFLOW_CAP
-use std.nogc_sync_mut.sffi.spl_fonts.{FontRasterizer, LayoutGlyph, SubpixelGlyphBitmap}
+use std.nogc_sync_mut.sffi.spl_fonts.{FontFaceBytes, FontRasterizer, LayoutGlyph, SubpixelGlyphBitmap}
 use std.common.encoding.sfnt.{font_unmanaged_identity_face_spec, font_face_spec_path, font_face_spec_index, font_face_spec_weight, sfnt_face_blob}
 use std.common.encoding.sfnt_instance.{sfnt_face_spec_bytes}
 use std.nogc_sync_mut.text_layout.font_provider.{
@@ -900,7 +900,7 @@ fn _resolved_font_metric_store(key: text, metrics: ResolvedFontMetrics):
 # FLATTENED (2026-07-30, see doc/08_tracking/bug/
 # font_renderer_cache_nested_aggregate_loss_2026-07-27.md): this cache used to
 # store a whole `FontRenderer` BY VALUE in `[FontRenderer]`. `FontRenderer`
-# nests `ttf_rasterizer: FontRasterizer?` -> `selected_blob: [u8]`, and that
+# nests `ttf_rasterizer: FontRasterizer?` -> its font bytes, and that
 # nested aggregate did NOT survive the module-global store/read-back on the
 # cranelift native lane — measured has_ttf=0 on 74/74 observed cache hits
 # (117/118 metric resolves overall). The array itself persisted and was hit;
@@ -959,16 +959,6 @@ fn _browser_default_font_cache_key(family: text) -> text:
         return ""
     candidates[0]
 
-# The bytes of one selected face. A class, so a face switch moves a
-# REFERENCE: storing a `[u8]` into a field is a whole-array copy under the
-# seed JIT (410 KB per switch for Liberation Sans, never freed). Read the
-# bytes in argument position (`self.selected_outline.bytes`); binding them to
-# a `val` copies them too. The bytes are never written after construction,
-# so the unmanaged-face memo, the renderer and its rasterizer share them.
-# bug=web_font_face_switch_copies_blob_per_switch_2026-12-01
-class FontFaceBytes:
-    bytes: [u8]
-
 # Per-face memo of validated UNMANAGED face bytes, keyed by the `path#face`
 # spec and stamped with the file's size. A page that interleaves
 # platform faces (html.html: Liberation Sans Regular/Bold/Italic and DejaVu
@@ -1017,7 +1007,7 @@ fn _unmanaged_face_load(ttf_path: text) -> FontFaceBytes:
     val loaded = FontRasterizer.load_unmanaged(ttf_path)
     if loaded.loaded_generation <= 0:
         return FontFaceBytes(bytes: [])
-    val face = FontFaceBytes(bytes: loaded.selected_blob)
+    val face = loaded.face
     if size <= 0:
         return face
     val store_lock = _browser_default_font_lock_acquire()
@@ -1082,7 +1072,7 @@ fn _managed_face_load(ttf_path: text) -> FontFaceBytes:
     val loaded = FontRasterizer.load_selected(ttf_path)
     if loaded.loaded_generation <= 0:
         return FontFaceBytes(bytes: [])
-    val face = FontFaceBytes(bytes: loaded.selected_blob)
+    val face = loaded.face
     val store_lock = _browser_default_font_lock_acquire()
     var keys: [text] = []
     var faces: [FontFaceBytes] = []
@@ -2072,7 +2062,7 @@ class FontRenderer:
         val rasterizer = FontRasterizer.load(dylib_path, ttf_path)
         val installed = self._try_install_ttf(rasterizer)
         if installed:
-            self.selected_outline = FontFaceBytes(bytes: rasterizer.selected_blob)
+            self.selected_outline = rasterizer.face
         installed
 
     me try_load_runtime_ttf(ttf_path: text) -> bool:
@@ -2085,7 +2075,7 @@ class FontRenderer:
         # The memo's holder becomes `selected_outline` and the rasterizer is
         # built over the same bytes, so a switch back copies no face byte.
         val managed = _managed_face_load(ttf_path)
-        if managed.bytes.len() > 0 and self._try_install_ttf(FontRasterizer.selected_face(ttf_path, managed.bytes)):
+        if managed.bytes.len() > 0 and self._try_install_ttf(FontRasterizer.selected_face(ttf_path, managed)):
             self.selected_outline = managed
             return true
         # The managed lane above answers `invalid()` for every path the pinned
@@ -2099,7 +2089,7 @@ class FontRenderer:
         val unmanaged = _unmanaged_face_load(ttf_path)
         if unmanaged.bytes.len() == 0:
             return false
-        val unmanaged_installed = self._try_install_ttf(FontRasterizer.unmanaged_face(ttf_path, unmanaged.bytes))
+        val unmanaged_installed = self._try_install_ttf(FontRasterizer.unmanaged_face(ttf_path, unmanaged))
         if unmanaged_installed:
             self.selected_outline = unmanaged
         unmanaged_installed
@@ -2110,7 +2100,7 @@ class FontRenderer:
     me _try_load_selected_face(ttf_path: text, face: FontFaceBytes) -> bool:
         if face.bytes.len() == 0:
             return false
-        val rasterizer = FontRasterizer.selected_face(ttf_path, face.bytes)
+        val rasterizer = FontRasterizer.selected_face(ttf_path, face)
         val installed = self._try_install_ttf(rasterizer)
         if installed:
             self.selected_outline = face
