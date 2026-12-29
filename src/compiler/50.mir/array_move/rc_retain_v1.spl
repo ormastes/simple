@@ -1322,15 +1322,47 @@ fn rcs_fresh_only_ret_strings(
 fn rcs_pair_key(a: i64, b: i64) -> text:
     if a < b: "{a}:{b}" else: "{b}:{a}"
 
-fn rcs_alias_def_of(inst: MirInst) -> RcrAlias:
+fn rcs_select_mask_locals(func: MirFunction) -> Dict<i64, bool>:
+    var def_count: Dict<i64, i64> = {}
+    var const_zero_cand: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            val did = rcs_inst_shape(inst).def_id
+            if did >= 0:
+                def_count[did] = (def_count.get(did) ?? 0) + 1
+            match inst.kind:
+                case Const(cdest, MirConstValue.Int(cv), _):
+                    if cv == 0:
+                        const_zero_cand[cdest.id] = true
+                case _: ()
+    var const_zero: Dict<i64, bool> = {}
+    for cid in const_zero_cand.keys():
+        if (def_count.get(cid) ?? 0) == 1:
+            const_zero[cid] = true
+    var select_mask: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case BinOp(sdest, MirBinOp.Sub, sl, _):
+                    val slid = rcr_operand_local(sl)
+                    if slid >= 0 and const_zero.contains(slid) and (def_count.get(sdest.id) ?? 0) == 1:
+                        select_mask[sdest.id] = true
+                case _: ()
+    select_mask
+
+fn rcs_alias_def_of(inst: MirInst, select_mask: Dict<i64, bool>) -> RcrAlias:
     val a = rcr_alias_of(inst)
     if a.dest >= 0 and a.src >= 0:
         return a
     match inst.kind:
-        case BinOp(dest, MirBinOp.BitAnd, lhs, _):
-            val s = rcr_operand_local(lhs)
-            if s >= 0:
-                return RcrAlias(dest: dest.id, src: s)
+        case BinOp(dest, MirBinOp.BitAnd, bl, br):
+            val lid = rcr_operand_local(bl)
+            val rid = rcr_operand_local(br)
+            if lid >= 0 and rid >= 0:
+                if select_mask.contains(rid):
+                    return RcrAlias(dest: dest.id, src: lid)
+                if select_mask.contains(lid):
+                    return RcrAlias(dest: dest.id, src: rid)
             RcrAlias(dest: -1, src: -1)
         case Call(dest, func_op, args):
             if rcr_callee_name(func_op) == "rt_interp_cstr" and args.len() == 1:
@@ -1406,6 +1438,7 @@ fn rcs_may_be_freed_at_ret(
         in_alias.push({})
         exit_freed.push({})
         bi = bi + 1
+    val select_mask = rcs_select_mask_locals(func)
     var iters = 0
     var changed = true
     while changed:
@@ -1423,7 +1456,7 @@ fn rcs_may_be_freed_at_ret(
             for k in in_alias[bi].keys():
                 cur_alias[k] = true
             for inst in block.instructions:
-                val a_def = rcs_alias_def_of(inst)
+                val a_def = rcs_alias_def_of(inst, select_mask)
                 val d = rcs_inst_shape(inst).def_id
                 if a_def.dest >= 0 and a_def.src >= 0:
                     if a_def.dest != a_def.src:
