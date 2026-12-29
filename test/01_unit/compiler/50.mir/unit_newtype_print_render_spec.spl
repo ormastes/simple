@@ -36,9 +36,13 @@ use test.helpers.native_program_run.{native_program_output}
 
 val UNIT_DECLS: text = """
 newtype Dist = i64
+newtype OuterDist = Dist
 unit Len: i64 as km
 unit Big: u64
+unit Byte: u8
+unit SmallI32: i32
 unit Ratio: f64
+unit SmallF32: f32
 unit Flag: bool
 newtype Name = text
 
@@ -233,6 +237,8 @@ fn probe(p: Point) -> text:
     describe "native LLVM execution":
         if host_os() != "linux":
             skip("executes unit/newtype plain, debug, Optional, list, and print natively", "the link line uses Linux linker flags")
+            skip("executes lists of all unit/newtype kinds including negative, wide i64, packed u64/u8, f64/f32, bool, text, nested", "the link line uses Linux linker flags")
+            skip("executes Optional, Dict, Tuple, Result, and multi-slot Enum unit payloads natively", "the link line uses Linux linker flags")
         else:
             it "executes unit/newtype plain, debug, Optional, list, and print natively":
                 val src = UNIT_DECLS + """
@@ -253,3 +259,93 @@ fn main() -> i64:
     0
 """
                 expect(native_program_output(src, "unit_newtype_print_render_native")).to_equal("5\n[5, 6]\n5|Dist(5)|9223372036854775808|Big(9223372036854775808)|1.5|Ratio(1.5)|true|Flag(true)|hi|Name(hi)|[5, 6]|[Dist(5), Dist(6)]|5|Option::Some(Dist(5))|nil|Option::None|<Point>\n")
+
+            it "executes lists of all unit/newtype kinds including negative, wide i64, packed u64/u8, f64/f32, bool, text, nested":
+                val src = UNIT_DECLS + """
+fn main() -> i64:
+    val ds: [Dist] = [Dist(5), Dist(-5), Dist(-9223372036854775807)]
+    val bs: [Big] = [Big(value: 5), Big(value: 9223372036854775808), Big(value: 18446744073709551615)]
+    val bys: [Byte] = [Byte(value: 5), Byte(value: 200)]
+    val i32s: [SmallI32] = [SmallI32(value: -7), SmallI32(value: 42)]
+    val rs: [Ratio] = [Ratio(value: 1.5), Ratio(value: -2.5)]
+    val f32s: [SmallF32] = [SmallF32(value: 1.5), SmallF32(value: -0.5)]
+    val fs: [Flag] = [Flag(value: true), Flag(value: false)]
+    val ns: [Name] = [Name(value: "a"), Name(value: "b")]
+    val os: [OuterDist] = [OuterDist(value: Dist(5)), OuterDist(value: Dist(-6))]
+    val d2: [[Dist]] = [[Dist(1), Dist(-2)], [Dist(3)]]
+    print "{ds}|{ds:?}"
+    print "{bs}|{bs:?}"
+    print "{bys}|{bys:?}|{i32s}|{i32s:?}"
+    print "{rs}|{rs:?}|{f32s}|{f32s:?}"
+    print "{fs}|{fs:?}|{ns}|{ns:?}"
+    print "{os}|{os:?}|{d2}|{d2:?}"
+    print "{str(Dist(-5))}|{Dist(-5).to_text()}|{str(ds)}"
+    var acc = 0
+    for i in 0..8:
+        val tmp = "{ds}|{rs}|{ns}|{os:?}"
+        acc = acc + tmp.len()
+    print "{acc > 0}"
+    0
+"""
+                val expected = "[5, -5, -9223372036854775807]|[Dist(5), Dist(-5), Dist(-9223372036854775807)]\n" +
+                    "[5, 9223372036854775808, 18446744073709551615]|[Big(5), Big(9223372036854775808), Big(18446744073709551615)]\n" +
+                    "[5, 200]|[Byte(5), Byte(200)]|[-7, 42]|[SmallI32(-7), SmallI32(42)]\n" +
+                    "[1.5, -2.5]|[Ratio(1.5), Ratio(-2.5)]|[1.5, -0.5]|[SmallF32(1.5), SmallF32(-0.5)]\n" +
+                    "[true, false]|[Flag(true), Flag(false)]|[a, b]|[Name(a), Name(b)]\n" +
+                    "[5, -6]|[OuterDist(Dist(5)), OuterDist(Dist(-6))]|[[1, -2], [3]]|[[Dist(1), Dist(-2)], [Dist(3)]]\n" +
+                    "-5|-5|[5, -5, -9223372036854775807]\n" +
+                    "true\n"
+                expect(native_program_output(src, "unit_newtype_lists_all_kinds_native")).to_equal(expected)
+
+            it "executes Optional, Dict, Tuple, Result, and multi-slot Enum unit payloads natively":
+                val src = UNIT_DECLS + """
+enum Boxed:
+    One(Dist)
+    Two(Dist, Ratio)
+
+fn main() -> i64:
+    val od: Dist? = Some(Dist(-5))
+    val orat: Ratio? = Some(Ratio(value: 1.5))
+    val ob: Big? = Some(Big(value: 9223372036854775808))
+    val ofl: Flag? = Some(Flag(value: false))
+    val onm: Name? = Some(Name(value: "hi"))
+    val opt_ds: [Dist?] = [Some(Dist(5)), nil, Dist(-6)]
+    val dm: Dict<text, Dist> = {"a": Dist(5), "b": Dist(-6)}
+    val rm: Dict<text, Ratio> = {"r": Ratio(value: 1.5)}
+    val bm: Dict<text, Big> = {"u": Big(value: 9223372036854775808)}
+    val fm: Dict<text, Flag> = {"f": Flag(value: false)}
+    val nm_d: Dict<text, Name> = {"n": Name(value: "hi")}
+    val tup = (Dist(-5), Ratio(value: 1.5), Flag(value: true), Name(value: "hi"))
+    val rok_d: Result<Dist, text> = Ok(Dist(-5))
+    val rok_r: Result<Ratio, text> = Ok(Ratio(value: 1.5))
+    val rok_b: Result<Big, text> = Ok(Big(value: 9223372036854775808))
+    val rok_n: Result<Name, text> = Ok(Name(value: "hi"))
+    val e1 = Boxed.One(Dist(-5))
+    val e2 = Boxed.Two(Dist(5), Ratio(value: 1.5))
+    var e2_match = ""
+    match e2:
+        case Boxed.Two(a, r): e2_match = "{a}:{r}"
+        case _: e2_match = "miss"
+    print "{od}|{od:?}|{orat}|{orat:?}|{ob}|{ob:?}|{ofl}|{ofl:?}|{onm}|{onm:?}"
+    print "{opt_ds}|{opt_ds:?}"
+    print "{dm}|{dm:?}|{rm}|{rm:?}"
+    val g_d = dm.get("a")
+    val g_r = rm.get("r")
+    val g_b = bm.get("u")
+    val g_f = fm.get("f")
+    val g_n = nm_d.get("n")
+    val g_miss = dm.get("missing")
+    print "{g_d}|{g_d:?}|{g_r}|{g_r:?}|{g_b}|{g_b:?}|{g_f}|{g_f:?}|{g_n}|{g_n:?}|{g_miss}|{g_miss:?}"
+    print "{tup}|{tup:?}"
+    print "{rok_d}|{rok_r}|{rok_b}|{rok_n}"
+    print "{e1}|{e2}|{e2_match}"
+    0
+"""
+                val expected = "-5|Option::Some(Dist(-5))|1.5|Option::Some(Ratio(1.5))|9223372036854775808|Option::Some(Big(9223372036854775808))|false|Option::Some(Flag(false))|hi|Option::Some(Name(hi))\n" +
+                    "[Option::Some(Dist(5)), nil, -6]|[Option::Some(Dist(5)), nil, Dist(-6)]\n" +
+                    "{a: 5, b: -6}|{a: Dist(5), b: Dist(-6)}|{r: 1.5}|{r: Ratio(1.5)}\n" +
+                    "5|Option::Some(Dist(5))|1.5|Option::Some(Ratio(1.5))|9223372036854775808|Option::Some(Big(9223372036854775808))|false|Option::Some(Flag(false))|hi|Option::Some(Name(hi))|nil|Option::None\n" +
+                    "(-5, 1.5, true, hi)|(Dist(-5), Ratio(1.5), Flag(true), Name(hi))\n" +
+                    "Result::Ok(-5)|Result::Ok(1.5)|Result::Ok(9223372036854775808)|Result::Ok(hi)\n" +
+                    "Boxed::One(-5)|Boxed::Two(5, 1.5)|5:1.5\n"
+                expect(native_program_output(src, "unit_newtype_containers_enums_native")).to_equal(expected)
