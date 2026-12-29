@@ -31,14 +31,14 @@ fn _tls_result(ok: bool, error: text, callback_count: i64, first_callback_rva: i
     WinePeTlsCallbackResult(ok: ok, error: error, callback_count: callback_count, first_callback_rva: first_callback_rva, operations: operations)
 
 fn _wine_pe_loader_runtime_read_u16_le(data: [u8], offset: i64) -> i64:
-    if offset + 1 >= data.len():
+    if offset < 0 or data.len() < 2 or offset > data.len() - 2:
         return 0
     val lo = data[offset] as i64
     val hi = data[offset + 1] as i64
     lo | (hi << 8)
 
 fn _wine_pe_loader_runtime_read_u32_le(data: [u8], offset: i64) -> i64:
-    if offset + 3 >= data.len():
+    if offset < 0 or data.len() < 4 or offset > data.len() - 4:
         return 0
     val b0 = data[offset] as i64
     val b1 = data[offset + 1] as i64
@@ -55,11 +55,13 @@ pub fn wine_pe_apply_relocation_plan(data: [u8], preferred_base: i64, load_base:
     val reloc_rva = pe_relocation_directory_rva(data)
     val reloc_size = pe_relocation_directory_size(data)
     val reloc_offset = pe_rva_to_file_offset(data, reloc_rva)
+    if reloc_offset < 0 or data.len() < 8 or reloc_offset > data.len() - 8:
+        return _relocation_result(false, "relocation-directory-unmapped", delta, 0, 0, "relocation-directory")
     val block_rva = _wine_pe_loader_runtime_read_u32_le(data, reloc_offset)
     val block_size = _wine_pe_loader_runtime_read_u32_le(data, reloc_offset + 4)
     if block_size == 8:
         return _relocation_result(true, "", delta, 0, 0, "relocation-directory relocation-block relocation-no-entries")
-    if block_size < 10 or block_size > reloc_size:
+    if block_size < 10 or block_size > reloc_size or data.len() < 10 or reloc_offset > data.len() - 10:
         return _relocation_result(false, "relocation-block-invalid", delta, 0, 0, "relocation-directory")
 
     val entry = _wine_pe_loader_runtime_read_u16_le(data, reloc_offset + 8)
@@ -75,7 +77,7 @@ pub fn wine_pe_apply_relocation_plan(data: [u8], preferred_base: i64, load_base:
     _relocation_result(true, "", delta, 1, target_rva, "relocation-directory relocation-block relocation-dir64 relocation-applied")
 
 fn _wine_pe_loader_runtime_read_u64_le(data: [u8], offset: i64) -> i64:
-    if offset + 7 >= data.len():
+    if offset < 0 or data.len() < 8 or offset > data.len() - 8:
         return 0
     val b0 = data[offset] as i64
     val b1 = data[offset + 1] as i64
@@ -88,6 +90,8 @@ fn _wine_pe_loader_runtime_read_u64_le(data: [u8], offset: i64) -> i64:
     b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
 
 fn _patch_u32_le(mut data: [u8], offset: i64, value: i64) -> [u8]:
+    if offset < 0 or data.len() < 4 or offset > data.len() - 4:
+        return data
     data[offset] = (value & 0xff) as u8
     data[offset + 1] = ((value >> 8) & 0xff) as u8
     data[offset + 2] = ((value >> 16) & 0xff) as u8
@@ -95,6 +99,8 @@ fn _patch_u32_le(mut data: [u8], offset: i64, value: i64) -> [u8]:
     data
 
 fn _wine_pe_loader_runtime_patch_u64_le(mut data: [u8], offset: i64, value: i64) -> [u8]:
+    if offset < 0 or data.len() < 8 or offset > data.len() - 8:
+        return data
     data[offset] = (value & 0xff) as u8
     data[offset + 1] = ((value >> 8) & 0xff) as u8
     data[offset + 2] = ((value >> 16) & 0xff) as u8
@@ -127,12 +133,14 @@ pub fn wine_pe_apply_all_relocations(data: [u8], preferred_base: i64, load_base:
     var ops = "relocation-directory"
 
     while block_cursor < reloc_size:
+        if reloc_base_offset > data.len() or block_cursor > data.len() - reloc_base_offset:
+            break
         val block_file_offset = reloc_base_offset + block_cursor
-        if block_file_offset + 7 >= data.len():
+        if data.len() < 8 or block_file_offset > data.len() - 8:
             break
         val block_rva = _wine_pe_loader_runtime_read_u32_le(data, block_file_offset)
         val block_size = _wine_pe_loader_runtime_read_u32_le(data, block_file_offset + 4)
-        if block_size < 8:
+        if block_size < 8 or block_size > reloc_size - block_cursor:
             break
         if block_size == 8:
             block_cursor = block_cursor + block_size
@@ -140,9 +148,10 @@ pub fn wine_pe_apply_all_relocations(data: [u8], preferred_base: i64, load_base:
         val entry_count = (block_size - 8) / 2
         var entry_idx = 0
         while entry_idx < entry_count:
-            val entry_file_offset = block_file_offset + 8 + (entry_idx * 2)
-            if entry_file_offset + 1 >= data.len():
+            val entry_rel = 8 + (entry_idx * 2)
+            if entry_rel > data.len() - block_file_offset or data.len() - (block_file_offset + entry_rel) < 2:
                 break
+            val entry_file_offset = block_file_offset + entry_rel
             val entry = _wine_pe_loader_runtime_read_u16_le(data, entry_file_offset)
             val reloc_type = entry >> 12
             val reloc_offset = entry & 0x0fff
@@ -186,19 +195,22 @@ pub fn wine_pe_apply_all_relocations_to_image(data: [u8], preferred_base: i64, l
     var patched = data
     var block_cursor = 0
     while block_cursor < reloc_size:
+        if reloc_base_offset > patched.len() or block_cursor > patched.len() - reloc_base_offset:
+            break
         val block_file_offset = reloc_base_offset + block_cursor
-        if block_file_offset + 7 >= patched.len():
+        if patched.len() < 8 or block_file_offset > patched.len() - 8:
             break
         val block_rva = _wine_pe_loader_runtime_read_u32_le(patched, block_file_offset)
         val block_size = _wine_pe_loader_runtime_read_u32_le(patched, block_file_offset + 4)
-        if block_size < 8:
+        if block_size < 8 or block_size > reloc_size - block_cursor:
             break
         val entry_count = (block_size - 8) / 2
         var entry_idx = 0
         while entry_idx < entry_count:
-            val entry_file_offset = block_file_offset + 8 + (entry_idx * 2)
-            if entry_file_offset + 1 >= patched.len():
+            val entry_rel = 8 + (entry_idx * 2)
+            if entry_rel > patched.len() - block_file_offset or patched.len() - (block_file_offset + entry_rel) < 2:
                 break
+            val entry_file_offset = block_file_offset + entry_rel
             val entry = _wine_pe_loader_runtime_read_u16_le(patched, entry_file_offset)
             val reloc_type = entry >> 12
             val reloc_offset = entry & 0x0fff
@@ -231,11 +243,13 @@ pub fn wine_pe_tls_callback_plan(data: [u8], dynload_apis: text) -> WinePeTlsCal
 
     val tls_rva = pe_tls_directory_rva(data)
     val tls_offset = pe_rva_to_file_offset(data, tls_rva)
+    if tls_offset < 0 or data.len() < 28 or tls_offset > data.len() - 28:
+        return _tls_result(false, "tls-directory-unmapped", 0, tls_rva, "tls-directory")
     val callbacks_rva = _wine_pe_loader_runtime_read_u32_le(data, tls_offset + 24)
     if callbacks_rva == 0:
         return _tls_result(true, "", 0, 0, "tls-directory tls-callback-table-empty")
     val callbacks_offset = pe_rva_to_file_offset(data, callbacks_rva)
-    if callbacks_offset < 0:
+    if callbacks_offset < 0 or data.len() < 4 or callbacks_offset > data.len() - 4:
         return _tls_result(false, "tls-callback-table-unmapped", 0, callbacks_rva, "tls-directory")
     val first_callback_rva = _wine_pe_loader_runtime_read_u32_le(data, callbacks_offset)
     if first_callback_rva == 0:
