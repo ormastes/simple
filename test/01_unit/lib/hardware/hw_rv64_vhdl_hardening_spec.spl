@@ -1,0 +1,217 @@
+# Unit tests for S96a hardware rv64/riscv_common/vhdl_gen hardening fixes.
+
+use std.spec
+use std.hardware.riscv_common.core.riscv_external_formal.{
+    RiscvExternalFormalBundle,
+    validate_formal_path,
+    rv32_external_formal_manifest_text,
+    generate_rv32_external_formal_bundle,
+    read_generated_bundle_file,
+    run_rv32_external_formal_packet
+}
+use std.hardware.riscv_common.decode.{bits, sign_extend}
+use std.hardware.riscv_common.rtl_decode.{rtl_sign_extend}
+use std.hardware.riscv_common.xlen.{XlenConfig}
+use std.hardware.riscv_common.memory.{FlatMemory, FLAT_MEMORY_MAX_BYTES}
+use std.hardware.riscv_common.registers.{RegisterFile}
+use std.hardware.rv64gc_rtl.alu.{i64_logical_srl, i64_sra}
+use std.hardware.rv64gc_rtl.decode.{sign_extend_to_64}
+use std.hardware.rv64gc_rtl.mul_div.{
+    unsigned_div64, unsigned_rem64, mul_div_start, mul_div_tick,
+    muldiv_smulh, muldiv_smulhsu, muldiv_umulh
+}
+use std.hardware.rv64gc_rtl.pkg.{MULDIV_MULH, MULDIV_MULHSU, MULDIV_MULHU}
+use std.hardware.rv64gc_rtl.trap.{trap64_state_init, trap64_enter}
+use std.hardware.rv64gc_rtl.csr.{csr64_create, MSTATUS_MPP_MASK, MSTATUS_MPP_LO_BIT}
+use std.hardware.rv64gc_rtl.csr_s.{csr_s64_create}
+use std.hardware.rv64gc_rtl.mmu.{sv39_read_pte}
+use std.hardware.soc_rtl.ram64.{ram64_init}
+use std.hardware.vhdl_gen.gen_types.{
+    vg_is_safe_mem_prefix, vg_sanitize_mem_prefix, vg_hex, vg_pad,
+    VG_MAX_HEX_DIGITS, VG_MAX_PAD_WIDTH, VG_INVALID_MEM_PREFIX,
+    VgMemInit, emit_mem_init
+}
+use std.hardware.vhdl_gen.bus_infra_types.{bi_bin, BI_MAX_BIN_BITS}
+use std.hardware.vhdl_gen.exec_core_variant_gen.{generate_rv32_flat, generate_rv64_flat}
+use std.hardware.vhdl_gen.tb_wb_types.{emit_mem_init_optional}
+use std.hardware.vhdl_gen.tb_k26_ddr_gen.{VgK26Geometry, k26_clk_driver}
+
+describe "riscv_external_formal path and manifest hardening":
+    it "accepts clean relative and absolute paths":
+        expect(validate_formal_path("build/rtl/formal/rv32_external").is_ok()).to_equal(true)
+        expect(validate_formal_path("/tmp/rv32_formal").is_ok()).to_equal(true)
+
+    it "rejects empty, traversal, quote, backslash, and control-byte paths":
+        expect(validate_formal_path("").is_err()).to_equal(true)
+        expect(validate_formal_path("build/../etc").is_err()).to_equal(true)
+        expect(validate_formal_path("..").is_err()).to_equal(true)
+        expect(validate_formal_path("a'b;id").is_err()).to_equal(true)
+        expect(validate_formal_path("a\"b").is_err()).to_equal(true)
+        expect(validate_formal_path("a\\b").is_err()).to_equal(true)
+        expect(validate_formal_path("a\nb").is_err()).to_equal(true)
+        expect(validate_formal_path("a\0b").is_err()).to_equal(true)
+
+    it "rejects invalid bundle paths in generate, read, and run entrypoints":
+        expect(generate_rv32_external_formal_bundle("bad';echo_pwn").is_err()).to_equal(true)
+        expect(read_generated_bundle_file("../secret").len()).to_equal(0)
+        val bad_bundle = RiscvExternalFormalBundle(
+            root_dir: "bad';id",
+            harness_path: "bad/h.vhd",
+            sby_path: "bad/t.sby",
+            manifest_path: "bad/m.sdn"
+        )
+        val pkt = run_rv32_external_formal_packet(bad_bundle)
+        expect(pkt.is_pass()).to_equal(false)
+
+    it "escapes quotes and backslashes and rejects control chars in manifest text":
+        val b1 = RiscvExternalFormalBundle(
+            root_dir: "out",
+            harness_path: "a\"b\\c.vhd",
+            sby_path: "s.sby",
+            manifest_path: "m.sdn"
+        )
+        val m1 = rv32_external_formal_manifest_text(b1)
+        expect(m1).to_contain("a\\\"b\\\\c.vhd")
+        val b2 = RiscvExternalFormalBundle(
+            root_dir: "out",
+            harness_path: "bad\nharness",
+            sby_path: "s.sby",
+            manifest_path: "m.sdn"
+        )
+        val m2 = rv32_external_formal_manifest_text(b2)
+        expect(m2).to_contain("harness = \"\"")
+
+describe "vhdl_gen mem_prefix and helper bounds hardening":
+    it "validates and sanitizes mem_prefix values":
+        expect(vg_is_safe_mem_prefix("")).to_equal(true)
+        expect(vg_is_safe_mem_prefix("build/rtl/")).to_equal(true)
+        expect(vg_is_safe_mem_prefix("/abs/path/to/mem/")).to_equal(true)
+        expect(vg_is_safe_mem_prefix("bad\"; evil; --")).to_equal(false)
+        expect(vg_is_safe_mem_prefix("bad\nline/")).to_equal(false)
+        expect(vg_is_safe_mem_prefix("bad\\slash/")).to_equal(false)
+        expect(vg_is_safe_mem_prefix("../escape/")).to_equal(false)
+        expect(vg_sanitize_mem_prefix("bad\"; evil; --")).to_equal(VG_INVALID_MEM_PREFIX)
+
+    it "prevents VHDL string breakout in emitters":
+        val desc = VgMemInit(
+            fn_name: "init_rom", ret_ty: "rom_t", file_name: "a.mem",
+            line_var: "l", word_var: "w", mem_var: "m",
+            width: 32, fill_hex: "00000000", fill_comment: "",
+            bound_const: "ROM_WORDS", aligned: false
+        )
+        val lines = emit_mem_init(desc, "x\"; evil; --")
+        val joined = lines.join("\n")
+        expect(joined).to_contain(VG_INVALID_MEM_PREFIX + "a.mem")
+        expect(generate_rv32_flat("x\"; evil; --")).to_contain(VG_INVALID_MEM_PREFIX + "rv32_flat.mem")
+        expect(generate_rv64_flat("x\"; evil; --")).to_contain(VG_INVALID_MEM_PREFIX + "rv64_flat.mem")
+        val opt_lines = emit_mem_init_optional("init_rd", "rd_t", "r.mem", "x\"; evil; --", 32, "00000000", "RD_WORDS")
+        expect(opt_lines.join("\n")).to_contain(VG_INVALID_MEM_PREFIX + "r.mem")
+
+    it "bounds vg_hex, vg_pad, and bi_bin safely":
+        expect(vg_hex(0x1A, 0)).to_equal("")
+        expect(vg_hex(0x1A, -3)).to_equal("")
+        expect(vg_hex(0x1A, 4)).to_equal("001A")
+        expect(vg_hex(0x1A, 20)).to_equal("0000000000000000001A")
+        expect(vg_hex(1, 500).len()).to_equal(VG_MAX_HEX_DIGITS)
+        expect(vg_pad("x", 4)).to_equal("x   ")
+        expect(vg_pad("x", 10000).len()).to_equal(VG_MAX_PAD_WIDTH)
+        expect(bi_bin(5, 0)).to_equal("")
+        expect(bi_bin(5, 4)).to_equal("0101")
+        expect(bi_bin(5, 68).len()).to_equal(68)
+        expect(bi_bin(5, 68)).to_start_with("0000")
+        expect(bi_bin(5, 500).len()).to_equal(BI_MAX_BIN_BITS)
+
+    it "guards zero clk_freq in k26_clk_driver":
+        val geo = VgK26Geometry(
+            tb_name: "tb", soc_name: "soc",
+            ram_words: 1, ram_words_trail: "", ram_words_doc: [],
+            rdisk_words: 1, rdisk_words_trail: "",
+            clk_freq: 0, clk_note: "",
+            ddr_model_note: "", axi_group_note: "",
+            ram_mem_file: "a.mem", rdisk_mem_file: "b.mem"
+        )
+        val drv = k26_clk_driver(geo)
+        expect(drv).to_contain("5 ns")
+
+describe "rv64gc_rtl and riscv_common arithmetic and bounds hardening":
+    it "fixes unsigned_div64 high-bit edge case without signed wraparound":
+        val min64: i64 = 1 << 63
+        val max64: i64 = 0x7FFFFFFFFFFFFFFF
+        expect(unsigned_div64(min64, max64)).to_equal(1)
+        expect(unsigned_rem64(min64, max64)).to_equal(1)
+        expect(unsigned_div64(-1, 1)).to_equal(-1)
+        expect(unsigned_div64(-1, 3)).to_equal(0x5555555555555555)
+        expect(unsigned_div64(-1, max64)).to_equal(2)
+        expect(unsigned_div64(123, 0)).to_equal(-1)
+        expect(unsigned_rem64(123, 0)).to_equal(123)
+
+    it "computes high-64 MULH/MULHSU/MULHU products in multi-cycle mul_div_tick":
+        val a: i64 = -2
+        val b: i64 = 3
+        var s_h = mul_div_start(MULDIV_MULH, a, b)
+        while s_h.busy:
+            s_h = mul_div_tick(s_h)
+        expect(s_h.result).to_equal(muldiv_smulh(a, b))
+        var s_hsu = mul_div_start(MULDIV_MULHSU, a, b)
+        while s_hsu.busy:
+            s_hsu = mul_div_tick(s_hsu)
+        expect(s_hsu.result).to_equal(muldiv_smulhsu(a, b))
+        var s_hu = mul_div_start(MULDIV_MULHU, a, b)
+        while s_hu.busy:
+            s_hu = mul_div_tick(s_hu)
+        expect(s_hu.result).to_equal(muldiv_umulh(a, b))
+
+    it "guards out-of-range delegation shifts and priv_mode mask in trap64_enter":
+        var csr_m = csr64_create(0)
+        csr_m.medeleg = 1
+        csr_m.mideleg = 1
+        val csr_s = csr_s64_create()
+        val ts = trap64_state_init()
+        val res_exc = trap64_enter(ts, 64, 0, 0x1000, 0, csr_m, csr_s)
+        expect(res_exc.target_mode).to_equal(3)
+        val res_neg = trap64_enter(ts, -1, 0, 0x1000, 0, csr_m, csr_s)
+        expect(res_neg.target_mode).to_equal(3)
+        val res_irq = trap64_enter(ts, (1 << 63) | 64, 0, 0x1000, 0, csr_m, csr_s)
+        expect(res_irq.target_mode).to_equal(3)
+        val res_priv = trap64_enter(ts, 2, 0, 0x1000, 7, csr_m, csr_s)
+        expect((res_priv.csr.mstatus & MSTATUS_MPP_MASK) >> MSTATUS_MPP_LO_BIT).to_equal(3)
+
+    it "prevents integer overflow in sv39_read_pte bounds check":
+        val ram = ram64_init(64)
+        val max64: i64 = 0x7FFFFFFFFFFFFFFF
+        val near_max = max64 - 2
+        val rd = sv39_read_pte(ram, 0, near_max)
+        expect(rd.ok).to_equal(false)
+        val rd_low = sv39_read_pte(ram, 0x1000, 0x0FF8)
+        expect(rd_low.ok).to_equal(false)
+
+    it "guards negative shift amounts in i64_logical_srl and i64_sra":
+        expect(i64_logical_srl(0xFF, -1)).to_equal(0)
+        expect(i64_sra(-1, -1)).to_equal(0)
+        expect(i64_logical_srl(0xFF, 0)).to_equal(0xFF)
+        expect(i64_sra(-8, 1)).to_equal(-4)
+
+    it "guards out-of-range widths in bit-extraction and sign-extension helpers":
+        expect(bits(0xFF, 3, 5)).to_equal(0)
+        expect(bits(0xFF, 5, -1)).to_equal(0)
+        expect(bits(0xFF, 70, 64)).to_equal(0)
+        expect(bits(0x1234, 63, 0)).to_equal(0x1234)
+        expect(sign_extend(0x55, 0)).to_equal(0)
+        expect(sign_extend(0x55, 64)).to_equal(0x55)
+        expect(sign_extend_to_64(0x55, 0)).to_equal(0)
+        expect(sign_extend_to_64(0x55, 64)).to_equal(0x55)
+        expect(rtl_sign_extend(0x55, 0)).to_equal(0)
+        expect(rtl_sign_extend(0x55, 64)).to_equal(0x55)
+        val cfg = XlenConfig.rv64()
+        expect(cfg.sign_extend_imm(0x55, 0)).to_equal(0)
+        expect(cfg.sign_extend_imm(0x55, 64)).to_equal(0x55)
+
+    it "clamps negative FlatMemory sizes and keeps RegisterFile functional":
+        val mem = FlatMemory.create(0x1000, -16)
+        expect(mem.size).to_equal(0)
+        expect(mem.read_byte(0x1000)).to_equal(0)
+        expect(FLAT_MEMORY_MAX_BYTES).to_be_greater_than(0)
+        var rf = RegisterFile.create(XlenConfig.rv64())
+        rf.write(1, 42)
+        expect(rf.read(1)).to_equal(42)
+        expect(rf.read(0)).to_equal(0)
