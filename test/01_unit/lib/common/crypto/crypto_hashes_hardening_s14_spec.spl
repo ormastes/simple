@@ -1,0 +1,99 @@
+# Focused unit spec for Lane S14 crypto hash/facade/typed hardening.
+
+use std.spec.*
+use std.common.crypto.crc32.{crc32, crc32_init, crc32_update_portable, crc32_finalize}
+use std.common.crypto.sha1.{sha1_f, sha1_pad_message, sha1_process_block, sha1_initial_hash, sha1_u8_hex, sha1_prefixed_u8_hex}
+use std.common.crypto.sha256.{sha256_bytes, sha256_hasher_new, sha256_stream_v1_new}
+use std.common.crypto.sha256_core.{sha256_ch, sha256_maj, sha256_pad_message}
+use std.common.crypto.sha3.{create_sha3_context, sha3_update, sha3_finalize, shake128_bytes, shake256_bytes}
+use std.common.crypto.sha512.{sha512_family_words_to_bytes, sha512_family_iv}
+use std.common.crypto.typed.ctypes.{Digest}
+use std.common.crypto.dyn_facade.{chacha20_poly1305_encrypt_qualified}
+use std.common.crypto.signature_sffi.{verify_host_key}
+
+fn _ascii_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        out.push(s.byte_at(i))
+        i = i + 1
+    out
+
+describe "crypto Lane S14 hardening":
+    it "masks SHA-1 and SHA-256 word-level boolean functions to 32 bits":
+        expect(sha1_f(0, 0x12345678, 0x0, 0x0F0F0F0F)).to_equal(0x0D0B0907)
+        expect(sha256_ch(0x12345678, 0x0, 0x0F0F0F0F)).to_equal(0x0D0B0907)
+        expect(sha256_maj(0x1, 0x3, 0x2)).to_equal(0x3)
+
+    it "keeps SHA-1 and SHA-256 padding exact at 55/56/64 boundaries and masks high bits in block loads":
+        val p55 = sha1_pad_message([0x61; 55])
+        expect(p55.len()).to_equal(64)
+        expect(p55[62]).to_equal(0x01)
+        expect(p55[63]).to_equal(0xB8)
+
+        val p56 = sha256_pad_message([0x61; 56])
+        expect(p56.len()).to_equal(128)
+        expect(p56[126]).to_equal(0x01)
+        expect(p56[127]).to_equal(0xC0)
+
+        var clean_block: [i64] = [0; 64]
+        var dirty_block: [i64] = [0; 64]
+        clean_block[0] = 0x61
+        dirty_block[0] = 0x161
+        expect(sha1_process_block(sha1_initial_hash(), dirty_block)).to_equal(sha1_process_block(sha1_initial_hash(), clean_block))
+
+    it "computes matching SHA-1 prefixed and plain digests":
+        val full = _ascii_bytes("blob 3\0abc")
+        expect(sha1_prefixed_u8_hex(_ascii_bytes("blob 3\0"), _ascii_bytes("abc"))).to_equal(sha1_u8_hex(full))
+
+    it "computes matching SHA-256 one-shot, streaming, and Sha256StreamV1 digests":
+        val msg = _ascii_bytes("abc")
+        val expected_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        val oneshot = sha256_bytes(msg)
+        expect(Digest.new(oneshot).hex()).to_equal(expected_hex)
+        var hasher = sha256_hasher_new()
+        hasher.update(msg)
+        expect(Digest.new(hasher.finalize()).hex()).to_equal(expected_hex)
+        var stream = sha256_stream_v1_new()
+        expect(stream.update(msg)).to_equal(true)
+        expect(stream.finish_hex().unwrap()).to_equal(expected_hex)
+
+    it "guards invalid SHA-3 rate_bytes and XOF output lengths without looping or OOB":
+        val zero_ctx = create_sha3_context(0)
+        expect(sha3_finalize(zero_ctx, 32).len()).to_equal(0)
+        val huge_ctx = create_sha3_context(208)
+        expect(sha3_finalize(huge_ctx, 32).len()).to_equal(0)
+        val odd_ctx = create_sha3_context(135)
+        expect(sha3_finalize(odd_ctx, 32).len()).to_equal(0)
+        val unchanged = sha3_update(zero_ctx, [1u8, 2u8])
+        expect(unchanged[2]).to_equal(0)
+        expect(shake128_bytes(_ascii_bytes("abc"), 0).len()).to_equal(0)
+        expect(shake256_bytes(_ascii_bytes("abc"), -5).len()).to_equal(0)
+        expect(shake128_bytes(_ascii_bytes("abc"), 40).len()).to_equal(40)
+
+    it "guards sha512_family_words_to_bytes bounds":
+        val st = sha512_family_iv(64)
+        expect(sha512_family_words_to_bytes(st, 0).len()).to_equal(0)
+        expect(sha512_family_words_to_bytes(st, -1).len()).to_equal(0)
+        expect(sha512_family_words_to_bytes(st, 9).len()).to_equal(0)
+        expect(sha512_family_words_to_bytes(st, 8).len()).to_equal(64)
+
+    it "keeps crc32 portable update matching table-driven crc32":
+        val sample = _ascii_bytes("123456789")
+        val portable = crc32_finalize(crc32_update_portable(crc32_init(), sample))
+        expect(portable).to_equal(crc32(sample))
+        expect(portable).to_equal(0xCBF43926u32)
+
+    it "handles non-ASCII UTF-8 strings safely in Digest.from_hex without byte/char mismatch":
+        expect(Digest.from_hex("é").len()).to_equal(0)
+        expect(Digest.from_hex("éa").len()).to_equal(0)
+        expect(Digest.from_hex("a0B1c2").hex()).to_equal("a0b1c2")
+
+    it "fails closed on invalid key/nonce/policy in qualified dynamic AEAD and rejects legacy ssh-rsa":
+        val bad_key = chacha20_poly1305_encrypt_qualified(0, [0u8; 16], [0u8; 12], [], [], false)
+        expect(bad_key.is_err()).to_equal(true)
+        val no_dyn = chacha20_poly1305_encrypt_qualified(0, [0u8; 32], [0u8; 12], [], [], true)
+        expect(no_dyn.is_err()).to_equal(true)
+        val legacy_rsa = verify_host_key("ssh-rsa", [0u8; 32], _ascii_bytes("m"), [0u8; 32])
+        expect(legacy_rsa.is_err()).to_equal(true)

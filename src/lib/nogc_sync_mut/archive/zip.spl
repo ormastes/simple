@@ -13,11 +13,17 @@
 # ponytail: no zip64, no encryption, no data-descriptor streaming entries;
 # these formats don't need them for office documents.
 
-use std.nogc_sync_mut.compression.gzip.inflate.{inflate_raw}
+use std.nogc_sync_mut.compression.gzip.inflate.{inflate_bounded}
 use std.common.compress.deflate.{deflate_compress}
 use std.common.string_core.{char_from_code}
 use std.common.text_bytes.{bytes_to_text}
 use std.common.crypto.crc32.{crc32}
+
+val MAX_ZIP_ENTRIES: i64 = 65535
+val MAX_ZIP_ENTRY_SIZE: i64 = 64 * 1024 * 1024
+val MAX_ZIP_TOTAL_UNCOMP: i64 = 256 * 1024 * 1024
+val MAX_ZIP_RATIO: i64 = 1000
+val MAX_ZIP_RATIO_GRACE: i64 = 1024 * 1024
 
 @allow(primitive_api)  # reason: PKZIP container: header field widths, offsets and member names are the on-disk format
 pub struct ZipEntry:
@@ -36,104 +42,254 @@ pub struct ZipFile:
 # Little-endian readers
 # =========================================================================
 
-fn _u16(b: [u8], i: i32) -> i32:
-    (b[i].to_i64() | (b[i + 1].to_i64() << 8)).to_i32()
+fn _u16(b: [u8], i: i64) -> i64:
+    b[i].to_i64() | (b[i + 1].to_i64() << 8)
 
-fn _u32(b: [u8], i: i32) -> i64:
+fn _u32(b: [u8], i: i64) -> i64:
     b[i].to_i64() | (b[i + 1].to_i64() << 8) | (b[i + 2].to_i64() << 16) | (b[i + 3].to_i64() << 24)
 
-fn _bytes_to_ascii(b: [u8], start: i32, len: i32) -> text:
-    var out = ""
+fn _bytes_to_ascii(b: [u8], start: i64, len: i64) -> text:
+    var parts: [text] = []
     var i = start
-    while i < start + len:
-        out = "{out}{char_from_code(b[i].to_i64())}"
+    val end = start + len
+    while i < end:
+        parts.push(char_from_code(b[i].to_i64()))
         i = i + 1
-    out
+    parts.join("")
 
 fn _ascii_to_bytes(s: text) -> [u8]:
     var out: [u8] = []
+    val n = s.byte_len()
     var i = 0
-    while i < s.len():
-        val c = s.char_at(i)
-        out.push(c.char_code_at(0).to_u8())
+    while i < n:
+        out.push(s.byte_at(i).to_u8())
         i = i + 1
     out
+
+fn _is_ascii_alpha(byte: i64) -> bool:
+    (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122)
+
+fn _is_safe_zip_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0:
+        return false
+    # Reject Windows drive-letter prefixes (e.g., "C:foo", "C:/foo").
+    if n >= 2 and _is_ascii_alpha(name.byte_at(0).to_i64()) and name.byte_at(1).to_i64() == 58:
+        return false
+    # Reject absolute paths.
+    val first = name.byte_at(0).to_i64()
+    if first == 47 or first == 92:
+        return false
+    var i = 0
+    var seg_start = 0
+    while i <= n:
+        val at_end = i == n
+        var byte = 0
+        if not at_end:
+            byte = name.byte_at(i).to_i64()
+            # Reject NUL and backslashes.
+            if byte == 0 or byte == 92:
+                return false
+        if at_end or byte == 47:
+            val seg_len = i - seg_start
+            if seg_len == 2 and name.byte_at(seg_start).to_i64() == 46 and name.byte_at(seg_start + 1).to_i64() == 46:
+                return false
+            seg_start = i + 1
+        i = i + 1
+    true
+
+fn _is_symlink_entry(version_made_by: i64, ext_attrs: i64) -> bool:
+    val os_made = (version_made_by >> 8) & 0xff
+    val unix_mode = (ext_attrs >> 16) & 0xf000
+    os_made == 3 and unix_mode == 0xa000
+
+fn _max_allowed_uncomp(comp_size: i64, declared_uncomp: i64) -> i64:
+    var ratio_cap = MAX_ZIP_RATIO_GRACE
+    if comp_size > 0:
+        if comp_size > MAX_ZIP_ENTRY_SIZE / MAX_ZIP_RATIO:
+            ratio_cap = MAX_ZIP_ENTRY_SIZE
+        else:
+            val by_ratio = comp_size * MAX_ZIP_RATIO
+            if by_ratio > ratio_cap:
+                ratio_cap = by_ratio
+    var cap = MAX_ZIP_ENTRY_SIZE
+    if ratio_cap < cap:
+        cap = ratio_cap
+    if declared_uncomp >= 0 and declared_uncomp < cap:
+        cap = declared_uncomp
+    cap
 
 # =========================================================================
 # Reader
 # =========================================================================
 
-fn _find_eocd(b: [u8]) -> i32:
+fn _find_eocd(b: [u8]) -> i64:
     """Scan backwards for the EOCD signature PK\\x05\\x06. -1 if absent."""
-    var i = b.len() - 22
-    while i >= 0:
+    val total = b.len()
+    if total < 22:
+        return -1
+    var min_offset = total - 65557
+    if min_offset < 0:
+        min_offset = 0
+    var i = total - 22
+    while i >= min_offset:
         if b[i].to_i64() == 0x50 and b[i + 1].to_i64() == 0x4b and b[i + 2].to_i64() == 0x05 and b[i + 3].to_i64() == 0x06:
-            return i
+            val comment_len = _u16(b, i + 20)
+            if i + 22 + comment_len == total:
+                return i
         i = i - 1
     -1
 
 @allow(primitive_api)  # reason: PKZIP container: header field widths, offsets and member names are the on-disk format
 pub fn zip_entries(b: [u8]) -> [ZipEntry]:
-    """Parse the central directory into entries. Empty on malformed input."""
+    """Parse the central directory into entries. Empty on malformed or unsafe input."""
     var entries: [ZipEntry] = []
+    val total = b.len()
     val eocd = _find_eocd(b)
     if eocd < 0:
         return entries
     val count = _u16(b, eocd + 10)
-    var pos = _u32(b, eocd + 16).to_i32()
+    val cd_size = _u32(b, eocd + 12)
+    val cd_offset = _u32(b, eocd + 16)
+    if count < 0 or count > MAX_ZIP_ENTRIES:
+        return entries
+    if cd_offset < 0 or cd_size < 0 or cd_offset > total or cd_size > total - cd_offset:
+        return entries
+    val cd_end = cd_offset + cd_size
+    var pos = cd_offset
+    var total_uncomp: i64 = 0
+    var seen: Dict<text, bool> = {}
     var n = 0
     while n < count:
-        if pos < 0 or pos + 46 > b.len() or _u32(b, pos) != 0x02014b50:
-            return entries
+        if pos < cd_offset or pos > cd_end - 46 or _u32(b, pos) != 0x02014b50:
+            return []
+        val version_made_by = _u16(b, pos + 4)
         val method = _u16(b, pos + 10)
-        val comp_size = _u32(b, pos + 20).to_i32()
-        val uncomp_size = _u32(b, pos + 24).to_i32()
+        val comp_size = _u32(b, pos + 20)
+        val uncomp_size = _u32(b, pos + 24)
         val name_len = _u16(b, pos + 28)
         val extra_len = _u16(b, pos + 30)
         val comment_len = _u16(b, pos + 32)
-        val local_offset = _u32(b, pos + 42).to_i32()
+        val ext_attrs = _u32(b, pos + 38)
+        val local_offset = _u32(b, pos + 42)
         if comp_size < 0 or uncomp_size < 0 or local_offset < 0 or
+                comp_size > 0x7fffffff or uncomp_size > 0x7fffffff or local_offset > 0x7fffffff or
                 name_len < 0 or extra_len < 0 or comment_len < 0 or
-                pos + 46 + name_len > b.len():
-            return entries
-        val name = _bytes_to_ascii(b, pos + 46, name_len)
-        entries.push(ZipEntry(name: name, method: method, comp_size: comp_size, uncomp_size: uncomp_size, local_offset: local_offset))
+                name_len > cd_end - (pos + 46):
+            return []
+        if uncomp_size > MAX_ZIP_ENTRY_SIZE or uncomp_size > MAX_ZIP_TOTAL_UNCOMP - total_uncomp:
+            return []
+        if _is_symlink_entry(version_made_by, ext_attrs):
+            return []
         val step = 46 + name_len + extra_len + comment_len
-        if step <= 0 or step > b.len() - pos:
-            return entries
-        val next_pos = pos + step
-        pos = next_pos
+        if step <= 0 or step > cd_end - pos:
+            return []
+        val name = _bytes_to_ascii(b, pos + 46, name_len)
+        if not _is_safe_zip_name(name):
+            return []
+        if seen.contains_key(name):
+            return []
+        seen[name] = true
+        total_uncomp = total_uncomp + uncomp_size
+        entries.push(ZipEntry(
+            name: name,
+            method: method.to_i32(),
+            comp_size: comp_size.to_i32(),
+            uncomp_size: uncomp_size.to_i32(),
+            local_offset: local_offset.to_i32()
+        ))
+        pos = pos + step
         n = n + 1
     entries
 
+fn _find_entry_crc(b: [u8], name: text) -> i64?:
+    val total = b.len()
+    val eocd = _find_eocd(b)
+    if eocd < 0:
+        return None
+    val count = _u16(b, eocd + 10)
+    val cd_size = _u32(b, eocd + 12)
+    val cd_offset = _u32(b, eocd + 16)
+    if count < 0 or count > MAX_ZIP_ENTRIES or cd_offset < 0 or cd_size < 0 or cd_offset > total or cd_size > total - cd_offset:
+        return None
+    val cd_end = cd_offset + cd_size
+    var pos = cd_offset
+    var n = 0
+    while n < count:
+        if pos < cd_offset or pos > cd_end - 46 or _u32(b, pos) != 0x02014b50:
+            return None
+        val crc = _u32(b, pos + 16)
+        val name_len = _u16(b, pos + 28)
+        val extra_len = _u16(b, pos + 30)
+        val comment_len = _u16(b, pos + 32)
+        val step = 46 + name_len + extra_len + comment_len
+        if step <= 0 or step > cd_end - pos or name_len > cd_end - (pos + 46):
+            return None
+        if _bytes_to_ascii(b, pos + 46, name_len) == name:
+            return Some(crc)
+        pos = pos + step
+        n = n + 1
+    None
+
 @allow(primitive_api)  # reason: PKZIP container: header field widths, offsets and member names are the on-disk format
 pub fn zip_extract(b: [u8], name: text) -> [u8]?:
-    """Extract one entry's bytes by name (stored or deflate), or nil."""
+    """Extract one entry's bytes by name (stored or deflate), or None."""
+    if not _is_safe_zip_name(name):
+        return None
+    val total = b.len()
     for entry in zip_entries(b):
         if entry.name == name:
-            val lh = entry.local_offset
-            if lh < 0 or lh + 30 > b.len() or _u32(b, lh) != 0x04034b50:
+            val lh = entry.local_offset.to_i64()
+            val comp_size = entry.comp_size.to_i64()
+            val uncomp_size = entry.uncomp_size.to_i64()
+            if lh < 0 or lh > total - 30 or _u32(b, lh) != 0x04034b50:
+                return None
+            val flags = _u16(b, lh + 6)
+            val local_method = _u16(b, lh + 8)
+            if (flags & 1) != 0 or local_method != entry.method.to_i64():
                 return None
             val name_len = _u16(b, lh + 26)
             val extra_len = _u16(b, lh + 28)
-            if name_len < 0 or extra_len < 0 or entry.comp_size < 0:
+            if name_len < 0 or extra_len < 0 or comp_size < 0 or uncomp_size < 0:
+                return None
+            if name_len > total - (lh + 30) or extra_len > total - (lh + 30 + name_len):
                 return None
             val data_start = lh + 30 + name_len + extra_len
-            if data_start < lh or data_start > b.len() or entry.comp_size > b.len() - data_start:
+            if comp_size > total - data_start or uncomp_size > MAX_ZIP_ENTRY_SIZE:
                 return None
+            val expected_crc = _find_entry_crc(b, name)
             var comp: [u8] = []
             var i = data_start
-            while i < data_start + entry.comp_size:
+            val data_end = data_start + comp_size
+            while i < data_end:
                 comp.push(b[i])
                 i = i + 1
             if entry.method == 0:
+                if comp_size != uncomp_size:
+                    return None
+                if val crc_val = expected_crc:
+                    if crc32(comp).to_i64() != crc_val:
+                        return None
                 return Some(comp)
             if entry.method == 8:
-                match inflate_raw(comp):
-                    Ok(bytes): return Some(bytes)
-                    Err(_): return None
+                val max_out = _max_allowed_uncomp(comp_size, uncomp_size)
+                # Ensure declared uncompressed size fits within ratio/absolute cap.
+                if uncomp_size > max_out:
+                    return None
+                # For uncomp_size == 0, still validate the deflate stream (pass 1 byte cap so
+                # inflate_bounded does not skip decoding on non-empty input).
+                val decode_cap = if max_out == 0: 1 else: max_out
+                match inflate_bounded(comp, decode_cap):
+                    Some(bytes):
+                        if bytes.len() != uncomp_size:
+                            return None
+                        if val crc_val = expected_crc:
+                            if crc32(bytes).to_i64() != crc_val:
+                                return None
+                        return Some(bytes)
+                    None: return None
             return None
-    nil
+    None
 
 @allow(primitive_api)  # reason: PKZIP container: header field widths, offsets and member names are the on-disk format
 pub fn zip_extract_text(b: [u8], name: text) -> text:
@@ -145,82 +301,76 @@ pub fn zip_extract_text(b: [u8], name: text) -> text:
 # Writer
 # =========================================================================
 
-fn _push_u16(out: [u8], v: i32) -> [u8]:
-    var b = out
-    b.push((v & 0xff).to_u8())
-    b.push(((v >> 8) & 0xff).to_u8())
-    b
+fn _push_u16(out: [u8], v: i64):
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
 
-fn _push_u32(out: [u8], v: i64) -> [u8]:
-    var b = out
-    b.push((v & 0xff).to_u8())
-    b.push(((v >> 8) & 0xff).to_u8())
-    b.push(((v >> 16) & 0xff).to_u8())
-    b.push(((v >> 24) & 0xff).to_u8())
-    b
+fn _push_u32(out: [u8], v: i64):
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
 
-fn _push_all(out: [u8], data: [u8]) -> [u8]:
-    var b = out
+fn _push_all(out: [u8], data: [u8]):
     for byte in data:
-        b.push(byte)
-    b
+        out.push(byte)
 
 @allow(primitive_api)  # reason: PKZIP container: header field widths, offsets and member names are the on-disk format
 pub fn zip_write_stored(files: [ZipFile]) -> [u8]:
     """Build a zip archive with all entries stored (method 0)."""
     var out: [u8] = []
-    var offsets: [i32] = []
+    var offsets: [i64] = []
     var crcs: [i64] = []
     for f in files:
         offsets.push(out.len())
         val crc = crc32(f.data).to_i64()
         crcs.push(crc)
         val name_b = _ascii_to_bytes(f.name)
-        out = _push_u32(out, 0x04034b50)
-        out = _push_u16(out, 20)          # version needed
-        out = _push_u16(out, 0)           # flags
-        out = _push_u16(out, 0)           # method: stored
-        out = _push_u16(out, 0)           # mod time
-        out = _push_u16(out, 0)           # mod date
-        out = _push_u32(out, crc)
-        out = _push_u32(out, f.data.len().to_i64())
-        out = _push_u32(out, f.data.len().to_i64())
-        out = _push_u16(out, name_b.len())
-        out = _push_u16(out, 0)           # extra len
-        out = _push_all(out, name_b)
-        out = _push_all(out, f.data)
+        _push_u32(out, 0x04034b50)
+        _push_u16(out, 20)          # version needed
+        _push_u16(out, 0)           # flags
+        _push_u16(out, 0)           # method: stored
+        _push_u16(out, 0)           # mod time
+        _push_u16(out, 0)           # mod date
+        _push_u32(out, crc)
+        _push_u32(out, f.data.len().to_i64())
+        _push_u32(out, f.data.len().to_i64())
+        _push_u16(out, name_b.len())
+        _push_u16(out, 0)           # extra len
+        _push_all(out, name_b)
+        _push_all(out, f.data)
     val cd_start = out.len()
     var idx = 0
     for f in files:
         val name_b = _ascii_to_bytes(f.name)
-        out = _push_u32(out, 0x02014b50)
-        out = _push_u16(out, 20)          # version made by
-        out = _push_u16(out, 20)          # version needed
-        out = _push_u16(out, 0)           # flags
-        out = _push_u16(out, 0)           # method
-        out = _push_u16(out, 0)           # time
-        out = _push_u16(out, 0)           # date
-        out = _push_u32(out, crcs[idx])
-        out = _push_u32(out, f.data.len().to_i64())
-        out = _push_u32(out, f.data.len().to_i64())
-        out = _push_u16(out, name_b.len())
-        out = _push_u16(out, 0)           # extra
-        out = _push_u16(out, 0)           # comment
-        out = _push_u16(out, 0)           # disk
-        out = _push_u16(out, 0)           # internal attrs
-        out = _push_u32(out, 0)           # external attrs
-        out = _push_u32(out, offsets[idx].to_i64())
-        out = _push_all(out, name_b)
+        _push_u32(out, 0x02014b50)
+        _push_u16(out, 20)          # version made by
+        _push_u16(out, 20)          # version needed
+        _push_u16(out, 0)           # flags
+        _push_u16(out, 0)           # method
+        _push_u16(out, 0)           # time
+        _push_u16(out, 0)           # date
+        _push_u32(out, crcs[idx])
+        _push_u32(out, f.data.len().to_i64())
+        _push_u32(out, f.data.len().to_i64())
+        _push_u16(out, name_b.len())
+        _push_u16(out, 0)           # extra
+        _push_u16(out, 0)           # comment
+        _push_u16(out, 0)           # disk
+        _push_u16(out, 0)           # internal attrs
+        _push_u32(out, 0)           # external attrs
+        _push_u32(out, offsets[idx])
+        _push_all(out, name_b)
         idx = idx + 1
     val cd_size = out.len() - cd_start
-    out = _push_u32(out, 0x06054b50)
-    out = _push_u16(out, 0)               # disk
-    out = _push_u16(out, 0)               # cd disk
-    out = _push_u16(out, files.len())
-    out = _push_u16(out, files.len())
-    out = _push_u32(out, cd_size.to_i64())
-    out = _push_u32(out, cd_start.to_i64())
-    out = _push_u16(out, 0)               # comment len
+    _push_u32(out, 0x06054b50)
+    _push_u16(out, 0)               # disk
+    _push_u16(out, 0)               # cd disk
+    _push_u16(out, files.len())
+    _push_u16(out, files.len())
+    _push_u32(out, cd_size.to_i64())
+    _push_u32(out, cd_start.to_i64())
+    _push_u16(out, 0)               # comment len
     out
 
 @allow(primitive_api)  # reason: PKZIP container: header field widths, offsets and member names are the on-disk format
@@ -231,10 +381,10 @@ pub fn zip_write(files: [ZipFile]) -> [u8]:
     CRC-32 is always computed over the UNCOMPRESSED data, per the zip spec.
     """
     var out: [u8] = []
-    var offsets: [i32] = []
+    var offsets: [i64] = []
     var crcs: [i64] = []
-    var methods: [i32] = []
-    var comp_sizes: [i32] = []
+    var methods: [i64] = []
+    var comp_sizes: [i64] = []
     for f in files:
         offsets.push(out.len())
         val crc = crc32(f.data).to_i64()
@@ -250,51 +400,51 @@ pub fn zip_write(files: [ZipFile]) -> [u8]:
         methods.push(method)
         comp_sizes.push(payload.len())
 
-        out = _push_u32(out, 0x04034b50)
-        out = _push_u16(out, 20)          # version needed
-        out = _push_u16(out, 0)           # flags
-        out = _push_u16(out, method)      # method: 0 stored / 8 deflate
-        out = _push_u16(out, 0)           # mod time
-        out = _push_u16(out, 0)           # mod date
-        out = _push_u32(out, crc)
-        out = _push_u32(out, payload.len().to_i64())
-        out = _push_u32(out, f.data.len().to_i64())
-        out = _push_u16(out, name_b.len())
-        out = _push_u16(out, 0)           # extra len
-        out = _push_all(out, name_b)
-        out = _push_all(out, payload)
+        _push_u32(out, 0x04034b50)
+        _push_u16(out, 20)          # version needed
+        _push_u16(out, 0)           # flags
+        _push_u16(out, method)      # method: 0 stored / 8 deflate
+        _push_u16(out, 0)           # mod time
+        _push_u16(out, 0)           # mod date
+        _push_u32(out, crc)
+        _push_u32(out, payload.len().to_i64())
+        _push_u32(out, f.data.len().to_i64())
+        _push_u16(out, name_b.len())
+        _push_u16(out, 0)           # extra len
+        _push_all(out, name_b)
+        _push_all(out, payload)
     val cd_start = out.len()
     var idx = 0
     for f in files:
         val name_b = _ascii_to_bytes(f.name)
-        out = _push_u32(out, 0x02014b50)
-        out = _push_u16(out, 20)          # version made by
-        out = _push_u16(out, 20)          # version needed
-        out = _push_u16(out, 0)           # flags
-        out = _push_u16(out, methods[idx])
-        out = _push_u16(out, 0)           # time
-        out = _push_u16(out, 0)           # date
-        out = _push_u32(out, crcs[idx])
-        out = _push_u32(out, comp_sizes[idx].to_i64())
-        out = _push_u32(out, f.data.len().to_i64())
-        out = _push_u16(out, name_b.len())
-        out = _push_u16(out, 0)           # extra
-        out = _push_u16(out, 0)           # comment
-        out = _push_u16(out, 0)           # disk
-        out = _push_u16(out, 0)           # internal attrs
-        out = _push_u32(out, 0)           # external attrs
-        out = _push_u32(out, offsets[idx].to_i64())
-        out = _push_all(out, name_b)
+        _push_u32(out, 0x02014b50)
+        _push_u16(out, 20)          # version made by
+        _push_u16(out, 20)          # version needed
+        _push_u16(out, 0)           # flags
+        _push_u16(out, methods[idx])
+        _push_u16(out, 0)           # time
+        _push_u16(out, 0)           # date
+        _push_u32(out, crcs[idx])
+        _push_u32(out, comp_sizes[idx])
+        _push_u32(out, f.data.len().to_i64())
+        _push_u16(out, name_b.len())
+        _push_u16(out, 0)           # extra
+        _push_u16(out, 0)           # comment
+        _push_u16(out, 0)           # disk
+        _push_u16(out, 0)           # internal attrs
+        _push_u32(out, 0)           # external attrs
+        _push_u32(out, offsets[idx])
+        _push_all(out, name_b)
         idx = idx + 1
     val cd_size = out.len() - cd_start
-    out = _push_u32(out, 0x06054b50)
-    out = _push_u16(out, 0)               # disk
-    out = _push_u16(out, 0)               # cd disk
-    out = _push_u16(out, files.len())
-    out = _push_u16(out, files.len())
-    out = _push_u32(out, cd_size.to_i64())
-    out = _push_u32(out, cd_start.to_i64())
-    out = _push_u16(out, 0)               # comment len
+    _push_u32(out, 0x06054b50)
+    _push_u16(out, 0)               # disk
+    _push_u16(out, 0)               # cd disk
+    _push_u16(out, files.len())
+    _push_u16(out, files.len())
+    _push_u32(out, cd_size.to_i64())
+    _push_u32(out, cd_start.to_i64())
+    _push_u16(out, 0)               # comment len
     out
 
 @allow(primitive_api)  # reason: PKZIP container: header field widths, offsets and member names are the on-disk format

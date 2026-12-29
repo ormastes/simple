@@ -8,6 +8,35 @@ use std.nogc_sync_mut.http.common
 # HTTP Request Parsing
 # ============================================================================
 
+fn _req_has_control_or_crlf(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b == 13 or b == 10 or b == 0:
+            return true
+        i = i + 1
+    false
+
+fn _req_strip_controls(s: text, strip_space: bool) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        val drop = b < 32 or b == 127 or (strip_space and b == 32)
+        if drop:
+            if i > start:
+                parts.push(s.slice(start, i))
+            start = i + 1
+        i = i + 1
+    if start == 0:
+        return s
+    if start < n:
+        parts.push(s.slice(start, n))
+    parts.join("")
+
 # Parse complete HTTP request into tuple structure
 # Returns: (method, path, version, headers, body)
 pub fn parse_request(text: text) -> tuple:
@@ -17,19 +46,23 @@ pub fn parse_request(text: text) -> tuple:
 
     # Parse request line (first line)
     val request_line = if lines.length() > 0: lines[0] else: ""
+    if _req_has_control_or_crlf(request_line):
+        return ("GET", "/", "HTTP/1.1", [], "")
     val request_parts = parse_request_line(request_line)
     val method = request_parts[0]
     val path = request_parts[1]
     val version = request_parts[2]
 
     # Find empty line separating headers from body
-    var header_end = 1
+    var header_end = lines.length()
     var i = 1
     while i < lines.length():
         val line = lines[i]
         if line == "":
             header_end = i
             break
+        if _req_has_control_or_crlf(line):
+            return (method, path, version, [], "")
         i = i + 1
 
     # Parse headers
@@ -57,12 +90,14 @@ pub fn parse_request(text: text) -> tuple:
 fn parse_request_line(line: text) -> tuple:
     val parts = line.split(" ")
 
-    if parts.length() < 3:
+    if parts.length() != 3:
         return ("GET", "/", "HTTP/1.1")
 
     val method = parts[0]
     val path = parts[1]
     val version = parts[2]
+    if method == "" or path == "" or version == "":
+        return ("GET", "/", "HTTP/1.1")
 
     return (method, path, version)
 
@@ -94,8 +129,19 @@ fn parse_version(text: text) -> text:
 # Build complete HTTP request from components
 # headers: list of (name, value) tuples
 fn build_request(method: text, path: text, headers: list, body: text) -> text:
-    val headers_text = if headers.length() > 0: common.format_headers(headers) else: ""
-    return method + " " + path + " HTTP/1.1\r\n" + headers_text + "\r\n" + body
+    val safe_method = _req_strip_controls(method, true)
+    val safe_path = _req_strip_controls(path, true)
+    var safe_headers = []
+    var i = 0
+    while i < headers.length():
+        val hdr = headers[i]
+        val hname = _req_strip_controls(hdr[0], true)
+        val hval = _req_strip_controls(hdr[1], false)
+        if hname != "" and not hname.contains(":"):
+            safe_headers.push((hname, hval))
+        i = i + 1
+    val headers_text = if safe_headers.length() > 0: common.format_headers(safe_headers) else: ""
+    return safe_method + " " + safe_path + " HTTP/1.1\r\n" + headers_text + "\r\n" + body
 
 # Create GET request with headers
 fn create_get_request(url: text, headers: list) -> text:

@@ -43,9 +43,9 @@ struct TxnWrite:
     base_version: i64
 
 fn overlay_key(table: text, key: text) -> text:
-    # Newline cannot appear in a table name or a protocol-parsed key, so this
-    # composite key is unambiguous.
-    table + "\n" + key
+    # Length-prefixed so arbitrary table/key bytes (including '\n' or ':')
+    # cannot collide across tables.
+    "{table.byte_len()}:{table}:{key}"
 
 # ============================================================================
 # TxnState — one open transaction's private overlay
@@ -175,6 +175,8 @@ fn txn_apply(store: SdnDatabase, state: TxnState) -> CommitOutcome:
     var applied = 0
     for write in state.writes:
         val typed: TxnWrite = write
+        if typed.base_version == INVALID_PERSISTED_VERSION:
+            return commit_conflict(typed.key, "missing or invalid persisted version for {typed.table}/{typed.key}")
         # Extract -> mutate -> write back.  A mutating call through
         # store.tables[name].add_row(...) loses the write on the interpreter.
         match store.get_table_mut(typed.table):

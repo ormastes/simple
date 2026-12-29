@@ -263,6 +263,9 @@ fn create_sha3_384_context() -> ([i64], [u8], i64, i64):
 fn create_sha3_512_context() -> ([i64], [u8], i64, i64):
     create_sha3_context(72)
 
+fn _valid_rate_bytes(rate_bytes: i64) -> bool:
+    rate_bytes > 0 and rate_bytes <= 200 and rate_bytes % 8 == 0
+
 # Append data to the context; absorbs full blocks as they fill up. Returns
 # updated context tuple.
 fn sha3_update(ctx: ([i64], [u8], i64, i64), data: [u8]) -> ([i64], [u8], i64, i64):
@@ -270,6 +273,10 @@ fn sha3_update(ctx: ([i64], [u8], i64, i64), data: [u8]) -> ([i64], [u8], i64, i
     var buffer: [u8] = ctx[1]
     var buffer_len = ctx[2]
     val rate_bytes = ctx[3]
+    if not _valid_rate_bytes(rate_bytes) or state.len() < 25:
+        return ctx
+    if buffer_len < 0 or buffer_len >= rate_bytes or buffer_len > buffer.len() as i64:
+        return ctx
 
     var i = 0
     val n = data.len() as i64
@@ -291,14 +298,20 @@ fn _sponge_finalize(ctx: ([i64], [u8], i64, i64), domain_sep: u8, output_bytes: 
         return empty
     var state: [i64] = ctx[0]
     val src_buf: [u8] = ctx[1]
+    val src_len = ctx[2]
+    val rate_bytes = ctx[3]
+    if not _valid_rate_bytes(rate_bytes) or state.len() < 25:
+        val empty: [u8] = []
+        return empty
+    if src_len < 0 or src_len >= rate_bytes or src_len > src_buf.len() as i64:
+        val empty: [u8] = []
+        return empty
     var buffer: [u8] = []
     var bi = 0
-    val src_len = ctx[2]
     while bi < src_len:
         buffer.push(src_buf[bi])
         bi = bi + 1
     var buffer_len = src_len
-    val rate_bytes = ctx[3]
 
     # Multi-rate padding: domain byte (`0x06` for SHA-3, `0x1F` for SHAKE)
     # followed by zero bytes; final byte has `0x80` OR'd into its MSB.
@@ -311,18 +324,17 @@ fn _sponge_finalize(ctx: ([i64], [u8], i64, i64), domain_sep: u8, output_bytes: 
     buffer[rate_bytes - 1] = (last | 0x80).to_u8()
     state = _absorb_block(state, buffer, rate_bytes)
 
-    # Squeeze.
+    # Squeeze directly into `out` without allocating a temporary list per lane.
     var out: [u8] = []
     var produced = 0
     val lane_count = rate_bytes / 8
     while produced < output_bytes:
         var lane_i = 0
         while lane_i < lane_count and produced < output_bytes:
-            var tmp: [u8] = []
-            _lane_to_bytes_le(tmp, state[lane_i])
+            val lane = state[lane_i]
             var k = 0
             while k < 8 and produced < output_bytes:
-                out.push(tmp[k])
+                out.push(((lane >> (8 * k)) & 0xFF).to_u8())
                 produced = produced + 1
                 k = k + 1
             lane_i = lane_i + 1

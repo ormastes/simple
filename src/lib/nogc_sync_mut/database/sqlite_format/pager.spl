@@ -27,19 +27,26 @@ class SqlitePager:
 
     # Byte offset of page `page` (1-based) in the snapshot, checked.
     me fn page_offset(page: i64) -> Result<i64, SqliteError>:
+        if self.page_size <= 0:
+            return Err(SqliteError.UnsupportedPageSize(value: self.page_size))
         if page < 1 or page > self.page_count:
+            return Err(SqliteError.PageOutOfRange(page: page, page_count: self.page_count))
+        if (page - 1) > 9223372036854775807 / self.page_size:
             return Err(SqliteError.PageOutOfRange(page: page, page_count: self.page_count))
         Ok((page - 1) * self.page_size)
 
     # Bounds check offset..offset+len against page bounds.
     me fn check_span(offset: i64, length: i64) -> Result<(), SqliteError>:
-        if offset < 0 or length < 0 or offset + length > self.page_size:
+        if offset < 0 or length < 0 or offset > self.page_size or length > self.page_size - offset:
             return Err(SqliteError.OffsetOutOfBounds(offset: offset, length: length))
         Ok(())
 
     # Get a value copy of page `page`, through the bounded LRU cache.
     me fn get_page(page: i64) -> Result<[u8], SqliteError>:
         val off = self.page_offset(page)?
+        if off > self.snapshot.len() or self.page_size > self.snapshot.len() - off:
+            val expected = if off <= 9223372036854775807 - self.page_size: off + self.page_size else: 9223372036854775807
+            return Err(SqliteError.TruncatedFile(expected: expected, actual: self.snapshot.len()))
         var i: i64 = 0
         while i < self.cache_ids.len():
             if self.cache_ids[i] == page:

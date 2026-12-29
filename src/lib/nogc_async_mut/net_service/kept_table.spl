@@ -30,6 +30,7 @@ use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
 
 # No product of the three numbers of a table can overflow below this.
 val LARGEST: i64 = 1073741824
+val _KEPT_TABLE_MAX_I64: i64 = 9223372036854775807
 
 # Rows of key and value in one buffer, found through a hash index in place.
 # There is one row more than max_rows: a value is written into the spare row
@@ -61,7 +62,24 @@ pub class KeptTable:
     static fn size_bytes(max_rows: i64, max_key: i64, max_value: i64) -> i64:
         if max_rows < 1 or max_rows > LARGEST or max_key < 0 or max_key > LARGEST or max_value < 1 or max_value > LARGEST:
             return -1
-        (max_rows + 1) * (max_key + max_value) + (4 * (max_rows + 1) + _index_size(max_rows)) * 8
+        val rows_plus = max_rows + 1
+        if max_key > _KEPT_TABLE_MAX_I64 - max_value:
+            return -1
+        val row_bytes = max_key + max_value
+        if rows_plus > _KEPT_TABLE_MAX_I64 / row_bytes:
+            return -1
+        val data_bytes = rows_plus * row_bytes
+        val slots = _index_size(max_rows)
+        val four_rows = rows_plus * 4
+        if four_rows > _KEPT_TABLE_MAX_I64 - slots:
+            return -1
+        val meta_words = four_rows + slots
+        if meta_words > _KEPT_TABLE_MAX_I64 / 8:
+            return -1
+        val meta_bytes = meta_words * 8
+        if data_bytes > _KEPT_TABLE_MAX_I64 - meta_bytes:
+            return -1
+        data_bytes + meta_bytes
 
     # new takes any number of rows whose size can be counted, many GB of them. A
     # service that lets its config choose the number compares size_bytes with
@@ -214,7 +232,7 @@ pub class KeptTable:
         val raw = key.bytes()
         if not self.bytes.writable or (size < 1 and not self.bytes.failed):
             return KeptPut.Damaged                         # nothing was written
-        if self.bytes.failed or raw.len() > self.max_key:
+        if self.bytes.failed or size > self.max_value or raw.len() > self.max_key:
             return KeptPut.TooLarge
         val tag_at = start + self.max_key
         if size < 3 or self.bytes.buf[tag_at].to_i64() * 256 + self.bytes.buf[tag_at + 1].to_i64() != self.type_tag or self.bytes.buf[tag_at + 2].to_i64() != self.version:
