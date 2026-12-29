@@ -136,8 +136,12 @@ void spl_start(void)
         !page(root, 0x1000, code, 3, 1, 0) ||
         !page(root, 0x10000, code + 4096, 1, 1, 1)) return;
     serial_puts("EL1_WINDOW_PTES_OK\n");
-    __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
-        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    uint64_t sctlr_cur;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr_cur));
+    if (!(sctlr_cur & 1ULL)) {
+        __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
+            : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    }
     /* Leave recognizable values behind for the user program to find. */
 #define DIRTY_VECTORS __asm__ volatile("movi v7.16b, #0x5a\nmovi v31.16b, #0x5a" : : : "v7", "v31")
     DIRTY_VECTORS;
