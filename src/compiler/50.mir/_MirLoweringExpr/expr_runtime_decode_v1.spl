@@ -1109,6 +1109,47 @@ impl MirLowering:
             self.runtime_dict_locals[typed.id] = true
             self.mark_runtime_value_local(typed.id)
             return typed
+        var is_validated_text_slot = false
+        match result_type.kind:
+            case MirTypeKind.Opaque(opaque_name):
+                if opaque_name == "__validated_text_slot__":
+                    is_validated_text_slot = true
+            case _: ()
+        if is_validated_text_slot:
+            # Bug (stage2_mir_shard_flat_pool_text_len_minus1_2026_10_22):
+            # container `[text]` and `Dict<K, text>` storage holds registered
+            # heap string handles (or unit-wrapped heap handles). Validate `raw`
+            # branchlessly against the string/unit registries before
+            # `rt_interp_cstr` so a freed heap string handle or absent sentinel
+            # (`RT_NIL = 3`, `0`) is masked to `0` (`NULL`, `rt_string_len == -1`)
+            # instead of falling through to `strlen` on freed memory.
+            var bvs = self.builder
+            val str_eq_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_string_eq"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val is_unit_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_value_is_unit"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val is_str = bvs.emit_call_value(str_eq_fn, [mir_operand_copy(raw), mir_operand_copy(raw)], MirType.i64())
+            val is_unit_i8 = bvs.emit_call_value(is_unit_fn, [mir_operand_copy(raw)], MirType(kind: MirTypeKind.I8))
+            val is_unit = bvs.emit_cast(mir_operand_copy(is_unit_i8), MirType.i64())
+            val valid_any = bvs.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_str), mir_operand_copy(is_unit), MirType.i64())
+            val zero_i64 = bvs.emit_const_int(0)
+            val valid_bool = bvs.emit_binop(MirBinOp.Ne, mir_operand_copy(valid_any), mir_operand_copy(zero_i64), MirType.bool())
+            val valid_bit = bvs.emit_cast(mir_operand_copy(valid_bool), MirType.i64())
+            val mask = bvs.emit_binop(MirBinOp.Sub, mir_operand_copy(zero_i64), mir_operand_copy(valid_bit), MirType.i64())
+            val safe_raw = bvs.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw), mir_operand_copy(mask), MirType.i64())
+            val cstr_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_interp_cstr"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val cstr_res = bvs.emit_call(cstr_op, [mir_operand_copy(safe_raw)], MirType(kind: MirTypeKind.Opaque("str")))
+            self.builder = bvs
+            if val cstr_local = cstr_res:
+                return cstr_local
+            return safe_raw
         if self.mir_type_is_str(result_type):
             # Check string types before Tuple([]): Str lowers to
             # Tuple([Ptr(U8), U64]) in MIR, which would otherwise fall into the
@@ -1618,7 +1659,7 @@ impl MirLowering:
                 # `f32?` Option handle instead (owner decision 2026-12-07,
                 # TODO 889).
                 return self.dict_get_f64_option_handle(base, get_local, dict_result_type, dict_value_hir_type)
-            var decoded = self.decode_runtime_value(get_local, dict_result_type)
+            var decoded = self.decode_runtime_value(get_local, if self.mir_type_is_str(dict_result_type): MirType(kind: MirTypeKind.Opaque("__validated_text_slot__")) else: dict_result_type)
             # Only the decode arms that TRANSFORM the raw word destroy the miss
             # sentinel, and only those may be guarded: the struct / enum /
             # array / dict arms already pass `3` through untouched (so nil
