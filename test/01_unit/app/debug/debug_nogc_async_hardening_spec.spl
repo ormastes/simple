@@ -3,7 +3,7 @@
 
 use std.spec.*
 use std.nogc_sync_mut.debug.remote.types.{DebugConfig, Architecture}
-use app.debug.nogc_async_mut.remote.protocol.gdb_mi.{GdbMiClient}
+use app.debug.nogc_async_mut.remote.protocol.gdb_mi.{GdbMiClient, _gdb_valid_host, _gdb_split_complete_lines}
 use app.debug.nogc_async_mut.remote.protocol.gdb_mi_parser.{GdbMiParser}
 use app.debug.nogc_async_mut.remote.protocol.gdb_rsp.{GdbRspClient}
 use app.debug.nogc_async_mut.remote.protocol.trace32.{Trace32Client, Trace32Parser}
@@ -26,7 +26,7 @@ use app.debug.nogc_async_mut.remote.exec.adapter_qemu_rv64.{QemuRv64Adapter}
 use app.debug.nogc_async_mut.remote.exec.adapter_ghdl_rv32.{GhdlRv32MailboxAdapter}
 use app.debug.nogc_async_mut.remote.exec.adapter_trace32.{Trace32Adapter}
 use app.debug.nogc_async_mut.remote.feature.emulation.{emulate_flash_program}
-use app.debug.nogc_async_mut.remote.breakpoint_manager.{BreakpointManager}
+use app.debug.nogc_async_mut.remote.breakpoint_manager.{BreakpointManager, _format_log_message_command}
 use app.debug.nogc_async_mut.remote.frame_inspector.{FrameInspector}
 use app.debug.nogc_async_mut.formats.dwarf_abbrev.{dwarf_parse_abbrev_table}
 use app.debug.nogc_async_mut.formats.dwarf_line_program.{dwarf_parse_line_header, dwarf_decode_line_program, DwarfLineHeader}
@@ -79,6 +79,26 @@ describe "nogc_async_mut debug hardening (S44)":
         expect(GdbMiClient.connect(_make_config("localhost", 0, "")).is_err()).to_equal(true)
         expect(GdbMiClient.connect(_make_config("localhost", 70000, "")).is_err()).to_equal(true)
         expect(GdbMiClient.connect(_make_config("localhost", 1234, "a\nb")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("|id", 1234, "")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("-foo", 1234, "")).is_err()).to_equal(true)
+        expect(_gdb_valid_host("|cmd")).to_equal(false)
+        expect(_gdb_valid_host("-foo")).to_equal(false)
+        expect(_gdb_valid_host("127.0.0.1")).to_equal(true)
+        expect(_gdb_valid_host("[::1]")).to_equal(true)
+        expect(_gdb_valid_host("debug-host.local")).to_equal(true)
+
+    it "buffers incomplete MI result lines until newline arrives":
+        val (done1, rem1) = _gdb_split_complete_lines("1^done,value=\"partial")
+        expect(done1.len()).to_equal(0)
+        expect(rem1).to_equal("1^done,value=\"partial")
+        val (done2, rem2) = _gdb_split_complete_lines("1^done,a=\"1\"\n2^done,b=\"part")
+        expect(done2.len()).to_equal(1)
+        expect(done2[0]).to_equal("1^done,a=\"1\"")
+        expect(rem2).to_equal("2^done,b=\"part")
+        val (done3, rem3) = _gdb_split_complete_lines(rem2 + "\"\n")
+        expect(done3.len()).to_equal(1)
+        expect(done3[0]).to_equal("2^done,b=\"part\"")
+        expect(rem3).to_equal("")
 
     it "quotes MI arguments and rejects control chars and oversized reads in GdbMiClient":
         val quoted = GdbMiClient.quote_mi_argument("a\\b\"c\nd\re\0")
@@ -184,6 +204,10 @@ describe "nogc_async_mut debug hardening (S44)":
         expect(bp_mgr.add_conditional_breakpoint("a.spl", 1, "x\n-gdb-exit").is_err()).to_equal(true)
         expect(bp_mgr.add_temporary_breakpoint("a.spl\n", 1).is_err()).to_equal(true)
         expect(bp_mgr.set_log_message(1, "hi\nquit").is_err()).to_equal(true)
+        val log_cmd = _format_log_message_command(7, "a\"b\\c%d")
+        val expected_console = "commands 7\nprintf \"a\\\"b\\\\c%%d\\n\"\ncontinue\nend"
+        expect(log_cmd).to_equal("interpreter-exec console " + GdbMiClient.quote_mi_argument(expected_console))
+        expect(log_cmd.contains("\n")).to_equal(false)
         expect(bp_mgr.set_condition(1, "x==1\rquit").is_err()).to_equal(true)
 
         var inspector = FrameInspector.create(_dummy_gdb())
