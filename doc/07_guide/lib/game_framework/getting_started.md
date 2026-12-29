@@ -36,6 +36,11 @@ How a run of `Game2D` or `Game3D` ends:
 
 The watchdog is checked between frames. It cannot stop a callback that never returns.
 
+In a windowed run, game callbacks can read `game.input` (`TickInput`): the keys and mouse buttons
+held, pressed and released in the current tick, and the pointer position in viewport pixels.
+A press or release appears in one tick only. Losing window focus releases everything held.
+The mouse wheel is not reported, and the window provider sends no key code for Shift.
+
 ---
 
 ## 2. Shared Author Contracts (`std.game`)
