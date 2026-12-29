@@ -235,6 +235,18 @@ fn _get_prop_text(props: [text], key: text, default_val: text) -> text:
         i = i + 2
     default_val
 
+fn _safe_scene_name(name: text) -> bool:
+    if name == "" or name.contains("..") or name.contains("/") or name.contains("\\"):
+        return false
+    var i = 0
+    val n = name.byte_len()
+    while i < n:
+        val b = name.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
 fn capture_source_b(scene: SceneEntry, width: i32, height: i32) -> CaptureResult:
     """Source B: live host Simple Web WM capture.
 
@@ -244,6 +256,8 @@ fn capture_source_b(scene: SceneEntry, width: i32, height: i32) -> CaptureResult
     CaptureResult. The old in-process placeholder renderer is intentionally
     not used here because it compares the wrong thing and masks drift.
     """
+    if not _safe_scene_name(scene.name):
+        return capture_error("source_b_live", width, height, "invalid scene name")
     val out_path = "/tmp/wm_compare_live_{scene.name}.ppm"
     val live = capture_live_source_b(width, height, out_path)
     if not live.success:
@@ -288,6 +302,8 @@ fn capture_source_d(scene: SceneEntry, width: i32, height: i32) -> CaptureResult
     """
     # TODO(phase-4): parameterize QMP socket path via CLI/env. Today we use
     # the QEMU runner's default socket location.
+    if not _safe_scene_name(scene.name):
+        return capture_error("source_d_qemu", width, height, "invalid scene name")
     val qmp_socket = "/tmp/simple_os_qmp.sock"
     val out_path = "/tmp/wm_compare_qemu_{scene.name}.ppm"
     capture_qemu_vm(qmp_socket, out_path)
@@ -306,24 +322,29 @@ fn _write_ppm_local(pixels: [u32], width: i32, height: i32, path: text) -> bool:
     """
     if pixels.len() == 0 or width <= 0 or height <= 0:
         return false
+    val w64 = width as i64
+    val h64 = height as i64
+    if w64 > pixels.len() / h64 or w64 * h64 != pixels.len():
+        return false
 
     val header = "P6\n{width} {height}\n255\n"
     var data: [u8] = []
     for ch in header:
-        data = data + [ch as u8]
+        data.push(ch as u8)
 
-    var i = 0
+    var i: i64 = 0
     val n = pixels.len()
     while i < n:
         val p = pixels[i]
         val r_byte: u8 = ((p >> 16) & 0xFF) as u8
         val g_byte: u8 = ((p >> 8) & 0xFF) as u8
         val b_byte: u8 = (p & 0xFF) as u8
-        data = data + [r_byte, g_byte, b_byte]
+        data.push(r_byte)
+        data.push(g_byte)
+        data.push(b_byte)
         i = i + 1
 
     file_write_bytes(path, data)
-    true
 
 fn write_baseline(result: CaptureResult, scene_name: text, source: text) -> bool:
     """Write a capture result to disk as a PPM P6 baseline."""
@@ -389,6 +410,30 @@ fn compare_pair(src_a: text, src_b: text,
 
     val w = a.width
     val h = a.height
+    if w <= 0 or h <= 0 or a.width != b.width or a.height != b.height:
+        return CompareSummary(
+            src_a: src_a, src_b: src_b,
+            exact_match: false,
+            match_percentage: 0,
+            perceptual_percentage: 0,
+            different_pixels: 0,
+            max_channel_diff: 255,
+            max_r_diff: 255, max_g_diff: 255, max_b_diff: 255, max_a_diff: 255,
+            diff_ppm: ""
+        )
+    val w64 = w as i64
+    val h64 = h as i64
+    if w64 > 2147483647 / h64 or a.pixels.len() != w64 * h64 or b.pixels.len() != w64 * h64:
+        return CompareSummary(
+            src_a: src_a, src_b: src_b,
+            exact_match: false,
+            match_percentage: 0,
+            perceptual_percentage: 0,
+            different_pixels: 0,
+            max_channel_diff: 255,
+            max_r_diff: 255, max_g_diff: 255, max_b_diff: 255, max_a_diff: 255,
+            diff_ppm: ""
+        )
     compare_view_inspect("wm compare " + scene_name, src_a, a.pixels, w, h, src_b, b.pixels, w, h)
     val overall = compare_exact(a.pixels, b.pixels, w, h)
     val exact = overall.different_pixels == 0
@@ -415,8 +460,8 @@ fn compare_pair(src_a: text, src_b: text,
     var g_max: i32 = 0
     var b_max: i32 = 0
     var a_max: i32 = 0
-    val pixel_count = w * h
-    var pi = 0
+    val pixel_count: i64 = (w as i64) * (h as i64)
+    var pi: i64 = 0
     while pi < pixel_count:
         val pa = a.pixels[pi]
         val pb = b.pixels[pi]
@@ -455,23 +500,26 @@ fn compare_pair(src_a: text, src_b: text,
 fn _bool_text(b: bool) -> text:
     if b: "true" else: "false"
 
+fn _sdn_escape_io(value: text) -> text:
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t").replace("\0", "\\0")
+
 fn write_report(scene_name: text, tolerance: text,
                 captures: [CaptureResult],
                 compares: [CompareSummary]) -> bool:
     """Write a minimal SDN report for the run."""
     var body = "(wm_compare_report\n"
-    body = body + "  scene: {scene_name}\n"
-    body = body + "  tolerance: {tolerance}\n"
+    body = body + "  scene: \"{_sdn_escape_io(scene_name)}\"\n"
+    body = body + "  tolerance: \"{_sdn_escape_io(tolerance)}\"\n"
     body = body + "  captures: [\n"
     for cap in captures:
-        body = body + "    (capture backend: {cap.backend_name} success: {_bool_text(cap.success)}"
+        body = body + "    (capture backend: \"{_sdn_escape_io(cap.backend_name)}\" success: {_bool_text(cap.success)}"
         body = body + " width: {cap.width} height: {cap.height}"
         body = body + " pixel_count: {cap.pixels.len()}"
-        body = body + " error: \"{cap.error}\")\n"
+        body = body + " error: \"{_sdn_escape_io(cap.error)}\")\n"
     body = body + "  ]\n"
     body = body + "  compares: [\n"
     for c in compares:
-        body = body + "    (compare a: {c.src_a} b: {c.src_b}"
+        body = body + "    (compare a: \"{_sdn_escape_io(c.src_a)}\" b: \"{_sdn_escape_io(c.src_b)}\""
         body = body + " exact: {_bool_text(c.exact_match)}"
         body = body + " match_pct_10000: {c.match_percentage}"
         body = body + " perceptual_pct_10000: {c.perceptual_percentage}"
@@ -479,7 +527,7 @@ fn write_report(scene_name: text, tolerance: text,
         body = body + " max_ch: {c.max_channel_diff}"
         body = body + " max_r: {c.max_r_diff} max_g: {c.max_g_diff}"
         body = body + " max_b: {c.max_b_diff} max_a: {c.max_a_diff}"
-        body = body + " diff_ppm: \"{c.diff_ppm}\")\n"
+        body = body + " diff_ppm: \"{_sdn_escape_io(c.diff_ppm)}\")\n"
     body = body + "  ]\n"
     body = body + ")\n"
 
@@ -511,12 +559,14 @@ fn _skip_ppm_ws_and_comments(data: [u8], start: i32) -> i32:
     i
 
 fn _parse_ppm_int(data: [u8], start: i32) -> (i32, i32):
-    """Parse a decimal integer. Returns (value, new_pos)."""
+    """Parse a decimal integer with overflow guard. Returns (value, new_pos)."""
     var pos = start
     val n: i32 = data.len() as i32
     var val_i: i32 = 0
     while pos < n and data[pos] >= 48 and data[pos] <= 57:
         val d: i32 = (data[pos] - 48) as i32
+        if val_i > (2147483647 - d) / 10:
+            return (-1, pos)
         val_i = val_i * 10 + d
         pos = pos + 1
     (val_i, pos)
@@ -524,9 +574,11 @@ fn _parse_ppm_int(data: [u8], start: i32) -> (i32, i32):
 fn _parse_ppm_header(data: [u8]) -> (bool, i32, i32, i32, text):
     """Parse a P6 header. Returns (ok, w, h, body_offset, err)."""
     val n_i64 = data.len()
-    val n: i32 = n_i64 as i32
-    if n < 11:
+    if n_i64 < 11:
         return (false, 0, 0, 0, "ppm too short")
+    if n_i64 > 2147483647:
+        return (false, 0, 0, 0, "ppm too large")
+    val n: i32 = n_i64 as i32
     if data[0] != 80 or data[1] != 54:
         return (false, 0, 0, 0, "not a P6 ppm")
 
@@ -542,31 +594,44 @@ fn _parse_ppm_header(data: [u8]) -> (bool, i32, i32, i32, text):
     pos = pos_after_mv
     if w <= 0 or h <= 0:
         return (false, 0, 0, 0, "invalid dims")
+    if (w as i64) > 2147483647 / (h as i64):
+        return (false, 0, 0, 0, "dims overflow")
     if maxval != 255:
         return (false, 0, 0, 0, "unsupported maxval")
     if pos < n and (data[pos] == 10 or data[pos] == 13 or data[pos] == 32 or data[pos] == 9):
         pos = pos + 1
+    val total_pixels: i64 = (w as i64) * (h as i64)
+    val avail: i64 = n_i64 - (pos as i64)
+    if total_pixels > avail / 3:
+        return (false, 0, 0, 0, "ppm body too short")
     (true, w, h, pos, "")
 
 fn _decode_ppm_region(data: [u8], w: i32, h: i32, body_off: i32,
                       crop_w: i32, crop_h: i32) -> [u32]:
-    """Decode the top-left crop_w x crop_h region of a P6 PPM body to ARGB.
-
-    Returns a flat [u32] of length crop_w*crop_h. The image is assumed to have
-    row stride `w` in pixels (3*w bytes). No bounds checks beyond the crop.
-    """
+    """Decode the top-left crop_w x crop_h region of a P6 PPM body to ARGB."""
+    if w <= 0 or h <= 0 or crop_w <= 0 or crop_h <= 0:
+        return []
+    if crop_w > w or crop_h > h or body_off < 0:
+        return []
+    val w64 = w as i64
+    val h64 = h as i64
+    if w64 > 2147483647 / h64:
+        return []
+    val avail = data.len() - (body_off as i64)
+    if avail < 0 or w64 * h64 > avail / 3:
+        return []
     var pixels: [u32] = []
-    var y = 0
-    while y < crop_h:
-        val row_off = body_off + (y * w * 3)
-        var x = 0
-        while x < crop_w:
+    var y: i64 = 0
+    while y < (crop_h as i64):
+        val row_off = (body_off as i64) + (y * w64 * 3)
+        var x: i64 = 0
+        while x < (crop_w as i64):
             val p = row_off + (x * 3)
             val r: u32 = data[p] as u32
             val g: u32 = data[p + 1] as u32
             val b: u32 = data[p + 2] as u32
             val argb: u32 = 0xFF000000 | (r << 16) | (g << 8) | b
-            pixels = pixels + [argb]
+            pixels.push(argb)
             x = x + 1
         y = y + 1
     pixels

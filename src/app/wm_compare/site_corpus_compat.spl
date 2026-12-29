@@ -107,12 +107,15 @@ fn _parse_decimal_i64(raw: text, fallback: i64) -> i64:
     if s == "":
         return fallback
     var i = 0
+    val n = s.byte_len()
     var acc: i64 = 0
     var digits = 0
-    while i < s.byte_len():
-        val ch = s.substring(i, i + 1)
-        val d = _digit_val(ch)
-        if d >= 0:
+    while i < n:
+        val b = s.byte_at(i)
+        if b >= 48 and b <= 57:
+            val d = (b - 48) as i64
+            if acc > (9223372036854775807 - d) / 10:
+                return fallback
             acc = acc * 10 + d
             digits = digits + 1
         else:
@@ -260,12 +263,31 @@ fn _simple_child_binary() -> text:
         return local_compiler_release
     ""
 
+fn _safe_sample_id(sample_id: text) -> bool:
+    if sample_id == "" or sample_id.contains("..") or sample_id.contains("/") or sample_id.contains("\\"):
+        return false
+    var i = 0
+    val n = sample_id.byte_len()
+    while i < n:
+        val b = sample_id.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
 fn _simple_watchdog_tmp_dir() -> text:
     var base = env_get("TEMP") ?? ""
     if base == "":
         base = env_get("TMP") ?? ""
     if base == "":
         base = "/tmp"
+    var i = 0
+    val n = base.byte_len()
+    while i < n:
+        val b = base.byte_at(i)
+        if b == 0 or b == 10 or b == 13:
+            return "/tmp"
+        i = i + 1
     base.replace("\\", "/")
 
 fn _simple_watchdog_html_path(sample_id: text) -> text:
@@ -279,6 +301,10 @@ fn _simple_watchdog_ppm_path(sample_id: text) -> text:
     "{dir}/simple_site_corpus_watchdog_{sample_id}.ppm"
 
 fn _run_simple_child_watchdog(sample: SiteSample, opts: SiteCorpusCompatOpts) -> text:
+    if not _safe_sample_id(sample.id):
+        return "invalid sample_id: {sample.id}"
+    if opts.width <= 0 or opts.height <= 0:
+        return "invalid viewport dimensions: {opts.width}x{opts.height}"
     val html_path = _simple_watchdog_html_path(sample.id)
     val ppm_path = _simple_watchdog_ppm_path(sample.id)
     if not file_write_text(html_path, sample.html):
@@ -368,13 +394,20 @@ fn _rgb_text(color: u32) -> text:
 
 fn _format_region_text_ink_delta_sdn(delta: RegionTextInkDelta) -> text:
     if delta.status != "":
-        return "(region name: \"" + delta.label + "\" status: \"" + delta.status + "\")"
-    "(region name: \"" + delta.label + "\" different_pixels: " + delta.different_pixels.to_string() +
+        return "(region name: \"" + _sdn_text_escape(delta.label) + "\" status: \"" + _sdn_text_escape(delta.status) + "\")"
+    "(region name: \"" + _sdn_text_escape(delta.label) + "\" different_pixels: " + delta.different_pixels.to_string() +
         " chrome_exact_black_pixels: " + delta.chrome_exact_black_pixels.to_string() +
         " simple_background_mismatch_pixels: " + delta.simple_background_mismatch_pixels.to_string() + ")"
 
 fn _region_text_ink_delta(label: text, chrome_pixels: [u32], simple_pixels: [u32], width: i32, height: i32, left: i32, top: i32, right: i32, bottom: i32) -> RegionTextInkDelta:
-    if width <= 0 or height <= 0 or chrome_pixels.len() != simple_pixels.len():
+    if width <= 0 or height <= 0:
+        return RegionTextInkDelta(label: label, different_pixels: 0, chrome_exact_black_pixels: 0, simple_background_mismatch_pixels: 0, status: "invalid_pixels")
+    val w64 = width as i64
+    val h64 = height as i64
+    if w64 > 2147483647 / h64:
+        return RegionTextInkDelta(label: label, different_pixels: 0, chrome_exact_black_pixels: 0, simple_background_mismatch_pixels: 0, status: "invalid_pixels")
+    val expected = w64 * h64
+    if chrome_pixels.len() != expected or simple_pixels.len() != expected:
         return RegionTextInkDelta(label: label, different_pixels: 0, chrome_exact_black_pixels: 0, simple_background_mismatch_pixels: 0, status: "invalid_pixels")
     var x0 = left
     var y0 = top
@@ -390,7 +423,7 @@ fn _region_text_ink_delta(label: text, chrome_pixels: [u32], simple_pixels: [u32
         y1 = height
     if x0 >= x1 or y0 >= y1:
         return RegionTextInkDelta(label: label, different_pixels: 0, chrome_exact_black_pixels: 0, simple_background_mismatch_pixels: 0, status: "empty")
-    val background_rgb = simple_pixels[y0 * width + x0] & 0x00FFFFFFu32
+    val background_rgb = simple_pixels[(y0 as i64) * w64 + (x0 as i64)] & 0x00FFFFFFu32
     var different_pixels = 0
     var chrome_exact_black_pixels = 0
     var simple_background_mismatch_pixels = 0
@@ -398,7 +431,7 @@ fn _region_text_ink_delta(label: text, chrome_pixels: [u32], simple_pixels: [u32
     while py < y1:
         var px = x0
         while px < x1:
-            val idx = py * width + px
+            val idx = (py as i64) * w64 + (px as i64)
             val chrome_rgb = chrome_pixels[idx] & 0x00FFFFFFu32
             val simple_rgb = simple_pixels[idx] & 0x00FFFFFFu32
             if chrome_rgb != simple_rgb:
@@ -414,23 +447,33 @@ fn _region_text_ink_delta(label: text, chrome_pixels: [u32], simple_pixels: [u32
 fn _region_text_ink_delta_sdn(label: text, chrome_pixels: [u32], simple_pixels: [u32], width: i32, height: i32, left: i32, top: i32, right: i32, bottom: i32) -> text:
     _format_region_text_ink_delta_sdn(_region_text_ink_delta(label, chrome_pixels, simple_pixels, width, height, left, top, right, bottom))
 
+fn _expected_pixel_count(width: i32, height: i32) -> i64:
+    if width <= 0 or height <= 0:
+        return -1
+    val w64 = width as i64
+    val h64 = height as i64
+    if w64 > 2147483647 / h64:
+        return -1
+    w64 * h64
+
 fn _production_text_ink_delta_sdn(chrome: CaptureResult, simple: CaptureResult, opts: SiteCorpusCompatOpts) -> text:
     if not chrome.success or not simple.success:
         return "(text_ink_delta status: \"capture_failed\")"
-    if chrome.pixels.len() != opts.width * opts.height or simple.pixels.len() != opts.width * opts.height:
+    val expected = _expected_pixel_count(opts.width, opts.height)
+    if expected <= 0 or chrome.pixels.len() != expected or simple.pixels.len() != expected:
         return "(text_ink_delta status: \"pixel_size_mismatch\")"
     "(text_ink_delta " +
         "div_box: " + _region_text_ink_delta_sdn("div_box", chrome.pixels, simple.pixels, opts.width, opts.height, 8, 8, 128, 48) + " " +
         "overflow_text: " + _region_text_ink_delta_sdn("overflow_text", chrome.pixels, simple.pixels, opts.width, opts.height, 8, 48, 97, 79) + ")"
 
 fn _sdn_text_escape(value: text) -> text:
-    val slash_escaped = value.replace("\\", "\\\\")
-    slash_escaped.replace("\"", "\\\"")
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t").replace("\0", "\\0")
 
 fn _production_text_line_ink_delta_sdn(runs: [BrowserTextPaintRun], chrome: CaptureResult, simple: CaptureResult, opts: SiteCorpusCompatOpts) -> text:
     if not chrome.success or not simple.success:
         return "(text_line_ink_delta status: \"capture_failed\")"
-    if chrome.pixels.len() != opts.width * opts.height or simple.pixels.len() != opts.width * opts.height:
+    val expected = _expected_pixel_count(opts.width, opts.height)
+    if expected <= 0 or chrome.pixels.len() != expected or simple.pixels.len() != expected:
         return "(text_line_ink_delta status: \"pixel_size_mismatch\")"
     var entries: [text] = []
     var i = 0
@@ -446,7 +489,8 @@ fn _production_text_line_ink_delta_sdn(runs: [BrowserTextPaintRun], chrome: Capt
 fn _production_glyph_compositing_signature_sdn(runs: [BrowserTextPaintRun], chrome: CaptureResult, simple: CaptureResult, pair: SiteCorpusPair, opts: SiteCorpusCompatOpts) -> text:
     if not chrome.success or not simple.success:
         return "(glyph_compositing_signature status: \"capture_failed\")"
-    if chrome.pixels.len() != opts.width * opts.height or simple.pixels.len() != opts.width * opts.height:
+    val expected = _expected_pixel_count(opts.width, opts.height)
+    if expected <= 0 or chrome.pixels.len() != expected or simple.pixels.len() != expected:
         return "(glyph_compositing_signature status: \"pixel_size_mismatch\")"
     var different_pixels_total = 0
     var chrome_exact_black_pixels_total = 0
@@ -553,7 +597,7 @@ fn _layout_lines_sdn_from_runs(runs: [BrowserTextPaintRun]) -> text:
     val run_count = runs.len()
     while i < run_count:
         val run = runs[i]
-        entries.push("    (line text: \"" + run.line + "\")")
+        entries.push("    (line text: \"" + _sdn_text_escape(run.line) + "\")")
         i = i + 1
     "(text_lines count: " + run_count.to_string() + "\n" + entries.join("\n") + "\n)"
 
@@ -563,7 +607,7 @@ fn _layout_line_widths_sdn_from_runs(runs: [BrowserTextPaintRun]) -> text:
     val run_count = runs.len()
     while i < run_count:
         val run = runs[i]
-        entries.push("    (line text: \"" + run.line + "\" width: " + run.width.to_string() + ")")
+        entries.push("    (line text: \"" + _sdn_text_escape(run.line) + "\" width: " + run.width.to_string() + ")")
         i = i + 1
     "(text_lines count: " + run_count.to_string() + "\n" + entries.join("\n") + "\n)"
 
@@ -672,17 +716,17 @@ fn write_site_corpus_report(sample: SiteSample, chrome: CaptureResult, simple: C
         simple_ppm_path = famous_site_sample_production_simple_ppm_path(sample.id)
         report_path = famous_site_sample_production_report_sdn_path(sample.id)
     var body = "(famous_site_corpus_report\n"
-    body = body + "  sample: \"{sample.id}\"\n"
-    body = body + "  name: \"{sample.name}\"\n"
-    body = body + "  category: \"{sample.category}\"\n"
+    body = body + "  sample: \"{_sdn_text_escape(sample.id)}\"\n"
+    body = body + "  name: \"{_sdn_text_escape(sample.name)}\"\n"
+    body = body + "  category: \"{_sdn_text_escape(sample.category)}\"\n"
     if opts.production_renderer:
         body = body + "  renderer_mode: \"production\"\n"
         body = body + "  production_render_strategy: \"simple_web_draw_ir_engine2d_v1\"\n"
     body = body + "  viewport: (width: {opts.width} height: {opts.height})\n"
-    body = body + "  chrome_ppm: \"{famous_site_sample_chrome_ppm_path(sample.id)}\"\n"
-    body = body + "  simple_ppm: \"{simple_ppm_path}\"\n"
-    body = body + "  chrome: (success: {_bool_text(chrome.success)} error: \"{chrome.error}\")\n"
-    body = body + "  simple: (success: {_bool_text(simple.success)} error: \"{simple.error}\")\n"
+    body = body + "  chrome_ppm: \"{_sdn_text_escape(famous_site_sample_chrome_ppm_path(sample.id))}\"\n"
+    body = body + "  simple_ppm: \"{_sdn_text_escape(simple_ppm_path)}\"\n"
+    body = body + "  chrome: (success: {_bool_text(chrome.success)} error: \"{_sdn_text_escape(chrome.error)}\")\n"
+    body = body + "  simple: (success: {_bool_text(simple.success)} error: \"{_sdn_text_escape(simple.error)}\")\n"
     body = body + "  compare: (exact: {_bool_text(pair.exact)} accepted: {_bool_text(pair.accepted)} acceptance_policy: \"exact_pixels_required_perceptual_diagnostic_only\" acceptance_policy_flags: (exact_required: true perceptual_diagnostic_only: true tolerance_acceptance_allowed: false) different_pixels: {pair.different_pixels} match_pct_10000: {pair.match_pct_10000} perceptual_pct_10000: {pair.perceptual_pct_10000} max_channel_diff: {pair.max_channel_diff})\n"
     if opts.production_renderer:
         val runs = br_famous_site_corpus_layout_paint_runs(sample.html, 16, 120, 8, 8, 18)
