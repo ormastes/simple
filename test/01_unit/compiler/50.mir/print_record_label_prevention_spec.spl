@@ -54,28 +54,34 @@ fn print_shape(src: text) -> PrintShape:
                         case _: ()
     PrintShape(callees: callees, strings: strings, errors: ml.errors.len())
 
+fn has_callee_prefix(xs: [text], prefix: text) -> bool:
+    for x in xs:
+        if x.starts_with(prefix):
+            return true
+    false
+
 val TYPES = "struct Pt:\n    x: i64\n    y: i64\n\nclass Box:\n    n: i64\n\n"
 
-describe "Prevention: print of struct or class emits label, not raw pointer":
-    it "emits <Pt> for print p on a struct local and never calls rt_raw_i64_to_string":
+describe "Prevention: print of struct or class emits formatted fields, not raw pointer":
+    it "routes print p on a struct local through __record_to_text_Pt_ and never calls rt_raw_i64_to_string":
         step("Check MIR lowering of print p for struct Pt")
         val s = print_shape(TYPES + "fn f():\n    val p = Pt(x: 1, y: 2)\n    print p\n")
         expect(s.errors).to_equal(0)
-        expect(s.strings.contains("<Pt>")).to_equal(true)
+        expect(has_callee_prefix(s.callees, "__record_to_text_Pt_")).to_equal(true)
         expect(s.callees.contains("rt_raw_i64_to_string")).to_equal(false)
 
-    it "emits <object> for print b on a class local and never calls rt_raw_i64_to_string":
+    it "routes print b on a class local through __record_to_text_Box_ and never calls rt_raw_i64_to_string":
         step("Check MIR lowering of print b for class Box")
         val s = print_shape(TYPES + "fn f():\n    val b = Box(n: 7)\n    print b\n")
         expect(s.errors).to_equal(0)
-        expect(s.strings.contains("<object>")).to_equal(true)
+        expect(has_callee_prefix(s.callees, "__record_to_text_Box_")).to_equal(true)
         expect(s.callees.contains("rt_raw_i64_to_string")).to_equal(false)
 
-    it "emits <Pt> for inline print Pt(x: 1, y: 2)":
+    it "routes inline print Pt(x: 1, y: 2) through __record_to_text_Pt_":
         step("Check MIR lowering of inline struct literal print")
         val s = print_shape(TYPES + "fn f():\n    print Pt(x: 1, y: 2)\n")
         expect(s.errors).to_equal(0)
-        expect(s.strings.contains("<Pt>")).to_equal(true)
+        expect(has_callee_prefix(s.callees, "__record_to_text_Pt_")).to_equal(true)
         expect(s.callees.contains("rt_raw_i64_to_string")).to_equal(false)
 
     it "keeps integer print on rt_raw_i64_to_string":
@@ -87,8 +93,8 @@ describe "Prevention: print of struct or class emits label, not raw pointer":
     if host_os() != "linux":
         skip("native LLVM output", "the link line uses Linux linker flags")
     else:
-        it "prints labels natively for hole_p, hole_ps, hole_dp, and print p":
+        it "prints formatted values natively for hole_p, hole_ps, hole_dp, and print p":
             step("Run native LLVM binary for repro3")
             val src = TYPES + "fn main() -> i64:\n    val p = Pt(x: 1, y: 2)\n    val q = Pt(x: 3, y: 4)\n    val ps = [p, q]\n    val dp = {\"k\": p}\n    print \"hole_p:\{p}\"\n    print \"hole_ps:\{ps}\"\n    print \"hole_dp:\{dp}\"\n    print p\n    print Box(n: 7)\n    0\n"
-            val want = "hole_p:<Pt>\nhole_ps:[<Pt>, <Pt>]\nhole_dp:" + "{" + "k: <Pt>" + "}" + "\n<Pt>\n<object>\n"
+            val want = "hole_p:Pt(x: 1, y: 2)\nhole_ps:[Pt(x: 1, y: 2), Pt(x: 3, y: 4)]\nhole_dp:" + "{" + "k: Pt(x: 1, y: 2)" + "}" + "\nPt(x: 1, y: 2)\nBox(n: 7)\n"
             expect(native_program_output(src, "print_record_label_prev")).to_equal(want)
