@@ -116,6 +116,8 @@ fn h2_stream_new(id: i64, initial_window: i64) -> H2Stream:
 fn h2_stream_next_state(state: i64, event: i64) -> i64:
     # RST_STREAM in any non-idle state immediately closes the stream.
     if event == H2_EVENT_SEND_RST_STREAM or event == H2_EVENT_RECV_RST_STREAM:
+        if state == H2_STREAM_IDLE:
+            return state
         return H2_STREAM_CLOSED
     if event == H2_EVENT_SEND_HEADERS:
         if state == H2_STREAM_IDLE:
@@ -180,6 +182,8 @@ fn h2_stream_can_send(stream: H2Stream, n: i64) -> bool:
 
 # Consume `n` bytes from the send window after emitting DATA.
 fn h2_stream_consume_send(stream: H2Stream, n: i64) -> H2Stream:
+    if n < 0 or n > H2_MAX_WINDOW_SIZE:
+        return stream
     var nw = stream.send_window - n
     return H2Stream(
         id: stream.id,
@@ -190,6 +194,8 @@ fn h2_stream_consume_send(stream: H2Stream, n: i64) -> H2Stream:
 
 # Consume `n` bytes from the recv window after receiving DATA.
 fn h2_stream_consume_recv(stream: H2Stream, n: i64) -> H2Stream:
+    if n < 0 or n > H2_MAX_WINDOW_SIZE:
+        return stream
     var nw = stream.recv_window - n
     return H2Stream(
         id: stream.id,
@@ -199,14 +205,14 @@ fn h2_stream_consume_recv(stream: H2Stream, n: i64) -> H2Stream:
     )
 
 # Apply a received WINDOW_UPDATE: grow the send window by `increment`.
-# Returns nil if the resulting window would overflow 2^31-1 (RFC 9113 §6.9.1
+# Returns None if the resulting window would overflow 2^31-1 (RFC 9113 §6.9.1
 # FLOW_CONTROL_ERROR), or if increment is non-positive.
 fn h2_stream_apply_window_update(stream: H2Stream, increment: i64) -> H2Stream?:
-    if increment <= 0:
+    if increment <= 0 or increment > H2_MAX_WINDOW_SIZE:
+        return None
+    if stream.send_window > H2_MAX_WINDOW_SIZE - increment:
         return None
     val nw = stream.send_window + increment
-    if nw > H2_MAX_WINDOW_SIZE:
-        return None
     return Some(H2Stream(
         id: stream.id,
         state: stream.state,
@@ -217,11 +223,16 @@ fn h2_stream_apply_window_update(stream: H2Stream, increment: i64) -> H2Stream?:
 # Grow the local recv window (e.g. after the application consumed data and the
 # implementation issues its own WINDOW_UPDATE to the peer).
 fn h2_stream_grow_recv(stream: H2Stream, increment: i64) -> H2Stream:
+    if increment <= 0:
+        return stream
+    var nw = H2_MAX_WINDOW_SIZE
+    if increment <= H2_MAX_WINDOW_SIZE and stream.recv_window <= H2_MAX_WINDOW_SIZE - increment:
+        nw = stream.recv_window + increment
     return H2Stream(
         id: stream.id,
         state: stream.state,
         send_window: stream.send_window,
-        recv_window: stream.recv_window + increment
+        recv_window: nw
     )
 
 export H2_STREAM_IDLE, H2_STREAM_RESERVED_LOCAL, H2_STREAM_RESERVED_REMOTE

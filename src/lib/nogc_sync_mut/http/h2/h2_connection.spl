@@ -66,6 +66,8 @@ fn h2_connection_can_send(conn: H2Connection, n: i64) -> bool:
 
 # Consume `n` bytes from the connection send window after emitting DATA.
 fn h2_connection_consume_send(conn: H2Connection, n: i64) -> H2Connection:
+    if n < 0 or n > h2_max_window_size():
+        return conn
     return H2Connection(
         settings: conn.settings,
         send_window: conn.send_window - n,
@@ -74,6 +76,8 @@ fn h2_connection_consume_send(conn: H2Connection, n: i64) -> H2Connection:
 
 # Consume `n` bytes from the connection recv window after receiving DATA.
 fn h2_connection_consume_recv(conn: H2Connection, n: i64) -> H2Connection:
+    if n < 0 or n > h2_max_window_size():
+        return conn
     return H2Connection(
         settings: conn.settings,
         send_window: conn.send_window,
@@ -81,13 +85,14 @@ fn h2_connection_consume_recv(conn: H2Connection, n: i64) -> H2Connection:
     )
 
 # Apply a connection-level WINDOW_UPDATE (stream_id == 0): grow the send window.
-# Returns nil on non-positive increment or overflow past 2^31-1.
+# Returns None on non-positive increment or overflow past 2^31-1.
 fn h2_connection_apply_window_update(conn: H2Connection, increment: i64) -> H2Connection?:
-    if increment <= 0:
+    val max_win = h2_max_window_size()
+    if increment <= 0 or increment > max_win:
+        return None
+    if conn.send_window > max_win - increment:
         return None
     val nw = conn.send_window + increment
-    if nw > h2_max_window_size():
-        return None
     return Some(H2Connection(
         settings: conn.settings,
         send_window: nw,
@@ -97,8 +102,10 @@ fn h2_connection_apply_window_update(conn: H2Connection, increment: i64) -> H2Co
 # Dispatch a WINDOW_UPDATE addressed to a specific target.
 #   stream_id == 0 -> connection window (conn updated, stream returned unchanged)
 #   stream_id != 0 -> stream window     (stream updated, conn returned unchanged)
-# Returns nil if either underlying update is invalid (overflow / non-positive).
+# Returns None if stream_id is invalid or either underlying update overflows.
 fn h2_apply_window_update(conn: H2Connection, stream: H2Stream, stream_id: i64, increment: i64) -> (H2Connection, H2Stream)?:
+    if stream_id < 0 or stream_id > 0x7fffffff:
+        return None
     if stream_id == 0:
         val nc = h2_connection_apply_window_update(conn, increment)
         if nc == nil:

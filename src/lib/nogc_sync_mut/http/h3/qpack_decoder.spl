@@ -102,6 +102,10 @@ pub fn qpack_decode_prefixed_int(bytes: [u8], offset: i64, prefix_bits: i64) -> 
 # H=0: raw octets. H=1: Huffman-encoded (not supported in this implementation).
 # ============================================================================
 
+val _QPACK_MAX_STRING_LEN: i64 = 65536
+val _QPACK_MAX_HEADERS: i64 = 1024
+val _QPACK_MAX_HEADER_BYTES: i64 = 1048576
+
 pub fn qpack_decode_string_literal(bytes: [u8], offset: i64) -> QpackStringResult:
     """Decode a QPACK string literal at offset.
 
@@ -120,21 +124,68 @@ pub fn qpack_decode_string_literal(bytes: [u8], offset: i64) -> QpackStringResul
         case Err(msg):
             return QpackStringResult.Err(msg)
         case Ok(lr):
+            if lr.value < 0 or lr.value > _QPACK_MAX_STRING_LEN:
+                return QpackStringResult.Err("string literal exceeds maximum length")
             val str_start = offset + lr.consumed
-            val str_end = str_start + lr.value
-            if str_end > bytes.len():
+            if str_start > bytes.len() or lr.value > bytes.len() - str_start:
                 return QpackStringResult.Err("string literal truncated")
-            # Build text from raw bytes
-            var s = ""
+            val str_end = str_start + lr.value
+            # Build text from raw bytes in O(N)
+            var parts: [text] = []
             var i = str_start
             while i < str_end:
                 val c = bytes[i] & 0xff
-                # Simple ASCII char construction
-                s = s + _qd_byte_to_char(c)
+                parts.push(_qd_byte_to_char(c))
                 i = i + 1
             val total = lr.consumed + lr.value
-            return QpackStringResult.Ok(QpackStringOk(value: s, consumed: total))
+            return QpackStringResult.Ok(QpackStringOk(value: parts.join(""), consumed: total))
     return QpackStringResult.Err("unreachable")
+
+fn _qd_has_forbidden_value_bytes(bytes: [u8], start: i64, end: i64) -> bool:
+    var i = start
+    while i < end:
+        val b = bytes[i] & 0xff
+        if b == 0 or b == 10 or b == 13:
+            return true
+        i = i + 1
+    return false
+
+fn _qd_is_valid_name_byte(b: i64, is_first: bool) -> bool:
+    if b == 58:
+        return is_first
+    if b <= 32 or b >= 127:
+        return false
+    return true
+
+fn _qd_decode_header_value_literal(bytes: [u8], offset: i64) -> QpackStringResult:
+    if offset < 0 or offset >= bytes.len():
+        return QpackStringResult.Err("header value offset out of range")
+    val huffman = (bytes[offset] & 0x80) != 0
+    if huffman:
+        return QpackStringResult.Err("Huffman decoding not implemented")
+    val len_r = qpack_decode_prefixed_int(bytes, offset, 7)
+    match len_r:
+        case Err(msg):
+            return QpackStringResult.Err(msg)
+        case Ok(lr):
+            if lr.value < 0 or lr.value > _QPACK_MAX_STRING_LEN:
+                return QpackStringResult.Err("header value exceeds maximum length")
+            val str_start = offset + lr.consumed
+            if str_start > bytes.len() or lr.value > bytes.len() - str_start:
+                return QpackStringResult.Err("header value truncated")
+            val str_end = str_start + lr.value
+            if _qd_has_forbidden_value_bytes(bytes, str_start, str_end):
+                return QpackStringResult.Err("header value contains CR, LF, or NUL")
+            var parts: [text] = []
+            var i = str_start
+            while i < str_end:
+                parts.push(_qd_byte_to_char(bytes[i] & 0xff))
+                i = i + 1
+            return QpackStringResult.Ok(QpackStringOk(value: parts.join(""), consumed: lr.consumed + lr.value))
+    return QpackStringResult.Err("unreachable")
+
+fn _qd_static_index_valid(index: i64) -> bool:
+    return index >= 0 and index < 99
 
 # ============================================================================
 # Header block prefix decode — RFC 9204 section 4.5.1
@@ -208,10 +259,15 @@ pub fn qpack_decode_header_block(bytes: [u8]) -> QpackDecodeBlockResult:
         case Err(msg):
             return QpackDecodeBlockResult.Err("prefix: " + msg)
         case Ok(pfx):
+            if pfx.required_insert_count != 0:
+                return QpackDecodeBlockResult.Err("dynamic table references not supported")
             var pos = pfx.consumed
+            var total_bytes: i64 = 0
             loop:
                 if pos >= bytes.len():
                     break
+                if headers.len() >= _QPACK_MAX_HEADERS:
+                    return QpackDecodeBlockResult.Err("header count exceeds maximum")
                 val first = bytes[pos] & 0xff
                 if (first & 0xc0) == 0xc0:
                     # Indexed header field (static) — 0b11xxxxxx
@@ -220,23 +276,35 @@ pub fn qpack_decode_header_block(bytes: [u8]) -> QpackDecodeBlockResult:
                         case Err(msg):
                             return QpackDecodeBlockResult.Err("indexed: " + msg)
                         case Ok(idx_ok):
+                            if not _qd_static_index_valid(idx_ok.value):
+                                return QpackDecodeBlockResult.Err("invalid static table index")
                             val entry = _qd_static_lookup(idx_ok.value)
+                            val entry_size = entry.name.byte_len() + entry.value.byte_len()
+                            if entry_size > _QPACK_MAX_HEADER_BYTES - total_bytes:
+                                return QpackDecodeBlockResult.Err("header block exceeds maximum size")
+                            total_bytes = total_bytes + entry_size
                             headers.push(entry)
                             pos = pos + idx_ok.consumed
-                elif (first & 0xf0) == 0x50:
-                    # Literal with static name ref — 0b0101xxxx (N=0, T=1)
+                elif (first & 0xd0) == 0x50:
+                    # Literal with static name ref — 0b01x1xxxx (T=1)
                     val nidx_r = qpack_decode_prefixed_int(bytes, pos, 4)
                     match nidx_r:
                         case Err(msg):
                             return QpackDecodeBlockResult.Err("lit name ref idx: " + msg)
                         case Ok(nidx_ok):
+                            if not _qd_static_index_valid(nidx_ok.value):
+                                return QpackDecodeBlockResult.Err("invalid static table name index")
                             val after_idx = pos + nidx_ok.consumed
-                            val val_r = qpack_decode_string_literal(bytes, after_idx)
+                            val val_r = _qd_decode_header_value_literal(bytes, after_idx)
                             match val_r:
                                 case Err(msg):
                                     return QpackDecodeBlockResult.Err("lit name ref val: " + msg)
                                 case Ok(val_ok):
                                     val name_entry = _qd_static_lookup(nidx_ok.value)
+                                    val entry_size = name_entry.name.byte_len() + val_ok.value.byte_len()
+                                    if entry_size > _QPACK_MAX_HEADER_BYTES - total_bytes:
+                                        return QpackDecodeBlockResult.Err("header block exceeds maximum size")
+                                    total_bytes = total_bytes + entry_size
                                     headers.push(QpackDecodedHeader(
                                         name: name_entry.name,
                                         value: val_ok.value
@@ -253,21 +321,31 @@ pub fn qpack_decode_header_block(bytes: [u8]) -> QpackDecodeBlockResult:
                         case Err(msg):
                             return QpackDecodeBlockResult.Err("lit name len: " + msg)
                         case Ok(nlen_ok):
+                            if nlen_ok.value <= 0 or nlen_ok.value > _QPACK_MAX_STRING_LEN:
+                                return QpackDecodeBlockResult.Err("lit name length out of range")
                             val name_start = pos + nlen_ok.consumed
-                            val name_end = name_start + nlen_ok.value
-                            if name_end > bytes.len():
+                            if name_start > bytes.len() or nlen_ok.value > bytes.len() - name_start:
                                 return QpackDecodeBlockResult.Err("lit name truncated")
-                            var hname = ""
+                            val name_end = name_start + nlen_ok.value
+                            var name_parts: [text] = []
                             var ni = name_start
                             while ni < name_end:
-                                hname = hname + _qd_byte_to_char(bytes[ni] & 0xff)
+                                val nb = bytes[ni] & 0xff
+                                if not _qd_is_valid_name_byte(nb, ni == name_start):
+                                    return QpackDecodeBlockResult.Err("invalid byte in header name")
+                                name_parts.push(_qd_byte_to_char(nb))
                                 ni = ni + 1
+                            val hname = name_parts.join("")
                             # Value
-                            val val_r = qpack_decode_string_literal(bytes, name_end)
+                            val val_r = _qd_decode_header_value_literal(bytes, name_end)
                             match val_r:
                                 case Err(msg):
                                     return QpackDecodeBlockResult.Err("lit val: " + msg)
                                 case Ok(val_ok):
+                                    val entry_size = hname.byte_len() + val_ok.value.byte_len()
+                                    if entry_size > _QPACK_MAX_HEADER_BYTES - total_bytes:
+                                        return QpackDecodeBlockResult.Err("header block exceeds maximum size")
+                                    total_bytes = total_bytes + entry_size
                                     headers.push(QpackDecodedHeader(
                                         name: hname,
                                         value: val_ok.value
@@ -432,8 +510,72 @@ fn _qd_static_lookup(index: i64) -> QpackDecodedHeader:
     if index == 29: return QpackDecodedHeader(name: "accept", value: "*/*")
     if index == 30: return QpackDecodedHeader(name: "accept", value: "application/dns-message")
     if index == 31: return QpackDecodedHeader(name: "accept-encoding", value: "gzip, deflate, br")
+    if index == 32: return QpackDecodedHeader(name: "accept-ranges", value: "bytes")
+    if index == 33: return QpackDecodedHeader(name: "access-control-allow-headers", value: "cache-control")
+    if index == 34: return QpackDecodedHeader(name: "access-control-allow-headers", value: "content-type")
+    if index == 35: return QpackDecodedHeader(name: "access-control-allow-origin", value: "*")
+    if index == 36: return QpackDecodedHeader(name: "cache-control", value: "max-age=0")
+    if index == 37: return QpackDecodedHeader(name: "cache-control", value: "max-age=2592000")
+    if index == 38: return QpackDecodedHeader(name: "cache-control", value: "max-age=604800")
+    if index == 39: return QpackDecodedHeader(name: "cache-control", value: "no-cache")
+    if index == 40: return QpackDecodedHeader(name: "cache-control", value: "no-store")
+    if index == 41: return QpackDecodedHeader(name: "cache-control", value: "public, max-age=31536000")
+    if index == 42: return QpackDecodedHeader(name: "content-encoding", value: "br")
+    if index == 43: return QpackDecodedHeader(name: "content-encoding", value: "gzip")
+    if index == 44: return QpackDecodedHeader(name: "content-type", value: "application/dns-message")
+    if index == 45: return QpackDecodedHeader(name: "content-type", value: "application/javascript")
     if index == 46: return QpackDecodedHeader(name: "content-type", value: "application/json")
+    if index == 47: return QpackDecodedHeader(name: "content-type", value: "application/x-www-form-urlencoded")
+    if index == 48: return QpackDecodedHeader(name: "content-type", value: "image/gif")
+    if index == 49: return QpackDecodedHeader(name: "content-type", value: "image/jpeg")
+    if index == 50: return QpackDecodedHeader(name: "content-type", value: "image/png")
+    if index == 51: return QpackDecodedHeader(name: "content-type", value: "text/css")
     if index == 52: return QpackDecodedHeader(name: "content-type", value: "text/html; charset=utf-8")
     if index == 53: return QpackDecodedHeader(name: "content-type", value: "text/plain")
+    if index == 54: return QpackDecodedHeader(name: "content-type", value: "text/plain;charset=utf-8")
+    if index == 55: return QpackDecodedHeader(name: "range", value: "bytes=0-")
+    if index == 56: return QpackDecodedHeader(name: "strict-transport-security", value: "max-age=31536000")
+    if index == 57: return QpackDecodedHeader(name: "strict-transport-security", value: "max-age=31536000; includesubdomains")
+    if index == 58: return QpackDecodedHeader(name: "strict-transport-security", value: "max-age=31536000; includesubdomains; preload")
+    if index == 59: return QpackDecodedHeader(name: "vary", value: "accept-encoding")
+    if index == 60: return QpackDecodedHeader(name: "vary", value: "origin")
+    if index == 61: return QpackDecodedHeader(name: "x-content-type-options", value: "nosniff")
+    if index == 62: return QpackDecodedHeader(name: "x-xss-protection", value: "1; mode=block")
+    if index == 63: return QpackDecodedHeader(name: ":status", value: "100")
+    if index == 64: return QpackDecodedHeader(name: ":status", value: "204")
+    if index == 65: return QpackDecodedHeader(name: ":status", value: "206")
+    if index == 66: return QpackDecodedHeader(name: ":status", value: "302")
+    if index == 67: return QpackDecodedHeader(name: ":status", value: "400")
+    if index == 68: return QpackDecodedHeader(name: ":status", value: "403")
+    if index == 69: return QpackDecodedHeader(name: ":status", value: "421")
+    if index == 70: return QpackDecodedHeader(name: ":status", value: "425")
+    if index == 71: return QpackDecodedHeader(name: ":status", value: "500")
+    if index == 72: return QpackDecodedHeader(name: "accept-language", value: "")
+    if index == 73: return QpackDecodedHeader(name: "access-control-allow-credentials", value: "FALSE")
+    if index == 74: return QpackDecodedHeader(name: "access-control-allow-credentials", value: "TRUE")
+    if index == 75: return QpackDecodedHeader(name: "access-control-allow-headers", value: "*")
+    if index == 76: return QpackDecodedHeader(name: "access-control-allow-methods", value: "get")
+    if index == 77: return QpackDecodedHeader(name: "access-control-allow-methods", value: "get, post, options")
+    if index == 78: return QpackDecodedHeader(name: "access-control-allow-methods", value: "options")
+    if index == 79: return QpackDecodedHeader(name: "access-control-expose-headers", value: "content-length")
+    if index == 80: return QpackDecodedHeader(name: "access-control-request-headers", value: "content-type")
+    if index == 81: return QpackDecodedHeader(name: "access-control-request-method", value: "get")
+    if index == 82: return QpackDecodedHeader(name: "access-control-request-method", value: "post")
+    if index == 83: return QpackDecodedHeader(name: "alt-svc", value: "clear")
+    if index == 84: return QpackDecodedHeader(name: "authorization", value: "")
+    if index == 85: return QpackDecodedHeader(name: "content-security-policy", value: "script-src 'none'; object-src 'none'; base-uri 'none'")
+    if index == 86: return QpackDecodedHeader(name: "early-data", value: "1")
+    if index == 87: return QpackDecodedHeader(name: "expect-ct", value: "")
+    if index == 88: return QpackDecodedHeader(name: "forwarded", value: "")
+    if index == 89: return QpackDecodedHeader(name: "if-range", value: "")
+    if index == 90: return QpackDecodedHeader(name: "origin", value: "")
+    if index == 91: return QpackDecodedHeader(name: "purpose", value: "prefetch")
+    if index == 92: return QpackDecodedHeader(name: "server", value: "")
+    if index == 93: return QpackDecodedHeader(name: "timing-allow-origin", value: "*")
+    if index == 94: return QpackDecodedHeader(name: "upgrade-insecure-requests", value: "1")
+    if index == 95: return QpackDecodedHeader(name: "user-agent", value: "")
+    if index == 96: return QpackDecodedHeader(name: "x-forwarded-for", value: "")
+    if index == 97: return QpackDecodedHeader(name: "x-frame-options", value: "deny")
+    if index == 98: return QpackDecodedHeader(name: "x-frame-options", value: "sameorigin")
     # Default for unmatched indices
     return QpackDecodedHeader(name: "", value: "")
