@@ -1,0 +1,213 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# @cover src/lib/common/ui/html_window.spl 80%
+# @cover src/lib/common/ui/mobile_html_gen.spl 80%
+# @cover src/lib/common/ui/compare_view.spl 80%
+# @cover src/lib/common/ui/icon_web_picture.spl 80%
+# @cover src/lib/common/ui/icon_asset_pack.spl 80%
+# @cover src/lib/common/ui/icon_spk_archive.spl 80%
+# @cover src/lib/common/ui/host_env_contract.spl 80%
+# @cover src/lib/common/ui/draw_ir_sdn.spl 80%
+# @cover src/lib/common/ui/draw_ir_drawio.spl 80%
+# @cover src/lib/common/ui/draw_ir_transform.spl 80%
+# @cover src/lib/common/ui/dirty_region.spl 80%
+# @cover src/lib/common/ui/layout_text_render.spl 80%
+# @cover src/lib/common/ui/mobile_a2ui_host.spl 80%
+# @tag: unit, ui, hardening
+
+use std.spec.*
+use std.common.types.{Count, Length}
+use common.ui.html_window.{html_embedded_image_data_uri, html_picture, html_css_block}
+use common.ui.mobile_html_gen.{attr, html_node, html_leaf, html_void, html_node_render, html_gen_document}
+use common.ui.compare_view.{
+    CompareViewDiffStats,
+    compare_view_screen_parse,
+    compare_view_plan_diff,
+    compare_view_plan_panes,
+    compare_view_html,
+    compare_view_html_rich,
+    compare_view_browser_args_offset,
+    compare_view_file_url
+}
+use common.ui.icon_web_picture.{IconPictureConfig, icon_web_escape_attr, icon_web_picture_html, icon_web_studio_theme_css}
+use common.ui.icon_asset_pack.{
+    ICON_ASSET_MANIFEST_SCHEMA_V1,
+    STUDIO_ICONS_PACKAGE_NAME,
+    IconAssetFormat,
+    IconAssetVariant,
+    IconAssetPackManifest,
+    icon_asset_parse_manifest_sdn,
+    icon_asset_serialize_manifest_sdn,
+    icon_asset_validate_manifest
+}
+use common.ui.icon_spk_archive.{icon_spk_format_package_descriptor_sdn}
+use common.ui.host_env_contract.{HostCapabilityRow, RenderPipelineReceipt, TestHostEnv}
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_COMMAND_RECT,
+    draw_ir_batch,
+    draw_ir_composition,
+    draw_ir_embedding_config,
+    draw_ir_rect,
+    draw_ir_style_prop
+}
+use common.ui.draw_ir_sdn.{draw_ir_to_sdn, sdn_to_draw_ir_checked}
+use common.ui.draw_ir_drawio.{draw_ir_to_mxgraph}
+use common.ui.draw_ir_transform.{draw_ir_cpu_rasterize_solid_rect}
+use common.ui.dirty_region.{DirtyRect, DirtyTracker, clamp_rect}
+use common.ui.widget_draw_cmds.{DrawCmd}
+use common.ui.layout_text_render.{layout_grid_to_text, layout_text_diff}
+use common.ui.embedded_runtime.{MobilePlatformTarget, MobileGuiBackendKind}
+use common.ui.mobile_a2ui_host.{mobile_a2ui_adapt_form_factor}
+use common.ui.clipboard_service.{ClipboardService}
+
+fn _make_deep_html(depth: i32) -> common.ui.mobile_html_gen.HtmlNode:
+    var cur = html_leaf("span", [], "leaf")
+    var i = 0
+    while i < depth:
+        cur = html_node("div", [], [cur])
+        i = i + 1
+    cur
+
+describe "common.ui [a-m] hardening":
+
+    it "html_window blocks dangerous URL schemes, unsafe data URIs, and style breakout":
+        expect(html_picture("javascript:alert(1)", "x")).to_contain("src=\"\"")
+        expect(html_picture("  JaVa\tScRiPt:alert(1)", "x")).to_contain("src=\"\"")
+        expect(html_picture("vbscript:msgbox(1)", "x")).to_contain("src=\"\"")
+        expect(html_picture("file:///etc/passwd", "x")).to_contain("src=\"\"")
+        expect(html_picture("data:text/html,<script>x</script>", "x")).to_contain("src=\"\"")
+        expect(html_embedded_image_data_uri("image/svg+xml", "abcd")).to_equal("")
+        expect(html_embedded_image_data_uri("image/png", "ab\"cd")).to_equal("")
+        expect(html_embedded_image_data_uri("image/png", "YWJjZA==")).to_equal("data:image/png;base64,YWJjZA==")
+        val css = html_css_block(r"body{color:red}</STYLE><script>alert(1)</script>")
+        expect(css.lower().contains("</style><script>")).to_equal(false)
+        expect(css).to_contain("<\\/style")
+
+    it "mobile_html_gen rejects invalid tag/attr names, unsafe URLs, style breakout, and deep trees":
+        expect(html_node_render(html_leaf("div onclick=x", [], "bad"))).to_equal("")
+        val bad_attr = html_void("a", [attr("href", "javascript:alert(1)"), attr("x\" onclick=\"y", "z")])
+        val rendered = html_node_render(bad_attr)
+        expect(rendered).to_equal("<a href=\"\">")
+        val doc = html_gen_document("T", "", r"a{}</StYlE><script>x</script>")
+        expect(doc.lower().contains("</style><script>")).to_equal(false)
+        val deep = html_node_render(_make_deep_html(200))
+        expect(deep.contains("leaf")).to_equal(false)
+
+    it "compare_view sanitizes src/text and prevents overflow in screen/plan/browser offset math":
+        val html = compare_view_html("t'\"x", "a'\"b", "javascript:alert(1)", Length(value: 10), Length(value: 10), "b", "a.png\" onmouseover=bad", Length(value: 10), Length(value: 10))
+        expect(html).to_contain("&#39;&quot;")
+        expect(html.contains("javascript:")).to_equal(false)
+        expect(html.contains("onmouseover=")).to_equal(false)
+        expect(html.contains("\" onmouseover=")).to_equal(false)
+        val huge_screen = compare_view_screen_parse("999999999999x100")
+        expect(huge_screen.w).to_equal(0)
+        expect(huge_screen.h).to_equal(0)
+        val huge_plan = compare_view_plan_panes(1920, 1080, 2000000000, 2000000000, 2000000000, 2000000000, 100000)
+        expect(huge_plan.window_w <= 1920).to_equal(true)
+        expect(huge_plan.window_h <= 1080).to_equal(true)
+        val neg_plan = compare_view_plan_diff(Length(value: 1920), Length(value: 1080), Length(value: -500), Length(value: -500), Length(value: 100), Length(value: 100), Length(value: -10))
+        expect(neg_plan.window_w > 0).to_equal(true)
+        expect(neg_plan.window_h > 0).to_equal(true)
+        val args = compare_view_browser_args_offset("file:///a.html", huge_plan, "/tmp/p", 2000000000)
+        expect(args.len() >= 4).to_equal(true)
+        expect(compare_view_file_url("/tmp/a\r\nb\0c").contains("\r")).to_equal(false)
+        expect(compare_view_file_url("/tmp/a\r\nb\0c").contains("\n")).to_equal(false)
+
+    it "icon_web_picture escapes single quotes, blocks unsafe URLs, and sanitizes CSS theme IDs":
+        expect(icon_web_escape_attr("a'\"<>&\0")).to_equal("a&#39;&quot;&lt;&gt;&amp;")
+        val cfg = IconPictureConfig(
+            icon_id: "app.files",
+            theme_id: "aqua_light",
+            scale_px: 64,
+            alt_label: "Files",
+            decorative: false,
+            jxl_src: "javascript:alert(1)",
+            svg_src: "file:///etc/passwd",
+            png_src: "data:text/html,<script>",
+            static_poster_src: "vbscript:x",
+            animated_src: "javascript:y",
+            css_class: "ico"
+        )
+        val pic = icon_web_picture_html(cfg)
+        expect(pic.contains("javascript:")).to_equal(false)
+        expect(pic.contains("vbscript:")).to_equal(false)
+        expect(pic.contains("file:///")).to_equal(false)
+        expect(pic.contains("data:text/html")).to_equal(false)
+        val theme_css = icon_web_studio_theme_css(r"""bad"]{color:red}/*""")
+        expect(theme_css.contains("color:red")).to_equal(false)
+
+    it "icon_asset_pack and icon_spk_archive reject traversal paths and escape SDN strings":
+        val sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val bad_manifest = IconAssetPackManifest(
+            schema: ICON_ASSET_MANIFEST_SCHEMA_V1,
+            package_name: STUDIO_ICONS_PACKAGE_NAME,
+            version: "1.0.0\" injected\nkey: val",
+            generation: 1,
+            snapshot_sha256: sha,
+            variants: [
+                IconAssetVariant(
+                    icon_id: "app.files",
+                    theme_id: "default",
+                    scale_px: 64,
+                    format: IconAssetFormat.Png,
+                    rel_path: "../escape.png",
+                    sha256_hex: sha,
+                    animated: false,
+                    master_px: 64
+                )
+            ]
+        )
+        val v = icon_asset_validate_manifest(bad_manifest)
+        expect(v.ok).to_equal(false)
+        val serialized = icon_asset_serialize_manifest_sdn(bad_manifest)
+        expect(serialized.contains("\\\" injected\\nkey: val")).to_equal(true)
+        val desc = icon_spk_format_package_descriptor_sdn(bad_manifest)
+        expect(desc.contains("\\\" injected\\nkey: val")).to_equal(true)
+
+    it "host_env_contract escapes JSON control chars and avoids i32 stride overflow":
+        val row = HostCapabilityRow.create("x86_simd", "fail", "bad\r\n\t\0\"\\msg", "ev.txt", "")
+        val json = row.to_json()
+        expect(json.contains("\\r\\n\\t")).to_equal(true)
+        expect(json.contains("\r")).to_equal(false)
+        expect(json.contains("\0")).to_equal(false)
+        val r = RenderPipelineReceipt.create(1, 1, 1, "vulkan", 1, true, "device_readback", 1073741824, 1, 0, "argb8888", 1, 1, false)
+        expect(r.validation_reason()).to_equal("invalid-stride")
+
+    it "draw_ir_sdn and draw_ir_drawio neutralize CR/NUL, single quotes, and style separators":
+        val rect = draw_ir_rect("id\r\n\0='\"", 0, 0, 10, 10, 0xFF000000u32)
+        val style_rect = draw_ir_rect("box", 0, 0, 10, 10, 0xFF000000u32)
+        val batch = draw_ir_batch("b1", DRAW_IR_BACKEND_CPU, draw_ir_embedding_config("s", "c", 0, 0, 10, 10, 0, 1000, false), [rect])
+        val comp = draw_ir_composition("comp", "scene", DRAW_IR_BACKEND_CPU, [batch])
+        val sdn = draw_ir_to_sdn(comp)
+        expect(sdn.contains("%0D")).to_equal(true)
+        expect(sdn.contains("%00")).to_equal(true)
+        val parsed = sdn_to_draw_ir_checked(sdn)
+        expect(parsed.is_ok()).to_equal(true)
+        var cmd = style_rect
+        cmd.computed_style = [draw_ir_style_prop("fillColor", "#fff;fontColor=#000'\"")]
+        val b2 = draw_ir_batch("b2", DRAW_IR_BACKEND_CPU, draw_ir_embedding_config("s", "c", 0, 0, 10, 10, 0, 1000, false), [cmd])
+        val mx = draw_ir_to_mxgraph(draw_ir_composition("c2", "s2", DRAW_IR_BACKEND_CPU, [b2]))
+        expect(mx.contains("&apos;")).to_equal(true)
+        expect(mx.contains("#ffffontColor#000")).to_equal(true)
+
+    it "draw_ir_transform, dirty_region, layout_text_render, mobile_a2ui_host, and clipboard enforce bounds":
+        val big_rect = draw_ir_rect("big", 0, 0, 100000, 100000, 0xFFFFFFFFu32)
+        expect(draw_ir_cpu_rasterize_solid_rect(big_rect).len()).to_equal(0)
+        val dr = DirtyRect(x: 2000000000, y: 2000000000, w: 1000000000, h: 1000000000)
+        expect(dr.area()).to_equal(2147483647)
+        expect(dr.right()).to_equal(2147483647)
+        val clamped = clamp_rect(dr, 1920, 1080)
+        expect(clamped.is_empty()).to_equal(true)
+        val dt = DirtyTracker.create(-10, 100)
+        expect(dt.full_pixels()).to_equal(0)
+        val cmds = [DrawCmd(kind: "rect", widget_id: "neg", x: -50, y: -50, w: 100, h: 100, color: 0u32, label: "", size: 0)]
+        val grid = layout_grid_to_text(cmds, 4, 4)
+        expect(grid.contains("A")).to_equal(true)
+        expect(layout_grid_to_text(cmds, 10000, 10000)).to_equal("")
+        val adapt = mobile_a2ui_adapt_form_factor(MobilePlatformTarget.Android, MobileGuiBackendKind.TauriWebView, 999999999999, 999999999999, 999999999999)
+        expect(adapt.form_factor.scale_permille).to_equal(2147483647)
+        val cb = ClipboardService.with_capacity(999999)
+        expect(cb.capacity).to_equal(4096)

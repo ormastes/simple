@@ -110,7 +110,13 @@ fn _layout_sort_indices_by_pos(snapshot: UiAccessSnapshot, indices: [i32]) -> [i
         i = i + 1
     out
 
+val _LAYOUT_TEXT_MAX_DEPTH: i32 = 128
+val _LAYOUT_GRID_MAX_CELLS: i64 = 1000000
+val _LAYOUT_DIFF_MAX_CELLS: i64 = 4000000
+
 fn _layout_emit_node(snapshot: UiAccessSnapshot, idx: i32, depth: i32, mut visited: [bool], mut lines: [text]) -> [text]:
+    if depth > _LAYOUT_TEXT_MAX_DEPTH or idx < 0 or idx >= snapshot.nodes.len():
+        return lines
     if visited[idx]:
         return lines
     visited[idx] = true
@@ -185,42 +191,55 @@ fn layout_grid_to_text(cmds: [DrawCmd], cols: i32, rows: i32) -> text:
     overwrite earlier ones. Empty cells are '.'. Zero-area boxes are skipped."""
     if cols <= 0 or rows <= 0:
         return ""
+    val cell_count = cols.to_i64() * rows.to_i64()
+    if cell_count <= 0 or cell_count > _LAYOUT_GRID_MAX_CELLS:
+        return ""
     # World extent = union of boxes (at least 1x1).
-    var world_w = 1
-    var world_h = 1
+    var world_w: i64 = 1
+    var world_h: i64 = 1
     var i = 0
     while i < cmds.len():
-        val right = cmds[i].x + cmds[i].w
-        val bottom = cmds[i].y + cmds[i].h
+        val right = cmds[i].x.to_i64() + cmds[i].w.to_i64()
+        val bottom = cmds[i].y.to_i64() + cmds[i].h.to_i64()
         if right > world_w:
             world_w = right
         if bottom > world_h:
             world_h = bottom
         i = i + 1
     var grid: [text] = []
-    var gi = 0
-    while gi < cols * rows:
+    var gi: i64 = 0
+    while gi < cell_count:
         grid.push(".")
         gi = gi + 1
+    val cols64 = cols.to_i64()
+    val rows64 = rows.to_i64()
     i = 0
     while i < cmds.len():
         val cmd = cmds[i]
         if cmd.w > 0 and cmd.h > 0:
             val letter_idx = i % 26
             val letter = LAYOUT_GRID_LETTERS.substring(letter_idx, letter_idx + 1)
-            var c0 = cmd.x * cols / world_w
-            var c1 = (cmd.x + cmd.w) * cols / world_w - 1
-            var r0 = cmd.y * rows / world_h
-            var r1 = (cmd.y + cmd.h) * rows / world_h - 1
+            var c0 = (cmd.x.to_i64() * cols64) / world_w
+            var c1 = ((cmd.x.to_i64() + cmd.w.to_i64()) * cols64) / world_w - 1
+            var r0 = (cmd.y.to_i64() * rows64) / world_h
+            var r1 = ((cmd.y.to_i64() + cmd.h.to_i64()) * rows64) / world_h - 1
             if c1 < c0:
                 c1 = c0
             if r1 < r0:
                 r1 = r0
+            if c0 < 0:
+                c0 = 0
+            if r0 < 0:
+                r0 = 0
+            if c1 >= cols64:
+                c1 = cols64 - 1
+            if r1 >= rows64:
+                r1 = rows64 - 1
             var row = r0
-            while row <= r1 and row < rows:
+            while row <= r1:
                 var col = c0
-                while col <= c1 and col < cols:
-                    grid[row * cols + col] = letter
+                while col <= c1:
+                    grid[(row * cols64 + col).to_i32()] = letter
                     col = col + 1
                 row = row + 1
         i = i + 1
@@ -256,6 +275,25 @@ fn layout_text_diff(a: text, b: text) -> text:
     val lb = _layout_split_lines(b)
     val n = la.len()
     val m = lb.len()
+    val cells = (n + 1).to_i64() * (m + 1).to_i64()
+    if cells <= 0 or cells > _LAYOUT_DIFF_MAX_CELLS:
+        # Fallback to linear mismatch output when inputs exceed LCS memory budget.
+        var fb_lines: [text] = []
+        var fb_rem = 0
+        var fb_add = 0
+        var fi = 0
+        while fi < n or fi < m:
+            if fi < n and fi < m and la[fi] == lb[fi]:
+                fi = fi + 1
+                continue
+            if fi < n:
+                fb_lines = fb_lines.push("- " + la[fi])
+                fb_rem = fb_rem + 1
+            if fi < m:
+                fb_lines = fb_lines.push("+ " + lb[fi])
+                fb_add = fb_add + 1
+            fi = fi + 1
+        return "diff: -{fb_rem} +{fb_add}\n" + fb_lines.join("\n")
     # LCS length table, flat (n+1) x (m+1), built bottom-up.
     var table: [i32] = [0; (n + 1) * (m + 1)]
     var i = n - 1
