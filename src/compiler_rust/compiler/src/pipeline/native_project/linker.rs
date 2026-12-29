@@ -282,6 +282,24 @@ fn generated_c_target_flag(
         })
 }
 
+/// How the C files of a freestanding kernel's boot directory are optimised.
+/// They hold the runtime (heap, arrays, texts, collector), so `-O0` made the
+/// x86_64 desktop two to four times slower. The code was written against `-O0`:
+/// the other flags keep what strict C leaves undefined. The same list is in
+/// `simpleos_x86_64_c_flags` (simpleos_native_symbols.spl).
+pub(super) fn boot_c_optimisation_flags(arch: simple_common::target::TargetArch) -> &'static [&'static str] {
+    match arch {
+        simple_common::target::TargetArch::X86_64 => &[
+            "-O2",
+            "-fno-builtin",
+            "-fno-strict-aliasing",
+            "-fwrapv",
+            "-fno-delete-null-pointer-checks",
+        ],
+        _ => &[],
+    }
+}
+
 pub(super) fn is_boot_c_translation_unit(path: &Path) -> bool {
     if path.extension().and_then(|extension| extension.to_str()) != Some("c") {
         return false;
@@ -4165,8 +4183,9 @@ select a supported specialized lane; removed rust-hosted/hosted/all bundles are 
                                         "-fno-pie",
                                         "-ffunction-sections",
                                         "-fdata-sections",
-                                        "-o",
                                     ])
+                                    .args(boot_c_optimisation_flags(cross_target.arch))
+                                    .arg("-o")
                                     .arg(&out)
                                     .arg(&path)
                                     .arg(format!("--target={}", triple));
