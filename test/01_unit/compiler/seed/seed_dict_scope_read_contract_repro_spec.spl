@@ -1,0 +1,92 @@
+# Reproducer spec for seed_dict_scope_read_tests_fail_under_parallel_test_threads_2026-12-23
+#
+# Executes the seed interpreter's dict scope-read bridge live
+# (`rt_dict_scope_read_*` and `compiler.common.dict_scope_read_v1`) to verify:
+#   - raw hosted dict handles admit with positive bound/owner/epoch/metadata
+#     and readable slot occupancy;
+#   - invalid, under-fuel, forged, wrong-owner, stale-epoch, out-of-bounds slot,
+#     and rich interpreter Dict inputs fail closed with -1 / Err without
+#     producing corrupt values.
+
+use std.spec.{describe, it, expect}
+use compiler.common.loop_resource_account_v1.{MirLoopResourceLimitsV1, MirLoopResourceAccountV1}
+use compiler.common.dict_scope_read_v1.{
+    DictScopeReadV1, DictScopeReadErrorV1, DICT_SCOPE_READ_BUSY_V1,
+    dict_scope_read_fuel_v1, dict_scope_read_classify_error_v1
+}
+
+extern fn rt_dict_new(capacity: i64) -> i64
+extern fn rt_dict_scope_read_bound_v1() -> i64
+extern fn rt_dict_scope_read_owner_v1(handle: i64, fuel: i64) -> i64
+extern fn rt_dict_scope_read_epoch_v1(handle: i64, owner: i64, fuel: i64) -> i64
+extern fn rt_dict_scope_read_meta_v1(handle: i64, owner: i64, epoch: i64, field: i64, fuel: i64) -> i64
+extern fn rt_dict_scope_read_slot_v1(handle: i64, owner: i64, epoch: i64, slot: i64, field: i64, byte_index: i64, fuel: i64) -> i64
+
+describe "Seed dict scope-read contract reproducer":
+    it "admits a raw dict handle and reads valid metadata and slot occupancy":
+        val handle = rt_dict_new(8)
+        val fuel = rt_dict_scope_read_bound_v1()
+        expect(fuel > 0).to_equal(true)
+
+        val owner = rt_dict_scope_read_owner_v1(handle, fuel)
+        expect(owner > 0).to_equal(true)
+
+        val epoch = rt_dict_scope_read_epoch_v1(handle, owner, fuel)
+        expect(epoch > 0).to_equal(true)
+
+        val version = rt_dict_scope_read_meta_v1(handle, owner, epoch, 0, fuel)
+        val length = rt_dict_scope_read_meta_v1(handle, owner, epoch, 1, fuel)
+        val capacity = rt_dict_scope_read_meta_v1(handle, owner, epoch, 3, fuel)
+        val backing = rt_dict_scope_read_meta_v1(handle, owner, epoch, 4, fuel)
+        expect(version).to_equal(3)
+        expect(length).to_equal(0)
+        expect(capacity > 0).to_equal(true)
+        expect(backing > 0).to_equal(true)
+
+        val slot0_occ = rt_dict_scope_read_slot_v1(handle, owner, epoch, 0, 0, 0, fuel)
+        expect(slot0_occ).to_equal(0)
+
+    it "fails closed with -1 on forged, under-fuel, wrong-owner, stale-epoch, and out-of-bounds reads":
+        val handle = rt_dict_new(8)
+        val fuel = rt_dict_scope_read_bound_v1()
+        val owner = rt_dict_scope_read_owner_v1(handle, fuel)
+        val epoch = rt_dict_scope_read_epoch_v1(handle, owner, fuel)
+        val capacity = rt_dict_scope_read_meta_v1(handle, owner, epoch, 3, fuel)
+
+        expect(rt_dict_scope_read_owner_v1(0x1005, fuel)).to_equal(-1)
+        expect(rt_dict_scope_read_owner_v1(handle, 0)).to_equal(-1)
+        expect(rt_dict_scope_read_owner_v1(handle, fuel - 1)).to_equal(-1)
+        expect(rt_dict_scope_read_epoch_v1(handle, owner + 1, fuel)).to_equal(-1)
+        expect(rt_dict_scope_read_meta_v1(handle, owner, epoch + 1, 0, fuel)).to_equal(-1)
+        expect(rt_dict_scope_read_slot_v1(handle, owner, epoch, capacity, 0, 0, fuel)).to_equal(-1)
+
+    it "maps rich interpreter Dict refusal and busy/stale codes cleanly in DictScopeReadV1":
+        val acct_res = MirLoopResourceAccountV1.create(MirLoopResourceLimitsV1())
+        val acct = match acct_res:
+            case Ok(a): a
+            case Err(_): panic("account creation failed")
+        val fuel_res = dict_scope_read_fuel_v1(acct)
+        val fuel_ok = match fuel_res:
+            case Ok(b): b > 0
+            case Err(_): false
+        expect(fuel_ok).to_equal(true)
+
+        var rich: Dict<text, i64> = {}
+        rich["x"] = 42
+        val view_res = DictScopeReadV1.create(rich, acct)
+        val is_unavailable = match view_res:
+            case Err(DictScopeReadErrorV1.Unavailable): true
+            case _: false
+        expect(is_unavailable).to_equal(true)
+
+        val busy_err = dict_scope_read_classify_error_v1(DICT_SCOPE_READ_BUSY_V1, DictScopeReadErrorV1.Stale)
+        val is_busy = match busy_err:
+            case DictScopeReadErrorV1.Busy: true
+            case _: false
+        expect(is_busy).to_equal(true)
+
+        val stale_err = dict_scope_read_classify_error_v1(-1, DictScopeReadErrorV1.Stale)
+        val is_stale = match stale_err:
+            case DictScopeReadErrorV1.Stale: true
+            case _: false
+        expect(is_stale).to_equal(true)
