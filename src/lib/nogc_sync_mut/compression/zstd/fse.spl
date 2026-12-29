@@ -97,6 +97,8 @@ fn fse_read_ncount(
     var symbol = 0
 
     while remaining > 1:
+        if nbits < 2 or symbol > 255:
+            return Err(CompressionError.CorruptData("zstd FSE normalized counts malformed"))
         # RFC 8878 NCount variable-length encoding (from zstd FSE_readNCount):
         # Read nbits-1 bits first ("low"). Compute vl_max = 2*threshold - 1 - remaining.
         # If low < vl_max: consumed nbits-1 bits total, raw = low.
@@ -132,6 +134,8 @@ fn fse_read_ncount(
                 val zero_run = ror.value
                 var zi = 0
                 while zi < zero_run:
+                    if symbol > 255:
+                        return Err(CompressionError.CorruptData("zstd FSE too many symbols"))
                     norm.push(0)
                     symbol = symbol + 1
                     zi = zi + 1
@@ -167,7 +171,24 @@ fn fse_build_table(
     max_symbol: i64,
     accuracy_log: i64
 ) -> Result<FseTable, CompressionError>:
+    if accuracy_log < 0 or accuracy_log > 15:
+        return Err(CompressionError.CorruptData("zstd FSE accuracy_log out of range"))
+    if max_symbol < 0:
+        return Err(CompressionError.CorruptData("zstd FSE invalid max_symbol"))
     val table_size = 1 << accuracy_log
+    var prob_sum: i64 = 0
+    var chk = 0
+    while chk <= max_symbol and chk < norm.len():
+        val p = norm[chk]
+        if p < -1 or p > table_size:
+            return Err(CompressionError.CorruptData("zstd FSE normalized probability out of range"))
+        val ap = if p < 0: -p else: p
+        prob_sum = prob_sum + ap
+        if prob_sum > table_size:
+            return Err(CompressionError.CorruptData("zstd FSE normalized probabilities exceed table size"))
+        chk = chk + 1
+    if prob_sum != table_size:
+        return Err(CompressionError.CorruptData("zstd FSE normalized probabilities do not sum to table size"))
     val mask = table_size - 1
     # step must be coprime to table_size (power of 2); zstd uses this formula:
     val step = (table_size >> 1) + (table_size >> 3) + 3
@@ -185,6 +206,8 @@ fn fse_build_table(
         if s < norm.len():
             val prob = norm[s]
             if prob == -1:
+                if tail_pos < 0:
+                    return Err(CompressionError.CorruptData("zstd FSE tail overflow"))
                 symbol_table = _fse_set(symbol_table, tail_pos, s)
                 tail_pos = tail_pos - 1
         s = s + 1
@@ -201,6 +224,8 @@ fn fse_build_table(
         if s < norm.len():
             val prob = norm[s]
             if prob > 0:
+                if high_threshold < 0:
+                    return Err(CompressionError.CorruptData("zstd FSE no spread slots available"))
                 var count = prob
                 while count > 0:
                     # Skip positions reserved for less-than-1 symbols.
