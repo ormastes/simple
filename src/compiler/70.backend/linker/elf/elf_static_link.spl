@@ -149,6 +149,7 @@ struct ElfLinkRequest:
     interp: text          # PT_INTERP path (dynamic modes only)
     shared_names: [text] = [] # command-line identities for DSOs lacking SONAME
     optional_system_math: text = "" # lazy generated hosted libm path, not a user -l input
+    optional_shared_paths: [text] = [] # lazy --as-needed bracketed DSO paths (e.g. -lssl/-lcrypto/-l:libsystemd.so.0)
     runpath: text = ""    # DT_RUNPATH payload (dynamic modes only)
     bind_now: bool = false # -z now: eager dynamic binding
     hash_style: text = "both" # gnu, sysv, or both
@@ -2350,6 +2351,7 @@ fn elf_request_packed(req: ElfLinkRequest) -> ElfLinkRequest:
     ElfLinkRequest(objects: objects, archives: archives, shared: shared, entry: req.entry,
         target: req.target, mode: req.mode, interp: req.interp, shared_names: req.shared_names,
         optional_system_math: req.optional_system_math,
+        optional_shared_paths: req.optional_shared_paths,
         runpath: req.runpath, bind_now: req.bind_now, hash_style: req.hash_style,
         as_needed: req.as_needed, gc_sections: req.gc_sections, jobs: req.jobs)
 
@@ -2402,6 +2404,8 @@ fn elf_link_with_operations(req: ElfLinkRequest, strip_output: bool,
         return Err("dynamic hash policy given to a static link")
     if not dynamic and req.optional_system_math != "":
         return Err("optional system math library given to a static link")
+    if not dynamic and req.optional_shared_paths.len() > 0:
+        return Err("optional shared library given to a static link")
     if not dynamic and req.as_needed:
         return Err("as-needed policy given to a static link")
     if req.runpath.contains("\0"):
@@ -2503,39 +2507,46 @@ fn elf_link_with_operations(req: ElfLinkRequest, strip_output: bool,
         if not elf_is_synth(name) and not export_owner.has(name):
             undef.push(name)
 
-    # Generated libm is not an explicit DSO input. Do not even open its file
-    # unless a retained symbol or a live strong reference needs a provider.
-    # Keep the explicit DSO order (including constructor-only libraries).
+    # Generated libm and bracketed --as-needed DSOs are lazy optional inputs.
+    # Do not even open a file unless a retained symbol or a live strong
+    # reference needs a provider. Keep explicit DSO order unchanged.
+    var optional_paths: [text] = []
     if req.optional_system_math != "":
+        optional_paths.push(req.optional_system_math)
+    for opt_path in req.optional_shared_paths:
+        if opt_path != "" and not optional_paths.contains(opt_path):
+            optional_paths.push(opt_path)
+    for opt_path in optional_paths:
         var missing = undef
         for name in retained_symbols:
             if name != "" and not res.defined.has(name) and not export_owner.has(name):
                 missing.push(name)
-        if missing.len() > 0:
-            val raw = operations.read_bytes(req.optional_system_math)?
-            val candidate = _elf_parse_shared_cached(raw, req.optional_system_math)?
-            var needed = false
-            for name in missing:
-                if candidate.exports.has(name): needed = true
-            if needed:
-                if candidate.machine != machine:
-                    return Err("optional system math library: e_machine {candidate.machine} does not match target {machine}")
-                if elf_libs_have_soname(libs, candidate.soname):
-                    return Err("conflicting shared objects advertise SONAME {candidate.soname}")
-                libs.push(candidate)
-                export_owner = elf_build_lib_export_owner(libs)
-                # A selected DSO may root executable symbols through its own
-                # imports. Recompute the live closure only on this rare path.
-                if req.gc_sections:
-                    val (re_gc, _re_gc_hit) = elf_section_gc_cached(
-                        all, res, req.entry, retained_symbols + elf_lib_needs(libs), [], _g_elf_static_link_cache_v1)
-                    gc = re_gc
-                    live = elf_discard_duplicate_groups(all, gc.live)
-                    collected = elf_gc_eh_frames(all, live, res)
-                undef = []
-                for name in elf_gc_undefined(collected, live, res):
-                    if not elf_is_synth(name) and not export_owner.has(name):
-                        undef.push(name)
+        if missing.len() == 0:
+            break
+        val raw = operations.read_bytes(opt_path)?
+        val candidate = _elf_parse_shared_cached(raw, opt_path)?
+        var needed = false
+        for name in missing:
+            if candidate.exports.has(name): needed = true
+        if needed:
+            if candidate.machine != machine:
+                return Err("optional shared library '{opt_path}': e_machine {candidate.machine} does not match target {machine}")
+            if elf_libs_have_soname(libs, candidate.soname):
+                return Err("conflicting shared objects advertise SONAME {candidate.soname}")
+            libs.push(candidate)
+            export_owner = elf_build_lib_export_owner(libs)
+            # A selected DSO may root executable symbols through its own
+            # imports. Recompute the live closure only on this rare path.
+            if req.gc_sections:
+                val (re_gc, _re_gc_hit) = elf_section_gc_cached(
+                    all, res, req.entry, retained_symbols + elf_lib_needs(libs), [], _g_elf_static_link_cache_v1)
+                gc = re_gc
+                live = elf_discard_duplicate_groups(all, gc.live)
+                collected = elf_gc_eh_frames(all, live, res)
+            undef = []
+            for name in elf_gc_undefined(collected, live, res):
+                if not elf_is_synth(name) and not export_owner.has(name):
+                    undef.push(name)
     for name in retained_symbols:
         if name != "" and not res.defined.has(name) and not export_owner.has(name):
             return Err("retained symbol not found: {name}")
