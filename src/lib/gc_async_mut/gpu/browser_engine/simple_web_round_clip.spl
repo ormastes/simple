@@ -187,7 +187,7 @@ pub fn simple_web_round_clip_raster_keep(
     bx: [i32], by: [i32], bw: [i32], bh: [i32], i: i32, clip_cache: PaintClipCache
 ) -> SimpleWebRasterRoundClip:
     val none = SimpleWebRasterRoundClip(clips: [], blocks: [], before: [])
-    if not clip_cache.has_node_clips or clip_cache.sources[i] < 0:
+    if not clip_cache.has_node_clips or i < 0 or i >= clip_cache.sources.len() or i >= clip_cache.clips.len() or clip_cache.sources[i] < 0:
         return none
     var clips: [i32] = []
     var cur = clip_cache.sources[i]
@@ -218,15 +218,26 @@ pub fn simple_web_round_clip_raster_keep(
     SimpleWebRasterRoundClip(clips: clips, blocks: blocks, before: before)
 
 fn _swrc_block(fb: [u32], fbw: i32, blocks: [i32], b: i32) -> [u32]:
+    if b < 0 or b * 4 + 3 >= blocks.len() or fbw <= 0:
+        return []
+    val bx = blocks[b * 4]
+    val by = blocks[b * 4 + 1]
     val w = blocks[b * 4 + 2]
     val h = blocks[b * 4 + 3]
-    var out: [u32] = [0u32; w * h]
+    if w <= 0 or h <= 0 or bx < 0 or by < 0:
+        return []
+    val area = w.to_i64() * h.to_i64()
+    if area > fb.len().to_i64():
+        return []
+    var out: [u32] = [0u32; area.to_i32()]
     var y = 0
     while y < h:  # cpu-lane-loop-ok: one corner block of a rounded clip
-        val row = (blocks[b * 4 + 1] + y) * fbw + blocks[b * 4]
+        val row = (by + y).to_i64() * fbw.to_i64() + bx.to_i64()
         var x = 0
         while x < w:
-            out[y * w + x] = fb[row + x]
+            val src_idx = row + x.to_i64()
+            if src_idx >= 0 and src_idx < fb.len().to_i64():
+                out[y * w + x] = fb[src_idx]
             x = x + 1
         y = y + 1
     out
@@ -234,6 +245,8 @@ fn _swrc_block(fb: [u32], fbw: i32, blocks: [i32], b: i32) -> [u32]:
 # Cuts what was painted since `kept` by the coverage of its clips.
 # @allow(primitive_api): raster framebuffer and its width, as the paint passes
 pub fn simple_web_round_clip_raster_cut(mut out: [u32], fbw: i32, kept: SimpleWebRasterRoundClip, color: u32) -> [u32]:
+    if fbw <= 0:
+        return out
     var tables: [i32] = []
     var b = 0
     while b < kept.before.len():
@@ -244,10 +257,15 @@ pub fn simple_web_round_clip_raster_cut(mut out: [u32], fbw: i32, kept: SimpleWe
             val cut = engine2d_round_clip_apply(kept.before[b], after, color,
                 engine2d_round_clip_coverage(kept.clips, tables, kept.blocks, b))
             val w = kept.blocks[b * 4 + 2]
-            var k = 0
-            while k < cut.len():  # cpu-lane-loop-ok: one corner block of a rounded clip
-                out[(kept.blocks[b * 4 + 1] + k / w) * fbw + kept.blocks[b * 4] + k % w] = cut[k]
-                k = k + 1
+            if w > 0:
+                val bx = kept.blocks[b * 4]
+                val by = kept.blocks[b * 4 + 1]
+                var k = 0
+                while k < cut.len():  # cpu-lane-loop-ok: one corner block of a rounded clip
+                    val dst_idx = (by + k / w).to_i64() * fbw.to_i64() + (bx + k % w).to_i64()
+                    if dst_idx >= 0 and dst_idx < out.len().to_i64():
+                        out[dst_idx] = cut[k]
+                    k = k + 1
         b = b + 1
     out
 

@@ -1016,32 +1016,41 @@ fn compute_styles(nodes: [HNode], rules: Rules, child_index: HtmlChildIndex, tra
 # none, an edge that is whitespace, or an inline element with margin, border
 # or padding on that edge: Chrome shapes across none of these).
 fn _xnode_edge_leaf(nodes: [HNode], child_index: HtmlChildIndex, styles: [Style], idx: i32, first: bool) -> i32:
-    if nodes[idx].tag == "#text":
-        val b = nodes[idx].text_data.bytes()
-        if b.len() == 0:
-            return -1
-        val e = if first: b[0] else: b[b.len() - 1]
-        if e == 32 or e == 9 or e == 10 or e == 13:
-            if not first and (styles[idx].letter_spacing_milli != 0 or styles[idx].word_spacing_milli != 0) and nodes[idx].text_trimmed.len() > 0:
-                return idx
-            return -1
-        return idx
-    if styles[idx].display != "inline" or _xnode_edge_is_spaced(styles[idx], first):
-        return -1
-    var c = child_index.first_child[idx]
-    if not first:
-        var last = -1
-        while c >= 0:  # cpu-lane-loop-ok: children of one inline element, once per style pass
-            if styles[c].display != "none" and styles[c].display != "marker":
-                last = if _xnode_out_of_flow(styles[c]): -1 else: c
-            c = child_index.next_sibling[c]
-        return if last >= 0: _xnode_edge_leaf(nodes, child_index, styles, last, false) else: -1
-    while c >= 0:  # cpu-lane-loop-ok: children of one inline element, once per style pass
-        if styles[c].display != "none" and styles[c].display != "marker":
-            if _xnode_out_of_flow(styles[c]):
+    var cur = idx
+    var steps = 0
+    val max_steps = nodes.len()
+    while cur >= 0 and cur < max_steps and steps <= max_steps:  # cpu-lane-loop-ok: walks down inline elements bounded by node count
+        steps = steps + 1
+        if nodes[cur].tag == "#text":
+            val b = nodes[cur].text_data.bytes()
+            if b.len() == 0:
                 return -1
-            return _xnode_edge_leaf(nodes, child_index, styles, c, true)
-        c = child_index.next_sibling[c]
+            val e = if first: b[0] else: b[b.len() - 1]
+            if e == 32 or e == 9 or e == 10 or e == 13:
+                if not first and (styles[cur].letter_spacing_milli != 0 or styles[cur].word_spacing_milli != 0) and nodes[cur].text_trimmed.len() > 0:
+                    return cur
+                return -1
+            return cur
+        if styles[cur].display != "inline" or _xnode_edge_is_spaced(styles[cur], first):
+            return -1
+        var c = child_index.first_child[cur]
+        var next_cur = -1
+        if not first:
+            while c >= 0:  # cpu-lane-loop-ok: children of one inline element, once per style pass
+                if styles[c].display != "none" and styles[c].display != "marker":
+                    next_cur = if _xnode_out_of_flow(styles[c]): -1 else: c
+                c = child_index.next_sibling[c]
+        else:
+            while c >= 0:  # cpu-lane-loop-ok: children of one inline element, once per style pass
+                if styles[c].display != "none" and styles[c].display != "marker":
+                    if _xnode_out_of_flow(styles[c]):
+                        return -1
+                    next_cur = c
+                    break
+                c = child_index.next_sibling[c]
+        if next_cur < 0:
+            return -1
+        cur = next_cur
     -1
 
 # True for a box that is not on its parent's line of text: a float, an

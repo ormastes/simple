@@ -1,0 +1,155 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+
+"""
+# Browser Engine Simple-Web Core Hardening Specification
+
+Unit regression coverage for security, robustness, bounds, depth caps,
+overflow guards, and URL scheme filtering in top-level simple_web_*.spl
+modules.
+"""
+
+use std.spec.*
+use std.common.animation.timing.{TimingFunction, parse_timing_function}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_default_page_html,
+    simple_web_render_html_to_pixels_at_device_scale
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_renderer.{
+    SimpleWebHtmlPixelCache
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_script_renderer.{
+    simple_web_render_html_with_scripts_to_rgba_pixels
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_css_fixed_units.{
+    css_fixed_units_to_px,
+    css_length_declaration_invalid
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_css_box_effects.{
+    parse_box_shadow_layers
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_css_animation_tracks.{
+    WebAnimationItem,
+    WebKeyframeTrack,
+    WebKeyframeTracks,
+    web_animation_phase,
+    web_keyframe_track_value
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
+    simple_web_transform_round,
+    simple_web_transform_inverse
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rule_index.{
+    selector_list_has_unknown_pseudo
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{
+    selection_css_rules_set_from_html,
+    selection_css_rules_now,
+    selection_css_rules_clear
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_declarations.{
+    _background_exact_single_url
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{
+    renderer_default_style
+}
+
+fn _repeat_text(unit: text, count: i32) -> text:
+    var out = ""
+    var i = 0
+    while i < count:
+        out = out + unit
+        i = i + 1
+    out
+
+describe "Browser engine simple_web core hardening":
+    it "escapes HTML special characters in simple_web_default_page_html":
+        val html = simple_web_default_page_html("https://example.com/?a=1&b=<script>alert(1)</script>\"")
+        expect(html).to_contain("&lt;script&gt;")
+        expect(html).to_contain("&amp;")
+        expect(html).to_contain("&quot;")
+        expect(html.contains("<script>")).to_equal(false)
+
+    it "rejects non-positive and overflowing device-scale dimensions":
+        expect(simple_web_render_html_to_pixels_at_device_scale("<div/>", 0, 10, 2).len()).to_equal(0)
+        expect(simple_web_render_html_to_pixels_at_device_scale("<div/>", 10, -1, 2).len()).to_equal(0)
+        expect(simple_web_render_html_to_pixels_at_device_scale("<div/>", 10, 10, 0).len()).to_equal(0)
+        expect(simple_web_render_html_to_pixels_at_device_scale("<div/>", 1000000000, 10, 4).len()).to_equal(0)
+
+    it "rejects non-positive dimensions in SimpleWebHtmlPixelCache":
+        var cache = SimpleWebHtmlPixelCache.create(0, 8)
+        expect(cache.pixels_for_html("<div></div>").len()).to_equal(0)
+        var neg = SimpleWebHtmlPixelCache.create(-4, 4)
+        expect(neg.pixels_for_html("<div></div>").len()).to_equal(0)
+
+    it "rejects invalid, huge, and overflowing script render dimensions":
+        expect(simple_web_render_html_with_scripts_to_rgba_pixels("<div></div>", 0, 4).len()).to_equal(0)
+        expect(simple_web_render_html_with_scripts_to_rgba_pixels("<div></div>", -2, 4).len()).to_equal(0)
+        expect(simple_web_render_html_with_scripts_to_rgba_pixels("<div></div>", 4294967296, 4).len()).to_equal(0)
+        expect(simple_web_render_html_with_scripts_to_rgba_pixels("<div></div>", 20000, 20000).len()).to_equal(0)
+
+    it "prevents overflow in css_fixed_units_to_px for huge viewport ratios":
+        val out = css_fixed_units_to_px("999999999999vw", 2000000000, 1000)
+        expect(out).to_equal("1000000000px")
+
+    it "does not let unmatched closing paren bypass css_length_declaration_invalid":
+        expect(css_length_declaration_invalid("width", ") -50px")).to_equal(true)
+        expect(css_length_declaration_invalid("width", ") 50qq")).to_equal(true)
+        expect(css_length_declaration_invalid("width", "50px")).to_equal(false)
+
+    it "rejects excessively nested parentheses in parse_box_shadow_layers":
+        val deep = _repeat_text("(", 70) + "0 0" + _repeat_text(")", 70)
+        expect(parse_box_shadow_layers(deep, 0xFF000000u32).valid).to_equal(false)
+
+    it "guards NaN and short matrices in paint transform math":
+        val nan_val = 0.0 / 0.0
+        expect(simple_web_transform_round(nan_val)).to_equal(0)
+        expect(simple_web_transform_inverse([1.0, 0.0]).len()).to_equal(0)
+        expect(simple_web_transform_inverse([nan_val, 0.0, 0.0, 1.0, 0.0, 0.0]).len()).to_equal(0)
+        expect(simple_web_transform_inverse([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).len()).to_equal(0)
+
+    it "guards zero duration, NaN iterations, and empty tracks in animation tracks":
+        val zero_item = WebAnimationItem(
+            index: 0, name: "spin", duration_ms: 0, delay_ms: 0,
+            timing: "linear", iteration: "1", direction: "normal",
+            fill_mode: "both", play_state: "running"
+        )
+        expect(web_animation_phase(zero_item, 10, 1.0).is_none()).to_equal(true)
+        val ok_item = WebAnimationItem(
+            index: 0, name: "spin", duration_ms: 100, delay_ms: 0,
+            timing: "linear", iteration: "1", direction: "normal",
+            fill_mode: "both", play_state: "running"
+        )
+        val nan_val = 0.0 / 0.0
+        expect(web_animation_phase(ok_item, 10, nan_val).is_none()).to_equal(true)
+        val empty_track = WebKeyframeTrack(property: "opacity", offsets: [], values: [], raws: [], timing_at: [])
+        val tracks = WebKeyframeTracks(tracks: [empty_track], timings: [], frame_count: 0, declaration_count: 0)
+        val timing = parse_timing_function("linear") ?? TimingFunction.linear()
+        expect(web_keyframe_track_value(tracks, empty_track, 0.5, timing, false, renderer_default_style()).len()).to_equal(0)
+
+    it "caps recursion depth in selector_list_has_unknown_pseudo":
+        val nested = _repeat_text(":not(", 70) + "div" + _repeat_text(")", 70)
+        expect(selector_list_has_unknown_pseudo(nested)).to_equal(true)
+        expect(selector_list_has_unknown_pseudo(":not(div)")).to_equal(false)
+
+    it "caps @media nesting depth in selection_css_rules_set_from_html":
+        val open_blocks = _repeat_text(r"@media screen {", 40)
+        val close_blocks = _repeat_text(r"}", 40)
+        val html = "<style>" + open_blocks + r"p::selection{color:#112233}" + close_blocks + "</style>"
+        selection_css_rules_set_from_html(html)
+        expect(selection_css_rules_now().len()).to_equal(0)
+        selection_css_rules_clear()
+
+    it "rejects unsafe URL schemes and control bytes in CSS background url()":
+        expect(_background_exact_single_url("url(javascript:alert(1))")).to_equal("")
+        expect(_background_exact_single_url("url(JAVASCRIPT:alert(1))")).to_equal("")
+        expect(_background_exact_single_url("url(vbscript:msgbox(1))")).to_equal("")
+        expect(_background_exact_single_url("url(file:///etc/passwd)")).to_equal("")
+        expect(_background_exact_single_url("url(data:text/html,<script>1</script>)")).to_equal("")
+        expect(_background_exact_single_url("url(data:image/svg+xml,<svg/>)")).to_equal("")
+        expect(_background_exact_single_url("url(\"a\nb\")")).to_equal("")
+        expect(_background_exact_single_url("url(\"a\rb\")")).to_equal("")
+        expect(_background_exact_single_url("url(hero.png)")).to_equal("hero.png")
+        expect(_background_exact_single_url("url(image://tile)")).to_equal("image://tile")
+        expect(_background_exact_single_url("url(https://example.com/a.png)")).to_equal("https://example.com/a.png")
+        expect(_background_exact_single_url("url(data:image/png;base64,AA==)")).to_equal("data:image/png;base64,AA==")
