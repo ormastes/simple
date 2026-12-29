@@ -13,7 +13,9 @@
 use common.text.{NL}
 
 extern fn print_raw(s: text) -> i64
-use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_line_raw, stdin_read_text}
+use app.io.minimal_runtime_ops.{stdin_read_byte}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_text}
 
 fn _protocol_text_byte_len(s: text) -> i64:
     s.byte_len()
@@ -26,49 +28,87 @@ class ProtocolState:
 pub fn create_protocol_state() -> ProtocolState:
     ProtocolState(use_json_lines: false)
 
-fn protocol_read_line() -> text:
-    stdin_read_line_raw()
+fn protocol_read_line_bounded(max_bytes: i64) -> (text, bool):
+    var raw: [u8] = []
+    while true:
+        val b = stdin_read_byte()
+        if b < 0:
+            break
+        if b == 10:
+            raw.push(b as u8)
+            break
+        if raw.len() >= max_bytes:
+            return ("", true)
+        raw.push(b as u8)
+    if raw.len() == 0:
+        return ("", false)
+    match bytes_to_text_checked(raw):
+        Ok(value): (value, false)
+        Err(_): ("\u{FFFD}", false)
 
 fn protocol_read_chars(count: i64) -> text:
     stdin_read_text(count)
 
 val MAX_PROTOCOL_CONTENT_LENGTH: i64 = 16777216
 
+fn _protocol_is_content_length_header(line: text) -> bool:
+    line.to_lower().starts_with("content-length:")
+
 fn _protocol_strip_content_length_header(line: text) -> text:
-    val lower = line.to_lower()
-    if lower.starts_with("content-length:"):
+    if _protocol_is_content_length_header(line):
         return line.substring(15).trim()
     ""
 
+fn _protocol_step_line(state: ProtocolState, raw_line: text, content_length: i64) -> (i64, text, bool, bool):
+    if raw_line == "":
+        if content_length > 0:
+            return (content_length, "", true, false)
+        return (0, "", false, true)
+    if raw_line == "\r\n" or raw_line == "\r" or raw_line == "\n":
+        if content_length > 0:
+            return (content_length, "", true, false)
+        return (0, "", false, false)
+    var line = raw_line
+    if line.ends_with("\r\n"):
+        line = line.substring(0, line.byte_len() - 2)
+    elif line.ends_with("\n"):
+        line = line.substring(0, line.byte_len() - 1)
+    elif line.ends_with("\r"):
+        line = line.substring(0, line.byte_len() - 1)
+
+    if line.starts_with("{"):
+        if content_length > 0 or line.byte_len() > MAX_PROTOCOL_CONTENT_LENGTH:
+            return (0, "", false, true)
+        state.use_json_lines = true
+        return (0, line, true, false)
+
+    if _protocol_is_content_length_header(line):
+        val len_str = _protocol_strip_content_length_header(line)
+        val parsed = protocol_content_length_or_zero(len_str)
+        if parsed <= 0 or content_length > 0:
+            return (0, "", false, true)
+        return (parsed, "", false, false)
+
+    (content_length, "", false, false)
+
 # Read message from stdin using auto-detected protocol
-# Returns empty string on EOF
+# Returns empty string on EOF or framing error (fail closed)
 pub fn protocol_read_message(state: ProtocolState) -> text:
     var content_length = 0
     while true:
-        var line = protocol_read_line()
-        if line == "":
-            if content_length > 0:
-                break
+        val (raw_line, too_long) = protocol_read_line_bounded(MAX_PROTOCOL_CONTENT_LENGTH)
+        if too_long:
             return ""
-        if line == "\r\n" or line == "\r" or line == "\n":
-            if content_length > 0:
-                break
-            continue
-        if line.ends_with("\r\n"):
-            line = line.substring(0, line.byte_len() - 2)
-        elif line.ends_with("\n"):
-            line = line.substring(0, line.byte_len() - 1)
-        elif line.ends_with("\r"):
-            line = line.substring(0, line.byte_len() - 1)
-
-        if line.starts_with("{"):
-            state.use_json_lines = true
-            return line
-
-        val len_str = _protocol_strip_content_length_header(line)
-        if len_str != "":
-            content_length = protocol_content_length_or_zero(len_str)
-    if content_length <= 0:
+        val (next_len, json_line, done, failed) = _protocol_step_line(state, raw_line, content_length)
+        if failed:
+            return ""
+        if done:
+            if json_line != "":
+                return json_line
+            content_length = next_len
+            break
+        content_length = next_len
+    if content_length <= 0 or content_length > MAX_PROTOCOL_CONTENT_LENGTH:
         return ""
     protocol_read_chars(content_length)
 

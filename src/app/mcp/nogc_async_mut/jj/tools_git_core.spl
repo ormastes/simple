@@ -4,7 +4,7 @@
 
 use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, extract_nested_string, extract_arguments_dict}
 use std.nogc_async_mut.mcp.helpers_compat.{make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int}
-use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run_with_args, jj_is_safe_operand, jj_split_words}
+use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run_with_args, jj_is_safe_operand, jj_is_safe_remote_url, jj_split_words}
 use app.mcp.nogc_async_mut.jj.warning.{git_compat_warning, git_compat_warning_no_equiv, show_warnings, handle_git_result_simple}
 use std.nogc_async_mut.mcp.helpers.{NL}
 
@@ -61,14 +61,13 @@ pub fn schema_git_clone() -> String:
     make_tool_schema_multi("git_clone", "[Git compat] Clone a repository (translates to jj git clone)", props, required, false, false, false)
 
 pub fn handle_git_clone(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val url = args.get("url") ?? ""
+    val url = extract_nested_string(body, "arguments", "url")
     if url == "":
         return make_error_response(id, -32602, "Missing required parameter: url")
-    val destination = args.get("destination") ?? ""
-    val colocate = args.get("colocate") ?? ""
-    if not jj_is_safe_operand(url) or not jj_is_safe_operand(destination):
-        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    val destination = extract_nested_string(body, "arguments", "destination")
+    val colocate = extract_nested_string(body, "arguments", "colocate")
+    if not jj_is_safe_remote_url(url) or not jj_is_safe_operand(destination):
+        return make_error_response(id, -32602, "Invalid parameter: unsafe remote URL or leading '-' / NUL byte disallowed")
     var cmd_args: [String] = ["git", "clone"]
     if colocate != "false":
         cmd_args.push("--colocate")
@@ -269,18 +268,20 @@ pub fn schema_git_blame() -> String:
     val required = "[" + js("path") + "]"
     make_tool_schema_multi("git_blame", "[Git compat] Show file annotation (translates to jj file annotate)", props, required, true, false, true)
 
+fn git_blame_args(path: String, revision: String) -> [String]:
+    var cmd_args: [String] = ["file", "annotate"]
+    if revision != "":
+        cmd_args.push("--revision=" + revision)
+    cmd_args.push("--")
+    cmd_args.push(path)
+    cmd_args
+
 pub fn handle_git_blame(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val path = args.get("path") ?? ""
-    val revision = args.get("revision") ?? ""
+    val path = extract_nested_string(body, "arguments", "path")
+    val revision = extract_nested_string(body, "arguments", "revision")
     if path == "":
         return make_error_response(id, -32602, "Missing required parameter: path")
     if not jj_is_safe_operand(path) or not jj_is_safe_operand(revision):
         return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
-    var cmd_args: [String] = ["file", "annotate"]
-    if revision != "":
-        cmd_args.push("--revisions=" + revision)
-    cmd_args.push("--")
-    cmd_args.push(path)
-    handle_git_result_simple(id, jj_run_with_args(cmd_args, repo_path), "git_blame", "jj file annotate", "jj_annotate")
+    handle_git_result_simple(id, jj_run_with_args(git_blame_args(path, revision), repo_path), "git_blame", "jj file annotate", "jj_annotate")
 

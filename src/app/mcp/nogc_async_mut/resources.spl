@@ -33,7 +33,18 @@ fn replace_text_all(value: text, from: text, to: text) -> text:
 fn domain_to_dir_name(domain: text) -> text:
     replace_text_all(domain, "-", "_")
 
+fn _has_unsafe_path_segment(p: text) -> bool:
+    if p == "" or p.contains("\u{0}") or p.starts_with("/") or p.contains("\\"):
+        return true
+    for seg in p.split("/"):
+        if seg == "..":
+            return true
+    false
+
 fn normalize_type_resource_path(module_path: text) -> text:
+    if _has_unsafe_path_segment(module_path):
+        return ""
+
     if module_path.ends_with(".spl"):
         return module_path
 
@@ -348,7 +359,8 @@ class ResourceManager:
 
         # Dynamic resources - match by prefix
         if uri.starts_with("file://"):
-            val path = uri.substring(7)  # Remove "file://"
+            val raw_path = uri.substring(7)  # Remove "file://"
+            val path = _normalize_uri_rel_or_confined(self.project_root, raw_path)
             val result = self.provide_file_contents(path)
             return self.result_to_resource_content(uri, result, self.get_mime_type_for_uri(uri))
 
@@ -363,12 +375,14 @@ class ResourceManager:
             return self.result_to_resource_content(uri, result, Some("application/json"))
 
         if uri.starts_with("docs://"):
-            val path = uri.substring(7)  # Remove "docs://"
+            val raw_path = uri.substring(7)  # Remove "docs://"
+            val path = if raw_path.starts_with("/"): raw_path.substring(1) else: raw_path
             val result = self.provide_documentation(path)
             return self.result_to_resource_content(uri, result, Some("text/markdown"))
 
         if uri.starts_with("tree://"):
-            val path = uri.substring(7)  # Remove "tree://"
+            val raw_path = uri.substring(7)  # Remove "tree://"
+            val path = _normalize_uri_rel_or_confined(self.project_root, raw_path)
             val result = self.provide_directory_tree(path)
             return self.result_to_resource_content(uri, result, Some("text/plain"))
 
@@ -732,14 +746,14 @@ class ResourceManager:
         Ok(out_parts.join(""))
 
     fn resolve_module_to_file(module_path: text) -> text:
-        """Resolve a dotted module path to a file path."""
+        """Resolve a dotted module path to a file path confined to project_root."""
+        if module_path == "" or module_path.contains("\u{0}"):
+            return ""
         val type_path = normalize_type_resource_path(module_path)
         if type_path != "":
-            val full_type = self.project_root + "/" + type_path
-            if file_exists(full_type):
+            val full_type = _resolve_confined_path(self.project_root, type_path)
+            if full_type != "" and file_exists(full_type):
                 return full_type
-            if file_exists(type_path):
-                return type_path
 
         # If it already looks like a file path (confined to project_root)
         if module_path.contains("/") or module_path.ends_with(".spl"):
@@ -749,19 +763,26 @@ class ResourceManager:
             return ""
 
         # Dotted path
-        if module_path.contains("..") or module_path.contains("\u{0}"):
+        if module_path.contains("..") or module_path.contains("\\"):
             return ""
         val parts = module_path.split(".")
         val rel = parts.join("/")
-        val spl_path = self.project_root + "/src/" + rel + ".spl"
-        if file_exists(spl_path):
+        val spl_path = _resolve_confined_path(self.project_root, "src/" + rel + ".spl")
+        if spl_path != "" and file_exists(spl_path):
             return spl_path
-        val init_path = self.project_root + "/src/" + rel + "/__init__.spl"
-        if file_exists(init_path):
+        val init_path = _resolve_confined_path(self.project_root, "src/" + rel + "/__init__.spl")
+        if init_path != "" and file_exists(init_path):
             return init_path
         ""
 
 # --- Helper Functions ---
+
+fn _normalize_uri_rel_or_confined(root: text, raw_path: text) -> text:
+    if _resolve_confined_path(root, raw_path) != "":
+        return raw_path
+    if raw_path.starts_with("/") and not raw_path.starts_with("//"):
+        return raw_path.substring(1)
+    raw_path
 
 fn _resolve_confined_path(root: text, raw_path: text) -> text:
     if raw_path.contains("\u{0}"):

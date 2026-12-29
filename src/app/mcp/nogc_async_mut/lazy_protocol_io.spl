@@ -2,23 +2,42 @@
 
 use app.mcp.nogc_async_mut.main_lazy_json.{LB, RB, js, jp, jo1, jo2, jo3, jo4, make_json_result, text_byte_len}
 
-use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_line_raw, stdin_read_text}
+use app.io.minimal_runtime_ops.{stdin_read_byte}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_text}
 @unsafe(reason: "the runtime writes the text to stdout without a newline; the MCP frame has its own length and line end", capabilities: [ffi])
 extern fn print_raw(s: text) -> i64
 
 # --- Protocol I/O ---
 
-fn mcp_read_line() -> text:
-    stdin_read_line_raw()
+fn mcp_read_line_bounded(max_bytes: i64) -> (text, bool):
+    var raw: [u8] = []
+    while true:
+        val b = stdin_read_byte()
+        if b < 0:
+            break
+        if b == 10:
+            raw.push(b as u8)
+            break
+        if raw.len() >= max_bytes:
+            return ("", true)
+        raw.push(b as u8)
+    if raw.len() == 0:
+        return ("", false)
+    match bytes_to_text_checked(raw):
+        Ok(value): (value, false)
+        Err(_): ("\u{FFFD}", false)
 
 fn mcp_read_chars(count: i64) -> text:
     stdin_read_text(count)
 
 val MAX_LAZY_CONTENT_LENGTH: i64 = 16777216
 
+fn _mcp_is_content_length_header(line: text) -> bool:
+    line.to_lower().starts_with("content-length:")
+
 fn _mcp_strip_content_length_header(line: text) -> text:
-    val lower = line.to_lower()
-    if lower.starts_with("content-length:"):
+    if _mcp_is_content_length_header(line):
         return line.substring(15).trim()
     ""
 
@@ -37,7 +56,10 @@ fn _mcp_content_length_or_zero(value: text) -> i64:
 fn read_stdin_message() -> text:
     var content_length = 0
     while true:
-        var line = mcp_read_line()
+        val (raw_line, too_long) = mcp_read_line_bounded(MAX_LAZY_CONTENT_LENGTH)
+        if too_long:
+            return ""
+        var line = raw_line
         if line == "":
             if content_length > 0:
                 break
@@ -53,12 +75,17 @@ fn read_stdin_message() -> text:
         elif line.ends_with("\r"):
             line = line.substring(0, line.byte_len() - 1)
         if line.starts_with(LB()):
+            if content_length > 0 or line.byte_len() > MAX_LAZY_CONTENT_LENGTH:
+                return ""
             USE_JSON_LINES = true
             return line
-        val len_str = _mcp_strip_content_length_header(line)
-        if len_str != "":
-            content_length = _mcp_content_length_or_zero(len_str)
-    if content_length <= 0:
+        if _mcp_is_content_length_header(line):
+            val len_str = _mcp_strip_content_length_header(line)
+            val parsed = _mcp_content_length_or_zero(len_str)
+            if parsed <= 0 or content_length > 0:
+                return ""
+            content_length = parsed
+    if content_length <= 0 or content_length > MAX_LAZY_CONTENT_LENGTH:
         return ""
     mcp_read_chars(content_length)
 

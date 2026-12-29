@@ -18,28 +18,46 @@
 
 use std.spec.{describe, it, expect}
 use std.spec.step
-use std.io_runtime.{file_exists, file_delete, dir_create_all, dir_remove_all, getpid}
+use std.io_runtime.{file_exists, file_write, file_delete, dir_create_all, dir_remove_all, getpid}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use app.mcp.nogc_async_mut.fileio_json.{escape_json, jp, extract_json_string_v2, extract_json_value, parse_params_json}
 use app.mcp.nogc_async_mut.fileio_server.{FileIOServer}
 use app.mcp.nogc_async_mut.fileio_simple.{check_protection, handle_safe_write}
 use app.mcp.nogc_async_mut.fileio_temp.{parse_i64_safe, _temp_is_safe_session_name, _temp_safe_entry_name}
-use app.mcp.nogc_async_mut.protocol.{protocol_content_length_or_zero, _protocol_strip_content_length_header}
+use app.mcp.nogc_async_mut.protocol.{create_protocol_state, protocol_content_length_or_zero, _protocol_strip_content_length_header, _protocol_is_content_length_header, _protocol_step_line}
 use app.mcp.nogc_async_mut.error_handler.{ErrorCategory, mcp_error}
 use app.mcp.nogc_async_mut.main_lazy_json.{escape_json as lazy_escape_json, extract_field as lazy_extract_field}
 use app.mcp.nogc_async_mut.main_lazy_remote_test_tools.{_rtest_is_safe_path}
-use app.mcp.nogc_async_mut.jj.jj_runner.{jj_is_safe_operand, shell_quote, jj_split_words}
-use app.mcp.nogc_async_mut.jj.tools_jj_bookmarks.{handle_jj_bookmark_create}
-use app.mcp.nogc_async_mut.jj.tools_git_branch.{handle_git_merge, handle_git_cherry_pick}
-use app.mcp.nogc_async_mut.jj.tools_git_misc.{handle_git_set_working_dir}
-use app.mcp.nogc_async_mut.diag_vcs_tools.{handle_simple_diff, handle_simple_log, handle_simple_squash, handle_simple_new}
-use app.mcp.nogc_async_mut.resources.{_resolve_confined_path}
+use app.mcp.nogc_async_mut.jj.jj_runner.{jj_is_safe_operand, jj_is_safe_remote_url, jj_is_safe_config_key, shell_quote, jj_split_words}
+use app.mcp.nogc_async_mut.jj.tools_jj_bookmarks.{handle_jj_bookmark_create, jj_bookmark_create_args}
+use app.mcp.nogc_async_mut.jj.tools_jj_changes.{jj_describe_args}
+use app.mcp.nogc_async_mut.jj.tools_jj_files.{jj_file_annotate_args, jj_file_list_args, jj_file_show_args}
+use app.mcp.nogc_async_mut.jj.tools_jj_git.{handle_jj_git_clone, handle_jj_git_remote}
+use app.mcp.nogc_async_mut.jj.tools_jj_misc.{handle_jj_config_set}
+use app.mcp.nogc_async_mut.jj.tools_git_branch.{handle_git_merge, handle_git_cherry_pick, git_branch_create_args}
+use app.mcp.nogc_async_mut.jj.tools_git_core.{handle_git_clone, git_blame_args}
+use app.mcp.nogc_async_mut.jj.tools_git_sync.{handle_git_remote}
+use app.mcp.nogc_async_mut.jj.tools_git_misc.{handle_git_set_working_dir, handle_git_config}
+use app.mcp.nogc_async_mut.diag_vcs_tools.{handle_simple_diff, handle_simple_diff_in, handle_simple_log, handle_simple_log_in, handle_simple_squash_in, handle_simple_new_in}
+use app.mcp.nogc_async_mut.resources.{ResourceManager, normalize_type_resource_path, _resolve_confined_path}
 
 fn _arg_body(key: text, value: text) -> text:
     val q = "\""
     val lb = "{"
     val rb = "}"
     lb + q + "params" + q + ":" + lb + q + "arguments" + q + ":" + lb + q + key + q + ":" + q + escape_json(value) + q + rb + rb + rb
+
+fn _arg_body2(k1: text, v1: text, k2: text, v2: text) -> text:
+    val q = "\""
+    val lb = "{"
+    val rb = "}"
+    lb + q + "params" + q + ":" + lb + q + "arguments" + q + ":" + lb + q + k1 + q + ":" + q + escape_json(v1) + q + "," + q + k2 + q + ":" + q + escape_json(v2) + q + rb + rb + rb
+
+fn _arg_body3(k1: text, v1: text, k2: text, v2: text, k3: text, v3: text) -> text:
+    val q = "\""
+    val lb = "{"
+    val rb = "}"
+    lb + q + "params" + q + ":" + lb + q + "arguments" + q + ":" + lb + q + k1 + q + ":" + q + escape_json(v1) + q + "," + q + k2 + q + ":" + q + escape_json(v2) + q + "," + q + k3 + q + ":" + q + escape_json(v3) + q + rb + rb + rb
 fn _sandbox_dir() -> text:
     val d = get_temp_dir() + "/simple_mcp_nogc_async_harden_" + str(getpid())
     val _mk = dir_create_all(d)
@@ -96,8 +114,50 @@ describe "MCP nogc_async_mut protocol, JSON, and error hardening":
         expect(protocol_content_length_or_zero("999999999999999")).to_equal(0)
         expect(protocol_content_length_or_zero("-5")).to_equal(0)
         expect(protocol_content_length_or_zero("12x")).to_equal(0)
+        expect(_protocol_is_content_length_header("content-length: ")).to_equal(true)
         expect(_protocol_strip_content_length_header("content-length: 42")).to_equal("42")
         expect(_protocol_strip_content_length_header("Content-Length: 7")).to_equal("7")
+
+    it "fails closed on invalid/oversized Content-Length without JSON-Lines fallback":
+        step("protocol framing rejects oversized, invalid, empty, duplicate, and desynced headers")
+        val s1 = create_protocol_state()
+        val (_l1, _j1, _d1, f1) = _protocol_step_line(s1, "Content-Length: 16777217\r\n", 0)
+        expect(f1).to_equal(true)
+        expect(s1.use_json_lines).to_equal(false)
+
+        val (_l2, _j2, _d2, f2) = _protocol_step_line(s1, "Content-Length: abc\r\n", 0)
+        expect(f2).to_equal(true)
+        expect(s1.use_json_lines).to_equal(false)
+
+        val (_l3, _j3, _d3, f3) = _protocol_step_line(s1, "Content-Length: \r\n", 0)
+        expect(f3).to_equal(true)
+
+        val (_l4, _j4, _d4, f4) = _protocol_step_line(s1, "Content-Length: -5\r\n", 0)
+        expect(f4).to_equal(true)
+
+        val (_l5, _j5, _d5, f5) = _protocol_step_line(s1, "Content-Length: 10\r\n", 5)
+        expect(f5).to_equal(true)
+
+        val (_l6, _j6, _d6, f6) = _protocol_step_line(s1, "{\"id\":1}\n", 5)
+        expect(f6).to_equal(true)
+        expect(s1.use_json_lines).to_equal(false)
+
+        step("valid Content-Length and JSON-Lines frames succeed")
+        val (len_ok, _j_ok, done_ok, fail_ok) = _protocol_step_line(s1, "Content-Length: 42\r\n", 0)
+        expect(len_ok).to_equal(42)
+        expect(done_ok).to_equal(false)
+        expect(fail_ok).to_equal(false)
+        val (len_end, _j_end, done_end, fail_end) = _protocol_step_line(s1, "\r\n", 42)
+        expect(len_end).to_equal(42)
+        expect(done_end).to_equal(true)
+        expect(fail_end).to_equal(false)
+
+        val s2 = create_protocol_state()
+        val (_lj, jl, done_jl, fail_jl) = _protocol_step_line(s2, "{\"id\":1}\n", 0)
+        expect(fail_jl).to_equal(false)
+        expect(done_jl).to_equal(true)
+        expect(jl).to_equal("{\"id\":1}")
+        expect(s2.use_json_lines).to_equal(true)
 
     it "escapes JSON in McpError and main_lazy_json":
         step("McpError.to_json_rpc escapes quotes and control chars")
@@ -139,10 +199,10 @@ describe "MCP nogc_async_mut command injection and traversal hardening":
         val _r1 = handle_jj_bookmark_create("1", body_bm, d)
         val _r2 = handle_git_merge("2", body_br, d)
         val _r3 = handle_git_cherry_pick("3", body_rev, d)
-        val _r4 = handle_simple_diff("4", _arg_body("revision", payload))
-        val _r5 = handle_simple_log("5", _arg_body("revsets", payload))
-        val _r6 = handle_simple_squash("6", _arg_body("revision", payload))
-        val _r7 = handle_simple_new("7", _arg_body("revision", payload))
+        val _r4 = handle_simple_diff_in("4", _arg_body("revision", payload), d)
+        val _r5 = handle_simple_log_in("5", _arg_body("revsets", payload), d)
+        val _r6 = handle_simple_squash_in("6", _arg_body("revision", payload), d)
+        val _r7 = handle_simple_new_in("7", _arg_body("revision", payload), d)
         val exists_after = file_exists(sentinel)
         val _rm = dir_remove_all(d)
         expect(exists_after).to_equal(false)
@@ -153,9 +213,103 @@ describe "MCP nogc_async_mut command injection and traversal hardening":
         expect(handle_simple_diff("12", _arg_body("revision", "--config=x"))).to_contain("-32602")
         expect(handle_simple_log("13", _arg_body("revsets", "-r"))).to_contain("-32602")
 
+    it "uses valid jj 0.47.1 revision flags across all 7 handlers":
+        step("jj_describe passes positional revision after --")
+        expect(jj_describe_args("@-", "msg", "false")).to_equal(["describe", "--message=msg", "--", "@-"])
+        step("bookmark create and file annotate/list/show use singular --revision=")
+        expect(git_branch_create_args("feat", "@-")).to_equal(["bookmark", "create", "--revision=@-", "--", "feat"])
+        expect(jj_bookmark_create_args("feat", "@-")).to_equal(["bookmark", "create", "--revision=@-", "--", "feat"])
+        expect(git_blame_args("src/a.spl", "@-")).to_equal(["file", "annotate", "--revision=@-", "--", "src/a.spl"])
+        expect(jj_file_annotate_args("src/a.spl", "@-")).to_equal(["file", "annotate", "--revision=@-", "--", "src/a.spl"])
+        expect(jj_file_list_args("@-", "src/a.spl")).to_equal(["file", "list", "--revision=@-", "--", "src/a.spl"])
+        expect(jj_file_show_args("src/a.spl", "@-")).to_equal(["file", "show", "--revision=@-", "--", "src/a.spl"])
+
+    it "blocks git remote-helper URLs and restricted jj config keys":
+        step("remote URL validator enforces scheme allowlist and rejects transport:: helpers")
+        expect(jj_is_safe_remote_url("https://github.com/org/repo.git")).to_equal(true)
+        expect(jj_is_safe_remote_url("http://example.com/repo.git")).to_equal(true)
+        expect(jj_is_safe_remote_url("ssh://git@github.com/org/repo.git")).to_equal(true)
+        expect(jj_is_safe_remote_url("git://example.com/repo.git")).to_equal(true)
+        expect(jj_is_safe_remote_url("git@github.com:org/repo.git")).to_equal(true)
+        expect(jj_is_safe_remote_url("ext::sh -c id")).to_equal(false)
+        expect(jj_is_safe_remote_url("fd::3")).to_equal(false)
+        expect(jj_is_safe_remote_url("myhelper::arg")).to_equal(false)
+        expect(jj_is_safe_remote_url("file:///etc/passwd")).to_equal(false)
+        expect(jj_is_safe_remote_url("--upload-pack=evil")).to_equal(false)
+
+        expect(handle_git_clone("20", _arg_body("url", "ext::sh -c id"), ".")).to_contain("-32602")
+        expect(handle_jj_git_clone("21", _arg_body("url", "fd::3"), ".")).to_contain("-32602")
+        expect(handle_git_remote("22", _arg_body3("action", "add", "name", "evil", "url", "ext::sh -c id"), ".")).to_contain("-32602")
+        expect(handle_jj_git_remote("23", _arg_body3("action", "add", "name", "evil", "url", "file:///tmp/repo"), ".")).to_contain("-32602")
+
+        step("config set rejects executable and alias keys")
+        expect(jj_is_safe_config_key("user.name")).to_equal(true)
+        expect(jj_is_safe_config_key("ui.color")).to_equal(true)
+        expect(jj_is_safe_config_key("git.executable-path")).to_equal(false)
+        expect(jj_is_safe_config_key("ui.editor")).to_equal(false)
+        expect(jj_is_safe_config_key("merge-tools.evil.program")).to_equal(false)
+        expect(jj_is_safe_config_key("signing.backends.gpg.program")).to_equal(false)
+        expect(jj_is_safe_config_key("aliases.evil")).to_equal(false)
+        expect(jj_is_safe_config_key("\"ui\".\"editor\"")).to_equal(false)
+
+        expect(handle_git_config("24", _arg_body3("action", "set", "name", "git.executable-path", "value", "/bin/sh"), ".")).to_contain("-32602")
+        expect(handle_jj_config_set("25", _arg_body2("name", "ui.editor", "value", "/bin/sh"), ".")).to_contain("-32602")
+        expect(handle_jj_config_set("26", _arg_body2("name", "aliases.evil", "value", "[\"status\"]"), ".")).to_contain("-32602")
+
     it "confines resource paths inside root":
         step("_resolve_confined_path rejects traversal and outside absolute paths")
         expect(_resolve_confined_path("/workspace/proj", "src/a.spl")).to_equal("/workspace/proj/src/a.spl")
         expect(_resolve_confined_path("/workspace/proj", "../../etc/passwd")).to_equal("")
         expect(_resolve_confined_path("/workspace/proj", "/etc/passwd")).to_equal("")
         expect(_resolve_confined_path("/workspace/proj", "src/a\u{0}b")).to_equal("")
+
+        step("normalize_type_resource_path rejects traversal, absolute .spl, and hyphenated traversal")
+        expect(normalize_type_resource_path("simple-lang/Bool")).to_equal("src/type/simple_lang/Bool.spl")
+        expect(normalize_type_resource_path("../../../../outside/secret.spl")).to_equal("")
+        expect(normalize_type_resource_path("/outside/secret.spl")).to_equal("")
+        expect(normalize_type_resource_path("simple-lang/../../outside/secret")).to_equal("")
+        expect(normalize_type_resource_path("a\u{0}b.spl")).to_equal("")
+
+        step("ResourceManager supports docs/tree/file triple-slash relative URIs and blocks api:// escape")
+        val base = _sandbox_dir()
+        val root = base + "/proj"
+        val outside = base + "/outside"
+        val _mk1 = dir_create_all(root + "/src")
+        val _mk2 = dir_create_all(root + "/doc/guide")
+        val _mk3 = dir_create_all(outside)
+        val _w1 = file_write(root + "/src/hello.spl", "pub fn hi():\n    1\n")
+        val _w2 = file_write(root + "/doc/guide/intro.md", "# Intro\n")
+        val _w3 = file_write(outside + "/secret.spl", "pub fn leak():\n    42\n")
+        val rm = ResourceManager.create(root)
+
+        val api_trav = rm.resolve_module_to_file("../../../../" + outside + "/secret.spl")
+        val api_abs = rm.resolve_module_to_file(outside + "/secret.spl")
+        val api_rel_trav = rm.resolve_module_to_file("../outside/secret.spl")
+        val api_ok = rm.resolve_module_to_file("src/hello.spl")
+
+        val doc_res = rm.read_resource("docs:///guide/intro.md")
+        val doc_esc = rm.read_resource("docs:////etc/passwd")
+        val doc_trav = rm.read_resource("docs:///../../outside/secret.spl")
+        val tree_res = rm.read_resource("tree:///src")
+        val tree_esc = rm.read_resource("tree:////etc")
+        val file_rel = rm.read_resource("file:///src/hello.spl")
+        val file_abs_in = rm.read_resource("file://" + root + "/src/hello.spl")
+        val file_esc = rm.read_resource("file:////etc/passwd")
+        val file_trav = rm.read_resource("file:///../outside/secret.spl")
+
+        val _rm_base = dir_remove_all(base)
+
+        expect(api_trav).to_equal("")
+        expect(api_abs).to_equal("")
+        expect(api_rel_trav).to_equal("")
+        expect(api_ok).to_equal(root + "/src/hello.spl")
+
+        expect(doc_res.is_ok()).to_equal(true)
+        expect(doc_esc.is_err()).to_equal(true)
+        expect(doc_trav.is_err()).to_equal(true)
+        expect(tree_res.is_ok()).to_equal(true)
+        expect(tree_esc.is_err()).to_equal(true)
+        expect(file_rel.is_ok()).to_equal(true)
+        expect(file_abs_in.is_ok()).to_equal(true)
+        expect(file_esc.is_err()).to_equal(true)
+        expect(file_trav.is_err()).to_equal(true)

@@ -4,7 +4,7 @@
 
 use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, extract_nested_string, extract_arguments_dict}
 use std.nogc_async_mut.mcp.helpers_compat.{make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int}
-use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run_with_args, jj_is_safe_operand}
+use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run_with_args, jj_is_safe_operand, jj_is_safe_remote_url}
 
 fn owned_work_bookmark(name: String) -> bool:
     if not name.starts_with("work/") or name.len() > 96 or name.ends_with("/") or name.contains("..") or name.contains("//"):
@@ -108,15 +108,16 @@ pub fn schema_git_remote() -> String:
     make_tool_schema_multi("git_remote", "[Git compat] Manage remotes (translates to jj git remote)", props, required, false, false, false)
 
 pub fn handle_git_remote(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val action = args.get("action") ?? ""
-    val name = args.get("name") ?? ""
-    val url = args.get("url") ?? ""
-    val new_name = args.get("new_name") ?? ""
+    val action = extract_nested_string(body, "arguments", "action")
+    val name = extract_nested_string(body, "arguments", "name")
+    val url = extract_nested_string(body, "arguments", "url")
+    val new_name = extract_nested_string(body, "arguments", "new_name")
     if action == "":
         return make_error_response(id, -32602, "Missing required parameter: action")
-    if not jj_is_safe_operand(name) or not jj_is_safe_operand(url) or not jj_is_safe_operand(new_name):
+    if not jj_is_safe_operand(name) or not jj_is_safe_operand(new_name):
         return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    if url != "" and not jj_is_safe_remote_url(url):
+        return make_error_response(id, -32602, "Invalid parameter: unsafe remote URL disallowed")
     val warning = git_compat_warning("git_remote", "jj git remote", "jj_remote")
     if action == "list":
         val result = jj_run_with_args(["git", "remote", "list"], repo_path)
@@ -127,6 +128,8 @@ pub fn handle_git_remote(id: String, body: String, repo_path: String) -> String:
     elif action == "add":
         if name == "" or url == "":
             return make_error_response(id, -32602, "Missing required parameters: name, url (for add)")
+        if not jj_is_safe_remote_url(url):
+            return make_error_response(id, -32602, "Invalid parameter: unsafe remote URL disallowed")
         val result = jj_run_with_args(["git", "remote", "add", "--", name, url], repo_path)
         if result.success:
             make_tool_result(id, warning + result.stdout)
