@@ -25,18 +25,28 @@ struct SqliteTableCell:
 
 # Append the rows of the subtree rooted at page_no to `acc`, in ascending rowid
 # order.
-fn _scan_table_page(pager: SqlitePager, page_no: i64, depth: i64, acc: [SqliteTableCell]) -> Result<[SqliteTableCell], SqliteError>:
+fn _scan_table_page(pager: SqlitePager, page_no: i64, depth: i64, visited: Dict<text, bool>, acc: [SqliteTableCell]) -> Result<[SqliteTableCell], SqliteError>:
     if depth > pager.page_count:
         return Err(SqliteError.CorruptPage( message: "table b-tree depth {depth} exceeds page count {pager.page_count} (cycle?)"))
+    val key = page_no.to_text()
+    if visited.contains_key(key):
+        return Err(SqliteError.CorruptPage(message: "table b-tree revisits page {page_no} (cycle or DAG)"))
+    visited[key] = true
     val page = pager.get_page(page_no)?
     val base = cell_base_offset(page_no)
+    pager.check_span(base, 8)?
     val kind = page_kind(page, base, page_no)?
     var out = acc
     if kind == SQLITE_PAGE_TABLE_LEAF:
         val n = cell_count(page, base)
+        val ptr_end = base + 8 + 2 * n
+        if n > (pager.page_size - base - 8) / 2:
+            return Err(SqliteError.CorruptPage(message: "page {page_no}: cell count {n} exceeds page bounds"))
         var i: i64 = 0
         while i < n:
             val ptr = cell_ptr(page, base, 8, i)
+            if ptr < ptr_end or ptr >= pager.page_size:
+                return Err(SqliteError.CorruptPage(message: "page {page_no}: cell pointer {ptr} out of bounds"))
             val cell = parse_table_leaf_cell(pager, page, ptr)?
             out.push(SqliteTableCell(rowid: cell.0, payload: cell.1))
             i = i + 1
@@ -44,19 +54,25 @@ fn _scan_table_page(pager: SqlitePager, page_no: i64, depth: i64, acc: [SqliteTa
     else:
         # Interior page: descend each child pointer left to right, then the
         # right-most pointer; this yields ascending rowid order.
-        val n = cell_count(page, base)
         pager.check_span(base, 12)?
+        val n = cell_count(page, base)
+        val ptr_end = base + 12 + 2 * n
+        if n > (pager.page_size - base - 12) / 2:
+            return Err(SqliteError.CorruptPage(message: "page {page_no}: interior cell count {n} exceeds page bounds"))
         val rightmost = be_u32_at(page, base + 8)
         var i: i64 = 0
         while i < n:
             val ptr = cell_ptr(page, base, 12, i)
+            if ptr < ptr_end or ptr >= pager.page_size:
+                return Err(SqliteError.CorruptPage(message: "page {page_no}: interior cell pointer {ptr} out of bounds"))
             val cell = parse_table_interior_cell(pager, page, ptr)?
-            out = _scan_table_page(pager, cell.0, depth + 1, out)?
+            out = _scan_table_page(pager, cell.0, depth + 1, visited, out)?
             i = i + 1
-        _scan_table_page(pager, rightmost, depth + 1, out)
+        _scan_table_page(pager, rightmost, depth + 1, visited, out)
 
 # Full in-order scan of a table b-tree rooted at `root_page`.
 fn table_btree_scan(pager: SqlitePager, root_page: i64) -> Result<[SqliteTableCell], SqliteError>:
     var empty: [SqliteTableCell] = []
-    _scan_table_page(pager, root_page, 0, empty)
+    var visited: Dict<text, bool> = {}
+    _scan_table_page(pager, root_page, 0, visited, empty)
 
