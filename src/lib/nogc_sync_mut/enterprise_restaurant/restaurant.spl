@@ -119,26 +119,38 @@ fn line_snapshot(store: EnterpriseStore, tenant_id: text, session_id: text, line
 # order-of-first-appearance.
 fn restaurant_session_lines(store: EnterpriseStore, tenant_id: text, session_id: text) -> [text]:
     var out: [text] = []
+    var seen: Dict<text, bool> = {}
     val rows = store_rows(store, "rest_line_events", "id, tenant_id, session_id, line_id, event, sku, qty, modifiers, price_cents")
     for row in rows:
         if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "session_id") == session_id:
             val line_id = sqlite_row_get(row, "line_id")
-            var seen = false
-            for known in out:
-                if known == line_id:
-                    seen = true
-            if not seen:
+            if not seen.contains_key(line_id):
+                seen[line_id] = true
                 out.push(line_id)
     out
 
 # restaurant_session_total sums price_snapshot * qty over the session's
 # SERVED lines — the amount the bill posts to the journal.
+# Single-pass fold over rest_line_events (O(N) instead of O(N^2) table scans).
 fn restaurant_session_total(store: EnterpriseStore, tenant_id: text, session_id: text) -> i64:
+    var latest_state: Dict<text, text> = {}
+    var snap_price: Dict<text, i64> = {}
+    var snap_qty: Dict<text, i64> = {}
+    val rows = store_rows(store, "rest_line_events", "id, tenant_id, session_id, line_id, event, sku, qty, modifiers, price_cents")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "session_id") == session_id:
+            val line_id = sqlite_row_get(row, "line_id")
+            val ev = sqlite_row_get(row, "event")
+            latest_state[line_id] = ev
+            if ev == "ordered" and not snap_price.contains_key(line_id):
+                snap_price[line_id] = int(sqlite_row_get(row, "price_cents"))
+                snap_qty[line_id] = int(sqlite_row_get(row, "qty"))
     var total: i64 = 0
-    for line_id in restaurant_session_lines(store, tenant_id, session_id):
-        if restaurant_line_status(store, tenant_id, session_id, line_id) == "served":
-            val snap = line_snapshot(store, tenant_id, session_id, line_id)
-            total = total + snap.0 * snap.1
+    for line_id in latest_state.keys():
+        if latest_state[line_id] == "served":
+            val p = if snap_price.contains_key(line_id): snap_price[line_id] else: -1
+            val q = if snap_qty.contains_key(line_id): snap_qty[line_id] else: 0
+            total = total + p * q
     total
 
 # =============================================================================
