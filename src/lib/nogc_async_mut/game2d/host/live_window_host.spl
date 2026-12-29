@@ -7,16 +7,19 @@
 # server (DISPLAY / WAYLAND_DISPLAY) and libspl_winit cdylib are available.
 
 use std.io_runtime.{env_get}
+use std.nogc_async_mut.io.time_ops.{time_now_micros, sleep_ms}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_status_text}
 use std.nogc_sync_mut.ui.gui_renderer.{
-    GuiRenderer, GuiWindowEvent, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_RESIZED
+    GuiRenderer, GuiWindowEvent, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_RESIZED,
+    GUI_EVT_FOCUSED, GUI_EVT_UNFOCUSED, GUI_EVT_KEYBOARD, GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED
 }
-use std.common.game.actions.{Action, ActionFrame, DeviceKind, InputContext}
+use std.common.game.actions.{Action, ActionFrame, DeviceKind, InputContext, TickInput}
 use std.common.game.event_router.{
     EventRouteOutcome, GameEventRouter, GameInputEvent, InputEventKind
 }
+use std.common.game.errors.{GameError}
 use std.common.game.web_shell.{GameWebShellBridge, GameUiCommand}
 use std.common.ui.viewport_slot.{
     ViewportColorSpace, ViewportRect, ViewportSlotRegistry, ViewportSurfaceMode
@@ -215,6 +218,97 @@ fn _open_engine_with_fallback(w: i64, h: i64, preferred_backend: text) -> _Engin
         diagnostic: "software engine initialized"
     )
 
+# Window keycodes as sent by the winit provider (src/runtime/spl_winit),
+# named by web key code. It sends no code for Shift.
+fn game_key_code(keycode: i64) -> text:
+    if keycode >= 65 and keycode <= 90:
+        val letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        return "Key" + letters.substring(keycode - 65, keycode - 64)
+    if keycode >= 48 and keycode <= 57:
+        return "Digit" + (keycode - 48).to_text()
+    if keycode >= 112 and keycode <= 123:
+        return "F" + (keycode - 111).to_text()
+    match keycode:
+        case 8: "Backspace"
+        case 9: "Tab"
+        case 13: "Enter"
+        case 27: "Escape"
+        case 32: "Space"
+        case 33: "PageUp"
+        case 34: "PageDown"
+        case 35: "End"
+        case 36: "Home"
+        case 37: "ArrowLeft"
+        case 38: "ArrowUp"
+        case 39: "ArrowRight"
+        case 40: "ArrowDown"
+        case 127: "Delete"
+        case 186: "Semicolon"
+        case 187: "Equal"
+        case 188: "Comma"
+        case 189: "Minus"
+        case 190: "Period"
+        case 191: "Slash"
+        case 192: "Backquote"
+        case 219: "BracketLeft"
+        case 220: "Backslash"
+        case 221: "BracketRight"
+        case 222: "Quote"
+        case 1001: "ControlLeft"
+        case 1002: "ControlRight"
+        case 1003: "AltLeft"
+        case 1004: "AltRight"
+        case _: ""
+
+fn game_mouse_button_code(button: i64) -> text:
+    match button:
+        case 0: "MouseLeft"
+        case 1: "MouseRight"
+        case 2: "MouseMiddle"
+        case _: "Mouse" + button.to_text()
+
+fn _has_key(keys: [text], key_code: text) -> bool:
+    for key in keys:
+        if key == key_code:
+            return true
+    false
+
+val MOUSE_POINTER_ID: i64 = 1
+
+# Most fixed ticks one interactive frame may run to catch up with real time.
+# Time beyond that is dropped and counted in dropped_ticks.
+val MAX_TICKS_PER_FRAME: i64 = 5
+
+# One poll of a scripted window: what the window reports after a frame, and how
+# much time passed since the previous poll.
+struct GameWindowStep:
+    elapsed_us: i64
+    events: [GuiWindowEvent]
+    command: GameUiCommand?
+
+impl GameWindowStep:
+    static fn idle(elapsed_us: i64) -> GameWindowStep:
+        GameWindowStep(elapsed_us: elapsed_us, events: [], command: None)
+
+    static fn with_events(elapsed_us: i64, events: [GuiWindowEvent]) -> GameWindowStep:
+        GameWindowStep(elapsed_us: elapsed_us, events: events, command: None)
+
+    static fn with_command(elapsed_us: i64, command: GameUiCommand) -> GameWindowStep:
+        GameWindowStep(elapsed_us: elapsed_us, events: [], command: Some(command))
+
+# Stands in for the OS window and its clock so lifecycle and input can be
+# tested without a display. A script that runs out counts as a lost window, so
+# a scripted run always ends.
+class GameScriptedWindow:
+    opens: bool
+    steps: [GameWindowStep]
+
+    static fn of(steps: [GameWindowStep]) -> GameScriptedWindow:
+        GameScriptedWindow(opens: true, steps: steps)
+
+    static fn refused() -> GameScriptedWindow:
+        GameScriptedWindow(opens: false, steps: [])
+
 class GameLiveWindowHost:
     config: GameLiveWindowConfig
     shell: GameWebShellBridge
@@ -231,16 +325,51 @@ class GameLiveWindowHost:
     close_requested: bool
     router: GameEventRouter
     held_keys: [text]
-    pending_jump_edge: bool
-    pending_interact_edge: bool
-    pending_pause_edge: bool
+    # Edges since the last tick.
+    pressed_keys: [text]
+    released_keys: [text]
+    # last_window_x/y is the last position the window sent, for motion; it is
+    # valid once pointer_known. pointer_x/y is the last one the game received.
+    pointer_known: bool
+    last_window_x: f64
+    last_window_y: f64
+    pointer_x: f64
+    pointer_y: f64
+    pointer_dx: f64
+    pointer_dy: f64
+    tick_input: TickInput
     last_diagnostic: text
     last_receipt: GameLivePresentReceipt
     active_lease_id: i64
     retired_lease_count: i64
     is_closed: bool
+    script: GameScriptedWindow?
+    script_index: i64
+    script_clock_us: i64
+    last_clock_us: i64
+    tick_debt_us: i64
+    dropped_ticks: i64
+    window_lost: bool
 
     static fn open(config: GameLiveWindowConfig) -> GameLiveWindowHost:
+        """Open a window when config.interactive and a display variable is set;
+        otherwise compose offscreen. window_backend tells which one happened."""
+        val display = (env_get("DISPLAY") ?? "").trim()
+        val wayland = (env_get("WAYLAND_DISPLAY") ?? "").trim()
+        GameLiveWindowHost._open_with(config, display != "" or wayland != "", None)
+
+    static fn open_window(config: GameLiveWindowConfig, script: GameScriptedWindow?) -> Result<GameLiveWindowHost, GameError>:
+        """Open a window or fail; never composes offscreen instead. The window
+        provider decides whether a display exists (Windows and macOS set no
+        display variable). A script replaces the OS window in tests."""
+        var host = GameLiveWindowHost._open_with(config, true, script)
+        if not host._has_window():
+            val reason = host.last_diagnostic
+            host.close()
+            return Err(GameError.setup("GAME-WINDOW-001", "cannot open the game window: {reason}"))
+        Ok(host)
+
+    static fn _open_with(config: GameLiveWindowConfig, has_display: bool, script: GameScriptedWindow?) -> GameLiveWindowHost:
         val w = _clamp_dim(config.width, 320)
         val h = _clamp_dim(config.height, 240)
         val normalized = GameLiveWindowConfig(
@@ -255,9 +384,12 @@ class GameLiveWindowHost:
         var win_backend = "offscreen_compositor"
         var diag = outcome.diagnostic
         if normalized.interactive:
-            val display = (env_get("DISPLAY") ?? "").trim()
-            val wayland = (env_get("WAYLAND_DISPLAY") ?? "").trim()
-            if display != "" or wayland != "":
+            if script.is_some():
+                if script.unwrap().opens:
+                    win_backend = "scripted_window"
+                else:
+                    diag = diag + "; scripted window refused to open"
+            elif has_display:
                 val gui_opt = GuiRenderer.create("winit", w.to_i32(), h.to_i32(), normalized.title)
                 match gui_opt:
                     case Some(renderer):
@@ -289,32 +421,89 @@ class GameLiveWindowHost:
             window_backend: win_backend, fallback_triggered: outcome.fallback_triggered,
             surface_generation: surf_gen, presented_frames: 0, device_lost: false,
             close_requested: false, router: GameEventRouter.new(64, 32),
-            held_keys: [], pending_jump_edge: false,
-            pending_interact_edge: false, pending_pause_edge: false,
+            held_keys: [], pressed_keys: [], released_keys: [],
+            pointer_known: false, last_window_x: 0.0, last_window_y: 0.0, pointer_x: 0.0, pointer_y: 0.0,
+            pointer_dx: 0.0, pointer_dy: 0.0, tick_input: TickInput.neutral(),
             last_diagnostic: diag, last_receipt: init_receipt,
-            active_lease_id: 0, retired_lease_count: 0, is_closed: false
+            active_lease_id: 0, retired_lease_count: 0, is_closed: false,
+            script: script, script_index: 0, script_clock_us: 0,
+            last_clock_us: 0, tick_debt_us: 0, dropped_ticks: 0, window_lost: false
         )
 
+    fn _has_window() -> bool:
+        self.has_gui_window or self.window_backend == "scripted_window"
+
+    fn _clock_us() -> i64:
+        if self.script.is_some():
+            return self.script_clock_us
+        time_now_micros()
+
+    me start_clock():
+        self.last_clock_us = self._clock_us()
+        self.tick_debt_us = 0
+
+    me ticks_due(fixed_dt_sec: f64) -> i64:
+        """Fixed ticks to run for the time since the last call."""
+        val step_us = (fixed_dt_sec * 1000000.0) as i64
+        if step_us <= 0:
+            return 1
+        val now = self._clock_us()
+        self.tick_debt_us = self.tick_debt_us + (now - self.last_clock_us)
+        self.last_clock_us = now
+        val due = self.tick_debt_us / step_us
+        self.tick_debt_us = self.tick_debt_us - due * step_us
+        if due > MAX_TICKS_PER_FRAME:
+            self.dropped_ticks = self.dropped_ticks + (due - MAX_TICKS_PER_FRAME)
+            return MAX_TICKS_PER_FRAME
+        due
+
+    fn wait_for_tick(fixed_dt_sec: f64):
+        """Sleep until the next fixed tick is due. A scripted window has its own
+        clock and never sleeps."""
+        if self.script.is_some():
+            return
+        val spent_us = self.tick_debt_us + (self._clock_us() - self.last_clock_us)
+        val left_ms = ((fixed_dt_sec * 1000000.0) as i64 - spent_us) / 1000
+        if left_ms > 0:
+            sleep_ms(left_ms)
+
+    fn exit_requested() -> bool:
+        self.close_requested or self.window_lost or self.shell.view_model.quit_requested
+
     fn _is_key_held(key_code: text) -> bool:
-        var i: i64 = 0
-        while i < self.held_keys.len():
-            if self.held_keys[i] == key_code:
-                return true
-            i = i + 1
-        false
+        _has_key(self.held_keys, key_code)
+
+    fn _is_key_active(key_code: text) -> bool:
+        self._is_key_held(key_code) or _has_key(self.pressed_keys, key_code)
 
     me _record_key_down(key_code: text):
-        if not self._is_key_held(key_code):
-            self.held_keys.push(key_code)
+        if key_code == "" or self._is_key_held(key_code):
+            return
+        self.held_keys.push(key_code)
+        if not _has_key(self.pressed_keys, key_code):
+            self.pressed_keys.push(key_code)
 
     me _record_key_up(key_code: text):
+        if not self._is_key_held(key_code):
+            return
         var next_keys: [text] = []
-        var i: i64 = 0
-        while i < self.held_keys.len():
-            if self.held_keys[i] != key_code:
-                next_keys.push(self.held_keys[i])
-            i = i + 1
+        for key in self.held_keys:
+            if key != key_code:
+                next_keys.push(key)
         self.held_keys = next_keys
+        if not _has_key(self.released_keys, key_code):
+            self.released_keys.push(key_code)
+
+    # Focus loss: the window will not see the releases, and a press nobody has
+    # read yet must not act later.
+    me _release_all_held():
+        val held = self.held_keys
+        for key in held:
+            self._record_key_up(key)
+        self.pressed_keys = []
+        self.pointer_known = false
+        self.pointer_dx = 0.0
+        self.pointer_dy = 0.0
 
     me acquire_pointer_lock(deliberate_user_action: bool) -> bool:
         self.router.acquire_pointer_lock(deliberate_user_action, self.shell.view_model.hud.modal_open)
@@ -338,51 +527,61 @@ class GameLiveWindowHost:
         val modal_open = self.shell.view_model.hud.modal_open
         val shell_consumes = self.shell.consumes_gameplay_input() or in_hud
         if ev.kind == InputEventKind.FocusLost:
-            self.held_keys = []
+            self._release_all_held()
         elif ev.kind == InputEventKind.KeyDown and ev.key_code == "Escape":
             self.router.release_pointer_lock()
         val outcome = self.router.admit_event(ev, modal_open, shell_consumes, self.config.slot_id)
-        if outcome != EventRouteOutcome.DeliveredToViewport:
-            if ev.kind == InputEventKind.KeyUp:
-                self._record_key_up(ev.key_code)
-            elif ev.kind == InputEventKind.FocusLost:
-                self.held_keys = []
-            return outcome
-        if ev.kind == InputEventKind.KeyDown:
-            val was_held = self._is_key_held(ev.key_code)
-            self._record_key_down(ev.key_code)
-            if not was_held:
-                if ev.key_code == "Space":
-                    self.pending_jump_edge = true
-                elif ev.key_code == "KeyE":
-                    self.pending_interact_edge = true
-                elif ev.key_code == "Escape":
-                    self.pending_pause_edge = true
-        elif ev.kind == InputEventKind.KeyUp:
+        # A release always counts, wherever it was routed.
+        if ev.kind == InputEventKind.KeyUp or ev.kind == InputEventKind.PointerUp or ev.kind == InputEventKind.PointerCancel:
             self._record_key_up(ev.key_code)
+        if outcome != EventRouteOutcome.DeliveredToViewport:
+            return outcome
+        if ev.kind == InputEventKind.KeyDown or ev.kind == InputEventKind.PointerDown:
+            self._record_key_down(ev.key_code)
+        if ev.kind == InputEventKind.PointerDown or ev.kind == InputEventKind.PointerMove:
+            self.pointer_x = ev.x
+            self.pointer_y = ev.y
+            self.pointer_dx = self.pointer_dx + ev.dx
+            self.pointer_dy = self.pointer_dy + ev.dy
         outcome
 
     me next_action_frame() -> ActionFrame:
+        """Input for one fixed tick. Call it once per tick: held keys repeat,
+        press and release edges appear once. tick_input holds the raw form."""
         val _edges = self.router.queue.drain_edges()
         val _motion = self.router.queue.drain_motion()
         var mx: f64 = 0.0
         var my: f64 = 0.0
-        if self._is_key_held("KeyA") or self._is_key_held("ArrowLeft"):
+        if self._is_key_active("KeyA") or self._is_key_active("ArrowLeft"):
             mx = mx - 1.0
-        if self._is_key_held("KeyD") or self._is_key_held("ArrowRight"):
+        if self._is_key_active("KeyD") or self._is_key_active("ArrowRight"):
             mx = mx + 1.0
-        if self._is_key_held("KeyW") or self._is_key_held("ArrowUp"):
+        if self._is_key_active("KeyW") or self._is_key_active("ArrowUp"):
             my = my + 1.0
-        if self._is_key_held("KeyS") or self._is_key_held("ArrowDown"):
+        if self._is_key_active("KeyS") or self._is_key_active("ArrowDown"):
             my = my - 1.0
-        val jump_now = self.pending_jump_edge or self._is_key_held("Space")
-        val interact_held = self.pending_interact_edge or self._is_key_held("KeyE")
-        val jump_edge = self.pending_jump_edge
-        val interact_edge = self.pending_interact_edge
-        val pause_edge = self.pending_pause_edge
-        self.pending_jump_edge = false
-        self.pending_interact_edge = false
-        self.pending_pause_edge = false
+        val jump_now = self._is_key_active("Space")
+        val interact_held = self._is_key_active("KeyE")
+        val jump_edge = _has_key(self.pressed_keys, "Space")
+        val interact_edge = _has_key(self.pressed_keys, "KeyE")
+        val pause_edge = _has_key(self.pressed_keys, "Escape")
+        var held_now: [text] = []
+        for key in self.held_keys:
+            held_now.push(key)
+        for key in self.pressed_keys:
+            if not _has_key(held_now, key):
+                held_now.push(key)
+        val hud_h = _effective_hud_height(self.config.height, self.config.hud_height)
+        self.tick_input = TickInput(
+            held: held_now, pressed: self.pressed_keys, released: self.released_keys,
+            pointer_x: self.pointer_x, pointer_y: self.pointer_y - hud_h * 1.0,
+            pointer_dx: self.pointer_dx, pointer_dy: self.pointer_dy,
+            viewport_width: self.config.width, viewport_height: self.config.height - hud_h
+        )
+        self.pressed_keys = []
+        self.released_keys = []
+        self.pointer_dx = 0.0
+        self.pointer_dy = 0.0
         ActionFrame(
             move_x: mx,
             move_y: my,
@@ -394,6 +593,84 @@ class GameLiveWindowHost:
             context: InputContext.Gameplay,
             device: DeviceKind.Keyboard
         )
+
+    me _apply_window_event(ev: GuiWindowEvent):
+        if ev.kind == GUI_EVT_CLOSE:
+            self.router.release_pointer_lock()
+            self.router.release_pointer_capture()
+            self.close_requested = true
+        elif ev.kind == GUI_EVT_RESIZED and ev.x > 0.0 and ev.y > 0.0:
+            self.router.bump_coord_gen()
+            val _ = self.resize(ev.x as i64, ev.y as i64)
+        elif ev.kind == GUI_EVT_UNFOCUSED:
+            self._route_key(InputEventKind.FocusLost, "")
+        elif ev.kind == GUI_EVT_FOCUSED:
+            self._route_key(InputEventKind.FocusGained, "")
+        elif ev.kind == GUI_EVT_KEYBOARD:
+            val key_code = game_key_code(ev.keycode)
+            # An auto-repeat is not a new press.
+            if key_code != "" and not (ev.pressed and self._is_key_held(key_code)):
+                self._route_key(if ev.pressed: InputEventKind.KeyDown else: InputEventKind.KeyUp, key_code)
+        elif ev.kind == GUI_EVT_MOUSE_MOVED:
+            val _ = self._route_pointer(InputEventKind.PointerMove, "", ev.x, ev.y)
+        elif ev.kind == GUI_EVT_MOUSE_BUTTON:
+            val button = game_mouse_button_code(ev.btn)
+            if not ev.pressed:
+                val _ = self._route_pointer(InputEventKind.PointerUp, button, ev.x, ev.y)
+            elif self._route_pointer(InputEventKind.PointerDown, button, ev.x, ev.y) == EventRouteOutcome.DeliveredToViewport:
+                # A drag that starts in the game keeps the pointer until release.
+                self.router.capture_pointer(MOUSE_POINTER_ID, self.config.slot_id)
+
+    me _route_key(kind: InputEventKind, key_code: text):
+        val _ = self.enqueue_window_event(GameInputEvent.key(
+            self.config.window_id, 0, "kbd-0", kind, key_code, self.router.active_coord_gen
+        ))
+
+    me _route_pointer(kind: InputEventKind, button: text, x: f64, y: f64) -> EventRouteOutcome:
+        var dx: f64 = 0.0
+        var dy: f64 = 0.0
+        # The renderer places a release it had to invent at (-1, -1).
+        if not (x == -1.0 and y == -1.0):
+            if self.pointer_known:
+                dx = x - self.last_window_x
+                dy = y - self.last_window_y
+            self.pointer_known = true
+            self.last_window_x = x
+            self.last_window_y = y
+        var ev = GameInputEvent.pointer(
+            self.config.window_id, 0, "mouse-0", DeviceKind.Keyboard, MOUSE_POINTER_ID,
+            kind, x, y, dx, dy, self.router.active_coord_gen
+        )
+        ev.key_code = button
+        self.enqueue_window_event(ev)
+
+    me _pump_window_events() -> i64:
+        if not self._has_window():
+            return 0
+        if self.script.is_some():
+            val steps = self.script.unwrap().steps
+            if self.script_index >= steps.len():
+                self.window_lost = true
+                return 0
+            val step = steps[self.script_index]
+            self.script_index = self.script_index + 1
+            self.script_clock_us = self.script_clock_us + step.elapsed_us
+            for ev in step.events:
+                self._apply_window_event(ev)
+            if step.command.is_some():
+                val _ = self.shell.dispatch_command(step.command.unwrap())
+            return step.events.len()
+        if not self.gui.is_open():
+            self.window_lost = true
+            return 0
+        var pumped: i64 = 0
+        while pumped < 64:
+            val ev: GuiWindowEvent = self.gui.poll_event()
+            if ev.kind == GUI_EVT_NONE:
+                return pumped
+            pumped = pumped + 1
+            self._apply_window_event(ev)
+        pumped
 
     me _compose_and_present(
         game_pixels: [u32], src_w: i64, src_h: i64,
@@ -446,23 +723,9 @@ class GameLiveWindowHost:
             case Err(err):
                 self.last_diagnostic = self.last_diagnostic + "; lease_acquire_err=" + err
 
-        var pumped: i64 = 0
         if self.has_gui_window and self.gui.is_open():
             val _ = self.gui.present_argb_u32(w, h, rb.pixels)
-            var keep_polling = true
-            while keep_polling and pumped < 64:
-                val ev: GuiWindowEvent = self.gui.poll_event()
-                if ev.kind == GUI_EVT_NONE:
-                    keep_polling = false
-                else:
-                    pumped = pumped + 1
-                    if ev.kind == GUI_EVT_CLOSE:
-                        self.router.release_pointer_lock()
-                        self.router.release_pointer_capture()
-                        self.close_requested = true
-                    elif ev.kind == GUI_EVT_RESIZED and ev.x > 0.0 and ev.y > 0.0:
-                        self.router.bump_coord_gen()
-                        val _ = self.resize(ev.x as i64, ev.y as i64)
+        val pumped = self._pump_window_events()
 
         self.presented_frames = next_frame
         val receipt = GameLivePresentReceipt(
@@ -599,4 +862,6 @@ class GameLiveWindowHost:
                 self.has_gui_window = false
             self.is_closed = true
 
+export game_key_code, game_mouse_button_code
+export GameWindowStep, GameScriptedWindow
 export GameLiveWindowConfig, GameLivePresentReceipt, GameLiveParityReport, GameLiveWindowHost

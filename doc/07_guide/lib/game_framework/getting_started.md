@@ -1,7 +1,7 @@
 # Simple Game Framework — Author Getting Started Guide
 
 **SDK Packages:** `std.game`, `std.game2d`, `std.game3d`, `std.game_net`  
-**First-Party Examples:** [Coin Garden (2D)](../../../examples/11_advanced/game2d/coin_garden/src/main.spl) · [Sky Steps (3D)](../../../examples/11_advanced/game3d/sky_steps/src/main.spl)
+**First-Party Examples:** [Coin Garden (2D)](../../../../examples/11_advanced/game2d/coin_garden/src/main.spl) · [Sky Steps (3D)](../../../../examples/11_advanced/game3d/sky_steps/src/main.spl)
 
 ---
 
@@ -24,6 +24,22 @@ For headless automated smoke runs of a starter `src/main.spl`, set:
 ```bash
 SIMPLE_GAME_HEADLESS=1 SIMPLE_GAME_MAX_FRAMES=5 simple run src/main.spl
 ```
+
+How a run of `Game2D` or `Game3D` ends:
+
+| Start | Window | Ends |
+|---|---|---|
+| `run()` with no limit, or `run_with_mode(profile, GameRunMode.Interactive)` | required; error `GAME-WINDOW-001` if it cannot open | window close, `request_quit()`, or the shell `Quit` command |
+| `run_with_mode(profile, GameRunMode.Headless(frames, watchdog_ms))` | never opened | after `frames`, or error `GAME-RUN-002` when the watchdog time has passed |
+| `SIMPLE_GAME_HEADLESS=1` | never opened | after `SIMPLE_GAME_MAX_FRAMES` frames, or one frame if unset; watchdog of 10 minutes |
+| `SIMPLE_GAME_MAX_FRAMES=n` alone, or `run_with_profile(profile, n)` | opened if `DISPLAY` or `WAYLAND_DISPLAY` is set, else offscreen | after `n` frames or window close |
+
+The watchdog is checked between frames. It cannot stop a callback that never returns.
+
+In a windowed run, game callbacks can read `game.input` (`TickInput`): the keys and mouse buttons
+held, pressed and released in the current tick, and the pointer position in viewport pixels.
+A press or release appears in one tick only. Losing window focus releases everything held.
+The mouse wheel is not reported, and the window provider sends no key code for Shift.
 
 ---
 

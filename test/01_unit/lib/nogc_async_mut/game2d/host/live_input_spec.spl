@@ -1,0 +1,264 @@
+# Purpose and audience: window input of the live 2D and 3D game hosts, for SDK engineers.
+# @req REQ-SSPEC-UNIT
+# plan: doc/03_plan/app/product_primitives/replan_2026-12-29.md (R1)
+# @cover src/lib/nogc_async_mut/game2d/host/live_window_host.spl 60%
+#
+# A scripted window sends the events the OS window would. No real window opens.
+
+use std.spec.{describe, it, expect}
+use std.common.game.actions.{ActionFrame, GameRunMode}
+use std.common.game.event_router.{GameEventRouter, GameInputEvent, InputEventKind}
+use std.common.game.progress.{Player, Pickup}
+use std.common.game.web_shell.{GameUiCommand}
+use std.nogc_sync_mut.ui.gui_renderer.{
+    GuiWindowEvent, GUI_EVT_CLOSE, GUI_EVT_FOCUSED, GUI_EVT_UNFOCUSED, GUI_EVT_KEYBOARD,
+    GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED
+}
+use std.nogc_async_mut.game2d.host.game2d_host.{Game2D}
+use std.nogc_async_mut.game2d.host.live_window_host.{
+    GameLiveWindowConfig, GameLiveWindowHost, GameScriptedWindow, GameWindowStep, game_key_code
+}
+use std.nogc_async_mut.game3d.game3d_host.{Game3D}
+
+val TICK_US: i64 = 16667
+val VK_D: i64 = 68
+val VK_E: i64 = 69
+val VK_SPACE: i64 = 32
+val VK_ESCAPE: i64 = 27
+
+var _game: Game2D? = None
+var _held_at_pickup: [text] = []
+
+fn _quit_on_coin(mut player: Player, coin: Pickup):
+    if coin.claim(player):
+        player.score.add(1)
+    var game = _game.unwrap()
+    _held_at_pickup = game.input.held
+    game.request_quit()
+
+fn _event(kind: i64, keycode: i64, btn: i64, pressed: bool, x: f64, y: f64) -> GuiWindowEvent:
+    GuiWindowEvent(native_id: 0, kind: kind, scancode: 0, keycode: keycode, btn: btn, pressed: pressed, x: x, y: y)
+
+fn _key(keycode: i64, pressed: bool) -> GuiWindowEvent:
+    _event(GUI_EVT_KEYBOARD, keycode, 0, pressed, 0.0, 0.0)
+
+fn _move(x: f64, y: f64) -> GuiWindowEvent:
+    _event(GUI_EVT_MOUSE_MOVED, 0, 0, false, x, y)
+
+fn _button(btn: i64, pressed: bool, x: f64, y: f64) -> GuiWindowEvent:
+    _event(GUI_EVT_MOUSE_BUTTON, 0, btn, pressed, x, y)
+
+fn _signal(kind: i64) -> GuiWindowEvent:
+    _event(kind, 0, 0, false, 0.0, 0.0)
+
+# 160x120 window with a 40 pixel header.
+fn _open(steps: [GameWindowStep]) -> GameLiveWindowHost:
+    val cfg = GameLiveWindowConfig.create("win-input", "Input", 160, 120, "software", true)
+    var live = GameLiveWindowHost.open_window(cfg, Some(GameScriptedWindow.of(steps))).unwrap()
+    live.start_clock()
+    live
+
+# Poll the window once and return the action frames of the ticks that are due.
+fn _poll(mut live: GameLiveWindowHost) -> [ActionFrame]:
+    val no_pixels: [u32] = []
+    val _ = live.present_rgba_frame("Input", no_pixels, 0, 0, 0, 0, "playing")
+    var frames: [ActionFrame] = []
+    var due = live.ticks_due(1.0 / 60.0)
+    while due > 0:
+        frames.push(live.next_action_frame())
+        due = due - 1
+    frames
+
+describe "live window keyboard":
+    it "gives a press to one tick, holds across ticks, and ends on release":
+        var live = _open([
+            GameWindowStep.with_events(TICK_US * 3, [_key(VK_SPACE, true), _key(VK_D, true)]),
+            GameWindowStep.with_events(TICK_US * 2, [_key(VK_SPACE, true)]),
+            GameWindowStep.with_events(TICK_US * 2, [_key(VK_SPACE, false)])
+        ])
+        val first = _poll(live)
+        expect(first.len()).to_equal(3)
+        expect(first[0].jump_pressed).to_equal(true)
+        expect(first[1].jump_pressed).to_equal(false)
+        expect(first[2].jump_pressed).to_equal(false)
+        for frame in first:
+            expect(frame.jump_held).to_equal(true)
+            expect(frame.move_x).to_equal(1.0)
+        # an auto-repeat is not a second press
+        for frame in _poll(live):
+            expect(frame.jump_pressed).to_equal(false)
+            expect(frame.jump_held).to_equal(true)
+        val last = _poll(live)
+        expect(last.len()).to_equal(2)
+        expect(last[0].jump_held).to_equal(false)
+        expect(last[1].move_x).to_equal(1.0)
+        live.close()
+
+    it "reports press and release edges in exactly one tick":
+        var live = _open([
+            GameWindowStep.with_events(TICK_US, [_key(VK_D, true)]),
+            GameWindowStep.with_events(TICK_US, [_key(VK_D, false)]),
+            GameWindowStep.idle(TICK_US)
+        ])
+        val _ = _poll(live)
+        expect(live.tick_input.pressed).to_equal(["KeyD"])
+        expect(live.tick_input.held).to_equal(["KeyD"])
+        expect(live.tick_input.released.len()).to_equal(0)
+        val _ = _poll(live)
+        expect(live.tick_input.pressed.len()).to_equal(0)
+        expect(live.tick_input.held.len()).to_equal(0)
+        expect(live.tick_input.released).to_equal(["KeyD"])
+        val _ = _poll(live)
+        expect(live.tick_input.released.len()).to_equal(0)
+        live.close()
+
+    it "keeps a tap for the next tick when no tick was due":
+        var live = _open([
+            GameWindowStep.with_events(1000, [_key(VK_D, true), _key(VK_E, true), _key(VK_D, false), _key(VK_E, false)]),
+            GameWindowStep.idle(TICK_US * 2)
+        ])
+        expect(_poll(live).len()).to_equal(0)
+        val frames = _poll(live)
+        expect(frames.len()).to_equal(2)
+        expect(frames[0].move_x).to_equal(1.0)
+        expect(frames[0].interact_pressed).to_equal(true)
+        expect(frames[1].move_x).to_equal(0.0)
+        expect(frames[1].interact_pressed).to_equal(false)
+        expect(frames[1].interact_held).to_equal(false)
+        live.close()
+
+    it "releases held keys and buttons on focus loss and drops unread presses":
+        var live = _open([
+            GameWindowStep.with_events(TICK_US, [_key(VK_D, true), _button(0, true, 50.0, 60.0)]),
+            GameWindowStep.with_events(TICK_US * 2, [_key(VK_SPACE, true), _signal(GUI_EVT_UNFOCUSED)]),
+            GameWindowStep.with_events(TICK_US, [_signal(GUI_EVT_FOCUSED), _key(VK_D, true)])
+        ])
+        expect(_poll(live)[0].move_x).to_equal(1.0)
+        expect(live.router.pointer_captured).to_equal(true)
+        val away = _poll(live)
+        expect(away[0].move_x).to_equal(0.0)
+        expect(away[0].jump_pressed).to_equal(false)
+        expect(away[0].jump_held).to_equal(false)
+        expect(live.router.pointer_captured).to_equal(false)
+        expect(live.tick_input.held.len()).to_equal(0)
+        expect(_poll(live)[0].move_x).to_equal(1.0)
+        live.close()
+
+    it "does not leave a key stuck when it is released while the game is paused":
+        var live = _open([
+            GameWindowStep.with_events(TICK_US, [_key(VK_D, true)]),
+            GameWindowStep.with_command(TICK_US, GameUiCommand.Pause),
+            GameWindowStep.with_events(TICK_US, [_key(VK_D, false), _key(VK_SPACE, true)]),
+            GameWindowStep.with_command(TICK_US, GameUiCommand.Resume)
+        ])
+        val _ = _poll(live)
+        val _ = _poll(live)
+        val _ = _poll(live)
+        val frame = _poll(live)[0]
+        expect(frame.move_x).to_equal(0.0)
+        expect(frame.jump_held).to_equal(false)
+        live.close()
+
+    it "names the keycodes the window provider sends":
+        expect(game_key_code(65)).to_equal("KeyA")
+        expect(game_key_code(90)).to_equal("KeyZ")
+        expect(game_key_code(48)).to_equal("Digit0")
+        expect(game_key_code(123)).to_equal("F12")
+        expect(game_key_code(37)).to_equal("ArrowLeft")
+        expect(game_key_code(VK_ESCAPE)).to_equal("Escape")
+        expect(game_key_code(7777)).to_equal("")
+
+describe "live window pointer":
+    it "tracks position, summed motion and button edges in the viewport":
+        var live = _open([
+            GameWindowStep.with_events(TICK_US, [_move(40.0, 60.0)]),
+            GameWindowStep.with_events(TICK_US * 2, [_move(45.0, 62.0), _move(50.0, 70.0), _button(0, true, 50.0, 70.0)]),
+            GameWindowStep.with_events(TICK_US, [_button(0, false, 50.0, 70.0)])
+        ])
+        val _ = _poll(live)
+        expect(live.tick_input.pointer_x).to_equal(40.0)
+        expect(live.tick_input.pointer_y).to_equal(20.0)
+        expect(live.tick_input.pointer_dx).to_equal(0.0)
+        expect(live.tick_input.viewport_width).to_equal(160)
+        expect(live.tick_input.viewport_height).to_equal(80)
+        val no_pixels: [u32] = []
+        val _ = live.present_rgba_frame("Input", no_pixels, 0, 0, 0, 0, "playing")
+        expect(live.ticks_due(1.0 / 60.0)).to_equal(2)
+        val _ = live.next_action_frame()
+        expect(live.tick_input.pressed).to_equal(["MouseLeft"])
+        expect(live.tick_input.pointer_dx).to_equal(10.0)
+        expect(live.tick_input.pointer_dy).to_equal(10.0)
+        val _ = live.next_action_frame()
+        expect(live.tick_input.pressed.len()).to_equal(0)
+        expect(live.tick_input.held).to_equal(["MouseLeft"])
+        expect(live.tick_input.pointer_dx).to_equal(0.0)
+        val _ = _poll(live)
+        expect(live.tick_input.held.len()).to_equal(0)
+        expect(live.tick_input.released).to_equal(["MouseLeft"])
+        live.close()
+
+    it "keeps header clicks from the game but lets a drag end there":
+        var live = _open([
+            GameWindowStep.with_events(TICK_US, [_button(0, true, 20.0, 10.0), _button(0, false, 20.0, 10.0)]),
+            GameWindowStep.with_events(TICK_US, [_button(0, true, 20.0, 60.0), _move(20.0, 10.0)]),
+            GameWindowStep.with_events(TICK_US, [_button(0, false, 20.0, 10.0)])
+        ])
+        val _ = _poll(live)
+        expect(live.tick_input.pressed.len()).to_equal(0)
+        expect(live.tick_input.released.len()).to_equal(0)
+        val _ = _poll(live)
+        expect(live.tick_input.held).to_equal(["MouseLeft"])
+        expect(live.tick_input.pointer_y).to_equal(-30.0)
+        val _ = _poll(live)
+        expect(live.tick_input.released).to_equal(["MouseLeft"])
+        expect(live.router.pointer_captured).to_equal(false)
+        live.close()
+
+describe "game hosts":
+    it "moves the player only while the key is held and shows the raw input":
+        val script = GameScriptedWindow.of([
+            GameWindowStep.with_events(TICK_US * 4, [_key(VK_D, true)]),
+            GameWindowStep.with_events(TICK_US * 4, [_key(VK_D, false)]),
+            GameWindowStep.with_events(TICK_US, [_move(200.0, 300.0), _signal(GUI_EVT_CLOSE)])
+        ])
+        var g2 = Game2D.open("examples/11_advanced/game2d/coin_garden/data/game.sdn").unwrap()
+        val start2 = g2.player_x
+        g2.window_script = Some(script)
+        expect(g2.run_with_mode("software_window", GameRunMode.Interactive).unwrap()).to_equal(3)
+        expect(g2.tick).to_equal(8)
+        # 4 ticks at 6 m/s are 0.4 m; the 4 ticks after the release add none
+        expect(((g2.player_x - start2) * 1000.0 + 0.5) as i64).to_equal(400)
+        expect(g2.input.viewport_width).to_be_greater_than(0)
+        var g3 = Game3D.open("examples/11_advanced/game3d/sky_steps/data/game.sdn").unwrap()
+        val start3 = g3.motor.pos_x
+        g3.window_script = Some(script)
+        expect(g3.run_with_mode("software_window", GameRunMode.Interactive).unwrap()).to_equal(3)
+        expect(g3.tick).to_equal(8)
+        expect(g3.motor.pos_x).to_be_greater_than(start3)
+
+    it "lets a game callback read the input of its tick and quit the run":
+        var steps: [GameWindowStep] = [GameWindowStep.with_events(TICK_US * 5, [_key(VK_D, true)])]
+        var i: i64 = 0
+        while i < 40:
+            steps.push(GameWindowStep.idle(TICK_US * 5))
+            i = i + 1
+        var g2 = Game2D.open("examples/11_advanced/game2d/coin_garden/data/game.sdn").unwrap()
+        _game = Some(g2)
+        g2.window_script = Some(GameScriptedWindow.of(steps))
+        g2.on_pickup(_quit_on_coin)
+        val frames = g2.run_with_mode("software_window", GameRunMode.Interactive).unwrap()
+        expect(frames).to_be_less_than(40)
+        expect(g2.score).to_equal(1)
+        expect(_held_at_pickup).to_equal(["KeyD"])
+
+describe "router trace":
+    it "stays bounded and keeps the newest entries":
+        var router = GameEventRouter.new(8, 8)
+        val ev = GameInputEvent.key("w", 0, "kb", InputEventKind.KeyDown, "KeyA", 1)
+        var i: i64 = 0
+        while i < 5000:
+            val _ = router.admit_event(ev, true, false, "primary")
+            i = i + 1
+        val log = router.trace()
+        expect(log.len()).to_be_less_than(4097)
+        expect(log[log.len() - 1].seq).to_equal(5000)
