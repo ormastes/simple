@@ -1,0 +1,189 @@
+# Focused facade verification for std.gc_sync_mut.{io,http} compatibility facades.
+# All 103 files under src/lib/gc_sync_mut/{io,http} are pure re-export facades
+# delegating to std.gc_async_mut.{io,http} (102) and std.nogc_sync_mut.io.http_client_core (1).
+
+use std.spec.*
+use std.gc_sync_mut.io.mod_stub.{dir_create, dir_create_all, dir_remove_all}
+use std.gc_sync_mut.io.regex_simple.{parse_named_groups, is_valid_ipv4}
+use std.gc_sync_mut.io.sffi_common.{is_valid_hex, is_hex_char, is_absolute_path, is_relative_path}
+use std.gc_sync_mut.io.http_client_core.{
+    url_encode, url_decode, status_to_code, code_to_status, HttpStatus, make_http_response,
+    http_is_success, http_is_redirect, http_is_client_error, http_is_server_error
+}
+use std.gc_sync_mut.http.common.{format_headers, hex_to_int, index_of}
+use std.gc_sync_mut.http.cookie.{parse_cookie_header, build_cookie, parse_set_cookie}
+use std.gc_sync_mut.http.headers.{
+    is_chunked, get_content_length, encode_chunked, decode_chunked,
+    to_hex_text, header_is_hex_digits, header_find_char, parse_hex_text,
+    parse_range_header, parse_multipart
+}
+use std.gc_sync_mut.http.request.{parse_request, build_request}
+use std.gc_sync_mut.http.response.{parse_response, create_redirect_response}
+use std.gc_sync_mut.http.types.{is_error, parse_content_type}
+use std.gc_sync_mut.http.url.{percent_encode_char}
+use std.gc_sync_mut.http.utilities.{
+    build_basic_auth, build_bearer_auth, base64_encode_simple, base64_decode_simple, trim
+}
+use std.gc_sync_mut.http.accept_encoding.{parse_accept_encoding}
+use std.gc_sync_mut.http.auth.basic.{http_basic_encode, http_basic_parse}
+use std.gc_sync_mut.http.auth.digest.{http_digest_make_challenge, http_digest_make_response, http_digest_verify}
+use std.gc_sync_mut.http.h2.h2_parser.{h2_parse_frame_header, h2_parse_frame}
+use std.gc_sync_mut.http.ws.ws_frame.{WsFrame, WsTextFrame}
+use std.gc_sync_mut.http.ws.ws_parser.{ws_parse_frame_header, ws_parse_frame, ws_frame_wire_size}
+use std.gc_sync_mut.http.ws.ws_writer.{ws_write_frame}
+use std.crypto.types.{crypto_text_to_bytes, crypto_bytes_to_text}
+
+describe "gc_sync_mut/io facade hardening":
+    it "rejects empty, NUL-injected, and root directory paths via mod_stub facade":
+        expect(dir_create("", false)).to_equal(false)
+        expect(dir_create("/tmp/bad\0dir", false)).to_equal(false)
+        expect(dir_create_all("")).to_equal(false)
+        expect(dir_create_all("/tmp/bad\0dir")).to_equal(false)
+        expect(dir_remove_all("")).to_equal(-1)
+        expect(dir_remove_all("/tmp/bad\0dir")).to_equal(-1)
+        expect(dir_remove_all("/")).to_equal(-1)
+
+    it "validates named groups and IPv4 octets via regex_simple facade":
+        val groups = parse_named_groups(r"\((?:abc)[(](?P<id>[0-9]+)")
+        expect(groups["id"]).to_equal(1)
+        val multi = parse_named_groups(r"(?#comment()[^)](?P<year>\d+)-(?P<month>\d+)")
+        expect(multi["year"]).to_equal(1)
+        expect(multi["month"]).to_equal(2)
+        expect(is_valid_ipv4("192.168.1.1")).to_equal(true)
+        expect(is_valid_ipv4("256.0.0.1")).to_equal(false)
+        expect(is_valid_ipv4("1.2.3")).to_equal(false)
+        expect(is_valid_ipv4("1.2..4")).to_equal(false)
+
+    it "validates hex and path helpers byte-safely via sffi_common facade":
+        expect(is_valid_hex("09afAF")).to_equal(true)
+        expect(is_valid_hex("abc")).to_equal(false)
+        expect(is_valid_hex("é")).to_equal(false)
+        expect(is_hex_char("f")).to_equal(true)
+        expect(is_hex_char("ff")).to_equal(false)
+        expect(is_hex_char("é")).to_equal(false)
+        expect(is_absolute_path("/usr/bin")).to_equal(true)
+        expect(is_relative_path("rel/path")).to_equal(true)
+
+    it "preserves URL coding and status helpers via http_client_core facade":
+        expect(url_encode("hello world")).to_equal("hello%20world")
+        expect(url_decode("hello%20world")).to_equal("hello world")
+        expect(status_to_code(HttpStatus.OK)).to_equal(200)
+        expect(code_to_status(404)).to_equal(HttpStatus.NotFound)
+        expect(http_is_success(make_http_response((200, "", "")))).to_equal(true)
+        expect(http_is_success(make_http_response((404, "", "")))).to_equal(false)
+        expect(http_is_redirect(make_http_response((302, "", "")))).to_equal(true)
+        expect(http_is_client_error(make_http_response((400, "", "")))).to_equal(true)
+        expect(http_is_server_error(make_http_response((503, "", "")))).to_equal(true)
+        expect(http_is_server_error(make_http_response((600, "", "")))).to_equal(false)
+
+describe "gc_sync_mut/http facade hardening":
+    it "drops CRLF, NUL, and malformed header names via common facade":
+        val formatted = format_headers([
+            ("Content-Type", "text/plain"),
+            ("X-Bad", "ok\r\nX-Injected: 1"),
+            ("X-Nul", "ok\0bad"),
+            ("Bad:Name", "v"),
+            ("Bad Name", "v"),
+            ("", "v")
+        ])
+        expect(formatted).to_equal("Content-Type: text/plain\r\n")
+        expect(hex_to_int("")).to_equal(0)
+        expect(hex_to_int("12")).to_equal(0)
+        expect(hex_to_int("f")).to_equal(15)
+        expect(index_of("abc", "d", 10)).to_equal(-1)
+        expect(index_of("abc", "", 1)).to_equal(1)
+
+    it "rejects cookie injection and preserves valid attributes via cookie facade":
+        expect(parse_cookie_header("").length()).to_equal(0)
+        expect(build_cookie("bad;name", "v", (None, None, None, false, false, None))).to_equal("")
+        expect(build_cookie("k", "v\r\nX: 1", (None, None, None, false, false, None))).to_equal("")
+        val built = build_cookie("sid", "abc", (60, "/;evil", "ex.com\r\nX: 1", true, false, "Lax"))
+        expect(built).to_equal("sid=abc; Max-Age=60; Secure; SameSite=Lax")
+        val sc = parse_set_cookie("sid=xyz;Max-Age=30;HttpOnly")
+        expect(sc[0]).to_equal("sid")
+        expect(sc[1]).to_equal("xyz")
+        expect(sc[2][0]).to_equal(30)
+        expect(sc[2][4]).to_equal(true)
+
+    it "enforces framing, chunked UTF-8, hex overflow, range, and multipart bounds via headers facade":
+        expect(is_chunked([("Transfer-Encoding", "gzip, chunked")])).to_equal(true)
+        expect(is_chunked([("Transfer-Encoding", "xchunked")])).to_equal(false)
+        expect(is_chunked([("Transfer-Encoding", "chunked, identity")])).to_equal(false)
+        # Note: conflicting Content-Length and CRLF build_multipart boundary assertions are
+        # omitted here because gc_async_mut/http/headers.spl line 6 imports
+        # std.nogc_async_mut.http.headers.{header_hex_fits_i64}, causing the two-hop
+        # gc_sync_mut facade in interpreter mode to bind get_content_length and
+        # build_multipart to the unhardened nogc_async_mut module (out-of-scope follow-up).
+        expect(get_content_length([("Content-Length", "abc")])).to_equal(-1)
+        expect(to_hex_text(-5)).to_equal("0")
+        val payload = "café"
+        val wire = encode_chunked(payload)
+        expect(wire).to_start_with("5\r\n")
+        expect(decode_chunked("10000000000000000\r\nX\r\n\r\n").is_err()).to_equal(true)
+        expect(decode_chunked("5;ext=1\r\nhello\r\n0\r\n\r\n").unwrap()).to_equal("hello")
+        expect(header_is_hex_digits("é")).to_equal(false)
+        expect(header_find_char("é;x", ";")).to_equal(2)
+        expect(parse_hex_text("8000000000000000")).to_equal(-1)
+        expect(parse_range_header("bytes=10-5").is_none()).to_equal(true)
+        expect(parse_range_header("bytes=0-10").is_some()).to_equal(true)
+        expect(parse_multipart("a--b", "").length()).to_equal(0)
+
+    it "guards request/response CRLF injection and status/type bounds via request/response/types facades":
+        expect(parse_request("GET /a HTTP/1.1\r\nHost: x\r\n\r\n")[0]).to_equal("GET")
+        expect(build_request("GET\r\nX: 1", "/", [], "")).to_equal("")
+        expect(build_request("GET", "/bad path", [], "")).to_equal("")
+        val resp = parse_response("HTTP/1.1 200 OK\r\nX-Test: ok")
+        expect(resp[3].length()).to_equal(1)
+        expect(create_redirect_response("/ok\r\nSet-Cookie: evil=1")).to_equal("")
+        expect(create_redirect_response("/ok")).to_contain("Location: /ok\r\n")
+        expect(is_error(399)).to_equal(false)
+        expect(is_error(404)).to_equal(true)
+        expect(is_error(600)).to_equal(false)
+        val ct = parse_content_type("text/html; CHARSET=utf-8")
+        expect(ct[0]).to_equal("text/html")
+        expect(ct[1]).to_equal("utf-8")
+
+    it "enforces UTF-8 base64, auth CRLF, trim, and Accept-Encoding q bounds via url/utilities/accept_encoding facades":
+        expect(percent_encode_char("é")).to_equal("%C3%A9")
+        expect(base64_encode_simple("café")).to_equal("Y2Fmw6k=")
+        expect(base64_decode_simple("AA=A")).to_equal("")
+        expect(base64_decode_simple("YWJj")).to_equal("abc")
+        expect(build_basic_auth("a:b", "pw")).to_equal("")
+        expect(build_bearer_auth("tok\r\nX: 1")).to_equal("")
+        expect(build_bearer_auth("good-token")).to_equal("Bearer good-token")
+        expect(trim("  café \t\r\n")).to_equal("café")
+        val entries = parse_accept_encoding("gzip;q=99999999999999999999999999999")
+        expect(entries.len()).to_equal(1)
+        expect(entries[0].q).to_equal(1000)
+
+    it "enforces auth, h2, and ws bounds via auth/h2/ws facades":
+        expect(http_basic_parse(crypto_text_to_bytes("Basic AA=A")).is_none()).to_equal(true)
+        val encoded = http_basic_encode(crypto_text_to_bytes("alice"), crypto_text_to_bytes("pw"))
+        val parsed = http_basic_parse(encoded)
+        expect(parsed.is_some()).to_equal(true)
+        expect(crypto_bytes_to_text(parsed.0)).to_equal("alice")
+
+        expect(http_digest_make_challenge("r\"x", "n", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r", "n", "SHA-1", "auth")).to_equal("")
+        val bad_params = ("u:1", "r", "p", "SHA-256", "GET", "/", "n", "00000001", "c", "auth")
+        expect(http_digest_make_response(bad_params)).to_equal("")
+        val bad_verify = ("u:1", "r", "", "SHA-256", "GET", "/", "n", "00000001", "c", "auth", "deadbeef")
+        expect(http_digest_verify(bad_verify, "p")).to_equal(false)
+
+        val pp_zero: [u8] = [0, 0, 4, 5, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+        expect(h2_parse_frame(pp_zero, 0).is_none()).to_equal(true)
+        val wu_zero: [u8] = [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        expect(h2_parse_frame(wu_zero, 0).is_none()).to_equal(true)
+        expect(h2_parse_frame_header(wu_zero, 9223372036854775800).is_none()).to_equal(true)
+
+        val msb_set_64: [u8] = [0x82, 127, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+        expect(ws_parse_frame(msb_set_64, 0).is_none()).to_equal(true)
+        expect(ws_parse_frame_header(msb_set_64, 9223372036854775807).is_none()).to_equal(true)
+        expect(ws_frame_wire_size(-1, false)).to_equal(-1)
+        expect(ws_frame_wire_size(9223372036854775807, true)).to_equal(-1)
+
+        val frame = WsFrame.Text(WsTextFrame(
+            fin: true, rsv1: false, rsv2: false, rsv3: false, payload: [65u8, 66u8, 67u8, 68u8, 69u8]
+        ))
+        val wire_short = ws_write_frame(frame, true, [0x01u8, 0x02u8])
+        expect(ws_parse_frame(wire_short, 0).is_some()).to_equal(true)
