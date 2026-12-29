@@ -28,6 +28,7 @@
 #   play_wm_text_act  — Common window-to-text scalar adapter action routing
 
 use .main_lazy_json
+use .main_lazy_json.{mcp_is_safe_operand}
 use common.types.{Millis}
 use common.ui.access_types.{
     UiAccessProp,
@@ -68,6 +69,9 @@ const _PLAY_CLI_MAX_OUTPUT_BYTES: i64 = 1048576
 # ----------------------------------------------------------------------------
 
 fn _play_run_cli(subcmd: text, args: [text]) -> (text, i64):
+    for a in args:
+        if a.contains("\u{0}"):
+            return ("{\"error\":\"argument contains NUL byte\"}", 2)
     val _bin = _mcp_find_simple_binary()
     var full_args: [text] = ["play", subcmd]
     for a in args:
@@ -93,6 +97,8 @@ fn handle_play_run(id: text, body: text) -> text:
     val target_dir = extract_field(body, "target_dir")
     if target_dir == "":
         return make_tool_error(id, -32602, "Missing required parameter: target_dir")
+    if not mcp_is_safe_operand(target_dir):
+        return make_tool_error(id, -32602, "Invalid parameter target_dir: leading '-' or NUL byte disallowed")
     val (out, code) = _play_run_cli("run", [target_dir])
     _play_ok_or_error(id: id, tool: "play_run", body: out, exit_code: code)
 
@@ -104,6 +110,8 @@ fn handle_play_launch(id: text, body: text) -> text:
     val app_path = extract_field(body, "app_path")
     if app_path == "":
         return make_tool_error(id, -32602, "Missing required parameter: app_path")
+    if not mcp_is_safe_operand(app_path):
+        return make_tool_error(id, -32602, "Invalid parameter app_path: leading '-' or NUL byte disallowed")
     val (out, code) = _play_run_cli("launch", [app_path])
     _play_ok_or_error(id: id, tool: "play_launch", body: out, exit_code: code)
 
@@ -276,7 +284,11 @@ fn _wm_text_limit(body: text) -> i32:
     val raw = extract_field(body, "limit")
     if raw == "":
         return 20
-    val parsed = raw.to_int() ?? 20
+    var parsed = raw.to_int() ?? 20
+    if parsed < 1:
+        parsed = 20
+    elif parsed > 1000:
+        parsed = 1000
     parsed.to_i32()
 
 fn _wm_text_i64(body: text, key: text, fallback: i64) -> i64:

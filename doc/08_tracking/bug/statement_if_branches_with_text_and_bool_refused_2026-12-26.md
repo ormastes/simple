@@ -1,7 +1,7 @@
 # An `if`/`else` statement is refused when its branches end in text and bool
 
-Status: VERIFICATION PENDING. Found 2026-12-26. The type rule was repaired the same day in
-`af3e1a26ed1`; a native build by a Stage 2 that contains the repair has not run.
+Status: CLOSED (2026-12-29, wave5f2: verified on W16 Phase-3 native LLVM + seed with statement_branches_not_joined_spec 19/19 and statement_if_heterogeneous_branches_prevention_spec 6/6; see `doc/08_tracking/evidence/wave5f2_vp_specs_and_closures_2026-12-29.md`). Found 2026-12-26. The type rule was repaired the same day in
+`af3e1a26ed1`.
 
 The type check gives an `if`/`else` one type even where nobody reads the value. When one
 branch ends in a call that returns `text` and the other in a call that returns `bool`, a

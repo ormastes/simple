@@ -50,7 +50,7 @@ use compiler.core.ast.{stmt_expr_stmt}
 use compiler.core.ast.{DECL_FN, DECL_EXTERN_FN, DECL_STRUCT, DECL_USE, DECL_EXPORT}
 use compiler.core.ast.{DECL_VAL, DECL_VAR, DECL_ENUM, DECL_LAZY_VAL}
 use compiler.core.ast.{DECL_CE, decl_ce_block}
-use compiler.core.ast.{decl_fn, decl_extern_fn, decl_struct_def}
+use compiler.core.ast.{decl_fn, decl_extern_fn, decl_struct_def, decl_fn_alias}
 use compiler.core.ast.{decl_set_is_value_type, decl_set_type_params, decl_set_type_param_constraints, TYPE_PARAM_CONST_MARKER}
 use compiler.core.ast.{decl_set_param_defaults, decl_encode_assoc_type_entry, decl_set_assoc_types}
 use compiler.core.ast.{decl_val_binding, decl_lazy_val_binding, decl_var_binding}
@@ -767,6 +767,32 @@ fn parse_fn_decl(is_async: i64) -> i64:
     else:
         parser_advance()
     val previous_collection_owner = parser_collection_site_owner_push(fn_name)
+
+    # Function alias: `fn new_name = target_name` (also `pub fn ... = ...`, `@deprecated fn ... = ...`).
+    if decl_mode == 0 and par_kind_get() == TOK_ASSIGN:
+        val assign_line = par_line_get()
+        parser_advance()
+        var target_name = ""
+        val rhs_kind = par_kind_get()
+        if rhs_kind == TOK_NEWLINE or rhs_kind == TOK_DEDENT or rhs_kind == TOK_EOF or par_line_get() != assign_line:
+            parser_error("expected target function name after '=' in function alias `" + fn_name + "`")
+        else:
+            target_name = declaration_identifier_text(par_kind_get(), par_text_get())
+            if target_name == "":
+                parser_error("expected target function name after '=' in function alias `" + fn_name + "`")
+            else:
+                parser_advance()
+                if par_kind_get() == TOK_DOT:
+                    parser_error('function alias target must be a simple identifier (import the function first with `use mod.{name}`)')
+                    while par_kind_get() == TOK_DOT:
+                        parser_advance()
+                        if declaration_identifier_text(par_kind_get(), par_text_get()) != "":
+                            parser_advance()
+        parser_collection_site_owner_restore(previous_collection_owner)
+        val alias_span = flat_span_new(lex_source_byte_offset(decl_start), lex_current_token_decl_end_byte(), decl_line, decl_col)
+        val alias_idx = decl_fn_alias(fn_name, target_name, alias_span)
+        representation_declaration_end_v1(representation_owner, alias_idx, fn_name)
+        return alias_idx
 
     # Parse optional type parameters: fn name<T, U>(...)
     val parsed_type_params = parse_header_type_params(true)

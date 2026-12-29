@@ -1,0 +1,173 @@
+# @cover src/compiler/20.hir/hir_lowering/float_list_literal_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR static-int-beside-float rewrite in list literals (prevention)
+
+Prevention spec for `interp_integer_beside_float_in_list_stays_integer_2026-12-24`:
+Directly inspects the lowered HIR `HirExprKind.ArrayLit` elements produced by
+`float_list_elements_v1` to guarantee that statically known integers beside a
+float (`f64`, `f32`, `f64?`, nested lists, computed integer locals) are rewritten
+to floats in HIR (never left as raw `HirExprKind.IntLit`), while pure-integer
+lists and non-float mixed lists stay untouched.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn lower_hir_ok(source: text) -> HirModule:
+    val ast = parse_full_frontend(source, "fl_prev.spl", "fl_prev", Logger(level: 0))
+    expect(parser_has_errors()).to_equal(false)
+    var lowering = HirLowering.with_filename("fl_prev.spl")
+    val hir = lowering.lower_module(ast)
+    expect(lowering.errors.len()).to_equal(0)
+    hir
+
+fn find_first_array_lit(hir: HirModule, fn_name: text) -> [HirExpr]:
+    for raw_fn in hir.functions.values():
+        val f: HirFunction = raw_fn
+        if f.name == fn_name or f.name.ends_with(".{fn_name}"):
+            var pending = hir_children_of_block(f.body)
+            var at = 0
+            while at < pending.len():
+                val node: HirNode = pending[at]
+                at = at + 1
+                match node:
+                    case HirNode.Expr(expr):
+                        if expr != None:
+                            match expr.kind:
+                                case HirExprKind.ArrayLit(elements, _):
+                                    return elements
+                                case _: ()
+                            for ch in hir_children_of(node):
+                                pending.push(ch)
+                    case _:
+                        for ch in hir_children_of(node):
+                            pending.push(ch)
+    []
+
+fn expr_tag(expr: HirExpr) -> text:
+    match expr.kind:
+        case HirExprKind.IntLit(_, _): "int"
+        case HirExprKind.FloatLit(_, _):
+            if expr.has_type_:
+                match expr.type_.kind:
+                    case HirTypeKind.Float(32): "f32_lit"
+                    case HirTypeKind.Float(64): "f64_lit"
+                    case _: "float_lit"
+            else:
+                "float_lit"
+        case HirExprKind.FloatLexeme(_, _):
+            if expr.has_type_:
+                match expr.type_.kind:
+                    case HirTypeKind.Float(32): "f32_lit"
+                    case HirTypeKind.Float(64): "f64_lit"
+                    case _: "float_lit"
+            else:
+                "float_lit"
+        case HirExprKind.Cast(_, target):
+            match target.kind:
+                case HirTypeKind.Float(32): "cast_f32"
+                case HirTypeKind.Float(64): "cast_f64"
+                case _: "cast_other"
+        case HirExprKind.NilLit: "nil"
+        case HirExprKind.StringLit(_, _): "str"
+        case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): "var"
+        case HirExprKind.ArrayLit(inner, _):
+            var inner_tags: [text] = []
+            for e in inner:
+                inner_tags.push(expr_tag(e))
+            "[" + inner_tags.join(",") + "]"
+        case _: "other"
+
+fn array_element_tags(source: text, fn_name: text) -> text:
+    val hir = lower_hir_ok(source)
+    val elems = find_first_array_lit(hir, fn_name)
+    var tags: [text] = []
+    for e in elems:
+        tags.push(expr_tag(e))
+    tags.join(",")
+
+fn run_interp(source: text) -> text:
+    val hir = lower_hir_ok(source)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR float_list_elements_v1 static-int-beside-float rewrite":
+    it "rewrites integer literal beside optional f64? in HIR and evaluates as float in interpreter":
+        val src =
+            "fn j(f: f64?) -> text:\n" +
+            "    val l = [f, 1]\n" +
+            "    \"\{l[0]} \{l[1]}\"\n" +
+            "fn main() -> text:\n" +
+            "    j(Some(2.5))\n"
+        val tags = array_element_tags(src, "j")
+        expect(tags).to_equal("var,f64_lit")
+        expect(run_interp(src)).to_equal("2.5 1.0")
+
+    it "rewrites integer literal before and after plain f64 in HIR":
+        val src =
+            "fn after_f() -> text:\n" +
+            "    val l = [1.5, 1]\n" +
+            "    \"\{l[0]} \{l[1]}\"\n" +
+            "fn before_f() -> text:\n" +
+            "    val l = [1, 1.5]\n" +
+            "    \"\{l[0]} \{l[1]}\"\n" +
+            "fn main() -> text:\n" +
+            "    after_f() + \" | \" + before_f()\n"
+        expect(array_element_tags(src, "after_f")).to_equal("float_lit,f64_lit")
+        expect(array_element_tags(src, "before_f")).to_equal("f64_lit,float_lit")
+        expect(run_interp(src)).to_equal("1.5 1.0 | 1.0 1.5")
+
+    it "rewrites integer literal beside f32 to f32 in HIR":
+        val src =
+            "fn narrow(x: f32) -> i64:\n" +
+            "    val l = [x, 1]\n" +
+            "    l.len()\n"
+        expect(array_element_tags(src, "narrow")).to_equal("var,f32_lit")
+
+    it "rewrites computed integer variable beside f64? via float cast in HIR":
+        val src =
+            "fn computed(f: f64?, n: i64) -> text:\n" +
+            "    val l = [f, n]\n" +
+            "    \"\{l[0]} \{l[1]}\"\n" +
+            "fn main() -> text:\n" +
+            "    computed(Some(2.5), 3)\n"
+        expect(array_element_tags(src, "computed")).to_equal("var,cast_f64")
+        expect(run_interp(src)).to_equal("2.5 3.0")
+
+    it "rewrites integer leaves across nested list literals in HIR":
+        val src =
+            "fn nested() -> text:\n" +
+            "    val m = [[1.5, 2], [3, 4]]\n" +
+            "    \"\{m[0][1]} \{m[1][0]} \{m[1][1]}\"\n" +
+            "fn main() -> text:\n" +
+            "    nested()\n"
+        expect(array_element_tags(src, "nested")).to_equal("[float_lit,f64_lit],[f64_lit,f64_lit]")
+        expect(run_interp(src)).to_equal("2.0 3.0 4.0")
+
+    it "preserves nil while rewriting integer beside float and leaves pure-int or int-plus-text lists unchanged":
+        val src =
+            "fn with_nil() -> i64:\n" +
+            "    val l = [nil, 1.5, 2]\n" +
+            "    l.len()\n" +
+            "fn pure_ints() -> i64:\n" +
+            "    val l = [1, 2, 3]\n" +
+            "    l.len()\n" +
+            "fn int_and_text() -> i64:\n" +
+            "    val l = [1, \"a\"]\n" +
+            "    l.len()\n"
+        expect(array_element_tags(src, "with_nil")).to_equal("nil,float_lit,f64_lit")
+        expect(array_element_tags(src, "pure_ints")).to_equal("int,int,int")
+        expect(array_element_tags(src, "int_and_text")).to_equal("int,str")

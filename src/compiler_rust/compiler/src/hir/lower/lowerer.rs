@@ -1691,9 +1691,17 @@ impl Lowerer {
         self.deprecated_items.get(name).and_then(|opt| opt.as_deref())
     }
 
-    /// Resolve a type alias to its original type name
+    /// Resolve a type alias transitively to its original type name (bounding cycles fail-closed).
     pub fn resolve_type_alias(&self, name: &str) -> Option<&str> {
-        self.type_aliases.get(name).map(|s| s.as_str())
+        let mut current = self.type_aliases.get(name)?.as_str();
+        for _ in 0..=self.type_aliases.len() {
+            match self.type_aliases.get(current) {
+                Some(next) if next != current => current = next.as_str(),
+                Some(_) => return None,
+                None => return Some(current),
+            }
+        }
+        None
     }
 
     /// Build the flattened-import alias map (local alias -> original symbol).

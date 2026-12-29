@@ -1,6 +1,6 @@
 # Interpreter: an integer beside a float in a list literal stays an integer
 
-**Status:** verification_pending
+**Status:** CLOSED (2026-12-29, wave5f2: verified on Stage-2 rc.86 + seed with float_list_literal_spec 11/11 and float_list_literal_hir_prevention_spec 6/6; see `doc/08_tracking/evidence/wave5f2_vp_specs_and_closures_2026-12-29.md`)
 **Severity:** P2
 **Found:** 2026-12-24
 

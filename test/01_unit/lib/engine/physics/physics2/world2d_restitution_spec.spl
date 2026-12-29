@@ -1,0 +1,99 @@
+# @cover src/lib/nogc_async_mut/engine/physics/world2d.spl 80%
+# @cover src/lib/nogc_async_mut/engine/physics/solver/tgs_solver.spl 80%
+# @cover src/lib/nogc_async_mut/engine/physics/backend_cpu/simd_solver.spl 80%
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+
+use std.spec.{describe, it, expect, step}
+use std.common.math.{math_abs}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.engine.math2d.{Vec2}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_2d}
+use std.nogc_async_mut.engine.physics.world2d.{PhysicsWorld2D}
+use std.nogc_async_mut.engine.physics.data.solver_body2d.{SolverBodyStore2D}
+use std.nogc_async_mut.engine.physics.data.constraint.{ContactConstraintSoA}
+use std.nogc_async_mut.engine.physics.solver.tgs_solver.{solve_velocity_constraints}
+use std.nogc_async_mut.engine.physics.backend_cpu.simd_solver.{CpuSimdSolver}
+
+fn node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+# Upward speed of a crate that touches the floor and moves down at `speed`, after one
+# fixed step (two substeps) without gravity.
+fn rebound(speed: f64, restitution: f64, iterations: i64) -> f64:
+    var config = default_physics_config_2d()
+    config.gravity = Vec2(x: 0.0, y: 0.0)
+    config.restitution = restitution
+    config.velocity_iterations = iterations
+    var world = PhysicsWorld2D.create(config)
+    world.add_static_body(node(1), 0.0, 0.0)
+    world.add_box_collider(node(1), 10.0, 0.5)
+    world.add_dynamic_body(node(2), 0.0, 1.0, 1.0)
+    world.add_box_collider(node(2), 0.5, 0.5)
+    world.set_velocity(node(2), 0.0, -speed)
+    world.fixed_step(1.0 / 120.0)
+    world.get_velocity(node(2)).y
+
+# Two unit masses that approach each other at 2 m/s each, with one contact between them.
+fn head_on_bodies() -> SolverBodyStore2D:
+    var bodies = SolverBodyStore2D.create()
+    bodies.add_dynamic(node(1), 0.0, 0.0, 1.0)
+    bodies.add_dynamic(node(2), 1.0, 0.0, 1.0)
+    bodies.set_velocity(0, 2.0, 0.0)
+    bodies.set_velocity(1, -2.0, 0.0)
+    bodies
+
+fn head_on_contact() -> ContactConstraintSoA:
+    var contacts = ContactConstraintSoA.create()
+    contacts.add(0, 1, 1.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0, 0)
+    contacts
+
+describe "PhysicsWorld2D restitution":
+    it "rebounds at restitution times the impact speed for any number of iterations":
+        """A crate at 4 m/s and restitution 0.5 leaves the floor at 2 m/s."""
+        # @req REQ-SSPEC-LIB
+        step("hit the floor with 1, 2 and the default number of iterations")
+        # oracle: damping 0.01/s acts once per substep of 1/240 s, before the bounce in the
+        # first and after it in the second: 0.5 * 4 * (1 - 0.01/240)^2 = 1.99983334
+        expect(math_abs(rebound(4.0, 0.5, 1) - 1.99983334) < 0.000001).to_equal(true)
+        expect(math_abs(rebound(4.0, 0.5, 2) - 1.99983334) < 0.000001).to_equal(true)
+        val default_iterations = default_physics_config_2d().velocity_iterations
+        expect(default_iterations > 2).to_equal(true)
+        expect(math_abs(rebound(4.0, 0.5, default_iterations) - 1.99983334) < 0.000001).to_equal(true)
+
+    it "does not bounce a slow contact or a contact without restitution":
+        """Below 1 m/s, or with restitution 0, the crate stops on the floor."""
+        # @req REQ-SSPEC-LIB
+        step("touch the floor at 0.9 m/s, then at 4 m/s with restitution 0")
+        # oracle: the closing speed is removed and nothing is added
+        for iterations in [1, 2, 6]:
+            expect(math_abs(rebound(0.9, 0.5, iterations)) < 0.000001).to_equal(true)
+            expect(math_abs(rebound(4.0, 0.0, iterations)) < 0.000001).to_equal(true)
+
+describe "2D velocity solvers restitution":
+    it "keeps the bounce in the scalar solver":
+        """Equal masses that close at 4 m/s separate at 2 m/s with restitution 0.5."""
+        # @req REQ-SSPEC-LIB
+        step("solve one head-on contact with 1, 2 and 6 iterations")
+        # oracle: momentum 0 and separation 0.5 * 4 = 2 give -1 and +1
+        for iterations in [1, 2, 6]:
+            var bodies = head_on_bodies()
+            var contacts = head_on_contact()
+            solve_velocity_constraints(bodies, contacts, iterations)
+            expect(math_abs(bodies.vel_x[0] + 1.0) < 0.000001).to_equal(true)
+            expect(math_abs(bodies.vel_x[1] - 1.0) < 0.000001).to_equal(true)
+
+    it "keeps the bounce in the batched solver":
+        """The colour-batched solver gives the same result as the scalar one."""
+        # @req REQ-SSPEC-LIB
+        step("solve one head-on contact with 1, 2 and 6 iterations")
+        # oracle: momentum 0 and separation 0.5 * 4 = 2 give -1 and +1
+        for iterations in [1, 2, 6]:
+            var config = default_physics_config_2d()
+            config.velocity_iterations = iterations
+            var solver = CpuSimdSolver.from_config(config)
+            var bodies = head_on_bodies()
+            var contacts = head_on_contact()
+            solver.solve(bodies, contacts)
+            expect(math_abs(bodies.vel_x[0] + 1.0) < 0.000001).to_equal(true)
+            expect(math_abs(bodies.vel_x[1] - 1.0) < 0.000001).to_equal(true)

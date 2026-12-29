@@ -866,6 +866,16 @@ impl Lowerer {
         if found_depth != want.depth || found_leaf == want.leaf || !is_primitive_array_elem(found_leaf) {
             return Ok(());
         }
+        // Seed-only compatibility: `hir/lower/expr/mod.rs` intentionally types
+        // `text.bytes()` / `text.to_bytes()` as `[i64]` for
+        // `seed_bytes_u8_boxtag_2026-07-17` (`rt_string_bytes` returns boxed ints),
+        // while Simple source canonically treats `.bytes()` as `[u8]`. Keep
+        // rejecting `[u8]` -> `[i64]` (packed-byte reads-an-eighth bug) and all
+        // other primitive array crossings; pure-Simple typecheck enforces full
+        // `[i64]` <-> `[u8]` invariance.
+        if want.leaf == TypeId::U8 && found_leaf == TypeId::I64 {
+            return Ok(());
+        }
         let want_name = primitive_array_elem_name(want.leaf).unwrap_or("unknown");
         let found_name = primitive_array_elem_name(found_leaf).unwrap_or("unknown");
         let (open, close) = ("[".repeat(want.depth), "]".repeat(want.depth));

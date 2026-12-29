@@ -817,6 +817,56 @@ impl HirLowering:
         val subj = if root_name != "": "`{root_name}: {handle}<T>`" else: "a `{handle}<T>` handle"
         self.error("E_IMMUTABLE_WRITE: cannot call mutable `me` method `{method_name}` on read-only view {subj}; use a `fn` method or `->` update instead", span)
 
+    me resolve_bare_type_alias_nominal_target(alias_sym: SymbolId) -> SymbolId:
+        """Follow a 0-param bare type/class alias chain (`alias MyBox = Box`,
+        `alias MyBox2 = MyBox`) in each alias's own declaring scope/owner so
+        caller-local same-named types cannot hijack constructors or static calls."""
+        var current_sym = alias_sym
+        var visited_ids: [i64] = []
+        val saved_scope = self.symbols.current_scope
+        while current_sym.is_valid():
+            if visited_ids.contains(current_sym.id):
+                self.symbols.current_scope = saved_scope
+                return SymbolId(id: -1)
+            visited_ids = visited_ids.push(current_sym.id)
+            val alias_pos = self.type_alias_position(current_sym)
+            if alias_pos < 0 or self.type_alias_parameters[alias_pos].len() != 0:
+                self.symbols.current_scope = saved_scope
+                return SymbolId(id: -1)
+            val bare_target: Type = self.type_alias_targets[alias_pos]
+            var bare_name = ""
+            match bare_target.kind:
+                case TypeKind.Named(nm, bare_args):
+                    if bare_args.len() == 0:
+                        bare_name = nm
+                case _: ()
+            if bare_name == "":
+                self.symbols.current_scope = saved_scope
+                return SymbolId(id: -1)
+            val owner = self.type_alias_owners[alias_pos]
+            self.symbols.current_scope = self.type_alias_scopes[alias_pos]
+            var next_sym = SymbolId(id: -1)
+            if owner != "" and owner != self.module_filename:
+                val qualified_id = self.symbols.lookup_qualified_type_raw(owner, bare_name)
+                if qualified_id >= 0:
+                    next_sym = SymbolId(id: qualified_id)
+            if not next_sym.is_valid():
+                next_sym = self.symbols.lookup_or_invalid(bare_name)
+            if not next_sym.is_valid():
+                self.symbols.current_scope = saved_scope
+                return SymbolId(id: -1)
+            if val next_info = self.symbols.get_symbol_raw(next_sym.id):
+                if next_info.kind == SymbolKind.Struct or next_info.kind == SymbolKind.Class or next_info.kind == SymbolKind.Enum:
+                    self.symbols.current_scope = saved_scope
+                    return next_sym
+                if next_info.kind == SymbolKind.TypeAlias:
+                    current_sym = next_sym
+                    continue
+            self.symbols.current_scope = saved_scope
+            return SymbolId(id: -1)
+        self.symbols.current_scope = saved_scope
+        SymbolId(id: -1)
+
     me lower_static_owner_receiver(receiver: Expr) -> HirExpr:
         var lowered = self.lower_hir_expr(receiver)
         val owner = _hir_expr_symbol_or_invalid(lowered.kind)
@@ -828,12 +878,25 @@ impl HirLowering:
             var alias_arguments: [HirType] = []
             for argument in receiver.explicit_call_types:
                 alias_arguments.push(self.lower_type(argument))
-            match self.lower_named_symbol_kind(owner, alias_arguments, receiver.span):
+            if alias_arguments.len() == 0:
+                val bare_target_sym = self.resolve_bare_type_alias_nominal_target(owner)
+                if bare_target_sym.is_valid():
+                    lowered.kind = HirExprKind.NamedVar(bare_target_sym, self.symbols.symbol_name_scalar_raw(bare_target_sym.id))
+                    return lowered
+            val saved_suppress = self.suppress_alias_deprecation_warn
+            self.suppress_alias_deprecation_warn = true
+            val expanded_static_kind = self.lower_named_symbol_kind(owner, alias_arguments, receiver.span)
+            self.suppress_alias_deprecation_warn = saved_suppress
+            match expanded_static_kind:
                 case HirTypeKind.Named(target, arguments):
                     lowered.kind = HirExprKind.NamedVar(target, self.symbols.symbol_name_scalar_raw(target.id))
                     if arguments.len() > 0:
                         lowered.has_type_ = true
                         lowered.type_ = HirType(kind: HirTypeKind.Named(target, arguments), span: receiver.span)
+                case HirTypeKind.Optional(_):
+                    lowered.kind = HirExprKind.NamedVar(SymbolId.invalid(), "Option")
+                case HirTypeKind.Result(_, _):
+                    lowered.kind = HirExprKind.NamedVar(SymbolId.invalid(), "Result")
                 case _: ()
             return lowered
         if receiver.explicit_call_types.len() == 0:
@@ -1847,8 +1910,24 @@ impl HirLowering:
             return lowered_host_gpu_lane
         match expr_kind_value:
             case ExprKind.Call(callee, args):
-                val call_callee_t: Expr = callee
+                var call_callee_t: Expr = callee
                 val call_args_t: [CallArg] = args
+                # Resolve builtin function aliases (`fn println = print`, `fn size = len`)
+                # ONLY when not shadowed by a lexical/local/module symbol (matching the
+                # len/sqrt guard below), before builtin desugars.
+                match call_callee_t.kind:
+                    case ExprKind.Ident(raw_callee_ident):
+                        val raw_callee_ident_t: text = raw_callee_ident
+                        if self.builtin_function_aliases.contains_key(raw_callee_ident_t) and not self.symbols.lookup_or_invalid(raw_callee_ident_t).is_valid():
+                            if self.deprecated_aliases.contains_key(raw_callee_ident_t):
+                                val dep_msg = self.deprecated_aliases[raw_callee_ident_t]
+                                if dep_msg != "":
+                                    self.warning("use of deprecated alias `" + raw_callee_ident_t + "`: " + dep_msg, call_callee_t.span)
+                                else:
+                                    self.warning("use of deprecated alias `" + raw_callee_ident_t + "`", call_callee_t.span)
+                            call_callee_t = Expr(kind: ExprKind.Ident(self.builtin_function_aliases[raw_callee_ident_t]), span: call_callee_t.span, explicit_call_types: call_callee_t.explicit_call_types)
+                    case _:
+                        pass
                 # `i32(x)` / `f64(x)`: fixed-width primitive type name used as
                 # a callee is a numeric CAST (see primitive_cast_type_kind).
                 # Lower it as HirExprKind.ConvertCall -- the callee name would
@@ -1941,7 +2020,50 @@ impl HirLowering:
                 for call_type in e.explicit_call_types:
                     val call_type_t: Type = call_type
                     hir_type_args = hir_type_args.push(self.lower_type(call_type_t))
-                val lowered_call_callee = self.lower_hir_expr(call_callee_t)
+                var lowered_call_callee = self.lower_hir_expr(call_callee_t)
+                # Expand type/class alias callees (`type Point2D = Point; Point2D(x: 1, y: 2)`,
+                # `alias IntBox = Box<i64>; IntBox(value: 7)`) to their underlying nominal
+                # constructor or primitive conversion target.
+                val alias_callee_sym = _hir_expr_symbol_or_invalid(lowered_call_callee.kind)
+                if alias_callee_sym.is_valid():
+                    if val alias_callee_info = self.symbols.get_symbol_raw(alias_callee_sym.id):
+                        if alias_callee_info.kind == SymbolKind.TypeAlias:
+                            var resolved_bare_ctor = false
+                            if hir_type_args.len() == 0:
+                                val bare_ctor_sym = self.resolve_bare_type_alias_nominal_target(alias_callee_sym)
+                                if bare_ctor_sym.is_valid():
+                                    lowered_call_callee = HirExpr(
+                                        kind: HirExprKind.NamedVar(bare_ctor_sym, self.symbols.symbol_name_scalar_raw(bare_ctor_sym.id)),
+                                        has_type_: false,
+                                        type_: HirType(kind: HirTypeKind.Unit, span: call_callee_t.span),
+                                        span: call_callee_t.span
+                                    )
+                                    resolved_bare_ctor = true
+                            if not resolved_bare_ctor:
+                                # ExprKind.Ident already emitted any deprecation warning for alias_callee_sym.
+                                val saved_suppress_ctor = self.suppress_alias_deprecation_warn
+                                self.suppress_alias_deprecation_warn = true
+                                val expanded_callee_kind = self.lower_named_symbol_kind(alias_callee_sym, hir_type_args, call_callee_t.span)
+                                self.suppress_alias_deprecation_warn = saved_suppress_ctor
+                                match expanded_callee_kind:
+                                    case HirTypeKind.Named(target_sym, expanded_args):
+                                        lowered_call_callee = HirExpr(
+                                            kind: HirExprKind.NamedVar(target_sym, self.symbols.symbol_name_scalar_raw(target_sym.id)),
+                                            has_type_: false,
+                                            type_: HirType(kind: HirTypeKind.Unit, span: call_callee_t.span),
+                                            span: call_callee_t.span
+                                        )
+                                        hir_type_args = expanded_args
+                                    case HirTypeKind.Int(_, _) | HirTypeKind.UInt(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str:
+                                        if hir_args.len() == 1 and not hir_args[0].has_name:
+                                            val cast_target = HirType(kind: expanded_callee_kind, span: e.span)
+                                            return HirExpr(
+                                                kind: HirExprKind.ConvertCall(hir_args[0].value, cast_target),
+                                                has_type_: true,
+                                                type_: cast_target,
+                                                span: e.span
+                                            )
+                                    case _: ()
                 # `IDENT<types>(` is always a generic call (one parse rule).
                 # Explicit type arguments on a value -- a local, parameter,
                 # constant or field -- mean the source was a comparison chain
@@ -2316,7 +2438,7 @@ impl HirLowering:
                 case ExprKind.Field(base, field):
                     val fld_base_t: Expr = base
                     val fld_name_t: text = field
-                    val fld_lowered_base = self.lower_hir_expr(fld_base_t)
+                    val fld_lowered_base = self.lower_static_owner_receiver(fld_base_t)
                     val fld_enum_owner = _hir_expr_symbol_or_invalid(fld_lowered_base.kind)
                     if fld_enum_owner.is_valid():
                         if val unit_enum_value = self.declared_enum_unit_value_expr(fld_enum_owner.id, fld_name_t, e.span):
@@ -2517,23 +2639,30 @@ impl HirLowering:
             case ExprKind.Ident(name):
                 # Typed rebind: extracted ANY-ish payload misreads on stage4
                 # when consumed directly (bug doc iteration 18).
-                val ident_name_t: text = name
-                # Cycle-160 (v21, 2026-10-18): the `if val` presence bind of
-                # this lookup optional copied the Some payload from an
-                # erased-draw optional and SIGSEGV'd inside lower_hir_expr
-                # (instrumented run: last [unbox] site before the crash; wild
-                # word 0x...577128 on the payload copy). Guard on nil BEFORE
-                # any unbox, then bind the payload ONCE into an annotated
-                # concrete local (the codec-pool single-read class) and use
-                # that word for both consumers. Outcomes are unchanged:
-                # absent (either level of nil) -> lower_unresolved_ident;
-                # present -> NamedVar. (The older NOTE's nil-recheck is
-                # subsumed by the pre-guard.)
+                var ident_name_t: text = name
+                # Lexical lookup FIRST: a local variable or parameter with the
+                # same name as a builtin alias (`fn size = len`; `fn f(size: i64)`)
+                # must bind to the lexical symbol, never rewrite to the builtin
+                # or emit a false deprecation warning.
                 var resolved_ident_symbol: SymbolId? = None
                 if val candidate_symbol = self.symbols.lookup(ident_name_t):
                     if candidate_symbol.is_valid() and candidate_symbol.id < self.symbols.next_symbol_id:
                         resolved_ident_symbol = Some(candidate_symbol)
+                if resolved_ident_symbol.is_none() and self.builtin_function_aliases.contains_key(ident_name_t):
+                    if self.deprecated_aliases.contains_key(ident_name_t):
+                        val dep_msg = self.deprecated_aliases[ident_name_t]
+                        if dep_msg != "":
+                            self.warning("use of deprecated alias `" + ident_name_t + "`: " + dep_msg, e.span)
+                        else:
+                            self.warning("use of deprecated alias `" + ident_name_t + "`", e.span)
+                    ident_name_t = self.builtin_function_aliases[ident_name_t]
                 if val found_symbol = resolved_ident_symbol:
+                    if self.deprecated_symbol_ids.contains_key(found_symbol.id):
+                        val dep_msg = self.deprecated_symbol_ids[found_symbol.id]
+                        if dep_msg != "":
+                            self.warning("use of deprecated alias `" + ident_name_t + "`: " + dep_msg, e.span)
+                        else:
+                            self.warning("use of deprecated alias `" + ident_name_t + "`", e.span)
                     # Under a --entry-closure bootstrap build, a
                     # cross-module imported (or same-module,
                     # non-entry-module) function's stored symbol name may
