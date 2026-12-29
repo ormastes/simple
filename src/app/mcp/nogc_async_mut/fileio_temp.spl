@@ -1,7 +1,8 @@
 # Temporary File Manager
 # Manages session-based temporary directories for file I/O redirection
 
-use std.nogc_sync_mut.io.process_ops.{shell_output_default}
+use std.nogc_async_mut.io.dir_ops.{dir_create_all, dir_list, dir_remove_all, is_dir}
+use std.nogc_async_mut.io.time_ops.{time_now_seconds}
 use nogc_async_mut.path.{basename}
 
 val NL = "\n"
@@ -60,7 +61,7 @@ class TempManager:
     # Get temp path for a file
     me get_temp_path(original_path: text) -> text:
         val session = self.get_session()
-        val filename = basename(original_path)
+        val filename = _temp_safe_entry_name(basename(original_path))
         val temp_path = session.base_dir + "/" + filename
 
         # Track file in session
@@ -104,6 +105,8 @@ class TempManager:
         val sessions = self.list_sessions()
 
         for session_dir in sessions:
+            if not _temp_is_safe_session_name(session_dir):
+                continue
             # Get session creation time from directory name
             val parts = session_dir.split("_")
             if parts.len() < 2:
@@ -125,29 +128,33 @@ class TempManager:
         if not self.dir_exists(self.base_dir):
             return []
 
-        val output = shell_output_default("ls -1 '{self.base_dir}' 2>/dev/null || echo ''", "")
-        if output.len() == 0:
-            return []
-
-        output.split(NL).filter(_1.trim().len() > 0)
+        val entries = dir_list(self.base_dir)
+        var out: [text] = []
+        for entry in entries:
+            val trimmed = entry.trim()
+            if _temp_is_safe_session_name(trimmed):
+                out.push(trimmed)
+        out
 
     # Ensure directory exists
     me ensure_dir(path: text):
-        shell_output_default("mkdir -p '{path}'", "")
+        if path != "" and not path.contains("\u{0}"):
+            val _ok = dir_create_all(path)
 
     # Check if directory exists
     fn dir_exists(path: text) -> bool:
-        val result = shell_output_default("test -d '{path}' && echo yes || echo no", "no")
-        result == "yes"
+        if path == "" or path.contains("\u{0}"):
+            return false
+        is_dir(path)
 
     # Remove directory recursively
     me remove_dir(path: text):
-        shell_output_default("rm -rf '{path}'", "")
+        if path != "" and not path.contains("\u{0}") and not path.contains(".."):
+            val _rc = dir_remove_all(path)
 
     # Get current timestamp (seconds since epoch)
     fn get_timestamp() -> i64:
-        val output = shell_output_default("date +%s", "0")
-        parse_i64_safe(output.trim())
+        time_now_seconds()
 
 # Create temp manager from config
 fn create_temp_manager(base_dir: text, session_prefix: text, cleanup_on_exit: bool, max_age_hours: i64) -> TempManager:
@@ -168,8 +175,21 @@ fn create_temp_manager(base_dir: text, session_prefix: text, cleanup_on_exit: bo
     manager
 
 
+fn _temp_is_safe_session_name(name: text) -> bool:
+    if name == "" or name == "." or name == ".." or name.contains("/") or name.contains("\\") or name.contains("..") or name.contains("\u{0}"):
+        return false
+    true
+
+fn _temp_safe_entry_name(raw: text) -> text:
+    if not _temp_is_safe_session_name(raw):
+        return "invalid_name"
+    raw
+
 fn parse_i64_safe(s: text) -> i64:
     val trimmed = s.trim()
-    if trimmed == "":
+    if trimmed == "" or trimmed.len() > 18:
         return 0
-    to_int(trimmed)
+    for ch in trimmed:
+        if ch < "0" or ch > "9":
+            return 0
+    int(trimmed)

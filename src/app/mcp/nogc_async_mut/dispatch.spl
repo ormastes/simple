@@ -87,7 +87,7 @@ class DispatchRegistry:
             audit_sink_count: 0 as i64)
 
     me register(entry: DispatchEntry) -> ():
-        self.entries = self.entries + [entry]
+        self.entries.push(entry)
 
     me record_audit() -> ():
         self.audit_sink_count = self.audit_sink_count + (1 as i64)
@@ -142,8 +142,51 @@ fn _gate_filtered(scan_kind: text, raw_bytes: [u8]) -> FilteredBody:
         return FilteredBody(decision: GateDecision.Redact, body: "REDACTED".bytes())
     FilteredBody(decision: GateDecision.Pass, body: raw_bytes)
 
+fn _dispatch_json_ctrl_escape(b: i64) -> text:
+    if b == 10:
+        return "\\n"
+    if b == 13:
+        return "\\r"
+    if b == 9:
+        return "\\t"
+    val hex = "0123456789ABCDEF"
+    val hi = b / 16
+    val lo = b % 16
+    "\\u00" + hex.substring(hi, hi + 1) + hex.substring(lo, lo + 1)
+
+fn _dispatch_escape_json(s: text) -> text:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            break
+        i = i + 1
+    if i == n:
+        return s
+    var parts: [text] = []
+    if i > 0:
+        parts.push(s.substring(0, i))
+    var span_start = i
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            if i > span_start:
+                parts.push(s.substring(span_start, i))
+            if b == 34:
+                parts.push("\\\"")
+            elif b == 92:
+                parts.push("\\\\")
+            else:
+                parts.push(_dispatch_json_ctrl_escape(b))
+            span_start = i + 1
+        i = i + 1
+    if span_start < n:
+        parts.push(s.substring(span_start, n))
+    parts.join("")
+
 fn _ok_envelope(f: FilteredBody) -> text:
-    val body_text = _bytes_text(f.body)
+    val body_text = _dispatch_escape_json(_bytes_text(f.body))
     val status = match f.decision:
         GateDecision.Pass: "ok"
         # Hold withholds the body pending review -- it is NOT a pass. Omitting
@@ -157,15 +200,17 @@ fn _ok_envelope(f: FilteredBody) -> text:
     "{\"status\":\"{status}\",\"body\":\"{body_text}\"}"
 
 fn _error_envelope(code: text, reason: text) -> text:
-    "{\"status\":\"error\",\"code\":\"{code}\",\"reason\":\"{reason}\"}"
+    val safe_code = _dispatch_escape_json(code)
+    val safe_reason = _dispatch_escape_json(reason)
+    "{\"status\":\"error\",\"code\":\"{safe_code}\",\"reason\":\"{safe_reason}\"}"
 
 fn _bytes_text(b: [u8]) -> text:
-    var result = ""
+    var parts: [text] = []
     var i = 0
     while i < b.len():
-        result = result + char_from_code(b[i] as i64)
+        parts.push(char_from_code(b[i] as i64))
         i = i + 1
-    result
+    parts.join("")
 
 fn _placeholder_entry() -> DispatchEntry:
     DispatchEntry(

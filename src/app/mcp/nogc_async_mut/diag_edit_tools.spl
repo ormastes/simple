@@ -7,7 +7,7 @@
 #   simple_run        - Execute file and capture errors with source annotation
 
 use std.io.{file_read, file_write}
-use std.nogc_async_mut.io.process_ops.{shell}
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
 use std.io.{cwd}
 use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, parse_int_arg, min_int, extract_arg, make_tool_result, make_error_response, make_tool_schema_multi}
 use std.nogc_async_mut.mcp.helpers.{escape_json}
@@ -203,12 +203,24 @@ pub fn handle_simple_multi_edit(id: text, body: text) -> text:
 
     make_tool_result(id, out_parts.join(""))
 
+fn _diag_edit_is_safe_operand(value: text) -> bool:
+    if value.contains("\u{0}"):
+        return false
+    val t = value.trim()
+    if t.starts_with("-"):
+        return false
+    true
+
 pub fn handle_simple_run(id: text, body: text) -> text:
     val path = extract_arg(body, "path")
     if path == "":
         return make_error_response(id, -32602, "Missing required parameter: path")
+    if not _diag_edit_is_safe_operand(path):
+        return make_error_response(id, -32602, "Invalid parameter path: leading '-' or NUL byte disallowed")
 
     val args_str = extract_arg(body, "args")
+    if args_str.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter args: NUL byte disallowed")
     val timeout_str = extract_arg(body, "timeout_sec")
     var timeout = 10
     if timeout_str != "":
@@ -216,23 +228,26 @@ pub fn handle_simple_run(id: text, body: text) -> text:
         match tr:
             Ok(v): timeout = v
             Err(_): pass
+    if timeout < 1:
+        timeout = 10
+    elif timeout > 300:
+        timeout = 300
 
-    # Build command
+    # Spawn directly with literal argv (no shell) and bounded timeout/output.
     val _bin = _mcp_find_simple_binary()
-    var cmd = "timeout " + timeout.to_string() + " " + _bin + " " + path
-    if args_str != "":
-        cmd = cmd + " " + args_str
-    cmd = cmd + " 2>&1"
+    var argv: [text] = ["run", path]
+    for w in args_str.replace("\t", " ").replace("\n", " ").split(" "):
+        if w != "":
+            argv.push(w)
 
-    val result = shell(cmd)
-    val exit_code = result.exit_code ?? 1
-    val output = result.stdout ?? ""
+    val (stdout, stderr, exit_code) = process_run_bounded(_bin, argv, timeout * 1000, 4194304)
+    val output = stdout + stderr
 
     var resp_parts: [text] = []
     resp_parts.push("-- run " + path + " --{NL}")
     resp_parts.push("exit_code: " + exit_code.to_string() + NL)
 
-    if exit_code == 124:
+    if exit_code == 124 or (exit_code == -1 and output.contains("[TIMEOUT: Process killed after ")):
         resp_parts.push("TIMEOUT: process killed after " + timeout.to_string() + "s{NL}")
 
     resp_parts.push("{NL}-- output --{NL}")

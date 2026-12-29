@@ -7,7 +7,8 @@
 #   simple_status  - Project diagnostic overview
 
 use std.io.{file_read}
-use std.nogc_async_mut.io.process_ops.{shell, ProcessResult}
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
+use std.nogc_async_mut.io.dir_ops.{dir_list, is_dir}
 use std.io.{cwd}
 use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, parse_int_arg, min_int, extract_arg, make_tool_result, make_error_response, make_tool_schema_multi}
 use std.nogc_async_mut.mcp.helpers.{escape_json, register_tool}
@@ -197,13 +198,52 @@ pub fn handle_simple_diagnostics(id: text, body: text) -> text:
     val result = LB() + jp("content", content_arr) + "," + jp("structuredContent", structured) + RB()
     make_tool_result(id, result)
 
+fn _diag_read_is_safe_operand(value: text) -> bool:
+    if value.contains("\u{0}"):
+        return false
+    val t = value.trim()
+    if t.starts_with("-"):
+        return false
+    true
+
+fn _diag_read_find_spl_files(dir: text, limit: i64) -> [text]:
+    var files: [text] = []
+    if dir == "" or dir.contains("\u{0}") or limit <= 0:
+        return files
+    if not is_dir(dir):
+        if dir.ends_with(".spl"):
+            files.push(dir)
+        return files
+    var queue: [text] = [dir]
+    var head: i64 = 0
+    var dirs_visited: i64 = 0
+    while head < queue.len() and dirs_visited < 2000 and files.len() < limit:
+        val cur = queue[head]
+        head = head + 1
+        dirs_visited = dirs_visited + 1
+        var entries = dir_list(cur)
+        entries.sort()
+        for entry in entries:
+            if entry == "" or entry == "." or entry == ".." or entry == ".git" or entry == "build" or entry == "target" or entry == "node_modules":
+                continue
+            val full = if cur.ends_with("/"): cur + entry else: cur + "/" + entry
+            if entry.ends_with(".spl") and not is_dir(full):
+                files.push(full)
+                if files.len() >= limit:
+                    break
+            elif is_dir(full):
+                queue.push(full)
+    files
+
 pub fn handle_simple_symbols(id: text, body: text) -> text:
     val path = extract_arg(body, "path")
     if path == "":
         return make_error_response(id, -32602, "Missing required parameter: path")
-    val result = shell("timeout 30 " + cwd() + "/bin/simple run src/app/cli/query_visibility.spl symbols " + path + " --requester " + path)
-    val out = result.stdout ?? ""
-    if result.exit_code != 0:
+    if not _diag_read_is_safe_operand(path):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    val (stdout, stderr, exit_code) = process_run_bounded(cwd() + "/bin/simple", ["run", "src/app/cli/query_visibility.spl", "symbols", path, "--requester", path], 30000, 4194304)
+    val out = stdout + stderr
+    if exit_code != 0:
         return make_error_response(id, -32602, "Could not list symbols for: " + path)
     make_tool_result(id, out)
 
@@ -214,16 +254,19 @@ pub fn handle_simple_status(id: text, body: text) -> text:
     var file_list: [text] = []
 
     if paths_str != "":
-        # Use provided paths
+        if paths_str.contains("\u{0}"):
+            return make_error_response(id, -32602, "Invalid parameter paths: NUL byte disallowed")
+        # Use provided paths (capped at 50)
         val parts = paths_str.split(",")
         for part in parts:
             val trimmed = part.trim()
-            if trimmed != "":
+            if trimmed != "" and _diag_read_is_safe_operand(trimmed):
                 file_list.push(trimmed)
+                if file_list.len() >= 50:
+                    break
     else:
         # Use jj diff to find recently changed files, fallback to directory scan
-        val jj_result = shell("timeout 10 jj --no-pager --color never diff -r @ --stat 2>/dev/null")
-        val jj_out = jj_result.stdout ?? ""
+        val (jj_out, _jj_err, _jj_exit) = process_run_bounded("jj", ["--no-pager", "--color", "never", "diff", "-r", "@", "--stat"], 10000, 1048576)
         if jj_out.trim() != "":
             val jj_lines = jj_out.split(NL)
             for jl in jj_lines:
@@ -233,23 +276,20 @@ pub fn handle_simple_status(id: text, body: text) -> text:
                     val pipe_idx = jt.index_of(" |")
                     if pipe_idx > 0:
                         val fname = jt.substring(0, pipe_idx).trim()
-                        if fname.ends_with(".spl"):
+                        if fname.ends_with(".spl") and _diag_read_is_safe_operand(fname):
                             file_list.push(fname)
-                    elif jt.ends_with(".spl"):
+                    elif jt.ends_with(".spl") and _diag_read_is_safe_operand(jt):
                         file_list.push(jt)
+                    if file_list.len() >= 50:
+                        break
         else:
-            # Fallback: scan directory
+            # Fallback: bounded Pure Simple directory scan
             var scan_dir = "src/"
             if directory != "":
+                if not _diag_read_is_safe_operand(directory):
+                    return make_error_response(id, -32602, "Invalid parameter directory: leading '-' or NUL byte disallowed")
                 scan_dir = directory
-            val find_result = shell("timeout 10 find " + scan_dir + " -name '*.spl' -type f | sort | head -50")
-            val find_out = find_result.stdout ?? ""
-            if find_out.trim() != "":
-                val find_lines = find_out.split(NL)
-                for fl in find_lines:
-                    val ft = fl.trim()
-                    if ft != "":
-                        file_list.push(ft)
+            file_list = _diag_read_find_spl_files(scan_dir, 50)
 
     # Run diagnostics on each file
     var out_parts: [text] = []

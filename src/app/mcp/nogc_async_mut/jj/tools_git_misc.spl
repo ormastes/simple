@@ -4,7 +4,7 @@
 
 use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, extract_nested_string, extract_arguments_dict}
 use std.nogc_async_mut.mcp.helpers_compat.{make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int}
-use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run, jj_run_with_args, shell_quote}
+use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run_with_args, jj_is_safe_operand}
 use app.mcp.nogc_async_mut.jj.warning.{git_compat_warning, git_compat_warning_no_equiv, show_warnings, handle_git_result_simple}
 use std.nogc_async_mut.mcp.helpers.{NL}
 
@@ -29,10 +29,12 @@ pub fn handle_git_reset(id: String, body: String, repo_path: String) -> String:
     val warning = git_compat_warning("git_reset", "jj restore/abandon", "jj_restore")
     if mode == "hard":
         # hard reset -> jj restore (discard all changes)
-        var cmd = "restore"
+        if not jj_is_safe_operand(revision):
+            return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+        var cmd_args: [String] = ["restore"]
         if revision != "":
-            cmd = cmd + " --from " + shell_quote(revision)
-        val result = jj_run(cmd, repo_path)
+            cmd_args.push("--from=" + revision)
+        val result = jj_run_with_args(cmd_args, repo_path)
         if result.success:
             var msg = warning
             msg = msg + "Note: 'git reset --hard' translates to 'jj restore' which discards working copy changes.{NL}"
@@ -101,7 +103,9 @@ pub fn handle_git_revert(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
     if revision == "":
         return make_error_response(id, -32602, "Missing required parameter: revision")
-    handle_git_result_simple(id, jj_run("revert -r " + shell_quote(revision), repo_path), "git_revert", "jj revert", "jj_revert")
+    if not jj_is_safe_operand(revision):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    handle_git_result_simple(id, jj_run_with_args(["revert", "--revisions=" + revision], repo_path), "git_revert", "jj revert", "jj_revert")
 
 # =============================================================================
 # Tool 24: git_bisect -> manual workflow explanation
@@ -151,7 +155,7 @@ pub fn handle_git_config(id: String, body: String, repo_path: String) -> String:
     val value = args.get("value") ?? ""
     val warning = git_compat_warning("git_config", "jj config", "jj_config")
     if action == "list":
-        val result = jj_run("config list", repo_path)
+        val result = jj_run_with_args(["config", "list"], repo_path)
         if result.success:
             make_tool_result(id, warning + result.stdout)
         else:
@@ -159,7 +163,9 @@ pub fn handle_git_config(id: String, body: String, repo_path: String) -> String:
     elif action == "get":
         if name == "":
             return make_error_response(id, -32602, "Missing required parameter: name (for get)")
-        val result = jj_run("config get " + shell_quote(name), repo_path)
+        if not jj_is_safe_operand(name):
+            return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+        val result = jj_run_with_args(["config", "get", "--", name], repo_path)
         if result.success:
             make_tool_result(id, warning + result.stdout)
         else:
@@ -167,7 +173,9 @@ pub fn handle_git_config(id: String, body: String, repo_path: String) -> String:
     elif action == "set":
         if name == "" or value == "":
             return make_error_response(id, -32602, "Missing required parameters: name, value (for set)")
-        val result = jj_run("config set --user " + shell_quote(name) + " " + shell_quote(value), repo_path)
+        if not jj_is_safe_operand(name) or value.contains("\u{0}"):
+            return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+        val result = jj_run_with_args(["config", "set", "--user", "--", name, value], repo_path)
         if result.success:
             make_tool_result(id, warning + result.stdout)
         else:
@@ -198,7 +206,7 @@ pub fn handle_git_worktree(id: String, body: String, repo_path: String) -> Strin
     val name = args.get("name") ?? ""
     val warning = git_compat_warning("git_worktree", "jj workspace", "jj_workspace")
     if action == "list":
-        val result = jj_run("workspace list", repo_path)
+        val result = jj_run_with_args(["workspace", "list"], repo_path)
         if result.success:
             make_tool_result(id, warning + result.stdout)
         else:
@@ -206,10 +214,14 @@ pub fn handle_git_worktree(id: String, body: String, repo_path: String) -> Strin
     elif action == "add":
         if path == "":
             return make_error_response(id, -32602, "Missing required parameter: path (for add)")
-        var cmd = "workspace add " + shell_quote(path)
+        if not jj_is_safe_operand(path) or not jj_is_safe_operand(name):
+            return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+        var cmd_args: [String] = ["workspace", "add"]
         if name != "":
-            cmd = cmd + " --name " + shell_quote(name)
-        val result = jj_run(cmd, repo_path)
+            cmd_args.push("--name=" + name)
+        cmd_args.push("--")
+        cmd_args.push(path)
+        val result = jj_run_with_args(cmd_args, repo_path)
         if result.success:
             make_tool_result(id, warning + result.stdout)
         else:
@@ -217,7 +229,9 @@ pub fn handle_git_worktree(id: String, body: String, repo_path: String) -> Strin
     elif action == "forget":
         if name == "":
             return make_error_response(id, -32602, "Missing required parameter: name (for forget)")
-        val result = jj_run("workspace forget " + shell_quote(name), repo_path)
+        if not jj_is_safe_operand(name):
+            return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+        val result = jj_run_with_args(["workspace", "forget", "--", name], repo_path)
         if result.success:
             make_tool_result(id, warning + result.stdout)
         else:
@@ -236,6 +250,8 @@ pub fn handle_git_set_working_dir(id: String, body: String, repo_path: String) -
     val path = extract_nested_string(body, "arguments", "path")
     if path == "":
         return make_error_response(id, -32602, "Missing required parameter: path")
+    if not jj_is_safe_operand(path):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
     # Return success with the path - main.spl will detect and update state
     make_tool_result(id, "SET_REPO_PATH:" + path)
 

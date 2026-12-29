@@ -1,0 +1,161 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-APP
+#
+# @cover src/app/mcp/nogc_async_mut/fileio_json.spl
+# @cover src/app/mcp/nogc_async_mut/fileio_server.spl
+# @cover src/app/mcp/nogc_async_mut/fileio_protection.spl
+# @cover src/app/mcp/nogc_async_mut/fileio_temp.spl
+# @cover src/app/mcp/nogc_async_mut/fileio_simple.spl
+# @cover src/app/mcp/nogc_async_mut/protocol.spl
+# @cover src/app/mcp/nogc_async_mut/error_handler.spl
+# @cover src/app/mcp/nogc_async_mut/main_lazy_json.spl
+# @cover src/app/mcp/nogc_async_mut/main_lazy_remote_test_tools.spl
+# @cover src/app/mcp/nogc_async_mut/jj/jj_runner.spl
+# @cover src/app/mcp/nogc_async_mut/jj/tools_jj_bookmarks.spl
+# @cover src/app/mcp/nogc_async_mut/jj/tools_git_branch.spl
+# @cover src/app/mcp/nogc_async_mut/diag_vcs_tools.spl
+# @cover src/app/mcp/nogc_async_mut/resources.spl
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_exists, file_delete, dir_create_all, dir_remove_all, getpid}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.mcp.nogc_async_mut.fileio_json.{escape_json, jp, extract_json_string_v2, extract_json_value, parse_params_json}
+use app.mcp.nogc_async_mut.fileio_server.{FileIOServer}
+use app.mcp.nogc_async_mut.fileio_simple.{check_protection, handle_safe_write}
+use app.mcp.nogc_async_mut.fileio_temp.{parse_i64_safe, _temp_is_safe_session_name, _temp_safe_entry_name}
+use app.mcp.nogc_async_mut.protocol.{protocol_content_length_or_zero, _protocol_strip_content_length_header}
+use app.mcp.nogc_async_mut.error_handler.{ErrorCategory, mcp_error}
+use app.mcp.nogc_async_mut.main_lazy_json.{escape_json as lazy_escape_json, extract_field as lazy_extract_field}
+use app.mcp.nogc_async_mut.main_lazy_remote_test_tools.{_rtest_is_safe_path}
+use app.mcp.nogc_async_mut.jj.jj_runner.{jj_is_safe_operand, shell_quote, jj_split_words}
+use app.mcp.nogc_async_mut.jj.tools_jj_bookmarks.{handle_jj_bookmark_create}
+use app.mcp.nogc_async_mut.jj.tools_git_branch.{handle_git_merge, handle_git_cherry_pick}
+use app.mcp.nogc_async_mut.jj.tools_git_misc.{handle_git_set_working_dir}
+use app.mcp.nogc_async_mut.diag_vcs_tools.{handle_simple_diff, handle_simple_log, handle_simple_squash, handle_simple_new}
+use app.mcp.nogc_async_mut.resources.{_resolve_confined_path}
+
+fn _arg_body(key: text, value: text) -> text:
+    val q = "\""
+    val lb = "{"
+    val rb = "}"
+    lb + q + "params" + q + ":" + lb + q + "arguments" + q + ":" + lb + q + key + q + ":" + q + escape_json(value) + q + rb + rb + rb
+fn _sandbox_dir() -> text:
+    val d = get_temp_dir() + "/simple_mcp_nogc_async_harden_" + str(getpid())
+    val _mk = dir_create_all(d)
+    d
+
+describe "MCP nogc_async_mut FileIO hardening":
+    it "escapes control characters and quotes in fileio_json":
+        step("escape_json escapes quotes, backslashes, CR/LF/TAB and C0 controls")
+        val escaped = escape_json("a\"b\\c\nd\re\tf\u0001\u001B")
+        expect(escaped).to_equal("a\\\"b\\\\c\\nd\\re\\tf\\u0001\\u001B")
+        expect(jp("k\"ey", "\"v\"")).to_equal("\"k\\\"ey\":\"v\"")
+
+    it "handles escaped quotes and unclosed braces in fileio_json parsers":
+        step("extract_json_string_v2 respects escaped quotes and requires colon")
+        val json = "{\"note\":\"say \\\"hi\\\"\",\"path\":\"/tmp/a\"}"
+        expect(extract_json_string_v2(json, "note")).to_equal("say \\\"hi\\\"")
+        expect(extract_json_string_v2(json, "path")).to_equal("/tmp/a")
+        expect(extract_json_value("{\"id\":\"a\\\"b\"}", "id")).to_equal("\"a\\\"b\"")
+        expect(parse_params_json("{\"params\":{\"a\":1")).to_equal("{}")
+
+    it "escapes JSON in FileIOServer responses and file lists":
+        step("success_response, error_response, and files_to_json escape special chars")
+        val server = FileIOServer.init("/tmp/nonexistent_fileio_harden_cfg.sdn")
+        val ok = server.success_response("line1\n\"quoted\"\\end")
+        expect(ok).to_contain("\\n")
+        expect(ok).to_contain("\\\"quoted\\\"")
+        expect(ok).to_contain("\\\\end")
+        val err = server.error_response("bad \"msg\"\n")
+        expect(err).to_contain("\\\"msg\\\"\\n")
+        val fl = server.files_to_json(["a\"b.txt"])
+        expect(fl).to_equal("[\"a\\\"b.txt\"]")
+
+    it "rejects path traversal and NUL in fileio_simple and fileio_temp helpers":
+        step("fileio_simple normalizes traversal paths")
+        expect(check_protection("build/../CLAUDE.md", "write")).to_contain("DENIED")
+        expect(check_protection("build/../../etc/passwd", "write")).to_contain("DENIED")
+        expect(check_protection("a\u{0}b", "read")).to_contain("DENIED")
+        expect(handle_safe_write("test/../../escape.txt", "x")).to_contain("ERROR")
+        step("fileio_temp rejects traversal names and non-numeric timestamps")
+        expect(_temp_is_safe_session_name("../evil")).to_equal(false)
+        expect(_temp_is_safe_session_name("a/b")).to_equal(false)
+        expect(_temp_is_safe_session_name("session_123")).to_equal(true)
+        expect(_temp_safe_entry_name("..")).to_equal("invalid_name")
+        expect(parse_i64_safe("abc")).to_equal(0)
+        expect(parse_i64_safe("99999999999999999999")).to_equal(0)
+        expect(parse_i64_safe("12345")).to_equal(12345)
+
+describe "MCP nogc_async_mut protocol, JSON, and error hardening":
+    it "bounds Content-Length and parses header case-insensitively":
+        step("Content-Length rejects overflow, zero, negative, and oversized values")
+        expect(protocol_content_length_or_zero("128")).to_equal(128)
+        expect(protocol_content_length_or_zero("16777216")).to_equal(16777216)
+        expect(protocol_content_length_or_zero("16777217")).to_equal(0)
+        expect(protocol_content_length_or_zero("999999999999999")).to_equal(0)
+        expect(protocol_content_length_or_zero("-5")).to_equal(0)
+        expect(protocol_content_length_or_zero("12x")).to_equal(0)
+        expect(_protocol_strip_content_length_header("content-length: 42")).to_equal("42")
+        expect(_protocol_strip_content_length_header("Content-Length: 7")).to_equal("7")
+
+    it "escapes JSON in McpError and main_lazy_json":
+        step("McpError.to_json_rpc escapes quotes and control chars")
+        val err = mcp_error(ErrorCategory.Validation, "bad \"val\"\n").with_details("det\\1")
+        val js_err = err.to_json_rpc()
+        expect(js_err).to_contain("\\\"val\\\"\\n")
+        expect(js_err).to_contain("det\\\\1")
+        step("main_lazy_json escapes C0 controls and handles escaped quotes in extract_field")
+        expect(lazy_escape_json("x\u0008\u000C\u001By")).to_equal("x\\u0008\\u000C\\u001By")
+        expect(lazy_extract_field("{\"a\":\"hello \\\"world\\\"\"}", "a")).to_equal("hello \\\"world\\\"")
+
+describe "MCP nogc_async_mut command injection and traversal hardening":
+    it "rejects unsafe remote_test_run paths":
+        step("remote_test_run path validator rejects shell metacharacters and traversal")
+        expect(_rtest_is_safe_path("test/01_unit/foo_spec.spl")).to_equal(true)
+        expect(_rtest_is_safe_path("test/a.spl; touch /tmp/x")).to_equal(false)
+        expect(_rtest_is_safe_path("test/$(id).spl")).to_equal(false)
+        expect(_rtest_is_safe_path("../etc/passwd")).to_equal(false)
+        expect(_rtest_is_safe_path("-f")).to_equal(false)
+
+    it "hardens jj_runner and prevents shell execution in jj/git/diag handlers":
+        step("jj_runner validates operands and quotes metacharacters")
+        expect(jj_is_safe_operand("main")).to_equal(true)
+        expect(jj_is_safe_operand("-r")).to_equal(false)
+        expect(jj_is_safe_operand("a\u{0}b")).to_equal(false)
+        expect(shell_quote("a\tb")).to_equal("'a\tb'")
+        expect(shell_quote("a*b")).to_equal("'a*b'")
+        expect(shell_quote("safe_ref-1.2")).to_equal("safe_ref-1.2")
+        expect(jj_split_words("a\tb\nc")).to_equal(["a", "b", "c"])
+
+        step("hostile payloads never execute via shell in jj or diag handlers")
+        val d = _sandbox_dir()
+        val sentinel = d + "/PWNED"
+        val _del = file_delete(sentinel)
+        val payload = "x; touch " + sentinel
+        val body_bm = _arg_body("name", payload)
+        val body_br = _arg_body("branches", payload)
+        val body_rev = _arg_body("revisions", payload)
+        val _r1 = handle_jj_bookmark_create("1", body_bm, d)
+        val _r2 = handle_git_merge("2", body_br, d)
+        val _r3 = handle_git_cherry_pick("3", body_rev, d)
+        val _r4 = handle_simple_diff("4", _arg_body("revision", payload))
+        val _r5 = handle_simple_log("5", _arg_body("revsets", payload))
+        val _r6 = handle_simple_squash("6", _arg_body("revision", payload))
+        val _r7 = handle_simple_new("7", _arg_body("revision", payload))
+        val exists_after = file_exists(sentinel)
+        val _rm = dir_remove_all(d)
+        expect(exists_after).to_equal(false)
+
+        step("leading '-' option smuggling rejected in jj/diag handlers")
+        expect(handle_jj_bookmark_create("10", _arg_body("name", "--config=x"), ".")).to_contain("-32602")
+        expect(handle_git_set_working_dir("11", _arg_body("path", "--evil"), ".")).to_contain("-32602")
+        expect(handle_simple_diff("12", _arg_body("revision", "--config=x"))).to_contain("-32602")
+        expect(handle_simple_log("13", _arg_body("revsets", "-r"))).to_contain("-32602")
+
+    it "confines resource paths inside root":
+        step("_resolve_confined_path rejects traversal and outside absolute paths")
+        expect(_resolve_confined_path("/workspace/proj", "src/a.spl")).to_equal("/workspace/proj/src/a.spl")
+        expect(_resolve_confined_path("/workspace/proj", "../../etc/passwd")).to_equal("")
+        expect(_resolve_confined_path("/workspace/proj", "/etc/passwd")).to_equal("")
+        expect(_resolve_confined_path("/workspace/proj", "src/a\u{0}b")).to_equal("")

@@ -4,7 +4,7 @@
 
 use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, extract_nested_string, extract_arguments_dict}
 use std.nogc_async_mut.mcp.helpers_compat.{make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int}
-use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run, jj_run_with_args, shell_quote}
+use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run_with_args, jj_is_safe_operand, jj_split_words}
 use app.mcp.nogc_async_mut.jj.warning.{git_compat_warning, git_compat_warning_no_equiv, show_warnings, handle_git_result_simple}
 use std.nogc_async_mut.mcp.helpers.{NL}
 
@@ -16,7 +16,7 @@ pub fn schema_git_status() -> String:
     make_no_param_tool("git_status", "[Git compat] Show repository status (translates to jj status)", true, false, true)
 
 pub fn handle_git_status(id: String, body: String, repo_path: String) -> String:
-    handle_git_result_simple(id, jj_run("status", repo_path), "git_status", "jj status", "jj_status")
+    handle_git_result_simple(id, jj_run_with_args(["status"], repo_path), "git_status", "jj status", "jj_status")
 
 # =============================================================================
 # Tool 2: git_init -> jj git init
@@ -27,10 +27,13 @@ pub fn schema_git_init() -> String:
 
 pub fn handle_git_init(id: String, body: String, repo_path: String) -> String:
     val path = extract_nested_string(body, "arguments", "path")
-    var cmd = "git init"
+    if not jj_is_safe_operand(path):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var args: [String] = ["git", "init"]
     if path != "":
-        cmd = cmd + " " + shell_quote(path)
-    val result = jj_run(cmd, repo_path)
+        args.push("--")
+        args.push(path)
+    val result = jj_run_with_args(args, repo_path)
     if result.success:
         val warning = git_compat_warning("git_init", "jj git init", "jj_init")
         var msg = warning
@@ -64,13 +67,16 @@ pub fn handle_git_clone(id: String, body: String, repo_path: String) -> String:
         return make_error_response(id, -32602, "Missing required parameter: url")
     val destination = args.get("destination") ?? ""
     val colocate = args.get("colocate") ?? ""
-    var cmd = "git clone"
+    if not jj_is_safe_operand(url) or not jj_is_safe_operand(destination):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var cmd_args: [String] = ["git", "clone"]
     if colocate != "false":
-        cmd = cmd + " --colocate"
-    cmd = cmd + " " + shell_quote(url)
+        cmd_args.push("--colocate")
+    cmd_args.push("--")
+    cmd_args.push(url)
     if destination != "":
-        cmd = cmd + " " + shell_quote(destination)
-    handle_git_result_simple(id, jj_run(cmd, repo_path), "git_clone", "jj git clone", "jj_clone")
+        cmd_args.push(destination)
+    handle_git_result_simple(id, jj_run_with_args(cmd_args, repo_path), "git_clone", "jj git clone", "jj_clone")
 
 # =============================================================================
 # Tool 4: git_add -> jj file track
@@ -81,10 +87,14 @@ pub fn schema_git_add() -> String:
 
 pub fn handle_git_add(id: String, body: String, repo_path: String) -> String:
     val paths = extract_nested_string(body, "arguments", "paths")
-    var cmd = "file track"
+    if paths.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: NUL byte disallowed")
+    var cmd_args: [String] = ["file", "track"]
     if paths != "":
-        cmd = cmd + " " + paths
-    val result = jj_run(cmd, repo_path)
+        cmd_args.push("--")
+        for p in jj_split_words(paths):
+            cmd_args.push(p)
+    val result = jj_run_with_args(cmd_args, repo_path)
     val warning = git_compat_warning("git_add", "jj file track", "jj_track")
     var parts = []
     parts.append(warning)
@@ -115,22 +125,24 @@ pub fn handle_git_commit(id: String, body: String, repo_path: String) -> String:
     val args = extract_arguments_dict(body)
     val message = args.get("message") ?? ""
     val amend = args.get("amend") ?? ""
+    if message.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: NUL byte disallowed")
     if amend == "true":
         # amend translates to jj describe
-        var cmd = "describe"
+        var cmd_args: [String] = ["describe"]
         if message != "":
-            cmd = cmd + " -m " + shell_quote(message)
-        val result = jj_run(cmd, repo_path)
+            cmd_args.push("--message=" + message)
+        val result = jj_run_with_args(cmd_args, repo_path)
         if result.success:
             val warning = git_compat_warning("git_commit --amend", "jj describe", "jj_describe")
             make_tool_result(id, warning + result.stdout)
         else:
             make_error_response(id, -32603, result.stderr)
     else:
-        var cmd = "commit"
+        var cmd_args: [String] = ["commit"]
         if message != "":
-            cmd = cmd + " -m " + shell_quote(message)
-        val result = jj_run(cmd, repo_path)
+            cmd_args.push("--message=" + message)
+        val result = jj_run_with_args(cmd_args, repo_path)
         if result.success:
             val warning = git_compat_warning("git_commit", "jj commit", "jj_commit")
             make_tool_result(id, warning + result.stdout)
@@ -164,14 +176,16 @@ pub fn handle_git_log(id: String, body: String, repo_path: String) -> String:
     val since = args.get("since") ?? ""
     val until_val = args.get("until") ?? ""
     val oneline = args.get("oneline") ?? ""
-    var cmd = "log"
+    if not jj_is_safe_operand(count) or author.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var cmd_args: [String] = ["log"]
     if count != "":
-        cmd = cmd + " -n " + count
+        cmd_args.push("--limit=" + count)
     if author != "":
-        cmd = cmd + " --revisions " + shell_quote("author(" + author + ")")
+        cmd_args.push("--revisions=author(" + author + ")")
     if oneline == "true":
-        cmd = cmd + " --template builtin_log_oneline"
-    val result = jj_run(cmd, repo_path)
+        cmd_args.push("--template=builtin_log_oneline")
+    val result = jj_run_with_args(cmd_args, repo_path)
     if result.success:
         val warning = git_compat_warning("git_log", "jj log", "jj_log")
         var msg = warning
@@ -203,12 +217,16 @@ pub fn handle_git_diff(id: String, body: String, repo_path: String) -> String:
     val revision = args.get("revision") ?? ""
     val staged = args.get("staged") ?? ""
     val paths = args.get("paths") ?? ""
-    var cmd = "diff"
+    if not jj_is_safe_operand(revision) or paths.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var cmd_args: [String] = ["diff"]
     if revision != "":
-        cmd = cmd + " -r " + shell_quote(revision)
+        cmd_args.push("--revisions=" + revision)
     if paths != "":
-        cmd = cmd + " " + paths
-    val result = jj_run(cmd, repo_path)
+        cmd_args.push("--")
+        for p in jj_split_words(paths):
+            cmd_args.push(p)
+    val result = jj_run_with_args(cmd_args, repo_path)
     if result.success:
         val warning = git_compat_warning("git_diff", "jj diff", "jj_diff")
         var msg = warning
@@ -228,10 +246,13 @@ pub fn schema_git_show() -> String:
 
 pub fn handle_git_show(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
-    var cmd = "show"
+    if not jj_is_safe_operand(revision):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var cmd_args: [String] = ["show"]
     if revision != "":
-        cmd = cmd + " " + shell_quote(revision)
-    handle_git_result_simple(id, jj_run(cmd, repo_path), "git_show", "jj show", "jj_show")
+        cmd_args.push("--")
+        cmd_args.push(revision)
+    handle_git_result_simple(id, jj_run_with_args(cmd_args, repo_path), "git_show", "jj show", "jj_show")
 
 # =============================================================================
 # Tool 9: git_blame -> jj file annotate
@@ -254,9 +275,12 @@ pub fn handle_git_blame(id: String, body: String, repo_path: String) -> String:
     val revision = args.get("revision") ?? ""
     if path == "":
         return make_error_response(id, -32602, "Missing required parameter: path")
-    var cmd = "file annotate"
+    if not jj_is_safe_operand(path) or not jj_is_safe_operand(revision):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var cmd_args: [String] = ["file", "annotate"]
     if revision != "":
-        cmd = cmd + " -r " + shell_quote(revision)
-    cmd = cmd + " " + shell_quote(path)
-    handle_git_result_simple(id, jj_run(cmd, repo_path), "git_blame", "jj file annotate", "jj_annotate")
+        cmd_args.push("--revisions=" + revision)
+    cmd_args.push("--")
+    cmd_args.push(path)
+    handle_git_result_simple(id, jj_run_with_args(cmd_args, repo_path), "git_blame", "jj file annotate", "jj_annotate")
 

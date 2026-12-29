@@ -8,7 +8,18 @@ use app.mcp.nogc_async_mut.fileio_temp (TempManager, create_temp_manager)
 use std.nogc_async_mut.io.file_ops.{file_atomic_write, file_copy, file_delete, file_write}
 use std.nogc_async_mut.io_runtime.{file_read_nullable}
 use std.nogc_async_mut.io_runtime.{file_append_text, file_move_cross_device}
-use app.mcp.nogc_async_mut.fileio_json (LB, RB, Q, jp, js, jo2, make_prop, make_tool_schema_multi)
+use app.mcp.nogc_async_mut.fileio_json (LB, RB, Q, jp, js, jo2, escape_json, extract_json_string_v2, make_prop, make_tool_schema_multi)
+
+fn _fileio_is_safe_path(path: text) -> bool:
+    if path == "" or path.contains("\u{0}"):
+        return false
+    true
+
+fn _fileio_is_safe_redirect_path(temp_base: text, path: text) -> bool:
+    if path == "" or path.contains("\u{0}") or path.contains(".."):
+        return false
+    val prefix = if temp_base.ends_with("/"): temp_base else: temp_base + "/"
+    path.starts_with(prefix)
 
 # MCP Server state
 class FileIOServer:
@@ -79,7 +90,7 @@ class FileIOServer:
     # Tool: safe_read
     fn tool_safe_read(arguments: text) -> text:
         val path = self.parse_path_arg(arguments)
-        if path.len() == 0:
+        if not _fileio_is_safe_path(path):
             return self.error_response("Missing 'path' argument")
 
         # Check protection
@@ -91,6 +102,8 @@ class FileIOServer:
                 self.success_response(content)
 
             ProtectionResult.Redirected(new_path):
+                if not _fileio_is_safe_redirect_path(self.temp_base, new_path):
+                    return self.error_response("Read denied: invalid redirect path")
                 # Read from temp
                 val content = self.read_file(new_path)
                 self.success_response(content)
@@ -108,7 +121,7 @@ class FileIOServer:
         val path = self.parse_path_arg(arguments)
         val content = self.parse_content_arg(arguments)
 
-        if path.len() == 0:
+        if not _fileio_is_safe_path(path):
             return self.error_response("Missing 'path' argument")
 
         # Check protection
@@ -122,6 +135,8 @@ class FileIOServer:
             ProtectionResult.Redirected(new_path):
                 # Write to temp
                 val actual_path = self.ensure_temp_manager().get_temp_path(path)
+                if not _fileio_is_safe_redirect_path(self.temp_base, actual_path):
+                    return self.error_response("Write denied: invalid redirect path")
                 self.write_file(actual_path, content)
                 self.success_response("File written to temp: " + actual_path)
 
@@ -134,7 +149,7 @@ class FileIOServer:
     # Tool: safe_delete
     fn tool_safe_delete(arguments: text) -> text:
         val path = self.parse_path_arg(arguments)
-        if path.len() == 0:
+        if not _fileio_is_safe_path(path):
             return self.error_response("Missing 'path' argument")
 
         # Check protection
@@ -148,6 +163,8 @@ class FileIOServer:
             ProtectionResult.Redirected(new_path):
                 # Delete from temp
                 val actual_path = self.ensure_temp_manager().get_temp_path(path)
+                if not _fileio_is_safe_redirect_path(self.temp_base, actual_path):
+                    return self.error_response("Delete denied: invalid redirect path")
                 self.delete_file(actual_path)
                 self.success_response("Temp file deleted: " + actual_path)
 
@@ -162,7 +179,7 @@ class FileIOServer:
         val src = self.parse_arg(arguments, "src")
         val dest = self.parse_arg(arguments, "dest")
 
-        if src.len() == 0 or dest.len() == 0:
+        if not _fileio_is_safe_path(src) or not _fileio_is_safe_path(dest):
             return self.error_response("Missing 'src' or 'dest' argument")
 
         # Check read permission on source
@@ -181,6 +198,8 @@ class FileIOServer:
 
             ProtectionResult.Redirected(new_path):
                 val actual_dest = self.ensure_temp_manager().get_temp_path(dest)
+                if not _fileio_is_safe_redirect_path(self.temp_base, actual_dest):
+                    return self.error_response("Destination write denied: invalid redirect path")
                 self.copy_file(src, actual_dest)
                 self.success_response("File copied to temp: {src} -> {actual_dest}")
 
@@ -195,7 +214,7 @@ class FileIOServer:
         val src = self.parse_arg(arguments, "src")
         val dest = self.parse_arg(arguments, "dest")
 
-        if src.len() == 0 or dest.len() == 0:
+        if not _fileio_is_safe_path(src) or not _fileio_is_safe_path(dest):
             return self.error_response("Missing 'src' or 'dest' argument")
 
         # Check delete permission on source
@@ -214,6 +233,8 @@ class FileIOServer:
 
             ProtectionResult.Redirected(new_path):
                 val actual_dest = self.ensure_temp_manager().get_temp_path(dest)
+                if not _fileio_is_safe_redirect_path(self.temp_base, actual_dest):
+                    return self.error_response("Destination write denied: invalid redirect path")
                 self.move_file(src, actual_dest)
                 self.success_response("File moved to temp: {src} -> {actual_dest}")
 
@@ -228,7 +249,7 @@ class FileIOServer:
         val path = self.parse_path_arg(arguments)
         val content = self.parse_content_arg(arguments)
 
-        if path.len() == 0:
+        if not _fileio_is_safe_path(path):
             return self.error_response("Missing 'path' argument")
 
         val result = self.ensure_engine().check_path(path, "write")
@@ -239,6 +260,8 @@ class FileIOServer:
 
             ProtectionResult.Redirected(new_path):
                 val actual_path = self.ensure_temp_manager().get_temp_path(path)
+                if not _fileio_is_safe_redirect_path(self.temp_base, actual_path):
+                    return self.error_response("Atomic write denied: invalid redirect path")
                 self.atomic_write_file(actual_path, content)
                 self.success_response("File written atomically to temp: " + actual_path)
 
@@ -254,7 +277,7 @@ class FileIOServer:
         val path = self.parse_path_arg(arguments)
         val content = self.parse_content_arg(arguments)
 
-        if path.len() == 0:
+        if not _fileio_is_safe_path(path):
             return self.error_response("Missing 'path' argument")
 
         # Check protection
@@ -266,6 +289,8 @@ class FileIOServer:
 
             ProtectionResult.Redirected(new_path):
                 val actual_path = self.ensure_temp_manager().get_temp_path(path)
+                if not _fileio_is_safe_redirect_path(self.temp_base, actual_path):
+                    return self.error_response("Append denied: invalid redirect path")
                 self.append_file(actual_path, content)
                 self.success_response("Content appended to temp: " + actual_path)
 
@@ -315,7 +340,7 @@ class FileIOServer:
             "redirect": RuleAction.Redirect
             "atomic": RuleAction.Atomic
             "allow": RuleAction.Allow
-            _: RuleAction.Allow
+            _: RuleAction.Deny
 
         self.ensure_engine().add_rule(pattern, type_enum, action_enum, reason)
         self.success_response("Protection rule added: " + pattern)
@@ -344,30 +369,9 @@ class FileIOServer:
     fn parse_content_arg(arguments: text) -> text:
         self.parse_arg(arguments, "content")
 
-    # Parse generic argument from JSON (simple implementation)
+    # Parse generic argument from JSON (handles escapes and requires colon)
     fn parse_arg(arguments: text, key: text) -> text:
-        # Simple JSON parsing: find "key": "value"
-        val search = "\"" + key + "\""
-        # index_of returns a plain i64 (-1 == not found), not an Option.
-        val idx = arguments.index_of(search)
-        if idx < 0:
-            return ""
-        val start = idx + search.byte_len()
-        val rest = arguments[start:]
-
-        # Find opening quote
-        val quote_idx = rest.index_of("\"")
-        if quote_idx < 0:
-            return ""
-        val value_start = quote_idx + 1
-        val value_rest = rest[value_start:]
-
-        # Find closing quote
-        val value_end = value_rest.index_of("\"")
-        if value_end < 0:
-            return ""
-
-        value_rest[0:value_end]
+        extract_json_string_v2(arguments, key)
 
     # Convert file list to JSON array
     fn files_to_json(files: [text]) -> text:
@@ -378,7 +382,7 @@ class FileIOServer:
         for i in 0..files.len():
             if i > 0:
                 parts.push(", ")
-            parts.push("\"" + files[i] + "\"")
+            parts.push("\"" + escape_json(files[i]) + "\"")
         "[" + parts.join("") + "]"
 
     # File operations -- portable runtime facades, not POSIX shell one-liners:
@@ -408,10 +412,10 @@ class FileIOServer:
 
     # Response helpers
     fn success_response(data: text) -> text:
-        "{\"status\": \"success\", \"data\": \"" + data + "\"}"
+        "{\"status\": \"success\", \"data\": \"" + escape_json(data) + "\"}"
 
     fn error_response(message: text) -> text:
-        "{\"status\": \"error\", \"message\": \"" + message + "\"}"
+        "{\"status\": \"error\", \"message\": \"" + escape_json(message) + "\"}"
 
 # --- Tool schema definitions ---
 

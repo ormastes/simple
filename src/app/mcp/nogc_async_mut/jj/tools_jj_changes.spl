@@ -6,7 +6,7 @@
 use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, extract_nested_string, extract_arguments_dict}
 use std.nogc_async_mut.mcp.helpers_compat.{make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int}
 use app.mcp.nogc_async_mut.jj.helpers.{handle_jj_result}
-use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run, jj_run_with_args, shell_quote}
+use app.mcp.nogc_async_mut.jj.jj_runner.{JjResult, jj_run_with_args, jj_is_safe_operand, jj_split_words}
 
 # --- 1. jj_new ---
 
@@ -24,16 +24,20 @@ fn handle_jj_new(id: String, body: String, repo_path: String) -> String:
     val message = extract_nested_string(body, "arguments", "message")
     val insert_before = extract_nested_string(body, "arguments", "insert_before")
     val insert_after = extract_nested_string(body, "arguments", "insert_after")
-    var cmd = "new"
+    if revisions.contains("\u{0}") or message.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: NUL byte disallowed")
+    var args: [String] = ["new"]
     if insert_before == "true":
-        cmd = cmd + " --insert-before"
+        args.push("--insert-before")
     if insert_after == "true":
-        cmd = cmd + " --insert-after"
+        args.push("--insert-after")
     if message != "":
-        cmd = cmd + " -m " + shell_quote(message)
+        args.push("--message=" + message)
     if revisions != "":
-        cmd = cmd + " " + revisions
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--")
+        for r in jj_split_words(revisions):
+            args.push(r)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 2. jj_describe ---
 
@@ -49,14 +53,16 @@ fn handle_jj_describe(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
     val message = extract_nested_string(body, "arguments", "message")
     val stdin = extract_nested_string(body, "arguments", "stdin")
-    var cmd = "describe"
+    if not jj_is_safe_operand(revision) or message.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var args: [String] = ["describe"]
     if revision != "":
-        cmd = cmd + " -r " + revision
+        args.push("--revisions=" + revision)
     if message != "":
-        cmd = cmd + " -m " + shell_quote(message)
+        args.push("--message=" + message)
     if stdin == "true":
-        cmd = cmd + " --stdin"
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--stdin")
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 3. jj_commit ---
 
@@ -65,10 +71,12 @@ fn schema_jj_commit() -> String:
 
 fn handle_jj_commit(id: String, body: String, repo_path: String) -> String:
     val message = extract_nested_string(body, "arguments", "message")
-    var cmd = "commit"
+    if message.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: NUL byte disallowed")
+    var args: [String] = ["commit"]
     if message != "":
-        cmd = cmd + " -m " + shell_quote(message)
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--message=" + message)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 4. jj_squash ---
 
@@ -84,14 +92,16 @@ fn handle_jj_squash(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
     val into_rev = extract_nested_string(body, "arguments", "into")
     val message = extract_nested_string(body, "arguments", "message")
-    var cmd = "squash"
+    if not jj_is_safe_operand(revision) or not jj_is_safe_operand(into_rev) or message.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var args: [String] = ["squash"]
     if revision != "":
-        cmd = cmd + " -r " + revision
+        args.push("--revision=" + revision)
     if into_rev != "":
-        cmd = cmd + " --into " + into_rev
+        args.push("--into=" + into_rev)
     if message != "":
-        cmd = cmd + " -m " + shell_quote(message)
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--message=" + message)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 5. jj_split ---
 
@@ -105,12 +115,16 @@ fn schema_jj_split() -> String:
 fn handle_jj_split(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
     val paths = extract_nested_string(body, "arguments", "paths")
-    var cmd = "split"
+    if not jj_is_safe_operand(revision) or paths.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var args: [String] = ["split"]
     if revision != "":
-        cmd = cmd + " -r " + revision
+        args.push("--revision=" + revision)
     if paths != "":
-        cmd = cmd + " " + paths
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--")
+        for p in jj_split_words(paths):
+            args.push(p)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 6. jj_duplicate ---
 
@@ -119,10 +133,14 @@ fn schema_jj_duplicate() -> String:
 
 fn handle_jj_duplicate(id: String, body: String, repo_path: String) -> String:
     val revisions = extract_nested_string(body, "arguments", "revisions")
-    var cmd = "duplicate"
+    if revisions.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: NUL byte disallowed")
+    var args: [String] = ["duplicate"]
     if revisions != "":
-        cmd = cmd + " " + revisions
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--")
+        for r in jj_split_words(revisions):
+            args.push(r)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 7. jj_edit ---
 
@@ -131,10 +149,13 @@ fn schema_jj_edit() -> String:
 
 fn handle_jj_edit(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
-    var cmd = "edit"
+    if not jj_is_safe_operand(revision):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var args: [String] = ["edit"]
     if revision != "":
-        cmd = cmd + " " + revision
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--")
+        args.push(revision)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 8. jj_diffedit ---
 
@@ -143,10 +164,12 @@ fn schema_jj_diffedit() -> String:
 
 fn handle_jj_diffedit(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
-    var cmd = "diffedit"
+    if not jj_is_safe_operand(revision):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var args: [String] = ["diffedit"]
     if revision != "":
-        cmd = cmd + " -r " + revision
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--revision=" + revision)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 9. jj_absorb ---
 
@@ -154,7 +177,7 @@ fn schema_jj_absorb() -> String:
     make_no_param_tool("jj_absorb", "Move changes from the working copy into relevant earlier commits", false, false, false)
 
 fn handle_jj_absorb(id: String, body: String, repo_path: String) -> String:
-    handle_jj_result(id, jj_run("absorb", repo_path))
+    handle_jj_result(id, jj_run_with_args(["absorb"], repo_path))
 
 # --- 10. jj_abandon ---
 
@@ -163,10 +186,14 @@ fn schema_jj_abandon() -> String:
 
 fn handle_jj_abandon(id: String, body: String, repo_path: String) -> String:
     val revisions = extract_nested_string(body, "arguments", "revisions")
-    var cmd = "abandon"
+    if revisions.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: NUL byte disallowed")
+    var args: [String] = ["abandon"]
     if revisions != "":
-        cmd = cmd + " " + revisions
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--")
+        for r in jj_split_words(revisions):
+            args.push(r)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 11. jj_restore ---
 
@@ -182,14 +209,18 @@ fn handle_jj_restore(id: String, body: String, repo_path: String) -> String:
     val from = extract_nested_string(body, "arguments", "from")
     val to = extract_nested_string(body, "arguments", "to")
     val paths = extract_nested_string(body, "arguments", "paths")
-    var cmd = "restore"
+    if not jj_is_safe_operand(from) or not jj_is_safe_operand(to) or paths.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var args: [String] = ["restore"]
     if from != "":
-        cmd = cmd + " --from " + from
+        args.push("--from=" + from)
     if to != "":
-        cmd = cmd + " --to " + to
+        args.push("--to=" + to)
     if paths != "":
-        cmd = cmd + " " + paths
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--")
+        for p in jj_split_words(paths):
+            args.push(p)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 12. jj_rebase ---
 
@@ -207,16 +238,18 @@ fn handle_jj_rebase(id: String, body: String, repo_path: String) -> String:
     val destination = extract_nested_string(body, "arguments", "destination")
     val source = extract_nested_string(body, "arguments", "source")
     val branch = extract_nested_string(body, "arguments", "branch")
-    var cmd = "rebase"
+    if not jj_is_safe_operand(revisions) or not jj_is_safe_operand(destination) or not jj_is_safe_operand(source) or not jj_is_safe_operand(branch):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var args: [String] = ["rebase"]
     if revisions != "":
-        cmd = cmd + " -r " + revisions
+        args.push("--revisions=" + revisions)
     if source != "":
-        cmd = cmd + " -s " + source
+        args.push("--source=" + source)
     if branch != "":
-        cmd = cmd + " -b " + branch
+        args.push("--branch=" + branch)
     if destination != "":
-        cmd = cmd + " -d " + destination
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--destination=" + destination)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 13. jj_revert ---
 
@@ -225,10 +258,12 @@ fn schema_jj_revert() -> String:
 
 fn handle_jj_revert(id: String, body: String, repo_path: String) -> String:
     val revisions = extract_nested_string(body, "arguments", "revisions")
-    var cmd = "revert"
+    if not jj_is_safe_operand(revisions):
+        return make_error_response(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    var args: [String] = ["revert"]
     if revisions != "":
-        cmd = cmd + " -r " + revisions
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--revisions=" + revisions)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 14. jj_parallelize ---
 
@@ -237,8 +272,12 @@ fn schema_jj_parallelize() -> String:
 
 fn handle_jj_parallelize(id: String, body: String, repo_path: String) -> String:
     val revisions = extract_nested_string(body, "arguments", "revisions")
-    var cmd = "parallelize"
+    if revisions.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter: NUL byte disallowed")
+    var args: [String] = ["parallelize"]
     if revisions != "":
-        cmd = cmd + " " + revisions
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--")
+        for r in jj_split_words(revisions):
+            args.push(r)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 

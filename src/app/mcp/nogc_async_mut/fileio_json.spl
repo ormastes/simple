@@ -13,19 +13,54 @@ fn RB() -> text:
 fn Q() -> text:
     "\""
 
+fn _fileio_json_ctrl_escape(b: i64) -> text:
+    if b == 10:
+        return "\\n"
+    if b == 13:
+        return "\\r"
+    if b == 9:
+        return "\\t"
+    val hex = "0123456789ABCDEF"
+    val hi = b / 16
+    val lo = b % 16
+    "\\u00" + hex.substring(hi, hi + 1) + hex.substring(lo, lo + 1)
+
 fn jp(key: text, value: text) -> text:
-    Q() + key + Q() + ":" + value
+    Q() + escape_json(key) + Q() + ":" + value
 
 fn jo2(p1: text, p2: text) -> text:
     LB() + p1 + "," + p2 + RB()
 
 fn escape_json(s: text) -> text:
-    var out = s.replace("\\", "\\\\")
-    out = out.replace("\"", "\\\"")
-    out = out.replace("\n", "\\n")
-    out = out.replace("\r", "\\r")
-    out = out.replace("\t", "\\t")
-    out
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            break
+        i = i + 1
+    if i == n:
+        return s
+    var parts: [text] = []
+    if i > 0:
+        parts.push(s.substring(0, i))
+    var span_start = i
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            if i > span_start:
+                parts.push(s.substring(span_start, i))
+            if b == 34:
+                parts.push("\\\"")
+            elif b == 92:
+                parts.push("\\\\")
+            else:
+                parts.push(_fileio_json_ctrl_escape(b))
+            span_start = i + 1
+        i = i + 1
+    if span_start < n:
+        parts.push(s.substring(span_start, n))
+    parts.join("")
 
 fn js(value: text) -> text:
     Q() + escape_json(value) + Q()
@@ -48,32 +83,43 @@ fn make_tool_result(id: text, text_value: text) -> text:
     val result = LB() + jp("content", content) + RB()
     make_result_response(id, result)
 
+fn _fileio_is_ws_byte(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13
+
+fn _fileio_scan_json_string_end(src: text, open_quote: i64) -> i64:
+    val n = src.byte_len()
+    var i = open_quote + 1
+    var escaped = false
+    while i < n:
+        val b = src.byte_at(i)
+        if escaped:
+            escaped = false
+        elif b == 92:
+            escaped = true
+        elif b == 34:
+            return i
+        i = i + 1
+    -1
+
 pub fn extract_json_string_v2(json: text, key: text) -> text:
     val pattern = Q() + key + Q() + ":"
-    # index_of returns a plain i64 (-1 == not found), not an Option.
     val idx = json.index_of(pattern)
     if idx < 0:
         return ""
     val after = json.substring(idx + pattern.byte_len())
     val after_len = after.byte_len()
     var i = 0
-    while i < after_len:
-        if after.byte_at(i) == 34:
-            break
+    while i < after_len and _fileio_is_ws_byte(after.byte_at(i)):
         i = i + 1
-    if i >= after_len:
+    if i >= after_len or after.byte_at(i) != 34:
         return ""
-    val start = i + 1
-    var j = start
-    while j < after_len:
-        if after.byte_at(j) == 34:
-            return after.substring(start, j)
-        j = j + 1
-    ""
+    val close_q = _fileio_scan_json_string_end(after, i)
+    if close_q < 0:
+        return ""
+    after.substring(i + 1, close_q)
 
 fn extract_json_value(json: text, key: text) -> text:
     val pattern = Q() + key + Q() + ":"
-    # index_of returns a plain i64 (-1 == not found), not an Option.
     val idx = json.index_of(pattern)
     if idx < 0:
         return "null"
@@ -82,12 +128,10 @@ fn extract_json_value(json: text, key: text) -> text:
     if after_len == 0:
         return "null"
     if after.starts_with(Q()):
-        var i = 1
-        while i < after_len:
-            if after.byte_at(i) == 34:
-                return Q() + after.substring(1, i) + Q()
-            i = i + 1
-        return "null"
+        val close_q = _fileio_scan_json_string_end(after, 0)
+        if close_q < 0:
+            return "null"
+        return after.substring(0, close_q + 1)
     var i = 0
     while i < after_len:
         val b = after.byte_at(i)
@@ -150,4 +194,4 @@ pub fn parse_params_json(json: text) -> text:
                 return rest.substring(brace_start, i + 1)
         i = i + 1
 
-    rest.substring(brace_start, rest_len)
+    "{}"
