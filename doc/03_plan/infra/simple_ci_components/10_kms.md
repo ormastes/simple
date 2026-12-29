@@ -159,5 +159,5 @@ Same program, compiler and host as above, old and new runs taken the same night 
 - Signing uses a precomputed table of base-point multiples (`ed25519_base_table.spl`) and a dedicated square. Each lookup reads all 16 entries.
 - 300 keys and signatures match an independent library. All 32 table entries match a separate calculation.
 - Review on 2026-12-29 (source, and compiled x86_64 code): the new signing code has no secret-dependent branch, index or divide. A person has not reviewed it.
-- The review found that SHA-512 left private seed words on the heap after signing. This is fixed: a scan of process memory after signing finds no part of the seed, the keys or the nonce ([record](../../../08_tracking/bug/native_sha512_boxes_secret_words_unwiped_2026-12-29.md)). Checked on x86_64 Linux only.
+- The review found that SHA-512 left private seed words on the heap after signing. This is fixed: a scan of process memory after signing finds no copy that signing made of the seed, the keys or the nonce; the caller still has to wipe its own seed ([record](../../../08_tracking/bug/native_sha512_boxes_secret_words_unwiped_2026-12-29.md)). Checked on x86_64 Linux only.
 - The 2 ms local target is met by the signature alone. The rest of the broker operation has not been measured.
