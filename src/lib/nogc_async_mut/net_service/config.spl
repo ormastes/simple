@@ -20,6 +20,25 @@ pub struct SvcConfig:
     state_dir: text
     extra: Dict<text, text>
 
+fn _cfg_has_ctrl(value: text) -> bool:
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) & 255
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _cfg_has_nul(value: text) -> bool:
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        if (value.byte_at(i) & 255) == 0:
+            return true
+        i = i + 1
+    false
+
 fn _need_text(key: text, value: SdnValue) -> Result<text, text>:
     match value:
         case SdnValue.String(item): Ok(item)
@@ -108,12 +127,28 @@ fn _parse(source: text, allowed_extra: [text], limits: SvcLimits) -> Result<SvcC
                 if not allowed_extra.contains(key):
                     return Err("unknown key {key}")
                 config.extra[key] = match value:
-                    case SdnValue.String(item): item
+                    case SdnValue.String(item):
+                        if _cfg_has_nul(item):
+                            return Err("key {key} contains NUL byte")
+                        item
                     case SdnValue.Int(item): "{item}"
                     case SdnValue.Bool(item): if item: "true" else: "false"
                     case _: return Err("key {key} must be a scalar")
     if config.listen.len() == 0:
         return Err("missing key listen")
+    for addr in config.listen:
+        if addr.trim() == "" or _cfg_has_ctrl(addr):
+            return Err("key listen contains an invalid address")
+    if _cfg_has_ctrl(config.state_dir):
+        return Err("key state_dir contains control character")
+    if _cfg_has_ctrl(config.tls_cert_path):
+        return Err("key tls.cert contains control character")
+    if _cfg_has_ctrl(config.tls_key_path):
+        return Err("key tls.key contains control character")
+    if _cfg_has_ctrl(config.account_store_path):
+        return Err("key auth.accounts contains control character")
+    if _cfg_has_ctrl(config.audit_path):
+        return Err("key audit.path contains control character")
     if (config.tls_cert_path == "") != (config.tls_key_path == ""):
         return Err("keys tls.cert and tls.key must be set together")
     if config.tls_required and config.tls_cert_path == "":
@@ -125,6 +160,8 @@ pub fn svc_config_load(path: text, allowed_extra: [text]) -> Result<SvcConfig, t
 
 # `limits` are those of the service: a key that the file does not set keeps them.
 pub fn svc_config_load_with(path: text, allowed_extra: [text], limits: SvcLimits) -> Result<SvcConfig, text>:
+    if _cfg_has_ctrl(path):
+        return Err("config path contains control character")
     if not file_exists(path):
         return Err("config file not found: {path}")
     match _parse(file_read(path), allowed_extra, limits):
