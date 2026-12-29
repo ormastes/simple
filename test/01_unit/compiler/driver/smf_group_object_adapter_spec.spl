@@ -1,7 +1,10 @@
 # Grouped object packaging must retain object code, symbol names, and relocation indices.
 # @cover src/compiler/80.driver/smf_group_object_adapter.spl
 
-use compiler.driver.smf_group_object_adapter.{smf_group_object_from_bytes_v1}
+use compiler.driver.smf_group_object_adapter.{
+    smf_group_object_from_bytes_v1, smf_object_image_from_bytes_v1,
+    SmfObjectImageNotesV1
+}
 use compiler.backend.linker.elf_writer.{
     ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
     elf_write_object, elf_writer_config_x86_64
@@ -199,6 +202,114 @@ fn group_test_coff_long_name_object(field: [u8]) -> [u8]:
     val long_name = ".text$group_long".bytes()
     out = group_test_u32(out, 4 + long_name.len() + 1)
     for byte in long_name:
+        out.push(byte)
+    out.push(0)
+    out
+
+# COFF x86_64 object with .text, .debug_info (long name "/4",
+# IMAGE_SCN_MEM_DISCARDABLE, IMAGE_REL_AMD64_SECREL type 11),
+# .drectve (IMAGE_SCN_LNK_INFO), and .remv (IMAGE_SCN_LNK_REMOVE).
+# Layout: header=0(20), sections=20(160), raw=180(17), relocs=197(20),
+# symbols=217(72), strings=289(16).
+fn group_test_coff_metadata_object(text_reloc_type: i64 = 4,
+        debug_raw_size: i64 = 4, debug_extra_flags: i64 = 0) -> [u8]:
+    var out: [u8] = []
+    out = group_test_u16(out, 0x8664)
+    out = group_test_u16(out, 4)
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 217)
+    out = group_test_u32(out, 4)
+    out = group_test_u16(out, 0)
+    out = group_test_u16(out, 0)
+    # Section 1: .text (executable code, 1 reloc at 197)
+    out = group_test_name8(out, ".text".bytes())
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 5)
+    out = group_test_u32(out, 180)
+    out = group_test_u32(out, 197)
+    out = group_test_u32(out, 0)
+    out = group_test_u16(out, 1)
+    out = group_test_u16(out, 0)
+    out = group_test_u32(out, 0x60000020)
+    # Section 2: .debug_info via "/4" (discardable initialized data, 1 SECREL reloc at 207)
+    out = group_test_name8(out, "/4".bytes())
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, debug_raw_size)
+    out = group_test_u32(out, 185)
+    out = group_test_u32(out, 207)
+    out = group_test_u32(out, 0)
+    out = group_test_u16(out, 1)
+    out = group_test_u16(out, 0)
+    out = group_test_u32(out, 0x42000040 | debug_extra_flags)
+    # Section 3: .drectve (IMAGE_SCN_LNK_INFO)
+    out = group_test_name8(out, ".drectve".bytes())
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 4)
+    out = group_test_u32(out, 189)
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 0)
+    out = group_test_u16(out, 0)
+    out = group_test_u16(out, 0)
+    out = group_test_u32(out, 0x00000200)
+    # Section 4: .remv (IMAGE_SCN_LNK_REMOVE)
+    out = group_test_name8(out, ".remv".bytes())
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 4)
+    out = group_test_u32(out, 193)
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 0)
+    out = group_test_u16(out, 0)
+    out = group_test_u16(out, 0)
+    out = group_test_u32(out, 0x00000800)
+    # Raw bytes (17 bytes: 5 + 4 + 4 + 4)
+    for byte in [232, 0, 0, 0, 0]: out.push(byte as u8)
+    for _ in 0..4: out.push(0)
+    for byte in "/LIB".bytes(): out.push(byte)
+    for byte in [1, 2, 3, 4]: out.push(byte as u8)
+    # Reloc 0 (.text): patch=1, sym=1 (group_ex), type=text_reloc_type
+    out = group_test_u32(out, 1)
+    out = group_test_u32(out, 1)
+    out = group_test_u16(out, text_reloc_type)
+    # Reloc 1 (.debug_info): patch=0, sym=2 (dbg_sym), type=11 (IMAGE_REL_AMD64_SECREL)
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 2)
+    out = group_test_u16(out, 11)
+    # Sym 0: group_ca (defined function in .text)
+    out = group_test_name8(out, "group_ca".bytes())
+    out = group_test_u32(out, 0)
+    out = group_test_u16(out, 1)
+    out = group_test_u16(out, 0x20)
+    out.push(2)
+    out.push(0)
+    # Sym 1: group_ex (undefined external)
+    out = group_test_name8(out, "group_ex".bytes())
+    out = group_test_u32(out, 0)
+    out = group_test_u16(out, 0)
+    out = group_test_u16(out, 0)
+    out.push(2)
+    out.push(0)
+    # Sym 2: dbg_sym (defined in skipped .debug_info)
+    out = group_test_name8(out, "dbg_sym".bytes())
+    out = group_test_u32(out, 0)
+    out = group_test_u16(out, 2)
+    out = group_test_u16(out, 0)
+    out.push(3)
+    out.push(0)
+    # Sym 3: drc_sym (defined in skipped .drectve)
+    out = group_test_name8(out, "drc_sym".bytes())
+    out = group_test_u32(out, 0)
+    out = group_test_u16(out, 3)
+    out = group_test_u16(out, 0)
+    out.push(3)
+    out.push(0)
+    # String table: length + ".debug_info\0"
+    val debug_name = ".debug_info".bytes()
+    out = group_test_u32(out, 4 + debug_name.len() + 1)
+    for byte in debug_name:
         out.push(byte)
     out.push(0)
     out
@@ -572,6 +683,49 @@ describe "group object SMF adapter":
         bad_offset[reloc_at] = 255 as u8
         var offset_reader = SmfReaderMemory.from_data(bad_offset).unwrap()
         expect(offset_reader.read_relocations().is_err()).to_equal(true)
+
+    it "skips COFF .debug_info, .drectve, and discardable/info/remove metadata sections":
+        step("Accept .debug_info with SECREL (type 11), .drectve (LNK_INFO), and .remv (LNK_REMOVE)")
+        val converted = smf_group_object_from_bytes_v1(
+            group_test_coff_metadata_object(), "windows", "x86_64")
+        expect(converted.is_ok()).to_equal(true)
+        var reader = SmfReaderMemory.from_data(converted.unwrap()).unwrap()
+        # Only .text plus the v1.2 relocation table (no metadata sections emitted).
+        expect(reader.header.section_count as i64).to_equal(2)
+        expect(reader.lookup_symbol("group_ca").unwrap().section_index).to_equal(0)
+        expect(reader.lookup_symbol("group_ex").unwrap().section_index).to_equal(-1)
+        expect(reader.lookup_symbol("dbg_sym").is_err()).to_equal(true)
+        expect(reader.lookup_symbol("drc_sym").is_err()).to_equal(true)
+        val relocs = reader.read_relocations().unwrap()
+        expect(relocs.len()).to_equal(1)
+        expect(relocs[0].reloc_type).to_equal(2)
+        expect(reader.symbols_in_table_order().unwrap()[relocs[0].symbol_index].name).to_equal("group_ex")
+
+        step("Whole-object SMF image path also accepts the COFF metadata sections")
+        val notes = SmfObjectImageNotesV1(source_hash: 1, deps_bytes: [],
+            meta_bytes: [], driver_manifest_bytes: [], launch_metadata_bytes: [])
+        val image = smf_object_image_from_bytes_v1("hello",
+            group_test_coff_metadata_object(), "windows", "x86_64", notes)
+        expect(image.is_ok()).to_equal(true)
+
+        step("Skipped metadata sections do not count toward total_size or trigger reloc overflow")
+        val huge_debug = smf_group_object_from_bytes_v1(
+            group_test_coff_metadata_object(4, 134217729, 0x01000000),
+            "windows", "x86_64")
+        expect(huge_debug.is_ok()).to_equal(true)
+
+    it "still rejects unsupported COFF relocation type 11 inside .text":
+        val rejected = smf_group_object_from_bytes_v1(
+            group_test_coff_metadata_object(11), "windows", "x86_64")
+        expect(rejected.is_err()).to_equal(true)
+        expect(rejected.unwrap_err()).to_equal("unsupported x86_64 COFF relocation type 11")
+
+        val notes = SmfObjectImageNotesV1(source_hash: 1, deps_bytes: [],
+            meta_bytes: [], driver_manifest_bytes: [], launch_metadata_bytes: [])
+        val image_rejected = smf_object_image_from_bytes_v1("hello",
+            group_test_coff_metadata_object(11), "windows", "x86_64", notes)
+        expect(image_rejected.is_err()).to_equal(true)
+        expect(image_rejected.unwrap_err()).to_equal("SMF module hello: unsupported x86_64 COFF relocation type 11")
 
     it "rejects a COFF data-only object with no executable section":
         expect(smf_group_object_from_bytes_v1(
