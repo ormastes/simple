@@ -43,13 +43,23 @@ fn _kind_text(kind: StorageRootKind) -> text:
 fn _kind(value: text) -> StorageRootKind?:
     if value == "user": return Some(StorageRootKind.User)
     if value == "worktree": return Some(StorageRootKind.Worktree)
-    nil
+    None
 
 pub fn storage_root_identity(root: CanonicalPath) -> text:
     sha256_text(STORAGE_ROOT_MARKER_MAGIC_V1 + "\n" + root.value)
 
 pub fn storage_root_marker_path(root: CanonicalPath) -> CanonicalPath:
     CanonicalPath(value: root.value + "/" + STORAGE_ROOT_MARKER_FILE_V1)
+
+fn _marker_field_safe(value: text) -> bool:
+    val vlen = value.byte_len()
+    var i: i64 = 0
+    while i < vlen:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
 
 pub fn encode_storage_root_marker(marker: StorageRootMarkerV1) -> text:
     [
@@ -65,13 +75,33 @@ pub fn encode_storage_root_marker(marker: StorageRootMarkerV1) -> text:
 
 fn _value(lines: [text], key: text) -> text?:
     val prefix = key + "="
+    var found: text? = None
     for line in lines:
         if line.starts_with(prefix):
-            return Some(line.substring(prefix.byte_len()))
-    nil
+            if found != None:
+                return None
+            found = Some(line.substring(prefix.byte_len()))
+    found
+
+fn _parse_policy_version(raw: text) -> i64:
+    val rlen = raw.byte_len()
+    if rlen == 0 or rlen > 9:
+        return -1
+    if rlen > 1 and raw.byte_at(0) == 48:
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < rlen:
+        val b = raw.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    acc
 
 pub fn decode_storage_root_marker(content: text) -> Result<StorageRootMarkerV1, StorageMarkerError>:
-    if content.len() <= 0 or content.len() > STORAGE_ROOT_MARKER_MAX_BYTES:
+    val clen = content.byte_len()
+    if clen <= 0 or clen > STORAGE_ROOT_MARKER_MAX_BYTES:
         return Err(StorageMarkerError.Malformed)
     val lines = content.split("\n")
     val magic = _value(lines, "magic")
@@ -81,12 +111,14 @@ pub fn decode_storage_root_marker(content: text) -> Result<StorageRootMarkerV1, 
     val created_at = _value(lines, "created_at")
     val creator = _value(lines, "creator_build_digest")
     val cleanup = _value(lines, "cleanup_classes")
-    if magic != Some(STORAGE_ROOT_MARKER_MAGIC_V1) or kind_text == nil or root_digest == nil or policy_text == nil or created_at == nil or creator == nil or cleanup == nil:
+    if magic != Some(STORAGE_ROOT_MARKER_MAGIC_V1) or kind_text == None or root_digest == None or policy_text == None or created_at == None or creator == None or cleanup == None:
         return Err(StorageMarkerError.Malformed)
     val kind = _kind(kind_text!)
-    if kind == nil or root_digest! == "" or created_at! == "" or creator! == "" or cleanup! == "":
+    if kind == None or root_digest! == "" or created_at! == "" or creator! == "" or cleanup! == "":
         return Err(StorageMarkerError.Malformed)
-    val policy = int(policy_text!)
+    if not _marker_field_safe(root_digest!) or not _marker_field_safe(created_at!) or not _marker_field_safe(creator!) or not _marker_field_safe(cleanup!):
+        return Err(StorageMarkerError.Malformed)
+    val policy = _parse_policy_version(policy_text!)
     if policy != STORAGE_ROOT_POLICY_VERSION_V1.to_i64():
         return Err(StorageMarkerError.Malformed)
     Ok(StorageRootMarkerV1(
