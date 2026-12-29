@@ -579,6 +579,7 @@ pub struct MirLowerer<'a> {
     /// copy-elided `Let`s, `LetIn` aliases, and uncopied lambda captures).
     pub(super) uncopied_struct_params: HashSet<usize>,
     pub(super) uncopied_for_struct_locals: HashSet<usize>,
+    pub(super) uncopied_for_array_locals: HashSet<usize>,
     pub(super) uncopied_shared_locals: HashSet<usize>,
     pub(super) uncopied_lambda_captures: HashSet<usize>,
     /// Synthetic subject locals (`$try_subject` / `$coalesce_subject` / match)
@@ -934,6 +935,7 @@ impl<'a> MirLowerer<'a> {
             fresh_value_struct_regs: HashSet::new(),
             uncopied_struct_params: HashSet::new(),
             uncopied_for_struct_locals: HashSet::new(),
+            uncopied_for_array_locals: HashSet::new(),
             uncopied_shared_locals: HashSet::new(),
             uncopied_lambda_captures: HashSet::new(),
             fresh_wrapped_subject_locals: HashSet::new(),
@@ -1094,6 +1096,7 @@ impl<'a> MirLowerer<'a> {
             fresh_value_struct_regs: HashSet::new(),
             uncopied_struct_params: HashSet::new(),
             uncopied_for_struct_locals: HashSet::new(),
+            uncopied_for_array_locals: HashSet::new(),
             uncopied_shared_locals: HashSet::new(),
             uncopied_lambda_captures: HashSet::new(),
             fresh_wrapped_subject_locals: HashSet::new(),
@@ -1915,6 +1918,86 @@ impl<'a> MirLowerer<'a> {
         Ok(dest)
     }
 
+    /// Snapshot a returned value whose backing storage is still held outside
+    /// this function (field, element, global, uncopied loop/local/capture).
+    /// Covers value structs (including their array/dict fields), arrays (deep-
+    /// copying nested containers and value-struct elements), dicts, and
+    /// container/struct-bearing `Option`/`Result`/`Tuple` values, without ever
+    /// copying raw `TypeId::ANY`.
+    pub(super) fn copy_returned_value_if_needed(&mut self, src: VReg, ty: TypeId) -> MirLowerResult<VReg> {
+        if self.copies_as_value_struct(ty) {
+            let had_pending = self.pending_struct_array_copies.contains_key(&src);
+            let dest = self.copy_if_value_type(src, ty)?;
+            if !had_pending && dest != src {
+                let paths = self.value_struct_array_paths(ty);
+                if !paths.is_empty() {
+                    self.copy_struct_array_fields(src, dest, ty, &paths)?;
+                }
+            }
+            return Ok(dest);
+        }
+        let Some(registry) = self.type_registry else {
+            return Ok(src);
+        };
+        if let Some(elem_ty) = registry.get_array_element(ty) {
+            if self.is_array_copy_reg(src)? {
+                return Ok(src);
+            }
+            if self.copies_as_value_struct(elem_ty)
+                && !super::stored_array_copy::type_holds_mutable_container(registry, &self.type_value_kinds, elem_ty)
+            {
+                return self.copy_array_container_with_depth(src, ty, elem_ty, None);
+            }
+            return self.copy_container_value_with_depth(src, ty, None);
+        }
+        if matches!(registry.get(ty), Some(crate::hir::HirType::Dict { .. })) {
+            if self.is_array_copy_reg(src)? {
+                return Ok(src);
+            }
+            return self.copy_stored_array(src, ty);
+        }
+        if let Some(inner_ty) = super::stored_array_copy::optional_container_inner(registry, ty) {
+            if self.copies_as_value_struct(inner_ty) {
+                return self.copy_optional_container_with_depth(src, inner_ty, None);
+            }
+            if super::stored_array_copy::type_holds_mutable_container(registry, &self.type_value_kinds, inner_ty) {
+                return self.copy_container_value_with_depth(src, ty, None);
+            }
+            return Ok(src);
+        }
+        match registry.get(ty).cloned() {
+            Some(crate::hir::HirType::Enum { name, variants, .. })
+                if name == "Result" || name.starts_with("Result<") =>
+            {
+                let has_container = variants.iter().any(|(v_name, payload)| {
+                    matches!(v_name.as_str(), "Ok" | "Err")
+                        && matches!(payload.as_deref(), Some([pty])
+                            if super::stored_array_copy::type_holds_mutable_container(registry, &self.type_value_kinds, *pty))
+                });
+                if has_container {
+                    return self.copy_container_value_with_depth(src, ty, None);
+                }
+                let has_value_struct = variants.iter().any(|(v_name, payload)| {
+                    matches!(v_name.as_str(), "Ok" | "Err")
+                        && matches!(payload.as_deref(), Some([pty]) if self.copies_as_value_struct(*pty))
+                });
+                if has_value_struct {
+                    return self.copy_result_container_with_depth(src, &variants, None);
+                }
+            }
+            Some(crate::hir::HirType::Tuple(elem_tys))
+                if elem_tys.iter().any(|&t| {
+                    super::stored_array_copy::type_holds_mutable_container(registry, &self.type_value_kinds, t)
+                        || self.copies_as_value_struct(t)
+                }) =>
+            {
+                return self.copy_container_value_with_depth(src, ty, None);
+            }
+            _ => {}
+        }
+        Ok(src)
+    }
+
     pub(super) fn current_return_value_type(&self) -> Option<TypeId> {
         if let Some(frame) = self.lambda_frames.last() {
             return Some(frame.body_type);
@@ -1932,7 +2015,11 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::BuiltinCall { name, args }
                 if matches!(
                     name.as_str(),
-                    "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_unwrap_or_value" | "rt_enum_payload"
+                    "rt_unwrap_or_self"
+                        | "rt_unwrap_or_trap"
+                        | "rt_unwrap_or_value"
+                        | "rt_unwrap_or_else"
+                        | "rt_enum_payload"
                 ) =>
             {
                 !matches!(
@@ -1943,7 +2030,7 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::MethodCall { method, .. }
                 if matches!(
                     method.as_str(),
-                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "unwrap_or_else" | "first" | "last" | "get" | "at"
                 ) =>
             {
                 true
@@ -1977,13 +2064,19 @@ impl<'a> MirLowerer<'a> {
                 self.aliased_struct_params.contains(idx)
                     || self.uncopied_struct_params.contains(idx)
                     || self.uncopied_for_struct_locals.contains(idx)
+                    || self.uncopied_for_array_locals.contains(idx)
                     || self.uncopied_shared_locals.contains(idx)
                     || self.uncopied_lambda_captures.contains(idx)
             }
+            HirExprKind::Cast { expr: inner, .. } => self.expr_is_still_held_at_return(inner),
             HirExprKind::BuiltinCall { name, args }
                 if matches!(
                     name.as_str(),
-                    "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_unwrap_or_value" | "rt_enum_payload"
+                    "rt_unwrap_or_self"
+                        | "rt_unwrap_or_trap"
+                        | "rt_unwrap_or_value"
+                        | "rt_unwrap_or_else"
+                        | "rt_enum_payload"
                 ) =>
             {
                 !matches!(
@@ -1994,7 +2087,7 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::MethodCall { method, .. }
                 if matches!(
                     method.as_str(),
-                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "unwrap_or_else" | "first" | "last" | "get" | "at"
                 ) =>
             {
                 true
@@ -2021,7 +2114,7 @@ impl<'a> MirLowerer<'a> {
             }
             HirExprKind::MethodCall { method, .. } => !matches!(
                 method.as_str(),
-                "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+                "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "unwrap_or_else" | "first" | "last" | "get" | "at"
             ),
             _ => false,
         }
@@ -4032,6 +4125,61 @@ impl<'a> MirLowerer<'a> {
         )
     }
 
+    /// Wrap an integer return value to a declared narrow integer return type
+    /// (`i8`/`i16`/`i32`/`u8`/`u16`/`u32`). Always emits `MirInst::Cast` for
+    /// narrow integer return types — even when `from_ty == ret_ty` — because
+    /// arithmetic in the body runs in 64-bit registers and can leave high bits
+    /// set.
+    pub(super) fn narrow_int_for_return(
+        &mut self,
+        ret_ty: TypeId,
+        from_ty: TypeId,
+        raw_reg: VReg,
+    ) -> MirLowerResult<VReg> {
+        if !Self::is_narrow_int_array_element(ret_ty) {
+            return Ok(raw_reg);
+        }
+        let source_ty = if matches!(
+            from_ty,
+            TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+        ) {
+            from_ty
+        } else {
+            TypeId::I64
+        };
+        self.with_func(|func, current_block| {
+            let narrowed = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Cast {
+                dest: narrowed,
+                source: raw_reg,
+                from_ty: source_ty,
+                to_ty: ret_ty,
+            });
+            narrowed
+        })
+    }
+
+    fn optional_narrow_int_inner(&self, ty: TypeId) -> Option<TypeId> {
+        let registry = self.type_registry?;
+        let inner = match registry.get(ty)? {
+            crate::hir::HirType::Pointer { inner, .. } => *inner,
+            crate::hir::HirType::Enum { name, variants, .. } if name == "Option" => variants
+                .iter()
+                .find(|(variant, _)| variant == "Some")
+                .and_then(|(_, fields)| fields.as_deref()?.first().copied())?,
+            _ => return None,
+        };
+        Self::is_narrow_int_array_element(inner).then_some(inner)
+    }
+
     pub(super) fn narrow_int_for_array_element(
         &mut self,
         elem_ty: TypeId,
@@ -5797,11 +5945,19 @@ impl<'a> MirLowerer<'a> {
         if ty == TypeId::ANY {
             return true;
         }
-        matches!(
-            self.type_registry.and_then(|tr| tr.get(ty)),
+        match self.type_registry.and_then(|tr| tr.get(ty)) {
             Some(crate::hir::HirType::Pointer { inner, .. })
-                if Self::is_raw_scalar_type(*inner) || *inner == TypeId::ANY
-        )
+                if Self::is_raw_scalar_type(*inner) || *inner == TypeId::ANY =>
+            {
+                true
+            }
+            Some(crate::hir::HirType::Enum { name, variants, .. }) if name.as_str() == "Option" => variants
+                .iter()
+                .find(|(variant, _)| variant == "Some")
+                .and_then(|(_, fields)| fields.as_deref()?.first().copied())
+                .is_some_and(|inner| Self::is_raw_scalar_type(inner) || inner == TypeId::ANY),
+            _ => false,
+        }
     }
 
     /// `slot_holds_tagged_value`, plus the generic-enum optional form
@@ -5888,15 +6044,20 @@ impl<'a> MirLowerer<'a> {
                     .push(MirInst::BoxFloat { dest: boxed, value });
                 boxed
             }),
-            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 => self
-                .with_func(|func, current_block| {
+            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 => {
+                let value = match self.optional_narrow_int_inner(declared_ty) {
+                    Some(inner_ty) => self.narrow_int_for_return(inner_ty, value_ty, value)?,
+                    None => value,
+                };
+                self.with_func(|func, current_block| {
                     let boxed = func.new_vreg();
                     func.block_mut(current_block)
                         .unwrap()
                         .instructions
                         .push(MirInst::BoxInt { dest: boxed, value });
                     boxed
-                }),
+                })
+            }
             _ => Ok(value),
         }
     }
@@ -5917,6 +6078,16 @@ impl<'a> MirLowerer<'a> {
         };
         let to_ty = match registry.get(declared_ty) {
             Some(crate::hir::HirType::Pointer { inner, .. }) if matches!(*inner, TypeId::F32 | TypeId::F64) => *inner,
+            Some(crate::hir::HirType::Enum { name, variants, .. }) if name == "Option" => {
+                match variants
+                    .iter()
+                    .find(|(variant, _)| variant == "Some")
+                    .and_then(|(_, fields)| fields.as_deref()?.first().copied())
+                {
+                    Some(inner) if matches!(inner, TypeId::F32 | TypeId::F64) => inner,
+                    _ => return Ok(None),
+                }
+            }
             _ => return Ok(None),
         };
         let optional_int = match registry.get(value_ty) {
@@ -6097,7 +6268,7 @@ impl<'a> MirLowerer<'a> {
         // true word, its payload is not.
         let is_option = matches!(self.type_registry.and_then(|tr| tr.get(value_ty)),
             Some(crate::hir::HirType::Enum { name, .. }) if name == "Option");
-        let value = if declared_ty == TypeId::BOOL && is_option {
+        let value = if is_option && Self::is_raw_scalar_type(declared_ty) {
             self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
@@ -7572,6 +7743,20 @@ impl<'a> MirLowerer<'a> {
                 self.block_array_release.then_some(&self.stored_array_copies),
                 self.block_array_release.then_some(&self.borrow_summary),
             );
+        if self.block_array_release {
+            super::array_move::populate_snapshot_transfer_sites(
+                func,
+                self.type_registry,
+                &self.type_value_kinds,
+                &self.inject_functions,
+                &self.stored_array_copies,
+                &self.struct_array_copies,
+                &self.hir_functions_by_name,
+                &self.private_dup_overloads,
+                &self.borrow_summary,
+                &mut self.array_move_sites,
+            );
+        }
         // Capture lifetimes are local to a closure and do not require the
         // JIT-only block release pass for ordinary parent array locals.
         self.capture_snapshot_release = !func.has_suspension
@@ -7761,6 +7946,7 @@ impl<'a> MirLowerer<'a> {
         self.fresh_value_struct_regs.clear();
         self.uncopied_struct_params.clear();
         self.uncopied_for_struct_locals.clear();
+        self.uncopied_for_array_locals.clear();
         self.uncopied_shared_locals.clear();
         self.uncopied_lambda_captures.clear();
         self.fresh_wrapped_subject_locals.clear();
@@ -7906,13 +8092,28 @@ impl<'a> MirLowerer<'a> {
         // Handle implicit returns and void function terminators
         let is_void = func.return_type == TypeId::VOID;
         let last_expr = self.last_expr_value;
+        let current_is_unreachable = self.with_func(|mir_func, current_block| {
+            mir_func
+                .block(current_block)
+                .is_some_and(|block| matches!(block.terminator, Terminator::Unreachable))
+        })?;
+        let implicit_ret_vreg = if current_is_unreachable && !is_void {
+            if let Some(vreg) = last_expr {
+                let tail_ty = super::lowering_stmt::tail_expr_type(&func.body).unwrap_or(TypeId::I64);
+                Some(self.narrow_int_for_return(func.return_type, tail_ty, vreg)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.with_func(|mir_func, current_block| {
             if let Some(block) = mir_func.block_mut(current_block) {
                 if matches!(block.terminator, Terminator::Unreachable) {
                     if is_void {
                         // Void function: return nothing
                         block.terminator = Terminator::Return(None);
-                    } else if let Some(vreg) = last_expr {
+                    } else if let Some(vreg) = implicit_ret_vreg {
                         // Non-void function with implicit return: use last expression value
                         block.terminator = Terminator::Return(Some(vreg));
                     }

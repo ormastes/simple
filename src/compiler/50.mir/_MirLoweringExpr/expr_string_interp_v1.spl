@@ -352,7 +352,14 @@ impl MirLowering:
             if inner_kind == 7:
                 self.mark_any_word_v1(container)
             else:
-                self.runtime_array_locals[container.id] = true
+                match option_type.kind:
+                    case HirTypeKind.Optional(cont_inner):
+                        self.remember_local_hir_type(container.id, cont_inner, 0, 0)
+                        match cont_inner.kind:
+                            case HirTypeKind.Dict(_, _): self.runtime_dict_locals[container.id] = true
+                            case _: self.runtime_array_locals[container.id] = true
+                    case _:
+                        self.runtime_array_locals[container.id] = true
             return Some(mir_operand_copy(self.render_option_by_presence(container_present, container, 3, bare, "")))
         if inner_kind == 5:
             # A struct / class / user-enum Optional (TODO 889). Its MIR type is the
@@ -361,11 +368,10 @@ impl MirLowering:
             # Presence comes from rt_is_none -- the `== None` predicate,
             # which accepts the canonical handle, the bare nil word and a
             # raw record pointer (a `d.get(k)` over structs). The Some arm
-            # renders the interpreter's constant label and never reads the
-            # payload. A user-enum Some arm renders the VARIANT (owner
-            # decision 2026-12-07) from the rt_unwrap_or_self payload: it
-            # unwraps only an Option-tagged (enum_id 1) handle and returns a
-            # bare user-enum handle unchanged.
+            # unwraps the record pointer and formats its fields by value (or
+            # falls back to `nominal_label` when no layout exists); None never
+            # dereferences the payload. A user-enum Some arm renders the VARIANT
+            # (owner decision 2026-12-07) from the rt_unwrap_or_self payload.
             val nominal_absent = self.scalar_optional_is_none_v1(local)
             var b_nominal = self.builder
             val nominal_present = b_nominal.emit_unary(MirUnaryOp.Not, mir_operand_copy(nominal_absent), MirType.bool())
@@ -374,7 +380,7 @@ impl MirLowering:
                 return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 6, bare, "", enum_owner, enum_instance)))
             if unit_layout != "":
                 return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 11, bare, nominal_label, -1, enum_instance)))
-            return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 4, bare, nominal_label)))
+            return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 4, bare, nominal_label, -1, enum_instance)))
         if inner_kind == 4:
             # A typed `bool?` / `f64?` Option HANDLE: the generic render read
             # it as a (tag, payload) tuple and printed `(false, false)` for
@@ -616,9 +622,9 @@ impl MirLowering:
     me array_elem_needs_unit_or_opt_render_v1(elem: HirType) -> bool:
         """True when a container element type cannot be rendered by rt_to_string alone
         (Optionals, units/newtypes, records whose runtime value is a raw pointer,
-        or nested arrays/dicts of them)."""
+        native tuples/Results, or nested arrays/dicts of them)."""
         match elem.kind:
-            case HirTypeKind.Optional(_): true
+            case HirTypeKind.Optional(_) | HirTypeKind.Tuple(_) | HirTypeKind.Result(_, _): true
             case HirTypeKind.Named(_, _):
                 self.unit_interp_layout_for_type_v1(elem) != "" or self.nominal_interp_label(elem) != ""
             case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
@@ -676,7 +682,10 @@ impl MirLowering:
                         rendered = Some(self.render_enum_interp_text(field_val, nested_enum, Some(field_type)))
                     else:
                         val lbl = self.nominal_interp_label(field_type)
-                        rendered = Some(self.emit_interpolation_segment(if lbl != "": lbl else: "<?>"))
+                        if lbl != "":
+                            rendered = Some(self.render_enum_payload_slot_text(field_val, field_type, false, debug))
+                        else:
+                            rendered = Some(self.emit_interpolation_segment("<?>"))
             case HirTypeKind.Optional(_):
                 self.option_value_locals[field_val.id] = true
                 if val opt_op = self.render_optional_interp_operand(field_val, debug):
@@ -686,16 +695,10 @@ impl MirLowering:
                         case _: ()
             case HirTypeKind.Array(arr_elem, _) | HirTypeKind.Slice(arr_elem):
                 self.runtime_array_locals[field_val.id] = true
-                if self.array_elem_needs_unit_or_opt_render_v1(arr_elem) and self.enum_payload_element_renderable_v1(arr_elem):
-                    rendered = Some(self.render_enum_payload_array_elements_v1(field_val, arr_elem, debug))
-                else:
-                    rendered = self.emit_interp_raw_render(field_val, "rt_to_string", MirType.i64())
+                rendered = Some(self.render_enum_payload_slot_text(field_val, field_type, false, debug))
             case HirTypeKind.Dict(dk, dv):
                 self.runtime_dict_locals[field_val.id] = true
-                if self.dict_needs_typed_render_v1(dk, dv):
-                    rendered = Some(self.render_typed_dict_text_v1(field_val, dk, dv, debug))
-                else:
-                    rendered = self.emit_interp_raw_render(field_val, "rt_to_string", MirType.i64())
+                rendered = Some(self.render_enum_payload_slot_text(field_val, field_type, false, debug))
             case _: ()
         rendered ?? self.emit_interpolation_segment("<?>")
 
@@ -874,27 +877,23 @@ impl MirLowering:
                             elem_text = self.render_unit_interp_text_v1(tu_word, tup_unit_layout, debug, Some(elem_hir))
                         else:
                             val lbl = self.nominal_interp_label(elem_hir)
-                            elem_text = self.emit_interpolation_segment(if lbl != "": lbl else: "<?>")
+                            if lbl != "":
+                                var b_rec = self.builder
+                                val rec_word = b_rec.emit_get_field(mir_operand_copy(tuple_word), i, MirType.i64())
+                                self.builder = b_rec
+                                elem_text = self.render_enum_payload_slot_text(rec_word, elem_hir, false, debug)
+                            else:
+                                elem_text = self.emit_interpolation_segment("<?>")
                 case HirTypeKind.Array(arr_elem, _) | HirTypeKind.Slice(arr_elem):
                     var b_arr = self.builder
                     val arr_word = b_arr.emit_get_field(mir_operand_copy(tuple_word), i, MirType.i64())
                     self.builder = b_arr
-                    if self.array_elem_needs_unit_or_opt_render_v1(arr_elem) and self.enum_payload_element_renderable_v1(arr_elem):
-                        elem_text = self.render_enum_payload_array_elements_v1(arr_word, arr_elem, debug)
-                    else:
-                        var arr_done: Dict<i64, bool> = {}
-                        self.emit_enum_name_registrations_of_type_v1(elem_hir, arr_done)
-                        elem_text = self.emit_interp_raw_render(arr_word, "rt_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                    elem_text = self.render_enum_payload_slot_text(arr_word, elem_hir, false, debug)
                 case HirTypeKind.Dict(dk, dv):
                     var b_dict = self.builder
                     val dict_word = b_dict.emit_get_field(mir_operand_copy(tuple_word), i, MirType.i64())
                     self.builder = b_dict
-                    if self.dict_needs_typed_render_v1(dk, dv):
-                        elem_text = self.render_typed_dict_text_v1(dict_word, dk, dv, debug)
-                    else:
-                        var dict_done: Dict<i64, bool> = {}
-                        self.emit_enum_name_registrations_of_type_v1(elem_hir, dict_done)
-                        elem_text = self.emit_interp_raw_render(dict_word, "rt_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                    elem_text = self.render_enum_payload_slot_text(dict_word, elem_hir, false, debug)
                 case HirTypeKind.Any:
                     var b_any = self.builder
                     val any_word = b_any.emit_get_field(mir_operand_copy(tuple_word), i, MirType.i64())
@@ -948,9 +947,15 @@ impl MirLowering:
         var payload_text = mir_operand_copy(payload)
         var payload_text_id = -1
         if payload_kind == 4:
-            val label_text = self.emit_interpolation_segment(label)
-            payload_text = mir_operand_copy(label_text)
-            payload_text_id = label_text.id
+            if val rec_hir = enum_instance:
+                val rec_word = self.option_payload_or_self(payload)
+                val rec_text = self.render_enum_payload_slot_text(rec_word, rec_hir, false, not bare)
+                payload_text = mir_operand_copy(rec_text)
+                payload_text_id = rec_text.id
+            else:
+                val label_text = self.emit_interpolation_segment(label)
+                payload_text = mir_operand_copy(label_text)
+                payload_text_id = label_text.id
         elif payload_kind == 8:
             val res_word = self.option_payload_or_self(payload)
             var res_rendered = LocalId(id: -1)
@@ -1274,9 +1279,13 @@ impl MirLowering:
                 # (Decision 48 point 8).
                 rendered = mir_operand_copy(self.render_unit_interp_text_v1(interp_local, plain_unit_layout, debug, self.find_local_hir_type(interp_local.id)))
             elif plain_label != "":
-                # A plain struct / class renders the interpreter's label; the
-                # raw record pointer read as text printed nothing.
-                rendered = mir_operand_copy(self.emit_interpolation_segment(plain_label))
+                # A plain struct / class renders `Name(field: val, ...)` in
+                # declaration order with a 32-level depth cap (Decision 2026-12-26);
+                # falls back to `plain_label` only when no HIR type/layout exists.
+                if val plain_hir = self.find_local_hir_type(interp_local.id):
+                    rendered = mir_operand_copy(self.render_enum_payload_slot_text(interp_local, plain_hir, false, debug))
+                else:
+                    rendered = mir_operand_copy(self.emit_interpolation_segment(plain_label))
             elif not self.is_tagged_text_local(interp_local.id):
                 rendered = self.coerce_concat_operand_formatted_v1(interp_local, debug)
             # The chain's own pieces (previous intermediate, segments, scalar

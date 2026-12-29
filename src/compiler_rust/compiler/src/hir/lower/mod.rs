@@ -21,7 +21,7 @@ pub use deprecation_warning::{DeprecationWarning, DeprecationWarningCollector};
 pub use error::{
     explicit_type_args_on_value_message, is_nil_method_error_message, type_arg_names_value_message,
     value_named_type_arg, LowerError, LowerResult, IS_NIL_BUILTIN_DIAGNOSTIC, LOWERING_TYPE_ERROR_TAG,
-    OPTION_VS_BARE_EQ_MARKER,
+    OPTION_VS_BARE_EQ_MARKER, SCALAR_FOR_STRUCT_SLOT_MARKER,
 };
 pub use memory_warning::{MemoryWarning, MemoryWarningCode, MemoryWarningCollector, WarningSummary};
 pub(crate) use lowerer::{BorrowedParam, BorrowedParams};

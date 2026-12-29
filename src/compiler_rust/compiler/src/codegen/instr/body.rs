@@ -43,15 +43,35 @@ fn unit_bits_to_type_id(bits: u8, signed: bool) -> Option<TypeId> {
 
 /// Result type of a `BinOp` given the operand types.
 /// Comparisons, membership, and identity produce BOOL; logical ops produce BOOL;
-/// arithmetic, bitwise, and shift ops keep the left-operand type
+/// narrow unsigned (`u8`/`u16`/`u32`) `/` or `%` beside a signed operand
+/// (except an in-range non-negative literal RHS) produces `i64`;
+/// arithmetic, bitwise, and shift ops otherwise keep the left-operand type
 /// (unknown operand → unknown result).
-fn binop_result_type(op: BinOp, lhs_ty: Option<TypeId>) -> Option<TypeId> {
+fn binop_result_type(
+    op: BinOp,
+    lhs_ty: Option<TypeId>,
+    rhs_ty: Option<TypeId>,
+    rhs_in_range_narrow_lit: bool,
+) -> Option<TypeId> {
     match op {
         BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => Some(TypeId::BOOL),
         BinOp::Is | BinOp::In | BinOp::NotIn => Some(TypeId::BOOL),
         BinOp::And | BinOp::Or | BinOp::AndSuspend | BinOp::OrSuspend => Some(TypeId::BOOL),
         // As HIR types it: `(b << 8) + 1` of a u8 is an i64.
         BinOp::ShiftLeft if matches!(lhs_ty, Some(TypeId::U8 | TypeId::U16)) => Some(TypeId::I64),
+        BinOp::Div | BinOp::Mod
+            if matches!(lhs_ty, Some(TypeId::U8 | TypeId::U16 | TypeId::U32))
+                && matches!(rhs_ty, Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64))
+                && !rhs_in_range_narrow_lit =>
+        {
+            Some(TypeId::I64)
+        }
+        BinOp::Div | BinOp::Mod
+            if matches!(lhs_ty, Some(TypeId::I8 | TypeId::I16 | TypeId::I32))
+                && matches!(rhs_ty, Some(TypeId::U8 | TypeId::U16 | TypeId::U32)) =>
+        {
+            Some(TypeId::I64)
+        }
         _ => lhs_ty,
     }
 }
@@ -72,6 +92,14 @@ pub(crate) fn build_vreg_types(
     function_return_types: &HashMap<String, TypeId>,
 ) -> HashMap<VReg, TypeId> {
     let mut types_map: HashMap<VReg, TypeId> = HashMap::new();
+    let mut const_ints: HashMap<VReg, i64> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            if let MirInst::ConstInt { dest, value } = inst {
+                const_ints.insert(*dest, *value);
+            }
+        }
+    }
 
     // Iterate to a fixpoint: the MIR inliner appends callee blocks after the
     // caller block that uses their result, so one forward walk misses uses
@@ -101,9 +129,21 @@ pub(crate) fn build_vreg_types(
                             types_map.insert(*dest, ty);
                         }
                     }
-                    MirInst::BinOp { dest, op, left, .. } => {
+                    MirInst::BinOp {
+                        dest,
+                        op,
+                        left,
+                        right,
+                    } => {
                         let lhs_ty = types_map.get(left).copied();
-                        if let Some(ty) = binop_result_type(*op, lhs_ty) {
+                        let rhs_ty = types_map.get(right).copied();
+                        let rhs_in_range_narrow_lit = match (lhs_ty, const_ints.get(right).copied()) {
+                            (Some(TypeId::U8), Some(n)) => (0..=0xFF).contains(&n),
+                            (Some(TypeId::U16), Some(n)) => (0..=0xFFFF).contains(&n),
+                            (Some(TypeId::U32), Some(n)) => (0..=0xFFFF_FFFF).contains(&n),
+                            _ => false,
+                        };
+                        if let Some(ty) = binop_result_type(*op, lhs_ty, rhs_ty, rhs_in_range_narrow_lit) {
                             types_map.insert(*dest, ty);
                         }
                     }
@@ -493,7 +533,7 @@ pub(crate) fn build_vreg_types(
                         // so they never reach that helper — this arm is where the
                         // Call-shaped half of the family must be typed.
                         let ty = ty.or_else(|| match base {
-                            "rt_slice" | "rt_slice_text_bytes" | "rt_string_slice_fresh" | "rt_take" | "rt_drop" | "rt_reverse" | "rt_concat" => {
+                            "rt_slice" | "rt_slice_text_bytes" | "rt_string_slice_fresh" | "rt_take" | "rt_drop" | "rt_reverse" | "rt_reverse_mut" | "rt_concat" => {
                                 match args.first().and_then(|a| types_map.get(a).copied()) {
                                     Some(TypeId::STRING) => Some(TypeId::STRING),
                                     _ => None,
@@ -1719,7 +1759,19 @@ pub fn compile_function_body<M: Module>(
                                 if val_type.bits() > ret_ty.bits() {
                                     builder.ins().ireduce(ret_ty, rv)
                                 } else if val_type.bits() < ret_ty.bits() {
-                                    builder.ins().uextend(ret_ty, rv)
+                                    let is_signed = matches!(
+                                        func.return_type,
+                                        TypeId::I8 | TypeId::I16 | TypeId::I32
+                                    ) || (matches!(func.return_type, TypeId::I64)
+                                        && matches!(
+                                            vreg_types.get(v).copied(),
+                                            Some(TypeId::I8 | TypeId::I16 | TypeId::I32)
+                                        ));
+                                    if is_signed {
+                                        builder.ins().sextend(ret_ty, rv)
+                                    } else {
+                                        builder.ins().uextend(ret_ty, rv)
+                                    }
                                 } else {
                                     rv
                                 }

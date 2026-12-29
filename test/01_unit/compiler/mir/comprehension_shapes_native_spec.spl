@@ -1,0 +1,235 @@
+# @cover src/compiler/10.frontend/core/_ParserPrimary/primary_expr.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Comprehension shapes in native LLVM AOT code (tuple patterns, dict comprehensions, dict iterables)
+
+Prevention spec for `selfhosted_comprehension_refused_shapes_2026-12-24`:
+- Repro fixture `comprehension_refused_shapes.spl`
+- Tuple-pattern destructuring comprehensions (2-tuple, 3-tuple, nested tuple, wildcard `_`, filtered, struct/text/f64 elements, empty)
+- Dict comprehensions (`{k: v for ...}`, for-first `{for x in xs: (k, v)}`, int/text/f64 keys & values, struct/array values, filtered, tuple-pattern binder, empty)
+- Comprehensions over `Dict` iterables (`[k for k in d]`, `[(k, v) for (k, v) in d]`, `{k: v * 2 for (k, v) in d}`, empty dict)
+- Cranelift/MIR parity (zero MIR lowering errors for all shapes)
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn hir_interp_text_for(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for err in hir_lowering.errors:
+        if not err.message.starts_with("[W-"):
+            return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn mir_lower_errors_for(source: text, name: text) -> [text]:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return ["parse: " + parser_get_errors().join("; ")]
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    var errs: [text] = []
+    for err in hir_lowering.errors:
+        if not err.message.starts_with("[W-"):
+            errs.push("hir: " + err.message)
+    if errs.len() > 0:
+        return errs
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var closure: Dict<text, HirModule> = {}
+    closure[name] = hir
+    mir_lowering.prescan_module_struct_names(closure, name)
+    _ = mir_lowering.lower_module(hir)
+    for err in mir_lowering.errors:
+        if not err.message.contains("(warning under profile"):
+            errs.push("mir: " + err.message)
+    errs
+
+describe "comprehension refused shapes, native LLVM AOT + MIR parity":
+    if host_os() != "linux":
+        skip("comprehension shapes", "the link line uses Linux linker flags")
+    else:
+        it "runs the exact bugclose_r1 repro fixture comprehension_refused_shapes.spl":
+            step("Compile and execute comprehension_refused_shapes.spl under M_PERTURB=165")
+            val src = file_read("test/fixtures/repro/bugclose_r1/comprehension_refused_shapes.spl")
+            expect(native_program_output(src, "comp_shapes_repro")).to_equal("tuple 3 7\ndict comprehension 3 9\nover a dict 2\n")
+
+        it "lowers tuple-pattern list comprehensions (2-tuple, 3-tuple, nested, wildcard, filter, text/f64/struct, empty)":
+            step("Compile and run tuple-pattern list comprehensions natively")
+            val src = r"""struct Pt:
+    x: i64
+    y: i64
+
+fn main() -> i64:
+    val pairs = [(1, 2), (3, 4), (5, 6)]
+    val sums = [a + b for (a, b) in pairs]
+    val filtered = [a * 10 + b for (a, b) in pairs if a > 1]
+    val second_only = [b for (_, b) in pairs]
+    val triples = [(1, 2, 3), (4, 5, 6)]
+    val t_sums = [a + b + c for (a, b, c) in triples]
+    val nested = [((1, 2), 3), ((4, 5), 6)]
+    val n_sums = [a + b + c for ((a, b), c) in nested]
+    val sib = [((1, 2), (3, 4)), ((5, 6), (7, 8))]
+    val sib_codes = [a * 1000 + b * 100 + c * 10 + d for ((a, b), (c, d)) in sib if a + d == 5]
+    val deep = [(((1, 2), 3), 4), (((5, 6), 7), 8)]
+    val deep_codes = [a * 1000 + b * 100 + c * 10 + d for (((a, b), c), d) in deep if b + c == 5]
+    val for_first = [for (a, b) in pairs if b >= 4: a + b]
+    val named: [(text, f64)] = [("pi", 3.5), ("e", 2.5)]
+    val labels = ["{k}={v}" for (k, v) in named]
+    val pts = [Pt(x: a, y: b) for (a, b) in pairs]
+    val empty_pairs: [(i64, i64)] = []
+    val empty_sums = [a + b for (a, b) in empty_pairs]
+    print "{sums[0]} {sums[1]} {sums[2]}"
+    print "{filtered.len()} {filtered[0]} {filtered[1]}"
+    print "{second_only[0]} {second_only[2]}"
+    print "{t_sums[0]} {t_sums[1]}"
+    print "{n_sums[0]} {n_sums[1]}"
+    print "{sib_codes.len()} {sib_codes[0]} {deep_codes.len()} {deep_codes[0]}"
+    print "{for_first.len()} {for_first[0]} {for_first[1]}"
+    print "{labels[0]} {labels[1]}"
+    print "{pts[1].x},{pts[1].y}"
+    print "{empty_sums.len()}"
+    0
+"""
+            expect(native_program_output(src, "comp_shapes_tuple")).to_equal("3 7 11\n2 34 56\n2 6\n6 15\n6 15\n1 1234 1 1234\n2 7 11\npi=3.5 e=2.5\n3,4\n0\n")
+
+        it "lowers dict comprehensions (int/text/f64 keys & values, struct/array values, filters, for-first, empty)":
+            step("Compile and run dict comprehensions natively")
+            val src = r"""struct BoxVal:
+    n: i64
+    tag: text
+
+fn main() -> i64:
+    val squares = {x: x * x for x in [1, 2, 3, 4] if x != 2}
+    val words = ["alpha", "beta", "gamma"]
+    val word_lens = {w: w.len() for w in words}
+    val float_map = {w: 1.5 + w.len() as f64 for w in ["a", "bb"]}
+    val from_range = {i: i * 10 for i in 0..3}
+    val for_first = {for x in [2, 3]: (x, x + 100)}
+    val struct_map = {w: BoxVal(n: w.len(), tag: w) for w in ["hi", "there"]}
+    val arr_map = {x: [x, x + 1] for x in [10, 20]}
+    val empty_xs: [i64] = []
+    val empty_dict = {x: x * 2 for x in empty_xs}
+    print "{squares.len()} {squares[1]} {squares[3]} {squares[4]}"
+    print "{word_lens.len()} {word_lens["alpha"]} {word_lens["gamma"]}"
+    print "{float_map["a"]} {float_map["bb"]}"
+    print "{from_range.len()} {from_range[0]} {from_range[2]}"
+    print "{for_first.len()} {for_first[2]} {for_first[3]}"
+    print "{struct_map["there"].n} {struct_map["there"].tag}"
+    print "{arr_map[10][0]} {arr_map[20][1]}"
+    print "{empty_dict.len()}"
+    0
+"""
+            expect(native_program_output(src, "comp_shapes_dict")).to_equal("3 1 9 16\n3 5 5\n2.5 3.5\n3 0 20\n2 102 103\n5 there\n10 21\n0\n")
+
+        it "lowers comprehensions over Dict iterables (1-name, (k, v), filtered, dict-to-dict, empty dict)":
+            step("Compile and run comprehensions over Dict iterables natively")
+            val src = r"""fn main() -> i64:
+    val d = {"a": 1, "b": 2, "c": 3}
+    val raw_pairs = [entry for entry in d]
+    val keys_only = [k for (k, _) in d]
+    val vals_scaled = [v * 10 for (_, v) in d if v >= 2]
+    val formatted = ["{k}:{v}" for (k, v) in d]
+    val doubled = {k: v * 2 for (k, v) in d if v > 1}
+    val inverted = {v: k for (k, v) in d}
+    val empty_d: Dict<text, i64> = {}
+    val empty_list = [k for (k, _) in empty_d]
+    val empty_rebuilt = {k: v for (k, v) in empty_d}
+    print "{raw_pairs.len()}"
+    print "{keys_only[0]} {keys_only[1]} {keys_only[2]}"
+    print "{vals_scaled.len()} {vals_scaled[0]} {vals_scaled[1]}"
+    print "{formatted[0]} {formatted[1]} {formatted[2]}"
+    print "{doubled.len()} {doubled["b"]} {doubled["c"]}"
+    print "{inverted[1]} {inverted[3]}"
+    print "{empty_list.len()} {empty_rebuilt.len()}"
+    0
+"""
+            expect(native_program_output(src, "comp_shapes_dict_iter")).to_equal("3\na b c\n2 20 30\na:1 b:2 c:3\n2 4 6\na c\n0 0\n")
+
+        it "handles nested comprehensions, shadowing, Dict params/returns, f64 keys, enumerate(), and fail-closed non-iterables":
+            step("Compile and run stress edge cases natively under M_PERTURB=165")
+            val src = r"""struct Item:
+    id: i64
+    label: text
+
+fn make_items() -> Dict<text, Item>:
+    {"first": Item(id: 10, label: "one"), "second": Item(id: 20, label: "two")}
+
+fn summarize(d: Dict<text, Item>) -> [text]:
+    ["{k}:{it.id}:{it.label}" for (k, it) in d if it.id >= 10]
+
+fn main() -> i64:
+    val a = 99
+    val pairs = [(1, 2), (3, 4)]
+    val sums = [a + b for (a, b) in pairs]
+    val rows = [[(1, 2), (3, 4)], [(5, 6)]]
+    val nested = [[x + y for (x, y) in row] for row in rows]
+    val d = make_items()
+    val lines = summarize(d)
+    val sub_dict = {k: [it.id, it.id + 1] for (k, it) in d}
+    val f_keys = {x: x * 2.0 for x in [1.5, 2.5]}
+    val indexed = ["{i}:{w}" for (i, w) in ["p", "q"].enumerate()]
+    print "{a} {sums[0]} {sums[1]}"
+    print "{nested[0][0]} {nested[0][1]} {nested[1][0]}"
+    print "{lines.len()} {lines[0]} {lines[1]}"
+    print "{sub_dict["first"][0]} {sub_dict["second"][1]}"
+    print "{f_keys[1.5]} {f_keys[2.5]}"
+    print "{indexed[0]} {indexed[1]}"
+    0
+"""
+            expect(native_program_output(src, "comp_shapes_stress")).to_equal("99 3 7\n3 7 11\n2 first:10:one second:20:two\n10 21\n3.0 5.0\n0:p 1:q\n")
+
+            step("Fail closed on non-iterable i64 in dict comprehension")
+            val bad_iter = r"""fn main() -> i64:
+    val n = 7
+    val d = {x: x for x in n}
+    d.len()
+"""
+            expect(native_program_output(bad_iter, "comp_shapes_bad_iter")).to_contain("E-MIR-EXPR-Comprehension")
+
+        it "evaluates sibling and 3-level nested tuple patterns, dict comprehensions, and Dict iterables in the HIR interpreter":
+            step("Run HIR interpreter on ((a, b), (c, d)), (((a, b), c), d), dict comprehensions, and Dict iterables")
+            val interp_src = r"""fn main() -> text:
+    val sib = [((1, 2), (3, 4)), ((5, 6), (7, 8))]
+    val sib_list = [a * 1000 + b * 100 + c * 10 + d for ((a, b), (c, d)) in sib if a + d == 5]
+    val sib_dict = {a * 10 + b: c * 10 + d for ((a, b), (c, d)) in sib if b + c == 5}
+    val deep = [(((1, 2), 3), 4), (((5, 6), 7), 8)]
+    val deep_list = [a * 1000 + b * 100 + c * 10 + d for (((a, b), c), d) in deep if a + c == 4]
+    val deep_dict = {a * 10 + b: c * 10 + d for (((a, b), c), d) in deep if b + d == 6}
+    val sq = {x: x * x for x in [1, 2, 3]}
+    val d = {"a": 1, "b": 2}
+    val ks = [k for (k, _) in d]
+    val doubled = {k: v * 2 for (k, v) in d if v > 1}
+    "{sib_list[0]}|{sib_dict[12]}|{deep_list[0]}|{deep_dict[12]}|{sq.len()}:{sq[3]}|{ks.len()}:{doubled["b"]}"
+"""
+            expect(hir_interp_text_for(interp_src, "comp_shapes_hir_interp")).to_equal("1234|34|1234|34|3:9|2:4")
+
+        it "lowers all comprehension shapes cleanly to MIR with zero errors (Cranelift/MIR parity)":
+            step("Verify MIR lowering succeeds with 0 errors for repro fixture and dict/tuple comprehensions")
+            val repro_src = file_read("test/fixtures/repro/bugclose_r1/comprehension_refused_shapes.spl")
+            expect(mir_lower_errors_for(repro_src, "comp_mir_repro").len()).to_equal(0)
+            val combo_src = r"""fn combo(d: Dict<text, i64>, pairs: [(i64, i64)]) -> i64:
+    val s = [a + b for (a, b) in pairs if a > 0]
+    val m = {k: v + 1 for (k, v) in d if v > 0}
+    val n = [x for x in d]
+    s.len() + m.len() + n.len()
+"""
+            expect(mir_lower_errors_for(combo_src, "comp_mir_combo").len()).to_equal(0)

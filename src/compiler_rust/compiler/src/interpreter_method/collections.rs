@@ -1979,6 +1979,7 @@ pub(crate) fn dict_read_method_on_values(
             map.get(&key)
                 .cloned()
                 .map(|stored| Value::unwrap_dict_entry(&key_val, stored))
+                .map(|stored| if method == "get" { some_result(stored) } else { stored })
                 .unwrap_or(default)
         }
         "keys" => {
@@ -2004,6 +2005,15 @@ pub(crate) fn dict_read_method_on_values(
         _ => return Ok(None),
     };
     Ok(Some(result))
+}
+
+/// `dict.get(k)` is a `T?` that is returned bare, except for a `Result`:
+/// `get(k)?.is_err()` must navigate to the `Result`, not return its `Err`.
+fn some_result(value: Value) -> Value {
+    match &value {
+        Value::Enum { enum_name, .. } if enum_name == "Result" => Value::some(value),
+        _ => value,
+    }
 }
 
 /// Handle Dict methods
@@ -2048,7 +2058,7 @@ pub fn handle_dict_methods(
                 }
             }
             stored
-                .map(|stored| Value::unwrap_dict_entry(&key_val, stored))
+                .map(|stored| some_result(Value::unwrap_dict_entry(&key_val, stored)))
                 .unwrap_or(Value::Nil)
         }
         // `keys`/`values`/`entries` all iterate in INSERTION order through

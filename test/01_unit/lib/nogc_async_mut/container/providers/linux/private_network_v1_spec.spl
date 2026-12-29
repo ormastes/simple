@@ -1,0 +1,238 @@
+# @cover src/lib/nogc_async_mut/container/providers/linux/private_network_v1.spl 80%
+# Private network and default launch profile of the Linux OCI provider, against
+# the provider's exact-match scripted executor. No engine runs here: this proves
+# what is asked of Podman and what is refused, not what a kernel enforces. The
+# kernel side is test/02_integration/lib/container/two_container_session_live_spec.spl.
+use std.spec.{describe, it, expect}
+use std.common.contracts.container.runtime_v1.*
+use std.nogc_async_mut.container.providers.linux.oci_runtime_v1.*
+use std.nogc_async_mut.container.providers.linux.private_network_v1.*
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{dir_remove_all}
+
+val PIN: text = "@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val OBSERVED: text = "bridge|true|false|10.89.77.0/24;|lan|boot-1|7\n"
+
+fn plan() -> LinuxPrivateNetworkV1:
+    linux_private_network_plan_v1("lan", "10.89.77.0", 24, ["p0", "p1"]).unwrap()
+
+fn request(pod: text, policy: text) -> LinuxOciRequestV1:
+    LinuxOciRequestV1(pod_uid: pod, attempt: 1, operation_id: "op-" + pod,
+        image: "docker.io/library/ubuntu" + PIN, bundle_path: "", command: ["/bin/true"], args: [],
+        timeout_ms: 5000, cpu_limit_millis: 1000, memory_limit_bytes: 268435456, pid_limit: 64,
+        network_policy: policy, filesystem_policy: "read-only")
+
+fn reply(command: RuntimeCommandV1, stdout: text, exit_code: i64) -> ScriptedCommandResultV1:
+    ScriptedCommandResultV1(operation: command.operation, program: command.program,
+        args: command.args, stdout: stdout, stderr: "", exit_code: exit_code)
+
+fn exists(exit_code: i64) -> ScriptedCommandResultV1:
+    reply(linux_private_network_exists_command_v1("podman", plan()), "", exit_code)
+
+fn create() -> ScriptedCommandResultV1:
+    reply(linux_private_network_create_command_v1("podman", plan(), "boot-1", 7), "simplenet-lan\n", 0)
+
+fn inspect(stdout: text) -> ScriptedCommandResultV1:
+    reply(linux_private_network_inspect_command_v1("podman", plan()), stdout, 0)
+
+fn remove(exit_code: i64) -> ScriptedCommandResultV1:
+    reply(linux_private_network_remove_command_v1("podman", plan()), "", exit_code)
+
+fn provider(results: [ScriptedCommandResultV1], engine: text = "podman") -> LinuxOciRuntimeProviderV1:
+    LinuxOciRuntimeProviderV1.scripted("linux", engine, "/var/lib/simpleorch", "boot-1", 7, results)
+
+fn opened(extra: [ScriptedCommandResultV1]) -> LinuxOciRuntimeProviderV1:
+    val p = provider([exists(1), create(), inspect(OBSERVED)] + extra)
+    expect(p.open_private_network_v1(plan()).is_ok()).to_equal(true)
+    p
+
+fn reason(result: Result<(), text>) -> text:
+    match result:
+        case Ok(_): "ok"
+        case Err(message): message
+
+fn plan_reason(id: text, base: text, prefix: i64, pods: [text]) -> text:
+    match linux_private_network_plan_v1(id, base, prefix, pods):
+        case Ok(_): "ok"
+        case Err(message): message
+
+fn create_args(r: LinuxOciRequestV1, engine: text = "podman") -> [text]:
+    val built = build_create_command(engine, "/var/lib/simpleorch", r, "op-1", 7, "boot-1")
+    expect(built.0).to_equal("")
+    built.1.args
+
+fn create_error(r: LinuxOciRequestV1) -> text:
+    build_create_command("podman", "/var/lib/simpleorch", r, "op-1", 7, "boot-1").0
+
+fn after(args: [text], option: text) -> text:
+    var i = 0
+    while i + 1 < args.len():
+        if args[i] == option: return args[i + 1]
+        i = i + 1
+    ""
+
+describe "Linux private network plan":
+    it "gives each listed pod its own address and keeps the bridge address":
+        val network = plan()
+        expect(linux_private_network_address_v1(network, "p0").unwrap()).to_equal("10.89.77.2")
+        expect(linux_private_network_address_v1(network, "p1").unwrap()).to_equal("10.89.77.3")
+        expect(linux_private_network_address_v1(network, "p2").is_none()).to_equal(true)
+        expect(linux_private_network_policy_v1(network, "p1").unwrap()).to_equal("private:lan:10.89.77.3")
+
+    it "refuses names, ranges and peer lists that could reach an engine argument or a public range":
+        for id in ["", "-lan", "--internal", "a b", "a/b", "a:b", "a,b", "lan\n", "é"]:
+            expect(plan_reason(id, "10.89.77.0", 24, ["p0"])).to_equal("private-network-id-invalid")
+        for base in ["8.8.8.0", "172.32.0.0", "192.169.0.0", "10.0.0", ""]:
+            expect(plan_reason("lan", base, 24, ["p0"])).to_equal("private-network-range-not-private")
+        expect(plan_reason("lan", "10.89.77.1", 24, ["p0"])).to_equal("endpoint-ipam-base-unaligned")
+        expect(plan_reason("lan", "10.89.77.0", 24, ["p0", "p0"])).to_equal("private-network-peer-duplicate")
+        expect(plan_reason("lan", "10.89.77.0", 24, [])).to_equal("private-network-peer-count-invalid")
+        expect(plan_reason("lan", "10.89.77.0", 24, ["--privileged x"])).to_equal("endpoint-principal-pod-invalid")
+
+    it "refuses a plan value whose addresses were edited":
+        var edited = plan()
+        edited.peers = [LinuxPrivatePeerV1(pod_uid: "p0", address: "10.89.77.1")]
+        expect(reason(provider([]).open_private_network_v1(edited))).to_equal("private-network-address-mismatch")
+
+describe "Linux private network lifecycle":
+    it "asks the engine for an internal network without a name service":
+        val args = linux_private_network_create_command_v1("podman", plan(), "boot-1", 7).args
+        expect(args.contains("--internal")).to_equal(true)
+        expect(args.contains("--disable-dns")).to_equal(true)
+        expect(after(args, "--subnet")).to_equal("10.89.77.0/24")
+
+    it "opens, refuses a second open, and closes":
+        val p = opened([exists(0), inspect(OBSERVED), remove(0)])
+        expect(reason(p.open_private_network_v1(plan()))).to_equal("private-network-already-open")
+        expect(reason(p.close_private_network_v1(plan()))).to_equal("ok")
+        expect(p.create(request("p0", "private:lan:10.89.77.2")).reason).to_equal("private-network-not-open")
+
+    it "removes a network again when the engine did not make it internal":
+        val p = provider([exists(1), create(), inspect(OBSERVED.replace("|true|", "|false|")), remove(0)])
+        expect(reason(p.open_private_network_v1(plan()))).to_equal("private-network-not-internal")
+        expect(p.executor_call_count()).to_equal(4)
+        expect(p.private_networks.len()).to_equal(0)
+
+    it "adopts its own network after a crash and never touches another owner's":
+        val own = provider([exists(0), inspect(OBSERVED)])
+        expect(reason(own.open_private_network_v1(plan()))).to_equal("ok")
+        val foreign = OBSERVED.replace("boot-1", "boot-9")
+        val other = provider([exists(0), inspect(foreign), exists(0), inspect(foreign)])
+        expect(reason(other.open_private_network_v1(plan()))).to_equal("private-network-not-owned")
+        expect(reason(other.close_private_network_v1(plan()))).to_equal("private-network-not-owned")
+        expect(other.executor_call_count()).to_equal(4)
+
+    it "keeps the network open when the engine still has a container on it":
+        val p = opened([exists(0), inspect(OBSERVED), remove(2)])
+        expect(reason(p.close_private_network_v1(plan()))).to_contain("private-network-remove-failed")
+        expect(p.private_networks.len()).to_equal(1)
+
+    it "closes a network that is already gone, and reports an engine error":
+        expect(reason(provider([exists(1)]).close_private_network_v1(plan()))).to_equal("ok")
+        expect(reason(provider([exists(125)]).close_private_network_v1(plan()))).to_contain("private-network-query-failed")
+
+    it "refuses an engine that is not rootless Podman":
+        expect(reason(provider([], "docker").open_private_network_v1(plan()))).to_equal("private-network-podman-required")
+
+describe "Linux private network membership":
+    it "admits only the listed pod with its own address on an open network":
+        val r = request("p1", "private:lan:10.89.77.3")
+        val p = opened([reply(build_create_command("podman", "/var/lib/simpleorch", r, "op-p1", 7, "boot-1").1, "ctr-1\n", 0)])
+        val calls = p.executor_call_count()
+        expect(p.create(request("p1", "private:lan:10.89.77.2")).reason).to_equal("private-network-address-not-assigned")
+        expect(p.create(request("p9", "private:lan:10.89.77.4")).reason).to_equal("private-network-peer-not-listed")
+        expect(p.create(request("p1", "private:wan:10.89.77.3")).reason).to_equal("private-network-not-open")
+        expect(p.create(request("p1", "private:lan")).reason).to_equal("network-policy-unsupported")
+        expect(p.executor_call_count()).to_equal(calls)
+        expect(p.create(r).status).to_equal(RUNTIME_STATUS_OK)
+
+    it "is stopped and destroyed by a new provider that never opened the network":
+        val r = request("p1", "private:lan:10.89.77.3")
+        val state = secure_temp_dir(get_temp_dir().replace("\\", "/"), "private-network-restart-").unwrap()
+        val first = LinuxOciRuntimeProviderV1.new("linux", "podman", state, "boot-1", 7, false)
+        expect(first.persist_intent(r, "op-p1")).to_equal(true)
+        val name = linux_oci_container_name("p1", 1).unwrap()
+        val next = LinuxOciRuntimeProviderV1.scripted("linux", "podman", state, "boot-1", 7, [
+            reply(build_inspect_command("podman", state, name).1, "p1|1|boot-1|7|op-p1|ctr-1|running", 0),
+            reply(build_stop_command("podman", state, "ctr-1", OCI_DEFAULT_STOP_TIMEOUT_SECONDS).1, "", 0),
+            reply(build_destroy_command("podman", state, "ctr-1", false).1, "", 0)])
+        expect(next.recover(r).state.phase).to_equal(RUNTIME_PHASE_RUNNING)
+        expect(next.stop(r).status).to_equal(RUNTIME_STATUS_OK)
+        expect(next.destroy(r).reason).to_equal("destroyed")
+        expect(next.private_networks.len()).to_equal(0)
+        expect(dir_remove_all(state)).to_equal(true)
+
+    it "creates the container on that network and address only":
+        val args = create_args(request("p1", "private:lan:10.89.77.3"))
+        expect(after(args, "--network")).to_equal("simplenet-lan")
+        expect(after(args, "--ip")).to_equal("10.89.77.3")
+
+    it "reports a container that the engine attached elsewhere as well":
+        val r = request("p1", "private:lan:10.89.77.3")
+        val create_ctr = reply(build_create_command("podman", "/var/lib/simpleorch", r, "op-p1", 7, "boot-1").1, "ctr-1\n", 0)
+        val query = linux_private_network_attachment_command_v1("podman", "ctr-1")
+        val p = opened([create_ctr, reply(query, "simplenet-lan=10.89.77.3;\n", 0),
+            reply(query, "podman=10.88.0.4;simplenet-lan=10.89.77.3;\n", 0), reply(query, "simplenet-lan=;\n", 0)])
+        expect(p.create(r).status).to_equal(RUNTIME_STATUS_OK)
+        expect(p.private_network_address_v1(r).unwrap()).to_equal("10.89.77.3")
+        expect(p.private_network_address_v1(r).unwrap_err()).to_contain("private-network-attachment-mismatch")
+        expect(p.private_network_address_v1(r).unwrap_err()).to_contain("private-network-attachment-mismatch")
+
+describe "Linux OCI default launch profile":
+    it "drops every capability, forbids new privileges, and limits memory, swap, processes and CPU":
+        val args = create_args(request("p0", "none"))
+        expect(after(args, "--cap-drop")).to_equal("ALL")
+        expect(after(args, "--security-opt")).to_equal("no-new-privileges")
+        expect(args.contains("--read-only")).to_equal(true)
+        expect(after(args, "--memory")).to_equal("268435456")
+        expect(after(args, "--memory-swap")).to_equal("268435456")
+        expect(after(args, "--pids-limit")).to_equal("64")
+        expect(after(args, "--cpu-quota")).to_equal("100000")
+        expect(args.contains("--image-volume=tmpfs")).to_equal(true)
+        expect(args.contains("--privileged")).to_equal(false)
+        # Never the engine's own switch-off for its default seccomp filter.
+        for arg in args: expect(arg.contains("seccomp")).to_equal(false)
+
+    it "runs a program as a chosen ordinary user in its own user namespace on the private network":
+        var r = request("p1", "private:lan:10.89.77.3")
+        r.command = ["/simple/bin/simple", "run", "peer.spl", "client"]
+        r.replace_entrypoint = true
+        r.working_directory = "/simple"
+        r.user_uid = 1001
+        r.user_gid = 1001
+        r.user_namespace_mode = "keep-id"
+        expect(opened([]).validate(r).reason).to_equal("")
+        val args = create_args(r)
+        expect(after(args, "--user")).to_equal("1001:1001")
+        expect(args.contains("--userns=keep-id")).to_equal(true)
+        expect(args.contains("client")).to_equal(true)
+        r.user_uid = 0
+        expect(opened([]).validate(r).accepted).to_equal(false)
+
+    it "refuses the host network and every other engine network mode":
+        for policy in ["host", "container:abc", "ns:/proc/1/ns/net", "slirp4netns", "", "bridge,host",
+                "private:--x:10.0.0.2", "private:lan:--privileged", "private:lan:10.0.0.2:x"]:
+            expect(create_error(request("p0", policy))).to_equal("network-policy-unsupported")
+        expect(provider([]).validate(request("p0", "host")).reason).to_equal("network-policy-unsupported")
+
+    it "refuses an image reference that the engine would read as an option":
+        for repository in ["--env=x", "-v", "--volume=/:/host", "a b", ".x", "/x", "x\n", "x,y", "x=y"]:
+            var r = request("p0", "none")
+            r.image = repository + PIN
+            expect(create_error(r)).to_equal("image-must-use-sha256-digest")
+        var plain = request("p0", "none")
+        plain.image = "localhost:5000/team/tool_a-b" + PIN
+        expect(create_error(plain)).to_equal("")
+
+    it "refuses an engine socket, runtime directory or kernel tree as the read-only input mount":
+        for root in ["/run", "/run/user/1000/podman", "/var/run/docker.sock", "/proc/1/root", "/sys/fs/cgroup",
+                "/dev", "/var", "/home/u/docker.sock"]:
+            var r = request("p0", "none")
+            r.build_input_root = root
+            r.build_output_root = "/srv/stage/out"
+            expect(create_error(r)).to_equal("build-root-host-control-path")
+        var staged = request("p0", "none")
+        staged.build_input_root = "/srv/runner/in"
+        staged.build_output_root = "/srv/runner/out"
+        expect(create_error(staged)).to_equal("")

@@ -1,0 +1,92 @@
+name: Two-Container Session
+
+# Two Simple containers on one private network, on rootless Podman: a networked
+# game session, isolation from the host and from another network, the kernel's
+# view of the default launch profile, and removal by a second provider object.
+# One host runs both containers, so this is not a test of two computers.
+
+on:
+  pull_request:
+    types: [labeled]  # PR runs only when the ci:full label is added
+    paths:
+      - 'src/lib/**/container/**'
+      - 'src/lib/**/game_net/**'
+      - 'src/lib/nogc_async_mut/net_service/udp_peer.spl'
+      - 'src/app/game_suite/signal_relay_peer.spl'
+      - 'test/02_integration/lib/container/**'
+      - 'test/02_integration/lib/game_net/**'
+      - 'test/fixtures/container/**'
+      - 'scripts/check/check-two-container-session.shs'
+      - '.github/workflows/two-container-session.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  two-container-session:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+
+      - name: Cache Rust build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            src/compiler_rust/target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: two-container-session-${{ hashFiles('src/compiler_rust/Cargo.lock') }}
+          restore-keys: |
+            two-container-session-
+
+      - name: Build the Simple bootstrap executable
+        working-directory: src/compiler_rust
+        run: cargo build --profile bootstrap -p simple-driver
+
+      # Default execution mode on purpose: it is what players run.
+      - name: Two processes, one session
+        run: |
+          check() {
+            rc=0
+            src/compiler_rust/target/bootstrap/simple test "$1" >session.log 2>&1 || rc=$?
+            grep -v 'W-STR-BRACE' session.log | tail -n 60
+            test "$rc" -eq 0
+            grep "^SPEC FILE VERDICT: $1 " session.log | tail -n 1 |
+              grep -qF " outcome=OK declared>=$2 executed=$2 passed=$2 failed=0 skipped=0 blocked=0 dropped=0"
+          }
+          check test/02_integration/lib/game_net/udp_transport_spec.spl 4
+          check test/02_integration/lib/game_net/peer_session_two_process_spec.spl 2
+
+      - name: Install rootless Podman
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman crun uidmap netavark aardvark-dns slirp4netns dbus-user-session
+
+      # The provider refuses to launch without delegated cgroup controllers, and
+      # those exist only below the user's own systemd manager.
+      - name: Delegate cgroup controllers to the runner user
+        run: |
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
+          sudo systemctl daemon-reload
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl restart "user@$(id -u).service"
+          grep "^$USER:" /etc/subuid /etc/subgid
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+
+      - name: Two containers, one session
+        run: |
+          systemd-run --user --scope --quiet -- \
+            sh scripts/check/check-two-container-session.shs --simple src/compiler_rust/target/bootstrap/simple

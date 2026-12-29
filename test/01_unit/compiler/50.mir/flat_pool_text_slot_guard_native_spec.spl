@@ -1,0 +1,139 @@
+"""
+# Native flat-pool invalid-text and freed-text-handle slot guard
+
+Regression spec for `stage2_mir_shard_flat_pool_text_len_minus1_2026_10_22`:
+1. Storing an absent/invalid text word (e.g. `rt_env_get` on an unset key)
+   into a `[text]` literal, `[text].push(...)`, or `Dict<text, text>` must
+   preserve the invalid sentinel (`RT_NIL = 3`) instead of converting `NULL`
+   into a valid empty string `""` (`len=0`).
+2. Reading a `[text]` or `Dict<K, text>` slot (via `xs[i]`, `for v in xs:`,
+   `d[k]`, `d.get(k)`, array helpers) must validate the slot word against the
+   string/unit registry so a freed heap string handle is masked to `NULL`
+   (`rt_string_len == -1`) instead of falling through to `strlen` on freed
+   memory.
+3. Valid empty strings (`""` literal and dynamic), 1-byte-aligned `.rodata`
+   string literal parameters, `unit`-wrapped text values, and `Dict<text, text>`
+   entries must keep working under both default and `SIMPLE_NATIVE_TEXT_RC=3`
+   with `M_PERTURB=165`.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os, env_set}
+use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val UTF8_STUB = """pub fn text_byte_len(value: text) -> i64:
+    value.len()
+"""
+
+val IO_STUB = """pub fn env_get_opt(key: text) -> text?:
+    None
+"""
+
+val EDGE_CASES_SOURCE = """extern fn rt_env_get(key: text) -> text
+extern fn rt_string_len(value: text) -> i64
+extern fn rt_array_get(xs: [text], i: i64) -> i64
+extern fn rt_dict_get(d: Dict<text, text>, key: i64) -> i64
+extern fn rt_string_free(h: i64) -> i64
+
+unit Label: text
+
+fn make_empty(flag: bool) -> text:
+    if flag: "" else: "nonempty"
+
+fn make_heap(n: i64) -> text:
+    "heap-text-item-{n}"
+
+fn take_rodata_param(a: text, b: text, c: text) -> [text]:
+    var out: [text] = [a, b, c]
+    out.push(b)
+    out
+
+fn main() -> i64:
+    # 1. Valid empty string literal and dynamic empty string
+    val dyn_empty = make_empty(true)
+    val empties: [text] = ["", dyn_empty]
+    var pushed_empties: [text] = []
+    pushed_empties.push("")
+    pushed_empties.push(dyn_empty)
+    print "empty lit0={rt_string_len(empties[0])} lit1={rt_string_len(empties[1])} push0={rt_string_len(pushed_empties[0])} push1={rt_string_len(pushed_empties[1])}"
+
+    # 2. 1-byte-aligned .rodata string literals passed through dynamic params
+    val ro = take_rodata_param("a", "bc", "defg")
+    print "rodata n={ro.len()} v0={ro[0]} v1={ro[1]} v2={ro[2]} v3={ro[3]}"
+
+    # 3. Unit-wrapped text in array and dict
+    val labels: [Label] = [Label(value: "alpha"), Label(value: "beta")]
+    val label_dict: Dict<text, Label> = {"k1": Label(value: "gamma")}
+    print "unit a0={labels[0].value} a1={labels[1].value} d0={label_dict[\"k1\"].value}"
+
+    # 4. Dict<text, text> with valid, absent/invalid, and freed text values
+    val invalid = rt_env_get("SIMPLE_FLAT_POOL_FIXTURE_NEVER_SET")
+    var d: Dict<text, text> = {"ok": make_heap(1), "bad": invalid, "victim": make_heap(2)}
+    val d_ok = d["ok"]
+    val d_bad = d["bad"]
+    val victim_before = d["victim"]
+    val victim_before_len = rt_string_len(victim_before)
+    val keys: [text] = ["victim"]
+    val victim_key = rt_array_get(keys, 0)
+    val freed_rc = rt_string_free(rt_dict_get(d, victim_key))
+    val victim_after = d["victim"]
+    val victim_after_len = rt_string_len(victim_after)
+    val d_miss = d.get("missing") ?? "fallback"
+    val d_hit = d.get("ok") ?? "fallback"
+    print "dict ok_len={rt_string_len(d_ok)} bad_len={rt_string_len(d_bad)} freed_rc={freed_rc} v_before={victim_before_len} v_after={victim_after_len} miss={d_miss} hit={d_hit}"
+    0
+"""
+
+fn run_all_cases_for_rc_mode(rc_mode: text, tag: text):
+    val saved_rc = env_mode_pin_save("SIMPLE_NATIVE_TEXT_RC")
+    env_set("SIMPLE_NATIVE_TEXT_RC", rc_mode)
+
+    val codec_source = file_read("src/compiler/10.frontend/core/flat_pool_codec.spl")
+    val sanitize_source = file_read("test/fixtures/compiler/flat_pool_sanitize_invalid_text.spl")
+    val sanitize_out = native_modules_output(
+        ["std.common.encoding.utf8", "std.io_runtime", "compiler.frontend.core.flat_pool_codec", "main"],
+        [UTF8_STUB, IO_STUB, codec_source, sanitize_source],
+        "flat_pool_sanitize_" + tag
+    )
+
+    val absent_source = file_read("test/fixtures/repro/rel100_c21f/native_flat_pool_check_absent_element.spl")
+    val absent_out = native_program_output(absent_source, "flat_pool_absent_" + tag)
+
+    val freed_source = file_read("test/fixtures/repro/rel100_c21f/native_flat_pool_check_freed_element.spl")
+    val freed_out = native_program_output(freed_source, "flat_pool_freed_" + tag)
+
+    val edge_out = native_program_output(EDGE_CASES_SOURCE, "flat_pool_edges_" + tag)
+
+    env_mode_pin_restore(saved_rc)
+
+    expect(sanitize_out.starts_with("exit ")).to_equal(false)
+    expect(sanitize_out).to_contain("sanitize-invalid-text-ok true true true true")
+
+    expect(absent_out).to_contain("scalar len=-1")
+    expect(absent_out).to_contain("literal n=3 len1=-1")
+    expect(absent_out).to_contain("pushed n=3 len1=-1")
+    expect(absent_out).to_contain("  loop len=-1")
+    expect(absent_out.contains("len1=0")).to_equal(false)
+
+    expect(freed_out).to_contain("before 1 ok=true len=15")
+    expect(freed_out).to_contain("freed 1 ok=false len=-1")
+    expect(freed_out.contains("freed 1 ok=true")).to_equal(false)
+
+    expect(edge_out).to_contain("empty lit0=0 lit1=0 push0=0 push1=0")
+    expect(edge_out).to_contain("rodata n=4 v0=a v1=bc v2=defg v3=bc")
+    expect(edge_out).to_contain("unit a0=alpha a1=beta d0=gamma")
+    expect(edge_out).to_contain("dict ok_len=16 bad_len=-1 freed_rc=1 v_before=16 v_after=-1 miss=fallback hit=heap-text-item-1")
+
+describe "flat pool text slot guard native":
+    if host_os() != "linux":
+        skip("guards absent and freed text container slots natively", "the link line uses Linux linker flags")
+    else:
+        it "passes all three canonical fixtures and edge cases under default native mode":
+            step("Compile and execute canonical fixtures and edge cases with default SIMPLE_NATIVE_TEXT_RC")
+            run_all_cases_for_rc_mode("", "default")
+
+        it "passes all three canonical fixtures and edge cases under SIMPLE_NATIVE_TEXT_RC=3":
+            step("Compile and execute canonical fixtures and edge cases with SIMPLE_NATIVE_TEXT_RC=3")
+            run_all_cases_for_rc_mode("3", "rc3")

@@ -1,0 +1,50 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/collections.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Rust seed JIT: absent tested accessor binding appended/inserted into [text?]
+
+Reproducer spec for `seed_jit_tested_binding_appended_into_optional_array_stops_2026-12-24`:
+In strict Cranelift JIT mode, `val p = a.pop()` on an empty `[text]`, tested with
+`p.is_none()`, and then passed to `l.append(p)` and `l.insert(0, p)` where `l` is
+`[text?]` must store absent entries without trapping on `called unwrap on None`.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete, getpid}
+
+fn run_strict_jit_fixture(path: text) -> (i64, text, text):
+    val (out, err, code) = process_run("env", ["SIMPLE_JIT_STRICT=1", simple_binary(), "run", path])
+    (code, out.trim(), err.trim())
+
+fn run_strict_jit_snippet(tag: text, src: text) -> (i64, text, text):
+    val path = "/tmp/seed_jit_tested_opt_arr_repro_{getpid()}_{tag}.spl"
+    file_write(path, src)
+    val (out, err, code) = process_run("env", ["SIMPLE_JIT_STRICT=1", simple_binary(), "run", path])
+    file_delete(path)
+    (code, out.trim(), err.trim())
+
+val MIXED_REPRO_SRC = """
+fn main():
+    var a: [text] = []
+    val p = a.pop()
+    val was_none = p.is_none()
+    var l: [text?] = [Some("seed")]
+    l.append(p)
+    l.insert(0, p)
+    print "{was_none} {l.len()} {l[0].is_none()} {l[1].is_some()} {l[2].is_none()}"
+"""
+
+describe "Seed JIT absent tested accessor binding into [text?] (reproducer)":
+    it "runs the committed fixture cleanly under strict JIT without unwrap trap":
+        val (code, out, err) = run_strict_jit_fixture(
+            "test/fixtures/repro/boot_seed/jit_tested_binding_appended_into_optional_array_stops.spl")
+        expect(code).to_equal(0)
+        expect(out).to_equal("ok true 2 true")
+        expect(err.contains("unwrap on None")).to_equal(false)
+
+    it "stores absent tested pop binding via both append and insert in strict JIT":
+        val (code, out, err) = run_strict_jit_snippet("mixed", MIXED_REPRO_SRC)
+        expect(code).to_equal(0)
+        expect(out).to_equal("true 3 true true true")
+        expect(err.contains("unwrap on None")).to_equal(false)

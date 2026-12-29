@@ -1,0 +1,114 @@
+# Purpose and audience: zero-driver / zero-ps2_byte_queue live Compositor & SOSIX PS/2 ingress spec (Wave U2).
+# @req REQ-SSPEC-OS
+# @cover src/os/sosix/wm_ps2_ingress_v1.spl 100%
+# @cover src/os/compositor/wm_input_event_queue.spl 100%
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use common.ui.host_input_event.{HostInputEvent}
+use os.compositor.compositor.{Compositor}
+use os.compositor.display_backend_core.{CompositorBackend}
+use os.compositor.headless_host_backend.{HeadlessHostCompositorBackend}
+use os.compositor.wm_input_event_queue.{INPUT_QUEUE_CAP, InputEventQueue}
+use os.sosix.wm_ps2_ingress_v1.{
+    WmPs2ByteVal,
+    WmPs2DeviceOrigin,
+    WmPs2StatusByte,
+    sosix_wm_ps2_next_origin_v1,
+    sosix_wm_ps2_queue_count_v1,
+    sosix_wm_ps2_queue_put_v1,
+    sosix_wm_ps2_queue_take_v1,
+    sosix_wm_ps2_reset_backend_v1
+}
+
+var _fake_port_step: i32 = 0
+
+fn _fake_ps2_port_reader(port: i32) -> i32:
+    # Feeds one 3-byte mouse packet (0x08, +5, 0) then returns status 0.
+    if port == 0x64:
+        if _fake_port_step < 3:
+            return 0x21
+        return 0
+    val step = _fake_port_step
+    _fake_port_step = _fake_port_step + 1
+    if step == 0:
+        return 0x08
+    elif step == 1:
+        return 5
+    elif step == 2:
+        return 0
+    0
+
+describe "Compositor zero-driver PS/2 SOSIX ingress and InputEventQueue":
+    it "carries zero os.drivers, ps2_byte_queue, app_content, or kernel imports across unified WM files":
+        val files = [
+            "src/os/compositor/compositor.spl",
+            "src/os/compositor/ps2_port_provider.spl",
+            "src/os/compositor/wm_input_event_queue.spl",
+            "src/os/compositor/wm_external_frame_store.spl",
+            "src/os/sosix/wm_ps2_ingress_v1.spl",
+            "src/os/desktop/shell.spl"
+        ]
+        val forbidden = [
+            "os.drivers.",
+            "os.compositor.ps2_byte_queue",
+            "os.compositor.app_content",
+            "os.kernel."
+        ]
+        var violations: [text] = []
+        for path in files:
+            val text = file_read(path)
+            if text.len() == 0:
+                violations.push("{path}:empty")
+                continue
+            for line in text.split("\n"):
+                val trimmed = line.trim()
+                if trimmed.starts_with("#") or trimmed == "":
+                    continue
+                for token in forbidden:
+                    if trimmed.contains(token):
+                        violations.push("{path}:{token}")
+        expect(violations.len()).to_equal(0)
+
+    it "drains interleaved PS/2 bytes live through Compositor without rt_alloc":
+        sosix_wm_ps2_reset_backend_v1()
+        sosix_wm_ps2_queue_put_v1(WmPs2StatusByte(value: 0x01), WmPs2ByteVal(value: 0x1E))
+        expect(sosix_wm_ps2_queue_count_v1().value).to_equal(1)
+        val first_is_kbd = match sosix_wm_ps2_next_origin_v1():
+            WmPs2DeviceOrigin.Keyboard: true
+            WmPs2DeviceOrigin.Mouse: false
+        expect(first_is_kbd).to_be(true)
+        expect(sosix_wm_ps2_queue_take_v1().value).to_equal(0x1E)
+
+        _fake_port_step = 0
+        val backend: CompositorBackend = HeadlessHostCompositorBackend.new(320, 200)
+        var comp = Compositor.with_backends(backend, None, 320, 200)
+        val start_x = comp.cursor.x
+        comp.drain_ps2_bytes(_fake_ps2_port_reader)
+        expect(comp.cursor.x).to_equal(start_x + 5)
+
+    it "preserves FIFO ordering across InputEventQueue wraparound":
+        var q = InputEventQueue.create()
+        var i: i64 = 0
+        var mismatches: i64 = 0
+        while i < INPUT_QUEUE_CAP + 8:
+            val pushed = q.push(HostInputEvent.Resize(w: i.to_i32(), h: 1))
+            if i >= INPUT_QUEUE_CAP:
+                if pushed:
+                    mismatches = mismatches + 1
+            else:
+                if not pushed:
+                    mismatches = mismatches + 1
+            i = i + 1
+        expect(mismatches).to_equal(0)
+        expect(q.len()).to_equal(INPUT_QUEUE_CAP)
+        expect(q.dropped_count()).to_equal(8)
+        val first = q.pop()
+        var saw_zero = false
+        if val ev = first:
+            match ev:
+                HostInputEvent.Resize(w, h):
+                    saw_zero = (w == 0 and h == 1)
+                _:
+                    saw_zero = false
+        expect(saw_zero).to_be(true)

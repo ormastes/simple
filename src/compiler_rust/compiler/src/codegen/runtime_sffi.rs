@@ -943,6 +943,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_unwrap_or_trap", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_expect_or_trap", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_value", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_unwrap_or_else", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_is_none", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_is_none_variant", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_is_some", &[I64], &[I8]),

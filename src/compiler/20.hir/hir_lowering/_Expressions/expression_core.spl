@@ -10,6 +10,7 @@ use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types_expr.*
+use compiler.frontend.parser_types_expr.{TRY_EXITS_METHOD, CHAIN_DEFER_METHOD}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.assurance.unsafe_capabilities.{UnsafeCapability, unsafe_capability_set_contains, unknown_unsafe_capability_names, valid_unsafe_capability_names_help}
 use compiler.hir.hir_lowering.types.{HirLowering, hir_float_array_slot_v1, hir_float_slot_literal_v1, hir_float_element_literal_v1}
@@ -458,6 +459,8 @@ impl HirLowering:
         payload and is never marked."""
         self.if_val_scope = if bind_optional_payload: self.symbols.current_scope.id else: -1
         if bind_optional_payload: self.name_if_val_shadow_v1(symbol_id)
+        if not has_annotation and not bind_optional_payload and self.is_chain_link_value(init):
+            self.chain_result_locals[symbol_id] = true
         if has_annotation or bind_optional_payload or sym_type.is_some():
             return
         match init.kind:
@@ -1987,10 +1990,27 @@ impl HirLowering:
                                         type_: HirType(kind: HirTypeKind.Error, span: e.span),
                                         span: e.span
                                     )
+                        if self.context_receiver_stack.len() > 0 and not self.symbols.lookup_or_invalid(callee_ident_t).is_valid() and not self.try_register_bootstrap_global_symbol(callee_ident_t, e.span) and self.lookup_undeclared_import(callee_ident_t) == "":
+                            var chosen_ctx_recv: Expr = self.context_receiver_stack[self.context_receiver_stack.len() - 1]
+                            if self.context_receiver_stack.len() > 1:
+                                var ctx_i = self.context_receiver_stack.len() - 1
+                                while ctx_i >= 0:
+                                    val cand_recv: Expr = self.context_receiver_stack[ctx_i]
+                                    val cand_hir = self.lower_hir_expr(cand_recv)
+                                    if self.declared_instance_method_owner_raw_v1(cand_hir.kind, callee_ident_t, MethodResolution.Unresolved) >= 0:
+                                        chosen_ctx_recv = cand_recv
+                                        break
+                                    ctx_i = ctx_i - 1
+                            return self.lower_hir_expr(Expr(
+                                kind: ExprKind.MethodCall(chosen_ctx_recv, callee_ident_t, call_args_t),
+                                span: e.span,
+                                explicit_call_types: e.explicit_call_types
+                            ))
                     case ExprKind.OptionalChain(oc_receiver, oc_method):
                         # `recv?.m(args)` parses as Call(OptionalChain(recv, m), args).
-                        val oc_call_lowered = self.lower_hir_expr(optional_chain_desugar(oc_receiver, oc_method, true, call_args_t, e.explicit_call_types, e.span, self.optional_chain_receiver_is_result(oc_receiver)))
-                        if not oc_call_lowered.has_type_:
+                        val oc_call_mode = self.optional_chain_mode(oc_receiver)
+                        val oc_call_lowered = self.lower_hir_expr(optional_chain_desugar(oc_receiver, oc_method, true, call_args_t, e.explicit_call_types, e.span, oc_call_mode))
+                        if oc_call_mode != OC_PROPAGATE and not oc_call_lowered.has_type_:
                             if val oc_access = _oc_access_expr(oc_call_lowered):
                                 var oc_ret_opt: HirType? = None
                                 if oc_access.has_type_:
@@ -2091,8 +2111,9 @@ impl HirLowering:
                 self.warn_named_arg_function_value_v1(lowered_call_callee, hir_args, e.span)
                 return HirExpr(kind: HirExprKind.Call(lowered_call_callee, hir_args, hir_type_args), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
             case ExprKind.OptionalChain(oc_base, oc_field):
-                val oc_field_lowered = self.lower_hir_expr(optional_chain_desugar(oc_base, oc_field, false, [], [], e.span, self.optional_chain_receiver_is_result(oc_base)))
-                if not oc_field_lowered.has_type_:
+                val oc_field_mode = self.optional_chain_mode(oc_base)
+                val oc_field_lowered = self.lower_hir_expr(optional_chain_desugar(oc_base, oc_field, false, [], [], e.span, oc_field_mode))
+                if oc_field_mode != OC_PROPAGATE and not oc_field_lowered.has_type_:
                     if val oc_access = _oc_access_expr(oc_field_lowered):
                         var oc_fty_opt: HirType? = None
                         if oc_access.has_type_:
@@ -3452,19 +3473,320 @@ impl HirLowering:
                 HirExprKind.Range(rstart, rend, inclusive, rstep)
 
             case ExprKind.ListComprehension(expr, clauses):
+                self.symbols.push_scope(ScopeKind.Block)
                 var hir_clauses: [HirCompClause] = []
+                var comp_has_tuple = false
+                var comp_tuple_sym = SymbolId(id: -1)
+                var comp_tuple_pat = ""
+                var comp_tuple_hir: HirType? = None
+                var comp_tuple_span = e.span
                 for raw_clause in clauses:
                     val clause: ComprehensionClause = raw_clause
                     val hir_kind = match clause.kind:
                         case For(var_, iter):
-                            val symbol = self.symbols.define(var_, SymbolKind.Variable, nil, clause.span, Visibility.Private, false, nil)
-                            HirCompClauseKind.For(symbol, self.lower_hir_expr(iter))
+                            val hir_iter = self.lower_hir_expr(iter)
+                            var comp_elem_hir: HirType? = None
+                            val comp_iter_ty = self.binding_source_type(hir_iter)
+                            match comp_iter_ty.kind:
+                                case HirTypeKind.Array(el_t, _) | HirTypeKind.Slice(el_t):
+                                    comp_elem_hir = Some(el_t)
+                                case HirTypeKind.Dict(dk_t, dv_t):
+                                    comp_elem_hir = Some(HirType(kind: HirTypeKind.Tuple([dk_t, dv_t]), span: clause.span))
+                                case HirTypeKind.Str:
+                                    comp_elem_hir = Some(HirType(kind: HirTypeKind.Str, span: clause.span))
+                                case _: ()
+                            if comp_elem_hir.is_none():
+                                match hir_iter.kind:
+                                    case HirExprKind.MethodCall(enum_recv, enum_method, enum_args, _):
+                                        if enum_method == "enumerate" and enum_args.len() == 0:
+                                            val enum_el: HirType = self.binding_receiver_element_type(enum_recv.kind, clause.span)
+                                            if not comp_type_is_unknown_v1(enum_el):
+                                                comp_elem_hir = Some(HirType(kind: HirTypeKind.Tuple([
+                                                    HirType(kind: HirTypeKind.Int(64, true), span: clause.span),
+                                                    enum_el
+                                                ]), span: clause.span))
+                                    case HirExprKind.Range(rs, re, _, _):
+                                        if val first_r = rs:
+                                            if val last_r = re:
+                                                if self.binding_is_i64_v1(first_r) and self.binding_is_i64_v1(last_r):
+                                                    comp_elem_hir = Some(HirType(kind: HirTypeKind.Int(64, true), span: clause.span))
+                                    case _: ()
+                            if comp_is_tuple_pattern_v1(var_):
+                                val elem_sym = self.symbols.define("__comp_tuple_elem", SymbolKind.Variable, comp_elem_hir, clause.span, Visibility.Private, false, None)
+                                comp_has_tuple = true
+                                comp_tuple_sym = elem_sym
+                                comp_tuple_pat = var_
+                                comp_tuple_hir = comp_elem_hir
+                                comp_tuple_span = clause.span
+                                HirCompClauseKind.For(elem_sym, hir_iter)
+                            else:
+                                val symbol = self.symbols.define(var_, SymbolKind.Variable, comp_elem_hir, clause.span, Visibility.Private, false, None)
+                                HirCompClauseKind.For(symbol, hir_iter)
                         case If(cond):
-                            val hir_cond = self.lower_hir_expr(cond)
-                            self.check_char_condition(hir_cond)
-                            HirCompClauseKind.If(hir_cond)
+                            if comp_has_tuple:
+                                self.symbols.push_scope(ScopeKind.Block)
+                                var cond_lets: [HirStmt] = []
+                                var w_syms: [SymbolId] = [comp_tuple_sym]
+                                var w_pats: [text] = [comp_tuple_pat]
+                                var w_tys: [HirType?] = [comp_tuple_hir]
+                                var wi: i64 = 0
+                                while wi < w_syms.len():
+                                    val cur_sym = w_syms[wi]
+                                    val cur_pat = w_pats[wi]
+                                    val cur_ty = w_tys[wi]
+                                    val cur_parts = comp_split_tuple_pattern_v1(cur_pat)
+                                    var pi: i64 = 0
+                                    while pi < cur_parts.len():
+                                        val pname = cur_parts[pi]
+                                        if pname != "_":
+                                            val idx_e = HirExpr(kind: HirExprKind.Index(
+                                                HirExpr(kind: HirExprKind.Var(cur_sym), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: comp_tuple_span), span: comp_tuple_span),
+                                                HirExpr(kind: HirExprKind.IntLit(pi, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: comp_tuple_span), span: comp_tuple_span)
+                                            ), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: comp_tuple_span), span: comp_tuple_span)
+                                            val slot_ty = comp_tuple_slot_type_v1(cur_ty, pi)
+                                            if comp_is_tuple_pattern_v1(pname):
+                                                val sub_sym = self.symbols.define("__comp_tuple_sub_{wi}_{pi}", SymbolKind.Variable, slot_ty, comp_tuple_span, Visibility.Private, false, None)
+                                                self.local_annotation_provenance[sub_sym.id] = false
+                                                val sub_let_ty: HirType = if val d = slot_ty: d else: self.binding_payload_type(idx_e)
+                                                cond_lets = cond_lets.push(HirStmt(kind: HirStmtKind.Let(sub_sym, sub_let_ty, idx_e), span: comp_tuple_span))
+                                                w_syms = w_syms.push(sub_sym)
+                                                w_pats = w_pats.push(pname)
+                                                w_tys = w_tys.push(slot_ty)
+                                            else:
+                                                val psym = self.symbols.define(pname, SymbolKind.Variable, slot_ty, comp_tuple_span, Visibility.Private, false, None)
+                                                self.local_annotation_provenance[psym.id] = false
+                                                val p_let_ty: HirType = if val d = slot_ty: d else: self.binding_payload_type(idx_e)
+                                                cond_lets = cond_lets.push(HirStmt(kind: HirStmtKind.Let(psym, p_let_ty, idx_e), span: comp_tuple_span))
+                                        pi = pi + 1
+                                    wi = wi + 1
+                                val hir_cond_inner = self.lower_hir_expr(cond)
+                                self.check_char_condition(hir_cond_inner)
+                                self.symbols.pop_scope()
+                                val hir_cond_blk = HirExpr(
+                                    kind: HirExprKind.Block(HirBlock(stmts: cond_lets, has: true, value: hir_cond_inner, span: clause.span)),
+                                    has_type_: false,
+                                    type_: HirType(kind: HirTypeKind.Unit, span: clause.span),
+                                    span: clause.span
+                                )
+                                HirCompClauseKind.If(hir_cond_blk)
+                            else:
+                                val hir_cond = self.lower_hir_expr(cond)
+                                self.check_char_condition(hir_cond)
+                                HirCompClauseKind.If(hir_cond)
                     hir_clauses = hir_clauses.push(HirCompClause(kind: hir_kind, span: clause.span))
-                HirExprKind.Comprehension(HirComprehensionKind.List, self.lower_hir_expr(expr), hir_clauses)
+                val hir_comp_body = if comp_has_tuple:
+                    self.symbols.push_scope(ScopeKind.Block)
+                    var body_lets: [HirStmt] = []
+                    var bw_syms: [SymbolId] = [comp_tuple_sym]
+                    var bw_pats: [text] = [comp_tuple_pat]
+                    var bw_tys: [HirType?] = [comp_tuple_hir]
+                    var bwi: i64 = 0
+                    while bwi < bw_syms.len():
+                        val cur_sym = bw_syms[bwi]
+                        val cur_pat = bw_pats[bwi]
+                        val cur_ty = bw_tys[bwi]
+                        val cur_parts = comp_split_tuple_pattern_v1(cur_pat)
+                        var pi: i64 = 0
+                        while pi < cur_parts.len():
+                            val pname = cur_parts[pi]
+                            if pname != "_":
+                                val idx_e = HirExpr(kind: HirExprKind.Index(
+                                    HirExpr(kind: HirExprKind.Var(cur_sym), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: comp_tuple_span), span: comp_tuple_span),
+                                    HirExpr(kind: HirExprKind.IntLit(pi, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: comp_tuple_span), span: comp_tuple_span)
+                                ), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: comp_tuple_span), span: comp_tuple_span)
+                                val slot_ty = comp_tuple_slot_type_v1(cur_ty, pi)
+                                if comp_is_tuple_pattern_v1(pname):
+                                    val sub_sym = self.symbols.define("__comp_tuple_sub_{bwi}_{pi}", SymbolKind.Variable, slot_ty, comp_tuple_span, Visibility.Private, false, None)
+                                    self.local_annotation_provenance[sub_sym.id] = false
+                                    val sub_let_ty: HirType = if val d = slot_ty: d else: self.binding_payload_type(idx_e)
+                                    body_lets = body_lets.push(HirStmt(kind: HirStmtKind.Let(sub_sym, sub_let_ty, idx_e), span: comp_tuple_span))
+                                    bw_syms = bw_syms.push(sub_sym)
+                                    bw_pats = bw_pats.push(pname)
+                                    bw_tys = bw_tys.push(slot_ty)
+                                else:
+                                    val psym = self.symbols.define(pname, SymbolKind.Variable, slot_ty, comp_tuple_span, Visibility.Private, false, None)
+                                    self.local_annotation_provenance[psym.id] = false
+                                    val p_let_ty: HirType = if val d = slot_ty: d else: self.binding_payload_type(idx_e)
+                                    body_lets = body_lets.push(HirStmt(kind: HirStmtKind.Let(psym, p_let_ty, idx_e), span: comp_tuple_span))
+                            pi = pi + 1
+                        bwi = bwi + 1
+                    val inner_body = self.lower_hir_expr(expr)
+                    self.symbols.pop_scope()
+                    HirExpr(
+                        kind: HirExprKind.Block(HirBlock(stmts: body_lets, has: true, value: inner_body, span: e.span)),
+                        has_type_: false,
+                        type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                        span: e.span
+                    )
+                else:
+                    self.lower_hir_expr(expr)
+                self.symbols.pop_scope()
+                HirExprKind.Comprehension(HirComprehensionKind.List, hir_comp_body, hir_clauses)
+
+            case ExprKind.DictComprehension(key_expr, val_expr, clauses):
+                self.symbols.push_scope(ScopeKind.Block)
+                var dc_hir_clauses: [HirCompClause] = []
+                var dc_has_tuple = false
+                var dc_tuple_sym = SymbolId(id: -1)
+                var dc_tuple_pat = ""
+                var dc_tuple_hir: HirType? = None
+                var dc_tuple_span = e.span
+                for raw_clause in clauses:
+                    val clause: ComprehensionClause = raw_clause
+                    val hir_kind = match clause.kind:
+                        case For(var_, iter):
+                            val hir_iter = self.lower_hir_expr(iter)
+                            var comp_elem_hir: HirType? = None
+                            val comp_iter_ty = self.binding_source_type(hir_iter)
+                            match comp_iter_ty.kind:
+                                case HirTypeKind.Array(el_t, _) | HirTypeKind.Slice(el_t):
+                                    comp_elem_hir = Some(el_t)
+                                case HirTypeKind.Dict(dk_t, dv_t):
+                                    comp_elem_hir = Some(HirType(kind: HirTypeKind.Tuple([dk_t, dv_t]), span: clause.span))
+                                case HirTypeKind.Str:
+                                    comp_elem_hir = Some(HirType(kind: HirTypeKind.Str, span: clause.span))
+                                case _: ()
+                            if comp_elem_hir.is_none():
+                                match hir_iter.kind:
+                                    case HirExprKind.MethodCall(enum_recv, enum_method, enum_args, _):
+                                        if enum_method == "enumerate" and enum_args.len() == 0:
+                                            val enum_el: HirType = self.binding_receiver_element_type(enum_recv.kind, clause.span)
+                                            if not comp_type_is_unknown_v1(enum_el):
+                                                comp_elem_hir = Some(HirType(kind: HirTypeKind.Tuple([
+                                                    HirType(kind: HirTypeKind.Int(64, true), span: clause.span),
+                                                    enum_el
+                                                ]), span: clause.span))
+                                    case HirExprKind.Range(rs, re, _, _):
+                                        if val first_r = rs:
+                                            if val last_r = re:
+                                                if self.binding_is_i64_v1(first_r) and self.binding_is_i64_v1(last_r):
+                                                    comp_elem_hir = Some(HirType(kind: HirTypeKind.Int(64, true), span: clause.span))
+                                    case _: ()
+                            if comp_is_tuple_pattern_v1(var_):
+                                val elem_sym = self.symbols.define("__comp_tuple_elem", SymbolKind.Variable, comp_elem_hir, clause.span, Visibility.Private, false, None)
+                                dc_has_tuple = true
+                                dc_tuple_sym = elem_sym
+                                dc_tuple_pat = var_
+                                dc_tuple_hir = comp_elem_hir
+                                dc_tuple_span = clause.span
+                                HirCompClauseKind.For(elem_sym, hir_iter)
+                            else:
+                                val symbol = self.symbols.define(var_, SymbolKind.Variable, comp_elem_hir, clause.span, Visibility.Private, false, None)
+                                HirCompClauseKind.For(symbol, hir_iter)
+                        case If(cond):
+                            if dc_has_tuple:
+                                self.symbols.push_scope(ScopeKind.Block)
+                                var cond_lets: [HirStmt] = []
+                                var w_syms: [SymbolId] = [dc_tuple_sym]
+                                var w_pats: [text] = [dc_tuple_pat]
+                                var w_tys: [HirType?] = [dc_tuple_hir]
+                                var wi: i64 = 0
+                                while wi < w_syms.len():
+                                    val cur_sym = w_syms[wi]
+                                    val cur_pat = w_pats[wi]
+                                    val cur_ty = w_tys[wi]
+                                    val cur_parts = comp_split_tuple_pattern_v1(cur_pat)
+                                    var pi: i64 = 0
+                                    while pi < cur_parts.len():
+                                        val pname = cur_parts[pi]
+                                        if pname != "_":
+                                            val idx_e = HirExpr(kind: HirExprKind.Index(
+                                                HirExpr(kind: HirExprKind.Var(cur_sym), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: dc_tuple_span), span: dc_tuple_span),
+                                                HirExpr(kind: HirExprKind.IntLit(pi, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: dc_tuple_span), span: dc_tuple_span)
+                                            ), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: dc_tuple_span), span: dc_tuple_span)
+                                            val slot_ty = comp_tuple_slot_type_v1(cur_ty, pi)
+                                            if comp_is_tuple_pattern_v1(pname):
+                                                val sub_sym = self.symbols.define("__comp_tuple_sub_{wi}_{pi}", SymbolKind.Variable, slot_ty, dc_tuple_span, Visibility.Private, false, None)
+                                                self.local_annotation_provenance[sub_sym.id] = false
+                                                val sub_let_ty: HirType = if val d = slot_ty: d else: self.binding_payload_type(idx_e)
+                                                cond_lets = cond_lets.push(HirStmt(kind: HirStmtKind.Let(sub_sym, sub_let_ty, idx_e), span: dc_tuple_span))
+                                                w_syms = w_syms.push(sub_sym)
+                                                w_pats = w_pats.push(pname)
+                                                w_tys = w_tys.push(slot_ty)
+                                            else:
+                                                val psym = self.symbols.define(pname, SymbolKind.Variable, slot_ty, dc_tuple_span, Visibility.Private, false, None)
+                                                self.local_annotation_provenance[psym.id] = false
+                                                val p_let_ty: HirType = if val d = slot_ty: d else: self.binding_payload_type(idx_e)
+                                                cond_lets = cond_lets.push(HirStmt(kind: HirStmtKind.Let(psym, p_let_ty, idx_e), span: dc_tuple_span))
+                                        pi = pi + 1
+                                    wi = wi + 1
+                                val hir_cond_inner = self.lower_hir_expr(cond)
+                                self.check_char_condition(hir_cond_inner)
+                                self.symbols.pop_scope()
+                                val hir_cond_blk = HirExpr(
+                                    kind: HirExprKind.Block(HirBlock(stmts: cond_lets, has: true, value: hir_cond_inner, span: clause.span)),
+                                    has_type_: false,
+                                    type_: HirType(kind: HirTypeKind.Unit, span: clause.span),
+                                    span: clause.span
+                                )
+                                HirCompClauseKind.If(hir_cond_blk)
+                            else:
+                                val hir_cond = self.lower_hir_expr(cond)
+                                self.check_char_condition(hir_cond)
+                                HirCompClauseKind.If(hir_cond)
+                    dc_hir_clauses = dc_hir_clauses.push(HirCompClause(kind: hir_kind, span: clause.span))
+                val dc_pair_body = if dc_has_tuple:
+                    self.symbols.push_scope(ScopeKind.Block)
+                    var body_lets: [HirStmt] = []
+                    var bw_syms: [SymbolId] = [dc_tuple_sym]
+                    var bw_pats: [text] = [dc_tuple_pat]
+                    var bw_tys: [HirType?] = [dc_tuple_hir]
+                    var bwi: i64 = 0
+                    while bwi < bw_syms.len():
+                        val cur_sym = bw_syms[bwi]
+                        val cur_pat = bw_pats[bwi]
+                        val cur_ty = bw_tys[bwi]
+                        val cur_parts = comp_split_tuple_pattern_v1(cur_pat)
+                        var pi: i64 = 0
+                        while pi < cur_parts.len():
+                            val pname = cur_parts[pi]
+                            if pname != "_":
+                                val idx_e = HirExpr(kind: HirExprKind.Index(
+                                    HirExpr(kind: HirExprKind.Var(cur_sym), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: dc_tuple_span), span: dc_tuple_span),
+                                    HirExpr(kind: HirExprKind.IntLit(pi, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: dc_tuple_span), span: dc_tuple_span)
+                                ), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: dc_tuple_span), span: dc_tuple_span)
+                                val slot_ty = comp_tuple_slot_type_v1(cur_ty, pi)
+                                if comp_is_tuple_pattern_v1(pname):
+                                    val sub_sym = self.symbols.define("__comp_tuple_sub_{bwi}_{pi}", SymbolKind.Variable, slot_ty, dc_tuple_span, Visibility.Private, false, None)
+                                    self.local_annotation_provenance[sub_sym.id] = false
+                                    val sub_let_ty: HirType = if val d = slot_ty: d else: self.binding_payload_type(idx_e)
+                                    body_lets = body_lets.push(HirStmt(kind: HirStmtKind.Let(sub_sym, sub_let_ty, idx_e), span: dc_tuple_span))
+                                    bw_syms = bw_syms.push(sub_sym)
+                                    bw_pats = bw_pats.push(pname)
+                                    bw_tys = bw_tys.push(slot_ty)
+                                else:
+                                    val psym = self.symbols.define(pname, SymbolKind.Variable, slot_ty, dc_tuple_span, Visibility.Private, false, None)
+                                    self.local_annotation_provenance[psym.id] = false
+                                    val p_let_ty: HirType = if val d = slot_ty: d else: self.binding_payload_type(idx_e)
+                                    body_lets = body_lets.push(HirStmt(kind: HirStmtKind.Let(psym, p_let_ty, idx_e), span: dc_tuple_span))
+                            pi = pi + 1
+                        bwi = bwi + 1
+                    val hir_dc_key = self.lower_hir_expr(key_expr)
+                    val hir_dc_val = self.lower_hir_expr(val_expr)
+                    self.symbols.pop_scope()
+                    val pair_expr = HirExpr(
+                        kind: HirExprKind.TupleLit([hir_dc_key, hir_dc_val]),
+                        has_type_: false,
+                        type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                        span: e.span
+                    )
+                    HirExpr(
+                        kind: HirExprKind.Block(HirBlock(stmts: body_lets, has: true, value: pair_expr, span: e.span)),
+                        has_type_: false,
+                        type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                        span: e.span
+                    )
+                else:
+                    val hir_dc_key = self.lower_hir_expr(key_expr)
+                    val hir_dc_val = self.lower_hir_expr(val_expr)
+                    HirExpr(
+                        kind: HirExprKind.TupleLit([hir_dc_key, hir_dc_val]),
+                        has_type_: false,
+                        type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                        span: e.span
+                    )
+                self.symbols.pop_scope()
+                HirExprKind.Comprehension(HirComprehensionKind.Dict, dc_pair_body, dc_hir_clauses)
 
             case ExprKind.StructLit(type_, fields):
                 var hir_fields: [(text, HirExpr)] = []
@@ -3561,12 +3883,21 @@ impl HirLowering:
 
 
 # ---------------------------------------------------------------------------
-# Safe navigation (`recv?.f`, `recv?.m(args)`) -- syntax_quick_reference.md
-# § Safe Navigation: a present receiver (Some/Ok payload, or any non-nil
-# value) is accessed, an absent one (nil/None/Err) yields nil, and a chain
-# short-circuits on the first absent link.
+# `recv?.f`, `recv?.m(args)` -- syntax_quick_reference.md § Safe Navigation.
+# The type of the receiver selects the meaning (`optional_chain_mode`):
 #
-# Desugared here into the exact shape the flat-AST bridge emits for
+# OC_PROPAGATE: a `Result`. `recv?.f` is `(recv?).f`: an Err returns from the
+#     enclosing function. Lowered as exactly that expression.
+# OC_NAVIGATE: a `T?` or a plain value. A present receiver (Some payload, or any
+#     non-nil value) is accessed, an absent one yields nil, and a chain
+#     short-circuits on the first absent link.
+# OC_BY_VALUE: the type is unknown here, or it is the value of a navigating link
+#     whose member returns a Result (nil, Ok or Err), also when an unannotated
+#     local holds that value. Navigates as above, and
+#     the opened receiver goes through `?`: an Err returns, an Ok is opened, any
+#     other value is itself (`hir_is_chain_temp`). So an Err is never dropped.
+#
+# The last two are desugared into the exact shape the flat-AST bridge emits for
 # `if val` (convert_nodes.spl STMT_VAL_DECL, bind_optional_payload), which is
 # already lowered on every lane:
 #
@@ -3577,7 +3908,60 @@ impl HirLowering:
 # resolves exactly like a hand-written if-val body. Before this, HIR kept an
 # OptionalChain node that native MIR rejects (E-MIR-EXPR-OptionalChain), and
 # the method form reached MIR as an indirect Call through it.
+#
+# In a function with pending defers the receiver carries them
+# (CHAIN_DEFER_METHOD); they run before the exit of an Err, as for `?`.
 # ---------------------------------------------------------------------------
+
+val OC_NAVIGATE: i64 = 0
+val OC_PROPAGATE: i64 = 1
+val OC_BY_VALUE: i64 = 2
+
+fn comp_is_tuple_pattern_v1(pattern: text) -> bool:
+    pattern.len() >= 2 and pattern.slice(0, 1) == "(" and pattern.slice(pattern.byte_len() - 1, pattern.byte_len()) == ")"
+
+fn comp_split_tuple_pattern_v1(pattern: text) -> [text]:
+    val inner = pattern.slice(1, pattern.byte_len() - 1)
+    var parts: [text] = []
+    var depth: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < inner.byte_len():
+        val ch = inner.slice(i, i + 1)
+        if ch == "(":
+            depth = depth + 1
+        elif ch == ")":
+            depth = depth - 1
+        elif ch == "," and depth == 0:
+            parts.push(inner.slice(start, i).trim())
+            start = i + 1
+        i = i + 1
+    if start <= inner.byte_len():
+        val tail = inner.slice(start, inner.byte_len()).trim()
+        if tail != "":
+            parts.push(tail)
+    parts
+
+fn comp_type_is_unknown_v1(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Unit:
+            true
+        case _:
+            false
+
+fn comp_tuple_slot_type_v1(tuple_ty: HirType?, index: i64) -> HirType?:
+    if val ty = tuple_ty:
+        match ty.kind:
+            case HirTypeKind.Tuple(parts):
+                if index >= 0 and index < parts.len():
+                    val slot = parts[index]
+                    match slot.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Unit:
+                            return None
+                        case _:
+                            return Some(slot)
+            case _: ()
+    None
 
 fn optional_chain_spine_depth(e: Expr) -> i64:
     """Number of `?.` links under `e`, so nested links get distinct temps
@@ -3624,27 +4008,54 @@ impl HirLowering:
                 return info.kind == SymbolKind.Variable or info.kind == SymbolKind.Parameter or info.kind == SymbolKind.Const
         false
 
-    me optional_chain_receiver_is_result(receiver: Expr) -> bool:
-        """True when `receiver` is statically a `Result`. `.?`/`if val` keep a
-        Result opaque-present on every lane (docs: `if val v = r.ok.?`), so
-        `?.` alone must project `Ok(v)` -> v and `Err(_)` -> absent, as the
-        seed interpreter (try_unwrap_option_or_result) and seed JIT
-        (lower_optional_chain, static Result) do. A nested `?.` link yields a
-        flattened value-or-nil, never a Result, so it is not probed. The probe
-        lowering is discarded; its diagnostics are rolled back so the real
+    me optional_chain_mode(receiver: Expr) -> i64:
+        """OC_PROPAGATE, OC_NAVIGATE or OC_BY_VALUE for `receiver?.member`. The
+        probe lowering is discarded; its diagnostics are rolled back so the real
         lowering of the desugared form reports each one once."""
-        if optional_chain_spine_depth(receiver) > 0:
-            return false
+        val operand = chain_defer_split(receiver).0
         val saved_errors = self.errors
         val saved_warnings = self.warnings
         val saved_messages = self.diagnostic_messages
-        val probe = self.lower_hir_expr(receiver)
+        val probe = self.lower_hir_expr(operand)
         self.errors = saved_errors
         self.warnings = saved_warnings
         self.diagnostic_messages = saved_messages
         val probe_type = self.binding_source_type(probe)
         match probe_type.kind:
-            case HirTypeKind.Result(_, _): return true
+            case HirTypeKind.Result(_, _): return OC_PROPAGATE
+            case HirTypeKind.Optional(payload):
+                if self.type_may_hide_result(payload):
+                    return OC_BY_VALUE
+                match payload.kind:
+                    # A declared `Result<T, E>?` navigates to the Result. Only
+                    # the value of a link is a Result that may be nil.
+                    case HirTypeKind.Result(_, _):
+                        if self.is_chain_link_value(operand): return OC_BY_VALUE
+                    case _: ()
+            case _:
+                if self.type_may_hide_result(probe_type):
+                    return OC_BY_VALUE
+        OC_NAVIGATE
+
+    fn is_chain_link_value(value: Expr) -> bool:
+        """The value of a `?.` link, or an unannotated local that holds one."""
+        match value.kind:
+            case ExprKind.Ident(name):
+                val raw: i64 = self.symbols.lookup_or_invalid(name).id
+                return raw >= 0 and self.chain_result_locals.contains_key(raw)
+            case _: ()
+        optional_chain_spine_depth(value) > 0
+
+    fn type_may_hide_result(ty: HirType) -> bool:
+        """True when a value of static type `ty` can be a `Result` that the type
+        does not show: unknown, `Any`, a type parameter, a union, an alias."""
+        match ty.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Any: return true
+            case HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _) | HirTypeKind.Union(_): return true
+            case HirTypeKind.Named(symbol, _):
+                if val info = self.symbols.get_symbol_raw(symbol.id):
+                    return info.kind == SymbolKind.TypeAlias
+                return true
             case _: return false
 
 fn _oc_access_expr(lowered: HirExpr) -> HirExpr?:
@@ -3667,24 +4078,44 @@ fn _oc_wrap_optional(lowered: HirExpr, payload: HirType, span: Span) -> HirExpr:
         case _:
             return HirExpr(kind: lowered.kind, has_type_: true, type_: HirType(kind: HirTypeKind.Optional(payload), span: span), span: lowered.span)
 
-fn optional_chain_desugar(receiver: Expr, member: text, is_call: bool, args: [CallArg], call_types: [Type], span: Span, receiver_is_result: bool = false) -> Expr:
-    val prefix = if receiver_is_result: "__optchain_result_" else: "__optchain_"
-    val tmp = "{prefix}{span.line}_{span.col}_{optional_chain_spine_depth(receiver)}"
+# The receiver of a link without its pending defers, and the block that runs them.
+fn chain_defer_split(receiver: Expr) -> (Expr, Expr?):
+    match receiver.kind:
+        case ExprKind.MethodCall(operand, method, args):
+            if method == CHAIN_DEFER_METHOD and args.len() == 1:
+                val carried: CallArg = args[0]
+                return (operand, Some(carried.value))
+        case _: ()
+    (receiver, None)
+
+# `operand?`, with the pending defers before its exit (bridge `defer_try_replay`).
+fn optional_chain_try(operand: Expr, defers: Expr?, name: text, span: Span) -> Expr:
+    if val replay = defers:
+        val saved = Expr(kind: ExprKind.Ident(name), span: span)
+        val exits = Expr(kind: ExprKind.MethodCall(saved, TRY_EXITS_METHOD, []), span: span)
+        val run = Block(stmts: [Stmt(kind: StmtKind.Expr(replay), span: span)], span: span)
+        return Expr(kind: ExprKind.Block(Block(stmts: [
+            Stmt(kind: StmtKind.Val(name, None, operand), span: span),
+            Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.If(exits, run, None), span: span)), span: span),
+            Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Try(saved), span: span)), span: span)
+        ], span: span)), span: span)
+    Expr(kind: ExprKind.Try(operand), span: span)
+
+fn optional_chain_access(opened: Expr, member: text, is_call: bool, args: [CallArg], call_types: [Type], span: Span) -> Expr:
+    if is_call:
+        return Expr(kind: ExprKind.MethodCall(opened, member, args), span: span, explicit_call_types: call_types)
+    Expr(kind: ExprKind.Field(opened, member), span: span)
+
+fn optional_chain_desugar(receiver: Expr, member: text, is_call: bool, args: [CallArg], call_types: [Type], span: Span, mode: i64 = OC_NAVIGATE) -> Expr:
+    val (operand, defers) = chain_defer_split(receiver)
+    val tmp = "__optchain_{span.line}_{span.col}_{optional_chain_spine_depth(operand)}"
+    if mode == OC_PROPAGATE:
+        return optional_chain_access(optional_chain_try(operand, defers, tmp + "_try", span), member, is_call, args, call_types, span)
     val tmp_ref = Expr(kind: ExprKind.Ident(tmp), span: span)
-    # A static Result receiver goes through its `.ok` projection (Ok(v) ->
-    # Some(v), Err -> None; lowered natively by lower_result_projection), so
-    # the shared if-val shape below binds the Ok payload and treats Err as
-    # absent instead of binding the Result itself.
-    val present_source = if receiver_is_result:
-        Expr(kind: ExprKind.Field(receiver, "ok"), span: span)
-    else:
-        receiver
-    val bind = Stmt(kind: StmtKind.Val(tmp, None, Expr(kind: ExprKind.ExistsCheck(present_source), span: span)), span: span, bind_optional_payload: true)
+    val bind = Stmt(kind: StmtKind.Val(tmp, None, Expr(kind: ExprKind.ExistsCheck(operand), span: span)), span: span, bind_optional_payload: true)
     val present_test = Expr(kind: ExprKind.Binary(BinOp.NotEq, tmp_ref, Expr(kind: ExprKind.NilLit, span: span)), span: span)
-    val access = if is_call:
-        Expr(kind: ExprKind.MethodCall(tmp_ref, member, args), span: span, explicit_call_types: call_types)
-    else:
-        Expr(kind: ExprKind.Field(tmp_ref, member), span: span)
+    val opened = if mode == OC_BY_VALUE: optional_chain_try(tmp_ref, defers, tmp + "_try", span) else: tmp_ref
+    val access = optional_chain_access(opened, member, is_call, args, call_types, span)
     val then_block = Block(stmts: [Stmt(kind: StmtKind.Expr(access), span: span)], span: span)
     val else_block = Block(stmts: [Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.NilLit, span: span)), span: span)], span: span)
     val select = Expr(kind: ExprKind.If(present_test, then_block, Some(else_block)), span: span)

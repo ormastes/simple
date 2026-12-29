@@ -15807,6 +15807,18 @@ int64_t rt_push(int64_t receiver, int64_t value) {
 int8_t rt_array_clear(SplArray* a) {
     RtCoreArray* array = rt_core_array_ptr(a);
     if (!array) return 0;
+    if (array->len > 0 && array->data &&
+        !(array->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+        if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) > 0) {
+            int64_t* items = (int64_t*)array->data;
+            int64_t n = array->len;
+            array->len = 0;
+            for (int64_t i = 0; i < n; i++) {
+                rt_num_box_rc_release(items[i]);
+            }
+            return 1;
+        }
+    }
     array->len = 0;
     return 1;
 }
@@ -18227,6 +18239,45 @@ int64_t rt_option_map(int64_t value, int64_t closure_value) {
     int64_t mapped = func(closure_value, payload);
     if (result_ok) return rt_enum_new((int32_t)e->enum_id, (int32_t)e->discriminant, mapped);
     return rt_enum_new(1, 0, mapped);
+}
+
+typedef int64_t (*RtClosure0Fn)(int64_t closure);
+
+/* Option/Result::unwrap_or_else. Mirrors Rust rt_unwrap_or_else in
+ * runtime/src/value/objects.rs: returns the payload of a present Option.Some,
+ * Result.Ok, or flat-nullable value without invoking the closure; invokes
+ * closure() on nil/Option.None and closure(err_payload) on Result.Err. */
+int64_t rt_unwrap_or_else(int64_t value, int64_t closure_value) {
+    if (value == rt_core_nil()) {
+        int64_t func_ptr = rt_closure_func_ptr(closure_value);
+        if (!func_ptr) return rt_core_nil();
+        return ((RtClosure0Fn)(uintptr_t)func_ptr)(closure_value);
+    }
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e) return value; /* bare/flat-nullable present payload */
+
+    if (e->enum_id == RT_OPTION_ENUM_ID) {
+        if (e->discriminant == 0 || e->discriminant == RT_DISC_SOME) return e->payload;
+        if (e->discriminant == 1 || e->discriminant == RT_DISC_NONE) {
+            int64_t func_ptr = rt_closure_func_ptr(closure_value);
+            if (!func_ptr) return rt_core_nil();
+            return ((RtClosure0Fn)(uintptr_t)func_ptr)(closure_value);
+        }
+        return value;
+    }
+
+    if (rt_is_result_enum_id(e->enum_id)) {
+        if (rt_result_disc_is_ok(e->discriminant)) return e->payload;
+        if (rt_result_disc_is_err(e->discriminant)) {
+            int64_t func_ptr = rt_closure_func_ptr(closure_value);
+            if (!func_ptr) return rt_core_nil();
+            RtArrayElemFn func = (RtArrayElemFn)(uintptr_t)func_ptr;
+            return func(closure_value, e->payload);
+        }
+    }
+
+    /* Arbitrary user enum: preserve the pre-existing "return self" fallback. */
+    return value;
 }
 
 /* Receiver-polymorphic map: arrays go to rt_array_map, everything else keeps

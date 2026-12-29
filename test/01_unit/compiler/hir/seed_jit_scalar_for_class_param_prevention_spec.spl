@@ -1,0 +1,272 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/module_lowering/function.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/simd.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/collections.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @cover src/compiler_rust/driver/src/exec_core.rs
+# @req REQ-SSPEC-UNIT
+"""Prevention guard for `seed_jit_scalar_for_class_parameter_crashes_2026-12-30`.
+
+Covers all scalar-into-class/struct rejection slots (free function args,
+instance/static methods, struct/class field initializers, typed val/var
+bindings, and optional class slots) across JIT and interpreter modes while
+verifying valid class/struct/optional/generic/any calls remain accepted.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{env_get, write_file}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+
+fn seed_bin() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "":
+        return env_bin
+    simple_binary()
+
+fn work_dir() -> text:
+    val dir = get_temp_dir().replace("\\", "/") + "/wave5f19_scalar_for_class_prev"
+    expect(dir_create_all(dir)).to_equal(true)
+    dir
+
+fn expect_rejected_both_modes(name: text, src: text, expected_slot: text, expected_type: text):
+    val path = work_dir() + "/" + name + ".spl"
+    expect(write_file(path, src)).to_equal(true)
+    for mode in ["jit", "interpreter"]:
+        val (out, err, rc) = process_run_timeout(seed_bin(), ["run", "--mode=" + mode, path], 120000)
+        val combined = out + "\n" + err
+        expect(rc != 0).to_equal(true)
+        expect(rc != 139).to_equal(true)
+        expect(combined.contains("error[E1003]")).to_equal(true)
+        expect(combined.contains("E-SCALAR-FOR-CLASS-ARG")).to_equal(true)
+        expect(combined.contains(expected_slot)).to_equal(true)
+        expect(combined.contains(expected_type)).to_equal(true)
+
+fn expect_accepted_both_modes(name: text, src: text, expected_out: text):
+    val path = work_dir() + "/" + name + ".spl"
+    expect(write_file(path, src)).to_equal(true)
+    for mode in ["jit", "interpreter"]:
+        val (out, err, rc) = process_run_timeout(seed_bin(), ["run", "--mode=" + mode, path], 120000)
+        expect(rc).to_equal(0)
+        expect(out.trim().ends_with(expected_out)).to_equal(true)
+
+describe "seed scalar for class/struct slot (prevention)":
+    it "rejects scalar into instance method class parameter":
+        val src = """class Boxed:
+    v: i64
+
+class Consumer:
+    base: i64
+    fn take(b: Boxed) -> i64:
+        self.base + b.v
+
+fn main() -> i64:
+    val c = Consumer(base: 1)
+    print "{c.take(42)}"
+    0
+"""
+        expect_rejected_both_modes("inst_method", src, "argument 1", "Boxed")
+
+    it "rejects scalar into static method struct parameter":
+        val src = """struct Point:
+    x: i64
+
+class Ops:
+    static fn read_x(p: Point) -> i64:
+        p.x
+
+fn main() -> i64:
+    print "{Ops.read_x(true)}"
+    0
+"""
+        expect_rejected_both_modes("static_method", src, "argument 1", "Point")
+
+    it "rejects scalar into struct/class field initializer":
+        val src = """class Inner:
+    n: i64
+
+class Outer:
+    inner: Inner
+
+fn main() -> i64:
+    val o = Outer(inner: 3.14)
+    print "{o.inner.n}"
+    0
+"""
+        expect_rejected_both_modes("field_init", src, "field `Outer.inner`", "Inner")
+
+    it "rejects scalar into typed val binding and optional class parameter":
+        val src_let = """class Exact:
+    nm: i64
+
+fn main() -> i64:
+    val e: Exact = 9
+    print "{e.nm}"
+    0
+"""
+        expect_rejected_both_modes("typed_let", src_let, "binding `e`", "Exact")
+
+        val src_opt = """class Exact:
+    nm: i64
+
+fn maybe_nm(e: Exact?) -> i64:
+    if val x = e:
+        return x.nm
+    0
+
+fn main() -> i64:
+    print "{maybe_nm(7)}"
+    0
+"""
+        expect_rejected_both_modes("opt_class_arg", src_opt, "argument 1", "Exact")
+
+    it "rejects scalar into Option<Class> arg, val binding, and field initializer":
+        val src_opt_fn = """class Exact:
+    nm: i64
+
+fn f(e: Option<Exact>) -> i64:
+    if val x = e:
+        return x.nm
+    0
+
+fn main() -> i64:
+    print "{f(5)}"
+    0
+"""
+        expect_rejected_both_modes("opt_generic_arg", src_opt_fn, "argument 1", "Exact")
+
+        val src_opt_val = """class Exact:
+    nm: i64
+
+fn main() -> i64:
+    val e: Option<Exact> = 5
+    print "bad"
+    0
+"""
+        expect_rejected_both_modes("opt_generic_val", src_opt_val, "binding `e`", "Exact")
+
+        val src_opt_field = """class Exact:
+    nm: i64
+
+class Outer:
+    e: Option<Exact>
+
+fn main() -> i64:
+    val o = Outer(e: 5)
+    print "bad"
+    0
+"""
+        expect_rejected_both_modes("opt_generic_field", src_opt_field, "field `Outer.e`", "Exact")
+
+    it "rejects scalar passed via named arguments on instance, static, and trait methods":
+        val src_inst_named = """class Exact:
+    nm: i64
+
+class Holder:
+    fn show(e: Exact) -> i64:
+        e.nm
+
+fn main() -> i64:
+    val h = Holder()
+    print "{h.show(e: 5)}"
+    0
+"""
+        expect_rejected_both_modes("inst_named", src_inst_named, "argument 1", "Exact")
+
+        val src_static_named = """struct Point:
+    x: i64
+
+class Ops:
+    static fn read_x(p: Point) -> i64:
+        p.x
+
+fn main() -> i64:
+    print "{Ops.read_x(p: 9)}"
+    0
+"""
+        expect_rejected_both_modes("static_named", src_static_named, "argument 1", "Point")
+
+        val src_trait_named = """class Exact:
+    nm: i64
+
+trait Sink:
+    fn take(e: Exact) -> i64
+
+class Impl:
+    base: i64
+
+impl Sink for Impl:
+    fn take(e: Exact) -> i64:
+        self.base + e.nm
+
+fn run_sink(s: dyn Sink) -> i64:
+    s.take(e: 5)
+
+fn main() -> i64:
+    val c: dyn Sink = Impl(base: 1)
+    print "{run_sink(c)}"
+    0
+"""
+        expect_rejected_both_modes("trait_named", src_trait_named, "argument 1", "Exact")
+
+    it "rejects scalar reassignment to typed class variable and class field":
+        val src_reassign_var = """class Exact:
+    nm: i64
+
+fn main() -> i64:
+    var e: Exact = Exact(nm: 1)
+    e = 5
+    print "{e.nm}"
+    0
+"""
+        expect_rejected_both_modes("reassign_var", src_reassign_var, "the assignment target", "Exact")
+
+        val src_reassign_field = """class Exact:
+    nm: i64
+
+class Boxed:
+    e: Exact
+
+fn main() -> i64:
+    var b = Boxed(e: Exact(nm: 1))
+    b.e = 5
+    print "{b.e.nm}"
+    0
+"""
+        expect_rejected_both_modes("reassign_field", src_reassign_field, "the assignment target", "Exact")
+
+    it "accepts valid class/struct values, nil optional class, generic T, and any":
+        val src = """class Exact:
+    nm: i64
+
+struct Pair:
+    a: i64
+    b: i64
+
+fn show_exact(e: Exact) -> i64:
+    e.nm
+
+fn show_opt(e: Exact?) -> i64:
+    if val x = e:
+        return x.nm
+    -1
+
+fn show_pair(p: Pair) -> i64:
+    p.a + p.b
+
+fn id<T>(x: T) -> T:
+    x
+
+fn take_any(x: any) -> i64:
+    1
+
+fn main() -> i64:
+    val e = Exact(nm: 11)
+    val p = Pair(a: 2, b: 3)
+    val total = show_exact(e) + show_opt(nil) + show_opt(Some(e)) + show_pair(p) + id(4) + take_any(5)
+    print "OK={total}"
+    0
+"""
+        expect_accepted_both_modes("valid_calls", src, "OK=31")

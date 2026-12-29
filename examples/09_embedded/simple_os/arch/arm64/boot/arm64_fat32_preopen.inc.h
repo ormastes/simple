@@ -7,9 +7,7 @@
  * only the last program prepared, which a nested launch changes. */
 static uint64_t svc_caller_root(void)
 {
-    uint64_t root;
-    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(root));
-    return root & ARM64_PTE_OUTPUT_MASK;
+    return rt_arm64_svc_caller_ttbr0() & ARM64_PTE_OUTPUT_MASK;
 }
 
 static int svc_fd_visible(int fd)

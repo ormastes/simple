@@ -1186,14 +1186,54 @@ impl InterpreterBackendImpl:
                             var stk: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                             var i = cur_i
                             while i < end_val:
-                                match _fast_eval_int_rpn(ops, lits, n_ops, cur_s, i, stk, rhs_expr.span):
-                                    case Ok(nv):
-                                        cur_s = nv
-                                        i = i + step
-                                    case Err(e):
-                                        ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_s))
-                                        ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
-                                        return Err(e)
+                                # Inline RPN evaluation mutates `stk` in-place with zero
+                                # per-iteration array copy or Result.Ok heap allocation.
+                                var sp: i64 = 0
+                                var pc: i64 = 0
+                                var err_kind: i64 = 0
+                                while pc < n_ops:
+                                    val op = ops[pc]
+                                    if op == 1:
+                                        stk[sp] = lits[pc]
+                                        sp = sp + 1
+                                    elif op == 2:
+                                        stk[sp] = cur_s
+                                        sp = sp + 1
+                                    elif op == 3:
+                                        stk[sp] = i
+                                        sp = sp + 1
+                                    elif op == 20:
+                                        stk[sp - 1] = narrow_int_wrap(stk[sp - 1], lits[pc])
+                                    else:
+                                        val rhs = stk[sp - 1]
+                                        val lhs = stk[sp - 2]
+                                        sp = sp - 1
+                                        if op == 10: stk[sp - 1] = lhs + rhs
+                                        elif op == 11: stk[sp - 1] = lhs - rhs
+                                        elif op == 12: stk[sp - 1] = lhs * rhs
+                                        elif op == 13:
+                                            if rhs == 0:
+                                                err_kind = 1
+                                                break
+                                            stk[sp - 1] = lhs / rhs
+                                        elif op == 14:
+                                            if rhs == 0:
+                                                err_kind = 2
+                                                break
+                                            stk[sp - 1] = lhs % rhs
+                                        elif op == 15: stk[sp - 1] = lhs & rhs
+                                        elif op == 16: stk[sp - 1] = lhs | rhs
+                                        elif op == 17: stk[sp - 1] = lhs ^ rhs
+                                        elif op == 18: stk[sp - 1] = lhs << (rhs & 63)
+                                        elif op == 19: stk[sp - 1] = lhs >> (rhs & 63)
+                                    pc = pc + 1
+                                if err_kind != 0:
+                                    ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_s))
+                                    ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
+                                    val err_msg = if err_kind == 1: "division by zero" else: "modulo by zero"
+                                    return Err(BackendError.runtime_error(err_msg, Some(rhs_expr.span)))
+                                cur_s = stk[0]
+                                i = i + step
                             ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_s))
                             ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
                             return Ok(true)
@@ -1280,24 +1320,101 @@ impl InterpreterBackendImpl:
         var stk: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         var i = cur_i
         while i < end_val:
-            match _fast_eval_int_rpn(s_ops, s_lits, s_nops, cur_s, i, stk, s_rhs.span):
-                case Ok(nv):
-                    cur_s = nv
-                case Err(e):
-                    ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
-                    ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
-                    ctx.env.mark_owned_array(arr_name, arr_binding.scope_index)
-                    ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
-                    return Err(e)
-            match _fast_eval_int_rpn(p_ops, p_lits, p_nops, cur_s, i, stk, push_arg.span):
-                case Ok(pv):
-                    elems.push(Value.Int(pv))
-                case Err(e):
-                    ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
-                    ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
-                    ctx.env.mark_owned_array(arr_name, arr_binding.scope_index)
-                    ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
-                    return Err(e)
+            # Inline both RPN evaluations over local `stk` (zero array copy / Result.Ok per iter).
+            var sp1: i64 = 0
+            var pc1: i64 = 0
+            var err1: i64 = 0
+            while pc1 < s_nops:
+                val op1 = s_ops[pc1]
+                if op1 == 1:
+                    stk[sp1] = s_lits[pc1]
+                    sp1 = sp1 + 1
+                elif op1 == 2:
+                    stk[sp1] = cur_s
+                    sp1 = sp1 + 1
+                elif op1 == 3:
+                    stk[sp1] = i
+                    sp1 = sp1 + 1
+                elif op1 == 20:
+                    stk[sp1 - 1] = narrow_int_wrap(stk[sp1 - 1], s_lits[pc1])
+                else:
+                    val rhs1 = stk[sp1 - 1]
+                    val lhs1 = stk[sp1 - 2]
+                    sp1 = sp1 - 1
+                    if op1 == 10: stk[sp1 - 1] = lhs1 + rhs1
+                    elif op1 == 11: stk[sp1 - 1] = lhs1 - rhs1
+                    elif op1 == 12: stk[sp1 - 1] = lhs1 * rhs1
+                    elif op1 == 13:
+                        if rhs1 == 0:
+                            err1 = 1
+                            break
+                        stk[sp1 - 1] = lhs1 / rhs1
+                    elif op1 == 14:
+                        if rhs1 == 0:
+                            err1 = 2
+                            break
+                        stk[sp1 - 1] = lhs1 % rhs1
+                    elif op1 == 15: stk[sp1 - 1] = lhs1 & rhs1
+                    elif op1 == 16: stk[sp1 - 1] = lhs1 | rhs1
+                    elif op1 == 17: stk[sp1 - 1] = lhs1 ^ rhs1
+                    elif op1 == 18: stk[sp1 - 1] = lhs1 << (rhs1 & 63)
+                    elif op1 == 19: stk[sp1 - 1] = lhs1 >> (rhs1 & 63)
+                pc1 = pc1 + 1
+            if err1 != 0:
+                ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
+                ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
+                ctx.env.mark_owned_array(arr_name, arr_binding.scope_index)
+                ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
+                val msg1 = if err1 == 1: "division by zero" else: "modulo by zero"
+                return Err(BackendError.runtime_error(msg1, Some(s_rhs.span)))
+            cur_s = stk[0]
+            var sp2: i64 = 0
+            var pc2: i64 = 0
+            var err2: i64 = 0
+            while pc2 < p_nops:
+                val op2 = p_ops[pc2]
+                if op2 == 1:
+                    stk[sp2] = p_lits[pc2]
+                    sp2 = sp2 + 1
+                elif op2 == 2:
+                    stk[sp2] = cur_s
+                    sp2 = sp2 + 1
+                elif op2 == 3:
+                    stk[sp2] = i
+                    sp2 = sp2 + 1
+                elif op2 == 20:
+                    stk[sp2 - 1] = narrow_int_wrap(stk[sp2 - 1], p_lits[pc2])
+                else:
+                    val rhs2 = stk[sp2 - 1]
+                    val lhs2 = stk[sp2 - 2]
+                    sp2 = sp2 - 1
+                    if op2 == 10: stk[sp2 - 1] = lhs2 + rhs2
+                    elif op2 == 11: stk[sp2 - 1] = lhs2 - rhs2
+                    elif op2 == 12: stk[sp2 - 1] = lhs2 * rhs2
+                    elif op2 == 13:
+                        if rhs2 == 0:
+                            err2 = 1
+                            break
+                        stk[sp2 - 1] = lhs2 / rhs2
+                    elif op2 == 14:
+                        if rhs2 == 0:
+                            err2 = 2
+                            break
+                        stk[sp2 - 1] = lhs2 % rhs2
+                    elif op2 == 15: stk[sp2 - 1] = lhs2 & rhs2
+                    elif op2 == 16: stk[sp2 - 1] = lhs2 | rhs2
+                    elif op2 == 17: stk[sp2 - 1] = lhs2 ^ rhs2
+                    elif op2 == 18: stk[sp2 - 1] = lhs2 << (rhs2 & 63)
+                    elif op2 == 19: stk[sp2 - 1] = lhs2 >> (rhs2 & 63)
+                pc2 = pc2 + 1
+            if err2 != 0:
+                ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
+                ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
+                ctx.env.mark_owned_array(arr_name, arr_binding.scope_index)
+                ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
+                val msg2 = if err2 == 1: "division by zero" else: "modulo by zero"
+                return Err(BackendError.runtime_error(msg2, Some(push_arg.span)))
+            elems.push(Value.Int(stk[0]))
             i = i + step3
         ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
         ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
@@ -2104,7 +2221,12 @@ impl InterpreterBackendImpl:
                                 case Value.String(pat):
                                     return Ok(backend_value_string_v1(_interp_trim_matches(s, pat, true)))
                                 case _: ()
-                    case "to_i64" | "to_i32": return Ok(backend_value_int_v1(s.to_i64()))
+                    case "to_i64" | "to_u64": return Ok(backend_value_int_v1(s.to_i64()))
+                    case "to_i32": return Ok(backend_value_int_v1(narrow_int_wrap(s.to_i64(), 32)))
+                    case "to_i16": return Ok(backend_value_int_v1(narrow_int_wrap(s.to_i64(), 16)))
+                    case "to_i8": return Ok(backend_value_int_v1(narrow_int_wrap(s.to_i64(), 8)))
+                    case "to_u32": return Ok(backend_value_int_v1(s.to_i64() & 4294967295))
+                    case "to_u16": return Ok(backend_value_int_v1(s.to_i64() & 65535))
                     case "to_float" | "to_f64": return Ok(backend_value_float_v1(s.to_float()))
                     case "parse_f64" | "parse_float" | "parse_f64_safe":
                         if val fv = s.parse_f64():

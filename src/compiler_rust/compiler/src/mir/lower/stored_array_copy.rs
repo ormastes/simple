@@ -200,6 +200,8 @@ struct Frame<'h> {
     loop_body: Option<&'h [HirStmt]>,
     /// `while` condition (re-evaluated).
     loop_cond: Option<&'h HirExpr>,
+    /// True when this frame holds a registered `defer` body.
+    is_defer: bool,
 }
 
 pub(super) struct StoredArrayCopyPlanner<'p> {
@@ -353,6 +355,15 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// While planning the value of `x = f(.., x, ..)`: that statement and `x`
     /// (`self_reassign_call`).
     rebind: Option<(usize, usize)>,
+    /// Loop-body `Let` statement address -> addresses of pure early-exit
+    /// statements that `lower_loop_body` hoists above that `Let` window.
+    hoisted_by_stmt: &'p HashMap<usize, Vec<usize>>,
+    /// Address of the statement currently being planned in `walk_list`.
+    cur_stmt_addr: usize,
+    /// Locals captured by any closure/generator/future/actor anywhere in the
+    /// function body: such locals remain observable through the closure even
+    /// after `return` / `break` without a syntactic mention at the exit site.
+    captured_locals: HashSet<usize>,
 }
 
 type OwnerKey = (usize, Option<Vec<Pat>>, Option<(TypeId, Vec<Pat>)>);
@@ -392,6 +403,7 @@ enum Pat {
 
 impl<'p> StoredArrayCopyPlanner<'p> {
     pub fn plan(&mut self, body: &[HirStmt]) {
+        self.captured_locals = collect_captured_locals(body);
         // Pass 1 counts the store sites and exempted take windows; pass 2 decides.
         self.counting = true;
         self.walk_list(body, &mut Vec::new());
@@ -412,7 +424,10 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             let first_step = self.step;
             self.cur_step = first_step;
             self.step += 1;
+            let prev_stmt_addr = self.cur_stmt_addr;
+            self.cur_stmt_addr = stmt as *const HirStmt as usize;
             self.plan_stmt(stmt, rest, frames);
+            self.cur_stmt_addr = prev_stmt_addr;
             let direct = self.site;
             let (loop_body, loop_cond) = match stmt {
                 HirStmt::While { body, condition, .. } => (Some(body.as_slice()), Some(condition)),
@@ -424,6 +439,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     rest,
                     loop_body,
                     loop_cond,
+                    is_defer: false,
                 });
                 self.walk_list(child, frames);
                 frames.pop();
@@ -451,6 +467,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     rest: body,
                     loop_body: None,
                     loop_cond: None,
+                    is_defer: true,
                 });
                 registered_defers += 1;
             }
@@ -1304,7 +1321,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // The cheap liveness test runs before the holder-name fixpoint.
         self.taken_place_overlaps(r, src, alias)
             || self.after(r, Probe::Changes(src, false, alias), rest, frames)
-            || (self.read_after(r, src, alias, past_exits, rest, frames)
+            || (self.read_after(r, src, alias, holder, past_exits, rest, frames)
                 // `val p = P(arr: a); b = a; b[0] = 9`: another container
                 // already holds the buffer the new holder writes.
                 || self.stores.get(&r).is_some_and(|sites| {
@@ -1744,17 +1761,22 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// 2.0 GB). The old buffer read on the exit path then shares the holder's
     /// writes, as on base:
     /// doc/08_tracking/bug/db/stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17.sdn.
+    #[allow(clippy::too_many_arguments)]
     fn read_after(
         &self,
         r: usize,
         src: &[Pat],
         alias: Alias<'_>,
+        holder: Option<&(usize, Vec<Pat>)>,
         past_exits: bool,
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) -> bool {
         let param = r < self.param_count;
         if alias.is_none() && (!param || self.mut_params[r]) {
+            let hoisted = self.hoisted_by_stmt.get(&self.cur_stmt_addr);
+            let h_names = holder.and_then(|(h, slot)| holder_names(*h, slot, rest, frames, self.is_array));
+            let mut holder_changed = h_names.is_none();
             for stmt in rest {
                 if let HirStmt::Assign { target, value } = stmt {
                     if place_pats(target).is_some_and(|(t, w)| {
@@ -1766,19 +1788,250 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         return false;
                     }
                 }
-                let exits = stmt_may_exit(stmt, false);
-                if past_exits && exits {
-                    if stmt_non_exit_reads_or_defers(stmt, r, src) {
-                        break;
+                if !holder_changed {
+                    if let Some(names) = &h_names {
+                        if names
+                            .iter()
+                            .any(|(n, s)| self.scan_list(std::slice::from_ref(stmt), *n, Probe::Changes(s, true, None)))
+                        {
+                            holder_changed = true;
+                        }
                     }
-                    continue;
                 }
-                if exits || stmt_reads_place(stmt, r, src) || stmt_defers(stmt) {
+                let exits = stmt_may_exit(stmt, false);
+                if exits {
+                    let stmt_addr = stmt as *const HirStmt as usize;
+                    if hoisted.is_some_and(|hs| hs.contains(&stmt_addr)) {
+                        continue;
+                    }
+                    // An exit BEFORE the first write to the new holder cannot
+                    // observe any mutation of the shared buffer — provided the
+                    // new holder itself dies on that exit and cannot mutate
+                    // the shared buffer afterwards (Fable #8).
+                    if past_exits
+                        && !holder_changed
+                        && !stmt_reads_place(stmt, r, src)
+                        && !stmt_defers(stmt)
+                        && self.exit_leaves_holders_dead(stmt, h_names.as_deref(), frames)
+                    {
+                        continue;
+                    }
+                    if past_exits && self.exit_leaves_source_dead(stmt, r, src, param, frames) {
+                        continue;
+                    }
+                    break;
+                }
+                if stmt_reads_place(stmt, r, src) || stmt_defers(stmt) {
                     break;
                 }
             }
         }
-        param || self.after(r, Probe::Mentions, rest, frames)
+        param || self.captured_locals.contains(&r) || self.after(r, Probe::Mentions, rest, frames)
+    }
+
+    /// True when every exit in `stmt` leaves `(r, src)` provably dead and
+    /// `stmt` itself never reads `(r, src)` or defers code (Fable decision
+    /// 2026-12-23 #8: exits after which the old holder is dead keep the path
+    /// without a copy; exits after which the old holder can still be read must
+    /// copy).
+    fn exit_leaves_source_dead(
+        &self,
+        stmt: &HirStmt,
+        r: usize,
+        src: &[Pat],
+        param: bool,
+        frames: &[Frame<'_>],
+    ) -> bool {
+        if stmt_reads_place(stmt, r, src) || stmt_defers(stmt) || self.captured_locals.contains(&r) {
+            return false;
+        }
+        let mut has_return = false;
+        let mut has_break = false;
+        let mut has_continue = false;
+        stmt_exit_kinds(stmt, false, &mut has_return, &mut has_break, &mut has_continue);
+        if has_continue {
+            return false;
+        }
+        if has_return || has_break {
+            if param {
+                return false;
+            }
+            if frames
+                .iter()
+                .any(|f| f.is_defer && self.scan_list(f.rest, r, Probe::Mentions))
+            {
+                return false;
+            }
+        }
+        if has_break {
+            let Some(loop_idx) = frames.iter().rposition(|f| f.loop_body.is_some()) else {
+                return false;
+            };
+            if self.after(r, Probe::Mentions, frames[loop_idx].rest, &frames[..loop_idx]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True when every holder local in `h_names` dies on every exit reachable
+    /// inside `stmt` (not mentioned in `stmt` itself, not read by an active
+    /// `defer`, and not live past `return`, `break`, or `continue`).
+    fn exit_leaves_holders_dead(
+        &self,
+        stmt: &HirStmt,
+        h_names: Option<&[(usize, Vec<Pat>)]>,
+        frames: &[Frame<'_>],
+    ) -> bool {
+        let Some(names) = h_names else {
+            return false;
+        };
+        let mut has_return = false;
+        let mut has_break = false;
+        let mut has_continue = false;
+        stmt_exit_kinds(stmt, false, &mut has_return, &mut has_break, &mut has_continue);
+        for (hn, slot) in names {
+            let hn = *hn;
+            if self.captured_locals.contains(&hn)
+                || stmt_return_mentions_local(stmt, hn)
+                || !self.stmt_only_reads_holder_scalars(stmt, hn, slot)
+            {
+                return false;
+            }
+            if frames
+                .iter()
+                .any(|f| f.is_defer && self.scan_list(f.rest, hn, Probe::Mentions))
+            {
+                return false;
+            }
+            if has_return && hn < self.param_count {
+                return false;
+            }
+            if has_break {
+                let Some(loop_idx) = frames.iter().rposition(|f| f.loop_body.is_some()) else {
+                    return false;
+                };
+                if self.after(hn, Probe::Mentions, frames[loop_idx].rest, &frames[..loop_idx]) {
+                    return false;
+                }
+            }
+            if has_continue {
+                let Some(loop_idx) = frames.iter().rposition(|f| f.loop_body.is_some()) else {
+                    return false;
+                };
+                let Some(loop_body) = frames[loop_idx].loop_body else {
+                    return false;
+                };
+                if !stmt_list_declares_local(loop_body, hn) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Strict whitelist: true only when every mention of holder `h` inside
+    /// `stmt` is a non-escaping primitive-scalar read off a direct place of `h`
+    /// (`h.field`, `h.arr[i]`, or 0-arg scalar method like `b.done()` /
+    /// `nx.items.len()` whose receiver was already vetted by `Probe::Changes`).
+    /// Rejects all `Let`/`Assign`/`For`/`While`/`Defer`/`Call`/`LetIn`/
+    /// `StructInit`/`Array`/`Tuple`/`Dict`/`Lambda`/`Ref`/`PointerNew`/etc.
+    /// mentioning `h`.
+    fn stmt_only_reads_holder_scalars(&self, stmt: &HirStmt, h: usize, slot: &[Pat]) -> bool {
+        if !stmt_mentions(stmt, h) {
+            return true;
+        }
+        match stmt {
+            HirStmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                self.expr_only_reads_holder_scalars(condition, h, slot)
+                    && then_block
+                        .iter()
+                        .all(|s| self.stmt_only_reads_holder_scalars(s, h, slot))
+                    && else_block
+                        .as_deref()
+                        .map_or(true, |eb| eb.iter().all(|s| self.stmt_only_reads_holder_scalars(s, h, slot)))
+            }
+            HirStmt::Expr(e) => self.expr_only_reads_holder_scalars(e, h, slot),
+            HirStmt::Return(None) | HirStmt::Break | HirStmt::Continue => true,
+            _ => false,
+        }
+    }
+
+    fn place_rooted_at_holder_only_reads_scalars(&self, e: &HirExpr, h: usize, slot: &[Pat]) -> bool {
+        match &e.kind {
+            HirExprKind::Local(r) => *r == h,
+            HirExprKind::FieldAccess { receiver, .. } => {
+                self.place_rooted_at_holder_only_reads_scalars(receiver, h, slot)
+            }
+            HirExprKind::Index { receiver, index } => {
+                self.place_rooted_at_holder_only_reads_scalars(receiver, h, slot)
+                    && self.expr_only_reads_holder_scalars(index, h, slot)
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_only_reads_holder_scalars(&self, e: &HirExpr, h: usize, slot: &[Pat]) -> bool {
+        if !mentions(e, h) {
+            return true;
+        }
+        let is_scalar = (self.no_buffer)(e.ty) && e.ty != TypeId::ANY;
+        match &e.kind {
+            HirExprKind::FieldAccess { receiver, .. } => {
+                is_scalar && self.place_rooted_at_holder_only_reads_scalars(receiver, h, slot)
+            }
+            HirExprKind::Index { receiver, index } => {
+                is_scalar
+                    && self.place_rooted_at_holder_only_reads_scalars(receiver, h, slot)
+                    && self.expr_only_reads_holder_scalars(index, h, slot)
+            }
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } => {
+                if !is_scalar
+                    || !args.is_empty()
+                    || !self.place_rooted_at_holder_only_reads_scalars(receiver, h, slot)
+                {
+                    return false;
+                }
+                if (self.builtin_receiver)(receiver.ty) {
+                    (self.ufcs_receiver)(receiver.ty, method).is_none()
+                        && matches!(method.as_str(), "len" | "is_empty")
+                } else {
+                    let watch_sub = place_pats(receiver)
+                        .and_then(|(_, rp)| (slot.len() >= rp.len() && pats_prefix(&rp, slot)).then(|| &slot[rp.len()..]));
+                    !(self.method_self_mut)(receiver.ty, method)
+                        && !self.owner_method_may_write(receiver.ty, method, watch_sub, None)
+                }
+            }
+            HirExprKind::Binary { left, right, .. } => {
+                self.expr_only_reads_holder_scalars(left, h, slot)
+                    && self.expr_only_reads_holder_scalars(right, h, slot)
+            }
+            HirExprKind::Unary { operand, .. } | HirExprKind::Cast { expr: operand, .. } => {
+                self.expr_only_reads_holder_scalars(operand, h, slot)
+            }
+            HirExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.expr_only_reads_holder_scalars(condition, h, slot)
+                    && self.expr_only_reads_holder_scalars(then_branch, h, slot)
+                    && else_branch
+                        .as_deref()
+                        .map_or(true, |eb| self.expr_only_reads_holder_scalars(eb, h, slot))
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts.iter().all(|s| self.stmt_only_reads_holder_scalars(s, h, slot))
+            }
+            _ => false,
+        }
     }
 
     /// Record the exempted take `b = P` (`put_back`).
@@ -2303,7 +2556,10 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             }
             None => {
                 if (self.builtin_receiver)(receiver.ty)
-                    && !matches!(method.as_str(), "first" | "last" | "get" | "unwrap" | "unwrap_or")
+                    && !matches!(
+                        method.as_str(),
+                        "first" | "last" | "get" | "unwrap" | "unwrap_or" | "unwrap_or_else"
+                    )
                 {
                     return None;
                 }
@@ -3561,6 +3817,7 @@ impl<'a> MirLowerer<'a> {
         let Some(registry) = self.type_registry else {
             return Default::default();
         };
+        let hoisted_by_stmt = self.collect_hoisted_exit_windows(body);
         let is_array = |ty: TypeId| registry.get_array_element(ty).is_some();
         let is_plain_array = |ty: TypeId| {
             registry
@@ -3884,6 +4141,9 @@ impl<'a> MirLowerer<'a> {
             owner_pending: Default::default(),
             depth: Default::default(),
             rebind: None,
+            hoisted_by_stmt: &hoisted_by_stmt,
+            cur_stmt_addr: 0,
+            captured_locals: HashSet::new(),
         };
         planner.plan(body);
         (planner.out, planner.out_struct)
@@ -4350,7 +4610,7 @@ impl<'a> MirLowerer<'a> {
 
     /// Deep-copy a value container (`[T]`, `Dict`, `T?`, `Result`, container-bearing
     /// `Enum`, `Tuple`, or nested value struct) to preserve value-struct isolation.
-    fn copy_container_value_with_depth(
+    pub(super) fn copy_container_value_with_depth(
         &mut self,
         value: VReg,
         ty: TypeId,
@@ -4408,7 +4668,7 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    fn copy_array_container_with_depth(
+    pub(super) fn copy_array_container_with_depth(
         &mut self,
         value: VReg,
         ty: TypeId,
@@ -4595,7 +4855,7 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
-    fn copy_optional_container_with_depth(
+    pub(super) fn copy_optional_container_with_depth(
         &mut self,
         value: VReg,
         inner_ty: TypeId,
@@ -4790,7 +5050,7 @@ impl<'a> MirLowerer<'a> {
         self.load_merge_slot(addr)
     }
 
-    fn copy_result_container_with_depth(
+    pub(super) fn copy_result_container_with_depth(
         &mut self,
         value: VReg,
         variants: &[(String, Option<Vec<TypeId>>)],
@@ -4804,7 +5064,9 @@ impl<'a> MirLowerer<'a> {
             let Some([pty]) = payload.as_deref() else {
                 continue;
             };
-            if !type_holds_mutable_container(registry, &self.type_value_kinds, *pty) {
+            if !type_holds_mutable_container(registry, &self.type_value_kinds, *pty)
+                && !self.copies_as_value_struct(*pty)
+            {
                 continue;
             }
             if matches!(v_name.as_str(), "Ok" | "Err") {
@@ -5147,7 +5409,7 @@ impl<'a> MirLowerer<'a> {
     }
 }
 
-fn optional_container_inner(registry: &crate::hir::TypeRegistry, ty: TypeId) -> Option<TypeId> {
+pub(super) fn optional_container_inner(registry: &crate::hir::TypeRegistry, ty: TypeId) -> Option<TypeId> {
     if let Some(inner) = registry.optional_inner(ty) {
         return Some(inner);
     }
@@ -5175,7 +5437,7 @@ fn is_alias_param(registry: &crate::hir::TypeRegistry, p: &crate::hir::LocalVar)
         )
 }
 
-fn type_holds_mutable_container(
+pub(super) fn type_holds_mutable_container(
     registry: &crate::hir::TypeRegistry,
     kinds: &std::collections::HashMap<String, bool>,
     ty: TypeId,
@@ -5244,7 +5506,7 @@ fn extracted_container_place(v: &HirExpr) -> Option<&HirExpr> {
         }
         HirExprKind::MethodCall {
             receiver, method, ..
-        } if matches!(method.as_str(), "unwrap" | "unwrap_or") => Some(receiver),
+        } if matches!(method.as_str(), "unwrap" | "unwrap_or" | "unwrap_or_else") => Some(receiver),
         _ => None,
     }
 }
@@ -5511,7 +5773,7 @@ fn holder_names(
             }
             HirExprKind::MethodCall {
                 receiver, method, ..
-            } if matches!(method.as_str(), "unwrap" | "unwrap_or") => held(receiver, set, ia)
+            } if matches!(method.as_str(), "unwrap" | "unwrap_or" | "unwrap_or_else") => held(receiver, set, ia)
                 .into_iter()
                 .map(|p| if p.is_empty() { p } else { p[1..].to_vec() })
                 .collect(),
@@ -5717,6 +5979,7 @@ fn is_builtin_early_method(method: &str) -> bool {
             | "reversed"
             | "unwrap"
             | "unwrap_or"
+            | "unwrap_or_else"
             | "is_some"
             | "is_none"
             | "is_ok"
@@ -5789,54 +6052,194 @@ fn stmt_may_exit(stmt: &HirStmt, in_loop: bool) -> bool {
             .any(|l| l.iter().any(|s| stmt_may_exit(s, inner)))
 }
 
-/// True when every path through `list` leaves the enclosing list early
-/// (`return`, or `break`/`continue` outside any inner loop).
-fn list_always_exits(list: &[HirStmt]) -> bool {
-    list.iter().any(stmt_always_exits)
-}
-
-fn stmt_always_exits(stmt: &HirStmt) -> bool {
-    match stmt {
-        HirStmt::Return(_) | HirStmt::Break | HirStmt::Continue => true,
-        HirStmt::If {
-            then_block,
-            else_block: Some(else_block),
-            ..
-        } => list_always_exits(then_block) && list_always_exits(else_block),
-        _ => false,
-    }
-}
-
-/// True when `stmt` (which satisfies `stmt_may_exit(stmt, false)`) defers code
-/// anywhere, or reads `(r, src)` on a fall-through path that does not always
-/// exit (e.g. `if c: break else: seen = acc.items.len()`, or
-/// `if c: { seen = acc.items.len(); if d: break }`). Branches that always exit
-/// (e.g. `if c: break`, `if c: { val n = acc.items.len(); return n }`) remain
-/// skipped under `past_exits` so non-exiting loops stay linear.
-fn stmt_non_exit_reads_or_defers(stmt: &HirStmt, r: usize, src: &[Pat]) -> bool {
-    if stmt_defers(stmt) {
-        return true;
-    }
-    let check_list = |list: &[HirStmt]| -> bool {
-        if list_always_exits(list) {
-            return false;
+/// Collect every local index captured by a closure, generator, future, or
+/// actor anywhere in `body`.
+pub(super) fn collect_captured_locals(body: &[HirStmt]) -> HashSet<usize> {
+    fn record_all_locals_in_expr(e: &HirExpr, out: &mut HashSet<usize>) {
+        if let HirExprKind::Local(idx) = e.kind {
+            out.insert(idx);
         }
-        list.iter().any(|s| {
-            if stmt_may_exit(s, false) {
-                stmt_non_exit_reads_or_defers(s, r, src)
-            } else {
-                stmt_reads_place(s, r, src)
+        match &e.kind {
+            HirExprKind::Lambda { captures, body, .. } => {
+                for &c in captures {
+                    out.insert(c);
+                }
+                record_all_locals_in_expr(body, out);
             }
-        })
-    };
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                for s in stmts {
+                    record_all_locals_in_stmt(s, out);
+                }
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                for c in children {
+                    record_all_locals_in_expr(c, out);
+                }
+            }
+        }
+    }
+    fn record_all_locals_in_stmt(s: &HirStmt, out: &mut HashSet<usize>) {
+        for e in stmt_direct_exprs(s) {
+            record_all_locals_in_expr(e, out);
+        }
+        for l in child_stmt_lists(s) {
+            for cs in l {
+                record_all_locals_in_stmt(cs, out);
+            }
+        }
+    }
+    fn walk_expr(e: &HirExpr, out: &mut HashSet<usize>) {
+        match &e.kind {
+            HirExprKind::Lambda { captures, body, .. } => {
+                for &c in captures {
+                    out.insert(c);
+                }
+                record_all_locals_in_expr(body, out);
+            }
+            HirExprKind::GeneratorCreate { body }
+            | HirExprKind::FutureCreate { body }
+            | HirExprKind::ActorSpawn { body } => {
+                record_all_locals_in_expr(body, out);
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                walk_stmts(stmts, out);
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                for c in children {
+                    walk_expr(c, out);
+                }
+            }
+        }
+    }
+    fn walk_stmts(stmts: &[HirStmt], out: &mut HashSet<usize>) {
+        for s in stmts {
+            for e in stmt_direct_exprs(s) {
+                walk_expr(e, out);
+            }
+            for l in child_stmt_lists(s) {
+                walk_stmts(l, out);
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    walk_stmts(body, &mut out);
+    out
+}
+
+/// True when any `HirStmt::Return(Some(val))` inside `stmt` (not hidden inside
+/// a nested closure) mentions `local`, meaning `local` escapes through the return.
+fn stmt_return_mentions_local(stmt: &HirStmt, local: usize) -> bool {
     match stmt {
+        HirStmt::Return(Some(val)) => mentions(val, local),
         HirStmt::If {
-            then_block,
-            else_block,
-            ..
-        } => check_list(then_block) || else_block.as_deref().is_some_and(check_list),
-        HirStmt::While { body, .. } | HirStmt::For { body, .. } | HirStmt::Loop { body, .. } => check_list(body),
+            then_block, else_block, ..
+        } => {
+            then_block.iter().any(|s| stmt_return_mentions_local(s, local))
+                || else_block
+                    .as_deref()
+                    .is_some_and(|eb| eb.iter().any(|s| stmt_return_mentions_local(s, local)))
+        }
+        HirStmt::While { body, .. } | HirStmt::Loop { body, .. } | HirStmt::For { body, .. } => {
+            body.iter().any(|s| stmt_return_mentions_local(s, local))
+        }
+        HirStmt::Expr(e) => match &e.kind {
+            HirExprKind::Block(inner) | HirExprKind::UnsafeBlock { statements: inner, .. } => {
+                inner.iter().any(|s| stmt_return_mentions_local(s, local))
+            }
+            _ => false,
+        },
         _ => false,
+    }
+}
+
+/// True when `stmts` (recursing into nested blocks/branches) declares `local`
+/// via `HirStmt::Let` — meaning `local` is lexically scoped inside that body
+/// and cannot survive across a `continue` backedge to the loop header.
+fn stmt_list_declares_local(stmts: &[HirStmt], local: usize) -> bool {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Let { local_index, .. } if *local_index == local => return true,
+            HirStmt::If {
+                then_block, else_block, ..
+            } => {
+                if stmt_list_declares_local(then_block, local)
+                    || else_block
+                        .as_deref()
+                        .is_some_and(|eb| stmt_list_declares_local(eb, local))
+                {
+                    return true;
+                }
+            }
+            HirStmt::While { body, .. } | HirStmt::Loop { body, .. } | HirStmt::For { body, .. } => {
+                if stmt_list_declares_local(body, local) {
+                    return true;
+                }
+            }
+            HirStmt::Expr(e) => match &e.kind {
+                HirExprKind::Block(inner) | HirExprKind::UnsafeBlock { statements: inner, .. } => {
+                    if stmt_list_declares_local(inner, local) {
+                        return true;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Record which early-exit forms (`return`, `break`, `continue`) `stmt` may
+/// take out of its enclosing statement list (`in_loop`: inside an inner loop
+/// owned by `stmt`).
+fn stmt_exit_kinds(
+    stmt: &HirStmt,
+    in_loop: bool,
+    has_return: &mut bool,
+    has_break: &mut bool,
+    has_continue: &mut bool,
+) {
+    fn expr_exit_kinds(
+        e: &HirExpr,
+        in_loop: bool,
+        has_return: &mut bool,
+        has_break: &mut bool,
+        has_continue: &mut bool,
+    ) {
+        match &e.kind {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                for s in stmts {
+                    stmt_exit_kinds(s, in_loop, has_return, has_break, has_continue);
+                }
+            }
+            HirExprKind::Lambda { .. } => {}
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                for c in children {
+                    expr_exit_kinds(c, in_loop, has_return, has_break, has_continue);
+                }
+            }
+        }
+    }
+    match stmt {
+        HirStmt::Return(_) => *has_return = true,
+        HirStmt::Break if !in_loop => *has_break = true,
+        HirStmt::Continue if !in_loop => *has_continue = true,
+        _ => {}
+    }
+    let inner = in_loop || matches!(stmt, HirStmt::While { .. } | HirStmt::For { .. } | HirStmt::Loop { .. });
+    for e in stmt_direct_exprs(stmt) {
+        expr_exit_kinds(e, in_loop, has_return, has_break, has_continue);
+    }
+    for l in child_stmt_lists(stmt) {
+        for s in l {
+            stmt_exit_kinds(s, inner, has_return, has_break, has_continue);
+        }
     }
 }
 
@@ -6780,40 +7183,35 @@ mod exit_read_after_tests {
     }
 
     #[test]
-    fn non_exit_branch_read_and_defer_are_not_skipped_under_past_exits() {
+    fn exit_kinds_and_dead_source_checks_classify_exits() {
         let src = [Pat::Field(0)];
-        // `if c: break` — exit-only branch stays skipped (keeps `run_packbreak` linear).
         let break_only = if_stmt(vec![HirStmt::Break], None);
-        assert!(stmt_may_exit(&break_only, false));
-        assert!(!stmt_non_exit_reads_or_defers(&break_only, 0, &src));
+        let (mut r, mut b, mut c) = (false, false, false);
+        stmt_exit_kinds(&break_only, false, &mut r, &mut b, &mut c);
+        assert!((r, b, c) == (false, true, false));
+        assert!(!stmt_reads_place(&break_only, 0, &src));
 
-        // `if c: { val n = acc.items; return n }` — always-exiting branch stays skipped.
         let ret_with_read = if_stmt(vec![read_acc_items(), HirStmt::Return(Some(local(9)))], None);
-        assert!(stmt_may_exit(&ret_with_read, false));
-        assert!(!stmt_non_exit_reads_or_defers(&ret_with_read, 0, &src));
+        let (mut r, mut b, mut c) = (false, false, false);
+        stmt_exit_kinds(&ret_with_read, false, &mut r, &mut b, &mut c);
+        assert!((r, b, c) == (true, false, false));
+        assert!(stmt_reads_place(&ret_with_read, 0, &src));
 
-        // `if c: break else: seen = acc.items` — fall-through else reads source!
         let else_read = if_stmt(vec![HirStmt::Break], Some(vec![read_acc_items()]));
-        assert!(stmt_may_exit(&else_read, false));
-        assert!(stmt_non_exit_reads_or_defers(&else_read, 0, &src));
+        assert!(stmt_reads_place(&else_read, 0, &src));
 
-        // `if c: { seen = acc.items; if d: break }` — fall-through inside then reads source!
-        let then_fallthrough_read = if_stmt(
-            vec![read_acc_items(), if_stmt(vec![HirStmt::Break], None)],
-            None,
-        );
-        assert!(stmt_may_exit(&then_fallthrough_read, false));
-        assert!(stmt_non_exit_reads_or_defers(&then_fallthrough_read, 0, &src));
+        let cont_only = if_stmt(vec![HirStmt::Continue], None);
+        let (mut r, mut b, mut c) = (false, false, false);
+        stmt_exit_kinds(&cont_only, false, &mut r, &mut b, &mut c);
+        assert!((r, b, c) == (false, false, true));
 
-        // `if c: { defer: ...; break }` — `HirStmt::Defer` is caught by `stmt_defers`!
         let defer_and_break = if_stmt(
             vec![HirStmt::Defer { body: vec![read_acc_items()] }, HirStmt::Break],
             None,
         );
         assert!(stmt_defers(&defer_and_break));
-        assert!(stmt_non_exit_reads_or_defers(&defer_and_break, 0, &src));
 
-        // Sibling field read `acc.n` on else branch does NOT match `acc.items`.
+        // Sibling field read `acc.n` does NOT match `acc.items`.
         let else_sibling_read = if_stmt(
             vec![HirStmt::Break],
             Some(vec![HirStmt::Assign {
@@ -6821,7 +7219,7 @@ mod exit_read_after_tests {
                 value: field(local(0), 1),
             }]),
         );
-        assert!(!stmt_non_exit_reads_or_defers(&else_sibling_read, 0, &src));
+        assert!(!stmt_reads_place(&else_sibling_read, 0, &src));
     }
 
     const TEST_ARRAY_TY: TypeId = TypeId(100);
@@ -6903,7 +7301,15 @@ mod exit_read_after_tests {
             owner_pending: Default::default(),
             depth: Default::default(),
             rebind: None,
+            hoisted_by_stmt: empty_hoisted(),
+            cur_stmt_addr: 0,
+            captured_locals: HashSet::new(),
         }
+    }
+
+    fn empty_hoisted() -> &'static HashMap<usize, Vec<usize>> {
+        static EMPTY: std::sync::OnceLock<HashMap<usize, Vec<usize>>> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(HashMap::new)
     }
 
     fn empty_escapes() -> &'static HashMap<String, Vec<bool>> {

@@ -140,6 +140,10 @@ impl MirLowering:
                 case _: false)
             val fresh_copy = self.m6_copied_array_locals.has(source.id)
             if fresh_lit or fresh_call or fresh_copy:
+                # Clear before shallow rt_array_free so source's Wave 5C num-RC
+                # counts on boxed numbers are released (target owns its own +1
+                # from rt_array_extend_i64) without touching non-numeric elements.
+                _ = self.emit_word_call_v1("rt_array_clear", [source], flag)
                 _ = self.emit_word_call_v1("rt_array_free", [source], MirType.unit())
 
     me refill_dict_v1(target: LocalId, source: LocalId, value_kind: HirExprKind):
@@ -168,6 +172,7 @@ impl MirLowering:
         b_next.terminate_goto(cond_block)
         b_next.switch_to_block(exit_block)
         self.builder = b_next
+        _ = self.emit_word_call_v1("rt_array_clear", [keys], MirType(kind: MirTypeKind.I8))
         _ = self.emit_word_call_v1("rt_array_free", [keys], MirType.unit())
         val fresh_dict = not self.local_is_symbol_bound(source) and (match value_kind:
             case HirExprKind.DictLit(_, _, _): true
@@ -386,7 +391,17 @@ impl MirLowering:
                 self.check_result_var_payload_records(value_local, symbol_id, span)
                 var assigned_value = value_local
                 val assigned_rhs_expr = assigned_expression_v1(value_kind, span)
-                if assigned_value.id != local.id and self.local_is_runtime_dict(assigned_value) and not self.option_value_locals.contains(assigned_value.id) and not self.nil_locals.contains(assigned_value.id) and not self.m6_in_pointer_identity_context_v1() and self.local_hir_type_isolation_state(assigned_value.id) != 1 and (mir_expr_kind_may_alias_place(assigned_rhs_expr.kind) or self.local_is_symbol_bound(assigned_value)) and not (self.m6_value_ownership_enabled_v1() and self.m6_store_source_is_dead_movable_v1(assigned_rhs_expr)):
+                val is_mut_dict_param_assign = self.mut_param_syms.contains(symbol_id) and (match self.find_local_hir_type(local.id):
+                    case Some(dt):
+                        match dt.kind:
+                            case HirTypeKind.Dict(_, _): true
+                            case HirTypeKind.Ref(inner, _):
+                                match inner.kind:
+                                    case HirTypeKind.Dict(_, _): true
+                                    case _: false
+                            case _: false
+                    case None: false)
+                if not is_mut_dict_param_assign and assigned_value.id != local.id and self.local_is_runtime_dict(assigned_value) and not self.option_value_locals.contains(assigned_value.id) and not self.nil_locals.contains(assigned_value.id) and not self.m6_in_pointer_identity_context_v1() and self.local_hir_type_isolation_state(assigned_value.id) != 1 and (mir_expr_kind_may_alias_place(assigned_rhs_expr.kind) or self.local_is_symbol_bound(assigned_value)) and not (self.m6_value_ownership_enabled_v1() and self.m6_store_source_is_dead_movable_v1(assigned_rhs_expr)):
                     val dict_slot_ty = self.local_mir_type_of(assigned_value) ?? (self.local_mir_type_of(local) ?? MirType.i64())
                     val (b_dc, copied_dict) = mir_copy_dict_value_v1(self.builder, assigned_value, dict_slot_ty)
                     self.builder = b_dc
@@ -401,6 +416,9 @@ impl MirLowering:
                         assigned_value = self.m6_materialize_stored_array_v1(assigned_rhs_expr, assigned_value, self.local_mir_type_of(local))
                     else:
                         assigned_value = self.m6_materialize_stored_record_v1(assigned_rhs_expr, assigned_value)
+                if assigned_value.id == value_local.id and (mir_expr_kind_may_alias_place(assigned_rhs_expr.kind) or self.local_is_symbol_bound(assigned_value)):
+                    if self.m6_owned_local_array_syms.contains(symbol_id):
+                        self.m6_owned_local_array_syms = i64_map_without(self.m6_owned_local_array_syms, symbol_id)
                 self.maybe_free_overwritten_array_v1(symbol_id, local, assigned_value, value_kind)
                 # any_slot_holds_untagged_scalar_2026-08-05: a var whose
                 # DECLARED type is Any keeps that erased identity across
@@ -1035,7 +1053,7 @@ impl MirLowering:
                         val dict_get_res = b_dget.emit_call(dict_get_op, [mir_operand_copy(receiver), mir_operand_copy(dict_key)], MirType.i64())
                         self.builder = b_dget
                         if val dict_raw = dict_get_res:
-                            val dict_current = self.decode_runtime_value(dict_raw, dict_elem_type)
+                            val dict_current = self.decode_runtime_value(dict_raw, if self.mir_type_is_str(dict_elem_type): MirType(kind: MirTypeKind.Opaque("__validated_text_slot__")) else: dict_elem_type)
                             self.propagate_compound_struct_owner_v1(dict_current, dict_elem_type, receiver)
                             dict_value = self.lower_compound_combine(target, dict_current, op.unwrap(), value_local, dict_elem_type, value_kind)
                     # Bug iso_transfer_sites_missing_move_return_assign_field
@@ -1154,7 +1172,7 @@ impl MirLowering:
                             elem_current = cur_builder.emit_cast(mir_operand_copy(array_raw), elem_type)
                             self.builder = cur_builder
                         else:
-                            elem_current = self.decode_runtime_value(array_raw, elem_type)
+                            elem_current = self.decode_runtime_value(array_raw, if self.mir_type_is_str(elem_type): MirType(kind: MirTypeKind.Opaque("__validated_text_slot__")) else: elem_type)
                             self.propagate_compound_struct_owner_v1(elem_current, elem_type, receiver)
                         elem_value = self.lower_compound_combine(target, elem_current, op.unwrap(), value_local, elem_type, value_kind)
                 # Bug iso_transfer_sites_missing_move_return_assign_field

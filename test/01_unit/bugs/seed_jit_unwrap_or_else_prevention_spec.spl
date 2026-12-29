@@ -1,0 +1,107 @@
+# @jit_spec_entry
+# @cover src/compiler_rust/runtime/src/value/objects.rs
+# @cover src/compiler_rust/compiler/src/codegen/instr/closures_structs.rs
+# @cover src/compiler_rust/compiler/src/codegen/llvm/emitter.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: unwrap_or_else handles captures, Result, f64?, structs, array accessors, and user types
+
+Bug: seed_jit_unwrap_or_else_not_found_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+
+class HitCounter:
+    n: i64
+
+struct BoxedPair:
+    x: i64
+    y: i64
+
+struct CustomUnwrap:
+    base: i64
+    fn unwrap_or_else(f: fn() -> i64) -> i64:
+        self.base + f()
+
+fn make_res(ok: bool) -> Result<i64, text>:
+    if ok:
+        return Ok(42)
+    Err("oops")
+
+fn make_fallback() -> i64:
+    77
+
+fn extract_pair(outer: BoxedPair?) -> BoxedPair:
+    outer.unwrap_or_else(\: BoxedPair(x: 0, y: 0))
+
+fn nested_extract_pair(outer: Option<BoxedPair?>) -> BoxedPair:
+    outer.unwrap_or_else(\: nil) ?? BoxedPair(x: 7, y: 8)
+
+describe "seed JIT unwrap_or_else prevention":
+    it "supports capturing closures and named function fallbacks on Option and T?":
+        val offset = 10
+        val absent: i64? = nil
+        val present: Option<i64> = Some(5)
+        val none_opt: Option<i64> = None
+        expect(absent.unwrap_or_else(\: offset + 4)).to_equal(14)
+        expect(present.unwrap_or_else(\: offset + 4)).to_equal(5)
+        expect(none_opt.unwrap_or_else(make_fallback)).to_equal(77)
+
+    it "handles Result Ok lazily and passes Err payload to closure":
+        val hits = HitCounter(n: 0)
+        val ok_val: i64 = make_res(true).unwrap_or_else(\e:
+            hits.n = hits.n + 1
+            e.len()
+        )
+        val err_val: i64 = make_res(false).unwrap_or_else(\e:
+            hits.n = hits.n + 1
+            e.len() + 10
+        )
+        expect(ok_val).to_equal(42)
+        expect(err_val).to_equal(14)
+        expect(hits.n).to_equal(1)
+
+    it "preserves f64?, text?, struct?, array accessor types, and user unwrap_or_else":
+        val pf: f64? = 0.1
+        val nf: f64? = nil
+        expect(pf.unwrap_or_else(\: 0.2)).to_equal(0.1)
+        expect(nf.unwrap_or_else(\: 0.25)).to_equal(0.25)
+
+        val ps: BoxedPair? = BoxedPair(x: 3, y: 4)
+        val ns: BoxedPair? = nil
+        val r1: BoxedPair = ps.unwrap_or_else(\: BoxedPair(x: 9, y: 8))
+        val r2: BoxedPair = ns.unwrap_or_else(\: BoxedPair(x: 9, y: 8))
+        expect(r1.x + r1.y).to_equal(7)
+        expect(r2.x + r2.y).to_equal(17)
+
+        val nums: [i64] = [11, 22]
+        val empty_nums: [i64] = []
+        expect(nums.last().unwrap_or_else(\: 99)).to_equal(22)
+        expect(empty_nums.last().unwrap_or_else(\: 99)).to_equal(99)
+
+        val custom = CustomUnwrap(base: 5)
+        expect(custom.unwrap_or_else(\: 8)).to_equal(13)
+
+    it "preserves value-isolation for unwrapped structs and arrays on mutation and return":
+        val orig_pair: BoxedPair? = BoxedPair(x: 10, y: 20)
+        var copy_pair: BoxedPair = orig_pair.unwrap_or_else(\: BoxedPair(x: 1, y: 2))
+        copy_pair.x = 99
+        val check_orig: BoxedPair = orig_pair.unwrap_or_else(\: BoxedPair(x: 0, y: 0))
+        expect(copy_pair.x).to_equal(99)
+        expect(check_orig.x).to_equal(10)
+
+        val orig_arr: [i64]? = [1, 2]
+        var copy_arr: [i64] = orig_arr.unwrap_or_else(\: [9])
+        copy_arr.push(3)
+        val check_arr: [i64] = orig_arr.unwrap_or_else(\: [])
+        expect(copy_arr.len()).to_equal(3)
+        expect(check_arr.len()).to_equal(2)
+
+        val ret_pair = extract_pair(orig_pair)
+        expect(ret_pair.x + ret_pair.y).to_equal(30)
+        val nested_some: Option<BoxedPair?> = Some(orig_pair)
+        val nested_ret = nested_extract_pair(nested_some)
+        expect(nested_ret.x + nested_ret.y).to_equal(30)
+        val nested_none: Option<BoxedPair?> = None
+        val nested_fb = nested_extract_pair(nested_none)
+        expect(nested_fb.x + nested_fb.y).to_equal(15)

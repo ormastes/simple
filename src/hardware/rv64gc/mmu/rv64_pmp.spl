@@ -29,25 +29,25 @@ class Rv64Pmp:
         var addrs: [i64] = []
         var i = 0
         while i < PMP_NUM_REGIONS:
-            cfgs = cfgs + [0]
-            addrs = addrs + [0]
+            cfgs.push(0)
+            addrs.push(0)
             i = i + 1
         Rv64Pmp(cfg: cfgs, addr: addrs)
 
     fn _get_cfg(index: i64) -> i64:
         """Get the 8-bit config for a PMP region."""
-        self.cfg[index] and 0xFF
+        self.cfg[index] & 0xFF
 
     fn _match_mode(cfg_byte: i64) -> i64:
         """Extract address matching mode from config."""
-        (cfg_byte >> 3) and 0x3
+        (cfg_byte >> 3) & 0x3
 
     fn _napot_range(addr_reg: i64) -> i64:
         """Compute NAPOT range size from address register."""
-        # Find trailing ones to determine range
+        # Find trailing ones to determine range (bounded to avoid infinite loop on -1 and shift overflow).
         var a = addr_reg
         var count = 0
-        while (a and 1) == 1:
+        while count < 59 and (a & 1) == 1:
             count = count + 1
             a = a >> 1
         1 << (count + 3)  # Minimum is 8 bytes (NA4 = 4 bytes)
@@ -56,15 +56,25 @@ class Rv64Pmp:
         """Compute NAPOT base address from address register."""
         var a = addr_reg
         var count = 0
-        while (a and 1) == 1:
+        while count < 59 and (a & 1) == 1:
             count = count + 1
             a = a >> 1
         (a << (count + 3))
+
+    fn _range_contains(addr: i64, size: i64, base: i64, length: i64) -> bool:
+        if size < 0 or length < 0:
+            return false
+        if addr < base:
+            return false
+        val offset = addr - base
+        offset <= length and size <= length - offset
 
     fn check_access(addr: i64, size: i64, access: AccessType, priv_mode: PrivilegeMode) -> bool:
         """Check if an access is permitted by PMP.
         Returns true if access is allowed.
         M-mode bypasses PMP unless a locked region matches and denies."""
+        if size < 0:
+            return false
         val is_machine = match priv_mode:
             PrivilegeMode.Machine: true
             _: false
@@ -82,43 +92,43 @@ class Rv64Pmp:
             if mode == PMP_TOR:
                 val base = prev_addr
                 val top = pmp_addr
-                if addr >= base and (addr + size) <= top:
+                if top >= base and self._range_contains(addr, size, base, top - base):
                     matched = true
                     val perm_bit = match access:
                         AccessType.Read_: PMP_R
                         AccessType.Write_: PMP_W
                         AccessType.Execute: PMP_X
-                    if is_machine and (cfg_byte and PMP_L) == 0:
+                    if is_machine and (cfg_byte & PMP_L) == 0:
                         allowed = true  # M-mode, not locked
                     else:
-                        allowed = (cfg_byte and perm_bit) != 0
+                        allowed = (cfg_byte & perm_bit) != 0
 
             elif mode == PMP_NA4:
                 val base = pmp_addr
-                if addr >= base and (addr + size) <= (base + 4):
+                if self._range_contains(addr, size, base, 4):
                     matched = true
                     val perm_bit = match access:
                         AccessType.Read_: PMP_R
                         AccessType.Write_: PMP_W
                         AccessType.Execute: PMP_X
-                    if is_machine and (cfg_byte and PMP_L) == 0:
+                    if is_machine and (cfg_byte & PMP_L) == 0:
                         allowed = true
                     else:
-                        allowed = (cfg_byte and perm_bit) != 0
+                        allowed = (cfg_byte & perm_bit) != 0
 
             elif mode == PMP_NAPOT:
                 val range_size = self._napot_range(self.addr[i])
                 val base = self._napot_base(self.addr[i])
-                if addr >= base and (addr + size) <= (base + range_size):
+                if self._range_contains(addr, size, base, range_size):
                     matched = true
                     val perm_bit = match access:
                         AccessType.Read_: PMP_R
                         AccessType.Write_: PMP_W
                         AccessType.Execute: PMP_X
-                    if is_machine and (cfg_byte and PMP_L) == 0:
+                    if is_machine and (cfg_byte & PMP_L) == 0:
                         allowed = true
                     else:
-                        allowed = (cfg_byte and perm_bit) != 0
+                        allowed = (cfg_byte & perm_bit) != 0
 
             prev_addr = pmp_addr
             i = i + 1
@@ -132,11 +142,15 @@ class Rv64Pmp:
 
     me set_cfg(index: i64, value: i64):
         """Set PMP region config byte."""
+        if index < 0 or index >= PMP_NUM_REGIONS:
+            return
         # Locked regions cannot be modified
-        if (self.cfg[index] and PMP_L) == 0:
-            self.cfg[index] = value and 0xFF
+        if (self.cfg[index] & PMP_L) == 0:
+            self.cfg[index] = value & 0xFF
 
     me set_addr(index: i64, value: i64):
         """Set PMP region address register."""
-        if (self.cfg[index] and PMP_L) == 0:
+        if index < 0 or index >= PMP_NUM_REGIONS:
+            return
+        if (self.cfg[index] & PMP_L) == 0:
             self.addr[index] = value

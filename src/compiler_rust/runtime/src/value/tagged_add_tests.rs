@@ -146,3 +146,19 @@ fn any_add_promotes_float_operands_like_the_other_any_operators() {
     assert_eq!(rt_any_add(RuntimeValue::from_int(40), RuntimeValue::from_int(2)).as_int(), 42);
     assert_eq!(text_bytes(rt_any_add(text("a"), RuntimeValue::from_int(1))), b"a1");
 }
+
+#[test]
+fn any_add_concatenates_array_operands() {
+    use super::{rt_array_get, rt_array_len, rt_array_new, rt_array_push};
+
+    let a = rt_array_new(4);
+    assert!(rt_array_push(a, RuntimeValue::from_int(10)));
+    assert!(rt_array_push(a, RuntimeValue::from_int(20)));
+    let b = rt_array_new(4);
+    assert!(rt_array_push(b, RuntimeValue::from_int(30)));
+    let c = rt_any_add(a, b);
+    assert_eq!(rt_array_len(c), 3);
+    assert_eq!(rt_array_get(c, 0).as_int(), 10);
+    assert_eq!(rt_array_get(c, 1).as_int(), 20);
+    assert_eq!(rt_array_get(c, 2).as_int(), 30);
+}

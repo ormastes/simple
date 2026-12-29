@@ -1,0 +1,187 @@
+# Purpose and audience: parity unit spec for shared WmExternalFrameStore across HostCompositor and unified Compositor (Wave U2).
+# @req REQ-SSPEC-OS
+# @cover src/os/compositor/wm_external_frame_store.spl 100%
+
+use std.spec.*
+use common.ui.window_scene.{
+    WM_CONTENT_DAMAGE_FULL,
+    WM_CONTENT_DAMAGE_LOCAL,
+    WM_CONTENT_ORIGIN_PIXEL_SURFACE,
+    WM_CONTENT_ORIGIN_SIMPLE_WEB,
+    WmContentFrame,
+    shared_wm_content_insets,
+    wm_content_frame_checksum
+}
+use common.ui.wm_chrome_theme.{active_wm_theme_id}
+use common.window_protocol.geometry.{Size}
+use nogc_sync_mut.ui.theme_package.{default_theme_id}
+use os.compositor.compositor.{Compositor, WM_CONTENT_KIND_EXTERNAL_FRAME}
+use os.compositor.display_backend_core.{CompositorBackend}
+use os.compositor.headless_host_backend.{HeadlessHostCompositorBackend}
+use os.compositor.host_compositor_core.{HostCompositor}
+use os.compositor.wm_display_transition.{WmPxExtent}
+use os.compositor.wm_external_content_slot.{WmContentRevision, WmExternalWindowId}
+use os.compositor.wm_external_frame_store.{
+    WmExternalAckVerdict,
+    WmExternalDamageVerdict,
+    WmExternalFrameStore,
+    WmExternalOwnershipMode,
+    WmExternalSlotVerdict,
+    WmExternalSubmitVerdict
+}
+use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW}
+
+fn _active_or_default_theme() -> text:
+    val active = active_wm_theme_id()
+    if active != "": active else: default_theme_id()
+
+fn _make_solid_pixels(count: i64, color: u32) -> [u32]:
+    var px: [u32] = []
+    var i: i64 = 0
+    while i < count:
+        px.push(color)
+        i = i + 1
+    px
+
+fn _make_pixel_frame(window_id: text, parent_id: text, rev: i64, w: i32, h: i32, color: u32, theme: text) -> WmContentFrame:
+    val pixels = _make_solid_pixels(w.to_i64() * h.to_i64(), color)
+    WmContentFrame(
+        window_id: window_id,
+        scene_revision: 1,
+        content_revision: rev,
+        origin_kind: WM_CONTENT_ORIGIN_PIXEL_SURFACE,
+        width: w,
+        height: h,
+        pixels: pixels,
+        checksum: wm_content_frame_checksum(pixels),
+        parent_window_id: parent_id,
+        offset_x: 0,
+        offset_y: 0,
+        theme_id: theme
+    )
+
+describe "WmExternalFrameStore shared Host and SimpleOS external frame parity":
+    it "admits frames, isolates borrowed copies, commits owned zero-copy deltas, and cascades child eviction":
+        var store = WmExternalFrameStore.empty()
+        val theme = "liquid_light"
+        val wid = WmExternalWindowId(value: 7)
+        val admitted = match store.require_slot(wid):
+            WmExternalSlotVerdict.Admitted: true
+            _: false
+        expect(admitted).to_be(true)
+        expect(store.top_count().value).to_equal(1)
+
+        val bad_rev = _make_pixel_frame("7", "", 0, 4, 2, 0xFF112233u32, theme)
+        val bad_ok = match store.submit_top_frame(
+            wid, WmPxExtent(value: 4), WmPxExtent(value: 2), theme, bad_rev, WmExternalOwnershipMode.BorrowedCopy
+        ).verdict:
+            WmExternalSubmitVerdict.Rejected: true
+            _: false
+        expect(bad_ok).to_be(true)
+
+        val owned_base = _make_pixel_frame("7", "", 1, 4, 2, 0xFF112233u32, theme)
+        val base_outcome = store.submit_top_frame(
+            wid, WmPxExtent(value: 4), WmPxExtent(value: 2), theme, owned_base, WmExternalOwnershipMode.TransferOwned
+        )
+        val base_ok = match base_outcome.verdict:
+            WmExternalSubmitVerdict.Accepted: true
+            _: false
+        expect(base_ok).to_be(true)
+
+        val cap = store.capture_owned_ack([owned_base])
+        val cap_ok = match cap.verdict:
+            WmExternalAckVerdict.Valid: true
+            _: false
+        expect(cap_ok).to_be(true)
+        expect(cap.window_ids.len()).to_equal(1)
+        val commit_ok = match store.commit_owned_ack(cap):
+            WmExternalAckVerdict.Valid: true
+            _: false
+        expect(commit_ok).to_be(true)
+
+        val delta = WmContentFrame(
+            window_id: "7",
+            scene_revision: 2,
+            content_revision: 2,
+            origin_kind: WM_CONTENT_ORIGIN_PIXEL_SURFACE,
+            width: 4,
+            height: 2,
+            pixels: [],
+            checksum: 0u64,
+            parent_window_id: "",
+            offset_x: 0,
+            offset_y: 0,
+            base_content_revision: 1,
+            damage_mode: WM_CONTENT_DAMAGE_LOCAL,
+            damage_rects: [1, 0, 2, 1],
+            damage_pixels: [0xFFAA0000u32, 0xFF00BB00u32],
+            theme_id: theme
+        )
+        val delta_out = store.submit_top_frame(
+            wid, WmPxExtent(value: 4), WmPxExtent(value: 2), theme, delta, WmExternalOwnershipMode.TransferOwned
+        )
+        val delta_ok = match delta_out.verdict:
+            WmExternalSubmitVerdict.Accepted: true
+            _: false
+        val delta_local = match delta_out.damage:
+            WmExternalDamageVerdict.LocalRects: true
+            _: false
+        expect(delta_ok).to_be(true)
+        expect(delta_local).to_be(true)
+        expect(store.in_place_delta_count.value).to_equal(1)
+        expect(store.slot_revision(wid).value).to_equal(2)
+        expect(store.frames[0].pixels[1]).to_equal(0xFFAA0000u32)
+        expect(store.frames[0].pixels[2]).to_equal(0xFF00BB00u32)
+        expect(store.frames[0].checksum).to_equal(wm_content_frame_checksum(store.frames[0].pixels))
+
+        val child = _make_pixel_frame("c1", "7", 1, 2, 1, 0xFF445566u32, theme)
+        val grandchild = _make_pixel_frame("c2", "c1", 1, 1, 1, 0xFF778899u32, theme)
+        val c1_ok = match store.submit_child_frame(child, ["7"], theme):
+            WmExternalSubmitVerdict.Accepted: true
+            _: false
+        val c2_ok = match store.submit_child_frame(grandchild, ["7"], theme):
+            WmExternalSubmitVerdict.Accepted: true
+            _: false
+        expect(c1_ok).to_be(true)
+        expect(c2_ok).to_be(true)
+        expect(store.child_count().value).to_equal(2)
+        store.drop_child_frames_for_parent("7")
+        expect(store.child_count().value).to_equal(0)
+
+    it "keeps HostCompositor and Compositor in parity on top, delta, child, and close cleanup":
+        val theme = _active_or_default_theme()
+        val h_backend: CompositorBackend = HeadlessHostCompositorBackend.new(320, 200)
+        var host = HostCompositor.new(h_backend, Size.wh(320, 200))
+        host.apply_bridge_request(
+            1, 10, COMP_CREATE_WINDOW.to_i64(), 0,
+            "Ext", 0, 0, 160, 120, "", 99, "ext-demo"
+        )
+        val h_wid = host.windows[0].id
+
+        val backend: CompositorBackend = HeadlessHostCompositorBackend.new(320, 200)
+        var comp = Compositor.with_backends(backend, None, 320, 200)
+        val c_wid_u64 = comp.add_surface("Ext", 0, 0, 160, 120)
+        val c_wid = c_wid_u64.value.to_i64()
+
+        val insets = shared_wm_content_insets(28)
+        val cw = 160 - insets.left - insets.right
+        val ch = 120 - insets.top - insets.bottom
+        expect(host.require_external_content_frame(h_wid)).to_be(true)
+        expect(comp.require_external_content_frame(c_wid)).to_be(true)
+
+        val h_frame = _make_pixel_frame("{h_wid}", "", 1, cw, ch, 0xFF102030u32, theme)
+        val c_frame = _make_pixel_frame("{c_wid}", "", 1, cw, ch, 0xFF102030u32, theme)
+        expect(host.set_external_web_frame_owned(h_wid, h_frame)).to_be(true)
+        expect(comp.set_external_web_frame_owned(c_wid, c_frame)).to_be(true)
+        expect(host.external_present_slot_revision(h_wid)).to_equal(comp.external_present_slot_revision(c_wid))
+        expect(comp.surfaces[0].content_kind).to_equal(WM_CONTENT_KIND_EXTERNAL_FRAME)
+
+        val h_child = _make_pixel_frame("hc", "{h_wid}", 1, 2, 1, 0xFF556677u32, theme)
+        val c_child = _make_pixel_frame("cc", "{c_wid}", 1, 2, 1, 0xFF556677u32, theme)
+        expect(host.set_external_child_frame(h_child)).to_be(true)
+        expect(comp.set_external_child_frame(c_child)).to_be(true)
+        expect(host.external_child_frames.len()).to_equal(comp.external_frames.child_count().value)
+
+        comp.destroy_window(c_wid.to_i32())
+        expect(comp.has_external_content_frame(c_wid)).to_be(false)
+        expect(comp.external_frames.child_count().value).to_equal(0)

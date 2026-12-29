@@ -12,10 +12,10 @@
 # Used by: power/controller.spl dispatch layer
 
 use std.terminal.types.{PowerConfig, PowerState, TerminalConfig, TERM_KIND_SSH, POWER_STATE_ON, POWER_STATE_OFF, POWER_STATE_UNKNOWN, make_power_state}
+use std.common.types.{DurationMs, PortNumber}
+use std.io.types.{IoError, IoErrorKind}
+use std.nogc_async_mut.net_service.host_reach.{HostPort, broadcast_datagram, host_port_state}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
-
-extern fn rt_udp_send(host: text, port: i64, data: [u8]) -> bool
-extern fn rt_tcp_connect_timeout(host: text, port: i64, timeout_ms: i64) -> i64
 use std.io_runtime.{time_now_unix_micros}
 
 val HOST_POWER_SSH_TIMEOUT_MS: i64 = 15000
@@ -32,11 +32,6 @@ fn _valid_ssh_token(value: text) -> bool:
 
 fn _valid_tcp_port(port: i64) -> bool:
     port >= 1 and port <= 65535
-
-fn _format_tcp_addr(host: text, port: i64) -> text:
-    if host.contains(":") and not host.starts_with("["):
-        return "[{host}]:{port}"
-    "{host}:{port}"
 
 # ============================================================================
 # Internal Helpers
@@ -186,9 +181,18 @@ fn send_wol_packet(mac_address: text) -> bool:
     Returns:
         true if packet was sent successfully, false otherwise
     """
+    send_wol_packet_to(mac_address, "255.255.255.255:9").is_ok()
+
+pub fn send_wol_packet_to(mac_address: text, address: text) -> Result<(), IoError>:
+    """Send a Wake-on-LAN magic packet to one "ipv4:port" address, for example
+    the broadcast address of another subnet.
+
+    Returns:
+        Ok when the whole packet was handed to the network
+    """
     val mac_bytes = parse_mac_address(mac_address)
     if mac_bytes.len() != 6:
-        return false
+        return Err(IoError(kind: IoErrorKind.InvalidInput, message: "not a MAC address: {mac_address}", source: None))
 
     # Build magic packet: 6x 0xFF + 16x MAC address
     var packet: [u8] = []
@@ -207,7 +211,7 @@ fn send_wol_packet(mac_address: text) -> bool:
             packet.push(byte)
         rep = rep + 1
 
-    rt_udp_send("255.255.255.255", 9, packet)
+    broadcast_datagram(packet, address)
 
 # ============================================================================
 # Host Power Operations
@@ -307,7 +311,8 @@ fn host_power_state(config: PowerConfig) -> PowerState:
         config: PowerConfig with kind="host", host and port set
 
     Returns:
-        PowerState with POWER_STATE_ON if reachable, POWER_STATE_OFF otherwise
+        PowerState with POWER_STATE_ON if reachable, POWER_STATE_UNKNOWN if the
+        name has no IPv4 address, POWER_STATE_OFF otherwise
     """
     val timestamp = time_now_unix_micros()
     if not _valid_ssh_token(config.host):
@@ -315,10 +320,8 @@ fn host_power_state(config: PowerConfig) -> PowerState:
     val port = if config.port == 0: 22 else: config.port
     if not _valid_tcp_port(port):
         return make_power_state(POWER_STATE_UNKNOWN, timestamp)
-    val handle = rt_tcp_connect_timeout(config.host, port, 3000)
-    if handle >= 0:
-        # Connection succeeded - host is on
-        make_power_state(POWER_STATE_ON, timestamp)
-    else:
-        # Connection failed - host is off or unreachable
-        make_power_state(POWER_STATE_OFF, timestamp)
+    match host_port_state(config.host, PortNumber(value: port.to_i32()), DurationMs(value: 3000)):
+        case HostPort.Open: make_power_state(POWER_STATE_ON, timestamp)
+        # Host is off or unreachable
+        case HostPort.Closed: make_power_state(POWER_STATE_OFF, timestamp)
+        case HostPort.NoAddress: make_power_state(POWER_STATE_UNKNOWN, timestamp)

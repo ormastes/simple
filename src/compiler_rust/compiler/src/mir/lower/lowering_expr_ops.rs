@@ -542,15 +542,17 @@ impl<'a> MirLowerer<'a> {
             let is_string_add = op == BinOp::Add
                 && (matches!(left.ty, TypeId::STRING | TypeId::CHAR)
                     || matches!(right.ty, TypeId::STRING | TypeId::CHAR));
-            let is_array_add = op == BinOp::Add
-                && self
-                    .type_registry
-                    .and_then(|tr| tr.get(left.ty))
-                    .is_some_and(|ty| matches!(ty, HirType::Array { .. }))
-                && self
-                    .type_registry
-                    .and_then(|tr| tr.get(right.ty))
-                    .is_some_and(|ty| matches!(ty, HirType::Array { .. }));
+            let left_is_array = self
+                .type_registry
+                .and_then(|tr| tr.get(left.ty))
+                .is_some_and(|ty| matches!(ty, HirType::Array { .. }));
+            let right_is_array = self
+                .type_registry
+                .and_then(|tr| tr.get(right.ty))
+                .is_some_and(|ty| matches!(ty, HirType::Array { .. }));
+            let is_array_add = op == BinOp::Add && left_is_array && right_is_array;
+            let is_mixed_any_array_add = op == BinOp::Add
+                && ((left_is_array && right.ty == TypeId::ANY) || (left.ty == TypeId::ANY && right_is_array));
             if is_string_add {
                 // Convert non-string side to string. Native scalars must be
                 // boxed first (BoxInt/BoxFloat/rt_value_bool) — passing a raw
@@ -638,6 +640,8 @@ impl<'a> MirLowerer<'a> {
                     });
                     dest
                 })
+            } else if is_mixed_any_array_add {
+                self.emit_any_helper_releasing("rt_any_add", left, right, left_reg, right_reg, None)
             } else {
                 self.with_func(|func, current_block| {
                     let dest = func.new_vreg();

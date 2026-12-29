@@ -1,0 +1,46 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs
+# @cover src/compiler_rust/compiler/src/codegen/llvm/functions.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Seed native LLVM: optional f64 expect(msg) resolves and returns value
+
+Reproducer spec for `seed_llvm_optional_expect_not_resolved_2026-12-24`:
+`k.expect("m")` on `f64?` or `Option<f64>` must compile and print `0.5` under
+`compile --native --backend=llvm` as well as `--backend=cranelift`, interpreter,
+and strict JIT.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_delete, getpid}
+
+val FIXTURE = "test/fixtures/repro/rel100_c21f/seed_llvm_optional_expect_not_resolved.spl"
+
+fn compile_and_run_native(backend: text, tag: text) -> (i64, text, text):
+    val out_bin = "/tmp/seed_llvm_opt_expect_repro_{getpid()}_{backend}_{tag}"
+    val (co, ce, c_rc) = process_run(simple_binary(), ["compile", "--native", "--backend={backend}", "-o", out_bin, FIXTURE])
+    if c_rc != 0:
+        return (c_rc, co.trim(), ce.trim())
+    val (ro, re, r_rc) = process_run(out_bin, [])
+    file_delete(out_bin)
+    (r_rc, ro.trim(), re.trim())
+
+describe "Seed LLVM optional f64 expect (reproducer)":
+    it "compiles and runs the canonical fixture under native LLVM and Cranelift":
+        val (llvm_rc, llvm_out, llvm_err) = compile_and_run_native("llvm", "canon")
+        expect(llvm_rc).to_equal(0)
+        expect(llvm_out).to_equal("0.5")
+        expect(llvm_err.contains("cannot resolve method call")).to_equal(false)
+
+        val (cl_rc, cl_out, cl_err) = compile_and_run_native("cranelift", "canon")
+        expect(cl_rc).to_equal(0)
+        expect(cl_out).to_equal("0.5")
+        expect(cl_err.contains("cannot resolve method call")).to_equal(false)
+
+    it "matches interpreter and strict JIT output on the canonical fixture":
+        val (io, _ie, irc) = process_run(simple_binary(), ["run", FIXTURE])
+        expect(irc).to_equal(0)
+        expect(io.trim()).to_equal("0.5")
+
+        val (jo, _je, jrc) = process_run("env", ["SIMPLE_JIT_STRICT=1", simple_binary(), "run", FIXTURE])
+        expect(jrc).to_equal(0)
+        expect(jo.trim()).to_equal("0.5")

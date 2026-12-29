@@ -65,17 +65,39 @@ fn _interval_at(pattern: DashPattern, i: i64) -> f64:
 
 # Normalize phase into [0, total) and compute the starting (interval_index, on_flag,
 # remaining_in_interval). Intervals alternate starting with "on" at index 0.
+val _DASH_MAX_SEGMENTS: i64 = 100000
+val _DASH_MIN_TOTAL: f64 = 0.0001
+
+fn _dash_is_finite(v: f64) -> bool:
+    v == v and v > -1.0e15 and v < 1.0e15
+
+fn _pattern_valid(pattern: DashPattern) -> bool:
+    if not _dash_is_finite(pattern.phase):
+        return false
+    var i = 0
+    while i < pattern.intervals.length():
+        val iv = _interval_at(pattern, i)
+        if not _dash_is_finite(iv) or iv < 0.0:
+            return false
+        i = i + 1
+    true
+
 fn _phase_start(pattern: DashPattern) -> (i64, bool, f64):
     val n = pattern.intervals.length()
     val total = _pattern_total(pattern)
-    if total <= 0.0:
+    if total < _DASH_MIN_TOTAL or not _pattern_valid(pattern):
         return (0, false, 0.0)
-    # Reduce phase modulo total; support negative phases by shifting.
-    var p = pattern.phase
-    while p < 0.0:
+    # Reduce phase modulo total in O(1) to avoid looping on large/Inf phases.
+    val q_raw = pattern.phase / total
+    val q_i = q_raw.to_i64()
+    val q_f = if q_i.to_f64() > q_raw: q_i.to_f64() - 1.0 else: q_i.to_f64()
+    var p = pattern.phase - q_f * total
+    if p < 0.0:
         p = p + total
-    while p >= total:
+    if p >= total:
         p = p - total
+    if p < 0.0 or p >= total:
+        p = 0.0
     var i = 0
     var acc = 0.0
     while i < n:
@@ -243,8 +265,10 @@ fn dash_path(input: SkPath, pattern: DashPattern) -> SkPath:
     val n_intervals = pattern.intervals.length()
     if n_intervals == 0:
         return out_empty
+    if not _pattern_valid(pattern):
+        return out_empty
     val total = _pattern_total(pattern)
-    if total <= 0.0:
+    if not _dash_is_finite(total) or total < _DASH_MIN_TOTAL:
         return out_empty
 
     val segs = _flatten(input)
@@ -256,7 +280,8 @@ fn dash_path(input: SkPath, pattern: DashPattern) -> SkPath:
     var on_flag = start.1
     var remaining = start.2
 
-    var out = out_empty
+    var out_segs: [SkPathSegment] = []
+    var emitted: i64 = 0
     # Track an open "on" sub-segment — we emit a move_to when we enter an
     # on-interval and line_to whenever we cross into a new line or exit.
     var sub_open = false
@@ -264,7 +289,7 @@ fn dash_path(input: SkPath, pattern: DashPattern) -> SkPath:
     var sub_sy = 0.0
 
     var si = 0
-    while si < segs.length():
+    while si < segs.length() and emitted < _DASH_MAX_SEGMENTS:
         val tup_opt = segs.at(si)
         match tup_opt:
             Some(tup):
@@ -273,7 +298,7 @@ fn dash_path(input: SkPath, pattern: DashPattern) -> SkPath:
                 val x1 = tup.2
                 val y1 = tup.3
                 val seg_len = _segment_length(x0, y0, x1, y1)
-                if seg_len > 0.0:
+                if seg_len > 0.0 and _dash_is_finite(seg_len):
                     var consumed = 0.0
                     var cx = x0
                     var cy = y0
@@ -283,7 +308,7 @@ fn dash_path(input: SkPath, pattern: DashPattern) -> SkPath:
                         sub_sx = cx
                         sub_sy = cy
                         sub_open = true
-                    while consumed < seg_len:
+                    while consumed < seg_len and emitted < _DASH_MAX_SEGMENTS:
                         val available = seg_len - consumed
                         if remaining >= available:
                             # Whole remainder of this line consumed inside the
@@ -295,6 +320,8 @@ fn dash_path(input: SkPath, pattern: DashPattern) -> SkPath:
                         else:
                             # Advance by `remaining` along the line, then flip interval.
                             val new_consumed = consumed + remaining
+                            if new_consumed <= consumed and remaining > 0.0:
+                                break
                             val t = new_consumed / seg_len
                             val pos = _interpolate(x0, y0, x1, y1, t)
                             cx = pos.0
@@ -305,8 +332,9 @@ fn dash_path(input: SkPath, pattern: DashPattern) -> SkPath:
                                 # move_to/line_to pair so all-off patterns
                                 # still produce an empty path.
                                 if cx != sub_sx or cy != sub_sy:
-                                    out = out.move_to(sub_sx, sub_sy)
-                                    out = out.line_to(cx, cy)
+                                    out_segs.push(sk_segment_move(SkPoint(x: sub_sx, y: sub_sy)))
+                                    out_segs.push(sk_segment_line(SkPoint(x: cx, y: cy)))
+                                    emitted = emitted + 1
                                 sub_open = false
                             consumed = new_consumed
                             # Advance pattern pointer.
@@ -330,27 +358,29 @@ fn dash_path(input: SkPath, pattern: DashPattern) -> SkPath:
                                     val nx0 = nxt.0
                                     val ny0 = nxt.1
                                     if nx0 != cx or ny0 != cy:
-                                        out = out.move_to(sub_sx, sub_sy)
-                                        out = out.line_to(cx, cy)
+                                        out_segs.push(sk_segment_move(SkPoint(x: sub_sx, y: sub_sy)))
+                                        out_segs.push(sk_segment_line(SkPoint(x: cx, y: cy)))
+                                        emitted = emitted + 1
                                         sub_open = false
                                 None:
                                     pass_do_nothing
                         else:
-                            out = out.move_to(sub_sx, sub_sy)
-                            out = out.line_to(cx, cy)
+                            out_segs.push(sk_segment_move(SkPoint(x: sub_sx, y: sub_sy)))
+                            out_segs.push(sk_segment_line(SkPoint(x: cx, y: cy)))
+                            emitted = emitted + 1
                             sub_open = false
             None:
                 pass_do_nothing
         si = si + 1
 
     # Flush any still-open sub-segment (contiguous all the way through).
-    if sub_open:
+    if sub_open and emitted < _DASH_MAX_SEGMENTS:
         # We need to emit from sub_sx/sub_sy to the last flattened endpoint.
         val last_opt = segs.at(segs.length() - 1)
         match last_opt:
             Some(last):
-                out = out.move_to(sub_sx, sub_sy)
-                out = out.line_to(last.2, last.3)
+                out_segs.push(sk_segment_move(SkPoint(x: sub_sx, y: sub_sy)))
+                out_segs.push(sk_segment_line(SkPoint(x: last.2, y: last.3)))
             None:
                 pass_do_nothing
-    out
+    SkPath(fill_type: input.fill_type, segments: out_segs)

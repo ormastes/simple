@@ -40,8 +40,12 @@ static int trial(int exhaust_tables)
     uint64_t next_table = arena->next_table;
     arm64_user_page_pool_off = off;
     arm64_user_heap_va = va;
-    __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
-        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    uint64_t sctlr_cur;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr_cur));
+    if (!(sctlr_cur & 1ULL)) {
+        __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
+            : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    }
     if ((int64_t)arm64_enter_user_virtual(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE) != -12 ||
         arm64_user_page_pool_off != off || arm64_user_heap_va != va ||
         arena->next_table != next_table ||

@@ -363,7 +363,10 @@ impl HirLowering:
             if bind_optional_payload or (source.implicit_option_binding and hir_accessor_reads_place(binding_kind)):
                 val element: HirType = self.binding_optional_read_element(binding_kind, source.span)
                 if binding_int_is_sized(element): return element
-            self.binding_kind_type(binding_kind, source.span)
+            val looked_up: HirType = self.dict_get_result_type(binding_kind, source.span)
+            match looked_up.kind:
+                case HirTypeKind.Error: self.binding_kind_type(binding_kind, source.span)
+                case _: looked_up
         # Attribute and symbol lookup must share the same optional projection.
         # Unwrap exactly once so nested optionals retain their inner optional.
         if bind_optional_payload:
@@ -371,6 +374,23 @@ impl HirLowering:
                 case HirTypeKind.Optional(payload): return payload
                 case _: ()
         resolved
+
+    fn dict_get_result_type(kind: HirExprKind, span: Span) -> HirType:
+        """`Result<T, E>?` for `d.get(k)` over a dictionary of Results, so that
+        `d.get(k)?.is_err()` navigates to the Result; Error otherwise."""
+        match kind:
+            case HirExprKind.MethodCall(receiver, "get", args, _):
+                val container: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, span)
+                match container.kind:
+                    case HirTypeKind.Dict(_, value):
+                        match value.kind:
+                            case HirTypeKind.Result(_, _):
+                                if args.len() == 1:
+                                    return HirType(kind: HirTypeKind.Optional(value), span: span)
+                            case _: ()
+                    case _: ()
+            case _: ()
+        HirType(kind: HirTypeKind.Error, span: span)
 
     fn class_equality_owner_v1(ty: HirType) -> i64:
         """Symbol id of the class when `ty` is a class, or an optional, tuple,
@@ -4271,14 +4291,64 @@ impl HirLowering:
                 HirStmtKind.AsmAssert(spec)
 
             case StmtKind.With(items, body):
-                val hir_items = self.lower_hir_with_items(items)
-                val hir_body = self.lower_hir_block(body)
+                if items.len() == 1 and items[0].has_target and items[0].target == "__context_object__":
+                    val raw_ctx: Expr = items[0].context_expr
+                    var is_ident_ctx = false
+                    match raw_ctx.kind:
+                        case ExprKind.Ident(_): is_ident_ctx = true
+                        case _: ()
+                    if is_ident_ctx:
+                        self.context_receiver_stack.push(raw_ctx)
+                        val ctx_hir_body = self.lower_hir_block(body)
+                        val _ = self.context_receiver_stack.pop()
+                        val ctx_ty = if ctx_hir_body.has: ctx_hir_body.value.type_ else: HirType(kind: HirTypeKind.Unit, span: s.span)
+                        HirStmtKind.Expr(HirExpr(
+                            kind: HirExprKind.Block(ctx_hir_body),
+                            has_type_: ctx_hir_body.has and ctx_hir_body.value.has_type_,
+                            type_: ctx_ty,
+                            span: s.span
+                        ))
+                    else:
+                        val hir_ctx_init = self.lower_hir_expr(raw_ctx)
+                        val tmp_ctx_name = "__ctx_obj_" + self.symbols.next_symbol_id.to_text()
+                        self.symbols.push_scope(ScopeKind.Block)
+                        val tmp_ctx_sym = self.symbols.define(
+                            tmp_ctx_name, SymbolKind.Variable, Some(hir_ctx_init.type_),
+                            raw_ctx.span, Visibility.Private, true, None
+                        )
+                        val tmp_ctx_expr = Expr(kind: ExprKind.Ident(tmp_ctx_name), span: raw_ctx.span)
+                        self.context_receiver_stack.push(tmp_ctx_expr)
+                        val ctx_inner_body = self.lower_hir_block(body)
+                        val _ = self.context_receiver_stack.pop()
+                        self.symbols.pop_scope()
+                        var ctx_all_stmts: [HirStmt] = [HirStmt(
+                            kind: HirStmtKind.Let(tmp_ctx_sym, hir_ctx_init.type_, hir_ctx_init),
+                            span: raw_ctx.span
+                        )]
+                        for cs in ctx_inner_body.stmts:
+                            ctx_all_stmts.push(cs)
+                        val wrapped_ctx_block = HirBlock(
+                            stmts: ctx_all_stmts,
+                            has: ctx_inner_body.has,
+                            value: ctx_inner_body.value,
+                            span: s.span
+                        )
+                        val ctx_ty2 = if ctx_inner_body.has: ctx_inner_body.value.type_ else: HirType(kind: HirTypeKind.Unit, span: s.span)
+                        HirStmtKind.Expr(HirExpr(
+                            kind: HirExprKind.Block(wrapped_ctx_block),
+                            has_type_: ctx_inner_body.has and ctx_inner_body.value.has_type_,
+                            type_: ctx_ty2,
+                            span: s.span
+                        ))
+                else:
+                    val hir_items = self.lower_hir_with_items(items)
+                    val hir_body = self.lower_hir_block(body)
 
-                HirStmtKind.Expr(HirExpr(
-                    kind: HirExprKind.With(hir_items, hir_body),
-                    has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: s.span),
-                    span: s.span
-                ))
+                    HirStmtKind.Expr(HirExpr(
+                        kind: HirExprKind.With(hir_items, hir_body),
+                        has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: s.span),
+                        span: s.span
+                    ))
 
             case StmtKind.TargetLater(config, body):
                 self.lower_hir_target_later_kind(config, body, s.span)

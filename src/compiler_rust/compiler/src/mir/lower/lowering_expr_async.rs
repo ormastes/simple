@@ -58,6 +58,7 @@ impl<'a> MirLowerer<'a> {
         // body that writes a captured array works on a private copy of its
         // capture slot, never the closure's (or the parent's) buffer.
         let mut entry_copy_frees: Vec<(usize, VReg)> = Vec::new();
+        let mut entry_copied_array_captures: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let changed_captures = if self.snapshot_captured_arrays && !captures.is_empty() {
             super::capture_copy::body_unsafe_locals(body)
         } else {
@@ -74,6 +75,7 @@ impl<'a> MirLowerer<'a> {
                     None
                 };
                 if let Some(array_ty) = array_ty {
+                    entry_copied_array_captures.insert(local_idx);
                     self.with_func(|func, current_block| {
                         let addr = func.new_vreg();
                         let val = func.new_vreg();
@@ -222,9 +224,16 @@ impl<'a> MirLowerer<'a> {
             }
         }
         for &capture_local in captures.iter() {
-            if !entry_copied_lambda_locals.contains(&capture_local) {
+            if !entry_copied_lambda_locals.contains(&capture_local)
+                && !entry_copied_array_captures.contains(&capture_local)
+            {
                 if let Ok(capture_ty) = self.capture_local_ty(capture_local) {
-                    if self.copies_as_value_struct(capture_ty) {
+                    if self.copies_as_value_struct(capture_ty)
+                        || self.type_registry.is_some_and(|tr| {
+                            tr.get_array_element(capture_ty).is_some()
+                                || matches!(tr.get(capture_ty), Some(crate::hir::HirType::Dict { .. }))
+                        })
+                    {
                         self.uncopied_lambda_captures.insert(capture_local);
                     }
                 }

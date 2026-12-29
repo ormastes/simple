@@ -393,6 +393,11 @@ fn apply_corner_path_effect(input: SkPath, params: CornerPathEffectParams) -> Sk
 # the current position, jitter it in the local perpendicular direction by an
 # LCG-driven offset in [-deviation, +deviation], and emit line_to.
 
+val _DISCRETE_MAX_STEPS: i64 = 100000
+
+fn _cd_is_finite(v: f64) -> bool:
+    v == v and v > -1.0e15 and v < 1.0e15
+
 fn apply_discrete_path_effect(input: SkPath, params: DiscretePathEffectParams) -> SkPath:
     val out_empty = sk_path_new()
     if input.is_empty():
@@ -402,24 +407,25 @@ fn apply_discrete_path_effect(input: SkPath, params: DiscretePathEffectParams) -
     if n == 0:
         return out_empty
     val step = params.length
-    if step <= 0.0:
+    if not _cd_is_finite(step) or step < 0.0001:
         return out_empty
 
-    val deviation = params.deviation
+    val deviation = if _cd_is_finite(params.deviation): params.deviation else: 0.0
     var state: i64 = params.seed
     if state < 0:
         state = 0 - state
     if state == 0:
         state = 1
 
-    var out = out_empty
+    var out_segs: [SkPathSegment] = []
+    var emitted: i64 = 0
     var started = false
     var acc = 0.0   # distance since last sample
     var prev_ex = 0.0
     var prev_ey = 0.0
 
     var si = 0
-    while si < n:
+    while si < n and emitted < _DISCRETE_MAX_STEPS:
         val tup_opt = segs.at(si)
         match tup_opt:
             Some(tup):
@@ -430,6 +436,9 @@ fn apply_discrete_path_effect(input: SkPath, params: DiscretePathEffectParams) -
                 val dx = x1 - x0
                 val dy = y1 - y0
                 val seg_len = _sqrt_newton(dx * dx + dy * dy)
+                if not _cd_is_finite(seg_len):
+                    si = si + 1
+                    continue
                 # Contour-break detection: if segment's start does not
                 # match previous endpoint (or not started), begin new
                 # subpath at a jittered version of (x0, y0).
@@ -441,26 +450,31 @@ fn apply_discrete_path_effect(input: SkPath, params: DiscretePathEffectParams) -
                     val rnd = _lcg_to_unit(state) * deviation
                     val jx = x0 + perp.0 * rnd
                     val jy = y0 + perp.1 * rnd
-                    out = out.move_to(jx, jy)
+                    out_segs.push(sk_segment_move(SkPoint(x: jx, y: jy)))
+                    emitted = emitted + 1
                     started = true
                     acc = 0.0
                 if seg_len > 0.0:
                     val dir_n = _normalize(dx, dy)
                     val perp = _perpendicular(dir_n.0, dir_n.1)
                     var consumed = 0.0
-                    while consumed < seg_len:
+                    while consumed < seg_len and emitted < _DISCRETE_MAX_STEPS:
                         val remaining_on_seg = seg_len - consumed
                         val remaining_step = step - acc
                         if remaining_step <= remaining_on_seg:
-                            val t = (consumed + remaining_step) / seg_len
+                            val next_consumed = consumed + remaining_step
+                            if next_consumed <= consumed:
+                                break
+                            val t = next_consumed / seg_len
                             val px = x0 + dx * t
                             val py = y0 + dy * t
                             state = _lcg_next(state)
                             val rnd = _lcg_to_unit(state) * deviation
                             val jx = px + perp.0 * rnd
                             val jy = py + perp.1 * rnd
-                            out = out.line_to(jx, jy)
-                            consumed = consumed + remaining_step
+                            out_segs.push(sk_segment_line(SkPoint(x: jx, y: jy)))
+                            emitted = emitted + 1
+                            consumed = next_consumed
                             acc = 0.0
                         else:
                             consumed = seg_len
@@ -472,7 +486,7 @@ fn apply_discrete_path_effect(input: SkPath, params: DiscretePathEffectParams) -
         si = si + 1
 
     # Flush — emit a jittered terminal point if we have residual distance.
-    if started and acc > 0.0:
+    if started and acc > 0.0 and emitted < _DISCRETE_MAX_STEPS:
         # Re-derive last direction from the final segment.
         val last_opt = segs.at(n - 1)
         match last_opt:
@@ -485,7 +499,7 @@ fn apply_discrete_path_effect(input: SkPath, params: DiscretePathEffectParams) -
                 val rnd = _lcg_to_unit(state) * deviation
                 val jx = last.2 + perp.0 * rnd
                 val jy = last.3 + perp.1 * rnd
-                out = out.line_to(jx, jy)
+                out_segs.push(sk_segment_line(SkPoint(x: jx, y: jy)))
             None:
                 pass_do_nothing
-    out
+    SkPath(fill_type: input.fill_type, segments: out_segs)

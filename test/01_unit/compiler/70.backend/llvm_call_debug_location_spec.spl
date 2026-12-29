@@ -1,0 +1,101 @@
+# @cover src/compiler/70.backend/backend/llvm_ir_builder.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Every call carries a debug location when its function has a DISubprogram
+
+`MirToLlvm` gave each function a `!DISubprogram` but its calls no `!dbg`. LLVM
+answers "inlinable function call in a function with debug info must have a !dbg
+location" and drops the debug info of the whole module, with exit code 0.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_ir_builder.{llvm_ir_with_call_location}
+use compiler.backend.llvm_capability.{find_clang_portable}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+
+fn make_fn(id: i64, name: text, line: i64, locals: [MirLocal], instructions: [MirInst]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: id), name: name,
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
+            instructions: instructions,
+            terminator: MirTerminator.Ret(Some(mir_operand_const_int(7))))],
+        entry_block: BlockId.entry(), span: Span.new(0, 4, line, 1), generic_params: [],
+        is_generic_template: false, specialization_of: nil, type_bindings: {},
+        layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "", has_fast_math: false,
+        unroll_factor: 0, pipeline_ii: 0, memory_banks: 0)
+
+fn call_of(name: text, dest: LocalId?) -> MirInst:
+    MirInst(kind: MirInstKind.Call(dest,
+        MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))),
+            call_origin: MirCallOrigin.Source), []), span: Span.empty())
+
+fn module_ir(debug: bool) -> text:
+    val result = LocalId(id: 1)
+    val callee = make_fn(1, "callee", 3, [], [])
+    val caller = make_fn(2, "caller", 42,
+        [MirLocal(id: result, name: Some("r"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)],
+        [call_of("callee", Some(result)), call_of("callee", None)])
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[callee.symbol] = callee
+    functions[caller.symbol] = caller
+    var translator = MirToLlvm.create("call_location", CodegenTarget.Host, None)
+    if debug:
+        translator.enable_debug_info()
+    translator.translate_module(MirModule(name: "call_location", functions: functions, statics: {}, constants: {}, types: {}))
+
+fn lines_with(ir: text, needle: text) -> [text]:
+    var out: [text] = []
+    for line in ir.split("\n"):
+        if line.contains(needle):
+            out.push(line)
+    out
+
+fn last_word(line: text) -> text:
+    val words = line.trim().split(" ")
+    words[words.len() - 1]
+
+describe "LLVM call debug locations":
+    it "puts the location of the calling function on each of its calls":
+        step("Translate a module whose function `caller` at line 42 calls `callee` twice")
+        val ir = module_ir(true)
+        val calls = lines_with(ir, "call i64 @callee()")
+        expect(calls.len()).to_equal(2)
+        val location = last_word(calls[0])
+        expect(calls[0]).to_end_with(", !dbg {location}")
+        expect(calls[1]).to_end_with(", !dbg {location}")
+
+        step("The location names line 42 and the subprogram of `caller`")
+        val subprogram = lines_with(ir, "!DISubprogram(name: \"caller\"")[0].split(" ")[0]
+        expect(ir).to_contain("{location} = !DILocation(line: 42, scope: {subprogram})")
+
+    it "adds nothing without debug info":
+        expect(module_ir(false).contains("!dbg")).to_equal(false)
+
+    it "keeps the attachment in front of a comment and out of other lines":
+        expect(llvm_ir_with_call_location("  call void @f(i64 1)  ; intrinsic: f", 30)).to_equal("  call void @f(i64 1), !dbg !30  ; intrinsic: f")
+        expect(llvm_ir_with_call_location("  call void asm sideeffect \"a  ; b\", \"\"()", 30)).to_equal("  call void asm sideeffect \"a  ; b\", \"\"(), !dbg !30")
+        expect(llvm_ir_with_call_location("  %l1 = add i64 1, 2", 30)).to_equal("  %l1 = add i64 1, 2")
+        expect(llvm_ir_with_call_location("  %l1 = call i64 @f()", -1)).to_equal("  %l1 = call i64 @f()")
+
+    val clang = find_clang_portable()
+    if clang == "":
+        skip("is accepted by clang with its debug info", "no clang on this host")
+    else:
+        it "is accepted by clang with its debug info":
+            val dir = cwd_process() + "/build/test/llvm_call_debug_location"
+            expect(dir_create_all(dir)).to_equal(true)
+            expect(file_write(dir + "/module.ll", module_ir(true))).to_equal(true)
+            val (out, err, code) = process_run_timeout(clang, ["-c", "-x", "ir", dir + "/module.ll", "-o", dir + "/module.o"], 60000)
+            expect(code).to_equal(0)
+            expect((out + err).contains("invalid debug info")).to_equal(false)

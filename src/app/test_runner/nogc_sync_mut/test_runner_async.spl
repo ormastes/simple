@@ -22,6 +22,14 @@ use app.test_runner.nogc_sync_mut.resource_governor.{
     governor_cross_process_publish_reservation_v1,
     governor_cross_process_release_reservation_v1
 }
+use app.test_runner.nogc_sync_mut.local_scheduler_bridge_v1.{
+    test_runner_local_scheduler_dir_v1,
+    test_runner_local_scheduler_register_v1,
+    test_runner_local_scheduler_worker_cap_v1,
+    test_runner_local_scheduler_admit_worker_v1,
+    test_runner_local_scheduler_release_worker_v1,
+    test_runner_local_scheduler_close_v1
+}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
 use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limits_cache_reset_v1}
 use std.nogc_sync_mut.io.signal_handlers.{install_signal_handlers}
@@ -563,6 +571,11 @@ pub fn run_tests_parallel_with_monitoring(
     var cross_proc_res_path = governor_cross_process_publish_reservation_v1(
         cross_proc_session_dir, getpid(), gov_state.dynamic_max_workers,
         GOVERNOR_WORKER_MB_MEASURED_V1, time_now_unix_micros() / 1000000)
+    val local_sched_dir = test_runner_local_scheduler_dir_v1()
+    val local_sched_sid = if local_sched_dir != "": "tr-{getpid()}" else: ""
+    var local_sched_grants: Dict<i64, (i64, text)> = {}
+    if local_sched_dir != "":
+        val _ = test_runner_local_scheduler_register_v1(local_sched_dir, local_sched_sid, resolved_max_workers)
     var receipt_directory = ""
     match begin_collected_receipts(files, options, resolved_max_workers, find_simple_binary()):
         case Ok(directory): receipt_directory = directory
@@ -636,6 +649,11 @@ pub fn run_tests_parallel_with_monitoring(
             active_runs.len() + dedicated_runs.len(), has_pending_work)
         gov = gov_step.gov
         gov_state = gov_step.state
+        if local_sched_dir != "" and has_pending_work:
+            val sched_cap = test_runner_local_scheduler_worker_cap_v1(
+                local_sched_dir, gov_state.dynamic_max_workers, gov_state.worker_mb)
+            if sched_cap < gov_state.dynamic_max_workers:
+                gov_state.dynamic_max_workers = sched_cap
         if gov_state.dynamic_max_workers != prev_dynamic_workers and cross_proc_res_path != "":
             cross_proc_res_path = governor_cross_process_publish_reservation_v1(
                 cross_proc_session_dir, getpid(), gov_state.dynamic_max_workers,
@@ -677,15 +695,28 @@ pub fn run_tests_parallel_with_monitoring(
             if selected.indices.len() == 0: break
             val index = selected.indices[0]
             val file_path = files[index]
+            var sched_gen: i64 = 0
+            var sched_gid = ""
+            if local_sched_dir != "":
+                val admit = test_runner_local_scheduler_admit_worker_v1(
+                    local_sched_dir, local_sched_sid, "test-{index}", gov_state.worker_mb)
+                if not admit.0:
+                    break
+                sched_gen = admit.1
+                sched_gid = admit.2
             schedule = task_execution_dispatch_v1(schedule, index,
                 _TEST_EXECUTION_HOST_V1, gov_state.dynamic_max_workers)
             if schedule.error != "":
+                if sched_gid != "":
+                    val _ = test_runner_local_scheduler_release_worker_v1(local_sched_dir, sched_gen, sched_gid, 1, 0, 0)
                 admission_blocked = true
                 admission_reason = "SHARED-SCHEDULER-FAILED: " + schedule.error
                 results[index] = Some(_parallel_admission_failure(file_path, admission_reason, 0))
                 break
             val run = spawn_async_test(file_path, options, index)
             if run.pid == -3:
+                if sched_gid != "":
+                    val _ = test_runner_local_scheduler_release_worker_v1(local_sched_dir, sched_gen, sched_gid, 1, 0, 0)
                 cleanup_temp_files(stdout_file: run.stdout_file, stderr_file: run.stderr_file)
                 schedule = task_execution_spawn_denied_v1(schedule, index)
                 if schedule.error != "":
@@ -693,6 +724,8 @@ pub fn run_tests_parallel_with_monitoring(
                     admission_reason = "SHARED-SCHEDULER-FAILED: " + schedule.error
                     results[index] = Some(_parallel_admission_failure(file_path, admission_reason, 0))
                 break
+            if sched_gid != "":
+                local_sched_grants[index] = (sched_gen, sched_gid)
             active_runs.push(run)
             memory_charged_kib = memory_charged_kib + memory_reserve_kib
             poll_iteration = 0
@@ -738,6 +771,10 @@ pub fn run_tests_parallel_with_monitoring(
             # not a timeout.  Only still-pending work can expire.
             val exit_code = poll_tracked_process(run.pid)
             if exit_code != -2:
+                if local_sched_dir != "" and local_sched_grants.contains_key(run.inventory_index):
+                    val lg = local_sched_grants[run.inventory_index]
+                    val _ = test_runner_local_scheduler_release_worker_v1(
+                        local_sched_dir, lg.0, lg.1, exit_code, 0, (current_time - run.start_time) / 1000)
                 val completed = _collect_scheduled_async_result_v1(schedule, run, exit_code, options, receipt_directory: receipt_directory)
                 schedule = completed.schedule
                 val result = completed.result
@@ -756,6 +793,10 @@ pub fn run_tests_parallel_with_monitoring(
 
             val elapsed_ms = (current_time - run.start_time) / 1000
             if elapsed_ms > run.timeout_ms:
+                if local_sched_dir != "" and local_sched_grants.contains_key(run.inventory_index):
+                    val lg = local_sched_grants[run.inventory_index]
+                    val _ = test_runner_local_scheduler_release_worker_v1(
+                        local_sched_dir, lg.0, lg.1, 124, 0, elapsed_ms)
                 val completed = _collect_scheduled_async_result_v1(schedule, run, -2, options, true, receipt_directory)
                 schedule = completed.schedule
                 val result = completed.result
@@ -817,6 +858,8 @@ pub fn run_tests_parallel_with_monitoring(
             poll_iteration = poll_iteration + 1
 
     val _ = governor_cross_process_release_reservation_v1(cross_proc_res_path)
+    if local_sched_dir != "":
+        val _ = test_runner_local_scheduler_close_v1(local_sched_dir, local_sched_sid)
     var ordered: [TestFileResult] = []
     var result_index = 0
     for result in results:

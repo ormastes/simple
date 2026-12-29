@@ -10244,6 +10244,102 @@ fn test_linker_fails_closed_on_undefined_runtime_symbol() {
     );
 }
 
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn test_generate_stub_object_rejects_undefined_user_symbol_not_in_imports() {
+    let _guard = no_stub_fallback_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    if std::process::Command::new(&cc).arg("--version").output().is_err() {
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let main_c = temp.path().join("missing_name.c");
+    let main_o = temp.path().join("missing_name.o");
+    std::fs::write(
+        &main_c,
+        r#"
+extern long _sffi_env_get(void);
+extern long missing_answer(long x);
+int main(void) {
+    return (int)(_sffi_env_get() + missing_answer(5));
+}
+"#,
+    )
+    .unwrap();
+    assert!(std::process::Command::new(&cc)
+        .args(["-c", "-ffunction-sections", "-fdata-sections"])
+        .arg(&main_c)
+        .arg("-o")
+        .arg(&main_o)
+        .status()
+        .unwrap()
+        .success());
+
+    let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        import_map: std::sync::Arc::new(std::collections::HashMap::new()),
+        ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
+        all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
+        re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
+        trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),
+        trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
+        vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
+        struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
+        unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
+        struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
+        duplicate_struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
+        enum_defs: std::sync::Arc::new(std::collections::HashMap::new()),
+        duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
+        data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
+        fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
+        readonly_params: Default::default(),
+        method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
+        struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
+        populate_global_struct_defs: false,
+        populate_global_enum_defs: false,
+    };
+
+    let saved = [
+        ("SIMPLE_NO_STUB_FALLBACK", std::env::var_os("SIMPLE_NO_STUB_FALLBACK")),
+        ("SIMPLE_ALLOW_INTERNAL_STUBS", std::env::var_os("SIMPLE_ALLOW_INTERNAL_STUBS")),
+        ("SIMPLE_BOOTSTRAP", std::env::var_os("SIMPLE_BOOTSTRAP")),
+    ];
+    std::env::remove_var("SIMPLE_NO_STUB_FALLBACK");
+    std::env::remove_var("SIMPLE_ALLOW_INTERNAL_STUBS");
+    std::env::remove_var("SIMPLE_BOOTSTRAP");
+
+    let err_default = super::stubs::generate_stub_object(temp.path(), &[], &main_o, &[], &imports)
+        .expect_err("undefined non-runtime symbols must not be fabricated as nil stubs");
+    assert!(err_default.contains("_sffi_env_get"), "got: {err_default}");
+    assert!(err_default.contains("missing_answer"), "got: {err_default}");
+
+    std::env::set_var("SIMPLE_BOOTSTRAP", "1");
+    let err_bootstrap = super::stubs::generate_stub_object(temp.path(), &[], &main_o, &[], &imports)
+        .expect_err("undefined non-runtime user symbols must fail closed even under SIMPLE_BOOTSTRAP=1");
+    assert!(err_bootstrap.contains("_sffi_env_get"), "got: {err_bootstrap}");
+    assert!(err_bootstrap.contains("missing_answer"), "got: {err_bootstrap}");
+
+    std::env::set_var("SIMPLE_ALLOW_INTERNAL_STUBS", "1");
+    let allowed = super::stubs::generate_stub_object(temp.path(), &[], &main_o, &[], &imports);
+    assert!(allowed.is_ok(), "SIMPLE_ALLOW_INTERNAL_STUBS=1 escape hatch failed: {allowed:?}");
+
+    for (k, v) in saved {
+        match v {
+            Some(val) => std::env::set_var(k, val),
+            None => std::env::remove_var(k),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // riscv64 mcp row: a `class`/`struct`/`extend` method's declared return type
 // must reach `fn_return_types` under the qualified `"{Type}.{method}"` key.
@@ -11108,6 +11204,53 @@ fn native_module_alias_static_call_lowers_as_a_plain_call() {
     assert_eq!(direct, (Vec::new(), vec![1]), "control: the selective import is a plain one-argument call");
     let aliased = lower("use shapes as g\n\nfn build() -> i64:\n    val t = g.Thing.make(5)\n    t.a\n");
     assert_eq!(aliased, direct, "g.Thing.make(5) must lower like Thing.make(5)");
+}
+
+/// Shadowed `alias.Type.static_fn(...)` when bare `Type` is bound to another
+/// class must refuse the call instead of falling through to `MethodCallStatic`
+/// (which hands the receiver word as the first parameter on LLVM).
+/// doc/08_tracking/bug/seed_llvm_module_alias_static_call_wrong_value_2026-12-23.md
+#[test]
+fn native_module_alias_static_call_refuses_shadowed_bare_name() {
+    use crate::hir::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+    use std::sync::Arc;
+
+    const LOCAL: &str = "class Thing:\n    z: text\n    w: i64\n\n";
+    const REMOTE: &str = "class Thing:\n    a: i64\n    b: i64\n\nimpl Thing:\n    static fn make(n: i64) -> Thing:\n        Thing(a: n, b: 0)\n";
+    let lower = |entry: &str| {
+        let dir = crate::test_helpers::create_test_project();
+        let root = dir.path().join("src");
+        let sources: Vec<_> = [
+            ("main.spl", entry),
+            ("a/shapes.spl", REMOTE),
+            ("b/shapes.spl", LOCAL),
+        ]
+        .into_iter()
+        .map(|(name, source)| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, source).unwrap();
+            (path, source.to_string())
+        })
+        .collect();
+        let imports = super::imports::build_import_map(&sources, std::slice::from_ref(&root), &root);
+        let ast = simple_parser::Parser::new(entry).parse().unwrap();
+        let use_map = super::imports::build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), root.clone());
+        let mut lowerer = Lowerer::with_module_resolver(resolver, root.join("main.spl"));
+        lowerer.set_lenient_types(true);
+        lowerer.set_qualified_import_functions(Arc::new(use_map));
+        lowerer.lower_module(&ast)
+    };
+
+    for entry in [
+        "use b.shapes.{Thing}\nuse a.shapes as g\n\nfn build() -> i64:\n    val t = g.Thing.make(5)\n    t.a\n".to_string(),
+        format!("use a.shapes as g\n\n{LOCAL}fn build() -> i64:\n    val t = g.Thing.make(5)\n    t.a\n"),
+    ] {
+        let error = format!("{:?}", lower(&entry).err().expect("a bound bare name must refuse alias.Type.static_fn"));
+        assert!(error.contains("already names another type"), "{error}");
+    }
 }
 
 /// `alias.Type(...)` must never change what a bare `Type` means in the

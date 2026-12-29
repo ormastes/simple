@@ -12,13 +12,16 @@ var _sk_cached_font_paths: [text] = ["", "", "", "", "", "", "", ""]
 var _sk_cached_font_blobs: [[u8]] = [[], [], [], [], [], [], [], []]
 var _sk_cached_font_cursor: i64 = 0
 
+val _SK_MAX_TTC_BLOB_BYTES: i64 = 67108864
+val _SK_MAX_TTC_FACE_INDEX: i64 = 1000000
+
 fn _sk_read_u16_be(buf: [u8], offset: i64) -> i64:
-    if offset < 0 or offset + 1 >= buf.len():
+    if offset < 0 or offset > buf.len() or buf.len() - offset < 2:
         return 0
     (((buf[offset] as i64) & 255) << 8) | ((buf[offset + 1] as i64) & 255)
 
 fn _sk_read_u32_be(buf: [u8], offset: i64) -> i64:
-    if offset < 0 or offset + 3 >= buf.len():
+    if offset < 0 or offset > buf.len() or buf.len() - offset < 4:
         return 0
     (((buf[offset] as i64) & 255) << 24) | (((buf[offset + 1] as i64) & 255) << 16) | (((buf[offset + 2] as i64) & 255) << 8) | ((buf[offset + 3] as i64) & 255)
 
@@ -39,12 +42,14 @@ fn _sk_split_face_spec(spec: text) -> (text, i64):
     while at >= 0:
         val ch = spec.char_code_at(at)
         if ch == 35:
-            if digits == 0:
+            if digits == 0 or digits > 9:
                 return (spec, 0)
             var idx: i64 = 0
             var k = at + 1
             while k < spec_bytes:
                 idx = idx * 10 + (spec.char_code_at(k) - 48)
+                if idx > _SK_MAX_TTC_FACE_INDEX:
+                    return (spec, 0)
                 k = k + 1
             return (spec.slice(0, at), idx)
         if ch < 48 or ch > 57:
@@ -66,18 +71,19 @@ pub fn sk_extract_ttc_face_blob(blob: [u8], index: i64) -> [u8]:
         if index == 0:
             return blob
         return []
-    if blob.len() < 16 or index < 0:
+    if blob.len() < 16 or index < 0 or index > _SK_MAX_TTC_FACE_INDEX:
         return []
     val num_fonts = _sk_read_u32_be(blob, 8)
-    if index >= num_fonts or 12 + (index + 1) * 4 > blob.len():
+    if index >= num_fonts or (blob.len() - 12) / 4 <= index:
         return []
     val face_off = _sk_read_u32_be(blob, 12 + index * 4)
-    if face_off < 0 or face_off + 12 > blob.len():
+    if face_off < 0 or face_off > blob.len() or blob.len() - face_off < 12:
         return []
     val num_tables = _sk_read_u16_be(blob, face_off + 4)
     val dir_size = 12 + num_tables * 16
-    if num_tables <= 0 or num_tables > 512 or face_off + dir_size > blob.len():
+    if num_tables <= 0 or num_tables > 512 or dir_size > blob.len() - face_off:
         return []
+    val max_total = if blob.len() + dir_size + num_tables * 4 < _SK_MAX_TTC_BLOB_BYTES: blob.len() + dir_size + num_tables * 4 else: _SK_MAX_TTC_BLOB_BYTES
     var total_size = dir_size
     var ti = 0
     while ti < num_tables:
@@ -86,7 +92,11 @@ pub fn sk_extract_ttc_face_blob(blob: [u8], index: i64) -> [u8]:
         val t_len = _sk_read_u32_be(blob, rec + 12)
         if t_off < 0 or t_len < 0 or t_off > blob.len() or t_len > blob.len() - t_off:
             return []
+        if t_len > max_total - 3:
+            return []
         val padded = ((t_len + 3) / 4) * 4
+        if padded > max_total - total_size:
+            return []
         total_size = total_size + padded
         ti = ti + 1
     var out: [u8] = [0u8; total_size]

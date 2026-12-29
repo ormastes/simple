@@ -1,0 +1,283 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec: returned array, dict, optional-wrapped, and extractor places stay isolated
+
+Complements `returned_array_field_copy_repro_spec.spl` for
+`returned_array_field_shares_storage_when_compiled_2026-12-30`.
+Covers explicit `return`, nested `a.b.image`, `self.image`, `if`/`match`
+branches, `Option<[u32]>` / `Some(view.image)`, `Dict` field returns,
+`for row in matrix: return row`, `opt.unwrap()` extractor return, and a
+1000-iteration loop under glibc `M_PERTURB=165` to verify copy/free parity
+with zero UAF or double-free.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read, cwd_process}
+use test.helpers.native_program_run.{native_program_output, native_program_build, native_program_run_case}
+
+class PrevInner:
+    image: [u32]
+
+class PrevView:
+    image: [u32]
+    inner: PrevInner
+    opt: Option<[u32]>
+    map: {text: i64}
+
+    fn get_self_implicit() -> [u32]:
+        self.image
+
+    fn get_self_explicit() -> [u32]:
+        return self.image
+
+    fn get_nested() -> [u32]:
+        self.inner.image
+
+    fn get_branch(flag: bool) -> [u32]:
+        if flag:
+            self.image
+        else:
+            [7u32, 8u32]
+
+    fn get_match() -> [u32]:
+        match self.opt:
+            case Some(a): a
+            case None: [0u32]
+
+    fn get_some() -> Option<[u32]>:
+        Some(self.image)
+
+    fn get_unwrapped() -> [u32]:
+        self.opt.unwrap()
+
+    fn get_dict() -> {text: i64}:
+        self.map
+
+fn prev_for_row(matrix: [[u32]]) -> [u32]:
+    for row in matrix:
+        return row
+    [0u32]
+
+val native_prevention_src = """
+class Inner:
+    image: [u32]
+
+class View:
+    image: [u32]
+    inner: Inner
+    opt: [u32]?
+    map: Dict<text, i64>
+
+    fn get_self_implicit() -> [u32]:
+        self.image
+
+    fn get_self_explicit() -> [u32]:
+        return self.image
+
+    fn get_nested() -> [u32]:
+        self.inner.image
+
+    fn get_branch(flag: bool) -> [u32]:
+        if flag:
+            self.image
+        else:
+            [7u32, 8u32]
+
+    fn get_match() -> [u32]:
+        match self.opt:
+            case Some(a): a
+            case None: [0u32]
+
+    fn get_some() -> [u32]?:
+        Some(self.image)
+
+    fn get_unwrapped() -> [u32]:
+        self.opt.unwrap()
+
+    fn get_dict() -> Dict<text, i64>:
+        self.map
+
+fn first_row(matrix: [[u32]]) -> [u32]:
+    for row in matrix:
+        return row
+    [0u32]
+
+fn main() -> i64:
+    val v = View(
+        image: [1u32, 2u32],
+        inner: Inner(image: [3u32, 4u32]),
+        opt: Some([5u32, 6u32]),
+        map: {"k": 100}
+    )
+
+    val a1 = v.get_self_implicit()
+    val a2 = v.get_self_explicit()
+    val a3 = v.get_branch(true)
+    val a4 = v.get_branch(false)
+    val s1 = v.get_some()
+    v.image[0] = 99u32
+
+    val a5 = v.get_nested()
+    v.inner.image[0] = 88u32
+
+    var a6 = v.get_match()
+    a6[0] = 33u32
+    val after_match = v.opt.unwrap()[0]
+    var a7 = v.get_unwrapped()
+    a7[0] = 44u32
+    val after_unwrap = v.opt.unwrap()[0]
+    v.opt = Some([77u32, 78u32])
+
+    val d1 = v.get_dict()
+    v.map["k"] = 999
+
+    var mat: [[u32]] = [[11u32, 12u32], [13u32, 14u32]]
+    val r1 = first_row(mat)
+    mat[0][0] = 66u32
+
+    var s1_val: u32 = 0u32
+    match s1:
+        case Some(arr):
+            s1_val = arr[0]
+        case None:
+            s1_val = 255u32
+
+    var loop_ok: i64 = 0
+    var i: i64 = 0
+    while i < 1000:
+        val lv = View(
+            image: [1u32, 2u32],
+            inner: Inner(image: [3u32, 4u32]),
+            opt: Some([5u32, 6u32]),
+            map: {"k": i}
+        )
+        val snap = lv.get_self_implicit()
+        val usnap = lv.get_unwrapped()
+        lv.image[0] = 9u32
+        if snap[0] == 1u32 and usnap[0] == 5u32:
+            loop_ok = loop_ok + 1
+        i = i + 1
+
+    print "{a1[0]} {a2[0]} {a3[0]} {a4[0]} {s1_val} {a5[0]} {after_match} {after_unwrap} {d1[\"k\"]} {r1[0]} {loop_ok}"
+    0
+"""
+
+describe "Returned array field copy prevention":
+    it "isolates explicit return, nested fields, branches, Some, Dict, for-row, and unwrap in active engine":
+        step("Exercise all returned-container isolation paths directly in the host engine")
+        val v = PrevView(
+            image: [1u32, 2u32],
+            inner: PrevInner(image: [3u32, 4u32]),
+            opt: Some([5u32, 6u32]),
+            map: {"k": 100}
+        )
+        val a1 = v.get_self_implicit()
+        val a2 = v.get_self_explicit()
+        val a3 = v.get_branch(true)
+        val a4 = v.get_branch(false)
+        val s1 = v.get_some()
+        v.image[0] = 99u32
+        expect(a1[0]).to_equal(1u32)
+        expect(a2[0]).to_equal(1u32)
+        expect(a3[0]).to_equal(1u32)
+        expect(a4[0]).to_equal(7u32)
+        match s1:
+            case Some(arr):
+                expect(arr[0]).to_equal(1u32)
+            case None:
+                expect(false).to_equal(true)
+
+        val a5 = v.get_nested()
+        v.inner.image[0] = 88u32
+        expect(a5[0]).to_equal(3u32)
+
+        var a6 = v.get_match()
+        a6[0] = 33u32
+        expect(v.opt.unwrap()[0]).to_equal(5u32)
+        var a7 = v.get_unwrapped()
+        a7[0] = 44u32
+        expect(v.opt.unwrap()[0]).to_equal(5u32)
+        v.opt = Some([77u32, 78u32])
+        expect(a6[0]).to_equal(33u32)
+        expect(a7[0]).to_equal(44u32)
+
+        val d1 = v.get_dict()
+        v.map["k"] = 999
+        expect(d1["k"]).to_equal(100)
+
+        var mat: [[u32]] = [[11u32, 12u32], [13u32, 14u32]]
+        val r1 = prev_for_row(mat)
+        mat[0][0] = 66u32
+        expect(r1[0]).to_equal(11u32)
+
+    if host_os() != "linux":
+        skip("isolates all returned-container paths and 1000-iteration loop in pure-Simple LLVM AOT native", "the link line uses Linux linker flags")
+    else:
+        it "isolates all returned-container paths and passes 1000-iteration loop under M_PERTURB=165 natively":
+            step("Compile and run prevention matrix + 1000-iteration stress loop in pure-Simple LLVM AOT")
+            expect(native_program_output(native_prevention_src, "returned_array_field_prevention")).to_equal("1 1 1 7 1 3 5 5 100 11 1000\n")
+
+        it "emits zero rt_dict_keys clones for fresh local Dict returns and user class get() methods in LLVM IR":
+            step("Build native IR for fresh local Dict return, shared Dict field return, and user class get() method")
+            val ir_check_src = """
+class Store:
+    data: [u32]
+    map: Dict<text, i64>
+
+    fn get() -> [u32]:
+        self.data
+
+    fn get_map() -> Dict<text, i64>:
+        self.map
+
+fn fresh_local_dict() -> Dict<text, i64>:
+    var d: Dict<text, i64> = {}
+    d["a"] = 42
+    d
+
+fn forward_store_get(s: Store) -> [u32]:
+    s.get()
+
+fn main() -> i64:
+    val s = Store(data: [7u32, 8u32], map: {"x": 10})
+    val fd = fresh_local_dict()
+    val sm = s.get_map()
+    s.map["x"] = 99
+    val sd = forward_store_get(s)
+    s.data[0] = 55u32
+    print "{fd[\"a\"]} {sm[\"x\"]} {sd[0]}"
+    0
+"""
+            val build_err = native_program_build(ir_check_src, "returned_array_field_dict_zero_clone")
+            expect(build_err).to_equal("")
+            expect(native_program_run_case("returned_array_field_dict_zero_clone", 0)).to_equal("42 10 7\n")
+            val ll_path = cwd_process() + "/build/test/native_program_run/returned_array_field_dict_zero_clone/main0.ll"
+            val ll = file_read(ll_path)
+            val fresh_marker = "define ptr @returned_array_field_dict_zero_clone.fresh_local_dict("
+            val fresh_idx = ll.index_of(fresh_marker) ?? -1
+            expect(fresh_idx >= 0).to_equal(true)
+            val fresh_tail = ll.substring(fresh_idx, ll.len())
+            val fresh_end = fresh_tail.index_of("\n}") ?? fresh_tail.len()
+            val fresh_body = fresh_tail.substring(0, fresh_end)
+            expect(fresh_body.contains("rt_dict_new")).to_equal(true)
+            expect(fresh_body.contains("rt_dict_keys")).to_equal(false)
+
+            val shared_marker = "define ptr @returned_array_field_dict_zero_clone.Store.get_map("
+            val shared_idx = ll.index_of(shared_marker) ?? -1
+            expect(shared_idx >= 0).to_equal(true)
+            val shared_tail = ll.substring(shared_idx, ll.len())
+            val shared_end = shared_tail.index_of("\n}") ?? shared_tail.len()
+            val shared_body = shared_tail.substring(0, shared_end)
+            expect(shared_body.contains("rt_dict_keys")).to_equal(true)
+
+            val fwd_marker = "define ptr @returned_array_field_dict_zero_clone.forward_store_get("
+            val fwd_idx = ll.index_of(fwd_marker) ?? -1
+            expect(fwd_idx >= 0).to_equal(true)
+            val fwd_tail = ll.substring(fwd_idx, ll.len())
+            val fwd_end = fwd_tail.index_of("\n}") ?? fwd_tail.len()
+            val fwd_body = fwd_tail.substring(0, fwd_end)
+            expect(fwd_body.contains("rt_array_copy")).to_equal(false)
+            expect(fwd_body.contains("rt_array_new")).to_equal(false)

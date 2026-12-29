@@ -894,6 +894,7 @@ impl Lowerer {
                     value = self.narrowed_value_for_slot(value, *field_ty, ctx);
                     let slot = format!("field `{name}.{field_name}`");
                     self.reject_callable_for_enum_slot(*field_ty, &value, &slot)?;
+                    self.reject_scalar_for_struct_slot(*field_ty, &value, &slot)?;
                     self.reject_float_join_for_int_slot(*field_ty, &value, &slot, ctx)?;
                     self.reject_out_of_range_literal(*field_ty, &value, &slot)?;
                     self.reject_array_element_mismatch(*field_ty, &value, &slot)?;

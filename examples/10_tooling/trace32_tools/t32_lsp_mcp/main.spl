@@ -1,9 +1,16 @@
-use std.io_runtime.{env_get_opt}
+use std.io_runtime.{env_get_opt, get_args}
 use std.io.{dir_list, file_delete, file_exists, file_read_text, file_write, process_run, time_now_unix_micros}
 use app.io.file_ops.{secure_temp_dir, file_create_exclusive, file_delete as lsp_delete_tool_args}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove as lsp_remove_tool_args_dir}
 use app.io.process_ops.{process_run_timeout, process_bounded_timed_out, _is_windows_platform}
 use std.nogc_sync_mut.platform.{temp_dir}
+use std.common.code_mode.contracts.{ToolDescriptorV1, ToolCatalogSnapshotV1, cm_tool_descriptor_from_mcp}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.mcp_adapter.{
+    cm_is_code_mode_tool, cm_code_mode_instructions,
+    cm_code_mode_tools_list_result_json, cm_handle_mcp_tool_call,
+    cm_env_enables_code_mode, cm_args_enable_code_mode, cm_json_str
+}
 @allow(unnamed_duplicate_typed_args)
 # T32 LSP MCP Server — CMM language intelligence via MCP protocol
 #
@@ -26,11 +33,66 @@ var LSP_TOOL_DAEMON_DIR = ""
 var LSP_TOOL_DAEMON_PID = -1
 var LSP_TOOL_DAEMON_SEQ = 0
 var LSP_TOOL_DAEMON_ERROR = ""
+var T32_LSP_CODE_MODE: bool = false
+
+# reason: opt-in MCP Code Mode toggle exposed for CLI and unit specs
+@allow(primitive_api)
+pub fn t32_lsp_set_code_mode(enabled: bool):
+    T32_LSP_CODE_MODE = enabled
+
+pub fn t32_lsp_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    val rb = "}"
+    val src_schema = "{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"}" + rb + ",\"required\":[\"source\"]}"
+    var descs: [ToolDescriptorV1] = []
+    descs.push(cm_tool_descriptor_from_mcp("t32-lsp-mcp", "cmm", "cmm_parse", "Parse a PRACTICE CMM script and return AST summary.", src_schema, true, false, true, false, ["cmm", "lsp"]))
+    descs.push(cm_tool_descriptor_from_mcp("t32-lsp-mcp", "cmm", "cmm_diagnostics", "Run static diagnostics on a PRACTICE CMM script.", src_schema, true, false, true, false, ["cmm", "lsp"]))
+    descs.push(cm_tool_descriptor_from_mcp("t32-lsp-mcp", "cmm", "cmm_complete", "Return PRACTICE CMM code completions at cursor.", src_schema, true, false, true, false, ["cmm", "lsp"]))
+    descs.push(cm_tool_descriptor_from_mcp("t32-lsp-mcp", "cmm", "cmm_hover", "Return PRACTICE CMM hover documentation at cursor.", src_schema, true, false, true, false, ["cmm", "lsp"]))
+    descs.push(cm_tool_descriptor_from_mcp("t32-lsp-mcp", "cmm", "cmm_symbols", "List symbols and labels in a PRACTICE CMM script.", src_schema, true, false, true, false, ["cmm", "lsp"]))
+    descs.push(cm_tool_descriptor_from_mcp("t32-lsp-mcp", "cmm", "cmm_validate_cli", "Validate PRACTICE CMM CLI syntax and headless safety.", src_schema, true, false, true, false, ["cmm", "lsp"]))
+    cm_catalog_build("t32-lsp-mcp-v1", "policy-v1", "ws:default", descs)
 
 # --- Entry point ---
 
 fn main():
+    val env_cm = cm_env_enables_code_mode(
+        env_get_opt("SIMPLE_MCP_CODE_MODE") ?? "",
+        env_get_opt("SIMPLE_MCP_PROFILE") ?? "",
+        env_get_opt("SIMPLE_MCP_TOOL_SET") ?? ""
+    )
+    t32_lsp_set_code_mode(env_cm or cm_args_enable_code_mode(get_args()))
     lsp_start_server()
+
+pub fn t32_lsp_handle_message(msg: text) -> text:
+    val method = lsp_detect_method(msg)
+    val id = lsp_extract_id(msg)
+    if method == "initialize":
+        if T32_LSP_CODE_MODE:
+            val caps = "{\"tools\":{\"listChanged\":false}" + "}"
+            val info = "{\"name\":\"t32-lsp-mcp\",\"version\":\"0.1.0\"}"
+            val instr = cm_json_str(cm_code_mode_instructions("t32-lsp-mcp"))
+            val res = "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":" + caps + ",\"instructions\":" + instr + ",\"serverInfo\":" + info + "}"
+            return lsp_result_ok(id, res)
+        return lsp_make_init_response(id)
+    elif method == "initialized" or method == "notifications/initialized":
+        return ""
+    elif method == "shutdown":
+        return lsp_result_ok(id, "null")
+    elif method == "tools/list":
+        if T32_LSP_CODE_MODE:
+            return lsp_result_ok(id, cm_code_mode_tools_list_result_json())
+        return lsp_make_tools_list(id)
+    elif method == "tools/call":
+        return lsp_dispatch_tool(id, msg)
+    elif method == "ping":
+        return lsp_result_ok(id, lsp_LB() + lsp_RB())
+    elif method == "notifications/cancelled" or method == "notifications/roots/list_changed":
+        return ""
+    if method == "":
+        return lsp_result_error("null", -32700, "Parse error: missing JSON-RPC method")
+    elif id != "" and id != "null":
+        return lsp_result_error(id, -32601, "Method not found: " + method)
+    ""
 
 fn lsp_start_server():
     while true:
@@ -38,28 +100,7 @@ fn lsp_start_server():
         if msg == "":
             return
         else:
-            var method = lsp_detect_method(msg)
-            var id = lsp_extract_id(msg)
-            var response = ""
-            if method == "initialize":
-                response = lsp_make_init_response(id)
-            elif method == "initialized" or method == "notifications/initialized":
-                response = ""
-            elif method == "shutdown":
-                response = lsp_result_ok(id, "null")
-            elif method == "tools/list":
-                response = lsp_make_tools_list(id)
-            elif method == "tools/call":
-                response = lsp_dispatch_tool(id, msg)
-            elif method == "ping":
-                response = lsp_result_ok(id, lsp_LB() + lsp_RB())
-            elif method == "notifications/cancelled" or method == "notifications/roots/list_changed":
-                response = ""
-            else:
-                if method == "":
-                    response = lsp_result_error("null", -32700, "Parse error: missing JSON-RPC method")
-                elif id != "" and id != "null":
-                    response = lsp_result_error(id, -32601, "Method not found: " + method)
+            val response = t32_lsp_handle_message(msg)
             if response != "":
                 lsp_write_stdout_message(response)
 
@@ -70,6 +111,20 @@ fn lsp_dispatch_tool(id: text, body: text) -> text:
     if tool_name == "":
         return lsp_result_error(id, -32602, "Missing tool name in tools/call request")
     val args_raw = lsp_extract_field_raw(body, "arguments")
+    if cm_is_code_mode_tool(tool_name):
+        val snap = t32_lsp_code_mode_snapshot()
+        val dispatch_cb = fn(inner_name: text, inner_args: text) -> Result<text, text>:
+            val inner_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":" + cm_json_str(inner_name) + ",\"arguments\":" + (if inner_args != "": inner_args else: "{}") + "}" + "}"
+            val resp = lsp_run_tool_in_process("1", inner_name, inner_body)
+            if resp == "" or resp.contains("\"error\":"):
+                return Err(if resp != "": resp else: "unknown cmm tool: " + inner_name)
+            Ok(resp)
+        match cm_handle_mcp_tool_call(snap, tool_name, if args_raw != "": args_raw else: "{}", dispatch_cb, false):
+            case Ok(payload):
+                val content = "[{\"type\":\"text\",\"text\":" + cm_json_str(payload) + "}]"
+                return lsp_result_ok(id, "{\"content\":" + content + ",\"isError\":false}")
+            case Err(reason):
+                return lsp_result_error(id, -32000, reason)
     val in_process_response = lsp_run_tool_in_process(id, tool_name, body)
     if in_process_response != "":
         return in_process_response

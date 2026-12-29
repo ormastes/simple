@@ -3,11 +3,11 @@ use simple_parser::ast::ReferenceCapability;
 
 use crate::hir::lifetime::{ReferenceOrigin, ScopeKind};
 use crate::hir::lower::context::FunctionContext;
-use crate::hir::lower::error::{LowerError, LowerResult, LOWERING_TYPE_ERROR_TAG};
+use crate::hir::lower::error::{LowerError, LowerResult, LOWERING_TYPE_ERROR_TAG, SCALAR_FOR_STRUCT_SLOT_MARKER};
 use crate::hir::lower::lowerer::{Lowerer, WordArraySlot};
 use crate::hir::types::{
-    ConcurrencyMode, FunctionLayoutHint, HirContract, HirExpr, HirExprKind, HirFunction, HirStmt, HirType,
-    LayoutAnchor, LayoutPhase, LocalVar, PointerKind, TypeId,
+    BinOp, ConcurrencyMode, FunctionLayoutHint, HirContract, HirExpr, HirExprKind, HirFunction, HirStmt, HirType,
+    LayoutAnchor, LayoutPhase, LocalVar, PointerKind, Signedness, TypeId,
 };
 
 pub(crate) enum AstFnAbiOverride {
@@ -560,6 +560,77 @@ impl Lowerer {
             }
             _ => false,
         }
+    }
+
+    /// Whether `ty` is a primitive scalar (`Int | Float | Bool | Char | UnitType`).
+    pub(crate) fn is_primitive_scalar_type(&self, ty: TypeId) -> bool {
+        matches!(
+            self.module.types.get(ty),
+            Some(
+                HirType::Int { .. }
+                    | HirType::Float { .. }
+                    | HirType::Bool
+                    | HirType::Char
+                    | HirType::UnitType { .. }
+            )
+        )
+    }
+
+    /// Reject a primitive scalar value flowing into a class or struct slot.
+    /// Without this check, the seed JIT compiles a call like `shown(5)` where
+    /// `shown(e: Exact)` expects a class/struct pointer, dereferencing the raw
+    /// scalar bits as an object pointer and crashing with SIGSEGV.
+    pub(crate) fn reject_scalar_for_struct_slot(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
+        let slot_ty = self.option_payload(expected).unwrap_or(expected);
+        let Some(HirType::Struct { name, .. }) = self.module.types.get(slot_ty) else {
+            return Ok(());
+        };
+        if self.suffix_guessed_return_types.contains(&value.ty) {
+            return Ok(());
+        }
+        if matches!(
+            value.kind,
+            HirExprKind::Binary { op, .. } if matches!(op, BinOp::PipeForward | BinOp::LayerConnect | BinOp::Parallel)
+        ) {
+            return Ok(());
+        }
+        if self.guessed_scalar_in_function.get()
+            && !matches!(
+                value.kind,
+                HirExprKind::Integer(_) | HirExprKind::Float(_) | HirExprKind::Bool(_)
+            )
+        {
+            return Ok(());
+        }
+        if let HirExprKind::Global(symbol) = &value.kind {
+            if self.declared_function_value_types.contains_key(symbol)
+                || self.imported_function_value_types.contains_key(symbol)
+                || self.module.functions.iter().any(|f| f.name == *symbol)
+            {
+                return Ok(());
+            }
+        }
+        let found = match self.module.types.get(value.ty) {
+            Some(HirType::Int { bits, signedness }) => {
+                format!(
+                    "{}{bits}",
+                    if matches!(signedness, Signedness::Unsigned) { "u" } else { "i" }
+                )
+            }
+            Some(HirType::Float { bits }) => format!("f{bits}"),
+            Some(HirType::Bool) => "bool".to_string(),
+            Some(HirType::Char) => "char".to_string(),
+            Some(HirType::UnitType { name: unit_name, .. }) => unit_name.clone(),
+            _ => return Ok(()),
+        };
+        let kind = if self.module.type_is_value_kind(name) == Some(true) {
+            "struct"
+        } else {
+            "class"
+        };
+        Err(LowerError::Unsupported(format!(
+            "{LOWERING_TYPE_ERROR_TAG} {SCALAR_FOR_STRUCT_SLOT_MARKER} type mismatch: {slot} is declared as {kind} `{name}` but receives `{found}`"
+        )))
     }
 
     /// Reject a float argument bound to an integer-typed parameter (see
@@ -1916,6 +1987,7 @@ impl Lowerer {
         self.current_function_line = Some(f.span.line);
         self.current_stmt_line = Some(f.span.line);
         let previous_guessed_float = self.guessed_float_in_function.replace(false);
+        let previous_guessed_scalar = self.guessed_scalar_in_function.replace(false);
         self.lifetime_context.set_function(&func_name);
 
         // Enter function scope for lifetime tracking
@@ -1949,6 +2021,21 @@ impl Lowerer {
         } else {
             FunctionContext::new(return_type)
         };
+        ctx.is_gpu_kernel = f.attributes.iter().any(|attr| {
+            matches!(
+                attr.name.as_str(),
+                "gpu" | "gpu_kernel" | "kernel" | "cuda_kernel" | "opencl_kernel"
+            )
+        }) || f.decorators.iter().any(|dec| {
+            matches!(
+                &dec.name,
+                ast::Expr::Identifier(name)
+                    if matches!(
+                        name.as_str(),
+                        "gpu" | "gpu_kernel" | "kernel" | "cuda_kernel" | "opencl_kernel"
+                    )
+            )
+        });
 
         if inject_implicit_self {
             let self_ty = self.current_class_type.unwrap_or(TypeId::VOID);
@@ -2370,6 +2457,7 @@ impl Lowerer {
         self.current_function_name = previous_function_name;
         self.current_function_line = previous_function_line;
         self.guessed_float_in_function.set(previous_guessed_float);
+        self.guessed_scalar_in_function.set(previous_guessed_scalar);
         self.active_fn_generic_params = previous_fn_generics;
         self.active_fn_generic_bounds = previous_fn_bounds;
 

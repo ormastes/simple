@@ -23,7 +23,14 @@ struct ElfSectionGc:
 
 class _GcState:
     """Mark state updated in place. Threading live/worklist values through
-    helpers copied the worklist and the mark table on every mark."""
+    helpers copied the worklist and the mark table on every mark.
+
+    The inputs live here as well: native code copies a struct with all its
+    arrays and dicts when it is bound to a val or enters a `me` method. Per
+    live section and per relocation that was the whole object file and the
+    whole symbol table (8 MB per section for the arm64 SimpleOS kernel)."""
+    var objects: [ElfObject]
+    var res: SymResolution
     # workaround: doc/08_tracking/bug/native_array_copy_leaks_2026-10-20.md (flat table; fields avoid
     # the names `flat`/`base`, which fail to parse in native builds)
     var marks: [bool]       # all objects' sections, object-major (flat: a nested
@@ -41,50 +48,39 @@ class _GcState:
         self.work_obj.push(oi)
         self.work_sec.push(si)
 
-    me mark_name(res: SymResolution, name: text):
+    me mark_name(name: text):
         if name == "":
             return
-        if not res.defined.has(name):
+        if not self.res.defined.has(name):
             if name.starts_with("__start_") and name.byte_len() > 8:
                 self.start_stop_targets[name.substring(8)] = true
             elif name.starts_with("__stop_") and name.byte_len() > 7:
                 self.start_stop_targets[name.substring(7)] = true
             return
-        val e = res.defined[name]
+        val e = self.res.defined[name]
         if e.section_idx == SHN_COMMON_GC:
             self.commons[name] = true
             return
         self.mark(e.obj_idx, e.section_idx)
 
-    me mark_reloc_target(obj: ElfObject, oi: i64, reloc: ElfRelocation, res: SymResolution):
-        val sym_idx = elf_reloc_sym(reloc)
-        if sym_idx <= 0 or sym_idx >= obj.symbols.len():
+    me mark_reloc_target(oi: i64, ri: i64):
+        """Mark what relocation ri of objects[oi] refers to."""
+        val sym_idx = elf_reloc_sym(self.objects[oi].relocations[ri])
+        if sym_idx <= 0 or sym_idx >= self.objects[oi].symbols.len():
             return
-        val sym = obj.symbols[sym_idx]
+        val sym = self.objects[oi].symbols[sym_idx]
         if elf_symbol_binding(sym) == STB_LOCAL:
             if sym.st_shndx != SHN_UNDEF and sym.st_shndx != SHN_COMMON_GC:
                 self.mark(oi, sym.st_shndx)
             return
-        self.mark_name(res, sym.name)
+        self.mark_name(sym.name)
 
-    me mark_eh_frame(obj: ElfObject, oi: i64, res: SymResolution):
+    me mark_eh_frame_range(oi: i64, eh_si: i64, reloc_start: i64, reloc_stop: i64):
         """Follow .eh_frame edges like lld: an FDE whose pc_begin target is live
         keeps its other targets (the LSDA) and its CIE's (the personality)."""
-        var eh_si: i64 = -1
-        var si: i64 = 1
-        while si < obj.sections.len():
-            if elf_section_name(obj, si) == ".eh_frame":
-                eh_si = si
-            si = si + 1
-        self.mark_eh_frame_at(obj, oi, eh_si, res)
-
-    me mark_eh_frame_at(obj: ElfObject, oi: i64, eh_si: i64, res: SymResolution):
-        self.mark_eh_frame_range(obj, oi, eh_si, 0, obj.relocations.len(), res)
-
-    me mark_eh_frame_range(obj: ElfObject, oi: i64, eh_si: i64,
-            reloc_start: i64, reloc_stop: i64, res: SymResolution):
         if eh_si < 0 or not self.marks[self.bases[oi] + eh_si]:
             return
+        val obj = self.objects[oi]  # one copy per .eh_frame and round
         val sec = obj.sections[eh_si]
         if sec.sh_addr < 0 or sec.sh_addr + sec.sh_size > obj.raw.len():
             return
@@ -119,7 +115,7 @@ class _GcState:
                 eh_reloc_indices.push(r_idx)
                 val fi = _gc_eh_record(offsets, ends, reloc.r_offset)
                 if fi >= 0 and cie_offsets[fi] >= 0 and reloc.r_offset == offsets[fi] + 8 and
-                        self.target_live(obj, oi, reloc, res):
+                        self.target_live(oi, r_idx):
                     keep[fi] = true
                     if record_at.has(cie_offsets[fi]):
                         keep[record_at[cie_offsets[fi]]] = true
@@ -131,17 +127,17 @@ class _GcState:
                 continue
             if cie_offsets[ki] >= 0 and reloc.r_offset == offsets[ki] + 8:
                 continue  # pc_begin: the function itself is not kept by its FDE
-            self.mark_reloc_target(obj, oi, reloc, res)
+            self.mark_reloc_target(oi, ei)
 
-    me target_live(obj: ElfObject, oi: i64, reloc: ElfRelocation, res: SymResolution) -> bool:
-        val sym_idx = elf_reloc_sym(reloc)
-        if sym_idx <= 0 or sym_idx >= obj.symbols.len():
+    me target_live(oi: i64, ri: i64) -> bool:
+        val sym_idx = elf_reloc_sym(self.objects[oi].relocations[ri])
+        if sym_idx <= 0 or sym_idx >= self.objects[oi].symbols.len():
             return false
-        val sym = obj.symbols[sym_idx]
+        val sym = self.objects[oi].symbols[sym_idx]
         var target_obj = oi
         var target_sec = sym.st_shndx
-        if elf_symbol_binding(sym) != STB_LOCAL and sym.name != "" and res.defined.has(sym.name):
-            val e = res.defined[sym.name]
+        if elf_symbol_binding(sym) != STB_LOCAL and sym.name != "" and self.res.defined.has(sym.name):
+            val e = self.res.defined[sym.name]
             target_obj = e.obj_idx
             target_sec = e.section_idx
         if target_sec == SHN_UNDEF or target_sec == SHN_COMMON_GC:
@@ -246,11 +242,11 @@ fn elf_section_gc(objects: [ElfObject], res: SymResolution, entry: text,
         counts.push(obj.sections.len())
         for _ in obj.sections:
             marks.push(false)
-    var state = _GcState(marks: marks, bases: bases, counts: counts, work_obj: [], work_sec: [], commons: {}, start_stop_targets: {})
+    var state = _GcState(objects: objects, res: res, marks: marks, bases: bases, counts: counts, work_obj: [], work_sec: [], commons: {}, start_stop_targets: {})
 
-    state.mark_name(res, entry)
+    state.mark_name(entry)
     for name in retained:
-        state.mark_name(res, name)
+        state.mark_name(name)
 
     if root_patterns.contains("COMMON"):
         for name in res.defined.keys():
@@ -302,21 +298,22 @@ fn elf_section_gc(objects: [ElfObject], res: SymResolution, entry: text,
         while wi < state.work_obj.len():
             oi = state.work_obj[wi]
             val si = state.work_sec[wi]
-            val obj = objects[oi]
             if eh_sec_idx[oi] == si:
                 wi = wi + 1
                 continue
             # workaround: doc/08_tracking/bug/native_array_copy_leaks_2026-10-20.md
-            # Index ranges[oi] directly: binding the row to a val copies it.
+            # Index ranges[oi] and objects[oi] directly: binding either to a val copies it.
             if ranges[oi].len() > 0 and ranges[oi][0] == -2:
-                for reloc in obj.relocations:
-                    if reloc.target_section_idx == si:
-                        state.mark_reloc_target(obj, oi, reloc, res)
+                var ri: i64 = 0
+                while ri < objects[oi].relocations.len():
+                    if objects[oi].relocations[ri].target_section_idx == si:
+                        state.mark_reloc_target(oi, ri)
+                    ri = ri + 1
             elif si * 2 + 1 < ranges[oi].len() and ranges[oi][si * 2] >= 0:
                 var ri = ranges[oi][si * 2]
                 val stop = ranges[oi][si * 2 + 1]
                 while ri < stop:
-                    state.mark_reloc_target(obj, oi, obj.relocations[ri], res)
+                    state.mark_reloc_target(oi, ri)
                     ri = ri + 1
             wi = wi + 1
         # .eh_frame is a root whose edges are conditional on the FDE's
@@ -325,12 +322,11 @@ fn elf_section_gc(objects: [ElfObject], res: SymResolution, entry: text,
         val has_start_stop = state.start_stop_targets.len() > 0
         for eh_oi in eh_objects:
             val eh_si = eh_sec_idx[eh_oi]
-            val obj = objects[eh_oi]
             if ranges[eh_oi].len() > 0 and ranges[eh_oi][0] == -2:
-                state.mark_eh_frame_range(obj, eh_oi, eh_si, 0, obj.relocations.len(), res)
+                state.mark_eh_frame_range(eh_oi, eh_si, 0, objects[eh_oi].relocations.len())
             elif eh_si * 2 + 1 < ranges[eh_oi].len() and ranges[eh_oi][eh_si * 2] >= 0:
-                state.mark_eh_frame_range(obj, eh_oi, eh_si,
-                    ranges[eh_oi][eh_si * 2], ranges[eh_oi][eh_si * 2 + 1], res)
+                state.mark_eh_frame_range(eh_oi, eh_si,
+                    ranges[eh_oi][eh_si * 2], ranges[eh_oi][eh_si * 2 + 1])
         # SHF_LINK_ORDER sections (ARM .ARM.exidx, XRay xray_instr_map /
         # xray_fn_idx, .stack_sizes) are kept when their sh_link parent is live.
         var loi: i64 = 0

@@ -310,6 +310,24 @@ fn const_slot_word(types: &crate::hir::types::TypeRegistry, ty: TypeId, value: &
         {
             *inner
         }
+        Some(HirType::Enum { name, variants, .. }) if name == "Option" => {
+            let payload = variants.iter().find_map(|(variant, payload)| match (variant.as_str(), payload) {
+                ("Some", Some(payload)) if payload.len() == 1 => Some(payload[0]),
+                _ => None,
+            });
+            match payload {
+                Some(inner)
+                    if inner == TypeId::ANY
+                        || matches!(
+                            types.get(inner),
+                            Some(HirType::Bool | HirType::Int { .. } | HirType::Float { .. })
+                        ) =>
+                {
+                    inner
+                }
+                _ => return Some(raw),
+            }
+        }
         _ => return Some(raw),
     };
     let tagged = match value {
@@ -319,6 +337,9 @@ fn const_slot_word(types: &crate::hir::types::TypeRegistry, ty: TypeId, value: &
         }
         // A float is boxed, so it is made at run time.
         _ if matches!(inner, TypeId::F32 | TypeId::F64) => return None,
+        // Unsigned 64-bit values with bit 63 set do not fit in 61-bit signed
+        // TAG_INT; leave them to dynamic init (`box_u64_runtime_value`).
+        _ if inner == TypeId::U64 && raw < 0 => return None,
         _ => raw.checked_mul(8)?,
     };
     Some(tagged)
@@ -2476,7 +2497,8 @@ impl Lowerer {
                     } else {
                         self.module.types.register(HirType::Array { element, size: None })
                     }),
-                    "slice" | "filter" | "take" | "skip" | "drop" | "insert" | "reversed" | "sorted" | "sort_desc" => {
+                    "slice" | "filter" | "take" | "skip" | "drop" | "insert" | "reverse" | "rev" | "reversed" | "sort"
+                    | "sorted" | "sort_desc" => {
                         Some(if size.is_none() {
                             recv_ty
                         } else {

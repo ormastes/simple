@@ -352,7 +352,10 @@ fn reachable_items(
         };
         let check = !(stop_on_first_match && !matched.is_empty()) && !names.is_empty();
         let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':');
-        for quoted in quoted_strings(&text) {
+        // `Expr::KernelLaunch` desugars in HIR to `gpu_launch_emulated(...)`,
+        // whose name never appears as a quoted identifier in the AST Debug text.
+        let implicit_kernel_launcher = text.contains("KernelLaunch {").then_some("gpu_launch_emulated");
+        for quoted in quoted_strings(&text).into_iter().chain(implicit_kernel_launcher) {
             for word in quoted.split(|c: char| !is_word(c)).filter(|w| !w.is_empty()) {
                 if check {
                     for part in std::iter::once(word).chain(word.split(['.', ':'])) {
@@ -742,5 +745,42 @@ fn compile():
         retain_reachable_ast_functions(&mut module.items, Path::new("/entry.spl")).expect("has main");
         let kept = names(&module.items);
         assert_eq!(kept, vec!["main".to_string()], "JS string words must not wake dead fns: {kept:?}");
+    }
+
+    #[test]
+    fn kernel_launch_retains_imported_gpu_launch_emulated() {
+        let src = r#"
+fn mark(tag: i64):
+    0
+
+fn main():
+    mark<<<grid: 1, block: 2>>>(7)
+    0
+
+fn gpu_launch_emulated(grid: (i64, i64, i64), block: (i64, i64, i64), kernel: fn()) -> i64:
+    _helper()
+
+fn _helper() -> i64:
+    1
+
+fn unrelated_dead_fn() -> i64:
+    2
+"#;
+        let mut module = simple_parser::Parser::new(src).parse().expect("parse");
+        for item in module.items.iter_mut() {
+            if let Node::Function(f) = item {
+                let owner = if f.name == "main" || f.name == "mark" {
+                    "/entry.spl"
+                } else {
+                    "/lib/gpu_ops.spl"
+                };
+                crate::interpreter::tag_function_module_owner(f, owner);
+            }
+        }
+        retain_reachable_ast_functions(&mut module.items, Path::new("/entry.spl")).expect("has main");
+        let kept = names(&module.items);
+        assert!(kept.contains(&"gpu_launch_emulated".to_string()), "kept={kept:?}");
+        assert!(kept.contains(&"_helper".to_string()), "kept={kept:?}");
+        assert!(!kept.contains(&"unrelated_dead_fn".to_string()), "kept={kept:?}");
     }
 }

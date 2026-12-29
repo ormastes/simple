@@ -1,0 +1,57 @@
+"""
+# Accessor argument other-int-type reproducer
+
+Reproducer for seed_jit_accepts_accessor_argument_other_int_type_2026-12-23.
+Decision 21 amendment 1 requires `f(bytes.pop())` with `bytes: [u8]` into
+`fn take(n: i64)` (and `.first()`, `.last()`) to be a compile error on every
+lane (interpreter and strict JIT).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, file_exists, file_write, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+fn write_case(label: text, source: text) -> text:
+    val dir = "build/tmp/accessor_repro_{label}_{getpid()}"
+    expect(dir_create_all(dir)).to_equal(true)
+    val path = dir + "/main.spl"
+    expect(file_write(path, source)).to_equal(true)
+    path
+
+fn run_lane(mode: text, path: text) -> (text, i32):
+    val bin = env_get("SIMPLE_BINARY") ?? ""
+    expect(bin).to_not_equal("")
+    expect(file_exists(bin)).to_equal(true)
+    if mode == "jit":
+        val (out, err, code) = process_run_timeout(
+            "/usr/bin/env",
+            ["SIMPLE_JIT_STRICT=1", bin, "run", "--mode=jit", path],
+            60000
+        )
+        return ((out + err).replace("\r\n", "\n"), code)
+    val (out, err, code) = process_run_timeout(
+        bin,
+        ["run", "--mode=interpreter", path],
+        60000
+    )
+    ((out + err).replace("\r\n", "\n"), code)
+
+describe "seed_jit_accepts_accessor_argument_other_int_type_2026-12-23 reproducer":
+    it "refuses test/fixtures/repro/rel100_c21f/seed_accessor_argument_other_int_type.spl on both JIT and interpreter":
+        val fixture = "test/fixtures/repro/rel100_c21f/seed_accessor_argument_other_int_type.spl"
+        for mode in ["interpreter", "jit"]:
+            val (log, code) = run_lane(mode, fixture)
+            expect(code).to_not_equal(0)
+            expect(log).to_contain("argument type mismatch at 0")
+            expect(log).to_contain(".pop()")
+
+    it "refuses [u8].first() and [u8].last() into plain i64 on both JIT and interpreter":
+        for method in ["first", "last"]:
+            val src = "fn take(n: i64) -> i64:\n    n + 1\nfn main():\n    val bytes: [u8] = [5]\n    print take(bytes.{method}())\n"
+            val path = write_case(method, src)
+            for mode in ["interpreter", "jit"]:
+                val (log, code) = run_lane(mode, path)
+                expect(code).to_not_equal(0)
+                expect(log).to_contain("argument type mismatch at 0")
+                expect(log).to_contain(".{method}()")

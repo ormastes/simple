@@ -945,6 +945,7 @@ class Style:
             "{self.text_indent_px}",
             "{self.text_indent_milli}",
             "{self.text_indent_pct_x1000}",
+            "{self.text_align_set}",
             "{self.letter_spacing_px}",
             "{self.word_spacing_px}",
             "{self.letter_spacing_milli}",
@@ -1802,16 +1803,53 @@ fn _css_math_first_px(args: [text]) -> i32:
 # per-node steps that run AFTER the memo boundary (display resolution, details
 # hiding, WM material fallback, resolved font metrics) mutate `st` in place and
 # would poison every later sharer.
+#
+# A pass with `keep` starts with the entries of the passes before it. A desktop
+# window is composed anew for each key, with nearly all its styles unchanged, and
+# a kernel heap never gets the parse work of a pass back. So the key also holds
+# what is constant in one pass only: see `cascade_memo_key`.
 # ---------------------------------------------------------------------------
 val WEB_STYLE_CASCADE_MEMO_LIMIT: i32 = 8192
 var _web_style_memo_index: Dict<text, i32> = {}
 var _web_style_memo_values: [Style] = []
 var _web_style_memo_hits: i64 = 0
 var _web_style_memo_misses: i64 = 0
+# Bytes of the keys and digests, and the number of each inherited digest. The
+# numbers are part of the memo keys, so both are dropped together.
+var _web_style_memo_bytes: i64 = 0
+var _web_style_inherit_ids: Dict<text, i32> = {}
+var _web_style_inherit_next: i32 = 0
+# What a pass may take over; more than that and it starts with empty tables.
+val WEB_STYLE_KEPT_ENTRIES: i64 = 256
+val WEB_STYLE_KEPT_BYTES: i64 = 1048576
+
+# Start one style pass.
+@allow(primitive_api)  # reason: a plain yes or no from the caller that has a kept sheet
+pub fn web_style_cascade_memo_begin(keep: bool):
+    if (not keep or _web_style_memo_values.len().to_i64() > WEB_STYLE_KEPT_ENTRIES or
+            _web_style_inherit_next.to_i64() > WEB_STYLE_KEPT_ENTRIES * 4 or
+            _web_style_memo_bytes > WEB_STYLE_KEPT_BYTES):
+        web_style_cascade_memo_reset()
+    _web_style_memo_hits = 0
+    _web_style_memo_misses = 0
+
+# The number of an inherited identity (`Style.inherited_digest`).
+@allow(primitive_api)  # reason: a digest as text and its number
+pub fn web_style_inherit_id(digest: text) -> i32:
+    if _web_style_inherit_ids.has(digest):
+        return _web_style_inherit_ids[digest]
+    val id = _web_style_inherit_next
+    _web_style_inherit_ids[digest] = id
+    _web_style_inherit_next = id + 1
+    _web_style_memo_bytes = _web_style_memo_bytes + digest.byte_len().to_i64()
+    id
 
 pub fn web_style_cascade_memo_reset():
     _web_style_memo_index = {}
     _web_style_memo_values = []
+    _web_style_memo_bytes = 0
+    _web_style_inherit_ids = {}
+    _web_style_inherit_next = 0
     _web_style_memo_hits = 0
     _web_style_memo_misses = 0
 
@@ -1841,6 +1879,7 @@ fn web_style_cascade_memo_store(key: text, st: Style):
     var snapshot = renderer_default_style()
     snapshot.copy_from(st)
     _web_style_memo_index[key] = _web_style_memo_values.len() as i32
+    _web_style_memo_bytes = _web_style_memo_bytes + key.byte_len().to_i64()
     _web_style_memo_values = _web_style_memo_values.push(snapshot)
 
 # The exact first-line text-indent of node i in milli-px: its length part

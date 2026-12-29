@@ -1699,7 +1699,13 @@ impl MirLowering:
                             self.builder = b_txt_u8
                             if val txt_byte_local = txt_byte_res:
                                 conv_src_local = txt_byte_local
-                        elif not self.unresolved_receiver_is_text_v1(receiver, unresolved_receiver_local, declared_text_receiver) and self.local_is_tagged_runtime_scalar(unresolved_receiver_local):
+                        elif self.unresolved_receiver_is_text_v1(receiver, unresolved_receiver_local, declared_text_receiver):
+                            # Text is parsed and then narrowed, like `to_i64().to_i32()`.
+                            # Casting the handle gave a number from its address.
+                            # Bug: native_text_to_i32_casts_the_text_handle_2026-12-30
+                            val tagged_text = self.ensure_tagged_str(unresolved_receiver_local)
+                            conv_src_local = self.lower_text_parse_to_numeric(tagged_text, MirType.i64(), false)
+                        elif self.local_is_tagged_runtime_scalar(unresolved_receiver_local):
                             conv_src_local = self.emit_runtime_any_int_decode(unresolved_receiver_local, "rt_any_to_int")
                         var b_conv_n = self.builder
                         val conv_narrowed = b_conv_n.emit_cast(mir_operand_copy(conv_src_local), conv_narrow)
@@ -1895,7 +1901,7 @@ impl MirLowering:
                                     removed_mir
                                 if removed_owner != "":
                                     self.mark_runtime_value_local(removed_local.id)
-                                val removed_value = self.decode_runtime_value(removed_local, removed_type)
+                                val removed_value = self.decode_runtime_value(removed_local, if self.mir_type_is_str(removed_type): MirType(kind: MirTypeKind.Opaque("__validated_text_slot__")) else: removed_type)
                                 if removed_owner != "":
                                     self.struct_value_syms[removed_value.id] = removed_owner
                                 if val removed_hir = self.builtin_array_elem_hir_type(receiver, remove_recv_local):
@@ -2190,6 +2196,151 @@ impl MirLowering:
                     if method == "last" and args.len() == 0:
                         if val last_result = self.lower_array_first_or_last(receiver, unresolved_receiver_local, true, None, "last"):
                             return last_result
+
+                elif self.local_is_list_element_word_v1(unresolved_receiver_local):
+                    val dyn_is_get = (method == "get" or method == "at") and args.len() == 1
+                    val dyn_is_end = (method == "first" or method == "last") and args.len() == 0
+                    if dyn_is_get or dyn_is_end:
+                        var dyn_arg_local_opt: LocalId? = None
+                        if dyn_is_get:
+                            dyn_arg_local_opt = Some(self.lower_expr(args[0].value))
+                        val any_hir = HirType(kind: HirTypeKind.Any, span: receiver.span)
+                        val option_any_type = HirType(kind: HirTypeKind.Optional(any_hir), span: receiver.span)
+                        val is_arr_cond = self.emit_rt_value_tag_pred_cond("rt_value_is_array", unresolved_receiver_local)
+                        var b_dyn = self.builder
+                        val arr_block = b_dyn.new_block(Some("dyn_coll_arr"))
+                        val other_block = b_dyn.new_block(Some("dyn_coll_other"))
+                        val merge_block = b_dyn.new_block(Some("dyn_coll_merge"))
+                        val merged_result = b_dyn.new_temp(MirType.i64())
+                        b_dyn.terminate_if(mir_operand_copy(is_arr_cond), arr_block, other_block)
+                        self.builder = b_dyn
+
+                        var b_arr = self.builder
+                        b_arr.switch_to_block(arr_block)
+                        self.builder = b_arr
+                        val dyn_site = array_accessor_site_v1(receiver, method)
+                        val dyn_was_plain = self.accessor_plain_sites.contains(dyn_site)
+                        if dyn_was_plain:
+                            self.accessor_plain_sites.remove(dyn_site)
+                        var arr_index_ok = true
+                        var arr_index_opt: LocalId? = None
+                        if val dyn_arg_local = dyn_arg_local_opt:
+                            if self.is_runtime_value_local(dyn_arg_local.id):
+                                arr_index_opt = Some(dyn_arg_local)
+                            else:
+                                var arg_is_int = false
+                                if val arg_mir = self.local_mir_type_of(dyn_arg_local):
+                                    arg_is_int = self.mir_type_is_integer(arg_mir)
+                                if arg_is_int:
+                                    arr_index_opt = Some(dyn_arg_local)
+                                else:
+                                    arr_index_ok = false
+                        if arr_index_ok:
+                            if val dyn_idx_local = arr_index_opt:
+                                if self.is_runtime_value_local(dyn_idx_local.id):
+                                    val is_int_cond = self.emit_rt_value_tag_pred_cond("rt_value_is_int", dyn_idx_local)
+                                    var b_idx_chk = self.builder
+                                    val idx_ok_block = b_idx_chk.new_block(Some("dyn_coll_idx_ok"))
+                                    val idx_bad_block = b_idx_chk.new_block(Some("dyn_coll_idx_bad"))
+                                    b_idx_chk.terminate_if(mir_operand_copy(is_int_cond), idx_ok_block, idx_bad_block)
+                                    b_idx_chk.switch_to_block(idx_bad_block)
+                                    self.builder = b_idx_chk
+                                    self.emit_runtime_panic_unreachable("array {method} requires an integer index")
+                                    var b_idx_ok = self.builder
+                                    b_idx_ok.switch_to_block(idx_ok_block)
+                                    self.builder = b_idx_ok
+                            val arr_res_opt = self.lower_array_first_or_last(
+                                receiver,
+                                unresolved_receiver_local,
+                                method == "last",
+                                arr_index_opt,
+                                method)
+                            if dyn_was_plain:
+                                self.accessor_plain_sites[dyn_site] = true
+                            if val arr_res = arr_res_opt:
+                                var b_arr_end = self.builder
+                                b_arr_end.emit_copy(merged_result, arr_res)
+                                b_arr_end.terminate_goto(merge_block)
+                                self.builder = b_arr_end
+                            else:
+                                self.emit_runtime_panic_unreachable("unresolved method call: {method}")
+                        else:
+                            if dyn_was_plain:
+                                self.accessor_plain_sites[dyn_site] = true
+                            self.emit_runtime_panic_unreachable("array {method} requires an integer index")
+
+                        var b_other = self.builder
+                        b_other.switch_to_block(other_block)
+                        self.builder = b_other
+                        if method == "get" and args.len() == 1:
+                            val bound_op = MirOperand(kind: MirOperandKind.Const(
+                                MirConstValue.Str("rt_dict_scope_read_bound_v1"),
+                                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                                    params: [], return_type: MirType.i64(), is_variadic: false)))
+                            ), call_origin: MirCallOrigin.Runtime)
+                            val owner_op = MirOperand(kind: MirOperandKind.Const(
+                                MirConstValue.Str("rt_dict_scope_read_owner_v1"),
+                                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                                    params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                            ), call_origin: MirCallOrigin.Runtime)
+                            var b_dc = self.builder
+                            val bound_local = b_dc.emit_call_value(bound_op, [], MirType.i64())
+                            val owner_local = b_dc.emit_call_value(owner_op, [mir_operand_copy(unresolved_receiver_local), mir_operand_copy(bound_local)], MirType.i64())
+                            val zero_owner = b_dc.emit_const_int(0)
+                            val is_dict = b_dc.emit_binop(MirBinOp.Gt, mir_operand_copy(owner_local), mir_operand_copy(zero_owner), MirType.bool())
+                            val dict_block = b_dc.new_block(Some("dyn_coll_dict"))
+                            val bad_block = b_dc.new_block(Some("dyn_coll_bad"))
+                            b_dc.terminate_if(mir_operand_copy(is_dict), dict_block, bad_block)
+                            self.builder = b_dc
+
+                            var b_dict = self.builder
+                            b_dict.switch_to_block(dict_block)
+                            self.builder = b_dict
+                            val raw_key_arg = dyn_arg_local_opt.unwrap()
+                            self.fresh_tuple_keys = []
+                            val boxed_key = self.box_dict_key_v1(raw_key_arg, hir_expr_is_tuple_literal_v1(args[0].value))
+                            val made_key = self.take_tuple_key_v1(boxed_key)
+                            val dict_get_op = MirOperand(kind: MirOperandKind.Const(
+                                MirConstValue.Str("rt_dict_get"),
+                                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                                    params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                            ), call_origin: MirCallOrigin.Runtime)
+                            var b_dg = self.builder
+                            val raw_dict_val = b_dg.emit_call_value(dict_get_op, [mir_operand_copy(unresolved_receiver_local), mir_operand_copy(boxed_key)], MirType.i64())
+                            self.builder = b_dg
+                            self.release_tuple_key_v1(made_key)
+                            self.mark_runtime_value_local(raw_dict_val.id)
+                            val opt_dict_val = self.normalize_option_handle(raw_dict_val, option_any_type)
+                            var b_dg_end = self.builder
+                            b_dg_end.emit_copy(merged_result, opt_dict_val)
+                            b_dg_end.terminate_goto(merge_block)
+                            self.builder = b_dg_end
+
+                            var b_bad = self.builder
+                            b_bad.switch_to_block(bad_block)
+                            self.builder = b_bad
+                            self.emit_runtime_panic_unreachable("method `get` called on non-collection value")
+                        else:
+                            self.emit_runtime_panic_unreachable("method `{method}` called on non-array value")
+
+                        var b_merge = self.builder
+                        b_merge.switch_to_block(merge_block)
+                        self.builder = b_merge
+                        self.mark_runtime_value_local(merged_result.id)
+                        self.option_value_locals[merged_result.id] = true
+                        self.remember_local_hir_type(merged_result.id, option_any_type, 2, 0)
+                        if dyn_was_plain:
+                            val unwrap_op = MirOperand(kind: MirOperandKind.Const(
+                                MirConstValue.Str("rt_unwrap_or_trap"),
+                                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                                    params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                            ), call_origin: MirCallOrigin.Runtime)
+                            var b_unwrap = self.builder
+                            val unwrapped_plain = b_unwrap.emit_call_value(unwrap_op, [mir_operand_copy(merged_result)], MirType.i64())
+                            self.builder = b_unwrap
+                            self.mark_any_word_v1(unwrapped_plain)
+                            return unwrapped_plain
+                        return merged_result
 
                 # Bug #149: `x.push(item)` never resolves via MethodResolver
                 # (try_instance_method/try_trait_method/try_ufcs in

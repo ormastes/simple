@@ -1,0 +1,195 @@
+# BuildRunner Local Scheduler Host & Pressure Probe (v1)
+#
+# Reuses std.nogc_sync_mut.io.host_capacity and resource_scope_memory_enforcement.
+# Pure parsers for Linux PSI (/proc/pressure/memory) and cgroup v2 memory.events.
+# Gracefully handles hosts without PSI (reports -1).
+
+use std.nogc_sync_mut.io_runtime.{file_read_nullable, env_get_nullable}
+use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_idle_cpu_v1, host_cgroup_dirs_of_v1}
+use std.nogc_sync_mut.io.resource_scope.{resource_scope_memory_enforcement}
+use app.buildrunner.local_scheduler_types_v1.{
+    PRESSURE_CONSTRAINED, PRESSURE_DRAIN, PRESSURE_EMERGENCY,
+    SchedulerCapacitySnapshotV1
+}
+
+# Parse a decimal float string like "12.34" into integer * 100 (1234).
+# Returns -1 when absent or malformed.
+fn _parse_pct_x100_v1(raw: text) -> i64:
+    val s = raw.trim()
+    if s == "":
+        return -1
+    val parts = s.split(".")
+    if parts.len() == 1:
+        val whole = parts[0].to_int() ?? -1
+        return if whole >= 0: whole * 100 else: -1
+    if parts.len() != 2:
+        return -1
+    val whole = parts[0].to_int() ?? -1
+    if whole < 0:
+        return -1
+    var frac_str = parts[1]
+    if frac_str.byte_len() == 0:
+        return whole * 100
+    if frac_str.byte_len() == 1:
+        frac_str = frac_str + "0"
+    elif frac_str.byte_len() > 2:
+        frac_str = frac_str.substring(0, 2)
+    val frac = frac_str.to_int() ?? -1
+    if frac < 0:
+        return -1
+    whole * 100 + frac
+
+# Parse Linux /proc/pressure/memory into (some_avg10_x100, full_avg10_x100).
+# Returns (-1, -1) when absent or unreadable.
+@allow(primitive_api) # reason: scaled fixed-point PSI avg10 percentages
+pub fn scheduler_parse_psi_memory_v1(psi_text: text) -> (i64, i64):
+    if psi_text.trim() == "":
+        return (-1, -1)
+    var some_avg: i64 = -1
+    var full_avg: i64 = -1
+    for line in psi_text.split("\n"):
+        val trimmed = line.trim()
+        val is_some = trimmed.starts_with("some ")
+        val is_full = trimmed.starts_with("full ")
+        if not is_some and not is_full:
+            continue
+        for tok in trimmed.split(" "):
+            if tok.starts_with("avg10="):
+                val val_x100 = _parse_pct_x100_v1(tok.substring(6))
+                if is_some:
+                    some_avg = val_x100
+                elif is_full:
+                    full_avg = val_x100
+    (some_avg, full_avg)
+
+# Parse Linux cgroup v2 memory.events into (high, max, oom, oom_kill).
+@allow(primitive_api) # reason: kernel cgroup v2 event counter tuple
+pub fn scheduler_parse_memory_events_v1(events_text: text) -> (i64, i64, i64, i64):
+    var ev_high: i64 = 0
+    var ev_max: i64 = 0
+    var ev_oom: i64 = 0
+    var ev_oom_kill: i64 = 0
+    for line in events_text.split("\n"):
+        val parts = line.trim().split(" ")
+        if parts.len() < 2:
+            continue
+        val key = parts[0]
+        val v = parts[1].to_int() ?? 0
+        if v < 0:
+            continue
+        if key == "high":
+            ev_high = v
+        elif key == "max":
+            ev_max = v
+        elif key == "oom":
+            ev_oom = v
+        elif key == "oom_kill":
+            ev_oom_kill = v
+    (ev_high, ev_max, ev_oom, ev_oom_kill)
+
+# Container-aware safety reserve in KiB.
+# Uses configured_reserve_kib when > 0; scales down cleanly for tight containers
+# (cgroup_max_kib / 10) instead of imposing an oversized host-scale reserve.
+@allow(primitive_api) # reason: KiB reserve arithmetic
+pub fn scheduler_compute_host_reserve_kib_v1(mem_total_kib: i64,
+        cgroup_max_kib: i64, configured_reserve_kib: i64) -> i64:
+    if configured_reserve_kib > 0:
+        return configured_reserve_kib
+    if cgroup_max_kib > 0 and (mem_total_kib <= 0 or cgroup_max_kib < mem_total_kib):
+        val cg_tenth = cgroup_max_kib / 10
+        return if cg_tenth > 0: cg_tenth else: 0
+    if mem_total_kib <= 0:
+        return 2097152
+    val tenth = mem_total_kib / 10
+    val floor_2g: i64 = 2097152
+    val cap_16g: i64 = 16777216
+    var res = if tenth > floor_2g: tenth else: floor_2g
+    if res > cap_16g:
+        res = cap_16g
+    val quarter = mem_total_kib / 4
+    if quarter > 0 and res > quarter:
+        res = quarter
+    res
+
+# Adaptive sampling cadence: 250 ms under active pressure, 1000 ms steady.
+@allow(primitive_api) # reason: millisecond cadence scalar
+pub fn scheduler_probe_cadence_ms_v1(pressure_state: text) -> i64:
+    if pressure_state == PRESSURE_CONSTRAINED or
+            pressure_state == PRESSURE_DRAIN or
+            pressure_state == PRESSURE_EMERGENCY:
+        return 250
+    1000
+
+fn _tightest_cgroup_max_kib_v1(dirs: [text]) -> i64:
+    var best: i64 = -1
+    for dir in dirs:
+        val raw = (file_read_nullable(dir + "/memory.max") ?? "").trim()
+        val bytes = raw.to_int() ?? -1
+        if bytes > 0:
+            val kib = bytes / 1024
+            if best < 0 or kib < best:
+                best = kib
+    best
+
+fn _read_domain_identity_v1(dirs: [text]) -> text:
+    val user = env_get_nullable("USER") ?? (env_get_nullable("USERNAME") ?? "local")
+    if dirs.len() == 0:
+        return "{user}|host|none"
+    val leaf = dirs[0]
+    val ctrls = (file_read_nullable(leaf + "/cgroup.controllers") ?? "").trim()
+    "{user}|{leaf}|{ctrls}"
+
+# Live host/cgroup/PSI probe using only non-blocking procfs/cgroupfs file reads.
+@allow(primitive_api) # reason: host telemetry snapshot builder
+pub fn scheduler_probe_host_capacity_v1(managed_limit_kib: i64,
+        managed_current_kib: i64, external_peer_kib: i64,
+        own_active_slots: i64, now_ms: i64) -> SchedulerCapacitySnapshotV1:
+    val cap = host_capacity_probe_v1()
+    val idle_slots = host_capacity_idle_cpu_v1(cap, own_active_slots)
+    val cg_table = file_read_nullable("/proc/self/cgroup") ?? ""
+    val cg_dirs = host_cgroup_dirs_of_v1(cg_table)
+    val cg_max_kib = _tightest_cgroup_max_kib_v1(cg_dirs)
+    var ev_high: i64 = 0
+    var ev_max: i64 = 0
+    var ev_oom: i64 = 0
+    var ev_oom_kill: i64 = 0
+    if cg_dirs.len() > 0:
+        val ev_text = file_read_nullable(cg_dirs[0] + "/memory.events") ?? ""
+        val evs = scheduler_parse_memory_events_v1(ev_text)
+        ev_high = evs.0
+        ev_max = evs.1
+        ev_oom = evs.2
+        ev_oom_kill = evs.3
+    val psi_text = file_read_nullable("/proc/pressure/memory") ?? ""
+    val psi = scheduler_parse_psi_memory_v1(psi_text)
+    val reserve_kib = scheduler_compute_host_reserve_kib_v1(cap.mem_total_kib, cg_max_kib, 0)
+    val domain_id = _read_domain_identity_v1(cg_dirs)
+    val enforcement = resource_scope_memory_enforcement()
+    SchedulerCapacitySnapshotV1(
+        cpus: cap.cpus,
+        cpu_quota_milli: if cap.cpu_quota > 0: cap.cpu_quota * 1000 else: -1,
+        idle_cpu_milli: if idle_slots >= 0: idle_slots * 1000 else: -1,
+        external_cpu_contention_milli: 0,
+        mem_total_kib: cap.mem_total_kib,
+        mem_available_kib: cap.mem_available_kib,
+        host_reserve_kib: reserve_kib,
+        cgroup_readable: cap.cgroup_readable,
+        cgroup_max_kib: cg_max_kib,
+        cgroup_headroom_kib: cap.cgroup_headroom_kib,
+        cgroup_high_events: ev_high,
+        cgroup_max_events: ev_max,
+        cgroup_oom_events: ev_oom,
+        cgroup_oom_kill_events: ev_oom_kill,
+        managed_mem_limit_kib: managed_limit_kib,
+        managed_mem_current_kib: managed_current_kib,
+        psi_some_avg10_x100: psi.0,
+        psi_full_avg10_x100: psi.1,
+        external_peer_reserved_kib: external_peer_kib,
+        domain_id: domain_id,
+        enforcement_kind: enforcement,
+        sampled_at_ms: now_ms
+    )
+
+export scheduler_parse_psi_memory_v1, scheduler_parse_memory_events_v1
+export scheduler_compute_host_reserve_kib_v1, scheduler_probe_cadence_ms_v1
+export scheduler_probe_host_capacity_v1

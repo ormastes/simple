@@ -1021,6 +1021,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_array_find"
             | "rt_array_reduce"
             | "rt_option_map"
+            | "rt_unwrap_or_else"
     )
 }
 

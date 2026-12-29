@@ -2283,6 +2283,7 @@ pub(crate) fn compute_struct_return_releases(
                                         | "rt_unwrap_or_self"
                                         | "rt_unwrap_or_trap"
                                         | "rt_unwrap_or_value"
+                                        | "rt_unwrap_or_else"
                                 )
                         )
                         || matches!(
@@ -2290,7 +2291,7 @@ pub(crate) fn compute_struct_return_releases(
                             HirExprKind::MethodCall { method, .. }
                                 if matches!(
                                     method.as_str(),
-                                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+                                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "unwrap_or_else" | "first" | "last" | "get" | "at"
                                 )
                         ))
                         && *let_ty == v.ty
@@ -4387,27 +4388,48 @@ pub(super) fn mentions_are_scalar_field_reads(body: &[HirStmt], l: usize) -> boo
     mentions_scalar_except(body, l, &HashSet::new())
 }
 
+/// Like [`mentions_are_scalar_field_reads`], also admitting field chains
+/// ending in immutable `text` (`TypeId::STRING`). `returned_struct_free` only
+/// frees outer and nested value-struct `rt_alloc` blocks (never `text`
+/// fields), so a closure that only reads scalar or `text` fields from its
+/// parameter never retains any block that the caller's release will free.
+fn mentions_are_scalar_or_text_field_reads(body: &[HirStmt], l: usize) -> bool {
+    mentions_scalar_except_with(body, l, &HashSet::new(), true)
+}
+
 fn expr_mentions_scalar_except(
     e: &HirExpr,
     l: usize,
     exempt: &HashSet<*const HirExpr>,
     recurse_blocks: bool,
 ) -> bool {
+    expr_mentions_scalar_except_with(e, l, exempt, recurse_blocks, false)
+}
+
+fn expr_mentions_scalar_except_with(
+    e: &HirExpr,
+    l: usize,
+    exempt: &HashSet<*const HirExpr>,
+    recurse_blocks: bool,
+    allow_text: bool,
+) -> bool {
     if exempt.contains(&(e as *const HirExpr)) {
         return true;
     }
     match &e.kind {
-        HirExprKind::FieldAccess { .. } if field_chain_root_local(e) == Some(l) => is_primitive_scalar(e.ty),
+        HirExprKind::FieldAccess { .. } if field_chain_root_local(e) == Some(l) => {
+            is_primitive_scalar(e.ty) || (allow_text && e.ty == TypeId::STRING)
+        }
         HirExprKind::Local(i) if *i == l => false,
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } if recurse_blocks => {
-            mentions_scalar_except(stmts, l, exempt)
+            mentions_scalar_except_with(stmts, l, exempt, allow_text)
         }
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
             children
                 .into_iter()
-                .all(|c| expr_mentions_scalar_except(c, l, exempt, recurse_blocks))
+                .all(|c| expr_mentions_scalar_except_with(c, l, exempt, recurse_blocks, allow_text))
         }
     }
 }
@@ -4415,11 +4437,20 @@ fn expr_mentions_scalar_except(
 /// [`mentions_are_scalar_field_reads`] with the expressions in `exempt`
 /// (the result leaves handing the block out) not counted as mentions.
 pub(super) fn mentions_scalar_except(body: &[HirStmt], l: usize, exempt: &HashSet<*const HirExpr>) -> bool {
+    mentions_scalar_except_with(body, l, exempt, false)
+}
+
+fn mentions_scalar_except_with(
+    body: &[HirStmt],
+    l: usize,
+    exempt: &HashSet<*const HirExpr>,
+    allow_text: bool,
+) -> bool {
     let mut all = true;
     visit_lists(body, &mut |list| {
         for stmt in list {
             for e in stmt_direct_exprs(stmt) {
-                all &= expr_mentions_scalar_except(e, l, exempt, false);
+                all &= expr_mentions_scalar_except_with(e, l, exempt, false, allow_text);
             }
         }
     });
@@ -4606,7 +4637,7 @@ fn plan_closure_snapshot_frees(func: &HirFunction, out: &mut HashMap<usize, Vec<
             .iter()
             .map(|p| {
                 !local_escapes_except(&lambda_body, *p, &EscapeExempt::default())
-                    && mentions_are_scalar_field_reads(&lambda_body, *p)
+                    && mentions_are_scalar_or_text_field_reads(&lambda_body, *p)
             })
             .collect();
         if let HirExprKind::Local(p) = &body.kind {

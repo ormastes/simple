@@ -740,6 +740,9 @@ impl MirLowering:
         confined to the one case that actually needs it)."""
         if struct_sym == None or not init_is_place:
             return None
+        if val init_hir_trait = self.find_local_hir_type(init_local.id):
+            if self.native_trait_value_type(init_hir_trait):
+                return None
         val struct_type_name = struct_sym ?? ""
         if struct_type_name == "" or self.class_type_names.contains(struct_type_name):
             return None
@@ -923,6 +926,7 @@ impl MirLowering:
         var copy_is_u8_array = false
         var copy_is_u64_array = false
         var copy_is_f64_array = false
+        var copy_is_flat_scalar_array = false
         var source_type_observed = false
         var source_element_type_known = false
         if val source_hir_type = self.find_local_hir_type(init_local.id):
@@ -933,6 +937,10 @@ impl MirLowering:
                     copy_is_u8_array = element_hir_type.kind == HirTypeKind.Int(8, false)
                     copy_is_u64_array = element_hir_type.kind == HirTypeKind.Int(64, false)
                     copy_is_f64_array = element_hir_type.kind == HirTypeKind.Float(64)
+                    match element_hir_type.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                            copy_is_flat_scalar_array = true
+                        case _: ()
                 case _: ()
         if val source_mir_type = self.local_mir_type_of(init_local):
             source_type_observed = true
@@ -955,11 +963,11 @@ impl MirLowering:
                     copy_is_f64_array = element_mir_type.kind == MirTypeKind.F64
                 case _: ()
 
-        # `rt_array_copy` keeps packed bytes and packed u64 words packed; the
-        # loop below puts a raw u64 into a slot array, and a read gave an eighth
-        # of it. Freestanding and wasm targets keep the loop for u64.
+        # `rt_array_copy` keeps packed bytes, u64/f64 words, and flat scalar
+        # arrays in a single memcpy (and retains wide-int boxes in the C runtime),
+        # avoiding element-by-element push loops on hosted native backends.
         var packed_copy_fn = ""
-        if not as_list and (copy_is_u8_array or copy_is_u64_array) and self.packed_f64_lane_target_v1():
+        if not as_list and (copy_is_u8_array or copy_is_u64_array or copy_is_flat_scalar_array) and self.packed_f64_lane_target_v1():
             packed_copy_fn = "rt_array_copy"
         elif not as_list and copy_is_u8_array and source_element_type_known:
             val byte_copy_fn = self.freestanding_byte_copy_fn_v1()
@@ -1340,6 +1348,9 @@ impl MirLowering:
             return value_local
         if self.runtime_array_locals.contains(value_local.id) or self.runtime_dict_locals.contains(value_local.id) or self.option_value_locals.contains(value_local.id):
             return value_local
+        if val val_hir_trait = self.find_local_hir_type(value_local.id):
+            if self.native_trait_value_type(val_hir_trait):
+                return value_local
         val struct_name = self.struct_value_syms.get(value_local.id) ?? ""
         if struct_name == "" or self.class_type_names.contains(struct_name) or self.mir_layout_or_runtime_key_is_enum(struct_name):
             return value_local
@@ -1354,11 +1365,29 @@ impl MirLowering:
 
     fn m6_return_expr_needs_array_copy_v1(expr: HirExpr) -> bool:
         match expr.kind:
-            case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _):
+            case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.DictLit(_, _, _):
                 false
             case HirExprKind.Call(_, _, _):
                 false
-            case HirExprKind.MethodCall(_, method, _, _):
+            case HirExprKind.MethodCall(receiver, method, _, _):
+                # Optional/Result extractors yield a buffer still held by the receiver.
+                if method == "unwrap" or method == "expect" or method == "unwrap_err" or method == "unwrap_or" or method == "unwrap_or_else":
+                    return true
+                # Container element extractors only alias when the receiver is a built-in container/optional/result
+                # (not a user class method such as `store.get()` which copies inside its own body).
+                if method == "first" or method == "last" or method == "get" or method == "at":
+                    if receiver.has_type_:
+                        match receiver.type_.kind:
+                            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Optional(_) | HirTypeKind.Result(_, _):
+                                return true
+                            case HirTypeKind.Named(rsym, _):
+                                if val rinfo = self.symbols.get_symbol_raw(rsym.id):
+                                    if rinfo.name == "List" or rinfo.name == "Array" or rinfo.name == "Dict" or rinfo.name == "Option" or rinfo.name == "Result":
+                                        return true
+                                return false
+                            case _:
+                                return false
+                    return false
                 # Read-only / fresh-producing builtins return fresh buffers; user methods copy inside their own body.
                 if method == "slice" or method == "bytes" or method == "split" or method == "map" or method == "filter" or method == "keys" or method == "values":
                     return false
@@ -1398,6 +1427,20 @@ impl MirLowering:
     me m6_materialize_returned_array_v1(ret_expr: HirExpr, ret_local: LocalId, ret_hir_type: HirType) -> LocalId:
         if not self.m6_value_ownership_enabled_v1():
             return ret_local
+        var returns_dict = false
+        match ret_hir_type.kind:
+            case HirTypeKind.Dict(_, _):
+                returns_dict = true
+            case _: ()
+        if returns_dict or self.runtime_dict_locals.contains(ret_local.id):
+            if self.local_hir_type_isolation_state(ret_local.id) == 1 or self.ownership_assignment_is_short(ret_local):
+                return ret_local
+            if not self.m6_return_expr_needs_array_copy_v1(ret_expr):
+                return ret_local
+            val copied_d = self.m6_guarded_clone_dict_word_v1(ret_local, ret_hir_type)
+            self.runtime_dict_locals[copied_d.id] = true
+            self.mark_runtime_value_local(copied_d.id)
+            return copied_d
         var returns_array = self.hir_is_untyped_list_v1(ret_hir_type)
         match ret_hir_type.kind:
             case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):

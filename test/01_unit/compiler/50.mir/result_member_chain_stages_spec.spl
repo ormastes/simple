@@ -1,0 +1,186 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# `f()?.member` through type inference and MIR of the self-hosted compiler
+
+HIR lowering turns `recv?.member` into `(recv?).member` for a Result, a presence
+test for an optional, and a presence test plus `?` on the opened receiver when
+the type is unknown. A Result chain has to pass both later stages. The run-time test for an `Err` may
+appear only where the receiver has an unknown type. MIR refuses a field, or a
+method it does not know, of such a receiver at compile time, as it does without
+`?.`, so no `Err` is dropped there either.
+"""
+use std.spec.*
+use std.io_runtime.{read_file_text}
+use compiler.common.config.{Logger}
+use compiler.core.ast.{ast_reset}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+val DECLS = """
+class Leaf:
+    size: i64
+    fn doubled() -> i64: self.size * 2
+    fn parent(ok: bool) -> Result<Leaf, text>:
+        if ok: Ok(Leaf(size: self.size + 1)) else: Err("no parent")
+fn load(ok: bool) -> Result<Leaf, text>:
+    if ok: Ok(Leaf(size: 4)) else: Err("q")
+fn find(there: bool) -> Leaf?:
+    if there: Some(Leaf(size: 4)) else: None
+fn note():
+    pass
+type Loaded = Result<Leaf, text>
+"""
+val ON_RESULT = """
+fn field(ok: bool) -> Result<i64, text>:
+    Ok(load(ok)?.size)
+fn method(ok: bool) -> Result<i64, text>:
+    val n = load(ok)?.doubled()
+    Ok(n + 1)
+fn local(ok: bool) -> Result<i64, text>:
+    val r = load(ok)
+    Ok(r?.size)
+fn chain(a: bool, b: bool) -> Result<i64, text>:
+    Ok(load(a)?.parent(b)?.size)
+fn aliased(ok: bool) -> Loaded:
+    load(ok)
+fn alias_field(ok: bool) -> Result<i64, text>:
+    Ok(aliased(ok)?.size)
+fn deferred(a: bool, b: bool) -> Result<i64, text>:
+    defer:
+        note()
+    Ok(load(a)?.parent(b)?.size)
+"""
+val ON_OPTIONAL = """
+fn navigate(there: bool) -> Result<i64, text>:
+    Ok(find(there)?.size ?? 0)
+fn navigate_deferred(there: bool) -> Result<i64, text>:
+    defer:
+        note()
+    Ok(find(there)?.doubled() ?? 0)
+fn then_result(there: bool, ok: bool) -> Result<i64, text>:
+    Ok(find(there)?.parent(ok)?.size ?? 0)
+fn then_local(there: bool, ok: bool) -> Result<i64, text>:
+    val r = find(there)?.parent(ok)
+    Ok(r?.size ?? 0)
+"""
+val ON_UNKNOWN = """
+fn length(x: Any) -> Result<i64, text>:
+    val n = x?.len()
+    Ok(1)
+fn length_deferred(x: Any) -> Result<i64, text>:
+    defer:
+        note()
+    val n = x?.len()
+    Ok(1)
+"""
+
+# The type of the receiver is known only while the call is lowered.
+val LATE_RECEIVER = """
+class Store:
+    base: i64
+    fn fetch(ok: bool) -> Result<Leaf, text>:
+        if ok: Ok(Leaf(size: self.base)) else: Err("no leaf")
+fn make_store(base: i64) -> Store:
+    Store(base: base)
+fn of_local(ok: bool) -> Result<i64, text>:
+    val store = make_store(9)
+    var n = 0
+    context store:
+        n = fetch(ok)?.size
+    Ok(n)
+fn of_call(ok: bool) -> Result<i64, text>:
+    var n = 0
+    context make_store(9):
+        n = fetch(ok)?.size
+    Ok(n)
+fn of_constructor(ok: bool) -> Result<i64, text>:
+    var n = 0
+    context Store(base: 9):
+        n = fetch(ok)?.doubled()
+    Ok(n)
+fn of_if(ok: bool) -> Result<i64, text>:
+    val store = if ok: make_store(9) else: Store(base: 1)
+    Ok(store.fetch(ok)?.size)
+fn of_match(ok: bool) -> Result<i64, text>:
+    val store = match ok:
+        case true: make_store(9)
+        case _: Store(base: 1)
+    Ok(store.fetch(ok)?.size)
+fn of_payload(ok: bool) -> Result<i64, text>:
+    match Some(make_store(9)):
+        case Some(store): Ok(store.fetch(ok)?.size)
+        case None: Ok(0)
+"""
+
+fn lowered(source: text) -> HirModule:
+    ast_reset()
+    val parsed = parse_full_frontend(source, "chain.spl", "chain", Logger(level: 0))
+    var lowering = HirLowering.with_filename("chain.spl")
+    val hir = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    hir
+
+fn type_errors(source: text) -> [text]:
+    var ctx = HmInferContext.with_builtins()
+    ctx.infer_module(lowered(source))
+    var found: [text] = []
+    for e in ctx.errors:
+        found.push("{e}")
+    found
+
+# The type errors that stop a build.
+fn build_errors(source: text) -> [text]:
+    collect_module_fn_value_receipt_v1("chain", lowered(source)).errors
+
+# Fatal MIR errors, then the functions that test a value for an Err at run time.
+fn mir_report(source: text) -> [text]:
+    val hir = lowered(source)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var found: [text] = []
+    for e in lowering.errors:
+        if e.fatal:
+            found.push("error: " + e.message)
+    for function in mir.functions.values():
+        if "{function.blocks}".contains("rt_try_is_absent"):
+            found.push(function.name)
+    found.sort()
+    found
+
+describe "`?.` on a Result in the later stages":
+    it "type checks a Result chain":
+        expect(type_errors(DECLS + ON_RESULT)).to_equal([])
+
+    it "type checks an optional and a mixed chain":
+        expect(build_errors(DECLS + ON_OPTIONAL)).to_equal([])
+        val wrong = "fn bad(there: bool) -> Result<text, text>:\n    val s: text = find(there)?.parent(true)?.size ?? 0\n    Ok(s)\n"
+        expect(type_errors(DECLS + wrong).len()).to_be_greater_than(type_errors(DECLS).len())
+
+    it "lowers a Result and an optional receiver without a run-time type test":
+        expect(mir_report(DECLS + ON_RESULT)).to_equal([])
+        expect(mir_report(DECLS + ON_OPTIONAL)).to_equal([])
+
+    it "knows a receiver from a context block or a branch":
+        expect(build_errors(DECLS + LATE_RECEIVER)).to_equal([])
+        expect(mir_report(DECLS + LATE_RECEIVER)).to_equal([])
+
+    it "lowers the program of the native fence without an error":
+        val program = read_file_text("test/fixtures/language/result_member_chain/main.spl")
+        expect(program).to_contain("fn chain_optional")
+        expect(build_errors(program)).to_equal([])
+        expect(mir_report(program)).to_equal([])
+
+    it "tests an unknown receiver for an Err at run time":
+        expect(mir_report(DECLS + ON_UNKNOWN)).to_equal(["chain.length", "chain.length_deferred"])
+
+    it "refuses a field of an unknown receiver at compile time":
+        val report = mir_report(DECLS + "fn read(x: Any) -> Result<i64, text>:\n    val n = x?.size\n    Ok(1)\n")
+        expect(report.join("; ")).to_contain("error: E-FIELD-UNKNOWN-RECEIVER: field 'size'")
