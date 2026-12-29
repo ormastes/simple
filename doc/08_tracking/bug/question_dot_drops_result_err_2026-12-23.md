@@ -58,3 +58,9 @@ receiver navigates as before. A receiver of unknown type is decided by its value
 
 The five browser reads now report "missing '<key>'" without a change to the browser. A binary built before this date
 keeps the old meaning.
+
+An unannotated local that holds the value of a link (`val r = o?.result_method()`) is nil, `Ok` or `Err`, so `r?.x`
+returns the `Err`; `dict.get(k)` over `Result` values is a declared `Result<T, E>?`, so `d.get(k)?.is_err()` navigates.
+
+Open, not part of `?.`: `val r = d.get(k)?` in a function `-> Result<T, E>?`. For an `Err` in the dictionary the seed
+interpreter binds the `Err` to `r`; the seed JIT returns the `Err` from the function.
