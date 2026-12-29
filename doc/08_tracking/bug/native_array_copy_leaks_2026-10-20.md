@@ -59,3 +59,25 @@ U8 arrays through `rt_bytes_u8_at`, then boxes the octet with
 `box_runtime_value` before `rt_array_push`; all other element types retain the
 original bit-for-bit `rt_array_get` path. A parsed frontend/HIR/MIR regression
 covers both U8 and non-U8 copies. Source changes are unbuilt and unverified.
+
+## 2026-12-29 follow-up: section GC copied an object per live section
+
+The table above lists `val h = holders[0]` (struct with array fields) as fine.
+It is not always: the binding can copy the struct with all its arrays, and the
+copy stays allocated. Who copies depends on the code generator, not on the
+source (`section_gc.spl` is the same in all rows):
+
+| `elf_section_gc` compiled by | input | before | after |
+|---|---|---|---|
+| shipped rc.87 (built by the Rust seed) | arm64 SimpleOS kernel, 2 modules | 634 MB at the start of the GC, 4.09 GB after 417 object copies, killed at 8 GB | not measured (needs a new binary) |
+| Rust seed of 2026-12-29 | same kernel, whole link | 2.76 GB peak | 0.95 GB peak, same kernel bytes |
+| lowering of this tree (LLVM) | 256 KiB object, 400 live sections | 193,868 KiB growth | under 2 MB |
+| lowering of rc.87 (LLVM) | same kernel, `elf_boot_link` only | 352 MB peak, no copy | 352 MB |
+
+`_GcState` now holds the objects and the symbol table once; its methods take
+indices. Three loops of `elf_boot_link.spl` that copied an object per script
+statement index the list as well (1.44 GB -> 0.95 GB of the second row). What is
+left is mostly garbage of the relocation loop (about 0.6 GB), not object copies.
+Spec:
+`test/01_unit/compiler/linker/elf_section_gc_object_copy_memory_repro_spec.spl`.
+The copies themselves are still a compiler defect (status unchanged).
