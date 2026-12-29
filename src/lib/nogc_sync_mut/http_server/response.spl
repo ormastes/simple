@@ -51,14 +51,17 @@ fn refuse_header_injection(resp: HttpResponse) -> HttpResponse:
         HttpResponse.error(HttpStatus.InternalError, "response header contains CR, LF or NUL"), false)
 
 # Head as text, then `body_bytes` as raw octets (no text round trip).
-fn _write_response_octets(stream: TcpStream, resp: HttpResponse, method: text) -> bool:
-    if not _write_response_wire(stream, _serialize_response_head(resp, method, true)):
+fn _write_response_octets_with_head(stream: TcpStream, resp: HttpResponse, method: text, head: text) -> bool:
+    if not _write_response_wire(stream, head):
         return false
     if not _response_transfers_body(method, resp.status):
         return true
     match stream.write_all(resp.body_bytes):
         Ok(_): true
         Err(_): false
+
+fn _write_response_octets(stream: TcpStream, resp: HttpResponse, method: text) -> bool:
+    _write_response_octets_with_head(stream, resp, method, _serialize_response_head(resp, method, true))
 
 fn write_response(stream: TcpStream, raw_resp: HttpResponse) -> bool:
     val resp = refuse_header_injection(raw_resp)
@@ -74,15 +77,34 @@ fn write_response(stream: TcpStream, raw_resp: HttpResponse) -> bool:
 fn write_response_limited(stream: TcpStream, resp: HttpResponse, max_response_bytes: i64) -> bool:
     write_response_limited_for_method(stream, resp, "GET", max_response_bytes)
 
+fn _head_matches_get_head(resp: HttpResponse, method: text) -> bool:
+    if method == "GET":
+        return true
+    if method == "CONNECT":
+        return false
+    if method == "HEAD":
+        return response_body_octets(resp) > 0 or not response_status_allows_message_body(resp.status)
+    true
+
 # Same, answering a request whose method is known: a HEAD answer goes out as
 # the head of the GET answer. The bound is judged on the full representation,
 # so HEAD and GET agree on whether a response is oversized.
 fn write_response_limited_for_method(stream: TcpStream, resp: HttpResponse, method: text, max_response_bytes: i64) -> bool:
-    if val selected = _bounded_response(resp, max_response_bytes):
-        if selected.body_bytes.len() > 0:
-            return _write_response_octets(stream, selected, method)
-        return _write_response_wire(stream, serialize_response_for_method_connection(selected, method, true))
-    false
+    val chosen = _bounded_response_with_head(resp, max_response_bytes)
+    if not chosen.0:
+        return false
+    val selected = chosen.1
+    val head = if _head_matches_get_head(selected, method):
+        chosen.2
+    else:
+        _serialize_response_head(selected, method, true)
+    if selected.body_bytes.len() > 0:
+        return _write_response_octets_with_head(stream, selected, method, head)
+    if not _response_transfers_body(method, selected.status):
+        return _write_response_wire(stream, head)
+    if selected.body == "":
+        return _write_response_wire(stream, head)
+    _write_response_wire(stream, "{head}{selected.body}")
 
 fn _write_response_wire(stream: TcpStream, wire: text) -> bool:
     match stream.write_text(wire):
@@ -123,10 +145,40 @@ fn with_strict_pwa_security_headers(resp: HttpResponse, tls_active: bool, is_sta
         result = _header_default(result, "Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     result
 
+fn _ascii_eq_lower(s: text, lower: text) -> bool:
+    val n = s.byte_len()
+    if n != lower.byte_len():
+        return false
+    var i: i64 = 0
+    while i < n:
+        var b = s.byte_at(i) as i64
+        if b >= 65 and b <= 90:
+            b = b + 32
+        if b != (lower.byte_at(i) as i64):
+            return false
+        i = i + 1
+    true
+
+fn _ascii_eq_ignore_case(a: text, b: text) -> bool:
+    val n = a.byte_len()
+    if n != b.byte_len():
+        return false
+    var i: i64 = 0
+    while i < n:
+        var ca = a.byte_at(i) as i64
+        if ca >= 65 and ca <= 90:
+            ca = ca + 32
+        var cb = b.byte_at(i) as i64
+        if cb >= 65 and cb <= 90:
+            cb = cb + 32
+        if ca != cb:
+            return false
+        i = i + 1
+    true
+
 fn _header_default(resp: HttpResponse, name: text, value: text) -> HttpResponse:
-    val lower_name = name.to_lower()
     for pair in resp.headers:
-        if pair.0.to_lower() == lower_name and _application_header_is_safe(pair.0, pair.1):
+        if _ascii_eq_ignore_case(pair.0, name) and _application_header_is_safe(pair.0, pair.1):
             return resp
     resp.with_header(name, value)
 
@@ -134,10 +186,12 @@ fn _header_default(resp: HttpResponse, name: text, value: text) -> HttpResponse:
 # Dropping an unsafe pair keeps the emitted response parseable while the
 # canonical Content-Length and Connection fields below remain authoritative.
 fn _header_name_is_token(name: text) -> bool:
-    if name == "":
+    val n = name.byte_len()
+    if n == 0:
         return false
-    for raw_b in name.bytes():
-        val code = raw_b as i64
+    var i: i64 = 0
+    while i < n:
+        val code = name.byte_at(i) as i64
         val alpha = (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
         val digit = code >= 48 and code <= 57
         val symbol = (
@@ -148,13 +202,17 @@ fn _header_name_is_token(name: text) -> bool:
         )
         if not alpha and not digit and not symbol:
             return false
+        i = i + 1
     true
 
 fn _header_value_is_safe(value: text) -> bool:
-    for raw_b in value.bytes():
-        val code = raw_b as i64
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val code = value.byte_at(i) as i64
         if code < 32 or code == 127:
             return false
+        i = i + 1
     true
 
 # Shared lexical policy for HTTP/1.1 and HTTP/2 response writers. Protocol
@@ -168,11 +226,10 @@ fn response_header_value_is_safe(value: text) -> bool:
 fn _application_header_is_safe(name: text, value: text) -> bool:
     if not _header_name_is_token(name) or not _header_value_is_safe(value):
         return false
-    val normalized = name.to_lower()
-    not (normalized == "content-length" or normalized == "transfer-encoding" or
-        normalized == "connection" or normalized == "keep-alive" or
-        normalized == "proxy-connection" or normalized == "upgrade" or
-        normalized == "trailer")
+    not (_ascii_eq_lower(name, "content-length") or _ascii_eq_lower(name, "transfer-encoding") or
+        _ascii_eq_lower(name, "connection") or _ascii_eq_lower(name, "keep-alive") or
+        _ascii_eq_lower(name, "proxy-connection") or _ascii_eq_lower(name, "upgrade") or
+        _ascii_eq_lower(name, "trailer"))
 
 # The shared framing decision (http_core) keeps the body of a HEAD, 204 or 304
 # answer in the canonical serializer, so an application-provided body cannot
@@ -191,7 +248,7 @@ fn _advertised_body_length(resp: HttpResponse, method: text) -> i64:
     val octets = response_body_octets(resp)
     if octets == 0 and not _response_transfers_body(method, resp.status):
         for pair in resp.headers:
-            if pair.0.to_lower() == "content-length":
+            if _ascii_eq_lower(pair.0, "content-length"):
                 val declared = content_length_from_text(pair.1)
                 if declared >= 0:
                     return declared as i64
@@ -216,7 +273,7 @@ fn _serialize_response_head_with_body_length_and_connection(
     for pair in resp.headers:
         if _application_header_is_safe(pair.0, pair.1):
             parts.push("{pair.0}: {pair.1}\r\n")
-            if pair.0.to_lower() == "content-type":
+            if not has_content_type and _ascii_eq_lower(pair.0, "content-type"):
                 has_content_type = true
 
     if not has_content_type:
@@ -264,6 +321,10 @@ fn serialize_response_for_method_connection(raw_resp: HttpResponse, method: text
     val head = _serialize_response_head(resp, method, close_connection)
     if not _response_transfers_body(method, resp.status):
         return head
+    if resp.body_bytes.len() == 0:
+        if resp.body == "":
+            return head
+        return "{head}{resp.body}"
     match _response_body_text(resp):
         Some(body): "{head}{body}"
         None: ""
@@ -274,15 +335,20 @@ fn response_wire_size(resp: HttpResponse) -> i64:
         return head_len
     head_len + response_body_octets(resp)
 
-fn response_wire_fits(resp: HttpResponse, max_response_bytes: i64) -> bool:
+fn _response_fits_with_head(resp: HttpResponse, head: text, max_response_bytes: i64) -> bool:
     if max_response_bytes <= 0:
         return false
-    val head_len = _serialize_response_head(resp, "GET", true).byte_len()
+    val head_len = head.byte_len()
     if head_len > max_response_bytes:
         return false
     if not response_status_allows_message_body(resp.status):
         return true
     response_body_octets(resp) <= max_response_bytes - head_len
+
+fn response_wire_fits(resp: HttpResponse, max_response_bytes: i64) -> bool:
+    if max_response_bytes <= 0:
+        return false
+    _response_fits_with_head(resp, _serialize_response_head(resp, "GET", true), max_response_bytes)
 
 fn response_wire_parts_fit(head_len: u64, body_len: u64, max_response_bytes: u64) -> bool:
     """Check a split head/body wire size without overflow-prone addition."""
@@ -290,27 +356,50 @@ fn response_wire_parts_fit(head_len: u64, body_len: u64, max_response_bytes: u64
         return false
     body_len <= max_response_bytes - head_len
 
-# The response itself when it fits, else the fixed, security-hardened 500, or
-# None when not even that fits.
-fn _bounded_response(raw_resp: HttpResponse, max_response_bytes: i64) -> HttpResponse?:
+# Single-pass bounded response selection returning the selected response and its
+# pre-serialized GET/close head so bounded writers never serialize twice.
+fn _bounded_response_with_head(raw_resp: HttpResponse, max_response_bytes: i64) -> (bool, HttpResponse, text):
     val resp = refuse_header_injection(raw_resp)
-    if response_wire_fits(resp, max_response_bytes):
-        return Some(resp)
+    if max_response_bytes <= 0:
+        return (false, resp, "")
+    val head = _serialize_response_head(resp, "GET", true)
+    if _response_fits_with_head(resp, head, max_response_bytes):
+        return (true, resp, head)
     val fallback = with_default_security_headers(
         HttpResponse.error(HttpStatus.InternalError, "response exceeds configured byte limit"),
         false
     )
-    if response_wire_fits(fallback, max_response_bytes):
-        return Some(fallback)
+    val fallback_head = _serialize_response_head(fallback, "GET", true)
+    if _response_fits_with_head(fallback, fallback_head, max_response_bytes):
+        return (true, fallback, fallback_head)
+    (false, fallback, "")
+
+# The response itself when it fits, else the fixed, security-hardened 500, or
+# None when not even that fits.
+fn _bounded_response(raw_resp: HttpResponse, max_response_bytes: i64) -> HttpResponse?:
+    val chosen = _bounded_response_with_head(raw_resp, max_response_bytes)
+    if chosen.0:
+        return Some(chosen.1)
     None
 
 # Returns one complete response or an empty string.  The empty result means
 # even the fallback does not fit; callers close the connection without
 # emitting a partial response.
 fn bounded_response_wire(resp: HttpResponse, max_response_bytes: i64) -> text:
-    if val selected = _bounded_response(resp, max_response_bytes):
-        return serialize_response(selected)
-    ""
+    val chosen = _bounded_response_with_head(resp, max_response_bytes)
+    if not chosen.0:
+        return ""
+    val selected = chosen.1
+    val head = chosen.2
+    if not _response_transfers_body("GET", selected.status):
+        return head
+    if selected.body_bytes.len() == 0:
+        if selected.body == "":
+            return head
+        return "{head}{selected.body}"
+    match _response_body_text(selected):
+        Some(body): "{head}{body}"
+        None: ""
 
 fn write_error(stream: TcpStream, status: HttpStatus, message: text) -> bool:
     val resp = with_default_security_headers(HttpResponse.error(status, message), false)
