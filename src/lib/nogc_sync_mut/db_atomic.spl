@@ -140,10 +140,13 @@ fn atomic_read(path: text, config: DbConfig) -> Result<text, text>:
         return Ok("")  # Non-existent file is empty, not an error
 
     val content = file_read(path)
-    val size_mb = content.len() / (1024 * 1024)
-
-    if size_mb > config.max_file_size_mb:
-        return Err("File {path} exceeds size limit ({size_mb} MB > {config.max_file_size_mb} MB)")
+    val content_bytes = content.byte_len()
+    val max_mb = config.max_file_size_mb
+    val max_bytes_limit: i64 = 1024 * 1024
+    val max_mb_cap: i64 = 9223372036854775807 / max_bytes_limit
+    if max_mb > 0 and max_mb <= max_mb_cap and content_bytes > max_mb * max_bytes_limit:
+        val size_mb = (content_bytes + max_bytes_limit - 1) / max_bytes_limit
+        return Err("File {path} exceeds size limit ({size_mb} MB > {max_mb} MB)")
 
     Ok(content)
 
@@ -239,8 +242,10 @@ fn create_backup(path: text, keep_count: i64):
     If keep_count = 0, keeps all backups (no rotation).
     """
     if keep_count > 0:
+        # Cap rotation depth to avoid unbounded loops on extreme configs
+        val safe_keep = if keep_count > 1000: 1000 else: keep_count
         # Rotate existing backups: .bak.N -> .bak.N+1
-        var i = keep_count - 1
+        var i = safe_keep - 1
         while i > 0:
             val old_path = "{path}.bak.{i}"
             val new_path = "{path}.bak.{i + 1}"
@@ -371,8 +376,8 @@ impl AtomicTable:
         if row.len() != self.columns.len():
             return Err("Row has {row.len()} values, expected {self.columns.len()}")
 
-        # Serialize row
-        val values = row.map(\value: if value.contains(",") or value.contains(" "): "\"{value}\"" else: value)
+        # Serialize row with escaping for quotes, backslashes, and control newlines
+        val values = row.map(\value: _escape_sdn_cell(value))
         val row_line = "    {values.join(\", \")}\n"
 
         # Atomic append
@@ -455,6 +460,14 @@ fn extract_table_from_sdn(sdn_value: SdnValue, table_name: text) -> Result<([tex
 
         case _:
             Err("SDN root must be a dictionary")
+
+fn _escape_sdn_cell(value: text) -> text:
+    val needs_quote = (value.contains(",") or value.contains(" ") or value.contains("\"") or
+        value.contains("\\") or value.contains("\n") or value.contains("\r") or value.contains("\t"))
+    if not needs_quote:
+        return value
+    val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"{escaped}\""
 
 fn sdn_value_to_text(value: SdnValue) -> text:
     """Convert SdnValue to text representation."""
