@@ -9,11 +9,97 @@ use std.convert (try_parse_int)
 # =============================================================================
 # normalize_path, join_path imported from std.platform
 
-# Check if path is safe (no directory traversal)
+fn _hex_nibble(c: i64) -> i64:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 65 and c <= 70:
+        return c - 55
+    if c >= 97 and c <= 102:
+        return c - 87
+    -1
+
+fn _has_dotdot_segment(path: text) -> bool:
+    for part in path.split("/"):
+        if part == "..":
+            return true
+    false
+
+fn _has_unsafe_path_chars(path: text) -> bool:
+    if path == "":
+        return true
+    var current = path
+    var round = 0
+    while round < 3:
+        val n = current.byte_len()
+        var i = 0
+        var changed = false
+        var parts: [text] = []
+        while i < n:
+            val c = current.byte_at(i) as i64
+            if c < 32 or c == 127 or c == 92:
+                return true
+            if c == 37 and i + 2 < n:
+                val hi = _hex_nibble(current.byte_at(i + 1) as i64)
+                val lo = _hex_nibble(current.byte_at(i + 2) as i64)
+                if hi >= 0 and lo >= 0:
+                    val decoded = hi * 16 + lo
+                    if decoded < 32 or decoded == 127 or decoded == 92:
+                        return true
+                    if decoded == 46:
+                        parts.push(".")
+                        changed = true
+                    elif decoded == 47:
+                        parts.push("/")
+                        changed = true
+                    elif decoded == 37:
+                        parts.push("%")
+                        changed = true
+                    else:
+                        parts.push("x")
+                    i = i + 3
+                    continue
+            parts.push(current.substring(i, i + 1))
+            i = i + 1
+        if changed:
+            current = parts.join("")
+        if _has_dotdot_segment(current):
+            return true
+        if not changed:
+            return false
+        round = round + 1
+    false
+
+fn _sanitize_log_text(value: text) -> text:
+    val n = value.byte_len()
+    var clean = true
+    var i = 0
+    while clean and i < n:
+        val c = value.byte_at(i) as i64
+        clean = c >= 32 and c != 127
+        i = i + 1
+    if clean:
+        return value
+    var parts: [text] = []
+    i = 0
+    while i < n:
+        val c = value.byte_at(i) as i64
+        parts.push(if c < 32 or c == 127: " " else: value.substring(i, i + 1))
+        i = i + 1
+    parts.join("")
+
+# Check if path is safe (no directory traversal, prefix confusion, controls, or backslashes)
 fn is_safe_path(path: text, base_dir: text) -> bool:
-    var normalized = normalize_path(path)
-    var safe = normalized.starts_with(base_dir)
-    safe
+    if _has_unsafe_path_chars(path) or _has_unsafe_path_chars(base_dir):
+        return false
+    var norm_path = normalize_path(path)
+    var norm_base = normalize_path(base_dir)
+    if norm_base == "" or norm_path == "":
+        return false
+    if norm_base.byte_len() > 1 and norm_base.ends_with("/"):
+        norm_base = norm_base.substring(0, norm_base.byte_len() - 1)
+    if norm_base == "/":
+        return norm_path.starts_with("/")
+    norm_path == norm_base or norm_path.starts_with("{norm_base}/")
 
 # Compatibility alias (platform.spl uses singular join_path)
 fn join_paths(base: text, segment: text) -> text:
@@ -127,7 +213,9 @@ fn create_content_range(start: i64, end: i64, total: i64) -> text:
 
 # Format request log entry
 fn format_request_log(method: text, path: text, status: i64, duration_ms: i64) -> text:
-    "{method} {path} - {status} ({duration_ms}ms)"
+    val safe_method = _sanitize_log_text(method)
+    val safe_path = _sanitize_log_text(path)
+    "{safe_method} {safe_path} - {status} ({duration_ms}ms)"
 
 # Create access log entry
 fn create_access_log(request: (text, text, [], text, [], []), response: (i64, text, [], text), duration_ms: i64) -> text:

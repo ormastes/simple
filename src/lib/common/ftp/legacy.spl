@@ -11,7 +11,14 @@ use std.common.ftp.codes.{is_success_response, is_error_response}
 use std.common.ftp.command.{cmd_type_ascii, cmd_type_binary, cmd_rnfr, cmd_rnto, cmd_stor, cmd_retr, cmd_dele}
 use std.common.ftp.data_addr.{ftp_pasv_parse}
 use std.common.ftp.path.{ftp_path_normalize, ftp_path_resolve, ftp_path_unquote}
-use std.common.ftp.wire_text.{ftp_decimal, ftp_decimal_text}
+use std.common.ftp.wire_text.{ftp_decimal, ftp_decimal_text, ftp_text_line_safe}
+
+fn _is_within_base(base_norm: text, target_norm: text) -> bool:
+    if base_norm == "" or target_norm == "":
+        return false
+    if base_norm == "/":
+        return target_norm.starts_with("/")
+    target_norm == base_norm or target_norm.starts_with("{base_norm}/")
 
 # Response Parsing
 pub fn parse_response_code(response: text) -> i64:
@@ -21,7 +28,7 @@ pub fn parse_response_code(response: text) -> i64:
 
 pub fn parse_response_message(response: text) -> text:
     # Extract message after response code
-    if response.length() < 4:
+    if response.byte_len() < 4:
         return ""
     return response.substring(4, response.byte_len()).trim()
 
@@ -33,9 +40,9 @@ pub fn parse_response(response: text) -> (i64, text):
 
 pub fn is_multiline_response(response: text) -> bool:
     # Check if response is multiline (has dash after code)
-    if response.length() < 4:
+    if response.byte_len() < 4:
         return false
-    return response.substring(3, 4) == "-"
+    return (response.byte_at(3) as i64) == 45
 
 # PASV Response Parsing
 pub fn parse_pasv_response(response: text) -> (text, i64):
@@ -60,7 +67,13 @@ pub fn is_relative_path(path: text) -> bool:
     not path.starts_with("/")
 
 pub fn join_paths(base: text, relative: text) -> text:
-    ftp_path_normalize("{base}/{relative}")
+    if not ftp_text_line_safe(base) or not ftp_text_line_safe(relative):
+        return ""
+    val base_norm = ftp_path_normalize(base)
+    val resolved = ftp_path_normalize("{base_norm}/{relative}")
+    if not _is_within_base(base_norm, resolved):
+        return ""
+    resolved
 
 pub fn get_parent_directory(path: text) -> text:
     # Get parent directory of a path
@@ -97,6 +110,8 @@ pub fn parse_unix_listing_line(line: text) -> (text, i64, text, text):
     # Returns: (permissions, size, date, name)
     # Free function, not a text method -- see debug.spl's comment on the same
     # `str.split_whitespace` undefined-symbol class (2026-09-07).
+    if not ftp_text_line_safe(line):
+        return ("", 0, "", "")
     val parts = split_whitespace(line)
     if parts.length() < 9:
         return ("", 0, "", "")
@@ -218,6 +233,8 @@ pub fn get_transfer_mode_binary() -> text:
 # Path Resolution
 pub fn resolve_path(conn: (text, i64, text, text, text), path: text) -> text:
     # Resolve path relative to current directory
+    if not ftp_text_line_safe(path):
+        return ""
     ftp_path_resolve(get_connection_current_dir(conn), path)
 
 # Response Validation
@@ -242,6 +259,8 @@ pub fn build_rename_command(old_name: text, new_name: text) -> text:
     # Build RNFR + RNTO command sequence
     val cmd1 = cmd_rnfr(old_name)
     val cmd2 = cmd_rnto(new_name)
+    if cmd1 == "" or cmd2 == "":
+        return ""
     return "{cmd1}{cmd2}"
 
 pub fn build_upload_command(local_path: text, remote_path: text) -> text:
@@ -269,6 +288,8 @@ pub fn change_directory_relative(conn: (text, i64, text, text, text), directory:
     # Change to relative directory
     val current_dir = get_connection_current_dir(conn)
     val new_dir = join_paths(current_dir, directory)
+    if new_dir == "":
+        return conn
     return set_connection_current_dir(conn, new_dir)
 
 pub fn change_directory_parent(conn: (text, i64, text, text, text)) -> (text, i64, text, text, text):
@@ -283,15 +304,23 @@ pub fn change_directory_root(conn: (text, i64, text, text, text)) -> (text, i64,
 
 # Utility Functions
 pub fn format_response(code: i64, message: text) -> text:
-    # Format response code and message
+    # Format response code and message; "" when code or message is unsafe.
+    if code < 100 or code > 599 or not ftp_text_line_safe(message):
+        return ""
     return "{code} {message}"
 
 pub fn is_valid_response(response: text) -> bool:
     # Check if response has valid format
-    if response.length() < 3:
+    if response.byte_len() < 3:
         return false
     val code = parse_response_code(response)
-    return code > 0
+    if code < 100 or code > 599:
+        return false
+    if response.byte_len() > 3:
+        val sep = response.byte_at(3) as i64
+        if sep != 32 and sep != 45:
+            return false
+    true
 
 pub fn extract_pwd_path(response: text) -> text:
     # Extract path from PWD response
@@ -323,11 +352,15 @@ pub fn recommend_transfer_mode(filename: text) -> text:
 # Connection String Helpers
 pub fn format_connection_string(host: text, port: i64, username: text) -> text:
     # Format connection string for display
+    if port < 1 or port > 65535 or not ftp_text_line_safe(host) or not ftp_text_line_safe(username):
+        return ""
     return "ftp://{username}@{host}:{port}"
 
 pub fn parse_connection_string(conn_str: text) -> (text, i64, text):
     # Parse connection string into components
     # Format: "ftp://username@host:port"
+    if not ftp_text_line_safe(conn_str):
+        return ("", 0, "")
     var working = conn_str
 
     # Remove protocol

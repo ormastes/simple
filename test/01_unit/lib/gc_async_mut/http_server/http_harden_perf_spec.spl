@@ -1,0 +1,134 @@
+"""Focused security and bounds tests for std.gc_async_mut.http_server."""
+
+use std.spec.*
+use std.gc_async_mut.http_server.utilities.{is_safe_path, format_request_log}
+use std.gc_async_mut.http_server.response.{
+    create_response, add_response_header, serialize_response, error_response
+}
+use std.gc_async_mut.http_server.handler.{
+    parse_request_line, parse_header, parse_multipart_boundary, create_cookie, parse_cookies
+}
+use std.gc_async_mut.http_server.router.{
+    match_route_pattern, extract_route_params, find_matching_route
+}
+use std.gc_async_mut.http_server.ssr_renderer_owner.{SsrRenderJob, SsrRendererOwner}
+use std.gc_async_mut.http_server.ssr_scalar_service.{
+    SSR_SCALAR_MAX_RESULT_BYTES, SSR_SCALAR_RECEIPT_COMPLETED, SSR_SCALAR_REASON_NONE,
+    SsrScalarRenderCompletionV1, SsrScalarResultMetadataV1,
+    ssr_scalar_completion_well_formed, ssr_scalar_result_metadata_well_formed
+}
+use std.gc_async_mut.http_server.ssr_submitter.{SsrAsyncConfig, register_ssr_async_handler, take_ssr_job_response}
+use std.http_server.handler.{HandlerRegistry}
+
+describe "gc_async_mut http_server path and log hardening":
+    it "prevents prefix confusion, traversal, controls, backslash, and encoded escapes":
+        expect(is_safe_path("/srv/www/index.html", "/srv/www")).to_equal(true)
+        expect(is_safe_path("/srv/www", "/srv/www/")).to_equal(true)
+        expect(is_safe_path("/srv/www/docs/file..txt", "/srv/www")).to_equal(true)
+        expect(is_safe_path("/srv/www2/secret", "/srv/www")).to_equal(false)
+        expect(is_safe_path("/srv/www/../www2/secret", "/srv/www")).to_equal(false)
+        expect(is_safe_path("/srv/www/%2e%2e/secret", "/srv/www")).to_equal(false)
+        expect(is_safe_path("/srv/www/..%2fsecret", "/srv/www")).to_equal(false)
+        expect(is_safe_path("/srv/www/..%5csecret", "/srv/www")).to_equal(false)
+        expect(is_safe_path("/srv/www/%252e%252e%252fsecret", "/srv/www")).to_equal(false)
+        expect(is_safe_path("/srv/www/a\0b", "/srv/www")).to_equal(false)
+        expect(is_safe_path("/srv/www/a%00b", "/srv/www")).to_equal(false)
+        expect(is_safe_path("/srv/www/a\\b", "/srv/www")).to_equal(false)
+        expect(is_safe_path("/etc/passwd", "")).to_equal(false)
+
+    it "sanitizes control characters in request logs":
+        val log = format_request_log("GET\r\n", "/a\u{1b}[31mb", 200, 5)
+        expect(log.contains("\r")).to_equal(false)
+        expect(log.contains("\n")).to_equal(false)
+        expect(log.contains("\u{1b}")).to_equal(false)
+
+describe "gc_async_mut http_server header and handler hardening":
+    it "drops injected response headers and escapes error JSON":
+        var resp = create_response(200, "ok")
+        resp = add_response_header(resp, "X-Good", "yes")
+        resp = add_response_header(resp, "X-Bad", "a\r\nSet-Cookie: evil=1")
+        resp = add_response_header(resp, "Bad Name", "val")
+        resp = add_response_header(resp, "X-Ctrl", "a\0b")
+        val wire = serialize_response(resp)
+        expect(wire).to_contain("X-Good: yes\r\n")
+        expect(wire.contains("Set-Cookie")).to_equal(false)
+        expect(wire.contains("Bad Name")).to_equal(false)
+        expect(wire.contains("X-Ctrl")).to_equal(false)
+
+        val err = error_response(404, "bad\"quote\r\nnext")
+        expect(err[3]).to_contain("\\\"quote\\r\\nnext")
+
+    it "guards request line, header, boundary, and cookie helpers":
+        expect(parse_request_line("GET /a\r\nX: 1 HTTP/1.1")).to_equal(["", "", ""])
+        expect(parse_header("Content-Length : 5")).to_equal(["", ""])
+        expect(parse_header("X-Test: a\r\nb")).to_equal(["", ""])
+        expect(parse_header("Content-Type: text/plain")).to_equal(["content-type", "text/plain"])
+        expect(parse_multipart_boundary("multipart/form-data; boundary=\"abc\"; charset=utf-8")).to_equal("abc")
+        expect(parse_multipart_boundary("multipart/form-data; boundary=a\r\nb")).to_equal("")
+        expect(create_cookie("sid", "123", 60, "/", true)).to_equal("sid=123; Max-Age=60; Path=/; HttpOnly")
+        expect(create_cookie("sid", "123; Domain=evil", 60, "/", true)).to_equal("")
+        expect(create_cookie("sid", "123\r\nX: y", 60, "/", true)).to_equal("")
+        expect(create_cookie("bad name", "123", 60, "/", true)).to_equal("")
+        expect(parse_cookies("a=1\r\nb=2").length()).to_equal(0)
+
+describe "gc_async_mut http_server router and SSR bounds":
+    it "rejects control bytes and empty param names in router":
+        expect(match_route_pattern("/users/:id", "/users/42")).to_equal(true)
+        expect(match_route_pattern("/users/:", "/users/42")).to_equal(false)
+        expect(match_route_pattern("/users/:id", "/users/42\r\n")).to_equal(false)
+        expect(extract_route_params("/users/:", "/users/42").length()).to_equal(0)
+        val routes = [("/users/:id", "GET", "get_user"), ("/health", "GET", "health")]
+        expect(find_matching_route(routes, "GET", "/users/42")[2]).to_equal("get_user")
+        expect(find_matching_route(routes, "GET\r\n", "/health")[2]).to_equal("")
+
+    it "tracks rejected completions and prevents lease-id wraparound in SsrRendererOwner":
+        val owner_opt = SsrRendererOwner.create(1, false)
+        match owner_opt:
+            nil: fail("owner create failed")
+            Some(owner):
+                owner.next_lease_id = 9223372036854775807
+                val job1 = SsrRenderJob.create(1, "POST", "<p>1</p>", 8, 8, 1024, "cpu", 1)
+                match job1:
+                    nil: fail("job create failed")
+                    Some(j1):
+                        val receipt = owner.admit(j1)
+                        expect(receipt.accepted).to_equal(true)
+                        expect(owner.next_lease_id).to_equal(0)
+                        val done = owner.complete(receipt, true)
+                        expect(done.completed).to_equal(true)
+                        val reused = owner.complete(receipt, true)
+                        expect(reused.accepted).to_equal(false)
+                        expect(owner.rejected_total()).to_equal(1)
+                        val exhausted = owner.admit(j1)
+                        expect(exhausted.accepted).to_equal(false)
+                        expect(exhausted.fallback_reason).to_equal("lease-id-exhausted")
+
+    it "aligns SsrScalarResultMetadataV1 byte bound with SSR_SCALAR_MAX_RESULT_BYTES":
+        val oversized = SsrScalarResultMetadataV1(
+            job_id: 1, service_lease_id: 1, result_blob_lease_id: 1,
+            result_bytes: SSR_SCALAR_MAX_RESULT_BYTES + 1,
+            content_type_code: 1, content_status_code: 200, config_revision: 1
+        )
+        expect(ssr_scalar_result_metadata_well_formed(oversized)).to_equal(false)
+        val bad_status = SsrScalarRenderCompletionV1(
+            job_id: 1, service_lease_id: 1, payload_lease_id: 1,
+            result_blob_lease_id: 0, result_bytes: 0,
+            status_code: 99, reason_code: SSR_SCALAR_REASON_NONE,
+            config_revision: 1, completion_port_id: 1
+        )
+        expect(ssr_scalar_completion_well_formed(bad_status)).to_equal(false)
+        val ok_done = SsrScalarRenderCompletionV1(
+            job_id: 1, service_lease_id: 1, payload_lease_id: 1,
+            result_blob_lease_id: 2, result_bytes: 128,
+            status_code: SSR_SCALAR_RECEIPT_COMPLETED,
+            reason_code: SSR_SCALAR_REASON_NONE,
+            config_revision: 1, completion_port_id: 1
+        )
+        expect(ssr_scalar_completion_well_formed(ok_done)).to_equal(true)
+
+    it "rejects unbounded SSR configs and non-positive job ids":
+        var registry = HandlerRegistry.new()
+        expect(register_ssr_async_handler(registry, "bad", SsrAsyncConfig.production(100000, 100000, 1024, "cpu"))).to_equal(false)
+        expect(register_ssr_async_handler(registry, "bad", SsrAsyncConfig.production(8, 8, 1024, "unknown"))).to_equal(false)
+        expect(take_ssr_job_response(0).is_none()).to_equal(true)
+        expect(take_ssr_job_response(-1).is_none()).to_equal(true)
