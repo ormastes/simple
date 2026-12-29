@@ -98,7 +98,7 @@ The release client is under `src/os/apps/ssh_client`: [`connection/ssh_connectio
 4. Build the hosted server side. The current `sshd` cannot serve a hosted session and has no forced command; see [the KMS plan](../simple_ci_components/10_kms.md). This blocks K1. Keep host key and client proof handles outside the packet state. Do not add general shell capability to the signer binary.
 5. List the AEAD externs in the non-Simple boundary inventory, or replace them, and verify they link in the native build.
 
-`src/os` is `phase1_frozen` for `simple-os` (`config/check/frozen_migrated_sources.sdn:20`). The new shared library lands in `simple`; changes to the SimpleOS callers follow the freeze routing. Open question: the order of those two landings, so SimpleOS does not keep a second protocol copy.
+`src/os` is `phase1_frozen` for `simple-os` (`config/check/frozen_migrated_sources.sdn:20`). The new shared library lands in `simple`; changes to the SimpleOS callers follow the freeze routing. Owner decision, 2026-12-29: the library lands in `simple` first. The SimpleOS callers then move to it in `simple-os`, and that change removes the old protocol copy.
 
 Test both directions against independent implementations in a controlled conformance environment. Include truncated packets, bad signatures, incorrect server pins, unsupported negotiation, unavailable algorithms, fragmented traffic, channel exhaustion, reconnect and forced key rotation. Use [SSH transport](https://www.rfc-editor.org/rfc/rfc4253.html) and [channel protocol](https://www.rfc-editor.org/rfc/rfc4254.html) as baselines with current approved algorithms. Require security review of the extracted code before enabling key access.
 
