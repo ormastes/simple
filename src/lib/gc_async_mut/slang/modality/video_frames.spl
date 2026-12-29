@@ -92,13 +92,14 @@ fn _run_ffmpeg(exe: text, args: [text]) -> ([u8], [u8], i64):
 # Temp file for one video: an OS-random component, so another local user can
 # neither predict the name nor plant a file there first.
 fn video_temp_path(dir: text) -> text:
-    dir + "/slang_video_" + host_random_hex() + "_" + time_now_unix_micros().to_text() + ".bin"
+    val base = if dir.ends_with("/"): dir.slice(0, dir.len() - 1) else: dir
+    base + "/slang_video_" + host_random_hex() + "_" + time_now_unix_micros().to_text() + ".bin"
 
 # Seconds from the "Duration: HH:MM:SS.cc" line ffmpeg prints for `-i` alone;
 # 0 when it prints none (a stream with no known duration).
 fn _duration_seconds(banner: text) -> f64:
     val at = banner.find("Duration: ")
-    if at < 0:
+    if at < 0 or at + 21 > banner.len():
         return 0.0
     val clock = banner.slice(at + 10, at + 21)
     val fields = clock.split(":")
@@ -106,7 +107,10 @@ fn _duration_seconds(banner: text) -> f64:
         return 0.0
     match (fields[0].parse_f64(), fields[1].parse_f64(), fields[2].parse_f64()):
         case (Some(h), Some(m), Some(s)):
-            h * 3600.0 + m * 60.0 + s
+            if h != h or m != m or s != s or h < 0.0 or m < 0.0 or s < 0.0:
+                return 0.0
+            val total = h * 3600.0 + m * 60.0 + s
+            if total != total or total > 86400000.0: 0.0 else: total
         case _:
             0.0
 
@@ -127,6 +131,8 @@ fn video_fps_from_banner(banner: text) -> f64:
 # Fixed-point seconds with 6 decimals ("0.062500", "-0.035000"): an ffmpeg
 # expression must never receive exponent notation.
 fn video_seconds_text(seconds: f64) -> text:
+    if seconds != seconds or seconds > 86400000.0 or seconds < -86400000.0:
+        return "0.000000"
     val rounding = if seconds < 0.0: -0.5 else: 0.5
     var micros = (seconds * 1000000.0 + rounding).to_i64()
     var sign = ""
@@ -146,12 +152,12 @@ fn video_seconds_text(seconds: f64) -> text:
 fn video_frame_filter(n: i64, seconds: f64, fps: f64) -> text:
     val edge = VIDEO_FRAME_EDGE.to_text()
     val scale = "scale=" + edge + ":" + edge + ":force_original_aspect_ratio=decrease"
-    if seconds <= 0.0:
+    if n <= 0 or seconds != seconds or seconds <= 0.0:
         return "select=gte(t\\,selected_n*1.000000)," + scale
     val step = seconds / n.to_f64()
     val half = step / 2.0
     var tolerance = half
-    if fps > 0.0 and 1.0 / fps < half:
+    if fps == fps and fps > 0.0 and 1.0 / fps < half:
         tolerance = 1.0 / fps
     "select=gte(t\\," + video_seconds_text(half - tolerance) + "+selected_n*" + video_seconds_text(step) + ")," + scale
 
@@ -203,10 +209,15 @@ fn sample_frames(blob: [u8], n: i64) -> Result<[[u8]], text>:
         return Err("SLANG_FFMPEG is not set")
     if blob.len() == 0:
         return Err("the video is empty")
+    if blob.len() > VIDEO_MAX_BYTES:
+        return Err("the video exceeds the " + VIDEO_MAX_BYTES.to_text() + " byte limit")
+    val count = if n < 1: 1 elif n > VIDEO_MAX_FRAMES: VIDEO_MAX_FRAMES else: n
     val tmp = host_temp_dir()
-    if tmp == "":
+    if tmp == "" or tmp.contains("\0"):
         return Err(VIDEO_SERVER_FAULT + "no temp directory (set SLANG_VIDEO_TMP, TEMP, TMP or TMPDIR)")
     val path = video_temp_path(tmp)
+    if path.starts_with("-"):
+        return Err(VIDEO_SERVER_FAULT + "temp directory path must not start with '-'")
     if not host_file_write_bytes(path, blob):
         # A failed write can leave a partial file behind.
         host_file_delete(path)
@@ -224,8 +235,8 @@ fn sample_frames(blob: [u8], n: i64) -> Result<[[u8]], text>:
         host_file_delete(path)
         return Err(VIDEO_SERVER_FAULT + "the duration probe did not finish (exit " + probe.2.to_text() + ")")
     val seconds = _duration_seconds(banner)
-    val limit = if seconds > 0.0: n else: VIDEO_UNKNOWN_SCAN
-    val run = _run_ffmpeg(exe, ["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", path, "-an", "-vf", video_frame_filter(n, seconds, video_fps_from_banner(banner)), "-fps_mode", "passthrough", "-frames:v", limit.to_text(), "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", "pipe:1"])
+    val limit = if seconds > 0.0: count else: VIDEO_UNKNOWN_SCAN
+    val run = _run_ffmpeg(exe, ["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", path, "-an", "-vf", video_frame_filter(count, seconds, video_fps_from_banner(banner)), "-fps_mode", "passthrough", "-frames:v", limit.to_text(), "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", "pipe:1"])
     host_file_delete(path)
     val run_stderr = match bytes_to_text_checked(run.1):
         case Ok(decoded): decoded
@@ -239,7 +250,7 @@ fn sample_frames(blob: [u8], n: i64) -> Result<[[u8]], text>:
     val frames = split_mjpeg(run.0)
     if frames.len() == 0:
         return Err("no frame could be decoded; is the input a video?")
-    Ok(video_pick_evenly(frames, n))
+    Ok(video_pick_evenly(frames, count))
 
 export video_ffmpeg_path, video_max_bytes, video_max_parts, video_reason_is_server_fault, video_run_is_server_fault, video_frame_count, split_mjpeg, sample_frames
 export video_temp_path, video_fps_from_banner, video_seconds_text, video_frame_filter, video_pick_evenly

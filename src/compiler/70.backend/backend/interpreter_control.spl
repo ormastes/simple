@@ -1519,10 +1519,44 @@ impl InterpreterBackendImpl:
         var v = if value.?: self.eval_expr(value.unwrap(), ctx)? else: Value.Nil
         val ret_eval_vty = ctx.env.take_last_return_value_type()
         if value.?:
-            # The mark stays for a direct `return a.pop()` only (eval_fn_body).
+            # The mark stays for a direct `return a.pop()` or wrapper chains like
+            # `return Ok(a.pop())`, `return Some(Ok(a.pop()))`, `return Ok(Ok(a.pop()))`.
             val accessor = ctx.env.take_array_accessor()
-            if accessor != "" and interp_is_accessor_call(value.unwrap()):
-                ctx.env.mark_array_accessor(accessor)
+            if accessor != "":
+                var cur_e = value.unwrap()
+                var keep_acc = interp_is_accessor_call(cur_e)
+                var depth_acc = 0
+                while not keep_acc and depth_acc < 8:
+                    var unwrapped_e: HirExpr? = None
+                    match cur_e.kind:
+                        case HirExprKind.Call(rcallee, rargs, _):
+                            if rargs.len() == 1:
+                                val rname = match rcallee.kind:
+                                    case HirExprKind.NamedVar(_, rn): rn
+                                    case HirExprKind.Var(rs): resolve_sym_name(rs, ctx)
+                                    case _: ""
+                                if rname == "Ok" or rname == "Err" or rname == "Some":
+                                    unwrapped_e = Some(rargs[0].value)
+                        case HirExprKind.MethodCall(_, rmname, rargs, _):
+                            if (rmname == "Ok" or rmname == "Err" or rmname == "Some") and rargs.len() == 1:
+                                unwrapped_e = Some(rargs[0].value)
+                        case HirExprKind.EnumLit(_, rvar, rpay):
+                            if rvar == "Ok" or rvar == "Err" or rvar == "Some":
+                                if val rp = rpay:
+                                    match rp:
+                                        case HirEnumPayload.Tuple(rexprs):
+                                            if rexprs.len() == 1:
+                                                unwrapped_e = Some(rexprs[0])
+                                        case _: ()
+                        case _: ()
+                    if val next_e = unwrapped_e:
+                        cur_e = next_e
+                        keep_acc = interp_is_accessor_call(cur_e)
+                        depth_acc = depth_acc + 1
+                    else:
+                        break
+                if keep_acc:
+                    ctx.env.mark_array_accessor(accessor)
             if val narrow_ty = ctx.env.current_return_type():
                 v = interp_narrow_init(value.unwrap(), v, narrow_ty)
                 ctx.env.set_last_return_value_type(None)
@@ -1699,6 +1733,8 @@ impl InterpreterBackendImpl:
                 return self.eval_match(scrutinee, arms, ctx, expr.span, true)
             case HirExprKind.If(cond, then_, else_):
                 val cv = self.eval_expr(cond, ctx)?
+                if ctx.env.array_accessor != "":
+                    ctx.env.take_array_accessor()
                 if cv.is_truthy():
                     return self.eval_block_mode(then_, ctx, true)
                 if val else_block = else_:
@@ -1707,6 +1743,8 @@ impl InterpreterBackendImpl:
             case HirExprKind.IfChain(arms, else_):
                 for arm in arms:
                     val acv = self.eval_expr(arm.cond, ctx)?
+                    if ctx.env.array_accessor != "":
+                        ctx.env.take_array_accessor()
                     if acv.is_truthy():
                         return self.eval_block_mode(arm.then_, ctx, true)
                 if val chain_else = else_:
@@ -2533,7 +2571,7 @@ impl InterpreterBackendImpl:
                         if a.len() == 0:
                             if self.receiver_array_elem_is_optional(receiver, ctx):
                                 return _interp_minmax_refused(method_name, span)
-                            ctx.env.mark_array_accessor("min")
+                            ctx.env.mark_array_accessor(if elements.len() == 0: "min" else: "min:ok")
                             if elements.len() > 0:
                                 val first_owner = self.record_order_owner_v1(elements[0], ctx)
                                 if first_owner != "":
@@ -2566,7 +2604,7 @@ impl InterpreterBackendImpl:
                         if a.len() == 0:
                             if self.receiver_array_elem_is_optional(receiver, ctx):
                                 return _interp_minmax_refused(method_name, span)
-                            ctx.env.mark_array_accessor("max")
+                            ctx.env.mark_array_accessor(if elements.len() == 0: "max" else: "max:ok")
                             if elements.len() > 0:
                                 val first_owner = self.record_order_owner_v1(elements[0], ctx)
                                 if first_owner != "":
@@ -2812,6 +2850,8 @@ impl InterpreterBackendImpl:
                         case _: ()
             # Option queries on a boxed Some/None; unwrap of None is an error.
             case Value.Option(inner):
+                if ctx.env.array_accessor != "":
+                    ctx.env.take_array_accessor()
                 if a.len() == 0:
                     match method_name:
                         case "is_some": return Ok(backend_value_bool_v1(inner.?))
@@ -2924,6 +2964,16 @@ impl InterpreterBackendImpl:
         # enum's NamedVar, which evaluates to a function value (TODO 1007).
         match recv:
             case Value.Function(_):
+                if a.len() == 1 and (method_name == "Ok" or method_name == "Err" or method_name == "Some"):
+                    var wrap_recv = ""
+                    match receiver.kind:
+                        case HirExprKind.NamedVar(_, rn): wrap_recv = rn
+                        case HirExprKind.Var(rs): wrap_recv = resolve_sym_name(rs, ctx)
+                        case _: ()
+                    if (wrap_recv == "Result" and (method_name == "Ok" or method_name == "Err")) or (wrap_recv == "Option" and method_name == "Some"):
+                        val wrapped = self.construct_wrapper(method_name, a)
+                        if wrapped.?:
+                            return Ok(wrapped.unwrap())
                 if method_name == "from_char_code" or method_name == "from_bytes":
                     var recv_name = ""
                     match receiver.kind:

@@ -12,6 +12,7 @@ use crate::value::value_struct_layout::{
 use crate::value::{tags, RuntimeString};
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_value_eq(a: RuntimeValue, b: RuntimeValue) -> u8 {
     if value_eq(a, b) {
         1
@@ -26,6 +27,7 @@ pub extern "C" fn rt_value_compare(a: RuntimeValue, b: RuntimeValue) -> i64 {
     value_compare(a, b)
 }
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_native_eq(a: i64, b: i64) -> i64 {
     let au = a as u64;
     let bu = b as u64;

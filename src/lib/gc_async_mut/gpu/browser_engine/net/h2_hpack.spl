@@ -6,17 +6,21 @@
 # Reference: RFC 7540 Section 8, RFC 7541
 
 use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
-    FetchRequest, FetchResponse, request_header_is_transport_owned
+    FetchRequest, FetchResponse, BROWSER_MAX_RESOURCE_BYTES,
+    request_header_is_transport_owned
 }
 use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.Url
 use std.gc_async_mut.gpu.browser_engine.net.h2_frame.{
     H2Frame, H2FrameType, FLAG_END_STREAM, FLAG_END_HEADERS,
+    H2_DEFAULT_MAX_FRAME_SIZE,
     frame_type_to_id, encode_byte, decode_byte, parse_simple_int, int_to_hex
 }
 use std.gc_async_mut.gpu.browser_engine.shared.error.{network_error, parse_error}
 use std.common.js.types.pair.{Pair}
 
 use std.common.string_core.{text_to_bytes}
+
+val MAX_H2_HEADERS: i64 = 1024
 
 # --- Header encoding (simplified HPACK) ---
 
@@ -63,13 +67,18 @@ fn encode_header_block(headers: [Pair<text, text>]) -> text:
     var result = ""
     for header in headers:
         # Format: 0x00 | name_length (7+) | name | value_length (7+) | value
-        # Simplified: we encode lengths as single bytes (works for headers < 127 chars)
+        # Simplified: we encode lengths as single bytes (skip oversized headers
+        # rather than clamping length and desynchronizing frame parsing).
         val name = header.first
         val value = header.second
+        val nlen = name.byte_len()
+        val vlen = value.byte_len()
+        if nlen > 255 or vlen > 255:
+            continue
         result = result + encode_byte(0)  # Literal without indexing prefix
-        result = result + encode_byte(name.byte_len())
+        result = result + encode_byte(nlen)
         result = result + name
-        result = result + encode_byte(value.byte_len())
+        result = result + encode_byte(vlen)
         result = result + value
     result
 
@@ -101,8 +110,13 @@ fn decode_header_block(block: text) -> Result<[Pair<text, text>]>:
             return Err(parse_error("h2: truncated header value for {name}"))
         val value = block.slice(pos, pos + value_len)
         pos = pos + value_len
+        if headers.len() >= MAX_H2_HEADERS:
+            return Err(parse_error("h2: header list exceeds maximum count"))
         headers.push(Pair(first: name, second: value))
     Ok(headers)
+
+fn _h2_header_clean(s: text) -> bool:
+    not (s.contains("\0") or s.contains("\r") or s.contains("\n"))
 
 fn build_h2_response(url: Url, frames: [H2Frame]) -> Result<FetchResponse>:
     var headers: [Pair<text, text>] = []
@@ -117,20 +131,13 @@ fn build_h2_response(url: Url, frames: [H2Frame]) -> Result<FetchResponse>:
             else if frame.stream_id != response_stream_id:
                 return Err(parse_error("h2: response frames span multiple streams"))
         val type_id = frame_type_to_id(frame.frame_type)
-        var payload_is_headers = false
-        val decoded_probe = decode_header_block(frame.payload)
-        match decoded_probe:
-            Ok(probe_headers):
-                for h in probe_headers:
-                    if h.first == ":status":
-                        payload_is_headers = true
-            Err(e):
-                pass_dn
-        if type_id == 1 or payload_is_headers:
+        if type_id == 1:
             if frame.stream_id == 0:
                 return Err(parse_error("h2: response HEADERS frame used stream 0"))
             val decoded = decode_header_block(frame.payload)?
             for h in decoded:
+                if not _h2_header_clean(h.first) or not _h2_header_clean(h.second):
+                    return Err(parse_error("h2: header contains control characters"))
                 headers.push(h)
             saw_headers = true
         else if type_id == 9:
@@ -138,8 +145,12 @@ fn build_h2_response(url: Url, frames: [H2Frame]) -> Result<FetchResponse>:
                 return Err(parse_error("h2: CONTINUATION before HEADERS"))
             val decoded = decode_header_block(frame.payload)?
             for h in decoded:
+                if not _h2_header_clean(h.first) or not _h2_header_clean(h.second):
+                    return Err(parse_error("h2: header contains control characters"))
                 headers.push(h)
         else if type_id == 0:
+            if body.byte_len() + frame.payload.byte_len() > BROWSER_MAX_RESOURCE_BYTES:
+                return Err(network_error("h2: response body exceeds 50 MiB limit"))
             body = body + frame.payload
         else if type_id == 3:
             return Err(network_error("h2: stream reset while reading response"))
@@ -201,13 +212,14 @@ fn has_header(headers: text, name: text) -> bool:
 fn split_into_data_frames(body: text, stream_id: i64, max_frame_size: i64) -> [H2Frame]:
     # Split a request body into DATA frames respecting max_frame_size.
     # The last frame gets the END_STREAM flag.
+    val safe_max = if max_frame_size > 0: max_frame_size else: H2_DEFAULT_MAX_FRAME_SIZE
     var frames: [H2Frame] = []
     var offset = 0
 
     val body_blen = body.byte_len()
     while offset < body_blen:
         val remaining = body_blen - offset
-        val chunk_size = if remaining > max_frame_size: max_frame_size else: remaining
+        val chunk_size = if remaining > safe_max: safe_max else: remaining
         val chunk = body.slice(offset, offset + chunk_size)
         val is_last = offset + chunk_size >= body_blen
 

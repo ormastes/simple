@@ -1,0 +1,337 @@
+"""
+## Purpose and audience
+Unit specification covering hardening fixes in `src/lib/common/structural/` top-level modules and first-half subdirectories (S88a): string escaping and control-byte rejection in generated component tables, CID null-presence and deep-cycle bounds, strict i64 overflow guards, scoped suppression key isolation, trailing-byte rejection in identity decoders, negative CSR offset/index guards, and timeout replay validation.
+Audience: Runtime, structural-compute, and library engineers on `release/1.0.0`.
+"""
+# @req REQ-SSPEC-UNIT
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.structural.wire.{wire_to_hex}
+use std.common.structural.static_component_table.{
+    StaticComponentTableRow,
+    StaticComponentTableOutcome,
+    static_component_table_render_module,
+    static_component_table_verdict,
+    static_component_ids_join
+}
+use std.common.structural.cid_types_v1.{
+    CidValuePresenceV1,
+    cid_presence_kind_name_v1
+}
+use std.common.structural.cid_sdn_codec_v1.{
+    cid_decode_document_sdn_v1,
+    cid_decode_bundle_sdn_v1,
+    cid_validate_bundle_v1
+}
+use std.common.structural.cid_config_runtime_v1.{
+    ConfigLayerInputV1,
+    ConfigPrecedenceLayerV1,
+    cid_resolve_group_layers_v1
+}
+use std.common.structural.cid_help_catalog_v1.{cid_build_help_catalog_v1}
+use std.common.structural.cid_trace_verify_v1.{
+    CidVerificationStateV1,
+    cid_verification_state_name_v1,
+    cid_parse_allow_line_v1,
+    cid_evaluate_traceability_v1
+}
+use std.common.structural.clang.clang_types.{
+    CLANG_SUPPORTED_MAJOR_PRIMARY,
+    clang_ast_export,
+    clang_export_valid,
+    clang_zero_artifact,
+    clang_zero_source_anchor
+}
+use std.common.structural.component.descriptor.{
+    component_descriptor_default,
+    component_catalog_validate
+}
+use std.common.structural.component.resolver.{
+    component_resolver_catalog_parse_sdn,
+    component_resolver_catalog_validate,
+    component_resolver_catalog_default,
+    static_component_candidate
+}
+use std.common.structural.environment_instruction.contracts.{
+    EnvOpcodeV1,
+    EnvInstructionStatusV1,
+    env_instruction_v1,
+    env_observation_v1
+}
+use std.common.structural.environment_instruction.executor.{
+    ENV_EXEC_ERROR_TIMEOUT,
+    env_replay_timeout_exact_v1
+}
+use std.common.structural.environment_instruction.wire_v1.{
+    env_wire_decoder_v1
+}
+use std.common.structural.execution.profile_types.{
+    DEVICE_BIT_CPU_SCALAR,
+    MODE_BIT_CPU_REFERENCE,
+    stage_capabilities
+}
+use std.common.structural.execution.profile_codec.{
+    encode_stage_capabilities,
+    decode_stage_capabilities
+}
+use std.common.structural.execution.simple_artifact_manifest_v1_codec.{
+    decode_simple_artifact_manifest_v1_signing_bytes
+}
+use std.common.structural.receipt.receipt_types.{VerificationPolicy}
+use std.common.structural.hal_provider.config.{
+    HalRuntimeConfigErrorV1,
+    hal_runtime_config_parse_v1
+}
+use std.common.structural.identity.entity_id.{
+    hash128,
+    artifact_id,
+    entity_ref,
+    entity_key,
+    snapshot_id,
+    semantic_entity_key,
+    source_anchor
+}
+use std.common.structural.identity.identity_codec.{
+    encode_entity_ref,
+    decode_entity_ref,
+    encode_entity_key,
+    decode_entity_key,
+    encode_snapshot_id,
+    decode_snapshot_id,
+    encode_semantic_entity_key,
+    decode_semantic_entity_key,
+    encode_source_anchor,
+    decode_source_anchor
+}
+use std.common.structural.mapping.contracts.{MappingKind}
+use std.common.structural.mapping.mapping_edge.{
+    mapping_offsets_well_formed,
+    mapping_edge,
+    mapping_shard_forward,
+    mapping_build_reverse
+}
+use std.common.structural.invalidation.dirty_mask.{DIRTY_BIT_LAYOUT}
+use std.common.structural.invalidation.invalidation_edge.{
+    InvalidationEdgeKind,
+    invalidation_edge,
+    invalidation_edge_batch_forward,
+    invalidation_build_reverse
+}
+
+fn _append_trailing_byte(buf: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < buf.len():
+        out.push(buf[i])
+        i = i + 1
+    out.push(0xAA)
+    out
+
+describe "common/structural S88a hardening":
+    it "renders lowercase hex via joined parts cleanly":
+        step("encode bytes with wire_to_hex")
+        expect(wire_to_hex([0x00, 0x0f, 0xa5, 0xff])).to_equal("000fa5ff")
+
+    it "escapes special characters and rejects control bytes in static component table output":
+        step("render a table outcome containing quotes, backslashes, and tab")
+        val row = StaticComponentTableRow(
+            id: "a\"b\\c",
+            version: "1",
+            mode: "static",
+            activation: "startup",
+            dynload_setting: "presence=on"
+        )
+        val outcome = StaticComponentTableOutcome(
+            ok: true,
+            reason: "generated",
+            folded: [row],
+            dynamic: [row],
+            absent: []
+        )
+        val rendered = static_component_table_render_module(outcome)
+        expect(rendered).to_contain("a\\\"b\\\\c|1|static|startup|presence=on")
+        expect(rendered).to_contain("ids.push(\"a\\\"b\\\\c\")")
+        expect(static_component_ids_join(["x", "y", "z"])).to_equal("x,y,z")
+        step("reject control bytes inside catalog id")
+        val bad_src = "component:\n  id: bad\tid\n  version: 1\n  presence: on\n  placement: static\n  activation: startup\n"
+        expect(static_component_table_verdict(bad_src, [])).to_start_with("err:invalid_control_byte:")
+
+    it "handles CID default_presence null without a default key":
+        step("decode CID document specifying default_presence: null with no default key")
+        val cid_s = "schema: \"simple.interface/v1\"\nnamespace: \"test.null\"\nschema_version: 1\nconcepts:\n  opt:\n    id: \"test.null.opt\"\n    kind: parameter\n    type: text\n    default_presence: \"null\"\n"
+        val doc = cid_decode_document_sdn_v1(cid_s).unwrap()
+        expect(doc.concepts.len()).to_equal(1)
+        expect(cid_presence_kind_name_v1(doc.concepts[0].default_presence)).to_equal("null")
+
+    it "enforces depth limit on CID config group dependency DFS":
+        step("validate a chain of 260 config groups exceeding depth cap")
+        var cfg_lines: [text] = [
+            "schema: \"simple.config.schema/v1\"",
+            "groups:"
+        ]
+        var i: i64 = 0
+        while i < 260:
+            cfg_lines.push("  g" + i.to_text() + ":")
+            cfg_lines.push("    id: \"g" + i.to_text() + "\"")
+            if i < 259:
+                cfg_lines.push("    depends_on: [\"g" + (i + 1).to_text() + "\"]")
+            else:
+                cfg_lines.push("    depends_on: []")
+            cfg_lines.push(r"    items: {}")
+            i = i + 1
+        val cid_s = "schema: \"simple.interface/v1\"\nnamespace: \"test.depth\"\nschema_version: 1\nconcepts: " + r"{}" + "\n"
+        val bundle = cid_decode_bundle_sdn_v1(cid_s, "", "", cfg_lines.join("\n")).unwrap()
+        val res = cid_validate_bundle_v1(bundle)
+        expect(res.is_err()).to_equal(true)
+        val errs = res.unwrap_err()
+        expect(errs.join(",")).to_contain("CONFIG_GROUP_DEPENDENCY_CYCLE")
+
+    it "rejects signed i64 overflow in CID config integer parsing while accepting i64 bounds":
+        step("resolve config layers with overflow, i64 MAX, and i64 MIN")
+        val cid_s = "schema: \"simple.interface/v1\"\nnamespace: \"test.int\"\nschema_version: 1\nconcepts:\n  num:\n    id: \"test.int.num\"\n    kind: parameter\n    type: int\n"
+        val cfg_s = "schema: \"simple.config.schema/v1\"\ngroups:\n  g:\n    id: \"g.main\"\n    items:\n      num:\n        id: \"g.main.num\"\n        concept: \"test.int.num\"\n        key: num\n"
+        val bundle = cid_decode_bundle_sdn_v1(cid_s, "", "", cfg_s).unwrap()
+        var over_vals: Dict<text, text> = {}
+        over_vals["num"] = "9223372036854775808"
+        val over_layer = ConfigLayerInputV1(layer: ConfigPrecedenceLayerV1.InvocationOverride, values: over_vals, duplicate_keys: [])
+        val over_res = cid_resolve_group_layers_v1(bundle, "g.main", [over_layer], [], 1, None)
+        expect(over_res.is_err()).to_equal(true)
+        expect(over_res.unwrap_err().join(",")).to_contain("CONFIG_INVALID_TYPE")
+
+        var max_vals: Dict<text, text> = {}
+        max_vals["num"] = "9223372036854775807"
+        val max_layer = ConfigLayerInputV1(layer: ConfigPrecedenceLayerV1.InvocationOverride, values: max_vals, duplicate_keys: [])
+        expect(cid_resolve_group_layers_v1(bundle, "g.main", [max_layer], [], 1, None).is_ok()).to_equal(true)
+
+        var min_vals: Dict<text, text> = {}
+        min_vals["num"] = "-9223372036854775808"
+        val min_layer = ConfigLayerInputV1(layer: ConfigPrecedenceLayerV1.InvocationOverride, values: min_vals, duplicate_keys: [])
+        expect(cid_resolve_group_layers_v1(bundle, "g.main", [min_layer], [], 1, None).is_ok()).to_equal(true)
+
+    it "scopes CID trace suppression match keys by edge and target and rolls up missing config links":
+        step("verify unmatched sibling waiver triggers IFTR010")
+        val cid_s = "schema: \"simple.interface/v1\"\nnamespace: \"test.sup\"\nschema_version: 1\nconcepts:\n  con:\n    id: \"test.sup.con\"\n    kind: command\n    handler: \"h\"\n    ui_links: [\"test.sup.item\"]\n"
+        val ui_s = "schema: \"simple.ui.interface/v1\"\nitems:\n  it:\n    id: \"test.sup.item\"\n    concept: \"test.sup.con\"\n    role: action\n    help_spec: \"\"\n"
+        val cfg_s = "schema: \"simple.config.schema/v1\"\ngroups:\n  g:\n    id: \"g.cfg\"\n    items:\n      orphan:\n        id: \"g.cfg.orphan\"\n        concept: \"\"\n        key: orphan\n"
+        val bundle = cid_decode_bundle_sdn_v1(cid_s, "", ui_s, cfg_s).unwrap()
+        val catalog = cid_build_help_catalog_v1(bundle, [], [])
+        val sup_match = cid_parse_allow_line_v1("# @allow(IFTR003) subject=test.sup.item edge=documented_by target=ui reason=\"pending\" owner=eng", "a.sdn:1").unwrap()
+        val sup_other = cid_parse_allow_line_v1("# @allow(IFTR003) subject=test.sup.item edge=documented_by target=cli reason=\"wrong target\" owner=eng", "a.sdn:2").unwrap()
+        val report = cid_evaluate_traceability_v1(bundle, catalog, [], [sup_match, sup_other], "2026-12-29", 0)
+        var iftr010_count: i64 = 0
+        for d in report.diagnostics:
+            if d.code == "IFTR010":
+                iftr010_count = iftr010_count + 1
+        expect(iftr010_count).to_equal(1)
+        expect(report.suppressed_count).to_equal(1)
+        expect(cid_verification_state_name_v1(report.rollup_state)).to_equal("linked_only")
+
+    it "rejects invalid parent index in clang_export_valid":
+        step("build a ClangAstExport with out-of-order parent[0] = 0 and negative parent via i64 variable")
+        val self_parent = clang_ast_export(
+            clang_zero_artifact(),
+            CLANG_SUPPORTED_MAJOR_PRIMARY,
+            [1],
+            [0],
+            [0],
+            [0],
+            [0],
+            [clang_zero_source_anchor()]
+        )
+        expect(clang_export_valid(self_parent)).to_equal(false)
+        val neg_parent: i64 = 0 - 1
+        val bad = clang_ast_export(
+            clang_zero_artifact(),
+            CLANG_SUPPORTED_MAJOR_PRIMARY,
+            [1],
+            [neg_parent],
+            [0],
+            [0],
+            [0],
+            [clang_zero_source_anchor()]
+        )
+        expect(clang_export_valid(bad)).to_equal(false)
+
+    it "validates component descriptors and rejects overflowing capability_bits in resolver":
+        step("detect duplicate id and dangling dependency in component catalog")
+        var d1 = component_descriptor_default("comp.a", "1")
+        d1.dependencies = ["missing.dep"]
+        var d2 = component_descriptor_default("comp.a", "2")
+        val v = component_catalog_validate([d1, d2])
+        expect(v.ok).to_equal(false)
+        expect(v.errors.join(",")).to_contain("duplicate_id:comp.a")
+        expect(v.errors.join(",")).to_contain("dangling_dependency:comp.a:missing.dep")
+        step("reject overflowing capability_bits")
+        val src = "static_candidate:\n  component_id: c\n  interface_name: i\n  implementation_id: im\n  version: 1\n  impl_digest: d\n  capability_bits: 99999999999999999999999\n  targets: linux\n  profiles: default\n"
+        val parsed = component_resolver_catalog_parse_sdn(src)
+        expect(parsed.ok).to_equal(false)
+        expect(parsed.reason).to_start_with("invalid_capability_bits:")
+        step("detect duplicate static candidate via dict lookup")
+        val cand = static_component_candidate("c", "i", "im", "1", "d", 1, ["linux"], ["default"])
+        var cat = component_resolver_catalog_default()
+        cat.static_candidates = [cand, cand]
+        val cv = component_resolver_catalog_validate(cat)
+        expect(cv.ok).to_equal(false)
+        expect(cv.errors.join(",")).to_contain("duplicate_static_candidate:c|i|im")
+
+    it "rejects negative bytes_length in env_replay_timeout_exact_v1 and short wire frames":
+        step("verify env_wire_decoder_v1 rejects empty buffer")
+        val cur = env_wire_decoder_v1([], 4)
+        expect(cur.evidence.sealed).to_equal(true)
+        step("verify env_replay_timeout_exact_v1 rejects negative bytes_length")
+        val instr = env_instruction_v1(1, 0, EnvOpcodeV1.FileRead, 1, 0, 0, 0, 4, 0, 4, 4)
+        val obs = env_observation_v1(1, 0, EnvInstructionStatusV1.Timeout, ENV_EXEC_ERROR_TIMEOUT, -1, 4, 1, 1)
+        val rec = env_replay_timeout_exact_v1(instr, instr, obs, [0u8, 0u8, 0u8, 0u8], [0u8, 0u8, 0u8, 0u8], [0u8, 0u8, 0u8, 0u8])
+        expect(rec.observation.status).to_equal(EnvInstructionStatusV1.Diverged)
+
+    it "round-trips stage capabilities text and rejects invalid manifest signing bytes":
+        step("encode and decode stage capabilities")
+        val caps = stage_capabilities("cpu_ref", MODE_BIT_CPU_REFERENCE, 0, VerificationPolicy.Off, true, DEVICE_BIT_CPU_SCALAR)
+        val enc = encode_stage_capabilities(caps)
+        val dec = decode_stage_capabilities(enc)
+        expect(dec.ok).to_equal(true)
+        expect(dec.value.backend).to_equal("cpu_ref")
+        step("reject invalid manifest signing bytes cleanly with None")
+        val mdec = decode_simple_artifact_manifest_v1_signing_bytes([], "sig")
+        expect(mdec.is_none()).to_equal(true)
+
+    it "enforces byte_len cap in hal_runtime_config_parse_v1":
+        step("reject config exceeding HAL_RUNTIME_CONFIG_MAX_BYTES_V1")
+        var parts: [text] = []
+        var i: i64 = 0
+        while i < 1100:
+            parts.push("#")
+            i = i + 1
+        val cfg = hal_runtime_config_parse_v1(parts.join(""))
+        expect(cfg.valid).to_equal(false)
+        expect(cfg.error).to_equal(HalRuntimeConfigErrorV1.SourceTooLarge)
+
+    it "rejects trailing bytes in all five standalone identity decoders":
+        step("append a trailing byte to every identity record and verify rejection")
+        val art = artifact_id(hash128(1, 2), 3)
+        expect(decode_entity_ref(_append_trailing_byte(encode_entity_ref(entity_ref(1, 2)))).ok).to_equal(false)
+        expect(decode_entity_key(_append_trailing_byte(encode_entity_key(entity_key(art, 4, 5)))).ok).to_equal(false)
+        expect(decode_snapshot_id(_append_trailing_byte(encode_snapshot_id(snapshot_id(art, 6)))).ok).to_equal(false)
+        expect(decode_semantic_entity_key(_append_trailing_byte(encode_semantic_entity_key(semantic_entity_key(1, 2, hash128(3, 4), art)))).ok).to_equal(false)
+        expect(decode_source_anchor(_append_trailing_byte(encode_source_anchor(source_anchor(art, 1, 2, 3, 4)))).ok).to_equal(false)
+
+    it "rejects negative counts in CSR offset validation and reverse index builders":
+        step("call mapping_offsets_well_formed with negative node_count and edge_count")
+        expect(mapping_offsets_well_formed([], -1, 0)).to_equal(false)
+        expect(mapping_offsets_well_formed([0], 0, -1)).to_equal(false)
+        step("call mapping_build_reverse and invalidation_build_reverse with negative count and out-of-range target index")
+        val neg_idx: i64 = 0 - 1
+        val m_edge = mapping_edge(entity_ref(0, 0), entity_ref(0, neg_idx), MappingKind.LayoutOf, 0, 0, 0)
+        val m_shard = mapping_shard_forward(1, 1, [0, 1], [m_edge])
+        expect(mapping_build_reverse(m_shard, neg_idx).has_reverse).to_equal(false)
+        val m_rev = mapping_build_reverse(m_shard, 2)
+        expect(m_rev.has_reverse).to_equal(true)
+        expect(m_rev.reverse_edges.len()).to_equal(0)
+
+        val i_edge = invalidation_edge(entity_ref(0, 0), entity_ref(0, neg_idx), InvalidationEdgeKind.LayoutGeometry, DIRTY_BIT_LAYOUT)
+        val i_batch = invalidation_edge_batch_forward(1, 1, [0, 1], [i_edge])
+        expect(invalidation_build_reverse(i_batch, neg_idx).has_reverse).to_equal(false)
+        val i_rev = invalidation_build_reverse(i_batch, 2)
+        expect(i_rev.has_reverse).to_equal(true)
+        expect(i_rev.consumer_edges.len()).to_equal(0)

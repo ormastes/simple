@@ -1,0 +1,315 @@
+# Unit tests for S82a browser engine subdir hardening fixes.
+# Covers security/, net/, js/, and style/ boundary, overflow, injection,
+# resource-cap, and protocol validation guards.
+
+use std.spec.{describe, context, it, expect}
+use std.common.js.types.pair.{Pair}
+use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Origin, Url}
+use std.gc_async_mut.gpu.browser_engine.net.entity.cookie_types.{Cookie, SameSite}
+use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{FetchRequest, RequestMode}
+use std.gc_async_mut.gpu.browser_engine.security.cookie_policy.{
+    validate_set_cookie, apply_max_age, is_expired
+}
+use std.gc_async_mut.gpu.browser_engine.security.origin_policy.{
+    origin_from_url_text, is_opaque, same_origin
+}
+use std.gc_async_mut.gpu.browser_engine.net.cache.{
+    HttpCache, should_cache, find_header_value, simple_parse_i64, is_fresh
+}
+use std.gc_async_mut.gpu.browser_engine.net.entity.cache_types.{
+    CacheEntry, CachePolicy, CacheControl, ETag
+}
+use std.gc_async_mut.gpu.browser_engine.net.cors.{
+    cors_range_value_is_safelisted
+}
+use std.gc_async_mut.gpu.browser_engine.net.fetch.{
+    FetchEngine, fetch_redirect_body_header, request_cache_eligible
+}
+use std.gc_async_mut.gpu.browser_engine.net.h1_client.{
+    build_request_bytes, h1_decode_content_encoding, read_response_body_bytes,
+    set_mock_registry, MockResponseRegistry
+}
+use std.gc_async_mut.gpu.browser_engine.net.dns.{DnsCache, DnsResolver}
+use std.gc_async_mut.gpu.browser_engine.net.tls.{
+    classify_tls_cipher_suite, check_hostname, verify_certificate_at
+}
+use std.gc_async_mut.gpu.browser_engine.net.entity.tls_types.{CertChain}
+use std.gc_async_mut.gpu.browser_engine.net.replay_fetcher.{replay_manifest_parse}
+use std.gc_async_mut.gpu.browser_engine.net.replay_corpus.{
+    ReplayCorpusSite, replay_corpus_open
+}
+use std.gc_async_mut.gpu.browser_engine.net.ws_handshake.{
+    build_upgrade_request, validate_handshake_response
+}
+use std.gc_async_mut.gpu.browser_engine.net.ws_crypto.{compute_accept_key}
+use std.gc_async_mut.gpu.browser_engine.net.ws_frame_codec.{
+    WsOpcode, WsFrame, encode_frame, decode_frame
+}
+use std.gc_async_mut.gpu.browser_engine.net.websocket_client.{WebSocketClient}
+use std.gc_async_mut.gpu.browser_engine.net.tls.{TlsManager}
+use std.gc_async_mut.gpu.browser_engine.net.entity.tls_types.{TlsConfig, TlsVersion}
+use std.gc_async_mut.gpu.browser_engine.net.h2_frame.{H2Frame, H2FrameType}
+use std.gc_async_mut.gpu.browser_engine.net.h2_hpack.{
+    encode_header_block, decode_header_block, build_h2_response, split_into_data_frames
+}
+use std.gc_async_mut.gpu.browser_engine.net.h2_settings.{
+    default_settings, encode_setting_param, apply_remote_settings
+}
+use std.gc_async_mut.gpu.browser_engine.js.values.{JsObj, JsVal, JsHeap, js_to_number, js_typeof}
+use std.gc_async_mut.gpu.browser_engine.js.parser.{js_parse}
+use std.gc_async_mut.gpu.browser_engine.js.interpreter.{JsInterp, JsScope}
+use std.gc_async_mut.gpu.browser_engine.style.transform.{parse_transform, transforms_to_matrix}
+use std.gc_async_mut.gpu.browser_engine.style.custom_properties.{CustomPropertyStore}
+use std.gc_async_mut.gpu.browser_engine.style.animation.{CSSValue, animation_css_value_text}
+use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
+use std.common.types.{Timestamp}
+
+fn _https_origin(host: text) -> Origin:
+    origin_from_url_text("https://" + host + "/", "test-nonce")
+
+fn _plain_cookie(name: text, value: text) -> Cookie:
+    Cookie {
+        name: name,
+        value: value,
+        domain: "",
+        path: "/",
+        secure: false,
+        http_only: false,
+        same_site: SameSite.Lax,
+        partitioned: false,
+        partition_key: "",
+        expires_at: 0
+    }
+
+fn _quiet_logger() -> Logger:
+    Logger.new("test", BrowserLogLevel.Error)
+
+describe "browser engine subdirs hardening":
+
+    context "security policy guards":
+
+        it "rejects CRLF, NUL, and semicolon in cookie values":
+            val origin = _https_origin("example.com")
+            expect(validate_set_cookie(_plain_cookie("sid", "a\r\nX: 1"), origin, 1000).accepted).to_equal(false)
+            expect(validate_set_cookie(_plain_cookie("sid", "a\0b"), origin, 1000).accepted).to_equal(false)
+            expect(validate_set_cookie(_plain_cookie("sid", "a;b"), origin, 1000).accepted).to_equal(false)
+            expect(validate_set_cookie(_plain_cookie("sid", "ok-value"), origin, 1000).accepted).to_equal(true)
+
+        it "never turns a delete Max-Age cookie into a session cookie when now is 1":
+            val c = apply_max_age(_plain_cookie("sid", "v"), "sid=v; Max-Age=0", 1)
+            expect(c.expires_at).to_equal(-1)
+            expect(is_expired(c, 1)).to_equal(true)
+
+        it "saturates extreme positive Max-Age instead of overflowing i64":
+            val huge = "sid=v; Max-Age=999999999999999999"
+            val c = apply_max_age(_plain_cookie("sid", "v"), huge, 1700000000)
+            expect(c.expires_at).to_be_greater_than(1700000000)
+
+        it "cuts origin authority at backslash to stop userinfo confusion":
+            val origin = origin_from_url_text("http://evil.com\\@good.com/", "n1")
+            expect(origin.host).to_equal("evil.com")
+
+        it "rejects control characters in URLs during origin derivation":
+            val origin = origin_from_url_text("http://user\r\n@good.com/", "n2")
+            expect(is_opaque(origin)).to_equal(true)
+
+    context "HTTP cache and CORS bounds":
+
+        it "combines multiple Cache-Control headers and matches no-store case-insensitively":
+            val hdrs = "Cache-Control: public\r\nCache-Control: NO-STORE\r\n"
+            expect(find_header_value(hdrs, "cache-control")).to_contain("NO-STORE")
+            expect(should_cache(200, hdrs)).to_equal(false)
+
+        it "rejects overflowing max-age digits":
+            expect(simple_parse_i64("9999999999999999999")).to_equal(-1)
+            expect(simple_parse_i64("60")).to_equal(60)
+
+        it "treats future-dated cache entries as stale on clock rollback":
+            val policy = CachePolicy.create([], ETag.strong(""), 0)
+            val entry = CacheEntry(url: "http://example.com/", body: [], headers: "", policy: policy, stored_at: 2000)
+            expect(is_fresh(entry, 1000)).to_equal(false)
+
+        it "rejects overflowing CORS Range byte bounds":
+            expect(cors_range_value_is_safelisted("bytes=9999999999999999999-1")).to_equal(false)
+            expect(cors_range_value_is_safelisted("bytes=0-100")).to_equal(true)
+
+    context "Fetch redirect and H1 request hardening":
+
+        it "blocks http redirects to non-http/https schemes":
+            var reg = MockResponseRegistry.create()
+            reg.register_with_headers(
+                "http://start.test/go",
+                302,
+                [Pair("Location", "file:///etc/passwd")],
+                ""
+            )
+            set_mock_registry(reg)
+            var engine = FetchEngine.new_for_origin(_quiet_logger(), "http://start.test")
+            val req = FetchRequest(
+                method: "GET",
+                url: Url.parse("http://start.test/go").unwrap(),
+                headers: "",
+                body: [],
+                mode: RequestMode.Navigate,
+                credentials: "omit"
+            )
+            val res = engine.fetch(req)
+            expect(res.is_err()).to_equal(true)
+            set_mock_registry(MockResponseRegistry.create())
+
+        it "drops framing headers on GET rewrite and excludes proxy-authorization from cache":
+            expect(fetch_redirect_body_header("content-length")).to_equal(true)
+            expect(fetch_redirect_body_header("transfer-encoding")).to_equal(true)
+            val req = FetchRequest(
+                method: "GET",
+                url: Url.parse("http://example.com/a").unwrap(),
+                headers: "Proxy-Authorization: Basic abc\r\n",
+                body: [],
+                mode: RequestMode.Cors,
+                credentials: "omit"
+            )
+            expect(request_cache_eligible(req)).to_equal(false)
+
+        it "strips header lines with bare newlines and sanitizes method tokens":
+            val req = FetchRequest(
+                method: "GET\r\nInjected: 1",
+                url: Url.parse("http://example.com/").unwrap(),
+                headers: "X-Ok: 1\r\nX-Bad: a\nEvil: 2\r\n",
+                body: [],
+                mode: RequestMode.Navigate,
+                credentials: "omit"
+            )
+            val wire = build_request_bytes(req)
+            expect(wire).to_start_with("GET / HTTP/1.1\r\n")
+            expect(wire).to_contain("X-Ok: 1\r\n")
+            expect(wire.contains("Evil: 2")).to_equal(false)
+
+        it "rejects duplicate Transfer-Encoding and deep Content-Encoding chains":
+            val hdrs = [Pair("Transfer-Encoding", "chunked"), Pair("Transfer-Encoding", "gzip")]
+            expect(read_response_body_bytes([], hdrs).is_err()).to_equal(true)
+            expect(h1_decode_content_encoding([], "gzip,gzip,gzip,gzip,gzip,gzip").is_err()).to_equal(true)
+
+    context "DNS, TLS, and replay path guards":
+
+        it "validates DNS hostnames strictly and bounds IPv4 octets":
+            val resolver = DnsResolver.new(_quiet_logger(), 60)
+            expect(resolver.is_valid_hostname("example.com")).to_equal(true)
+            expect(resolver.is_valid_hostname("bad\r\nhost.com")).to_equal(false)
+            expect(resolver.is_valid_hostname("-leading.com")).to_equal(false)
+            expect(resolver.is_valid_hostname("trailing-.com")).to_equal(false)
+            expect(resolver.is_ip_literal("0001.2.3.4")).to_equal(false)
+
+        it "expires DNS entries on clock rollback":
+            var cache = DnsCache.create(60)
+            cache.store("example.com", ["1.2.3.4"], 1000, 60)
+            expect(cache.lookup("example.com", 900).is_none()).to_equal(true)
+
+        it "rejects DES prefix ciphers, malformed wildcards, and huge cert timestamps":
+            expect(classify_tls_cipher_suite("DES-CBC3-SHA") != classify_tls_cipher_suite("TLS_AES_256_GCM_SHA384")).to_equal(true)
+            expect(check_hostname("*..example.com", "a.example.com")).to_equal(false)
+            expect(check_hostname("*.example.com.", "a.example.com.")).to_equal(false)
+            val chain = CertChain(
+                certs: ["san=DNS:example.com;notafter=99999999999999999999"],
+                ca_certs: ["ISRG Root X1"]
+            )
+            val verdict = verify_certificate_at(chain, "example.com", Timestamp(value: 1700000000))
+            expect(verdict.reason).to_contain("invalid notAfter")
+
+        it "rejects absolute, backslash, and colon paths in replay manifests and bad corpus digests":
+            val digest = "0000000000000000000000000000000000000000000000000000000000000000"
+            val manifest_text = "schema: \"simple.browser-replay-manifest/v1\"\nresponses |url, status, content_type, file, sha256|\nhttps://example.com/, 200, text/html, /etc/passwd, " + digest + "\n"
+            expect(replay_manifest_parse(manifest_text, "").load_error != "").to_equal(true)
+            val manifest_win = "schema: \"simple.browser-replay-manifest/v1\"\nresponses |url, status, content_type, file, sha256|\nhttps://example.com/, 200, text/html, a\\b, " + digest + "\n"
+            expect(replay_manifest_parse(manifest_win, "").load_error != "").to_equal(true)
+            val bad_site = ReplayCorpusSite(
+                corpus_id: "x", rank: 1, domain: "example.com", start_url: "https://example.com/",
+                captured: true, archive_sha256: "../../etc", index_sha256: digest,
+                viewport: "1280x720", critical_selectors: "", journey_id: "j", cohort: "dev"
+            )
+            expect(replay_corpus_open(bad_site, "/tmp").load_error != "").to_equal(true)
+
+    context "WebSocket and HTTP/2 guards":
+
+        it "strips CRLF from WebSocket upgrade headers and requires upgrade token in Connection":
+            val req = build_upgrade_request("example.com\r\nX: 1", 443, "/ws\r\nY: 2", "abc\n", ["chat\r\n"])
+            expect(req.contains("\r\nX: 1")).to_equal(false)
+            expect(req.contains("\r\nY: 2")).to_equal(false)
+            val key = "dGhlIHNhbXBsZSBub25jZQ=="
+            val accept = compute_accept_key(key)
+            val bad_conn = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: notupgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            expect(validate_handshake_response(bad_conn, key, []).is_err()).to_equal(true)
+
+        it "rejects fragmented control frames and unsupported WebSocket schemes":
+            val fragmented_ping = WsFrame.create(false, WsOpcode.Ping, "hi")
+            expect(decode_frame(encode_frame(fragmented_ping)).is_err()).to_equal(true)
+            val tls_cfg = TlsConfig(
+                min_version: TlsVersion.Tls12, verify_peer: true, sni_hostname: "",
+                root_store: [[]], enable_x25519_mlkem768: false, require_x25519_mlkem768: false
+            )
+            var ws = WebSocketClient.new(_quiet_logger(), DnsResolver.new(_quiet_logger(), 60), TlsManager.new(_quiet_logger(), tls_cfg))
+            expect(ws.connect(Url.parse("http://example.com/").unwrap(), []).is_err()).to_equal(true)
+
+        it "validates H2 settings bounds, header control chars, DATA splitting, and stops DATA-as-HEADERS confusion":
+            val bad_settings = encode_setting_param(5, 100) + encode_setting_param(5, 16383)
+            val applied = apply_remote_settings(default_settings(), bad_settings)
+            expect(applied.max_frame_size).to_equal(16384)
+            expect(applied.initial_window_size).to_equal(65535)
+            val frames = split_into_data_frames("abcd", 1, 0)
+            expect(frames.len()).to_equal(1)
+            val fake_hdr = encode_header_block([Pair(first: ":status", second: "200")])
+            val data_frame = H2Frame.create(H2FrameType.Data, 0, 1, fake_hdr)
+            expect(build_h2_response(Url.parse("https://example.com/").unwrap(), [data_frame]).is_err()).to_equal(true)
+            val bad_hdr = encode_header_block([Pair(first: ":status", second: "200"), Pair(first: "x-bad", second: "a\r\nb")])
+            val hdr_frame = H2Frame.create(H2FrameType.Headers, 0, 1, bad_hdr)
+            expect(build_h2_response(Url.parse("https://example.com/").unwrap(), [hdr_frame]).is_err()).to_equal(true)
+
+    context "JS sandbox and style guards":
+
+        it "blocks __proto__ assignment on JsObj and enforces const in JsScope":
+            var obj = JsObj.create(1)
+            obj.set_prop("__proto__", JsVal.Num(1.0))
+            expect(obj.has_prop("__proto__")).to_equal(false)
+            var scope = JsScope.new()
+            scope.declare("PI", JsVal.Num(3.14), true)
+            scope.set("PI", JsVal.Num(0.0))
+            expect(js_to_number(scope.get("PI"))).to_equal(3.14)
+
+        it "terminates deeply nested JS parsing and infinite loops":
+            var src = ""
+            var i = 0
+            while i < 200:
+                src = src + "("
+                i = i + 1
+            src = src + "1"
+            i = 0
+            while i < 200:
+                src = src + ")"
+                i = i + 1
+            val prog = js_parse(src)
+            expect(prog.body.len()).to_be_greater_than(0)
+            var interp = JsInterp.new()
+            val v = interp.eval_source(r"while (true) { }")
+            expect(js_typeof(v)).to_equal("undefined")
+
+        it "drops unclosed CSS transform functions, ignores tiny perspective, and caps var() expansion":
+            val fns = parse_transform("rotate(45deg")
+            expect(fns.len()).to_equal(0)
+            val mat = transforms_to_matrix(parse_transform("perspective(0.00001px)"))
+            expect(mat.m[14]).to_equal(0.0)
+            var store = CustomPropertyStore.new(_quiet_logger())
+            store.set_property(1, "--big", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            var big_expr = ""
+            var k = 0
+            while k < 16:
+                big_expr = big_expr + "var(--big)"
+                k = k + 1
+            val resolved_ok = animation_css_value_text(store.resolve_var(big_expr, 1))
+            expect(resolved_ok.len()).to_equal(512)
+            # Exponential expansion bomb exceeds CUSTOM_PROPERTY_MAX_EXPANDED_BYTES and fails closed to Initial
+            store.set_property(2, "--b0", "0123456789012345678901234567890123456789012345678901234567890123")
+            store.set_property(2, "--b1", "var(--b0)var(--b0)var(--b0)var(--b0)var(--b0)var(--b0)var(--b0)var(--b0)")
+            store.set_property(2, "--b2", "var(--b1)var(--b1)var(--b1)var(--b1)var(--b1)var(--b1)var(--b1)var(--b1)")
+            store.set_property(2, "--b3", "var(--b2)var(--b2)var(--b2)var(--b2)var(--b2)var(--b2)var(--b2)var(--b2)")
+            store.set_property(2, "--b4", "var(--b3)var(--b3)var(--b3)var(--b3)var(--b3)var(--b3)var(--b3)var(--b3)")
+            val bomb_res = animation_css_value_text(store.resolve_var("var(--b4)", 2))
+            expect(bomb_res).to_equal("initial")

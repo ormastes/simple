@@ -64,8 +64,12 @@ fn _collect_cells(row: BeDomNode) -> [BeDomNode]:
             cells.push(k)
     cells
 
+use std.gc_async_mut.gpu.browser_engine.dom_limits.{HTML_MAX_TREE_DEPTH}
+
+val HTML_MAX_COLSPAN: i32 = 1000
+
 fn _get_colspan(cell: BeDomNode) -> i32:
-    """Return colspan attribute value, defaulting to 1."""
+    """Return colspan attribute value, defaulting to 1 (capped per HTML §4.9.12.1)."""
     val cs = be_dom_get_attr(cell, "colspan")
     if cs == "":
         return 1
@@ -97,9 +101,14 @@ fn _get_colspan(cell: BeDomNode) -> i32:
         elif ch == "9":
             d = 9
         if d >= 0:
-            v = v * 10 + d
+            if v < HTML_MAX_COLSPAN:
+                v = v * 10 + d
+            if v > HTML_MAX_COLSPAN:
+                v = HTML_MAX_COLSPAN
     if v <= 0:
         1
+    elif v > HTML_MAX_COLSPAN:
+        HTML_MAX_COLSPAN
     else:
         v
 
@@ -260,17 +269,21 @@ fn simple_web_fixed_table_column_count(
                 while col < active_rows.len().to_i32() and active_rows[col] > 0:
                     col = col + 1
                 val raw_cspan = css_int(attr_value(nodes[cell].attrs_raw, "colspan"))
-                val cspan = if raw_cspan > 0: raw_cspan else: 1
+                val cspan = if raw_cspan > 0: (if raw_cspan > HTML_MAX_COLSPAN: HTML_MAX_COLSPAN else: raw_cspan) else: 1
                 val rspan = simple_web_fixed_table_cell_rowspan(nodes[cell], rem)
-                while active_rows.len().to_i32() < col + cspan:
+                if col >= HTML_MAX_COLSPAN:
+                    cell = child_index.next_sibling[cell]
+                    continue
+                val clamped_end = if col + cspan > HTML_MAX_COLSPAN: HTML_MAX_COLSPAN else: col + cspan
+                while active_rows.len().to_i32() < clamped_end:
                     active_rows.push(0)
                 if rspan > 1:
                     var k = col
-                    while k < col + cspan:
+                    while k < clamped_end:
                         if rspan > active_rows[k]:
                             active_rows[k] = rspan
                         k = k + 1
-                col = col + cspan
+                col = clamped_end
                 if col > columns:
                     columns = col
             cell = child_index.next_sibling[cell]
@@ -417,6 +430,11 @@ val M14_TABLE_BORDER_SPACING = 0
 
 fn _m14_table_text_of(node: BeDomNode) -> text:
     """Concatenated text content of `node` and its descendants."""
+    _m14_table_text_of_depth(node, 0)
+
+fn _m14_table_text_of_depth(node: BeDomNode, depth: i32) -> text:
+    if depth > HTML_MAX_TREE_DEPTH:
+        return ""
     val tag = be_dom_get_tag(node)
     if tag == "#text":
         return node.data
@@ -424,7 +442,7 @@ fn _m14_table_text_of(node: BeDomNode) -> text:
     val kids = be_dom_get_children(node)
     var i = 0
     while i < kids.len():
-        out = out + _m14_table_text_of(kids[i])
+        out = out + _m14_table_text_of_depth(kids[i], depth + 1)
         i = i + 1
     out
 

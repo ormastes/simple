@@ -245,6 +245,7 @@ pub(super) fn cli_arg_at(index: i64) -> String {
 /// print(args[0])             # Program name
 /// ```
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_get_args() -> RuntimeValue {
     // Auto-initialize from std::env::args() if not already set
     // (for standalone binaries)

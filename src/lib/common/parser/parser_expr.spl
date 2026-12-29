@@ -5,13 +5,18 @@
 
 use std.parser.lexer (Token, TokenKind)
 use std.parser.ast (Expr, Stmt, Pattern, TypeExpr, BinOp, UnaryOp, Literal, MatchArm)
-use lib.common.parser.parser.{Parser, ParseError, parse_expr}
+use lib.common.parser.parser.{Parser, ParseError, parse_expr, parse_expr_with_depth}
 
 impl Parser:
     # ===== Expression Parsing =====
 
     me parse_expression() -> Result<Expr, ParseError>:
-        self.parse_pipeline()
+        match self.enter_depth():
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        val res = self.parse_pipeline()
+        self.exit_depth()
+        res
 
     me parse_pipeline() -> Result<Expr, ParseError>:
         match self.parse_logical_or():
@@ -70,8 +75,13 @@ impl Parser:
     # `not a == b` is not (a == b); `not a and b` is (not a) and b.
     me parse_logical_not() -> Result<Expr, ParseError>:
         if self.check("not"):
+            match self.enter_depth():
+                case Err(e): return Err(e)
+                case Ok(_): ()
             self.advance()
-            match self.parse_logical_not():
+            val res = self.parse_logical_not()
+            self.exit_depth()
+            match res:
                 case Ok(operand):
                     Ok(Expr.Unary(UnaryOp.Not, operand))
                 case Err(e):
@@ -297,8 +307,13 @@ impl Parser:
         match self.parse_unary():
             case Ok(left):
                 if self.check("**"):
+                    match self.enter_depth():
+                        case Err(e): return Err(e)
+                        case Ok(_): ()
                     self.advance()
-                    match self.parse_power():
+                    val res = self.parse_power()
+                    self.exit_depth()
+                    match res:
                         case Ok(right):
                             Ok(Expr.Binary(BinOp.Pow, left, right))
                         case Err(e):
@@ -309,6 +324,14 @@ impl Parser:
                 Err(e)
 
     me parse_unary() -> Result<Expr, ParseError>:
+        match self.enter_depth():
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        val res = self._parse_unary_inner()
+        self.exit_depth()
+        res
+
+    me _parse_unary_inner() -> Result<Expr, ParseError>:
         if self.check("await"):
             self.advance()
             match self.parse_unary():
@@ -844,6 +867,14 @@ impl Parser:
         Ok(Pattern.Struct(name, fields))
 
     me parse_pattern() -> Result<Pattern, ParseError>:
+        match self.enter_depth():
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        val res = self._parse_pattern_inner()
+        self.exit_depth()
+        res
+
+    me _parse_pattern_inner() -> Result<Pattern, ParseError>:
         val token = self.peek()
         match token.kind:
             case TokenKind.Identifier("_"):
@@ -944,22 +975,22 @@ impl Parser:
 
     me parse_string_interpolation(s: text) -> Result<Expr, ParseError>:
         var parts: [Expr] = []
-        var current = ""
+        var current_parts: [text] = []
         var i = 0
         var in_brace = false
-        var brace_content = ""
+        var brace_parts: [text] = []
 
         while i < s.len():
             val ch = s[i:i + 1]
 
             if ch == "{" and not in_brace:
-                if current.len() > 0:
-                    parts.push(Expr.Literal(Literal.String(current)))
-                    current = ""
+                if current_parts.len() > 0:
+                    parts.push(Expr.Literal(Literal.String(current_parts.join(""))))
+                    current_parts = []
                 in_brace = true
-                brace_content = ""
+                brace_parts = []
             elif ch == "}" and in_brace:
-                match parse_expr(brace_content):
+                match parse_expr_with_depth(brace_parts.join(""), self.depth + 1):
                     case Ok(expr):
                         parts.push(expr)
                     case Err(e):
@@ -969,16 +1000,16 @@ impl Parser:
                             column: self.peek().column
                         ))
                 in_brace = false
-                brace_content = ""
+                brace_parts = []
             elif in_brace:
-                brace_content = brace_content + ch
+                brace_parts.push(ch)
             else:
-                current = current + ch
+                current_parts.push(ch)
 
             i = i + 1
 
-        if current.len() > 0:
-            parts.push(Expr.Literal(Literal.String(current)))
+        if current_parts.len() > 0:
+            parts.push(Expr.Literal(Literal.String(current_parts.join(""))))
 
         Ok(Expr.StringInterpolation(parts))
 
@@ -1072,6 +1103,14 @@ impl Parser:
                 Err(e)
 
     me parse_type() -> Result<TypeExpr, ParseError>:
+        match self.enter_depth():
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        val res = self._parse_type_inner()
+        self.exit_depth()
+        res
+
+    me _parse_type_inner() -> Result<TypeExpr, ParseError>:
         match self.peek().kind:
             case TokenKind.Identifier(name):
                 self.advance()
@@ -1153,7 +1192,7 @@ fn integer_literal(raw: text, negative: bool) -> Result<Literal, text>:
             if value > (max_i64 - d) / radix:
                 # The magnitude 2^63 is exactly one step past the i64 max
                 # check on the final digit; only unary minus can use it.
-                if negative and i == digits.len() - 1 and value == (max_i64 - d) / radix + 1:
+                if negative and i == digits.len() - 1 and d == 0 and (max_i64 % radix) == radix - 1 and value == max_i64 / radix + 1:
                     return Ok(Literal.Int(-9223372036854775807 - 1))
                 return Err("integer literal out of range: {raw}")
             value = value * radix + d

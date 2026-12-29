@@ -67,7 +67,7 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
     engine2d_draw_ir_glass_material_pixels
 }
 use std.common.gpu.font_atlas_composite.{font_atlas_subrect_pixels, font_destination_origin}
-use std.common.ui.draw_ir_round_clip.{draw_ir_round_clip_value, draw_ir_round_clip_with}
+use std.common.ui.draw_ir_round_clip.{DRAW_IR_ROUND_CLIP, draw_ir_round_clip_value, draw_ir_round_clip_with}
 use std.gc_async_mut.gpu.engine2d.helpers.round_clip.{
     engine2d_round_clip_apply, engine2d_round_clip_blocks, engine2d_round_clip_coverage,
     engine2d_round_clip_parse, engine2d_round_clip_tables}
@@ -2058,6 +2058,25 @@ fn _engine2d_draw_ir_fresh_device_rect_style_supported(style: [DrawIrStyleProp])
             return false
     true
 
+fn _engine2d_draw_ir_fresh_device_rect_style_supported_checked(style: [DrawIrStyleProp], ignore_round_clip: bool) -> bool:
+    var idx = 0
+    for prop in style:
+        if ignore_round_clip and idx == 0 and prop.key == DRAW_IR_ROUND_CLIP and prop.value != "":
+            idx = idx + 1
+            continue
+        val key = prop.key
+        val identity = key == "source" or key == "part" or key == "z-index" or key == "focused" or key == "image-role" or key == "dash-runs"
+        val background = key == "background-color" or key == "background-image" or key == "background-image-source-css" or key == "background-image-capability" or key == "background-image-composite-mode" or key == "background-image-fallback" or key == "background-image-fallback-reason"
+        val border = key == "border-radius" or key == "border-top-left-radius" or key == "border-top-right-radius" or key == "border-bottom-right-radius" or key == "border-bottom-left-radius" or key == "border-top-width" or key == "border-right-width" or key == "border-bottom-width" or key == "border-left-width" or key == "border-top-color" or key == "border-right-color" or key == "border-bottom-color" or key == "border-left-color"
+        val shadow = key == "box-shadow" or key == "box-shadow-raw" or key == "box-shadow-blur-radius" or key == "box-shadow-inset" or engine2d_draw_ir_typed_shadow_key_supported(key)
+        val backdrop = key == "backdrop-filter" or key == "backdrop-filter-capability" or key == "backdrop-filter-requested-target" or key == "backdrop-filter-realized" or key == "backdrop-filter-realized-blur-radius-px" or key == "backdrop-filter-realized-saturation-milli" or key == "backdrop-filter-reduction-reason" or key == "backdrop-filter-fallback" or key == "backdrop-filter-fallback-target" or key == "backdrop-filter-fallback-reason" or key == "backdrop-filter-fallback-material-hash"
+        val typography = key == "color" or key == "font-family" or key == "font-size" or key == "font-weight"
+        val wm_metadata = key == "wm-theme-schema" or key == "wm-theme-id" or key == "wm-theme-family-id" or key == "wm-theme-source-reference" or key == "wm-theme-source-manifest-sha256" or key == "wm-theme-material-sha256" or key == "wm-material-request" or key == "wm-material-surface-alpha-milli"
+        if not (identity or background or border or shadow or backdrop or typography or wm_metadata):
+            return false
+        idx = idx + 1
+    true
+
 fn _engine2d_draw_ir_fresh_device_command_supported(command: DrawIrCommand, images: [Engine2dResolvedDrawIrImage], width: i32, height: i32, allow_clipped: bool, allow_translucent_initializer: bool) -> bool:
     if command.fractional_geometry.is_some() or draw_ir_command_has_unsupported_v4_state(command):
         return false
@@ -2169,6 +2188,100 @@ fn _engine2d_draw_ir_fresh_device_initializes_target(command: DrawIrCommand, ima
         return (metadata.valid and metadata.repeat == "repeat" and
             _engine2d_draw_ir_image_is_opaque(images[image_index]))
     _engine2d_draw_ir_image_is_opaque(images[image_index])
+
+fn _engine2d_draw_ir_fresh_device_initializer_metadata_only_checked(style: [DrawIrStyleProp], ignore_round_clip: bool) -> bool:
+    var idx = 0
+    for prop in style:
+        if ignore_round_clip and idx == 0 and prop.key == DRAW_IR_ROUND_CLIP and prop.value != "":
+            idx = idx + 1
+            continue
+        val key = prop.key
+        if not (key == "source" or key == "part" or key == "z-index" or
+            key == "focused" or key == "backdrop-filter-fallback-material-hash"):
+            return false
+        idx = idx + 1
+    true
+
+fn _engine2d_draw_ir_fresh_device_initializes_target_checked(command: DrawIrCommand, images: [Engine2dResolvedDrawIrImage], width: i32, height: i32, ignore_round_clip: bool) -> bool:
+    if command.x != 0 or command.y != 0 or command.width != width or command.height != height:
+        return false
+    if command.kind == "rect":
+        return _engine2d_draw_ir_fresh_device_initializer_metadata_only_checked(command.computed_style, ignore_round_clip) and ((command.color >> 24) & 0xFFu32) == 0xFFu32
+    _engine2d_draw_ir_fresh_device_initializes_target(command, images, width, height)
+
+fn _engine2d_draw_ir_fresh_device_command_supported_checked(command: DrawIrCommand, images: [Engine2dResolvedDrawIrImage], width: i32, height: i32, allow_clipped: bool, allow_translucent_initializer: bool, ignore_round_clip: bool) -> bool:
+    if not ignore_round_clip or command.kind != "rect" or command.computed_style.len() == 0 or command.computed_style[0].key != DRAW_IR_ROUND_CLIP or command.computed_style[0].value == "":
+        return _engine2d_draw_ir_fresh_device_command_supported(command, images, width, height, allow_clipped, allow_translucent_initializer)
+    if command.fractional_geometry.is_some() or draw_ir_command_has_unsupported_v4_state(command):
+        return false
+    val right = command.x.to_i64() + command.width.to_i64()
+    val bottom = command.y.to_i64() + command.height.to_i64()
+    if (command.width <= 0 or command.height <= 0 or right <= 0 or bottom <= 0 or
+        command.x >= width or command.y >= height):
+        return false
+    val wholly_bounded = command.x >= 0 and command.y >= 0 and right <= width.to_i64() and bottom <= height.to_i64()
+    if not allow_clipped and not wholly_bounded:
+        return false
+    if not _engine2d_draw_ir_fresh_device_rect_style_supported_checked(command.computed_style, true):
+        return false
+    val typed_shadows = engine2d_draw_ir_typed_box_shadows(command.computed_style)
+    var typed_shadow_admitted = (
+        typed_shadows.schema_present and typed_shadows.valid and
+        engine2d_draw_ir_typed_shadow_geometry_safe(
+            typed_shadows.layers, command.x, command.y, command.width, command.height, width, height)
+    )
+    if (typed_shadow_admitted and
+        engine2d_draw_ir_has_inset_shadow(typed_shadows.layers) and
+        not engine2d_draw_ir_mask_geometry_safe(command.x, command.y, command.width, command.height)):
+        typed_shadow_admitted = false
+    if (not typed_shadow_admitted and
+        not engine2d_draw_ir_legacy_shadow_safe(
+            command.computed_style, command.x, command.y, command.width, command.height, width, height)):
+        return false
+    val alpha = (command.color >> 24) & 0xFFu32
+    val pixel_work = command.width.to_i64() * command.height.to_i64()
+    val css_background_border_overlay = (
+        _engine2d_draw_ir_unique_style_value(command.computed_style, "image-role") ==
+        "css-background-border-overlay")
+    (alpha == 0xFFu32 or css_background_border_overlay or
+        (allow_translucent_initializer and alpha > 0u32)) and
+        pixel_work <= width.to_i64() * height.to_i64()
+
+fn _engine2d_draw_ir_fresh_device_reason_checked(composition: DrawIrComposition, images: [Engine2dResolvedDrawIrImage], width: i32, height: i32, ignore_round_clip: bool) -> text:
+    var first_command = true
+    for batch in composition.batches:
+        val embedding = batch.embedding
+        val right = embedding.x.to_i64() + embedding.width.to_i64()
+        val bottom = embedding.y.to_i64() + embedding.height.to_i64()
+        if (embedding.x < 0 or embedding.y < 0 or embedding.width <= 0 or embedding.height <= 0 or
+            right > width.to_i64() or bottom > height.to_i64() or
+            embedding.opacity_milli <= 0 or embedding.opacity_milli > 1000):
+            return "fresh-device-bounded-embedding-required"
+        val fills_target = embedding.x == 0 and embedding.y == 0 and embedding.width == width and embedding.height == height
+        if (not fills_target or embedding.opacity_milli < 1000) and embedding.surface_id == "":
+            return "fresh-device-embedded-surface-required"
+        if first_command and (not fills_target or embedding.opacity_milli != 1000):
+            return "fresh-device-opaque-full-target-first-command-required"
+        var command_index = 0
+        for command in batch.commands:
+            val allow_translucent_initializer = not fills_target and embedding.clip and command_index == 0
+            val style_empty_or_round_clip = command.computed_style.len() == 0 or (ignore_round_clip and command.computed_style.len() == 1 and command.computed_style[0].key == DRAW_IR_ROUND_CLIP and command.computed_style[0].value != "")
+            val translucent_over_opaque_root = (fills_target and
+                not css_opacity_group_surface(embedding.surface_id) and
+                embedding.opacity_milli == 1000 and not first_command and
+                command.kind == DRAW_IR_COMMAND_RECT and style_empty_or_round_clip)
+            if not _engine2d_draw_ir_fresh_device_command_supported_checked(command, images, embedding.width, embedding.height, not fills_target and embedding.clip, allow_translucent_initializer or translucent_over_opaque_root, ignore_round_clip):
+                return "fresh-device-command-preflight-required"
+            if first_command and not _engine2d_draw_ir_fresh_device_initializes_target_checked(command, images, width, height, ignore_round_clip):
+                return "fresh-device-opaque-full-target-first-command-required"
+            first_command = false
+            command_index = command_index + 1
+    if first_command:
+        return "fresh-device-nonempty-composition-required"
+    ""
+
+fn _engine2d_draw_ir_fresh_device_reason_square(composition: DrawIrComposition, images: [Engine2dResolvedDrawIrImage], width: i32, height: i32) -> text:
+    _engine2d_draw_ir_fresh_device_reason_checked(composition, images, width, height, true)
 
 fn _engine2d_draw_ir_fresh_device_reason(composition: DrawIrComposition, images: [Engine2dResolvedDrawIrImage], width: i32, height: i32) -> text:
     var first_command = true
@@ -4095,7 +4208,7 @@ class _Engine2dDrawIrLoopState:
             active_clip
         val clipped = _engine2d_draw_ir_image_damage(
             x, y, command, shown, offset_x, offset_y)
-        if clipped.valid:
+        if clipped.valid and command.width > 0 and command.height > 0 and image.width > 0 and image.height > 0:
             val destination_x = clipped.x - x
             val destination_y = clipped.y - y
             # Preallocate the exact crop size: the previous per-pixel push() built the
@@ -4109,6 +4222,7 @@ class _Engine2dDrawIrLoopState:
             val preallocated = crop_area > 0 and crop_area <= 2147483647
             if preallocated:
                 cropped = [0u32; crop_area.to_i32()]
+            val img_len = image.pixels.len().to_i64()
             var row = 0
             var write_at = 0
             while row < clipped.height:
@@ -4120,9 +4234,10 @@ class _Engine2dDrawIrLoopState:
                     val source_y = (
                         (destination_y + row).to_i64() * image.height.to_i64() /
                         command.height.to_i64()).to_i32()
+                    val src_idx = source_y.to_i64() * image.width.to_i64() + source_x.to_i64()
+                    val px = if src_idx >= 0 and src_idx < img_len: image.pixels[src_idx] else: 0u32
                     if preallocated:
-                        cropped[write_at] = image.pixels[
-                            source_y * image.width + source_x]
+                        cropped[write_at] = px
                         write_at += 1
                     else:
                         cropped.push(image.pixels[
@@ -6465,8 +6580,8 @@ fn engine2d_draw_ir_render_composition_damaged_with_images(
     # callers (single-root composition fast path, deferred-CPU lane) replay
     # sparse damage on an already-seeded surface and must not be forced to
     # open with an opaque full-target command.
-    val preflight_reason = _engine2d_draw_ir_fresh_device_reason(
-        _engine2d_draw_ir_square_corners(composition), images, engine.width(), engine.height())
+    val preflight_reason = _engine2d_draw_ir_fresh_device_reason_square(
+        composition, images, engine.width(), engine.height())
     if preflight_reason != "":
         return Engine2dDrawIrTileOutcome(
             engine: engine, tiles_total: 0, tiles_rendered: 0,

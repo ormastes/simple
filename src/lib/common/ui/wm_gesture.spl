@@ -12,6 +12,7 @@ val WM_GESTURE_MIN_HEIGHT: i32 = 120
 val WM_SNAP_EDGE_THRESHOLD: i32 = 34
 val WM_SNAP_GAP: i32 = 10
 val WM_SNAP_TASKBAR_RESERVE: i32 = 68
+val WM_ARRANGE_MAX_WINDOWS: i32 = 1024
 
 struct WmGestureState:
     active: bool
@@ -34,6 +35,13 @@ struct WmGestureStep:
     snap_zone: text       # "" | "left" | "right" | "full"
     snap_rect: SharedWmRect
     state: WmGestureState # state for the next step
+
+fn _wm_gesture_clamp_i32(v: i64) -> i32:
+    if v < -2147483648:
+        return (-2147483648).to_i32()
+    if v > 2147483647:
+        return (2147483647).to_i32()
+    v.to_i32()
 
 fn _wm_gesture_max(a: i32, b: i32) -> i32:
     if a > b: a else: b
@@ -59,7 +67,12 @@ pub fn wm_gesture_begin(kind: text, surface_id: text, source: text, direction: t
 pub fn wm_gesture_drag_rect(origin: SharedWmRect, dx: i32, dy: i32, desktop_w: i32, desktop_h: i32) -> SharedWmRect:
     """Origin moved by the pointer delta, kept inside the work area."""
     shared_wm_clamp_rect_origin(
-        _wm_gesture_rect(origin.x + dx, origin.y + dy, origin.width, origin.height),
+        _wm_gesture_rect(
+            _wm_gesture_clamp_i32(origin.x.to_i64() + dx.to_i64()),
+            _wm_gesture_clamp_i32(origin.y.to_i64() + dy.to_i64()),
+            origin.width,
+            origin.height
+        ),
         _wm_gesture_work_area(desktop_w, desktop_h)
     )
 
@@ -68,19 +81,44 @@ pub fn wm_gesture_resize_rect(origin: SharedWmRect, direction: text, dx: i32, dy
     """Only the grabbed edges move. An edge stops at the border of the work
     area (or where it already was, if outside) and at the minimum window size."""
     val area = _wm_gesture_work_area(desktop_w, desktop_h)
-    var left = origin.x
-    var top = origin.y
-    var right = origin.x + origin.width
-    var bottom = origin.y + origin.height
+    var left: i64 = origin.x.to_i64()
+    var top: i64 = origin.y.to_i64()
+    var right: i64 = left + origin.width.to_i64()
+    var bottom: i64 = top + origin.height.to_i64()
+    val area_w: i64 = area.width.to_i64()
+    val area_h: i64 = area.height.to_i64()
+    val min_w: i64 = WM_GESTURE_MIN_WIDTH.to_i64()
+    val min_h: i64 = WM_GESTURE_MIN_HEIGHT.to_i64()
     if direction.contains("e"):
-        right = _wm_gesture_max(_wm_gesture_min(right + dx, _wm_gesture_max(right, area.width)), left + WM_GESTURE_MIN_WIDTH)
+        val max_r = if right > area_w: right else: area_w
+        val moved_r = right + dx.to_i64()
+        val capped_r = if moved_r < max_r: moved_r else: max_r
+        val floor_r = left + min_w
+        right = if capped_r > floor_r: capped_r else: floor_r
     if direction.contains("s"):
-        bottom = _wm_gesture_max(_wm_gesture_min(bottom + dy, _wm_gesture_max(bottom, area.height)), top + WM_GESTURE_MIN_HEIGHT)
+        val max_b = if bottom > area_h: bottom else: area_h
+        val moved_b = bottom + dy.to_i64()
+        val capped_b = if moved_b < max_b: moved_b else: max_b
+        val floor_b = top + min_h
+        bottom = if capped_b > floor_b: capped_b else: floor_b
     if direction.contains("w"):
-        left = _wm_gesture_min(_wm_gesture_max(left + dx, _wm_gesture_min(left, 0)), right - WM_GESTURE_MIN_WIDTH)
+        val min_l = if left < 0: left else: 0
+        val moved_l = left + dx.to_i64()
+        val floored_l = if moved_l > min_l: moved_l else: min_l
+        val ceil_l = right - min_w
+        left = if floored_l < ceil_l: floored_l else: ceil_l
     if direction.contains("n"):
-        top = _wm_gesture_min(_wm_gesture_max(top + dy, _wm_gesture_min(top, 0)), bottom - WM_GESTURE_MIN_HEIGHT)
-    _wm_gesture_rect(left, top, right - left, bottom - top)
+        val min_t = if top < 0: top else: 0
+        val moved_t = top + dy.to_i64()
+        val floored_t = if moved_t > min_t: moved_t else: min_t
+        val ceil_t = bottom - min_h
+        top = if floored_t < ceil_t: floored_t else: ceil_t
+    _wm_gesture_rect(
+        _wm_gesture_clamp_i32(left),
+        _wm_gesture_clamp_i32(top),
+        _wm_gesture_clamp_i32(right - left),
+        _wm_gesture_clamp_i32(bottom - top)
+    )
 
 @allow(primitive_api)  # raw pointer position and desktop size in desktop pixels
 pub fn wm_snap_zone_at(x: i32, y: i32, desktop_w: i32) -> text:
@@ -107,15 +145,16 @@ pub fn wm_snap_zone_rect(zone: text, desktop_w: i32, desktop_h: i32) -> SharedWm
     _wm_gesture_rect(0, 0, 0, 0)
 
 fn _wm_arrange_scale_pct(value: i32, pct: i32) -> i32:
-    (value * pct + 50) / 100
+    _wm_gesture_clamp_i32((value.to_i64() * pct.to_i64() + 50) / 100)
 
 fn _wm_arrange_isqrt_ceil(n: i32) -> i32:
     if n <= 1:
         return 1
-    var c: i32 = 1
-    while c * c < n:
+    val n64 = n.to_i64()
+    var c: i64 = 1
+    while c * c < n64:
         c = c + 1
-    c
+    _wm_gesture_clamp_i32(c)
 
 @allow(primitive_api)  # arrange mode identifier validation predicate
 pub fn wm_arrange_mode_valid(mode: text) -> bool:
@@ -179,9 +218,10 @@ pub fn wm_arrange_rects(count: i32, mode: text, desktop_w: i32, desktop_h: i32) 
     var out: [SharedWmRect] = []
     if count <= 0 or not wm_arrange_mode_valid(mode):
         return out
+    val capped = _wm_gesture_min(count, WM_ARRANGE_MAX_WINDOWS)
     var i: i32 = 0
-    while i < count:
-        out.push(wm_arrange_rect_for_index(i, count, mode, desktop_w, desktop_h))
+    while i < capped:
+        out.push(wm_arrange_rect_for_index(i, capped, mode, desktop_w, desktop_h))
         i = i + 1
     out
 

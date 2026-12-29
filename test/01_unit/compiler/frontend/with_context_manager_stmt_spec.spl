@@ -1,0 +1,116 @@
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+"""
+Unit tests for bare `with EXPR:` context-manager statements in the pure-Simple parser:
+1. `with lock:` invokes `__enter__()` and `__exit__(nil)` directly on an identifier receiver
+   so mutations are preserved in place.
+2. `with expr:` invokes `__enter__()` and `__exit__(nil)` on a non-identifier expression.
+3. `with res as r:` keeps the existing `.close()` semantics unchanged.
+4. Soft keyword `with` still parses as an ordinary identifier in bindings/assignments.
+"""
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_single(name: text, src: text) -> text:
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse_error: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(parsed)
+    if lowering.errors.len() > 0:
+        var msgs: [text] = []
+        for e in lowering.errors:
+            msgs.push(e.message)
+        return "hir_error: " + msgs.join("; ")
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(hir, none, {name: hir}):
+        case Ok(BackendResult.Value(Value.Int(n))): "{n}"
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(v)): "{v}"
+        case Ok(_): "no value"
+        case Err(e):
+            "runtime_error: " + e.message
+
+describe "bare with EXPR: context-manager statement":
+    it "runs __enter__ and __exit__(nil) directly on an identifier receiver":
+        val src = """class LockBox:
+    locked: bool
+    events: text
+
+    static fn create() -> LockBox:
+        LockBox(locked: false, events: "")
+
+    me __enter__():
+        self.locked = true
+        self.events = self.events + "enter;"
+
+    me __exit__(exc):
+        self.locked = false
+        self.events = self.events + "exit;"
+
+fn main() -> text:
+    var lock = LockBox.create()
+    var inside = ""
+    with lock:
+        inside = if lock.locked: "locked;" else: "unlocked;"
+    inside + lock.events + (if lock.locked: "still" else: "clear")
+"""
+        expect(run_single("bare_with_ident", src)).to_equal("locked;enter;exit;clear")
+
+    it "runs __enter__ and __exit__(nil) on a non-identifier expression":
+        val src = """var log: text = ""
+
+class ExprCtx:
+    tag: text
+
+    fn __enter__():
+        log = log + "enter:" + self.tag + ";"
+
+    fn __exit__(exc):
+        log = log + "exit:" + self.tag + ";"
+
+fn make_ctx(tag: text) -> ExprCtx:
+    log = log + "mk:" + tag + ";"
+    ExprCtx(tag: tag)
+
+fn main() -> text:
+    with make_ctx("e"):
+        log = log + "body;"
+    log
+"""
+        expect(run_single("bare_with_expr", src)).to_equal("mk:e;enter:e;body;exit:e;")
+
+    it "keeps with EXPR as NAME: close() semantics unchanged":
+        val src = """var log: text = ""
+
+class Res:
+    tag: text
+
+    fn close():
+        log = log + "close:" + self.tag + ";"
+
+fn open_res(tag: text) -> Res:
+    log = log + "open:" + tag + ";"
+    Res(tag: tag)
+
+fn main() -> text:
+    with open_res("r") as r:
+        log = log + "use:" + r.tag + ";"
+    log
+"""
+        expect(run_single("with_as_close", src)).to_equal("open:r;use:r;close:r;")
+
+    it "keeps soft keyword with usable as an ordinary identifier":
+        val src = """fn main() -> i64:
+    val with = 42
+    var other = 0
+    other = with + 1
+    other
+"""
+        expect(run_single("soft_kw_with", src)).to_equal("43")

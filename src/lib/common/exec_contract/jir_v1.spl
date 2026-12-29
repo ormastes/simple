@@ -473,6 +473,7 @@ fn _jir_check_call_shape(types: [i64], signature: JirSignature, dst: i64, args: 
 
 fn _jir_check_inst(module: JirModule, imports: [JirImport], types: [i64], inst: JirInst) -> i64:
     if inst.op == JIR_OP_CONST_I32:
+        if inst.imm < -2147483648 or inst.imm > 2147483647: return JIR_E_IMMEDIATE
         return _jir_expect(types, inst.dst, JIR_TYPE_I32)
     if inst.op == JIR_OP_CONST_I64:
         return _jir_expect(types, inst.dst, JIR_TYPE_I64)
@@ -535,7 +536,9 @@ fn _jir_check_inst(module: JirModule, imports: [JirImport], types: [i64], inst: 
         return _jir_expect(types, inst.dst, val_ty)
     if inst.op == JIR_OP_CALL:
         if inst.a < 0 or inst.a >= module.functions.len(): return JIR_E_FUNCTION_INDEX
-        val target_sig = module.signatures[module.functions[inst.a].signature]
+        val target_sig_idx = module.functions[inst.a].signature
+        if target_sig_idx < 0 or target_sig_idx >= module.signatures.len(): return JIR_E_SIGNATURE_INDEX
+        val target_sig = module.signatures[target_sig_idx]
         return _jir_check_call_shape(types, target_sig, inst.dst, inst.args)
     if inst.op == JIR_OP_HOST_CALL:
         if inst.a < 0 or inst.a >= imports.len(): return JIR_E_IMPORT_INDEX
@@ -571,14 +574,16 @@ fn _jir_check_term(types: [i64], block_count: i64, result: i64, term: JirTermina
         val default_block = _jir_check_block_index(block_count, term.target)
         if default_block != 0: return default_block
         if term.case_values.len() != term.case_blocks.len(): return JIR_E_TERMINATOR
+        var seen_cases: Dict<i64, bool> = {}
         for index in 0..term.case_values.len():
             val target = _jir_check_block_index(block_count, term.case_blocks[index])
             if target != 0: return target
-            for earlier in 0..index:
-                if term.case_values[earlier] == term.case_values[index]: return JIR_E_SWITCH_DUPLICATE
+            val cv = term.case_values[index]
+            if seen_cases.contains_key(cv): return JIR_E_SWITCH_DUPLICATE
+            seen_cases[cv] = true
         return 0
     if term.tag == JIR_TERM_TRAP:
-        if term.code <= 0: return JIR_E_TRAP_CODE
+        if term.code <= 0 or term.code > 4294967295: return JIR_E_TRAP_CODE
         return 0
     JIR_E_TERMINATOR
 
@@ -755,32 +760,41 @@ fn _jir_check_lowerable(module: JirModule) -> i64:
             if not _jir_is_lowered_type(code): return JIR_E_NOT_LOWERED
         for block in function.blocks:
             for inst in block.insts:
-                if inst.op == JIR_OP_HOST_CALL and inst.args.len() > JIR_MAX_CALL_ARGS:
+                if (inst.op == JIR_OP_HOST_CALL or inst.op == JIR_OP_CALL) and inst.args.len() > JIR_MAX_CALL_ARGS:
                     return JIR_E_NOT_LOWERED
     0
 
 pub fn jir_validate_with_imports(module: JirModule, imports: [JirImport], limits: JirLimits) -> i64:
     if module.language < 1 or module.language > 4: return JIR_E_HEADER_FIELD
+    if module.semantic_version < 0 or module.semantic_version > 4294967295: return JIR_E_HEADER_FIELD
+    val hard = jir_limits_hard()
+    val eff_limits = JirLimits(
+        max_functions: if limits.max_functions < hard.max_functions: limits.max_functions else: hard.max_functions,
+        max_blocks: if limits.max_blocks < hard.max_blocks: limits.max_blocks else: hard.max_blocks,
+        max_instructions: if limits.max_instructions < hard.max_instructions: limits.max_instructions else: hard.max_instructions,
+        max_registers: if limits.max_registers < hard.max_registers: limits.max_registers else: hard.max_registers
+    )
     for signature in module.signatures:
-        if signature.params.len() > limits.max_registers: return JIR_E_LIMIT
+        if signature.params.len() > eff_limits.max_registers: return JIR_E_LIMIT
         for code in signature.params:
             if not _jir_is_value_type(code): return JIR_E_TYPE_CODE
         if not _jir_is_value_type(signature.result) and signature.result != JIR_TYPE_UNIT: return JIR_E_TYPE_CODE
     for imp in imports:
+        if imp.op_id < 0 or imp.op_id > 4294967295: return JIR_E_IMMEDIATE
         if imp.signature < 0 or imp.signature >= module.signatures.len(): return JIR_E_SIGNATURE_INDEX
         if (imp.effects & JIR_HOST_EFFECT_ALL) != imp.effects: return JIR_E_IMMEDIATE
-    if module.functions.len() > limits.max_functions: return JIR_E_LIMIT
+    if module.functions.len() > eff_limits.max_functions: return JIR_E_LIMIT
     var instruction_units = 0
     for function in module.functions:
         instruction_units = instruction_units + jir_instruction_units(function)
-    if instruction_units > limits.max_instructions: return JIR_E_LIMIT
+    if instruction_units > eff_limits.max_instructions: return JIR_E_LIMIT
     for function in module.functions:
-        val code = _jir_check_function(module, imports, function, limits)
+        val code = _jir_check_function(module, imports, function, eff_limits)
         if code != 0: return code
     var lowered_blocks = 0
     for function in module.functions:
         lowered_blocks = lowered_blocks + jir_lowered_block_count(function)
-    if lowered_blocks > limits.max_blocks: return JIR_E_LIMIT
+    if lowered_blocks > eff_limits.max_blocks: return JIR_E_LIMIT
     _jir_check_lowerable(module)
 
 # Producer-side validation: 0 when the seed is expected to accept the module,

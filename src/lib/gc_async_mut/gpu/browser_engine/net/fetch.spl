@@ -29,6 +29,7 @@ use std.gc_async_mut.gpu.browser_engine.net.cookie_store.{CookieStore, apply_def
 use std.gc_async_mut.gpu.browser_engine.security.cookie_policy.{
     apply_max_age, cookie_partition_key
 }
+use std.gc_async_mut.gpu.browser_engine.security.origin_policy.{same_origin}
 use std.io_runtime.{time_now_unix_micros}
 
 # Default maximum number of HTTP redirects to follow before aborting.
@@ -365,11 +366,17 @@ class FetchEngine:
         if should_redirect(response.status):
             val location = self.get_header(response.headers, "location")
             if val loc = location:
+                if not _cookie_source_boundary_valid(loc):
+                    return Err(network_error("Blocked redirect Location containing control bytes"))
                 self.logger.info("fetch: redirect {response.status} -> {loc}")
                 val resolved = self.resolve_redirect_url(request.url, loc)
                 if not resolved.?:
                     return Err(network_error("Unparseable redirect Location: {loc}"))
                 val redirect_url = resolved!
+                if redirect_url.scheme != "http" and redirect_url.scheme != "https":
+                    return Err(network_error(
+                        "Blocked redirect to unsupported scheme: {redirect_url.scheme}"
+                    ))
                 if request.url.scheme == "https" and redirect_url.scheme != "https":
                     return Err(network_error(
                         "Blocked insecure redirect from {request.url.to_text()} to {redirect_url.to_text()}"
@@ -497,10 +504,10 @@ class FetchEngine:
         else:
             original.body
 
-        # Strip credentials across origins and representation headers on rewrite.
+        # Strip credentials across origins (fail-closed on opaque/malformed) and representation headers on rewrite.
         val original_origin = Origin.from_url(original.url)
         val new_origin = Origin.from_url(new_url)
-        val is_cross_origin = (original_origin.to_text() != new_origin.to_text())
+        val is_cross_origin = not same_origin(original_origin, new_origin)
 
         var new_headers = ""
         for line in original.headers.split("\r\n"):
@@ -572,7 +579,9 @@ fn request_cache_eligible(request: FetchRequest) -> bool:
     if credentials_allows_cookies(request.credentials):
         return false
     val headers = request.headers.to_lower()
-    not headers.contains("authorization:") and not headers.contains("cookie:")
+    (not headers.contains("authorization:") and
+        not headers.contains("proxy-authorization:") and
+        not headers.contains("cookie:"))
 
 fn redirect_location_has_absolute_scheme(location: text) -> bool:
     """Whether `location` starts with an RFC 3986 scheme and `:`."""
@@ -645,7 +654,8 @@ fn fetch_redirect_rewrites_to_get(status: i64, method: text) -> bool:
 fn fetch_redirect_body_header(name: text) -> bool:
     (
         name == "content-type" or name == "content-encoding" or
-        name == "content-language" or name == "content-location"
+        name == "content-language" or name == "content-location" or
+        name == "content-length" or name == "transfer-encoding"
     )
 
 # Determine whether a response is eligible for HTTP caching.

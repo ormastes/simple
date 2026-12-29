@@ -1,0 +1,43 @@
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{extract_keyframes}
+
+describe "SimpleOS browser perf wave 1":
+    it "fast-exits extract_keyframes when no @keyframes keyword exists":
+        val css = "/* comment */ @media (min-width: 800px) { body { color: #111; } }"
+        val reg = extract_keyframes(css)
+        expect(reg.entries.len()).to_equal(0)
+        val short_reg = extract_keyframes("@key")
+        expect(short_reg.entries.len()).to_equal(0)
+
+    it "parses lowercase and uppercase @keyframes rules":
+        val lower_reg = extract_keyframes("@keyframes fade { from { color: #000000; } to { color: #ffffff; } }")
+        expect(lower_reg.entries.len()).to_equal(1)
+        expect(lower_reg.entries[0].name).to_equal("fade")
+        val upper_reg = extract_keyframes("@KEYFRAMES Pulse { 0% { color: #000000; } 100% { color: #ffffff; } }")
+        expect(upper_reg.entries.len()).to_equal(1)
+        expect(upper_reg.entries[0].name).to_equal("Pulse")
+
+    it "fixes ARM64 timer ABI, gates heap profiling, speeds up blend/fill kernels":
+        val stubs = file_read("examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c")
+        val timer_start = stubs.find("int64_t rt_time_now_unix_micros(void)")
+        expect(timer_start).to_be_greater_than(-1)
+        val timer_body = stubs.substring(timer_start, timer_start + 520)
+        expect(timer_body.contains("ENCODE_INT")).to_be(false)
+        expect(stubs.contains("#ifdef SIMPLEOS_HEAP_PROFILE")).to_be(true)
+        expect(stubs.contains("if (da == 255u) {")).to_be(true)
+        expect(stubs.contains("volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)(fb_addr")).to_be(false)
+        expect(stubs.contains("__asm__ volatile(\"dsb sy\" ::: \"memory\");")).to_be(true)
+        expect(stubs.contains("dup v0.2d, %[tv]")).to_be(true)
+        expect(stubs.contains("st1 {v0.2d}, [%[p]], #16")).to_be(true)
+
+    it "removes unconditional per-sector virtio-blk UART spam":
+        val ops = file_read("src/os/drivers/virtio/_VirtioBlk/driver_operations.spl")
+        expect(ops.contains("log_raw_println(\"[virtio-blk] owned read")).to_be(false)
+
+    it "adds a 1-sector FAT cache with invalidation in fat32_core.spl":
+        val fat = file_read("src/lib/nogc_async_mut/fs_driver/fat32_core.spl")
+        expect(fat.contains("_fat_cache_sector: u64")).to_be(true)
+        expect(fat.contains("_fat_cache_valid: bool")).to_be(true)
+        expect(fat.contains("self._fat_cache_sector = fat_sector")).to_be(true)
+        expect(fat.contains("self._fat_cache_valid = false")).to_be(true)

@@ -77,12 +77,21 @@ fn _vk_kernel(ops: VkOps, name: text, n_bufs: i64, push_size: i64) -> Result<VkK
 
 fn _vk_numel(shape: [i64]) -> i64:
     var n: i64 = 1
+    val max_i64: i64 = 9223372036854775807
     for d in shape:
+        if d < 0:
+            return -1
+        if d == 0:
+            return 0
+        if n > max_i64 / d:
+            return -1
         n = n * d
     n
 
 fn _vk_out_like(ops: VkOps, shape: [i64]) -> Result<VkTensor, text>:
     val n = _vk_numel(shape)
+    if n < 0:
+        return Err("Vulkan alloc: invalid or overflowing shape")
     val buf = vk_buffer_alloc(ops.dev, n)?
     Ok(VkTensor(buf: buf, n: n, shape: shape))
 
@@ -111,6 +120,8 @@ pub fn vk_tensor_download(ops: VkOps, t: VkTensor) -> Result<PureTensor, text>:
 # `bytes[offset .. offset + numel*4]` is copied into the mapped buffer in one go.
 pub fn vk_tensor_upload_f32_bytes(ops: VkOps, bytes: [u8], offset: i64, shape: [i64]) -> Result<VkTensor, text>:
     val n = _vk_numel(shape)
+    if n < 0 or n > 9223372036854775807 / 4:
+        return Err("Vulkan upload: invalid or overflowing shape")
     val buf = vk_buffer_alloc(ops.dev, n)?
     vk_buffer_upload_bytes(ops.dev, buf, 0, bytes, offset, n * 4)?
     Ok(VkTensor(buf: buf, n: n, shape: shape))
@@ -162,8 +173,10 @@ pub fn vk_tensor_silu(ops: VkOps, x: VkTensor) -> Result<VkTensor, text>:
 pub fn vk_tensor_attention(ops: VkOps, q: VkTensor, k_buf: VkTensor, v_buf: VkTensor, n_pos: i64, n_heads: i64, head_dim: i64) -> Result<VkTensor, text>:
     if n_pos > 1024 or n_pos < 1:
         return Err("Vulkan attention: n_pos {n_pos} outside 1..1024")
+    if n_heads < 1 or head_dim < 1 or n_heads > 9223372036854775807 / head_dim:
+        return Err("Vulkan attention: invalid heads {n_heads} x head_dim {head_dim}")
     val dim = n_heads * head_dim
-    if n_heads < 1 or head_dim < 1 or q.n != dim or k_buf.n < n_pos * dim or v_buf.n < n_pos * dim:
+    if q.n != dim or n_pos > k_buf.n / dim or n_pos > v_buf.n / dim:
         return Err("Vulkan attention: q {q.n} / k {k_buf.n} / v {v_buf.n} too small for {n_pos} positions of {dim}")
     val k = _vk_kernel(ops, "attention_f32", 4, 12)?
     val out = _vk_out_like(ops, [dim])?
@@ -202,7 +215,7 @@ pub fn vk_tensor_rope(ops: VkOps, x: VkTensor, pos: i64, n_heads: i64, head_dim:
 # Copy the [dim] vector `row` into row `pos` of the [capacity, dim] buffer, in place.
 pub fn vk_tensor_kv_write(ops: VkOps, buf: VkTensor, pos: i64, row: VkTensor) -> Result<i64, text>:
     val dim = buf.shape[1]
-    if pos < 0 or (pos + 1) * dim > buf.n or row.n != dim:
+    if dim <= 0 or pos < 0 or pos >= buf.n / dim or row.n != dim:
         return Err("Vulkan kv_write: pos {pos} / row size {row.n} does not fit buffer {buf.n} (dim {dim})")
     val k = _vk_kernel(ops, "kv_write_f32", 2, 8)?
     vk_dispatch(ops.dev, k, [buf.buf, row.buf], [pos, dim], (dim + 255) / 256)?
@@ -211,7 +224,7 @@ pub fn vk_tensor_kv_write(ops: VkOps, buf: VkTensor, pos: i64, row: VkTensor) ->
 # Row `row` of a [rows, cols] device buffer as a new [cols] device tensor.
 pub fn vk_tensor_row(ops: VkOps, table: VkTensor, row: i64) -> Result<VkTensor, text>:
     val cols = table.shape[1]
-    if row < 0 or (row + 1) * cols > table.n:
+    if cols <= 0 or row < 0 or row >= table.n / cols:
         return Err("Vulkan row: index {row} outside table of {table.n / cols} rows")
     val k = _vk_kernel(ops, "row_f32", 2, 8)?
     val out = _vk_out_like(ops, [cols])?

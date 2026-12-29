@@ -449,7 +449,14 @@ fn line_boxes_prefix(pairs: [i32], lines: i32) -> [i32]:
 # CSS 2.1 9.4.2: an inline subtree with no text, no preserved white space, no
 # replaced/atomic box and no non-zero horizontal margin/padding/border opens no
 # line box (Chrome 159: `<div><span></span></div>` is 0 tall).
+val _LAY_ENGINE_MAX_DEPTH: i32 = 256
+
 fn inline_subtree_is_empty(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32) -> bool:
+    _inline_subtree_is_empty_depth(nodes, styles, child_index, c, 0)
+
+fn _inline_subtree_is_empty_depth(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32, depth: i32) -> bool:
+    if depth >= _LAY_ENGINE_MAX_DEPTH:
+        return true
     val n = nodes[c]
     val st = styles[c]
     if n.tag == "#text":
@@ -462,7 +469,7 @@ fn inline_subtree_is_empty(nodes: [HNode], styles: [Style], child_index: HtmlChi
         return false
     var k = child_index.first_child[c]
     while k >= 0:
-        if not inline_subtree_is_empty(nodes, styles, child_index, k):
+        if not _inline_subtree_is_empty_depth(nodes, styles, child_index, k, depth + 1):
             return false
         k = child_index.next_sibling[k]
     true
@@ -471,6 +478,11 @@ fn inline_subtree_is_empty(nodes: [HNode], styles: [Style], child_index: HtmlChi
 # first word of a text run (the whole run under nowrap), descending into
 # plain inline elements; `atomic_w` for an atomic box.
 fn inline_first_fit_w(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32, atomic_w: i32) -> i32:
+    _inline_first_fit_w_depth(nodes, styles, child_index, c, atomic_w, 0)
+
+fn _inline_first_fit_w_depth(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32, atomic_w: i32, depth: i32) -> i32:
+    if depth >= _LAY_ENGINE_MAX_DEPTH:
+        return atomic_w
     val st = styles[c]
     if nodes[c].tag == "#text":
         if st.white_space_nowrap or st.white_space_pre:
@@ -480,7 +492,7 @@ fn inline_first_fit_w(nodes: [HNode], styles: [Style], child_index: HtmlChildInd
         val first = child_index.first_child[c]
         if first < 0:
             return 0
-        return inline_first_fit_w(nodes, styles, child_index, first, 0)
+        return _inline_first_fit_w_depth(nodes, styles, child_index, first, 0, depth + 1)
     atomic_w
 
 # True when `c` is the only in-flow child of `i`: floats, out-of-flow boxes
@@ -566,6 +578,11 @@ fn text_longest_word_advance(txt: text, st: Style) -> i32:
 # (adjacent inline boxes are not joined into one word), and a replaced child without
 # a width counts as its padding and border.
 fn flex_item_min_content_w(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
+    _flex_item_min_content_w_depth(nodes, styles, child_index, i, 0)
+
+fn _flex_item_min_content_w_depth(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, depth: i32) -> i32:
+    if depth >= _LAY_ENGINE_MAX_DEPTH:
+        return flex_item_frame_w(styles[i])
     var widest = 0
     var c = child_index.first_child[i]
     while c >= 0:  # cpu-lane-loop-ok: one pass over a flex item's subtree while sizing its row, not on any paint path
@@ -583,7 +600,7 @@ fn flex_item_min_content_w(nodes: [HNode], styles: [Style], child_index: HtmlChi
             val child_w = if cst.width_px > 0 or cst.width_zero:
                 css_outer_width(nodes[c], cst, cst.width_px)
             else:
-                flex_item_min_content_w(nodes, styles, child_index, c)
+                _flex_item_min_content_w_depth(nodes, styles, child_index, c, depth + 1)
             if child_w > widest:
                 widest = child_w
         c = child_index.next_sibling[c]
@@ -1509,6 +1526,14 @@ fn inline_subtree_horizontal_margins_w(
     nodes: [HNode], styles: [Style], child_index: HtmlChildIndex,
     i: i32, iw: i32
 ) -> i32:
+    _inline_subtree_horizontal_margins_w_depth(nodes, styles, child_index, i, iw, 0)
+
+fn _inline_subtree_horizontal_margins_w_depth(
+    nodes: [HNode], styles: [Style], child_index: HtmlChildIndex,
+    i: i32, iw: i32, depth: i32
+) -> i32:
+    if depth >= _LAY_ENGINE_MAX_DEPTH:
+        return 0
     var total = 0
     var c = child_index.first_child[i]
     while c >= 0:
@@ -1521,7 +1546,7 @@ fn inline_subtree_horizontal_margins_w(
             val cml = if cst.margin_l_auto: 0 else: resolve_horizontal_margin(cst.margin_l, cst.margin_l_pct, iw)
             val cmr = if cst.margin_r_auto: 0 else: resolve_horizontal_margin(cst.margin_r, cst.margin_r_pct, iw)
             total = total + cml + cmr
-            total = total + inline_subtree_horizontal_margins_w(nodes, styles, child_index, c, iw)
+            total = total + _inline_subtree_horizontal_margins_w_depth(nodes, styles, child_index, c, iw, depth + 1)
         c = child_index.next_sibling[c]
     total
 
@@ -2038,10 +2063,15 @@ fn layout_contain_boundary(nodes: [HNode], selected_structural_ids: [i64]) -> i3
 # so the recursion can never step outside this subtree. Used as the
 # proportionality oracle in the spec (subtree size vs. total node count).
 fn subtree_node_count(child_index: HtmlChildIndex, i: i32) -> i32:
+    _subtree_node_count_depth(child_index, i, 0)
+
+fn _subtree_node_count_depth(child_index: HtmlChildIndex, i: i32, depth: i32) -> i32:
+    if depth >= _LAY_ENGINE_MAX_DEPTH:
+        return 1
     var total = 1
     var child = child_index.first_child[i]
     while child >= 0:
-        total = total + subtree_node_count(child_index, child)
+        total = total + _subtree_node_count_depth(child_index, child, depth + 1)
         child = child_index.next_sibling[child]
     total
 

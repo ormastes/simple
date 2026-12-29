@@ -1,10 +1,29 @@
 # Pure evidence classification shared by host probes and tests.
 
 fn _host_env_json_text(value: text) -> text:
-    val escaped_slashes = value.replace("\\", "\\\\")
-    val escaped_quotes = escaped_slashes.replace("\"", "\\\"")
-    val escaped_newlines = escaped_quotes.replace("\n", "\\n")
-    "\"{escaped_newlines}\""
+    var parts: [text] = []
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b == 92:
+            parts.push("\\\\")
+        elif b == 34:
+            parts.push("\\\"")
+        elif b == 8:
+            parts.push("\\b")
+        elif b == 12:
+            parts.push("\\f")
+        elif b == 10:
+            parts.push("\\n")
+        elif b == 13:
+            parts.push("\\r")
+        elif b == 9:
+            parts.push("\\t")
+        elif b >= 32 and b != 127:
+            parts.push(value.slice(i, i + 1))
+        i = i + 1
+    "\"{parts.join(\"\")}\""
 
 fn _host_evidence_value_matches(evidence: text, key: text, expected: text) -> bool:
     val prefix = key + "="
@@ -227,14 +246,16 @@ fn _host_evidence_bounded_positive_decimal_value(evidence: text, key: text) -> i
     var value: i64 = -1
     for line in evidence.replace("\r\n", "\n").split("\n"):
         if line.starts_with(prefix):
-            if found or line.len() == prefix.byte_len() or line.len() > prefix.byte_len() + 9:
+            val p_len = prefix.byte_len()
+            val l_len = line.byte_len()
+            if found or l_len == p_len or l_len > p_len + 9:
                 return -1
-            var i = prefix.byte_len()
-            while i < line.len():
-                if not "0123456789".contains(line.char_at(i)):
+            var i = p_len
+            while i < l_len:
+                if not "0123456789".contains(line.slice(i, i + 1)):
                     return -1
                 i += 1
-            value = line.slice(prefix.byte_len(), line.byte_len()).to_int() ?? 0
+            value = line.slice(p_len, l_len).to_int() ?? 0
             found = true
     if found and value > 0:
         return value
@@ -577,14 +598,12 @@ struct TestHostEnv:
         true
 
     fn to_json() -> text:
-        var rows_json = ""
+        var parts: [text] = []
         var i = 0
         while i < self.rows.len():
-            if i > 0:
-                rows_json = rows_json + ","
-            rows_json = rows_json + self.rows[i].to_json()
+            parts.push(self.rows[i].to_json())
             i = i + 1
-        "{{\"schema\":\"simple-test-host-env-v1\",\"validation_reason\":{_host_env_json_text(self.validation_reason())},\"rows\":[{rows_json}]}"
+        "{{\"schema\":\"simple-test-host-env-v1\",\"validation_reason\":{_host_env_json_text(self.validation_reason())},\"rows\":[{parts.join(\",\")}]}"
 
 struct RenderPipelineReceipt:
     event_id: i64
@@ -639,7 +658,7 @@ struct RenderPipelineReceipt:
             return "not-device-readback"
         if self.width <= 0 or self.height <= 0:
             return "invalid-dimensions"
-        if self.stride != self.width * 4:
+        if self.stride.to_i64() != self.width.to_i64() * 4:
             return "invalid-stride"
         if self.format != "argb8888":
             return "invalid-format"

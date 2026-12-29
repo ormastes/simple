@@ -1,0 +1,111 @@
+# Prevention spec for native_module_initializers_sorted_by_name_2026-12-23
+# ([mir-shard] link-only parent process path).
+#
+# Verifies that when the link-only parent process skips frontend/HIR/MIR
+# lowering (empty hir_modules, mir_modules, native_module_input_fact_snapshots_v1,
+# and streaming-reclaimed empty ctx.sources), the driver still resolves the
+# entry module from source_*_owner, reconstructs import edges from Phase-1
+# sources, and emits topological preferred_init_order placing z_sets before
+# a_reads (for both source-path and logical-name __module_init_* spellings).
+
+use std.io_runtime.{file_read}
+use std.spec.{describe, expect, it, step}
+use compiler.common.config.{CompileOptions}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_phase_gates.{bootstrap_entry_module_name}
+use compiler.driver.driver_aot_native_output.{
+    driver_module_imports_from_sources_v1,
+    driver_preferred_module_init_order_for_context_v1
+}
+use compiler.backend.simpleos_native_guards.{simpleos_order_module_init_symbols_v1}
+
+describe "mir-shard link-only preferred_init_order prevention":
+    it "reconstructs z_sets before a_reads from the real native_module_order fixture sources":
+        step("load fixture source files into link-only CompileContext with empty HIR/MIR/snapshots")
+        val mod_a = "test.fixtures.compiler.native_module_order.a_reads"
+        val mod_box = "test.fixtures.compiler.native_module_order.box"
+        val mod_main = "test.fixtures.compiler.native_module_order.main"
+        val mod_z = "test.fixtures.compiler.native_module_order.z_sets"
+
+        val path_a = "test/fixtures/compiler/native_module_order/a_reads.spl"
+        val path_box = "test/fixtures/compiler/native_module_order/box.spl"
+        val path_main = "test/fixtures/compiler/native_module_order/main.spl"
+        val path_z = "test/fixtures/compiler/native_module_order/z_sets.spl"
+
+        var opts = CompileOptions.default()
+        opts.input_files = [path_main]
+        opts.bootstrap_input_count = 1
+        opts.bootstrap_input_0 = path_main
+        var ctx = CompileContext.create(opts)
+        # Simulate streaming preparse reclaim + link-only [mir-shard] state:
+        # ctx.sources, ctx.hir_modules, ctx.mir_modules, and
+        # ctx.native_module_input_fact_snapshots_v1 are all empty.
+        ctx.sources = []
+        ctx.source_paths_owner = [path_a, path_box, path_main, path_z]
+        ctx.source_module_names_owner = [mod_a, mod_box, mod_main, mod_z]
+        ctx.source_contents_owner = [
+            file_read(path_a),
+            file_read(path_box),
+            file_read(path_main),
+            file_read(path_z)
+        ]
+
+        step("bootstrap_entry_module_name resolves entry from owner arrays when ctx.sources is empty")
+        val entry_mod = bootstrap_entry_module_name(ctx)
+        expect(entry_mod).to_equal(mod_main)
+
+        step("compute preferred_init_order with scheduled_names only")
+        val scheduled = [mod_a, mod_box, mod_main, mod_z]
+        val preferred = driver_preferred_module_init_order_for_context_v1(
+            ctx, entry_mod, scheduled, {}
+        )
+        expect(preferred.len()).to_be_greater_than(0)
+
+        step("verify ordering matches both logical-name and source-path __module_init_* spellings")
+        val discovered_logical = [
+            "__module_init_test_fixtures_compiler_native_module_order_a_reads_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_box_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_main_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_z_sets_dynamic"
+        ]
+        val ordered_logical = simpleos_order_module_init_symbols_v1(discovered_logical, preferred)
+        expect(ordered_logical).to_equal([
+            "__module_init_test_fixtures_compiler_native_module_order_box_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_z_sets_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_a_reads_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_main_dynamic"
+        ])
+
+        val discovered_path = [
+            "__module_init_test_fixtures_compiler_native_module_order_a_reads_spl_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_box_spl_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_main_spl_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_z_sets_spl_dynamic"
+        ]
+        val ordered_path = simpleos_order_module_init_symbols_v1(discovered_path, preferred)
+        expect(ordered_path).to_equal([
+            "__module_init_test_fixtures_compiler_native_module_order_box_spl_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_z_sets_spl_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_a_reads_spl_dynamic",
+            "__module_init_test_fixtures_compiler_native_module_order_main_spl_dynamic"
+        ])
+
+    it "resolves relative sibling and std.* imports in declared order":
+        var contents: Dict<text, text> = {}
+        contents["pkg.main"] = r"use .z_mod.{z}" + "\n" + r"use std.foo.bar.{helper}" + "\n" + r"use .a_mod.{a}" + "\n"
+        contents["pkg.z_mod"] = r"use std.foo.bar.{helper}" + "\n"
+        contents["pkg.a_mod"] = ""
+        contents["lib.common.foo.bar"] = ""
+        val imports = driver_module_imports_from_sources_v1(
+            ["pkg.a_mod", "pkg.main", "pkg.z_mod", "lib.common.foo.bar"],
+            contents
+        )
+        expect(imports["pkg.main"]).to_equal(["pkg.z_mod", "lib.common.foo.bar", "pkg.a_mod"])
+        expect(imports["pkg.z_mod"]).to_equal(["lib.common.foo.bar"])
+
+    it "pins link-only scheduled_names and source fallback contracts in driver_aot_native_output.spl":
+        val src = file_read("src/compiler/80.driver/driver_aot_native_output.spl")
+        expect(src).to_contain("self.native_staged_codegen.scheduled_names")
+        expect(src).to_contain("driver_module_imports_from_sources_v1(")
+        val gates = file_read("src/compiler/80.driver/driver_phase_gates.spl")
+        expect(gates).to_contain("ctx.source_paths_owner")

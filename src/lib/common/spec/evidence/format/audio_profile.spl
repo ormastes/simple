@@ -41,7 +41,12 @@ pub fn audio_sample_set_is_valid(set: AudioSampleSet) -> bool:
         return false
     true
 
+val AUDIO_I64_MAX: i64 = 9223372036854775807
+val AUDIO_I64_MIN: i64 = -9223372036854775807 - 1
+
 fn abs_i64(v: i64) -> i64:
+    if v == AUDIO_I64_MIN:
+        return AUDIO_I64_MAX
     if v < 0:
         return 0 - v
     v
@@ -50,11 +55,14 @@ fn abs_i64(v: i64) -> i64:
 fn isqrt_i64(n: i64) -> i64:
     if n <= 0:
         return 0
+    if n == 1:
+        return 1
     var x = n
-    var y = (x + 1) / 2
+    var y = n / 2 + 1
     while y < x:
         x = y
-        y = (x + n / x) / 2
+        val q = n / x
+        y = x / 2 + q / 2 + (((x & 1) + (q & 1)) / 2)
     x
 
 # Duration is always derived from the sample count, never taken as a
@@ -62,9 +70,11 @@ fn isqrt_i64(n: i64) -> i64:
 # disagree with the number of samples actually captured. Per-channel frame
 # count is samples.len() / channel_count; duration_ms = frames * 1000 / rate.
 pub fn audio_duration_ms(sample_count: i64, sample_rate_hz: i64, channel_count: i64) -> i64:
-    if sample_rate_hz <= 0 or channel_count <= 0:
+    if sample_count < 0 or sample_rate_hz <= 0 or channel_count <= 0:
         return -1
     val frames = sample_count / channel_count
+    if frames > AUDIO_I64_MAX / 1000:
+        return -1
     (frames * 1000) / sample_rate_hz
 
 # Root-mean-square level, scaled by `scale` (e.g. pass 1 for raw-unit RMS,
@@ -74,13 +84,24 @@ pub fn audio_duration_ms(sample_count: i64, sample_rate_hz: i64, channel_count: 
 # only in real arithmetic, so we instead scale the SUM before averaging to
 # keep the precision gain: rms = isqrt(mean(sample^2 * scale^2)).
 pub fn audio_rms_scaled(samples: [i64], scale: i64) -> i64:
-    if samples.len() == 0:
+    if samples.len() == 0 or scale < 0:
         return -1
     var total: i64 = 0
     for s in samples:
-        total = total + (s * s)
+        val a = abs_i64(s)
+        if a > 3037000499:
+            return -1
+        val sq = a * a
+        if total > AUDIO_I64_MAX - sq:
+            return -1
+        total = total + sq
     val mean_sq = total / samples.len()
-    isqrt_i64(mean_sq * scale * scale)
+    if scale > 3037000499:
+        return -1
+    val scale_sq = scale * scale
+    if scale_sq > 0 and mean_sq > AUDIO_I64_MAX / scale_sq:
+        return -1
+    isqrt_i64(mean_sq * scale_sq)
 
 # Maximum absolute sample value across the buffer.
 pub fn audio_peak_scaled(samples: [i64]) -> i64:
@@ -97,10 +118,14 @@ pub fn audio_peak_scaled(samples: [i64]) -> i64:
 pub fn audio_silence_ratio_permille(samples: [i64], silence_threshold: i64) -> i64:
     if samples.len() == 0:
         return -1
+    if silence_threshold < 0:
+        return 0
     var quiet: i64 = 0
     for s in samples:
         if abs_i64(s) <= silence_threshold:
             quiet = quiet + 1
+    if quiet > AUDIO_I64_MAX / 1000:
+        return -1
     (quiet * 1000) / samples.len()
 
 fn audio_sample_set_nodes(set: AudioSampleSet) -> [EvidenceNode]:

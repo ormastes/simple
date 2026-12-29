@@ -98,11 +98,15 @@ pub fn server_lifecycle_quota_valid(quota: ServerLifecycleQuota) -> bool:
 
 fn _server_identity_valid(value: text) -> bool:
     val trimmed = value.trim()
-    trimmed != "" and trimmed.len() <= MAX_SERVER_ID_BYTES
+    trimmed != "" and value.len() <= MAX_SERVER_ID_BYTES and
+        not value.contains("\0") and not value.contains("\n") and
+        not value.contains("\r")
 
 fn _server_result_kind_valid(value: text) -> bool:
     val trimmed = value.trim()
-    trimmed != "" and trimmed.len() <= MAX_SERVER_RESULT_KIND_BYTES
+    trimmed != "" and value.len() <= MAX_SERVER_RESULT_KIND_BYTES and
+        not value.contains("\0") and not value.contains("\n") and
+        not value.contains("\r")
 
 fn _server_i64_contains(values: [i64], wanted: i64) -> bool:
     var i = 0
@@ -307,7 +311,7 @@ pub class ServerLifecycleV1:
         self.transition_to(ServerLifecycleState.Closed, expected_generation)
 
     me fail(code: text, expected_generation: i64) -> Result<(), ServerLifecycleError>:
-        if code.trim() == "":
+        if not _server_identity_valid(code):
             return Err(ServerLifecycleError.InvalidTransition)
         if self.state == ServerLifecycleState.Closed or self.state == ServerLifecycleState.Failed or self.state == ServerLifecycleState.Cancelled:
             return Err(ServerLifecycleError.TerminalState)
@@ -316,8 +320,12 @@ pub class ServerLifecycleV1:
         if self.worker_count > 0 or self.active_connections > 0 or
             self.active_tasks > 0 or self.queued_result_bytes > 0:
             return Err(ServerLifecycleError.BusyOnClose)
-        self.terminal_code = code
-        self.transition_to(ServerLifecycleState.Failed, expected_generation)
+        val transitioned = self.transition_to(ServerLifecycleState.Failed, expected_generation)
+        match transitioned:
+            Ok(_):
+                self.terminal_code = code
+                Ok(())
+            Err(error): Err(error)
 
     me cancel(expected_generation: i64) -> Result<(), ServerLifecycleError>:
         if self.state == ServerLifecycleState.Closed or self.state == ServerLifecycleState.Failed or self.state == ServerLifecycleState.Cancelled:
@@ -327,8 +335,12 @@ pub class ServerLifecycleV1:
         if self.worker_count > 0 or self.active_connections > 0 or
             self.active_tasks > 0 or self.queued_result_bytes > 0:
             return Err(ServerLifecycleError.BusyOnClose)
-        self.terminal_code = "cancelled"
-        self.transition_to(ServerLifecycleState.Cancelled, expected_generation)
+        val transitioned = self.transition_to(ServerLifecycleState.Cancelled, expected_generation)
+        match transitioned:
+            Ok(_):
+                self.terminal_code = "cancelled"
+                Ok(())
+            Err(error): Err(error)
 
     fn ready_for_advertisement() -> bool:
         self.state == ServerLifecycleState.Ready and

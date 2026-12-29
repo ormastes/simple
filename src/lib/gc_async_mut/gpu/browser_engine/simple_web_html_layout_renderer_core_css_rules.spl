@@ -359,6 +359,8 @@ fn _css_resolve_vars(
         while depth > 0 and next_close >= 0:  # cpu-lane-loop-ok: jumps directly between `(` and `)` tokens to close ONE `var(`
             if next_open >= 0 and next_open < next_close:
                 depth = depth + 1
+                if depth > 64:
+                    return CssVarResolution.DepthExceeded
                 pscan = next_open + 1
                 next_open = find_from(css, "(", pscan)
             else:
@@ -387,7 +389,7 @@ fn _css_resolve_vars(
                     val ch = inner.substring(m, m + 1)
                     if ch == "(":
                         cdepth = cdepth + 1
-                    elif ch == ")":
+                    elif ch == ")" and cdepth > 0:
                         cdepth = cdepth - 1
                     elif ch == "," and cdepth == 0:
                         comma = m
@@ -885,30 +887,45 @@ pub fn extract_css_vw(html: text, viewport_w: i32, trace_stages: bool = false, v
         html, viewport_w, trace_stages, WEB_STYLE_RULE_QUOTA, viewport_h
     )
 
+fn _is_html_space_byte(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13
+
+fn _ascii_eq_ci_byte(b: i64, lower_byte: i64) -> bool:
+    b == lower_byte or b == (lower_byte - 32)
+
+fn _starts_template_ci_at(s: text, n: i64, pos: i64) -> bool:
+    if pos + 8 > n:
+        return false
+    (_ascii_eq_ci_byte(s.byte_at(pos) as i64, 116) and
+     _ascii_eq_ci_byte(s.byte_at(pos + 1) as i64, 101) and
+     _ascii_eq_ci_byte(s.byte_at(pos + 2) as i64, 109) and
+     _ascii_eq_ci_byte(s.byte_at(pos + 3) as i64, 112) and
+     _ascii_eq_ci_byte(s.byte_at(pos + 4) as i64, 108) and
+     _ascii_eq_ci_byte(s.byte_at(pos + 5) as i64, 97) and
+     _ascii_eq_ci_byte(s.byte_at(pos + 6) as i64, 116) and
+     _ascii_eq_ci_byte(s.byte_at(pos + 7) as i64, 101))
+
+fn _html_template_tag_present_raw(source: text) -> bool:
+    val n = source.byte_len()
+    var pos: i64 = 0
+    while pos < n:  # cpu-lane-loop-ok: jumps between `<` occurrences via find_from
+        val lt = find_from(source, "<", pos)
+        if lt < 0:
+            return false
+        var p = lt + 1
+        while p < n and _is_html_space_byte(source.byte_at(p) as i64):  # cpu-lane-loop-ok: whitespace after `<`
+            p = p + 1
+        if p < n and (source.byte_at(p) as i64) == 47:
+            p = p + 1
+            while p < n and _is_html_space_byte(source.byte_at(p) as i64):  # cpu-lane-loop-ok: whitespace after `</`
+                p = p + 1
+        if _starts_template_ci_at(source, n, p):
+            return true
+        pos = lt + 1
+    false
+
 fn _html_without_inert_template_sources(source: text) -> text:
-    val lower = source.lower()
-    # Round 10: this walk is the single largest leaf of `pp_css_us` (measured
-    # 125/152/251 ms on html/css-layout/css-paint, 571 ms of the 892 ms
-    # eight-page total) because it visits EVERY tag of the document and scans
-    # each tag name a character at a time in interpreted Simple -- to elide
-    # `<template>` bodies that most documents do not have. A document in which
-    # the `name == "template"` branch can never fire has nothing to elide: the
-    # loop leaves `parts` as the single element `source.substring(0,
-    # source.len())` and the join returns `source` unchanged.
-    #
-    # The probe is deliberately made on the WHOLE lowered source rather than on
-    # the walk's script/style-skipping view: a template tag appearing only
-    # inside a `<script>` body makes the probe fall through to the full walk,
-    # which classifies it exactly as before. The fast path can therefore only
-    # fire where the walk returns its input.
-    #
-    # **The first cut probed `"<template"` and was WRONG** -- the walk derives
-    # its tag name from `lower.substring(lt + 1, gt).trim()`, so `< template>`
-    # (and `</ template>`) reach `name == "template"` while containing no
-    # contiguous `<template`. That divergence was found by adding the shape to
-    # the equivalence fixture; see `_html_template_tag_present` for the probe
-    # that actually mirrors the walk's own name derivation.
-    if not _html_template_tag_present(lower):
+    if not _html_template_tag_present_raw(source):
         return source
     _html_without_inert_template_sources_scan(source)
 

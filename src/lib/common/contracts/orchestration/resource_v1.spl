@@ -103,18 +103,12 @@ pub fn reject(kind: text, path: text, message: text, spans: Dict<text, SdnSpan>)
 fn digits_to_int(s: text) -> i64:
     if s.byte_len() == 0:
         return -1
-    val digits = "0123456789"
     var acc = 0
     var i = 0
     while i < s.byte_len():
-        val c = s.substring(i, i + 1)
-        var d = -1
-        var k = 0
-        while k < 10:
-            if digits.substring(k, k + 1) == c:
-                d = k
-            k = k + 1
-        if d < 0:
+        val b = s.byte_at(i) as i64
+        val d = b - 48
+        if d < 0 or d > 9:
             return -1
         # Check before arithmetic: a positive wrap is just as invalid as a
         # negative wrap, and checked native builds must not trap on input.
@@ -125,7 +119,7 @@ fn digits_to_int(s: text) -> i64:
     acc
 
 fn split_suffix(s: text, suffix: text) -> text:
-    s.slice(0, s.len() - suffix.len())
+    s.substring(0, s.byte_len() - suffix.byte_len())
 
 # CPU: bare integer = whole cores, `Nm` = millicores. Result is millicores.
 pub fn parse_cpu_millis(s: text) -> i64:
@@ -356,6 +350,11 @@ fn decode_container(v: SdnValue, path: text, spans: Dict<text, SdnSpan>) -> Resu
                             ci = ci + 1
                 if command.len() == 0:
                     return Err(reject("empty_field", cmpath, "command must not be empty when declared", spans))
+                if command[0] == "":
+                    return Err(reject("empty_field", cmpath + ".0", "command executable must not be empty", spans))
+                for entry in command:
+                    if entry.contains("\0"):
+                        return Err(reject("invalid_control", cmpath, "command must not contain NUL bytes", spans))
             if fields.contains_key("args"):
                 val apath = path + ".args"
                 match as_array(fields["args"], apath, spans):
@@ -365,7 +364,10 @@ fn decode_container(v: SdnValue, path: text, spans: Dict<text, SdnSpan>) -> Resu
                         while i < items.len():
                             match as_text(items[i], apath + "." + i.to_text(), spans):
                                 case Err(r): return Err(r)
-                                case Ok(s): args.push(s)
+                                case Ok(s):
+                                    if s.contains("\0"):
+                                        return Err(reject("invalid_control", apath + "." + i.to_text(), "arg must not contain NUL bytes", spans))
+                                    args.push(s)
                             i = i + 1
             if fields.contains_key("ports"):
                 match decode_ports(fields["ports"], path + ".ports", spans):
@@ -596,6 +598,8 @@ pub fn decode_resource(source: text) -> Result<ResourceV1, RejectionV1>:
 # Parse once at the document boundary. Value decoders receive these same spans;
 # callers must not use permissive `parse` and discard duplicate-key issues.
 pub fn parse_resource_document(source: text) -> Result<(SdnValue, Dict<text, SdnSpan>), RejectionV1>:
+    if source.byte_len() > 2097152:
+        return Err(RejectionV1(kind: "limit", path: "", message: "resource document exceeds 2 MiB limit", line: 0, col: 0))
     var spans: Dict<text, SdnSpan> = {}
     match parse_with_spans_and_issues(source):
         case Err(e):

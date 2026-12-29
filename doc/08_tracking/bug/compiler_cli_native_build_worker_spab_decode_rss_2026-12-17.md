@@ -191,3 +191,10 @@ Follow-up (2026-12-17): part of the per-unit growth (225-313 s per late unit) is
 the HIR typecheck tail, where every receipt re-registered the whole loaded
 project. The larger part is interface HIR loads (about 520 s per worker). See
 `compiler_cli_native_build_unit_reparse_2026-12-17.md`.
+
+## 2026-12-29 Re-Verification Attempt (`MemoryMax=8G` OOM Reproduced)
+
+- Ran the exact `blk_vpl4_spab_worker_rss` command on `linux_aarch64` (`spark-f0ce`) with Stage-2 LLVM `78be8750d44b917635d9920ec934350bc67959b6a22c00011dc2bdc6e2a508ee` at source SHA `6308d4dd1fce0e5eaeae3f575f70250297cb4635`.
+- Result: **cgroup `oom-kill`** after `54m18s` (`BUILD_EXIT=-15`, `SAMPLES=3202`, `PEAK_TREE_RSS_KIB=7400100` / `7.06 GiB`, `PEAK_PROC_RSS_KIB=6519376` / `6.22 GiB`, exceeding the `5767168 KiB` single-worker cap) at `aot:lower_to_mir:module:start idx=1592 compiler.frontend._FlatAstBridge.convert_nodes`.
+- Disposition: kept **`verification_pending`** with no `pass` receipt; `blk_vpl4_spab_worker_rss` remains open.
+- Evidence: `doc/08_tracking/evidence/rel100_spab_8g_oom_telemetry_2026-12-29.md`.

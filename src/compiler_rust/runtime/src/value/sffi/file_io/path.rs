@@ -199,6 +199,7 @@ pub unsafe extern "C" fn rt_path_basename(path_ptr: *const u8, path_len: u64) ->
 /// Get dirname (directory) from path
 /// Returns the directory component of the path
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_path_dirname(path_ptr: *const u8, path_len: u64) -> RuntimeValue {
     path_string_helper(path_ptr, path_len, |path| {
         path.parent().and_then(|p| p.to_str()).unwrap_or("")

@@ -69,20 +69,11 @@ fn st_pop_stack(indents: [i64], keys: [text], target_indent: i64) -> ([i64], [te
             break
     return (ind, ks)
 
+val _ST_MAX_DEPTH: i64 = 64
+val _ST_MAX_ENTRIES: i64 = 16384
+
 fn st_join_path(parts: [text]) -> text:
-    var result = ""
-    var first = true
-    var i = 0
-    val count = st_tlist_len(parts)
-    while i < count:
-        val p = parts[i]
-        i = i + 1
-        if first:
-            result = p
-            first = false
-        else:
-            result = result + "." + p
-    return result
+    parts.join(".")
 
 fn st_make_full_path(keys: [text], key: text) -> text:
     val klen = st_tlist_len(keys)
@@ -103,8 +94,9 @@ fn st_count_indent(line: text) -> i64:
     return indent
 
 fn st_parse_to_flat(source: text) -> [STFlatEntry]:
-    # Normalize Windows CRLF and old Mac CR line endings to Unix LF
-    var normalized = source.replace("\r\n", "\n")
+    # Normalize Windows CRLF/CR line endings and strip NUL bytes
+    var normalized = source.replace("\0", "")
+    normalized = normalized.replace("\r\n", "\n")
     normalized = normalized.replace("\r", "\n")
     val lines = st_split(normalized, "\n")
     var result: [STFlatEntry] = []
@@ -140,9 +132,12 @@ fn st_parse_to_flat(source: text) -> [STFlatEntry]:
         val full_path = st_make_full_path(path_keys, key)
 
         if after == "" or after == "|":
-            path_indents.push(indent)
-            path_keys.push(key)
+            if st_ilist_len(path_indents) < _ST_MAX_DEPTH:
+                path_indents.push(indent)
+                path_keys.push(key)
         else:
+            if result.len() >= _ST_MAX_ENTRIES:
+                break
             var val_text = after
             val vl = st_len(val_text)
             if vl >= 2:
@@ -352,21 +347,10 @@ pub fn build_header_spec_from_presentation(
 # Public API
 # =========================================================================
 
-fn build_tree_from_source(source: text) -> Result<UITree, text>:
-    """Parse SDN source text and build a UITree, validating any optional `presentation:` block."""
-    val entries = st_parse_to_flat(source)
-    val pres = parse_presentation_spec_from_entries(entries)
-    if pres.duplicate_error != "":
-        return Err(pres.duplicate_error)
-    return Ok(build_tree_from_source_unchecked(source))
-
-fn build_tree_from_source_unchecked(source: text) -> UITree:
-    """Parse SDN source text and build a UITree without a Result wrapper."""
-    val entries = st_parse_to_flat(source)
+fn _build_tree_from_entries(entries: [STFlatEntry], pres: SdnPresentationSpec) -> UITree:
     val title = st_flat_get(entries, "app.title")
     val theme = st_flat_get(entries, "app.theme")
     var root = build_widget_node(entries, "layout", 0)
-    val pres = parse_presentation_spec_from_entries(entries)
     if pres.present:
         if pres.list_id != "":
             root = root.set_prop("presentation_list_id", pres.list_id)
@@ -384,6 +368,20 @@ fn build_tree_from_source_unchecked(source: text) -> UITree:
     if theme != "":
         tree = tree.with_theme(theme)
     return tree
+
+fn build_tree_from_source(source: text) -> Result<UITree, text>:
+    """Parse SDN source text and build a UITree, validating any optional `presentation:` block."""
+    val entries = st_parse_to_flat(source)
+    val pres = parse_presentation_spec_from_entries(entries)
+    if pres.duplicate_error != "":
+        return Err(pres.duplicate_error)
+    return Ok(_build_tree_from_entries(entries, pres))
+
+fn build_tree_from_source_unchecked(source: text) -> UITree:
+    """Parse SDN source text and build a UITree without a Result wrapper."""
+    val entries = st_parse_to_flat(source)
+    val pres = parse_presentation_spec_from_entries(entries)
+    return _build_tree_from_entries(entries, pres)
 
 # =========================================================================
 # Internal: Recursive Widget Builder
@@ -404,6 +402,8 @@ fn build_widget_node(entries: [STFlatEntry], path: text, depth: i64) -> WidgetNo
         val id_base = "" + path
         node_id = id_base.replace(".", "_")
     var node = WidgetNode.new(node_id, kind)
+    if depth > _ST_MAX_DEPTH:
+        return node
 
     # Set layout for container types
     if kind == "vbox" or kind == "":

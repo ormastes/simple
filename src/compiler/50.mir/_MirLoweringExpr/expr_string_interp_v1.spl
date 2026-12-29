@@ -1098,13 +1098,38 @@ impl MirLowering:
                 index = index + 1
             self.errors = kept
             return None
-        if subject_type == None:
-            return None
-        val declared = subject_type ?? HirType(kind: HirTypeKind.Error, span: interp_expr.span)
-        match declared.kind:
-            case HirTypeKind.Result(_, _):
-                if self.hir_type_mentions_type_param(declared, self.symbols): None else: Some(declared)
-            case _: None
+        if val declared = subject_type:
+            match declared.kind:
+                case HirTypeKind.Result(_, _):
+                    return if self.hir_type_mentions_type_param(declared, self.symbols): None else: Some(declared)
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case _: return None
+        # Untyped `val r = Ok(7)` / `val e = Err("bad")` locals carry their
+        # constructor payload witness in untyped_{ok,err}_ctor_payload_types
+        # without a full local_hir_type. Recover `Result<ok, err>` so `"{r}"`
+        # renders `Result::Ok(7)` / `Result::Err(bad)` via render_result_interp_text_v1.
+        var ok_witness: HirType? = None
+        var err_witness: HirType? = None
+        if self.untyped_ok_ctor_payload_types.contains(local.id):
+            val rec_ok: HirType = self.untyped_ok_ctor_payload_types[local.id]
+            match rec_ok.kind:
+                case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                case _:
+                    if not self.hir_type_mentions_type_param(rec_ok, self.symbols):
+                        ok_witness = Some(rec_ok)
+        if self.untyped_err_ctor_payload_types.contains(local.id):
+            val rec_err: HirType = self.untyped_err_ctor_payload_types[local.id]
+            match rec_err.kind:
+                case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                case _:
+                    if not self.hir_type_mentions_type_param(rec_err, self.symbols):
+                        err_witness = Some(rec_err)
+        if ok_witness != None or err_witness != None:
+            val fallback_any = HirType(kind: HirTypeKind.Any, span: interp_expr.span)
+            val ok_ty = ok_witness ?? fallback_any
+            val err_ty = err_witness ?? fallback_any
+            return Some(HirType(kind: HirTypeKind.Result(ok_ty, err_ty), span: interp_expr.span))
+        None
 
     me render_result_interp_arm_v1(open_text: text, payload: LocalId, payload_type: HirType) -> LocalId:
         """`Result::Ok(<payload>)` / `Result::Err(<payload>)` for one variant.

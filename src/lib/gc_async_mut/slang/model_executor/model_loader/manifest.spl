@@ -63,6 +63,16 @@ fn _field_text(source: text, key: text) -> text:
         return ""
     rest.slice(0, end)
 
+fn _is_safe_relative_path(path: text) -> bool:
+    if path == "" or path.starts_with("/") or path.starts_with("\\") or path.contains("\0") or path.contains("\\"):
+        return false
+    if path.len() >= 2 and path[1:2] == ":":
+        return false
+    for seg in path.split("/"):
+        if seg == "" or seg == "." or seg == "..":
+            return false
+    true
+
 fn _field_i64(source: text, key: text, missing: i64) -> i64:
     val marker = "\"" + key + "\":"
     val start = source.find(marker)
@@ -74,7 +84,10 @@ fn _field_i64(source: text, key: text, missing: i64) -> i64:
     while i < source.byte_len():
         val ch = source.char_at(i)
         if ch >= "0" and ch <= "9":
-            out = (out * 10) + (ch.ord() - "0".ord())
+            val digit = ch.ord() - "0".ord()
+            if out > (9223372036854775807 - digit) / 10:
+                return missing
+            out = (out * 10) + digit
             seen = true
         else:
             if seen:
@@ -216,7 +229,10 @@ fn _shape_field(source: text) -> [i64]:
     while i < n:
         val cb = source.byte_at(i)
         if cb >= 48 and cb <= 57:
-            value = (value * 10) + (cb - 48)
+            val digit = cb - 48
+            if value > (9223372036854775807 - digit) / 10:
+                return []
+            value = (value * 10) + digit
             seen = true
         else:
             if seen:
@@ -240,7 +256,7 @@ fn _parse_chunks(source: text, expected_count: i64) -> Result<[ChunkInfo], Model
         val relative_path = _field_text(block, "relative_path")
         val byte_len = _field_i64(block, "byte_len", -1)
         val digest_hex = _field_text(block, "digest_hex")
-        if id < 0 or relative_path == "" or byte_len < 0:
+        if id < 0 or not _is_safe_relative_path(relative_path) or byte_len < 0:
             return Err(ModelManifestError.Malformed)
         if not _valid_digest_hex(digest_hex, byte_len):
             return Err(ModelManifestError.ChecksumMismatch)
@@ -357,69 +373,71 @@ fn _dtype_label(dt: Dtype) -> text:
         Dtype.U8 => "U8"
         Dtype.Bool => "BOOL"
 
-# Minimal JSON-string escape: `"` and `\` only. Manifest values do not
-# contain control chars for v0. Uses char_at (Rust-seed compatible) rather
-# than byte_at; input is restricted to ASCII-clean identifiers + hex digests.
+# Minimal JSON-string escape using array join (O(N)) and control-char
+# escaping. Uses char_at (Rust-seed compatible) rather than byte_at.
 fn _esc(s: text) -> text:
-    var out = ""
+    val hex = "0123456789abcdef"
+    var parts: [text] = []
     var i = 0
     while i < s.len():
         val ch = s.char_at(i)
         if ch == "\"":
-            out = out + "\\\""
+            parts.push("\\\"")
+        elif ch == "\\":
+            parts.push("\\\\")
+        elif ch == "\n":
+            parts.push("\\n")
+        elif ch == "\r":
+            parts.push("\\r")
+        elif ch == "\t":
+            parts.push("\\t")
         else:
-            if ch == "\\":
-                out = out + "\\\\"
+            val bs = ch.bytes()
+            if bs.len() == 1 and (bs[0] as i64) < 32:
+                val b = bs[0] as i64
+                parts.push("\\u00" + hex.slice((b / 16) & 15, ((b / 16) & 15) + 1) + hex.slice(b & 15, (b & 15) + 1))
             else:
-                out = out + ch
+                parts.push(ch)
         i = i + 1
-    out
+    parts.join("")
 
 # Serialize an [i64] shape array as `[a,b,c]`.
 fn _shape_json(shape: [i64]) -> text:
-    var out = "["
+    var parts: [text] = []
     var i = 0
     while i < shape.len():
-        if i > 0:
-            out = out + ","
-        out = out + shape[i].to_text()
+        parts.push(shape[i].to_text())
         i = i + 1
-    out + "]"
+    "[" + parts.join(",") + "]"
 
 # Serialize a TensorPack into the canonical v0 manifest format. Output is a
 # deterministic JSON-ish single-line text (schema per arch.md §4). Keys are
 # emitted in a fixed order; integers decimal; no whitespace padding.
 fn serialize_manifest(pack: TensorPack) -> text:
-    var out = "{"
-    out = out + "\"schema_version\":0"
-    out = out + ",\"model_id\":\"" + _esc(pack.model_id) + "\""
-    out = out + ",\"revision\":\"" + _esc(pack.revision) + "\""
-    out = out + ",\"preferred_chunk_bytes\":" + pack.preferred_chunk_bytes.to_text()
-    out = out + ",\"digest_algo\":\"sha256\""
-    out = out + ",\"chunks\":["
+    var chunks_parts: [text] = []
     var i = 0
     while i < pack.chunks.len():
         val c = pack.chunks[i]
-        if i > 0:
-            out = out + ","
-        out = out + "{\"id\":" + (c.id as i64).to_text()
-        out = out + ",\"relative_path\":\"" + _esc(c.relative_path) + "\""
-        out = out + ",\"byte_len\":" + c.byte_len.to_text()
-        out = out + ",\"digest_hex\":\"" + _esc(c.digest_hex) + "\"}"
+        chunks_parts.push("{\"id\":" + (c.id as i64).to_text() +
+            ",\"relative_path\":\"" + _esc(c.relative_path) + "\"" +
+            ",\"byte_len\":" + c.byte_len.to_text() +
+            ",\"digest_hex\":\"" + _esc(c.digest_hex) + "\"}")
         i = i + 1
-    out = out + "]"
-    out = out + ",\"tensors\":["
+    var tensors_parts: [text] = []
     var j = 0
     while j < pack.tensors.len():
         val t = pack.tensors[j]
-        if j > 0:
-            out = out + ","
-        out = out + "{\"name\":\"" + _esc(t.name) + "\""
-        out = out + ",\"dtype\":\"" + _dtype_label(t.dtype) + "\""
-        out = out + ",\"shape\":" + _shape_json(t.shape)
-        out = out + ",\"chunk_id\":" + (t.chunk_id as i64).to_text()
-        out = out + ",\"offset_in_chunk\":" + t.offset_in_chunk.to_text()
-        out = out + ",\"byte_len\":" + t.byte_len.to_text() + "}"
+        tensors_parts.push("{\"name\":\"" + _esc(t.name) + "\"" +
+            ",\"dtype\":\"" + _dtype_label(t.dtype) + "\"" +
+            ",\"shape\":" + _shape_json(t.shape) +
+            ",\"chunk_id\":" + (t.chunk_id as i64).to_text() +
+            ",\"offset_in_chunk\":" + t.offset_in_chunk.to_text() +
+            ",\"byte_len\":" + t.byte_len.to_text() + "}")
         j = j + 1
-    out = out + "]"
-    out + "}"
+    "{\"schema_version\":0" +
+        ",\"model_id\":\"" + _esc(pack.model_id) + "\"" +
+        ",\"revision\":\"" + _esc(pack.revision) + "\"" +
+        ",\"preferred_chunk_bytes\":" + pack.preferred_chunk_bytes.to_text() +
+        ",\"digest_algo\":\"sha256\"" +
+        ",\"chunks\":[" + chunks_parts.join(",") + "]" +
+        ",\"tensors\":[" + tensors_parts.join(",") + "]}"

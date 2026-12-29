@@ -64,33 +64,29 @@ class SecurityContextStore:
     # explicitly clearing their context.
     me clear_expired(max_age_ms: i64):
         val now = current_time_ms()
-        var to_remove: List<text> = []
+        var expired: Dict<text, bool> = {}
+        var any_expired = false
 
-        for entry in self.timestamps:
-            val id = entry.key
-            val ts = entry.value
+        for id in self.timestamps.keys():
+            val ts = self.timestamps[id]
             if now - ts > max_age_ms:
-                to_remove = to_remove.push(id)
+                expired[id] = true
+                any_expired = true
 
-        for id in to_remove:
-            # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
-            # natively (rt_dict_remove); assigning it back destroys the map on the
-            # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
-            # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
-            var _kept_self_contexts: Dict<text, SecurityContext> = {}
-            for _k in self.contexts.keys():
-                if _k != id:
-                    _kept_self_contexts[_k] = self.contexts[_k]
-            self.contexts = _kept_self_contexts
-            # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
-            # natively (rt_dict_remove); assigning it back destroys the map on the
-            # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
-            # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
-            var _kept_self_timestamps: Dict<text, i64> = {}
-            for _k in self.timestamps.keys():
-                if _k != id:
-                    _kept_self_timestamps[_k] = self.timestamps[_k]
-            self.timestamps = _kept_self_timestamps
+        if not any_expired:
+            return
+
+        # Rebuild each dict once instead of once per expired key (O(N) vs O(N^2)).
+        var kept_contexts: Dict<text, SecurityContext> = {}
+        for k in self.contexts.keys():
+            if not expired.contains_key(k):
+                kept_contexts[k] = self.contexts[k]
+        self.contexts = kept_contexts
+        var kept_timestamps: Dict<text, i64> = {}
+        for k in self.timestamps.keys():
+            if not expired.contains_key(k):
+                kept_timestamps[k] = self.timestamps[k]
+        self.timestamps = kept_timestamps
 # ---------------------------------------------------------------------------
 # Module-level context accessor
 # ---------------------------------------------------------------------------
@@ -128,11 +124,17 @@ fn current_security_context() -> SecurityContext:
 # Sets the context before the block runs and clears it after,
 # ensuring cleanup even if the block fails.
 fn with_security_context(ctx: SecurityContext, block: fn()):
+    if ctx.correlation_id == "":
+        return
     val prev_id = _current_correlation_id
+    val prev_ctx = _global_store.get_context(ctx.correlation_id)
     _current_correlation_id = ctx.correlation_id
     _global_store.set_context(ctx.correlation_id, ctx)
 
     block()
 
-    _global_store.clear_context(ctx.correlation_id)
+    if val saved = prev_ctx:
+        _global_store.set_context(ctx.correlation_id, saved)
+    else:
+        _global_store.clear_context(ctx.correlation_id)
     _current_correlation_id = prev_id

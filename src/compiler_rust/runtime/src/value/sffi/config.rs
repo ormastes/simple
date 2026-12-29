@@ -40,6 +40,7 @@ pub extern "C" fn rt_set_jit_runtime(active: bool) {
     JIT_RUNTIME_ACTIVE.store(active, Ordering::SeqCst);
 }
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_is_jit_runtime() -> bool {
     JIT_RUNTIME_ACTIVE.load(Ordering::SeqCst)
 }

@@ -223,6 +223,21 @@ fn _parse_variant_line(line: text) -> (bool, IconAssetVariant, text):
         master_px: if master_px <= 0: scale_px else: master_px
     ), "")
 
+val _ICON_ASSET_MAX_VARIANTS: i64 = 4096
+
+fn _icon_asset_escape_sdn_str(raw: text) -> text:
+    raw.replace("\0", "").replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
+
+fn _icon_asset_is_safe_rel_path(path: text) -> bool:
+    if path == "" or path.starts_with("/") or path.contains("\\") or
+        path.contains("\0") or path.contains("\r") or path.contains("\n") or
+        path.contains(":"):
+        return false
+    for seg in path.split("/"):
+        if seg == ".." or seg == "":
+            return false
+    true
+
 fn icon_asset_parse_manifest_sdn(sdn_text: text) -> IconAssetParseResult:
     var schema = ""
     var pkg = ""
@@ -235,6 +250,12 @@ fn icon_asset_parse_manifest_sdn(sdn_text: text) -> IconAssetParseResult:
         if line == "":
             continue
         if line.starts_with("variant"):
+            if variants.len() as i64 >= _ICON_ASSET_MAX_VARIANTS:
+                return IconAssetParseResult(
+                    ok: false,
+                    manifest: IconAssetPackManifest(schema: schema, package_name: pkg, version: version, generation: gen, snapshot_sha256: snap_sha, variants: variants),
+                    error: "variant count exceeds maximum ({_ICON_ASSET_MAX_VARIANTS})"
+                )
             val vr = _parse_variant_line(line)
             if not vr.0:
                 return IconAssetParseResult(
@@ -271,16 +292,16 @@ fn icon_asset_parse_manifest_sdn(sdn_text: text) -> IconAssetParseResult:
 
 fn icon_asset_serialize_manifest_sdn(manifest: IconAssetPackManifest) -> text:
     var lines: [text] = [
-        "schema: \"{manifest.schema}\"",
-        "package: \"{manifest.package_name}\"",
-        "version: \"{manifest.version}\"",
+        "schema: \"{_icon_asset_escape_sdn_str(manifest.schema)}\"",
+        "package: \"{_icon_asset_escape_sdn_str(manifest.package_name)}\"",
+        "version: \"{_icon_asset_escape_sdn_str(manifest.version)}\"",
         "generation: {manifest.generation}",
-        "snapshot_sha256: \"{manifest.snapshot_sha256}\""
+        "snapshot_sha256: \"{_icon_asset_escape_sdn_str(manifest.snapshot_sha256)}\""
     ]
     for v in manifest.variants:
         val fmt = icon_asset_format_name(v.format)
         val anim = if v.animated: "true" else: "false"
-        lines.push("variant {{ id: \"{v.icon_id}\" theme: \"{v.theme_id}\" scale: {v.scale_px} format: \"{fmt}\" path: \"{v.rel_path}\" sha256: \"{v.sha256_hex}\" animated: {anim} master_px: {v.master_px} }}")
+        lines.push("variant {{ id: \"{_icon_asset_escape_sdn_str(v.icon_id)}\" theme: \"{_icon_asset_escape_sdn_str(v.theme_id)}\" scale: {v.scale_px} format: \"{fmt}\" path: \"{_icon_asset_escape_sdn_str(v.rel_path)}\" sha256: \"{_icon_asset_escape_sdn_str(v.sha256_hex)}\" animated: {anim} master_px: {v.master_px} }}")
     lines.join("\n")
 
 fn icon_asset_validate_manifest(manifest: IconAssetPackManifest) -> IconAssetPackValidation:
@@ -310,6 +331,8 @@ fn icon_asset_validate_manifest(manifest: IconAssetPackManifest) -> IconAssetPac
             digest_count = digest_count + 1
         else:
             errors.push("invalid sha256 digest for {v.icon_id}@{v.scale_px}")
+        if v.rel_path != "" and not _icon_asset_is_safe_rel_path(v.rel_path):
+            errors.push("unsafe rel_path for {v.icon_id}@{v.scale_px}: {v.rel_path}")
 
     IconAssetPackValidation(
         ok: errors.len() == 0,

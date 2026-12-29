@@ -67,7 +67,23 @@ pub struct KeyedCollectionView:
     order: [text]
     rows: [KeyedRowRecord]
 
+val _A2UI_MAX_TREE_DEPTH: i64 = 64
+
+fn _is_safe_row_key(k: text) -> bool:
+    if k == "" or k == "." or k == "..":
+        return false
+    val n = k.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = k.byte_at(i)
+        if b == 0 or b == 47 or b == 92 or b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
 fn _validate_keyed_collection(col: KeyedCollectionView, max_rows: i64) -> Result<bool, text>:
+    if max_rows <= 0:
+        return Err("invalid_max_rows")
     if col.order.len() > max_rows:
         return Err("keyed_collection_limit_exceeded")
     if col.order.len() != col.rows.len():
@@ -78,6 +94,8 @@ fn _validate_keyed_collection(col: KeyedCollectionView, max_rows: i64) -> Result
         val k = col.order[i]
         if k == "":
             return Err("empty_row_key")
+        if not _is_safe_row_key(k):
+            return Err("invalid_row_key:" + k)
         if seen_order.contains_key(k):
             return Err("duplicate_order_key:" + k)
         seen_order[k] = true
@@ -138,6 +156,8 @@ pub fn a2ui_compile_screen_table(
     catalog: A2uiCatalog,
     max_rows: i64
 ) -> Result<CompiledScreenTable, text>:
+    if max_rows <= 0:
+        return Err("invalid_max_rows")
     var limits = sdn_strict_limits_v1()
     limits.max_rows = max_rows
     val doc = match sdn_parse_strict_v1(sdn_source, limits):
@@ -271,22 +291,24 @@ pub fn a2ui_compile_screen_table(
 
     Ok(CompiledScreenTable(rows: rows, root_id: root_id))
 
-fn _resolve_relative_value(v: A2uiValue, repeat_base: text, row_key: text) -> A2uiValue:
+fn _resolve_relative_value(v: A2uiValue, repeat_base: text, row_key: text, depth: i64) -> Result<A2uiValue, text>:
+    if depth > _A2UI_MAX_TREE_DEPTH:
+        return Err("relative_value_depth_exceeded")
     if repeat_base == "":
-        return v
+        return Ok(v)
     match v:
         case A2uiValue.Path(p):
             if p.starts_with("/"):
-                A2uiValue.Path(path: p)
+                Ok(A2uiValue.Path(path: p))
             else:
-                A2uiValue.Path(path: repeat_base + "/by_key/" + row_key + "/" + p)
+                Ok(A2uiValue.Path(path: repeat_base + "/by_key/" + row_key + "/" + p))
         case A2uiValue.Array(items):
             var out: [A2uiValue] = []
             var i = 0
             while i < items.len():
-                out.push(_resolve_relative_value(items[i], repeat_base, row_key))
+                out.push(_resolve_relative_value(items[i], repeat_base, row_key, depth + 1)?)
                 i = i + 1
-            A2uiValue.Array(items: out)
+            Ok(A2uiValue.Array(items: out))
         case A2uiValue.Object(entries):
             var out: [A2uiObjectEntry] = []
             var i = 0
@@ -294,16 +316,16 @@ fn _resolve_relative_value(v: A2uiValue, repeat_base: text, row_key: text) -> A2
                 val e = entries[i]
                 out.push(A2uiObjectEntry(
                     key: e.key,
-                    value: _resolve_relative_value(e.value, repeat_base, row_key)
+                    value: _resolve_relative_value(e.value, repeat_base, row_key, depth + 1)?
                 ))
                 i = i + 1
-            A2uiValue.Object(entries: out)
+            Ok(A2uiValue.Object(entries: out))
         case _:
-            v
+            Ok(v)
 
-fn _resolve_action(ev: A2uiActionEvent, repeat_base: text, row_key: text) -> A2uiActionEvent:
+fn _resolve_action(ev: A2uiActionEvent, repeat_base: text, row_key: text) -> Result<A2uiActionEvent, text>:
     if not ev.has_action or repeat_base == "":
-        return ev
+        return Ok(ev)
     var out: [A2uiObjectEntry] = []
     var i = 0
     while i < ev.context.len():
@@ -314,12 +336,12 @@ fn _resolve_action(ev: A2uiActionEvent, repeat_base: text, row_key: text) -> A2u
                 if p == "key":
                     A2uiValue.Text(value: row_key)
                 else:
-                    _resolve_relative_value(e.value, repeat_base, row_key)
+                    _resolve_relative_value(e.value, repeat_base, row_key, 0)?
             case _:
-                _resolve_relative_value(e.value, repeat_base, row_key)
+                _resolve_relative_value(e.value, repeat_base, row_key, 0)?
         out.push(A2uiObjectEntry(key: e.key, value: resolved))
         i = i + 1
-    A2uiActionEvent(name: ev.name, context: out, has_action: true)
+    Ok(A2uiActionEvent(name: ev.name, context: out, has_action: true))
 
 fn _build_component_from_row(
     row: ScreenTableRow,
@@ -348,13 +370,13 @@ fn _build_component_from_row(
         if arg.has_action:
             if target_name != "action":
                 return Err("event_only_allowed_in_action_param:" + row.id)
-            action = _resolve_action(arg.action_value, repeat_base, row_key)
+            action = _resolve_action(arg.action_value, repeat_base, row_key)?
         else:
             match arg.presence:
                 case A2uiArgPresence.Omitted:
                     () # `_` omits the property rather than setting null.
                 case A2uiArgPresence.Present(v):
-                    val resolved = _resolve_relative_value(v, repeat_base, row_key)
+                    val resolved = _resolve_relative_value(v, repeat_base, row_key, 0)?
                     props = a2ui_obj_set(props, target_name, resolved)
         i = i + 1
     val comp = A2uiComponentDef(
@@ -426,9 +448,14 @@ fn _expand_subtree(
     repeat_base: text,
     row_key: text,
     max_expanded_rows: i64,
+    depth: i64,
     out_components: [A2uiComponentDef]
 ) -> Result<(text, [A2uiComponentDef]), text>:
+    if depth > _A2UI_MAX_TREE_DEPTH:
+        return Err("screen_table_depth_exceeded")
     var acc = out_components
+    if max_expanded_rows > 0 and acc.len() >= max_expanded_rows:
+        return Err("screen_table_expanded_limit_exceeded")
     val my_id = if row_key != "":
         a2ui_encode_opaque_component_id(owner_id, surface_id, surface_generation, row.id, row_key)
     else:
@@ -454,7 +481,7 @@ fn _expand_subtree(
                         val sub = _expand_subtree(
                             table, children_index, c_row, owner_id, surface_id, surface_generation,
                             catalog, collections, c_row.repeat_path, k,
-                            max_expanded_rows, acc
+                            max_expanded_rows, depth + 1, acc
                         )?
                         acc = sub.1
                         if spec.slot_kind == A2uiSlotKind.SingleChild:
@@ -468,7 +495,7 @@ fn _expand_subtree(
             val sub = _expand_subtree(
                 table, children_index, c_row, owner_id, surface_id, surface_generation,
                 catalog, collections, repeat_base, row_key,
-                max_expanded_rows, acc
+                max_expanded_rows, depth + 1, acc
             )?
             acc = sub.1
             if spec.slot_kind == A2uiSlotKind.SingleChild:
@@ -477,6 +504,8 @@ fn _expand_subtree(
                 children_ids.push(sub.0)
         di = di + 1
 
+    if max_expanded_rows > 0 and acc.len() >= max_expanded_rows:
+        return Err("screen_table_expanded_limit_exceeded")
     val comp = _build_component_from_row(row, my_id, child_id, children_ids, catalog, repeat_base, row_key)?
     acc.push(comp)
     Ok((my_id, acc))
@@ -492,6 +521,8 @@ pub fn a2ui_expand_screen_table(
     collections: [KeyedCollectionView],
     max_expanded_rows: i64
 ) -> Result<[A2uiComponentDef], text>:
+    if max_expanded_rows <= 0:
+        return Err("invalid_max_expanded_rows")
     var root_row_idx = -1
     var i = 0
     while i < table.rows.len():
@@ -505,7 +536,7 @@ pub fn a2ui_expand_screen_table(
     val empty_acc: [A2uiComponentDef] = []
     val res = _expand_subtree(
         table, children_index, table.rows[root_row_idx], owner_id, surface_id, surface_generation,
-        catalog, collections, "", "", max_expanded_rows, empty_acc
+        catalog, collections, "", "", max_expanded_rows, 0, empty_acc
     )?
     Ok(res.1)
 

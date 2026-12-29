@@ -47,19 +47,31 @@ pub struct TerminalFrame:
 pub fn terminal_frame_cell_default() -> TerminalCell:
     TerminalCell(grapheme: " ", width: 1, continuation: false, fg: "", bg: "", attrs: "")
 
+pub val TERMINAL_FRAME_MAX_CELLS: i64 = 1048576
+
 pub fn terminal_frame_new(width: i64, height: i64) -> TerminalFrame:
+    var safe_w = width
+    var safe_h = height
+    if safe_w <= 0 or safe_h <= 0 or safe_w > TERMINAL_FRAME_MAX_CELLS / safe_h:
+        safe_w = 0
+        safe_h = 0
     var cells: [TerminalCell] = []
+    val total = safe_w * safe_h
     var i = 0
-    while i < width * height:
+    while i < total:
         cells.push(terminal_frame_cell_default())
         i = i + 1
     TerminalFrame(
-        width: width, height: height, cells: cells,
+        width: safe_w, height: safe_h, cells: cells,
         cursor_row: 0, cursor_col: 0, revision: 0, alt_screen: false,
         pen_fg: "", pen_bg: "", pen_attrs: ""
     )
 
 pub fn terminal_frame_cell(frame: TerminalFrame, row: i64, col: i64) -> TerminalCell:
+    if frame.width <= 0 or frame.height <= 0:
+        return terminal_frame_cell_default()
+    if row < 0 or row >= frame.height or col < 0 or col >= frame.width:
+        return terminal_frame_cell_default()
     val idx = row * frame.width + col
     if idx < 0 or idx >= frame.cells.len():
         return terminal_frame_cell_default()
@@ -71,6 +83,10 @@ fn blank_cell(frame: TerminalFrame) -> TerminalCell:
 
 fn set_cell(frame: TerminalFrame, row: i64, col: i64, cell: TerminalCell) -> TerminalFrame:
     var f = frame
+    if f.width <= 0 or f.height <= 0:
+        return f
+    if row < 0 or row >= f.height or col < 0 or col >= f.width:
+        return f
     val idx = row * f.width + col
     if idx >= 0 and idx < f.cells.len():
         f.cells[idx] = cell
@@ -140,7 +156,7 @@ fn print_grapheme(frame: TerminalFrame, grapheme: text, width: i64) -> TerminalF
     )
     f = set_cell(f, f.cursor_row, f.cursor_col, cell)
     f.cursor_col = f.cursor_col + 1
-    if width == 2:
+    if width == 2 and f.cursor_col < f.width:
         var cont = terminal_frame_cell_default()
         cont.grapheme = ""
         cont.width = 0
@@ -291,6 +307,9 @@ fn apply_csi(frame: TerminalFrame, private_mode: bool, params: [i64], final_cp: 
 # once per feed call.
 pub fn terminal_frame_feed(frame: TerminalFrame, input: text) -> TerminalFrame:
     var f = frame
+    if f.width <= 0 or f.height <= 0:
+        f.revision = f.revision + 1
+        return f
     val cps = text_codepoints(input)
     var i = 0
     while i < cps.len():
@@ -309,11 +328,16 @@ pub fn terminal_frame_feed(frame: TerminalFrame, input: text) -> TerminalFrame:
                 while j < cps.len() and final_cp == 0:
                     val c = cps[j]
                     if c >= 48 and c <= 57:
-                        cur = cur * 10 + (c - 48)
+                        if cur <= 6553:
+                            val next_val = cur * 10 + (c - 48)
+                            cur = if next_val > 65535: 65535 else: next_val
+                        else:
+                            cur = 65535
                         have_digit = true
                         j = j + 1
                     elif c == 59:                        # ';'
-                        params.push(cur)
+                        if params.len() < 32:
+                            params.push(cur)
                         cur = 0
                         have_digit = false
                         j = j + 1
@@ -322,7 +346,7 @@ pub fn terminal_frame_feed(frame: TerminalFrame, input: text) -> TerminalFrame:
                     else:
                         j = j + 1                        # skip intermediates
                 if final_cp != 0:
-                    if have_digit:
+                    if have_digit and params.len() < 32:
                         params.push(cur)
                     f = apply_csi(f, private_mode, params, final_cp)
                     i = j + 1
@@ -371,14 +395,14 @@ pub fn terminal_frame_feed(frame: TerminalFrame, input: text) -> TerminalFrame:
 # --- Projections ---------------------------------------------------------------
 
 pub fn terminal_frame_row_text(frame: TerminalFrame, row: i64) -> text:
-    var out = ""
+    var parts: [text] = []
     var col = 0
     while col < frame.width:
         val cell = terminal_frame_cell(frame, row, col)
         if not cell.continuation:
-            out = out + cell.grapheme
+            parts.push(cell.grapheme)
         col = col + 1
-    out
+    parts.join("")
 
 pub fn terminal_frame_text(frame: TerminalFrame) -> [text]:
     var lines: [text] = []

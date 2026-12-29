@@ -45,36 +45,39 @@ fn peer_unquote(s: text) -> text:
         return t[1:t.len() - 1]
     t
 
-# Non-negative decimal; -1 for anything that is not all digits.
+# Non-negative decimal; -1 for anything that is not all digits or overflows i64.
 @allow(primitive_api)  # decimal receipt field to count; -1 marks a non-numeric field
 pub fn peer_parse_i64(s: text) -> i64:
     val t = s.trim()
     if t.len() == 0:
         return -1
+    val max_div10: i64 = 922337203685477580
     var acc: i64 = 0
     for ch in t:
         val d = "0123456789".index_of(ch)
         if d < 0:
+            return -1
+        if acc > max_div10 or (acc == max_div10 and d > 7):
             return -1
         acc = acc * 10 + d
     acc
 
 pub fn peer_split_row(line: text) -> [text]:
     var fields: [text] = []
-    var cur = ""
+    var cur_parts: [text] = []
     var in_quotes = false
     for ch in line:
         if ch == "\"":
             in_quotes = not in_quotes
-            cur = cur + ch
+            cur_parts.push(ch)
         elif ch == "#" and not in_quotes:
             break
         elif ch == "," and not in_quotes:
-            fields.push(peer_unquote(cur))
-            cur = ""
+            fields.push(peer_unquote(cur_parts.join("")))
+            cur_parts = []
         else:
-            cur = cur + ch
-    fields.push(peer_unquote(cur))
+            cur_parts.push(ch)
+    fields.push(peer_unquote(cur_parts.join("")))
     fields
 
 # Rows of the table `<name> |col, ...|`, each split into unquoted fields.
@@ -195,6 +198,8 @@ fn peer_ratio_metric(r: PeerReceipt, workload: text, lang: text, peer: text, pha
         return peer_ratio_error("invalid-sample:" + workload + "/" + lang, peer)
     if bv <= 0:
         return peer_ratio_error("invalid-sample:" + workload + "/" + peer, peer)
+    if av > 9223372036854775:
+        return peer_ratio_error("overflow-sample:" + workload + "/" + lang, peer)
     PeerRatio(error: "", peer: peer, permille: (av * 1000) / bv, simple_value: av, peer_value: bv)
 
 pub fn peer_ratio_p50(r: PeerReceipt, workload: text, lang: text, peer: text, phase: text) -> PeerRatio:
@@ -520,6 +525,8 @@ fn eval_counter_ratio_v2(
         return ("invalid", -1, "non-positive-peer-sample:" + metric_name)
     if pv < 0 or sv < 0:
         return ("invalid", -1, "negative-sample:" + metric_name)
+    if sv > 9223372036854775:
+        return ("invalid", -1, "overflow-sample:" + metric_name)
     val pm = (sv * 1000) / pv
     if pm > match_permille:
         return ("loss", pm, metric_name + ":" + pm.to_string() + ">" + match_permille.to_string())
@@ -791,11 +798,14 @@ pub fn adjudicate_four_axes_v2(
 fn isqrt_i64_v2(n: i64) -> i64:
     if n <= 0:
         return 0
+    if n == 1:
+        return 1
     var x = n
-    var y = (x + 1) / 2
+    var y = n / 2 + 1
     while y < x:
         x = y
-        y = (x + n / x) / 2
+        val q = n / x
+        y = x / 2 + q / 2 + (((x & 1) + (q & 1)) / 2)
     x
 
 fn t95_permille_v2(n: i64) -> i64:

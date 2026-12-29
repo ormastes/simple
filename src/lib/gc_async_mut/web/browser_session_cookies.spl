@@ -18,6 +18,7 @@ use common.web.public_suffix.{is_public_suffix}
 use common.web.host_policy.{is_ip_host_literal}
 
 val BROWSER_COOKIE_BYTES_LIMIT = 4096
+val BROWSER_COOKIE_BATCH_BYTES_LIMIT = 65536
 val BROWSER_COOKIES_PER_DOMAIN_LIMIT = 50
 val BROWSER_COOKIE_JAR_LIMIT = 3000
 
@@ -100,6 +101,8 @@ fn _merge_cookie_batch(existing: [BrowserCookie], incoming: [BrowserCookie]) -> 
     out
 
 fn merge_cookie_text(existing: [BrowserCookie], cookie_text: text) -> [BrowserCookie]:
+    if cookie_text.byte_len() > BROWSER_COOKIE_BATCH_BYTES_LIMIT:
+        return existing
     if cookie_text_has_attributes(cookie_text):
         if val Some(cookie) = parse_cookie_line(cookie_text):
             return upsert_cookie(existing, cookie)
@@ -111,6 +114,8 @@ fn merge_cookie_text(existing: [BrowserCookie], cookie_text: text) -> [BrowserCo
     _merge_cookie_batch(existing, parsed)
 
 fn merge_cookie_text_for_url(existing: [BrowserCookie], cookie_text: text, url: text, from_http: bool) -> [BrowserCookie]:
+    if cookie_text.byte_len() > BROWSER_COOKIE_BATCH_BYTES_LIMIT:
+        return existing
     if cookie_text_has_attributes(cookie_text):
         if val Some(cookie) = parse_cookie_line_for_url(cookie_text, url, from_http):
             return upsert_cookie(existing, cookie)
@@ -161,12 +166,22 @@ fn split_cookie_assignments(cookie_text: text) -> [text]:
 fn count_cookie_assignments(cookie_text: text) -> i32:
     split_cookie_assignments(cookie_text).len()
 
+fn _cookie_has_illegal_control(value: text) -> bool:
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i)
+        if (b < 32 and b != 9) or b == 127:
+            return true
+        i = i + 1
+    false
+
 fn parse_cookie_line(cookie_line: text) -> BrowserCookie?:
     if cookie_line.byte_len() > BROWSER_COOKIE_BYTES_LIMIT * 2:
         return None
     val trimmed = cookie_line.trim()
     if trimmed.byte_len() == 0 or trimmed.byte_len() > BROWSER_COOKIE_BYTES_LIMIT or
-       cookie_line.contains("\r") or cookie_line.contains("\n") or cookie_line.contains("\0"):
+       _cookie_has_illegal_control(cookie_line):
         return None
     val segments = split_text(trimmed, ";")
     if segments.len() == 0:
@@ -190,6 +205,7 @@ fn parse_cookie_line(cookie_line: text) -> BrowserCookie?:
     var path = ""
     var domain = ""
     var expired = false
+    var has_max_age = false
     var i = 1
     val segment_count = segments.len()
     while i < segment_count:
@@ -204,7 +220,8 @@ fn parse_cookie_line(cookie_line: text) -> BrowserCookie?:
                 domain = normalize_cookie_domain(attr_value)
             else if key == "max-age":
                 expired = cookie_max_age_is_expired(attr_value)
-            else if key == "expires":
+                has_max_age = true
+            else if key == "expires" and not has_max_age:
                 expired = cookie_expires_is_past(attr_value)
         i = i + 1
     Some(BrowserCookie.create(name: name, value: value, path: path, domain: domain, expired: expired))
@@ -429,7 +446,23 @@ fn normalize_cookie_domain(domain: text) -> text:
 
 fn cookie_max_age_is_expired(value: text) -> bool:
     val trimmed = value.trim()
-    trimmed == "0" or trimmed.starts_with("-")
+    if trimmed == "":
+        return false
+    if trimmed.starts_with("-"):
+        return true
+    val digits = if trimmed.starts_with("+"):
+        trimmed.slice(1, trimmed.byte_len())
+    else:
+        trimmed
+    if digits == "":
+        return false
+    var i: i64 = 0
+    val n = digits.byte_len()
+    while i < n:
+        if digits.byte_at(i) != 48:
+            return false
+        i = i + 1
+    true
 
 fn cookie_expires_is_past(value: text) -> bool:
     val lowered = value.trim().lower()

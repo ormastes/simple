@@ -194,7 +194,8 @@ class DirectXSession:
         self.kernel_slots[slot]
 
     me retain() -> DirectXSession:
-        self.ref_count = self.ref_count + 1
+        if self.is_initialized:
+            self.ref_count = self.ref_count + 1
         self
 
     me release():
@@ -210,6 +211,8 @@ class DirectXSession:
             if cs > 0:
                 dx_sffi_destroy_cs(cs)
             self.kernel_slots[i] = 0
+            if i < self.slot_attempted.len().to_i64():
+                self.slot_attempted[i] = false
             i = i + 1
         if self.device_handle > 0:
             dx_sffi_destroy_device(self.device_handle)
@@ -253,18 +256,20 @@ class DirectXSession:
 
     # @allow(primitive_api): DirectX session millisecond fence wait C ABI wrapper
     fn wait_fence(fence: i64, timeout_ms: i64) -> i64:
-        if not self.is_valid():
+        if not self.is_valid() or fence <= 0 or timeout_ms < 0:
             return -1
         dx_sffi_wait_fence(fence, timeout_ms)
 
     # @allow(primitive_api): DirectX session nanosecond fence wait C ABI wrapper
     fn wait_fence_ns(fence: i64, timeout_ns: i64) -> i64:
-        if not self.is_valid():
+        if not self.is_valid() or fence <= 0 or timeout_ns < 0:
             return -1
         dx_sffi_wait_fence_ns(fence, timeout_ns)
 
     # @allow(primitive_api): DirectX session fence destroy C ABI wrapper
     fn destroy_fence(fence: i64) -> bool:
+        if fence <= 0:
+            return false
         dx_sffi_destroy_fence(fence)
 
     # @allow(primitive_api): DirectX session batch begin C ABI wrapper
@@ -287,7 +292,7 @@ class DirectXSession:
 
     # @allow(primitive_api): DirectX session DXBC compute shader load C ABI wrapper
     fn load_cs_dxbc(dxbc: [u8]) -> i64:
-        if not self.is_valid():
+        if not self.is_valid() or dxbc.len() == 0:
             return 0
         dx_sffi_load_cs_dxbc(self.device_handle, dxbc)
 
@@ -329,8 +334,9 @@ pub fn directx_shared_session_park_image_source(
     if (entry.buf_handle <= 0 or entry.byte_len <= 0 or entry.key == 0 or
         not _directx_shared_session_is(shared_serial, dev)):
         return false
-    if (_DX_PARKED_IMAGE_SOURCES.len().to_i64() >= limit or
-        _DX_PARKED_IMAGE_SOURCE_BYTES + entry.byte_len > DX_PARKED_IMAGE_SOURCE_BYTE_CAP):
+    if (limit <= 0 or _DX_PARKED_IMAGE_SOURCES.len().to_i64() >= limit or
+        _DX_PARKED_IMAGE_SOURCE_BYTES > DX_PARKED_IMAGE_SOURCE_BYTE_CAP or
+        entry.byte_len > DX_PARKED_IMAGE_SOURCE_BYTE_CAP - _DX_PARKED_IMAGE_SOURCE_BYTES):
         return false
     _DX_PARKED_IMAGE_SOURCES.push(entry)
     _DX_PARKED_IMAGE_SOURCE_BYTES = _DX_PARKED_IMAGE_SOURCE_BYTES + entry.byte_len

@@ -112,13 +112,16 @@ fn _toml_parse_string(s: text, pos: i64) -> [text]:
                 parts.push("\\")
                 i = next_i + 1
                 run_start = i
-            elif nc < 128:
-                parts.push(s.slice(next_i, next_i + 1))
+            elif nc == 114:
+                parts.push("\r")
                 i = next_i + 1
                 run_start = i
             else:
-                i = next_i
-                run_start = next_i
+                var r: [text] = []
+                r.push("error")
+                r.push("invalid escape")
+                r.push(i.to_string())
+                return r
         else:
             i = i + 1
     if not done:
@@ -220,6 +223,7 @@ fn _toml_parse_array(s: text, pos: i64) -> [text]:
     var items: [text] = []
     var done = false
     var had_error = false
+    var expect_value = true
     var error_msg = ""
     while (i < slen and not done and not had_error):
         i = _toml_skip_ws(s, i)
@@ -235,8 +239,15 @@ fn _toml_parse_array(s: text, pos: i64) -> [text]:
             had_error = true
             error_msg = "unexpected comment in array"
         elif _toml_char_at(s, i) == 44:
-            # comma — skip
-            i = i + 1
+            if expect_value:
+                had_error = true
+                error_msg = "unexpected comma in array"
+            else:
+                i = i + 1
+                expect_value = true
+        elif not expect_value:
+            had_error = true
+            error_msg = "expected comma in array"
         elif _toml_char_at(s, i) == 34:
             # string item
             val sr = _toml_parse_string(s, i)
@@ -246,6 +257,7 @@ fn _toml_parse_array(s: text, pos: i64) -> [text]:
             else:
                 items.push(sr[1])
                 i = sr[2].to_int() ?? 0
+                expect_value = false
         elif (_toml_char_at(s, i) == 116 and i + 3 < slen):
             # true
             val t0 = _toml_char_at(s, i)
@@ -255,6 +267,7 @@ fn _toml_parse_array(s: text, pos: i64) -> [text]:
             if (t0 == 116 and t1 == 114 and t2 == 117 and t3 == 101):
                 items.push("true")
                 i = i + 4
+                expect_value = false
             else:
                 had_error = true
                 error_msg = "unexpected token in array"
@@ -268,6 +281,7 @@ fn _toml_parse_array(s: text, pos: i64) -> [text]:
             if (f0 == 102 and f1 == 97 and f2 == 108 and f3 == 115 and f4 == 101):
                 items.push("false")
                 i = i + 5
+                expect_value = false
             else:
                 had_error = true
                 error_msg = "unexpected token in array"
@@ -280,6 +294,7 @@ fn _toml_parse_array(s: text, pos: i64) -> [text]:
             else:
                 items.push(ir[1])
                 i = ir[2].to_int() ?? 0
+                expect_value = false
         else:
             had_error = true
             error_msg = "unexpected char in array"
@@ -618,6 +633,36 @@ fn toml_get_array(entries: [[text]], key: text) -> [text]:
 # Encoder
 # ============================================================================
 
+fn _toml_safe_key(k: text) -> bool:
+    if k.byte_len() == 0:
+        return false
+    var i = 0
+    val klen = k.byte_len()
+    while i < klen:
+        val c = _toml_char_at(k, i)
+        if c < 32 or c == 127 or c == 61 or c == 35 or c == 91 or c == 93:
+            return false
+        i = i + 1
+    true
+
+fn _toml_has_cr_lf_nul(s: text) -> bool:
+    s.contains("\n") or s.contains("\r") or s.contains("\0")
+
+fn _toml_valid_raw_int(raw: text) -> bool:
+    val rlen = raw.byte_len()
+    if rlen == 0 or _toml_has_cr_lf_nul(raw):
+        return false
+    var i = 0
+    if _toml_char_at(raw, 0) == 45:
+        if rlen == 1:
+            return false
+        i = 1
+    while i < rlen:
+        if not _toml_is_digit(_toml_char_at(raw, i)):
+            return false
+        i = i + 1
+    true
+
 fn toml_encode(entries: [[text]]) -> text:
     """Serialize entries back to TOML text (flat dotted-key form, no sections)."""
     var parts: [text] = []
@@ -628,6 +673,9 @@ fn toml_encode(entries: [[text]]) -> text:
         val key = e[0]
         val tag = e[1]
         val raw = e[2]
+        if not _toml_safe_key(key):
+            i = i + 1
+            continue
         if tag == "string":
             parts.push(key)
             parts.push(" = \"")
@@ -654,10 +702,21 @@ fn toml_encode(entries: [[text]]) -> text:
                     parts.push("\\n")
                     j = j + 1
                     run_start = j
+                elif c == 13:
+                    if j > run_start:
+                        parts.push(raw.substring(run_start, j))
+                    parts.push("\\r")
+                    j = j + 1
+                    run_start = j
                 elif c == 9:
                     if j > run_start:
                         parts.push(raw.substring(run_start, j))
                     parts.push("\\t")
+                    j = j + 1
+                    run_start = j
+                elif c < 32 or c == 127:
+                    if j > run_start:
+                        parts.push(raw.substring(run_start, j))
                     j = j + 1
                     run_start = j
                 else:
@@ -666,20 +725,23 @@ fn toml_encode(entries: [[text]]) -> text:
                 parts.push(raw.substring(run_start, rlen))
             parts.push("\"\n")
         elif tag == "int":
-            parts.push(key)
-            parts.push(" = ")
-            parts.push(raw)
-            parts.push("\n")
+            if _toml_valid_raw_int(raw):
+                parts.push(key)
+                parts.push(" = ")
+                parts.push(raw)
+                parts.push("\n")
         elif tag == "bool":
-            parts.push(key)
-            parts.push(" = ")
-            parts.push(raw)
-            parts.push("\n")
+            if raw == "true" or raw == "false":
+                parts.push(key)
+                parts.push(" = ")
+                parts.push(raw)
+                parts.push("\n")
         elif tag == "array":
-            parts.push(key)
-            parts.push(" = [")
-            parts.push(raw)
-            parts.push("]\n")
+            if not _toml_has_cr_lf_nul(raw) and not raw.contains("]"):
+                parts.push(key)
+                parts.push(" = [")
+                parts.push(raw)
+                parts.push("]\n")
         else:
             ()
         i = i + 1

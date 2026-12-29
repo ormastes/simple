@@ -98,10 +98,20 @@ struct EditTransaction:
 fn refuse(tx: EditTransaction, c: FixCandidate, status: ApplyStatus, reason: text) -> ApplyResult:
     ApplyResult(status: status, reason: reason, candidate_id: c.id, documents: tx.documents, changed_files: [])
 
+fn _path_has_control_bytes(s: text) -> bool:
+    for i in 0..s.byte_len():
+        val c = s.byte_at(i) as i64
+        if c < 32 or c == 127:
+            return true
+    false
+
 fn path_inside_root(root: text, file: text) -> bool:
-    if file.contains(".."): return false
+    if root == "" or file == "": return false
+    if _path_has_control_bytes(root) or _path_has_control_bytes(file): return false
     val norm_root = root.replace("\\", "/")
     val norm_file = file.replace("\\", "/")
+    for seg in norm_file.split("/"):
+        if seg == "..": return false
     val prefix = if norm_root.ends_with("/"): norm_root else: norm_root + "/"
     norm_file.starts_with(prefix)
 
@@ -114,7 +124,17 @@ fn spans_overlap(a: Span, b: Span) -> bool:
         return false
     a.start < b.end and b.start < a.end
 
-# Indices into `c.replacements` for `file`, sorted by descending start offset.
+# Indices into `c.replacements` for `file`, sorted by descending
+# (span.start, span.end, original_index) so non-empty spans starting at k
+# apply before zero-width insertions at k and same-offset insertions keep
+# producer order.
+fn _replacement_after(c: FixCandidate, j: i64, best: i64) -> bool:
+    val a = c.replacements[j].span
+    val b = c.replacements[best].span
+    if a.start != b.start: return a.start > b.start
+    if a.end != b.end: return a.end > b.end
+    j > best
+
 fn replacement_indices_desc(c: FixCandidate, file: text) -> [i64]:
     var idx: [i64] = []
     var i = 0
@@ -127,28 +147,46 @@ fn replacement_indices_desc(c: FixCandidate, file: text) -> [i64]:
         var best = -1
         for j in idx:
             if not out.contains(j):
-                if best < 0 or c.replacements[j].span.start > c.replacements[best].span.start:
+                if best < 0 or _replacement_after(c, j, best):
                     best = j
         out.push(best)
     out
 
 # Spans are BYTE offsets; text.substring indexes code points, so slice bytes.
-fn byte_slice(s: text, start: i64, end: i64) -> text:
-    val bytes = string_to_byte_array(s)
+fn byte_slice_from_bytes(bytes: [u8], start: i64, end: i64) -> text:
+    val n = bytes.len()
+    var s = if start < 0: 0 else: start
+    var e = if end > n: n else: end
+    if s > e:
+        s = e
     var out: [u8] = []
-    var i = start
-    while i < end:
+    var i = s
+    while i < e:
         out.push(bytes[i])
         i = i + 1
     string_from_byte_array(out)
 
+fn byte_slice(s: text, start: i64, end: i64) -> text:
+    byte_slice_from_bytes(string_to_byte_array(s), start, end)
+
 fn apply_to_body(body: text, c: FixCandidate, order: [i64]) -> text:
-    var result = body
+    val bytes = string_to_byte_array(body)
+    var rev_parts: [text] = []
+    var cursor = bytes.len()
     for i in order:
         val r = c.replacements[i]
-        val n = result.byte_len()
-        result = byte_slice(result, 0, r.span.start) + r.new_text + byte_slice(result, r.span.end, n)
-    result
+        if r.span.end < cursor:
+            rev_parts.push(byte_slice_from_bytes(bytes, r.span.end, cursor))
+        rev_parts.push(r.new_text)
+        cursor = r.span.start
+    if cursor > 0:
+        rev_parts.push(byte_slice_from_bytes(bytes, 0, cursor))
+    var parts: [text] = []
+    var k = rev_parts.len() - 1
+    while k >= 0:
+        parts.push(rev_parts[k])
+        k = k - 1
+    parts.join("")
 
 fn all_referenced_files(c: FixCandidate) -> [text]:
     var files = c.affected_files()
@@ -163,7 +201,17 @@ impl EditTransaction:
 
     fn with_document(doc: DocumentSnapshot) -> EditTransaction:
         var result = self
-        result.documents.push(doc)
+        var updated: [DocumentSnapshot] = []
+        var replaced = false
+        for existing in result.documents:
+            if existing.file == doc.file:
+                updated.push(doc)
+                replaced = true
+            else:
+                updated.push(existing)
+        if not replaced:
+            updated.push(doc)
+        result.documents = updated
         result
 
     # Bind a per-file expected document revision (version + source hash) for multi-file fixes.

@@ -1,0 +1,80 @@
+"""Focused wire-framing, overflow, and bounds tests for gc_async_mut mqtt/kafka."""
+
+use std.spec.*
+use std.gc_async_mut.mqtt.packet.{
+    mqtt_encode_remaining_length, mqtt_decode_remaining_length,
+    mqtt_encode_string, mqtt_decode_string,
+    mqtt_decode_binary, mqtt_encode_two_byte_int, mqtt_decode_two_byte_int,
+    mqtt_encode_four_byte_int, mqtt_decode_four_byte_int,
+    mqtt_decode_variable_byte_int, mqtt_set_qos_in_flags
+}
+use std.gc_async_mut.kafka.serialization.{
+    encode_varint_unsigned, decode_varint_unsigned,
+    int32_to_bytes, int64_to_bytes, bytes_to_int32, bytes_to_int64,
+    serialize_string, deserialize_string
+}
+use std.gc_async_mut.kafka.utilities.{is_valid_group_id}
+
+describe "gc_async_mut mqtt packet hardening":
+    it "rejects negative and oversized remaining lengths":
+        expect(mqtt_encode_remaining_length(-1).length()).to_equal(0)
+        expect(mqtt_encode_remaining_length(268435456).length()).to_equal(0)
+        expect(mqtt_encode_remaining_length(127)).to_equal([127])
+        expect(mqtt_encode_remaining_length(128)).to_equal([128, 1])
+
+    it "rejects out-of-range bytes and 4th-byte continuations in varint decode":
+        expect(mqtt_decode_remaining_length([-1]).is_none()).to_equal(true)
+        expect(mqtt_decode_remaining_length([256]).is_none()).to_equal(true)
+        expect(mqtt_decode_remaining_length([128, 128, 128, 128]).is_none()).to_equal(true)
+        val ok = mqtt_decode_remaining_length([128, 1])
+        expect(ok.is_some()).to_equal(true)
+        expect(ok.unwrap().0).to_equal(128)
+        expect(ok.unwrap().1).to_equal(2)
+
+    it "guards string, binary, and integer decoders against negative/out-of-range bytes":
+        expect(mqtt_decode_string([-1, 0], 0).is_none()).to_equal(true)
+        expect(mqtt_decode_string([0, 2, 65, 300], 0).is_none()).to_equal(true)
+        expect(mqtt_decode_binary([0, 2, 1, -5], 0).is_none()).to_equal(true)
+        expect(mqtt_decode_two_byte_int([0, 256], 0).is_none()).to_equal(true)
+        expect(mqtt_decode_four_byte_int([0, 0, 0, -1], 0).is_none()).to_equal(true)
+        expect(mqtt_encode_two_byte_int(-1).length()).to_equal(0)
+        expect(mqtt_encode_two_byte_int(65536).length()).to_equal(0)
+        expect(mqtt_encode_four_byte_int(-1).length()).to_equal(0)
+        expect(mqtt_encode_four_byte_int(4294967296).length()).to_equal(0)
+        val encoded = mqtt_encode_string("ok")
+        val decoded = mqtt_decode_string(encoded, 0)
+        expect(decoded.is_some()).to_equal(true)
+        expect(decoded.unwrap().0).to_equal("ok")
+
+    it "bounds variable byte int slice copy and clamps invalid QoS":
+        val v = mqtt_decode_variable_byte_int([128, 1, 9, 9, 9, 9], 0)
+        expect(v.is_some()).to_equal(true)
+        expect(v.unwrap().0).to_equal(128)
+        # QoS=99 must not corrupt DUP(8) or RETAIN(1) bits.
+        expect(mqtt_set_qos_in_flags(9, 99)).to_equal(9)
+        expect(mqtt_set_qos_in_flags(0, 2)).to_equal(4)
+
+describe "gc_async_mut kafka serialization and validation hardening":
+    it "rejects negative varints, out-of-range bytes, and 10th-byte overflow":
+        expect(encode_varint_unsigned(-1).len()).to_equal(0)
+        expect(encode_varint_unsigned(300)).to_equal([172, 2])
+        expect(decode_varint_unsigned([172, 2])).to_equal(300)
+        expect(decode_varint_unsigned([-1])).to_equal(0)
+        expect(decode_varint_unsigned([256])).to_equal(0)
+        expect(decode_varint_unsigned([128, 128, 128, 128, 128, 128, 128, 128, 128, 2])).to_equal(0)
+
+    it "packs signed ints cleanly without negative bytes and validates bytes on decode":
+        val neg32 = int32_to_bytes(-1)
+        expect(neg32).to_equal([255, 255, 255, 255])
+        expect(bytes_to_int32([256, 0, 0, 0])).to_equal(0)
+        expect(bytes_to_int32([-1, 0, 0, 0])).to_equal(0)
+        val roundtrip = bytes_to_int64(int64_to_bytes(1099511627777))
+        expect(roundtrip).to_equal(1099511627777)
+
+    it "rejects out-of-range payload bytes in deserialize_string and controls in group ids":
+        expect(deserialize_string([0, 0, 0, 2, 65, 300], 0)).to_equal("")
+        val ok = deserialize_string(serialize_string("hello"), 0)
+        expect(ok).to_equal("hello")
+        expect(is_valid_group_id("grp\r\n")).to_equal(false)
+        expect(is_valid_group_id("grp\0")).to_equal(false)
+        expect(is_valid_group_id("good-group")).to_equal(true)

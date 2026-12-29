@@ -49,6 +49,9 @@ use std.gc_async_mut.io.opengl_sffi.{
 # OpenGL Backend
 # ============================================================================
 
+val OPENGL_MAX_FRAMEBUFFER_DIM: i64 = 32768
+val OPENGL_MAX_FRAMEBUFFER_PIXELS: i64 = 100000000
+
 class OpenGLBackend:
     """GPU-accelerated 2D renderer using OpenGL 3.3+ core profile.
 
@@ -106,6 +109,10 @@ impl RenderBackend for OpenGLBackend:
         "opengl"
 
     me init(width: i32, height: i32) -> bool:
+        if self.initialized:
+            self.shutdown()
+        if width <= 0 or height <= 0 or _i64(width) > OPENGL_MAX_FRAMEBUFFER_DIM or _i64(height) > OPENGL_MAX_FRAMEBUFFER_DIM or _i64(width) * _i64(height) > OPENGL_MAX_FRAMEBUFFER_PIXELS:
+            return false
         if not opengl_available():
             return false
 
@@ -161,30 +168,49 @@ impl RenderBackend for OpenGLBackend:
         self.initialized = false
 
     me clear(color: u32):
+        if not self.initialized:
+            return
         opengl_clear(self.ctx, color)
 
     me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
+        if not self.initialized or w <= 0 or h <= 0:
+            return
         opengl_draw_rect(self.ctx, _i64(x), _i64(y), _i64(w), _i64(h), color, false)
 
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
+        if not self.initialized or w <= 0 or h <= 0:
+            return
         opengl_draw_rect(self.ctx, _i64(x), _i64(y), _i64(w), _i64(h), color, true)
 
     me draw_line(x1: i32, y1: i32, x2: i32, y2: i32, color: u32, thickness: i32):
+        if not self.initialized or thickness <= 0:
+            return
         opengl_draw_line(self.ctx, _i64(x1), _i64(y1), _i64(x2), _i64(y2), color, _i64(thickness))
 
     me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
+        if not self.initialized or r < 0:
+            return
         opengl_draw_circle(self.ctx, _i64(cx), _i64(cy), _i64(r), color, false)
 
     me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
+        if not self.initialized or r < 0:
+            return
         opengl_draw_circle(self.ctx, _i64(cx), _i64(cy), _i64(r), color, true)
 
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
-        opengl_draw_rounded_rect(self.ctx, _i64(x), _i64(y), _i64(w), _i64(h), _i64(radius), color)
+        if not self.initialized or w <= 0 or h <= 0:
+            return
+        val r = if radius < 0: 0 else: radius
+        opengl_draw_rounded_rect(self.ctx, _i64(x), _i64(y), _i64(w), _i64(h), _i64(r), color)
 
     me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32):
+        if not self.initialized:
+            return
         opengl_draw_triangle(self.ctx, _i64(x1), _i64(y1), _i64(x2), _i64(y2), _i64(x3), _i64(y3), color)
 
     me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
+        if not self.initialized or w <= 0 or h <= 0:
+            return
         opengl_draw_gradient_rect(self.ctx, _i64(x), _i64(y), _i64(w), _i64(h), top_color, bottom_color)
 
     me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
@@ -197,6 +223,11 @@ impl RenderBackend for OpenGLBackend:
         _gl_draw_text_fallback(self, x, y, text_val, color, font_size)
 
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        if not self.initialized or w <= 0 or h <= 0:
+            return
+        val pixel_count = _i64(w) * _i64(h)
+        if pixel_count <= 0 or pixel_count > OPENGL_MAX_FRAMEBUFFER_PIXELS or pixel_count > pixels.len().to_i64():
+            return
         opengl_draw_image(self.ctx, _i64(x), _i64(y), _i64(w), _i64(h), pixels, _i64(w), _i64(h))
 
     me set_clip(x: i32, y: i32, w: i32, h: i32):
@@ -205,7 +236,8 @@ impl RenderBackend for OpenGLBackend:
         self.clip_w = w
         self.clip_h = h
         self.clip_enabled = true
-        opengl_set_scissor(self.ctx, _i64(x), _i64(y), _i64(w), _i64(h))
+        if self.initialized:
+            opengl_set_scissor(self.ctx, _i64(x), _i64(y), _i64(w), _i64(h))
 
     me clear_clip():
         self.clip_enabled = false
@@ -213,7 +245,8 @@ impl RenderBackend for OpenGLBackend:
         self.clip_y = 0
         self.clip_w = self.w
         self.clip_h = self.h
-        opengl_clear_scissor(self.ctx)
+        if self.initialized:
+            opengl_clear_scissor(self.ctx)
 
     me set_mask(mask_pixels: [u8], w: i32, h: i32):
         self.mask_buf = mask_pixels
@@ -230,18 +263,25 @@ impl RenderBackend for OpenGLBackend:
         true
 
     me present():
+        if not self.initialized:
+            return
         opengl_flush(self.ctx)
 
     me read_pixels() -> [u32]:
         self.read_pixels_with_source().pixels
 
     me read_pixels_with_source() -> Engine2DReadback:
+        if not self.initialized or self.w <= 0 or self.h <= 0:
+            return engine2d_readback([], "not_initialized")
+        val total = _i64(self.w) * _i64(self.h)
+        if total <= 0 or total > OPENGL_MAX_FRAMEBUFFER_PIXELS or self.host_buf.len().to_i64() < total:
+            return engine2d_readback([], "readback_failed")
         # Read FBO contents into host buffer via glReadPixels
         opengl_read_pixels(self.ctx, self.host_buf, _i64(self.w), _i64(self.h))
         # Return a copy so caller cannot mutate our internal buffer
-        var copy: [u32] = [0u32; self.w * self.h]
-        var i = 0
-        while i < self.w * self.h:
+        var copy: [u32] = [0u32; total as i32]
+        var i: i64 = 0
+        while i < total:
             copy[i] = self.host_buf[i]
             i = i + 1
         engine2d_readback_with_handle(copy, "device_readback", self.ctx)
@@ -333,15 +373,20 @@ fn _gl_draw_text_fallback(backend: OpenGLBackend, x: i32, y: i32, text_val: text
     if scale < 1:
         scale = 1
 
-    val text_w = text_val.len() * 6 * scale
-    val text_h = 7 * scale
+    val text_w64 = text_val.len().to_i64() * 6 * _i64(scale)
+    val text_h64 = 7 * _i64(scale)
 
-    if text_w <= 0 or text_h <= 0:
+    if text_w64 <= 0 or text_h64 <= 0 or text_w64 > OPENGL_MAX_FRAMEBUFFER_DIM or text_h64 > OPENGL_MAX_FRAMEBUFFER_DIM:
         return
 
+    val total = text_w64 * text_h64
+    if total <= 0 or total > OPENGL_MAX_FRAMEBUFFER_PIXELS:
+        return
+
+    val text_w = text_w64 as i32
+    val text_h = text_h64 as i32
     # Allocate a transparent pixel buffer for the text region
-    val total = text_w * text_h
-    var text_buf: [u32] = [0u32; total]
+    var text_buf: [u32] = [0u32; total as i32]
 
     # Render glyphs into the temporary buffer using shared glyph module
     render_text_to_buffer(text_buf, text_w, text_h, 0, 0, text_val, color, font_size)

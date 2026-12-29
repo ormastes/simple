@@ -1,0 +1,158 @@
+# Purpose and audience: unit verification for browser engine layout/paint bounds and arithmetic hardening.
+# @req REQ-LIB-GC-ASYNC-MUT-001
+# @tag: unit, browser_engine, rendering, hardening
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_tiles.spl 10%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_tiles_gpu.spl 5%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_text_control.spl 5%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_primitives.spl 5%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_gradients_text.spl 5%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_draw_ir.spl 5%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 5%
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_tiles.{
+    TILE_FNV_OFFSET_BASIS, TILE_MAX_COUNT, TileBins, TileOp,
+    tile_checksum, tile_count, tile_floor_div, _tile_floor_div_i64,
+    tile_grid_make, tile_live_set, tile_occluder_slot, tile_op,
+    tile_op_buffer_finish, tile_rect_x0, tile_rect_x1, tile_rect_y0,
+    tile_rect_y1, tile_survivors
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_tiles_gpu.{
+    tile_lane_pixel_checksums, tile_lane_render_commands
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_text_control.{
+    html_image_fit_size
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{
+    _isqrt_i64, _rounded_dot_hit
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gradients_text.{
+    BackgroundGradientLayer, _effect_isqrt_seeded,
+    _effect_linear_gradient_pixels, _effect_radial_gradient_pixels,
+    gradient_layer_tiled_pixels
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_draw_ir.{
+    _svg_sqrt, _svg_append_arc
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{
+    _lay_grid_tokenize_tracks
+}
+
+describe "paint_tiles bounds and overflow hardening":
+
+    it "guards zero divisors in tile floor division":
+        expect(tile_floor_div(123, 0)).to_equal(0)
+        expect(tile_floor_div(-123, 0)).to_equal(0)
+        expect(_tile_floor_div_i64(123, 0)).to_equal(0)
+        expect(_tile_floor_div_i64(-123, 0)).to_equal(0)
+
+    it "caps overflowing tile grids while allowing normal 8K extents":
+        val huge = tile_grid_make(-1000000000, -1000000000, 1000000000, 1000000000)
+        expect(huge.tiles_x).to_equal(0)
+        expect(huge.tiles_y).to_equal(0)
+        expect(tile_count(huge)).to_equal(0)
+        val ok8k = tile_grid_make(0, 0, 7680, 4320)
+        expect(tile_count(ok8k)).to_equal(510)
+        expect(tile_count(ok8k)).to_be_less_than(TILE_MAX_COUNT)
+
+    it "guards tile rect, checksum, occluder, and survivors on empty or OOB indices":
+        val empty = tile_grid_make(10, 20, 10, 20)
+        val bins = TileBins(starts: [0], items: [])
+        expect(tile_rect_x0(empty, 0)).to_equal(10)
+        expect(tile_rect_y0(empty, 0)).to_equal(20)
+        expect(tile_rect_x1(empty, -1)).to_equal(10)
+        expect(tile_rect_y1(empty, 5)).to_equal(20)
+        expect(tile_checksum([], bins, -1)).to_equal(TILE_FNV_OFFSET_BASIS)
+        expect(tile_checksum([], bins, 0)).to_equal(TILE_FNV_OFFSET_BASIS)
+        expect(tile_occluder_slot([], bins, empty, 0)).to_equal(-1)
+        val live = tile_live_set(empty, 0, 0, 100, 100, 64)
+        expect(live.len()).to_equal(0)
+        val op = tile_op(0, 0, 0, 0, 10, 10, false, false, 1, -1)
+        expect(tile_survivors([op], bins, empty, []).len()).to_equal(1)
+
+    it "handles extreme margins and negative viewports in tile_live_set":
+        val grid = tile_grid_make(0, 0, 512, 512)
+        val live_huge_margin = tile_live_set(grid, 0, 0, 512, 512, 2000000000)
+        expect(live_huge_margin.len()).to_equal(4)
+        expect(live_huge_margin[0]).to_equal(true)
+        val live_neg_vp = tile_live_set(grid, 0, 0, -10, 100, 0)
+        expect(live_neg_vp.len()).to_equal(4)
+        expect(live_neg_vp[0]).to_equal(false)
+
+    it "clamps used count in tile_op_buffer_finish":
+        val op = tile_op(0, 1, 0, 0, 10, 10, false, false, 2, -1)
+        val res = tile_op_buffer_finish([op], 99)
+        expect(res.len()).to_equal(1)
+
+describe "paint_tiles_gpu viewport and checksum hardening":
+
+    it "rejects zero or negative viewport dimensions in tile_lane_render_commands":
+        val r0 = tile_lane_render_commands([], 256, 256, 0, 256, 0, 0u32, "software")
+        expect(r0.unsupported_kinds).to_equal("invalid-viewport")
+        expect(r0.pixels.len()).to_equal(0)
+        val rn = tile_lane_render_commands([], 256, 256, 256, -1, 0, 0u32, "software")
+        expect(rn.unsupported_kinds).to_equal("invalid-viewport")
+
+    it "returns empty checksums for empty grid":
+        val empty = tile_grid_make(0, 0, 0, 0)
+        expect(tile_lane_pixel_checksums([], 0, 0, empty).len()).to_equal(0)
+
+describe "paint_text_control html_image_fit_size hardening":
+
+    it "guards zero and negative box and image dimensions without dividing by zero":
+        expect(html_image_fit_size("contain", 0, 100, 50, 50)).to_equal((0, 0))
+        expect(html_image_fit_size("cover", 100, -5, 50, 50)).to_equal((0, 0))
+        expect(html_image_fit_size("contain", 100, 80, 0, 50)).to_equal((100, 80))
+        expect(html_image_fit_size("cover", 100, 80, 50, 0)).to_equal((100, 80))
+        expect(html_image_fit_size("none", 100, 80, -10, 50)).to_equal((0, 0))
+        expect(html_image_fit_size("scale-down", 100, 80, 0, 0)).to_equal((0, 0))
+        expect(html_image_fit_size("contain", 100, 50, 200, 50)).to_equal((100, 25))
+
+describe "geometry, isqrt, gradient, and SVG hardening":
+
+    it "computes _isqrt_i64 and _effect_isqrt_seeded safely near i64 max":
+        val i64_max: i64 = 9223372036854775807
+        expect(_isqrt_i64(0)).to_equal(0)
+        expect(_isqrt_i64(-5)).to_equal(0)
+        expect(_isqrt_i64(16)).to_equal(4)
+        expect(_isqrt_i64(i64_max)).to_equal(3037000499)
+        expect(_effect_isqrt_seeded(0, 1)).to_equal(0)
+        expect(_effect_isqrt_seeded(16, 1)).to_equal(4)
+        expect(_effect_isqrt_seeded(i64_max, 1)).to_equal(3037000499)
+
+    it "rejects non-positive pitch or total in _rounded_dot_hit":
+        expect(_rounded_dot_hit(0.0, 0.0, 1.0, 0.0, 10.0, [10.0, 10.0, 1.0], [0.0])).to_equal(false)
+        expect(_rounded_dot_hit(0.0, 0.0, 1.0, 2.0, 0.0, [10.0, 10.0, 1.0], [0.0])).to_equal(false)
+
+    it "caps oversized gradient allocations and handles huge linear gradient coords":
+        val layer = BackgroundGradientLayer(
+            radial: false, geom: [0, 0, 100, 100],
+            colors: [0xFF000000u32, 0xFFFFFFFFu32], positions: [0, 1000],
+            tile: [], repeat_x: false, repeat_y: false
+        )
+        expect(gradient_layer_tiled_pixels(0, 0, 20000, 20000, layer).len()).to_equal(0)
+        expect(gradient_layer_tiled_pixels(0, 0, -4, 4, layer).len()).to_equal(0)
+        expect(_effect_radial_gradient_pixels(0, 0, 20000, 20000, 0, 0, 1024, 1024, [0xFF000000u32, 0xFFFFFFFFu32], [0, 1000]).len()).to_equal(0)
+        expect(_effect_linear_gradient_pixels(0, 0, 20000, 20000, 0, 0, 1024, 1024, [0xFF000000u32, 0xFFFFFFFFu32], [0, 1000]).len()).to_equal(0)
+        val huge_lin = _effect_linear_gradient_pixels(0, 0, 2, 2, 0, 0, 2000000000, 2000000000, [0xFF000000u32, 0xFFFFFFFFu32], [0, 1000])
+        expect(huge_lin.len()).to_equal(4)
+        expect(huge_lin[0]).to_equal(0xFFFFFFFFu32)
+
+    it "guards _svg_sqrt and _svg_append_arc against negative and NaN inputs":
+        val nan = 0.0 / 0.0
+        expect(_svg_sqrt(-4.0)).to_equal(0.0)
+        expect(_svg_sqrt(nan)).to_equal(0.0)
+        val (xs, ys) = _svg_append_arc([], [], 0.0, 0.0, nan, 10.0, 0.0, false, false, 10.0, 10.0)
+        expect(xs.len()).to_equal(1)
+        expect(ys.len()).to_equal(1)
+
+describe "layout_foundation CSS grid repeat bomb hardening":
+
+    it "caps nested repeat() expansion while preserving normal repeat()":
+        val normal = _lay_grid_tokenize_tracks("repeat(3, 10px 20px)")
+        expect(normal.len()).to_equal(6)
+        expect(normal[0]).to_equal("10px")
+        expect(normal[5]).to_equal("20px")
+        val bomb = _lay_grid_tokenize_tracks("repeat(64, repeat(64, repeat(64, repeat(64, 1px))))")
+        expect(bomb.len()).to_be_less_than(257)
+        expect(bomb.len()).to_be_greater_than(0)

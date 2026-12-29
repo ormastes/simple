@@ -174,6 +174,7 @@ pub extern "C" fn rt_object_free(object: RuntimeValue) {
 
 /// Allocate a new closure with the given function pointer and captures
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_closure_new(func_ptr: *const u8, capture_count: u32) -> RuntimeValue {
     let size = std::mem::size_of::<RuntimeClosure>() + capture_count as usize * std::mem::size_of::<RuntimeValue>();
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
@@ -253,6 +254,7 @@ pub extern "C" fn rt_closure_borrows_text(closure: RuntimeValue, requested: i64)
 
 /// Set a captured variable in a closure
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_closure_set_capture(closure: RuntimeValue, index: u32, value: RuntimeValue) -> bool {
     let Some(clos) = get_typed_ptr_mut::<RuntimeClosure>(closure, HeapObjectType::Closure) else {
         return false;
@@ -268,6 +270,7 @@ pub extern "C" fn rt_closure_set_capture(closure: RuntimeValue, index: u32, valu
 
 /// Get a captured variable from a closure
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_closure_get_capture(closure: RuntimeValue, index: u32) -> RuntimeValue {
     let Some(clos) = get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure) else {
         return RuntimeValue::NIL;
@@ -282,6 +285,7 @@ pub extern "C" fn rt_closure_get_capture(closure: RuntimeValue, index: u32) -> R
 
 /// Get the function pointer from a closure
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_closure_func_ptr(closure: RuntimeValue) -> *const u8 {
     get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure)
         .map_or(std::ptr::null(), |p| unsafe { (*p).func_ptr })
@@ -307,6 +311,7 @@ pub extern "C" fn rt_closure_set_boundary_facts(closure: RuntimeValue, facts: i6
 /// The facts word `rt_closure_set_boundary_facts` stored; 0 for a closure
 /// without facts or a value that is not a closure.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_closure_boundary_facts(closure: RuntimeValue) -> i64 {
     get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).map_or(0, |p| unsafe { ((*p).reserved & 0xFFFF) as i64 })
 }
@@ -797,6 +802,7 @@ pub fn enum_renderer(enum_id: u32) -> Option<EnumRenderFn> {
 
 /// Allocate a new enum value
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_enum_new(enum_id: u32, discriminant: u32, payload: RuntimeValue) -> RuntimeValue {
     enum_new_with_flags(enum_id, discriminant, payload, 0)
 }
@@ -1079,6 +1085,7 @@ pub extern "C" fn rt_box_tagged_option_for_any(v: RuntimeValue) -> RuntimeValue 
 /// An ownership token captured at a float's producer. Only a box born outside
 /// scope/session ownership is eligible. Promotion does not grant a fresh token.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_float_unscoped_token(value: RuntimeValue) -> RuntimeValue {
     if value.is_heap() && super::heap::is_fresh_releasable_float(value.as_heap_ptr()) {
         value
@@ -1094,6 +1101,7 @@ pub extern "C" fn rt_float_unscoped_token(value: RuntimeValue) -> RuntimeValue {
 /// heap is live. Otherwise unregisters, deallocates, and returns 1.
 /// Bug: seed_jit_erased_float_arg_heap_box_per_call_never_released_2026-11-27
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_float_release_fresh(value: RuntimeValue) -> i64 {
     if !value.is_heap() {
         return 0;
@@ -1143,12 +1151,14 @@ pub(crate) fn enum_new_with_flags(enum_id: u32, discriminant: u32, payload: Runt
 
 /// Get the discriminant of an enum value
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_enum_discriminant(value: RuntimeValue) -> i64 {
     get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).map_or(-1, |p| unsafe { (*p).discriminant as i64 })
 }
 
 /// Get the stable runtime type identifier of an enum value.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_enum_id(value: RuntimeValue) -> i64 {
     get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).map_or(-1, |p| unsafe { (*p).enum_id as i64 })
 }
@@ -1179,6 +1189,7 @@ pub extern "C" fn rt_enum_check_variant(value: RuntimeValue, expected_enum_id: i
 /// Unwrap an optional value: if it's a Some enum, return its payload; otherwise return as-is.
 /// Used by the `??` operator's then-branch to unwrap Option values.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_unwrap_or_self(value: RuntimeValue) -> RuntimeValue {
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
         // Only the canonical Option enum uses this compatibility helper.
@@ -1209,6 +1220,7 @@ pub extern "C" fn rt_unwrap_or_self(value: RuntimeValue) -> RuntimeValue {
 /// misread. Twin of `rt_option_float_bits` in src/runtime/runtime_native.c.
 /// seed_jit_explicit_f64_option_some_typed_readers_lose_low_mantissa_bits_2026-11-27
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_option_float_bits(value: RuntimeValue) -> i64 {
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
         if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
@@ -1238,6 +1250,7 @@ pub extern "C" fn rt_option_float_bits(value: RuntimeValue) -> i64 {
 /// src/runtime/runtime_native.c.
 /// jit_f64_list_get_some_compare_false_2026-12-09
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_option_float_tagged(value: RuntimeValue) -> RuntimeValue {
     if value.is_nil() {
         return RuntimeValue::NIL;
@@ -1607,6 +1620,7 @@ pub extern "C" fn rt_try_is_absent(value: RuntimeValue, expected_enum_id: i64, e
 
 /// Get the payload of an enum value
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_enum_payload(value: RuntimeValue) -> RuntimeValue {
     get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).map_or(RuntimeValue::NIL, |p| unsafe { (*p).payload })
 }
@@ -1634,6 +1648,7 @@ pub extern "C" fn rt_enum_payload(value: RuntimeValue) -> RuntimeValue {
 /// which is precisely the old `value.0 == TAG_SPECIAL` clause, so dropping both
 /// raw comparisons loses no real nil encoding.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_is_none(value: RuntimeValue) -> bool {
     if value.is_nil() {
         return true;
@@ -1736,6 +1751,7 @@ pub extern "C" fn rt_is_present(value: RuntimeValue) -> bool {
 /// Map over an Option or Result value, preserving the absent variant.
 /// The closure is a RuntimeValue containing a function pointer (RuntimeClosure).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_option_map(value: RuntimeValue, closure: RuntimeValue) -> RuntimeValue {
     // If None/nil, return as-is
     if rt_is_none(value) {

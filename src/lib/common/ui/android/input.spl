@@ -104,37 +104,69 @@ pub struct AndroidTouchResult:
     events: [UIEvent]
     gestures: [AndroidGestureKind]
 
+val _ANDROID_MAX_ACTIVE_POINTS: i64 = 32
+val _ANDROID_DIST_COORD_LIMIT: i64 = 2000000000
+val _ANDROID_I64_MAX: i64 = 9223372036854775807
+val _ANDROID_MAX_MUL_1000: i64 = 9223372036854775
+
 fn _isqrt_i64(n: i64) -> i64:
     if n <= 0:
         return 0
     var x = n
-    var y = (x + 1) / 2
+    var y = (x - 1) / 2 + 1
     while y < x:
         x = y
         y = (x + n / x) / 2
     x
 
+fn _android_safe_dist_sq(dx: i64, dy: i64) -> i64:
+    if dx > _ANDROID_DIST_COORD_LIMIT or dx < -_ANDROID_DIST_COORD_LIMIT:
+        return _ANDROID_I64_MAX
+    if dy > _ANDROID_DIST_COORD_LIMIT or dy < -_ANDROID_DIST_COORD_LIMIT:
+        return _ANDROID_I64_MAX
+    val x2 = dx * dx
+    val y2 = dy * dy
+    if x2 > _ANDROID_I64_MAX - y2:
+        return _ANDROID_I64_MAX
+    x2 + y2
+
+fn _android_safe_sub_i64(a: i64, b: i64) -> i64:
+    if b < 0 and a > _ANDROID_I64_MAX + b:
+        return _ANDROID_I64_MAX
+    if b > 0 and a < (-_ANDROID_I64_MAX - 1) + b:
+        return -_ANDROID_I64_MAX
+    a - b
+
 pub fn touch_distance_px(a: AndroidTouchPoint, b: AndroidTouchPoint) -> i64:
     """Compute integer Euclidean pixel distance between two touch points."""
-    val dx = a.x - b.x
-    val dy = a.y - b.y
-    _isqrt_i64(dx * dx + dy * dy)
+    val dx = _android_safe_sub_i64(a.x, b.x)
+    val dy = _android_safe_sub_i64(a.y, b.y)
+    _isqrt_i64(_android_safe_dist_sq(dx, dy))
 
 pub fn compute_pinch_ratio_permille(prev_dist: i64, curr_dist: i64) -> i64:
     """Compute pinch scale ratio in permille (1000 = 1.0x)."""
     if prev_dist <= 0:
         return 1000
+    if curr_dist <= 0:
+        return 0
+    if curr_dist > _ANDROID_MAX_MUL_1000:
+        val q = curr_dist / prev_dist
+        if q > _ANDROID_MAX_MUL_1000:
+            return _ANDROID_I64_MAX
+        return q * 1000
     (curr_dist * 1000) / prev_dist
 
 pub fn is_tap_within_slop(down_x: i64, down_y: i64, up_x: i64, up_y: i64) -> bool:
     """True when pointer movement stayed strictly below ANDROID_TOUCH_SLOP_PX (10px)."""
-    val dx = up_x - down_x
-    val dy = up_y - down_y
-    (dx * dx + dy * dy) < (ANDROID_TOUCH_SLOP_PX * ANDROID_TOUCH_SLOP_PX)
+    val dx = _android_safe_sub_i64(up_x, down_x)
+    val dy = _android_safe_sub_i64(up_y, down_y)
+    _android_safe_dist_sq(dx, dy) < (ANDROID_TOUCH_SLOP_PX * ANDROID_TOUCH_SLOP_PX)
 
 pub fn is_long_press_duration(down_ms: i64, now_ms: i64) -> bool:
     """True when elapsed press duration is at least ANDROID_LONG_PRESS_MS (500ms)."""
-    (now_ms - down_ms) >= ANDROID_LONG_PRESS_MS
+    if now_ms < down_ms:
+        return false
+    _android_safe_sub_i64(now_ms, down_ms) >= ANDROID_LONG_PRESS_MS
 
 fn _upsert_point(points: [AndroidTouchPoint], pt: AndroidTouchPoint) -> [AndroidTouchPoint]:
     var out: [AndroidTouchPoint] = []
@@ -145,7 +177,7 @@ fn _upsert_point(points: [AndroidTouchPoint], pt: AndroidTouchPoint) -> [Android
             replaced = true
         else:
             out.push(existing)
-    if not replaced:
+    if not replaced and out.len() < _ANDROID_MAX_ACTIVE_POINTS:
         out.push(pt)
     out
 
@@ -329,14 +361,14 @@ pub class AndroidTouchRecognizer:
 
                 events.push(UIEvent.TouchRelease(x: up_pt.x as i32, y: up_pt.y as i32))
 
-                val total_dx = up_pt.x - self.down_x
-                val total_dy = up_pt.y - self.down_y
-                val step_dx = up_pt.x - self.prev_x
-                val step_dy = up_pt.y - self.prev_y
-                val step_dist_sq = step_dx * step_dx + step_dy * step_dy
-                val total_dist_sq = total_dx * total_dx + total_dy * total_dy
-                val step_dt = timestamp_ms - self.prev_time_ms
-                val total_dt = timestamp_ms - self.down_time_ms
+                val total_dx = _android_safe_sub_i64(up_pt.x, self.down_x)
+                val total_dy = _android_safe_sub_i64(up_pt.y, self.down_y)
+                val step_dx = _android_safe_sub_i64(up_pt.x, self.prev_x)
+                val step_dy = _android_safe_sub_i64(up_pt.y, self.prev_y)
+                val step_dist_sq = _android_safe_dist_sq(step_dx, step_dy)
+                val total_dist_sq = _android_safe_dist_sq(total_dx, total_dy)
+                val step_dt = _android_safe_sub_i64(timestamp_ms, self.prev_time_ms)
+                val total_dt = _android_safe_sub_i64(timestamp_ms, self.down_time_ms)
 
                 val is_back_gesture = (self.down_x <= ANDROID_BACK_EDGE_PX and
                     total_dx >= ANDROID_BACK_SWIPE_MIN_DX and

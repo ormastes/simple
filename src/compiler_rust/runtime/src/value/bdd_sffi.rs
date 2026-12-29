@@ -178,6 +178,7 @@ static BDD_TOTAL_PASSED: AtomicI64 = AtomicI64::new(0);
 static BDD_TOTAL_FAILED: AtomicI64 = AtomicI64::new(0);
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_bdd_record_result(passed: i64) {
     if passed != 0 {
         BDD_TOTAL_PASSED.fetch_add(1, Ordering::SeqCst);
@@ -213,6 +214,7 @@ pub extern "C" fn rt_bdd_it_start(name_ptr: i64, name_len: i64) {
 /// End an it-block. Updates counts and prints pass/fail indicator.
 /// `passed` is 1 if the test passed (no expect failures), 0 if failed.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_bdd_it_end(passed: i64) {
     BDD_INSIDE_IT.with(|cell| *cell.borrow_mut() = false);
 
@@ -349,6 +351,7 @@ pub fn rt_bdd_snapshot_results() -> Vec<(usize, usize)> {
 /// std.spec `skip`/`skip_it`/`pending`/`planned` body, whose only effect is a
 /// printed line, so the verdict's `skipped=` matches the interpreter.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_bdd_note_skip() {
     BDD_SKIPPED.with(|cell| *cell.borrow_mut() += 1);
 }
@@ -436,6 +439,7 @@ pub extern "C" fn rt_bdd_describe_start_rv(name_rv: i64) {
 
 /// it_start accepting a RuntimeValue string.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_bdd_it_start_rv(name_rv: i64) {
     let name = unsafe { rv_to_string(RuntimeValue(name_rv as u64)) };
 

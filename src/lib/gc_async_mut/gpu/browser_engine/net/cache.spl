@@ -23,9 +23,11 @@ pub class HttpCache:
     clock: FrameClock
 
     static fn new(logger: Logger, max_size_mb: i64) -> HttpCache:
+        val clamped_mb = if max_size_mb < 0: 0 else: max_size_mb
+        val max_bytes = if clamped_mb > 1048576: 1048576 * 1024 * 1024 else: clamped_mb * 1024 * 1024
         HttpCache(
             entries: [],
-            max_size_bytes: max_size_mb * 1024 * 1024,
+            max_size_bytes: max_bytes,
             current_size: 0,
             logger: logger,
             clock: default_frame_clock()
@@ -74,7 +76,7 @@ pub class HttpCache:
             stored_at: now
         )
 
-        val size = body.len() + url.len()
+        val size = body.len() + url.len() + headers.len()
 
         while self.current_size + size > self.max_size_bytes and self.entries.len() > 0:
             self.evict()
@@ -154,7 +156,7 @@ fn is_fresh(entry: CacheEntry, now: i64) -> bool:
 
     val default_max_age = 3600
     val age = now - entry.stored_at
-    age < default_max_age
+    age >= 0 and age < default_max_age
 
 fn extract_max_age(controls: [CacheControl]) -> i64:
     var i = 0
@@ -171,13 +173,13 @@ fn extract_max_age(controls: [CacheControl]) -> i64:
 fn should_cache(status: i64, headers: text) -> bool:
     if status != 200 and status != 203 and status != 204 and status != 301 and status != 404:
         return false
-    val cc = find_header_value(headers, "cache-control")
+    val cc = find_header_value(headers, "cache-control").to_lower()
     if cc.contains("no-store"):
         return false
     true
 
 fn entry_size(entry: CacheEntry) -> i64:
-    entry.url.len() + entry.body.len()
+    entry.url.len() + entry.body.len() + entry.headers.len()
 
 fn has_directive(controls: [CacheControl], name: text) -> bool:
     var i = 0
@@ -197,24 +199,31 @@ fn has_directive(controls: [CacheControl], name: text) -> bool:
 
 fn find_header_value(headers: text, name: text) -> text:
     val lower_name = name.to_lower()
-    val lines = headers.split("\r\n")
+    val lines = headers.split("\n")
+    var combined = ""
+    var found = false
     var i = 0
     while i < lines.len():
-        val line = lines[i]
+        val line = lines[i].trim()
         i = i + 1
         val colon = line.index_of(":")
         if colon > 0:
             val hname = line.slice(0, colon).trim().to_lower()
             if hname == lower_name:
-                return line.slice(colon + 1, line.byte_len()).trim()
-    ""
+                val value = line.slice(colon + 1, line.byte_len()).trim()
+                if found:
+                    combined = combined + ", " + value
+                else:
+                    combined = value
+                    found = true
+    combined
 
 fn simple_parse_i64(s: text) -> i64:
-    if s.len() == 0:
+    val s_blen = s.byte_len()
+    if s_blen == 0 or s_blen > 18:
         return -1
     var result: i64 = 0
     var i = 0
-    val s_blen = s.byte_len()
     while i < s_blen:
         val ch: text = s.slice(i, i + 1)
         i = i + 1

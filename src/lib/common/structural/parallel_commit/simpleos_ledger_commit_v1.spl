@@ -141,29 +141,49 @@ fn simpleos_capability_ledger_candidate_before(
     b: SimpleOsCapabilityLedgerCandidateV1) -> bool:
     simpleos_capability_row_key(a.row) < simpleos_capability_row_key(b.row)
 
+fn _simpleos_key_part_valid(value: text) -> bool:
+    var i: i64 = 0
+    while i < value.byte_len():
+        val c = value.byte_at(i)
+        if c < 32 or c > 126 or c == 124:
+            return false
+        i = i + 1
+    true
+
 fn simpleos_capability_ledger_order_candidates(
     candidates: [SimpleOsCapabilityLedgerCandidateV1])
         -> [SimpleOsCapabilityLedgerCandidateV1]:
-    # Stable insertion order is deterministic and bounded by the batch cap.
+    # Stable insertion order with precomputed keys is deterministic and bounded
+    # by the batch cap without recomputing keys on every comparison.
     var ordered: [SimpleOsCapabilityLedgerCandidateV1] = []
+    var ordered_keys: [text] = []
     for candidate in candidates:
+        val key = simpleos_capability_row_key(candidate.row)
         var position: i64 = ordered.len()
         while position > 0:
-            val previous = ordered[position - 1]
-            if not simpleos_capability_ledger_candidate_before(candidate, previous):
+            if ordered_keys[position - 1] <= key:
                 break
             position = position - 1
         ordered = ordered.push(candidate)
+        ordered_keys = ordered_keys.push(key)
         var i: i64 = ordered.len() - 1
         while i > position:
             ordered[i] = ordered[i - 1]
+            ordered_keys[i] = ordered_keys[i - 1]
             i = i - 1
         ordered[position] = candidate
+        ordered_keys[position] = key
     ordered
 
 fn simpleos_capability_row_key_bounded(row: SimpleOsCapabilityRowV1) -> bool:
+    if not _simpleos_key_part_valid(row.requirement_id)
+        or not _simpleos_key_part_valid(row.capability)
+        or not _simpleos_key_part_valid(row.target)
+        or not _simpleos_key_part_valid(row.filesystem)
+        or not _simpleos_key_part_valid(row.protocol_profile):
+        return false
     val key = simpleos_capability_row_key(row)
-    key.len() > 0 and key.len() <= SIMPLEOS_LEDGER_MAX_KEY_BYTES
+    key.byte_len() > 0 and key.byte_len() <= SIMPLEOS_LEDGER_MAX_KEY_BYTES
 
 fn simpleos_capability_ledger_check_v1(
     ledger: SimpleOsCapabilityLedgerV1) -> SimpleOsCapabilityLedgerCheckV1:
@@ -178,19 +198,21 @@ fn simpleos_capability_ledger_check_v1(
     var nonce_index: i64 = 0
     while nonce_index < ledger.consumed_nonces.len():
         val nonce = ledger.consumed_nonces[nonce_index]
-        if nonce.len() == 0 or nonce.len() > SIMPLEOS_LEDGER_MAX_KEY_BYTES:
+        if nonce.byte_len() == 0 or nonce.byte_len() > SIMPLEOS_LEDGER_MAX_KEY_BYTES:
             return SimpleOsCapabilityLedgerCheckV1(ok: false, reason: "nonce-invalid")
         if nonce_index > 0 and ledger.consumed_nonces[nonce_index - 1] >= nonce:
             return SimpleOsCapabilityLedgerCheckV1(ok: false, reason: "nonce-order")
         nonce_index = nonce_index + 1
+    var prev_key = ""
     var i: i64 = 0
     while i < ledger.rows.len():
         val row = ledger.rows[i]
         if not simpleos_capability_row_key_bounded(row):
             return SimpleOsCapabilityLedgerCheckV1(ok: false, reason: "key-bound")
-        if i > 0 and simpleos_capability_row_key(ledger.rows[i - 1]) >=
-            simpleos_capability_row_key(row):
+        val row_key = simpleos_capability_row_key(row)
+        if i > 0 and prev_key >= row_key:
             return SimpleOsCapabilityLedgerCheckV1(ok: false, reason: "row-order")
+        prev_key = row_key
         i = i + 1
     SimpleOsCapabilityLedgerCheckV1(ok: true, reason: "")
 

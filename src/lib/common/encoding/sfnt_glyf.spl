@@ -692,6 +692,8 @@ fn _outline_edges_band(commands: [SfntGlyfCommand], scale: f64, left: f64, top: 
 # the insertion sort's tie order, so every coverage value is unchanged.
 fn _edge_row_index(edges: [_SfntEdge], height: i64) -> [i64]:
     val count = edges.len()
+    if count > 262144:
+        return []
     var firsts: [i64] = [0; count]
     var lasts: [i64] = [0; count]
     var cursor: [i64] = [0; height + 1]
@@ -707,6 +709,8 @@ fn _edge_row_index(edges: [_SfntEdge], height: i64) -> [i64]:
         lasts[i] = last
         var span = first
         while span <= last:
+            if total >= 16777216:
+                return []
             cursor[span] = cursor[span] + 1
             total = total + 1
             span = span + 1
@@ -775,6 +779,8 @@ fn _glyf_raster_alpha_rows(edges: [_SfntEdge], width: i64, height: i64, row_from
     val samples = width * 4
     val last_sample = (samples - 1) as f64
     val rows = _edge_row_index(edges, height)
+    if rows.len() <= height:
+        return alpha
     var y: i64 = y_start
     while y < y_stop:
         val row_end = rows[y + 1]
@@ -1023,7 +1029,8 @@ fn sfnt_glyph_advance_into(blob: [u8], selector_kind: i64, selector_value: i64, 
     meta[7] = 310031
 
 # Caller-owned metadata: width, height, advance, bearings, count, glyph, cookies, alpha.
-fn sfnt_measure_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, mut meta: [i64]):
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn sfnt_measure_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, mut meta: [i64]):
     if meta.len() > 7:
         meta[7] = 0
     if meta.len() > 8:
@@ -1135,7 +1142,8 @@ fn sfnt_measure_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, 
         meta[19] = _round_glyf_metric(bounds.left * scale)
     meta[7] = 310031
 
-fn sfnt_render_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, mut meta: [i64], mut pixels: [u8]):
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn sfnt_render_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, mut meta: [i64], mut pixels: [u8]):
     # Clear every available receipt even when the metadata array is truncated.
     # A nine-slot destination still contains the render completion cookie.
     if meta.len() > 8:
@@ -1702,15 +1710,20 @@ fn _af_gsub_coverage_gids(blob: [u8], cov_off: i64, gend: i64, num_glyphs: i64) 
     elif fmt == 2:
         val rcnt = read_u16_be(blob, cov_off + 2) as i64
         var i: i64 = 0
-        while i < rcnt and cov_off + 4 + (i + 1) * 6 <= gend:
+        var prev_eg: i64 = -1
+        while i < rcnt and cov_off + 4 + (i + 1) * 6 <= gend and out.len() < num_glyphs:
             val sg = read_u16_be(blob, cov_off + 4 + i * 6) as i64
             var eg = read_u16_be(blob, cov_off + 4 + i * 6 + 2) as i64
             if eg >= num_glyphs:
                 eg = num_glyphs - 1
-            var g = sg
-            while g <= eg:
+            var g = if sg <= prev_eg: prev_eg + 1 else: sg
+            if g < 0:
+                g = 0
+            while g <= eg and out.len() < num_glyphs:
                 out.push(g)
                 g = g + 1
+            if eg > prev_eg:
+                prev_eg = eg
             i = i + 1
     out
 
@@ -4521,7 +4534,10 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
         var bi = 0
         while bi < n:
             val b = (bi + 2) * 24
-            cnt[(e[b + 4] >> 16) - row_lo + 1] = cnt[(e[b + 4] >> 16) - row_lo + 1] + 1
+            var bucket = (e[b + 4] >> 16) - row_lo + 1
+            if bucket < 0: bucket = 0
+            if bucket > rows_sz: bucket = rows_sz
+            cnt[bucket] = cnt[bucket] + 1
             bi = bi + 1
         var ci = 1
         var running: i64 = 0
@@ -4610,8 +4626,12 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
         else:
             # Path sample bounds in 16.16 and the row count, for the replay's
             # own ir and blitter choice.
-            rec[1] = _floor_glyf(px.min() * 65536.0)
-            rec[2] = _ceil_glyf(px.max() * 65536.0)
+            val pmin = px.min() ?? 0.0
+            val pmax = px.max() ?? 0.0
+            val cmin = if pmin < -32768.0: -32768.0 elif pmin > 32768.0: 32768.0 else: pmin
+            val cmax = if pmax < -32768.0: -32768.0 elif pmax > 32768.0: 32768.0 else: pmax
+            rec[1] = _floor_glyf(cmin * 65536.0)
+            rec[2] = _ceil_glyf(cmax * 65536.0)
             rec[3] = irb - irt
             _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, rec, false)
     _aaa_flush(o)
@@ -4695,9 +4715,9 @@ pub fn sfnt_aaa_path_is_convex(verbs: [i64], xs: [f64], ys: [f64]) -> bool:
 # box: [] or [left, top, right, bottom] replacing this path's own integer
 # bounds (a tile part: the whole path's bounds intersected with the clip).
 fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_mode: i64, skip_mode: i64, convex_mode: i64, box: [i64], force_rle: bool) -> [i64]:
+    if w <= 0 or h <= 0 or w > 4096 or h > 4096 or w > 16777216 / h or xs.len() != ys.len():
+        return []
     var out: [i64] = [0; w * h]
-    if w <= 0 or h <= 0 or xs.len() != ys.len():
-        return out
     # Point kinds as `_lcd_aaa_mask` records them (0 move, 1 line end,
     # 2 control) so `_aaa_convex` / `_aaa_rect` read the same lists.
     var pv: [i64] = []
@@ -4882,7 +4902,7 @@ pub fn sfnt_lcd_outline_frame(outline: SfntLcdOutline, phase_q: i64) -> [i64]:
     val x1 = _ceil_glyf(outline.slo_right * outline.slo_scale + phase) + 1
     val width = x1 - x0
     val height = outline.slo_height
-    if width <= 0 or height <= 0 or width > 4096 or height > 4096:
+    if width <= 0 or height <= 0 or width > 4096 or height > 4096 or width > 4194304 / height:
         return []
     [width, height, x0, outline.slo_bearing_y]
 
@@ -4898,6 +4918,8 @@ fn _lcd_aaa_phase0(outline: SfntLcdOutline) -> [i64]:
         if hit.len() > 1 and hit[1] == outline.slo_height:
             return hit
     val frame = sfnt_lcd_outline_frame(outline, 0)
+    if frame.len() != 4:
+        return []
     val scale = if outline.slo_ft26: outline.slo_ft_scale else: outline.slo_scale
     var mask = _lcd_aaa_mask(outline.slo_commands, scale, 0.0, frame[2], 0.0 - outline.slo_raster_top, frame[0] * 4 - 8, frame[1], 4, [], outline.slo_ft26)
     mask.push(frame[2])
@@ -5029,6 +5051,8 @@ pub fn sfnt_lcd_outline_raster(outline: SfntLcdOutline, phase_q: i64) -> Option<
     val x0 = frame[2]
     val subpixels = width * 3
     val mask = _lcd_aaa_phase0(outline)
+    if mask.len() < 7:
+        return None
     val aw0 = mask[0]
     # Phase q moves the path by exactly q A8 samples (all four quarter phases
     # verified byte-identical to a direct raster, incl. fractional sizes), so
@@ -5141,7 +5165,7 @@ pub fn sfnt_gray_outline_frame(outline: SfntLcdOutline, phase_q: i64) -> [i64]:
     val x0 = _floor_glyf(outline.slo_left * outline.slo_scale + phase)
     val width = _ceil_glyf(outline.slo_right * outline.slo_scale + phase) - x0
     val height = outline.slo_height
-    if width <= 0 or height <= 0 or width > 4096 or height > 4096:
+    if width <= 0 or height <= 0 or width > 4096 or height > 4096 or width > 16777216 / height:
         return []
     [width, height, x0, outline.slo_bearing_y]
 

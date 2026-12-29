@@ -87,6 +87,16 @@ fn _manifest_path(pack_root: text) -> text:
         return pack_root + "manifest.sdn"
     pack_root + "/manifest.sdn"
 
+fn _is_safe_chunk_path(path: text) -> bool:
+    if path == "" or path.starts_with("/") or path.starts_with("\\") or path.contains("\0") or path.contains("\\"):
+        return false
+    if path.len() >= 2 and path[1:2] == ":":
+        return false
+    for seg in path.split("/"):
+        if seg == "" or seg == "." or seg == "..":
+            return false
+    true
+
 fn _join_pack_path(pack_root: text, relative_path: text) -> text:
     if pack_root.ends_with("/"):
         return pack_root + relative_path
@@ -96,6 +106,8 @@ fn _verify_pack_chunks(pack: TensorPack) -> Result<(), LoaderError>:
     var i = 0
     while i < pack.chunks.len():
         val chunk = pack.chunks[i]
+        if not _is_safe_chunk_path(chunk.relative_path):
+            return Err(LoaderError.ManifestInvalid)
         val path = _join_pack_path(pack.pack_root, chunk.relative_path)
         if not host_file_exists(path):
             return Err(LoaderError.ChunkOpenFailed)
@@ -110,7 +122,7 @@ fn _verify_pack_chunks(pack: TensorPack) -> Result<(), LoaderError>:
 fn _slice_bytes(bytes: [u8], offset: i64, byte_len: i64) -> Result<[u8], LoaderError>:
     if offset < 0 or byte_len < 0:
         return Err(LoaderError.TensorRangeInvalid)
-    if offset + byte_len > bytes.len():
+    if offset > bytes.len() or byte_len > bytes.len() - offset:
         return Err(LoaderError.TensorRangeInvalid)
     var out: [u8] = []
     var i = offset
@@ -198,6 +210,8 @@ fn _read_tensor_span_bytes(result: LoadResult, tensor_name: text) -> Result<[u8]
         if chunk_index >= result.pack.chunks.len():
             return Err(LoaderError.TensorRangeInvalid)
         val chunk = result.pack.chunks[chunk_index]
+        if not _is_safe_chunk_path(chunk.relative_path):
+            return Err(LoaderError.ManifestInvalid)
         val chunk_path = _join_pack_path(result.pack.pack_root, chunk.relative_path)
         if not host_file_exists(chunk_path):
             return Err(LoaderError.ChunkOpenFailed)

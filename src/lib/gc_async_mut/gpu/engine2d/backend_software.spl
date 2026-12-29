@@ -65,6 +65,8 @@ use std.gpu.engine2d.backend_emu.{
 
 pub val TILE_SIZE: i32 = 64     # Tile width/height in pixels (fits in L1 cache)
 val SW_FILL_CONTIGUOUS_CHUNK_PIXELS: i32 = 262144   # 1 MiB scratch cap (262,144 * 4 B)
+val SW_MAX_FRAMEBUFFER_DIM: i64 = 32768
+val SW_MAX_FRAMEBUFFER_PIXELS: i64 = 100000000
 
 # ============================================================================
 # Honest per-bucket kernel-table timing probe (fill_const)
@@ -456,9 +458,14 @@ impl RenderBackend for SoftwareBackend:
         self.init_with_initial_color(width, height, 0xff000000u32)
 
     me init_with_initial_color(width: i32, height: i32, initial_color: u32) -> bool:
+        val total_i64 = width.to_i64() * height.to_i64()
+        if (width <= 0 or height <= 0 or
+            width.to_i64() > SW_MAX_FRAMEBUFFER_DIM or height.to_i64() > SW_MAX_FRAMEBUFFER_DIM or
+            total_i64 <= 0 or total_i64 > SW_MAX_FRAMEBUFFER_PIXELS):
+            return false
         self.w = width
         self.h = height
-        val total = width * height
+        val total = total_i64 as i32
         # Allocate already filled with the caller's initial color. init()
         # passes opaque black; create_offscreen() passes transparent. This
         # used to be `[0; total]` plus a per-pixel store loop, which the
@@ -701,17 +708,19 @@ impl RenderBackend for SoftwareBackend:
         # CPU and GPU bit-exact for filled circles.
         # Degenerate radius is a no-op, matching Metal's
         # _dispatch_metal_circle guard (r <= 0).
-        if r <= 0:
+        if r <= 0 or r.to_i64() > SW_MAX_FRAMEBUFFER_DIM:
             return
         val has_alpha = color_a(color) < 255
-        val r_sq = r * r
-        var dy = 0 - r
-        while dy <= r:
-            val half = _sw_isqrt(r_sq - dy * dy)
+        val r64 = r.to_i64()
+        val r_sq = r64 * r64
+        var dy: i64 = 0 - r64
+        while dy <= r64:
+            val rem = r_sq - dy * dy
+            val half = _sw_isqrt(if rem > 2147483647: 2147483647 else: rem as i32)
             if has_alpha:
-                self.sw_hline_blend(cx - half, cy + dy, 2 * half + 1, color)
+                self.sw_hline_blend(cx - half, cy + (dy as i32), 2 * half + 1, color)
             else:
-                self.sw_hline(cx - half, cy + dy, 2 * half + 1, color)
+                self.sw_hline(cx - half, cy + (dy as i32), 2 * half + 1, color)
             dy = dy + 1
 
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
@@ -2828,10 +2837,12 @@ fn _clip_span_end(backend: SoftwareBackend, x: i32, y: i32, length: i32) -> i32:
     end64.to_i32()
 
 fn _sw_mask_blocks(backend: SoftwareBackend, x: i32, y: i32) -> bool:
-    if backend.mask_buf.len() == 0:
+    if backend.mask_buf.len() == 0 or backend.mask_w <= 0 or backend.mask_h <= 0:
         return false
-    val mi = y * backend.mask_w + x
-    if mi < 0 or mi >= backend.mask_buf.len():
+    if x < 0 or y < 0 or x >= backend.mask_w or y >= backend.mask_h:
+        return false
+    val mi = y.to_i64() * backend.mask_w.to_i64() + x.to_i64()
+    if mi < 0 or mi >= backend.mask_buf.len().to_i64():
         return false
     backend.mask_buf[mi] == 0u8
 

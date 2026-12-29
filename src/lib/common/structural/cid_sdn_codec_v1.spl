@@ -84,7 +84,9 @@ fn _parse_presence(d: Dict<text, SdnValue>) -> CidValuePresenceV1:
     val raw = _dict_str(d, "default_value", _dict_str(d, "default", ""))
     if p == "omitted":
         return CidValuePresenceV1.Omitted
-    if p == "null" or (p == "" and d.contains_key("default") and not d.contains_key("default_presence") and raw == ""):
+    if p == "null":
+        return CidValuePresenceV1.NullValue
+    if p == "" and d.contains_key("default") and not d.contains_key("default_presence") and raw == "":
         match d["default"]:
             case SdnValue.Null: return CidValuePresenceV1.NullValue
             case _: pass
@@ -305,7 +307,11 @@ pub fn cid_decode_bundle_sdn_v1(cid_src: text, cli_src: text, ui_src: text, cfg_
         cfg = cid_decode_config_schema_sdn_v1(cfg_src)?
     Ok(CidBundleV1(cid: cid, cli: cli, ui: ui, config: cfg))
 
-fn _group_has_cycle_dfs(gid: text, dep_map: Dict<text, [text]>, mut state: Dict<text, i64>) -> bool:
+val CID_MAX_DEP_DEPTH_V1: i64 = 256
+
+fn _group_has_cycle_dfs(gid: text, dep_map: Dict<text, [text]>, mut state: Dict<text, i64>, depth: i64) -> bool:
+    if depth > CID_MAX_DEP_DEPTH_V1:
+        return true
     if state.contains_key(gid):
         val s = state[gid]
         if s == 1:
@@ -315,7 +321,7 @@ fn _group_has_cycle_dfs(gid: text, dep_map: Dict<text, [text]>, mut state: Dict<
     state[gid] = 1
     if dep_map.contains_key(gid):
         for dep in dep_map[gid]:
-            if _group_has_cycle_dfs(dep, dep_map, state):
+            if _group_has_cycle_dfs(dep, dep_map, state, depth + 1):
                 return true
     state[gid] = 2
     false
@@ -323,10 +329,13 @@ fn _group_has_cycle_dfs(gid: text, dep_map: Dict<text, [text]>, mut state: Dict<
 pub fn cid_validate_bundle_v1(bundle: CidBundleV1) -> Result<bool, [text]>:
     var errors: [text] = []
     var seen_ids: Dict<text, bool> = {}
+    var concept_map: Dict<text, CidConceptV1> = {}
     for c in bundle.cid.concepts:
         if seen_ids.contains_key(c.id):
             errors.push("CID_DUPLICATE_ID:" + c.id)
         seen_ids[c.id] = true
+        if not concept_map.contains_key(c.id):
+            concept_map[c.id] = c
         match c.kind:
             case CidConceptKindV1.Command:
                 if c.handler_id == "":
@@ -338,19 +347,20 @@ pub fn cid_validate_bundle_v1(bundle: CidBundleV1) -> Result<bool, [text]>:
             errors.push("CID_INVALID_RANGE:" + c.id)
     for c in bundle.cid.concepts:
         for pid in c.parameter_ids:
-            if not cid_find_concept_v1(bundle.cid, pid).is_some():
+            if not concept_map.contains_key(pid):
                 errors.push("CID_UNKNOWN_PARAMETER:" + c.id + "->" + pid)
     for item in bundle.cli.items:
         if seen_ids.contains_key(item.id):
             errors.push("CID_DUPLICATE_ID:" + item.id)
         seen_ids[item.id] = true
         if item.concept_id != "":
-            match cid_find_concept_v1(bundle.cid, item.concept_id):
-                case None: errors.push("CID_UNKNOWN_CONCEPT:" + item.id + "->" + item.concept_id)
-                case Some(c):
-                    val exempt = cid_concept_exempts_surface_v1(c, "cli")
-                    if exempt != "":
-                        errors.push("CID_SURFACE_EXEMPT_CONFLICT:cli:" + item.id + ":" + exempt)
+            if not concept_map.contains_key(item.concept_id):
+                errors.push("CID_UNKNOWN_CONCEPT:" + item.id + "->" + item.concept_id)
+            else:
+                val c = concept_map[item.concept_id]
+                val exempt = cid_concept_exempts_surface_v1(c, "cli")
+                if exempt != "":
+                    errors.push("CID_SURFACE_EXEMPT_CONFLICT:cli:" + item.id + ":" + exempt)
         if item.override_default != "" and item.override_reason == "":
             errors.push("CID_OVERRIDE_MISSING_REASON:" + item.id)
     for item in bundle.ui.items:
@@ -358,12 +368,13 @@ pub fn cid_validate_bundle_v1(bundle: CidBundleV1) -> Result<bool, [text]>:
             errors.push("CID_DUPLICATE_ID:" + item.id)
         seen_ids[item.id] = true
         if item.concept_id != "":
-            match cid_find_concept_v1(bundle.cid, item.concept_id):
-                case None: errors.push("CID_UNKNOWN_CONCEPT:" + item.id + "->" + item.concept_id)
-                case Some(c):
-                    val exempt = cid_concept_exempts_surface_v1(c, "ui")
-                    if exempt != "":
-                        errors.push("CID_SURFACE_EXEMPT_CONFLICT:ui:" + item.id + ":" + exempt)
+            if not concept_map.contains_key(item.concept_id):
+                errors.push("CID_UNKNOWN_CONCEPT:" + item.id + "->" + item.concept_id)
+            else:
+                val c = concept_map[item.concept_id]
+                val exempt = cid_concept_exempts_surface_v1(c, "ui")
+                if exempt != "":
+                    errors.push("CID_SURFACE_EXEMPT_CONFLICT:ui:" + item.id + ":" + exempt)
     var dep_map: Dict<text, [text]> = {}
     for g in bundle.config.groups:
         if seen_ids.contains_key(g.id):
@@ -375,18 +386,15 @@ pub fn cid_validate_bundle_v1(bundle: CidBundleV1) -> Result<bool, [text]>:
                 errors.push("CID_DUPLICATE_ID:" + item.id)
             seen_ids[item.id] = true
             if item.concept_id != "":
-                match cid_find_concept_v1(bundle.cid, item.concept_id):
-                    case None: errors.push("CID_UNKNOWN_CONCEPT:" + item.id + "->" + item.concept_id)
-                    case Some(c):
-                        if item.secret_ref_only and not c.constraints.secret_ref_only:
-                            pass
+                if not concept_map.contains_key(item.concept_id):
+                    errors.push("CID_UNKNOWN_CONCEPT:" + item.id + "->" + item.concept_id)
     for g in bundle.config.groups:
         for dep in g.depends_on:
             if not dep_map.contains_key(dep):
                 errors.push("CONFIG_UNKNOWN_GROUP_DEP:" + g.id + "->" + dep)
     var visit_state: Dict<text, i64> = {}
     for g in bundle.config.groups:
-        if _group_has_cycle_dfs(g.id, dep_map, visit_state):
+        if _group_has_cycle_dfs(g.id, dep_map, visit_state, 0):
             errors.push("CONFIG_GROUP_DEPENDENCY_CYCLE:" + g.id)
             break
     if errors.len() > 0:

@@ -85,14 +85,16 @@ fn host_join(os: text, dir: text, name: text) -> text:
 @allow(primitive_api)  # reason: returns a raw byte count parsed from /proc/meminfo text; memory_budget's whole contract is i64 bytes
 fn parse_meminfo_bytes(content: text, key: text) -> i64:
     val prefix = key + ":"
+    val max_kib: i64 = 9223372036854775807 / 1024
     for line in content.split("\n"):
         if line.starts_with(prefix):
             for part in line.split(" "):
                 val t = part.trim()
                 if t != "" and t != prefix and t != "kB":
-                    if t.to_i64() <= 0:
+                    val kib = parse_int_text(t)
+                    if kib <= 0 or kib > max_kib:
                         return -1
-                    return t.to_i64() * 1024
+                    return kib * 1024
     -1
 
 # Leading positive integer of a probe's output, -1 otherwise. Leading blanks
@@ -100,20 +102,23 @@ fn parse_meminfo_bytes(content: text, key: text) -> i64:
 # reads 16384), and the CR a Windows tool emits is trimmed.
 @allow(primitive_api)  # reason: integer parsed from external tool stdout (sysctl, CIM, vm_stat); the unit is the caller's
 fn parse_int_text(out: text) -> i64:
+    val digits = "0123456789"
     val t = out.trim()
-    var digits = ""
+    var v: i64 = 0
+    var seen = false
     var i = 0
     while i < t.len():
         val ch = t[i:i + 1]
-        if ch >= "0" and ch <= "9":
-            digits = digits + ch
-        elif digits != "" or ch != " ":
+        val d = digits.find(ch)
+        if d >= 0:
+            if v > (9223372036854775807 - d) / 10:
+                return -1
+            v = v * 10 + d
+            seen = true
+        elif seen or ch != " ":
             break
         i = i + 1
-    if digits == "":
-        return -1
-    val v = digits.to_i64()
-    if v <= 0:
+    if not seen or v <= 0:
         return -1
     v
 
@@ -148,6 +153,8 @@ fn parse_vm_stat_available_pages(out: text) -> i64:
             if label == "Pages free" or label == "Pages inactive" or label == "Pages speculative":
                 val n = parse_int_text(parts[1].replace(".", ""))
                 if n >= 0:
+                    if n > 9223372036854775807 - total:
+                        return -1
                     total = total + n
                     seen = seen + 1
     if seen == 0:
@@ -160,10 +167,9 @@ fn parse_vm_stat_available_pages(out: text) -> i64:
 fn darwin_available_bytes(total: i64, page_size: i64, available_pages: i64) -> i64:
     if total <= 0 or page_size <= 0 or available_pages < 0:
         return -1
-    val bytes = available_pages * page_size
-    if bytes >= total:
+    if available_pages >= total / page_size:
         return total
-    bytes
+    available_pages * page_size
 
 # ------------------------------------------------------ SOSIX wrappers -----
 
@@ -287,6 +293,8 @@ fn host_run_bounded_bytes(cmd: text, args: [text], timeout_ms: i64, max_output_b
 
 # `size` bytes of `path` from `offset` (fewer at end of file), or why not.
 fn host_read_bytes_at(path: text, offset: i64, size: i64) -> Result<[u8], text>:
+    if offset < 0 or size < 0:
+        return Err("invalid read range for " + path)
     match external_file_read_bytes_at(path, offset, size):
         Ok(bytes): Ok(bytes)
         Err(_): Err("cannot read " + path)

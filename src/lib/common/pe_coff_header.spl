@@ -36,14 +36,14 @@ class PeImportDescriptorThunkBinding:
     name_rva: i64
 
 fn _read_u16_le(data: [u8], offset: i64) -> i64:
-    if offset + 1 >= data.len():
+    if offset < 0 or offset + 1 >= data.len():
         return 0
     val lo = data[offset] as i64
     val hi = data[offset + 1] as i64
     lo | (hi << 8)
 
 fn _read_u32_le(data: [u8], offset: i64) -> i64:
-    if offset + 3 >= data.len():
+    if offset < 0 or offset + 3 >= data.len():
         return 0
     val b0 = data[offset] as i64
     val b1 = data[offset + 1] as i64
@@ -456,11 +456,15 @@ pub fn pe_import_descriptor_thunk_bindings(data: [u8], descriptor_limit: i64, sy
         var thunk_index = 0
         while thunk_index < symbol_limit:
             val entry_offset = pe_rva_to_file_offset(data, lookup_thunk_rva + (thunk_index * 8))
+            if entry_offset < 0 or entry_offset + 7 >= data.len():
+                break
             val symbol_name_rva = _read_u32_le(data, entry_offset)
             val entry_high = _read_u32_le(data, entry_offset + 4)
             if symbol_name_rva == 0 and entry_high == 0:
                 break
             val symbol_name_offset = pe_rva_to_file_offset(data, symbol_name_rva)
+            if symbol_name_offset < 0 or symbol_name_offset + 2 >= data.len():
+                break
             val symbol = _read_ascii_z(data, symbol_name_offset + 2, 128)
             bindings.push(PeImportDescriptorThunkBinding(dll_name: dll_name, descriptor_index: descriptor_index, symbol: symbol, thunk_index: thunk_index, thunk_rva: lookup_thunk_rva + (thunk_index * 8), iat_rva: first_thunk_rva + (thunk_index * 8), name_rva: symbol_name_rva))
             thunk_index = thunk_index + 1
@@ -671,16 +675,18 @@ pub fn pe_export_lookup_by_name(data: [u8], name: text) -> i64:
     val export_offset = pe_rva_to_file_offset(data, export_rva)
     if export_offset < 0 or export_offset + 39 >= data.len():
         return -1
+    val number_of_functions = _read_u32_le(data, export_offset + 20)
     val number_of_names = _read_u32_le(data, export_offset + 24)
     val address_table_rva = _read_u32_le(data, export_offset + 28)
     val name_pointer_rva = _read_u32_le(data, export_offset + 32)
     val ordinal_table_rva = _read_u32_le(data, export_offset + 36)
-    if number_of_names <= 0:
+    val max_names = data.len() / 4
+    if number_of_names <= 0 or number_of_names > max_names or number_of_functions <= 0:
         return -1
     var i = 0
     while i < number_of_names:
         val name_entry_offset = pe_rva_to_file_offset(data, name_pointer_rva + (i * 4))
-        if name_entry_offset < 0:
+        if name_entry_offset < 0 or name_entry_offset + 3 >= data.len():
             i = i + 1
             continue
         val entry_name_rva = _read_u32_le(data, name_entry_offset)
@@ -691,11 +697,13 @@ pub fn pe_export_lookup_by_name(data: [u8], name: text) -> i64:
         val entry_name = _read_ascii_z(data, entry_name_offset, 256)
         if entry_name == name:
             val ordinal_offset = pe_rva_to_file_offset(data, ordinal_table_rva + (i * 2))
-            if ordinal_offset < 0:
+            if ordinal_offset < 0 or ordinal_offset + 1 >= data.len():
                 return -1
             val ordinal = _read_u16_le(data, ordinal_offset)
+            if ordinal >= number_of_functions:
+                return -1
             val addr_offset = pe_rva_to_file_offset(data, address_table_rva + (ordinal * 4))
-            if addr_offset < 0:
+            if addr_offset < 0 or addr_offset + 3 >= data.len():
                 return -1
             return _read_u32_le(data, addr_offset)
         i = i + 1

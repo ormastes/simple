@@ -176,25 +176,33 @@ fn fb_gradient_layer_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw:
 # corner coverage (`gradient_pixels_round_clip`), then blended over the
 # framebuffer -- Chrome clips the whole background once, so stacked layers do
 # not compound the corner coverage.
+val _PAINT_GRADIENT_MAX_PIXELS: i64 = 16777216
+
 fn _fb_gradient_layers_round_clip_in_place(mut out: [u32], fbw: i32, fbh: i32, layers: [BackgroundGradientLayer], base: u32, opacity_pct: i32, clip: ClipRect, shape: [i32]) -> [u32]:
-    if opacity_pct <= 0 or shape.len() != 8:
+    if opacity_pct <= 0 or shape.len() != 8 or fbw <= 0 or fbh <= 0:
         return out
     var x0 = if shape[0] > clip.x0: shape[0] else: clip.x0
     var y0 = if shape[1] > clip.y0: shape[1] else: clip.y0
-    var x1 = if shape[0] + shape[2] < clip.x1: shape[0] + shape[2] else: clip.x1
-    var y1 = if shape[1] + shape[3] < clip.y1: shape[1] + shape[3] else: clip.y1
+    val sx1 = shape[0].to_i64() + shape[2].to_i64()
+    val sy1 = shape[1].to_i64() + shape[3].to_i64()
+    var x1 = if sx1 < clip.x1.to_i64(): sx1 else: clip.x1.to_i64()
+    var y1 = if sy1 < clip.y1.to_i64(): sy1 else: clip.y1.to_i64()
     if x0 < 0:
         x0 = 0
     if y0 < 0:
         y0 = 0
-    if x1 > fbw:
-        x1 = fbw
-    if y1 > fbh:
-        y1 = fbh
-    if x1 <= x0 or y1 <= y0:
+    if x1 > fbw.to_i64():
+        x1 = fbw.to_i64()
+    if y1 > fbh.to_i64():
+        y1 = fbh.to_i64()
+    if x1 <= x0.to_i64() or y1 <= y0.to_i64():
         return out
-    val w = x1 - x0
-    val h = y1 - y0
+    val w64 = x1 - x0.to_i64()
+    val h64 = y1 - y0.to_i64()
+    if w64 <= 0 or h64 <= 0 or w64 > _PAINT_GRADIENT_MAX_PIXELS or h64 > _PAINT_GRADIENT_MAX_PIXELS or w64 > _PAINT_GRADIENT_MAX_PIXELS / h64:
+        return out
+    val w = w64.to_i32()
+    val h = h64.to_i32()
     var acc: [u32] = [base; w * h]
     var li = layers.len() - 1
     while li >= 0:
@@ -211,24 +219,32 @@ fn fb_gradient_layers_round_clip(fb: [u32], fbw: i32, fbh: i32, layers: [Backgro
 # Composite straight-ARGB `pixels` (w x h at x0, y0, already clipped) over the
 # framebuffer with the Engine2D image rule, alpha scaled by `opacity_pct`.
 fn _fb_blend_pixels_in_place(mut out: [u32], fbw: i32, x0: i32, y0: i32, w: i32, h: i32, pixels: [u32], opacity_pct: i32) -> [u32]:
+    if w <= 0 or h <= 0 or fbw <= 0 or opacity_pct <= 0:
+        return out
+    if pixels.len() < w.to_i64() * h.to_i64():
+        return out
+    val eff_opacity = if opacity_pct > 100: 100 else: opacity_pct
+    val out_len = out.len()
     val x1 = x0 + w
     val y1 = y0 + h
     var py = y0
     while py < y1:
-        val row = py * fbw
-        val src_row = (py - y0) * w
-        var px = x0
-        while px < x1:
-            var src = pixels[src_row + px - x0]
-            if opacity_pct < 100:
-                val scaled_a = (((src >> 24) & 255u32) as i32 * opacity_pct + 50) / 100
-                src = ((scaled_a as u32) << 24) | (src & 0x00FFFFFFu32)
-            val a = (src >> 24) & 255u32
-            if a == 255u32:
-                out[row + px] = src
-            elif a > 0u32:
-                out[row + px] = web_effect_blend_pixel(src, out[row + px])
-            px = px + 1
+        val row = py.to_i64() * fbw.to_i64()
+        val src_row = (py - y0).to_i64() * w.to_i64()
+        if row >= 0 and row + x1.to_i64() <= out_len:
+            var px = x0
+            while px < x1:
+                var src = pixels[(src_row + (px - x0).to_i64()).to_i32()]
+                if eff_opacity < 100:
+                    val scaled_a = (((src >> 24) & 255u32) as i32 * eff_opacity + 50) / 100
+                    src = ((scaled_a as u32) << 24) | (src & 0x00FFFFFFu32)
+                val a = (src >> 24) & 255u32
+                val dst_idx = (row + px.to_i64()).to_i32()
+                if a == 255u32:
+                    out[dst_idx] = src
+                elif a > 0u32:
+                    out[dst_idx] = web_effect_blend_pixel(src, out[dst_idx])
+                px = px + 1
         py = py + 1
     out
 
@@ -242,6 +258,12 @@ fn _fb_blend_pixels(fb: [u32], fbw: i32, x0: i32, y0: i32, w: i32, h: i32, pixel
 # (transparent). When every tile is a whole number of pixels, all tiles share
 # one pixel grid, so tile 0 is evaluated once and copied.
 fn gradient_layer_tiled_pixels(x0: i32, y0: i32, w: i32, h: i32, layer: BackgroundGradientLayer) -> [u32]:
+    if w <= 0 or h <= 0:
+        return []
+    val w64 = w.to_i64()
+    val h64 = h.to_i64()
+    if w64 > _PAINT_GRADIENT_MAX_PIXELS or h64 > _PAINT_GRADIENT_MAX_PIXELS or w64 > _PAINT_GRADIENT_MAX_PIXELS / h64:
+        return []
     if layer.tile.len() < 4:
         return _gradient_layer_kernel(layer, x0, y0, w, h, 0, 0)
     val t = layer.tile
@@ -275,8 +297,12 @@ fn gradient_layer_tiled_pixels(x0: i32, y0: i32, w: i32, h: i32, layer: Backgrou
             if ys[i + 1] - ys[i + 2] * thp > ly1:
                 ly1 = ys[i + 1] - ys[i + 2] * thp
             i = i + 3
-        val bw = (lx1 - lx0) as i32
-        val base = _gradient_layer_kernel(layer, lx0 as i32, ly0 as i32, bw, (ly1 - ly0) as i32, 0, 0)
+        val bw64 = lx1 - lx0
+        val bh64 = ly1 - ly0
+        if bw64 <= 0 or bh64 <= 0 or bw64 > _PAINT_GRADIENT_MAX_PIXELS or bh64 > _PAINT_GRADIENT_MAX_PIXELS or bw64 > _PAINT_GRADIENT_MAX_PIXELS / bh64:
+            return out
+        val bw = bw64 as i32
+        val base = _gradient_layer_kernel(layer, lx0 as i32, ly0 as i32, bw, bh64 as i32, 0, 0)
         if base.len() == 0:
             return out
         var yi = 0
@@ -337,22 +363,29 @@ fn _effect_gradient_color_at_q16(colors: [u32], positions_permille: [i32], t16: 
 fn _effect_isqrt_seeded(v: i64, seed: i64) -> i64:
     if v <= 0:
         return 0
-    var g = if seed > 0: seed else: 1
-    while true:
-        val ng = (g + v / g) / 2
+    var g = if seed > 0 and seed <= v: seed else: 1
+    var iter = 0
+    while iter < 64:
+        val q = v / g
+        val ng = g / 2 + q / 2 + ((g & 1) + (q & 1)) / 2
         val d = if ng > g: ng - g else: g - ng
-        g = ng
+        g = if ng > 0: ng else: 1
         if d <= 1:
             break
-    while g * g > v:
+        iter = iter + 1
+    while g > 0 and g > v / g:
         g = g - 1
-    while (g + 1) * (g + 1) <= v:
+    while g < 3037000499 and (g + 1) <= v / (g + 1):
         g = g + 1
     g
 
 fn _effect_radial_gradient_pixels(x0: i32, y0: i32, w: i32, h: i32, cx_q: i64, cy_q: i64, rx_q: i64, ry_q: i64, colors: [u32], positions_permille: [i32]) -> [u32]:
     val n = colors.len()
     if w <= 0 or h <= 0 or n == 0 or positions_permille.len() != n:
+        return []
+    val w64 = w.to_i64()
+    val h64 = h.to_i64()
+    if w64 > _PAINT_GRADIENT_MAX_PIXELS or h64 > _PAINT_GRADIENT_MAX_PIXELS or w64 > _PAINT_GRADIENT_MAX_PIXELS / h64:
         return []
     val count = w * h
     var out: [u32] = [0u32; count]
@@ -398,7 +431,12 @@ fn _effect_radial_gradient_pixels(x0: i32, y0: i32, w: i32, h: i32, cx_q: i64, c
             if t16 >= t_max:
                 out[base + col] = last
             else:
-                out[base + col] = lut[((t16 * 1024 + t_max / 2) / t_max) as i32]
+                var lut_idx = ((t16 * 1024 + t_max / 2) / t_max) as i32
+                if lut_idx < 0:
+                    lut_idx = 0
+                elif lut_idx > 1024:
+                    lut_idx = 1024
+                out[base + col] = lut[lut_idx]
             col = col + 1
         row = row + 1
     out
@@ -407,11 +445,17 @@ fn _effect_linear_gradient_pixels(x0: i32, y0: i32, w: i32, h: i32, sx_q: i64, s
     val n = colors.len()
     if w <= 0 or h <= 0 or n == 0 or positions_permille.len() != n:
         return []
+    val w64 = w.to_i64()
+    val h64 = h.to_i64()
+    if w64 > _PAINT_GRADIENT_MAX_PIXELS or h64 > _PAINT_GRADIENT_MAX_PIXELS or w64 > _PAINT_GRADIENT_MAX_PIXELS / h64:
+        return []
     val count = w * h
     var out: [u32] = [0u32; count]
     val dx = ex_q - sx_q
     val dy = ey_q - sy_q
-    val len2 = dx * dx + dy * dy
+    val abs_dx = if dx < 0: 0 - dx else: dx
+    val abs_dy = if dy < 0: 0 - dy else: dy
+    val len2 = if abs_dx > 1073741824 or abs_dy > 1073741824: 0 else: dx * dx + dy * dy
     if n == 1 or len2 <= 0:
         val last = colors[n - 1]
         var k = 0
@@ -441,7 +485,12 @@ fn _effect_linear_gradient_pixels(x0: i32, y0: i32, w: i32, h: i32, sx_q: i64, s
             if t16 >= t_max:
                 out[base + col] = lut[1024]
             else:
-                out[base + col] = lut[((t16 * 1024 + t_max / 2) / t_max) as i32]
+                var lut_idx = ((t16 * 1024 + t_max / 2) / t_max) as i32
+                if lut_idx < 0:
+                    lut_idx = 0
+                elif lut_idx > 1024:
+                    lut_idx = 1024
+                out[base + col] = lut[lut_idx]
             proj = proj + step_x
             col = col + 1
         row = row + 1
@@ -946,7 +995,7 @@ fn _ttf_rasterize_glyph_phased(face: _TtfFaceEntry, gid: u32, font_size: i32, fo
     val eff_milli = _ttf_effective_milli(font_size, font_size_milli)
     val adv_m = _ttf_hmtx_advance_milli(face, gid, eff_milli, synth_bold)
     val adv_px = ((adv_m + 500) / 1000) as i32
-    if gid == 0u32 or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
+    if gid == 0u32 or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX or face.units_per_em <= 0:
         return _ttf_empty_glyph_bitmap(adv_px)
     var cmds: [SfntGlyfCommand] = []
     var has_outline = false

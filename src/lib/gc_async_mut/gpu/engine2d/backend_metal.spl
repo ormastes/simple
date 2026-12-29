@@ -90,6 +90,9 @@ fn _bulk_ensure_loaded() -> bool:
     val paths = _bulk_candidate_paths()
     var pi = 0
     while pi < paths.len() and h == 0:
+        if paths[pi].contains("\0"):
+            pi = pi + 1
+            continue
         val candidate_handle = unsafe(capabilities: [ffi]):
             spl_dlopen(paths[pi])
         if candidate_handle > 0:
@@ -122,6 +125,8 @@ fn _bulk_ensure_loaded() -> bool:
 # the result is bit-exact. Returns false if the cdylib is unavailable — the
 # caller raises a loud error rather than silently falling back per-pixel.
 fn bulk_upload_u32s(host: i64, pixels: [u32], count: i64) -> bool:
+    if host == 0 or count <= 0 or count > 2147483647 or pixels.len().to_i64() < count:
+        return false
     if not _bulk_ensure_loaded():
         return false
     unsafe(capabilities: [ffi, raw_ptr]):
@@ -175,7 +180,7 @@ fn _hires_glyph_bit(rows: [u8], sx: i32, sy: i32) -> f64:
 # (dx, dy) inside a cell_w x cell_h target cell. Bilinear interpolation of the
 # binary coverage field yields smooth, non-blocky edges when upscaled.
 fn _hires_glyph_coverage(rows: [u8], dx: i32, dy: i32, cell_w: i32, cell_h: i32) -> i32:
-    if rows.len() < 16:
+    if rows.len() < 16 or cell_w <= 0 or cell_h <= 0:
         return 0
     var fx = ((dx.to_f64() + 0.5) / cell_w.to_f64()) * 8.0 - 0.5
     var fy = ((dy.to_f64() + 0.5) / cell_h.to_f64()) * 16.0 - 0.5
@@ -216,17 +221,25 @@ fn _hires_blend_channel(fg: i32, bg: i32, cov: i32) -> i32:
     (fg * cov + bg * (256 - cov)) / 256
 
 fn metal_host_alloc(size: i64) -> i64:
+    if size <= 0:
+        return 0
     rt_alloc(size)
 
 fn metal_host_free(ptr: i64) -> i64:
+    if ptr == 0:
+        return 0
     rt_free(ptr)
     0
 
 fn metal_host_write_i32(ptr: i64, offset: i64, value: i64):
+    if ptr == 0 or offset < 0:
+        return
     unsafe(capabilities: [ffi, raw_ptr]):
         rt_ptr_write_i32(ptr, offset, value as i32)
 
 fn metal_host_read_i64(ptr: i64, offset: i64) -> i64:
+    if ptr == 0 or offset < 0:
+        return 0
     rt_ptr_read_i64(ptr, offset)
 
 fn _metal_env_flag(name: text) -> bool:
@@ -432,6 +445,16 @@ impl RenderBackend for MetalBackend:
         "metal"
 
     me init(width: i32, height: i32) -> bool:
+        if self.initialized or self.d_framebuffer != 0 or self.pending_composite_command != 0:
+            self.last_error = "Metal backend surface is already initialized"
+            return false
+        if width <= 0 or height <= 0:
+            self.last_error = "invalid Metal framebuffer dimensions"
+            return false
+        val total_i64 = _metal_i64(width) * _metal_i64(height)
+        if total_i64 <= 0 or total_i64 > 2147483647:
+            self.last_error = "Metal framebuffer dimensions exceed 32-bit pixel limit"
+            return false
         if not is_apple_metal_platform():
             self.last_probe = probe_metal()
             self.initialized = false
@@ -454,8 +477,7 @@ impl RenderBackend for MetalBackend:
             self.gpu_frame_complete = false
             self.last_error = msg
             return false
-        val total = width * height
-        val bytes = _metal_i64(total) * 4
+        val bytes = total_i64 * 4
         self.d_framebuffer = metal_sffi_alloc_buffer(self.session.device, bytes)
         if self.d_framebuffer == 0:
             self.session.release()
@@ -533,6 +555,10 @@ impl RenderBackend for MetalBackend:
         """Create a transparent surface on an already-initialized shared session."""
         if width <= 0 or height <= 0:
             self.last_error = "invalid Metal framebuffer dimensions"
+            return false
+        val total_i64 = width.to_i64() * height.to_i64()
+        if total_i64 <= 0 or total_i64 > 2147483647:
+            self.last_error = "Metal framebuffer dimensions exceed 32-bit pixel limit"
             return false
         if self.initialized or self.d_framebuffer != 0 or self.pending_composite_command != 0:
             self.last_error = "Metal backend surface is already initialized"
@@ -1098,10 +1124,15 @@ impl MetalBackend:
     # currently bound. Persistent-session idiom — never rebuilds/re-uploads
     # per primitive or per frame when unchanged.
     me _ensure_lut_uploaded(palette: [u32], version: i64) -> bool:
-        val count = palette.len().to_i32()
+        val count_i64 = palette.len().to_i64()
+        if count_i64 < 0 or count_i64 > GPU_LUT_MAX_ENTRIES.to_i64():
+            return false
+        val count = count_i64.to_i32()
         if self.lut_buffer != 0 and self.lut_version == version and self.lut_count == count:
             return true
         val byte_len = gpu_lut_dense_byte_len(count)
+        if byte_len <= 0:
+            return false
         val host = gpu_lut_pack_dense(palette)
         if host == 0:
             return false
@@ -1148,10 +1179,11 @@ impl MetalBackend:
     # Uploads the per-call index framebuffer (buffer 2) and dispatches
     # kernel_indexed_fill with the persistent LUT bound as buffer 3.
     me _dispatch_metal_indexed_fill(x: i32, y: i32, w: i32, h: i32, idx: [u8]) -> bool:
-        val total = w * h
-        if idx.len() < total:
+        if w <= 0 or h <= 0:
             return false
-        val total_i64 = _metal_i64(total)
+        val total_i64 = _metal_i64(w) * _metal_i64(h)
+        if total_i64 <= 0 or total_i64 > 2147483647 or idx.len().to_i64() < total_i64:
+            return false
         val idx_buf = metal_sffi_alloc_buffer(self.session.device, total_i64)
         if idx_buf == 0:
             return false
@@ -1161,7 +1193,7 @@ impl MetalBackend:
         # non-multiple-of-4 total; only the real `total_i64` bytes are then
         # uploaded to the device buffer (which IS sized exactly `total_i64`),
         # so the pad bytes never reach the GPU.
-        val padded_len = _metal_i64(((total + 3) / 4) * 4)
+        val padded_len = ((total_i64 + 3) / 4) * 4
         val host = metal_host_alloc(padded_len)
         if host == 0:
             metal_sffi_free_buffer(idx_buf)
@@ -1169,20 +1201,20 @@ impl MetalBackend:
         # Pack 4 indices per host write (one rt_ptr_write_i32 call per 4 bytes)
         # rather than one FFI call per byte — the same "avoid a per-element
         # FFI hop" idiom the rest of this file follows for host-buffer packing.
-        var i = 0
-        while i < total:
+        var i: i64 = 0
+        while i < total_i64:
             val b0 = idx[i].to_i64()
             var b1: i64 = 0
             var b2: i64 = 0
             var b3: i64 = 0
-            if i + 1 < total:
+            if i + 1 < total_i64:
                 b1 = idx[i + 1].to_i64()
-            if i + 2 < total:
+            if i + 2 < total_i64:
                 b2 = idx[i + 2].to_i64()
-            if i + 3 < total:
+            if i + 3 < total_i64:
                 b3 = idx[i + 3].to_i64()
             val word = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-            metal_host_write_i32(host, _metal_i64(i), word)
+            metal_host_write_i32(host, i, word)
             i = i + 4
         if metal_buffer_upload_ptr(idx_buf, host, total_i64) == 0:
             metal_host_free(host)
@@ -1233,11 +1265,17 @@ impl MetalBackend:
             self.gpu_frame_complete = false
             self.last_error = "Metal deferred font batch failed to submit before readback"
             return []
-        if not self.initialized or self.d_framebuffer == 0:
+        if not self.initialized or self.d_framebuffer <= 0:
             self.last_error = "Metal GPU-only readback unavailable: backend not initialized or framebuffer missing"
             return []
-        val total_i32 = self.w * self.h
-        val total_pixels = _metal_i64(total_i32)
+        if self.w <= 0 or self.h <= 0:
+            self.last_error = "Metal GPU-only readback invalid framebuffer dimensions"
+            return []
+        val total_pixels = _metal_i64(self.w) * _metal_i64(self.h)
+        if total_pixels <= 0 or total_pixels > 2147483647:
+            self.last_error = "Metal GPU-only readback framebuffer size exceeds limit"
+            return []
+        val total_i32 = total_pixels.to_i32()
         val byte_size = total_pixels * 4
         val host = self._acquire_readback_host(byte_size + 8)
         if host == 0:
@@ -1551,6 +1589,8 @@ impl MetalBackend:
             return false
         if block_w <= 0 or block_h <= 0:
             return true
+        if host_ptr == 0 or byte_size <= 0 or self.d_framebuffer <= 0 or self.session.device <= 0:
+            return false
         if self.pending_composite_command != 0:
             return false
         val src_buf = metal_sffi_alloc_buffer(self.session.device, byte_size)
@@ -1637,7 +1677,11 @@ impl MetalBackend:
             return false
         if self.pending_composite_command != 0:
             return false
+        if w <= 0 or h <= 0:
+            return false
         val total_pixels = w.to_i64() * h.to_i64()
+        if total_pixels <= 0 or total_pixels > 2147483647:
+            return false
         val byte_size = total_pixels * 4
         val host = metal_host_alloc(byte_size)
         if host == 0:
@@ -1760,16 +1804,23 @@ impl MetalBackend:
             w <= 0 or h <= 0 or blur_r <= 0 or
             effect_engine_override_code() != 0):  # the kernel only knows the default rule
             return false
-        val sx = x + offset_x
-        val sy = y + offset_y
-        val pad = 2 * blur_r
-        # Only the in-frame part of the padded region is profiled and drawn.
-        val x0: i32 = if sx - pad > 0: sx - pad else: 0
-        val y0: i32 = if sy - pad > 0: sy - pad else: 0
-        val x1: i32 = if sx + w + pad < self.w: sx + w + pad else: self.w
-        val y1: i32 = if sy + h + pad < self.h: sy + h + pad else: self.h
-        if x1 <= x0 or y1 <= y0:
+        if w <= 0 or h <= 0 or blur_r <= 0 or blur_r > 4096:
+            return false
+        val sx_i64 = x.to_i64() + offset_x.to_i64()
+        val sy_i64 = y.to_i64() + offset_y.to_i64()
+        val pad_i64 = 2 * blur_r.to_i64()
+        val x0_i64 = if sx_i64 - pad_i64 > 0: sx_i64 - pad_i64 else: 0
+        val y0_i64 = if sy_i64 - pad_i64 > 0: sy_i64 - pad_i64 else: 0
+        val x1_i64 = if sx_i64 + w.to_i64() + pad_i64 < self.w.to_i64(): sx_i64 + w.to_i64() + pad_i64 else: self.w.to_i64()
+        val y1_i64 = if sy_i64 + h.to_i64() + pad_i64 < self.h.to_i64(): sy_i64 + h.to_i64() + pad_i64 else: self.h.to_i64()
+        if x1_i64 <= x0_i64 or y1_i64 <= y0_i64:
             return true
+        val x0: i32 = x0_i64.to_i32()
+        val y0: i32 = y0_i64.to_i32()
+        val x1: i32 = x1_i64.to_i32()
+        val y1: i32 = y1_i64.to_i32()
+        val sx: i32 = if sx_i64 < -2147483648: -2147483648 elif sx_i64 > 2147483647: 2147483647 else: sx_i64.to_i32()
+        val sy: i32 = if sy_i64 < -2147483648: -2147483648 elif sy_i64 > 2147483647: 2147483647 else: sy_i64.to_i32()
         if not self._flush_metal_shape_batch() or self.font.flush() < 0:
             return false
         if self.pending_composite_command != 0:
@@ -1860,10 +1911,9 @@ impl MetalBackend:
     me _dispatch_metal_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]) -> bool:
         if w <= 0 or h <= 0:
             return true
-        val total_i32 = w * h
-        if pixels.len() < total_i32:
+        val total_pixels = _metal_i64(w) * _metal_i64(h)
+        if total_pixels <= 0 or total_pixels > 2147483647 or pixels.len().to_i64() < total_pixels:
             return false
-        val total_pixels = _metal_i64(total_i32)
         val byte_size = total_pixels * 4
         val host = metal_host_alloc(byte_size)
         if host == 0:
@@ -1889,8 +1939,11 @@ impl MetalBackend:
         if not self.initialized or self.d_framebuffer == 0 or self.session.pipe_blit == 0:
             self.gpu_frame_complete = false
             return
-        val text_len = text_val.len()
+        val text_len = text_val.len().to_i64()
         if text_len <= 0:
+            return
+        if text_len > 65536 or px_size > 1024:
+            self.gpu_frame_complete = false
             return
         var cell_h = px_size
         if cell_h < 1:
@@ -1900,9 +1953,14 @@ impl MetalBackend:
             cell_w = 1
         val spacing = 1 + cell_w / 8
         val advance = cell_w + spacing
-        val block_w = advance * text_len.to_i32()
-        val block_h = cell_h
-        val px_count = _metal_i64(block_w) * _metal_i64(block_h)
+        val block_w_i64 = advance.to_i64() * text_len
+        val block_h_i64 = cell_h.to_i64()
+        if block_w_i64 <= 0 or block_h_i64 <= 0 or block_w_i64 > 2147483647 or block_w_i64 > 67108864 / block_h_i64:
+            self.gpu_frame_complete = false
+            return
+        val block_w = block_w_i64.to_i32()
+        val block_h = block_h_i64.to_i32()
+        val px_count = block_w_i64 * block_h_i64
         val byte_size = px_count * 4
         val host = metal_host_alloc(byte_size)
         if host == 0:
@@ -2008,10 +2066,10 @@ impl MetalBackend:
         metal_host_write_i32(params, 20, thickness as i64)
         metal_host_write_i32(params, 24, self.w as i64)
         metal_host_write_i32(params, 28, self.h as i64)
-        var dx = x2 - x1
+        var dx = _metal_i64(x2) - _metal_i64(x1)
         if dx < 0:
             dx = 0 - dx
-        var dy = y2 - y1
+        var dy = _metal_i64(y2) - _metal_i64(y1)
         if dy < 0:
             dy = 0 - dy
         var steps = dx
@@ -2019,14 +2077,19 @@ impl MetalBackend:
             steps = dy
         if steps <= 0:
             steps = 1
+        if steps > 2147483647:
+            metal_host_free(params)
+            return false
         val pipeline = self.session.pipe_line
-        val ok = self._dispatch_metal_1d(pipeline, (steps + 1) as i64, 256, params, 32)
+        val ok = self._dispatch_metal_1d(pipeline, steps + 1, 256, params, 32)
         metal_host_free(params)
         ok
 
     me _dispatch_metal_circle(cx: i32, cy: i32, r: i32, color: u32, filled: bool) -> bool:
         if r <= 0:
             return true
+        if r > 65535:
+            return false
         val params = metal_host_alloc(28)
         if params == 0:
             return false
@@ -2116,10 +2179,14 @@ impl MetalBackend:
         var max_y = y1
         if y2 > max_y: max_y = y2
         if y3 > max_y: max_y = y3
-        val bw = max_x - min_x + 1
-        val bh = max_y - min_y + 1
-        if bw <= 0 or bh <= 0:
+        val bw_i64 = _metal_i64(max_x) - _metal_i64(min_x) + 1
+        val bh_i64 = _metal_i64(max_y) - _metal_i64(min_y) + 1
+        if bw_i64 <= 0 or bh_i64 <= 0:
             return true
+        if bw_i64 > 2147483647 or bh_i64 > 2147483647:
+            return false
+        val bw = bw_i64.to_i32()
+        val bh = bh_i64.to_i32()
         val params = metal_host_alloc(44)
         if params == 0:
             return false
@@ -2207,15 +2274,21 @@ impl MetalBackend:
         if scale < 1:
             scale = 1
         val advance = glyph_advance(scale)
-        val text_len = text_val.len()
+        val text_len = text_val.len().to_i64()
+        if text_len <= 0:
+            return true
+        if text_len > 65536 or scale <= 0:
+            return false
         val text_len_i32 = text_len.to_i32()
-        if text_len_i32 <= 0:
+        val text_w_i64 = text_len * advance.to_i64()
+        val text_h_i64 = gh.to_i64() * scale.to_i64()
+        if text_w_i64 <= 0 or text_h_i64 <= 0:
             return true
-        val text_w = text_len_i32 * advance
-        val text_h = gh * scale
-        if text_w <= 0 or text_h <= 0:
-            return true
-        val cp_bytes = _metal_i64(text_len_i32) * 4
+        if text_w_i64 > 2147483647 or text_h_i64 > 2147483647:
+            return false
+        val text_w = text_w_i64.to_i32()
+        val text_h = text_h_i64.to_i32()
+        val cp_bytes = text_len * 4
         val cp_host = metal_host_alloc(cp_bytes)
         if cp_host == 0:
             return false
@@ -2433,6 +2506,8 @@ impl MetalBackend:
             "Metal shape batch completion unknown")
 
     me _dispatch_metal_1d(pipeline: i64, threads: i64, block_x: i64, params: i64, params_len: i64) -> bool:
+        if self.d_framebuffer <= 0 or pipeline <= 0:
+            return false
         if self.frame_batching_enabled:
             if not self._ensure_metal_shape_batch():
                 return false
@@ -2488,6 +2563,8 @@ impl MetalBackend:
             "Metal 1D dispatch completion unknown")
 
     me _dispatch_metal_2d(pipeline: i64, w: i32, h: i32, params: i64, params_len: i64) -> bool:
+        if self.d_framebuffer <= 0 or pipeline <= 0:
+            return false
         if self.frame_batching_enabled:
             if not self._ensure_metal_shape_batch():
                 return false

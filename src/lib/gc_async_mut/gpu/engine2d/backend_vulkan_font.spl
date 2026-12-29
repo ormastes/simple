@@ -84,13 +84,23 @@ fn vulkan_font_timed_ns(total_ns: i64, evidence_overhead_ns: i64) -> i64:
     if total_ns > evidence_overhead_ns: total_ns - evidence_overhead_ns else: 0
 
 fn vulkan_font_gpu_resource_bytes(atlas_bytes: i64, framebuffer_bytes: i64, params_allocated: bool) -> i64:
-    if atlas_bytes < 0 or framebuffer_bytes < 0: return 0
-    atlas_bytes + framebuffer_bytes + (if params_allocated: VULKAN_FONT_PARAMS_BYTES else: 0)
+    val params_bytes = if params_allocated: VULKAN_FONT_PARAMS_BYTES else: 0
+    if (atlas_bytes < 0 or framebuffer_bytes < 0 or
+        atlas_bytes > 9223372036854775807 - framebuffer_bytes or
+        atlas_bytes + framebuffer_bytes > 9223372036854775807 - params_bytes):
+        return 0
+    atlas_bytes + framebuffer_bytes + params_bytes
 
 fn vulkan_font_gpu_resource_bytes_for_params(atlas_bytes: i64, framebuffer_bytes: i64,
                                              params_count: i64) -> i64:
-    if atlas_bytes < 0 or framebuffer_bytes < 0 or params_count < 0: return 0
-    atlas_bytes + framebuffer_bytes + params_count * VULKAN_FONT_PARAMS_BYTES
+    if (atlas_bytes < 0 or framebuffer_bytes < 0 or params_count < 0 or
+        params_count > 9223372036854775807 / VULKAN_FONT_PARAMS_BYTES):
+        return 0
+    val params_bytes = params_count * VULKAN_FONT_PARAMS_BYTES
+    if (atlas_bytes > 9223372036854775807 - framebuffer_bytes or
+        atlas_bytes + framebuffer_bytes > 9223372036854775807 - params_bytes):
+        return 0
+    atlas_bytes + framebuffer_bytes + params_bytes
 
 fn vulkan_font_frame_batch_contract(text_count: i64, command_count: i64,
                                     submission_count: i64, fence_count: i64) -> bool:
@@ -259,7 +269,9 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
         return []
     val atlas_count = batch.atlas_width.to_i64() * batch.atlas_height.to_i64()
     val dst_count = dst_width.to_i64() * dst_height.to_i64()
-    if atlas_count <= 0 or atlas_count > 2147483647 or dst_count <= 0 or dst_count > 2147483647:
+    if (batch.atlas_width <= 0 or batch.atlas_height <= 0 or dst_width <= 0 or dst_height <= 0 or
+        atlas_count <= 0 or atlas_count > 2147483647 or dst_count <= 0 or dst_count > 2147483647 or
+        font_atlas_pixel_count(batch.atlas).to_i64() < atlas_count):
         return []
     var lcd_colors: [i64] = []
     var glyph_table: [i64] = []
@@ -298,6 +310,8 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
     off = _vulkan_font_pack_i32_le(packed, off, glyph_count as i32)
     off = off + 4  # word 7 (max pixels, LCD flag) is written after the glyphs
     for q in batch.quads:
+        if q.width <= 0 or q.height <= 0:
+            return []
         val pixels = q.width.to_i64() * q.height.to_i64()
         if pixels > max_pixels: max_pixels = pixels
         val dst_x = font_destination_origin(origin_x, q.dst_x, q.width)
@@ -307,8 +321,8 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
         off = _vulkan_font_pack_i32_le(packed, off, q.atlas_y)
         off = _vulkan_font_pack_i32_le(packed, off, q.width)
         off = _vulkan_font_pack_i32_le(packed, off, q.height)
-        off = _vulkan_font_pack_i32_le(packed, off, dst_x.unwrap())
-        off = _vulkan_font_pack_i32_le(packed, off, dst_y.unwrap())
+        off = _vulkan_font_pack_i32_le(packed, off, dst_x ?? 0)
+        off = _vulkan_font_pack_i32_le(packed, off, dst_y ?? 0)
         off = _vulkan_font_pack_i32_le(packed, off, q.color as i32)
     _vulkan_font_pack_i32_le(packed, 28, max_pixels as i32)
     # The bitmap atlas is binary coverage (0 / 255), which every table keeps.
@@ -432,7 +446,10 @@ fn vulkan_font_atlas_replacement_status(old_present: bool, old_freed: bool, fres
         "cleanup-failed"
 
 fn _vulkan_font_pixels_to_bytes(pixels: [u32]) -> [u8]:
-    val byte_count = pixels.len() * 4
+    val count = pixels.len().to_i64()
+    if count <= 0 or count > 9223372036854775807 / 4:
+        return []
+    val byte_count = count * 4
     var bytes: [u8] = [0u8; byte_count]
     var i: i64 = 0
     while i < pixels.len():
@@ -568,10 +585,13 @@ fn _vulkan_font_earlier_overlaps(quads: [FontRenderQuad]) -> [i64]:
         i = i + 1
     # Glyph-sized cells, doubled until the grid holds at most ~4 cells per quad.
     var cell: i64 = 32
-    while ((max_x - min_x) / cell + 1) * ((max_y - min_y) / cell + 1) > 4 * n + 64:
+    val max_cells = 4 * n + 64
+    var cols = (max_x - min_x) / cell + 1
+    var rows = (max_y - min_y) / cell + 1
+    while (rows > 0 and cols > max_cells / rows) and cell < 4611686018427387904:
         cell = cell * 2
-    val cols = (max_x - min_x) / cell + 1
-    val rows = (max_y - min_y) / cell + 1
+        cols = (max_x - min_x) / cell + 1
+        rows = (max_y - min_y) / cell + 1
     # Per-cell singly linked lists of filed quads; 0 = empty, else entry + 1.
     var head: [i64] = [0; cols * rows]
     var entry_quad: [i64] = []
@@ -1224,11 +1244,14 @@ val VULKAN_TEXT_PATH_FONT_ATLAS_ABANDONED: text = "font-atlas-batch-abandoned"
 fn vulkan_bitmap_font_atlas_width(scale: i32) -> i32:
     """Atlas width for one integer scale: every printable-ASCII cell, side by side."""
     if scale <= 0: return 0
-    (VULKAN_BITMAP_FONT_CELL_COUNT * VULKAN_BITMAP_FONT_CELL_COLUMNS * scale.to_i64()) as i32
+    val stride = VULKAN_BITMAP_FONT_CELL_COUNT * VULKAN_BITMAP_FONT_CELL_COLUMNS
+    if scale.to_i64() > 2147483647 / stride: return 0
+    (stride * scale.to_i64()) as i32
 
 fn vulkan_bitmap_font_atlas_height(scale: i32, glyph_height_px: i32) -> i32:
     """Atlas height for one integer scale: a single row of cells."""
     if scale <= 0 or glyph_height_px <= 0: return 0
+    if glyph_height_px.to_i64() > 2147483647 / scale.to_i64(): return 0
     glyph_height_px * scale
 
 fn vulkan_bitmap_font_identity(scale: i32, glyph_height_px: i32) -> text:

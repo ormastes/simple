@@ -528,7 +528,7 @@ fn _zstd_resolve_sequence_offset(sequence: ZstdSequence, history: ZstdRepeatOffs
         return Err(CompressionError.CorruptStream("zstd invalid repeat offset"))
     Ok((offset, _zstd_promote_repeat_offset(history, offset)))
 
-fn _zstd_execute_sequences(base_out: [u8], literals: [u8], sequences: [ZstdSequence], initial_history: ZstdRepeatOffsets) -> Result<([u8], ZstdRepeatOffsets), CompressionError>:
+fn _zstd_execute_sequences_bounded(base_out: [u8], literals: [u8], sequences: [ZstdSequence], initial_history: ZstdRepeatOffsets, max_output: i64) -> Result<([u8], ZstdRepeatOffsets), CompressionError>:
     var out = base_out
     var history = initial_history
     var literals_pos = 0
@@ -537,10 +537,12 @@ fn _zstd_execute_sequences(base_out: [u8], literals: [u8], sequences: [ZstdSeque
         val sequence = sequences[i]
         if sequence.literal_length < 0:
             return Err(CompressionError.CorruptStream("zstd invalid sequence literal length"))
-        if literals_pos + sequence.literal_length > literals.len():
+        if sequence.literal_length > literals.len() - literals_pos:
             return Err(CompressionError.CorruptStream("zstd sequence literal length exceeds literals buffer"))
         if sequence.match_length <= 0:
             return Err(CompressionError.CorruptStream("zstd invalid sequence match length"))
+        if max_output >= 0 and sequence.literal_length > max_output - out.len():
+            return Err(CompressionError.SizeLimitExceeded(max_output))
         # Append in place. `out = append_bytes(out, ...)` copied the whole
         # output once per sequence (the callee re-binds its parameter), and
         # the JIT lane never frees that copy: quadratic memory and time
@@ -562,17 +564,25 @@ fn _zstd_execute_sequences(base_out: [u8], literals: [u8], sequences: [ZstdSeque
             return Err(CompressionError.CorruptStream("invalid overlap copy offset"))
         if sequence.match_length < 0:
             return Err(CompressionError.CorruptStream("invalid overlap copy count"))
+        if max_output >= 0 and sequence.match_length > max_output - out.len():
+            return Err(CompressionError.SizeLimitExceeded(max_output))
         var match_i = 0
         while match_i < sequence.match_length:
             out.push(out[out.len() - distance])
             match_i = match_i + 1
         history = next_history
         i = i + 1
+    val tail_len = literals.len() - literals_pos
+    if max_output >= 0 and tail_len > max_output - out.len():
+        return Err(CompressionError.SizeLimitExceeded(max_output))
     var tail_i = literals_pos
     while tail_i < literals.len():
         out.push(literals[tail_i])
         tail_i = tail_i + 1
     Ok((out, history))
+
+fn _zstd_execute_sequences(base_out: [u8], literals: [u8], sequences: [ZstdSequence], initial_history: ZstdRepeatOffsets) -> Result<([u8], ZstdRepeatOffsets), CompressionError>:
+    _zstd_execute_sequences_bounded(base_out, literals, sequences, initial_history, -1)
 
 fn zstd_execute_sequences_for_test(base_out: [u8], literals: [u8], sequences: [ZstdSequence], initial_history: ZstdRepeatOffsets) -> Result<([u8], ZstdRepeatOffsets), CompressionError>:
     _zstd_execute_sequences(base_out, literals, sequences, initial_history)

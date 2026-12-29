@@ -1,0 +1,104 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/boxed_number_rc_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl
+# @cover src/compiler/80.driver/driver_mir_target.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Reproducer: untyped function called through f64 slot leaks one box per call natively
+
+Bug: doc/08_tracking/bug/db/native_f64_function_slot_call_keeps_one_box_per_call_2026-12-25.sdn
+
+Reproduces the exact filed shape (`fn k(v) -> i64: 7; fn ap(f: fn(f64) -> i64, x: f64) -> i64: f(x); ap(k, 2.5)`):
+  - With `boxed_number_rc = false` (pre-fix Cranelift/SMF passes), the lifted
+    adapter calls `rt_value_float` with 0 `rt_num_box_rc_release` calls.
+  - With `driver_mir_release_passes` for Cranelift/SMF (`boxed_number_rc = true`),
+    the lifted adapter shares fresh and releases the boxed f64 on exit.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_lowering_types.{MirLowering, MirReleasePasses}
+use compiler.mir._MirLowering.module_lowering.*
+
+val REPRO_SRC: text = """
+fn k(v) -> i64:
+    7
+
+fn ap(f: fn(f64) -> i64, x: f64) -> i64:
+    f(x)
+
+fn main() -> i64:
+    ap(k, 2.5)
+"""
+
+fn call_name_r(op: MirOperand) -> text:
+    match op.kind:
+        case Const(v, _):
+            match v:
+                case Str(s): s
+                case _: ""
+        case _: ""
+
+fn count_calls_r(f: MirFunction, target: text) -> i64:
+    var n: i64 = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, fo, _):
+                    if call_name_r(fo) == target:
+                        n = n + 1
+                case _: ()
+    n
+
+fn lower_repro(mod_name: text, passes: MirReleasePasses) -> [MirFunction]:
+    var hl = HirLowering.with_filename("{mod_name}.spl")
+    val hir = hl.lower_module(parse_full_frontend(REPRO_SRC, "{mod_name}.spl", mod_name, Logger(level: 0)))
+    var mods: Dict<text, HirModule> = {}
+    mods[mod_name] = hir
+    val target = mir_target_context_from("", "x86_64", "linux", "cranelift", -1)
+    var ml = MirLowering.new_for_target(hir.symbols, target)
+    ml.use_release_passes(passes)
+    ml.prescan_module_struct_names(mods, mod_name)
+    ml.prescan_literal_lend_closure_v1(mods)
+    val mir_mod = ml.lower_module(hir)
+    var out: [MirFunction] = []
+    for f in mir_mod.functions.values():
+        out.push(f)
+    out
+
+describe "repro: untyped fn called through f64 slot leaks box without boxed_number_rc":
+    it "leaks boxed f64 when boxed_number_rc is off and reclaims it under Cranelift/SMF driver_mir_release_passes":
+        val off_passes = MirReleasePasses(
+            param_struct_copies: false,
+            returned_structs: false,
+            literal_object_locals: false,
+            boxed_number_rc: false
+        )
+        val off_fns = lower_repro("app.bug11_repro_off", off_passes)
+        var off_adapters: i64 = 0
+        for f in off_fns:
+            if f.name.contains("__lambda_lift_") and count_calls_r(f, "rt_value_float") > 0:
+                off_adapters = off_adapters + 1
+                expect(count_calls_r(f, "rt_num_box_rc_release")).to_equal(0)
+        expect(off_adapters).to_equal(1)
+
+        var cl_opts = CompileOptions.default()
+        cl_opts.mode = CompileMode.Aot
+        cl_opts.backend = "cranelift"
+        val on_fns = lower_repro("app.bug11_repro_on", driver_mir_release_passes(cl_opts))
+        var on_adapters: i64 = 0
+        for f in on_fns:
+            if f.name.contains("__lambda_lift_") and count_calls_r(f, "rt_value_float") > 0:
+                on_adapters = on_adapters + 1
+                expect(count_calls_r(f, "rt_num_box_rc_share_fresh")).to_equal(1)
+                expect(count_calls_r(f, "rt_num_box_rc_release")).to_equal(1)
+        expect(on_adapters).to_equal(1)

@@ -331,6 +331,7 @@ pub extern "C" fn rt_path_probe(path_id: u64, block_id: u32) {
 
 /// Exit the process with the given exit code
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_exit(code: i32) -> ! {
     std::process::exit(code)
 }
@@ -349,6 +350,7 @@ pub extern "C" fn sys_exit_alias(code: i64) -> ! {
 
 /// Get environment variable value
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_env_get(name_ptr: *const u8, name_len: u64) -> RuntimeValue {
     env_get_counter_note_call();
     let Some(name) = ptr_string(name_ptr, name_len, 4095) else {
@@ -433,6 +435,7 @@ pub unsafe extern "C" fn rt_env_get_raw(name_ptr: *const u8, name_len: u64) -> R
 
 /// Set environment variable
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_env_set(name_ptr: *const u8, name_len: u64, value_ptr: *const u8, value_len: u64) -> bool {
     let Some(name) = ptr_string(name_ptr, name_len, 4095) else {
         return false;
@@ -982,6 +985,7 @@ fn finish_child_output_with_limit(
 /// Execute a command and capture output
 /// Returns tuple (stdout: String, stderr: String, exit_code: Int)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_run(cmd_ptr: *const u8, cmd_len: u64, args: RuntimeValue) -> RuntimeValue {
     crate::value::sffi::file_io::file_ops::invalidate_all_read_caches();
 
@@ -1197,6 +1201,7 @@ pub unsafe extern "C" fn rt_process_spawn_async_value(cmd: RuntimeValue, args: R
 /// Returns process ID (pid) or -1 on error.
 /// The child is stored internally so it can be waited on or killed later.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_spawn_async(cmd_ptr: *const u8, cmd_len: u64, args: RuntimeValue) -> i64 {
     use std::process::{Command, Stdio};
 
@@ -1683,6 +1688,7 @@ pub unsafe extern "C" fn rt_process_execute(cmd_ptr: *const u8, cmd_len: u64, ar
 /// Returns tuple (stdout: String, stderr: String, exit_code: Int)
 /// exit_code = -1 on timeout or spawn failure
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_run_timeout(
     cmd_ptr: *const u8,
     cmd_len: u64,
@@ -1781,6 +1787,7 @@ pub unsafe extern "C" fn rt_process_run_timeout(
 /// Retains the beginning and end of truncated streams and kills the child process
 /// group on timeout so descendants cannot keep the capture pipes open.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_run_bounded(
     cmd_ptr: *const u8,
     cmd_len: u64,
@@ -1847,6 +1854,7 @@ pub unsafe extern "C" fn rt_process_run_bounded(
 /// Raw bounded prefix capture. Bytes remain arrays until the Simple text
 /// boundary performs strict admission; no RuntimeString contains invalid UTF-8.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_run_bounded_bytes(
     cmd_ptr: *const u8,
     cmd_len: u64,
@@ -1913,6 +1921,7 @@ pub unsafe extern "C" fn rt_process_run_bounded_bytes(
 /// - max_fds: RLIMIT_NOFILE limit (0 = no limit)
 /// - max_procs: RLIMIT_NPROC limit (0 = no limit)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_run_with_limits(
     cmd_ptr: *const u8,
     cmd_len: u64,
@@ -2217,6 +2226,7 @@ pub struct RtCpuidResult {
 /// Raw CPUID. A non-x86 host reports all-zero — the C twin's behaviour — so a
 /// caller's feature bits read as "absent" instead of as uninitialised memory.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_cpuid(leaf: i32, subleaf: i32) -> RtCpuidResult {
     #[cfg(target_arch = "x86_64")]
     {
