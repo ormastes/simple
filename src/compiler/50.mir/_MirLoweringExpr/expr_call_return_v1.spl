@@ -95,6 +95,98 @@ use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
 var _mir_last_call_result_local_v1: i64 = -1
 var _mir_last_call_symbol_id_v1: i64 = -1
 
+fn _lookup_qualified_param_hir_types_v1(provider_name: text, owner_mod: text, sym_name: text) -> [HirType]?:
+    if provider_name != "" and provider_name != sym_name:
+        if val reg = bootstrap_fn_param_hir_types_lookup(provider_name):
+            return Some(reg)
+        val p_dotted = provider_name.replace("::", ".")
+        if p_dotted != provider_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(p_dotted):
+                return Some(reg)
+        val p_san = p_dotted.replace("-", "_")
+        if p_san != p_dotted and p_san != provider_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(p_san):
+                return Some(reg)
+    if owner_mod != "":
+        val canon_owner = mir_layout_canonical_module_name(owner_mod)
+        val dotted_sym = sym_name.replace("::", ".")
+        val qual_key = if dotted_sym.starts_with(canon_owner + "."): dotted_sym else: "{canon_owner}.{dotted_sym}"
+        if qual_key != provider_name and qual_key != sym_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(qual_key):
+                return Some(reg)
+        val qual_san = qual_key.replace("-", "_")
+        if qual_san != qual_key and qual_san != provider_name and qual_san != sym_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(qual_san):
+                return Some(reg)
+        val raw_owner = owner_mod.replace("/", ".").replace("\\", ".")
+        if raw_owner != "" and raw_owner != canon_owner:
+            val raw_key = if dotted_sym.starts_with(raw_owner + "."): dotted_sym else: "{raw_owner}.{dotted_sym}"
+            if raw_key != qual_key and raw_key != provider_name and raw_key != sym_name:
+                if val reg = bootstrap_fn_param_hir_types_lookup(raw_key):
+                    return Some(reg)
+            val raw_san = raw_key.replace("-", "_")
+            if raw_san != raw_key and raw_san != qual_san:
+                if val reg = bootstrap_fn_param_hir_types_lookup(raw_san):
+                    return Some(reg)
+    if sym_name.contains(".") or sym_name.contains("::"):
+        if val reg = bootstrap_fn_param_hir_types_lookup(sym_name):
+            return Some(reg)
+        val s_dotted = sym_name.replace("::", ".")
+        if s_dotted != sym_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(s_dotted):
+                return Some(reg)
+        val s_san = s_dotted.replace("-", "_")
+        if s_san != s_dotted and s_san != sym_name:
+            if val reg = bootstrap_fn_param_hir_types_lookup(s_san):
+                return Some(reg)
+    None
+
+fn _lookup_qualified_ret_hir_type_v1(provider_name: text, owner_mod: text, sym_name: text) -> HirType?:
+    if provider_name != "" and provider_name != sym_name:
+        if val reg = bootstrap_fn_ret_hir_type_lookup(provider_name):
+            return Some(reg)
+        val p_dotted = provider_name.replace("::", ".")
+        if p_dotted != provider_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(p_dotted):
+                return Some(reg)
+        val p_san = p_dotted.replace("-", "_")
+        if p_san != p_dotted and p_san != provider_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(p_san):
+                return Some(reg)
+    if owner_mod != "":
+        val canon_owner = mir_layout_canonical_module_name(owner_mod)
+        val dotted_sym = sym_name.replace("::", ".")
+        val qual_key = if dotted_sym.starts_with(canon_owner + "."): dotted_sym else: "{canon_owner}.{dotted_sym}"
+        if qual_key != provider_name and qual_key != sym_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(qual_key):
+                return Some(reg)
+        val qual_san = qual_key.replace("-", "_")
+        if qual_san != qual_key and qual_san != provider_name and qual_san != sym_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(qual_san):
+                return Some(reg)
+        val raw_owner = owner_mod.replace("/", ".").replace("\\", ".")
+        if raw_owner != "" and raw_owner != canon_owner:
+            val raw_key = if dotted_sym.starts_with(raw_owner + "."): dotted_sym else: "{raw_owner}.{dotted_sym}"
+            if raw_key != qual_key and raw_key != provider_name and raw_key != sym_name:
+                if val reg = bootstrap_fn_ret_hir_type_lookup(raw_key):
+                    return Some(reg)
+            val raw_san = raw_key.replace("-", "_")
+            if raw_san != raw_key and raw_san != qual_san:
+                if val reg = bootstrap_fn_ret_hir_type_lookup(raw_san):
+                    return Some(reg)
+    if sym_name.contains(".") or sym_name.contains("::"):
+        if val reg = bootstrap_fn_ret_hir_type_lookup(sym_name):
+            return Some(reg)
+        val s_dotted = sym_name.replace("::", ".")
+        if s_dotted != sym_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(s_dotted):
+                return Some(reg)
+        val s_san = s_dotted.replace("-", "_")
+        if s_san != s_dotted and s_san != sym_name:
+            if val reg = bootstrap_fn_ret_hir_type_lookup(s_san):
+                return Some(reg)
+    None
+
 impl MirLowering:
     me resolved_call_hir_return_type(symbol: SymbolId) -> HirType?:
         # Bare-lift accumulator + explicit tail: explicit Some(...) on return
@@ -126,8 +218,16 @@ impl MirLowering:
                     case _: return Some(declared_ret)
             # Shared fallback carries symbol-free shapes only; Named return
             # types must come from the consumer's relocated signature above.
-            if val reg_ret = bootstrap_fn_ret_hir_type_lookup(found_sym.name):
-                return reg_ret
+            # Prefer canonical module-qualified keys so an unrelated batch-mate
+            # with the same bare name cannot supply this symbol's return type.
+            val ret_owner_mod = found_sym.defining_module ?? ""
+            val ret_has_link = self.provider_callable_has_link(symbol)
+            val ret_provider_name = self.provider_callable_symbol_name(symbol, found_sym.name)
+            if val qual_ret = _lookup_qualified_ret_hir_type_v1(ret_provider_name, ret_owner_mod, found_sym.name):
+                return qual_ret
+            if ret_owner_mod == "" and not ret_has_link and not found_sym.name.contains(".") and not found_sym.name.contains("::"):
+                if val reg_ret = bootstrap_fn_ret_hir_type_lookup(found_sym.name):
+                    return reg_ret
         None
 
     me resolved_call_result_ok_shape(symbol: SymbolId) -> text?:
@@ -660,32 +760,41 @@ impl MirLowering:
     me resolved_call_hir_param_types(symbol: SymbolId) -> [HirType]:
         val sym = self.symbols.get_symbol_raw(symbol.id)
         if val found_sym = sym:
-            # Imported declarations without a return annotation retain exact
-            # importer-local parameter identities independently of type_.
-            if not found_sym.type_.?:
-                if val declared_params = found_sym.declared_param_types_v1:
-                    if declared_params.len() > 0:
-                        return declared_params
-            # Cross-module declared param types (same prescan registry as
-            # return types): without this a `fn f(a: i32, b: i64)` callee in
-            # another module erased to all-i64 at the call site and rv32
-            # marshaled the i64 into the wrong (unaligned) register pair.
-            if val reg_params = bootstrap_fn_param_hir_types_lookup(found_sym.name):
-                if reg_params.len() > 0:
-                    return reg_params
+            # 1. Consumer-local / imported module-surface callable type is
+            # authoritative for this exact symbol regardless of worker batch
+            # composition or same-named functions in other modules.
             if val sym_type = found_sym.type_:
                 match sym_type.kind:
                     case HirTypeKind.Function(params, ret, _):
                         # Same erased-generic ABI the free callee's own
                         # lowering applies (with_native_bounded_params).
-                        # The registry above never holds a TypeParam
-                        # (hir_type_metadata_symbol_free), so only this
-                        # arm can see a bounded one.
                         if found_sym.kind == SymbolKind.Function:
                             return self.native_bounded_param_types(params, ret)
                         return params
                     case _:
                         ()
+            # 2. Imported declarations without a return annotation retain exact
+            # importer-local parameter identities independently of type_.
+            if not found_sym.type_.?:
+                if val declared_params = found_sym.declared_param_types_v1:
+                    return declared_params
+            # 3. Canonical module-qualified prescan lookup resolves the exact
+            # provider callable without cross-module bare-name collisions.
+            val owner_mod = found_sym.defining_module ?? ""
+            val has_link = self.provider_callable_has_link(symbol)
+            val provider_name = self.provider_callable_symbol_name(symbol, found_sym.name)
+            if val qual_params = _lookup_qualified_param_hir_types_v1(provider_name, owner_mod, found_sym.name):
+                if qual_params.len() > 0:
+                    return qual_params
+            # 4. Bare-name prescan fallback only for unowned, unlinked symbols
+            # (never borrow another module's bare-named entry for an owned
+            # imported symbol or an extern declaration).
+            if owner_mod == "" and not has_link and not found_sym.name.contains(".") and not found_sym.name.contains("::"):
+                val sym_is_extern = if self.extern_fn_symbols_alt < 0: self.extern_fn_symbols.contains(symbol.id) else: site_alt_i64_bool_has_v1(self.extern_fn_symbols_alt, symbol.id)
+                if not sym_is_extern:
+                    if val reg_params = bootstrap_fn_param_hir_types_lookup(found_sym.name):
+                        if reg_params.len() > 0:
+                            return reg_params
             val generic_params = self.lookup_bootstrap_generic_method_params_v1(found_sym)
             if generic_params.len() > 0:
                 return generic_params
