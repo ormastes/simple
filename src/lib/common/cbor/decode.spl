@@ -19,16 +19,31 @@ fn cbor_bytes_are_valid(bytes: [i64]) -> bool:
             return false
     true
 
+fn _cbor_slice_bytes_valid(bytes: [i64], start: i64, length: i64) -> bool:
+    if start < 0 or length < 0 or start > bytes.len() or length > bytes.len() - start:
+        return false
+    var i: i64 = 0
+    while i < length:
+        if not is_valid_cbor_byte(bytes[start + i]):
+            return false
+        i = i + 1
+    true
+
 fn decode_uint_value(bytes: [i64], offset: i64, additional_info: i64) -> (i64, i64):
     """Decode unsigned integer value from additional info.
     Returns (value, bytes_consumed) tuple."""
+    if offset < 0 or offset >= bytes.len():
+        return (0, 0)
+
     # Immediate value (0..23)
-    if additional_info <= 23:
+    if additional_info >= 0 and additional_info <= 23:
         return (additional_info, 1)
+
+    val remaining = bytes.len() - offset
 
     # 1-byte uint8
     if additional_info == addl_uint8():
-        if offset + 1 < bytes.len():
+        if remaining > 1:
             val value = byte_at(bytes, offset + 1)
             if not is_valid_cbor_byte(value):
                 return (0, 0)
@@ -37,7 +52,7 @@ fn decode_uint_value(bytes: [i64], offset: i64, additional_info: i64) -> (i64, i
 
     # 2-byte uint16
     if additional_info == addl_uint16():
-        if offset + 2 < bytes.len():
+        if remaining > 2:
             val high = byte_at(bytes, offset + 1)
             val low = byte_at(bytes, offset + 2)
             if not is_valid_cbor_byte(high) or not is_valid_cbor_byte(low):
@@ -48,7 +63,7 @@ fn decode_uint_value(bytes: [i64], offset: i64, additional_info: i64) -> (i64, i
 
     # 4-byte uint32
     if additional_info == addl_uint32():
-        if offset + 4 < bytes.len():
+        if remaining > 4:
             var value = 0
             var i = 0
             while i < 4:
@@ -68,7 +83,7 @@ fn decode_uint_value(bytes: [i64], offset: i64, additional_info: i64) -> (i64, i
 
     # 8-byte uint64
     if additional_info == addl_uint64():
-        if offset + 8 < bytes.len():
+        if remaining > 8:
             var value = 0
             var i = 0
             while i < 8:
@@ -299,7 +314,7 @@ fn cbor_decode_text(bytes: [i64], offset: i64) -> (text, i64):
     if addl == addl_indefinite():
         # Indefinite-length text string (RFC 7049 Section 2.2.1):
         # Sequence of definite-length text string chunks terminated by break (0xFF)
-        var result = ""
+        var parts: [text] = []
         var pos = offset + 1  # Skip the initial indefinite-length header byte
         var found_break = false
         while pos < bytes.len():
@@ -318,12 +333,12 @@ fn cbor_decode_text(bytes: [i64], offset: i64) -> (text, i64):
             val chunk_consumed = chunk.1
             if chunk_consumed == 0:
                 return ("", 0)  # Error decoding chunk
-            result = result + chunk_text
+            parts.push(chunk_text)
             pos = pos + chunk_consumed
         if not found_break:
             return ("", 0)
         val total_consumed = pos - offset
-        return (result, total_consumed)
+        return (parts.join(""), total_consumed)
 
     val length_info = decode_uint_value(bytes, offset, addl)
     val length = length_info.0
@@ -452,7 +467,7 @@ fn cbor_decode_simple_value(bytes: [i64], offset: i64) -> (i64, i64):
         return (addl, 1)
 
     if addl == addl_uint8():
-        if offset + 1 < bytes.len():
+        if bytes.len() - offset > 1:
             val value = byte_at(bytes, offset + 1)
             if not is_valid_cbor_byte(value):
                 return (0, 0)
@@ -485,6 +500,8 @@ fn cbor_head_is_shortest(bytes: [i64], offset: i64) -> bool:
     """Whether the value, length or count in the head of the item at offset is
     in its shortest form (RFC 8949 section 4.2.1). False for an indefinite one."""
     val type_info = cbor_decode_type(bytes, offset)
+    if type_info.0 < 0 or type_info.2 == 0:
+        return false
     if type_info.0 == major_simple_float():
         return true
     val head = decode_uint_value(bytes, offset, type_info.1)
@@ -528,22 +545,16 @@ fn cbor_item_size_within(bytes: [i64], offset: i64, levels: i64, shortest: bool)
         return int_info.1
 
     # Byte/text string - header + length
+    val remaining = bytes.len() - offset
     if major == major_byte_string():
         if addl == addl_indefinite():
             return 0  # Not implemented
         val length_info = decode_uint_value(bytes, offset, addl)
         val length = length_info.0
         val consumed = length_info.1
-        if consumed == 0 or length < 0 or length > bytes.len() - offset - consumed:
+        if consumed == 0 or consumed > remaining or length < 0 or length > remaining - consumed:
             return 0
-        val data = bytes_slice(bytes, offset + consumed, length)
-        # bytes_slice fails closed to [] on an invalid byte, which is
-        # indistinguishable from a legitimate zero-length slice — compare
-        # against the requested length first so cbor_bytes_are_valid is never
-        # asked to vacuously "validate" an empty array that really means
-        # "invalid". See
-        # doc/08_tracking/bug/cbor_bytes_slice_invalid_byte_vacuous_valid_guard_2026-09-01.md.
-        if data.len() != length or not cbor_bytes_are_valid(data):
+        if not _cbor_slice_bytes_valid(bytes, offset + consumed, length):
             return 0
         return consumed + length
 
@@ -553,10 +564,9 @@ fn cbor_item_size_within(bytes: [i64], offset: i64, levels: i64, shortest: bool)
         val length_info = decode_uint_value(bytes, offset, addl)
         val length = length_info.0
         val consumed = length_info.1
-        if consumed == 0 or length < 0 or length > bytes.len() - offset - consumed:
+        if consumed == 0 or consumed > remaining or length < 0 or length > remaining - consumed:
             return 0
-        val data = bytes_slice(bytes, offset + consumed, length)
-        if data.len() != length or not cbor_bytes_are_valid(data):
+        if not _cbor_slice_bytes_valid(bytes, offset + consumed, length):
             return 0
         return consumed + length
 
@@ -568,7 +578,7 @@ fn cbor_item_size_within(bytes: [i64], offset: i64, levels: i64, shortest: bool)
         val count = length_info.0
         val consumed = length_info.1
         # An item has at least one byte.
-        if consumed == 0 or count < 0 or count > bytes.len():
+        if consumed == 0 or consumed > remaining or count < 0 or count > remaining - consumed:
             return 0
         var total_size = consumed
         var item_offset = offset + consumed
@@ -589,8 +599,8 @@ fn cbor_item_size_within(bytes: [i64], offset: i64, levels: i64, shortest: bool)
         val length_info = decode_uint_value(bytes, offset, addl)
         val pair_count = length_info.0
         val consumed = length_info.1
-        # An item has at least one byte.
-        if consumed == 0 or pair_count < 0 or pair_count > bytes.len():
+        # Each pair has at least two bytes (key + value).
+        if consumed == 0 or consumed > remaining or pair_count < 0 or pair_count > (remaining - consumed) / 2:
             return 0
         var total_size = consumed
         var item_offset = offset + consumed
@@ -608,7 +618,7 @@ fn cbor_item_size_within(bytes: [i64], offset: i64, levels: i64, shortest: bool)
     if major == major_tag():
         val tag_info = decode_uint_value(bytes, offset, addl)
         val consumed = tag_info.1
-        if consumed == 0:
+        if consumed == 0 or consumed > remaining:
             return 0
         val value_offset = offset + consumed
         val value_size = cbor_item_size_within(bytes, value_offset, levels - 1, shortest)
@@ -627,39 +637,33 @@ fn cbor_item_size_within(bytes: [i64], offset: i64, levels: i64, shortest: bool)
         if addl == simple_undefined():
             return 1
         if addl == addl_uint8():
-            if offset + 2 > bytes.len():
+            if remaining < 2:
                 return 0
             val payload = byte_at(bytes, offset + 1)
             if not is_valid_cbor_byte(payload):
                 return 0
             return 2
         if addl == simple_float16():
-            if offset + 3 > bytes.len():
+            if remaining < 3:
                 return 0
-            val payload = bytes_slice(bytes, offset + 1, 2)
-            # See byte/text-string branches above: bytes_slice's fail-closed
-            # [] on an invalid byte is indistinguishable from a genuine
-            # zero-length slice, so check the length first.
-            if payload.len() != 2 or not cbor_bytes_are_valid(payload):
+            if not _cbor_slice_bytes_valid(bytes, offset + 1, 2):
                 return 0
             return 3
         if addl == simple_float32():
-            if offset + 5 > bytes.len():
+            if remaining < 5:
                 return 0
-            val payload = bytes_slice(bytes, offset + 1, 4)
-            if payload.len() != 4 or not cbor_bytes_are_valid(payload):
+            if not _cbor_slice_bytes_valid(bytes, offset + 1, 4):
                 return 0
             return 5
         if addl == simple_float64():
-            if offset + 9 > bytes.len():
+            if remaining < 9:
                 return 0
-            val payload = bytes_slice(bytes, offset + 1, 8)
-            if payload.len() != 8 or not cbor_bytes_are_valid(payload):
+            if not _cbor_slice_bytes_valid(bytes, offset + 1, 8):
                 return 0
             return 9
         if addl == simple_break():
             return 1
-        if offset + header_size > bytes.len():
+        if remaining < header_size:
             return 0
         return header_size
 
@@ -684,6 +688,8 @@ fn cbor_sequence_count(bytes: [i64]) -> i64:
 fn cbor_sequence_item(bytes: [i64], index: i64) -> ([i64], i64):
     """Extract item at index from CBOR sequence.
     Returns (item_bytes, offset) or ([], 0) on error."""
+    if index < 0:
+        return ([], 0)
     var current_index = 0
     var offset = 0
     while offset < bytes.len():

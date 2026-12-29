@@ -105,7 +105,7 @@ fn _append_transformed_points(mut dst: [i64], src: [i64], xx: f64, xy: f64, yx: 
 # Takes `font: OtFont` rather than `blob: [u8]` so compiled callers pass the
 # class handle instead of triggering a whole-font `rt_array_copy` on `font.blob`.
 fn _parse_simple_slice(font: OtFont, start: i64, end: i64, contour_count: i64, mut points: [i64]) -> Option<[SfntGlyfCommand]>:
-    if contour_count < 0 or start + 10 > end or contour_count > (end - start - 10) / 2:
+    if contour_count < 0 or start < 0 or end > font.blob.len() or end - start < 10 or contour_count > (end - start - 10) / 2:
         return None
     if contour_count == 0:
         if start + 12 > end:
@@ -267,7 +267,11 @@ fn _parse_glyph(font: OtFont, glyf: OtTable, loca: OtTable, glyph_id: u32, num_g
     if depth > 8 or glyph_id as i64 >= num_glyphs or _active_has(active, glyph_id):
         return None
     val entry_size: i64 = if long_loca: 4 else: 2
-    val loca_pos = loca.offset as i64 + glyph_id as i64 * entry_size
+    val loca_start = loca.offset as i64
+    val loca_end = loca_start + loca.length as i64
+    if glyph_id as i64 < 0 or loca_start < 0 or loca_end > font.blob.len() or (glyph_id as i64) * entry_size > loca.length as i64 - entry_size * 2:
+        return None
+    val loca_pos = loca_start + glyph_id as i64 * entry_size
     var relative_start: i64 = 0
     var relative_end: i64 = 0
     if long_loca:
@@ -393,6 +397,8 @@ fn _parse_glyph(font: OtFont, glyf: OtTable, loca: OtTable, glyph_id: u32, num_g
     Some(SfntGlyfOutline(commands: commands, components: total, sgo_points: points))
 
 fn blob_u32(blob: [u8], offset: i64) -> u32:
+    if offset < 0 or blob.len() - offset < 4:
+        return 0
     ((blob[offset] as u32) << 24) | ((blob[offset + 1] as u32) << 16) | ((blob[offset + 2] as u32) << 8) | (blob[offset + 3] as u32)
 
 # Parse memo for the glyph entry points below. A cold text glyph used to parse
@@ -513,7 +519,7 @@ fn parse_sfnt_glyf_simple_at(font: OtFont, glyph_offset: u32) -> Option<SfntGlyf
     val start = glyph_offset as i64
     var end = table.offset as i64 + table.length as i64
     if end > font.blob.len(): end = font.blob.len()
-    if start < table.offset as i64 or start + 10 > end: return None
+    if start < table.offset as i64 or start >= end or end - start < 10: return None
     val contour_count = read_i16_be(font.blob, start) as i64
     if contour_count < 0: return None
     var points: [i64] = []
@@ -751,7 +757,13 @@ fn _glyf_raster_alpha(edges: [_SfntEdge], width: i64, height: i64) -> [u8]:
 
 # Rows row_from .. row_end - 1 of `_glyf_raster_alpha`; the other rows stay 0.
 fn _glyf_raster_alpha_rows(edges: [_SfntEdge], width: i64, height: i64, row_from: i64, row_end: i64) -> [u8]:
+    if width <= 0 or height <= 0 or width > 4096 or height > 4096 or width > 16777216 / height:
+        return []
+    val y_start = if row_from < 0: 0 else: row_from
+    val y_stop = if row_end > height: height else: row_end
     var out: [u8] = [0u8; width * height]
+    if y_start >= y_stop:
+        return out
     var hits: [i64] = [0; width + 1]
     var full: [i64] = [0; width + 1]
     # Four crossing lists (one per sample scanline), `stride` apart.
@@ -763,8 +775,8 @@ fn _glyf_raster_alpha_rows(edges: [_SfntEdge], width: i64, height: i64, row_from
     val samples = width * 4
     val last_sample = (samples - 1) as f64
     val rows = _edge_row_index(edges, height)
-    var y: i64 = row_from
-    while y < row_end:
+    var y: i64 = y_start
+    while y < y_stop:
         val row_end = rows[y + 1]
         var sample_y: i64 = 0
         while sample_y < 4:
@@ -849,11 +861,16 @@ fn _hmtx(font: OtFont, long_metrics: i64, glyph_id: u32) -> Option<[i64]>:
         Some(value): value
         None: return None
     val gid = glyph_id as i64
+    if gid < 0: return None
+    val table_start = table.offset as i64
+    val table_len = table.length as i64
+    if table_start < 0 or table_len < 4 or table_start > font.blob.len() or table_len > font.blob.len() - table_start:
+        return None
     val advance_index = if gid < long_metrics: gid else: long_metrics - 1
-    val advance_pos = table.offset as i64 + advance_index * 4
-    val bearing_pos = if gid < long_metrics: advance_pos + 2 else: table.offset as i64 + long_metrics * 4 + (gid - long_metrics) * 2
-    val limit = table.offset as i64 + table.length as i64
-    if advance_pos + 2 > limit or bearing_pos + 2 > limit: return None
+    val advance_pos = table_start + advance_index * 4
+    val bearing_pos = if gid < long_metrics: advance_pos + 2 else: table_start + long_metrics * 4 + (gid - long_metrics) * 2
+    val limit = table_start + table_len
+    if advance_pos < table_start or bearing_pos < table_start or advance_pos > limit - 2 or bearing_pos > limit - 2: return None
     Some([read_u16_be(font.blob, advance_pos) as i64, read_i16_be(font.blob, bearing_pos) as i64])
 
 fn rasterize_sfnt_glyf(font: OtFont, glyph_id: u32, size_px: i64) -> Option<SfntGlyfBitmap>:
@@ -1150,6 +1167,8 @@ fn sfnt_render_glyph_into(blob: [u8], selector_kind: i64, selector_value: i64, s
     val hhea_table = match find_table(font, 1751672161):
         Some(value): value
         None: return
+    if not _table_is_bounded(font, head_table, 54) or not _table_is_bounded(font, hhea_table, 36):
+        return
     val units_per_em = read_u16_be(font.blob, head_table.offset as i64 + 18) as i64
     val long_metrics = read_u16_be(font.blob, hhea_table.offset as i64 + 34) as i64
     if units_per_em == 0 or long_metrics == 0:
@@ -1204,6 +1223,8 @@ pub fn sfnt_glyph_gray_row_has_ink(blob: [u8], glyph_id: i64, size_px: i64) -> b
     val head_table = match find_table(font, 1751474532):
         Some(value): value
         None: return false
+    if not _table_is_bounded(font, head_table, 54):
+        return false
     val units_per_em = read_u16_be(font.blob, head_table.offset as i64 + 18) as i64
     if units_per_em == 0:
         return false
@@ -1218,11 +1239,13 @@ pub fn sfnt_glyph_gray_row_has_ink(blob: [u8], glyph_id: i64, size_px: i64) -> b
     val width = _ceil_glyf_dimension((bounds.right - bounds.left) * scale)
     val frame = _gray_frame(bounds, scale, size_px)
     val height = frame.height
-    if width <= 0 or height <= 0 or width > 4096 or height > 4096:
+    if width <= 0 or height <= 0 or width > 4096 or height > 4096 or width > 16777216 / height:
         return false
     val row = height / 2
     val edges = _outline_edges_band(commands, scale, bounds.left * scale, 0.0 - frame.top, row as f64, (row + 1) as f64)
     val alpha = _glyf_raster_alpha_rows(edges, width, height, row, row + 1)
+    if alpha.len() < (row + 1) * width:
+        return false
     var x: i64 = 0
     while x < width:
         if alpha[row * width + x] > 0:

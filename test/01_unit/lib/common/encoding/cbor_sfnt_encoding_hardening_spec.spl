@@ -1,0 +1,149 @@
+# Focused regression spec for CBOR, SFNT, UTF-16/Unicode, WidthIndex, Codec, and YAML hardening.
+
+use std.spec.{describe, it, expect}
+use std.common.cbor.decode.{
+    decode_uint_value, cbor_head_is_shortest, cbor_item_size,
+    cbor_decode_text, cbor_sequence_item
+}
+use std.common.encoding.utf16.{utf16_decode_stream}
+use std.common.encoding.unicode_text.{utext_to_upper, utext_to_lower, utext_reverse}
+use std.common.encoding.codec.{encode_from_codepoints, Encoding}
+use std.encoding.width_index.{WidthIndex}
+use std.common.encoding.yaml.{yaml_parse, yaml_encode_scalar}
+use std.common.yaml.types.{is_yaml_null}
+use std.common.encoding.sfnt.{read_u16_be, read_u32_be, sfnt_manifest_names_match}
+use std.common.encoding.sfnt_cmap.{CmapFormat4, cmap_lookup}
+use std.common.encoding.sfnt_kern.{sfnt_kern_face_pair_size_milli_px, sfnt_line_metric_units_ascent_descent_device_px}
+use std.common.encoding.sfnt_glyf.{blob_u32}
+use std.common.encoding.sfnt_af_latin.{
+    AF_STYLE_LATN, af_style_prepare_glyph, af_style_hint_prepared, af_style_hint_points
+}
+
+fn _deep_flow_seq(depth: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < depth:
+        parts.push("[")
+        i = i + 1
+    parts.push("1")
+    i = 0
+    while i < depth:
+        parts.push("]")
+        i = i + 1
+    parts.join("")
+
+fn _many_lines(count: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < count:
+        parts.push("a: 1")
+        i = i + 1
+    parts.join("\n")
+
+describe "CBOR decode hardening":
+    it "rejects negative and out-of-bounds offsets in decode_uint_value":
+        expect(decode_uint_value([0x18, 0x20], -1, 24)).to_equal((0, 0))
+        expect(decode_uint_value([0x18, 0x20], 2, 24)).to_equal((0, 0))
+        expect(decode_uint_value([0x18, 0x20], 0, -1)).to_equal((0, 0))
+        expect(decode_uint_value([0x18, 0x20], 0, 24)).to_equal((32, 2))
+
+    it "returns false from cbor_head_is_shortest for invalid offsets":
+        expect(cbor_head_is_shortest([0x01], -1)).to_equal(false)
+        expect(cbor_head_is_shortest([0x01], 1)).to_equal(false)
+        expect(cbor_head_is_shortest([0x01], 0)).to_equal(true)
+
+    it "validates byte/text payloads in-place and rejects impossible container counts":
+        expect(cbor_item_size([0x43, 1, 2, 3], 0)).to_equal(4)
+        expect(cbor_item_size([0x43, 1, 300, 3], 0)).to_equal(0)
+        expect(cbor_item_size([0x82, 0x01], 0)).to_equal(0)
+        expect(cbor_item_size([0xA1, 0x01], 0)).to_equal(0)
+        expect(cbor_item_size([0xF9, 0x00, 0x00], 0)).to_equal(3)
+        expect(cbor_item_size([0xF9, 0x00, 300], 0)).to_equal(0)
+
+    it "joins indefinite-length text chunks and rejects negative sequence index":
+        val decoded = cbor_decode_text([0x7F, 0x62, 104, 105, 0x61, 33, 0xFF], 0)
+        expect(decoded.0).to_equal("hi!")
+        expect(decoded.1).to_equal(7)
+        val missing_break = cbor_decode_text([0x7F, 0x61, 65], 0)
+        expect(missing_break.1).to_equal(0)
+        expect(cbor_sequence_item([0x01, 0x02], -1).0.len()).to_equal(0)
+
+describe "UTF-16, Unicode text, Codec, and WidthIndex hardening":
+    it "guards utf16_decode_stream against negative start and out-of-range bytes":
+        val neg = utf16_decode_stream([0x41, 0x00], -1, false, false)
+        expect(neg.0).to_equal("")
+        expect(neg.1).to_equal(false)
+        val bad_hi = utf16_decode_stream([300, 0x00], 0, false, false)
+        expect(bad_hi.1).to_equal(true)
+        val bad_neg = utf16_decode_stream([-5, 0x00], 0, false, false)
+        expect(bad_neg.1).to_equal(true)
+
+    it "preserves utext case and reverse behavior via text_from_codepoints":
+        expect(utext_to_upper("hello")).to_equal("HELLO")
+        expect(utext_to_lower("WORLD")).to_equal("world")
+        expect(utext_reverse("abc")).to_equal("cba")
+
+    it "rejects negative codepoints in Latin-1 encoding":
+        val encoded = encode_from_codepoints([-1, 65, 256], Encoding.Latin1)
+        expect(encoded).to_equal([0x3F, 65, 0x3F])
+
+    it "guards WidthIndex slice and handles multi-byte UTF-8 safely":
+        var wi = WidthIndex.for_text("a\u00e9b")
+        expect(wi.char_at(0)).to_equal("a")
+        expect(wi.char_at(1)).to_equal("\u00e9")
+        expect(wi.char_at(2)).to_equal("b")
+        expect(wi.char_to_byte(2)).to_equal(3)
+        expect(wi.byte_to_char(3)).to_equal(2)
+        expect(wi.slice(-1, 2)).to_equal("")
+        expect(wi.slice(2, 1)).to_equal("")
+        expect(wi.slice(0, 2)).to_equal("a\u00e9")
+
+describe "YAML encoding wrapper hardening":
+    it "rejects deeply nested and unbalanced flow collections":
+        val deep = yaml_parse(_deep_flow_seq(70))
+        expect(is_yaml_null(deep)).to_equal(true)
+        val unbalanced = yaml_parse("[1, 2")
+        expect(is_yaml_null(unbalanced)).to_equal(true)
+
+    it "rejects documents exceeding the line cap":
+        val huge = yaml_parse(_many_lines(16400))
+        expect(is_yaml_null(huge)).to_equal(true)
+
+    it "escapes control characters, quotes, and backslashes in scalars":
+        expect(yaml_encode_scalar("a\nb")).to_equal("\"a\\nb\"")
+        expect(yaml_encode_scalar("a\rb\tc")).to_equal("\"a\\rb\\tc\"")
+        expect(yaml_encode_scalar("a\"b\\c")).to_equal("\"a\\\"b\\\\c\"")
+
+describe "SFNT binary parser hardening":
+    it "bounds-checks low-level big-endian readers":
+        val buf: [u8] = [0x12u8, 0x34u8, 0x56u8]
+        expect(read_u16_be(buf, -1)).to_equal(0u32)
+        expect(read_u16_be(buf, 2)).to_equal(0u32)
+        expect(read_u32_be(buf, 0)).to_equal(0u32)
+        expect(blob_u32(buf, -1)).to_equal(0u32)
+        expect(blob_u32(buf, 0)).to_equal(0u32)
+        expect(sfnt_manifest_names_match([], "A", "B", "C", "D", "E")).to_equal(false)
+
+    it "guards cmap_lookup against empty or truncated CmapFormat4":
+        val empty_cmap = CmapFormat4(
+            seg_count: 2u32,
+            end_codes: [65u32],
+            start_codes: [65u32],
+            id_deltas: [0i32],
+            id_range_offsets: [0u32],
+            glyph_ids: []
+        )
+        expect(cmap_lookup(empty_cmap, 65u32)).to_equal(0u32)
+
+    it "guards kern face_info bounds and device scale overflow":
+        val blob: [u8] = [0u8, 0u8, 0u8, 0u8]
+        val bad_info: [i64] = [1000, 100, 50, 0]
+        expect(sfnt_kern_face_pair_size_milli_px(blob, bad_info, 1, 2, 16000)).to_equal(0)
+        val units: [i64] = [800, 200, 0, 1000]
+        expect(sfnt_line_metric_units_ascent_descent_device_px(units, 16000, 1000000000).len()).to_equal(0)
+
+    it "guards af_latin entrypoints against empty face, prep, and scaled arrays":
+        val prep = af_style_prepare_glyph([0, 0, 1], [])
+        expect(prep[0][0]).to_equal(0)
+        expect(af_style_hint_prepared(AF_STYLE_LATN, [], [], [], true).len()).to_equal(0)
+        expect(af_style_hint_points(AF_STYLE_LATN, [0, 0, 1], [], [], true).len()).to_equal(0)
