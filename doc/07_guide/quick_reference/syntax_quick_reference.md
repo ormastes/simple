@@ -923,11 +923,37 @@ user?.address?.city
 user?.profile?.settings?.theme
 
 # Safe method calls
-result?.process()?.validate()
+session?.user()?.display_name()
 
 # Safe indexing
 data?.items?[0]
 ```
+
+#### `?.` on a `Result`
+
+The type of the receiver selects the meaning of `?.`:
+
+| Receiver | `recv?.member` |
+|---|---|
+| `T?` | safe navigation: the member of the value, or nil when it is absent |
+| `Result<T, E>` | `(recv?).member`: an `Err` returns from the enclosing function, an `Ok` is opened |
+| type not known at compile time (`Any`, a type parameter) | decided by the value at run time: an `Err` returns, an `Ok` or `Some` is opened, nil gives nil |
+
+```text
+fn size_of(path: text) -> Result<i64, text>:
+    Ok(load(path)?.size)            # same as (load(path)?).size
+
+fn owner_name(path: text) -> Result<text, text>:
+    Ok(load(path)?.owner()?.name)   # each Result in the chain can return its Err
+```
+
+`??` after such a chain does not catch the `Err`: it has returned already. Use
+`match`, or `load(path).ok?.size ?? 0`, to continue after an `Err`. In a function
+whose return type has no `Err`, `recv?.member` does what `(recv?).member` does.
+A declared `Result<T, E>?` is an optional: `?.` navigates to the `Result`, so
+`slot?.is_err()` is the test, and `slot?.size` is not a member of the value.
+In a chain that starts with an optional, a missing value gives nil and an `Err`
+from a later member returns: `find(id)?.load()?.size`.
 
 ### Null Coalescing (`??`)
 
@@ -1763,7 +1789,7 @@ data->normalize()               # data = data.normalize()
 data->filter(min: 0)->sort()    # Chainable
 
 # Optional operators
-x?.y        # Safe navigation
+x?.y        # Safe navigation; (x?).y when x is a Result
 x ?? y      # Null coalescing
 x.?         # Existence check (is present/non-empty)
 ```

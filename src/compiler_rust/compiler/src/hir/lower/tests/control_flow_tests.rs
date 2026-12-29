@@ -1664,6 +1664,21 @@ fn optional_chain_lowers_to_presence_tested_access() {
     }
 }
 
+/// On a `Result`, `recv?.member` is `(recv?).member`: the Err is returned from the
+/// function. An optional receiver only navigates and never returns.
+#[test]
+fn optional_chain_on_a_result_returns_the_err() {
+    let module = parse_and_lower(
+        "class Node:\n    v: i64\n\nfn load(n: i64) -> Result<Node, text>:\n    if n < 0:\n        return Err(\"no\")\n    return Ok(Node(v: n))\n\nfn chained(n: i64) -> Result<i64, text>:\n    val v = load(n)?.v\n    return Ok(v)\n\nfn unknown(n: Any) -> Result<i64, text>:\n    val v = n?.v\n    return Ok(1)\n\nfn navigated(n: Node?) -> Result<i64, text>:\n    val v = n?.v ?? 0\n    return Ok(v)\n",
+    )
+    .unwrap();
+    for (name, returns_err) in [("chained", true), ("unknown", true), ("navigated", false)] {
+        let func = module.functions.iter().find(|f| f.name == name).expect("fn");
+        let link = format!("{:?}", func.body.first().expect("let"));
+        assert_eq!(link.contains("Return("), returns_err, "{name}: {link}");
+    }
+}
+
 #[test]
 fn positional_args_after_named_fill_lowest_unfilled_slots() {
     // seed_jit_hir_positional_after_named_arg_2026-11-04: the JIT HIR used to
