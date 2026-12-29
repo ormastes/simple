@@ -32,21 +32,21 @@ use std.http.h2.h2_frame.{
 # ============================================================================
 
 fn _read_u24_be(data: [u8], offset: i64) -> i64:
-    val b0 = data[offset]
-    val b1 = data[offset + 1]
-    val b2 = data[offset + 2]
+    val b0 = (data[offset] as i64) & 0xff
+    val b1 = (data[offset + 1] as i64) & 0xff
+    val b2 = (data[offset + 2] as i64) & 0xff
     return (b0 << 16) | (b1 << 8) | b2
 
 fn _read_u32_be(data: [u8], offset: i64) -> i64:
-    val b0 = data[offset]
-    val b1 = data[offset + 1]
-    val b2 = data[offset + 2]
-    val b3 = data[offset + 3]
+    val b0 = (data[offset] as i64) & 0xff
+    val b1 = (data[offset + 1] as i64) & 0xff
+    val b2 = (data[offset + 2] as i64) & 0xff
+    val b3 = (data[offset + 3] as i64) & 0xff
     return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
 
 fn _read_u16_be(data: [u8], offset: i64) -> i64:
-    val b0 = data[offset]
-    val b1 = data[offset + 1]
+    val b0 = (data[offset] as i64) & 0xff
+    val b1 = (data[offset + 1] as i64) & 0xff
     return (b0 << 8) | b1
 
 # Slice [u8] from inclusive start for `count` bytes into a fresh [u8].
@@ -74,13 +74,13 @@ class H2FrameHeader:
 # Parse 9-byte header at `offset`. Returns nil if `data` doesn't have 9 bytes
 # starting at `offset`.
 fn h2_parse_frame_header(data: [u8], offset: i64) -> H2FrameHeader?:
-    if offset < 0:
-        return nil
-    if data.len() < offset + H2_FRAME_HEADER_LEN:
-        return nil
+    if offset < 0 or offset > data.len():
+        return None
+    if data.len() - offset < H2_FRAME_HEADER_LEN:
+        return None
     val length = _read_u24_be(data, offset)
-    val frame_type = data[offset + 3]
-    val flags = data[offset + 4]
+    val frame_type = (data[offset + 3] as i64) & 0xff
+    val flags = (data[offset + 4] as i64) & 0xff
     val raw_sid = _read_u32_be(data, offset + 5)
     # R-bit masked off per RFC 9113 §4.1: receivers MUST ignore the reserved
     # bit. Symmetric to writer always sending it as 0.
@@ -190,6 +190,8 @@ fn _parse_push_promise(header: H2FrameHeader, payload: [u8]) -> H2Frame?:
         return nil
     val raw_pid = _read_u32_be(payload, 0)
     val pid = raw_pid & 0x7fffffff
+    if pid == 0:
+        return None   # promised stream ID MUST be non-zero (RFC 9113 §6.6)
     val hb = _slice_bytes(payload, 4, payload.len() - 4)
     return Some(H2Frame.PushPromise(H2PushPromiseFrame(
         stream_id: header.stream_id,
@@ -227,9 +229,11 @@ fn _parse_goaway(header: H2FrameHeader, payload: [u8]) -> H2Frame?:
 
 fn _parse_window_update(header: H2FrameHeader, payload: [u8]) -> H2Frame?:
     if payload.len() != 4:
-        return nil
+        return None
     val raw_inc = _read_u32_be(payload, 0)
     val inc = raw_inc & 0x7fffffff
+    if inc == 0:
+        return None   # WINDOW_UPDATE increment MUST be > 0 (RFC 9113 §6.9)
     return Some(H2Frame.WindowUpdate(H2WindowUpdateFrame(
         stream_id: header.stream_id,
         increment: inc
@@ -262,8 +266,10 @@ fn h2_parse_frame(data: [u8], offset: i64) -> H2Frame?:
         return nil
     val header = maybe_header ?? H2FrameHeader(length: 0, frame_type: 0, flags: 0, stream_id: 0)
     val payload_offset = offset + H2_FRAME_HEADER_LEN
-    if data.len() < payload_offset + header.length:
-        return nil   # Truncated payload.
+    if payload_offset < 0 or payload_offset > data.len():
+        return None
+    if header.length < 0 or data.len() - payload_offset < header.length:
+        return None   # Truncated payload.
     val payload = _slice_bytes(data, payload_offset, header.length)
     val ft = header.frame_type
     if ft == 0:

@@ -34,19 +34,19 @@ use std.http.ws.ws_frame.{
 # ============================================================================
 
 fn _read_u16_be(data: [u8], offset: i64) -> i64:
-    val b0 = data[offset]
-    val b1 = data[offset + 1]
+    val b0 = (data[offset] as i64) & 0xff
+    val b1 = (data[offset + 1] as i64) & 0xff
     return (b0 << 8) | b1
 
 fn _read_u64_be(data: [u8], offset: i64) -> i64:
-    val b0 = data[offset]
-    val b1 = data[offset + 1]
-    val b2 = data[offset + 2]
-    val b3 = data[offset + 3]
-    val b4 = data[offset + 4]
-    val b5 = data[offset + 5]
-    val b6 = data[offset + 6]
-    val b7 = data[offset + 7]
+    val b0 = (data[offset] as i64) & 0xff
+    val b1 = (data[offset + 1] as i64) & 0xff
+    val b2 = (data[offset + 2] as i64) & 0xff
+    val b3 = (data[offset + 3] as i64) & 0xff
+    val b4 = (data[offset + 4] as i64) & 0xff
+    val b5 = (data[offset + 5] as i64) & 0xff
+    val b6 = (data[offset + 6] as i64) & 0xff
+    val b7 = (data[offset + 7] as i64) & 0xff
     return (b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) | (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
 
 fn _slice_bytes(data: [u8], start: i64, count: i64) -> [u8]:
@@ -116,13 +116,13 @@ class WsFrameHeader:
 # Parse the WebSocket frame header starting at `offset`. Returns nil if
 # the buffer is truncated mid-header.
 fn ws_parse_frame_header(data: [u8], offset: i64) -> WsFrameHeader?:
-    if offset < 0:
+    if offset < 0 or offset > data.len():
         return None
     # Need at least 2 bytes for the fixed header.
-    if data.len() < offset + 2:
+    if data.len() - offset < 2:
         return None
-    val b1 = data[offset]
-    val b2 = data[offset + 1]
+    val b1 = (data[offset] as i64) & 0xff
+    val b2 = (data[offset + 1] as i64) & 0xff
 
     val fin = (b1 & WS_FIN_BIT) != 0
     val rsv1 = (b1 & WS_RSV1_BIT) != 0
@@ -137,20 +137,20 @@ fn ws_parse_frame_header(data: [u8], offset: i64) -> WsFrameHeader?:
     if len7 < WS_LEN_EXT_16:
         payload_len = len7
     elif len7 == WS_LEN_EXT_16:
-        if data.len() < cursor + 2:
+        if data.len() - cursor < 2:
             return None
         payload_len = _read_u16_be(data, cursor)
         cursor = cursor + 2
     else:
         # len7 == WS_LEN_EXT_64
-        if data.len() < cursor + 8:
+        if data.len() - cursor < 8:
             return None
         payload_len = _read_u64_be(data, cursor)
         cursor = cursor + 8
 
     var mask_key: [u8] = []
     if masked:
-        if data.len() < cursor + WS_MASK_KEY_LEN:
+        if data.len() - cursor < WS_MASK_KEY_LEN:
             return None
         mask_key = _slice_bytes(data, cursor, WS_MASK_KEY_LEN)
         cursor = cursor + WS_MASK_KEY_LEN
@@ -236,7 +236,9 @@ fn ws_parse_frame(data: [u8], offset: i64) -> WsFrame?:
         fin: false, rsv1: false, rsv2: false, rsv3: false,
         opcode: 0, masked: false, payload_offset: 0, payload_len: 0, mask_key: []
     )
-    # Bounds check payload.
+    # Bounds check payload (reject MSB-set 64-bit lengths which decode negative).
+    if header.payload_offset < 0 or header.payload_offset > data.len():
+        return None
     if header.payload_len < 0 or header.payload_len > data.len() - header.payload_offset:
         return None
     # Decode payload (unmask if masked).
@@ -293,6 +295,8 @@ fn ws_parse_frame(data: [u8], offset: i64) -> WsFrame?:
 # Compute the wire size that a frame with `payload_len` would consume.
 # Useful for caller-side framing chunking. Does not include masking key bytes.
 fn ws_frame_wire_size(payload_len: i64, masked: bool) -> i64:
+    if payload_len < 0:
+        return -1
     var size: i64 = 2
     if payload_len >= 65536:
         size = size + 8
@@ -300,4 +304,7 @@ fn ws_frame_wire_size(payload_len: i64, masked: bool) -> i64:
         size = size + 2
     if masked:
         size = size + WS_MASK_KEY_LEN
+    val max_i64: i64 = 9223372036854775807
+    if payload_len > max_i64 - size:
+        return -1
     return size + payload_len
