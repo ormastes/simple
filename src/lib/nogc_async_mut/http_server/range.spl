@@ -7,11 +7,39 @@ Note: static_file.spl has a simpler single-range path for StaticFileHandler.
 
 use std.http_server.types.{HttpRequestData, HttpResponseData}
 
+val _MAX_RANGE_COUNT: i64 = 32
+
+fn _range_header_name_eq_lower(name: text, lower_target: text) -> bool:
+    if name == lower_target:
+        return true
+    val n = name.byte_len()
+    if n != lower_target.byte_len():
+        return false
+    var i: i64 = 0
+    while i < n:
+        var b = name.byte_at(i).to_i64()
+        if b >= 65 and b <= 90:
+            b = b + 32
+        if b != lower_target.byte_at(i).to_i64():
+            return false
+        i = i + 1
+    true
+
+fn _range_header_value_clean(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i).to_i64()
+        if (b < 32 and b != 9) or b == 127:
+            return false
+        i = i + 1
+    true
+
 fn find_header(headers: [(text, text)], name: text) -> text?:
     """Find a header value by case-insensitive name."""
     val lower = name.lower()
     for h in headers:
-        if h.0.lower() == lower:
+        if _range_header_name_eq_lower(h.0, lower):
             return h.1
     nil
 
@@ -28,7 +56,10 @@ fn parse_range_header(header_value: text, file_size: i64) -> Result<[(i64, i64)]
         return Err("empty range spec")
 
     val parts = _split_comma(spec)
+    if parts.len() > _MAX_RANGE_COUNT:
+        return Err("too many ranges")
     var ranges: [(i64, i64)] = []
+    var total_bytes: i64 = 0
     for part in parts:
         val trimmed = part.trim()
         if trimmed.len() == 0:
@@ -36,6 +67,10 @@ fn parse_range_header(header_value: text, file_size: i64) -> Result<[(i64, i64)]
         val parsed = _parse_single_range(trimmed, file_size)
         if parsed.0 == -1 and parsed.1 == -1:
             return Err("unsatisfiable range: {trimmed}")
+        val range_len = parsed.1 - parsed.0 + 1
+        if range_len > file_size - total_bytes:
+            return Err("range amplification limit exceeded")
+        total_bytes = total_bytes + range_len
         ranges.push(parsed)
     if ranges.len() == 0:
         return Err("no valid ranges")
@@ -68,9 +103,7 @@ fn _parse_single_range(spec: text, file_size: i64) -> (i64, i64):
         val suffix = _parse_i64(after)
         if suffix <= 0:
             return (-1, -1)
-        start = file_size - suffix
-        if start < 0:
-            start = 0
+        start = if suffix >= file_size: 0 else: file_size - suffix
         end = file_size - 1
     elif after.len() == 0:
         start = _parse_i64(before)
@@ -102,6 +135,22 @@ fn _parse_i64(s: text) -> i64:
 
 fn build_range_response(ranges: [(i64, i64)], file_size: i64, content_type: text, file_path: text, etag: text) -> HttpResponseData:
     """Build 206 Partial Content for a single range. Uses sendfile via body_file."""
+    if ranges.len() == 0 or file_size <= 0 or not _range_header_value_clean(content_type) or not _range_header_value_clean(etag):
+        return HttpResponseData(
+            status: 416,
+            reason: "Range Not Satisfiable",
+            headers: [
+                ("Content-Range", "bytes */{file_size}"),
+                ("Accept-Ranges", "bytes"),
+                ("Server", "SimpleServer")
+            ],
+            body: "",
+            body_bytes: [],
+            body_file: "",
+            body_offset: 0,
+            body_length: 0,
+            chunked: false
+        )
     val start = ranges[0].0
     val end = ranges[0].1
     val length = end - start + 1
