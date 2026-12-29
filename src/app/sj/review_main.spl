@@ -73,6 +73,9 @@ fn _review_error_json(code: text, message: text) -> text:
         ("message", JsonValue.Str(message))
     ]))
 
+fn _review_id_safe(id: text) -> bool:
+    id != "" and not id.contains("/") and not id.contains("\\") and not id.contains("..") and not id.contains("\0")
+
 fn _review_usage() -> text:
     "Usage: sj review <open|approve|revalidate|sarif-import|sarif-export|audit> [flags]"
 
@@ -94,6 +97,8 @@ fn sj_review_exec(default_root: text, args: [text]) -> (text, i64):
             return (_review_error_json("REVIEW_INPUT_REQUIRED", "--change, --base, and --head/--rev are required"), 2)
         val raw_id = _review_flag(rest, "--review", "")
         val review_id = if raw_id != "": raw_id else: "rvw_" + sha256_text(change_id + "|" + base_rev + "|" + head_rev + "|" + target_ref)[0:24]
+        if not _review_id_safe(review_id):
+            return (_review_error_json("REVIEW_INVALID_ID", "review id contains invalid path characters"), 2)
         val session = lifecycle_open_review(review_id, change_id, base_rev, head_rev, target_ref, profile)
         val rec = review_session_record(session)
         if not lifecycle_store_write(root, rec):
@@ -127,6 +132,8 @@ fn sj_review_exec(default_root: text, args: [text]) -> (text, i64):
         val created_at = _review_flag(rest, "--at", "2026-01-01T00:00:00Z")
         if review_id == "" or rev_id == "" or reviewer == "":
             return (_review_error_json("APPROVAL_INPUT_REQUIRED", "--review, --rev, and --reviewer are required"), 2)
+        if not _review_id_safe(review_id):
+            return (_review_error_json("REVIEW_INVALID_ID", "review id contains invalid path characters"), 2)
         val probe = lifecycle_store_probe(root, "review", review_id)
         if probe.status != "found":
             return (_review_error_json("REVIEW_NOT_FOUND", "review session not found: " + review_id), 1)
@@ -179,7 +186,8 @@ fn sj_review_exec(default_root: text, args: [text]) -> (text, i64):
             created_at: created_at
         ))
         val rec = approval_record(approval)
-        val _wrote = lifecycle_store_write(root, rec)
+        if not lifecycle_store_write(root, rec):
+            return (_review_error_json("APPROVAL_STORE_WRITE_FAILED", "failed to persist approval record"), 1)
         val run = lifecycle_review_run(review_id, "", reviewer, "1.0.0", "approve", policy_digest, ev_digest, approval.state, [])
         val _run_ok = lifecycle_store_write(root, review_run_record(run))
         val op_id = _review_write_audit(root, "review_approve", approval.approval_id, reviewer, authority, policy_digest, rev_id, rec.digest, approval.state)
@@ -202,6 +210,8 @@ fn sj_review_exec(default_root: text, args: [text]) -> (text, i64):
         val current_evidence = _review_flag(rest, "--evidence", "")
         if approval_id == "" or current_rev == "":
             return (_review_error_json("REVALIDATE_INPUT_REQUIRED", "--approval and --rev are required"), 2)
+        if not _review_id_safe(approval_id):
+            return (_review_error_json("APPROVAL_INVALID_ID", "approval id contains invalid path characters"), 2)
         val decoded = lifecycle_store_read(root, "approval", approval_id)
         if not decoded.ok:
             return (_review_error_json("APPROVAL_NOT_FOUND", "approval record not found: " + approval_id), 1)
@@ -213,7 +223,8 @@ fn sj_review_exec(default_root: text, args: [text]) -> (text, i64):
         val ev_cmp = if current_evidence != "": current_evidence else: existing.evidence_bundle_digest
         val updated = lifecycle_revalidate_approval(existing, current_rev, policy_cmp, ev_cmp)
         val rec = approval_record(updated)
-        val _wrote = lifecycle_store_write(root, rec)
+        if not lifecycle_store_write(root, rec):
+            return (_review_error_json("APPROVAL_STORE_WRITE_FAILED", "failed to persist revalidated approval record"), 1)
         val op_id = _review_write_audit(root, "review_revalidate", updated.approval_id, updated.reviewer, updated.authority, policy_cmp, current_rev, rec.digest, updated.state)
         val payload = json_value_serialize(json_value_object_from([
             ("status", JsonValue.Str(if updated.state == "approved": "ok" else: "stale")),
@@ -298,6 +309,8 @@ fn sj_review_exec(default_root: text, args: [text]) -> (text, i64):
             return (fsck, exit_code)
         val op_id = _review_flag(rest, "--id", "")
         if op_id != "":
+            if not _review_id_safe(op_id):
+                return (_review_error_json("AUDIT_INVALID_ID", "audit id contains invalid path characters"), 2)
             val probe = lifecycle_store_probe(root, "operation_audit", op_id)
             if probe.status != "found":
                 return (_review_error_json("AUDIT_NOT_FOUND", "audit record not found: " + op_id), 1)
@@ -325,20 +338,23 @@ fn sj_review_exec(default_root: text, args: [text]) -> (text, i64):
         val state = _review_flag(rest, "--state", "recorded")
         if entity_id == "":
             return (_review_error_json("AUDIT_INPUT_REQUIRED", "--entity/--review or --id is required"), 2)
-        val new_op_id = _review_write_audit(root, op_kind, entity_id, actor_name, authority, policy_digest, input_val, output_val, state)
-        val audit_path = lifecycle_store_path(root, lifecycle_operation_record(lifecycle_operation_audit(OperationAuditInput(
+        val audit = lifecycle_operation_audit(OperationAuditInput(
             operation_kind: op_kind,
             entity_id: entity_id,
-            actor_id: actor_name,
-            authority: authority,
+            actor_id: if actor_name != "": actor_name else: "sj-review",
+            authority: if authority != "": authority else: "sj.review",
             policy_digest: policy_digest,
             input_digest: sha256_text(input_val),
             output_digest: sha256_text(output_val),
             state: state
-        ))))
+        ))
+        val audit_rec = lifecycle_operation_record(audit)
+        if not lifecycle_store_write(root, audit_rec):
+            return (_review_error_json("AUDIT_STORE_WRITE_FAILED", "failed to persist audit record"), 1)
+        val audit_path = lifecycle_store_path(root, audit_rec)
         val payload = json_value_serialize(json_value_object_from([
             ("status", JsonValue.Str("recorded")),
-            ("operation_id", JsonValue.Str(new_op_id)),
+            ("operation_id", JsonValue.Str(audit.operation_id)),
             ("entity_id", JsonValue.Str(entity_id)),
             ("path", JsonValue.Str(audit_path))
         ]))

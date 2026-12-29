@@ -1,0 +1,65 @@
+# Hardening checks for app.spipe_docgen (path safety, UTF-8 byte limits, dedup).
+
+use std.spec.*
+use app.spipe_docgen.spipe_docgen.generator.{spec_path_is_safe}
+use app.spipe_docgen.spipe_docgen.showcase.{parse_evidence_showcase_inventory}
+use app.spipe_docgen.spipe_docgen.evidence_manifest.{render_evidence_manifest}
+use std.common.spec.scenario_evidence.{ScenarioCaptureKind, ScenarioHtmlCheckTool, ScenarioHtmlCheckResult}
+use test.helpers.evidence_manifest_fixture.{artifact, integrity}
+use std.spec.scenario_evidence_manifest.{ScenarioEvidenceManifest}
+
+describe "spipe_docgen hardening":
+    it "rejects NUL bytes and parent traversal in spec_path_is_safe":
+        expect(spec_path_is_safe("test/01_unit/a_spec.spl")).to_equal(true)
+        expect(spec_path_is_safe("test/../secret_spec.spl")).to_equal(false)
+        expect(spec_path_is_safe("test/a\0b_spec.spl")).to_equal(false)
+
+    it "rejects NUL bytes in showcase inventory paths":
+        val src = (
+            "evidence_showcase:\n" +
+            "  inventory_version: 1\n" +
+            "  hubs: [{id: h1, path: src/a" + 0.to_char() + "b.md, order: 10}]\n" +
+            "  rows: []\n"
+        )
+        expect(parse_evidence_showcase_inventory(src).is_err()).to_equal(true)
+
+    it "enforces HTML artifact body bound in UTF-8 bytes rather than chars":
+        # 20,000 4-byte emoji = 20,000 chars (< 65536), 80,000 bytes (> 65536).
+        var chunks: [text] = []
+        var i = 0
+        while i < 20000:
+            chunks.push("🧪")
+            i = i + 1
+        val body = chunks.join("")
+        val html = artifact(
+            ScenarioCaptureKind.html,
+            "Big UTF-8 page",
+            "text/html",
+            "build/test-artifacts/review/big_utf8.html",
+            body
+        )
+        val manifest = ScenarioEvidenceManifest(
+            schema_major: 1, schema_minor: 0,
+            feature_id: "docgen.utf8", requirement_ids: ["REQ-1"],
+            spec_path: "test/03_system/demo/utf8_spec.spl",
+            generated_manual_path: "doc/06_spec/03_system/demo/utf8_spec.md",
+            scenario_id: "s1", step_id: "st1",
+            required: true, result: "PASS", showcase_status: "live-pass",
+            reason: "", source_revision: "abc123", source_digest: "sha256:x",
+            command: "simple test", producer: "simple-test", producer_version: "1",
+            host: "linux-x86_64", target: "host", backend: "interpreter",
+            start_time: 1, duration_ms: 1,
+            artifacts: [html],
+            artifact_integrity: [integrity(html.path, "html", html.mime)],
+            text_results: [], motion_evidence: [], protocol_fields: [],
+            html_checks: [ScenarioHtmlCheckResult(
+                tool: ScenarioHtmlCheckTool.playwright_locator,
+                passed: true, summary: "ok", messages: "ok", artifact: html)],
+            blocker_prerequisite: "", resume_command: "simple test",
+            owner: "spipe", final_reviewer: "verification"
+        )
+        match render_evidence_manifest(manifest):
+            case Ok(_):
+                expect("oversized UTF-8 HTML accepted").to_equal("")
+            case Err(err):
+                expect(err).to_contain("embedded-html-too-large")

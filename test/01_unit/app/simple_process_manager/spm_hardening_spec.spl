@@ -1,0 +1,99 @@
+# Hardening checks for app.simple_process_manager.
+
+use std.spec.*
+use lib.common.privilege.id_path.{id_path_intern}
+use lib.common.privilege.principal.{Principal, PrincipalKind}
+use lib.common.privilege.authority_token.{AuthorityToken, AuthorityLevel}
+use lib.common.win_fs.window_record.{WindowRecord, WindowState, Rect, BufferRef}
+use lib.common.win_fs.fs_encoder.{FsTree, FsEntry}
+use app.simple_process_manager.privilege_service.{PrivilegeService}
+use app.simple_process_manager.spm_service.{SpmService}
+use app.simple_process_manager.window_registry.{WindowRegistry}
+use app.simple_process_manager.winfs_shim_host.{WinFsShimHost}
+use app.simple_process_manager.transport.spm_transport.{SpmTransport, SpmRequest}
+use app.simple_process_manager.transport.spm_transport_host.{SpmTransportHost}
+
+describe "simple_process_manager hardening":
+    describe "SpmService win_destroy authorization and wid parsing":
+        it "rejects invalid and overflowing wid values":
+            var svc = SpmService.new_for_test()
+            val tok = AuthorityToken.public()
+            val r_empty = svc.handle(SpmRequest(kind: "win_destroy", body: "".bytes(), token_hint: tok))
+            expect(r_empty.ok).to_equal(false)
+            val r_bad = svc.handle(SpmRequest(kind: "win_destroy", body: "12abc".bytes(), token_hint: tok))
+            expect(r_bad.ok).to_equal(false)
+            val r_ovf = svc.handle(SpmRequest(kind: "win_destroy", body: "18446744073709551616".bytes(), token_hint: tok))
+            expect(r_ovf.ok).to_equal(false)
+
+        it "enforces ACL prefix check on win_destroy":
+            var reg = WindowRegistry.new_for_test()
+            val rec = WindowRecord(
+                wid: 7 as u64, generation: 1 as u32, app: "bank", title: "Acct",
+                state: WindowState.Normal,
+                geometry: Rect(x: 10, y: 20, w: 300, h: 200),
+                buffer_ref: BufferRef(kind: "shm", handle: 1 as u64, bytes: 100 as u64),
+                acl_id_path: id_path_intern("id.user.bank.view"))
+            expect(reg.register(rec).ok).to_equal(true)
+            var svc = SpmService.with_components(PrivilegeService.new_for_test(), reg)
+            val eve = Principal(kind: PrincipalKind.Local, id: "eve")
+            val wrong_tok = AuthorityToken.mock(
+                id_path: id_path_intern("id.user.mail"),
+                level: AuthorityLevel.Sensitive,
+                principal: eve)
+            val denied = svc.handle(SpmRequest(kind: "win_destroy", body: "7".bytes(), token_hint: wrong_tok))
+            expect(denied.ok).to_equal(false)
+            val alice = Principal(kind: PrincipalKind.Local, id: "alice")
+            val ok_tok = AuthorityToken.mock(
+                id_path: id_path_intern("id.user.bank"),
+                level: AuthorityLevel.Sensitive,
+                principal: alice)
+            val allowed = svc.handle(SpmRequest(kind: "win_destroy", body: "7".bytes(), token_hint: ok_tok))
+            expect(allowed.ok).to_equal(true)
+
+    describe "WindowRegistry":
+        it "does not leak record 0 geometry on missing wid lookup":
+            var reg = WindowRegistry.new_for_test()
+            val rec = WindowRecord(
+                wid: 1 as u64, generation: 1 as u32, app: "a", title: "t",
+                state: WindowState.Normal,
+                geometry: Rect(x: 50, y: 60, w: 700, h: 800),
+                buffer_ref: BufferRef(kind: "shm", handle: 0 as u64, bytes: 0 as u64),
+                acl_id_path: id_path_intern("id.user.a"))
+            expect(reg.register(rec).ok).to_equal(true)
+            val missing = reg.find(999 as u64)
+            expect(missing.wid).to_equal(0 as u64)
+            expect(missing.geometry.w).to_equal(0 as u32)
+            expect(missing.geometry.h).to_equal(0 as u32)
+
+        it "saturates generation instead of wrapping past u32 max":
+            var reg = WindowRegistry.new_for_test()
+            val max_gen: u32 = 4294967295 as u32
+            val rec = WindowRecord(
+                wid: 2 as u64, generation: max_gen, app: "a", title: "t",
+                state: WindowState.Normal,
+                geometry: Rect(x: 0, y: 0, w: 1, h: 1),
+                buffer_ref: BufferRef(kind: "shm", handle: 0 as u64, bytes: 0 as u64),
+                acl_id_path: id_path_intern("id.user.a"))
+            expect(reg.register(rec).ok).to_equal(true)
+            expect(reg.register(rec).ok).to_equal(true)
+            expect(reg.generation_of(2 as u64)).to_equal(max_gen)
+
+    describe "WinFsShimHost path validation":
+        it "rejects traversal, backslash, and NUL entry paths":
+            var shim = WinFsShimHost.new_for_test("/tmp/spm_winfs_hardening_test")
+            val bad1 = FsTree(entries: [FsEntry(path: "/../escape", content: "x".bytes())])
+            expect(shim.publish_tree(bad1).ok).to_equal(false)
+            val bad2 = FsTree(entries: [FsEntry(path: "/app\\bad", content: "x".bytes())])
+            expect(shim.publish_tree(bad2).ok).to_equal(false)
+            val bad3 = FsTree(entries: [FsEntry(path: "/app\0bad", content: "x".bytes())])
+            expect(shim.publish_tree(bad3).ok).to_equal(false)
+            val bad4 = FsTree(entries: [FsEntry(path: "relative/path", content: "x".bytes())])
+            expect(shim.publish_tree(bad4).ok).to_equal(false)
+
+    describe "SpmTransportHost path validation":
+        it "rejects empty or NUL socket path":
+            val h_empty = SpmTransportHost.with_path("")
+            val req = SpmRequest(kind: "ping", body: "hi".bytes(), token_hint: AuthorityToken.public())
+            expect(h_empty.send(req).ok).to_equal(false)
+            val h_nul = SpmTransportHost.with_path("/tmp/a\0b.sock")
+            expect(h_nul.send(req).ok).to_equal(false)

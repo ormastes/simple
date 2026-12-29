@@ -65,10 +65,18 @@ class SpmService:
         SpmResponse.ok_with("{self.window_count}".bytes())
 
     me _handle_win_destroy(req: SpmRequest) -> SpmResponse:
+        if is_revoked(req.token_hint):
+            return SpmResponse.denied("token revoked")
         val wid_text = match bytes_to_text_checked(req.body):
             case Ok(t): t
             case Err(e): return SpmResponse.denied("win_destroy body is not valid UTF-8 at byte {e.byte_offset}")
-        val wid = _parse_u64(wid_text)
+        val wid_opt = _parse_u64_checked(wid_text)
+        val wid = match wid_opt:
+            case Some(v): v
+            case None: return SpmResponse.denied("invalid wid in win_destroy body")
+        val target = self.windows.find(wid)
+        if target.wid == wid and not id_path_prefix_match(req.token_hint.id_path, target.acl_id_path):
+            return SpmResponse.denied("token id_path does not cover record ACL")
         val outcome = self.windows.destroy(wid)
         if outcome.ok:
             return SpmResponse.ok_with("destroyed".bytes())
@@ -111,32 +119,31 @@ fn _decode_meta_line(line: text) -> WindowRecord:
         buffer_ref: BufferRef(kind: "stub", handle: 0 as u64, bytes: 0 as u64),
         acl_id_path: id_path_intern(acl))
 
-fn _parse_u64(s: text) -> u64:
+fn _parse_u64_checked(s: text) -> u64?:
     if s == "":
-        return 0 as u64
+        return None
+    val n = s.byte_len()
     var i = 0
-    val n = s.len()
     var acc: u64 = 0 as u64
+    val max_div10: u64 = 1844674407370955161 as u64
     while i < n:
-        val d = _digit(s[i:i + 1])
-        if d < 0:
-            break
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return None
+        val d = (b - 48) as i64
+        if acc > max_div10 or (acc == max_div10 and d > 5):
+            return None
         acc = (acc * (10 as u64)) + (d as u64)
         i = i + 1
-    acc
+    Some(acc)
+
+fn _parse_u64(s: text) -> u64:
+    match _parse_u64_checked(s):
+        case Some(v): v
+        case None: 0 as u64
 
 fn _parse_u32(s: text) -> u32:
-    _parse_u64(s) as u32
-
-fn _digit(ch: text) -> i64:
-    if ch == "0": return 0 as i64
-    if ch == "1": return 1 as i64
-    if ch == "2": return 2 as i64
-    if ch == "3": return 3 as i64
-    if ch == "4": return 4 as i64
-    if ch == "5": return 5 as i64
-    if ch == "6": return 6 as i64
-    if ch == "7": return 7 as i64
-    if ch == "8": return 8 as i64
-    if ch == "9": return 9 as i64
-    return -1 as i64
+    val v = _parse_u64(s)
+    if v > (4294967295 as u64):
+        return 0 as u32
+    v as u32

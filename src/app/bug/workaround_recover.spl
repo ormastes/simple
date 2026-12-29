@@ -21,6 +21,7 @@ use std.nogc_sync_mut.database.csm_seal.{
     csm_verify_bytes, csm_strip_legacy_header, CSM_CORRUPT
 }
 use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_advanced.{escape_json}
 
 val WORKAROUND_RECOVER_MAX_FILE_BYTES: i64 = 8388608
 val WORKAROUND_RECOVER_MAX_DB_BYTES: i64 = 33554432
@@ -273,6 +274,8 @@ fn _lines_match_at(lines: [text], pos: i64, expected: [text]) -> bool:
 fn _parse_int_strict(raw: text) -> Result<i64, text>:
     if raw == "":
         return Err("empty integer")
+    if raw.len() > 18:
+        return Err("integer out of range: {raw}")
     for ch in raw.chars():
         if not "0123456789".contains(ch):
             return Err("invalid integer: {raw}")
@@ -436,25 +439,19 @@ fn _insertion_belongs_to_block(new_lines: [text], base_indent: i64) -> bool:
     false
 
 fn _sort_hunks_by_start(hunks: [WorkaroundDiffHunk]) -> [WorkaroundDiffHunk]:
-    var pending: [WorkaroundDiffHunk] = []
-    for h in hunks:
-        pending.push(h)
     var sorted: [WorkaroundDiffHunk] = []
-    while pending.len() > 0:
-        var best = 0
-        var i = 1
-        while i < pending.len():
-            if _hunk_idx_start(pending[i]) < _hunk_idx_start(pending[best]):
-                best = i
-            i = i + 1
-        sorted.push(pending[best])
-        var rest: [WorkaroundDiffHunk] = []
-        var k = 0
-        while k < pending.len():
-            if k != best:
-                rest.push(pending[k])
-            k = k + 1
-        pending = rest
+    for h in hunks:
+        sorted.push(h)
+    var i = 1
+    while i < sorted.len():
+        val key = sorted[i]
+        val key_start = _hunk_idx_start(key)
+        var j = i - 1
+        while j >= 0 and _hunk_idx_start(sorted[j]) > key_start:
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = key
+        i = i + 1
     sorted
 
 @allow(primitive_api)  # 0-based commit line index into w_lines tested by unit specs
@@ -1105,6 +1102,8 @@ fn _lookup_bug_status(
     db_index: Dict<text, text>,
     db_loaded: bool
 ) -> (Result<text, text>, Dict<text, text>, bool):
+    if workaround_bug_id_valid(bug_id) != WorkaroundCheckV1.Valid:
+        return (Err("invalid bug ID: {bug_id}"), db_index, db_loaded)
     val db_path = if bug_db_override != "": _resolve_path(root, bug_db_override) else: root + "/doc/08_tracking/bug/bug_db.sdn"
     val db_dir = _parent_dir(db_path)
     val shard_path = db_dir + "/db/" + bug_id + ".sdn"
@@ -1156,6 +1155,7 @@ pub fn workaround_load_pinned_paths(root: text) -> [text]:
         case Ok(v): v
         case Err(_): return []
     var paths: [text] = []
+    var seen_paths: Dict<text, bool> = {}
     for raw_line in content.replace("\r\n", "\n").split("\n"):
         val trimmed = raw_line.trim()
         if trimmed == "" or trimmed.starts_with("#"):
@@ -1168,7 +1168,8 @@ pub fn workaround_load_pinned_paths(root: text) -> [text]:
             val hash_idx = part.find("#")
             if hash_idx > 0:
                 val p = part.substring(0, hash_idx)
-                if p.contains("/") and not paths.contains(p):
+                if p.contains("/") and not seen_paths.contains_key(p):
+                    seen_paths[p] = true
                     paths.push(p)
                 break
     paths
@@ -1213,15 +1214,16 @@ fn _site_is_stage2_gated(root: text, path: text, cur_lines: [text], marker_idx: 
             break
     if workaround_is_stage2_gated_text(header_lines.join("\n")):
         return true
-    val md_path = root + "/doc/08_tracking/bug/" + link.bug_id + ".md"
-    if workaround_host_exists(md_path):
-        match workaround_host_read(md_path, 524288):
-            case Ok(md_text):
-                val lower = md_text.lower()
-                if lower.contains("stage2-gated") or lower.contains("root-fixed+stage2-gated") or lower.contains("seed-gated"):
-                    return true
-            case Err(_):
-                pass
+    if workaround_bug_id_valid(link.bug_id) == WorkaroundCheckV1.Valid:
+        val md_path = root + "/doc/08_tracking/bug/" + link.bug_id + ".md"
+        if workaround_host_exists(md_path):
+            match workaround_host_read(md_path, 524288):
+                case Ok(md_text):
+                    val lower = md_text.lower()
+                    if lower.contains("stage2-gated") or lower.contains("root-fixed+stage2-gated") or lower.contains("seed-gated"):
+                        return true
+                case Err(_):
+                    pass
     false
 
 @allow(primitive_api)  # repository root and commit SHA text boundary around git rev-parse/merge-base
@@ -1230,7 +1232,9 @@ pub fn workaround_verify_fix_commit(root: text, fix_commit: text) -> Result<text
     val trimmed = fix_commit.trim()
     if trimmed == "":
         return Err("empty --fix-commit")
-    val resolved = workaround_git(root, ["rev-parse", "--verify", trimmed + r"^{commit}"])?
+    if trimmed.starts_with("-") or trimmed.contains("\0") or trimmed.contains("\r") or trimmed.contains("\n"):
+        return Err("invalid --fix-commit: {trimmed}")
+    val resolved = workaround_git(root, ["rev-parse", "--verify", "--end-of-options", trimmed + r"^{commit}"])?
     val full_sha = resolved.trim()
     if workaround_recovery_valid(full_sha) != WorkaroundCheckV1.Valid:
         return Err("invalid resolved --fix-commit SHA: {full_sha}")
@@ -1281,17 +1285,20 @@ fn _discover_workaround_files(root: text, paths_filter: [text]) -> Result<[text]
     if code != 0 and code != 1:
         return Err("workaround Git grep failed ({code}): {err}")
     var files: [text] = []
+    var seen_files: Dict<text, bool> = {}
     if code == 0:
         for raw_p in out.split("\0"):
             val p: text = raw_p.trim()
             if p == "":
                 continue
-            if _recover_source_candidate(p) and _matches_path_filters(p, normalized_filters) and not files.contains(p):
+            if _recover_source_candidate(p) and _matches_path_filters(p, normalized_filters) and not seen_files.contains_key(p):
+                seen_files[p] = true
                 files.push(p)
     for f in normalized_filters:
-        if f != "." and not files.contains(f):
+        if f != "." and not seen_files.contains_key(f):
             val abs = _resolve_path(root, f)
             if workaround_host_exists(abs) and workaround_host_read(abs, 64).is_ok():
+                seen_files[f] = true
                 files.push(f)
     files.sort()
     Ok(files)
@@ -1848,25 +1855,19 @@ fn _bump_count(counts: WorkaroundRecoverCounts, status: text) -> WorkaroundRecov
     c
 
 fn _sort_links_asc_by_line(links: [WorkaroundLink]) -> [WorkaroundLink]:
-    var pending: [WorkaroundLink] = []
-    for l in links:
-        pending.push(l)
     var sorted: [WorkaroundLink] = []
-    while pending.len() > 0:
-        var best = 0
-        var i = 1
-        while i < pending.len():
-            if pending[i].line.value < pending[best].line.value:
-                best = i
-            i = i + 1
-        sorted.push(pending[best])
-        var rest: [WorkaroundLink] = []
-        var k = 0
-        while k < pending.len():
-            if k != best:
-                rest.push(pending[k])
-            k = k + 1
-        pending = rest
+    for l in links:
+        sorted.push(l)
+    var i = 1
+    while i < sorted.len():
+        val key = sorted[i]
+        val key_line = key.line.value
+        var j = i - 1
+        while j >= 0 and sorted[j].line.value > key_line:
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = key
+        i = i + 1
     sorted
 
 fn _group_contiguous_stacks(links: [WorkaroundLink]) -> [[WorkaroundLink]]:
@@ -1889,27 +1890,22 @@ fn _group_contiguous_stacks(links: [WorkaroundLink]) -> [[WorkaroundLink]]:
     stacks
 
 fn _sort_entries_asc(entries: [WorkaroundRecoverEntry]) -> [WorkaroundRecoverEntry]:
-    var pending: [WorkaroundRecoverEntry] = []
-    for e in entries:
-        pending.push(e)
     var sorted: [WorkaroundRecoverEntry] = []
-    while pending.len() > 0:
-        var best = 0
-        var i = 1
-        while i < pending.len():
-            val a = pending[i]
-            val b = pending[best]
-            if a.path < b.path or (a.path == b.path and a.line < b.line):
-                best = i
-            i = i + 1
-        sorted.push(pending[best])
-        var rest: [WorkaroundRecoverEntry] = []
-        var k = 0
-        while k < pending.len():
-            if k != best:
-                rest.push(pending[k])
-            k = k + 1
-        pending = rest
+    for e in entries:
+        sorted.push(e)
+    var i = 1
+    while i < sorted.len():
+        val key = sorted[i]
+        var j = i - 1
+        while j >= 0:
+            val prev = sorted[j]
+            if prev.path > key.path or (prev.path == key.path and prev.line > key.line):
+                sorted[j + 1] = prev
+                j = j - 1
+            else:
+                break
+        sorted[j + 1] = key
+        i = i + 1
     sorted
 
 pub fn workaround_recover_run(opts: WorkaroundRecoverOptions) -> WorkaroundRecoverResult:
@@ -1962,10 +1958,14 @@ pub fn workaround_recover_run(opts: WorkaroundRecoverOptions) -> WorkaroundRecov
     val files = files_res.unwrap()
 
     val pinned_paths = workaround_load_pinned_paths(root)
+    var pinned_set: Dict<text, bool> = {}
+    for pp in pinned_paths:
+        pinned_set[pp] = true
     var db_index: Dict<text, text> = {}
     var db_loaded = false
     var status_cache: Dict<text, text> = {}
     var modified_paths: [text] = []
+    var modified_set: Dict<text, bool> = {}
 
     for raw_path in files:
         val path: text = raw_path
@@ -2013,7 +2013,7 @@ pub fn workaround_recover_run(opts: WorkaroundRecoverOptions) -> WorkaroundRecov
             continue
 
         val excluded = _is_path_excluded(path, opts.excludes)
-        val pinned = (not opts.allow_pinned) and pinned_paths.contains(path)
+        val pinned = (not opts.allow_pinned) and pinned_set.contains_key(path)
         var working_lines = content_lf.split("\n")
         var file_changed = false
         var file_had_error = false
@@ -2431,7 +2431,8 @@ pub fn workaround_recover_run(opts: WorkaroundRecoverOptions) -> WorkaroundRecov
                             ))
                             file_entries = aborted_entries
                         else:
-                            if not modified_paths.contains(path):
+                            if not modified_set.contains_key(path):
+                                modified_set[path] = true
                                 modified_paths.push(path)
 
         for fe in file_entries:
@@ -2468,29 +2469,36 @@ pub fn workaround_recover_run(opts: WorkaroundRecoverOptions) -> WorkaroundRecov
 pub fn workaround_recover_render_sdn(res: WorkaroundRecoverResult) -> text:
     val apply_str = if res.apply: "true" else: "false"
     val c = res.counts
-    var out = "recover_summary |mode, apply, recovered, linked, would_recover, would_link, skipped_stage2_gated, conflict, no_recover_ref, skipped_pinned, error|\n    "
-    out = out + workaround_sdn_quote(res.mode) + ", " + apply_str
-    out = out + ", {c.recovered}, {c.linked}, {c.would_recover}, {c.would_link}, {c.skipped_stage2_gated}, {c.conflict}, {c.no_recover_ref}, {c.skipped_pinned}, {c.error}\n"
+    var parts: [text] = [
+        "recover_summary |mode, apply, recovered, linked, would_recover, would_link, skipped_stage2_gated, conflict, no_recover_ref, skipped_pinned, error|\n    ",
+        workaround_sdn_quote(res.mode), ", ", apply_str,
+        ", {c.recovered}, {c.linked}, {c.would_recover}, {c.would_link}, {c.skipped_stage2_gated}, {c.conflict}, {c.no_recover_ref}, {c.skipped_pinned}, {c.error}\n"
+    ]
     if res.message != "" and res.message != "ok":
-        out = out + "# " + res.message + "\n"
-    out = out + "recover_plan |bug_id, path, line, status, recover, fix_commit, action, detail|\n"
+        parts.push("# ")
+        parts.push(res.message)
+        parts.push("\n")
+    parts.push("recover_plan |bug_id, path, line, status, recover, fix_commit, action, detail|\n")
     for e in res.entries:
-        out = out + "    " + workaround_sdn_quote(e.bug_id) + ", " +
-            workaround_sdn_quote(e.path) + ", {e.line}, " +
-            workaround_sdn_quote(e.status) + ", " +
-            workaround_sdn_quote(e.recover) + ", " +
-            workaround_sdn_quote(e.fix_commit) + ", " +
-            workaround_sdn_quote(e.action) + ", " +
-            workaround_sdn_quote(e.detail) + "\n"
-    out
+        parts.push("    ")
+        parts.push(workaround_sdn_quote(e.bug_id))
+        parts.push(", ")
+        parts.push(workaround_sdn_quote(e.path))
+        parts.push(", {e.line}, ")
+        parts.push(workaround_sdn_quote(e.status))
+        parts.push(", ")
+        parts.push(workaround_sdn_quote(e.recover))
+        parts.push(", ")
+        parts.push(workaround_sdn_quote(e.fix_commit))
+        parts.push(", ")
+        parts.push(workaround_sdn_quote(e.action))
+        parts.push(", ")
+        parts.push(workaround_sdn_quote(e.detail))
+        parts.push("\n")
+    parts.join("")
 
 fn _recover_json_escape(s: text) -> text:
-    var out = s.replace("\\", "\\\\")
-    out = out.replace("\"", "\\\"")
-    out = out.replace("\n", "\\n")
-    out = out.replace("\r", "\\r")
-    out = out.replace("\t", "\\t")
-    out
+    escape_json(s)
 
 fn _json_str(s: text) -> text:
     "\"" + _recover_json_escape(s) + "\""
