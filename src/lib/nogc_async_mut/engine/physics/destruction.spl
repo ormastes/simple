@@ -1,5 +1,7 @@
 # Destruction System — mesh fracturing and fragment physics
 
+use std.common.engine.ids.{NodeId}
+use std.common.numeric_round.{is_inf_f64}
 use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{rotation_matrix_3d}
 
 struct Fragment:
@@ -111,11 +113,15 @@ impl Destructible:
 # Pre-fractured cluster
 # ----------------------------------------------------------------------------
 
-# A chunk's centre is given in the cluster's own (unrotated) frame.
+# A box of matter. Its centre is given in the cluster's own (unrotated) frame and
+# its sides follow that frame. A chunk without extents is a point mass.
 struct ClusterChunk:
     x: f64
     y: f64
     z: f64
+    half_x: f64
+    half_y: f64
+    half_z: f64
     mass: f64
     attached: bool
 
@@ -142,9 +148,14 @@ struct ClusterMotion:
     ang_y: f64
     ang_z: f64
 
+# `center` is the centre of mass in the cluster frame. `inverse_inertia` belongs to
+# that point and the cluster axes: [xx, yy, zz, xy, xz, yz], all zero when the
+# chunks have no inertia about some axis.
 struct ClusterPiece:
     chunks: [i64]
     mass: f64
+    center: (f64, f64, f64)
+    inverse_inertia: [f64]
     motion: ClusterMotion
 
 # Chunks held together by breakable bonds and moving as one rigid body. It only
@@ -156,11 +167,17 @@ class ChunkCluster:
     static fn create() -> ChunkCluster:
         ChunkCluster(chunks: [], bonds: [])
 
-    # `mass` must be positive (and not NaN). Returns -1 when invalid.
+    # Adds a point mass; see add_box_chunk.
     me add_chunk(x: f64, y: f64, z: f64, mass: f64) -> i64:
-        if not (mass > 0.0):
+        self.add_box_chunk(x, y, z, 0.0, 0.0, 0.0, mass)
+
+    # Adds a chunk with half extents hx, hy, hz and returns its number, or -1
+    # with nothing added when the mass is not finite and positive or an extent is
+    # negative or NaN.
+    me add_box_chunk(x: f64, y: f64, z: f64, hx: f64, hy: f64, hz: f64, mass: f64) -> i64:
+        if not (mass > 0.0) or is_inf_f64(mass) or not (hx >= 0.0) or not (hy >= 0.0) or not (hz >= 0.0):
             return -1
-        self.chunks.push(ClusterChunk(x: x, y: y, z: z, mass: mass, attached: true))
+        self.chunks.push(ClusterChunk(x: x, y: y, z: z, half_x: hx, half_y: hy, half_z: hz, mass: mass, attached: true))
         self.chunks.len() - 1
 
     # False when an index is unknown, both ends are the same chunk or the
@@ -234,6 +251,8 @@ class ChunkCluster:
             pieces.push(ClusterPiece(
                 chunks: group,
                 mass: c.0,
+                center: (c.1, c.2, c.3),
+                inverse_inertia: self._inverse_inertia(group, c.1, c.2, c.3),
                 motion: ClusterMotion(
                     x: motion.x + rx, y: motion.y + ry, z: motion.z + rz,
                     rot_w: motion.rot_w, rot_x: motion.rot_x, rot_y: motion.rot_y, rot_z: motion.rot_z,
@@ -247,9 +266,29 @@ class ChunkCluster:
         while p < members.len():
             for chunk in members[p]:
                 val old = self.chunks[chunk]
-                self.chunks[chunk] = ClusterChunk(x: old.x, y: old.y, z: old.z, mass: old.mass, attached: false)
+                self.chunks[chunk] = ClusterChunk(
+                    x: old.x, y: old.y, z: old.z,
+                    half_x: old.half_x, half_y: old.half_y, half_z: old.half_z,
+                    mass: old.mass, attached: false
+                )
             p = p + 1
         pieces
+
+    # A new cluster of some chunks, numbered in the given order, with the intact
+    # bonds between them.
+    fn extract(group: [i64]) -> ChunkCluster:
+        var part = ChunkCluster.create()
+        var number: [i64] = []
+        for _chunk in self.chunks:
+            number.push(-1)
+        for i in group:
+            val c = self.chunks[i]
+            number[i] = part.chunks.len()
+            val _ = part.add_box_chunk(c.x, c.y, c.z, c.half_x, c.half_y, c.half_z, c.mass)
+        for b in self.bonds:
+            if b.intact and number[b.chunk_a] >= 0 and number[b.chunk_b] >= 0:
+                val _ = part.add_bond(number[b.chunk_a], number[b.chunk_b], b.break_impulse)
+        part
 
     # The lowest chunk index each chunk can reach over intact bonds.
     fn _component_labels() -> [i64]:
@@ -285,4 +324,56 @@ class ChunkCluster:
             z = z + c.z * c.mass
         (mass, x / mass, y / mass, z / mass)
 
-export Fragment, Destructible, ClusterChunk, ClusterBond, ClusterMotion, ClusterPiece, ChunkCluster
+    # Inverse inertia of a group about the point (cx, cy, cz), in cluster axes.
+    fn _inverse_inertia(group: [i64], cx: f64, cy: f64, cz: f64) -> [f64]:
+        var xx = 0.0
+        var yy = 0.0
+        var zz = 0.0
+        var xy = 0.0
+        var xz = 0.0
+        var yz = 0.0
+        for i in group:
+            val c = self.chunks[i]
+            val x = c.x - cx
+            val y = c.y - cy
+            val z = c.z - cz
+            # Solid box: m/3 * half^2 per axis, moved from its centre to the point.
+            val sx = x * x + c.half_x * c.half_x / 3.0
+            val sy = y * y + c.half_y * c.half_y / 3.0
+            val sz = z * z + c.half_z * c.half_z / 3.0
+            xx = xx + c.mass * (sy + sz)
+            yy = yy + c.mass * (sx + sz)
+            zz = zz + c.mass * (sx + sy)
+            xy = xy - c.mass * x * y
+            xz = xz - c.mass * x * z
+            yz = yz - c.mass * y * z
+        val cof_x = yy * zz - yz * yz
+        val cof_xy = xz * yz - xy * zz
+        val cof_xz = xy * yz - xz * yy
+        val det = xx * cof_x + xy * cof_xy + xz * cof_xz
+        if not (det > 0.0):
+            return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        [
+            cof_x / det, (xx * zz - xz * xz) / det, (xx * yy - xy * xy) / det,
+            cof_xy / det, cof_xz / det, (xy * xz - xx * yz) / det
+        ]
+
+# A breakable body in a world. `colliders` holds the collider index and `chunk_ids`
+# the number in the original cluster of every chunk.
+class ClusterBody3D:
+    body: i64
+    cluster: ChunkCluster
+    colliders: [i64]
+    chunk_ids: [i64]
+    # Components may be waiting for a body of their own.
+    pending: bool
+
+# A piece that left a body: the node it came from, its own node, and its chunks as
+# numbered in the original cluster.
+struct ClusterBreak3D:
+    source: NodeId
+    piece: NodeId
+    chunks: [i64]
+
+export Fragment, Destructible
+export ClusterChunk, ClusterBond, ClusterMotion, ClusterPiece, ChunkCluster, ClusterBody3D, ClusterBreak3D

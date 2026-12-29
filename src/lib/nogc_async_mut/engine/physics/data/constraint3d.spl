@@ -4,10 +4,9 @@
 # point, accumulated clamped lambdas for normal and both tangents. Stored as
 # structure-of-arrays for cache-friendly iteration.
 #
-# ponytail: no persistent manifolds / warm-start yet — cleared every
-# substep by PhysicsWorld3D.detect_contacts(). Feature ids are carried so a
-# later tranche can match contacts across steps without touching this
-# layout.
+# Contacts are rebuilt every substep by PhysicsWorld3D.detect_contacts(). The
+# world tags each one with the two colliders it came from; -1 means unknown. A
+# contact that was there before starts from its previous impulses (warm start).
 
 use std.common.math.{math_sqrt, math_abs}
 
@@ -28,12 +27,25 @@ class ContactConstraint3DSoA:
     tangent2_z: [f64]
     penetration: [f64]
     restitution: [f64]
+    # Closing speed at impact times restitution; 0 for a slow contact. Negative.
+    bounce: [f64]
     friction: [f64]
     lambda_normal: [f64]
     lambda_tangent1: [f64]
     lambda_tangent2: [f64]
     feature_id_a: [i64]
     feature_id_b: [i64]
+    collider_a: [i64]
+    collider_b: [i64]
+    # The contacts before the last start_update, in the same order.
+    old_collider_a: [i64]
+    old_collider_b: [i64]
+    old_feature_a: [i64]
+    old_feature_b: [i64]
+    old_normal: [f64]
+    old_tangent1: [f64]
+    old_tangent2: [f64]
+    old_cursor: i64
     count: i64
 
 impl ContactConstraint3DSoA:
@@ -45,9 +57,14 @@ impl ContactConstraint3DSoA:
             tangent1_x: [], tangent1_y: [], tangent1_z: [],
             tangent2_x: [], tangent2_y: [], tangent2_z: [],
             penetration: [],
-            restitution: [], friction: [],
+            restitution: [], bounce: [], friction: [],
             lambda_normal: [], lambda_tangent1: [], lambda_tangent2: [],
             feature_id_a: [], feature_id_b: [],
+            collider_a: [], collider_b: [],
+            old_collider_a: [], old_collider_b: [],
+            old_feature_a: [], old_feature_b: [],
+            old_normal: [], old_tangent1: [], old_tangent2: [],
+            old_cursor: 0,
             count: 0
         )
 
@@ -98,13 +115,58 @@ impl ContactConstraint3DSoA:
 
         self.penetration.push(pen)
         self.restitution.push(rest)
+        self.bounce.push(0.0)
         self.friction.push(fric)
         self.lambda_normal.push(0.0)
         self.lambda_tangent1.push(0.0)
         self.lambda_tangent2.push(0.0)
         self.feature_id_a.push(feat_a)
         self.feature_id_b.push(feat_b)
+        self.collider_a.push(-1)
+        self.collider_b.push(-1)
         self.count = self.count + 1
+
+    # Remembers the impulses of the current contacts and clears them.
+    me start_update():
+        self.old_collider_a = self.collider_a
+        self.old_collider_b = self.collider_b
+        self.old_feature_a = self.feature_id_a
+        self.old_feature_b = self.feature_id_b
+        self.old_normal = self.lambda_normal
+        self.old_tangent1 = self.lambda_tangent1
+        self.old_tangent2 = self.lambda_tangent2
+        self.old_cursor = 0
+        self.clear()
+
+    # Names the colliders of the contact added last and gives it the impulses that the
+    # same features of the same colliders had before. Contacts must be tagged in
+    # ascending (collider_a, collider_b) order, so one pass over the old list is enough.
+    me tag_last(collider_a: i64, collider_b: i64):
+        self.collider_a[self.count - 1] = collider_a
+        self.collider_b[self.count - 1] = collider_b
+        val n = self.old_collider_a.len()
+        var i = self.old_cursor
+        while i < n and (self.old_collider_a[i] < collider_a or (self.old_collider_a[i] == collider_a and self.old_collider_b[i] < collider_b)):
+            i = i + 1
+        self.old_cursor = i
+        val last = self.count - 1
+        while i < n and self.old_collider_a[i] == collider_a and self.old_collider_b[i] == collider_b:
+            if self.old_feature_a[i] == self.feature_id_a[last] and self.old_feature_b[i] == self.feature_id_b[last]:
+                self.lambda_normal[last] = self.old_normal[i]
+                self.lambda_tangent1[last] = self.old_tangent1[i]
+                self.lambda_tangent2[last] = self.old_tangent2[i]
+                return
+            i = i + 1
+
+    # Forgets the impulses on a body whose mass or shape changed.
+    me drop_impulses(body: i64):
+        var i = 0
+        while i < self.count:
+            if self.body_a[i] == body or self.body_b[i] == body:
+                self.lambda_normal[i] = 0.0
+                self.lambda_tangent1[i] = 0.0
+                self.lambda_tangent2[i] = 0.0
+            i = i + 1
 
     me clear():
         self.body_a = []
@@ -123,10 +185,13 @@ impl ContactConstraint3DSoA:
         self.tangent2_z = []
         self.penetration = []
         self.restitution = []
+        self.bounce = []
         self.friction = []
         self.lambda_normal = []
         self.lambda_tangent1 = []
         self.lambda_tangent2 = []
         self.feature_id_a = []
         self.feature_id_b = []
+        self.collider_a = []
+        self.collider_b = []
         self.count = 0

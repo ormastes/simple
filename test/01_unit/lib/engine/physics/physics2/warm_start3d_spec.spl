@@ -1,0 +1,117 @@
+# Purpose and audience: executable evidence for physics maintainers that a
+# lasting contact starts from the impulse of the substep before.
+# @req REQ-SSPEC-LIB
+"""
+# PhysicsWorld3D — warm starting
+
+Contacts are rebuilt every substep. A contact with the same colliders and the
+same feature ids as before takes over its impulses, so the solver only corrects
+them. A new contact and the contacts of a body that broke start from zero.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.math.{math_abs}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
+
+fn node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+fn add(mut list: ContactConstraint3DSoA, a: i64, b: i64, feature: i64):
+    list.add(a, b, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.5, feature, 0)
+    list.tag_last(a, b)
+
+describe "contact impulse matching":
+    it "matches colliders and features and nothing else":
+        # @req REQ-SSPEC-LIB
+        step("Store impulses 1..4 on four contacts, then rebuild a changed list")
+        var list = ContactConstraint3DSoA.create()
+        add(list, 0, 1, 7)
+        add(list, 0, 1, 8)
+        add(list, 0, 2, 7)
+        add(list, 3, 4, 7)
+        var i = 0
+        while i < 4:
+            list.lambda_normal[i] = 1.0 + (i as f64)
+            list.lambda_tangent1[i] = 10.0 + (i as f64)
+            list.lambda_tangent2[i] = 20.0 + (i as f64)
+            i = i + 1
+        list.start_update()
+        expect(list.count).to_equal(0)
+        # features of pair 0-1 in reverse order, one new feature, one new pair
+        add(list, 0, 1, 8)
+        add(list, 0, 1, 7)
+        add(list, 0, 1, 9)
+        add(list, 1, 2, 7)
+        add(list, 3, 4, 7)
+        expect(list.lambda_normal).to_equal([2.0, 1.0, 0.0, 0.0, 4.0])
+        expect(list.lambda_tangent1).to_equal([11.0, 10.0, 0.0, 0.0, 13.0])
+        expect(list.lambda_tangent2).to_equal([21.0, 20.0, 0.0, 0.0, 23.0])
+
+        step("Forget the impulses of body 1")
+        list.drop_impulses(1)
+        expect(list.lambda_normal).to_equal([0.0, 0.0, 0.0, 0.0, 4.0])
+
+describe "PhysicsWorld3D warm start":
+    it "carries the weight of a resting cube into the next substep":
+        # @req REQ-SSPEC-LIB
+        step("Rest a 1 kg cube for half a second and rebuild its contacts")
+        var world = PhysicsWorld3D.create(default_physics_config_3d())
+        val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+        val _ = world.add_box_collider(node(1), 5.0, 0.5, 5.0)
+        val _ = world.add_dynamic_body(node(2), 2.0, 0.995, 1.0, 1.0)
+        val _ = world.add_box_collider(node(2), 0.5, 0.5, 0.5)
+        var i = 0
+        while i < 60:
+            world.fixed_step(world.config.fixed_timestep)
+            i = i + 1
+        world.detect_contacts()
+        var total = 0.0
+        for impulse in world.constraints.lambda_normal:
+            total = total + impulse
+        # oracle: weight times substep, 9.81 / 240 = 0.040875
+        print "total carried impulse {total}"
+        expect(math_abs(total - 0.040875) < 0.00001).to_equal(true)
+
+# Vertical speed of a unit mass after it met the floor at `speed` without gravity.
+fn rebound(iterations: i64, restitution: f64, speed: f64, cube: bool) -> f64:
+    var config = default_physics_config_3d()
+    config.gravity.y = 0.0
+    config.restitution = restitution
+    config.velocity_iterations = iterations
+    var world = PhysicsWorld3D.create(config)
+    val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+    val _ = world.add_box_collider(node(1), 5.0, 0.5, 5.0)
+    val _ = world.add_dynamic_body(node(2), 0.0, 1.001, 0.0, 1.0)
+    if cube:
+        val _ = world.add_box_collider(node(2), 0.5, 0.5, 0.5)
+    else:
+        val _ = world.add_sphere_collider(node(2), 0.5)
+    world.bodies.vel_y[1] = 0.0 - speed
+    var i = 0
+    while i < 4:
+        world.fixed_step(world.config.fixed_timestep)
+        i = i + 1
+    world.bodies.vel_y[1]
+
+describe "PhysicsWorld3D restitution":
+    it "bounces with the same speed for any number of velocity iterations":
+        # @req REQ-SSPEC-LIB
+        step("Drop a sphere at 4 m/s with restitution 0.5; it must leave at 2 m/s")
+        for iterations in [1, 2, 6]:
+            val speed = rebound(iterations, 0.5, 4.0, false)
+            print "{iterations} iterations: {speed}"
+            # 8 substeps of linear damping: 2 * (1 - 0.01 / 240)^8
+            expect(math_abs(speed - 1.9993334305) < 0.000001).to_equal(true)
+        step("A cube meets the floor with four contacts and leaves at the same speed")
+        val speed = rebound(6, 0.5, 4.0, true)
+        print "cube: {speed}"
+        expect(math_abs(speed - 2.0) < 0.02).to_equal(true)
+
+    it "does not bounce a contact slower than 1 m/s or without restitution":
+        # @req REQ-SSPEC-LIB
+        step("Contacts at 0.9 m/s, and at 4 m/s with restitution 0, end at rest")
+        expect(math_abs(rebound(6, 0.5, 0.9, false)) < 0.000001).to_equal(true)
+        expect(math_abs(rebound(6, 0.0, 4.0, false)) < 0.000001).to_equal(true)
