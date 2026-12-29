@@ -1171,6 +1171,11 @@ pub fn font_renderer_registered_face_bytes(spec: text) -> [u8]:
     val registered = _registered_selected_font_bytes(spec)
     registered.0
 
+# reason: part of the key of anything kept that was measured with these faces.
+@allow(primitive_api)
+pub fn font_renderer_registered_face_count() -> i64:
+    _registered_selected_font_paths.len()
+
 # reason: exposes registered-bytes-only runtime mode predicate across text_layout facade.
 # @allow(primitive_api)
 pub fn font_renderer_registered_selected_bytes_only() -> bool:
@@ -6161,8 +6166,56 @@ fn _resolved_font_front_reset():
     _resolved_font_front_hits = 0
     _resolved_font_front_misses = 0
 
+# The refusal of a registered-bytes-only consumer that registered no face at
+# all (a kernel whose disk carries no fonts), kept per (family, language): the
+# answer cannot depend on the text or its size until a face is registered, and
+# from then on it is not read. Building it anew cost ~2.8 kB per text per frame
+# on a heap that never gets it back.
+val NO_FACE_METRICS_LIMIT: i64 = 64
+var _no_face_metrics_languages: [text] = []
+var _no_face_metrics_families: [text] = []
+var _no_face_metrics_values: [ResolvedFontMetrics] = []
+
+# Slot of the kept refusal, or -1. Only ASCII text: a complex script changes
+# the family and `shaping_required`.
+fn _no_face_metrics_slot(family: text, content: text, font_size: i32, language: text) -> i64:
+    if not _registered_selected_fonts_only or _registered_selected_font_paths.len() > 0:
+        return -1
+    if font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
+        return -1
+    var slot: i64 = 0
+    val kept = _no_face_metrics_values.len()
+    while slot < kept:  # cpu-lane-loop-ok: at most NO_FACE_METRICS_LIMIT kept refusals
+        if _no_face_metrics_families[slot] == family and _no_face_metrics_languages[slot] == language:
+            break
+        slot = slot + 1
+    if slot == kept or not _ascii_bytes_only(content): -1 else: slot
+
+fn _ascii_bytes_only(content: text) -> bool:
+    val size = content.byte_len()
+    var at: i64 = 0
+    while at < size:  # cpu-lane-loop-ok: one pass over ONE run's bytes
+        if content.byte_at(at) >= 128:
+            return false
+        at = at + 1
+    true
+
+fn _no_face_metrics_keep(family: text, content: text, language: text, resolved: ResolvedFontMetrics):
+    if resolved.reason != "font-runtime-unavailable" or not _registered_selected_fonts_only:
+        return
+    if _registered_selected_font_paths.len() > 0 or _no_face_metrics_values.len() >= NO_FACE_METRICS_LIMIT:
+        return
+    if not _ascii_bytes_only(content):
+        return
+    _no_face_metrics_languages = _no_face_metrics_languages.push(language)
+    _no_face_metrics_families = _no_face_metrics_families.push(family)
+    _no_face_metrics_values = _no_face_metrics_values.push(resolved)
+
 fn _resolve_font_metrics_with_language_config(family: text, content: text, font_size: i32,
                                               language: text, render_config_identity: text) -> ResolvedFontMetrics:
+    val no_face_slot = _no_face_metrics_slot(family, content, font_size, language)
+    if no_face_slot >= 0:
+        return _no_face_metrics_values[no_face_slot]
     val _fr_wc0 = _fr_probe_now()
     val _front_cacheable = _resolved_font_metrics_cacheable(family, content)
     _fr_probe_add_wcache(_fr_probe_now() - _fr_wc0)
@@ -6186,6 +6239,8 @@ fn _resolve_font_metrics_with_language_config(family: text, content: text, font_
     if resolved.valid and _resolved_font_front_values.len() < RESOLVED_FONT_FRONT_CACHE_LIMIT:
         _resolved_font_front_index[front_key] = _resolved_font_front_values.len()
         _resolved_font_front_values = _resolved_font_front_values.push(resolved)
+    if not resolved.valid:
+        _no_face_metrics_keep(family, content, language, resolved)
     _fr_probe_add_wpush(_fr_probe_now() - _fr_wp0)
     resolved
 
