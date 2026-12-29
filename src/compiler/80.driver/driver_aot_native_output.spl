@@ -108,6 +108,7 @@ use compiler.driver.driver_build.smf_staged_parts_v1.{smf_effective_output_is_bo
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_aot_pipeline.*  # CompilerDriver.go_to_end_finish_v1 lives in this impl block
 use compiler.driver.driver_phase_gates.{bootstrap_entry_module_name, driver_source_matches_entry}
+use compiler.driver.driver_source_loading.{_driver_entry_import_module_paths, _driver_entry_sibling_module_paths}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfacesByName}
 use compiler.common.config.{Logger}
 use compiler.common.cache.reverse_reference_key.{
@@ -239,6 +240,141 @@ pub fn driver_module_init_topological_order_v1(
                         out.push(sym)
     out
 
+fn _driver_module_parent_prefix_v1(mod_name: text, pop_levels: i64) -> text:
+    val parts = mod_name.split(".")
+    val keep = parts.len() - pop_levels
+    if keep <= 0:
+        return ""
+    var out_parts: [text] = []
+    var i = 0
+    while i < keep:
+        out_parts.push(parts[i])
+        i = i + 1
+    out_parts.join(".")
+
+fn _driver_match_known_module_v1(candidate: text, known: Dict<text, bool>) -> text:
+    if candidate == "":
+        return ""
+    if known.contains_key(candidate):
+        return candidate
+    if known.contains_key(candidate + ".__init__"):
+        return candidate + ".__init__"
+    if known.contains_key(candidate + ".mod"):
+        return candidate + ".mod"
+    val last_dot = candidate.rfind(".")
+    if last_dot > 0:
+        val parent = candidate.substring(0, last_dot)
+        if known.contains_key(parent):
+            return parent
+    ""
+
+fn _driver_resolve_source_import_module_v1(
+    mod_name: text,
+    raw_import: text,
+    known: Dict<text, bool>
+) -> text:
+    val trimmed = raw_import.trim()
+    if trimmed == "":
+        return ""
+    if trimmed.starts_with("."):
+        var dots = 0
+        var tail = trimmed
+        while tail.starts_with("."):
+            dots = dots + 1
+            tail = tail.substring(1)
+        val prefix = _driver_module_parent_prefix_v1(mod_name, dots)
+        val rel_target = if prefix == "": tail elif tail == "": prefix else: prefix + "." + tail
+        return _driver_match_known_module_v1(rel_target, known)
+    val direct = _driver_match_known_module_v1(trimmed, known)
+    if direct != "":
+        return direct
+    if trimmed.starts_with("std."):
+        val rest = trimmed.substring(4)
+        val std_roots = [
+            "lib.common.",
+            "lib.nogc_sync_mut.",
+            "lib.nogc_async_mut.",
+            "lib.gc_async_mut.",
+            "lib.nogc_noalloc.",
+            "lib.gc_sync_mut."
+        ]
+        for root in std_roots:
+            val matched = _driver_match_known_module_v1(root + rest, known)
+            if matched != "":
+                return matched
+    ""
+
+pub fn driver_module_imports_from_sources_v1(
+    module_names: [text],
+    source_contents_by_module: Dict<text, text>
+) -> Dict<text, [text]>:
+    """Reconstruct per-module declared import edges directly from Phase-1
+    source text when link-only [mir-shard] orchestration skips frontend/HIR
+    lowering (native_module_initializers_sorted_by_name_2026-12-23)."""
+    var known: Dict<text, bool> = {}
+    for name in module_names:
+        if name != "":
+            known[name] = true
+    for name in source_contents_by_module.keys():
+        if name != "":
+            known[name] = true
+    var imports_by_module: Dict<text, [text]> = {}
+    for mod_name in known.keys():
+        val content = if source_contents_by_module.contains_key(mod_name):
+            source_contents_by_module[mod_name]
+        else:
+            ""
+        if content == "":
+            imports_by_module[mod_name] = []
+            continue
+        var deps: [text] = []
+        var seen_dep: Dict<text, bool> = {}
+        val raw_imports = _driver_entry_import_module_paths(content) + _driver_entry_sibling_module_paths(content)
+        for raw_imp in raw_imports:
+            val resolved = _driver_resolve_source_import_module_v1(mod_name, raw_imp, known)
+            if resolved != "" and resolved != mod_name and not seen_dep.contains_key(resolved):
+                seen_dep[resolved] = true
+                deps.push(resolved)
+        imports_by_module[mod_name] = deps
+    imports_by_module
+
+fn _driver_collect_source_contents_for_init_order_v1(
+    ctx: CompileContext,
+    candidate_modules: [text]
+) -> Dict<text, text>:
+    var contents: Dict<text, text> = {}
+    for source in ctx.sources:
+        if source.module_name != "" and source.content != "" and not contents.contains_key(source.module_name):
+            contents[source.module_name] = source.content
+    if ctx.source_module_names_owner.len() > 0 and
+            ctx.source_module_names_owner.len() == ctx.source_contents_owner.len():
+        var i = 0
+        while i < ctx.source_module_names_owner.len():
+            val m = ctx.source_module_names_owner[i]
+            val c = ctx.source_contents_owner[i]
+            if m != "" and c != "" and not contents.contains_key(m):
+                contents[m] = c
+            i = i + 1
+    for mod_name in candidate_modules:
+        if mod_name == "" or contents.contains_key(mod_name):
+            continue
+        var src = driver_native_module_cache_source(ctx, mod_name)
+        if src == "":
+            src = ctx.frozen_native_cache_source_v1(mod_name)
+        if src != "":
+            val disk_content = file_read_nullable(src) ?? ""
+            if disk_content != "":
+                contents[mod_name] = disk_content
+    contents
+
+pub fn driver_preferred_module_init_order_for_context_v1(
+    ctx: CompileContext,
+    entry_module_hint: text,
+    all_module_names: [text],
+    captured_init_symbols: Dict<text, text>
+) -> [text]:
+    _driver_preferred_module_init_order_v1(ctx, entry_module_hint, all_module_names, captured_init_symbols)
+
 fn _driver_preferred_module_init_order_v1(
     ctx: CompileContext,
     entry_module_hint: text,
@@ -246,6 +382,7 @@ fn _driver_preferred_module_init_order_v1(
     captured_init_symbols: Dict<text, text>
 ) -> [text]:
     var init_syms: Dict<text, text> = {}
+    var alt_init_syms: Dict<text, text> = {}
     for mod_name in captured_init_symbols.keys():
         val sym = captured_init_symbols[mod_name]
         if sym != "":
@@ -282,19 +419,52 @@ fn _driver_preferred_module_init_order_v1(
         if not seen_mod.contains_key(mod_name):
             seen_mod[mod_name] = true
             candidate_modules.push(mod_name)
+    for owner_mod in ctx.source_module_names_owner:
+        if owner_mod != "" and not seen_mod.contains_key(owner_mod):
+            seen_mod[owner_mod] = true
+            candidate_modules.push(owner_mod)
+    for src_file in ctx.sources:
+        if src_file.module_name != "" and not seen_mod.contains_key(src_file.module_name):
+            seen_mod[src_file.module_name] = true
+            candidate_modules.push(src_file.module_name)
+    if imports_by_module.len() == 0 and candidate_modules.len() > 0:
+        val source_contents = _driver_collect_source_contents_for_init_order_v1(ctx, candidate_modules)
+        if source_contents.len() > 0:
+            imports_by_module = driver_module_imports_from_sources_v1(candidate_modules, source_contents)
+    var source_path_by_mod: Dict<text, text> = {}
+    for src_file in ctx.sources:
+        if src_file.module_name != "" and src_file.path != "" and not source_path_by_mod.contains_key(src_file.module_name):
+            source_path_by_mod[src_file.module_name] = src_file.path
+    if ctx.source_module_names_owner.len() > 0 and
+            ctx.source_module_names_owner.len() == ctx.source_paths_owner.len():
+        var pi = 0
+        while pi < ctx.source_module_names_owner.len():
+            val pm = ctx.source_module_names_owner[pi]
+            val pp = ctx.source_paths_owner[pi]
+            if pm != "" and pp != "" and not source_path_by_mod.contains_key(pm):
+                source_path_by_mod[pm] = pp
+            pi = pi + 1
+    for mod_name in candidate_modules:
+        var src = driver_native_module_cache_source(ctx, mod_name)
+        if src == "":
+            src = ctx.frozen_native_cache_source_v1(mod_name)
+        if src == "" and source_path_by_mod.contains_key(mod_name):
+            src = source_path_by_mod[mod_name]
+        val path_sym = if src != "": mir_dynamic_module_init_name(src) else: ""
+        val logical_sym = mir_dynamic_module_init_name(mod_name)
         if not init_syms.contains_key(mod_name):
-            var src = driver_native_module_cache_source(ctx, mod_name)
-            if src == "":
-                src = ctx.frozen_native_cache_source_v1(mod_name)
-            if src != "":
-                init_syms[mod_name] = mir_dynamic_module_init_name(src)
-    for snap_mod in ctx.native_module_input_fact_snapshots_v1.keys():
-        if not init_syms.contains_key(snap_mod):
-            var src = driver_native_module_cache_source(ctx, snap_mod)
-            if src == "":
-                src = ctx.frozen_native_cache_source_v1(snap_mod)
-            if src != "":
-                init_syms[snap_mod] = mir_dynamic_module_init_name(src)
+            if path_sym != "":
+                init_syms[mod_name] = path_sym
+                if logical_sym != "" and logical_sym != path_sym:
+                    alt_init_syms[mod_name] = logical_sym
+            elif logical_sym != "":
+                init_syms[mod_name] = logical_sym
+        else:
+            val primary_sym = init_syms[mod_name]
+            if path_sym != "" and path_sym != primary_sym:
+                alt_init_syms[mod_name] = path_sym
+            elif logical_sym != "" and logical_sym != primary_sym:
+                alt_init_syms[mod_name] = logical_sym
 
     if imports_by_module.len() == 0:
         return []
@@ -304,7 +474,22 @@ fn _driver_preferred_module_init_order_v1(
         ctx.bootstrap_entry_mir_name
     else:
         entry_module_hint
-    driver_module_init_topological_order_v1(entry_mod, candidate_modules, imports_by_module, init_syms)
+    val primary_order = driver_module_init_topological_order_v1(entry_mod, candidate_modules, imports_by_module, init_syms)
+    if alt_init_syms.len() == 0:
+        return primary_order
+    # Emit both primary (source-path) and logical-name init symbol spellings
+    # per module in topological order; simpleos_order_module_init_symbols_v1
+    # strictly filters preferred symbols against discovered concrete .o symbols.
+    var alt_by_primary: Dict<text, text> = {}
+    for mod_name in alt_init_syms.keys():
+        if init_syms.contains_key(mod_name):
+            alt_by_primary[init_syms[mod_name]] = alt_init_syms[mod_name]
+    var expanded: [text] = []
+    for sym in primary_order:
+        expanded.push(sym)
+        if alt_by_primary.contains_key(sym):
+            expanded.push(alt_by_primary[sym])
+    expanded
 
 fn driver_publish_demand_scc_outputs_v1(ctx: CompileContext) -> bool:
     if ctx.demand_scc_publication.is_none():
@@ -3906,8 +4091,22 @@ impl CompilerDriver:
         val dynlib_unit_inits = unit_plan.dynlib_unit_inits
         val dynlib_retained_syms = unit_plan.dynlib_retained_syms
         val dynlib_extra_flags = unit_plan.dynlib_extra_flags
+        var init_order_module_names: [text] = []
+        var init_order_seen: Dict<text, bool> = {}
+        for m_name in all_module_names:
+            if m_name != "" and not init_order_seen.contains_key(m_name):
+                init_order_seen[m_name] = true
+                init_order_module_names.push(m_name)
+        for m_name in self.native_staged_codegen.scheduled_names:
+            if m_name != "" and not init_order_seen.contains_key(m_name):
+                init_order_seen[m_name] = true
+                init_order_module_names.push(m_name)
+        for m_name in build_module_objects.keys():
+            if m_name != "" and not init_order_seen.contains_key(m_name):
+                init_order_seen[m_name] = true
+                init_order_module_names.push(m_name)
         val preferred_init_order = _driver_preferred_module_init_order_v1(
-            ctx, init_order_entry_hint, all_module_names, captured_init_symbols)
+            ctx, init_order_entry_hint, init_order_module_names, captured_init_symbols)
         if effective_backend == "llvm" or effective_backend == "llvm-lib":
             # LLVM path: compile C runtime and link with entry point
             if trace:
