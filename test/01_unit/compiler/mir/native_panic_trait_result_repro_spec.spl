@@ -1,0 +1,87 @@
+# @cover src/compiler/50.mir/_MirLowering/native_trait_conversion.spl
+# @cover src/compiler/50.mir/_MirLowering/native_trait_diverge_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native panic() as trait-returning function result reproducer
+
+Reproducer for `native_panic_as_trait_result_missing_implementation_2026-12-24`:
+`panic(...)` emits `rt_panic`, terminates the live block with `Abort`, and
+switches the builder to a dead `after_panic` continuation block. Previously
+`lower_block_expected` and `coerce_native_trait_object` treated `after_panic`
+as a live value expression and searched for a trait implementation with an
+empty concrete owner (`missing native trait implementation: <module>::Def for `).
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.mir.mir_data.{MirBuilder}
+use compiler.mir.mir_types.{MirTypeKind}
+use compiler.mir._MirLowering.native_trait_diverge_v1.{
+    mir_builder_is_diverged_v1,
+    mir_builder_seal_dead_block_v1,
+    mir_builder_emit_dead_trait_object_v1
+}
+
+trait Def:
+    fn weight() -> i64
+
+struct Heavy:
+    w: i64
+
+impl Def for Heavy:
+    fn weight() -> i64:
+        self.w
+
+fn find_def(n: i64) -> Def?:
+    if n > 0:
+        return Some(Heavy(w: n))
+    None
+
+fn get_or_panic_match(n: i64) -> Def:
+    match find_def(n):
+        case Some(blk): blk
+        case None: panic("missing")
+
+fn get_or_panic_early_return(n: i64) -> Def:
+    match find_def(n):
+        case Some(blk): return blk
+        case None: panic("missing")
+
+fn get_or_panic_if_val(n: i64) -> Def:
+    if val Some(b) = find_def(n):
+        return b
+    panic("missing")
+
+describe "native_panic_as_trait_result_missing_implementation_2026-12-24 repro":
+    it "evaluates all three trait-returning panic shapes when Some is present":
+        expect(get_or_panic_match(9).weight()).to_equal(9)
+        expect(get_or_panic_early_return(9).weight()).to_equal(9)
+        expect(get_or_panic_if_val(9).weight()).to_equal(9)
+
+    it "detects and seals an unreachable after_panic block and emits a typed trait placeholder":
+        var builder = MirBuilder.new()
+        builder.begin_simple_function("get_or_panic_probe", "i64")
+        expect(mir_builder_is_diverged_v1(builder)).to_equal(false)
+
+        # Mirror lower_bootstrap_panic_call: Abort live block, then switch to dead after_panic.
+        builder.terminate_abort("explicit panic() -- diverging, must not fall through")
+        val after_panic = builder.new_block(Some("after_panic"))
+        builder.switch_to_block(after_panic)
+
+        expect(builder.current_block_has_explicit_terminator()).to_equal(false)
+        expect(builder.current_block_is_dead()).to_equal(true)
+        expect(mir_builder_is_diverged_v1(builder)).to_equal(true)
+
+        val (b_placeholder, dead_obj) = mir_builder_emit_dead_trait_object_v1(builder)
+        var found_tuple = false
+        for local in b_placeholder.locals:
+            if local.id.id == dead_obj.id:
+                match local.type_.kind:
+                    case MirTypeKind.Tuple(elems):
+                        found_tuple = elems.len() == 2
+                    case _: ()
+        expect(found_tuple).to_equal(true)
+
+        val (b_sealed, did_seal) = mir_builder_seal_dead_block_v1(b_placeholder, "unreachable after diverging block tail")
+        expect(did_seal).to_equal(true)
+        expect(b_sealed.current_block_has_explicit_terminator()).to_equal(true)

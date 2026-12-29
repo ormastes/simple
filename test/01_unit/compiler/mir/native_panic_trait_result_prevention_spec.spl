@@ -1,0 +1,118 @@
+# @cover src/compiler/50.mir/_MirLowering/native_trait_conversion.spl
+# @cover src/compiler/50.mir/_MirLowering/native_trait_diverge_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_optional_coalesce_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Diverging expressions in native trait-object positions prevention
+
+Prevention spec for `native_panic_as_trait_result_missing_implementation_2026-12-24`:
+Covers `if`/`else`, `??`, `-> Trait?`, explicit `return`, and MIR CFG invariants
+so live blocks are never misclassified as diverged while dead post-`panic`/`exit`
+blocks seal cleanly and emit well-typed placeholders for direct and optional
+trait slots.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.mir.mir_data.{MirBuilder, mir_operand_copy}
+use compiler.mir.mir_types.{MirType, MirTypeKind}
+use compiler.mir._MirLowering.native_trait_diverge_v1.{
+    mir_builder_is_diverged_v1,
+    mir_builder_seal_dead_block_v1,
+    mir_builder_emit_dead_trait_object_v1,
+    mir_builder_emit_dead_optional_trait_nil_v1
+}
+
+trait Metric:
+    fn score() -> i64
+
+struct FixedMetric:
+    points: i64
+
+impl Metric for FixedMetric:
+    fn score() -> i64:
+        self.points
+
+fn lookup_metric(ok: bool, pts: i64) -> Metric?:
+    if ok:
+        return Some(FixedMetric(points: pts))
+    None
+
+fn metric_if_else_panic(ok: bool, pts: i64) -> Metric:
+    if ok:
+        FixedMetric(points: pts)
+    else:
+        panic("missing metric")
+
+fn metric_if_return_else_panic(ok: bool, pts: i64) -> Metric:
+    if ok:
+        return FixedMetric(points: pts)
+    else:
+        panic("missing metric")
+
+fn metric_coalesce_panic(ok: bool, pts: i64) -> Metric:
+    lookup_metric(ok, pts) ?? panic("missing metric")
+
+fn metric_optional_match_panic(ok: bool, pts: i64) -> Metric?:
+    match lookup_metric(ok, pts):
+        case Some(m): Some(m)
+        case None: panic("missing metric")
+
+describe "diverging expressions in native trait positions prevention":
+    it "evaluates if/else, coalesce, and optional-trait panic forms cleanly":
+        expect(metric_if_else_panic(true, 17).score()).to_equal(17)
+        expect(metric_if_return_else_panic(true, 23).score()).to_equal(23)
+        expect(metric_coalesce_panic(true, 31).score()).to_equal(31)
+        var opt_score = -1
+        if val Some(m) = metric_optional_match_panic(true, 42):
+            opt_score = m.score()
+        expect(opt_score).to_equal(42)
+
+    it "never treats live entry or reachable branch blocks as diverged or seals them":
+        var builder = MirBuilder.new()
+        builder.begin_simple_function("live_branch_probe", "i64")
+        expect(mir_builder_is_diverged_v1(builder)).to_equal(false)
+        val (b0, sealed_entry) = mir_builder_seal_dead_block_v1(builder, "should not seal entry")
+        expect(sealed_entry).to_equal(false)
+
+        var b1 = b0
+        val cond = b1.emit_const_bool(true)
+        val then_blk = b1.new_block(Some("then"))
+        val else_blk = b1.new_block(Some("else"))
+        b1.terminate_if(mir_operand_copy(cond), then_blk, else_blk)
+        # Terminated entry block is diverged, so seal_dead_block is a no-op.
+        expect(mir_builder_is_diverged_v1(b1)).to_equal(true)
+        val (b2, sealed_terminated) = mir_builder_seal_dead_block_v1(b1, "already terminated")
+        expect(sealed_terminated).to_equal(false)
+
+        # Reachable then_blk is NOT dead and NOT diverged.
+        var b3 = b2
+        b3.switch_to_block(then_blk)
+        expect(b3.current_block_is_dead()).to_equal(false)
+        expect(mir_builder_is_diverged_v1(b3)).to_equal(false)
+        val (b4, sealed_then) = mir_builder_seal_dead_block_v1(b3, "should not seal live then")
+        expect(sealed_then).to_equal(false)
+        expect(b4.current_block_has_explicit_terminator()).to_equal(false)
+
+    it "emits an i64 nil word placeholder for optional trait slots in dead blocks":
+        var builder = MirBuilder.new()
+        builder.begin_simple_function("dead_opt_trait_probe", "i64")
+        builder.terminate_abort("explicit exit() -- diverging, must not fall through")
+        val after_exit = builder.new_block(Some("after_exit"))
+        builder.switch_to_block(after_exit)
+
+        expect(mir_builder_is_diverged_v1(builder)).to_equal(true)
+        val (b_opt, nil_local) = mir_builder_emit_dead_optional_trait_nil_v1(builder)
+        var is_i64 = false
+        for local in b_opt.locals:
+            if local.id.id == nil_local.id:
+                is_i64 = local.type_.kind == MirTypeKind.I64
+        expect(is_i64).to_equal(true)
+
+        val (b_sealed, did_seal) = mir_builder_seal_dead_block_v1(b_opt, "unreachable after exit")
+        expect(did_seal).to_equal(true)
+        # Re-sealing an already sealed dead block is idempotent (returns false).
+        val (_, sealed_again) = mir_builder_seal_dead_block_v1(b_sealed, "already sealed")
+        expect(sealed_again).to_equal(false)
