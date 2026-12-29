@@ -1,0 +1,71 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Reproducer spec for BUG-NATIVE-RESULT-CHAR-UNWRAP-20261017:
+Verifies natively via LLVM IR + C runtime (M_PERTURB) every scenario from the
+2026-12-22 reopen note and b04_char.spl:
+- `val c: char = mk(1).unwrap()` interpolates as `A` (not empty)
+- `c == 'A'` and `'A' == c` evaluate to `true` without SIGSEGV (exit 139)
+- `match mk(1): case Ok(ch):` interpolates `A` and compares equal to `'A'`
+- `match mk(0): case Err(e):` returns the error text
+- `b04_char.spl` shape (`Ok(65 as char)`, `(ch as i64) == 65`, rendered UTF-8 byte `65`)
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_SRC =
+    "fn mk(ok: i64) -> Result<char, text>:\n" +
+    "    if ok == 1:\n" +
+    "        val ch: char = 'A'\n" +
+    "        return Ok(ch)\n" +
+    "    Err(\"bad\")\n" +
+    "fn mk_code(cp: i64) -> Result<char, text>:\n" +
+    "    if cp < 0:\n" +
+    "        return Err(\"neg\")\n" +
+    "    Ok(cp as char)\n" +
+    "fn main():\n" +
+    "    val plain: char = 'A'\n" +
+    "    print \"plain=\{plain\}\"\n" +
+    "    val c: char = mk(1).unwrap()\n" +
+    "    print \"char=\{c\}\"\n" +
+    "    val eq_fwd: bool = c == 'A'\n" +
+    "    val eq_rev: bool = 'A' == c\n" +
+    "    val ne_same: bool = c != 'A'\n" +
+    "    val ne_diff: bool = c != 'B'\n" +
+    "    print \"cmp=\{eq_fwd\},\{eq_rev\},\{ne_same\},\{ne_diff\}\"\n" +
+    "    match mk(1):\n" +
+    "        case Ok(ch):\n" +
+    "            val meq: bool = ch == 'A'\n" +
+    "            print \"match_ok=\{ch\} eq=\{meq\}\"\n" +
+    "        case Err(e):\n" +
+    "            print \"match_ok=ERR:\{e\}\"\n" +
+    "    match mk(0):\n" +
+    "        case Ok(ch):\n" +
+    "            print \"match_err=OK:\{ch\}\"\n" +
+    "        case Err(e):\n" +
+    "            print \"match_err=\{e\}\"\n" +
+    "    val r = mk_code(65)\n" +
+    "    val b04: char = r.unwrap()\n" +
+    "    val rendered: text = \"\{b04\}\"\n" +
+    "    val bs: [u8] = rendered.bytes()\n" +
+    "    val b0: i64 = bs[0] as i64\n" +
+    "    print \"b04=\{(b04 as i64)\},\{b0\},\{rendered\}\"\n"
+
+describe "native Result<char, text>.unwrap() reproducer (BUG-NATIVE-RESULT-CHAR-UNWRAP-20261017)":
+    if host_os() != "linux":
+        skip("unwraps, interpolates, compares, and matches Result<char, text> natively without SIGSEGV", "the link line uses Linux linker flags")
+    else:
+        it "unwraps, interpolates, compares, and matches Result<char, text> natively without SIGSEGV":
+            val expected =
+                "plain=A\n" +
+                "char=A\n" +
+                "cmp=true,true,false,true\n" +
+                "match_ok=A eq=true\n" +
+                "match_err=bad\n" +
+                "b04=65,65,A\n"
+            expect(native_program_output(REPRO_SRC, "result_char_unwrap_repro")).to_equal(expected)
