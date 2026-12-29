@@ -10,6 +10,7 @@ use compiler.mir.native_trait_metadata.*
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLowering.native_trait_dispatch.*
 use compiler.mir._MirLowering.native_trait_thunks.*
+use compiler.mir._MirLowering.native_trait_diverge_v1.{mir_builder_is_diverged_v1, mir_builder_emit_dead_trait_object_v1, mir_builder_emit_dead_optional_trait_nil_v1}
 use compiler.mir._MirLowering.provider_metadata.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
 use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
@@ -30,8 +31,34 @@ use compiler.core.interpreter.hashmap.{hm_hash_text}
 use std.common.crypto.sha256.{sha256_text}
 
 impl MirLowering:
+    me native_trait_dead_placeholder_v1(local: LocalId, expected: HirType) -> LocalId:
+        """Placeholder value when a native trait coercion sits in an already
+        terminated or unreachable post-diverge block (`panic(...)` / `exit(...)`).
+        Never searches for a concrete trait implementation with an empty owner;
+        emits a type-matching null/nil carrier in an open dead block so any
+        unreachable downstream instruction stays well-typed."""
+        if self.builder.current_block_has_explicit_terminator():
+            return local
+        if self.native_trait_owner_for_type(expected) != "":
+            val (next_builder, object) = mir_builder_emit_dead_trait_object_v1(self.builder)
+            self.builder = next_builder
+            self.remember_local_hir_type(object.id, expected, 0, 0)
+            return object
+        match expected.kind:
+            case HirTypeKind.Optional(inner):
+                if self.native_trait_owner_for_type(inner) != "":
+                    val (next_builder, nil_word) = mir_builder_emit_dead_optional_trait_nil_v1(self.builder)
+                    self.builder = next_builder
+                    self.option_none_locals[nil_word.id] = true
+                    self.remember_local_hir_type(nil_word.id, expected, 0, 0)
+                    return nil_word
+            case _: ()
+        local
+
     me coerce_native_trait_assignment(local: LocalId, kind: HirExprKind,
             expected: HirType, span: Span) -> LocalId:
+        if mir_builder_is_diverged_v1(self.builder):
+            return self.native_trait_dead_placeholder_v1(local, expected)
         val source_type = self.find_local_hir_type(local.id)
         val value = HirExpr(kind: kind, has_type_: source_type != None,
             type_: source_type ?? HirType(kind: HirTypeKind.Unit, span: span), span: span)
@@ -43,6 +70,11 @@ impl MirLowering:
         converted
 
     me coerce_native_trait_object(local: LocalId, value: HirExpr, expected: HirType, copy_concrete_place: bool = false) -> LocalId:
+        # Diverging sources (`panic(...)`, `exit(...)`, or already-terminated
+        # blocks) never produce a concrete value at runtime; do not search for
+        # a trait implementation with an empty concrete owner.
+        if mir_builder_is_diverged_v1(self.builder):
+            return self.native_trait_dead_placeholder_v1(local, expected)
         match expected.kind:
             case HirTypeKind.Isolated(inner):
                 if self.native_trait_owner_for_type(inner) != "":
@@ -286,6 +318,8 @@ impl MirLowering:
         val owner = self.native_trait_owner_for_type(expected)
         if owner == "":
             return self.coerce_native_trait_assignment(local, kind, expected, span)
+        if mir_builder_is_diverged_v1(self.builder):
+            return self.native_trait_dead_placeholder_v1(local, expected)
         val source_type = self.find_local_hir_type(local.id)
         val value = HirExpr(kind: kind, has_type_: source_type != None,
             type_: source_type ?? HirType(kind: HirTypeKind.Unit, span: span), span: span)

@@ -1,0 +1,56 @@
+# Lossless integer widening and optional-coalesce scalar join rules.
+# Leaf module (depends only on hir_types) so both MIR lowering and unit specs
+# can exercise the exact predicate without pulling in the full MIR graph.
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+
+fn enum_payload_int_fits_v1(expected: HirType, actual: HirType) -> bool:
+    """True when every value of integer type `actual` fits losslessly in
+    integer type `expected` (same-signedness widening `wb >= nb`, or unsigned
+    into strictly wider signed `wb > nb`; signed never fits into unsigned)."""
+    match (expected.kind, actual.kind):
+        case (HirTypeKind.Int(wb, ws), HirTypeKind.Int(nb, ns)):
+            if ws and ns: return wb >= nb
+            if not ws and not ns: return wb >= nb
+            if ws and not ns: return wb > nb
+            false
+        case _: false
+
+fn enum_payload_int_type_name_v1(ty: HirType) -> text:
+    match ty.kind:
+        case HirTypeKind.Int(bits, signed):
+            val prefix = if signed: "i" else: "u"
+            "{prefix}{bits}"
+        case _: ""
+
+fn null_coalesce_optional_int_narrowing_message_v1(left_inner: HirType, right_inner: HirType) -> text?:
+    """Returns a fatal E1003 message when both optional payloads are integer
+    types and `right_inner` does not fit losslessly in `left_inner`
+    (wider integer, signed into unsigned, or same-width unsigned into signed).
+    bug=native_null_coalesce_wide_int_default_wraps_into_narrow_optional_2026-12-26"""
+    match (left_inner.kind, right_inner.kind):
+        case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)):
+            if not enum_payload_int_fits_v1(left_inner, right_inner):
+                val left_name = enum_payload_int_type_name_v1(left_inner)
+                val right_name = enum_payload_int_type_name_v1(right_inner)
+                return Some("E1003: null coalesce optional default `{right_name}?` does not fit `{left_name}?`; widen the left operand or narrow the default explicitly")
+        case _: ()
+    None
+
+fn null_coalesce_optional_scalar_join_v1(left_inner: HirType, right_inner: HirType) -> HirType?:
+    """Joined payload type for scalar `left_inner? ?? right_inner?`, or None
+    when an integer default does not fit `left_inner` or the pair is non-scalar
+    (caller falls back to alias-compatibility)."""
+    match (left_inner.kind, right_inner.kind):
+        case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)):
+            if enum_payload_int_fits_v1(left_inner, right_inner):
+                return Some(left_inner)
+            return None
+        case (HirTypeKind.Float(32), HirTypeKind.Float(64)) | (HirTypeKind.Float(64), HirTypeKind.Float(32)):
+            return Some(HirType(kind: HirTypeKind.Float(64), span: left_inner.span))
+        case (HirTypeKind.Float(lb), HirTypeKind.Float(rb)):
+            if lb == rb:
+                return Some(left_inner)
+            return None
+        case _: None
+
+export enum_payload_int_fits_v1, enum_payload_int_type_name_v1, null_coalesce_optional_int_narrowing_message_v1, null_coalesce_optional_scalar_join_v1
