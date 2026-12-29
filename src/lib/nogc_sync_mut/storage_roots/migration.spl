@@ -52,14 +52,30 @@ fn _join_migration(base: text, suffix: text) -> text:
     if base.ends_with("/"): base + suffix else: base + "/" + suffix
 
 fn _parent_migration(path: text) -> text:
-    val offset = path.rfind("/")
-    if offset <= 0: "/" else: path.substring(0, offset)
+    val slash = path.replace("\\", "/")
+    val offset = slash.rfind("/")
+    if offset <= 0: "/" else: slash.substring(0, offset)
 
 fn _absolute_migration(path: text) -> bool:
-    path.starts_with("/") or (path.byte_len() >= 3 and path.substring(1, 2) == ":" and (path.substring(2, 3) == "/" or path.substring(2, 3) == "\\"))
+    if path.starts_with("/"):
+        return true
+    if path.byte_len() >= 3:
+        val drive = path.byte_at(0)
+        val is_alpha = (drive >= 65 and drive <= 90) or (drive >= 97 and drive <= 122)
+        return is_alpha and path.substring(1, 2) == ":" and (path.substring(2, 3) == "/" or path.substring(2, 3) == "\\")
+    false
 
 fn _safe_segment_migration(value: text) -> bool:
-    value != "" and value != "." and value != ".." and not value.contains("/") and not value.contains("\\")
+    val vlen = value.byte_len()
+    if vlen == 0 or vlen > 120 or value == "." or value == ".." or value != value.trim() or value.ends_with("."):
+        return false
+    var i: i64 = 0
+    while i < vlen:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127 or b == 47 or b == 92 or b == 58 or b == 59:
+            return false
+        i = i + 1
+    true
 
 fn _same_digest_migration(left: Digest256, right: Digest256) -> bool:
     left.w0 == right.w0 and left.w1 == right.w1 and left.w2 == right.w2 and left.w3 == right.w3
@@ -130,7 +146,11 @@ pub fn verify_compatibility_promotion(
     if marker.schema_version != plan.marker.schema_version or marker.root_kind != plan.marker.root_kind or not _same_digest_migration(marker.root_identity, plan.marker.root_identity) or marker.storage_class != plan.marker.storage_class or not marker.cleanup_managed or marker.producer != plan.marker.producer:
         return Err(MigrationError.MarkerMismatch)
     val parent = _parent_migration(plan.destination.value)
-    if not plan.staging.value.starts_with(parent + "/.simple-stage-"):
+    val stage_prefix = parent + "/.simple-stage-"
+    if not plan.staging.value.starts_with(stage_prefix):
+        return Err(MigrationError.InvalidDestination)
+    val stage_suffix = plan.staging.value.substring(stage_prefix.byte_len())
+    if not _safe_segment_migration(stage_suffix):
         return Err(MigrationError.InvalidDestination)
     val marker_path = _join_migration(plan.destination.value, STORAGE_OWNERSHIP_MARKER_V1)
     val receipt = StorageReceipt(

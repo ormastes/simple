@@ -42,14 +42,15 @@ fn dir_list_detailed(path: text) -> [DirEntry]?:
     var entries = []
     for name in names:
         val full_path = join2(path, name)
-        val is_dir = dir_exists(full_path)
+        val is_dir = dir_is_real_no_follow(full_path)
+        val is_reg = if is_dir: false else: file_is_regular_no_follow(full_path)
         var entry_size = 0
-        if not is_dir:
+        if is_reg:
             entry_size = file_size(full_path)
         val entry = DirEntry(
             name: name,
             path: full_path,
-            is_file: not is_dir,
+            is_file: is_reg,
             is_directory: is_dir,
             size: entry_size
         )
@@ -158,8 +159,15 @@ fn dir_copy(src: text, dest: text) -> bool:
     """
     if src == "" or dest == "":
         return false
-    if not dir_exists(src):
+    if not dir_is_real_no_follow(src):
         return false
+    val src_canon_opt = file_canonicalize(src)
+    val dest_canon_opt = _dir_canonical_target(dest)
+    if src_canon_opt.? and dest_canon_opt.?:
+        val src_key = _dir_compare_key(src_canon_opt ?? "")
+        val dest_key = _dir_compare_key(dest_canon_opt ?? "")
+        if dest_key == src_key or dest_key.starts_with(src_key + "/"):
+            return false
 
     # Create destination
     if not dir_create_all(dest):
@@ -214,7 +222,7 @@ fn _dir_compare_key(canonical: text) -> text:
     val os = host_os()
     if os == "macos" or os == "windows":
         key = key.lower()
-    while key.len() > 1 and key.ends_with("/"):
+    while key.byte_len() > 1 and key.ends_with("/"):
         key = key.substring(0, key.byte_len() - 1)
     key
 
@@ -259,11 +267,17 @@ fn dir_size(path: text) -> i64:
     if not dir_exists(path):
         return 0
 
-    var total_size = 0
+    var total_size: i64 = 0
+    val max_i64: i64 = 9223372036854775807
     val entries = dir_walk(path)
     for entry in entries:
         if file_is_file(entry):
-            total_size = total_size + file_size(entry)
+            val sz = file_size(entry)
+            if sz > 0:
+                if sz > max_i64 - total_size:
+                    total_size = max_i64
+                else:
+                    total_size = total_size + sz
 
     total_size
 

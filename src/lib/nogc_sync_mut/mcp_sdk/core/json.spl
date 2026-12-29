@@ -22,7 +22,7 @@ fn escape_json(s: text) -> text:
     sdk_escape_text(s)
 
 pub fn jp(key: text, value: text) -> text:
-    Q() + key + Q() + ":" + value
+    Q() + escape_json(key) + Q() + ":" + value
 
 pub fn js(value: text) -> text:
     Q() + escape_json(value) + Q()
@@ -56,118 +56,160 @@ fn unwrap_idx(opt_idx: i64) -> i64:
 
 # --- JSON parsing helpers ---
 
-# Extract a string value for a given key from JSON
+# Extract a string value for a given key from JSON (escape- and whitespace-aware)
 fn extract_json_string(json: String, key: String) -> String:
-    val quote = "\""
-    val search = quote + key + quote + ":"
-    val idx = find_sub(json, search)
-    if idx < 0:
-        return ""
+    json_scan_field(json=json, key=key)
 
-    val slen = search.byte_len()
-    val start = idx + slen
-    val after = json.substring(start)
-    val trimmed = after.trim()
-
-    if trimmed.starts_with(quote):
-        val rest = trimmed.substring(1)
-        val end = find_sub(rest, quote)
-        if end >= 0:
-            return rest.substring(0, end)
-    ""
-
-# Extract a raw value (number, boolean, null) for a given key
+# Extract a raw value (number, boolean, null, string, object, array) for a given key
 fn extract_json_value(json: String, key: String) -> String:
-    val search = Q() + key + Q() + ":"
-    val idx = find_sub(json, search)
-    if idx < 0:
-        return "null"
-    val slen = search.byte_len()
-    val start = idx + slen
-    val after = json.substring(start)
-    val trimmed = after.trim()
-    val tlen = trimmed.byte_len()
-    var end = 0
-    while end < tlen:
-        val b = trimmed.byte_at(end)
-        if b == 44 or b == 125 or b == 93:
-            break
-        end = end + 1
-    trimmed.substring(0, end).trim()
+    json_scan_field_raw(json=json, key=key)
 
-# Extract a string from a nested JSON object
+# Extract a string from a nested JSON object (scoped to the outer object)
 fn extract_nested_string(json: String, outer_key: String, inner_key: String) -> String:
-    val search = Q() + outer_key + Q() + ":"
-    val idx = find_sub(json, search)
-    if idx < 0:
+    val outer = extract_field_raw(json=json, key=outer_key)
+    if outer == "null" or not outer.starts_with(LB()):
         return ""
-    val slen = search.byte_len()
-    val start = idx + slen
-    val after = json.substring(start)
-    extract_json_string(json=after, key=inner_key)
+    extract_json_string(json=outer, key=inner_key)
 
-# Extract arguments dict from MCP request body
+# Extract arguments dict from MCP request body (scoped to params object)
 fn extract_arguments_dict(body: String) -> String:
-    val params_search = Q() + "params" + Q() + ":"
-    val params_idx = find_sub(body, params_search)
-    if params_idx < 0:
+    val params = extract_field_raw(json=body, key="params")
+    if params == "null" or not params.starts_with(LB()):
         return ""
-
-    val params_start = params_idx + params_search.byte_len()
-    val params_section = body.substring(params_start)
-
-    val args_search = Q() + "arguments" + Q() + ":"
-    val args_idx = find_sub(params_section, args_search)
-    if args_idx < 0:
+    val args = extract_field_raw(json=params, key="arguments")
+    if args == "null" or not args.starts_with(LB()):
         return ""
-
-    val args_start = args_idx + args_search.byte_len()
-    val after_args = params_section.substring(args_start)
-    val trimmed = after_args.trim()
-
-    if not trimmed.starts_with(LB()):
-        return ""
-
-    # Find matching closing brace (byte offsets, string/escape-aware)
-    val tlen = trimmed.byte_len()
-    var brace_count = 0
-    var idx2 = 0
-    var in_str = false
-    var escaped = false
-
-    while idx2 < tlen:
-        val b = trimmed.byte_at(idx2)
-        if in_str:
-            if escaped:
-                escaped = false
-            elif b == 92:
-                escaped = true
-            elif b == 34:
-                in_str = false
-        else:
-            if b == 34:
-                in_str = true
-            elif b == 123:
-                brace_count = brace_count + 1
-            elif b == 125:
-                brace_count = brace_count - 1
-                if brace_count == 0:
-                    return trimmed.substring(0, idx2 + 1)
-        idx2 = idx2 + 1
-
-    ""
+    args
 
 # Extract a boolean value for a given key
 fn extract_json_bool(json: String, key: String) -> bool:
     val raw = extract_json_value(json=json, key=key)
     raw == "true"
 
+# Parse a strict signed base-10 integer without overflow; returns default_val on invalid input.
+# @allow(primitive_api) low-level JSON wire token parser taking raw text and i64 fallback
+pub fn _parse_json_i64(raw: text, default_val: i64) -> i64:
+    val s = raw.trim()
+    val slen = s.byte_len()
+    if slen == 0:
+        return default_val
+    var idx = 0
+    var negative = false
+    if s.byte_at(0) == 45:
+        negative = true
+        idx = 1
+    if idx >= slen:
+        return default_val
+    var acc: i64 = 0
+    val max_i64: i64 = 9223372036854775807
+    while idx < slen:
+        val b = s.byte_at(idx)
+        if b < 48 or b > 57:
+            return default_val
+        val digit = b - 48
+        if negative:
+            # Handle i64::MIN (-9223372036854775808) cleanly via negative accumulation.
+            if acc < (-9223372036854775807 - 1 + digit) / 10:
+                return default_val
+            acc = acc * 10 - digit
+        else:
+            if acc > (max_i64 - digit) / 10:
+                return default_val
+            acc = acc * 10 + digit
+        idx = idx + 1
+    acc
+
 # Extract an integer value for a given key
 fn extract_json_int(json: String, key: String) -> i64:
     val raw = extract_json_value(json=json, key=key)
     if raw == "null" or raw == "":
         return 0
-    int(raw)
+    _parse_json_i64(raw, 0)
+
+# Extract a raw JSON field from the top-level object only (depth == 1).
+# Returns "null" when absent or when the input is not a JSON object.
+# @allow(primitive_api) low-level JSON wire field scanner returning raw JSON token text
+pub fn extract_top_level_field_raw(json: text, key: text) -> text:
+    val jlen = json.byte_len()
+    var i = json_scan_skip_ws(json, 0)
+    if i >= jlen or json.byte_at(i) != 123:
+        return "null"
+    i = i + 1
+    while i < jlen:
+        i = json_scan_skip_ws(json, i)
+        if i >= jlen or json.byte_at(i) == 125:
+            return "null"
+        if json.byte_at(i) != 34:
+            return "null"
+        val key_end = json_scan_string_end(json, i)
+        if key_end < 0:
+            return "null"
+        val found_key = json_scan_unescape(json.substring(i + 1, key_end))
+        var val_start = json_scan_skip_ws(json, key_end + 1)
+        if val_start >= jlen or json.byte_at(val_start) != 58:
+            return "null"
+        val_start = json_scan_skip_ws(json, val_start + 1)
+        if val_start >= jlen:
+            return "null"
+        val fb = json.byte_at(val_start)
+        var val_end = val_start
+        if fb == 34:
+            val end_q = json_scan_string_end(json, val_start)
+            if end_q < 0:
+                return "null"
+            val_end = end_q + 1
+        elif fb == 123 or fb == 91:
+            val end_n = json_scan_nested_end(json, val_start)
+            if end_n < 0:
+                return "null"
+            val_end = end_n + 1
+        else:
+            while val_end < jlen:
+                val b = json.byte_at(val_end)
+                if b == 44 or b == 125 or b == 32 or b == 9 or b == 10 or b == 13:
+                    break
+                val_end = val_end + 1
+            if val_end == val_start:
+                return "null"
+        if found_key == key:
+            return json.substring(val_start, val_end)
+        i = json_scan_skip_ws(json, val_end)
+        if i >= jlen:
+            return "null"
+        val sep = json.byte_at(i)
+        if sep == 44:
+            i = i + 1
+        elif sep == 125:
+            return "null"
+        else:
+            return "null"
+    "null"
+
+# Validate that a raw JSON token is a legal JSON-RPC id (string, number, or null).
+# @allow(primitive_api) low-level JSON-RPC id wire token predicate
+pub fn is_valid_json_id(raw: text) -> bool:
+    val s = raw.trim()
+    val slen = s.byte_len()
+    if slen == 0:
+        return false
+    if s == "null":
+        return true
+    if s.byte_at(0) == 34:
+        return json_scan_string_end(s, 0) == slen - 1
+    var i = 0
+    if s.byte_at(0) == 45:
+        i = 1
+    if i >= slen:
+        return false
+    var saw_digit = false
+    while i < slen:
+        val b = s.byte_at(i)
+        if b >= 48 and b <= 57:
+            saw_digit = true
+        else:
+            return false
+        i = i + 1
+    saw_digit
 
 # --- Square bracket helpers ---
 

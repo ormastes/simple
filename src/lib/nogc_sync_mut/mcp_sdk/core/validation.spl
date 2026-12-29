@@ -35,6 +35,8 @@ fn strict_validation_limits() -> ValidationLimits:
 # Using text return instead of Option to avoid import issues.
 
 fn validate_content_length(limits: ValidationLimits, length: i64) -> text:
+    if limits.max_content_length < 0:
+        return "Invalid maximum content length"
     if length < 0:
         return "Content length cannot be negative"
     if length > limits.max_content_length:
@@ -42,33 +44,60 @@ fn validate_content_length(limits: ValidationLimits, length: i64) -> text:
     ""
 
 fn validate_string_length(limits: ValidationLimits, s: text) -> text:
-    val length = s.len()
+    val length = s.byte_len()
     if length > limits.max_string_length:
         return "String length " + length.to_string() + " exceeds maximum of " + limits.max_string_length.to_string()
     ""
 
+fn _is_uri_scheme_char(b: i64, first: bool) -> bool:
+    val is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+    if first:
+        return is_alpha
+    is_alpha or (b >= 48 and b <= 57) or b == 43 or b == 45 or b == 46
+
 fn validate_uri(limits: ValidationLimits, uri: text) -> text:
-    if uri.len() == 0:
+    val ulen = uri.byte_len()
+    if ulen == 0:
         return "URI cannot be empty"
-    if uri.len() > limits.max_uri_length:
+    if ulen > limits.max_uri_length:
         return "URI length exceeds maximum of " + limits.max_uri_length.to_string()
 
-    # Check for valid URI scheme
-    val is_file = uri.starts_with("file://")
-    val is_http = uri.starts_with("http://")
-    val is_https = uri.starts_with("https://")
-    val is_custom = uri.contains("://")
+    # Reject control bytes and whitespace.
+    var bi = 0
+    while bi < ulen:
+        val b = uri.byte_at(bi)
+        if b <= 32 or b == 127:
+            return "URI contains invalid control or whitespace byte"
+        bi = bi + 1
 
-    val is_valid = is_file or is_http or is_https or is_custom
-    if not is_valid:
+    # Validate RFC 3986 scheme followed by "://".
+    var si = 0
+    while si < ulen:
+        val sb = uri.byte_at(si)
+        if sb == 58:
+            break
+        if not _is_uri_scheme_char(sb, si == 0):
+            return "Invalid URI scheme"
+        si = si + 1
+    if si == 0 or si + 2 >= ulen or uri.byte_at(si) != 58 or uri.byte_at(si + 1) != 47 or uri.byte_at(si + 2) != 47:
         return "Invalid URI scheme"
+
+    val scheme = uri.substring(0, si).lower()
+    if scheme == "file":
+        val rest = uri.substring(si + 3, ulen)
+        val lower_rest = rest.lower()
+        if rest.contains("\\") or rest.contains("/../") or rest.ends_with("/..") or rest == ".." or rest.starts_with("../") or lower_rest.contains("%2e%2e"):
+            return "Invalid file URI traversal"
     ""
 
 fn validate_tool_name(limits: ValidationLimits, name: text) -> text:
-    if name.len() == 0:
+    val nlen = name.byte_len()
+    if nlen == 0:
         return "Tool name cannot be empty"
-    if name.len() > limits.max_tool_name_length:
+    if nlen > limits.max_tool_name_length:
         return "Tool name length exceeds maximum of " + limits.max_tool_name_length.to_string()
+    if name.starts_with("/") or name.ends_with("/") or name.contains(".."):
+        return "Tool name contains invalid path segment"
 
     var i = 0
     for ch in name:

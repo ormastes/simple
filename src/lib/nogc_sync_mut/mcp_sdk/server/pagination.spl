@@ -6,18 +6,32 @@
 use std.mcp_sdk.core.json.{LB, RB, jp, js, jo1}
 use std.mcp_sdk.core.jsonrpc.{jsonrpc_result}
 
-# Parse a cursor string like "offset:20" into an integer offset
+# Parse a cursor string like "offset:20" into a non-negative integer offset
 fn parse_cursor(cursor: text) -> i64:
-    if cursor == "":
+    if cursor == "" or not cursor.starts_with("offset:"):
         return 0
-    if cursor.starts_with("offset:"):
-        val num_str = cursor.substring(7)
-        return int(num_str)
-    0
+    val num_str = cursor.substring(7)
+    val nlen = num_str.byte_len()
+    if nlen == 0:
+        return 0
+    var acc: i64 = 0
+    val max_i64: i64 = 9223372036854775807
+    var i = 0
+    while i < nlen:
+        val b = num_str.byte_at(i)
+        if b < 48 or b > 57:
+            return 0
+        val digit = b - 48
+        if acc > (max_i64 - digit) / 10:
+            return 0
+        acc = acc * 10 + digit
+        i = i + 1
+    acc
 
 # Build a cursor string from an offset
 fn make_cursor(offset: i64) -> text:
-    "offset:" + offset.to_string()
+    val safe = if offset < 0: 0 else: offset
+    "offset:" + safe.to_string()
 
 # Minimum of two integers
 fn min_val(a: i64, b: i64) -> i64:
@@ -26,19 +40,26 @@ fn min_val(a: i64, b: i64) -> i64:
     else:
         b
 
+fn _page_end(offset: i64, page_size: i64, total: i64) -> i64:
+    if page_size <= 0 or offset >= total:
+        return offset
+    if page_size >= total - offset:
+        return total
+    offset + page_size
+
 # Get a page of items from a list, applying cursor-based pagination.
 # Returns (items_json_array, next_cursor_or_empty, has_more)
 fn paginate_items(items: [text], cursor: text, page_size: i64) -> text:
-    val offset = parse_cursor(cursor)
     val total = items.len()
-    val end_idx = min_val(a=offset + page_size, b=total)
-    val has_more = end_idx < total
+    val raw_offset = parse_cursor(cursor)
+    val offset = if raw_offset < 0: 0 else: min_val(a=raw_offset, b=total)
+    val end_idx = _page_end(offset, page_size, total)
+    val has_more = page_size > 0 and end_idx < total
 
     var page_items: [text] = []
     var i = offset
     while i < end_idx:
-        if i < total:
-            page_items.push(items[i])
+        page_items.push(items[i])
         i = i + 1
     val arr = "[" + page_items.join(",") + "]"
 
@@ -52,16 +73,16 @@ fn paginate_items(items: [text], cursor: text, page_size: i64) -> text:
 
 # Build a paginated tools/list response
 fn paginate_tools_response(id: text, tools: [text], cursor: text, page_size: i64) -> text:
-    val offset = parse_cursor(cursor)
     val total = tools.len()
-    val end_idx = min_val(a=offset + page_size, b=total)
-    val has_more = end_idx < total
+    val raw_offset = parse_cursor(cursor)
+    val offset = if raw_offset < 0: 0 else: min_val(a=raw_offset, b=total)
+    val end_idx = _page_end(offset, page_size, total)
+    val has_more = page_size > 0 and end_idx < total
 
     var page_items: [text] = []
     var i = offset
     while i < end_idx:
-        if i < total:
-            page_items.push(tools[i])
+        page_items.push(tools[i])
         i = i + 1
     val arr = "[" + page_items.join(",") + "]"
 

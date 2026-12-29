@@ -202,9 +202,9 @@ impl NvfsPosixDriver:
         Ok(closed.unwrap())
 
     fn _quarantine_close_divergence(binding: NvfsDeviceIdentityBindingV1):
-        val _ = nvfs_operation_force_quarantine_v1(
-            binding, self.inst_id, self.inner.device_instance_id(),
-            self.device_region.unwrap())
+        if val region = self.device_region:
+            val _ = nvfs_operation_force_quarantine_v1(
+                binding, self.inst_id, self.inner.device_instance_id(), region)
         val _ = nvfs_device_identity_mark_indeterminate_v1(binding)
 
     fn mount(opts: MountOptions) -> Result<(), FsError>:
@@ -292,7 +292,10 @@ impl NvfsPosixDriver:
         if lease_r.is_err():
             return Err(lease_r.unwrap_err())
         val lease = lease_r.unwrap()
-        val result: Result<DirHandle, FsError> = self.inner.opendir_path(path)
+        val result: Result<DirHandle, FsError> = if not _nvfs_posix_path_valid(path.raw):
+            Err(FsError.InvalidArg)
+        else:
+            self.inner.opendir_path(path)
         self._finish_owned_operation(lease, result)
 
     fn opendir(path: Path) -> Result<DirHandle, FsError>:
@@ -621,7 +624,7 @@ impl NvfsPosixDriver:
 
 fn _nvfs_posix_entry_name(path: text) -> text:
     var clean: text = path
-    if clean.ends_with("/") and clean.len() > 1:
+    if clean.ends_with("/") and clean.byte_len() > 1:
         clean = clean.slice(0, clean.byte_len() - 1)
     val parts: [text] = clean.split("/")
     if parts.len() == 0:
@@ -657,11 +660,18 @@ fn _nvfs_posix_alloc_inst_id() -> i64:
     id
 
 fn _nvfs_posix_path_valid(path: text) -> bool:
-    if path.len() == 0 or path.len() > _NVFS_POSIX_MAX_PATH_BYTES or
-        path.contains("\\") or path.contains("\0") or path.contains("\n") or path.contains("\r"):
+    val plen = path.byte_len()
+    if plen == 0 or plen > _NVFS_POSIX_MAX_PATH_BYTES or path.contains("\\"):
         return false
-    if path == "." or path == ".." or path.contains("//") or path.contains("/./") or path.ends_with("/.") or
-        path.contains("/../") or path.ends_with("/.."):
+    var i: i64 = 0
+    while i < plen:
+        val b = path.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    if (path == "." or path == ".." or path.starts_with("./") or path.starts_with("../") or
+        path.contains("//") or path.contains("/./") or path.ends_with("/.") or
+        path.contains("/../") or path.ends_with("/..")):
         return false
     true
 

@@ -68,14 +68,20 @@ fn daemon_poll_attempt_limit(timeout_ms: i64) -> i64:
     2 + ((timeout_ms - 1) / 100)
 
 fn daemon_poll_result(request_id: text, config: DaemonConfig, timeout_ms: i64) -> DaemonResponse:
-    val deadline = time_now_unix_micros() + (timeout_ms * 1000)
+    val now = time_now_unix_micros()
+    val clamped_ms = if timeout_ms < 0: 0 else: timeout_ms
+    val max_i64: i64 = 9223372036854775807
+    val wait_us = if clamped_ms > (max_i64 - now) / 1000: max_i64 - now else: clamped_ms * 1000
+    val deadline = now + wait_us
+    val limit = daemon_poll_attempt_limit(clamped_ms)
 
     var attempts = 0
-    while time_now_unix_micros() < deadline and attempts < daemon_poll_attempt_limit(timeout_ms):
+    while attempts < limit and (attempts == 0 or time_now_unix_micros() < deadline):
         val resp = read_daemon_response(request_id, config.response_dir)
         if resp.request_id != "":
             return resp
-        thread_sleep(100)
+        if attempts + 1 < limit and time_now_unix_micros() < deadline:
+            thread_sleep(100)
         attempts = attempts + 1
 
     # Timeout — return empty response
