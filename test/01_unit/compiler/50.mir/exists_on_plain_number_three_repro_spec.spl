@@ -1,0 +1,128 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @tag: unit, compiler, mir
+"""
+# Exists check `.?` on plain numeric and bool scalars including `3` (reproducer)
+
+Reproducer spec for `exists_check_on_plain_number_is_false_for_three_2026-12-25`:
+In native builds, raw word `3` is the nil sentinel, so lowering `a.?` on a plain
+`i64` to a runtime presence check (`rt_is_some` / `rt_is_present`) made
+`fn of_i64(a: i64) -> bool: a.?` return `false` for `3` while returning `true`
+for `0` and `7`.
+
+Verifies that plain scalars (`i64` including `0`, `3`, `7`; `u8` including `3`;
+`f64` including `3.0`; `bool` `false` and `true`) always evaluate `.?` to `true`
+in direct execution, self-hosted HIR interpretation, and native LLVM execution,
+while `i64?` (`None` vs `Some(3)`) and `text` (`""` vs `"3"`) retain their
+presence/emptiness checks.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn repro_of_i64(a: i64) -> bool: a.?
+fn repro_of_u8(a: u8) -> bool: a.?
+fn repro_of_f64(a: f64) -> bool: a.?
+fn repro_of_bool(a: bool) -> bool: a.?
+fn repro_if_i64(a: i64) -> i64:
+    if a.?:
+        return 1
+    0
+fn repro_val_bool(a: i64) -> bool:
+    val ok: bool = a.?
+    ok
+fn repro_of_opt(a: i64?) -> bool: a.?
+fn repro_of_text(a: text) -> bool: a.?
+
+fn interpret_exists_source(source: text) -> text:
+    val ast = parse_full_frontend(source, "exists_repro.spl", "exists_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("exists_repro.spl")
+    val hir = lowering.lower_module(ast)
+    for err in lowering.errors:
+        if not err.message.starts_with("[W-"):
+            return "hir:" + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+val NATIVE_REPRO_SOURCE: text =
+    "var g_wrong: i64 = 0\n" +
+    "fn check(name: text, got: bool, want: bool):\n" +
+    "    if got == want: return\n" +
+    "    g_wrong = g_wrong + 1\n" +
+    "    print(\"\{name}: \{got} not \{want}\")\n" +
+    "fn of_i64(a: i64) -> bool: a.?\n" +
+    "fn of_u8(a: u8) -> bool: a.?\n" +
+    "fn of_f64(a: f64) -> bool: a.?\n" +
+    "fn of_bool(a: bool) -> bool: a.?\n" +
+    "fn if_i64(a: i64) -> bool:\n" +
+    "    if a.?:\n" +
+    "        return true\n" +
+    "    false\n" +
+    "fn val_bool(a: i64) -> bool:\n" +
+    "    val ok: bool = a.?\n" +
+    "    ok\n" +
+    "fn of_opt(a: i64?) -> bool: a.?\n" +
+    "fn main() -> i64:\n" +
+    "    check(\"i64 0\", of_i64(0), true)\n" +
+    "    check(\"i64 3\", of_i64(3), true)\n" +
+    "    check(\"i64 7\", of_i64(7), true)\n" +
+    "    check(\"if i64 3\", if_i64(3), true)\n" +
+    "    check(\"val bool 3\", val_bool(3), true)\n" +
+    "    check(\"u8 0\", of_u8(0), true)\n" +
+    "    check(\"u8 3\", of_u8(3), true)\n" +
+    "    check(\"f64 0\", of_f64(0.0), true)\n" +
+    "    check(\"f64 3\", of_f64(3.0), true)\n" +
+    "    check(\"bool false\", of_bool(false), true)\n" +
+    "    check(\"bool true\", of_bool(true), true)\n" +
+    "    val n_none: i64? = None\n" +
+    "    val n_three: i64? = Some(3)\n" +
+    "    check(\"opt none\", of_opt(n_none), false)\n" +
+    "    check(\"opt some 3\", of_opt(n_three), true)\n" +
+    "    print(\"WRONG=\" + g_wrong.to_text())\n" +
+    "    g_wrong\n"
+
+describe "exists check (.?) on plain numeric and bool scalars including 3":
+    it "returns true for plain i64 0, 3, 7 and plain u8/f64/bool directly":
+        expect(repro_of_i64(0)).to_equal(true)
+        expect(repro_of_i64(3)).to_equal(true)
+        expect(repro_of_i64(7)).to_equal(true)
+        expect(repro_of_i64(-3)).to_equal(true)
+        expect(repro_of_u8(0)).to_equal(true)
+        expect(repro_of_u8(3)).to_equal(true)
+        expect(repro_of_f64(0.0)).to_equal(true)
+        expect(repro_of_f64(3.0)).to_equal(true)
+        expect(repro_of_bool(false)).to_equal(true)
+        expect(repro_of_bool(true)).to_equal(true)
+        expect(repro_if_i64(3)).to_equal(1)
+        expect(repro_val_bool(3)).to_equal(true)
+
+    it "preserves presence checks for optional i64? and emptiness checks for text":
+        val missing: i64? = None
+        val present: i64? = Some(3)
+        expect(repro_of_opt(missing)).to_equal(false)
+        expect(repro_of_opt(present)).to_equal(true)
+        expect(repro_of_text("")).to_equal(false)
+        expect(repro_of_text("3")).to_equal(true)
+
+    it "evaluates the canonical fixture exists_on_plain_value.spl with 0 wrong cases in the self-hosted interpreter":
+        val fixture = file_read("test/fixtures/repro/rel100_c21f/exists_on_plain_value.spl")
+        expect(interpret_exists_source(fixture)).to_equal("int:0")
+
+    if host_os() != "linux":
+        skip("evaluates 3.? as true in native LLVM execution", "the link line uses Linux linker flags")
+    else:
+        it "evaluates 3.? as true in native LLVM execution":
+            expect(native_program_output(NATIVE_REPRO_SOURCE, "exists_on_plain_number_three_repro")).to_equal("WRONG=0\n")

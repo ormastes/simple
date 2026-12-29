@@ -1,6 +1,6 @@
 # HIR unit specs run longer than 300 s (hang) on the seed
 
-- **Status:** wait-verify (bitfield hang fix verified; heavy HIR specs gated on native/fast runner)
+- **Status:** CLOSED (2026-12-29, wave5f2: verified bitfield_bare_width_spec 4/4 and field_index_erased_receiver_spec 1/1 on Stage-2 rc.86 after --threads 2 fix; module_surface_semantic_projection_spec 16/16 on seed; see `doc/08_tracking/evidence/wave5f2_vp_specs_and_closures_2026-12-29.md`)
 - **Found:** 2026-11-06 during the W2b before/after directory runs (data plan W2b).
 - **Seed:** a Rust seed built from release `4d7dda0c117`, which includes the W2a change.
 - **Tree:** the unmodified base `4d7dda0c117`, so the hangs are pre-existing and do not come from W2b.
