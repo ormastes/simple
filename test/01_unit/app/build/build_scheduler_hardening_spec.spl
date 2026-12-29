@@ -1,0 +1,187 @@
+# Hardening regressions for src/app/build/scheduler/**.
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.contracts.orchestration.resource_v1.{PodSpecV1, ContainerV1, ResourcesV1}
+use std.common.contracts.container.runtime_v1.{RuntimeProviderContractV1, RuntimeProbeV1}
+use compiler.common.build_contract.{
+    AcceptedResult, ActionSpec, AttemptSpec, BuildDependencyRef, BuildInputRef,
+    InputManifest, NodeCapabilities, SnapshotManifest, ToolchainManifest,
+    action_spec_digest_v1, input_manifest_digest_v1}
+use app.build.scheduler.container_worker_admission.{
+    BuildWorkerEnvironmentV1, admit_container_build_worker_v1}
+use app.build.scheduler.dependency_admission.{
+    validate_retained_dependency_manifest_v1}
+use app.build.scheduler.journal.{scheduler_journal_open_v1}
+use app.build.scheduler.ledger.{SchedulerAttemptV1}
+use app.build.scheduler.owner.{scheduler_owner_open_v1,
+    scheduler_owner_close_v1}
+use app.build.scheduler.parent_request_spool.{
+    persist_parent_build_intent_v1, parent_build_intent_matches_attempt_v1,
+    recover_parent_build_request_v1}
+use app.build.scheduler.planner.{SchedulerActionV1, plan_ready_actions_v1}
+use app.build.scheduler.two_node_qualification_live.{
+    two_node_proposed_attempt_v1}
+use app.build.scheduler.worker_materialize.{stage_build_inputs_v1}
+use app.build.scheduler.worker_output.{observe_build_outputs_v1}
+use app.io.mod.{cwd, dir_create_all, dir_remove_all, file_atomic_write,
+    getpid, time_now_unix_micros}
+
+fn _hardening_root(label: text) -> text:
+    cwd() + "/build/test/scheduler-hardening-" + label + "-" +
+        getpid().to_text() + "-" + time_now_unix_micros().to_text()
+
+fn _hardening_action(input_path: text, output_paths: [text],
+        deps: [text], dep_outputs: [BuildDependencyRef]) -> ActionSpec:
+    val snapshot = sha256_text("hardening-snapshot")
+    ActionSpec(1, "compile",
+        SnapshotManifest(1, snapshot, sha256_text("tree"),
+            sha256_text("submodules")),
+        ToolchainManifest(1, sha256_text("tool"), sha256_text("behavior"),
+            sha256_text("abi"), sha256_text("runtime"), sha256_text("sysroot"),
+            "aarch64-unknown-linux-gnu"),
+        InputManifest(1, snapshot,
+            [BuildInputRef(input_path, sha256_text("payload"))],
+            [], deps, dep_outputs, [], [], sha256_text("context"), true, false),
+        ["simple", "build"], "src", sha256_text("sandbox"),
+        output_paths, sha256_text("policy"))
+
+describe "build scheduler hardening":
+    it "rejects NUL bytes and duplicate digest markers in locked container image":
+        val digest = sha256_text("image-artifact")
+        val action = _hardening_action("src/main.spl", ["main.o"], [], [])
+        val attempt = AttemptSpec(1, action_spec_digest_v1(action),
+            "try-1", "worker-1", 0, 0, 1024)
+        val node = NodeCapabilities(1, "worker-1",
+            ["aarch64-unknown-linux-gnu"], [sha256_text("abi")],
+            "trusted", 4096)
+        val env = BuildWorkerEnvironmentV1("linux", "x86_64", "linux", "x86_64",
+            "", RuntimeProviderContractV1("linux-oci-v1", 1, true, true),
+            RuntimeProbeV1("linux-oci-v1", "docker", true, true, true, "root", ""),
+            true, action.toolchain, action.snapshot.snapshot_digest,
+            input_manifest_digest_v1(action.inputs), digest, digest,
+            action.sandbox_digest, 1)
+        val nul_pod = PodSpecV1("linux", "native-container", "endpoint-v1", [
+            ContainerV1("builder", "img\x00@sha256:" + digest, "",
+                ["simple", "build"], [], [], ResourcesV1(100, 100, 1024, 1024))])
+        expect(admit_container_build_worker_v1(action, attempt, node,
+            nul_pod, env, 1).reason).to_equal("artifact-identity-mismatch")
+        val dup_pod = PodSpecV1("linux", "native-container", "endpoint-v1", [
+            ContainerV1("builder",
+                "img@sha256:" + digest + "@sha256:" + digest, "",
+                ["simple", "build"], [], [], ResourcesV1(100, 100, 1024, 1024))])
+        expect(admit_container_build_worker_v1(action, attempt, node,
+            dup_pod, env, 1).reason).to_equal("artifact-identity-mismatch")
+        val good_pod = PodSpecV1("linux", "native-container", "endpoint-v1", [
+            ContainerV1("builder", "simple-build@sha256:" + digest, "",
+                ["simple", "build"], [], [], ResourcesV1(100, 100, 1024, 1024))])
+        expect(admit_container_build_worker_v1(action, attempt, node,
+            good_pod, env, 1).admitted).to_be(true)
+
+    it "rejects NUL and trailing backslash in owner and journal roots":
+        expect(scheduler_owner_open_v1("/tmp/sched\x00root").error)
+            .to_equal("scheduler-owner-error: root-invalid")
+        expect(scheduler_journal_open_v1("/tmp/sched\x00root").error)
+            .to_equal("scheduler-journal-error: root-invalid")
+        expect(scheduler_journal_open_v1("/tmp/sched-root\\").error)
+            .to_equal("scheduler-journal-error: root-invalid")
+
+    it "rejects dot segments and traversal paths in materialization and outputs":
+        val root = _hardening_root("paths")
+        val source_root = root + "/source"
+        val state_dir = root + "/state"
+        expect(dir_create_all(source_root)).to_be(true)
+        val ok_action = _hardening_action("src/main.spl", ["main.o"], [], [])
+        val ok_attempt = AttemptSpec(1, action_spec_digest_v1(ok_action),
+            "try-1", "node-1", 0, 0, 4096)
+        expect(stage_build_inputs_v1(ok_action, ok_attempt, "..", 1,
+            source_root, state_dir).reason).to_equal("attempt-or-root-invalid")
+        expect(stage_build_inputs_v1(ok_action, ok_attempt, ".", 1,
+            source_root, state_dir).reason).to_equal("attempt-or-root-invalid")
+        val trav_action = _hardening_action("../escape.c", ["main.o"], [], [])
+        val trav_attempt = AttemptSpec(1, action_spec_digest_v1(trav_action),
+            "try-1", "node-1", 0, 0, 4096)
+        val trav_stage = stage_build_inputs_v1(trav_action, trav_attempt,
+            "pod-1", 1, source_root, state_dir)
+        expect(trav_stage.staged).to_be(false)
+        expect(trav_stage.reason).to_equal("attempt-or-root-invalid")
+        val abs_action = _hardening_action("/etc/passwd", ["main.o"], [], [])
+        val abs_attempt = AttemptSpec(1, action_spec_digest_v1(abs_action),
+            "try-1", "node-1", 0, 0, 4096)
+        val abs_stage = stage_build_inputs_v1(abs_action, abs_attempt,
+            "pod-1", 1, source_root, state_dir)
+        expect(abs_stage.staged).to_be(false)
+        expect(abs_stage.reason).to_equal("attempt-or-root-invalid")
+        val dot_out = _hardening_action("src/main.spl", [".."], [], [])
+        val dot_out_attempt = AttemptSpec(1, action_spec_digest_v1(dot_out),
+            "try-1", "node-1", 0, 0, 4096)
+        val dot_obs = observe_build_outputs_v1(dot_out, dot_out_attempt, 1,
+            root, "")
+        expect(dot_obs.valid).to_be(false)
+        expect(dot_obs.reason).to_equal("attempt-or-root-invalid")
+        val bad_id_attempt = AttemptSpec(1, action_spec_digest_v1(ok_action),
+            "..", "node-1", 0, 0, 4096)
+        expect(observe_build_outputs_v1(ok_action, bad_id_attempt, 1,
+            root, "").reason).to_equal("attempt-or-root-invalid")
+        val producer = sha256_text("producer")
+        val diag = sha256_text("diag")
+        val obj = sha256_text("obj")
+        val manifest = "simple-build-output-manifest-v1\naction=" + producer +
+            "\nattempt=try-1\nworker=w1\nfence=1\ndiagnostics=" + diag +
+            "\ncount=1\n..|4|" + obj + "\n"
+        val accepted = AcceptedResult(1, producer, "try-1",
+            sha256_text(manifest), sha256_text("rcpt"))
+        val ledger_attempt = SchedulerAttemptV1(producer, "try-1", "w1",
+            1, 1, 4096, 8, false)
+        expect(validate_retained_dependency_manifest_v1(manifest, accepted,
+            ledger_attempt, BuildDependencyRef(producer, "..", obj)).reason)
+            .to_equal("producer-manifest-row-invalid")
+        expect(dir_remove_all(root)).to_be(true)
+
+    it "rejects dot segments and tampered intents in parent request spool":
+        val root = _hardening_root("spool")
+        val owner = scheduler_owner_open_v1(root)
+        expect(owner.error).to_equal("")
+        expect(recover_parent_build_request_v1(owner, ".").reason)
+            .to_equal("attempt-id-invalid")
+        expect(recover_parent_build_request_v1(owner, "..").reason)
+            .to_equal("attempt-id-invalid")
+        val action_digest = sha256_text("spool-action")
+        val persisted = persist_parent_build_intent_v1(owner, action_digest,
+            "try-intent-1", "worker-1")
+        expect(persisted.persisted).to_be(true)
+        val attempt = SchedulerAttemptV1(action_digest, "try-intent-1",
+            "worker-1", 1, 1, 4096, 8, true)
+        expect(parent_build_intent_matches_attempt_v1(owner, attempt))
+            .to_be(true)
+        expect(file_atomic_write(root + "/requests/try-intent-1.intent",
+            "tampered\n")).to_be(true)
+        expect(parent_build_intent_matches_attempt_v1(owner, attempt))
+            .to_be(false)
+        expect(scheduler_owner_close_v1(owner)).to_be(true)
+        expect(dir_remove_all(root)).to_be(true)
+
+    it "guards live qualification proposal parsing against overlapping affixes":
+        val digest = sha256_text("action")
+        val short_line = "parent-graph: PROPOSED attempt= action=" + digest
+        expect(two_node_proposed_attempt_v1(short_line, digest)).to_equal("")
+        val ok_line = "parent-graph: PROPOSED attempt=try-9 action=" + digest
+        expect(two_node_proposed_attempt_v1(ok_line, digest)).to_equal("try-9")
+
+    it "plans ready actions deterministically with Dict-indexed DAG checks":
+        val a_spec = _hardening_action("src/a.spl", ["a.o"], [], [])
+        val a_digest = action_spec_digest_v1(a_spec)
+        val b_spec = _hardening_action("src/b.spl", ["b.o"], [a_digest],
+            [BuildDependencyRef(a_digest, "a.o", sha256_text("a-obj"))])
+        val b_digest = action_spec_digest_v1(b_spec)
+        val c_spec = _hardening_action("src/c.spl", ["c.o"], [], [])
+        val c_digest = action_spec_digest_v1(c_spec)
+        val a = SchedulerActionV1(a_digest, a_spec, [], 1, 0, 1, 64, 1)
+        val b = SchedulerActionV1(b_digest, b_spec, [a_digest], 5, 0, 1, 64, 1)
+        val c = SchedulerActionV1(c_digest, c_spec, [], 3, 0, 1, 64, 1)
+        val plan = plan_ready_actions_v1([a, b, c], [], [], 2)
+        expect(plan.error).to_equal("")
+        expect(plan.ready.len()).to_equal(2)
+        expect(plan.ready[0]).to_equal(c_digest)
+        expect(plan.ready[1]).to_equal(a_digest)
+        expect(plan_ready_actions_v1([a, a], [], [], 0).error)
+            .to_equal("scheduler-error: duplicate-action")

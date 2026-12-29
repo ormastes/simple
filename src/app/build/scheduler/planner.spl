@@ -60,6 +60,7 @@ fn plan_ready_actions_v1(actions: [SchedulerActionV1], accepted_actions: [text],
     var blocked: [SchedulerBlockedV1] = []
     if actions.len() > 256 or now_tick < 0 or now_tick > 1000000000:
         return ReadyActionPlanV1(ready, blocked, "scheduler-error: graph-bound")
+    var action_index: Dict<text, i64> = {}
     var edge_count: i64 = 0
     var i: i64 = 0
     while i < actions.len():
@@ -71,77 +72,80 @@ fn plan_ready_actions_v1(actions: [SchedulerActionV1], accepted_actions: [text],
            action.queued_tick < 0 or action.queued_tick > now_tick or
            action.cpu_tokens <= 0 or action.memory_bytes <= 0 or action.fd_tokens <= 0:
             return ReadyActionPlanV1(ready, blocked, "scheduler-error: action-invalid")
-        var j: i64 = 0
-        while j < i:
-            if actions[j].action_digest == action.action_digest:
-                return ReadyActionPlanV1(ready, blocked, "scheduler-error: duplicate-action")
-            j = j + 1
-        edge_count = edge_count + action.dependencies.len()
-        if edge_count > 1024:
+        if action_index.contains_key(action.action_digest):
+            return ReadyActionPlanV1(ready, blocked, "scheduler-error: duplicate-action")
+        action_index[action.action_digest] = i
+        if action.dependencies.len() > 1024 - edge_count:
             return ReadyActionPlanV1(ready, blocked, "scheduler-error: graph-bound")
-        var seen: [text] = []
+        edge_count = edge_count + action.dependencies.len()
+        var seen: Dict<text, bool> = {}
         for dep in action.dependencies:
             if not scheduler_action_digest_valid_v1(dep) or
-               dep == action.action_digest or seen.contains(dep):
+               dep == action.action_digest or seen.contains_key(dep):
                 return ReadyActionPlanV1(ready, blocked, "scheduler-error: dependency-invalid")
-            seen.push(dep)
+            seen[dep] = true
         if action.spec.inputs.declared_dependency_actions.len() != action.dependencies.len():
             return ReadyActionPlanV1(ready, blocked, "scheduler-error: dependency-identity-mismatch")
+        var declared_set: Dict<text, bool> = {}
+        for declared in action.spec.inputs.declared_dependency_actions:
+            declared_set[declared] = true
         for dep in action.dependencies:
-            if not action.spec.inputs.declared_dependency_actions.contains(dep):
+            if not declared_set.contains_key(dep):
                 return ReadyActionPlanV1(ready, blocked, "scheduler-error: dependency-identity-mismatch")
         i = i + 1
     for action in actions:
         for dep in action.dependencies:
-            if _scheduler_action_index_v1(actions, dep) < 0:
+            if not action_index.contains_key(dep):
                 return ReadyActionPlanV1(ready, blocked, "scheduler-error: dependency-unknown")
-    var accepted_seen: [text] = []
+    var accepted_set: Dict<text, bool> = {}
     for digest in accepted_actions:
-        if _scheduler_action_index_v1(actions, digest) < 0:
+        if not action_index.contains_key(digest):
             return ReadyActionPlanV1(ready, blocked, "scheduler-error: accepted-unknown")
-        if accepted_seen.contains(digest):
+        if accepted_set.contains_key(digest):
             return ReadyActionPlanV1(ready, blocked, "scheduler-error: accepted-duplicate")
-        accepted_seen.push(digest)
-    var active_seen: [text] = []
+        accepted_set[digest] = true
+    var active_set: Dict<text, bool> = {}
     for digest in active_actions:
-        if _scheduler_action_index_v1(actions, digest) < 0 or
-           accepted_actions.contains(digest) or active_seen.contains(digest):
+        if not action_index.contains_key(digest) or
+           accepted_set.contains_key(digest) or active_set.contains_key(digest):
             return ReadyActionPlanV1(ready, blocked, "scheduler-error: active-invalid")
-        active_seen.push(digest)
+        active_set[digest] = true
     for action in actions:
-        if accepted_actions.contains(action.action_digest) or
-           active_actions.contains(action.action_digest):
+        if accepted_set.contains_key(action.action_digest) or
+           active_set.contains_key(action.action_digest):
             for dep in action.dependencies:
-                if not accepted_actions.contains(dep):
+                if not accepted_set.contains_key(dep):
                     return ReadyActionPlanV1(ready, blocked,
                         "scheduler-error: admitted-dependency-incomplete")
 
     # Kahn traversal detects cycles independently of current acceptance state.
-    var visited: [text] = []
+    var visited: Dict<text, bool> = {}
     while visited.len() < actions.len():
         var next = ""
         for action in actions:
-            if not visited.contains(action.action_digest):
+            if not visited.contains_key(action.action_digest):
                 var deps_done = true
                 for dep in action.dependencies:
-                    if not visited.contains(dep):
+                    if not visited.contains_key(dep):
                         deps_done = false
+                        break
                 if deps_done and (next == "" or action.action_digest < next):
                     next = action.action_digest
         if next == "":
             return ReadyActionPlanV1([], [], "scheduler-error: dependency-cycle")
-        visited.push(next)
+        visited[next] = true
 
     for action in actions:
         var reason = ""
-        if accepted_actions.contains(action.action_digest):
+        if accepted_set.contains_key(action.action_digest):
             reason = "accepted"
-        elif active_actions.contains(action.action_digest):
+        elif active_set.contains_key(action.action_digest):
             reason = "active"
         else:
             for dep in action.dependencies:
-                if not accepted_actions.contains(dep):
+                if not accepted_set.contains_key(dep):
                     reason = "dependencies"
+                    break
         if reason != "":
             blocked.push(SchedulerBlockedV1(action.action_digest, reason))
         else:
@@ -149,7 +153,7 @@ fn plan_ready_actions_v1(actions: [SchedulerActionV1], accepted_actions: [text],
             var ordered: [text] = []
             var inserted = false
             for digest in ready:
-                val old = actions[_scheduler_action_index_v1(actions, digest)]
+                val old = actions[action_index[digest]]
                 if not inserted and _scheduler_order_before_v1(action, old, now_tick):
                     ordered.push(action.action_digest)
                     inserted = true
