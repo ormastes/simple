@@ -1,0 +1,183 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-UNIT
+"""
+# Storing typed arrays into a `list` field releases replaced boxed numeric elements
+
+Reproducer for `native_list_field_store_leaks_copy_and_replaced_list_2026-12-24`:
+`for k in 0..20000: h.l = mk_f64(1000)` (and wide `[i64]` / `[u64]` >= 2^60) on a
+struct field `l: list` previously called shallow `rt_array_free(old_arr)`, stranding
+all 1,000 boxed `RtCoreFloat` / `RtCoreWideInt` / `RtCoreUInt` leaves per iteration
+(315 MiB for `[f64]`, 892 MiB for wide `[i64]`, 890 MiB for wide `[u64]`).
+
+With dedicated opt-in `rt_array_free_deep_numbers` for non-scoped, non-RC-rooted
+boxed numeric leaves and MIR per-field deep ownership tracking in
+`returned_struct_free_arrays_v1.spl`, peak RSS (`VmHWM`) stays under 32 MiB across
+all 5 typed-array kinds (`[i64]`, `[f64]`, `[u8]`, `[u64]` including wide `>= 2^60`,
+and `[text]`) — both individually and in a combined loop overwriting the same `h.l` field.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+val LIST_FIELD_REPRO_SRC = r"""extern fn rt_process_hwm_kib() -> i64
+extern fn native_program_case() -> i64
+
+struct H:
+    l: list
+
+fn mk_i64(n: i64) -> [i64]:
+    var out: [i64] = []
+    for i in 0..n:
+        out.push(i)
+    out
+
+fn mk_i64_wide(n: i64) -> [i64]:
+    var out: [i64] = []
+    val base: i64 = 2305843009213693952
+    for i in 0..n:
+        out.push(base + i)
+    out
+
+fn mk_f64(n: i64) -> [f64]:
+    var out: [f64] = []
+    for i in 0..n:
+        out.push(i as f64)
+    out
+
+fn mk_u8(n: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..n:
+        out.push((i % 251) as u8)
+    out
+
+fn mk_u64(n: i64) -> [u64]:
+    var out: [u64] = []
+    for i in 0..n:
+        out.push(i as u64)
+    out
+
+fn mk_u64_wide(n: i64) -> [u64]:
+    var out: [u64] = []
+    val base: u64 = 4611686018427387904
+    for i in 0..n:
+        out.push(base + (i as u64))
+    out
+
+fn mk_text(n: i64) -> [text]:
+    var out: [text] = []
+    for i in 0..n:
+        out.push("x")
+    out
+
+fn run_i64() -> i64:
+    var h = H(l: [])
+    var s = 0
+    for k in 0..20000:
+        h.l = mk_i64(1000)
+        s = s + h.l.len()
+    s
+
+fn run_i64_wide() -> i64:
+    var h = H(l: [])
+    var s = 0
+    for k in 0..20000:
+        h.l = mk_i64_wide(1000)
+        s = s + h.l.len()
+    s
+
+fn run_f64() -> i64:
+    var h = H(l: [])
+    var s = 0
+    for k in 0..20000:
+        h.l = mk_f64(1000)
+        s = s + h.l.len()
+    s
+
+fn run_u8() -> i64:
+    var h = H(l: [])
+    var s = 0
+    for k in 0..20000:
+        h.l = mk_u8(1000)
+        s = s + h.l.len()
+    s
+
+fn run_u64() -> i64:
+    var h = H(l: [])
+    var s = 0
+    for k in 0..20000:
+        h.l = mk_u64(1000)
+        s = s + h.l.len()
+    s
+
+fn run_u64_wide() -> i64:
+    var h = H(l: [])
+    var s = 0
+    for k in 0..20000:
+        h.l = mk_u64_wide(1000)
+        s = s + h.l.len()
+    s
+
+fn run_text() -> i64:
+    var h = H(l: [])
+    var s = 0
+    for k in 0..20000:
+        h.l = mk_text(1000)
+        s = s + h.l.len()
+    s
+
+fn run_combined() -> i64:
+    var h = H(l: [])
+    var s = 0
+    for k in 0..4000:
+        h.l = mk_i64(1000)
+        s = s + h.l.len()
+        h.l = mk_f64(1000)
+        s = s + h.l.len()
+        h.l = mk_u8(1000)
+        s = s + h.l.len()
+        h.l = mk_u64_wide(1000)
+        s = s + h.l.len()
+        h.l = mk_text(1000)
+        s = s + h.l.len()
+    s
+
+fn main():
+    val c = native_program_case()
+    var s = 0
+    if c == 0:
+        s = run_i64()
+    elif c == 1:
+        s = run_i64_wide()
+    elif c == 2:
+        s = run_f64()
+    elif c == 3:
+        s = run_u8()
+    elif c == 4:
+        s = run_u64()
+    elif c == 5:
+        s = run_u64_wide()
+    elif c == 6:
+        s = run_text()
+    elif c == 7:
+        s = run_combined()
+    val hwm = rt_process_hwm_kib()
+    val bounded = hwm > 0 and hwm < 32768
+    print "case={c} sum={s} bounded={bounded}"
+"""
+
+describe "List field store typed-array release, native repro":
+    if host_os() != "linux":
+        skip("keeps peak RSS bounded across [i64], [f64], [u8], [u64], and [text] into list", "the link line uses Linux linker flags")
+    else:
+        it "keeps VmHWM under 32 MiB across 20000 iterations of all 5 typed arrays into l: list":
+            step("Compile native reproducer for all 5 typed-array kinds + wide integers + combined loop")
+            expect(native_program_build(LIST_FIELD_REPRO_SRC, "list_field_replace_repro")).to_equal("")
+            step("Run each case in a clean process and verify sum and VmHWM < 32768 KiB")
+            for c in 0..8:
+                expect(native_program_run_case("list_field_replace_repro", c)).to_equal(
+                    "case={c} sum=20000000 bounded=true\n"
+                )

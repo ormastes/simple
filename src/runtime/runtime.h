@@ -768,6 +768,11 @@ void      rt_array_free(SplArray* array);  /* shallow: preserves element handles
  * registered string or array, and any internal alias or cycle. See the contract
  * comment in runtime_native.c. */
 int64_t   rt_array_free_deep(int64_t value);
+/* Opt-in deep array free for sole-owner lists of immediates and non-scoped,
+ * non-rc-rooted boxed numeric leaves (RT_VALUE_HEAP_FLOAT, RT_VALUE_HEAP_INT,
+ * RT_VALUE_HEAP_UINT). Refuses (0, freeing nothing) on strings, nested arrays,
+ * dicts, duplicates, rc-rooted boxes, or transient-scoped boxes. */
+int64_t   rt_array_free_deep_numbers(int64_t value);
 /* Deep dict free. Same all-or-nothing, refuse-biased contract as
  * rt_array_free_deep and the same shared planner: keys are classified exactly
  * like values (so an interned/short-cache string key refuses the whole call),

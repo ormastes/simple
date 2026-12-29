@@ -5265,10 +5265,57 @@ fn deep_free_classify(value: RuntimeValue) -> DeepFreeClass {
         return DeepFreeClass::Node(ptr as *mut HeapHeader, DeepFreeKind::String);
     }
     // Heap-tagged but neither a registered array nor a freeable registered
-    // string: dicts, tuples, objects, closures, enums, foreign pointers,
-    // already-freed pointers, and raw i64 payloads that alias the tag bits.
-    // Freeing the holding buffer would strand them irreversibly, so refuse.
+    // string: dicts, tuples, objects, closures, enums, boxed numbers, foreign
+    // pointers, already-freed pointers, and raw i64 payloads that alias the tag
+    // bits. Freeing the holding buffer would strand them irreversibly, so refuse.
     DeepFreeClass::Refuse
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeepFreeNumberKind {
+    Float,
+    Int,
+    UInt,
+    NumRc,
+}
+
+enum DeepFreeNumberClass {
+    Leaf,
+    Refuse,
+    Node(*mut HeapHeader, DeepFreeNumberKind),
+}
+
+/// Classify one element slot for `rt_array_free_deep_numbers`: accepts ONLY
+/// immediate leaves and non-scoped (`FRESH_RELEASE_ALLOWED`), non-generic-RC
+/// boxed numeric leaves (`Float`, `Int`, `UInt`), verified under the registry
+/// shard lock. Distinguishes Wave 5C num-RC-rooted boxes (`NumRc`, releasing
+/// one array-owned reference via `rt_num_box_rc_release` in phase 2) from
+/// unrooted fresh boxes. Refuses strings, nested arrays, dicts, enums,
+/// closures, generic RC-rooted boxes, and unregistered pointers.
+fn deep_free_classify_number_leaf(value: RuntimeValue) -> DeepFreeNumberClass {
+    if !value.is_heap() {
+        return DeepFreeNumberClass::Leaf;
+    }
+    let ptr = value.as_heap_ptr();
+    if super::rc_graph::rc_is_rooted(value) {
+        return DeepFreeNumberClass::Refuse;
+    }
+    let fresh_kind = if super::heap::is_fresh_releasable_boxed_number(ptr, HeapObjectType::Float) {
+        Some(DeepFreeNumberKind::Float)
+    } else if super::heap::is_fresh_releasable_boxed_number(ptr, HeapObjectType::Int) {
+        Some(DeepFreeNumberKind::Int)
+    } else if super::heap::is_fresh_releasable_boxed_number(ptr, HeapObjectType::UInt) {
+        Some(DeepFreeNumberKind::UInt)
+    } else {
+        None
+    };
+    let Some(kind) = fresh_kind else {
+        return DeepFreeNumberClass::Refuse;
+    };
+    if super::rc_graph::num_rc_is_rooted(value) {
+        return DeepFreeNumberClass::Node(ptr, DeepFreeNumberKind::NumRc);
+    }
+    DeepFreeNumberClass::Node(ptr, kind)
 }
 
 /// Deep (recursive) array free. Returns 1 only if the ENTIRE reachable
@@ -5402,6 +5449,112 @@ pub extern "C" fn rt_array_free_deep(value: RuntimeValue) -> i64 {
                     let size = std::mem::size_of::<RuntimeString>() + len as usize;
                     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
                     std::alloc::dealloc(ptr as *mut u8, layout);
+                }
+            }
+        }
+    }
+    1
+}
+
+/// Opt-in deep array free for sole-owner lists of immediates and non-scoped,
+/// non-rc-rooted boxed numeric leaves (`HeapFloat`, `HeapInt`, `HeapUInt`).
+/// Rust-side twin of `rt_array_free_deep_numbers` in `src/runtime/runtime_native.c`.
+/// Two-phase all-or-nothing: returns 1 only when the entire array + numeric
+/// leaves were reclaimed; returns 0 having freed NOTHING on any non-numeric
+/// heap element (strings, nested arrays, dicts, enums, closures), duplicate
+/// alias, rc-rooted box, or scoped box.
+#[no_mangle]
+pub extern "C" fn rt_array_free_deep_numbers(value: RuntimeValue) -> i64 {
+    let Some(root) = get_typed_ptr_mut_packed::<RuntimeArray>(value, HeapObjectType::Array) else {
+        return 0;
+    };
+    if super::rc_graph::rc_is_rooted(value) {
+        return 0;
+    }
+
+    let mut leaves: Vec<(*mut HeapHeader, DeepFreeNumberKind)> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
+    seen.insert(root as usize);
+
+    let slots: Option<Vec<RuntimeValue>> = unsafe {
+        if (*root).is_byte_packed() || (*root).is_u64_packed() || (*root).data.is_null() {
+            None
+        } else {
+            Some((*root).as_slice().to_vec())
+        }
+    };
+
+    if let Some(slots) = slots {
+        for slot in slots {
+            match deep_free_classify_number_leaf(slot) {
+                DeepFreeNumberClass::Leaf => continue,
+                DeepFreeNumberClass::Refuse => return 0,
+                DeepFreeNumberClass::Node(child, child_kind) => {
+                    if !seen.insert(child as usize) {
+                        return 0;
+                    }
+                    if leaves.len() >= RT_DEEP_FREE_MAX_NODES {
+                        return 0;
+                    }
+                    leaves.push((child, child_kind));
+                }
+            }
+        }
+    }
+
+    unsafe {
+        if unregister_heap_ptr_checked(root as *mut HeapHeader) {
+            if !(*root).data.is_null() {
+                let data_layout = if (*root).is_byte_packed() {
+                    byte_array_data_layout((*root).capacity)
+                } else {
+                    array_data_layout((*root).capacity)
+                };
+                note_aux_free(HeapObjectType::Array as u8, data_layout.size() as u64);
+                std::alloc::dealloc((*root).data as *mut u8, data_layout);
+                (*root).data = std::ptr::null_mut();
+            }
+            let header_layout =
+                std::alloc::Layout::from_size_align(std::mem::size_of::<RuntimeArray>(), 8).unwrap();
+            std::alloc::dealloc(root as *mut u8, header_layout);
+        }
+        for (ptr, kind) in leaves {
+            match kind {
+                DeepFreeNumberKind::Float => {
+                    if !super::heap::unregister_fresh_boxed_number(ptr, HeapObjectType::Float) {
+                        continue;
+                    }
+                    let layout = std::alloc::Layout::from_size_align(
+                        std::mem::size_of::<super::heap::HeapFloat>(),
+                        8,
+                    )
+                    .unwrap();
+                    std::alloc::dealloc(ptr as *mut u8, layout);
+                }
+                DeepFreeNumberKind::Int => {
+                    if !super::heap::unregister_fresh_boxed_number(ptr, HeapObjectType::Int) {
+                        continue;
+                    }
+                    let layout = std::alloc::Layout::from_size_align(
+                        std::mem::size_of::<super::heap::HeapInt>(),
+                        8,
+                    )
+                    .unwrap();
+                    std::alloc::dealloc(ptr as *mut u8, layout);
+                }
+                DeepFreeNumberKind::UInt => {
+                    if !super::heap::unregister_fresh_boxed_number(ptr, HeapObjectType::UInt) {
+                        continue;
+                    }
+                    let layout = std::alloc::Layout::from_size_align(
+                        std::mem::size_of::<super::heap::HeapUInt>(),
+                        8,
+                    )
+                    .unwrap();
+                    std::alloc::dealloc(ptr as *mut u8, layout);
+                }
+                DeepFreeNumberKind::NumRc => {
+                    let _ = super::rc_graph::rt_num_box_rc_release(RuntimeValue::from_heap_ptr(ptr));
                 }
             }
         }
@@ -12647,6 +12800,100 @@ mod array_free_deep_contract_tests {
         let after_first = rt_heap_registry_count();
         assert_eq!(rt_array_free_deep(a), 0, "double deep-free refused");
         assert_eq!(rt_heap_registry_count(), after_first, "refusal does not decrement");
+    }
+
+    #[test]
+    fn boxed_numeric_leaves_refused_by_deep_free_and_reclaimed_by_deep_numbers() {
+        let _g = GUARD.lock().unwrap();
+        let before = rt_heap_registry_count();
+        let a = rt_array_new(4);
+        let bf = RuntimeValue::from_float(3.141592653589793);
+        let bw = RuntimeValue::from_int(4_000_000_000_000_000_123i64);
+        let bu = RuntimeValue::from_u64(0x9000_0000_0000_0042u64);
+        assert!(rt_array_push(a, bf));
+        assert!(rt_array_push(a, bw));
+        assert!(rt_array_push(a, bu));
+        assert_eq!(rt_heap_registry_count(), before + 4);
+        // Existing rt_array_free_deep MUST continue refusing boxed numeric leaves
+        // so M6 shallow-copied container callers never UAF.
+        assert_eq!(rt_array_free_deep(a), 0, "rt_array_free_deep refuses boxed numeric leaves");
+        assert_eq!(rt_heap_registry_count(), before + 4, "refusal freed nothing");
+        // Dedicated opt-in rt_array_free_deep_numbers reclaims them cleanly.
+        assert_eq!(
+            super::rt_array_free_deep_numbers(a),
+            1,
+            "rt_array_free_deep_numbers reclaims boxed float/wide-int/uint leaves"
+        );
+        assert_eq!(rt_heap_registry_count(), before);
+
+        // Non-numeric heap element (string) must refuse rt_array_free_deep_numbers.
+        let with_str = rt_array_new(4);
+        let owned_s = mkstr("non-numeric sibling must refuse deep_numbers, unique");
+        assert!(rt_array_push(with_str, owned_s));
+        assert!(rt_array_push(with_str, RuntimeValue::from_float(1.5)));
+        let peak_str = rt_heap_registry_count();
+        assert_eq!(
+            super::rt_array_free_deep_numbers(with_str),
+            0,
+            "deep_numbers refuses arrays holding strings"
+        );
+        assert_eq!(rt_heap_registry_count(), peak_str, "refusal freed nothing");
+        assert!(rt_string_len(owned_s) > 0);
+
+        // Internal alias of a boxed float must refuse all-or-nothing.
+        let dup = rt_array_new(4);
+        let f = RuntimeValue::from_float(2.718281828459045);
+        assert!(rt_array_push(dup, f));
+        assert!(rt_array_push(dup, f));
+        let peak = rt_heap_registry_count();
+        assert_eq!(super::rt_array_free_deep_numbers(dup), 0, "duplicated boxed float refuses");
+        assert_eq!(rt_heap_registry_count(), peak, "nothing freed on refusal");
+        assert_eq!(f.as_float(), 2.718281828459045);
+        super::rt_array_set(dup, 1, RuntimeValue::NIL);
+        assert_eq!(super::rt_array_free_deep_numbers(dup), 1);
+        assert_eq!(rt_heap_registry_count(), peak - 2);
+
+        // Wave 5C num-RC rc==1 sole-owner array: reclaimed completely.
+        let base_nrc1 = rt_heap_registry_count();
+        let nrc1_holder = rt_array_new(4);
+        let nrc1_f = RuntimeValue::from_float(8.5);
+        let nrc1_w = RuntimeValue::from_int(5_000_000_000_000_000_888i64);
+        let nrc1_u = RuntimeValue::from_u64(0xa000_0000_0000_00aau64);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_share_fresh(nrc1_f), 1);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_share_fresh(nrc1_w), 1);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_share_fresh(nrc1_u), 1);
+        assert!(rt_array_push(nrc1_holder, nrc1_f));
+        assert!(rt_array_push(nrc1_holder, nrc1_w));
+        assert!(rt_array_push(nrc1_holder, nrc1_u));
+        assert_eq!(
+            super::rt_array_free_deep_numbers(nrc1_holder),
+            1,
+            "num-rc rc==1 sole-owner array reclaimed by deep_numbers"
+        );
+        assert_eq!(rt_heap_registry_count(), base_nrc1, "all rc==1 boxes reclaimed");
+        assert!(!crate::value::rc_graph::num_rc_is_rooted(nrc1_f));
+        assert!(!crate::value::rc_graph::num_rc_is_rooted(nrc1_w));
+        assert!(!crate::value::rc_graph::num_rc_is_rooted(nrc1_u));
+
+        // Wave 5C num-RC rc==2 shared with live caller: decrements rc to 1, stays alive.
+        let base_nrc2 = rt_heap_registry_count();
+        let nrc2_holder = rt_array_new(4);
+        let nrc2_f = RuntimeValue::from_float(12.25);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_share_fresh(nrc2_f), 1);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_retain(nrc2_f), 1);
+        assert!(rt_array_push(nrc2_holder, RuntimeValue::from_float(2.25)));
+        assert!(rt_array_push(nrc2_holder, nrc2_f));
+        assert_eq!(
+            super::rt_array_free_deep_numbers(nrc2_holder),
+            1,
+            "num-rc rc==2 array frees array+fresh sibling and decrements shared box"
+        );
+        assert_eq!(rt_heap_registry_count(), base_nrc2 + 1, "shared rc==2 box still live");
+        assert!(crate::value::rc_graph::num_rc_is_rooted(nrc2_f));
+        assert_eq!(nrc2_f.as_float(), 12.25);
+        assert_eq!(crate::value::rc_graph::rt_num_box_rc_release(nrc2_f), 1);
+        assert_eq!(rt_heap_registry_count(), base_nrc2, "caller final release reclaims box");
+        assert!(!crate::value::rc_graph::num_rc_is_rooted(nrc2_f));
     }
 }
 

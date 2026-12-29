@@ -13117,12 +13117,14 @@ void rt_array_free(SplArray* value) {
 #define RT_CORE_DEEP_FREE_ARRAY 2
 #define RT_CORE_DEEP_FREE_REFUSE 3
 #define RT_CORE_DEEP_FREE_DICT 4
+#define RT_CORE_DEEP_FREE_NUMBER 5
+#define RT_CORE_DEEP_FREE_NUM_RC 6
 
 /* Dynamically grows with overflow checks; allocator OOM refuses atomically. */
 
 typedef struct RtCoreDeepFreeNode {
     void* ptr;
-    int kind; /* RT_CORE_DEEP_FREE_STRING or RT_CORE_DEEP_FREE_ARRAY */
+    int kind; /* RT_CORE_DEEP_FREE_{STRING,ARRAY,DICT,NUMBER,NUM_RC} */
 } RtCoreDeepFreeNode;
 
 typedef struct RtCoreDeepFreePlan {
@@ -13233,6 +13235,37 @@ static int rt_core_deep_free_classify(int64_t value, void** out_ptr) {
         }
     }
     return RT_CORE_DEEP_FREE_REFUSE;
+}
+
+/* Classify one element slot for rt_array_free_deep_numbers: accepts ONLY
+ * immediate leaves and non-scoped, non-rc-rooted boxed numeric leaves
+ * (RT_VALUE_HEAP_FLOAT slab/malloc, RT_VALUE_HEAP_INT, RT_VALUE_HEAP_UINT),
+ * distinguishing unrooted fresh boxes (RT_CORE_DEEP_FREE_NUMBER ->
+ * rt_boxed_number_release_fresh) from Wave 5C num-RC-rooted boxes
+ * (RT_CORE_DEEP_FREE_NUM_RC -> rt_num_box_rc_release). Refuses strings,
+ * nested arrays, dicts, enums, closures, transient-scoped boxes, generic
+ * rc-rooted boxes, and unregistered pointers. */
+static int rt_core_deep_free_classify_number_leaf(int64_t value, void** out_ptr) {
+    uintptr_t raw = (uintptr_t)value;
+    *out_ptr = NULL;
+    if (raw < 4096) return RT_CORE_DEEP_FREE_LEAF;
+    if ((raw & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return RT_CORE_DEEP_FREE_LEAF;
+    void* p = (void*)(raw & ~RT_VALUE_TAG_MASK);
+    if (!rt_core_is_registered_immortal_ptr(p)) return RT_CORE_DEEP_FREE_REFUSE;
+    uint32_t kind = rt_core_registered_object_kind(p);
+    if (kind != RT_VALUE_HEAP_FLOAT && kind != RT_VALUE_HEAP_INT && kind != RT_VALUE_HEAP_UINT) {
+        return RT_CORE_DEEP_FREE_REFUSE;
+    }
+    /* RtCoreFloat, RtCoreWideInt, and RtCoreUInt share identical leaf header
+     * layout (kind, transient_scope_id, 8-byte payload). Refuse transient-
+     * scoped or generic RC-rooted boxes so scope/RC owners never see
+     * UAF/double-free; Wave 5C num-RC boxes release one array-owned ref via
+     * rt_num_box_rc_release in phase 2. */
+    if (((const RtCoreFloat*)p)->transient_scope_id != 0) return RT_CORE_DEEP_FREE_REFUSE;
+    if (core_rc_is_rooted(p)) return RT_CORE_DEEP_FREE_REFUSE;
+    *out_ptr = p;
+    if (core_num_rc_is_rooted(p)) return RT_CORE_DEEP_FREE_NUM_RC;
+    return RT_CORE_DEEP_FREE_NUMBER;
 }
 
 /* Shared engine for rt_array_free_deep / rt_dict_free_deep / rt_free_deep.
@@ -13369,6 +13402,74 @@ int64_t rt_array_free_deep(int64_t value) {
     if (!root) return 0;
     if (core_rc_is_rooted(root)) return 0;
     return rt_core_deep_free_run(root, RT_CORE_DEEP_FREE_ARRAY);
+}
+
+/* Dedicated opt-in deep array free for compiler-proven sole-owner lists of
+ * immediates and freshly boxed numeric leaves (RT_VALUE_HEAP_FLOAT slab/malloc,
+ * RT_VALUE_HEAP_INT, RT_VALUE_HEAP_UINT). Two-phase all-or-nothing: refuses (0,
+ * freeing NOTHING) if the root is invalid/rc-rooted or if ANY element is a
+ * string, nested array, dict, enum, closure, transient-scoped box, rc-rooted
+ * box, or internal duplicate/alias. Existing rt_array_free_deep / rt_dict_free_deep
+ * callers remain unchanged and continue refusing boxed numeric leaves. */
+int64_t rt_array_free_deep_numbers(int64_t value) {
+    uintptr_t root_raw = (uintptr_t)value;
+    if (root_raw < 4096) return 0;
+    if ((root_raw & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    RtCoreArray* root = rt_core_as_registered_array(value);
+    if (!root) return 0;
+    if (core_rc_is_rooted(root)) return 0;
+
+    RtCoreDeepFreePlan plan;
+    plan.nodes = NULL;
+    plan.len = 0;
+    plan.cap = 0;
+    plan.seen = NULL;
+    plan.seen_cap = 0;
+    plan.seen_len = 0;
+
+    int refused = 0;
+    if (rt_core_deep_free_seen_insert(&plan, (uintptr_t)root) != 1) refused = 1;
+    if (!refused && !rt_core_deep_free_plan_push(&plan, root, RT_CORE_DEEP_FREE_ARRAY)) refused = 1;
+
+    if (!refused && !(root->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) && root->data) {
+        const int64_t* slots = (const int64_t*)root->data;
+        for (int64_t k = 0; k < root->len; k++) {
+            void* child = NULL;
+            int kind = rt_core_deep_free_classify_number_leaf(slots[k], &child);
+            if (kind == RT_CORE_DEEP_FREE_LEAF) continue;
+            if (kind != RT_CORE_DEEP_FREE_NUMBER && kind != RT_CORE_DEEP_FREE_NUM_RC) {
+                refused = 1;
+                break;
+            }
+            if (rt_core_deep_free_seen_insert(&plan, (uintptr_t)child) != 1) {
+                refused = 1;
+                break;
+            }
+            if (!rt_core_deep_free_plan_push(&plan, child, kind)) {
+                refused = 1;
+                break;
+            }
+        }
+    }
+
+    if (!refused) {
+        if (rt_core_unregister_array(root)) {
+            core_aux_array_data_free(root);
+            free(root);
+        }
+        for (size_t i = 1; i < plan.len; i++) {
+            int64_t tagged = (int64_t)(((uintptr_t)plan.nodes[i].ptr) | RT_VALUE_TAG_HEAP);
+            if (plan.nodes[i].kind == RT_CORE_DEEP_FREE_NUM_RC) {
+                (void)rt_num_box_rc_release(tagged);
+            } else {
+                (void)rt_boxed_number_release_fresh(tagged);
+            }
+        }
+    }
+
+    free(plan.nodes);
+    free(plan.seen);
+    return refused ? 0 : 1;
 }
 
 /* ===========================================================================

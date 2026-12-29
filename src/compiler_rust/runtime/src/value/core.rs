@@ -271,6 +271,9 @@ impl RuntimeValue {
         unsafe {
             let ptr = crate::oom::alloc("boxed integer", layout) as *mut super::heap::HeapInt;
             (*ptr).header = HeapHeader::new(HeapObjectType::Int, size as u32);
+            if !track_in_scope || super::collections::rt_allocation_owner_identity_v1() == 0 {
+                (*ptr).header.reserved |= super::heap::HeapFloat::FRESH_RELEASE_ALLOWED;
+            }
             (*ptr).value = i;
             let boxed = Self::from_heap_ptr(ptr as *mut HeapHeader);
             if track_in_scope {
@@ -431,6 +434,9 @@ impl RuntimeValue {
         unsafe {
             let ptr = crate::oom::alloc("boxed integer", layout) as *mut super::heap::HeapUInt;
             (*ptr).header = HeapHeader::new(HeapObjectType::UInt, size as u32);
+            if super::collections::rt_allocation_owner_identity_v1() == 0 {
+                (*ptr).header.reserved |= super::heap::HeapFloat::FRESH_RELEASE_ALLOWED;
+            }
             (*ptr).value = value;
             super::collections::track_transient_heap(Self::from_heap_ptr(ptr as *mut HeapHeader))
         }
