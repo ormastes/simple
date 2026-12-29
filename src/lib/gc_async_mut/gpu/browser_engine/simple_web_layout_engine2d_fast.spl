@@ -489,8 +489,9 @@ fn _web_render_with_readback(
     """The CPU result `painted` with the pixels of `readback`.
 
     Built field by field: assigning `pixels` in a native struct copy would
-    write into the kept record. Device receipts stay at their "none" values;
-    only CPU engines get here."""
+    write into the kept record. A CPU frame has no device receipts; a Vulkan
+    frame keeps those of the submission that painted it."""
+    val device = painted.readback_source == "device_readback"
     Engine2dDrawIrAdvResult(
         schema: painted.schema, unit_id: painted.unit_id,
         selected_backend: painted.selected_backend,
@@ -523,10 +524,13 @@ fn _web_render_with_readback(
         glass_execution_target: painted.glass_execution_target,
         glass_backend_handle: painted.glass_backend_handle,
         glass_device_identity: painted.glass_device_identity,
-        device_submit_count: 0, device_fence_count: 0,
-        async_admission_status: "", async_admission_reason: "",
-        async_packet_checksum: 0, async_claim: false,
-        submission_generation: 0,
+        device_submit_count: if device: painted.device_submit_count else: 0,
+        device_fence_count: if device: painted.device_fence_count else: 0,
+        async_admission_status: if device: painted.async_admission_status else: "",
+        async_admission_reason: if device: painted.async_admission_reason else: "",
+        async_packet_checksum: if device: painted.async_packet_checksum else: 0,
+        async_claim: device and painted.async_claim,
+        submission_generation: if device: painted.submission_generation else: 0,
         frame_width: painted.frame_width, frame_height: painted.frame_height,
         not_applied: painted.not_applied)
 
@@ -534,10 +538,12 @@ fn _web_remember_painted_frame(
     slot: _WebFastEngineSlot, still: [WebFrameConditions], composition: DrawIrComposition,
     engine_backend: text, render: Engine2dDrawIrAdvResult
 ):
-    """Keep what `slot` shows, if it is a complete CPU frame that may repeat."""
-    # Only these three hand every caller its own copy of the surface: `cpu` and
-    # `cpu_simd` are both `CpuBackend`, whose readback is `SoftwareBackend`'s.
-    if slot.backend != "software" and slot.backend != "cpu" and slot.backend != "cpu_simd":
+    """Keep what `slot` shows, if it is a complete frame that may repeat."""
+    # Only these hand every caller its own copy of the surface: `cpu` and
+    # `cpu_simd` are both `CpuBackend`, whose readback is `SoftwareBackend`'s,
+    # and a Vulkan readback is a new download of the device framebuffer.
+    val device_frame = slot.backend == "vulkan"
+    if not device_frame and slot.backend != "software" and slot.backend != "cpu" and slot.backend != "cpu_simd":
         return
     if still.len() != 1 or simple_web_layout_last_render_degraded():
         return
@@ -545,7 +551,8 @@ fn _web_remember_painted_frame(
         return
     if render.skipped_command_count != 0 or render.fallback_required:
         return
-    if render.readback_source != "cpu_mirror" or render.pixels.len() != slot.width * slot.height:
+    val expected_source = if device_frame: "device_readback" else: "cpu_mirror"
+    if render.readback_source != expected_source or render.pixels.len() != slot.width * slot.height:
         return
     val nothing = Engine2DReadback(
         pixels: [], source: render.readback_source, backend_handle: 0,
@@ -577,6 +584,13 @@ fn _web_repeated_frame(
     if not slot.shown.shows(still[0], composition):
         return []
     val painted = slot.painted[0]
+    # A Vulkan frame is downloaded from the device again, as the frame that
+    # painted it was: without its host copy the backend reads the framebuffer.
+    if val Some(vulkan) = slot.engine.vulkan_backend:
+        var device = vulkan
+        device.host_mirror_valid = false
+        slot.engine.vulkan_backend = Some(device)
+        slot.engine.backend = device
     val readback = slot.engine.read_pixels_with_source()
     # Second line of defence: the painting's own readback had this sum.
     if (readback.source != painted.render.readback_source or

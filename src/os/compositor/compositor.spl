@@ -1,4 +1,13 @@
-use os.compositor.ps2_port_provider.{ps2_port_provider_read_byte, wm_compositor_diag_log}
+use os.compositor.ps2_port_provider.{
+    ps2_port_provider_read_byte,
+    wm_compositor_diag_log,
+    wm_ps2_by_interrupt,
+    wm_ps2_queue_count,
+    wm_ps2_queue_dropped,
+    wm_ps2_queue_fill,
+    wm_ps2_queue_next_is_mouse,
+    wm_ps2_queue_take
+}
 
 use os.compositor.cursor.{
     CursorState,
@@ -35,7 +44,7 @@ use os.compositor.input_backend.{InputBackend, input_backend_poll_event}
 # and HIR failed with "struct 'ANY' field 'left_just_pressed'". That duplicate
 # is gone (WS-C C1: `input_event.spl` is now the HostInputEvent queue and
 # declares no event structs), and input arrives here as exactly one type.
-use os.drivers.input.input_event.{InputEventQueue}
+use os.compositor.wm_input_event_queue.{InputEventQueue}
 use common.ui.host_input_event.{
     HostInputEvent,
     HOST_BTN_NONE,
@@ -55,7 +64,6 @@ use common.web.browser_renderer_protocol.{
 # Per-frame ceiling on how many events are pulled from a backend into the
 # queue. Fixed so a chatty or stuck backend cannot starve the frame.
 val INPUT_DRAIN_PER_FRAME: i64 = 64
-use os.compositor.ps2_byte_queue.{ps2_by_interrupt, ps2_byte_queue_count, ps2_byte_queue_dropped, ps2_byte_queue_fill, ps2_byte_queue_next_is_mouse, ps2_byte_queue_take}
 use common.window_protocol.geometry.{WindowId, Rect, Point, Size, Px}
 use common.ui.window_scene.{SharedWmScene, shared_wm_content_insets, shared_wm_window_paint_insets, shared_wm_theme_button_at, _shared_wm_titlebar_height}
 use common.ui.wm_theme_chrome_layout.{wm_theme_chrome_present, wm_theme_chrome_unchecked, wm_theme_reserved_bottom, wm_theme_reserved_top}
@@ -120,11 +128,26 @@ use os.compositor.wm_gui_session_store.{
     WmGuiSessionStore, WmGuiSlotIndex, WmGuiWheelDelta, WmGuiWindowId,
     wm_gui_project_pointer
 }
+use common.ui.window_scene.{WmContentFrame}
+use common.ui.window_scene_draw_ir.{shared_wm_browser_content_extra_height}
+use common.ui.wm_chrome_theme.{active_wm_theme_id}
+use nogc_sync_mut.ui.theme_package.{default_theme_id}
+use os.compositor.wm_external_content_slot.{WmContentRevision, WmExternalWindowId}
+use os.compositor.wm_external_frame_store.{
+    WmExternalAckCapture,
+    WmExternalAckVerdict,
+    WmExternalDamageVerdict,
+    WmExternalFrameStore,
+    WmExternalOwnershipMode,
+    WmExternalSlotVerdict,
+    WmExternalSubmitVerdict
+}
 
 val WM_CONTENT_KIND_EMPTY: i32 = 0
 val WM_CONTENT_KIND_GUI_SESSION: i32 = 1
 val WM_CONTENT_KIND_WEB_DOCUMENT: i32 = 2
 val WM_CONTENT_KIND_PIXEL_SURFACE: i32 = 3
+val WM_CONTENT_KIND_EXTERNAL_FRAME: i32 = 4
 val WM_CONTENT_SCROLL_STEP_PX: i32 = 40
 val WM_CONTENT_SCROLL_MAX_WHEEL_STEPS: i32 = 16
 # Keep the runtime compositor's canonical surface owner within the same
@@ -209,7 +232,7 @@ pub fn wm_window_title_band(screen_width: i32) -> i32:
 
 fn _ps2_port_byte(port: i32) -> i32:
     # The interrupt handler has the ports for itself: status 0, nothing to read.
-    if ps2_by_interrupt(): return 0
+    if wm_ps2_by_interrupt(): return 0
     ps2_port_provider_read_byte(port)
 
 var _ps2_dropped_told: i64 = 0
@@ -457,6 +480,7 @@ class Compositor:
     # channels, and close decrements for return-to-baseline evidence.
     owned_surface_scalar_count: i64
     gui_sessions: WmGuiSessionStore
+    external_frames: WmExternalFrameStore = WmExternalFrameStore.empty()
     # One retained CPU engine per GUI-session window: a fresh engine per frame
     # leaked ~20 MB per window per frame under the seed JIT (re-loaded face).
     gui_content_engines: GuiContentEngineCache = GuiContentEngineCache.empty()
@@ -544,6 +568,7 @@ class Compositor:
             pending_fullscreen_release_sequence: 0,
             owned_surface_scalar_count: 0,
             gui_sessions: WmGuiSessionStore.empty(),
+            external_frames: WmExternalFrameStore.empty(),
             gui_content_engines: GuiContentEngineCache.empty(),
             desktop_clipboard_text: "",
             pixel_content_registry_addr: 0,
@@ -904,6 +929,8 @@ class Compositor:
             elif removed.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
                 self._release_pixel_content(removed.content_handle)
         gui_content_frame_invalidate(removed.id.to_text())
+        val _ext_drop = self.external_frames.drop_slot(WmExternalWindowId(value: id.to_i64()))
+        self.external_frames.drop_child_frames_for_parent(id.to_text())
         if removed.process_id > 0 and self.owned_surface_scalar_count > 0:
             self.owned_surface_scalar_count = self.owned_surface_scalar_count - 1
         removed.state = wm_window_state_finish_close(removed.state)
@@ -1106,6 +1133,8 @@ class Compositor:
             surface.height = bounded_height
             surface.dirty = true
             self.surfaces[i] = surface
+            if old_w != bounded_width or old_h != bounded_height:
+                val _ext_inv = self.external_frames.invalidate_slot(WmExternalWindowId(value: id.to_i64()))
             val tlen = surface.title.len().to_i32()
             self._mark_surface_dirty_rect(old_x, old_y, old_w, old_h, tlen)
             self._mark_surface_dirty_rect(bounded_x, bounded_y, bounded_width, bounded_height, tlen)
@@ -1193,6 +1222,8 @@ class Compositor:
             surface.state = wm_window_state_maximize(surface.state)
             surface.dirty = true
             self.surfaces[i] = surface
+            if old_w != surface.width or old_h != surface.height:
+                val _ext_inv = self.external_frames.invalidate_slot(WmExternalWindowId(value: id.to_i64()))
             # Route the internal fullscreen geometry through the same owner
             # bounds as pointer and remote resize (relevant on very small or
             # reconfigured displays where scaled work area height is invalid).
@@ -1227,6 +1258,8 @@ class Compositor:
             surface.maximized = surface.state == WM_WINDOW_STATE_MAXIMIZED
             surface.dirty = true
             self.surfaces[i] = surface
+            if old_w != surface.width or old_h != surface.height:
+                val _ext_inv = self.external_frames.invalidate_slot(WmExternalWindowId(value: id.to_i64()))
             # Saved restore geometry may predate a display-size change or a
             # hostile remote move. Revalidate it at the common resize owner.
             self.resize_window(id, surface.width, surface.height)
@@ -1247,6 +1280,8 @@ class Compositor:
         # cpu-lane-loop-ok: relayout open surfaces after display resize/scale change; bound is WM_COMPOSITOR_MAX_WINDOWS (256)
         while i < self.surfaces.len():
             var surface = self.surfaces[i]
+            val prev_w = surface.width
+            val prev_h = surface.height
             if surface.maximized:
                 surface.x = 0
                 surface.y = work_top
@@ -1293,6 +1328,8 @@ class Compositor:
                     surface.restore_y = if r_max_y >= r_min_y: r_max_y else: r_min_y
             surface.dirty = true
             self.surfaces[i] = surface
+            if prev_w != surface.width or prev_h != surface.height:
+                val _ext_inv = self.external_frames.invalidate_slot(WmExternalWindowId(value: surface.id.to_i64()))
             i = i + 1
 
     me _release_gui_content(handle: i64):
@@ -1396,6 +1433,8 @@ class Compositor:
         if (surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE and
             surface.content_handle != handle):
             self._release_pixel_content(surface.content_handle)
+        if surface.content_kind == WM_CONTENT_KIND_EXTERNAL_FRAME:
+            val _ext_drop = self.external_frames.drop_slot(WmExternalWindowId(value: surface.id.to_i64()))
         surface.content_kind = WM_CONTENT_KIND_PIXEL_SURFACE
         surface.content_handle = handle
         surface.content_html = ""
@@ -1420,6 +1459,8 @@ class Compositor:
             var surface = self.surfaces[i]
             if surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
                 self._release_pixel_content(surface.content_handle)
+            elif surface.content_kind == WM_CONTENT_KIND_EXTERNAL_FRAME:
+                val _ext_drop = self.external_frames.drop_slot(WmExternalWindowId(value: surface.id.to_i64()))
             val existing_idx = self.gui_sessions.index_of(WmGuiSessionKey(value: surface.content_handle)).value
             if existing_idx >= 0:
                 val _slot = self.gui_sessions.upsert_tree(WmGuiSessionKey(value: surface.content_handle), tree)
@@ -1632,6 +1673,8 @@ class Compositor:
                     self._release_pixel_content(surface.content_handle)
                     if self.pixel_content_index(surface.content_handle) >= 0:
                         return
+                elif surface.content_kind == WM_CONTENT_KIND_EXTERNAL_FRAME:
+                    val _ext_drop = self.external_frames.drop_slot(WmExternalWindowId(value: surface.id.to_i64()))
                 elif (surface.content_kind != WM_CONTENT_KIND_EMPTY and
                     surface.content_kind != WM_CONTENT_KIND_WEB_DOCUMENT):
                     return
@@ -2505,7 +2548,7 @@ class Compositor:
         self._commit_ps2_mouse_step(new_x, new_y, left_btn, code, wheel)
 
     me _handle_input_ps2():
-        val dropped = ps2_byte_queue_dropped()
+        val dropped = wm_ps2_queue_dropped()
         if dropped != _ps2_dropped_told:
             wm_compositor_diag_log("[ps2] queue full, bytes lost so far: {dropped}")
             _ps2_dropped_told = dropped
@@ -2516,7 +2559,7 @@ class Compositor:
         0x64 the status, 0x60 the data. A test hands in its own."""
         # First all bytes come out of the controller: the frame at the end of this
         # pass may take seconds, and the controller drops what does not fit.
-        ps2_byte_queue_fill(read)
+        wm_ps2_queue_fill(read)
         # A keyboard byte may come between the bytes of a mouse packet. The part
         # of a packet that is here waits in ps2_mouse_* for the rest, over passes too.
         #
@@ -2550,15 +2593,15 @@ class Compositor:
         val wheel_dev_id = if self.ps2_mouse_dev_id == WM_PS2_MOUSE_ID_WHEEL_5BTN: WM_PS2_MOUSE_ID_WHEEL_5BTN else: WM_PS2_MOUSE_ID_WHEEL
         val packet_len = if wheel_enabled: 4 else: 3
         # cpu-lane-loop-ok: hands out at most the 256 bytes of the PS/2 queue; the bound is a hardware queue condition, not an element count - reported as a detector false positive
-        while pointer_draining and ps2_byte_queue_count() > 0:
-            if not ps2_byte_queue_next_is_mouse():
+        while pointer_draining and wm_ps2_queue_count() > 0:
+            if not wm_ps2_queue_next_is_mouse():
                 if pointer_saw_packet:
                     pointer_draining = false
-                elif self.process_ps2_scancode(ps2_byte_queue_take()):
+                elif self.process_ps2_scancode(wm_ps2_queue_take()):
                     # There is one pending slot for a key: the next waits in the queue.
                     return
             else:
-                val byte = ps2_byte_queue_take()
+                val byte = wm_ps2_queue_take()
                 val have = self.ps2_mouse_count
                 if have == 0:
                     # Bit 3 is set in every first byte. Without it this is the
@@ -2794,6 +2837,22 @@ class Compositor:
                                     pixel = pixel + 1
                                     px = px + 1
                                 py = py + 1
+                    elif s.content_kind == WM_CONTENT_KIND_EXTERNAL_FRAME:
+                        val ext_extra_h = shared_wm_browser_content_extra_height(s.app_id)
+                        val ext_h = content_h - ext_extra_h
+                        if ext_h > 0:
+                            if val Some(ext_frame) = self.external_frames.frame_for_render(
+                                WmExternalWindowId(value: s.id.to_i64()),
+                                WmPxExtent(value: content_w),
+                                WmPxExtent(value: ext_h),
+                                WmContentRevision(value: 0)
+                            ):
+                                if ext_frame.pixels.len().to_i64() == content_w.to_i64() * ext_h.to_i64():
+                                    self.backend.blit_pixels(
+                                        s.x + insets.left,
+                                        s.y + insets.top + ext_extra_h,
+                                        content_w, ext_h, ext_frame.pixels
+                                    )
             if s.dirty:
                 s.dirty = false
                 self.surfaces[i] = s
@@ -2858,6 +2917,125 @@ class Compositor:
         self.pending_wm_pointer_window_id = 0
         self.pending_wm_pointer_local_x = 0
         self.pending_wm_pointer_local_y = 0
+
+    fn has_external_content_frame(window_id: i64) -> bool:
+        self.external_frames.index_of(WmExternalWindowId(value: window_id)).value >= 0
+
+    fn external_present_slot_owner(window_id: i64) -> text:
+        self.external_frames.slot_owner(WmExternalWindowId(value: window_id))
+
+    fn external_present_slot_revision(window_id: i64) -> i64:
+        self.external_frames.slot_revision(WmExternalWindowId(value: window_id)).value
+
+    me require_external_content_frame(window_id: i64) -> bool:
+        if window_id <= 0 or self.surface_index(window_id as u64) < 0:
+            return false
+        val verdict = self.external_frames.require_slot(WmExternalWindowId(value: window_id))
+        match verdict:
+            WmExternalSlotVerdict.AlreadyPresent: true
+            WmExternalSlotVerdict.Admitted: true
+            WmExternalSlotVerdict.RejectedInvalidWindow: false
+            WmExternalSlotVerdict.RejectedCapacity: false
+
+    me require_external_web_frame(window_id: i64) -> bool:
+        self.require_external_content_frame(window_id)
+
+    me _set_external_frame_with_ownership(window_id: i64, frame: WmContentFrame, transfer_owned: bool) -> bool:
+        val s_idx = self.surface_index(window_id as u64)
+        if s_idx < 0:
+            return false
+        val surface = self.surfaces[s_idx]
+        val insets = shared_wm_content_insets(28)
+        val expected_w = surface.width - insets.left - insets.right
+        val expected_h = surface.height - insets.top - insets.bottom -
+            shared_wm_browser_content_extra_height(surface.app_id)
+        val active_theme = active_wm_theme_id()
+        val theme_id = if active_theme != "": active_theme else: default_theme_id()
+        val mode = if transfer_owned:
+            WmExternalOwnershipMode.TransferOwned
+        else:
+            WmExternalOwnershipMode.BorrowedCopy
+        val outcome = self.external_frames.submit_top_frame(
+            WmExternalWindowId(value: window_id),
+            WmPxExtent(value: expected_w),
+            WmPxExtent(value: expected_h),
+            theme_id,
+            frame,
+            mode
+        )
+        val accepted = match outcome.verdict:
+            WmExternalSubmitVerdict.Accepted: true
+            WmExternalSubmitVerdict.Rejected: false
+        if not accepted:
+            return false
+        var updated = self.surfaces[s_idx]
+        val prev_kind = updated.content_kind
+        val prev_handle = updated.content_handle
+        updated.content_kind = WM_CONTENT_KIND_EXTERNAL_FRAME
+        updated.content_handle = 0
+        updated.content_revision = frame.content_revision
+        updated.dirty = true
+        self.surfaces[s_idx] = updated
+        if (prev_kind != WM_CONTENT_KIND_EXTERNAL_FRAME and
+            prev_handle > 0 and
+            not self._content_has_surface_owner(prev_kind, prev_handle)):
+            if prev_kind == WM_CONTENT_KIND_GUI_SESSION:
+                self._release_gui_content(prev_handle)
+            elif prev_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
+                self._release_pixel_content(prev_handle)
+        self._mark_surface_dirty_rect(updated.x, updated.y, updated.width, updated.height, updated.title.len().to_i32())
+        true
+
+    me set_external_content_frame(window_id: i64, frame: WmContentFrame) -> bool:
+        self._set_external_frame_with_ownership(window_id, frame, false)
+
+    me set_external_web_frame(window_id: i64, frame: WmContentFrame) -> bool:
+        self.set_external_content_frame(window_id, frame)
+
+    me set_external_web_frame_owned(window_id: i64, frame: WmContentFrame) -> bool:
+        self._set_external_frame_with_ownership(window_id, frame, true)
+
+    me invalidate_external_content_frame(window_id: i64):
+        val _inv = self.external_frames.invalidate_slot(WmExternalWindowId(value: window_id))
+
+    me invalidate_external_web_frame(window_id: i64):
+        self.invalidate_external_content_frame(window_id)
+
+    me release_external_content_frame(window_id: i64):
+        val _drop = self.external_frames.drop_slot(WmExternalWindowId(value: window_id))
+
+    me release_external_web_frame(window_id: i64):
+        self.release_external_content_frame(window_id)
+
+    me set_external_child_frame(frame: WmContentFrame) -> bool:
+        var live_ids: [text] = []
+        var i = 0
+        # cpu-lane-loop-ok: bounded by WM_COMPOSITOR_MAX_WINDOWS (256)
+        while i < self.surfaces.len():
+            live_ids.push(self.surfaces[i].id.to_text())
+            i = i + 1
+        val active_theme = active_wm_theme_id()
+        val theme_id = if active_theme != "": active_theme else: default_theme_id()
+        val outcome = self.external_frames.submit_child_frame(frame, live_ids, theme_id)
+        match outcome:
+            WmExternalSubmitVerdict.Accepted: true
+            WmExternalSubmitVerdict.Rejected: false
+
+    me release_external_child_frame(frame_id: text):
+        self.external_frames.release_child_frame(frame_id)
+
+    fn capture_external_frame_ack(frames: [WmContentFrame]) -> WmExternalAckCapture:
+        self.external_frames.capture_owned_ack(frames)
+
+    me commit_external_frame_ack(window_ids: [i64], revisions: [i64]) -> bool:
+        val verdict = self.external_frames.commit_owned_ack(WmExternalAckCapture(
+            verdict: WmExternalAckVerdict.Valid,
+            window_ids: window_ids,
+            content_revisions: revisions
+        ))
+        match verdict:
+            WmExternalAckVerdict.Valid: true
+            WmExternalAckVerdict.Rejected: false
 
     me render_frame():
         val prior_skips = self.skipped_frame_count
