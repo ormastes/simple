@@ -21,17 +21,18 @@ class DoomPortInput:
     static fn empty() -> DoomPortInput:
         DoomPortInput(forward: false, back: false, turn_left: false, turn_right: false, fire: false)
 
+val MAX_DOOM_PIXELS: i64 = 16_777_216
+
 class DoomFrame:
     width: i64
     height: i64
     pixels: [i64]
 
     static fn create(width: i64, height: i64) -> DoomFrame:
-        var pixels: [i64] = []
-        var i: i64 = 0
-        while i < width * height:
-            pixels.push(0)
-            i = i + 1
+        if width <= 0 or height <= 0 or width > MAX_DOOM_PIXELS / height:
+            return DoomFrame(width: 0, height: 0, pixels: [])
+        val n = width * height
+        val pixels: [i64] = [0; n]
         DoomFrame(width: width, height: height, pixels: pixels)
 
     me put(self, x: i64, y: i64, color: i64):
@@ -40,10 +41,22 @@ class DoomFrame:
         self.pixels[y * self.width + x] = color
 
     me fill_rect(self, x0: i64, y0: i64, w: i64, h: i64, color: i64):
-        var y = y0
-        while y < y0 + h:
-            var x = x0
-            while x < x0 + w:
+        if w <= 0 or h <= 0 or self.width <= 0 or self.height <= 0:
+            return
+        val cx0 = if x0 < 0: 0 else: x0
+        val cy0 = if y0 < 0: 0 else: y0
+        if cx0 >= self.width or cy0 >= self.height:
+            return
+        val x_rem = self.width - cx0
+        val y_rem = self.height - cy0
+        val cx1 = if x0 > self.width or w > self.width - x0: self.width else: x0 + w
+        val cy1 = if y0 > self.height or h > self.height - y0: self.height else: y0 + h
+        if cx1 <= cx0 or cy1 <= cy0:
+            return
+        var y = cy0
+        while y < cy1 and y - cy0 < y_rem:
+            var x = cx0
+            while x < cx1 and x - cx0 < x_rem:
                 self.put(x, y, color)
                 x = x + 1
             y = y + 1
@@ -135,9 +148,10 @@ fn wad_parse(b: [u8]) -> WadFile:
         return WadFile.bad()
     val numlumps = _rd_u32(b, 4)
     val diroff = _rd_u32(b, 8)
-    if numlumps < 0 or diroff < 0:
+    val blen = b.len() as i64
+    if numlumps < 0 or diroff < 0 or diroff > blen:
         return WadFile.bad()
-    if diroff + numlumps * 16 > b.len():
+    if numlumps > (blen - diroff) / 16:
         return WadFile.bad()
     var lumps: [WadLump] = []
     var i: i64 = 0
@@ -145,7 +159,7 @@ fn wad_parse(b: [u8]) -> WadFile:
         val e = diroff + i * 16
         val filepos = _rd_u32(b, e)
         val size = _rd_u32(b, e + 4)
-        if filepos < 0 or size < 0 or filepos + size > b.len():
+        if filepos < 0 or size < 0 or filepos > blen or size > blen - filepos:
             return WadFile.bad()
         var name: [u8] = []
         var j: i64 = 0
@@ -525,8 +539,10 @@ fn _wall_color(line_index: i64, dist: f64) -> i64:
 
 fn render_frame(state: DoomPortState, width: i64, height: i64) -> DoomFrame:
     var frame = DoomFrame.create(width, height)
-    frame.fill_rect(0, 0, width, height / 2, 0x101820)          # sky
-    frame.fill_rect(0, height / 2, width, height / 2, 0x302820) # floor
+    if frame.width <= 0 or frame.height <= 0:
+        return frame
+    frame.fill_rect(0, 0, frame.width, frame.height / 2, 0x101820)          # sky
+    frame.fill_rect(0, frame.height / 2, frame.width, frame.height / 2, 0x302820) # floor
     if state.map.ok:
         var col: i64 = 0
         while col < width:
