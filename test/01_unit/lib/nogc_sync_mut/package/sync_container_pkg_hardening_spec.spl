@@ -1,0 +1,122 @@
+"""
+Focused unit tests for package and container boundary hardening.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.package.types.{Version, LockedPackage, Lockfile}
+use std.nogc_sync_mut.package.semver.{parse_version, version_compare}
+use std.nogc_sync_mut.package.lockfile.{compare_lockfiles, validate_lockfile_detailed}
+use std.nogc_sync_mut.package.store.{init_store, acquire_lease, renew_lease, release_lease, gc_unreferenced_generations}
+use std.nogc_sync_mut.package.resumable_stream.{ResumableSpoolTransfer}
+use std.nogc_sync_mut.package.stream_archive.{encode_pax_record}
+use std.nogc_sync_mut.package.installer.types.{InstallerConfig, InstallerPlatform, default_config}
+use std.nogc_sync_mut.package.installer.backend_dpkg.{build_with_dpkg, create_postinst}
+use std.nogc_sync_mut.package.mobile.planner.{validate_tui_only_dependency_closure}
+
+fn _is_err<T>(res: Result<T, text>) -> bool:
+    match res:
+        case Err(_): true
+        case Ok(_): false
+
+describe "Package and Container Hardening":
+    it "compares oversized numeric semver prerelease identifiers without i64 overflow":
+        step("compares numeric prerelease values exceeding i64 max")
+        val (ok_a, a_opt, _) = parse_version("1.0.0-999999999999999999999999")
+        val (ok_b, b_opt, _) = parse_version("1.0.0-2")
+        val (ok_c, c_opt, _) = parse_version("1.0.0-0002")
+        expect(ok_a).to_equal(true)
+        expect(ok_b).to_equal(true)
+        expect(ok_c).to_equal(true)
+        expect(version_compare(a_opt.unwrap(), b_opt.unwrap())).to_equal(1)
+        expect(version_compare(b_opt.unwrap(), a_opt.unwrap())).to_equal(-1)
+        expect(version_compare(b_opt.unwrap(), c_opt.unwrap())).to_equal(0)
+
+    it "rejects control characters in store lease owner fields":
+        step("blocks newline injection in acquire_lease, renew_lease, and release_lease")
+        val root = secure_temp_dir("/tmp", "pkg-store-owner-").unwrap()
+        expect(_is_err(init_store(root))).to_equal(false)
+        val bad_owner = "alice\ngeneration: victim"
+        expect(_is_err(acquire_lease(root, "l1", "g1", bad_owner, 5))).to_equal(true)
+        expect(_is_err(renew_lease(root, "l1", "g1", bad_owner, 9999999999, 5))).to_equal(true)
+        expect(_is_err(release_lease(root, "l1", bad_owner, 5))).to_equal(true)
+        expect(_is_err(acquire_lease(root, "l2", "g1", "alice", 5))).to_equal(false)
+        expect(_is_err(release_lease(root, "l2", "alice", 5))).to_equal(false)
+        expect(_is_err(gc_unreferenced_generations(root, 5))).to_equal(false)
+        dir_remove_all(root)
+
+    it "rejects control characters in resumable transfer checkpoint metadata":
+        step("refuses newline in etag and resource_path")
+        val root = secure_temp_dir("/tmp", "pkg-resume-ctl-").unwrap()
+        val sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        expect(_is_err(ResumableSpoolTransfer.begin_or_resume(
+            root, "t1", "https://example.invalid", "/pkg.tar.gz", 10, sha, "v1\nbytes_received: 10"
+        ))).to_equal(true)
+        expect(_is_err(ResumableSpoolTransfer.begin_or_resume(
+            root, "t2", "https://example.invalid", "/pkg\r\n.tar.gz", 10, sha, "v1"
+        ))).to_equal(true)
+        dir_remove_all(root)
+
+    it "rejects NUL bytes in PAX record key and value":
+        step("fails closed on embedded NUL in PAX headers")
+        expect(_is_err(encode_pax_record("path\0x", "a.txt"))).to_equal(true)
+        expect(_is_err(encode_pax_record("path", "a\0b.txt"))).to_equal(true)
+        expect(_is_err(encode_pax_record("path", "a.txt"))).to_equal(false)
+
+    it "compares lockfiles accurately with Dict lookup and detects cycles":
+        step("detects added, removed, and updated entries plus dependency cycles")
+        val v1 = Version(major: 1, minor: 0, patch: 0, prerelease: None, build: None)
+        val v2 = Version(major: 1, minor: 1, patch: 0, prerelease: None, build: None)
+        val sha = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        val old_lock = Lockfile(version: 1, generated: "t0", packages: [
+            LockedPackage(name: "a", version: v1, source: "registry", checksum: sha, dependencies: []),
+            LockedPackage(name: "b", version: v1, source: "registry", checksum: sha, dependencies: [])
+        ])
+        val new_lock = Lockfile(version: 1, generated: "t1", packages: [
+            LockedPackage(name: "b", version: v2, source: "registry", checksum: sha, dependencies: []),
+            LockedPackage(name: "c", version: v1, source: "registry", checksum: sha, dependencies: [])
+        ])
+        val diff = compare_lockfiles(old_lock, new_lock)
+        expect(diff.added).to_equal(["c"])
+        expect(diff.removed).to_equal(["a"])
+        expect(diff.updated.len()).to_equal(1)
+        expect(diff.updated[0].0).to_equal("b")
+
+        val cyclic = Lockfile(version: 1, generated: "t2", packages: [
+            LockedPackage(name: "a", version: v1, source: "registry", checksum: sha, dependencies: ["b@1.0.0"]),
+            LockedPackage(name: "b", version: v1, source: "registry", checksum: sha, dependencies: ["a@1.0.0"])
+        ])
+        expect(_is_err(validate_lockfile_detailed(cyclic))).to_equal(true)
+
+    it "validates dpkg metadata and safely quotes postinst output":
+        step("rejects unsafe package tokens and single-quotes postinst version string")
+        var bad = default_config()
+        bad.version = "1.0.0$(id)"
+        # unsafe chars like $ are allowed only inside single quotes in postinst,
+        # while /, .., leading -, and control chars are rejected in build_with_dpkg.
+        var bad_name = default_config()
+        bad_name.package_name = "../escape"
+        val res = build_with_dpkg(bad_name)
+        expect(res.success).to_equal(false)
+
+        var bad_meta = default_config()
+        bad_meta.maintainer = "dev\nDepends: evil"
+        val res_meta = build_with_dpkg(bad_meta)
+        expect(res_meta.success).to_equal(false)
+
+        val stage = secure_temp_dir("/tmp", "pkg-dpkg-postinst-").unwrap()
+        dir_create_all(stage + "/DEBIAN")
+        create_postinst(bad, stage)
+        val postinst = file_read(stage + "/DEBIAN/postinst")
+        expect(postinst).to_contain("printf '%s\\n' 'Simple Language 1.0.0$(id) installed successfully!'")
+        dir_remove_all(stage)
+
+    it "deduplicates TUI forbidden dependency violations":
+        step("returns each unique violation once")
+        val v = validate_tui_only_dependency_closure([
+            "src/lib/gpu/a.spl",
+            "src/lib/gpu/a.spl",
+            "src/lib/common/text.spl"
+        ])
+        expect(v.len()).to_equal(1)
