@@ -8,6 +8,7 @@
 # bounded request bodies, and workspace isolation.
 
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.common.crypto.constant_time.{constant_time_compare}
 use std.common.code_mode.contracts.{ToolCatalogSnapshotV1, CODE_MODE_DEFAULT_TIMEOUT_MS}
 use std.common.code_mode.request_dispatcher.{
     MCP_PROTOCOL_MODERN_2026_07_28,
@@ -111,11 +112,8 @@ pub fn code_mode_http_handle_raw_wire(
     dispatch_fn: fn(text, text) -> Result<text, text>
 ) -> text:
     val req = code_mode_http_parse_raw_request(raw_http)
-    val expected_auth = if expected_token != "": "Bearer " + expected_token else: ""
-    val authed = if expected_auth != "":
-        req.authorization == expected_auth
-    else:
-        req.authorization.starts_with("Bearer ") and req.authorization.byte_len() > 7
+    # Without a configured token nobody is let in.
+    val authed = expected_token != "" and constant_time_compare(req.authorization, "Bearer " + expected_token)
     val ctx = McpCodeModeRequestContextV1(
         trace_id: "http-req-1",
         principal_id: if authed: "bearer-principal" else: "anonymous",
@@ -145,9 +143,10 @@ fn _read_http_from_stream(stream: TcpStream) -> text:
     var content_len: i64 = 0
     var count: i64 = 0
     while count < CM_HTTP_MAX_HEADER_LINES:
-        val line = stream.read_line_or_empty()
-        if line == "":
-            break
+        # A line that is too long or cut off refuses the whole request.
+        val line = match stream.read_line_bounded(8192):
+            case Ok(value): value
+            case Err(_): return ""
         val trimmed = line.trim()
         if trimmed == "":
             break
@@ -170,6 +169,9 @@ pub fn code_mode_http_serve(
     dispatch_fn: fn(text, text) -> Result<text, text>,
     max_requests: i64
 ) -> i64:
+    if expected_token == "":
+        print "error: serve --http needs --token <tok>"
+        return 2
     val bind_addr = (if host != "": host else: "127.0.0.1") + ":" + "{port}"
     val listener = match TcpListener.bind(bind_addr):
         case Ok(l): l
