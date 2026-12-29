@@ -1,36 +1,27 @@
 # Release 1.0.0 Lane 1 (`L1-syscall-heap`) Evidence — `simpleos_x86_64_system_call_uses_kernel_heap_for_good_2026-12-24` (`2026-12-29`)
 
 - **Lane:** `L1-syscall-heap` (`work/rel100-q-l1-syscall-heap-20261229`)
-- **Worktree:** `/home/yoon/dev/wt-rel100-q-l1` at base commit `5a71a1847f1fe3b7fcbd0630b417725ff68811bf`
+- **Worktree:** `/home/yoon/dev/wt-rel100-q-l1` (base `5a71a1847f1fe3b7fcbd0630b417725ff68811bf` + cherry-pick of PR #22192 `4ef4cc5b89c` -> `7db05e85859`)
 - **Bug ID:** `simpleos_x86_64_system_call_uses_kernel_heap_for_good_2026-12-24` (`P1`)
-- **Status transition:** `verification_pending` -> **`verification_pending`** (honestly held; live QEMU/OVMF boot of `syscall_records_probe_entry.spl` blocked by 2 reproduced MIR short-borrow errors in `phase1_frozen` `src/os/**` paths — NOT edited per lane frozen-source boundary)
-- **Host environment:** `Linux thor 6.8.12-1021-tegra aarch64` (14 cores, 109–112 GiB RAM free, 359 GiB disk free)
+- **Status transition:** `verification_pending` -> **`verification_pending`** (honestly held; all 606/606 modules now compile with zero HIR/MIR/borrow errors, and `phase=link` is refused by the non-bypassable `status_zero_callers_left_alone_2026-12-23` freestanding link guard)
+- **Host environment:** `Linux thor 6.8.12-1021-tegra aarch64` (14 cores, `qemu-system-x86_64`, `OVMF_CODE_4M.fd`/`OVMF_VARS_4M.fd`, `clang-18`/`ld.lld`/`llvm-nm`, `mkfs.fat`, and Limine `BOOTX64.EFI` all present)
 - **Compiler binary:** `/tmp/w21-stage2-fresh/simple` (`Simple v1.0.2`, SHA-256 `4b197bd8aad00127ce6f90a4957c5493e35f8eeb7f8a54082b39c102daecae0a`, built from `de849af4a9e504635864e8cdd05b9ae0075d5598`)
-- **Toolchain & boot assets confirmed present on `thor`:**
-  - `/home/yoon/.local/simpleos-tools/bin/clang-18` (Ubuntu clang 18.1.3)
-  - `/home/yoon/.local/simpleos-tools/bin/ld.lld` (Ubuntu LLD 18.1.3)
-  - `/home/yoon/.local/simpleos-tools/bin/llvm-nm`
-  - `/home/yoon/.local/simpleos-tools/bin/qemu-system-x86_64`
-  - `/home/yoon/.local/simpleos-tools/root/usr/share/OVMF/OVMF_CODE_4M.fd` and `OVMF_VARS_4M.fd`
-  - `/home/yoon/dev/simple-os-foundation/vendor/limine/BOOTX64.EFI`
-  - `/usr/sbin/mkfs.fat`
 
 ---
 
-## 1. Upstream `ormastes/simple-os` Reference Check
+## 1. Upstream `ormastes/simple-os` Reference Check & PR #22192
 
-Fetched via `env -u GITHUB_TOKEN -u GH_TOKEN gh api`:
-- `test/03_system/os/syscall_records/syscall_records.shs` and `scripts/qemu/x86_64_image.shs` confirmed Limine config (`protocol: multiboot1`, `path: boot():/kernel.elf`) and serial acceptance checks (`[records] end`, equal `bytes=` for `own-id` and `processors` at `times=1000` and `times=1001000`).
-- Confirmed **both** reproduced frozen-source MIR short-borrow errors **already have upstream fixes in `ormastes/simple-os`**:
-  1. `kernel/arch/x86_64/context.spl` — commit **`8237f69b5d`** (`2026-12-27T02:28:27Z`, `fix(kernel): unblock rc.78 native-build in syscall_spm and x86_64 context`): replaces `rt_x86_64_context_switch((&from_ctx) as u64, (&to_ctx) as u64)` with persistent raw 160-byte staging buffers (`_ctx_from_buf`, `_ctx_to_buf`) written via `mmio_write64`.
-  2. `kernel/interrupts/gdt.spl` — commit **`b50430f52c`** (`2026-12-27T01:34:02Z`, `x86_64/fat32: remove dead gdt_init and duplicate SharedFat32Driver trait methods`): removes dead `gdt_init`, `_gdt_load`, `_tss_load`, and `gdt_pointer` (the CPU uses the GDT built and loaded by `crt0.s`).
-- Confirmed locally in `/home/yoon/dev/wt-rel100-q-l1` via `grep`: `gdt_init` / `_gdt_load` / `gdt_pointer` have zero callers outside `src/os/kernel/interrupts/gdt.spl`.
+- Fetched `test/03_system/os/syscall_records/syscall_records.shs` and `scripts/qemu/x86_64_image.shs` via `gh api`: confirmed Limine config (`protocol: multiboot1`, `path: boot():/kernel.elf`) and serial acceptance checks (`[records] end`, equal `bytes=` for `own-id` and `processors` at `times=1000` and `times=1001000`).
+- Confirmed both frozen-source MIR short-borrow errors matched upstream `ormastes/simple-os` fixes:
+  - `src/os/kernel/arch/x86_64/context.spl` <- `ormastes/simple-os` `8237f69b5d1f`
+  - `src/os/kernel/interrupts/gdt.spl` <- `ormastes/simple-os` `b50430f52caf`
+- Cherry-picked PR #22192 (`4ef4cc5b89c` -> `7db05e85859`, with `Allow-Frozen-Legacy-Update: simple-os`) onto the local branch.
 
 ---
 
-## 2. `syscall_records_probe_entry.spl` LLVM `native-build` Runs
+## 2. `syscall_records_probe_entry.spl` LLVM `native-build` Progression
 
-Command (both runs, strictly `SIMPLE_FILE_WORKERS=1`, `SIMPLE_BOOTSTRAP=1`, `SIMPLE_OS_LOG_MODE=off`, `SIMPLE_NATIVE_BUILD_TARGET=x86_64-unknown-none`, `SIMPLE_LIB=/home/yoon/dev/wt-rel100-q-l1/src`, `PATH=/home/yoon/.local/simpleos-tools/bin:$PATH`):
+Command (`SIMPLE_FILE_WORKERS=1`, `SIMPLE_BOOTSTRAP=1`, `SIMPLE_OS_LOG_MODE=off`, `SIMPLE_NATIVE_BUILD_TARGET=x86_64-unknown-none`, `SIMPLE_LIB=/home/yoon/dev/wt-rel100-q-l1/src`, `PATH=/home/yoon/.local/simpleos-tools/bin:$PATH`):
 
 ```sh
 /tmp/w21-stage2-fresh/simple native-build \
@@ -44,32 +35,44 @@ Command (both runs, strictly `SIMPLE_FILE_WORKERS=1`, `SIMPLE_BOOTSTRAP=1`, `SIM
   --linker-script examples/09_embedded/simple_os/arch/x86_64/linker_128mb.ld
 ```
 
-- **Run 1 (`/tmp/rel100-q-l1/build.log`, `timeout 2400`):** `BUILD_RC=124` (40m0s). Lowered cold HIR cache (`574` `.hir` files), emitted `94` `.o` files (`failed=0`, zero MIR/borrow errors reached before timeout).
-- **Run 2 (`/tmp/rel100-q-l1/build2.log`, warm cache, `timeout 3600`):** `BUILD2_RC=1` (24m31s).
-  - `904` `.hir` files, **`518` `.o` files emitted**, `completed_workers=2 failed_workers=1 failed_modules=32 unfinished=0 claims=542 link blocked`.
-  - **`fat32_capsule_mount_owner_v1.spl`**: zero errors (confirmed resolved since `0a996f3d6055`).
-  - **9 of 11 MIR shards passed 100%** (`owner=0/3` `50+50+50`, `owner=1/3` `50+50`, `owner=2/3` `50+50+50+50`, all `sealed_failed=0 borrow_failed=false`).
-  - **Only 2 frozen-source MIR short-borrow errors** aborted the remaining 2 batches (`fork-m2` `batch-2` and `fork-m3` `batch-2`, accounting for all `32` `failed_modules` = `14` + `18`):
-
-```text
-[first-compile-error] 145:5: short borrow escapes: call argument requires a checked non-retaining short contract [fn os.kernel.arch.x86_64.context.X86ContextSwitch.switch, mir point 120]
-[ERROR] [staged-codegen] batch-abort batch=2 EXIT_1 modules=[os.kernel.arch.user_entry_bridge, os.kernel.arch.user_handoff_result_v2, os.kernel.arch.x86_64.context, os.kernel.arch.x86_64.user_entry, os.kernel.arch.x86_64.user_entry_validation, os.kernel.arch_adapt.arch_surface, os.kernel.arch_adapt.user_entry, os.kernel.arch_adapt.x86_64_user_entry_validation, os.kernel.hal.mod, os.kernel.hal.reset, os.kernel.hal.user_entry, os.kernel.ipc.spm_claim] diag=.simple/build/diagnostics/staged-batch-abort-c152aec85991165e.log
-[ERROR] MIR shard error: 145:5: short borrow escapes: call argument requires a checked non-retaining short contract [fn os.kernel.arch.x86_64.context.X86ContextSwitch.switch, mir point 120]
-
-[first-compile-error] 181:5: short borrow escapes: stored in module global [fn os.kernel.interrupts.gdt.gdt_init, mir point 83]
-[ERROR] [staged-codegen] batch-abort batch=2 EXIT_1 modules=[os.kernel.arch.x86_64.topology, os.kernel.arch_adapt.hardening_types, os.kernel.arch_adapt.x86_64_hardening_probe, os.kernel.boot.limine_boot, os.kernel.interrupts.apic, os.kernel.interrupts.gdt, os.kernel.interrupts.idt, os.kernel.interrupts.pic, os.kernel.loader.authenticated_fs_exec_submission_service_v1, os.kernel.loader.fs_exec_child_shim, os.kernel.loader.kernel_start, os.kernel.loader.x86_64_fs_exec_spawn] diag=.simple/build/diagnostics/staged-batch-abort-57d0988d779f63ff.log
-[ERROR] MIR shard error: 181:5: short borrow escapes: stored in module global [fn os.kernel.interrupts.gdt.gdt_init, mir point 83]
-[ERROR] MIR shard error: 220:1: short borrow escapes: call argument requires a checked non-retaining short contract [fn os.kernel.interrupts.gdt._gdt_load, mir point 3]
-```
-
-No `kernel.elf` was linked, so ESP packaging and live QEMU/OVMF boot were not executed.
+| Run | Log | Commit | Exit | Result |
+|-----|-----|--------|------|--------|
+| Run 1 | `/tmp/rel100-q-l1/build.log` | `5a71a1847f1` | `124` (40m0s) | Warmed `574` `.hir` + `94` `.o` (`failed=0`) |
+| Run 2 | `/tmp/rel100-q-l1/build2.log` | `5a71a1847f1` | `1` (24m31s) | `518` `.o` emitted; **reproduced ONLY** `context.spl:145:5` (`mir point 120`) and `gdt.spl:181:5,220:1` (`mir point 83, 3`); zero `fat32_capsule_mount_owner_v1` errors |
+| Run 3 | `/tmp/rel100-q-l1/build3.log` | `7db05e85859` (PR #22192) | `124` (60m0s) | Snapshot `5f54dd9f...`; `6/6` shards passed (`392` modules, `347` new `.o`, `sealed_failed=0 borrow_failed=false`, **zero borrow errors**) |
+| Run 4 | `/tmp/rel100-q-l1/build4.log` | `7db05e85859` (PR #22192) | `1` (35m09s) | **ALL `606/606` modules compiled** (`545` `.o` objects, `61` objectless, **0 HIR/MIR/borrow errors**); reached `phase=link` and was **refused by `status_zero_callers_left_alone_2026-12-23` guard** |
 
 ---
 
-## 3. Why Held `verification_pending` (Exact Next Step)
+## 3. Exact `phase=link` Blocker (`status_zero_callers_left_alone_2026-12-23`)
 
-1. Both `src/os/kernel/arch/x86_64/context.spl` and `src/os/kernel/interrupts/gdt.spl` are `phase1_frozen` paths (`src/os/**`). Per lane instructions, no frozen-source edit was made on this branch.
-2. Backporting the two confirmed upstream `ormastes/simple-os` fixes (with `Allow-Frozen-Legacy-Update: simple-os` trailer and upstream commit references) is the exact prerequisite to linking `kernel.elf`:
-   - `src/os/kernel/arch/x86_64/context.spl` <- `ormastes/simple-os` `8237f69b5d`
-   - `src/os/kernel/interrupts/gdt.spl` <- `ormastes/simple-os` `b50430f52c`
-3. Once those two files are updated, re-running `native-build` against the warm cache (`/tmp/rel100-q-l1/kcache`, 518 `.o` files already emitted) should finish linking `kernel.elf` quickly and allow Limine + OVMF QEMU boot on `thor` (all QEMU/OVMF/Limine assets are already installed).
+Verbatim refusal from `/tmp/rel100-q-l1/build4.log`:
+
+```text
+[mir-shard] link modules=606 objects=545 objectless=61
+[build] phase=link state=running unit_kind=objects done=545 total=545 remaining=0 succeeded=545 cached=0 failed=0 task_done=5 task_total=6 elapsed_ms=3334 dt_ms=0 current=/tmp/rel100-q-l1/kernel.elf.simple-native-build-2412378-1798551793157294.tmp
+
+error: LLVM native linking failed: SimpleOS freestanding link refused for entry 'kernel.elf': 10 status-zero rt_* symbol(s) have no real implementation and can never be stubbed or baselined because a fabricated 0 return silently reports success (status_zero_callers_left_alone_2026-12-23): rt_file_mode, rt_linux_group_cancel_v1, rt_linux_group_parent_release_v1, rt_linux_group_stream_admit_profiled_v3, rt_linux_group_stream_admit_v2, rt_linux_group_stream_collect_no_child_v2, rt_linux_group_stream_release_inherited_v2, rt_linux_group_stream_verify_broker_profiled_v3, rt_process_validate_piped_owned_v2, rt_process_validate_piped_ref_v1.
+```
+
+Guard location: `src/compiler/70.backend/backend/simpleos_native_guards.spl:245`. Per `status_zero_callers_left_alone_2026-12-23`, these 10 symbols can **never** be stubbed or baselined.
+
+### Root-Cause Trace via `llvm-nm` on `kcache/s1207746e3a850a3cbf7c5bd459a5223b/*.o`
+
+1. **`rt_file_mode`** <- `lib.nogc_sync_mut.sffi.fs` (`aot-2cbbed31...o`) and `lib.nogc_sync_mut.io.file_ops` (`aot-0a9ae200...o`)
+2. **`rt_process_validate_piped_owned_v2`, `rt_process_validate_piped_ref_v1`** <- `lib.nogc_sync_mut.io.process_ops` (`aot-b592657f...o`)
+3. **`rt_linux_group_*` (7 symbols)** <- `lib.nogc_sync_mut.io.linux_process_owner` (`aot-3ff926e5...o`)
+4. **Why those host-only Linux/FS modules entered the bare-metal `kernel.elf` closure:**
+   - `lib.nogc_sync_mut.io.linux_process_owner` <- `lib.nogc_sync_mut.io.process_ops`
+   - `lib.nogc_sync_mut.io.process_ops` <- `lib.nogc_sync_mut.io_runtime` (`aot-aeb28e7e...o`)
+   - `lib.nogc_sync_mut.io.file_ops` / `lib.nogc_sync_mut.sffi.fs` <- `lib.nogc_sync_mut.io_runtime`, `lib.nogc_sync_mut.io.file_text_session` (`aot-64b55314...o`), `lib.nogc_sync_mut.io.external_file` (`aot-de42d9e0...o`), `lib.nogc_sync_mut.io.group_process_owner` (`aot-14f6cec1...o`)
+   - `lib.nogc_sync_mut.io_runtime` (`platform_name`) <- `lib.nogc_sync_mut.db.dbfs_driver.device_commit_owner` (`aot-90300cef...o`) — and `src/os/apps/shell/{host_runtime,shell_host}.spl` and `src/os/kernel/verify/{evidence_taxonomy,kernel_proof_model,verify_status}.spl` also import `std.io_runtime`.
+
+No `kernel.elf` was linked (and no guard bypass / stub fabrication was attempted), so ESP packaging and live QEMU/OVMF boot were not executed.
+
+---
+
+## 4. Exact Next Step to Close
+
+1. Decouple/gate hosted `std.io_runtime` (and `lib.nogc_sync_mut.db.dbfs_driver.device_commit_owner`'s `io_runtime.platform_name` import + any `os.apps.shell` / `os.kernel.verify` `std.io_runtime` import reachable from `syscall_records_probe_entry.spl`) out of the bare-metal `x86_64-unknown-none` closure so the 10 Linux/host status-zero `rt_*` symbols are never referenced by `kernel.elf`.
+2. Re-run `native-build` against the warm cache (`/tmp/rel100-q-l1/kcache`, 545 `.o` files already compiled), package `kernel.elf` with Limine `BOOTX64.EFI` (`protocol: multiboot1`) + `OVMF_CODE_4M.fd`/`OVMF_VARS_4M.fd`, boot in `qemu-system-x86_64` on `thor`, confirm `[records] end` and equal heap-in-use bytes at `times=1000` and `times=1001000`, record `crit_qemu_syscall_heap_growth` PASS receipt, and close.
