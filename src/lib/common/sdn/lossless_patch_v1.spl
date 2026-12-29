@@ -198,7 +198,39 @@ pub fn sdn_lossless_index_lines_v1(source: text) -> Result<[SdnSpanLineV1], text
         idx = idx + 1
     Ok(out)
 
+fn _contains_crlf(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 10 or b == 13:
+            return true
+        i = i + 1
+    false
+
+fn _is_valid_patch_key(key: text) -> bool:
+    val n = key.byte_len()
+    if n == 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = key.byte_at(i)
+        if b == 32 or b == 9 or b == 10 or b == 13 or b == 58 or b == 35 or b == 124:
+            return false
+        i = i + 1
+    true
+
+fn _spaces(n: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < n:
+        parts.push(" ")
+        i = i + 1
+    parts.join("")
+
 fn _apply_set_scalar(lines: [text], indexed: [SdnSpanLineV1], path: text, rendered_scalar: text) -> Result<([text], bool), text>:
+    if _contains_crlf(rendered_scalar):
+        return Err("SDN_PATCH_INVALID_SCALAR:newline not allowed")
     for item in indexed:
         if item.path == path:
             if item.raw_value == rendered_scalar:
@@ -222,6 +254,10 @@ fn _apply_set_scalar(lines: [text], indexed: [SdnSpanLineV1], path: text, render
     Err("SDN_PATCH_PATH_NOT_FOUND:" + path)
 
 fn _apply_insert_child(lines: [text], indexed: [SdnSpanLineV1], parent_path: text, key: text, rendered_scalar: text) -> Result<([text], bool), text>:
+    if not _is_valid_patch_key(key):
+        return Err("SDN_PATCH_INVALID_KEY:" + key)
+    if _contains_crlf(rendered_scalar):
+        return Err("SDN_PATCH_INVALID_SCALAR:newline not allowed")
     val target_path = if parent_path == "": key else: parent_path + "." + key
     for existing in indexed:
         if existing.path == target_path:
@@ -253,11 +289,7 @@ fn _apply_insert_child(lines: [text], indexed: [SdnSpanLineV1], parent_path: tex
                 insert_after = line_idx
             if item.indent > parent_indent and child_indent == parent_indent + 2:
                 child_indent = item.indent
-    var pad = ""
-    var p: i64 = 0
-    while p < child_indent:
-        pad = pad + " "
-        p = p + 1
+    val pad = _spaces(child_indent)
     val new_line = pad + key + ": " + rendered_scalar
     var next_lines: [text] = []
     var li: i64 = 0
@@ -295,6 +327,8 @@ fn _apply_remove_key(lines: [text], indexed: [SdnSpanLineV1], path: text) -> Res
     Ok((next_lines, true))
 
 pub fn sdn_lossless_preview_v1(source: text, ops: [SdnLosslessPatchOpV1]) -> Result<text, text>:
+    if ops.len() > 4096:
+        return Err("SDN_PATCH_TOO_MANY_OPS:limit=4096")
     val _init_index = sdn_lossless_index_lines_v1(source)?
     if ops.len() == 0:
         return Ok(source)

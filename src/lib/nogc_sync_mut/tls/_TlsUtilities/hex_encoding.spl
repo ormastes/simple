@@ -38,8 +38,9 @@ extern fn rt_random_i64() -> i64
 #   v: Byte value (0-255)
 # Returns: 2-character hex string, e.g. 42 -> "2a"
 fn i64_to_hex_byte(v: i64) -> text:
-    val hi = (v / 16) % 16
-    val lo = v % 16
+    val masked = v & 255
+    val hi = (masked >> 4) & 15
+    val lo = masked & 15
     hex_digit(hi) + hex_digit(lo)
 
 fn hex_digit(v: i64) -> text:
@@ -65,8 +66,10 @@ fn hex_digit(v: i64) -> text:
 #   hex: 2-character hex string (e.g. "0a")
 # Returns: Integer value (e.g. 10)
 fn hex_to_i64(hex: text) -> i64:
-    val c0 = hex.char_code_at(0)
-    val c1 = hex.char_code_at(1)
+    if hex.byte_len() < 2:
+        return 0
+    val c0 = hex.byte_at(0).to_i64()
+    val c1 = hex.byte_at(1).to_i64()
     val hi = hex_nibble(c0)
     val lo = hex_nibble(c1)
     (hi * 16) + lo
@@ -102,9 +105,13 @@ fn concat_hex(a: text, b: text) -> text:
 #   index: Byte index (0-based, each byte = 2 hex chars)
 # Returns: Byte value 0-255
 fn hex_byte_at(hex: text, index: i64) -> i64:
+    if index < 0:
+        return 0
     val offset = index * 2
-    val c0 = hex.char_code_at(offset)
-    val c1 = hex.char_code_at(offset + 1)
+    if offset + 1 >= hex.byte_len():
+        return 0
+    val c0 = hex.byte_at(offset).to_i64()
+    val c1 = hex.byte_at(offset + 1).to_i64()
     val hi = hex_nibble(c0)
     val lo = hex_nibble(c1)
     (hi * 16) + lo
@@ -116,14 +123,20 @@ fn hex_byte_at(hex: text, index: i64) -> i64:
 #   length: Number of bytes to extract
 # Returns: Hex substring representing the sliced bytes
 fn hex_slice(hex: text, start: i64, length: i64) -> text:
+    if start < 0 or length <= 0:
+        return ""
+    val hex_total = hex.byte_len()
     val char_start = start * 2
-    val char_len = length * 2
-    var result = ""
-    var i: i64 = 0
-    while i < char_len:
-        result = result + hex_digit(hex_nibble(hex.char_code_at(char_start + i)))
+    if char_start >= hex_total:
+        return ""
+    val requested_end = char_start + (length * 2)
+    val char_end = if requested_end > hex_total: hex_total else: requested_end
+    var parts: [text] = []
+    var i: i64 = char_start
+    while i < char_end:
+        parts.push(hex_digit(hex_nibble(hex.byte_at(i).to_i64())))
         i = i + 1
-    result
+    parts.join("")
 
 # Get the byte count represented by a hex string
 # Parameters:
@@ -171,12 +184,12 @@ fn bytes_to_hex(data: [i64]) -> text:
 #   hex: Hex-encoded string
 # Returns: List of byte values (0-255)
 fn hex_to_bytes(hex: text) -> [i64]:
-    var result = []
+    var result: [i64] = []
     val byte_count = hex_len(hex)
     var i = 0
     while i < byte_count:
         val byte_val = hex_byte_at(hex, i)
-        result = append(result, byte_val)
+        result.push(byte_val)
         i = i + 1
     result
 
@@ -214,10 +227,36 @@ fn sha384_hex(hex_data: text) -> text:
 #   a: First hex string
 #   b: Second hex string
 # Returns: true if equal, false otherwise
+fn _ct_is_ge(a: i64, b: i64) -> i64:
+    # Branchless a >= b for byte-range non-negative integers (0..255).
+    ((b - a - 1) >> 63) & 1
+
+fn _ct_is_range(c: i64, lo: i64, hi: i64) -> i64:
+    _ct_is_ge(c, lo) & _ct_is_ge(hi, c)
+
+fn _ct_hex_nibble_checked(c: i64) -> (i64, i64):
+    # Returns (nibble 0..15, invalid_flag 0 if valid hex else 1) with zero
+    # branches on secret hex characters.
+    val is_digit = _ct_is_range(c, 48, 57)   # '0'-'9'
+    val is_lower = _ct_is_range(c, 97, 102)  # 'a'-'f'
+    val is_upper = _ct_is_range(c, 65, 70)   # 'A'-'F'
+    val valid = is_digit | is_lower | is_upper
+    val v = (is_digit * (c - 48)) + (is_lower * (c - 87)) + (is_upper * (c - 55))
+    (v, 1 ^ valid)
+
 fn constant_time_compare_hex(a: text, b: text) -> bool:
-    val bytes_a = hex_to_bytes(a)
-    val bytes_b = hex_to_bytes(b)
-    constant_time_compare(bytes_a, bytes_b)
+    val la = a.byte_len()
+    val lb = b.byte_len()
+    if la != lb or (la & 1) != 0:
+        return false
+    var diff: i64 = 0
+    var i: i64 = 0
+    while i < la:
+        val na = _ct_hex_nibble_checked(a.byte_at(i).to_i64())
+        val nb = _ct_hex_nibble_checked(b.byte_at(i).to_i64())
+        diff = diff | (na.0 ^ nb.0) | na.1 | nb.1
+        i = i + 1
+    black_box_is_zero(diff)
 
 # Generate cryptographically secure random bytes from the OS CSPRNG.
 #
@@ -230,7 +269,7 @@ fn constant_time_compare_hex(a: text, b: text) -> bool:
 #   length: Number of random bytes to generate
 # Returns: Random bytes as list of integers 0-255
 fn generate_random(length: i64):
-    var result = []
+    var result: [i64] = []
     var i = 0
     while i < length:
         # One CSPRNG draw per byte; take the low byte, normalising the
@@ -238,7 +277,7 @@ fn generate_random(length: i64):
         var random_byte = rt_random_i64() % 256
         if random_byte < 0:
             random_byte = random_byte + 256
-        result = append(result, random_byte)
+        result.push(random_byte)
         i = i + 1
     result
 
@@ -295,12 +334,16 @@ fn byte_to_hex(byte_val: i64) -> text:
 #   length: Desired length
 # Returns: Padded bytes
 fn pad_to_length(data: [i64], length: i64) -> [i64]:
-    var result = data
+    var result: [i64] = []
     val data_len = data.len()
+    var j = 0
+    while j < data_len:
+        result.push(byte_at(data, j))
+        j = j + 1
     var i = data_len
 
     while i < length:
-        result = append(result, 0)
+        result.push(0)
         i = i + 1
 
     result
@@ -311,14 +354,14 @@ fn pad_to_length(data: [i64], length: i64) -> [i64]:
 #   value: XOR value
 # Returns: XORed bytes
 fn xor_with_byte(data: [i64], value: i64) -> [i64]:
-    var result = []
+    var result: [i64] = []
     val data_len = data.len()
     var i = 0
 
     while i < data_len:
         val byte_val = byte_at(data, i)
         val xored = xor(byte_val, value)
-        result = append(result, xored)
+        result.push(xored)
         i = i + 1
 
     result
@@ -329,13 +372,18 @@ fn xor_with_byte(data: [i64], value: i64) -> [i64]:
 #   b: Second byte array
 # Returns: Concatenated bytes
 fn concat_bytes(a: [i64], b: [i64]) -> [i64]:
-    var result = a
+    var result: [i64] = []
+    val a_len = a.len()
+    var ai = 0
+    while ai < a_len:
+        result.push(byte_at(a, ai))
+        ai = ai + 1
     val b_len = b.len()
     var i = 0
 
     while i < b_len:
         val byte_val = byte_at(b, i)
-        result = append(result, byte_val)
+        result.push(byte_val)
         i = i + 1
 
     result
@@ -367,7 +415,7 @@ fn slice(data: [i64], start: i64, end: i64) -> [i64]:
 
     while i < safe_end:
         val byte_val = byte_at(data, i)
-        result = append(result, byte_val)
+        result.push(byte_val)
         i = i + 1
 
     result
@@ -441,14 +489,14 @@ fn tls_sha256(data: [i64]) -> [i64]:
 
     # Append original length in bits as 64-bit big-endian
     val bit_length = data_len * 8
-    padded = append(padded, 0)
-    padded = append(padded, 0)
-    padded = append(padded, 0)
-    padded = append(padded, 0)
-    padded = append(padded, (bit_length >> 24) & 255)
-    padded = append(padded, (bit_length >> 16) & 255)
-    padded = append(padded, (bit_length >> 8) & 255)
-    padded = append(padded, bit_length & 255)
+    padded.push((bit_length >> 56) & 255)
+    padded.push((bit_length >> 48) & 255)
+    padded.push((bit_length >> 40) & 255)
+    padded.push((bit_length >> 32) & 255)
+    padded.push((bit_length >> 24) & 255)
+    padded.push((bit_length >> 16) & 255)
+    padded.push((bit_length >> 8) & 255)
+    padded.push(bit_length & 255)
 
     # Process each 64-byte block
     val total_len = padded.len()

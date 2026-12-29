@@ -1006,7 +1006,7 @@ fn _sdn_inline_dup_issues(s: text, prefix: text, line: i64, colbase: i64) -> [Sd
         return out
     val is_dict = s.starts_with("{{")
     val inner = s.slice(1, s.byte_len() - 1)
-    var seen: [text] = []
+    var seen: Dict<text, bool> = {}
     var idx = 0
     for p in _sdn_split_top_commas_offsets(inner):
         val pcol = colbase + 1 + p.offset
@@ -1015,10 +1015,10 @@ fn _sdn_inline_dup_issues(s: text, prefix: text, line: i64, colbase: i64) -> [Sd
             if ci >= 0:
                 val key = _sdn_decode_key(p.part.slice(0, ci).trim())
                 val path = _sdn_join_path(prefix, key)
-                if _sdn_list_has(seen, key):
+                if seen.contains_key(key):
                     out.push(SdnIssue(kind: "duplicate_key", path: path, message: "duplicate key '" + key + "'", line: line, col: pcol))
                 else:
-                    seen.push(key)
+                    seen[key] = true
                 val vs = p.part.slice(ci + 1, p.part.byte_len()).trim()
                 if vs.starts_with("[") or vs.starts_with("{{"):
                     var j = ci + 1
@@ -1094,7 +1094,7 @@ fn _sdn_issue_nested(lines: [text], start: i64, indent: i64, prefix: text, line_
 # Walk one mapping duplicate-key scope; sequence dispatch stays explicit.
 fn _sdn_issue_block(lines: [text], start: i64, indent: i64, prefix: text, line_base: i64 = 0) -> ([SdnIssue], i64):
     var out: [SdnIssue] = []
-    var seen: [text] = []
+    var seen: Dict<text, bool> = {}
     var i = start
     var running = true
     while running and i < lines.len():
@@ -1114,10 +1114,10 @@ fn _sdn_issue_block(lines: [text], start: i64, indent: i64, prefix: text, line_b
                     val key = _sdn_decode_key(t.slice(0, ci).trim())
                     val valstr = _sdn_strip_inline_comment(t.slice(ci + 1, t.byte_len())).trim()
                     val path = _sdn_join_path(prefix, key)
-                    if _sdn_list_has(seen, key):
+                    if seen.contains_key(key):
                         out.push(SdnIssue(kind: "duplicate_key", path: path, message: "duplicate key '" + key + "'", line: line_base + i + 1, col: ind + 1))
                     else:
-                        seen.push(key)
+                        seen[key] = true
                     if valstr == "":
                         val child = _sdn_issue_nested(lines, i + 1, ind + 1, path, line_base)
                         for e in child.0:
@@ -1180,6 +1180,12 @@ fn _sdn_scan_depth_entries(s: text) -> (i64, i64):
         else:
             if c == 34:
                 in_str = true
+            elif c == 35:
+                # Skip `# ...` comment to end of line so quotes/brackets in
+                # comments cannot blind the depth or entry bomb guards.
+                while i < b.len() and b[i].to_i64() != 10:
+                    i = i + 1
+                continue
             else:
                 if c == 123 or c == 91:
                     stack.push(0)
@@ -1208,11 +1214,30 @@ fn _sdn_scan_depth_entries(s: text) -> (i64, i64):
 fn _sdn_max_indent_of(s: text) -> i64:
     var max_ind = 0
     for line in _sdn_split_lines(s):
-        if line.trim() != "":
+        val t = line.trim()
+        if t != "" and not t.starts_with("#"):
             val ind = _sdn_indent(line)
             if ind > max_ind:
                 max_ind = ind
     max_ind
+
+# Count maximum distinct block-indentation nesting depth (catches 1-space-per-level
+# indentation bombs that stay under _sdn_max_indent_of's column threshold).
+fn _sdn_max_block_depth_of(s: text) -> i64:
+    var indent_stack: [i64] = []
+    var max_depth = 0
+    for line in _sdn_split_lines(s):
+        val t = line.trim()
+        if t == "" or t.starts_with("#"):
+            continue
+        val ind = _sdn_indent(line)
+        while indent_stack.len() > 0 and indent_stack[indent_stack.len() - 1] > ind:
+            indent_stack.pop()
+        if indent_stack.len() == 0 or indent_stack[indent_stack.len() - 1] < ind:
+            indent_stack.push(ind)
+            if indent_stack.len() > max_depth:
+                max_depth = indent_stack.len()
+    max_depth
 
 # Enforce structural limits on a parsed value: max nesting depth 64, max
 # entries per collection 65536.
@@ -1265,7 +1290,7 @@ fn _sdn_check_limits(v: SdnValue, depth: i64) -> Result<bool, text>:
 # Parse untrusted input with structural limits: 1 MiB total size, max nesting
 # depth 64, max 65536 entries per collection. Violations are errors.
 pub fn parse_untrusted(source: text) -> Result<SdnValue, text>:
-    if source.len() > 1048576:
+    if source.byte_len() > 1048576:
         return Err("input exceeds size limit")
     # Pre-parse guards reject structural bombs before the parser runs.
     val scan = _sdn_scan_depth_entries(source)
@@ -1274,6 +1299,8 @@ pub fn parse_untrusted(source: text) -> Result<SdnValue, text>:
     if scan.1 > 65536:
         return Err("collection entry count exceeds limit of 65536")
     if _sdn_max_indent_of(source) > 1024:
+        return Err("nesting depth exceeds limit of 64")
+    if _sdn_max_block_depth_of(source) > 64:
         return Err("nesting depth exceeds limit of 64")
     match parse(source):
         case Ok(v):

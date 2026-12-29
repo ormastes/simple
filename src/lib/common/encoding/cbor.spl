@@ -188,6 +188,8 @@ fn _cb_append(dest: [u8], src: [u8]) -> [u8]:
 # major_type must already be the high-3-bit value shifted left (e.g., 0x00, 0x20, 0x40 ...)
 
 fn _cb_head_len(n: i64) -> i64:
+    if n < 0:
+        return 0
     if n <= 23:
         return 1
     if n <= 255:
@@ -211,6 +213,8 @@ fn _cb_encode_head(major: i64, n: i64) -> [u8]:
       n in [65536, 2^32-1] → 5 bytes: major | 26, n (BE32)
       else                → 9 bytes: major | 27, n (BE64)
     """
+    if n < 0:
+        return []
     if n <= 23:
         return [_cb_mask8(major | n).to_u8()]
     if n <= 255:
@@ -266,7 +270,7 @@ fn cbor_encode_negint(n: i64) -> [u8]:
     if n >= 0:
         _cb_encode_head(0x20, 0)
     else:
-        _cb_encode_head(0x20, -1 - n)
+        _cb_encode_head(0x20, -(n + 1))
 
 fn cbor_encode_int(n: i64) -> [u8]:
     """Encode a signed integer as CBOR.
@@ -277,7 +281,7 @@ fn cbor_encode_int(n: i64) -> [u8]:
     if n >= 0:
         _cb_encode_head(0x00, n)
     else:
-        _cb_encode_head(0x20, -1 - n)
+        _cb_encode_head(0x20, -(n + 1))
 
 fn _cb_encode_prefixed(major: i64, data: [u8], dlen: i64) -> [u8]:
     val hdr_len = _cb_head_len(dlen)
@@ -458,22 +462,23 @@ fn cbor_decode_type(data: [u8], offset: i64) -> list:
     val fb = _cb_read_u8(data, offset)
     val major = (fb >> 5) & 0x07
     val additional = fb & 0x1F
+    val rem = dlen - offset
     if additional <= 23:
         return [major, additional, additional, 1]
     if additional == 24:
-        if offset + 1 >= dlen:
+        if rem < 2:
             return [-1, -1, -1, 0]
         return [major, 24, _cb_read_u8(data, offset + 1), 2]
     if additional == 25:
-        if offset + 2 >= dlen:
+        if rem < 3:
             return [-1, -1, -1, 0]
         return [major, 25, _cb_decode_u16_be(data, offset + 1), 3]
     if additional == 26:
-        if offset + 4 >= dlen:
+        if rem < 5:
             return [-1, -1, -1, 0]
         return [major, 26, _cb_decode_u32_be(data, offset + 1), 5]
     if additional == 27:
-        if offset + 8 >= dlen:
+        if rem < 9:
             return [-1, -1, -1, 0]
         return [major, 27, _cb_decode_u64_be(data, offset + 1), 9]
     # unsupported additional info (28-31: reserved / indefinite)
@@ -608,8 +613,11 @@ fn _cb_decode_within(data: [u8], offset: i64, levels: i64) -> (CborValue, i64):
         return (CborValue.Null, offset)
     if major >= 4 and major <= 6 and levels <= 0:
         return (CborValue.Null, offset)
-    # An item has at least one byte.
-    if (major == 4 or major == 5) and raw_val > data.len():
+    # Each array item needs at least 1 byte; each map entry needs at least 2 bytes.
+    val remaining = data.len() - (offset + hdr_consumed)
+    if major == 4 and raw_val > remaining:
+        return (CborValue.Null, offset)
+    if major == 5 and raw_val > remaining / 2:
         return (CborValue.Null, offset)
 
     # Major type 0: unsigned integer

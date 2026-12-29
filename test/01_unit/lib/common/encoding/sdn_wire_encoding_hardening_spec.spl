@@ -1,0 +1,244 @@
+use std.spec.{describe, it, expect}
+use std.common.encoding.base58.{base58check_encode, base58check_decode, base58_decode, base58_encode, Base58Error}
+use std.common.encoding.bencode.{bencode_decode_value, bencode_decode_int, bencode_encode_bytes}
+use std.common.encoding.bson.{BsonValue, bson_encode, bson_decode}
+use std.common.encoding.cbor.{cbor_encode_uint, cbor_encode_array_header, cbor_encode_map_header, cbor_encode_tag, cbor_encode_int, cbor_decode_type, cbor_decode_int, cbor_decode}
+use std.common.encoding.cose.{COSE_ERR_BAD_SIGNATURE, cose_sign1_verify}
+use std.common.encoding.ini.{ini_parse, ini_get}
+use std.common.encoding.protobuf.{pb_decode_varint, pb_encode_field_string, pb_decode_field}
+use std.common.encoding.protobuf_wire.{pb_bytes_to_text, pb_read_varint, pb_read_field}
+use std.common.encoding.reed_solomon.{rs_encode, rs_decode, gf_pow}
+use std.common.encoding.toml.{toml_parse, toml_get, toml_get_array}
+use std.common.sdn.parser.{parse, parse_untrusted, parse_with_issues}
+use std.common.sdn.lossless_patch_v1.{sdn_patch_set_scalar_v1, sdn_patch_insert_child_v1, sdn_lossless_preview_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.value_limits_v1.{sdn_validate_value_limits_v1}
+use std.common.sdn.query.{sdn_query_get}
+use os.crypto.ed25519.{ed25519_keypair_from_seed}
+
+val I64_MAX_VAL: i64 = 9223372036854775807
+val I64_MIN_VAL: i64 = -9223372036854775807 - 1
+
+describe "Base58Check hardening":
+    it "round-trips valid payload and rejects corrupted checksum in every byte":
+        val payload: [u8] = [1u8, 2u8, 3u8, 4u8]
+        val enc = base58check_encode(payload, 0)
+        val ok = base58check_decode(enc)
+        expect(ok.is_ok()).to_equal(true)
+        val raw = base58_decode(enc).unwrap()
+        val last = raw.len() - 1
+        var off = 0
+        while off < 4:
+            var bad: [u8] = []
+            var i = 0
+            while i < raw.len():
+                if i == last - off:
+                    bad.push((raw[i].to_i64() ^ 1).to_u8())
+                else:
+                    bad.push(raw[i])
+                i = i + 1
+            val bad_enc = base58_encode(bad)
+            val res = base58check_decode(bad_enc)
+            expect(res.is_err()).to_equal(true)
+            off = off + 1
+
+describe "Bencode hardening":
+    it "rejects deeply nested lists and dicts":
+        var open_l: [text] = []
+        var close_l: [text] = []
+        var i = 0
+        while i < 129:
+            open_l.push("l")
+            close_l.push("e")
+            i = i + 1
+        val deep_list = open_l.join("") + close_l.join("")
+        expect(bencode_decode_value(deep_list).is_err()).to_equal(true)
+
+        var open_d: [text] = []
+        var j = 0
+        while j < 129:
+            open_d.push("d1:a")
+            j = j + 1
+        val deep_dict = open_d.join("") + "i0e" + close_l.join("")
+        expect(bencode_decode_value(deep_dict).is_err()).to_equal(true)
+
+    it "rejects overflowing string length and decodes i64::MIN":
+        expect(bencode_decode_value("9223372036854775807:x").is_err()).to_equal(true)
+        val min_res = bencode_decode_int("i-9223372036854775808e", 0)
+        expect(min_res[0]).to_equal("-9223372036854775808")
+        expect(bencode_encode_bytes([65u8, 66u8])).to_equal([50u8, 58u8, 65u8, 66u8])
+
+describe "BSON hardening":
+    it "rejects deeply nested embedded documents":
+        # Build 129 nested docs: len(4) + 0x03 + "a\0" + inner + 0x00
+        var buf: [u8] = [5u8, 0u8, 0u8, 0u8, 0u8]
+        var d = 0
+        while d < 129:
+            val total = 4 + 1 + 2 + buf.len() + 1
+            var outer: [u8] = []
+            outer.push((total & 0xFF).to_u8())
+            outer.push(((total >> 8) & 0xFF).to_u8())
+            outer.push(((total >> 16) & 0xFF).to_u8())
+            outer.push(((total >> 24) & 0xFF).to_u8())
+            outer.push(0x03u8)
+            outer.push(0x61u8)
+            outer.push(0x00u8)
+            for b in buf:
+                outer.push(b)
+            outer.push(0x00u8)
+            buf = outer
+            d = d + 1
+        expect(bson_decode(buf).is_err()).to_equal(true)
+
+    it "rejects negative binary length and regex overflowing embedded doc boundary":
+        # {"b": bin len=-1, subtype=0}
+        val neg_bin: [u8] = [13u8, 0u8, 0u8, 0u8, 0x05u8, 0x62u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8, 0u8]
+        expect(bson_decode(neg_bin).is_err()).to_equal(true)
+        # {"e": {"r": regex without terminator inside embedded doc, null lives in outer doc}}
+        val bad_rx: [u8] = [
+            19u8, 0u8, 0u8, 0u8,
+            0x03u8, 0x65u8, 0u8,
+            10u8, 0u8, 0u8, 0u8, 0x0Bu8, 0x72u8, 0u8, 0x61u8, 0x62u8, 0x63u8,
+            0u8, 0u8
+        ]
+        expect(bson_decode(bad_rx).is_err()).to_equal(true)
+
+    it "encodes multi-byte UTF-8 string length accurately without spurious NUL":
+        val doc = BsonValue.Doc([("k", BsonValue.Str("café"))])
+        val enc = bson_encode(doc).unwrap()
+        # 4 (doc len) + 1 (0x02) + 2 ("k\0") + 4 (str len = 5+1=6) + 5 ("café") + 1 (\0) + 1 (doc \0) = 18
+        expect(enc.len()).to_equal(18)
+
+describe "CBOR hardening":
+    it "rejects negative arguments in unsigned/header/tag encoders":
+        expect(cbor_encode_uint(-1).len()).to_equal(0)
+        expect(cbor_encode_array_header(-1).len()).to_equal(0)
+        expect(cbor_encode_map_header(-1).len()).to_equal(0)
+        expect(cbor_encode_tag(-1).len()).to_equal(0)
+
+    it "round-trips i64::MIN and guards huge decode offsets and impossible map counts":
+        val encoded = cbor_encode_int(I64_MIN_VAL)
+        val decoded = cbor_decode_int(encoded, 0)
+        expect(decoded[0]).to_equal(I64_MIN_VAL)
+        expect(decoded[1]).to_equal(encoded.len())
+        expect(cbor_decode_type([0x1Bu8], I64_MAX_VAL)[3]).to_equal(0)
+        # Map header claiming 2 pairs (4 items) with only 2 trailing bytes
+        expect(cbor_decode([0xA2u8, 0x01u8, 0x02u8], 0).1).to_equal(0)
+
+describe "COSE hardening":
+    it "rejects Ed25519 signature shorter than 64 bytes":
+        val seed: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8]
+        val pair = ed25519_keypair_from_seed(seed)
+        # [protected={1:-8}, unprotected={}, payload=h'hi', sig=h'00']
+        val msg: [i64] = [0xD2, 0x84, 0x43, 0xA1, 0x01, 0x27, 0xA0, 0x42, 0x68, 0x69, 0x41, 0x00]
+        val res = cose_sign1_verify(msg, pair.1)
+        expect(res.1).to_equal(COSE_ERR_BAD_SIGNATURE)
+
+describe "INI hardening":
+    it "handles UTF-8 section headers, rejects blank sections, and preserves '=' in values":
+        val content = "[café]\nurl = https://example.com?a=1&b=2\n[   ]\nblank = ignored\n"
+        val entries = ini_parse(content)
+        expect(ini_get(entries, "café", "url")).to_equal("https://example.com?a=1&b=2")
+        expect(ini_get(entries, "", "blank")).to_equal("")
+
+describe "Protobuf and protobuf_wire hardening":
+    it "rejects unterminated and overflowing 10-byte varints":
+        val unterminated: [u8] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8]
+        expect(pb_decode_varint(unterminated, 0)[1]).to_equal(0)
+        val overflow: [u8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x02u8]
+        expect(pb_decode_varint(overflow, 0)[1]).to_equal(0)
+
+    it "encodes UTF-8 string fields with exact byte length":
+        val enc = pb_encode_field_string(1, "café")
+        # tag(0x0A) + len(5) + "café"(5 UTF-8 bytes) = 7 bytes
+        expect(enc.len()).to_equal(7)
+        val field = pb_decode_field(enc, 0)
+        expect(field[3]).to_equal(7)
+
+    it "decodes i64::MIN in pb_read_varint and converts bytes to text linearly":
+        val min_varint: [i64] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]
+        val vr = pb_read_varint(min_varint, 0)
+        expect(vr.0).to_equal(I64_MIN_VAL)
+        expect(vr.1).to_equal(10)
+        var ascii_bytes: [i64] = []
+        var i = 0
+        while i < 200:
+            ascii_bytes.push(65)
+            i = i + 1
+        expect(pb_bytes_to_text(ascii_bytes, 0, 200).byte_len()).to_equal(200)
+        # Truncated fixed32
+        expect(pb_read_field([0x0D, 0x01, 0x02], 0).3).to_equal(0)
+
+describe "Reed-Solomon hardening":
+    it "rejects overflowing parity_count, duplicate erasures, and huge gf_pow exponent":
+        expect(rs_encode([1u8, 2u8, 3u8], I64_MAX_VAL).is_err()).to_equal(true)
+        val encoded = rs_encode([1u8, 2u8, 3u8], 2).unwrap()
+        expect(rs_decode(encoded, 2, [1, 1]).is_err()).to_equal(true)
+        expect(gf_pow(2, I64_MAX_VAL)).to_equal(gf_pow(2, I64_MAX_VAL % 255))
+
+describe "TOML hardening":
+    it "preserves 'end' array elements and skips empty keys and malformed sections":
+        val doc = "items = [\"a\", \"end\", \"b\"]\n= 123\n[]\n[sec] junk\nok = \"x\\ny\"\n"
+        val entries = toml_parse(doc)
+        expect(toml_get_array(entries, "items")).to_equal(["a", "end", "b"])
+        expect(toml_get(entries, "")).to_equal("")
+        expect(toml_get(entries, "sec.ok")).to_equal("")
+        expect(toml_get(entries, "ok")).to_equal("x\ny")
+
+describe "SDN parser, patch, limits, query, and value hardening":
+    it "does not let comment quotes blind parse_untrusted bracket depth guard":
+        var opens: [text] = []
+        var closes: [text] = []
+        var i = 0
+        while i < 70:
+            opens.push("[")
+            closes.push("]")
+            i = i + 1
+        val bomb = "# comment with \" unmatched quote\n" + opens.join("") + "1" + closes.join("")
+        expect(parse_untrusted(bomb).is_err()).to_equal(true)
+
+    it "rejects 1-space-per-level indentation nesting bombs in parse_untrusted":
+        var lines: [text] = []
+        var d = 0
+        while d < 70:
+            var sp: [text] = []
+            var s = 0
+            while s < d:
+                sp.push(" ")
+                s = s + 1
+            lines.push(sp.join("") + "k" + d.to_text() + ":")
+            d = d + 1
+        lines.push("                                                                      leaf: 1")
+        expect(parse_untrusted(lines.join("\n")).is_err()).to_equal(true)
+
+    it "detects duplicate keys via O(N) map lookup in parse_with_issues":
+        val res = parse_with_issues("a: 1\nb: 2\na: 3\n").unwrap()
+        expect(res.1.len()).to_equal(1)
+
+    it "rejects newline and key injection in lossless_patch_v1":
+        val src = "a: 1\n"
+        expect(sdn_lossless_preview_v1(src, [sdn_patch_set_scalar_v1("a", "1\nevil: 2")]).is_err()).to_equal(true)
+        expect(sdn_lossless_preview_v1(src, [sdn_patch_insert_child_v1("", "bad:key", "1")]).is_err()).to_equal(true)
+        expect(sdn_lossless_preview_v1(src, [sdn_patch_insert_child_v1("", "bad\nkey", "1")]).is_err()).to_equal(true)
+        expect(sdn_lossless_preview_v1(src, [sdn_patch_insert_child_v1("", " ", "1")]).is_err()).to_equal(true)
+
+    it "rejects oversized patch batches in lossless_patch_v1":
+        val src = "a: 1\n"
+        var ops = []
+        var i = 0
+        while i < 4097:
+            ops.push(sdn_patch_set_scalar_v1("a", "1"))
+            i = i + 1
+        expect(sdn_lossless_preview_v1(src, ops).is_err()).to_equal(true)
+
+    it "counts UTF-8 bytes in sdn_validate_value_limits_v1":
+        val limits = SdnStrictLimitsV1(max_source_bytes: 4, max_depth: 8, max_nodes: 10, max_rows: 10, max_cells: 10, max_columns: 10)
+        # "café" is 4 chars, 5 UTF-8 bytes -> must exceed max_source_bytes=4
+        expect(sdn_validate_value_limits_v1(SdnValue.String("café"), limits).is_err()).to_equal(true)
+
+    it "rejects overflowing array indices in query and SdnValue.get":
+        val qres = sdn_query_get("a: [10, 20]\n", "test.sdn", "a[99999999999999999999]")
+        expect(qres.status).to_equal("invalid_query")
+        val arr = SdnValue.Array([SdnValue.Int(42)])
+        expect(arr.get("99999999999999999999").is_none()).to_equal(true)
