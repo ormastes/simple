@@ -49,6 +49,26 @@ Stop the daemon cleanly:
 buildrunner scheduler-stop --dir ~/.cache/simple/local_scheduler
 ```
 
+## Bootstrap P1 / P2 & `resume-stage2-from-cache.sh`
+
+Enable coarse phase grants across bootstrap runs without touching the sealed Stage 2 environment allowlist:
+
+```sh
+sh scripts/bootstrap/bootstrap.shs --full --local-scheduler-dir ~/.cache/simple/local_scheduler
+# or via environment variable for phase1.shs, phase2.shs, or resume-stage2-from-cache.sh:
+SIMPLE_LOCAL_SCHEDULER_DIR=~/.cache/simple/local_scheduler sh scripts/bootstrap/phase1.shs
+SIMPLE_LOCAL_SCHEDULER_DIR=~/.cache/simple/local_scheduler sh scripts/bootstrap/phase2.shs
+SIMPLE_LOCAL_SCHEDULER_DIR=~/.cache/simple/local_scheduler sh scripts/bootstrap/resume-stage2-from-cache.sh /abs/path/to/build/out
+```
+
+When `SIMPLE_LOCAL_SCHEDULER_DIR` is unset, `scripts/bootstrap/bootstrap-local-scheduler.shs` is a zero-overhead no-op. Set `SIMPLE_LOCAL_SCHEDULER_REQUIRED=1` to fail closed with exit `75` if the client binary or daemon is unreachable.
+
+The standalone helper entrypoint `src/app/buildrunner/local_scheduler_main.spl` builds `simple_local_scheduler` with zero `src/compiler/**` dependencies so early-bootstrap P1/P2 runs can coordinate before the full `simple_build_runner` binary exists. `bootstrap-local-scheduler.shs` checks `SIMPLE_LOCAL_SCHEDULER_CLIENT`, then `simple_local_scheduler` or `simple_build_runner` under `bin/release/*/` and `PATH`.
+
+## Parallel Test Runner Bridge
+
+Setting `SIMPLE_LOCAL_SCHEDULER_DIR` also enables `src/app/test_runner/nogc_sync_mut/local_scheduler_bridge_v1.spl` inside `test_runner_async.spl`: parallel test runs register as `tr-<pid>`, clamp their worker cap on daemon status refreshes (pausing at `0` under `drain`/`emergency`), acquire `ACTION_CLASS_TEST` grants per worker, and release them on exit/timeout so builds and tests share one host budget.
+
 ## Key Behaviors
 
 - **CPU-bound saturation:** Grants up to each action's `max_cpu_slots` within effective CPU quota minus reserve and external contention.

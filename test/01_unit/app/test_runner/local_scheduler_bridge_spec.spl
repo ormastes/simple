@@ -1,0 +1,134 @@
+use std.spec.{describe, it, expect, step}
+use std.daemon_sdk.types.{daemon_request_new}
+use std.daemon_sdk.daemon.{daemon_runner_start}
+use std.daemon_sdk.protocol.{write_daemon_request, read_daemon_response}
+use std.io_runtime.{getpid}
+use app.io.file_ops.{secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use app.test_runner.nogc_sync_mut.local_scheduler_bridge_v1.{
+    test_runner_local_scheduler_cap_from_status_v1,
+    test_runner_local_scheduler_worker_cap_v1,
+    test_runner_local_scheduler_admit_worker_v1
+}
+use app.buildrunner.local_scheduler_types_v1.{
+    SCHED_PROTOCOL_VERSION_V1,
+    SCHED_REQ_REGISTER_SESSION, SCHED_REQ_SUBMIT_ACTION,
+    SCHED_REQ_COMPLETE_ACTION,
+    ACTION_CLASS_CODEGEN, ACTION_CLASS_TEST,
+    PRESSURE_NORMAL, PRESSURE_CONSTRAINED, PRESSURE_DRAIN, PRESSURE_EMERGENCY,
+    ADMIT_GRANTED,
+    SchedulerCapacitySnapshotV1, scheduler_config_default_v1
+}
+use app.buildrunner.local_scheduler_core_v1.{scheduler_update_capacity_v1}
+use app.buildrunner.local_scheduler_daemon_v1.{
+    local_scheduler_daemon_config_v1,
+    local_scheduler_daemon_state_new_v1,
+    local_scheduler_handle_request_v1
+}
+
+val GIB: i64 = 1048576
+
+fn _bridge_cap(now_ms: i64) -> SchedulerCapacitySnapshotV1:
+    SchedulerCapacitySnapshotV1(
+        cpus: 4, cpu_quota_milli: -1, idle_cpu_milli: 4000,
+        external_cpu_contention_milli: 0,
+        mem_total_kib: 16 * GIB, mem_available_kib: 12 * GIB, host_reserve_kib: 2 * GIB,
+        cgroup_readable: false, cgroup_max_kib: -1, cgroup_headroom_kib: -1,
+        cgroup_high_events: 0, cgroup_max_events: 0,
+        cgroup_oom_events: 0, cgroup_oom_kill_events: 0,
+        managed_mem_limit_kib: 6 * GIB, managed_mem_current_kib: 0,
+        psi_some_avg10_x100: -1, psi_full_avg10_x100: -1,
+        external_peer_reserved_kib: 0,
+        domain_id: "tr|bridge|v2", enforcement_kind: "systemd-scope",
+        sampled_at_ms: now_ms
+    )
+
+describe "test_runner local scheduler bridge":
+    it "computes worker cap under normal, constrained, drain, and emergency pressure":
+        step("Normal pressure clamps by RAM and CPU slots")
+        expect(test_runner_local_scheduler_cap_from_status_v1(8, 2048, PRESSURE_NORMAL, 4, 6 * GIB, 1)).to_equal(3)
+        expect(test_runner_local_scheduler_cap_from_status_v1(8, 1024, PRESSURE_NORMAL, 2, 16 * GIB, 1)).to_equal(2)
+        step("Normal with zero active grants keeps 1 forward-progress slot")
+        expect(test_runner_local_scheduler_cap_from_status_v1(4, 2048, PRESSURE_NORMAL, 0, 1 * GIB, 0)).to_equal(1)
+        step("Drain and emergency pause new test worker spawns cleanly (0)")
+        expect(test_runner_local_scheduler_cap_from_status_v1(4, 1024, PRESSURE_DRAIN, 4, 8 * GIB, 1)).to_equal(0)
+        expect(test_runner_local_scheduler_cap_from_status_v1(4, 1024, PRESSURE_EMERGENCY, 4, 8 * GIB, 1)).to_equal(0)
+        step("Constrained pressure with active work honors tight residual RAM")
+        expect(test_runner_local_scheduler_cap_from_status_v1(4, 2048, PRESSURE_CONSTRAINED, 4, 1 * GIB, 1)).to_equal(0)
+
+    it "falls back gracefully when scheduler daemon is unreachable":
+        val missing_dir = "/tmp/bls-bridge-missing-{getpid()}"
+        expect(test_runner_local_scheduler_worker_cap_v1(missing_dir, 4, 2048, 200)).to_equal(4)
+        val admit = test_runner_local_scheduler_admit_worker_v1(missing_dir, "tr-1", "t-0", 2048, 200)
+        expect(admit.0).to_equal(true)
+        expect(admit.3).to_equal("unreachable")
+
+    it "shares one managed 6 GiB budget between a build grant and a test worker over daemon spool":
+        val tmp_dir = secure_temp_dir_raw("/tmp", "bls-tr-bridge-")
+        val dcfg = local_scheduler_daemon_config_v1(tmp_dir, 10)
+        var runner = daemon_runner_start(dcfg)
+        var ds = local_scheduler_daemon_state_new_v1(tmp_dir, scheduler_config_default_v1(), "tr|bridge|v2", false, 1000)
+        ds.core = scheduler_update_capacity_v1(ds.core, _bridge_cap(9999999999999), 1000).0
+
+        var reg_b = daemon_request_new(SCHED_REQ_REGISTER_SESSION)
+        reg_b.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+        reg_b.set_field("session_id", "build-1")
+        reg_b.set_field("client_pid", "{getpid()}")
+        var reg_t = daemon_request_new(SCHED_REQ_REGISTER_SESSION)
+        reg_t.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+        reg_t.set_field("session_id", "tr-1")
+        reg_t.set_field("client_pid", "{getpid()}")
+        val _ = write_daemon_request(reg_b, dcfg.request_dir)
+        val _ = write_daemon_request(reg_t, dcfg.request_dir)
+        ds = runner.run_poll_cycle_owned_v1(ds, local_scheduler_handle_request_v1)
+
+        var sub_b = daemon_request_new(SCHED_REQ_SUBMIT_ACTION)
+        sub_b.set_field("session_id", "build-1")
+        sub_b.set_field("action_id", "compile-1")
+        sub_b.set_field("action_class", ACTION_CLASS_CODEGEN)
+        sub_b.set_field("min_cpu_slots", "2")
+        sub_b.set_field("max_cpu_slots", "2")
+        sub_b.set_field("est_ram_kib", "{4 * GIB}")
+        sub_b.set_field("has_estimate", "true")
+        val _ = write_daemon_request(sub_b, dcfg.request_dir)
+        ds = runner.run_poll_cycle_owned_v1(ds, local_scheduler_handle_request_v1)
+        val resp_b = read_daemon_response(sub_b.id, dcfg.response_dir)
+        expect(resp_b.get_field("outcome")).to_equal(ADMIT_GRANTED)
+
+        step("Only 2 GiB / 2 CPU remain for test_runner; 2 GiB worker fits, second 2 GiB worker queues")
+        var sub_t1 = daemon_request_new(SCHED_REQ_SUBMIT_ACTION)
+        sub_t1.set_field("session_id", "tr-1")
+        sub_t1.set_field("action_id", "spec-1")
+        sub_t1.set_field("action_class", ACTION_CLASS_TEST)
+        sub_t1.set_field("min_cpu_slots", "1")
+        sub_t1.set_field("max_cpu_slots", "1")
+        sub_t1.set_field("est_ram_kib", "{2 * GIB}")
+        sub_t1.set_field("has_estimate", "true")
+        var sub_t2 = daemon_request_new(SCHED_REQ_SUBMIT_ACTION)
+        sub_t2.set_field("session_id", "tr-1")
+        sub_t2.set_field("action_id", "spec-2")
+        sub_t2.set_field("action_class", ACTION_CLASS_TEST)
+        sub_t2.set_field("min_cpu_slots", "1")
+        sub_t2.set_field("max_cpu_slots", "1")
+        sub_t2.set_field("est_ram_kib", "{2 * GIB}")
+        sub_t2.set_field("has_estimate", "true")
+        val _ = write_daemon_request(sub_t1, dcfg.request_dir)
+        val _ = write_daemon_request(sub_t2, dcfg.request_dir)
+        ds = runner.run_poll_cycle_owned_v1(ds, local_scheduler_handle_request_v1)
+        expect(ds.core.active_grants.len()).to_equal(2)
+        expect(ds.core.queued_actions.len()).to_equal(1)
+
+        step("Completing the build grant immediately admits the queued test worker")
+        var comp_b = daemon_request_new(SCHED_REQ_COMPLETE_ACTION)
+        comp_b.set_field("daemon_generation", resp_b.get_field("daemon_generation"))
+        comp_b.set_field("grant_id", resp_b.get_field("grant_id"))
+        comp_b.set_field("exit_code", "0")
+        comp_b.set_field("termination_cause", "exited")
+        comp_b.set_field("peak_ram_kib", "{3 * GIB}")
+        comp_b.set_field("duration_ms", "1500")
+        val _ = write_daemon_request(comp_b, dcfg.request_dir)
+        ds = runner.run_poll_cycle_owned_v1(ds, local_scheduler_handle_request_v1)
+        expect(ds.core.queued_actions.len()).to_equal(0)
+        expect(ds.core.active_grants.len()).to_equal(2)
+        runner.shutdown()
+        val _ = dir_remove_all(tmp_dir)

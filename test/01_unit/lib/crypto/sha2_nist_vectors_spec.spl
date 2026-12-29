@@ -21,6 +21,8 @@ use std.spec.step
 use std.spipe.*
 use std.crypto.sha256.{sha256_text, sha256_bytes}
 use std.crypto.sha512.{sha512_text, sha512_bytes}
+use std.common.crypto.sha512.{sha512_family_iv, sha512_family_block, sha512_family_absorb, sha512_family_words_to_bytes}
+use std.common.crypto.x25519_mlkem768.raw_workload_binding.{x25519_mlkem768_raw_workload_sha256}
 use std.crypto.types.{bytes_to_hex}
 
 
@@ -110,3 +112,64 @@ describe "SHA-512 NIST FIPS 180-4 test vectors":
         #                        6d9ccbc6f24093a25704faaa72bd21a5f337ca9ec92f32369d24e6b9fae954d8
         val input = _make_1024_a()
         expect(bytes_to_hex(sha512_bytes(input))).to_equal("74b22492e3b9a86a9c93c23a69f821ebafa429302c1f4054b4bc37356a4bae056d9ccbc6f24093a25704faaa72bd21a5f337ca9ec92f32369d24e6b9fae954d8")
+
+# ============================================================================
+# Writes to array parameters reach the caller
+# ============================================================================
+# The word-level SHA-512 core fills arrays that its caller owns, and the raw
+# workload binding appends to its caller's buffer. Under `simple run` the caller
+# sees such a write only through a `mut` parameter. Without it every SHA-512
+# digest was the bare IV and the binding hashed an empty buffer
+# (doc/08_tracking/bug/crypto_plain_array_param_writes_lost_under_run_2026-12-29.md).
+
+fn _bytes_7n3(count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(((i * 7 + 3) & 255).to_u8())
+        i = i + 1
+    out
+
+fn _bytes_from(first: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push((i + first).to_u8())
+        i = i + 1
+    out
+
+fn _list_from(first: i64) -> list:
+    var out = []
+    var i = 0
+    while i < 32:
+        out.push(i + first)
+        i = i + 1
+    out
+
+describe "Writes to array parameters reach the caller":
+
+    it "SHA-512 absorb leaves the digest in the caller's state and the last block in the caller's block":
+        # @req REQ-SSPEC-UNIT
+        step("SHA-512 absorb leaves the digest in the caller's state and the last block in the caller's block")
+        var st = sha512_family_iv(64)
+        var w = sha512_family_block()
+        sha512_family_absorb(st, [0x61u8, 0x62u8, 0x63u8], 0, w)
+        expect(bytes_to_hex(sha512_family_words_to_bytes(st, 8))).to_equal("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+        expect(bytes_to_hex(sha512_family_words_to_bytes(w, 1))).to_equal("6162638000000000")
+
+    it "SHA-512 matches python3 hashlib where the padding moves to a second block":
+        # @req REQ-SSPEC-UNIT
+        step("SHA-512 matches python3 hashlib where the padding moves to a second block")
+        expect(bytes_to_hex(sha512_bytes(_bytes_7n3(111)))).to_equal("68cffa6d0d76f309c9ce0d35280939f8e25990c43b7b086ccdf709be35b07d4ddba599541ff2b1c19d34ea49aeafb9659adb7ac3c0b078bb30a22d57fc6687ef")
+        expect(bytes_to_hex(sha512_bytes(_bytes_7n3(112)))).to_equal("d0865c524d1dddf7c23b799c413f5adcd7caefd3f66a9b49750ec81066012c25a8bcf94ddea6dc525691673097ca40e0101e897fc97218cfdb0704084e2bef4b")
+        expect(bytes_to_hex(sha512_bytes(_bytes_7n3(119)))).to_equal("236bdd7f38a611b5014b239245c381ae5d20a96f1e5b3178227c00056b7fa8c44ef54880085d82b7e20cd65f2bfda1326696c3f94a6a5bad0cb5ce289aa46167")
+        expect(bytes_to_hex(sha512_bytes(_bytes_7n3(127)))).to_equal("e0b6a20f1c0c88970a9340152cd5a1c1ecf3d3b8de55102741879438079473540133b812706e5dbec322c8c9523b6fc8c6d16ee626e87ad5fe3d2916afedc369")
+
+    it "the raw workload binding hashes what it appended":
+        # @req REQ-SSPEC-UNIT
+        step("the raw workload binding hashes what it appended")
+        # Reference: python3 hashlib.sha256 over schema, then label, 4-byte length and bytes of each field.
+        val bound = x25519_mlkem768_raw_workload_sha256(
+            _bytes_from(1), _list_from(2), _list_from(3), _bytes_from(4), _list_from(5))
+        expect(bound.is_ok()).to_equal(true)
+        expect(bound.unwrap()).to_equal("cff633d95ca07994a798965d7d40537da92bf74670232f4207ea71a9b8cd8f0d")

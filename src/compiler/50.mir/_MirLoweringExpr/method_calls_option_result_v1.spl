@@ -1057,11 +1057,11 @@ impl MirLowering:
         self.nil_locals.contains(local.id)
 
     me method_receiver_is_option_for_v1(receiver: HirExpr, local: LocalId, method: text) -> bool:
-        """`unwrap` / `is_some` / `is_none` have no Array meaning, so a
-        retained Optional type (`d.get(k)` over `[T]` values decodes to an
-        array-handle local typed `[T]?`) may win over the runtime-array flag
-        for them only. `map` / `unwrap_or` keep the array short-circuit."""
-        if method == "unwrap" or method == "expect" or method == "is_some" or method == "is_none":
+        """`unwrap` / `expect` / `unwrap_or` / `is_some` / `is_none` have no
+        Array meaning, so a retained Optional type (`d.get(k)` over `[T]`
+        values decodes to an array-handle local typed `[T]?`) may win over the
+        runtime-array flag for them only. `map` keeps the array short-circuit."""
+        if method == "unwrap" or method == "expect" or method == "unwrap_or" or method == "is_some" or method == "is_none":
             if self.option_inner_hir_type_for_local(receiver, local) != None:
                 return true
         self.method_receiver_is_option(receiver, local)
@@ -1529,8 +1529,17 @@ impl MirLowering:
         var result_is_optional = false
         var result_is_named = false
         var result_is_enum = false
+        var expect_message_expr: HirExpr? = None
+        var effective_default_expr: HirExpr? = default_expr
+        if val exp_probe = default_expr:
+            match exp_probe.kind:
+                case HirExprKind.TypeTest(exp_msg, exp_tag):
+                    if not exp_probe.has_type_ and exp_tag == "__result_expect_msg__":
+                        expect_message_expr = Some(exp_msg)
+                        effective_default_expr = None
+                case _: ()
         var is_nil_projection = false
-        if val proj_probe = default_expr:
+        if val proj_probe = effective_default_expr:
             match proj_probe.kind:
                 case HirExprKind.NilLit:
                     if proj_probe.has_type_ and proj_probe.type_.kind == HirTypeKind.Unit:
@@ -1594,7 +1603,7 @@ impl MirLowering:
                 supported = true
             case HirTypeKind.Unit:
                 supported = true
-            case HirTypeKind.Array(_, _):
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                 # The payload is already a runtime array handle. Keep its
                 # word intact; element decoding happens on indexing. An
                 # `unwrap_or(default)` default must itself lower to a runtime
@@ -1602,7 +1611,7 @@ impl MirLowering:
                 # fallback (`.ok`/`.err` projection) is not tagged as an array:
                 # it stays a handle-or-nil word tested by its presence bit.
                 var nil_fallback = false
-                if val fallback_probe = default_expr:
+                if val fallback_probe = effective_default_expr:
                     match fallback_probe.kind:
                         case HirExprKind.NilLit: nil_fallback = true
                         case _: ()
@@ -1625,7 +1634,7 @@ impl MirLowering:
                 # signed-i64-only admission: a nil word copied into a u64 or
                 # narrowed into a small int would no longer read as absent.
                 var int_nil_fallback = false
-                if val int_fallback_probe = default_expr:
+                if val int_fallback_probe = effective_default_expr:
                     match int_fallback_probe.kind:
                         case HirExprKind.NilLit: int_nil_fallback = true
                         case _: ()
@@ -1660,7 +1669,7 @@ impl MirLowering:
                                 result_is_enum = not is_nil_projection
                                 supported = true
                             case SymbolKind.TypeAlias:
-                                if default_expr == None or is_nil_projection:
+                                if effective_default_expr == None or is_nil_projection:
                                     supported = true
                                 else:
                                     match self.lower_type(carrier_payload_type).kind:
@@ -1669,7 +1678,7 @@ impl MirLowering:
                                             supported = true
                                         case _: ()
                             case _: ()
-                elif default_expr == None or is_nil_projection:
+                elif effective_default_expr == None or is_nil_projection:
                     supported = true
             # Result payloads are boxed runtime values.  Keeping the carrier
             # as i64 lets `Result<Result<T, E>, F>.ok` use the same
@@ -1745,8 +1754,8 @@ impl MirLowering:
         b_err.switch_to_block(mismatch_block)
         self.builder = b_err
         var fallback_local_id = LocalId(id: -1)
-        if default_expr != None:
-            val fallback_expr = default_expr ?? HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: receiver.span), span: receiver.span)
+        if effective_default_expr != None:
+            val fallback_expr = effective_default_expr ?? HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: receiver.span), span: receiver.span)
             var fallback = if not is_unit_wrapper and (result_is_array or result_is_dict or (result_is_optional and not is_nil_projection)):
                 self.lower_declared_enum_payload_expression(carrier_payload_type, fallback_expr)
             elif payload_type.kind == HirTypeKind.Char and not is_nil_projection:
@@ -1832,8 +1841,14 @@ impl MirLowering:
                 b_err.emit_copy(result_local, fallback)
                 b_err.terminate_goto(merge_block)
         else:
-            val panic_text = if unwrap_err: "called `.unwrap_err()` on an Ok Result" else: "called `.unwrap()` on an Err Result"
-            val panic_msg = b_err.emit_const_str(panic_text)
+            var panic_text = if unwrap_err: "called `.unwrap_err()` on an Ok Result" else: "called `.unwrap()` on an Err Result"
+            var panic_msg = b_err.emit_const_str(if expect_message_expr != None: "expect() failed: " else: panic_text)
+            if val exp_msg_expr = expect_message_expr:
+                self.builder = b_err
+                val exp_msg_local = self.lower_expr(exp_msg_expr)
+                panic_msg = self.emit_interpolation_concat(panic_msg, self.coerce_concat_operand(exp_msg_local))
+                panic_text = "Result.expect() failed"
+                b_err = self.builder
             val panic_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_panic"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)))
@@ -1870,8 +1885,8 @@ impl MirLowering:
             self.runtime_array_locals[result_local.id] = true
             self.mark_runtime_value_local(result_local.id)
             match carrier_payload_type.kind:
-                case HirTypeKind.Array(element, _):
-                    self.runtime_elem_value_type[result_local.id] = self.lower_type(element)
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    self.note_enum_array_element_metadata_v1(result_local.id, element)
                 case _: ()
         if result_is_dict:
             self.runtime_dict_locals[result_local.id] = true
@@ -1972,6 +1987,14 @@ impl MirLowering:
         if method == "unwrap" and args.len() == 0:
             if result_ok_type != None:
                 return self.lower_result_unwrap(receiver, result_ok_type ?? HirType(kind: HirTypeKind.Error, span: receiver.span), None, false)
+
+        if method == "expect" and args.len() == 1 and result_ok_type != None:
+            val expect_sentinel = HirExpr(
+                kind: HirExprKind.TypeTest(args[0].value, "__result_expect_msg__"),
+                has_type_: false,
+                type_: HirType(kind: HirTypeKind.Error, span: args[0].value.span),
+                span: args[0].value.span)
+            return self.lower_result_unwrap(receiver, result_ok_type ?? HirType(kind: HirTypeKind.Error, span: receiver.span), Some(expect_sentinel), false)
 
         # `.unwrap_err()` is Result-owned, never a backend leaf-name alias.
         if method == "unwrap_err" and args.len() == 0 and result_err_type != None:
@@ -2122,6 +2145,10 @@ impl MirLowering:
             # that same runtime array handle.
             if self.runtime_array_locals.contains(receiver_local.id):
                 self.runtime_array_locals[result_local_uw.id] = true
+                if self.array_element_struct_syms.contains(receiver_local.id):
+                    self.array_element_struct_syms[result_local_uw.id] = self.array_element_struct_syms[receiver_local.id]
+                if val uw_noted_elem = self.noted_runtime_elem_type(receiver_local):
+                    self.runtime_elem_value_type[result_local_uw.id] = uw_noted_elem
 
             # `.unwrap()` yields the SAME value the receiver carried, so it must
             # carry the receiver's struct identity across too. Without this the
@@ -2227,10 +2254,11 @@ impl MirLowering:
                     case HirTypeKind.Result(_, _):
                         if not is_erased_type_param_unwrap:
                             self.remember_local_hir_type(result_local_uw.id, retained_inner_uw, 0, 0)
-                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                    case HirTypeKind.Array(arr_elem_uw, _) | HirTypeKind.Slice(arr_elem_uw):
                         self.runtime_array_locals[result_local_uw.id] = true
                         self.mark_runtime_value_local(result_local_uw.id)
                         self.remember_local_hir_type(result_local_uw.id, retained_inner_uw, 0, 0)
+                        self.note_enum_array_element_metadata_v1(result_local_uw.id, arr_elem_uw)
                     case HirTypeKind.Dict(_, _):
                         self.runtime_dict_locals[result_local_uw.id] = true
                         self.mark_runtime_value_local(result_local_uw.id)
@@ -2278,16 +2306,19 @@ impl MirLowering:
             elif val receiver_mir_type_uo = self.local_mir_type_of(receiver_local):
                 uo_result_type = receiver_mir_type_uo
 
-            var b_uo_chk = self.builder
-            val is_some_uo_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_is_some"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
-                    params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
-                )))
-            ), call_origin: MirCallOrigin.Runtime)
-            val is_some_uo_res = b_uo_chk.emit_call(is_some_uo_op, [mir_operand_copy(receiver_local)], MirType.bool())
-            self.builder = b_uo_chk
-            val is_some_uo_local = is_some_uo_res ?? LocalId(id: 0)
+            val uo_presence_bit = self.presence_word_bit(receiver_local.id)
+            var is_some_uo_local = LocalId(id: uo_presence_bit)
+            if uo_presence_bit < 0:
+                var b_uo_chk = self.builder
+                val is_some_uo_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_is_some"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                        params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
+                    )))
+                ), call_origin: MirCallOrigin.Runtime)
+                val is_some_uo_res = b_uo_chk.emit_call(is_some_uo_op, [mir_operand_copy(receiver_local)], MirType.bool())
+                self.builder = b_uo_chk
+                is_some_uo_local = is_some_uo_res ?? LocalId(id: 0)
 
             var b_split_uo = self.builder
             val some_block_uo = b_split_uo.new_block(Some("unwrap_or_some"))
@@ -2305,23 +2336,48 @@ impl MirLowering:
                 case MirTypeKind.Bool: uo_is_bool = true
                 case _: ()
             val unwraps_any_uo = self.option_payload_is_any_v1(inner_type_uo)
-            var some_val_uo = self.option_payload_or_self(receiver_local)
-            if unwraps_any_uo:
-                self.mark_runtime_value_local(some_val_uo.id)
-            elif uo_is_text:
-                some_val_uo = self.option_text_value(some_val_uo, uo_result_type)
-            elif self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
-                some_val_uo = self.decode_runtime_value(some_val_uo, uo_result_type)
-            elif uo_is_bool:
-                # Bare `some_bool.unwrap_or(default)` (no `.map()` in
-                # between): the receiver is the `Option<bool>` variable
-                # itself, ptr-shaped per option_bool_value's doc comment, not
-                # yet routed through box_runtime_value/decode_runtime_value's
-                # tagged-Bool scheme (that only applies to a `.map()` result).
-                # Decode the same way.
-                some_val_uo = self.option_bool_value(some_val_uo)
+            var some_val_uo = receiver_local
+            if uo_presence_bit >= 0:
+                if self.is_decoded_text_option_local(receiver_local.id):
+                    ()
+                elif unwraps_any_uo:
+                    self.mark_runtime_value_local(some_val_uo.id)
+                elif uo_is_text:
+                    some_val_uo = self.option_text_value(receiver_local, uo_result_type)
+                elif not self.mir_type_is_integer(uo_result_type) and not self.local_is_runtime_array(receiver_local) and not self.local_is_runtime_dict(receiver_local) and self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
+                    some_val_uo = self.decode_runtime_value(receiver_local, uo_result_type)
+                elif uo_is_bool:
+                    var uo_already_bool = false
+                    if val uo_bt = self.local_mir_type_of(receiver_local):
+                        if uo_bt.kind == MirTypeKind.Bool:
+                            uo_already_bool = true
+                    if not uo_already_bool:
+                        some_val_uo = self.option_bool_value(receiver_local)
+                elif uo_result_type.kind == MirTypeKind.F64 or uo_result_type.kind == MirTypeKind.F32:
+                    var uo_already_flt = false
+                    if val uo_ft = self.local_mir_type_of(receiver_local):
+                        if uo_ft.kind == uo_result_type.kind:
+                            uo_already_flt = true
+                    if not uo_already_flt:
+                        some_val_uo = self.enum_payload_value(receiver_local, uo_result_type)
             else:
-                some_val_uo = self.enum_payload_value(some_val_uo, uo_result_type)
+                some_val_uo = self.option_payload_or_self(receiver_local)
+                if unwraps_any_uo:
+                    self.mark_runtime_value_local(some_val_uo.id)
+                elif uo_is_text:
+                    some_val_uo = self.option_text_value(some_val_uo, uo_result_type)
+                elif self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
+                    some_val_uo = self.decode_runtime_value(some_val_uo, uo_result_type)
+                elif uo_is_bool:
+                    # Bare `some_bool.unwrap_or(default)` (no `.map()` in
+                    # between): the receiver is the `Option<bool>` variable
+                    # itself, ptr-shaped per option_bool_value's doc comment, not
+                    # yet routed through box_runtime_value/decode_runtime_value's
+                    # tagged-Bool scheme (that only applies to a `.map()` result).
+                    # Decode the same way.
+                    some_val_uo = self.option_bool_value(some_val_uo)
+                else:
+                    some_val_uo = self.enum_payload_value(some_val_uo, uo_result_type)
             if val tuple_payload_uo = inner_type_uo:
                 match tuple_payload_uo.kind:
                     case HirTypeKind.Tuple(_):
@@ -2349,15 +2405,21 @@ impl MirLowering:
                 default_val_uo = self.box_runtime_value(default_local_uo)
             elif uo_is_text:
                 default_val_uo = self.option_text_value(default_local_uo, uo_result_type)
-            elif self.is_runtime_value_local(default_local_uo.id):
+            elif self.is_runtime_value_local(default_local_uo.id) and not self.local_is_runtime_array(default_local_uo) and not self.local_is_runtime_dict(default_local_uo):
                 default_val_uo = self.decode_runtime_value(default_local_uo, uo_result_type)
             b_none_uo = self.builder
             b_none_uo.emit_copy(result_local_uo, default_val_uo)
             b_none_uo.terminate_goto(merge_block_uo)
             self.builder = b_none_uo
 
-            if self.is_runtime_value_local(some_val_uo.id) or self.is_runtime_value_local(default_val_uo.id):
+            if uo_presence_bit < 0 and (self.is_runtime_value_local(some_val_uo.id) or self.is_runtime_value_local(default_val_uo.id)):
                 self.mark_runtime_value_local(result_local_uo.id)
+            if self.runtime_array_locals.contains(receiver_local.id):
+                self.runtime_array_locals[result_local_uo.id] = true
+                if self.array_element_struct_syms.contains(receiver_local.id):
+                    self.array_element_struct_syms[result_local_uo.id] = self.array_element_struct_syms[receiver_local.id]
+                if val uo_noted_elem = self.noted_runtime_elem_type(receiver_local):
+                    self.runtime_elem_value_type[result_local_uo.id] = uo_noted_elem
             if unwraps_any_uo:
                 self.mark_any_word_v1(result_local_uo)
             if self.struct_value_syms.contains(receiver_local.id):
@@ -2398,10 +2460,11 @@ impl MirLowering:
                                 self.option_value_locals[result_local_uo.id] = true
                         case HirTypeKind.Result(_, _):
                             self.remember_local_hir_type(result_local_uo.id, tuple_payload_uo, 0, 0)
-                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                        case HirTypeKind.Array(arr_elem_uo, _) | HirTypeKind.Slice(arr_elem_uo):
                             self.runtime_array_locals[result_local_uo.id] = true
                             self.mark_runtime_value_local(result_local_uo.id)
                             self.remember_local_hir_type(result_local_uo.id, tuple_payload_uo, 0, 0)
+                            self.note_enum_array_element_metadata_v1(result_local_uo.id, arr_elem_uo)
                         case HirTypeKind.Dict(_, _):
                             self.runtime_dict_locals[result_local_uo.id] = true
                             self.mark_runtime_value_local(result_local_uo.id)
@@ -2546,10 +2609,11 @@ impl MirLowering:
                             match found_inner_map_meta.kind:
                                 case HirTypeKind.Tuple(_):
                                     some_val_map = self.recover_optional_tuple_payload(some_val_map, found_inner_map_meta)
-                                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                                case HirTypeKind.Array(arr_elem_om, _) | HirTypeKind.Slice(arr_elem_om):
                                     self.runtime_array_locals[some_val_map.id] = true
                                     self.mark_runtime_value_local(some_val_map.id)
                                     self.remember_local_hir_type(some_val_map.id, found_inner_map_meta, 0, 0)
+                                    self.note_enum_array_element_metadata_v1(some_val_map.id, arr_elem_om)
                                 case HirTypeKind.Dict(_, _):
                                     self.runtime_dict_locals[some_val_map.id] = true
                                     self.mark_runtime_value_local(some_val_map.id)
