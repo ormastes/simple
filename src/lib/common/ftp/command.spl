@@ -3,10 +3,22 @@
 # a client (RFC 959 section 4.1).
 
 use std.common.text_bytes.{text_to_bytes, bytes_to_text, utf8_bytes_valid}
+use std.common.ftp.data_addr.{FtpDataAddr, ftp_port_render}
 use std.common.ftp.wire_text.{FTP_MAX_LINE_BYTES, ftp_text_line_safe}
 
 fn _is_letter(c: i64) -> bool:
     (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+
+fn _is_valid_verb(verb: text) -> bool:
+    val n = verb.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        if not _is_letter(verb.byte_at(i) as i64):
+            return false
+        i = i + 1
+    true
 
 pub fn ftp_command_parse(line: [u8]) -> Result<(text, text), text>:
     """Split one command line into (upper-case VERB, argument).
@@ -28,7 +40,7 @@ pub fn ftp_command_parse(line: [u8]) -> Result<(text, text), text>:
     var i = start
     while i < end:
         val c = line[i] as i64
-        if c == 0 or c == 10 or c == 13:
+        if c < 32 or c == 127:
             return Err("command line holds a control byte")
         i = i + 1
     var split = start
@@ -48,8 +60,10 @@ pub fn ftp_command_parse(line: [u8]) -> Result<(text, text), text>:
 
 pub fn ftp_command_render(verb: text, argument: text) -> Result<[u8], text>:
     """Wire bytes of one command; refuses text that would start another one."""
-    if not ftp_text_line_safe(verb) or not ftp_text_line_safe(argument):
-        return Err("command text holds a line break or NUL")
+    if not _is_valid_verb(verb):
+        return Err("command verb is malformed")
+    if not ftp_text_line_safe(argument):
+        return Err("command text holds a control byte")
     val line = if argument == "": verb else: "{verb} {argument}"
     if line.byte_len() > FTP_MAX_LINE_BYTES:
         return Err("command line is longer than {FTP_MAX_LINE_BYTES} bytes")
@@ -84,5 +98,6 @@ pub fn cmd_help() -> text: "HELP\r\n"
 pub fn cmd_stat(path: text) -> text: _command_text("STAT", path)
 
 pub fn cmd_port(ip: text, port: i64) -> text:
-    val host = ip.replace(".", ",")
-    _command_text("PORT", "{host},{port / 256},{port % 256}")
+    match ftp_port_render(FtpDataAddr(host: ip, port: port)):
+        case Ok(rendered): _command_text("PORT", rendered)
+        case Err(_): ""
