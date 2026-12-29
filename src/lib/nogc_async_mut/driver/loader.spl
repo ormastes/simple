@@ -15,10 +15,15 @@ use std.driver.manifest.{DriverManifest, ManifestKind,
 use std.driver.registry.{DriverRegistry, DriverOps}
 use std.driver.types.{DriverClass}
 
+val DRVS_MAX_DEVICES: i32 = 4096
+
 # Decode the first manifest record in `bytes`, starting at `offset`.
 # Returns the manifest and the byte-offset of the record end.
 fn decode_manifest(bytes: [u8], offset: i32) -> Result<DriverManifest, DriverError>:
-    if (bytes.len() as i32) - offset < DRVS_HEADER_BYTES:
+    val total_len: i64 = bytes.len() as i64
+    val off: i64 = offset as i64
+    val hdr_len: i64 = DRVS_HEADER_BYTES as i64
+    if off < 0 or total_len - off < hdr_len:
         return Err(DriverError.BadConfig)
 
     val magic: i32 = read_u32_le(bytes, offset + 0)
@@ -33,6 +38,12 @@ fn decode_manifest(bytes: [u8], offset: i32) -> Result<DriverManifest, DriverErr
 
     val vendor:        i32 = read_u32_le(bytes, offset + 8)
     val device_count:  i32 = read_u32_le(bytes, offset + 12)
+    if device_count < 0 or device_count > DRVS_MAX_DEVICES:
+        return Err(DriverError.BadConfig)
+    val table_start: i64 = off + hdr_len
+    val max_devices: i64 = (total_len - table_start) / 8
+    if (device_count as i64) > max_devices:
+        return Err(DriverError.BadConfig)
 
     val version: text = read_ascii(bytes, at: offset + 16, max_len: DRVS_VERSION_LEN)
     val name:    text = read_ascii(bytes, at: offset + 32, max_len: DRVS_NAME_LEN)
@@ -40,7 +51,8 @@ fn decode_manifest(bytes: [u8], offset: i32) -> Result<DriverManifest, DriverErr
     var ids: [i32] = []
     var i: i32 = 0
     while i < device_count:
-        val id: i32 = read_u32_le(bytes, offset + DRVS_HEADER_BYTES + i * 8 + 4)
+        val id_off: i32 = (table_start + (i as i64) * 8 + 4) as i32
+        val id: i32 = read_u32_le(bytes, id_off)
         ids.append(id)
         i = i + 1
 
@@ -78,8 +90,14 @@ fn read_u32_le(buf: [u8], at: i32) -> i32:
 fn read_ascii(buf: [u8], at: i32, max_len: i32) -> text:
     # Stop at first NUL. Pure Simple, no stdlib text-builder dependency
     # because the loader path may run before std text helpers are set up.
-    var end: i32 = at
-    var limit: i32 = at + max_len
+    val buf_len: i64 = buf.len() as i64
+    val start: i64 = at as i64
+    if start < 0 or max_len <= 0 or start >= buf_len:
+        return ""
+    var limit: i64 = start + (max_len as i64)
+    if limit > buf_len:
+        limit = buf_len
+    var end: i64 = start
     var chars: [text] = []
     while end < limit:
         if buf[end] == 0:
@@ -177,10 +195,16 @@ fn driver_fixed_ascii_bytes(s: text, max_len: i32) -> [u8]:
     out
 
 fn write_u16_le(buf: [u8], at: i32, value: i32):
+    val pos: i64 = at as i64
+    if pos < 0 or (buf.len() as i64) - pos < 2:
+        return
     buf[at]     = (value        & 0xff) as u8
     buf[at + 1] = ((value >> 8)  & 0xff) as u8
 
 fn write_u32_le(buf: [u8], at: i32, value: i32):
+    val pos: i64 = at as i64
+    if pos < 0 or (buf.len() as i64) - pos < 4:
+        return
     buf[at]     = (value         & 0xff) as u8
     buf[at + 1] = ((value >> 8)  & 0xff) as u8
     buf[at + 2] = ((value >> 16) & 0xff) as u8
@@ -192,12 +216,18 @@ fn write_u32_le(buf: [u8], at: i32, value: i32):
 use std.common.string_core.{text_to_bytes}
 
 fn write_ascii(buf: [u8], at: i32, max_len: i32, s: text):
+    val pos: i64 = at as i64
+    val buf_len: i64 = buf.len() as i64
+    if pos < 0 or max_len <= 0 or pos >= buf_len:
+        return
     val src: [u8] = text_to_bytes(s)
     var i: i32 = 0
-    var n: i32 = src.len() as i32
-    if n > max_len:
-        n = max_len
-    while i < n:
+    var n: i64 = src.len() as i64
+    if n > (max_len as i64):
+        n = max_len as i64
+    if n > buf_len - pos:
+        n = buf_len - pos
+    while (i as i64) < n:
         buf[at + i] = src[i]
         i = i + 1
     # remaining bytes already zero from allocation

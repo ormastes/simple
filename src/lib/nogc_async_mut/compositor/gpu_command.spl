@@ -33,6 +33,9 @@ enum GpuCommand:
 # CommandBuffer — a list of GPU commands recorded for later submission.
 # ---------------------------------------------------------------------------
 
+val MAX_COMMANDS_PER_BUFFER: i64 = 65536
+val MAX_QUEUED_BUFFERS: i64 = 1024
+
 class CommandBuffer:
     commands: List<GpuCommand>
     id: i64
@@ -45,59 +48,56 @@ class CommandBuffer:
             is_recording: true
         )
 
+    me _push_command(cmd: GpuCommand):
+        if self.is_recording and self.commands.len() < MAX_COMMANDS_PER_BUFFER:
+            self.commands.push(cmd)
+
     # Record a clear command.
     me clear(surface_id: i64, color: EngineColor):
-        if self.is_recording:
-            self.commands.push(GpuCommand.Clear(surface_id: surface_id, color: color))
+        self._push_command(GpuCommand.Clear(surface_id: surface_id, color: color))
 
     # Record a blit command.
     me blit(src_surface: i64, dst_surface: i64, src_x: i64, src_y: i64, src_w: i64, src_h: i64, dst_x: i64, dst_y: i64, dst_w: i64, dst_h: i64):
-        if self.is_recording:
-            self.commands.push(GpuCommand.Blit(
-                src_surface: src_surface,
-                dst_surface: dst_surface,
-                src_x: src_x,
-                src_y: src_y,
-                src_w: src_w,
-                src_h: src_h,
-                dst_x: dst_x,
-                dst_y: dst_y,
-                dst_w: dst_w,
-                dst_h: dst_h
-            ))
+        self._push_command(GpuCommand.Blit(
+            src_surface: src_surface,
+            dst_surface: dst_surface,
+            src_x: src_x,
+            src_y: src_y,
+            src_w: src_w,
+            src_h: src_h,
+            dst_x: dst_x,
+            dst_y: dst_y,
+            dst_w: dst_w,
+            dst_h: dst_h
+        ))
 
     # Record a textured quad draw command.
     me draw_quad(surface_id: i64, x: f64, y: f64, w: f64, h: f64, texture_id: i64, opacity: f64):
-        if self.is_recording:
-            self.commands.push(GpuCommand.DrawQuad(
-                surface_id: surface_id,
-                x: x,
-                y: y,
-                w: w,
-                h: h,
-                texture_id: texture_id,
-                opacity: opacity
-            ))
+        self._push_command(GpuCommand.DrawQuad(
+            surface_id: surface_id,
+            x: x,
+            y: y,
+            w: w,
+            h: h,
+            texture_id: texture_id,
+            opacity: opacity
+        ))
 
     # Record a scissor (clip) rectangle.
     me set_scissor(x: i64, y: i64, w: i64, h: i64):
-        if self.is_recording:
-            self.commands.push(GpuCommand.SetScissor(x: x, y: y, w: w, h: h))
+        self._push_command(GpuCommand.SetScissor(x: x, y: y, w: w, h: h))
 
     # Record clearing the scissor rect.
     me clear_scissor():
-        if self.is_recording:
-            self.commands.push(GpuCommand.ClearScissor)
+        self._push_command(GpuCommand.ClearScissor)
 
     # Record a present command for a swapchain.
     me present(swapchain_id: i64):
-        if self.is_recording:
-            self.commands.push(GpuCommand.Present(swapchain_id: swapchain_id))
+        self._push_command(GpuCommand.Present(swapchain_id: swapchain_id))
 
     # Record a fence for synchronization.
     me insert_fence(fence_id: i64):
-        if self.is_recording:
-            self.commands.push(GpuCommand.Fence(id: fence_id))
+        self._push_command(GpuCommand.Fence(id: fence_id))
 
     # Get the number of recorded commands.
     fn command_count() -> i64:
@@ -130,9 +130,11 @@ class CommandQueue:
         val buffer = CommandBuffer.create(id)
         buffer
 
-    # End recording and store the command buffer. Returns the buffer ID.
+    # End recording and store the command buffer. Returns the buffer ID, or -1 if queue is full.
     me end_recording(buffer: CommandBuffer) -> i64:
         buffer.is_recording = false
+        if self.buffers.len() >= MAX_QUEUED_BUFFERS:
+            return -1
         val id = buffer.id
         self.buffers.push(buffer)
         id
@@ -221,7 +223,7 @@ class CommandQueue:
                 true
 
             GpuCommand.DrawQuad(surface_id, x, y, w, h, texture_id, opacity):
-                # Fill quad rect with solid color (no texture yet)
+                # Fill quad rect with solid color (no texture yet), clamped to surface bounds
                 val surface = surfaces.get_surface(surface_id)
                 if val s = surface:
                     val alpha_f = opacity / 255.0
@@ -231,17 +233,20 @@ class CommandQueue:
                     val iy = y.to_i64()
                     val iw = w.to_i64()
                     val ih = h.to_i64()
-                    var row = 0
-                    while row < ih:
-                        val py = iy + row
-                        if py >= 0 and py < s.height:
-                            var col = 0
-                            while col < iw:
-                                val px = ix + col
-                                if px >= 0 and px < s.width:
-                                    s.set_pixel(px, py, packed)
-                                col = col + 1
-                        row = row + 1
+                    if iw > 0 and ih > 0 and ix < s.width and iy < s.height:
+                        val start_x = if ix < 0: 0 else: ix
+                        val start_y = if iy < 0: 0 else: iy
+                        val rem_w = if ix < 0: (if iw + ix > 0: iw + ix else: 0) else: iw
+                        val rem_h = if iy < 0: (if ih + iy > 0: ih + iy else: 0) else: ih
+                        val end_x = if rem_w > s.width - start_x: s.width else: start_x + rem_w
+                        val end_y = if rem_h > s.height - start_y: s.height else: start_y + rem_h
+                        var py = start_y
+                        while py < end_y:
+                            var px = start_x
+                            while px < end_x:
+                                s.set_pixel(px, py, packed)
+                                px = px + 1
+                            py = py + 1
                 true
 
             GpuCommand.SetScissor(x, y, w, h):

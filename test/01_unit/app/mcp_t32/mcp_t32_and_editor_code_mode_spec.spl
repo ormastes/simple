@@ -1,0 +1,52 @@
+# Code Mode verification for full T32 MCP (src/app/mcp_t32) and Editor MCP tools catalog (src/app/editor/mcp_tools)
+
+use std.spec.{describe, it, expect}
+use std.common.code_mode.mcp_adapter.{cm_json_str}
+use app.mcp_t32.main.{t32_set_code_mode, t32_is_code_mode, t32_handle_message}
+use app.mcp_t32.code_mode.{mcp_t32_code_mode_snapshot}
+use app.editor.mcp_tools.{editor_mcp_tools_code_mode_snapshot}
+
+fn _rpc(id: i64, method: text, params_json: text) -> text:
+    "{\"jsonrpc\":\"2.0\",\"id\":" + "{id}" + ",\"method\":" + cm_json_str(method) + ",\"params\":" + params_json + "}"
+
+fn _tool_call(id: i64, name: text, args_json: text) -> text:
+    val params = "{\"name\":" + cm_json_str(name) + ",\"arguments\":" + args_json + "}"
+    _rpc(id, "tools/call", params)
+
+describe "Full T32 MCP & Editor MCP tools Code Mode":
+    it "enables opt-in Code Mode on src/app/mcp_t32 and gates mutating target commands":
+        val snap = mcp_t32_code_mode_snapshot()
+        expect(snap.descriptors.len()).to_be_greater_than(30)
+
+        t32_set_code_mode(true)
+        expect(t32_is_code_mode()).to_equal(true)
+
+        val init_resp = t32_handle_message(_rpc(1, "initialize", "{}"))
+        expect(init_resp).to_contain("code_search")
+
+        val list_resp = t32_handle_message(_rpc(2, "tools/list", "{}"))
+        expect(list_resp).to_contain("\"name\":\"code_search\"")
+        expect(list_resp).to_contain("\"name\":\"code_describe\"")
+        expect(list_resp).to_contain("\"name\":\"code_run\"")
+
+        val search_resp = t32_handle_message(_tool_call(3, "code_search", "{\"query\":\"cmm_validate\"}"))
+        expect(search_resp).to_contain("t32_cmm_validate")
+
+        val deny_args = "{\"source\":" + cm_json_str("val r = t32_cmd_run({})?\nreturn r") + "}"
+        val deny_resp = t32_handle_message(_tool_call(4, "code_run", deny_args))
+        expect(deny_resp).to_contain("approval_required")
+
+        t32_set_code_mode(false)
+
+    it "projects the full Editor MCP tool registry with params and read-only classification":
+        val ed_snap = editor_mcp_tools_code_mode_snapshot()
+        expect(ed_snap.descriptors.len()).to_be_greater_than(40)
+        var found_read = false
+        var found_write = false
+        for d in ed_snap.descriptors:
+            if d.tool_name == "editor.wiki_search":
+                found_read = d.read_only and d.params.len() == 1
+            if d.tool_name == "editor.lsp_rename":
+                found_write = not d.read_only and d.params.len() == 1
+        expect(found_read).to_equal(true)
+        expect(found_write).to_equal(true)

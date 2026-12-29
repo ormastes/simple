@@ -1,0 +1,102 @@
+# @req REQ-BUG-SELFHOST-CONTEXT-OBJECT-BLOCK
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# @cover src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+#
+# Prevention spec for selfhost_context_object_block_unsupported_2026-12-23:
+# Covers mutating `me` methods, `self` field reads, non-identifier context
+# expressions, nested context blocks, variables named `context`, and BDD
+# `context "description":` preservation, plus zero W-CAPTURED-WRITE warnings.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.capture_write_check.{capture_write_warnings}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use test.helpers.native_program_run.{native_program_output}
+
+val LEDGER_SRC = r"""
+class Ledger:
+    total: i64
+    entries: i64
+    me deposit(n: i64) -> i64:
+        self.total = self.total + n
+        self.entries = self.entries + 1
+        self.total
+    fn doubled() -> i64:
+        self.total * 2
+
+fn main():
+    var ledger = Ledger(total: 100, entries: 0)
+    var last = 0
+    context ledger:
+        last = deposit(5)
+        last = deposit(7)
+    print "{last} {ledger.total} {ledger.entries} {ledger.doubled()}"
+"""
+
+val NESTED_AND_EXPR_SRC = r"""
+class Outer:
+    base: i64
+    fn add_base(x: i64) -> i64:
+        self.base + x
+
+class Inner:
+    mul: i64
+    fn scale(x: i64) -> i64:
+        self.mul * x
+
+fn make_inner(m: i64) -> Inner:
+    Inner(mul: m)
+
+fn main():
+    val outer = Outer(base: 10)
+    var total = 0
+    context outer:
+        context make_inner(3):
+            total = add_base(scale(7))
+    print total
+"""
+
+val CONTEXT_VAR_SRC = r"""
+fn main():
+    var context = 19
+    context = context + 23
+    print context
+"""
+
+val BDD_CONTEXT_SRC = r"""
+fn context(label: text, body: fn()):
+    print label
+    body()
+
+fn main():
+    context "group":
+        print "inside"
+"""
+
+describe "selfhost context <object>: block prevention":
+    it "mutates receiver with me methods and emits zero W-CAPTURED-WRITE warnings":
+        val parsed = parse_full_frontend(LEDGER_SRC, "ledger_ctx.spl", "ledger_ctx", Logger(level: 0))
+        expect(capture_write_warnings().len()).to_equal(0)
+        var hir_lowering = HirLowering.with_filename("ledger_ctx.spl")
+        val _hir = hir_lowering.lower_module(parsed)
+        expect(hir_lowering.errors.len()).to_equal(0)
+        val out = native_program_output(LEDGER_SRC, "context_obj_prev_ledger")
+        expect(out.trim()).to_equal("112 112 2 224")
+
+    it "supports nested context blocks and non-identifier context expressions":
+        val out = native_program_output(NESTED_AND_EXPR_SRC, "context_obj_prev_nested")
+        expect(out.trim()).to_equal("31")
+
+    it "keeps ordinary variable named context working":
+        val out = native_program_output(CONTEXT_VAR_SRC, "context_obj_prev_var")
+        expect(out.trim()).to_equal("42")
+
+    it "keeps BDD context string-literal call syntax untouched":
+        val parsed = parse_full_frontend(BDD_CONTEXT_SRC, "bdd_ctx.spl", "bdd_ctx", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("bdd_ctx.spl")
+        val _hir = hir_lowering.lower_module(parsed)
+        expect(hir_lowering.errors.len()).to_equal(0)

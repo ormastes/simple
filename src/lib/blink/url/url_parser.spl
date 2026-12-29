@@ -43,10 +43,24 @@ fn _to_hex(n: i64) -> text:
     val lo = n % 16
     digits[hi:hi + 1] + digits[lo:lo + 1]
 
+val URL_MAX_LENGTH: i64 = 8192
+val URL_MAX_QUERY_FIELDS: i64 = 256
+val URL_MAX_PORT: i64 = 65535
+
+fn _has_control_byte(s: text) -> bool:
+    val raw = s.bytes()
+    var i = 0
+    while i < raw.len():
+        val b = (raw[i] as i64) & 0xff
+        if b <= 31 or b == 127:
+            return true
+        i = i + 1
+    false
+
 # _utf8_bytes_to_text — decode an octet sequence to text.
 # Ill-formed octets become U+FFFD, matching "UTF-8 decode without BOM".
 fn _utf8_bytes_to_text(bytes: [i64]) -> text:
-    var out = ""
+    var parts: [text] = []
     val n = bytes.len()
     var i = 0
     while i < n:
@@ -93,12 +107,12 @@ fn _utf8_bytes_to_text(bytes: [i64]) -> text:
                 cp = value
 
         if cp < 0:
-            out = out + "\u{FFFD}"
+            parts.push("\u{FFFD}")
             i = i + 1
         else:
-            out = out + cp.chr()
+            parts.push(cp.chr())
             i = i + size
-    out
+    parts.join("")
 
 # ============================================================================
 # Percent-encoding
@@ -161,11 +175,11 @@ fn _byte_allowed(b: i64, allowed: [i64]) -> bool:
 # A field with no `=` yields an empty value. Empty fields are skipped.
 fn query_string_parse(query: text) -> [(text, text)]:
     var pairs: [(text, text)] = []
-    if query.len() == 0:
+    if query.len() == 0 or query.len() > URL_MAX_LENGTH:
         return pairs
     val fields = query.split("&")
     var i = 0
-    while i < fields.len():
+    while i < fields.len() and pairs.len() < URL_MAX_QUERY_FIELDS:
         val field = fields[i]
         if field.len() > 0:
             val eq = field.index_of("=")
@@ -215,7 +229,9 @@ fn _invalid_url() -> ParsedUrl:
 # Returns is_valid=false (and all components empty) when the input is not a
 # well-formed absolute URL with a non-empty scheme and host.
 fn parse_url(input: text) -> ParsedUrl:
-    if input.len() == 0:
+    if input.len() == 0 or input.len() > URL_MAX_LENGTH:
+        return _invalid_url()
+    if _has_control_byte(input):
         return _invalid_url()
 
     val sep = input.index_of("://")
@@ -224,6 +240,8 @@ fn parse_url(input: text) -> ParsedUrl:
 
     val scheme = input[0:sep].to_lower()
     if not _is_scheme_text(scheme):
+        return _invalid_url()
+    if scheme == "javascript" or scheme == "vbscript" or scheme == "data":
         return _invalid_url()
 
     var rest = input[(sep + 3):input.len()]
@@ -256,9 +274,11 @@ fn parse_url(input: text) -> ParsedUrl:
     if colon_at >= 0:
         host = authority[0:colon_at]
         val port_text = authority[(colon_at + 1):authority.len()]
-        if not _is_digits(port_text):
+        if not _is_digits(port_text) or port_text.len() > 5:
             return _invalid_url()
         port = port_text.to_i64()
+        if port < 0 or port > URL_MAX_PORT:
+            return _invalid_url()
 
     if host.len() == 0:
         return _invalid_url()

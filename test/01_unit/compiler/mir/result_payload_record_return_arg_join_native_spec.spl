@@ -1,0 +1,380 @@
+# @tag:native
+# Refusing wrong-record Ok/Err payloads across explicit return, implicit tail
+# return, direct/method call arguments, untyped if arm joins, and untyped var
+# reassignments while preserving trait, any, enum, optional, generic, and
+# matching concrete record payloads
+# (native_result_of_another_record_through_field_list_arg_return_2026-12-25).
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val BASE = """struct A:
+    x: i64
+
+struct B:
+    s: text
+
+enum Kind:
+    One
+    Two
+
+trait ErrLike:
+    fn msg() -> text
+
+class E1:
+    label: text
+
+class E2:
+    code: i64
+
+impl ErrLike for E1:
+    fn msg() -> text:
+        self.label
+
+impl ErrLike for E2:
+    fn msg() -> text:
+        "e2"
+
+struct Wrap<T>:
+    v: T
+
+fn show_a(r: Result<i64, A>) -> text:
+    match r:
+        case Ok(n): "ok:{n}"
+        case Err(e): "err:{e.x}"
+
+fn show_ok_a(r: Result<A, text>) -> text:
+    match r:
+        case Ok(a): "ok:{a.x}"
+        case Err(e): "err:{e}"
+
+fn fa() -> Result<i64, A>:
+    Err(A(x: 11))
+
+"""
+
+describe "wrong record in Result returns, call args, untyped if joins, and untyped vars":
+    it "refuses Err(B) on explicit return from Result<i64, A>":
+        val src = BASE + """fn bad(c: bool) -> Result<i64, A>:
+    if c:
+        return Err(B(s: "bad"))
+    Ok(1)
+
+fn main() -> i64:
+    print(show_a(bad(true)))
+    0
+"""
+        expect(native_program_output(src, "rrec_explicit_ret_err_bad")).to_contain("cannot assign Err(B) to a Result return whose Err type is A")
+
+    it "refuses Ok(B) on explicit return from Result<A, text>":
+        val src = BASE + """fn bad(c: bool) -> Result<A, text>:
+    if c:
+        return Ok(B(s: "bad"))
+    Err("e")
+
+fn main() -> i64:
+    print(show_ok_a(bad(true)))
+    0
+"""
+        expect(native_program_output(src, "rrec_explicit_ret_ok_bad")).to_contain("cannot assign Ok(B) to a Result return whose Ok type is A")
+
+    it "refuses Err(B) on implicit tail return from Result<i64, A>":
+        val src = BASE + """fn bad() -> Result<i64, A>:
+    Err(B(s: "bad"))
+
+fn main() -> i64:
+    print(show_a(bad()))
+    0
+"""
+        expect(native_program_output(src, "rrec_tail_ret_err_bad")).to_contain("cannot assign Err(B) to a Result return whose Err type is A")
+
+    it "refuses Ok(B) on implicit tail return from Result<A, text>":
+        val src = BASE + """fn bad() -> Result<A, text>:
+    Ok(B(s: "bad"))
+
+fn main() -> i64:
+    print(show_ok_a(bad()))
+    0
+"""
+        expect(native_program_output(src, "rrec_tail_ret_ok_bad")).to_contain("cannot assign Ok(B) to a Result return whose Ok type is A")
+
+    it "refuses Err(B) in a conditional tail return from Result<i64, A>":
+        val src = BASE + """fn bad(c: bool) -> Result<i64, A>:
+    if c:
+        Ok(1)
+    else:
+        Err(B(s: "bad"))
+
+fn main() -> i64:
+    print(show_a(bad(false)))
+    0
+"""
+        expect(native_program_output(src, "rrec_if_tail_ret_bad")).to_contain("cannot assign Err(B) to a Result branch whose Err type is A")
+
+    it "refuses Err(B) passed to a direct function call taking Result<i64, A>":
+        val src = BASE + """fn main() -> i64:
+    print(show_a(Err(B(s: "bad"))))
+    0
+"""
+        expect(native_program_output(src, "rrec_direct_arg_err_bad")).to_contain("cannot assign Err(B) to a Result argument whose Err type is A")
+
+    it "refuses Ok(B) passed to a direct function call taking Result<A, text>":
+        val src = BASE + """fn main() -> i64:
+    print(show_ok_a(Ok(B(s: "bad"))))
+    0
+"""
+        expect(native_program_output(src, "rrec_direct_arg_ok_bad")).to_contain("cannot assign Ok(B) to a Result argument whose Ok type is A")
+
+    it "refuses Err(B) passed as a named direct call argument":
+        val src = BASE + """fn main() -> i64:
+    print(show_a(r: Err(B(s: "bad"))))
+    0
+"""
+        expect(native_program_output(src, "rrec_direct_named_arg_bad")).to_contain("cannot assign Err(B) to a Result argument whose Err type is A")
+
+    it "refuses Err(B) passed to a method taking Result<i64, A>":
+        val src = BASE + """class Consumer:
+    tag: i64
+
+impl Consumer:
+    fn read(r: Result<i64, A>) -> text:
+        show_a(r)
+
+fn main() -> i64:
+    val c = Consumer(tag: 1)
+    print(c.read(Err(B(s: "bad"))))
+    0
+"""
+        expect(native_program_output(src, "rrec_method_arg_err_bad")).to_contain("cannot assign Err(B) to a Result argument whose Err type is A")
+
+    it "refuses Ok(B) passed to a method taking Result<A, text>":
+        val src = BASE + """class Consumer:
+    tag: i64
+
+impl Consumer:
+    fn read_ok(r: Result<A, text>) -> text:
+        show_ok_a(r)
+
+fn main() -> i64:
+    val c = Consumer(tag: 1)
+    print(c.read_ok(Ok(B(s: "bad"))))
+    0
+"""
+        expect(native_program_output(src, "rrec_method_arg_ok_bad")).to_contain("cannot assign Ok(B) to a Result argument whose Ok type is A")
+
+    it "refuses disagreeing concrete records in an untyped if arm join (Err)":
+        val src = BASE + """fn main() -> i64:
+    val c = 1 < 2
+    val r = if c: Err(B(s: "bad")) else: Err(A(x: 4))
+    match r:
+        case Ok(n): print("ok")
+        case Err(e): print(e.x)
+    0
+"""
+        expect(native_program_output(src, "rrec_untyped_if_err_bad")).to_contain("cannot assign Err(A) to a Result branch whose Err type is B")
+
+    it "refuses disagreeing concrete records in an untyped if arm join (Ok)":
+        val src = BASE + """fn main() -> i64:
+    val c = 1 < 2
+    val r = if c: Ok(A(x: 4)) else: Ok(B(s: "bad"))
+    match r:
+        case Ok(a): print(a.x)
+        case Err(e): print("err")
+    0
+"""
+        expect(native_program_output(src, "rrec_untyped_if_ok_bad")).to_contain("cannot assign Ok(B) to a Result branch whose Ok type is A")
+
+    it "refuses typed Result arm joined with wrong-record untyped ctor arm":
+        val src = BASE + """fn main() -> i64:
+    val c = 1 < 2
+    val r = if c: fa() else: Err(B(s: "bad"))
+    print(show_a(r))
+    0
+"""
+        expect(native_program_output(src, "rrec_mixed_if_bad")).to_contain("cannot assign Err(B) to a Result branch whose Err type is A")
+
+    it "refuses reassigning an untyped Result var to Err of another record":
+        val src = BASE + """fn main() -> i64:
+    var r = Err(A(x: 1))
+    r = Err(B(s: "bad"))
+    match r:
+        case Ok(n): print("ok")
+        case Err(e): print(e.x)
+    0
+"""
+        expect(native_program_output(src, "rrec_untyped_var_err_bad")).to_contain("cannot assign Err(B) to a Result variable whose Err type is A")
+
+    it "refuses reassigning an untyped Result var to Ok of another record":
+        val src = BASE + """fn main() -> i64:
+    var r = Ok(A(x: 1))
+    r = Ok(B(s: "bad"))
+    match r:
+        case Ok(a): print(a.x)
+        case Err(e): print("err")
+    0
+"""
+        expect(native_program_output(src, "rrec_untyped_var_ok_bad")).to_contain("cannot assign Ok(B) to a Result variable whose Ok type is A")
+
+    it "allows valid trait, any, enum, optional, generic, and matching record Results":
+        val src = BASE + """fn ret_ok_match(c: bool) -> Result<i64, A>:
+    if c:
+        return Err(A(x: 5))
+    Err(A(x: 6))
+
+fn ret_trait(c: bool) -> Result<i64, ErrLike>:
+    if c:
+        return Err(E1(label: "one"))
+    Err(E2(code: 2))
+
+fn take_trait(r: Result<i64, ErrLike>) -> text:
+    if r.is_err(): "trait-err" else: "trait-ok"
+
+fn ret_any(c: bool) -> Result<i64, any>:
+    if c:
+        return Err(A(x: 1))
+    Err(B(s: "b"))
+
+fn take_any(r: Result<i64, any>) -> text:
+    if r.is_err(): "any-err" else: "any-ok"
+
+fn ret_enum(c: bool) -> Result<i64, Kind>:
+    if c:
+        return Err(Kind.One)
+    Err(Kind.Two)
+
+fn ret_opt() -> Result<i64, A?>:
+    Err(Some(A(x: 8)))
+
+fn ret_wrap() -> Result<i64, Wrap<i64>>:
+    Err(Wrap(v: 9))
+
+fn main() -> i64:
+    print(show_a(ret_ok_match(true)))
+    print(show_a(ret_ok_match(false)))
+    print(take_trait(ret_trait(true)))
+    print(take_trait(ret_trait(false)))
+    print(take_trait(Err(E1(label: "arg1"))))
+    print(take_trait(Err(E2(code: 9))))
+    print(take_any(ret_any(true)))
+    print(take_any(Err(B(s: "ok"))))
+    val en = ret_enum(true)
+    if en.is_err(): print("enum-err")
+    val op = ret_opt()
+    if op.is_err(): print("opt-err")
+    val wr = ret_wrap()
+    if wr.is_err(): print("wrap-err")
+    var uv = Err(A(x: 3))
+    uv = Err(A(x: 7))
+    print(show_a(uv))
+    var tv = ret_trait(true)
+    tv = Err(E1(label: "r1"))
+    tv = Err(E2(code: 4))
+    print(take_trait(tv))
+    0
+"""
+        expect(native_program_output(src, "rrec_legal_all")).to_equal("err:5\nerr:6\ntrait-err\ntrait-err\ntrait-err\ntrait-err\nany-err\nany-err\nenum-err\nopt-err\nwrap-err\nerr:7\ntrait-err\n")
+
+    it "allows match arms with distinct concrete Result types under declared trait or any Result":
+        val src = BASE + """fn make_e1() -> Result<i64, E1>:
+    Err(E1(label: "e1"))
+
+fn make_e2() -> Result<i64, E2>:
+    Err(E2(code: 2))
+
+fn match_trait_calls(tag: i64) -> Result<i64, ErrLike>:
+    match tag:
+        case 0: make_e1()
+        case _: make_e2()
+
+fn match_any_calls(tag: i64) -> Result<i64, any>:
+    match tag:
+        case 0: make_e1()
+        case _: Err(E2(code: 9))
+
+fn main() -> i64:
+    val t0 = match_trait_calls(0)
+    val t1 = match_trait_calls(1)
+    val a0 = match_any_calls(0)
+    val a1 = match_any_calls(1)
+    print(if t0.is_err() and t1.is_err() and a0.is_err() and a1.is_err(): "match-ok" else: "match-bad")
+    0
+"""
+        expect(native_program_output(src, "rrec_match_trait_any_ok")).to_equal("match-ok\n")
+
+    it "allows if-branch assignment of distinct classes into declared trait and any Result vars/fields/lists":
+        val src = BASE + """class Holder:
+    r: Result<i64, ErrLike>
+
+fn main() -> i64:
+    val c = 1 < 2
+    var rt: Result<i64, ErrLike> = Ok(1)
+    rt = if c: Err(E1(label: "a")) else: Err(E2(code: 2))
+    var ra: Result<i64, any> = Ok(1)
+    ra = if c: Err(E1(label: "a")) else: Err(E2(code: 2))
+    var h = Holder(r: Ok(1))
+    h.r = if c: Err(E1(label: "f1")) else: Err(E2(code: 3))
+    var rs: [Result<i64, ErrLike>] = [if c: Err(E1(label: "l1")) else: Err(E2(code: 4))]
+    rs[0] = if not c: Err(E1(label: "l2")) else: Err(E2(code: 5))
+    var d: Dict<text, Result<i64, ErrLike>> = {"k": if c: Err(E1(label: "d1")) else: Err(E2(code: 6))}
+    d["k"] = if not c: Err(E1(label: "d2")) else: Err(E2(code: 7))
+    print(if rt.is_err() and ra.is_err() and h.r.is_err() and rs[0].is_err() and d["k"].is_err(): "assign-if-ok" else: "assign-if-bad")
+    0
+"""
+        expect(native_program_output(src, "rrec_assign_if_trait_any_ok")).to_equal("assign-if-ok\n")
+
+    it "allows text-pattern match returning and assigning distinct classes into trait and any Result":
+        val src = BASE + """fn text_match_trait(s: text) -> Result<i64, ErrLike>:
+    match s:
+        case "a": Err(E1(label: "one"))
+        case _: Err(E2(code: 2))
+
+fn text_match_any(s: text) -> Result<i64, any>:
+    match s:
+        case "a": Err(E1(label: "one"))
+        case _: Err(E2(code: 2))
+
+fn main() -> i64:
+    val r1 = text_match_trait("a")
+    val r2 = text_match_trait("b")
+    val r3 = text_match_any("a")
+    val r4: Result<i64, ErrLike> = match "b":
+        case "a": Err(E1(label: "x"))
+        case _: Err(E2(code: 8))
+    var r5: Result<i64, any> = Ok(0)
+    r5 = match "a":
+        case "a": Err(E1(label: "y"))
+        case _: Err(E2(code: 9))
+    print(if r1.is_err() and r2.is_err() and r3.is_err() and r4.is_err() and r5.is_err(): "text-match-ok" else: "text-match-bad")
+    0
+"""
+        expect(native_program_output(src, "rrec_text_match_trait_any_ok")).to_equal("text-match-ok\n")
+
+    it "refuses Err(B) in struct literal field, list literal, dict literal, and typed closure return":
+        val src_struct = BASE + """class Box:
+    r: Result<i64, A>
+
+fn main() -> i64:
+    val b = Box(r: Err(B(s: "bad")))
+    print(show_a(b.r))
+    0
+"""
+        expect(native_program_output(src_struct, "rrec_ctor_field_bad")).to_contain("cannot assign Err(B) to a Result field whose Err type is A")
+        val src_list = BASE + """fn main() -> i64:
+    val rs: [Result<i64, A>] = [Err(B(s: "bad"))]
+    print(show_a(rs[0]))
+    0
+"""
+        expect(native_program_output(src_list, "rrec_list_lit_bad")).to_contain("cannot assign Err(B) to a Result array element whose Err type is A")
+        val src_dict = BASE + """fn main() -> i64:
+    val d: Dict<text, Result<i64, A>> = {"k": Err(B(s: "bad"))}
+    print(show_a(d["k"]))
+    0
+"""
+        expect(native_program_output(src_dict, "rrec_dict_lit_bad")).to_contain("cannot assign Err(B) to a Result dict value whose Err type is A")
+        val src_closure = BASE + """fn run(f: fn() -> Result<i64, A>) -> Result<i64, A>:
+    f()
+
+fn main() -> i64:
+    print(show_a(run(\: Err(B(s: "bad")))))
+    0
+"""
+        expect(native_program_output(src_closure, "rrec_closure_ret_bad")).to_contain("cannot assign Err(B) to a Result return whose Err type is A")

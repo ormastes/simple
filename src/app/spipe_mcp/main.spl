@@ -18,12 +18,82 @@ use std.nogc_sync_mut.spipe.tree_context.{ContextStore, spipe_context_get, spipe
 use std.mcp_sdk.core.json.{LB, RB, jp, js, jo1, jo2, jo3, escape_json, extract_json_value}
 use std.mcp_sdk.server.app.{app_extract_id, app_extract_obj, app_extract_str}
 use std.mcp_sdk.server.method_detect.{has_method}
+use app.io.mod.{env_get}
+use std.common.code_mode.contracts.{ToolDescriptorV1, ToolCatalogSnapshotV1, cm_tool_descriptor_from_mcp}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.mcp_adapter.{
+    cm_is_code_mode_tool, cm_code_mode_instructions,
+    cm_code_mode_tools_list_result_json, cm_handle_mcp_tool_call,
+    cm_env_enables_code_mode, cm_args_enable_code_mode, cm_strip_code_mode_args
+}
 
 use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_line_raw, stdin_read_text}
 extern fn print_raw(s: text)
 
 var _SPIPE_TRANSPORT_MODE = "framed"
 var _SPIPE_STORE = spipe_context_store_new()
+var _SPIPE_CODE_MODE: bool = false
+
+# reason: opt-in MCP Code Mode profile toggle exposed for CLI and unit specs
+@allow(primitive_api)
+pub fn spipe_mcp_set_code_mode(enabled: bool):
+    _SPIPE_CODE_MODE = enabled
+
+# reason: opt-in MCP Code Mode profile predicate exposed for CLI and unit specs
+@allow(primitive_api)
+pub fn spipe_mcp_is_code_mode() -> bool:
+    _SPIPE_CODE_MODE
+
+fn _spipe_cm_entry(name: text, summary: text, read_only: bool) -> ToolDescriptorV1:
+    cm_tool_descriptor_from_mcp(
+        "spipe-mcp",
+        "spipe",
+        name,
+        summary,
+        "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+        read_only,
+        false,
+        read_only,
+        false,
+        ["spipe"]
+    )
+
+pub fn spipe_mcp_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    var descs: [ToolDescriptorV1] = []
+    descs.push(_spipe_cm_entry("spipe_tree_parser_list", "List SPipe parser names.", true))
+    descs.push(_spipe_cm_entry("spipe_tree_match_parser", "Return the best parser for source kind, command, and text.", true))
+    descs.push(_spipe_cm_entry("spipe_tree_parse", "Parse text into compact parent-chain tree output.", true))
+    descs.push(_spipe_cm_entry("spipe_tree_render", "Render parsed text into compact parent-chain tree output.", true))
+    descs.push(_spipe_cm_entry("spipe_context_put", "Store raw text and parsed tree in this MCP session.", false))
+    descs.push(_spipe_cm_entry("spipe_context_get", "Render a stored tree by source id.", true))
+    descs.push(_spipe_cm_entry("spipe_context_search", "Search stored raw text and return matching rendered trees.", true))
+    descs.push(_spipe_cm_entry("spipe_context_raw", "Return exact raw lines with optional before/after context.", true))
+    descs.push(_spipe_cm_entry("spipe_context_sql_put", "Persist parsed parent-chain context in a SQLite context database.", false))
+    descs.push(_spipe_cm_entry("spipe_context_sql_get", "Read persisted parsed context by source id.", true))
+    descs.push(_spipe_cm_entry("spipe_context_sql_search", "Search persisted parsed context in a SQLite context database.", true))
+    descs.push(_spipe_cm_entry("spipe_exec_capture", "Capture supplied command output into the SPipe context store.", false))
+    descs.push(_spipe_cm_entry("spipe_exec_parse", "Parse supplied command output into compact parent-chain tree output.", true))
+    descs.push(_spipe_cm_entry("spipe_exec_search", "Search captured execution output and return matching rendered trees.", true))
+    descs.push(_spipe_cm_entry("spipe_minimality_check", "Run deterministic Ponytail minimality gate.", true))
+    descs.push(_spipe_cm_entry("spipe_minimality_review", "Review text or diff for obvious Ponytail findings.", true))
+    descs.push(_spipe_cm_entry("spipe_minimality_debt", "List ponytail: debt markers from text.", true))
+    descs.push(_spipe_cm_entry("spipe_hook_event", "Normalize a provider hook event into the SPipe hook model.", true))
+    descs.push(_spipe_cm_entry("spipe_hook_event_v2", "Normalize a provider hook event into SPipe HookEventV2.", true))
+    descs.push(_spipe_cm_entry("spipe_skill_enforce", "Evaluate file-role and skill policy for a main or child tool call.", true))
+    descs.push(_spipe_cm_entry("spipe_file_inspect", "Run typed read-only SDN/file inspection matching CLI semantics.", true))
+    descs.push(_spipe_cm_entry("spipe_doctor_skills", "Run SPipe skill qualification fixture check for a provider.", true))
+    descs.push(_spipe_cm_entry("spipe_status_skills", "Render SPipe skill enforcement status tree for a run.", true))
+    descs.push(_spipe_cm_entry("spipe_provider_matrix", "Return SPipe provider capability and limitation matrix JSON.", true))
+    descs.push(_spipe_cm_entry("spipe_buffer_excerpt", "Read a version-bound line excerpt from a file buffer.", true))
+    descs.push(_spipe_cm_entry("spipe_buffer_patch_preview", "Preview a non-mutating version-bound line patch.", true))
+    descs.push(_spipe_cm_entry("spipe_hook_rules", "List provider hook event-to-phase mappings.", true))
+    descs.push(_spipe_cm_entry("spipe_codebase_profile", "Return focused Simple MCP RepoMix include/ignore profile.", true))
+    descs.push(_spipe_cm_entry("spipe_codebase_pack", "Run RepoMix through argv-safe process execution and ingest stdout.", false))
+    descs.push(_spipe_cm_entry("spipe_codebase_ingest", "Ingest existing RepoMix/codebase-mcp output into the SPipe context tree.", false))
+    descs.push(_spipe_cm_entry("spipe_codebase_search", "Search ingested codebase trees.", true))
+    descs.push(_spipe_cm_entry("spipe_codebase_get", "Render an ingested codebase tree by source id.", true))
+    descs.push(_spipe_cm_entry("spipe_codebase_save", "Return save metadata for existing packed text.", true))
+    cm_catalog_build("spipe-mcp-v1", "policy-v1", "ws:default", descs)
 
 fn print_help():
     print "Usage: spipe_mcp <command> [options]"
@@ -230,6 +300,13 @@ fn _spipe_tools_list_payload() -> text:
 fn _spipe_initialize_payload() -> text:
     val caps = jo1(jp("tools", LB() + RB()))
     val info = jo2(jp("name", js("spipe-mcp")), jp("version", js("0.1.0")))
+    if _SPIPE_CODE_MODE:
+        return LB()
+            + jp("protocolVersion", js("2025-06-18"))
+            + "," + jp("capabilities", caps)
+            + "," + jp("instructions", js(escape_json(cm_code_mode_instructions("spipe-mcp"))))
+            + "," + jp("serverInfo", info)
+            + RB()
     jo3(jp("protocolVersion", js("2025-06-18")), jp("capabilities", caps), jp("serverInfo", info))
 
 fn _dispatch_tool(id: text, tool_name: text, args_raw: text) -> text:
@@ -499,6 +576,8 @@ fn spipe_mcp_handle_message(msg: text) -> text:
     if has_method(msg, "notifications/initialized") or has_method(msg, "initialized"):
         return ""
     if has_method(msg, "tools/list"):
+        if _SPIPE_CODE_MODE:
+            return _json_result(app_extract_id(msg), cm_code_mode_tools_list_result_json())
         return _json_result(app_extract_id(msg), _spipe_tools_list_payload())
     if has_method(msg, "tools/call"):
         val id = app_extract_id(msg)
@@ -507,12 +586,29 @@ fn spipe_mcp_handle_message(msg: text) -> text:
         var args_raw = app_extract_obj(params, "arguments")
         if args_raw == "":
             args_raw = "{}"
+        if cm_is_code_mode_tool(tool_name):
+            val snap = spipe_mcp_code_mode_snapshot()
+            val dispatch_cb = fn(inner_name: text, inner_args: text) -> Result<text, text>:
+                val resp = _dispatch_tool("1", inner_name, inner_args)
+                if resp.contains("\"error\":") or resp.contains("unknown tool:"):
+                    return Err(resp)
+                Ok(resp)
+            match cm_handle_mcp_tool_call(snap, tool_name, args_raw, dispatch_cb, false):
+                case Ok(payload): return _tool_text_result(id, payload)
+                case Err(reason): return _json_error(id, -32000, reason)
         return _dispatch_tool(id, tool_name, args_raw)
     if has_method(msg, "shutdown"):
         return _json_result(app_extract_id(msg), "null")
     _json_error(app_extract_id(msg), -32601, "Method not found")
 
-fn spipe_mcp_run(args: [text]) -> i64:
+fn spipe_mcp_run(raw_args: [text]) -> i64:
+    val env_cm = cm_env_enables_code_mode(
+        env_get("SIMPLE_MCP_CODE_MODE") ?? "",
+        env_get("SIMPLE_MCP_PROFILE") ?? "",
+        env_get("SIMPLE_MCP_TOOL_SET") ?? ""
+    )
+    spipe_mcp_set_code_mode(env_cm or cm_args_enable_code_mode(raw_args))
+    val args = cm_strip_code_mode_args(raw_args)
     if args.len() == 0 or args[0] == "serve":
         return _serve()
     if args[0] == "-h" or args[0] == "--help":
@@ -718,3 +814,6 @@ fn main() -> i64:
     spipe_mcp_run(get_cli_args())
 
 export spipe_mcp_handle_message
+export spipe_mcp_set_code_mode
+export spipe_mcp_is_code_mode
+export spipe_mcp_code_mode_snapshot

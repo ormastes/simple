@@ -1,0 +1,180 @@
+# Unit tests for Code Mode language service (§4) and request-scoped / Streamable HTTP dispatcher (§3)
+
+use std.spec.{describe, it, expect}
+use std.common.code_mode.{
+    ToolDescriptorV1, ToolCatalogSnapshotV1,
+    McpCodeModeRequestContextV1, McpCodeModeHttpRequestV1,
+    MCP_PROTOCOL_LEGACY_2025_06_18, MCP_PROTOCOL_LEGACY_2025_11_25, MCP_PROTOCOL_MODERN_2026_07_28,
+    cm_param, cm_tool_descriptor_from_mcp, cm_catalog_build, cm_default_limits,
+    cm_complete_buffer, cm_check_buffer, cm_hover_at,
+    cm_completions_to_json, cm_diagnostics_to_json, cm_hover_to_json,
+    cm_request_context_local, cm_negotiate_protocol_version,
+    cm_dispatch_request_scoped, cm_handle_streamable_http_request, cm_json_str
+}
+
+fn _unwrap_text(opt: text?) -> text:
+    match opt:
+        case Some(v): v
+        case None: ""
+
+fn _sample_snap() -> ToolCatalogSnapshotV1:
+    val base = cm_tool_descriptor_from_mcp(
+        "reports-mcp", "reports", "list_checks",
+        "List workspace checks and failure counts.",
+        "{\"type\":\"object\",\"properties\":{\"workspace\":{\"type\":\"string\"}" + "},\"required\":[\"workspace\"]}",
+        true, false, true, false, ["reports", "read"]
+    )
+    val t1 = ToolDescriptorV1(
+        provider_instance_id: base.provider_instance_id,
+        operation_id: base.operation_id,
+        tool_name: base.tool_name,
+        namespace_alias: base.namespace_alias,
+        simple_fn_name: base.simple_fn_name,
+        summary: base.summary,
+        tags: base.tags,
+        params: [cm_param("workspace", "string", "Workspace handle", true)],
+        input_schema_json: base.input_schema_json,
+        output_schema_json: base.output_schema_json,
+        effect: base.effect,
+        approval: base.approval,
+        placement: base.placement,
+        required_grants: base.required_grants,
+        timeout_ms: base.timeout_ms,
+        max_result_bytes: base.max_result_bytes,
+        binding_kind: base.binding_kind,
+        binding_ref: base.binding_ref,
+        read_only: base.read_only,
+        destructive: base.destructive,
+        idempotent: base.idempotent,
+        open_world: base.open_world
+    )
+    val t2 = cm_tool_descriptor_from_mcp(
+        "reports-mcp", "reports", "reset_checks",
+        "Clear check history (mutating).",
+        "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+        false, false, false, false, ["reports", "write"]
+    )
+    cm_catalog_build("rep-gen-1", "pol-1", "ws:alpha", [t1, t2])
+
+describe "std.common.code_mode language_service":
+    it "provides cursor-aware completions for tools., calls, locals, and member hints":
+        val snap = _sample_snap()
+
+        # tools. namespace completion
+        val ns_items = cm_complete_buffer("use tools.", 1, 11, snap)
+        expect(ns_items.len()).to_equal(1)
+        expect(ns_items[0].label).to_equal("reports")
+        expect(ns_items[0].kind).to_equal("namespace")
+
+        # tools.reports. operation completion
+        val fn_items = cm_complete_buffer("use tools.reports.", 1, 19, snap)
+        expect(fn_items.len()).to_equal(2)
+
+        # call-site parameter completion for list_checks(
+        val call_items = cm_complete_buffer("val summary = list_checks(", 1, 27, snap)
+        expect(call_items.len()).to_be_greater_than(1)
+        expect(call_items[0].kind).to_equal("signature")
+
+        # member completion on local variable `summary.`
+        val buf = "val summary = list_checks({})\nsummary."
+        val mem_items = cm_complete_buffer(buf, 2, 9, snap)
+        expect(mem_items.len()).to_equal(2)
+        expect(mem_items[0].label).to_equal("get")
+
+        # local binding ranks ahead of imported tool functions
+        val rank_buf = 'use tools.reports.{list_checks}' + "\nval list_local = list_checks({})\nlist_"
+        val ranked = cm_complete_buffer(rank_buf, 3, 6, snap)
+        expect(ranked.len()).to_be_greater_than(1)
+        expect(ranked[0].label).to_equal("list_local")
+        expect(ranked[0].kind).to_equal("local")
+        expect(cm_completions_to_json(ranked, snap.revision)).to_contain("list_local")
+
+    it "produces diagnostics for bad imports and hover documentation for tools":
+        val snap = _sample_snap()
+        val ok_diags = cm_check_buffer('use tools.reports.{list_checks}' + "\nval s = list_checks({})?\nreturn s", snap, cm_default_limits())
+        expect(ok_diags.len()).to_equal(0)
+
+        val bad_diags = cm_check_buffer('use tools.reports.{does_not_exist}' + "\nval s = list_checks({})?", snap, cm_default_limits())
+        expect(bad_diags.len()).to_equal(1)
+        expect(cm_diagnostics_to_json(bad_diags, snap.revision)).to_contain("CM-UNRESOLVED-IMPORT")
+
+        val hov = cm_hover_at("val s = list_checks({})?", 1, 12, snap)
+        val hov_json = cm_hover_to_json(hov)
+        expect(hov_json).to_contain("\"found\":true")
+        expect(hov_json).to_contain("fn list_checks(")
+
+describe "std.common.code_mode request_dispatcher & Streamable HTTP":
+    it "supports modern 2026-07-28 server/discover and legacy initialize while isolating workspaces":
+        val snap = _sample_snap()
+        val dispatch_cb = fn(tool_ref: text, args_json: text) -> Result<text, text>:
+            Ok("ok:" + tool_ref)
+
+        # Modern 2026-07-28 discovery
+        val ctx_a = McpCodeModeRequestContextV1(
+            trace_id: "t-a",
+            principal_id: "alice",
+            workspace_handle: "ws:alpha",
+            allowed_workspaces: ["ws:alpha"],
+            granted_scopes: ["workspace_read"],
+            protocol_version: MCP_PROTOCOL_MODERN_2026_07_28,
+            allow_mutating: false,
+            deadline_ms: 15000,
+            cancelled: false,
+            authenticated: true
+        )
+        val disc = _unwrap_text(cm_dispatch_request_scoped("hosted-mcp", "1.0.0", snap, ctx_a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}", dispatch_cb))
+        expect(disc).to_contain(MCP_PROTOCOL_MODERN_2026_07_28)
+        expect(disc).to_contain("\"name\":\"code_search\"")
+        expect(disc).to_contain("\"ttlSeconds\":300")
+
+        # Tenant B allowed only ws:beta cannot access ws:alpha
+        val ctx_b = McpCodeModeRequestContextV1(
+            trace_id: "t-b",
+            principal_id: "bob",
+            workspace_handle: "ws:beta",
+            allowed_workspaces: ["ws:beta"],
+            granted_scopes: ["workspace_read"],
+            protocol_version: MCP_PROTOCOL_LEGACY_2025_11_25,
+            allow_mutating: false,
+            deadline_ms: 15000,
+            cancelled: false,
+            authenticated: true
+        )
+        val foreign_call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"code_search\",\"arguments\":{\"workspace_handle\":\"ws:alpha\"}" + "}" + "}"
+        val denied = _unwrap_text(cm_dispatch_request_scoped("hosted-mcp", "1.0.0", snap, ctx_b, foreign_call, dispatch_cb))
+        expect(denied).to_contain("-32003")
+        expect(denied).to_contain("Forbidden workspace")
+
+        # Allowed workspace succeeds and returns structuredContent
+        val ok_call = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"code_run\",\"arguments\":{\"workspace_handle\":\"ws:alpha\",\"source\":" + cm_json_str("val r = list_checks({})?\nreturn r") + "}" + "}" + "}"
+        val ok_resp = _unwrap_text(cm_dispatch_request_scoped("hosted-mcp", "1.0.0", snap, ctx_a, ok_call, dispatch_cb))
+        expect(ok_resp).to_contain("structuredContent")
+        expect(ok_resp).to_contain("ok:list_checks")
+
+    it "enforces Origin, Auth, method, path, and body limits on Streamable HTTP /mcp":
+        val snap = _sample_snap()
+        val ctx = cm_request_context_local("ws:alpha")
+        val dispatch_cb = fn(t: text, a: text) -> Result<text, text>: Ok("ok")
+
+        val bad_origin = cm_handle_streamable_http_request(
+            "hosted-mcp", "1.0.0", ["https://trusted.example"], 4096, snap, ctx,
+            McpCodeModeHttpRequestV1(method: "POST", path: "/mcp", origin: "https://evil.example", authorization: "Bearer tok", protocol_version_header: MCP_PROTOCOL_MODERN_2026_07_28, body: "{}"),
+            dispatch_cb
+        )
+        expect(bad_origin.status_code).to_equal(403)
+
+        val no_auth = cm_handle_streamable_http_request(
+            "hosted-mcp", "1.0.0", ["https://trusted.example"], 4096, snap, ctx,
+            McpCodeModeHttpRequestV1(method: "POST", path: "/mcp", origin: "https://trusted.example", authorization: "", protocol_version_header: MCP_PROTOCOL_MODERN_2026_07_28, body: "{}"),
+            dispatch_cb
+        )
+        expect(no_auth.status_code).to_equal(401)
+
+        val ok_http = cm_handle_streamable_http_request(
+            "hosted-mcp", "1.0.0", ["https://trusted.example"], 4096, snap, ctx,
+            McpCodeModeHttpRequestV1(method: "POST", path: "/mcp", origin: "https://trusted.example", authorization: "Bearer tok", protocol_version_header: MCP_PROTOCOL_MODERN_2026_07_28, body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"),
+            dispatch_cb
+        )
+        expect(ok_http.status_code).to_equal(200)
+        expect(ok_http.protocol_version_header).to_equal(MCP_PROTOCOL_MODERN_2026_07_28)
+        expect(ok_http.body).to_contain("\"name\":\"code_run\"")

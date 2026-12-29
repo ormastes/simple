@@ -45,11 +45,16 @@ fn wire_read_u32(bytes: [u8], offset: i64) -> i64:
     val b3: i64 = bytes[offset + 3] as i64
     (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
 
+val DNS_MAX_PACKET_BYTES: i64 = 65535
+val DNS_MAX_NAME_WIRE_BYTES: i64 = 255
+val DNS_MAX_SECTION_RECORDS: i64 = 4096
+
 fn wire_encode_name(buf: [u8], name: text) -> [u8]:
     var out = buf
     if name == "" or name == ".":
         return wire_push_u8(out, 0)
     val labels = name.split(".")
+    var total_wire_len: i64 = 1  # trailing root zero byte
     var i = 0
     while i < labels.len():
         val label = labels[i]
@@ -57,10 +62,15 @@ fn wire_encode_name(buf: [u8], name: text) -> [u8]:
         if llen > 63:
             return []
         if llen > 0:
+            total_wire_len = total_wire_len + 1 + llen
+            if total_wire_len > DNS_MAX_NAME_WIRE_BYTES:
+                return []
             out = wire_push_u8(out, llen)
             var j = 0
             while j < llen:
                 val code: i64 = label.byte_at(j)
+                if code <= 0:
+                    return []
                 out = wire_push_u8(out, code)
                 j = j + 1
         i = i + 1
@@ -70,6 +80,7 @@ fn wire_decode_name(bytes: [u8], offset: i64) -> (text, i64):
     if offset < 0 or offset >= bytes.len():
         return ("", 0)
     var labels: [text] = []
+    var total_name_len: i64 = 0
     var pos = offset
     var consumed = 0
     var followed_pointer = 0
@@ -105,6 +116,10 @@ fn wire_decode_name(bytes: [u8], offset: i64) -> (text, i64):
             val llen = b
             if llen > 63:
                 return ("", 0)
+            val sep = if labels.len() > 0: 1 else: 0
+            if llen > DNS_MAX_NAME_WIRE_BYTES - total_name_len - sep:
+                return ("", 0)
+            total_name_len = total_name_len + sep + llen
             pos = pos + 1
             if pos + llen > bytes.len():
                 return ("", 0)
@@ -160,6 +175,8 @@ fn _wire_encode_rr(buf: [u8], rr: (text, i64, i64, i64, text)) -> [u8]:
     val rclass = rr.2
     val ttl = rr.3
     val rdata = rr.4
+    if ttl < 0 or ttl > 0xFFFFFFFF:
+        return []
     out = wire_push_u16(out, rtype)
     out = wire_push_u16(out, rclass)
     out = wire_push_u32(out, ttl)
@@ -353,6 +370,10 @@ fn _decode_rr(bytes: [u8], offset: i64) -> _WireRrDecode:
     _WireRrDecode(valid: true, rr: rr, next_pos: pos + rdlen)
 
 fn _decode_rr_section(bytes: [u8], offset: i64, count: i64) -> _WireSectionDecode:
+    if count < 0 or offset < 0 or offset > bytes.len():
+        return _WireSectionDecode(valid: false, records: [], next_pos: offset)
+    if count > DNS_MAX_SECTION_RECORDS or count > (bytes.len() - offset) / 11:
+        return _WireSectionDecode(valid: false, records: [], next_pos: offset)
     var records: [(text, i64, i64, i64, text)] = []
     var pos = offset
     var i = 0
@@ -366,7 +387,7 @@ fn _decode_rr_section(bytes: [u8], offset: i64, count: i64) -> _WireSectionDecod
     _WireSectionDecode(valid: true, records: records, next_pos: pos)
 
 fn dns_wire_decode_message(bytes: [u8]) -> DnsWireDecodeResult:
-    if bytes.len() < 12:
+    if bytes.len() < 12 or bytes.len() > DNS_MAX_PACKET_BYTES:
         return DnsWireDecodeResult(valid: false, message: _empty_wire_message())
     val id = wire_read_u16(bytes, 0)
     val flags = wire_read_u16(bytes, 2)
@@ -374,6 +395,8 @@ fn dns_wire_decode_message(bytes: [u8]) -> DnsWireDecodeResult:
     val an = wire_read_u16(bytes, 6)
     val ns = wire_read_u16(bytes, 8)
     val ar = wire_read_u16(bytes, 10)
+    if qd < 0 or qd > DNS_MAX_SECTION_RECORDS or qd > (bytes.len() - 12) / 5:
+        return DnsWireDecodeResult(valid: false, message: _empty_wire_message())
     val header = (id, flags, qd, an, ns, ar)
 
     var pos = 12

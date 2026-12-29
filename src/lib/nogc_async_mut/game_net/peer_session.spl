@@ -1,0 +1,254 @@
+# game_net/peer_session.spl — one two-peer cooperative session over any datagram
+# transport. It adds no wire message: it composes wire.spl (TxnMsg, InputFrame,
+# Snapshot, Ack), GameNetServer (authority), Predictor + reconcile (client
+# prediction) and CoopLobbySession (readiness, drop/rejoin, single claim).
+#
+# Both ends are pure state machines: `handle(datagram)` and `step(now_ms)`
+# return the datagrams to send. The caller owns the socket and the clock.
+#
+# Message use:
+#   join        client TxnMsg(op = epoch, BEGIN, payload = player name)
+#               host   TxnMsg(op = epoch, ACCEPT, payload = [entity id]) or REJECT
+#   input       client InputFrame; every unacknowledged frame is sent again
+#   state       host   Snapshot (full); ack_input_seq is the resume point of a
+#               rejoined client, so a new process continues the same input log
+#   completion  host   TxnMsg(op = COMPLETION_OP, ACCEPT, payload = state hash)
+#               client Ack(COMPLETION_OP), only after its own hash is equal
+
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.game.mechanics.{CoopLobbySession}
+use std.nogc_async_mut.game_net.demo_sim.{SimState}
+use std.nogc_async_mut.game_net.predictor.{Predictor}
+use std.nogc_async_mut.game_net.reconciler.{reconcile}
+use std.nogc_async_mut.game_net.server.{GameNetServer}
+use std.nogc_async_mut.game_net.wire.{InputFrame, EntityState, Snapshot, TxnMsg, Ack,
+    MSG_INPUT, MSG_SNAPSHOT, MSG_TXN, MSG_ACK, TXN_BEGIN, TXN_ACCEPT, TXN_REJECT,
+    encode_input_frame, decode_input_frame, encode_snapshot_full, decode_snapshot,
+    encode_txn_msg, decode_txn_msg, encode_ack, decode_ack}
+
+val PEER_SESSION_DT: f32 = 0.1
+val COMPLETION_OP: u32 = 1u32
+val HOST_ENTITY: u32 = 1u32
+val CLIENT_ENTITY: u32 = 2u32
+val MAX_UNACKED_INPUTS: u64 = 16
+val PLATE_TOLERANCE: f32 = 0.01
+# Signal Relay plates, relative to the scene spawn (greenhouse.sdn: start -4,
+# plate_a -1, plate_b 2).
+val PLATE_A: f32 = 3.0
+val PLATE_B: f32 = 6.0
+
+fn _on_plate(x: f32, plate: f32) -> bool:
+    x - plate < PLATE_TOLERANCE and plate - x < PLATE_TOLERANCE
+
+fn _move_to(x: f32, plate: f32) -> f32:
+    if _on_plate(x, plate): return 0.0
+    if x < plate: 1.0 else: -1.0
+
+# Hash of the shared world: every entity in id order, without the per-client
+# tick and ack fields.
+fn peer_state_hash(entities: [EntityState]) -> text:
+    var ordered: [EntityState] = []
+    for id in [HOST_ENTITY, CLIENT_ENTITY]:
+        for e in entities:
+            if e.entity_id == id: ordered.push(e)
+    sha256_u8_hex(encode_snapshot_full(Snapshot(tick: 0u32, ack_input_seq: 0u32, entities: ordered)))
+
+fn _same_bytes(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len(): return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]: return false
+        i = i + 1
+    true
+
+fn _message_kind(datagram: [u8]) -> i64:
+    if datagram.len() < 3: return -1
+    datagram[2].to_i64()
+
+class PeerSessionHost:
+    server: GameNetServer
+    lobby: CoopLobbySession
+    host_name: text
+    client_name: text
+    host_client_id: i32
+    peer_client_id: i32
+    host_seq: u32
+    expected_seq: u32
+    epoch: u32
+    connected: bool
+    last_heard_ms: i64
+    peer_timeout_ms: i64
+    joins: i64
+    lost: i64
+    rejoins: i64
+    rejected: i64
+    completions: i64
+    completion_hash: text
+    completion_acked: bool
+
+impl PeerSessionHost:
+    static fn new(host_name: text, client_name: text, peer_timeout_ms: i64) -> PeerSessionHost:
+        var server = GameNetServer.new(PEER_SESSION_DT)
+        val host_client = server.connect(HOST_ENTITY)
+        val peer_client = server.connect(CLIENT_ENTITY)
+        var lobby = CoopLobbySession.two_player(host_name, "local", client_name, "remote")
+        val _ready = lobby.set_ready(host_name, true)
+        PeerSessionHost(server: server, lobby: lobby, host_name: host_name, client_name: client_name,
+            host_client_id: host_client, peer_client_id: peer_client, host_seq: 0u32,
+            expected_seq: 1u32, epoch: 0u32, connected: false, last_heard_ms: 0,
+            peer_timeout_ms: peer_timeout_ms, joins: 0, lost: 0, rejoins: 0, rejected: 0,
+            completions: 0, completion_hash: "", completion_acked: false)
+
+    me _drop_peer():
+        self.connected = false
+        self.lost = self.lost + 1
+        val _gone = self.lobby.disconnect_player(self.client_name)
+
+    me _join(msg: TxnMsg, now_ms: i64) -> [[u8]]:
+        # Only the listed player may join; op 0 and the completion op are not epochs.
+        if not _same_bytes(msg.payload, self.client_name.bytes()) or msg.op_seq <= COMPLETION_OP:
+            self.rejected = self.rejected + 1
+            return [encode_txn_msg(TxnMsg(op_seq: msg.op_seq, kind: TXN_REJECT, payload: []))]
+        if msg.op_seq != self.epoch or not self.connected:
+            # A new epoch while connected is a restart faster than the timeout.
+            if self.connected: self._drop_peer()
+            if self.joins == 0:
+                val _ready = self.lobby.set_ready(self.client_name, true)
+            else:
+                val _resync = self.lobby.reconnect_and_resync(self.client_name)
+                self.rejoins = self.rejoins + 1
+            self.joins = self.joins + 1
+            self.epoch = msg.op_seq
+            self.connected = true
+        self.last_heard_ms = now_ms
+        [encode_txn_msg(TxnMsg(op_seq: msg.op_seq, kind: TXN_ACCEPT, payload: [CLIENT_ENTITY.to_u8()]))]
+
+    me handle(datagram: [u8], now_ms: i64) -> [[u8]]:
+        val kind = _message_kind(datagram)
+        if kind == MSG_TXN.to_i64():
+            match decode_txn_msg(datagram):
+                case Ok(msg):
+                    if msg.kind == TXN_BEGIN: return self._join(msg, now_ms)
+                case Err(_): pass
+        elif kind == MSG_INPUT.to_i64() and self.connected:
+            match decode_input_frame(datagram):
+                case Ok(frame):
+                    # The range test is false for NaN too.
+                    val legal = (frame.move_x >= -1.0 and frame.move_x <= 1.0 and
+                        frame.move_y >= -1.0 and frame.move_y <= 1.0)
+                    if not legal:
+                        self.rejected = self.rejected + 1
+                        return []
+                    self.last_heard_ms = now_ms
+                    # In order only: a gap waits for the client's resend.
+                    if frame.seq == self.expected_seq and self.completions == 0:
+                        self.server.submit_input(self.peer_client_id, frame)
+                        self.expected_seq = self.expected_seq + 1u32
+                case Err(_): pass
+        elif kind == MSG_ACK.to_i64() and self.connected and self.completions > 0:
+            match decode_ack(datagram):
+                case Ok(ack):
+                    if ack.last_seq == COMPLETION_OP: self.completion_acked = true
+                case Err(_): pass
+        []
+
+    me step(now_ms: i64) -> [[u8]]:
+        if self.connected and now_ms - self.last_heard_ms > self.peer_timeout_ms:
+            self._drop_peer()
+        # The world waits while the other player is away.
+        if not self.connected: return []
+        if self.completions == 0:
+            self.host_seq = self.host_seq + 1u32
+            val own = self.server.snapshot_for(self.host_client_id).entities[0]
+            self.server.submit_input(self.host_client_id, InputFrame(seq: self.host_seq,
+                tick: self.host_seq, move_x: _move_to(own.pos_x, PLATE_A), move_y: 0.0))
+        self.server.fixed_update()
+        val snap = self.server.snapshot_for(self.peer_client_id)
+        val a = snap.entities[0]
+        val b = snap.entities[1]
+        val held = (_on_plate(a.pos_x, PLATE_A) and _on_plate(b.pos_x, PLATE_B) and
+            a.vel_x == 0.0 and b.vel_x == 0.0)
+        if self.completions == 0 and held and self.lobby.all_ready():
+            if self.lobby.claim_shared_objective(self.client_name, snap.ack_input_seq.to_i64()):
+                self.completions = self.completions + 1
+                self.completion_hash = peer_state_hash(snap.entities)
+        var out: [[u8]] = [encode_snapshot_full(snap)]
+        if self.completions > 0 and not self.completion_acked:
+            out.push(encode_txn_msg(TxnMsg(op_seq: COMPLETION_OP, kind: TXN_ACCEPT,
+                payload: self.completion_hash.bytes())))
+        out
+
+class PeerSessionClient:
+    name: text
+    epoch: u32
+    predictor: Predictor
+    others: [EntityState]
+    joined: bool
+    synced: bool
+    refused: bool
+    resumed_from: u32
+    inputs_sent: i64
+    announced_hash: [u8]
+    completions: i64
+
+impl PeerSessionClient:
+    # `epoch` names this process's join; a restarted client needs another one.
+    static fn new(name: text, epoch: u32) -> PeerSessionClient:
+        PeerSessionClient(name: name, epoch: epoch, predictor: Predictor.new(CLIENT_ENTITY),
+            others: [], joined: false, synced: false, refused: false, resumed_from: 0u32,
+            inputs_sent: 0, announced_hash: [], completions: 0)
+
+    fn state_hash() -> text:
+        val s: SimState = self.predictor.state
+        var world: [EntityState] = [EntityState(entity_id: s.entity_id, pos_x: s.pos_x,
+            pos_y: s.pos_y, vel_x: s.vel_x, vel_y: s.vel_y)]
+        for e in self.others: world.push(e)
+        peer_state_hash(world)
+
+    me _apply_snapshot(snap: Snapshot):
+        if not self.synced:
+            # The host's acknowledged sequence is where this process continues.
+            self.predictor.seq_counter = snap.ack_input_seq
+            self.resumed_from = snap.ack_input_seq
+        if reconcile(self.predictor, snap, PEER_SESSION_DT):
+            self.synced = true
+            var others: [EntityState] = []
+            for e in snap.entities:
+                if e.entity_id != CLIENT_ENTITY: others.push(e)
+            self.others = others
+
+    me handle(datagram: [u8]) -> [[u8]]:
+        val kind = _message_kind(datagram)
+        if kind == MSG_TXN.to_i64():
+            match decode_txn_msg(datagram):
+                case Ok(msg):
+                    if msg.op_seq == self.epoch:
+                        if msg.kind == TXN_ACCEPT: self.joined = true
+                        elif msg.kind == TXN_REJECT: self.refused = true
+                    elif msg.op_seq == COMPLETION_OP and msg.kind == TXN_ACCEPT and self.joined:
+                        self.announced_hash = msg.payload
+                case Err(_): pass
+        elif kind == MSG_SNAPSHOT.to_i64() and self.joined:
+            val baseline: [EntityState] = []
+            match decode_snapshot(datagram, baseline):
+                case Ok(snap): self._apply_snapshot(snap)
+                case Err(_): pass
+        # Acknowledge only a world this process computed itself; the host
+        # announces again until then.
+        if self.announced_hash.len() > 0 and self.synced and _same_bytes(self.state_hash().bytes(), self.announced_hash):
+            if self.completions == 0: self.completions = 1
+            return [encode_ack(Ack(last_seq: COMPLETION_OP))]
+        []
+
+    me step() -> [[u8]]:
+        if self.refused: return []
+        if not self.joined or not self.synced:
+            return [encode_txn_msg(TxnMsg(op_seq: self.epoch, kind: TXN_BEGIN, payload: self.name.bytes()))]
+        if self.announced_hash.len() == 0 and self.predictor.inputs.unacked().len() < MAX_UNACKED_INPUTS:
+            val _frame = self.predictor.apply_input(_move_to(self.predictor.state.pos_x, PLATE_B), 0.0, PEER_SESSION_DT)
+            self.inputs_sent = self.inputs_sent + 1
+        var out: [[u8]] = []
+        for frame in self.predictor.inputs.unacked(): out.push(encode_input_frame(frame))
+        out
+
+export PeerSessionHost, PeerSessionClient, peer_state_hash, COMPLETION_OP

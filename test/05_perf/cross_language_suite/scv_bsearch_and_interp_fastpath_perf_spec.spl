@@ -1,0 +1,126 @@
+# @req REQ-PERF-SCV-BSEARCH-INTERP-FASTPATH
+# @tag: perf, compiler, scv, interp, backend
+# @manual_section: SCV O(k log N) Projected Decode and Interpreter/LLVM Fast-Path Contracts
+"""
+## Purpose and audience
+
+Verifies the compiler and interpreter performance optimizations targeting
+Go compile-speed parity and Bun hotspot/startup parity:
+
+1. **SCV `O(k log N)` binary-search projected inventory decode**
+   (`compile_source_inventory_decode_projected_v1`): verifies exact-file,
+   directory-prefix, overlapping + sibling prefix (`src/d005`,
+   `src/d005/m005.spl`, `src/d005-extra.spl`), missing-prefix, and malformed-row
+   rejection while proving probe counts drop from `O(N)` (`>= 300`) to
+   `O(k log N)` (`< 30` for 1-file projection over 301 rows).
+2. **Zero-allocation inline integer RPN loop** (`interpreter_control.spl`):
+   pins that `try_exec_fast_while_loop` Pattern 1 and Pattern 4 mutate the
+   local `stk` array in place without per-iteration `_fast_eval_int_rpn` array
+   copy or `Result.Ok` allocation.
+3. **In-place stack and global array pushes** (`env.spl`, `_MirToLlvm`):
+   pins that `Environment` scope/pool pushes and `MirToLlvm.string_globals`
+   pushes do not regress to quadratic `self.<arr> = self.<arr>.push(...)`
+   copies, and that `interpreter_calls.spl` guards scalar `Int`/`Bool`
+   parameter validation so already-matching scalars skip error-string
+   interpolation.
+
+Audience: compiler, SCV, interpreter, and performance maintainers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use compiler.driver.scv.compile_source_inventory.{
+    compile_source_inventory_decode_projected_v1,
+    compile_source_inventory_prefix_probe_count_v1
+}
+
+fn _perf_pad3(v: i64) -> text:
+    if v < 10: "00{v}" elif v < 100: "0{v}" else: "{v}"
+
+fn _build_301_row_inventory() -> text:
+    val h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    var rows: [text] = [
+        "simple-compile-source-inventory-v1",
+        "generation=7",
+        "count=301"
+    ]
+    var d = 0
+    while d < 15:
+        if d == 5:
+            rows.push("src/d005-extra.spl|{h}|{h}|{h}|{h}|{h}|7")
+        var f = 0
+        while f < 20:
+            rows.push("src/d{_perf_pad3(d)}/m{_perf_pad3(f)}.spl|{h}|{h}|{h}|{h}|{h}|7")
+            f = f + 1
+        d = d + 1
+    rows.join("\n")
+
+describe "SCV O(k log N) projected decode and interpreter/LLVM fast paths":
+    it "projects narrow verified inventories in O(k log N) probes with exact sibling and malformed-row semantics":
+        val digest = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        val encoded = _build_301_row_inventory()
+
+        step("exact 1-file projection uses O(log N) probes (< 30) on 301-row verified inventory")
+        val b_exact = compile_source_inventory_prefix_probe_count_v1()
+        val r_exact = compile_source_inventory_decode_projected_v1(encoded, digest, ["src/d010/m007.spl"])
+        val p_exact = compile_source_inventory_prefix_probe_count_v1() - b_exact
+        expect(r_exact.valid).to_equal(true)
+        expect(r_exact.inventory!.entries.len()).to_equal(1)
+        expect(r_exact.inventory!.entries[0].source_identity).to_equal("src/d010/m007.spl")
+        expect(p_exact > 0).to_equal(true)
+        expect(p_exact < 30).to_equal(true)
+
+        step("overlapping directory + child + sibling prefixes return deduplicated byte-ordered rows")
+        val r_ov = compile_source_inventory_decode_projected_v1(
+            encoded, digest, ["src/d005", "src/d005/m005.spl", "src/d005-extra.spl"])
+        expect(r_ov.valid).to_equal(true)
+        expect(r_ov.inventory!.entries.len()).to_equal(21)
+        expect(r_ov.inventory!.entries[0].source_identity).to_equal("src/d005-extra.spl")
+        expect(r_ov.inventory!.entries[1].source_identity).to_equal("src/d005/m000.spl")
+        expect(r_ov.inventory!.entries[20].source_identity).to_equal("src/d005/m019.spl")
+
+        step("missing prefix returns 0 entries in O(log N) probes")
+        val b_miss = compile_source_inventory_prefix_probe_count_v1()
+        val r_miss = compile_source_inventory_decode_projected_v1(encoded, digest, ["src/nonexistent/file.spl"])
+        val p_miss = compile_source_inventory_prefix_probe_count_v1() - b_miss
+        expect(r_miss.valid).to_equal(true)
+        expect(r_miss.inventory!.entries.len()).to_equal(0)
+        expect(p_miss > 0).to_equal(true)
+        expect(p_miss < 30).to_equal(true)
+
+        step("malformed row inside a selected directory still fails closed with inventory-row-invalid")
+        val h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val bad = encoded.replace("src/d005/m003.spl|{h}|{h}|{h}|{h}|{h}|7", "src/d005/m003.spl_CORRUPT_NO_BARS")
+        val r_bad = compile_source_inventory_decode_projected_v1(bad, digest, ["src/d005"])
+        expect(r_bad.valid).to_equal(false)
+        expect(r_bad.reason).to_equal("inventory-row-invalid")
+
+    it "keeps zero-allocation inline fast loops, in-place env/LLVM pushes, and scalar parameter guards":
+        step("interpreter_control.spl inlines RPN evaluation in Pattern 1 and Pattern 4")
+        val ic = file_read("src/compiler/70.backend/backend/interpreter_control.spl") ?? ""
+        expect(ic).to_contain("Inline RPN evaluation mutates `stk` in-place")
+        expect(ic).to_contain("Inline both RPN evaluations over local `stk`")
+
+        step("env.spl uses in-place push for scope, pool, return-type, and type-param stacks")
+        val env_src = file_read("src/compiler/70.backend/backend/env.spl") ?? ""
+        expect(env_src.contains("self.free_scopes = self.free_scopes.push(")).to_equal(false)
+        expect(env_src.contains("self.scopes = self.scopes.push(")).to_equal(false)
+        expect(env_src.contains("self.scope_declared_types = self.scope_declared_types.push(")).to_equal(false)
+        expect(env_src.contains("self.scope_value_types = self.scope_value_types.push(")).to_equal(false)
+        expect(env_src.contains("self.return_type_stack = self.return_type_stack.push(")).to_equal(false)
+        expect(env_src.contains("self.type_param_stack = self.type_param_stack.push(")).to_equal(false)
+
+        step("interpreter_calls.spl guards Int and Bool parameter checks against redundant string interpolation")
+        val icall = file_read("src/compiler/70.backend/backend/interpreter_calls.spl") ?? ""
+        expect(icall).to_contain("if not is_int_val and param_has_decl and rt_heap_ref_wellformed(param.type_):")
+        expect(icall).to_contain("if not is_bool_val and param_has_decl and rt_heap_ref_wellformed(param.type_):")
+
+        step("MirToLlvm uses in-place string_globals and codegen_errors pushes")
+        val agg = file_read("src/compiler/70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl") ?? ""
+        val asm_h = file_read("src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl") ?? ""
+        val core_cg = file_read("src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl") ?? ""
+        val m2l = file_read("src/compiler/70.backend/backend/mir_to_llvm_helpers.spl") ?? ""
+        expect(agg.contains("self.string_globals = self.string_globals.push(")).to_equal(false)
+        expect(asm_h.contains("self.string_globals = self.string_globals.push(")).to_equal(false)
+        expect(core_cg.contains("self.codegen_errors = self.codegen_errors.push(")).to_equal(false)
+        expect(m2l.contains("self.string_globals = self.string_globals.push(")).to_equal(false)

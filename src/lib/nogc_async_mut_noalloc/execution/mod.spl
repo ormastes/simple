@@ -274,7 +274,7 @@ impl TestExecutor:
             return Err("executor not initialized")
 
         match self.adapter:
-            nil:
+            None:
                 return Err("no adapter available")
             Some(adapter):
                 # Attach to target
@@ -289,18 +289,22 @@ impl TestExecutor:
                 adapter.resume()?
 
                 # Wait for completion or timeout
-                # Poll adapter status until completion or timeout
+                # Poll adapter status until completion or timeout (with cap)
                 var elapsed = 0
+                var polls = 0
+                val max_polls = 1000000
                 var completed = false
-                while elapsed < self.config.execution_timeout_ms:
+                while elapsed < self.config.execution_timeout_ms and polls < max_polls:
                     val status = adapter.get_status()
                     if status == "stopped" or status == "exited" or status == "terminated":
                         completed = true
                         break
-                    # Brief pause before next check (1ms)
-                    elapsed = get_timestamp_ms() - start_time
+                    # Guard against backward clock skew
+                    val delta = get_timestamp_ms() - start_time
+                    elapsed = if delta > 0: delta else: 0
+                    polls = polls + 1
                 val end_time = get_timestamp_ms()
-                val duration = end_time - start_time
+                val duration = if end_time >= start_time: end_time - start_time else: 0
 
                 # Detach from target
                 adapter.detach()?
@@ -311,7 +315,7 @@ impl TestExecutor:
             return Err("executor not initialized")
 
         match self.adapter:
-            nil:
+            None:
                 return Err("no adapter available")
             Some(adapter):
                 # Attach to target
@@ -325,20 +329,24 @@ impl TestExecutor:
                 val start_time = get_timestamp_ms()
                 adapter.resume()?
 
-                # Wait for breakpoint or completion
+                # Wait for breakpoint or completion (with cap)
                 var elapsed = 0
+                var polls = 0
+                val max_polls = 1000000
                 var hit_breakpoint = false
-                while elapsed < self.config.execution_timeout_ms:
+                while elapsed < self.config.execution_timeout_ms and polls < max_polls:
                     val status = adapter.get_status()
                     if status == "stopped" or status == "breakpoint":
                         hit_breakpoint = true
                         break
                     if status == "exited" or status == "terminated":
                         break
-                    elapsed = get_timestamp_ms() - start_time
+                    val delta = get_timestamp_ms() - start_time
+                    elapsed = if delta > 0: delta else: 0
+                    polls = polls + 1
 
                 val end_time = get_timestamp_ms()
-                val duration = end_time - start_time
+                val duration = if end_time >= start_time: end_time - start_time else: 0
 
                 # Cleanup
                 adapter.detach()?
@@ -346,7 +354,7 @@ impl TestExecutor:
                 Ok(ExecutionResult.ok("execution with breakpoints completed", duration))
     fn reset() -> Result<text, text>:
         match self.adapter:
-            nil:
+            None:
                 return Err("no adapter available")
             Some(adapter):
                 # Clear context for test isolation
@@ -369,13 +377,51 @@ impl TestExecutor:
         match self.adapter:
             Some(adapter):
                 adapter.detach()
-            nil:
+            None:
                 pass
 # Helper functions
 
 fn get_timestamp_ms() -> i64:
     use std.io.{time_now_unix_micros}
     time_now_unix_micros() / 1000
+
+fn _exec_has_control_byte(s: text) -> bool:
+    var i = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _parse_port_strict(s: text) -> Result<i32, text>:
+    if s.len() == 0:
+        return Err("empty port")
+    var result: i64 = 0
+    var i = 0
+    while i < s.len():
+        val c = s[i:i+1]
+        val d = match c:
+            "0": 0
+            "1": 1
+            "2": 2
+            "3": 3
+            "4": 4
+            "5": 5
+            "6": 6
+            "7": 7
+            "8": 8
+            "9": 9
+            _: -1
+        if d < 0:
+            return Err("invalid port: {s}")
+        result = result * 10 + d
+        if result > 65535:
+            return Err("port out of range: {s}")
+        i = i + 1
+    if result < 1:
+        return Err("port out of range: {s}")
+    Ok(result as i32)
 
 # Parse target string to ExecutionConfig
 # Supports "local", "riscv32-qemu", "x86_64-qemu", or "arch:host:port" format
@@ -385,6 +431,10 @@ fn get_timestamp_ms() -> i64:
 #     val cfg2 = parse_target("riscv32-qemu", "test.elf")?
 #     val cfg3 = parse_target("riscv64-qemu:192.168.1.100:5678", "app.elf")?
 fn parse_target(target: text, program: text) -> Result<ExecutionConfig, text>:
+    if _exec_has_control_byte(program):
+        return Err("invalid program path: contains control byte")
+    if _exec_has_control_byte(target):
+        return Err("invalid target: contains control byte")
     match target:
         "local":
             Ok(ExecutionConfig.local(program))
@@ -400,10 +450,12 @@ fn parse_target(target: text, program: text) -> Result<ExecutionConfig, text>:
         _:
             # Try to parse custom format: "arch-backend:host:port"
             val parts = target.split(":")
-            if parts.len() >= 3:
+            if parts.len() == 3:
                 val arch_backend = parts[0]
                 val host = parts[1]
-                val port = parts[2].parse_int() ?? 1234
+                if host.len() == 0:
+                    return Err("invalid target host: {target}")
+                val port = _parse_port_strict(parts[2])?
 
                 if arch_backend.contains("qemu"):
                     Ok(ExecutionConfig(

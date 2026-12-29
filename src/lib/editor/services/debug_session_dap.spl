@@ -13,8 +13,31 @@ use std.nogc_sync_mut.io.process_ops.{
 }
 
 val EDITOR_DEBUG_DAP_PROCESS_BUFFER_MAX: i64 = 65536
+val EDITOR_DEBUG_DAP_QUEUE_MAX: i64 = 1024
+
+fn _dap_trim_text_queue(items: [text], cap: i64) -> [text]:
+    if items.len() <= cap:
+        return items
+    var out: [text] = []
+    var i = items.len() - cap
+    while i < items.len():
+        out.push(items[i])
+        i = i + 1
+    out
+
+fn _dap_trim_pending_requests(items: [EditorDebugDapPendingRequest], cap: i64) -> [EditorDebugDapPendingRequest]:
+    if items.len() <= cap:
+        return items
+    var out: [EditorDebugDapPendingRequest] = []
+    var i = items.len() - cap
+    while i < items.len():
+        out.push(items[i])
+        i = i + 1
+    out
 
 fn _dap_process_spawn(command: text, args: [text]) -> Result<i64, text>:
+    if command == "":
+        return Err("empty_dap_command")
     process_spawn_piped_result(command, args)
 
 fn _dap_process_write(pid: i64, data: text) -> Result<(), text>:
@@ -53,6 +76,11 @@ impl EditorDebugDapClient:
         me.running = true
 
     me start_process(command: text, args: [text]) -> bool:
+        if me.process_pid > 0:
+            val _killed = process_kill(me.process_pid)
+            val _closed = _dap_process_close(me.process_pid)
+            me.process_pid = 0
+            me.process_buffer = ""
         match _dap_process_spawn(command, args):
             case Ok(pid):
                 me.running = true
@@ -88,6 +116,7 @@ impl EditorDebugDapClient:
             return 0
         me.next_seq = me.next_seq + 1
         me.pending_requests.push(EditorDebugDapPendingRequest(seq: seq, command: command))
+        me.pending_requests = _dap_trim_pending_requests(me.pending_requests, EDITOR_DEBUG_DAP_QUEUE_MAX)
         seq
 
 fn editor_debug_dap_client_start_process(client: EditorDebugDapClient, command: text, args: [text]) -> (EditorDebugDapClient, bool):
@@ -198,8 +227,10 @@ fn editor_debug_dap_client_request(client: EditorDebugDapClient, command: text, 
             return (client, 0)
     var send_buffer = client.send_buffer
     send_buffer.push(framed)
+    send_buffer = _dap_trim_text_queue(send_buffer, EDITOR_DEBUG_DAP_QUEUE_MAX)
     var pending_requests = client.pending_requests
     pending_requests.push(EditorDebugDapPendingRequest(seq: seq, command: command))
+    pending_requests = _dap_trim_pending_requests(pending_requests, EDITOR_DEBUG_DAP_QUEUE_MAX)
     (
         EditorDebugDapClient(
             running: client.running,
@@ -307,6 +338,7 @@ pub fn editor_debug_dap_client_restart(client: EditorDebugDapClient) -> (EditorD
 fn editor_debug_dap_client_inject_message(client: EditorDebugDapClient, json: text) -> EditorDebugDapClient:
     var next = client
     next.recv_buffer.push(json)
+    next.recv_buffer = _dap_trim_text_queue(next.recv_buffer, EDITOR_DEBUG_DAP_QUEUE_MAX)
     next
 
 pub fn editor_debug_dap_client_poll_messages(client: EditorDebugDapClient) -> (EditorDebugDapClient, [EditorDebugDapInboundMessage]):
@@ -423,7 +455,7 @@ fn editor_debug_dap_poll_process_pid(pid: i64) -> Result<[EditorDebugDapInboundM
         val result = editor_debug_dap_parse_frame(buf)
         val json = result.0
         val consumed = result.1
-        if json == "" or consumed <= 0:
+        if json == "" or consumed <= 0 or consumed > buf.byte_len():
             parsed = false
         else:
             messages.push(EditorDebugDapInboundMessage(
@@ -448,6 +480,7 @@ impl EditorDebugDapClient:
             if _dap_process_write(me.process_pid, framed).is_err():
                 return false
         me.send_buffer.push(framed)
+        me.send_buffer = _dap_trim_text_queue(me.send_buffer, EDITOR_DEBUG_DAP_QUEUE_MAX)
         true
 
     me initialize() -> i64:
@@ -472,6 +505,7 @@ impl EditorDebugDapClient:
             return 0
         me.next_seq = me.next_seq + 1
         me.pending_requests.push(EditorDebugDapPendingRequest(seq: seq, command: command))
+        me.pending_requests = _dap_trim_pending_requests(me.pending_requests, EDITOR_DEBUG_DAP_QUEUE_MAX)
         seq
 
     me stack_trace(thread_id: i64) -> i64:
@@ -522,3 +556,4 @@ impl EditorDebugDapClient:
 
     me inject_message(json: text):
         me.recv_buffer.push(json)
+        me.recv_buffer = _dap_trim_text_queue(me.recv_buffer, EDITOR_DEBUG_DAP_QUEUE_MAX)

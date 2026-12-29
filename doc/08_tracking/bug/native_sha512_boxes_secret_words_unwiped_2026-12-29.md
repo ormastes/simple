@@ -26,9 +26,9 @@ state and block words are wiped does not hold for native builds. The interpreter
 ## Fix 2026-12-29
 
 - SHA-512 block and state words, and the PBKDF2 SHA-384/512 states, are `[u64]` arrays built from literals. The type
-  alone is not enough: natively `[0u64; n]` builds an array of tagged slots, and storing a word of 2^60 or more in one
-  allocates an unsigned box (`rt_typed_words_u64_set`). A literal builds packed words. The first version of this fix
-  used `[0u64; 16]` and still left seed words 1, 2 and 3 in such boxes.
+  alone is not enough: compiled by rc.87, `[0u64; n]` builds an array of tagged slots, and storing a word of 2^60 or
+  more in one allocates an unsigned box (`rt_typed_words_u64_set`). A literal builds packed words. The first version of
+  this fix used `[0u64; 16]` and still left seed words 1, 2 and 3 in such boxes.
 - `sc_reduce` and `sc_muladd` wipe their limb arrays.
 - Signing and public key derivation encode the point inside the wiped workspace. Only the public x and y leave it.
 
@@ -40,10 +40,18 @@ Evidence, same compiler and host as above:
 - After 200 signatures, a heap scan finds no seed word and no integer box at all.
 - SHA-512, SHA-384, SHA-512/256, HMAC, streaming and PBKDF2 output matches Python on about 1,050 inputs.
 - Speed did not change: sign p50 1.2 ms, verify p50 13.4 ms.
+- An independent review pointed out that `free` overwrites the first 16 bytes of a block, so the test could miss a freed
+  secret. It now also searches the later bytes, and looks for the key times the public challenge. The merged code passes
+  all 50 checks.
 
 Still open:
 
-- `[0u64; n]` should build packed words in native code. The Ed25519 curve workspaces are created that way. They are
-  safe only because their values stay below 2^60; the scan above found no box from them.
+- SimpleOS, bare-metal and wasm builds do not pack `[u64]` arrays at all (`packed_f64_lane_target_v1`), so wide words
+  are probably still boxed there. Found by source review, not run. Measured since for the SimpleOS lowering:
+  [freestanding_u64_literal_arrays_box_wide_words_2026-12-29.md](freestanding_u64_literal_arrays_box_wide_words_2026-12-29.md).
+- `src/os/crypto/ed25519.spl` is a separate signer, used by the SimpleOS `sshd` and others. It wipes nothing: the seed
+  hash, clamped key and nonce all stay in memory. `src/os` is frozen here, so the fix belongs in `simple-os`.
+- The Ed25519 curve workspaces are created with `[0u64; n]`, which rc.87 does not pack. They are safe there only because
+  their values stay below 2^60; the scan above found no box from them. Later compilers pack them on hosted targets.
 - Callers of `sha512_bytes` and HMAC, and the streaming hasher, do not wipe their state.
 - The interpreter and other targets were not checked. CPU registers were not checked.

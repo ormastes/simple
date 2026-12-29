@@ -1,0 +1,201 @@
+# Unit spec for S99b src/lib tail hardening fixes.
+use std.spec.{describe, it, expect}
+use std.web.http.server.{
+    HttpByteLimit, HttpConnectionLimit, HttpConnSlot, HttpTimeMs,
+    HttpServerLimits, UnfinishedRequestTable, ReadingAdmit
+}
+use std.sys.pty.{spawn}
+use std.js.builtins.json.{json_is_valid, json_parse, json_stringify}
+use std.js.types.js_types.{JsValue}
+use std.js.node.buffer_module.{NodeBuffer}
+use std.js.node.path_module.{path_normalize, path_extname, path_basename, path_dirname}
+use std.compiler_artifact_service.protocol.{
+    ArtifactFrameStreamV1, ArtifactResultV1, artifact_result_frame_v1, artifact_result_validate_v1
+}
+use std.tooling_kernel.document.store.{ToolingDocumentStoreV1}
+use std.tooling_kernel.workspace.workspace.{ToolingWorkspaceV1}
+use std.tooling_kernel.conformance_corpus.{tooling_ide_conformance_decode_v1}
+use std.tooling.ds_utils.{Stack, Queue, Deque, stack_get, queue_get}
+use std.math.{binomial, average_i64, median_i64}
+use std.text.{to_int_or}
+use std.pe_coff_header.{parse_pe_header_summary}
+use std.log.{log_ring_init, log_ring_capacity, syslog_parse}
+use std.ndarray.{array, Float64}
+use std.scipy.stats.mod.{quantile}
+
+fn _admit_is_rejected(res: ReadingAdmit) -> bool:
+    match res:
+        ReadingAdmit.Rejected(_): true
+        _: false
+
+fn _admit_is_ok(res: ReadingAdmit) -> bool:
+    match res:
+        ReadingAdmit.Admitted: true
+        _: false
+
+fn _make_pe_stub(pe_off: i64, sig2: u8, sig3: u8) -> [u8]:
+    var data: [u8] = []
+    var i = 0
+    while i < 128:
+        data.push(0 as u8)
+        i = i + 1
+    data[0] = 77 as u8
+    data[1] = 90 as u8
+    data[0x3C] = (pe_off & 255) as u8
+    data[0x3D] = ((pe_off >> 8) & 255) as u8
+    data[0x3E] = ((pe_off >> 16) & 255) as u8
+    data[0x3F] = ((pe_off >> 24) & 255) as u8
+    if pe_off >= 0 and pe_off + 5 < 128:
+        data[pe_off] = 80 as u8
+        data[pe_off + 1] = 69 as u8
+        data[pe_off + 2] = sig2
+        data[pe_off + 3] = sig3
+        data[pe_off + 4] = 0x64 as u8
+        data[pe_off + 5] = 0x86 as u8
+    data
+
+describe "S99b lib tail hardening":
+    it "rejects duplicate fd admission in UnfinishedRequestTable":
+        val limits = HttpServerLimits(
+            max_unfinished_bytes: HttpByteLimit(bytes: 1024),
+            max_body_bytes: HttpByteLimit(bytes: 512),
+            max_reading_connections: HttpConnectionLimit(count: 4)
+        )
+        var table = UnfinishedRequestTable.create(limits)
+        val slot = HttpConnSlot(fd: 7)
+        val now = HttpTimeMs(ms: 100)
+        expect(_admit_is_ok(table.admit(slot, now))).to_equal(true)
+        expect(_admit_is_rejected(table.admit(slot, now))).to_equal(true)
+        expect(table.active_connections().count).to_equal(1)
+        table.release(slot)
+        expect(table.active_connections().count).to_equal(0)
+
+    it "rejects embedded NUL in legacy pty spawn program":
+        expect(spawn(0, "sh\0-c")).to_equal(-1)
+        expect(spawn(-1, "/bin/sh")).to_equal(-1)
+
+    it "enforces JSON recursion depth cap and escapes control characters":
+        var opens: [text] = []
+        var closes: [text] = []
+        var i = 0
+        while i < 140:
+            opens.push("[")
+            closes.push("]")
+            i = i + 1
+        val deep = opens.join("") + "0" + closes.join("")
+        expect(json_is_valid(deep)).to_equal(false)
+        expect(json_is_valid("[1, true, false, null, \"ok\"]")).to_equal(true)
+        expect(json_is_valid("123")).to_equal(true)
+        val parsed_num = json_parse("42.5")
+        val is_num = match parsed_num:
+            JsValue.Number(n): n == 42.5
+            _: false
+        expect(is_num).to_equal(true)
+        val escaped = json_stringify(JsValue.String("a\bb\fc\x01d"))
+        expect(escaped).to_contain("\\b")
+        expect(escaped).to_contain("\\f")
+        expect(escaped).to_contain("\\u0001")
+
+    it "guards NodeBuffer offset arithmetic against overflow and negative size":
+        val neg = NodeBuffer.alloc(-5, 9)
+        expect(neg.length()).to_equal(0)
+        val buf = NodeBuffer.from_bytes([1, 2, 3, 4])
+        expect(buf.read_uint32_le(0)).to_equal(0x04030201)
+        val huge_off = 9223372036854775806
+        expect(buf.read_uint16_le(huge_off)).to_equal(0)
+        expect(buf.read_uint16_be(huge_off)).to_equal(0)
+        expect(buf.read_uint32_le(huge_off)).to_equal(0)
+        expect(buf.read_uint32_be(huge_off)).to_equal(0)
+        val unchanged = buf.write_uint32_le(99, huge_off)
+        expect(unchanged.equals(buf)).to_equal(true)
+
+    it "handles JS path normalization and boundary slicing cleanly":
+        expect(path_normalize([JsValue.String("a\\b\\c\\")])).to_equal(JsValue.String("a/b/c/"))
+        expect(path_dirname([JsValue.String("a\\b\\file.txt")])).to_equal(JsValue.String("a/b"))
+        expect(path_basename([JsValue.String("a\\b\\file.txt")])).to_equal(JsValue.String("file.txt"))
+        expect(path_extname([JsValue.String("a")])).to_equal(JsValue.String(""))
+
+    it "enforces UTF-8 byte_len and negative budget in artifact result validation":
+        val frame = artifact_result_frame_v1("act-1", 0, ArtifactFrameStreamV1.stdout, "é")
+        val res = ArtifactResultV1(
+            action_id: "act-1",
+            compatibility_id: "compat-1",
+            snapshot_revision: "rev-1",
+            cas_artifact_digest: "digest-1",
+            frames: [frame],
+            success: true,
+            cancelled: false,
+            error_code: ""
+        )
+        expect(artifact_result_validate_v1(res, -1)).to_equal("frame-budget-exceeded")
+        expect(artifact_result_validate_v1(res, 1)).to_equal("frame-budget-exceeded")
+        expect(artifact_result_validate_v1(res, 2)).to_equal("ok")
+
+    it "clamps negative capacities in ToolingDocumentStoreV1 and ToolingWorkspaceV1":
+        val store = ToolingDocumentStoreV1.create(-10)
+        expect(store.capacity).to_equal(0)
+        val ws = ToolingWorkspaceV1.create(-1, -2, -3, -4)
+        expect(ws.documents.capacity).to_equal(0)
+        expect(ws.session_capacity).to_equal(0)
+        expect(ws.request_capacity).to_equal(0)
+        expect(ws.diagnostic_capacity).to_equal(0)
+
+    it "decodes conformance corpus using None checks without nil":
+        val bad = tooling_ide_conformance_decode_v1("{\"schema\":\"simple.tooling.ide-conformance/1\"}")
+        expect(bad.is_err()).to_equal(true)
+
+    it "returns None on empty ds_utils collections and guards negative stack_get":
+        var st = Stack<i64>.new()
+        expect(st.pop()).to_be_nil()
+        expect(st.peek()).to_be_nil()
+        st.push(10)
+        expect(stack_get(st, -9223372036854775807)).to_be_nil()
+        expect(stack_get(st, 0).unwrap()).to_equal(10)
+        var q = Queue<i64>.new()
+        expect(q.dequeue()).to_be_nil()
+        expect(q.peek()).to_be_nil()
+        q.enqueue(20)
+        expect(queue_get(q, -1)).to_be_nil()
+        expect(queue_get(q, 0).unwrap()).to_equal(20)
+        var dq = Deque<i64>.new()
+        expect(dq.pop_front()).to_be_nil()
+        expect(dq.pop_back()).to_be_nil()
+
+    it "guards math binomial negatives, average/median empties, and preserves caller input":
+        expect(binomial(-1, 0)).to_equal(0)
+        expect(binomial(5, -2)).to_equal(0)
+        expect(binomial(5, 2)).to_equal(10)
+        expect(average_i64([])).to_be_nil()
+        expect(median_i64([])).to_be_nil()
+        val nums = [30, 10, 20]
+        expect(median_i64(nums).unwrap()).to_equal(20)
+        expect(nums[0]).to_equal(30)
+
+    it "parses integers safely with to_int_or":
+        expect(to_int_or("  42  ", -1)).to_equal(42)
+        expect(to_int_or("nope", -7)).to_equal(-7)
+
+    it "validates full 4-byte PE signature and bounds":
+        val ok_pe = parse_pe_header_summary(_make_pe_stub(64, 0 as u8, 0 as u8))
+        expect(ok_pe.ok).to_equal(true)
+        expect(ok_pe.is_64bit).to_equal(true)
+        val bad_sig = parse_pe_header_summary(_make_pe_stub(64, 1 as u8, 0 as u8))
+        expect(bad_sig.ok).to_equal(false)
+        val oob_pe = parse_pe_header_summary(_make_pe_stub(200, 0 as u8, 0 as u8))
+        expect(oob_pe.ok).to_equal(false)
+
+    it "rejects out-of-range log_ring_init shifts and negative syslog PRI":
+        val before = log_ring_capacity()
+        log_ring_init(-1)
+        expect(log_ring_capacity()).to_equal(before)
+        log_ring_init(99)
+        expect(log_ring_capacity()).to_equal(before)
+        val rec = syslog_parse("<-5>1 100 - 1 2 - - hello")
+        expect(rec.level).to_equal(0)
+        expect(rec.facility).to_equal(0)
+
+    it "rejects NaN quantile in scipy.stats":
+        val xs = array([Float64.new(1.0), Float64.new(2.0), Float64.new(3.0)])
+        val nan = 0.0 / 0.0
+        expect(quantile(xs, Float64.new(nan)).is_err()).to_equal(true)
+        expect(quantile(xs, Float64.new(0.5)).unwrap().value).to_equal(2.0)

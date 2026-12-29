@@ -1,0 +1,180 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# The rules of a kept style sheet are read once and then fitted to each page and each
+# window size (KeptReading in style/kept_sheet.spl). What a page gets has to be what
+# the ordinary path reads for it, value for value.
+# With `simple run`, SIMPLE_JIT_SPEC_ENTRY=1 makes this take one minute and not ten.
+# @jit_spec_entry
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style/kept_sheet.spl 70%
+
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.style.kept_sheet.{
+    web_sheet_split, web_kept_page_rules, web_kept_sheets_drop, web_kept_sheet_counts, web_kept_sheet_bytes}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, parse_html}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{simple_web_prune_unmatched_rule_css_vars}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{
+    extract_css_vw, filter_rules_for_dom, simple_web_configure_media_preferences,
+    simple_web_layout_css_extract_cache_reset, simple_web_layout_css_extract_cache_misses}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rule_index.{build_rule_buckets}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_types.{Rules, RuleBuckets}
+use os.compositor.simple_web_window_renderer.{simple_web_content_full_html_with_theme}
+use os.compositor.wm_theme_bootstrap.{wm_theme_install_default}
+use common.ui.wm_chrome_theme.{active_wm_theme_snapshot_unchecked, reset_wm_chrome_theme}
+
+fn rules_text(rules: Rules) -> text:
+    var out: [text] = []
+    for r in 0..rules.group_parts.len():
+        out.push("{r} {rules.group_parts[r]} {rules.group_specificities[r]} <{rules.decls[r]}> <{rules.important_decls[r]}>")
+    out.join("\n")
+
+fn buckets_text(b: RuleBuckets) -> text:
+    var out: [text] = [
+        "{b.id_keys} {b.id_rules} {b.class_keys} {b.class_rules} {b.tag_keys} {b.tag_rules}",
+        "{b.attr_keys} {b.attr_rules} {b.fallback_rules}"]
+    for rule in b.parsed_groups:
+        for group in rule:
+            for p in group:
+                out.push("{p.kind} {p.dead} {p.check_tag} {p.want_tag} {p.check_id} {p.want_id} {p.want_classes} {p.attr_tests.len()} {p.pseudo_codes} {p.pseudo_root_attrs} {p.pseudo_opts} {p.pseudo_nth_a} {p.pseudo_nth_b} {p.src}")
+    out.join("\n")
+
+# "same", or which part of the two ways differs.
+fn compared(html: text, w: i32, h: i32) -> text:
+    val split = web_sheet_split(html)
+    if not split.found:
+        return "not kept"
+    val nodes = parse_html(html)
+    val kept = web_kept_page_rules(html, split, nodes, w, h)
+    val rules = extract_css_vw(simple_web_prune_unmatched_rule_css_vars(html, nodes), w, false, h)
+    val filtered = filter_rules_for_dom(rules, nodes)
+    if rules_text(kept.rules) != rules_text(rules):
+        return "rules"
+    if rules_text(kept.filtered) != rules_text(filtered):
+        return "filtered"
+    if buckets_text(kept.buckets) != buckets_text(build_rule_buckets(filtered, false)):
+        return "buckets"
+    "same"
+
+fn kept_reads() -> i64:
+    val counts = web_kept_sheet_counts()
+    if counts.len() > 5: counts[5] else: 0
+
+# How often rules were read from a whole sheet, on both paths.
+fn sheet_reads() -> i64:
+    simple_web_layout_css_extract_cache_misses() + kept_reads()
+
+# Every body brings its own bar or panel, so all pages have one text of the theme sheet.
+fn theme_bodies() -> [text]:
+    ["<div class='widget-panel'><button class='widget-button primary'>OK</button></div>",
+        "<div class='widget-sidebar'><ul class='widget-list'><li class='widget-list-item selected'>a</li></ul></div>",
+        "<div class='widget-command-bar'><input class='widget-input' id='q'></div>",
+        "<div class='widget-navigation-bar'><span class='widget-label'>x</span></div>",
+        "<div class='widget-panel'><table class='widget-table'><tr><td>1</td></tr></table></div>",
+        "<div class='widget-statusbar WIDGET-BUTTON'><p>x</p></div>"]
+
+fn theme_sizes() -> [[i32]]:
+    [[640, 400], [800, 600], [420, 300]]
+
+# Over 16 KB, so that it is kept.
+fn page(css: text, body: text) -> text:
+    var filler: [text] = []
+    for i in 0..300:
+        filler.push(".unused-{i} .deep {{ color: #123456; margin: {i}px; padding: 0px 0px 0px 0px; }}")
+    "<!DOCTYPE html><html data-kind='wide'><head><title>x</title><style>" + css + filler.join(" ") +
+        " .end {{ color: #000000; }}</style></head><body>" + body + "</body></html>"
+
+describe "the rules of a kept style sheet":
+    it "are read from the theme sheet once and are those of the ordinary path at every size":
+        wm_theme_install_default()
+        val theme = active_wm_theme_snapshot_unchecked().id
+        web_kept_sheets_drop()
+        simple_web_layout_css_extract_cache_reset()
+        val before = kept_reads()
+        val sets = web_kept_sheet_counts()[3]
+        for body in theme_bodies():
+            for size in theme_sizes():
+                val html = simple_web_content_full_html_with_theme(theme, "t", body, size[0], size[1])
+                val split = web_sheet_split(html)
+                val _kept = web_kept_page_rules(html, split, parse_html(split.page), size[0], size[1])
+        # Two of the sizes are on one side of the only width that the sheet asks for: they
+        # have one set of rules for each of the 6 pages.
+        expect(web_kept_sheet_counts()[3] - sets).to_equal(12)
+        expect(sheet_reads() - before).to_equal(1)
+        expect(web_kept_sheet_bytes()).to_be_less_than(33554433)
+        for body in theme_bodies():
+            for size in theme_sizes():
+                val html = simple_web_content_full_html_with_theme(theme, "t", body, size[0], size[1])
+                expect("{body} {size} {compared(html, size[0], size[1])}").to_equal("{body} {size} same")
+        expect(kept_reads() - before).to_equal(1)
+        # Another text of the theme sheet, a page that sets variables, other preferences.
+        for body in ["<p>plain</p>", "<div class='widget-panel' id='wm-taskbar'>bar</div>"]:
+            val html = simple_web_content_full_html_with_theme(theme, "t", body, 640, 400)
+            expect("{body} {compared(html, 640, 400)}").to_equal("{body} same")
+        val _less = simple_web_configure_media_preferences("dark", "reduce")
+        val html = simple_web_content_full_html_with_theme(theme, "t", theme_bodies()[0], 640, 400)
+        val reduced = compared(html, 640, 400)
+        val _light = simple_web_configure_media_preferences("light", "no-preference")
+        expect(reduced).to_equal("same")
+        web_kept_sheets_drop()
+        expect(web_kept_sheet_bytes()).to_equal(0)
+        reset_wm_chrome_theme()
+
+    it "are those of the ordinary path where one rule depends on another":
+        var many: [text] = []
+        val eight = "color: var(--c); ".repeat(8)
+        for i in 0..140:
+            many.push(".m{i % 7} {{ {eight} }}")
+        var chain: [text] = []
+        val fallbacks = "color: var(--none, red); ".repeat(8)
+        for i in 0..130:
+            chain.push(".m{i % 7} {{ {fallbacks} }}")
+        val sheets = [
+            # Variables that a width, a height or an element of the page decides on.
+            r":root { --c: red; } @media (min-width: 100px) { :root { --c: blue; } .a { color: var(--c); } } .b { color: var(--c); } ",
+            r"@media (min-height: 50px) { @media (max-width: 100px) { :root[data-kind=wide] { --c: blue; } } } .b { color: var(--c, green); } ",
+            r".a { --c: red; } .b { --c: blue; color: var(--c); } #i { --d: var(--c); color: var(--d) !important; } ",
+            r".a { color: var( --c); --c: red; } .b { color: var(--c); } ",
+            r".a { color: var(--c) } .b { --c: red } ",
+            r".x, :root { --c: red; } .x:is(.y, :root) { --c: blue; } :root .a { color: var(--c); } :root[data-kind=wide] .b { color: var(--c); } ",
+            r":root[title=':root'] { color: var(--c); a: b; } .b { color: var(--c); } ",
+            # Fallbacks, variables of variables, a circle, and no value at all.
+            r":root { --a: var(--b); --b: var(--c, 1px); --x: var(--y); --y: var(--x); } .a { margin: var(--a) var(--x, 2px); } .b { margin: var(--x) var(--nope); } .z { margin: var(--a, var(--b)) !important; color: red; } ",
+            # More uses than the budget, and than one pass takes.
+            r":root { --c: red; } " + many.join(" "),
+            r":root { --c: red; } " + many.join(" ") + chain.join(" "),
+            # A use that does not end in its rule, or that stands outside of a rule.
+            r":root { --c: red; } .a { color: var(--c; } .b { color: var(--c); margin: 1px; } .z { color: var(--c)); } ",
+            r":root { --c: red; --w: 100px; } @media (min-width: var(--w)) { .a { color: var(--c); } } .b { color: var(--c); } ",
+            r":root { --c: red; } .a { color: var(--c); } @font-face { src: var(--c); } .b { a: _-site:0; color: var(--c); } ",
+            # At-rules that the reader of the variables and the rule scanner cut differently.
+            r":root { --c: red; } @import 'x'; @media (min-width: 100px) { :root { --c: blue; } } .b { color: var(--c); } ",
+            r":root { --c: red; } .z { color: red; @media (min-width: 100px) { :root { --c: blue; } } } .b { color: var(--c); } ",
+            r":root { --c: red; } " + r"@supports (display: grid) { ".repeat(33) + r"@media (min-width: 100px) { :root { --c: blue; } } " + "} ".repeat(33) + r".b { color: var(--c); } ",
+            # Comments, strings, escapes, nesting, and at-rules that never apply.
+            r":root { --c: red; } .a /* .no */ { /* -- */ color: var(--c); } .b { content: '--;'; color: var(--c); } .a\.b { color: var(--c); } ",
+            r":root { --c: red; } .z { color: var(--c); .a { color: var(--c); } } .b { color: var(--c); } ",
+            r"@supports (display: grid) { .a { color: var(--c); } } @supports (no: thing) { :root { --c: blue; } } @page { :root { --c: red; } } @layer x { :root { --c: green; } .b { color: var(--c); } } @keyframes k { from { color: var(--c); } } ",
+            r"@import 'x'; @media print { .a { color: var(--c); } } .b:hover.z, .A { color: var(--c); } "]
+        val bodies = ["<p class='a'>x</p>", "<p class='b' id='i'>x</p>", "<p class='A Z x m1' id='I'>x</p>"]
+        var at = 0
+        for css in sheets:
+            web_kept_sheets_drop()
+            # Without a window every `@media` block applies.
+            expect("{at} {compared(page(css, bodies[1]), -1, -1)}").to_equal("{at} same")
+            for body in bodies:
+                for size in [[120, 60], [90, 60], [120, 40]]:
+                    expect("{at} {body} {size} {compared(page(css, body), size[0], size[1])}").to_equal("{at} {body} {size} same")
+            at = at + 1
+        web_kept_sheets_drop()
+
+    it "are read again for each answer that the variables depend on, and no more":
+        val css = r":root { --c: red; } @media (min-width: 100px) { :root { --c: blue; } } .b { color: var(--c); } "
+        web_kept_sheets_drop()
+        val before = sheet_reads()
+        val sets = web_kept_sheet_counts()[3]
+        for w in [120, 90, 130, 80, 140]:
+            for body in ["<p class='a'>x</p>", "<p class='b'>x</p>"]:
+                val html = page(css, body)
+                val split = web_sheet_split(html)
+                val _kept = web_kept_page_rules(html, split, parse_html(split.page), w, 60)
+        expect(sheet_reads() - before).to_equal(2)
+        expect(web_kept_sheet_counts()[3] - sets).to_equal(4)
+        web_kept_sheets_drop()

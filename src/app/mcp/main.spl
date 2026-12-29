@@ -439,33 +439,45 @@ fn _mcp_get_tool_set() -> text:
     _MCP_TOOL_SET
 
 # Read tool-set selection from environment and argv.
-# Env var SIMPLE_MCP_TOOL_SET ("auto" | "core" | "all") is checked first;
-# --tool-set=<set> argv flag overrides it.  Unknown values fall back to "auto".
+# Env var SIMPLE_MCP_TOOL_SET ("auto" | "core" | "all" | "code-mode"),
+# SIMPLE_MCP_CODE_MODE ("1" | "true"), or SIMPLE_MCP_PROFILE ("code-mode")
+# is checked first; --tool-set=<set>, --code-mode, or --profile=code-mode
+# argv flags override it. Unknown values fall back to "auto".
 fn _mcp_init_tool_set(args: [text]):
     val env_set = env_get("SIMPLE_MCP_TOOL_SET") ?? ""
-    if env_set == "auto" or env_set == "core" or env_set == "all":
+    if env_set == "auto" or env_set == "core" or env_set == "all" or env_set == "code-mode":
         _MCP_TOOL_SET = env_set
+    elif env_set == "code_mode":
+        _MCP_TOOL_SET = "code-mode"
     elif env_set != "":
         _MCP_TOOL_SET = "auto"
+    val env_cm = (env_get("SIMPLE_MCP_CODE_MODE") ?? "").trim().to_lower()
+    val env_prof = (env_get("SIMPLE_MCP_PROFILE") ?? "").trim().to_lower()
+    if env_cm == "1" or env_cm == "true" or env_cm == "yes" or env_prof == "code-mode" or env_prof == "code_mode":
+        _MCP_TOOL_SET = "code-mode"
     var i = 0
     while i < args.len():
         val arg = args[i]
-        if arg.starts_with("--tool-set="):
+        if arg == "--code-mode" or arg == "--profile=code-mode" or arg == "--profile=code_mode":
+            _MCP_TOOL_SET = "code-mode"
+        elif arg.starts_with("--tool-set="):
             val v = arg.replace("--tool-set=", "")
-            if v == "auto" or v == "core" or v == "all":
+            if v == "auto" or v == "core" or v == "all" or v == "code-mode":
                 _MCP_TOOL_SET = v
+            elif v == "code_mode":
+                _MCP_TOOL_SET = "code-mode"
             else:
                 _MCP_TOOL_SET = "auto"
         i = i + 1
 
-# Strip --tool-set=... flags from the arg list so the unknown-arg check in
-# main() does not reject them.
+# Strip --tool-set=... / --code-mode / --profile=code-mode flags from the arg
+# list so the unknown-arg check in main() does not reject them.
 fn mcp_strip_tool_set_args(args: [text]) -> [text]:
     var out: [text] = []
     var i = 0
     while i < args.len():
         val arg = args[i]
-        if not arg.starts_with("--tool-set="):
+        if not arg.starts_with("--tool-set=") and arg != "--code-mode" and arg != "--profile=code-mode" and arg != "--profile=code_mode":
             out.push(arg)
         i = i + 1
     out
@@ -493,6 +505,8 @@ fn _mcp_emit_flag_value() -> i64:
 # Delegates via main_lazy_dispatch to main_static_tools._mcp_static_tools_result_cached
 # so startup does not eagerly parse tool_table.spl or main_static_tools.spl.
 fn _mcp_tools_list_payload() -> text:
+    if _MCP_TOOL_SET == "code-mode":
+        return mcp_lazy_code_mode_tools_list_json()
     if _MCP_TOOL_SET == "auto":
         if _mcp_upgraded_value() == 0:
             _MCP_LIST_UPGRADED = 1
@@ -530,6 +544,8 @@ fn _mcp_initialize_result() -> text:
     var result = LB()
     result = result + jp("protocolVersion", js("2025-06-18"))
     result = result + "," + jp("capabilities", caps)
+    if _MCP_TOOL_SET == "code-mode":
+        result = result + "," + jp("instructions", js(escape_json_text(mcp_lazy_code_mode_instructions())))
     result = result + "," + jp("serverInfo", info)
     result = result + RB()
     result
@@ -764,6 +780,8 @@ fn mcp_handle_message_with_envelope(msg: text, envelope: McpRequestEnvelopeV1) -
             val extracted_args = _mcp_request_obj(params, "arguments")
             if extracted_args != "":
                 args_raw = extracted_args
+        if tool_name == "code_search" or tool_name == "code_describe" or tool_name == "code_run":
+            return mcp_lazy_code_mode_dispatch(id, tool_name, args_raw)
         if tool_name.starts_with("debug_"):
             _mcp_set_dap_touched_flag(1)
         return _mcp_dispatch_tool_lazy(id, tool_name, args_raw)

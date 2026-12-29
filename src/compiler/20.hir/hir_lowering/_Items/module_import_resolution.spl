@@ -431,6 +431,31 @@ fn private_import_is_baselined(module_path: text, name: text, importer_path: tex
         index = _priv_import_baseline_next[index]
     false
 
+struct _HirPlaceholderSubMemoV1:
+    surfs: [i64]
+    depths: [i64]
+    items: [text]
+    values: [bool]
+
+fn _hir_placeholder_sub_memo_empty_v1() -> _HirPlaceholderSubMemoV1:
+    _HirPlaceholderSubMemoV1(surfs: [], depths: [], items: [], values: [])
+
+fn _hir_placeholder_sub_memo_lookup_v1(memo: _HirPlaceholderSubMemoV1, surf_idx: i64, depth: i64, item: text) -> i64:
+    var i = 0
+    while i < memo.surfs.len():
+        if memo.surfs[i] == surf_idx and memo.depths[i] == depth and memo.items[i] == item:
+            return i
+        i = i + 1
+    -1
+
+fn _hir_placeholder_sub_memo_record_v1(memo: _HirPlaceholderSubMemoV1, surf_idx: i64, depth: i64, item: text, verdict: bool) -> _HirPlaceholderSubMemoV1:
+    var out = memo
+    out.surfs.push(surf_idx)
+    out.depths.push(depth)
+    out.items.push(item)
+    out.values.push(verdict)
+    out
+
 impl HirLowering:
     me qualify_imported_function_symbol(sym_id: SymbolId, imported_mod_name: text, imported_name: text):
         """Under a --entry-closure bootstrap build, rename a cross-module
@@ -484,80 +509,156 @@ impl HirLowering:
 
     fn _hir_sibling_surface_item_targets_placeholder_v1(facade_mod: ModuleSurface,
             wanted: text, depth: i64) -> bool:
+        val res = self._hir_sibling_surface_item_targets_placeholder_inner_v1(
+            facade_mod, wanted, depth, _hir_placeholder_sub_memo_empty_v1())
+        res.0
+
+    fn _hir_sibling_surface_item_targets_placeholder_inner_v1(facade_mod: ModuleSurface,
+            wanted: text, depth: i64, sub_memo: _HirPlaceholderSubMemoV1) -> (bool, _HirPlaceholderSubMemoV1):
         if depth > 8:
-            return false
-        var saw_placeholder_hop = false
-        var import_idx = 0
-        while import_idx < facade_mod.imports.len():
-            if import_idx + 1 < facade_mod.import_item_offsets.len():
-                val item_start = facade_mod.import_item_offsets[import_idx]
-                val item_end = facade_mod.import_item_offsets[import_idx + 1]
-                var matches = item_start == item_end
-                var source_item = wanted
-                var item_idx = item_start
-                while item_idx < item_end:
-                    val item_name = facade_mod.import_item_names[item_idx]
-                    val local = if facade_mod.import_item_has_alias[item_idx]:
-                        facade_mod.import_item_aliases[item_idx]
+            return (false, sub_memo)
+        var memo = sub_memo
+        if facade_mod.physical_index >= 0:
+            val memo_slot = _hir_placeholder_sub_memo_lookup_v1(memo, facade_mod.physical_index, depth, wanted)
+            if memo_slot >= 0:
+                return (memo.values[memo_slot], memo)
+        var queue_surf: [i64] = [facade_mod.physical_index]
+        var queue_item: [text] = [wanted]
+        var queue_depth: [i64] = [depth]
+        var visited_surf: [i64] = [facade_mod.physical_index]
+        var visited_item: [text] = [wanted]
+        var visited_dgt0: [bool] = [depth > 0]
+        var head = 0
+        while head < queue_surf.len():
+            val cur_idx = queue_surf[head]
+            val cur_wanted = queue_item[head]
+            val cur_depth = queue_depth[head]
+            val is_root = head == 0
+            head = head + 1
+            if cur_depth > 8:
+                continue
+            val valid_idx = cur_idx >= 0 and cur_idx < self.module_surfaces.surfaces.len()
+            if not is_root and not valid_idx:
+                continue
+            val cur_mod = if valid_idx:
+                self.module_surfaces.surfaces[cur_idx]
+            else:
+                facade_mod
+            var cur_saw_placeholder = false
+            var cur_vetoed = false
+            var cur_glob_surfs: [i64] = []
+            var cur_glob_items: [text] = []
+            var import_idx = 0
+            while import_idx < cur_mod.imports.len() and not cur_vetoed:
+                if import_idx + 1 < cur_mod.import_item_offsets.len():
+                    val item_start = cur_mod.import_item_offsets[import_idx]
+                    val item_end = cur_mod.import_item_offsets[import_idx + 1]
+                    var matches = item_start == item_end
+                    var source_item = cur_wanted
+                    var item_idx = item_start
+                    while item_idx < item_end:
+                        val item_name = cur_mod.import_item_names[item_idx]
+                        val local = if cur_mod.import_item_has_alias[item_idx]:
+                            cur_mod.import_item_aliases[item_idx]
+                        else:
+                            item_name
+                        if local == cur_wanted or item_name == cur_wanted:
+                            matches = true
+                            source_item = item_name
+                        item_idx = item_idx + 1
+                    if matches and import_idx < cur_mod.import_target_indices.len():
+                        val next_idx = cur_mod.import_target_indices[import_idx]
+                        if next_idx >= 0 and next_idx < self.module_surfaces.surfaces.len() and
+                                next_idx != cur_mod.physical_index:
+                            val next_surf = self.module_surfaces.surfaces[next_idx]
+                            if self._hir_surface_is_empty_placeholder_v1(next_surf):
+                                cur_saw_placeholder = true
+                            elif hir_module_declares_item(next_surf, source_item):
+                                cur_vetoed = true
+                            elif item_start < item_end:
+                                val sub_res = self._hir_sibling_surface_item_targets_placeholder_inner_v1(
+                                    next_surf, source_item, cur_depth + 1, memo)
+                                memo = sub_res.1
+                                if sub_res.0:
+                                    cur_saw_placeholder = true
+                                else:
+                                    cur_vetoed = true
+                            elif cur_depth + 1 <= 8:
+                                cur_glob_surfs.push(next_idx)
+                                cur_glob_items.push(source_item)
+                import_idx = import_idx + 1
+            var r_idx = 0
+            while r_idx < cur_mod.export_route_sources.len() and not cur_vetoed:
+                if cur_mod.export_route_is_glob[r_idx]:
+                    val sub_idx = if r_idx < cur_mod.export_route_target_indices.len():
+                        cur_mod.export_route_target_indices[r_idx]
                     else:
-                        item_name
-                    if local == wanted or item_name == wanted:
-                        matches = true
-                        source_item = item_name
-                    item_idx = item_idx + 1
-                if matches and import_idx < facade_mod.import_target_indices.len():
-                    val next_idx = facade_mod.import_target_indices[import_idx]
-                    if next_idx >= 0 and next_idx < self.module_surfaces.surfaces.len() and
-                            next_idx != facade_mod.physical_index:
-                        val next_surf = self.module_surfaces.surfaces[next_idx]
-                        if self._hir_surface_is_empty_placeholder_v1(next_surf):
-                            saw_placeholder_hop = true
-                        elif hir_module_declares_item(next_surf, source_item):
-                            return false
-                        elif self._hir_sibling_surface_item_targets_placeholder_v1(
-                                next_surf, source_item, depth + 1):
-                            saw_placeholder_hop = true
-                        elif item_start < item_end:
-                            return false
-            import_idx = import_idx + 1
-        var r_idx = 0
-        while r_idx < facade_mod.export_route_sources.len():
-            if facade_mod.export_route_is_glob[r_idx]:
-                val sub_idx = if r_idx < facade_mod.export_route_target_indices.len():
-                    facade_mod.export_route_target_indices[r_idx]
-                else:
-                    -1
-                if sub_idx >= 0 and sub_idx < self.module_surfaces.surfaces.len() and
-                        sub_idx != facade_mod.physical_index:
-                    val sub_surf = self.module_surfaces.surfaces[sub_idx]
-                    if self._hir_surface_is_empty_placeholder_v1(sub_surf):
-                        saw_placeholder_hop = true
-                    elif hir_module_declares_item(sub_surf, wanted):
-                        return false
-                    elif self._hir_sibling_surface_item_targets_placeholder_v1(
-                            sub_surf, wanted, depth + 1):
-                        saw_placeholder_hop = true
-            elif depth > 0 and r_idx < facade_mod.export_route_locals.len() and
-                    facade_mod.export_route_locals[r_idx] == wanted:
-                val sub_idx = if r_idx < facade_mod.export_route_target_indices.len():
-                    facade_mod.export_route_target_indices[r_idx]
-                else:
-                    -1
-                val sub_src = facade_mod.export_route_sources[r_idx]
-                if sub_idx >= 0 and sub_idx < self.module_surfaces.surfaces.len() and
-                        sub_idx != facade_mod.physical_index:
-                    val sub_surf = self.module_surfaces.surfaces[sub_idx]
-                    if self._hir_surface_is_empty_placeholder_v1(sub_surf):
-                        saw_placeholder_hop = true
-                    elif hir_module_declares_item(sub_surf, sub_src):
-                        return false
-                    elif self._hir_sibling_surface_item_targets_placeholder_v1(
-                            sub_surf, sub_src, depth + 1):
-                        saw_placeholder_hop = true
+                        -1
+                    if sub_idx >= 0 and sub_idx < self.module_surfaces.surfaces.len() and
+                            sub_idx != cur_mod.physical_index:
+                        val sub_surf = self.module_surfaces.surfaces[sub_idx]
+                        if self._hir_surface_is_empty_placeholder_v1(sub_surf):
+                            cur_saw_placeholder = true
+                        elif hir_module_declares_item(sub_surf, cur_wanted):
+                            cur_vetoed = true
+                        elif cur_depth + 1 <= 8:
+                            cur_glob_surfs.push(sub_idx)
+                            cur_glob_items.push(cur_wanted)
+                elif cur_depth > 0 and r_idx < cur_mod.export_route_locals.len() and
+                        cur_mod.export_route_locals[r_idx] == cur_wanted:
+                    val sub_idx = if r_idx < cur_mod.export_route_target_indices.len():
+                        cur_mod.export_route_target_indices[r_idx]
                     else:
-                        return false
-            r_idx = r_idx + 1
-        saw_placeholder_hop
+                        -1
+                    val sub_src = cur_mod.export_route_sources[r_idx]
+                    if sub_idx >= 0 and sub_idx < self.module_surfaces.surfaces.len() and
+                            sub_idx != cur_mod.physical_index:
+                        val sub_surf = self.module_surfaces.surfaces[sub_idx]
+                        if self._hir_surface_is_empty_placeholder_v1(sub_surf):
+                            cur_saw_placeholder = true
+                        elif hir_module_declares_item(sub_surf, sub_src):
+                            cur_vetoed = true
+                        else:
+                            val sub_res = self._hir_sibling_surface_item_targets_placeholder_inner_v1(
+                                sub_surf, sub_src, cur_depth + 1, memo)
+                            memo = sub_res.1
+                            if sub_res.0:
+                                cur_saw_placeholder = true
+                            else:
+                                cur_vetoed = true
+                r_idx = r_idx + 1
+            if cur_vetoed:
+                if is_root:
+                    if facade_mod.physical_index >= 0:
+                        memo = _hir_placeholder_sub_memo_record_v1(memo, facade_mod.physical_index, depth, wanted, false)
+                    return (false, memo)
+                continue
+            if cur_saw_placeholder:
+                if facade_mod.physical_index >= 0:
+                    memo = _hir_placeholder_sub_memo_record_v1(memo, facade_mod.physical_index, depth, wanted, true)
+                return (true, memo)
+            var gi = 0
+            while gi < cur_glob_surfs.len():
+                val g_idx = cur_glob_surfs[gi]
+                val g_item = cur_glob_items[gi]
+                var seen = false
+                var vi = 0
+                while vi < visited_surf.len():
+                    if visited_surf[vi] == g_idx and visited_item[vi] == g_item and visited_dgt0[vi]:
+                        seen = true
+                        break
+                    vi = vi + 1
+                if not seen:
+                    visited_surf.push(g_idx)
+                    visited_item.push(g_item)
+                    visited_dgt0.push(true)
+                    queue_surf.push(g_idx)
+                    queue_item.push(g_item)
+                    queue_depth.push(cur_depth + 1)
+                gi = gi + 1
+        if facade_mod.physical_index >= 0:
+            memo = _hir_placeholder_sub_memo_record_v1(memo, facade_mod.physical_index, depth, wanted, false)
+        (false, memo)
 
     fn _hir_sibling_reexport_targets_placeholder_uncached_v1(facade_mod: ModuleSurface, route_index: i64,
             export_source: text, export_local: text) -> bool:

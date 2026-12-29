@@ -76,13 +76,18 @@ fn sk_color_to_u32(c: i64) -> u32:
 fn _bridge_exact_i32(value: f64) -> bool:
     value >= -2147483648.0 and value <= 2147483647.0 and value == value.to_i64().to_f64()
 
+fn _bridge_clamp_f64_i32(v: f64) -> f64:
+    if v != v: 0.0 elif v < -2147483648.0: -2147483648.0 elif v > 2147483647.0: 2147483647.0 else: v
+
 fn _bridge_floor_i32(v: f64) -> i32:
-    val iv = v.to_i64()
-    (if iv.to_f64() > v: iv - 1 else: iv) as i32
+    val cv = _bridge_clamp_f64_i32(v)
+    val iv = cv.to_i64()
+    (if iv.to_f64() > cv and iv > -2147483648: iv - 1 else: iv) as i32
 
 fn _bridge_ceil_i32(v: f64) -> i32:
-    val iv = v.to_i64()
-    (if iv.to_f64() < v: iv + 1 else: iv) as i32
+    val cv = _bridge_clamp_f64_i32(v)
+    val iv = cv.to_i64()
+    (if iv.to_f64() < cv and iv < 2147483647: iv + 1 else: iv) as i32
 
 fn _bridge_image_shape_valid(image: SkImage) -> bool:
     val width = image.info.width
@@ -109,15 +114,12 @@ fn _bridge_readback_source_valid(backend_name: text, source: text) -> bool:
 fn sk_image_to_u32_pixels(image: SkImage) -> [u32]:
     val w = image.info.width
     val h = image.info.height
+    val max_pixels: i64 = 67108864
+    if w <= 0 or h <= 0 or w > max_pixels / h:
+        return []
     val count = w * h
-    # Validate the raw length once up front instead of per pixel: w*h is
-    # derived from the image dims, so one i64 check covers every base+3
-    # bound the old loop re-tested. When the buffer is long enough, write
-    # straight into the fresh array (no zero-init + overwrite); the short-
-    # buffer degenerate path keeps the old guarded loop so its partial
-    # result is unchanged.
     val raw = image.pixels
-    if count > 0 and raw.len() >= count * 4:
+    if raw.len() >= count * 4:
         var out: [u32] = [0u32; count]
         var i = 0
         while i < count:
@@ -129,7 +131,7 @@ fn sk_image_to_u32_pixels(image: SkImage) -> [u32]:
             out[i] = ((a << 24) | (r << 16) | (g << 8) | b).to_u32()
             i = i + 1
         return out
-    var out: [u32] = if count > 0: [0u32; count] else: []
+    var out: [u32] = [0u32; count]
     var i = 0
     while i < count:
         val base = i * 4
@@ -406,79 +408,84 @@ fn _bridge_stroke_path(bitmap: Bitmap, path: SkPath, color: SkColor4f, width: f6
     while i < path.segments.len():
         val seg = path.segments[i]
         if seg.verb == SkPathVerb.Move:
-            cur_x = seg.pts[0].x
-            cur_y = seg.pts[0].y
-            start_x = cur_x
-            start_y = cur_y
+            if seg.pts.len() >= 1:
+                cur_x = seg.pts[0].x
+                cur_y = seg.pts[0].y
+                start_x = cur_x
+                start_y = cur_y
         elif seg.verb == SkPathVerb.Line:
-            val tx = seg.pts[0].x
-            val ty = seg.pts[0].y
-            _bridge_draw_thick_segment(bitmap, cur_x, cur_y, tx, ty, half_w, color)
-            cur_x = tx
-            cur_y = ty
+            if seg.pts.len() >= 1:
+                val tx = seg.pts[0].x
+                val ty = seg.pts[0].y
+                _bridge_draw_thick_segment(bitmap, cur_x, cur_y, tx, ty, half_w, color)
+                cur_x = tx
+                cur_y = ty
         elif seg.verb == SkPathVerb.Close:
             _bridge_draw_thick_segment(bitmap, cur_x, cur_y, start_x, start_y, half_w, color)
             cur_x = start_x
             cur_y = start_y
         elif seg.verb == SkPathVerb.Quad:
-            val p1x = seg.pts[0].x
-            val p1y = seg.pts[0].y
-            val p2x = seg.pts[1].x
-            val p2y = seg.pts[1].y
-            var step = 0
-            var prev_x = cur_x
-            var prev_y = cur_y
-            while step < 8:
-                step = step + 1
-                val t = (step as f64) / 8.0
-                val mt = 1.0 - t
-                val nx = mt * mt * cur_x + 2.0 * mt * t * p1x + t * t * p2x
-                val ny = mt * mt * cur_y + 2.0 * mt * t * p1y + t * t * p2y
-                _bridge_draw_thick_segment(bitmap, prev_x, prev_y, nx, ny, half_w, color)
-                prev_x = nx
-                prev_y = ny
-            cur_x = p2x
-            cur_y = p2y
+            if seg.pts.len() >= 2:
+                val p1x = seg.pts[0].x
+                val p1y = seg.pts[0].y
+                val p2x = seg.pts[1].x
+                val p2y = seg.pts[1].y
+                var step = 0
+                var prev_x = cur_x
+                var prev_y = cur_y
+                while step < 8:
+                    step = step + 1
+                    val t = (step as f64) / 8.0
+                    val mt = 1.0 - t
+                    val nx = mt * mt * cur_x + 2.0 * mt * t * p1x + t * t * p2x
+                    val ny = mt * mt * cur_y + 2.0 * mt * t * p1y + t * t * p2y
+                    _bridge_draw_thick_segment(bitmap, prev_x, prev_y, nx, ny, half_w, color)
+                    prev_x = nx
+                    prev_y = ny
+                cur_x = p2x
+                cur_y = p2y
         elif seg.verb == SkPathVerb.Conic:
-            val p1x = seg.pts[0].x
-            val p1y = seg.pts[0].y
-            val p2x = seg.pts[1].x
-            val p2y = seg.pts[1].y
-            var step = 0
-            var prev_x = cur_x
-            var prev_y = cur_y
-            while step < 8:
-                step = step + 1
-                val t = (step as f64) / 8.0
-                val mt = 1.0 - t
-                val nx = mt * mt * cur_x + 2.0 * mt * t * p1x + t * t * p2x
-                val ny = mt * mt * cur_y + 2.0 * mt * t * p1y + t * t * p2y
-                _bridge_draw_thick_segment(bitmap, prev_x, prev_y, nx, ny, half_w, color)
-                prev_x = nx
-                prev_y = ny
-            cur_x = p2x
-            cur_y = p2y
+            if seg.pts.len() >= 2:
+                val p1x = seg.pts[0].x
+                val p1y = seg.pts[0].y
+                val p2x = seg.pts[1].x
+                val p2y = seg.pts[1].y
+                var step = 0
+                var prev_x = cur_x
+                var prev_y = cur_y
+                while step < 8:
+                    step = step + 1
+                    val t = (step as f64) / 8.0
+                    val mt = 1.0 - t
+                    val nx = mt * mt * cur_x + 2.0 * mt * t * p1x + t * t * p2x
+                    val ny = mt * mt * cur_y + 2.0 * mt * t * p1y + t * t * p2y
+                    _bridge_draw_thick_segment(bitmap, prev_x, prev_y, nx, ny, half_w, color)
+                    prev_x = nx
+                    prev_y = ny
+                cur_x = p2x
+                cur_y = p2y
         elif seg.verb == SkPathVerb.Cubic:
-            val p1x = seg.pts[0].x
-            val p1y = seg.pts[0].y
-            val p2x = seg.pts[1].x
-            val p2y = seg.pts[1].y
-            val p3x = seg.pts[2].x
-            val p3y = seg.pts[2].y
-            var step = 0
-            var prev_x = cur_x
-            var prev_y = cur_y
-            while step < 16:
-                step = step + 1
-                val t = (step as f64) / 16.0
-                val mt = 1.0 - t
-                val nx = mt * mt * mt * cur_x + 3.0 * mt * mt * t * p1x + 3.0 * mt * t * t * p2x + t * t * t * p3x
-                val ny = mt * mt * mt * cur_y + 3.0 * mt * mt * t * p1y + 3.0 * mt * t * t * p2y + t * t * t * p3y
-                _bridge_draw_thick_segment(bitmap, prev_x, prev_y, nx, ny, half_w, color)
-                prev_x = nx
-                prev_y = ny
-            cur_x = p3x
-            cur_y = p3y
+            if seg.pts.len() >= 3:
+                val p1x = seg.pts[0].x
+                val p1y = seg.pts[0].y
+                val p2x = seg.pts[1].x
+                val p2y = seg.pts[1].y
+                val p3x = seg.pts[2].x
+                val p3y = seg.pts[2].y
+                var step = 0
+                var prev_x = cur_x
+                var prev_y = cur_y
+                while step < 16:
+                    step = step + 1
+                    val t = (step as f64) / 16.0
+                    val mt = 1.0 - t
+                    val nx = mt * mt * mt * cur_x + 3.0 * mt * mt * t * p1x + 3.0 * mt * t * t * p2x + t * t * t * p3x
+                    val ny = mt * mt * mt * cur_y + 3.0 * mt * mt * t * p1y + 3.0 * mt * t * t * p2y + t * t * t * p3y
+                    _bridge_draw_thick_segment(bitmap, prev_x, prev_y, nx, ny, half_w, color)
+                    prev_x = nx
+                    prev_y = ny
+                cur_x = p3x
+                cur_y = p3y
         i = i + 1
 
 fn _bridge_fetch_image_pixel(image: SkImage, px: i64, py: i64) -> SkColor4f:
@@ -864,16 +871,17 @@ pub class SkEngine2DSession:
 
         for op in picture.ops:
             if op.kind == SkPictureOpKind.Save or op.kind == SkPictureOpKind.SaveLayer:
-                state_tx.push(tx)
-                state_ty.push(ty)
-                state_sx.push(sx)
-                state_sy.push(sy)
-                state_rot.push(rot_deg)
-                state_clip_act.push(clip_active)
-                state_clip_x0.push(clip_x0)
-                state_clip_y0.push(clip_y0)
-                state_clip_x1.push(clip_x1)
-                state_clip_y1.push(clip_y1)
+                if state_tx.len() < 256:
+                    state_tx.push(tx)
+                    state_ty.push(ty)
+                    state_sx.push(sx)
+                    state_sy.push(sy)
+                    state_rot.push(rot_deg)
+                    state_clip_act.push(clip_active)
+                    state_clip_x0.push(clip_x0)
+                    state_clip_y0.push(clip_y0)
+                    state_clip_x1.push(clip_x1)
+                    state_clip_y1.push(clip_y1)
             elif op.kind == SkPictureOpKind.Restore:
                 val n = state_tx.len()
                 if n > 0:
@@ -898,10 +906,12 @@ pub class SkEngine2DSession:
                     state_clip_x1.pop()
                     state_clip_y1.pop()
                     if clip_active:
-                        val rcw = clip_x1 - clip_x0
-                        val rch = clip_y1 - clip_y0
+                        val rcw = clip_x1.to_i64() - clip_x0.to_i64()
+                        val rch = clip_y1.to_i64() - clip_y0.to_i64()
                         if rcw > 0 and rch > 0:
-                            eng.set_clip(clip_x0, clip_y0, rcw, rch)
+                            eng.set_clip(clip_x0, clip_y0, rcw as i32, rch as i32)
+                        else:
+                            eng.set_clip(0, 0, 0, 0)
                     else:
                         eng.clear_clip()
             elif op.kind == SkPictureOpKind.SetMatrix:

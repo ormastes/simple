@@ -36,11 +36,15 @@ pub class TokenBucket:
     last_update: Milliseconds
 
     static fn new(capacity: f64, refill_rate: f64) -> TokenBucket:
-        return TokenBucket(capacity, capacity, refill_rate, 0)
+        val safe_cap = if capacity < 0.0: 0.0 else: capacity
+        val safe_rate = if refill_rate < 0.0: 0.0 else: refill_rate
+        return TokenBucket(safe_cap, safe_cap, safe_rate, 0)
 
     me try_consume(count: f64) -> bool:
         # Simple token consumption without time-based refill
         # In real implementation, would use time to refill
+        if count < 0.0:
+            return false
         if self.tokens >= count:
             self.tokens = self.tokens - count
             return true
@@ -71,6 +75,8 @@ pub enum RateLimitDecision:
 # RATE LIMITER
 # ============================================================================
 
+val MAX_TRACKED_CLIENTS: i64 = 10000
+
 pub class RateLimiter:
     config: RateLimitConfig
     global_bucket: TokenBucket
@@ -92,12 +98,15 @@ pub class RateLimiter:
         # Check global limit
         if not self.global_bucket.try_consume(1.0):
             self.stats.denied_requests = self.stats.denied_requests + 1
-            return RateLimitDecision.Deny(1000)
+            val retry_ms = if self.config.penalty_duration_ms < 0: 0 else: self.config.penalty_duration_ms
+            return RateLimitDecision.Deny(retry_ms)
 
-        # Track client requests
-        val current = self.client_requests.get(client_id) ?? 0
-
-        self.client_requests.set(client_id, current + 1)
+        # Track client requests with bounded cardinality
+        if self.client_requests.contains_key(client_id):
+            val current = self.client_requests[client_id]
+            self.client_requests.set(client_id, current + 1)
+        elif self.client_requests.len() < MAX_TRACKED_CLIENTS:
+            self.client_requests.set(client_id, 1)
         self.stats.allowed_requests = self.stats.allowed_requests + 1
         return RateLimitDecision.Allow
 

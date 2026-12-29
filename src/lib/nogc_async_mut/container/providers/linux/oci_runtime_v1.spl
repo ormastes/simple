@@ -23,6 +23,7 @@ use std.nogc_async_mut.container.providers.linux.containment_observer_v1.{LinuxO
     linux_oci_containment_observe_v1, linux_oci_containment_observation_match_v1}
 use std.nogc_async_mut.container.providers.linux.containment_v1.*
 use std.nogc_async_mut.container.providers.linux.cleanup_scope_v1.cleanup_destroy_scope_error_v1
+use std.nogc_async_mut.container.providers.linux.private_network_v1.*
 use std.nogc_async_mut.container.providers.linux.containment_inspect_v1.{linux_oci_containment_inspect_command_v1,
     linux_oci_containment_inspect_v1}
 use std.nogc_sync_mut.io.linux_container_containment_v1.{linux_container_containment_capture_v1,
@@ -64,7 +65,7 @@ use std.nogc_sync_mut.io.process_ops.{process_run_timeout, process_run_bounded,
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_publish_noreplace, file_remove, directory_fsync, file_is_regular_no_follow,
     file_read_regular_no_follow_bounded, file_lock, file_unlock,
     file_atomic_write_last_error_code, file_atomic_write_error_text}
-use std.nogc_sync_mut.sffi.fs.{file_atomic_write_mode}
+use std.nogc_sync_mut.sffi.fs.{file_atomic_write_mode, file_canonicalize}
 use std.nogc_sync_mut.sosix.secret_file_v1.secret_file_restrict_v1
 
 pub const OCI_ENGINE_PODMAN: text = "podman"
@@ -165,6 +166,9 @@ pub class LinuxOciRuntimeProviderV1:
     # that save when its step was an atomic write; 0 otherwise.
     # @allow(primitive_api) packed runtime failure word, decoded only for diagnostics
     var journal_failure_word: i64 = 0
+    # Private networks this provider opened or adopted. A request may select
+    # only one of these, as a listed peer.
+    var private_networks: [LinuxPrivateNetworkV1] = []
 
 impl LinuxOciRuntimeProviderV1:
     pub static fn new(platform: text, engine: text, state_dir: text,
@@ -896,8 +900,11 @@ impl LinuxOciRuntimeProviderV1:
             return RuntimeValidationV1(accepted: false, reason: "memory-limit-invalid")
         if request.pid_limit <= 0:
             return RuntimeValidationV1(accepted: false, reason: "pid-limit-invalid")
-        if request.network_policy != "bridge" and request.network_policy != "none":
-            return RuntimeValidationV1(accepted: false, reason: "network-policy-unsupported")
+        # The form only. Whether the network is open is a question for create:
+        # stop and destroy must work from the retained record alone.
+        match linux_network_options_v1(request.network_policy):
+            case Err(reason): return RuntimeValidationV1(accepted: false, reason: reason)
+            case Ok(_): pass
         if request.filesystem_policy != "read-only":
             return RuntimeValidationV1(accepted: false, reason: "filesystem-policy-unsupported")
         RuntimeValidationV1(accepted: true, reason: "")
@@ -978,10 +985,30 @@ impl LinuxOciRuntimeProviderV1:
         file_unlock(lease)
         result
 
+    # What only a create must satisfy; "" when it does.
+    fn _create_admission_error_v1(request: LinuxOciRequestV1) -> text:
+        if linux_private_network_selected_v1(request.network_policy):
+            val network_error = linux_private_network_admission_error_v1(self.private_networks,
+                request.network_policy, request.pod_uid)
+            if network_error != "": return network_error
+        for root in [request.build_input_root, request.build_output_root]:
+            if root != "" and self.live_enabled and not self.scripted:
+                # The target of a link counts, not its name. A path that does
+                # not resolve is left to the engine, which refuses it. A link
+                # changed after this check is not seen: the engine opens the
+                # path again, so the staged roots stay the caller's to protect.
+                if val resolved = file_canonicalize(root):
+                    if _linux_oci_host_control_path_v1(resolved): return "build-root-host-control-path"
+        if _linux_oci_host_control_path_v1(request.build_input_root): return "build-root-host-control-path"
+        ""
+
     me _create_owned(request: LinuxOciRequestV1) -> RuntimeOperationV1:
         val valid = self.validate(request)
         if not valid.accepted:
             return self._rejected("create", valid.reason, runtime_command_empty())
+        val admission_error = self._create_admission_error_v1(request)
+        if admission_error != "":
+            return self._rejected("create", admission_error, runtime_command_empty())
         val digest = _request_digest_or_empty_v1(request)
         val binding_error = self._request_binding_error(request, false, digest)
         if binding_error != "":
@@ -1425,6 +1452,91 @@ impl LinuxOciRuntimeProviderV1:
                 self._journal_update_failed_reason(), run.stdout, run.stderr, run.exit_code)
         self._compact_destroyed()
         self._ok("destroy", destroyed, command.1, "destroyed")
+
+    fn _network_run_v1(command: RuntimeCommandV1) -> Result<RuntimeExecResultV1, text>:
+        if self.platform != "linux" or self.engine != OCI_ENGINE_PODMAN:
+            return Err("private-network-podman-required")
+        # A managed provider launches under a signed grant that names no network.
+        if self.engine_policy.? or self.effect_deadline.?:
+            return Err("private-network-managed-authority-unsupported")
+        if not self.live_enabled: return Err(OCI_REASON_PROVIDER_UNAVAILABLE)
+        val none = LinuxOciRequestV1(pod_uid: "", attempt: 0, operation_id: "", image: "", bundle_path: "",
+            command: [], args: [], timeout_ms: 0, cpu_limit_millis: 0, memory_limit_bytes: 0, pid_limit: 0,
+            network_policy: "none", filesystem_policy: "read-only")
+        val run = self._execute(command, none)
+        if not run.matched: return Err(self._execution_failure_reason_v1(run, "scripted-command-not-found"))
+        Ok(run)
+
+    fn _network_present_v1(network: LinuxPrivateNetworkV1) -> Result<bool, text>:
+        val run = self._network_run_v1(linux_private_network_exists_command_v1(self.engine, network))?
+        # `podman network exists`: 0 present, 1 absent, anything else an error.
+        if run.exit_code == 0: return Ok(true)
+        if run.exit_code == 1: return Ok(false)
+        Err("private-network-query-failed: " + run.stderr.trim())
+
+    fn _network_observed_error_v1(network: LinuxPrivateNetworkV1) -> Result<text, text>:
+        val run = self._network_run_v1(linux_private_network_inspect_command_v1(self.engine, network))?
+        if run.exit_code != 0: return Err("private-network-inspect-failed: " + run.stderr.trim())
+        Ok(linux_private_network_observed_error_v1(network, run.stdout, self.node_boot_id, self.provider_generation))
+
+    # Creates the network, or adopts the one an earlier run of this provider
+    # identity left behind. Nothing may join it before the engine has reported
+    # it as internal; a network that is not is removed again.
+    me open_private_network_v1(network: LinuxPrivateNetworkV1) -> Result<(), text>:
+        val config = self.validate_probe_config()
+        if not config.accepted: return Err(config.reason)
+        val plan_error = linux_private_network_error_v1(network)
+        if plan_error != "": return Err(plan_error)
+        for known in self.private_networks:
+            if known.network_id == network.network_id: return Err("private-network-already-open")
+        val present = self._network_present_v1(network)?
+        if not present:
+            val created = self._network_run_v1(linux_private_network_create_command_v1(self.engine, network,
+                self.node_boot_id, self.provider_generation))?
+            if created.exit_code != 0: return Err("private-network-create-failed: " + created.stderr.trim())
+        val fault = match self._network_observed_error_v1(network):
+            case Ok(value): value
+            case Err(reason): reason
+        if fault != "":
+            if not present:
+                val removed = self._network_run_v1(linux_private_network_remove_command_v1(self.engine, network))?
+                if removed.exit_code != 0: return Err(fault + "; removal failed: " + removed.stderr.trim())
+            return Err(fault)
+        self.private_networks = self.private_networks + [network]
+        Ok(())
+
+    # Removes the network. Refused by the engine while a container is attached.
+    # Works after a restart without an open first, and when it is already gone.
+    me close_private_network_v1(network: LinuxPrivateNetworkV1) -> Result<(), text>:
+        val plan_error = linux_private_network_error_v1(network)
+        if plan_error != "": return Err(plan_error)
+        if self._network_present_v1(network)?:
+            val fault = self._network_observed_error_v1(network)?
+            if fault == "private-network-not-owned" or fault == "private-network-inspect-shape-invalid":
+                return Err(fault)
+            val removed = self._network_run_v1(linux_private_network_remove_command_v1(self.engine, network))?
+            if removed.exit_code != 0: return Err("private-network-remove-failed: " + removed.stderr.trim())
+        var kept: [LinuxPrivateNetworkV1] = []
+        for known in self.private_networks:
+            if known.network_id != network.network_id: kept.push(known)
+        self.private_networks = kept
+        Ok(())
+
+    # The address the engine gave the running container, once it is attached to
+    # its private network with the assigned address and to nothing else.
+    me private_network_address_v1(request: LinuxOciRequestV1) -> Result<text, text>:
+        if not linux_private_network_selected_v1(request.network_policy): return Err("private-network-policy-invalid")
+        val current = self._current_for(request, "network-attachment")
+        if current.status != RUNTIME_STATUS_OK: return Err(current.reason)
+        if not _native_id_valid(current.state.identity.native_id): return Err("native-id-invalid")
+        val run = self._network_run_v1(linux_private_network_attachment_command_v1(self.engine,
+            current.state.identity.native_id))?
+        if run.exit_code != 0: return Err("private-network-attachment-failed: " + run.stderr.trim())
+        val parts = request.network_policy.split(":")
+        val expected = linux_network_options_v1(request.network_policy)?
+        if run.stdout.trim() != expected[1] + "=" + parts[2] + ";":
+            return Err("private-network-attachment-mismatch: " + run.stdout.trim())
+        Ok(parts[2])
 
     # Retires an attempt whose recorded native workload the engine reports
     # definitively absent. The DESTROYED tombstone is published first, so a
@@ -2369,6 +2481,15 @@ fn _linux_oci_build_root_error_v1(root: text) -> text:
         if segment == "." or segment == "..": return "build-root-not-canonical"
     ""
 
+# A read-only mount does not stop a client from using a socket in it, so an
+# input root is never an engine or bus directory, a kernel tree or a socket.
+# linux_local_mounts_validate_v5 refuses the same names as a writable output root.
+fn _linux_oci_host_control_path_v1(path: text) -> bool:
+    if path == "": return false
+    for denied in ["/run", "/var/run", "/proc", "/sys", "/dev"]:
+        if path == denied or path.starts_with(denied + "/") or denied.starts_with(path + "/"): return true
+    path.ends_with(".sock")
+
 fn _linux_oci_build_roots_error_v1(request: LinuxOciRequestV1) -> text:
     if request.build_input_root == "" and request.build_output_root == "": return ""
     if request.build_input_root == "" or request.build_output_root == "": return "build-root-incomplete"
@@ -2380,6 +2501,12 @@ fn _locked_image(value: text) -> bool:
     val marker = "@sha256:"
     val at = value.index_of(marker)
     if at < 1: return false
+    # The reference is one engine argument in option position. Only repository
+    # characters are allowed and the first one is a letter or digit, so a value
+    # such as "--env=x@sha256:..." cannot become an engine option and turn the
+    # next argument into an unpinned image.
+    if not _safe_token(value.substring(0, 1)) or ["-", "_", "."].contains(value.substring(0, 1)): return false
+    if not _safe_token(value.substring(0, at).replace("/", "").replace(":", "")): return false
     val digest_start = at + marker.byte_len()
     if value.byte_len() - digest_start != 64: return false
     for byte in value.substring(digest_start, value.byte_len()).bytes():
@@ -2572,6 +2699,8 @@ fn _build_create_command_profile_v1(engine: text, state_dir: text,
         return ("terminal-mode-podman-only", runtime_command_empty())
     val build_roots_error = _linux_oci_build_roots_error_v1(request)
     if build_roots_error != "": return (build_roots_error, runtime_command_empty())
+    if _linux_oci_host_control_path_v1(request.build_input_root):
+        return ("build-root-host-control-path", runtime_command_empty())
     match linux_oci_container_name(request.pod_uid, request.attempt):
         case Err(reason): return (reason, runtime_command_empty())
         case Ok(name):
@@ -2611,11 +2740,22 @@ fn _build_create_command_profile_v1(engine: text, state_dir: text,
                 "--cpu-period", "100000",
                 "--cpu-quota", (request.cpu_limit_millis * 100).to_text(),
                 "--memory", request.memory_limit_bytes.to_text(),
-                "--pids-limit", request.pid_limit.to_text(),
-                "--network", request.network_policy,
-                "--read-only", "--security-opt", "no-new-privileges",
-                "--cap-drop", "ALL"]
-            if engine == OCI_ENGINE_PODMAN: args.push("--http-proxy=false")
+                # Equal to --memory: no swap. Without it both engines allow
+                # the container to swap as much again.
+                "--memory-swap", request.memory_limit_bytes.to_text(),
+                "--pids-limit", request.pid_limit.to_text()]
+            match linux_network_options_v1(request.network_policy):
+                case Err(reason): return (reason, runtime_command_empty())
+                case Ok(options):
+                    for option in options: args.push(option)
+            for option in ["--read-only", "--security-opt", "no-new-privileges", "--cap-drop", "ALL"]:
+                args.push(option)
+            if engine == OCI_ENGINE_PODMAN:
+                args.push("--http-proxy=false")
+                # An image VOLUME would otherwise become an anonymous disk
+                # volume: writable outside the memory limit, and left behind by
+                # destroy, which removes the container only.
+                args.push("--image-volume=tmpfs")
             if request.terminal_mode != "none": args.push("--interactive")
             if request.terminal_mode == "tty": args.push("--tty")
             if profile.?:

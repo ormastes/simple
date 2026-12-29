@@ -13,12 +13,14 @@
 #   var engine = Engine2D(backend: backend, w: 800, h: 600)
 
 use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DExtended, Engine2DReadback, engine2d_readback}
-use std.gpu.engine2d.color.{color_a, blend, lerp_color}
+use std.gpu.engine2d.color.{color_a, blend}
 use std.gpu.engine2d.glyph.{glyph_data, glyph_height, glyph_advance, render_text_to_buffer}
 use std.common.string_core.{char_from_code}
 use std.gpu.engine2d.framebuffer_surface.{FramebufferSurface}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.gpu.engine2d.backend_emu.{
+    emu_draw_rect, emu_draw_line, emu_draw_circle, emu_draw_circle_filled,
+    emu_draw_triangle_filled, emu_draw_gradient_rect, emu_draw_rounded_rect,
     emu_draw_ellipse, emu_draw_ellipse_filled,
     emu_draw_arc, emu_draw_bezier,
     emu_draw_polygon_filled, emu_draw_polyline,
@@ -128,15 +130,7 @@ impl RenderBackend for BaremetalBackend:
         self.fb.framebuffer_clear_argb(color)
 
     me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
-        """Draw a rectangle outline."""
-        # Top edge
-        _bm_hline(self, x, y, w, color)
-        # Bottom edge
-        _bm_hline(self, x, y + h - 1, w, color)
-        # Left edge
-        _bm_vline(self, x, y, h, color)
-        # Right edge
-        _bm_vline(self, x + w - 1, y, h, color)
+        emu_draw_rect(self, x, y, w, h, color)
 
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
         """Draw a filled rectangle, delegating to fb.fill_rect.
@@ -150,6 +144,9 @@ impl RenderBackend for BaremetalBackend:
         if not self.initialized or self.w <= 0 or self.h <= 0:
             return
         if w <= 0 or h <= 0:
+            return
+        if color < 0xFF000000u32:
+            self.draw_rect_blend(x, y, w, h, color)
             return
         var x0: i64 = x as i64
         var y0: i64 = y as i64
@@ -185,157 +182,37 @@ impl RenderBackend for BaremetalBackend:
             y1 = fb_h
         if x1 <= x0 or y1 <= y0:
             return
+        if self.mask_buf.len() > 0:
+            var row = y0 as i32
+            while row < (y1 as i32):
+                _bm_hline(self, x0 as i32, row, (x1 - x0) as i32, color)
+                row = row + 1
+            return
         self.fb.framebuffer_fill_rect_argb((x0 as i32).to_u32(), (y0 as i32).to_u32(), ((x1 - x0) as i32).to_u32(), ((y1 - y0) as i32).to_u32(), color)
 
     me draw_line(x1: i32, y1: i32, x2: i32, y2: i32, color: u32, thickness: i32):
-        """Draw a line using Bresenham via put_pixel."""
-        if thickness <= 1:
+        if thickness <= 1 and color_a(color) == 255:
             _bm_bresenham(self, x1, y1, x2, y2, color)
         else:
-            val half = thickness / 2
-            var offset = -half
-            var adx = x2 - x1
-            if adx < 0:
-                adx = -adx
-            var ady = y2 - y1
-            if ady < 0:
-                ady = -ady
-            while offset <= half:
-                if adx >= ady:
-                    _bm_bresenham(self, x1, y1 + offset, x2, y2 + offset, color)
-                else:
-                    _bm_bresenham(self, x1 + offset, y1, x2 + offset, y2, color)
-                offset = offset + 1
+            emu_draw_line(self, x1, y1, x2, y2, color, thickness)
 
     me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
-        """Draw circle outline using midpoint algorithm via fb.put_pixel."""
-        if r < 0:
-            return
-        var px = r
-        var py = 0
-        var d = 1 - r
-        while px >= py:
-            _bm_put(self, cx + px, cy + py, color)
-            _bm_put(self, cx - px, cy + py, color)
-            _bm_put(self, cx + px, cy - py, color)
-            _bm_put(self, cx - px, cy - py, color)
-            _bm_put(self, cx + py, cy + px, color)
-            _bm_put(self, cx - py, cy + px, color)
-            _bm_put(self, cx + py, cy - px, color)
-            _bm_put(self, cx - py, cy - px, color)
-            py = py + 1
-            if d <= 0:
-                d = d + 2 * py + 1
-            else:
-                px = px - 1
-                d = d + 2 * py - 2 * px + 1
+        if r > 0:
+            emu_draw_circle(self, cx, cy, r, color)
 
     me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
-        """Draw filled circle using scanline fill via put_pixel."""
-        if r < 0:
-            return
-        var px = r
-        var py = 0
-        var d = 1 - r
-        while px >= py:
-            _bm_hline(self, cx - px, cy + py, 2 * px + 1, color)
-            _bm_hline(self, cx - px, cy - py, 2 * px + 1, color)
-            _bm_hline(self, cx - py, cy + px, 2 * py + 1, color)
-            _bm_hline(self, cx - py, cy - px, 2 * py + 1, color)
-            py = py + 1
-            if d <= 0:
-                d = d + 2 * py + 1
-            else:
-                px = px - 1
-                d = d + 2 * py - 2 * px + 1
+        if r > 0:
+            emu_draw_circle_filled(self, cx, cy, r, color)
 
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
-        """Draw a rounded rectangle outline."""
-        if w <= 0 or h <= 0:
-            return
-        var r = radius
-        if r < 0:
-            r = 0
-        if r > w / 2:
-            r = w / 2
-        if r > h / 2:
-            r = h / 2
-        _bm_hline(self, x + r, y, w - 2 * r, color)
-        _bm_hline(self, x + r, y + h - 1, w - 2 * r, color)
-        _bm_vline(self, x, y + r, h - 2 * r, color)
-        _bm_vline(self, x + w - 1, y + r, h - 2 * r, color)
-        _bm_corner_arc(self, x + r, y + r, r, color, -1, -1)
-        _bm_corner_arc(self, x + w - 1 - r, y + r, r, color, 1, -1)
-        _bm_corner_arc(self, x + r, y + h - 1 - r, r, color, -1, 1)
-        _bm_corner_arc(self, x + w - 1 - r, y + h - 1 - r, r, color, 1, 1)
+        """Draw a filled rounded rectangle, as every other backend does."""
+        emu_draw_rounded_rect(self, x, y, w, h, radius, color)
 
     me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32):
-        """Draw a filled triangle using scanline fill."""
-        # Sort by y
-        var vx1 = x1
-        var vy1 = y1
-        var vx2 = x2
-        var vy2 = y2
-        var vx3 = x3
-        var vy3 = y3
-        if vy1 > vy2:
-            var tx = vx1
-            var ty = vy1
-            vx1 = vx2
-            vy1 = vy2
-            vx2 = tx
-            vy2 = ty
-        if vy2 > vy3:
-            var tx = vx2
-            var ty = vy2
-            vx2 = vx3
-            vy2 = vy3
-            vx3 = tx
-            vy3 = ty
-        if vy1 > vy2:
-            var tx = vx1
-            var ty = vy1
-            vx1 = vx2
-            vy1 = vy2
-            vx2 = tx
-            vy2 = ty
-
-        # Upper half
-        var y = vy1
-        while y <= vy2:
-            val xa = _bm_edge_x(vx1, vy1, vx3, vy3, y)
-            val xb = _bm_edge_x(vx1, vy1, vx2, vy2, y)
-            var left = xa
-            var right = xb
-            if left > right:
-                left = xb
-                right = xa
-            _bm_hline(self, left, y, right - left + 1, color)
-            y = y + 1
-        # Lower half
-        y = vy2 + 1
-        while y <= vy3:
-            val xa = _bm_edge_x(vx1, vy1, vx3, vy3, y)
-            val xb = _bm_edge_x(vx2, vy2, vx3, vy3, y)
-            var left = xa
-            var right = xb
-            if left > right:
-                left = xb
-                right = xa
-            _bm_hline(self, left, y, right - left + 1, color)
-            y = y + 1
+        emu_draw_triangle_filled(self, x1, y1, x2, y2, x3, y3, color)
 
     me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
-        """Draw a rectangle with vertical gradient."""
-        if w <= 0 or h <= 0:
-            return
-        val denom = if h > 1: h - 1 else: 1
-        var row = 0
-        while row < h:
-            val t = _bm_i32_to_f32(row) / _bm_i32_to_f32(denom)
-            val c = lerp_color(top_color, bottom_color, t)
-            _bm_hline(self, x, y + row, w, c)
-            row = row + 1
+        emu_draw_gradient_rect(self, x, y, w, h, top_color, bottom_color)
 
     me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
         """Draw text using Engine2D's shared 5x7 glyph raster."""
@@ -553,9 +430,7 @@ impl RenderBackend for BaremetalBackend:
 
     me draw_rect_blend(x: i32, y: i32, w: i32, h: i32, color: u32):
         # Avoid emu_draw_rect_blend's full-screen read_pixels() copy on baremetal
-        # (6.3 MiB + 786K pixel reads per call). Fast-path opaque fills to NEON
-        # fill_rect, and blend translucent rects directly row-by-row via
-        # framebuffer_blend_span_argb with a single clipped row buffer.
+        # (6.3 MiB + 786K pixel reads per call): the surface paints both itself.
         if not self.initialized or w <= 0 or h <= 0 or self.w <= 0 or self.h <= 0:
             return
         val a = color_a(color)
@@ -588,14 +463,7 @@ impl RenderBackend for BaremetalBackend:
         val rh = (y1 - y0) as i32
         if rw <= 0 or rh <= 0:
             return
-        val row_buf: [u32] = [color; rw]
-        var ry: i32 = y0 as i32
-        val ry_end: i32 = y1 as i32
-        while ry < ry_end:
-            self.fb.framebuffer_blend_span_argb((x0 as i32).to_u32(), ry.to_u32(), row_buf, 0, rw)
-            ry = ry + 1
-        unsafe(capabilities: [ffi]):
-            heap_release_sole_u32_array(row_buf)
+        self.fb.framebuffer_blend_rect_argb((x0 as i32).to_u32(), (y0 as i32).to_u32(), rw.to_u32(), rh.to_u32(), color)
 
     me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         # draw_image already alpha-blends directly against the framebuffer.
@@ -716,16 +584,6 @@ fn _bm_hline(backend: BaremetalBackend, x: i32, y: i32, length: i32, color: u32)
         _bm_put(backend, x + i, y, color)
         i = i + 1
 
-fn _bm_vline(backend: BaremetalBackend, x: i32, y: i32, length: i32, color: u32):
-    """Draw a vertical line."""
-    var len = length
-    if len > backend.h:
-        len = backend.h
-    var i = 0
-    while i < len:
-        _bm_put(backend, x, y + i, color)
-        i = i + 1
-
 fn _bm_bresenham(backend: BaremetalBackend, x1: i32, y1: i32, x2: i32, y2: i32, color: u32):
     """Bresenham line drawing."""
     var dx = x2 - x1
@@ -752,28 +610,3 @@ fn _bm_bresenham(backend: BaremetalBackend, x1: i32, y1: i32, x2: i32, y2: i32, 
         if e2 < dx:
             err = err + dx
             cy = cy + sy
-
-fn _bm_corner_arc(backend: BaremetalBackend, cx: i32, cy: i32, r: i32, color: u32, sx: i32, sy: i32):
-    """Draw a quarter-circle arc for rounded rectangles."""
-    var px = r
-    var py = 0
-    var d = 1 - r
-    while px >= py:
-        _bm_put(backend, cx + px * sx, cy + py * sy, color)
-        _bm_put(backend, cx + py * sx, cy + px * sy, color)
-        py = py + 1
-        if d <= 0:
-            d = d + 2 * py + 1
-        else:
-            px = px - 1
-            d = d + 2 * py - 2 * px + 1
-
-fn _bm_edge_x(x1: i32, y1: i32, x2: i32, y2: i32, y: i32) -> i32:
-    """Compute x coordinate on edge from (x1,y1)-(x2,y2) at scanline y."""
-    val dy = y2 - y1
-    if dy == 0:
-        return x1
-    x1 + (x2 - x1) * (y - y1) / dy
-
-fn _bm_i32_to_f32(v: i32) -> f32:
-    v as f32

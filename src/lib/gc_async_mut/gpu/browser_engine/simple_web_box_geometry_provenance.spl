@@ -114,6 +114,24 @@ fn _web_box_length_value_resolved(key: text, value: text) -> bool:
         key == "outline-offset"
     _web_integer_px_or_zero(value, allow_negative)
 
+# `raw.trim().lower()`, which for a declaration table is nearly always `raw`
+# itself: given back as it is then, instead of as two new texts.
+fn _web_decl_text(raw: text) -> text:
+    val size = raw.byte_len()
+    if size == 0:
+        return raw
+    var plain = raw.byte_at(0) > 32 and raw.byte_at(size - 1) > 32
+    var i: i64 = 0
+    while plain and i < size:  # cpu-lane-loop-ok: one declaration name or value
+        val byte = raw.byte_at(i)
+        plain = byte < 65 or (byte > 90 and byte < 128)
+        i = i + 1
+    if plain: raw else: raw.trim().lower()
+
+# Whether `entry` is the "key=value" entry of `key`.
+fn _web_decl_entry_is(entry: text, key: text) -> bool:
+    entry.byte_len() > key.byte_len() and entry.byte_at(key.byte_len()) == 61 and entry.starts_with(key)
+
 # The flat list stores one "property=normalized-value" entry per property.
 # First-seen order is stable; a later cascade declaration replaces that slot.
 fn web_box_geometry_capture_tokens(previous: [text], table: [text]) -> [text]:
@@ -122,15 +140,14 @@ fn web_box_geometry_capture_tokens(previous: [text], table: [text]) -> [text]:
         result.push(entry)
     var index = 0
     while index + 1 < table.len():
-        val key = table[index].trim().lower()
+        val key = _web_decl_text(table[index])
         if _web_box_length_property(key):
-            val value = table[index + 1].trim().lower()
+            val value = _web_decl_text(table[index + 1])
             val entry = "{key}={value}"
-            val prefix = "{key}="
             var found = false
             var slot = 0
             while slot < result.len():
-                if result[slot].starts_with(prefix):
+                if _web_decl_entry_is(result[slot], key):
                     result[slot] = entry
                     found = true
                     break
@@ -148,15 +165,14 @@ fn web_fractional_capture_authored_decls(previous: [text], table: [text]) -> [te
         result.push(entry)
     var index = 0
     while index + 1 < table.len():
-        val key = table[index].trim().lower()
+        val key = _web_decl_text(table[index])
         if key != "":
-            val value = table[index + 1].trim().lower()
+            val value = _web_decl_text(table[index + 1])
             val entry = "{key}={value}"
-            val prefix = "{key}="
             var found = false
             var slot = 0
             while slot < result.len():
-                if result[slot].starts_with(prefix):
+                if _web_decl_entry_is(result[slot], key):
                     result[slot] = entry
                     found = true
                     break

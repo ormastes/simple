@@ -1,0 +1,76 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_binary_ops_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# List element addition lowers without SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap
+
+Reproducer and prevention spec for `native_list_add_needs_core_c_bundle_2026-12-23`:
+`d[0] + 1` on a `list` previously aborted MIR lowering with
+`tagged Any addition requires the admitted core-c-bootstrap runtime owner`
+unless `SIMPLE_NATIVE_RUNTIME_BUNDLE` explicitly named `core-c-bootstrap`, even
+though `rt_tagged_add` is defined in all native runtime backends and `-`, `*`,
+and `<` had no such guard.
+
+Each test lowers with this tree's compiler, links with this tree's C runtime,
+and executes the native LLVM AOT binary with `SIMPLE_NATIVE_RUNTIME_BUNDLE`
+unset/empty or set to an ordinary bundle name.
+"""
+
+# @tag: unit, compiler, mir, list
+
+use std.spec.{describe, it, expect}
+use std.env.variables.{env_set}
+use std.io_runtime.{env_get_nullable, host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+fn run_with_bundle(bundle: text, source: text, name: text) -> text:
+    val previous_bundle = env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", bundle)
+    val out = native_program_output(source, name)
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", previous_bundle)
+    out
+
+describe "list element addition without core-c-bootstrap bundle":
+    it "lowers and runs d[0] + 1, float, text, commuted int, and element + element with empty bundle":
+        if host_os() != "linux":
+            return
+        val src =
+            "fn add_int(d: list) -> i64:\n" +
+            "    d[0] + 1\n" +
+            "fn add_float(d: list) -> f64:\n" +
+            "    d[0] + 1.5\n" +
+            "fn add_text(d: list) -> text:\n" +
+            "    d[0] + \"!\"\n" +
+            "fn add_commuted(d: list) -> i64:\n" +
+            "    1 + d[0]\n" +
+            "fn add_pair(d: list) -> i64:\n" +
+            "    d[0] + d[1]\n" +
+            "fn main() -> i64:\n" +
+            "    val li: list = [41]\n" +
+            "    val lf: list = [2.0]\n" +
+            "    val ls: list = [\"hi\"]\n" +
+            "    val lc: list = [10]\n" +
+            "    val lp: list = [17, 25]\n" +
+            "    print \"\{add_int(li)\} \{add_float(lf)\} \{add_text(ls)\} \{add_commuted(lc)\} \{add_pair(lp)\}\"\n" +
+            "    0\n"
+        val out = run_with_bundle("", src, "list_add_empty_bundle")
+        expect(out.contains("core-c-bootstrap")).to_equal(false)
+        expect(out).to_equal("42 3.5 hi! 11 42\n")
+
+    it "stays consistent with -, *, < under an ordinary non-bootstrap runtime bundle":
+        if host_os() != "linux":
+            return
+        val src =
+            "fn ops(d: list) -> text:\n" +
+            "    val a: i64 = d[0] + 1\n" +
+            "    val s: i64 = d[0] - 1\n" +
+            "    val m: i64 = d[0] * 2\n" +
+            "    val lt: bool = d[0] < d[1]\n" +
+            "    val pair: i64 = d[0] + d[1]\n" +
+            "    \"\{a\} \{s\} \{m\} \{lt\} \{pair\}\"\n" +
+            "fn main() -> i64:\n" +
+            "    val d: list = [10, 15]\n" +
+            "    print ops(d)\n" +
+            "    0\n"
+        val out = run_with_bundle("simple-core", src, "list_add_ordinary_bundle")
+        expect(out.contains("core-c-bootstrap")).to_equal(false)
+        expect(out).to_equal("11 9 20 true 25\n")

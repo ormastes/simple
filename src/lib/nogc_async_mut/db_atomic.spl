@@ -98,6 +98,8 @@ impl FileLock:
         # LockFileEx is a mandatory byte-range lock, so a lock held on the
         # data file makes the read inside atomic_update fail with
         # ERROR_LOCK_VIOLATION and silently yield "".
+        if timeout_secs < 0:
+            return Err("Invalid negative lock timeout for {path} ({timeout_secs}s)")
         val handle = file_lock(path + ".lock", timeout_secs)
         if handle < 0:
             return Err("Failed to acquire lock for {path} (timeout: {timeout_secs}s)")
@@ -120,6 +122,8 @@ impl FileLock:
     fn age_seconds() -> i64:
         """Get lock age in seconds."""
         val now = time_now_unix_micros()
+        if now <= self.acquired_at:
+            return 0
         (now - self.acquired_at) / 1000000
 
 # =========================================================================
@@ -140,10 +144,18 @@ fn atomic_read(path: text, config: DbConfig) -> Result<text, text>:
     if not file_exists(path):
         return Ok("")  # Non-existent file is empty, not an error
 
+    if config.max_file_size_mb < 0:
+        return Err("Invalid negative max_file_size_mb ({config.max_file_size_mb})")
     val content = file_read(path)
-    val size_mb = content.len() / (1024 * 1024)
+    val bytes_per_mb: i64 = 1024 * 1024
+    val max_mb_limit: i64 = 9223372036854775807 / bytes_per_mb
+    val max_bytes = if config.max_file_size_mb > max_mb_limit:
+        9223372036854775807
+    else:
+        config.max_file_size_mb * bytes_per_mb
 
-    if size_mb > config.max_file_size_mb:
+    if content.len() > max_bytes:
+        val size_mb = content.len() / bytes_per_mb
         return Err("File {path} exceeds size limit ({size_mb} MB > {config.max_file_size_mb} MB)")
 
     Ok(content)
@@ -233,6 +245,8 @@ fn atomic_update(path: text, updater: fn(text) -> text, config: DbConfig) -> Res
 # Backup Management
 # =========================================================================
 
+val MAX_BACKUP_COUNT: i64 = 100
+
 fn create_backup(path: text, keep_count: i64):
     """Create numbered backup and rotate old backups.
 
@@ -240,8 +254,9 @@ fn create_backup(path: text, keep_count: i64):
     If keep_count = 0, keeps all backups (no rotation).
     """
     if keep_count > 0:
+        val capped_keep = if keep_count > MAX_BACKUP_COUNT: MAX_BACKUP_COUNT else: keep_count
         # Rotate existing backups: .bak.N -> .bak.N+1
-        var i = keep_count - 1
+        var i = capped_keep - 1
         while i > 0:
             val old_path = "{path}.bak.{i}"
             val new_path = "{path}.bak.{i + 1}"
@@ -372,10 +387,12 @@ impl AtomicTable:
         if row.len() != self.columns.len():
             return Err("Row has {row.len()} values, expected {self.columns.len()}")
 
-        # Serialize row
+        # Serialize row with escaping for quotes, backslashes, and control newlines
         val values = row.map(\value:
-            if value.contains(",") or value.contains(" "):
-                "\"{value}\""
+            val needs_quote = value == "" or value.contains(",") or value.contains(" ") or value.contains("\"") or value.contains("\\") or value.contains("\n") or value.contains("\r")
+            if needs_quote:
+                val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
+                "\"{escaped}\""
             else:
                 value
         )

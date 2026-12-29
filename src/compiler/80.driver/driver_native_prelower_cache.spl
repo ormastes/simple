@@ -277,23 +277,32 @@ fn driver_native_prelower_record_v1(
         if not source_fp.?: return false
         val digest = source_fp.unwrap().content_hash
         if digest == "": return false
-        val staged_object = stage_prefix + ".o"
-        if not file_copy(object_path, staged_object):
-            if file_exists(staged_object):
-                val _drop_partial = file_delete(staged_object)
-            return false
-        val staged_fp = FileFingerprint.from_file(staged_object)
-        if not staged_fp.? or staged_fp.unwrap().content_hash != digest:
-            val _drop_bad = file_delete(staged_object)
-            return false
         val stored = store + "/" + key + ".o"
-        val object_published = file_publish_noreplace(staged_object, stored)
-        if file_exists(staged_object):
-            val _drop_stage = file_delete(staged_object)
-        if object_published.is_err(): return false
-        # Lost the race: admit only if the winner published the same bytes.
-        val stored_fp = FileFingerprint.from_file(stored)
-        if not stored_fp.? or stored_fp.unwrap().content_hash != digest: return false
+        var already_stored = false
+        if file_exists(stored):
+            val existing_fp = FileFingerprint.from_file(stored)
+            if existing_fp.? and existing_fp.unwrap().content_hash == digest:
+                already_stored = true
+        if not already_stored:
+            val staged_object = stage_prefix + ".o"
+            if file_exists(staged_object):
+                val _drop_stale = file_delete(staged_object)
+            if not file_copy(object_path, staged_object):
+                if file_exists(staged_object):
+                    val _drop_partial = file_delete(staged_object)
+                return false
+            val staged_fp = FileFingerprint.from_file(staged_object)
+            if not staged_fp.? or staged_fp.unwrap().content_hash != digest:
+                val _drop_bad = file_delete(staged_object)
+                return false
+            val object_published = file_publish_noreplace(staged_object, stored)
+            if file_exists(staged_object):
+                val _drop_stage = file_delete(staged_object)
+            if object_published.is_err(): return false
+            # Lost the race: admit only if the winner published the same bytes.
+            if not object_published.unwrap():
+                val stored_fp = FileFingerprint.from_file(stored)
+                if not stored_fp.? or stored_fp.unwrap().content_hash != digest: return false
         body = body + "kind=object\nobject_sha256={digest}\n"
     val staged_entry = stage_prefix + ".entry"
     if not file_write_exact(staged_entry, body): return false

@@ -1,6 +1,6 @@
 # Rust seed: `/` and `%` of a narrow unsigned value and a signed one divide unsigned
 
-**Status:** OPEN (P2)
+**Status:** CLOSED (P2, fixed 2026-12-29 — see `doc/08_tracking/evidence/wave5f16b_seed_arith_2026-12-29.md`)
 **Date:** 2026-12-26
 
 ## What goes wrong

@@ -94,6 +94,10 @@ pub fn wm_compositor_window_count(compositor: WmCompositor) -> i64:
             count = count + 1
     count
 
+val WM_COMP_MAX_WINDOWS: i64 = 1024
+val WM_COMP_MAX_INPUT_QUEUE: i64 = 1024
+val WM_COMP_MAX_FRAME_DIM: u32 = 16384
+
 # @tag(app=app, title=title, width=pixel_width, height=pixel_height)
 pub fn wm_compositor_window_create(compositor: WmCompositor, id: u64, app: text, title: text, width: u32, height: u32) -> WmOpResult:
     if id == 0:
@@ -101,6 +105,8 @@ pub fn wm_compositor_window_create(compositor: WmCompositor, id: u64, app: text,
     val existing = _find_window(compositor, id)
     if existing.id != 0:
         return _err("window-exists", compositor)
+    if wm_compositor_window_count(compositor) >= WM_COMP_MAX_WINDOWS:
+        return _err("window-limit-reached", compositor)
     val entry = WmWindowEntry(id: id, app: app, title: title, x: 0, y: 0, width: width, height: height, generation: 1, alive: true)
     var windows = compositor.windows
     windows.push(entry)
@@ -135,6 +141,8 @@ pub fn wm_compositor_window_present(compositor: WmCompositor, id: u64, frame_see
     val entry = _find_window(compositor, id)
     if entry.id == 0:
         return _err("missing-window", compositor)
+    if entry.width > WM_COMP_MAX_FRAME_DIM or entry.height > WM_COMP_MAX_FRAME_DIM:
+        return _err("frame-too-large", compositor)
     val bytes = (entry.width as i64) * (entry.height as i64) * 4
     val surface = host.surface_acquire(entry.width, entry.height)
     if not surface.ok:
@@ -162,13 +170,17 @@ pub fn wm_compositor_window_destroy(compositor: WmCompositor, id: u64) -> WmOpRe
     val entry = _find_window(compositor, id)
     if entry.id == 0:
         return _err("missing-window", compositor)
-    val dead = WmWindowEntry(id: entry.id, app: entry.app, title: entry.title, x: entry.x, y: entry.y, width: entry.width, height: entry.height, generation: entry.generation, alive: false)
-    val c = _replace_window(compositor, dead)
+    var kept: [WmWindowEntry] = []
+    for w in compositor.windows:
+        if w.id != id:
+            kept.push(w)
     val focused = if compositor.focused_id == id: 0 else compositor.focused_id
-    val c2 = WmCompositor(windows: c.windows, focused_id: focused, cursor_name: c.cursor_name, clipboard_text: c.clipboard_text, input_queue: c.input_queue, present_count: c.present_count, checksum: c.checksum)
+    val c2 = WmCompositor(windows: kept, focused_id: focused, cursor_name: compositor.cursor_name, clipboard_text: compositor.clipboard_text, input_queue: compositor.input_queue, present_count: compositor.present_count, checksum: compositor.checksum)
     _ok("destroyed", c2, entry.generation, focused, compositor.checksum, compositor.cursor_name)
 
 pub fn wm_compositor_push_input(compositor: WmCompositor, event: WmInputEvent) -> WmCompositor:
+    if compositor.input_queue.len() >= WM_COMP_MAX_INPUT_QUEUE:
+        return compositor
     var queue = compositor.input_queue
     queue.push(event)
     WmCompositor(windows: compositor.windows, focused_id: compositor.focused_id, cursor_name: compositor.cursor_name, clipboard_text: compositor.clipboard_text, input_queue: queue, present_count: compositor.present_count, checksum: compositor.checksum)

@@ -28,6 +28,9 @@ fn _alloc_id() -> i64:
     _std_fs_next_id = _std_fs_next_id + 1
     id
 
+fn _valid_path(path: text) -> bool:
+    path != "" and not path.contains("\0")
+
 # Concrete adapter. Stateless — all per-object state lives in the handle.
 struct StdFsNvfsClient:
     marker: i64
@@ -36,11 +39,15 @@ struct StdFsNvfsClient:
         StdFsNvfsClient(marker: 0)
 
     fn open(self, path: text, mode: OpenMode) -> Result<ObjHandle, NvfsError>:
+        if not _valid_path(path):
+            return Err(NvfsError.InvalidArgument)
         if not file_exists(path):
             return Err(NvfsError.NotFound)
         Ok(ObjHandle(id: _alloc_id(), path: path, is_open: true))
 
     fn create(self, path: text, class: ObjClass, flags: CreateFlags) -> Result<ObjHandle, NvfsError>:
+        if not _valid_path(path):
+            return Err(NvfsError.InvalidArgument)
         # Touch the file so the path is materialised; the first write()
         # overwrites it. Empty-payload creates are valid per CreateFlags.
         var empty: [u8] = []
@@ -62,7 +69,7 @@ struct StdFsNvfsClient:
     # `write` is overwrite-full-file for A2 (each chunk is one call). Extends
     # to incremental append when FS-REQ-001 lands (handle-based write extern).
     fn write(self, obj: ObjHandle, bytes: [u8]) -> Result<i64, NvfsError>:
-        if obj.path == "":
+        if not _valid_path(obj.path):
             return Err(NvfsError.InvalidArgument)
         if not file_write_bytes(obj.path, bytes):
             return Err(NvfsError.IoError)
@@ -75,20 +82,21 @@ struct StdFsNvfsClient:
     # not satisfy NvfsClient.read_range because this adapter cannot write into
     # an opaque caller buffer or prove pinned DMA semantics.
     fn read_range_bytes(self, obj: ObjHandle, off: i64, len: i64) -> Result<[u8], NvfsError>:
-        if obj.path == "":
+        if not _valid_path(obj.path):
             return Err(NvfsError.InvalidArgument)
         if off < 0 or len < 0:
             return Err(NvfsError.InvalidArgument)
         if not file_exists(obj.path):
             return Err(NvfsError.NotFound)
         val bytes = file_read_bytes(obj.path)
-        val end_pos = off + len
-        if off > bytes.len() as i64 or end_pos > bytes.len() as i64:
+        val total = bytes.len() as i64
+        if off > total or len > total - off:
             return Err(NvfsError.InvalidArgument)
+        val end_pos = off + len
         Ok(bytes.slice(off, end_pos))
 
     fn publish_atomic(self, temp_obj: ObjHandle, final_path: text) -> Result<(), NvfsError>:
-        if temp_obj.path == "":
+        if not _valid_path(temp_obj.path) or not _valid_path(final_path):
             return Err(NvfsError.InvalidArgument)
         if not file_exists(temp_obj.path):
             return Err(NvfsError.NotFound)
@@ -97,7 +105,7 @@ struct StdFsNvfsClient:
         Ok(())
 
     fn sync(self, obj: ObjHandle, scope: SyncScope) -> Result<(), NvfsError>:
-        if obj.path == "":
+        if not _valid_path(obj.path):
             return Err(NvfsError.InvalidArgument)
         if not file_exists(obj.path):
             return Err(NvfsError.IoError)

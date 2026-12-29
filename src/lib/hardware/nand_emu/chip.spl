@@ -296,11 +296,14 @@ fn ne_chip_materialize_page(chip: NeChip, row: i64) -> NeChip:
     no neighbour activity every delta is zero, so this is a no-op."""
     var nc = ne_chip_ensure_arrays(chip)
     val geo = nc.geometry
+    if row < 0 or row >= geo.total_pages:
+        return nc
     val meta = ne_page_meta_get(nc.page_metas, row)
     val blk = ne_block_meta_get(nc.block_metas, ne_block_of(row, geo))
     val now_s = nc.now_ns / ne_ns_per_s()
     val last_s = meta.last_prog_time / ne_ns_per_s()
     val dt_s: f64 = (now_s - last_s) as f64
+    val dis = ne_disturb_delta(meta.rd_count, meta.pd_count, nc.cell_params)
     var vt = nc.vt
     var col = 0
     while col < geo.page_bytes:
@@ -309,7 +312,6 @@ fn ne_chip_materialize_page(chip: NeChip, row: i64) -> NeChip:
             val idx = ne_cell_index(row, col, bit, geo.page_bytes)
             val stored = vt[idx] as i64
             val ret = ne_retention_delta(dt_s, blk.pe_cycles, stored, nc.cell_params)
-            val dis = ne_disturb_delta(meta.rd_count, meta.pd_count, nc.cell_params)
             vt[idx] = (ne_chip_clamp(stored + ret + dis)) as u8
             bit = bit + 1
         col = col + 1
@@ -334,6 +336,20 @@ fn ne_chip_do_read(chip: NeChip) -> NeChip:
     var nc = ne_chip_ensure_arrays(chip)
     val geo = nc.geometry
     val row = nc.cur_row
+    if row < 0 or row >= geo.total_pages:
+        var empty_buf: [u8] = []
+        var c = 0
+        while c < geo.page_bytes:
+            empty_buf.push(ne_erased_byte() as u8)
+            c = c + 1
+        nc.page_buffer = empty_buf
+        nc.status.pass = true
+        if nc.oob_policy == NeOobPolicy.Trap:
+            nc.violation_count = nc.violation_count + 1
+            nc.last_violation = NeViolation(kind: NeViolationKind.OobAccess, cmd: 0x30, arg: row)
+        nc.now_ns = nc.now_ns + ne_t_read_ns()
+        nc.state = NeChipState.ReadOut
+        return nc
     val vref = ne_vref_default() + nc.vref_offset
     val meta = ne_meta_seconds(ne_page_meta_get(nc.page_metas, row))
     val blk = ne_block_meta_get(nc.block_metas, ne_block_of(row, geo))
@@ -351,7 +367,7 @@ fn ne_chip_do_read(chip: NeChip) -> NeChip:
             if sr.bit:
                 bval = bval | (1 << bit)
             bit = bit + 1
-        buf = buf.push(bval as u8)
+        buf.push(bval as u8)
         col = col + 1
     nc.page_buffer = buf
     nc = ne_chip_bump_disturb(nc, row, geo, true)
@@ -376,6 +392,14 @@ fn ne_chip_do_program(chip: NeChip) -> NeChip:
     var nc = ne_chip_ensure_arrays(chip)
     val geo = nc.geometry
     val row = nc.cur_row
+    if row < 0 or row >= geo.total_pages:
+        if nc.oob_policy == NeOobPolicy.Trap:
+            nc.violation_count = nc.violation_count + 1
+            nc.last_violation = NeViolation(kind: NeViolationKind.OobAccess, cmd: 0x10, arg: row)
+        nc.status.pass = true
+        nc.now_ns = nc.now_ns + ne_t_prog_ns()
+        nc.state = NeChipState.Idle
+        return nc
     val blk_idx = ne_block_of(row, geo)
     val page_in_blk = ne_page_in_block(row, geo)
     val last_prog = nc.blk_last_prog[blk_idx]
@@ -419,7 +443,8 @@ fn ne_chip_do_program(chip: NeChip) -> NeChip:
         nc.status.pass = true
     # One-shot faults: consume after the program they targeted so a later program
     # is not silently re-aborted / re-failed.
-    if prog_fail or (spo_here and nc.last_fault.op == NeOpKind.Program):
+    val spo_target_match = (nc.last_fault.target_row == -1 or nc.last_fault.target_row == row)
+    if prog_fail or (spo_here and nc.last_fault.op == NeOpKind.Program and spo_target_match):
         nc.last_fault = ne_fault_none()
     nc.now_ns = nc.now_ns + ne_t_prog_ns()
     nc.state = NeChipState.Idle
@@ -437,6 +462,14 @@ fn ne_chip_do_erase(chip: NeChip) -> NeChip:
     var nc = ne_chip_ensure_arrays(chip)
     val geo = nc.geometry
     val row = nc.cur_row
+    if row < 0 or row >= geo.total_pages:
+        if nc.oob_policy == NeOobPolicy.Trap:
+            nc.violation_count = nc.violation_count + 1
+            nc.last_violation = NeViolation(kind: NeViolationKind.OobAccess, cmd: 0xD0, arg: row)
+        nc.status.pass = true
+        nc.now_ns = nc.now_ns + ne_t_erase_ns()
+        nc.state = NeChipState.Idle
+        return nc
     val blk_idx = ne_block_of(row, geo)
     if ne_fault_forces_erase_fail(nc.last_fault, blk_idx):
         nc.status.pass = false
@@ -577,7 +610,8 @@ impl NeChip:
         it synchronously (MODEL mode). Returns the updated chip (return-the-object)."""
         var nc = self
         val prev = nc.state
-        if byte == 0xFF:
+        val masked_byte = byte & 0xFF
+        if masked_byte == 0xFF:
             nc.state = NeChipState.Idle
             nc.status = ne_default_status(nc.status.wp_enabled)
             nc.sel_status_reg = 0x70
@@ -586,11 +620,14 @@ impl NeChip:
             nc.now_ns = nc.now_ns + ne_t_reset_ns()
             return nc
         val ctx = ne_fsm_ctx_new(nc.status.wp_enabled)
-        val step = ne_step_command(nc.state, byte, ctx)
+        val step = ne_step_command(nc.state, masked_byte, ctx)
         nc.state = step.state
+        if step.ctx.violation_count > 0:
+            nc.violation_count = nc.violation_count + step.ctx.violation_count
+            nc.last_violation = step.ctx.last_violation
         if step.ctx.status_reg != 0:
             nc.sel_status_reg = step.ctx.status_reg
-        nc = ne_chip_post_command(nc, byte, prev)
+        nc = ne_chip_post_command(nc, masked_byte, prev)
         nc = ne_chip_run_busy(nc)
         nc
 
@@ -615,7 +652,11 @@ impl NeChip:
         val ctx = ne_fsm_ctx_new(nc.status.wp_enabled)
         val ns = ne_on_address(prev, byte, ctx)
         nc.state = ns
-        nc.addr_buf = nc.addr_buf.push(byte)
+        if ne_state_text(ns) == "undefined":
+            nc.addr_buf = []
+            return nc
+        if nc.addr_buf.len() < 5:
+            nc.addr_buf.push(byte & 0xFF)
         nc = ne_chip_addr_complete(nc, ns)
         nc
 
@@ -650,7 +691,8 @@ impl NeChip:
                 ne_erased_byte()
         elif stext == "id_out":
             val b = ne_id_byte_at(self.id_idx)
-            self.id_idx = self.id_idx + 1
+            if self.id_idx < 4:
+                self.id_idx = self.id_idx + 1
             b
         else:
             ne_erased_byte()
@@ -675,7 +717,14 @@ impl NeChip:
         applied lazily at the next sense / materialised at the next program.
         Returns the updated chip."""
         var nc = self
-        nc.now_ns = nc.now_ns + ((seconds * (ne_ns_per_s() as f64)) as i64)
+        if seconds <= 0.0:
+            return nc
+        val max_ns: i64 = 9223372036854775807
+        val max_s: f64 = ((max_ns - nc.now_ns) as f64) / (ne_ns_per_s() as f64)
+        if seconds >= max_s:
+            nc.now_ns = max_ns
+        else:
+            nc.now_ns = nc.now_ns + ((seconds * (ne_ns_per_s() as f64)) as i64)
         nc
 
     fn inject(f: NeFault) -> NeChip:
@@ -684,9 +733,15 @@ impl NeChip:
         are latched and consumed by the next matching program/erase. Returns the
         updated chip."""
         var nc = self
-        nc.last_fault = f
         if f.kind == NeFaultKind.TimeAdvance:
-            nc.now_ns = nc.now_ns + f.arg_ns
+            if f.arg_ns > 0:
+                val max_ns: i64 = 9223372036854775807
+                if f.arg_ns >= max_ns - nc.now_ns:
+                    nc.now_ns = max_ns
+                else:
+                    nc.now_ns = nc.now_ns + f.arg_ns
+        else:
+            nc.last_fault = f
         nc
 
     fn vt_histogram(page: i64) -> [i64]:
@@ -696,12 +751,14 @@ impl NeChip:
         near the erase mean and a programmed lobe at/above the program-verify level."""
         val nc = ne_chip_ensure_arrays(self)
         val geo = nc.geometry
-        val vtlocal = nc.vt
         var hist: [i64] = []
         var i = 0
         while i < 256:
-            hist = hist.push(0)
+            hist.push(0)
             i = i + 1
+        if page < 0 or page >= geo.total_pages:
+            return hist
+        val vtlocal = nc.vt
         var col = 0
         while col < geo.page_bytes:
             var bit = 0

@@ -341,6 +341,9 @@ class WmHostFrameReport:
     event_trace: text
     released_ok: bool
 
+val WM_HOST_MAX_EVENTS_PER_FRAME: i64 = 1024
+val WM_HOST_MAX_FRAME_DIM: u32 = 16384
+
 pub fn wm_host_2d_frame(host: WmHost2d, request: Size) -> WmHostFrameReport:
     """One WM frame expressed only through the 2D+event seam.
 
@@ -348,6 +351,18 @@ pub fn wm_host_2d_frame(host: WmHost2d, request: Size) -> WmHostFrameReport:
     branch anywhere in it. That is the portability contract in code: whatever
     satisfies the four-method seam is sufficient for the WM to run.
     """
+    if request.width > WM_HOST_MAX_FRAME_DIM or request.height > WM_HOST_MAX_FRAME_DIM:
+        return WmHostFrameReport(
+            steps: "acquire(frame-too-large)",
+            surface_ok: false,
+            surface_state: "frame-too-large",
+            surface_width: 0,
+            surface_height: 0,
+            present_ok: false,
+            events_drained: 0,
+            event_trace: "",
+            released_ok: false
+        )
     # A frame is exactly the requested surface area at 4 bytes per pixel; the
     # WM does not get to declare a frame size independent of its surface.
     val byte_len = (request.width as i64) * (request.height as i64) * 4
@@ -372,16 +387,17 @@ pub fn wm_host_2d_frame(host: WmHost2d, request: Size) -> WmHostFrameReport:
     steps = steps + " present(" + presented.state + ")"
 
     var drained: i64 = 0
-    var trace = ""
+    var trace_parts: [text] = []
     var polling = true
-    while polling:
+    while polling and drained < WM_HOST_MAX_EVENTS_PER_FRAME:
         val poll = host.event_poll()
         if not poll.ok:
             polling = false
         else:
             drained = drained + 1
             val e = poll.event
-            trace = trace + str(e.window_id.value) + "/" + str(e.key_code.code) + "/" + str(e.point.x) + "," + str(e.point.y) + ";"
+            trace_parts.push(str(e.window_id.value) + "/" + str(e.key_code.code) + "/" + str(e.point.x) + "," + str(e.point.y) + ";")
+    val trace = trace_parts.join("")
     steps = steps + " events(" + str(drained) + ")"
 
     val released = host.surface_release(surface.id)

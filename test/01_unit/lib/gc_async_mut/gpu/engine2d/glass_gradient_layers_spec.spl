@@ -1,0 +1,66 @@
+"""
+## Purpose and audience
+Purpose: Pin that a glass box with a CSS gradient layer list shows the list on
+its glass, clipped to the box's corners, and is still counted as glass.
+Audience: Engine2D maintainers and owners of the window content material.
+"""
+use std.spec.*
+use std.common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DrawIrStyleProp, draw_ir_batch, draw_ir_box_with_style, draw_ir_embedding_config, draw_ir_no_rect, draw_ir_style_prop}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult, engine2d_draw_ir_adv_batch}
+
+# A 12x12 box at 2,2 on black, half white glass without blur. `layers`: a sheet of one
+# colour (two equal stops from top to bottom, Q10 px relative to the box).
+fn glass_box(layers: bool, radii: text) -> Engine2dDrawIrAdvResult:
+    var engine = Engine2D.create_with_backend(16, 16, "cpu")
+    engine.clear(0xFF000000u32)
+    var style: [DrawIrStyleProp] = [
+        draw_ir_style_prop("wm-material-surface-alpha-milli", "500"),
+        draw_ir_style_prop("background-color", "4294967295"),
+        draw_ir_style_prop("background-image", "none"),
+        draw_ir_style_prop("border-radius", if radii == "": "0" else: "4"),
+        draw_ir_style_prop("backdrop-filter", "blur(0px) saturate(100%)"),
+        draw_ir_style_prop("backdrop-filter-realized-blur-radius-px", "0"),
+        draw_ir_style_prop("backdrop-filter-realized-saturation-milli", "1000"),
+        draw_ir_style_prop("backdrop-filter-capability", "engine2d-cpu-composited-material-v1")
+    ]
+    if layers:
+        # Half red: 0x80FF0000.
+        style.push(draw_ir_style_prop("background-gradient-layer-geometry", "0,0,12288,12288,0,0,0,12288"))
+        style.push(draw_ir_style_prop("background-gradient-layer-stops", "L:2164195328,2164195328:0,1000"))
+        if radii != "":
+            style.push(draw_ir_style_prop("background-gradient-layer-clip-radii", radii))
+    val box = draw_ir_box_with_style("glass", 2, 2, 12, 12, 0x80FFFFFFu32,
+        draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), style)
+    val result = engine2d_draw_ir_adv_batch(engine, draw_ir_batch("glass", DRAW_IR_BACKEND_CPU, draw_ir_embedding_config("surf", "win", 0, 0, 16, 16, 1, 1000, false), [box]), false)
+    engine.shutdown()
+    result
+
+fn channel(pixel: u32, shift: u32) -> i64:
+    ((pixel >> shift) & 0xFFu32).to_i64()
+
+fn check(radii: text):
+    val plain = glass_box(false, radii)
+    val sheen = glass_box(true, radii)
+    val below = plain.pixels[8 * 16 + 8]
+    val shown = sheen.pixels[8 * 16 + 8]
+    # Grey glass, then half red over it: the glass is under the list, once.
+    expect(channel(below, 8u32)).to_be_greater_than(0x70)
+    expect(channel(shown, 16u32)).to_be_greater_than(channel(below, 16u32) + 0x30)
+    val half = channel(below, 8u32) / 2
+    expect(channel(shown, 8u32)).to_be_greater_than(half - 3)
+    expect(channel(shown, 8u32)).to_be_less_than(half + 3)
+    expect(sheen.cpu_composited_material_count).to_equal(1)
+    expect(sheen.glass_execution_target).to_equal("cpu-scalar-glass-v1")
+
+describe "a glass box with a gradient layer list":
+    it "shows the list on the glass of a rounded box":
+        check("4,4,4,4")
+
+    it "shows the list on the glass of a square box":
+        check("")
+
+    it "keeps the pixels outside the corners":
+        val sheen = glass_box(true, "4,4,4,4")
+        expect(sheen.pixels[2 * 16 + 2]).to_equal(0xFF000000u32)
+        expect(sheen.pixels[1 * 16 + 8]).to_equal(0xFF000000u32)

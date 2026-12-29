@@ -17,10 +17,17 @@
 
 # --- Extern declarations ---
 
-use std.io_runtime.{file_exists, write_file, file_delete, time_now_unix_micros, env_set_process}
+use std.io_runtime.{file_exists, write_file, file_delete, time_now_unix_micros, env_set_process, get_args}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_line_raw, stdin_read_text}
 use app.io.mod.{env_get, process_run}
+use std.common.code_mode.contracts.{ToolDescriptorV1, ToolCatalogSnapshotV1, cm_tool_descriptor_from_mcp}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.mcp_adapter.{
+    cm_is_code_mode_tool, cm_code_mode_instructions,
+    cm_code_mode_tools_list_result_json, cm_handle_mcp_tool_call,
+    cm_env_enables_code_mode, cm_args_enable_code_mode, cm_json_extract_obj
+}
 
 # --- Constants ---
 
@@ -35,6 +42,27 @@ val LSP_MCP_MAX_HEADER_LINES: i64 = 64
 # --- Protocol state ---
 
 var USE_JSON_LINES: bool = false
+var LSP_MCP_CODE_MODE: bool = false
+
+# reason: opt-in MCP Code Mode profile toggle exposed for CLI and unit specs
+@allow(primitive_api)
+pub fn lsp_mcp_set_code_mode(enabled: bool):
+    LSP_MCP_CODE_MODE = enabled
+
+pub fn lsp_mcp_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    val rb = "}"
+    val pos_schema = "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"character\":{\"type\":\"integer\"}" + rb + ",\"required\":[\"file\",\"line\",\"character\"]}"
+    val file_schema = "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}" + rb + ",\"required\":[\"file\"]}"
+    val ref_schema = "{\"type\":\"object\",\"properties\":{\"closure\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"apply\":{\"type\":\"boolean\"}" + rb + ",\"required\":[\"closure\"]}"
+    var descs: [ToolDescriptorV1] = []
+    descs.push(cm_tool_descriptor_from_mcp("lsp-mcp", "lsp", "lsp_definition", "Find where a symbol is defined in a Simple source file.", pos_schema, true, false, true, false, ["lsp"]))
+    descs.push(cm_tool_descriptor_from_mcp("lsp-mcp", "lsp", "lsp_references", "Find symbol references in Simple source.", pos_schema, true, false, true, false, ["lsp"]))
+    descs.push(cm_tool_descriptor_from_mcp("lsp-mcp", "lsp", "lsp_hover", "Get hover information for a symbol in Simple source.", pos_schema, true, false, true, false, ["lsp"]))
+    descs.push(cm_tool_descriptor_from_mcp("lsp-mcp", "lsp", "lsp_symbols", "List symbols in a Simple source file.", file_schema, true, false, true, false, ["lsp"]))
+    descs.push(cm_tool_descriptor_from_mcp("lsp-mcp", "lsp", "lsp_diagnostics", "Run lightweight diagnostics via simple lint.", file_schema, true, false, true, false, ["lsp"]))
+    descs.push(cm_tool_descriptor_from_mcp("lsp-mcp", "lsp", "lsp_ast_views", "List matchable AST node views of a Simple source file as JSON.", file_schema, true, false, true, false, ["lsp", "ast"]))
+    descs.push(cm_tool_descriptor_from_mcp("lsp-mcp", "lsp", "lsp_refactor_closure", "Closure-driven refactoring over Simple syntax trees.", ref_schema, false, true, false, false, ["lsp", "refactor"]))
+    cm_catalog_build("lsp-mcp-v1", "policy-v1", "ws:default", descs)
 
 # --- JSON helpers (inlined subset) ---
 
@@ -305,6 +333,8 @@ fn make_lsp_tool_schema(name: text, description: text, needs_position: bool) -> 
     tool_obj
 
 fn make_tools_list(id: text) -> text:
+    if LSP_MCP_CODE_MODE:
+        return make_json_result(id, cm_code_mode_tools_list_result_json())
     var tool_parts: [text] = []
     tool_parts.push(make_lsp_tool_schema("lsp_definition", "Find where a symbol is defined in a Simple source file.", true))
     tool_parts.push(make_lsp_tool_schema("lsp_references", "Find symbol references in Simple source.", true))
@@ -403,6 +433,19 @@ fn tool_text_result(id: text, output: text) -> text:
 
 fn handle_tool_call(id: text, body: text) -> text:
     val tool_name = extract_nested(body, "name")
+    if cm_is_code_mode_tool(tool_name):
+        val params_obj = cm_json_extract_obj(body, "params")
+        val args_obj = if params_obj != "": cm_json_extract_obj(params_obj, "arguments") else: "{}"
+        val snap = lsp_mcp_code_mode_snapshot()
+        val dispatch_cb = fn(inner_name: text, inner_args: text) -> Result<text, text>:
+            val inner_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"" + inner_name + "\",\"arguments\":" + (if inner_args != "": inner_args else: "{}") + "}" + "}"
+            val resp = handle_tool_call("1", inner_body)
+            if resp.contains("\"error\":"):
+                return Err(resp)
+            Ok(resp)
+        match cm_handle_mcp_tool_call(snap, tool_name, if args_obj != "": args_obj else: "{}", dispatch_cb, false):
+            case Ok(payload): return tool_text_result(id, payload)
+            case Err(reason): return make_error(id, -32000, reason)
     val file = extract_nested(body, "file")
 
     if tool_name == "lsp_definition":
@@ -448,10 +491,14 @@ fn handle_tool_call(id: text, body: text) -> text:
 fn make_init_response(id: text) -> text:
     val tools_cap = jo1(jp("listChanged", "false"))
     val caps = jo1(jp("tools", tools_cap))
+    val instr = if LSP_MCP_CODE_MODE:
+        cm_code_mode_instructions(SERVER_NAME)
+    else:
+        "Minimal Simple LSP MCP server backed by lsp_query.spl and simple lint."
     val server_info = jo3(
         jp("name", js(SERVER_NAME)),
         jp("version", js(SERVER_VERSION)),
-        jp("instructions", js("Minimal Simple LSP MCP server backed by lsp_query.spl and simple lint."))
+        jp("instructions", js(instr))
     )
     val result = jo3(
         jp("protocolVersion", js("2025-06-18")),
@@ -462,6 +509,27 @@ fn make_init_response(id: text) -> text:
 
 # --- Server loop ---
 
+pub fn lsp_mcp_handle_message(line: text) -> text:
+    val method = extract_field(line, "method")
+    val id = extract_id(line)
+    if method == "initialize":
+        return make_init_response(id)
+    elif method == "initialized" or method == "notifications/initialized":
+        return ""
+    elif method == "notifications/cancelled" or method == "notifications/roots/list_changed":
+        return ""
+    elif method == "shutdown":
+        return make_json_result(id, "null")
+    elif method == "ping":
+        return make_json_result(id, LB() + RB())
+    elif method == "tools/list":
+        return make_tools_list(id)
+    elif method == "tools/call":
+        return handle_tool_call(id, line)
+    if id != "" and id != "null":
+        return make_error(id, -32601, "Method not found: " + method)
+    ""
+
 fn start_server():
     var running = true
     while running:
@@ -469,29 +537,17 @@ fn start_server():
         if line == "":
             running = false
         else:
-            var method = extract_field(line, "method")
-            var id = extract_id(line)
-            var response = ""
-            if method == "initialize":
-                response = make_init_response(id)
-            elif method == "initialized" or method == "notifications/initialized":
-                response = ""
-            elif method == "notifications/cancelled" or method == "notifications/roots/list_changed":
-                response = ""
-            elif method == "shutdown":
-                response = make_json_result(id, "null")
-            elif method == "ping":
-                response = make_json_result(id, LB() + RB())
-            elif method == "tools/list":
-                response = make_tools_list(id)
-            elif method == "tools/call":
-                response = handle_tool_call(id, line)
-            else:
-                if id != "" and id != "null":
-                    response = make_error(id, -32601, "Method not found: " + method)
+            val response = lsp_mcp_handle_message(line)
             if response != "":
                 write_stdout_message(response)
 
 fn main() -> i64:
+    val env_cm = cm_env_enables_code_mode(
+        env_get("SIMPLE_MCP_CODE_MODE") ?? "",
+        env_get("SIMPLE_MCP_PROFILE") ?? "",
+        env_get("SIMPLE_MCP_TOOL_SET") ?? ""
+    )
+    val arg_cm = cm_args_enable_code_mode(get_args())
+    lsp_mcp_set_code_mode(env_cm or arg_cm)
     start_server()
     0

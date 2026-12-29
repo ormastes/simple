@@ -24,8 +24,34 @@ struct IpcReply:
     payload: text
     error: text
 
+val _IPC_MAX_SEGMENT_BYTES: i64 = 128
+
+fn _is_safe_segment(s: text) -> bool:
+    val slen = s.byte_len()
+    if slen == 0 or slen > _IPC_MAX_SEGMENT_BYTES:
+        return false
+    if s == "." or s == ".." or s.contains(".."):
+        return false
+    if s.starts_with("-"):
+        return false
+    var i = 0
+    while i < slen:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127 or b == 47 or b == 92:
+            return false
+        i = i + 1
+    true
+
+fn _sanitize_header_field(s: text) -> text:
+    s.replace("\r", "").replace("\n", "").replace("\0", "")
+
 fn _ipc_serialize_message(msg: IpcMessage) -> text:
-    "id: {msg.id}\nsource: {msg.source}\ntarget: {msg.target}\nmethod: {msg.method}\npayload: {msg.payload}\ntimestamp: {msg.timestamp}\nreply_to: {msg.reply_to}\n"
+    val id = _sanitize_header_field(msg.id)
+    val source = _sanitize_header_field(msg.source)
+    val target = _sanitize_header_field(msg.target)
+    val method = _sanitize_header_field(msg.method)
+    val reply_to = _sanitize_header_field(msg.reply_to)
+    "id: {id}\nsource: {source}\ntarget: {target}\nmethod: {method}\ntimestamp: {msg.timestamp}\nreply_to: {reply_to}\npayload: {msg.payload}\n"
 
 fn _ipc_parse_field(lines: [text], key: text) -> text:
     for line in lines:
@@ -61,7 +87,10 @@ fn _ipc_parse_reply(content: text) -> IpcReply:
     )
 
 fn _ipc_serialize_reply(reply: IpcReply) -> text:
-    "id: {reply.id}\nin_reply_to: {reply.in_reply_to}\npayload: {reply.payload}\nerror: {reply.error}\n"
+    val id = _sanitize_header_field(reply.id)
+    val in_reply_to = _sanitize_header_field(reply.in_reply_to)
+    val error = _sanitize_header_field(reply.error)
+    "id: {id}\nin_reply_to: {in_reply_to}\nerror: {error}\npayload: {reply.payload}\n"
 
 fn _ipc_get_timestamp() -> i64:
     current_time_ms()
@@ -80,10 +109,10 @@ fn _ipc_claim_file(path: text) -> text:
     claimed_path
 
 fn _ipc_mkdir(dir: text):
-    process_run("mkdir", ["-p", dir])
+    process_run("mkdir", ["-p", "--", dir])
 
 fn _ipc_list_files(dir: text) -> [text]:
-    val result = process_run("ls", [dir])
+    val result = process_run("ls", ["--", dir])
     if result.2 != 0:
         return []
     val raw = result.0.trim()
@@ -97,10 +126,11 @@ class FileQueueTransport:
     sequence: i64
 
     static fn create(queue_dir: text, process_name: text) -> FileQueueTransport:
-        val inbox = "{queue_dir}/{process_name}/inbox"
-        val replies = "{queue_dir}/{process_name}/replies"
-        _ipc_mkdir(inbox)
-        _ipc_mkdir(replies)
+        if _is_safe_segment(process_name):
+            val inbox = "{queue_dir}/{process_name}/inbox"
+            val replies = "{queue_dir}/{process_name}/replies"
+            _ipc_mkdir(inbox)
+            _ipc_mkdir(replies)
         FileQueueTransport(
             queue_dir: queue_dir,
             process_name: process_name,
@@ -108,6 +138,10 @@ class FileQueueTransport:
         )
 
     me send(msg: IpcMessage) -> Result<(), ProcessSetError>:
+        if not _is_safe_segment(msg.target) or not _is_safe_segment(msg.id):
+            return Err(ProcessSetError.IpcError(message: "invalid IPC target or message id"))
+        if msg.source != "" and not _is_safe_segment(msg.source):
+            return Err(ProcessSetError.IpcError(message: "invalid IPC source"))
         val inbox_dir = "{self.queue_dir}/{msg.target}/inbox"
         _ipc_mkdir(inbox_dir)
         val path = "{inbox_dir}/{msg.id}.msg"
@@ -118,11 +152,13 @@ class FileQueueTransport:
         Ok(())
 
     fn receive() -> [IpcMessage]:
+        if not _is_safe_segment(self.process_name):
+            return []
         val inbox_dir = "{self.queue_dir}/{self.process_name}/inbox"
         val files = _ipc_list_files(inbox_dir)
         var messages: [IpcMessage] = []
         for fname in files:
-            if not fname.ends_with(".msg"):
+            if not fname.ends_with(".msg") or not _is_safe_segment(fname):
                 continue
             val path = "{inbox_dir}/{fname}"
             # Atomic claim: rename to .claimed before reading.
@@ -140,6 +176,8 @@ class FileQueueTransport:
         messages
 
     me reply(original: IpcMessage, payload: text) -> Result<(), ProcessSetError>:
+        if not _is_safe_segment(original.source) or not _is_safe_segment(original.id):
+            return Err(ProcessSetError.IpcError(message: "invalid IPC reply target or message id"))
         val pid = process_id()
         self.sequence = self.sequence + 1
         val reply_id = "reply_{pid}_{self.sequence}"
@@ -159,13 +197,15 @@ class FileQueueTransport:
         Ok(())
 
     fn wait_reply(msg_id: text, timeout_ms: i64) -> Result<IpcReply, ProcessSetError>:
+        if not _is_safe_segment(self.process_name) or not _is_safe_segment(msg_id):
+            return Err(ProcessSetError.IpcError(message: "invalid IPC process name or message id"))
         val replies_dir = "{self.queue_dir}/{self.process_name}/replies"
         var elapsed: i64 = 0
         val poll_ms: i64 = 10
         while elapsed < timeout_ms:
             val files = _ipc_list_files(replies_dir)
             for fname in files:
-                if not fname.ends_with(".msg"):
+                if not fname.ends_with(".msg") or not _is_safe_segment(fname):
                     continue
                 val path = "{replies_dir}/{fname}"
                 # Atomic claim before reading to prevent double-consume.
@@ -187,15 +227,17 @@ class FileQueueTransport:
         Err(ProcessSetError.IpcError(message: "timeout waiting for reply to {msg_id}"))
 
     me cleanup():
+        if not _is_safe_segment(self.process_name):
+            return
         val inbox_dir = "{self.queue_dir}/{self.process_name}/inbox"
         val replies_dir = "{self.queue_dir}/{self.process_name}/replies"
         val inbox_files = _ipc_list_files(inbox_dir)
         for fname in inbox_files:
-            if fname.ends_with(".msg"):
+            if fname.ends_with(".msg") and _is_safe_segment(fname):
                 file_delete("{inbox_dir}/{fname}")
         val reply_files = _ipc_list_files(replies_dir)
         for fname in reply_files:
-            if fname.ends_with(".msg"):
+            if fname.ends_with(".msg") and _is_safe_segment(fname):
                 file_delete("{replies_dir}/{fname}")
 
 fn ipc_new_message(source: text, target: text, method: text, payload: text) -> IpcMessage:

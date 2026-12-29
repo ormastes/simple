@@ -34,6 +34,20 @@ val WS_BINARY = 2
 val WS_CLOSE = 8
 val WS_PING = 9
 val WS_PONG = 10
+val WS_MAX_FRAME_PAYLOAD_BYTES: i64 = 16 * 1024 * 1024
+val WS_MAX_HEADER_BYTES: i64 = 14
+val WS_MAX_HEADER_VALUE_BYTES: i64 = 256
+
+fn _async_ws_header_value_safe(value: text) -> bool:
+    if value.byte_len() > WS_MAX_HEADER_VALUE_BYTES:
+        return false
+    var i = 0
+    while i < value.byte_len():
+        val b = value.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
 
 # ============================================================================
 # WsFrame
@@ -91,10 +105,15 @@ struct WsUpgradeRequest:
             return None
         if not has_connection:
             return None
-        if ws_key == "":
+        val trimmed_key = ws_key.trim()
+        if trimmed_key == "" or not _async_ws_header_value_safe(trimmed_key):
+            return None
+        if not _async_ws_header_value_safe(ws_protocol):
+            return None
+        if not _async_ws_header_value_safe(ws_extensions):
             return None
 
-        Some(WsUpgradeRequest(key: ws_key, protocol: ws_protocol, extensions: ws_extensions))
+        Some(WsUpgradeRequest(key: trimmed_key, protocol: ws_protocol, extensions: ws_extensions))
 
 # ============================================================================
 # WsUpgradeResponse
@@ -146,12 +165,15 @@ class AsyncWsConnection:
             return Err(IoError(kind: IoErrorKind.Other, message: "connection is closed", source: nil))
 
         var buf: List<i64> = []
+        val max_buf_bytes = WS_MAX_FRAME_PAYLOAD_BYTES + WS_MAX_HEADER_BYTES
         while true:
             val chunk = async_ws_read_raw(self.fd, 65536)
             if chunk.len() == 0:
                 if buf.length() == 0:
                     return Err(IoError(kind: IoErrorKind.UnexpectedEof, message: "peer closed", source: nil))
                 return Err(IoError(kind: IoErrorKind.UnexpectedEof, message: "incomplete frame", source: nil))
+            if chunk.len() > max_buf_bytes - buf.length():
+                return Err(IoError(kind: IoErrorKind.Other, message: "frame exceeds maximum allowed size", source: None))
             var i = 0
             while i < chunk.len():
                 buf.push(chunk[i])
@@ -166,6 +188,10 @@ class AsyncWsConnection:
             val masked = header[2]
             val payload_length = header[3]
             val header_size = header[4]
+            if header_size < 2 or header_size > WS_MAX_HEADER_BYTES:
+                return Err(IoError(kind: IoErrorKind.Other, message: "invalid frame header size", source: None))
+            if payload_length < 0 or payload_length > WS_MAX_FRAME_PAYLOAD_BYTES:
+                return Err(IoError(kind: IoErrorKind.Other, message: "frame payload exceeds maximum allowed size", source: None))
             val total_needed = header_size + payload_length
 
             if buf.length() < total_needed:

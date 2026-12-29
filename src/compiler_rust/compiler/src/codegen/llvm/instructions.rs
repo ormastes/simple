@@ -177,7 +177,10 @@ impl LlvmBackend {
                 let rv_type = self.runtime_int_type();
                 let i64_type = rv_type; // alias for compatibility (i32 on freestanding 32-bit targets, i64 otherwise)
                 let rv_width = rv_type.get_bit_width();
-                let use_sext_l = matches!(op, BinOp::ShiftRight) && lhs_signed.unwrap_or(true);
+                let use_sext_l = (matches!(op, BinOp::ShiftRight) && lhs_signed.unwrap_or(true))
+                    || (matches!(op, BinOp::Div | BinOp::Mod) && lhs_signed == Some(true));
+                let use_sext_r = matches!(op, BinOp::Div | BinOp::Mod)
+                    && matches!(rhs_type, Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64));
                 let l = if l.get_type().get_bit_width() < rv_width {
                     if use_sext_l {
                         builder
@@ -196,9 +199,15 @@ impl LlvmBackend {
                     l
                 };
                 let r = if r.get_type().get_bit_width() < rv_width {
-                    builder
-                        .build_int_z_extend(r, rv_type, "zext_r")
-                        .map_err(|e| crate::error::factory::llvm_build_failed("zext", &e))?
+                    if use_sext_r {
+                        builder
+                            .build_int_s_extend(r, rv_type, "sext_r")
+                            .map_err(|e| crate::error::factory::llvm_build_failed("sext", &e))?
+                    } else {
+                        builder
+                            .build_int_z_extend(r, rv_type, "zext_r")
+                            .map_err(|e| crate::error::factory::llvm_build_failed("zext", &e))?
+                    }
                 } else if r.get_type().get_bit_width() > rv_width {
                     builder
                         .build_int_truncate(r, rv_type, "trunc_r")
@@ -207,12 +216,16 @@ impl LlvmBackend {
                     r
                 };
 
-                // One unsigned operand makes division, remainder and ordering
-                // unsigned, as in Cranelift (`codegen/instr/core.rs`). An
-                // operand of unknown type counts as signed.
+                // One unsigned operand makes ordering unsigned; division and
+                // remainder are unsigned only when either side is `u64` or both
+                // sides are unsigned (narrow u8/u16/u32 beside signed widen by
+                // value to signed 64-bit, matching Cranelift and interpreter).
                 let is_unsigned = |ty| matches!(ty, Some(TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64));
                 let is_signed = |ty| matches!(ty, Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64));
                 let either_unsigned = is_unsigned(lhs_type) || is_unsigned(rhs_type);
+                let unsigned_div_mod = lhs_type == Some(TypeId::U64)
+                    || rhs_type == Some(TypeId::U64)
+                    || (is_unsigned(lhs_type) && is_unsigned(rhs_type));
                 // A negative signed operand is below every unsigned value and
                 // equal to none, so a mixed comparison has a fixed answer then.
                 let fix_mixed_sign = |cmp: inkwell::values::IntValue<'static>| -> Result<inkwell::values::IntValue<'static>, CompileError> {
@@ -245,7 +258,7 @@ impl LlvmBackend {
                     BinOp::Mul => builder
                         .build_int_mul(l, r, "mul")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_mul", &e))?,
-                    BinOp::Div if either_unsigned => builder
+                    BinOp::Div if unsigned_div_mod => builder
                         .build_int_unsigned_div(l, r, "udiv")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_unsigned_div", &e))?,
                     BinOp::Div => builder
@@ -414,7 +427,7 @@ impl LlvmBackend {
                         };
                         self.scalar_bool_from_i1(cmp, builder)?
                     }
-                    BinOp::Mod if either_unsigned => builder
+                    BinOp::Mod if unsigned_div_mod => builder
                         .build_int_unsigned_rem(l, r, "umod")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_unsigned_rem", &e))?,
                     BinOp::Mod => builder
@@ -477,19 +490,30 @@ impl LlvmBackend {
                     | BinOp::BitXor
                     | BinOp::ShiftLeft
                     | BinOp::ShiftRight
-                    | BinOp::Compose => match lhs_type {
-                        Some(TypeId::I8) => self.normalize_integer_width(result, 8, true, builder)?,
-                        Some(TypeId::I16) => self.normalize_integer_width(result, 16, true, builder)?,
-                        Some(TypeId::I32) | Some(TypeId::CHAR) => {
-                            self.normalize_integer_width(result, 32, true, builder)?
+                    | BinOp::Compose => {
+                        let mixed_narrow_signed_div = matches!(op, BinOp::Div | BinOp::Mod)
+                            && ((matches!(lhs_type, Some(TypeId::U8 | TypeId::U16 | TypeId::U32))
+                                && is_signed(rhs_type))
+                                || (matches!(lhs_type, Some(TypeId::I8 | TypeId::I16 | TypeId::I32))
+                                    && matches!(rhs_type, Some(TypeId::U8 | TypeId::U16 | TypeId::U32))));
+                        if mixed_narrow_signed_div {
+                            result
+                        } else {
+                            match lhs_type {
+                                Some(TypeId::I8) => self.normalize_integer_width(result, 8, true, builder)?,
+                                Some(TypeId::I16) => self.normalize_integer_width(result, 16, true, builder)?,
+                                Some(TypeId::I32) | Some(TypeId::CHAR) => {
+                                    self.normalize_integer_width(result, 32, true, builder)?
+                                }
+                                // HIR types `u8 << n` and `u16 << n` as i64.
+                                Some(TypeId::U8 | TypeId::U16) if matches!(op, BinOp::ShiftLeft) => result,
+                                Some(TypeId::U8) => self.normalize_integer_width(result, 8, false, builder)?,
+                                Some(TypeId::U16) => self.normalize_integer_width(result, 16, false, builder)?,
+                                Some(TypeId::U32) => self.normalize_integer_width(result, 32, false, builder)?,
+                                _ => result,
+                            }
                         }
-                        // HIR types `u8 << n` and `u16 << n` as i64.
-                        Some(TypeId::U8 | TypeId::U16) if matches!(op, BinOp::ShiftLeft) => result,
-                        Some(TypeId::U8) => self.normalize_integer_width(result, 8, false, builder)?,
-                        Some(TypeId::U16) => self.normalize_integer_width(result, 16, false, builder)?,
-                        Some(TypeId::U32) => self.normalize_integer_width(result, 32, false, builder)?,
-                        _ => result,
-                    },
+                    }
                     _ => result,
                 };
                 Ok(result.into())
@@ -1907,6 +1931,106 @@ mod tests {
         assert!(ir.contains("icmp ne i32 %neq, 0"), "{ir}");
         assert!(!ir.contains("declare i64 @rt_native_eq"), "{ir}");
         assert!(!ir.contains("declare i64 @rt_native_neq"), "{ir}");
+        backend.verify().unwrap();
+    }
+
+    #[test]
+    fn unsigned_ordering_compares_use_unsigned_icmp() {
+        let target = Target::new(TargetArch::X86_64, TargetOS::Linux);
+        let backend = LlvmBackend::new(target).unwrap();
+        backend.create_module("unsigned_ordering_test").unwrap();
+
+        {
+            let module_ref = backend.module.borrow();
+            let module = module_ref.as_ref().unwrap();
+            let builder_ref = backend.builder.borrow();
+            let builder = builder_ref.as_ref().unwrap();
+            let rv_type = backend.runtime_int_type();
+            let fn_type = rv_type.fn_type(&[rv_type.into(), rv_type.into()], false);
+
+            for (ty_label, ty_id) in [
+                ("u8", crate::hir::TypeId::U8),
+                ("u16", crate::hir::TypeId::U16),
+                ("u32", crate::hir::TypeId::U32),
+                ("u64", crate::hir::TypeId::U64),
+            ] {
+                for (op_label, op) in [
+                    ("lt", crate::hir::BinOp::Lt),
+                    ("le", crate::hir::BinOp::LtEq),
+                    ("gt", crate::hir::BinOp::Gt),
+                    ("ge", crate::hir::BinOp::GtEq),
+                ] {
+                    let fn_name = format!("{op_label}_{ty_label}");
+                    let function = module.add_function(&fn_name, fn_type, None);
+                    let entry = backend.context_ref().append_basic_block(function, "entry");
+                    builder.position_at_end(entry);
+                    let left = function.get_nth_param(0).unwrap();
+                    let right = function.get_nth_param(1).unwrap();
+                    let result = backend
+                        .compile_binop(op, left, right, builder, module, None, Some(ty_id), Some(ty_id))
+                        .unwrap()
+                        .into_int_value();
+                    builder.build_return(Some(&result)).unwrap();
+                }
+            }
+        }
+
+        let ir = backend.get_ir().unwrap();
+        assert_eq!(ir.matches("icmp ult i64").count(), 4, "{ir}");
+        assert_eq!(ir.matches("icmp ule i64").count(), 4, "{ir}");
+        assert_eq!(ir.matches("icmp ugt i64").count(), 4, "{ir}");
+        assert_eq!(ir.matches("icmp uge i64").count(), 4, "{ir}");
+        assert!(!ir.contains("icmp slt"), "{ir}");
+        assert!(!ir.contains("icmp sle"), "{ir}");
+        assert!(!ir.contains("icmp sgt"), "{ir}");
+        assert!(!ir.contains("icmp sge"), "{ir}");
+        assert!(!ir.contains("rt_native_cmp"), "{ir}");
+        backend.verify().unwrap();
+    }
+
+    #[test]
+    fn mixed_sign_ordering_compares_guard_negative_signed() {
+        let target = Target::new(TargetArch::X86_64, TargetOS::Linux);
+        let backend = LlvmBackend::new(target).unwrap();
+        backend.create_module("mixed_sign_ordering_test").unwrap();
+
+        {
+            let module_ref = backend.module.borrow();
+            let module = module_ref.as_ref().unwrap();
+            let builder_ref = backend.builder.borrow();
+            let builder = builder_ref.as_ref().unwrap();
+            let rv_type = backend.runtime_int_type();
+            let fn_type = rv_type.fn_type(&[rv_type.into(), rv_type.into()], false);
+
+            for (name, op, lhs_ty, rhs_ty) in [
+                ("i64_lt_u64", crate::hir::BinOp::Lt, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+                ("i64_le_u64", crate::hir::BinOp::LtEq, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+                ("u64_gt_i64", crate::hir::BinOp::Gt, crate::hir::TypeId::U64, crate::hir::TypeId::I64),
+                ("u64_ge_i64", crate::hir::BinOp::GtEq, crate::hir::TypeId::U64, crate::hir::TypeId::I64),
+                ("i64_eq_u64", crate::hir::BinOp::Eq, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+                ("i64_ne_u64", crate::hir::BinOp::NotEq, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+            ] {
+                let function = module.add_function(name, fn_type, None);
+                let entry = backend.context_ref().append_basic_block(function, "entry");
+                builder.position_at_end(entry);
+                let left = function.get_nth_param(0).unwrap();
+                let right = function.get_nth_param(1).unwrap();
+                let result = backend
+                    .compile_binop(op, left, right, builder, module, None, Some(lhs_ty), Some(rhs_ty))
+                    .unwrap()
+                    .into_int_value();
+                builder.build_return(Some(&result)).unwrap();
+            }
+        }
+
+        let ir = backend.get_ir().unwrap();
+        assert!(ir.contains("icmp ult i64"), "{ir}");
+        assert!(ir.contains("icmp ule i64"), "{ir}");
+        assert!(ir.contains("icmp ugt i64"), "{ir}");
+        assert!(ir.contains("icmp uge i64"), "{ir}");
+        assert!(ir.contains("icmp slt i64 %0, 0"), "{ir}");
+        assert!(ir.contains("icmp slt i64 %1, 0"), "{ir}");
+        assert_eq!(ir.matches("select i1 %neg").count(), 6, "{ir}");
         backend.verify().unwrap();
     }
 }

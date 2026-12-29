@@ -555,11 +555,15 @@ pub fn driver_pipeline_batch_mir_reclaim_memo_reset_v1():
 
 # Memoized per-lowering-session resolution of SIMPLE_BATCH_MIR_RECLAIM so the
 # per-module claim loop never re-reads the environment. Explicit 0/1 always
-# wins; when unset, forked COW children and active IR-SHM shard workers enable
-# batch MIR reclaim automatically.
-# reason: driver-internal boolean toggles for batch reclaim and fork-child state
+# wins; when unset, forked COW children, active IR-SHM shard workers, per-file
+# units, and --low-memory builds enable batch MIR reclaim automatically.
+# reason: driver-internal boolean toggles for batch reclaim, fork-child, and low-memory state
 @allow(primitive_api)
-pub fn driver_pipeline_batch_mir_reclaim_active_v1(ir_shm_active: bool, fork_child: bool) -> bool:
+pub fn driver_pipeline_batch_mir_reclaim_active_for_mode_v1(
+    ir_shm_active: bool,
+    fork_child: bool,
+    low_memory: bool
+) -> bool:
     if _driver_batch_mir_reclaim_memo_v1 < 0:
         val raw = (sosix_env_get_nullable("SIMPLE_BATCH_MIR_RECLAIM") ?? "").trim()
         if raw == "1":
@@ -568,10 +572,31 @@ pub fn driver_pipeline_batch_mir_reclaim_active_v1(ir_shm_active: bool, fork_chi
             _driver_batch_mir_reclaim_memo_v1 = 0
         elif raw == "":
             val file_worker_unit = (sosix_env_get_nullable("SIMPLE_FILE_WORKER_UNIT") ?? "") == "1"
-            _driver_batch_mir_reclaim_memo_v1 = if ir_shm_active or fork_child or file_worker_unit: 1 else: 0
+            _driver_batch_mir_reclaim_memo_v1 = if ir_shm_active or fork_child or file_worker_unit or low_memory: 1 else: 0
         else:
             _driver_batch_mir_reclaim_memo_v1 = 0
     _driver_batch_mir_reclaim_memo_v1 == 1
+
+# reason: driver-internal boolean toggles for batch reclaim and fork-child state
+@allow(primitive_api)
+pub fn driver_pipeline_batch_mir_reclaim_active_v1(ir_shm_active: bool, fork_child: bool) -> bool:
+    driver_pipeline_batch_mir_reclaim_active_for_mode_v1(ir_shm_active, fork_child, false)
+
+# Resolve post-promotion provider type symbol retraction for MIR lowering.
+# Explicit SIMPLE_MIR_RETRACT_PROVIDER_TYPES=1/0 always wins; when unset,
+# --low-memory builds retract relocated provider type copies (~955 KiB/module
+# of persistent HIR retention, byte-identical MIR by construction).
+# reason: driver-internal policy toggle combining env text and low-memory bool
+@allow(primitive_api)
+pub fn driver_pipeline_retract_provider_types_for_mode_v1(raw_env: text, low_memory: bool) -> bool:
+    val trimmed = raw_env.trim()
+    if trimmed == "1":
+        return true
+    if trimmed == "0":
+        return false
+    if trimmed != "":
+        return false
+    low_memory
 
 fn _driver_pipeline_split_slab_path_v1(full_path: text) -> (text, text):
     val norm = full_path.replace("\\", "/")
@@ -1680,6 +1705,11 @@ impl CompilerDriver:
             var direct_lowering = mir_lowering_for_target(SymbolTable.new(), collection_target)
             direct_lowering.mark_field_access = self.ctx.marks_field_access()
             direct_lowering.use_release_passes(driver_mir_release_passes(self.ctx.options))
+            val direct_low_memory = self.ctx.options.low_memory or
+                (sosix_env_get_nullable("SIMPLE_BOOTSTRAP_LOW_MEMORY") ?? "") == "1"
+            direct_lowering.retract_provider_type_relocations = driver_pipeline_retract_provider_types_for_mode_v1(
+                sosix_env_get_nullable("SIMPLE_MIR_RETRACT_PROVIDER_TYPES") ?? "",
+                direct_low_memory)
             self.ensure_ir_shm_configured_v1()
             val ir_shm_active_now = self.ir_shm_enabled and hir_cache_ir_shm_enabled_v1()
             native_mir_fork_set_ir_shm_active_v1(ir_shm_active_now)
@@ -2155,8 +2185,8 @@ impl CompilerDriver:
             val reuse_rows = file_worker_reuse_load_v1(reuse_plan)
             var fallback_entry_index = -1
             driver_pipeline_batch_mir_reclaim_memo_reset_v1()
-            val batch_mir_reclaim_on = driver_pipeline_batch_mir_reclaim_active_v1(
-                ir_shm_active_now, native_mir_fork_is_child_v1())
+            val batch_mir_reclaim_on = driver_pipeline_batch_mir_reclaim_active_for_mode_v1(
+                ir_shm_active_now, native_mir_fork_is_child_v1(), direct_low_memory)
             var batch_reloaded_paths: [text] = []
             var batch_reloaded_names: [text] = []
             while direct_pos < mir_source_indices.len():
@@ -2526,6 +2556,11 @@ impl CompilerDriver:
             if persistent_fallback_port.enabled:
                 lowering.install_frozen_provider_port_v1(persistent_fallback_port)
         lowering.provider_session_requested_key = mir_provider_session_content_key_v1(self.ctx.mir_feed_modules)
+        val fallback_low_memory = self.ctx.options.low_memory or
+            (sosix_env_get_nullable("SIMPLE_BOOTSTRAP_LOW_MEMORY") ?? "") == "1"
+        lowering.retract_provider_type_relocations = driver_pipeline_retract_provider_types_for_mode_v1(
+            sosix_env_get_nullable("SIMPLE_MIR_RETRACT_PROVIDER_TYPES") ?? "",
+            fallback_low_memory)
         if not allow_bootstrap_shortcuts:
             lowering.use_explicit_semantic_policy()
         lowering.configure_mcdc_mode(_driver_mcdc_mir_mode(self.ctx), _driver_mcdc_budget(self.ctx, "mcdc_owner_bytes", 1048576), _driver_mcdc_budget(self.ctx, "mcdc_global_bytes", 67108864), self.ctx.config["mcdc_include"] ?? "", self.ctx.config["mcdc_exclude"] ?? "")

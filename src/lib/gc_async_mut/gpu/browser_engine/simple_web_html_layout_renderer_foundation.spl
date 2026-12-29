@@ -251,6 +251,10 @@ val SIMPLE_WEB_MAX_HTML_PARTS: i32 = 262144
 fn _simple_web_html_source_admitted(html: text, byte_limit: i64) -> bool:
     if html.byte_len() > byte_limit:
         return false
+    # Each part costs a byte, so a shorter page cannot have too many of them.
+    # A frame of a window comes through here twice with a 100 KB page.
+    if html.byte_len() < SIMPLE_WEB_MAX_HTML_PARTS:
+        return true
     # BYTE-indexed, same rationale as text_matches_at/skip_wrap_spaces below.
     # This loop is bounded by `len()` (BYTES) and previously probed with
     # `char_code_at` (CHARACTERS), so on any non-ASCII document it ran past the
@@ -2197,7 +2201,24 @@ fn _parse_color_delegated(lowered: text) -> u32:
         return 0u32
     (a << 24) | ((rgba >> 8) & 0xFFFFFFu32)
 
+# A colour or a gradient list means the same every time it is read, and the
+# same few texts of a style sheet are read for every element, layer and frame.
+# Each table is bounded: a text past the limit is parsed as before.
+val _CSS_VALUE_MEMO_LIMIT: i64 = 512
+var _color_any_memo: Dict<text, u32> = {}
+var _gradient_entries_memo: Dict<text, [text]> = {}
+var _gradient_stops_memo: Dict<text, [GradientStopSpec]> = {}
+var _gradient_line_stops_memo: Dict<text, [GradientStopSpec]> = {}
+
 fn parse_color_any(raw: text) -> u32:
+    if _color_any_memo.has(raw):
+        return _color_any_memo[raw]
+    val color = _parse_color_any_uncached(raw)
+    if _color_any_memo.len() < _CSS_VALUE_MEMO_LIMIT:
+        _color_any_memo[raw] = color
+    color
+
+fn _parse_color_any_uncached(raw: text) -> u32:
     val direct = parse_color(raw)
     if direct != 0u32:
         return direct
@@ -2344,6 +2365,14 @@ fn gradient_layer_list(raw: text) -> [text]:
 # whatever the tail holds; [] when any image layer is not a plain linear /
 # radial gradient function with >= 2 stops.
 fn gradient_layer_entries(raw: text) -> [text]:
+    if _gradient_entries_memo.has(raw):
+        return _gradient_entries_memo[raw]
+    val entries = _gradient_layer_entries_uncached(raw)
+    if _gradient_entries_memo.len() < _CSS_VALUE_MEMO_LIMIT:
+        _gradient_entries_memo[raw] = entries
+    entries
+
+fn _gradient_layer_entries_uncached(raw: text) -> [text]:
     val parts = split_top_level_commas_paren_aware(raw.trim())
     var count = parts.len()
     if count > 1 and gradient_layer_list_color_text(raw) != "":
@@ -2504,7 +2533,12 @@ fn parse_gradient_angle_deg(raw: text) -> i32:
 # (`px`, `em`) cannot be placed without a line; here they are unpositioned
 # (`parse_gradient_stops_on_line` resolves them against a known line).
 fn parse_gradient_stops(raw: text) -> [GradientStopSpec]:
-    parse_gradient_stops_on_line(raw, 0, 16)
+    if _gradient_stops_memo.has(raw):
+        return _gradient_stops_memo[raw]
+    val stops = _gradient_stops_on_line_uncached(raw, 0, 16)
+    if _gradient_stops_memo.len() < _CSS_VALUE_MEMO_LIMIT:
+        _gradient_stops_memo[raw] = stops
+    stops
 
 # True when any stop of the gradient function `raw` is positioned by a
 # length: such a gradient can only be resolved per box (and per tile), so
@@ -2534,6 +2568,15 @@ pub fn gradient_has_length_stop(raw: text) -> bool:
 # reason: shared stop resolver for the cascade (line unknown) and the per-layer painters; line in Q10 px, font size in px
 # @allow(primitive_api)
 pub fn parse_gradient_stops_on_line(raw: text, line_q10: i64, em_px: i32) -> [GradientStopSpec]:
+    val key = "{line_q10}|{em_px}|{raw}"
+    if _gradient_line_stops_memo.has(key):
+        return _gradient_line_stops_memo[key]
+    val stops = _gradient_stops_on_line_uncached(raw, line_q10, em_px)
+    if _gradient_line_stops_memo.len() < _CSS_VALUE_MEMO_LIMIT:
+        _gradient_line_stops_memo[key] = stops
+    stops
+
+fn _gradient_stops_on_line_uncached(raw: text, line_q10: i64, em_px: i32) -> [GradientStopSpec]:
     val inner = gradient_inner(raw)
     var stops: [GradientStopSpec] = []
     if inner.len() == 0:

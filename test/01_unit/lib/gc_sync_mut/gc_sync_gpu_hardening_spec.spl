@@ -1,0 +1,136 @@
+# Unit tests for std.gc_sync_mut.gpu compatibility facade resolution and boundary behavior.
+
+use std.spec.*
+use std.gc_sync_mut.gpu.builtins.{gpu_device_count}
+use std.gc_sync_mut.gpu.context.{default_context}
+use std.gc_sync_mut.gpu.device.{gpu_none}
+use std.gc_sync_mut.gpu.browser_engine.webgpu_context.{
+    webgpu_create_context,
+    webgpu_is_available,
+    webgpu_is_supported_canvas_format,
+    webgpu_is_supported_alpha_mode,
+    webgpu_brace_balance,
+    webgpu_parse_wgsl_positive_i32
+}
+use std.gc_sync_mut.gpu.browser_engine.webgpu_resources.{
+    WEBGPU_BUFFER_USAGE_MAP_READ,
+    WEBGPU_TEXTURE_DIMENSION_2D,
+    WEBGPU_TEXTURE_DIMENSION_3D,
+    GPUBufferHandle,
+    webgpu_validate_buffer_descriptor,
+    webgpu_validate_bind_group_buffer_range,
+    webgpu_max_mip_level_count,
+    webgpu_validate_sampler_descriptor
+}
+use std.gc_sync_mut.gpu.browser_engine.webgpu_software_executor.{WebGPUSoftwareExecutor}
+use std.gc_sync_mut.gpu.engine2d.sffi_dispatch.{
+    SHADER_FORMAT_GLSL,
+    SHADER_FORMAT_SPIRV,
+    is_glsl_format,
+    is_admitted_format,
+    is_gpu_backend,
+    reject_glsl_backend
+}
+use std.gc_sync_mut.gpu.engine2d.simd_provider.{
+    make_simd_hit_counts_zero,
+    reset_simd_hits,
+    simd_hit_counts,
+    registered_provider_name
+}
+use std.gc_sync_mut.gpu.engine2d.backend_cuda_ext.{CudaBackend}
+use std.gc_sync_mut.gpu.engine2d.sffi_opencl.{OpenClFfi}
+use std.gc_sync_mut.gpu.engine3d.shader3d.{
+    VERT_FMT_FLOAT32,
+    VERT_FMT_FLOAT32X4,
+    vertex_format_size
+}
+use std.gc_sync_mut.gpu.engine3d.texture3d.{
+    TEX_FMT_R8_UNORM,
+    TEX_FMT_RGBA8_UNORM,
+    TEX_FMT_RGBA32_FLOAT,
+    TEX_FMT_DEPTH32_FLOAT,
+    bytes_per_pixel_3d,
+    is_depth_format
+}
+
+describe "gc_sync_mut gpu facade hardening":
+
+    it "resolves canonical std-prefixed browser_engine webgpu_resources validation":
+        expect(webgpu_validate_buffer_descriptor(0, WEBGPU_BUFFER_USAGE_MAP_READ)).to_contain("positive")
+        expect(webgpu_validate_buffer_descriptor(-16, WEBGPU_BUFFER_USAGE_MAP_READ)).to_contain("positive")
+        expect(webgpu_validate_buffer_descriptor(64, 0)).to_contain("usage")
+        expect(webgpu_validate_buffer_descriptor(64, WEBGPU_BUFFER_USAGE_MAP_READ)).to_equal("")
+
+        val buf = GPUBufferHandle(
+            id: 1,
+            label: "b",
+            size: 32,
+            usage: WEBGPU_BUFFER_USAGE_MAP_READ,
+            valid: true,
+            error: ""
+        )
+        expect(webgpu_validate_bind_group_buffer_range(buf, -1, 8)).to_contain("non-negative")
+        expect(webgpu_validate_bind_group_buffer_range(buf, 32, 1)).to_contain("exceeds")
+        expect(webgpu_validate_bind_group_buffer_range(buf, 0, 0)).to_contain("positive")
+        expect(webgpu_validate_bind_group_buffer_range(buf, 16, 20)).to_contain("exceeds")
+        expect(webgpu_validate_bind_group_buffer_range(buf, 8, 16)).to_equal("")
+        expect(webgpu_validate_bind_group_buffer_range(buf, 8, -1)).to_equal("")
+
+    it "computes bounded mip levels and validates sampler edge cases":
+        expect(webgpu_max_mip_level_count(1, 1, 1, WEBGPU_TEXTURE_DIMENSION_2D)).to_equal(1)
+        expect(webgpu_max_mip_level_count(8, 4, 1, WEBGPU_TEXTURE_DIMENSION_2D)).to_equal(4)
+        expect(webgpu_max_mip_level_count(2, 2, 16, WEBGPU_TEXTURE_DIMENSION_3D)).to_equal(5)
+        expect(webgpu_max_mip_level_count(0, 0, 0, WEBGPU_TEXTURE_DIMENSION_2D)).to_equal(1)
+        expect(webgpu_validate_sampler_descriptor("clamp-to-edge", "clamp-to-edge", "clamp-to-edge", "nearest", "nearest", "nearest", 2.0, 1.0, "", 1)).to_contain("lod clamp")
+        expect(webgpu_validate_sampler_descriptor("clamp-to-edge", "clamp-to-edge", "clamp-to-edge", "nearest", "nearest", "nearest", 0.0, 1.0, "", 0)).to_contain("maxAnisotropy")
+        expect(webgpu_validate_sampler_descriptor("clamp-to-edge", "clamp-to-edge", "clamp-to-edge", "nearest", "nearest", "nearest", 0.0, 1.0, "", 1)).to_equal("")
+
+    it "resolves canonical std-prefixed browser_engine webgpu_context helpers":
+        expect(webgpu_is_supported_canvas_format("rgba8unorm")).to_be(true)
+        expect(webgpu_is_supported_canvas_format("bgra8unorm")).to_be(true)
+        expect(webgpu_is_supported_canvas_format("invalid-fmt")).to_be(false)
+        expect(webgpu_is_supported_alpha_mode("opaque")).to_be(true)
+        expect(webgpu_is_supported_alpha_mode("premultiplied")).to_be(true)
+        expect(webgpu_is_supported_alpha_mode("bogus")).to_be(false)
+        expect(webgpu_brace_balance(r"fn main() {}")).to_equal(0)
+        expect(webgpu_brace_balance(r"fn main() {")).to_be_greater_than(0)
+        expect(webgpu_brace_balance(r"}")).to_be_less_than(0)
+        expect(webgpu_parse_wgsl_positive_i32("64")).to_equal(64)
+        expect(webgpu_parse_wgsl_positive_i32("0")).to_be_less_than(1)
+        expect(webgpu_parse_wgsl_positive_i32("-4")).to_be_less_than(1)
+        expect(webgpu_parse_wgsl_positive_i32("abc")).to_be_less_than(1)
+
+    it "resolves engine2d sffi_dispatch and simd_provider facades cleanly":
+        expect(is_glsl_format(SHADER_FORMAT_GLSL)).to_be(true)
+        expect(is_admitted_format(SHADER_FORMAT_GLSL)).to_be(false)
+        expect(is_admitted_format(SHADER_FORMAT_SPIRV)).to_be(true)
+        expect(is_gpu_backend("cpu")).to_be(false)
+        expect(is_gpu_backend("software")).to_be(false)
+        expect(is_gpu_backend("vulkan")).to_be(true)
+        val rejected = reject_glsl_backend("vulkan_glsl")
+        expect(rejected.requested_name).to_equal("vulkan_glsl")
+        expect(rejected.reason).to_contain("vulkan_glsl")
+
+        val zero_hits = make_simd_hit_counts_zero()
+        expect(zero_hits.fill_hits).to_equal(0)
+        reset_simd_hits()
+        expect(simd_hit_counts().copy_hits).to_equal(0)
+        expect(registered_provider_name().len() >= 0).to_be(true)
+
+    it "resolves engine3d shader3d and texture3d sizing helpers":
+        expect(vertex_format_size(VERT_FMT_FLOAT32)).to_equal(4)
+        expect(vertex_format_size(VERT_FMT_FLOAT32X4)).to_equal(16)
+        expect(bytes_per_pixel_3d(TEX_FMT_R8_UNORM)).to_equal(1)
+        expect(bytes_per_pixel_3d(TEX_FMT_RGBA8_UNORM)).to_equal(4)
+        expect(bytes_per_pixel_3d(TEX_FMT_RGBA32_FLOAT)).to_equal(16)
+        expect(is_depth_format(TEX_FMT_DEPTH32_FLOAT)).to_be(true)
+        expect(is_depth_format(TEX_FMT_RGBA8_UNORM)).to_be(false)
+
+    it "resolves core gpu builtins, device, and extension facades without side effects":
+        val ctx = default_context()
+        val dev = gpu_none()
+        expect(dev.device_id).to_equal(-1)
+        expect(gpu_device_count() >= 0).to_be(true)
+        expect(ctx.device.device_id).to_be_less_than(1000)
+        expect(webgpu_is_available(webgpu_create_context(false))).to_be(false)
+        expect(webgpu_is_available(webgpu_create_context(true))).to_be(true)

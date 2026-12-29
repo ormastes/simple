@@ -3,10 +3,15 @@
 use std.io_runtime.{file_read}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 
+val MAX_RECENT_FILES: i64 = 1000
+
 struct RecentFiles:
     entries: [text]
     max_entries: i64
     storage_path: text
+
+fn _recent_has_control_bytes(value: text) -> bool:
+    value.contains("\0") or value.contains("\n") or value.contains("\r")
 
 fn recent_files_new(storage_path: text) -> RecentFiles:
     RecentFiles(entries: [], max_entries: 50, storage_path: storage_path)
@@ -22,22 +27,28 @@ fn recent_files_load(storage_path: text) -> RecentFiles:
     recent
 
 fn recent_files_save(recent: RecentFiles) -> bool:
-    var content = ""
+    if recent.entries.len() == 0:
+        return file_atomic_write(recent.storage_path, "")
+    var lines: [text] = []
     for entry in recent.entries:
-        content = content + entry + "\n"
+        if not _recent_has_control_bytes(entry):
+            lines.push(entry)
+    val content = if lines.len() == 0 then "" else: lines.join("\n") + "\n"
     file_atomic_write(recent.storage_path, content)
 
 fn recent_files_add(recent: RecentFiles, path: text) -> RecentFiles:
+    if _recent_has_control_bytes(path):
+        return recent
+    var cap = recent.max_entries
+    if cap > MAX_RECENT_FILES:
+        cap = MAX_RECENT_FILES
+    if cap <= 0:
+        return RecentFiles(entries: [], max_entries: 0, storage_path: recent.storage_path)
     var new_entries: [text] = []
     for entry in recent.entries:
         if entry != path:
             new_entries.push(entry)
     new_entries.push(path)
-    while new_entries.len() > recent.max_entries:
-        var trimmed: [text] = []
-        var i = 1
-        while i < new_entries.len():
-            trimmed.push(new_entries[i])
-            i = i + 1
-        new_entries = trimmed
-    RecentFiles(entries: new_entries, max_entries: recent.max_entries, storage_path: recent.storage_path)
+    if new_entries.len() > cap:
+        new_entries = new_entries.slice(new_entries.len() - cap, new_entries.len())
+    RecentFiles(entries: new_entries, max_entries: cap, storage_path: recent.storage_path)

@@ -71,6 +71,13 @@ fn gui_render_markdown_block(block: RenderBlock) -> GuiRenderBlock:
             html = "<div>" + escaped_content + "</div>"
     GuiRenderBlock(block_id: block.id, kind: block.kind, html: html, from_line: block.from_line, to_line: block.to_line)
 
+fn _gui_safe_url(raw: text) -> text:
+    val trimmed = raw.trim()
+    val lower = trimmed.to_lower()
+    if lower.starts_with("javascript:") or lower.starts_with("vbscript:") or lower.starts_with("data:"):
+        return ""
+    trimmed
+
 pub fn gui_render_markdown_document(content: text) -> text:
     val decor = md_document_decor_parse(content)
     if decor.layout == "ppt" or decor.layout == "slides" or decor.layout == "presentation" or decor.layout == "sheet" or decor.layout == "excel" or decor.layout == "spreadsheet":
@@ -80,7 +87,9 @@ pub fn gui_render_markdown_document(content: text) -> text:
     val page_class = if decor.page_view then " page-view" else: ""
     var html = "<div class=\"md-document" + page_class + "\" data-page-view=\"" + (if decor.page_view then "true" else: "false") + "\">"
     if decor.css_file != "":
-        html = html + "<link rel=\"stylesheet\" href=\"" + _gui_escape_html(decor.css_file) + "\">"
+        val safe_css_href = _gui_safe_url(decor.css_file)
+        if safe_css_href != "":
+            html = html + "<link rel=\"stylesheet\" href=\"" + _gui_escape_html(safe_css_href) + "\">"
     if decor.inline_css != "":
         html = html + "<style class=\"md-inline-css\">" + _gui_escape_html(decor.inline_css) + "</style>"
     if decor.page_view:
@@ -413,6 +422,9 @@ fn _gui_escape_html(s: text) -> text:
         elif ch == "\"":
             result = result + s.slice(seg_start, i) + "&quot;"
             seg_start = i + 1
+        elif ch == "'":
+            result = result + s.slice(seg_start, i) + "&#39;"
+            seg_start = i + 1
         i = i + 1
     result + s.slice(seg_start, s.byte_len())
 
@@ -447,7 +459,8 @@ fn _gui_render_embed_block(block: RenderBlock) -> text:
     val class_kind = if kind == "image" then "image" else: "note"
     var html = "<figure class=\"md-embed md-embed-" + class_kind + "\" data-embed-kind=\"" + _gui_escape_html(kind) + "\" data-target=\"" + _gui_escape_html(target) + "\">"
     if kind == "image":
-        html = html + "<img class=\"md-embed-image-preview\" src=\"" + _gui_escape_html(target) + "\" alt=\"" + _gui_escape_html(label) + "\" loading=\"lazy\">"
+        val safe_target = _gui_safe_url(target)
+        html = html + "<img class=\"md-embed-image-preview\" src=\"" + _gui_escape_html(safe_target) + "\" alt=\"" + _gui_escape_html(label) + "\" loading=\"lazy\">"
         html = html + "<figcaption>" + _gui_escape_html(label)
         if target != "" and target != label:
             html = html + " - " + _gui_escape_html(target)
@@ -480,7 +493,8 @@ fn _gui_render_inline_markdown_media(line: text) -> text:
             continue
         val label = line.slice(img_start + 2, close_label)
         val target = line.slice(close_label + 2, close_target)
-        html = html + "<span class=\"md-inline-image\" data-target=\"" + _gui_escape_html(target) + "\"><img class=\"md-inline-image-preview\" src=\"" + _gui_escape_html(target) + "\" alt=\"" + _gui_escape_html(label) + "\" loading=\"lazy\"><span class=\"md-inline-image-label\">" + _gui_escape_html(label) + "</span></span>"
+        val safe_target = _gui_safe_url(target)
+        html = html + "<span class=\"md-inline-image\" data-target=\"" + _gui_escape_html(target) + "\"><img class=\"md-inline-image-preview\" src=\"" + _gui_escape_html(safe_target) + "\" alt=\"" + _gui_escape_html(label) + "\" loading=\"lazy\"><span class=\"md-inline-image-label\">" + _gui_escape_html(label) + "</span></span>"
         pos = close_target + 1
     html
 
@@ -655,17 +669,22 @@ fn _gui_strip_blockquote_prefix(line: text) -> text:
     line
 
 fn _gui_find_char(s: text, needle: text, start: i64) -> i64:
-    var i = start
-    while i < s.len():
-        if s[i:i + 1] == needle:
+    val slen = s.byte_len()
+    var i = if start < 0: 0 else: start
+    while i < slen:
+        if s.slice(i, i + 1) == needle:
             return i
         i = i + 1
     -1
 
 fn _gui_find_text(s: text, needle: text, start: i64) -> i64:
-    var i = start
-    while i + needle.byte_len() <= s.byte_len():
-        if s.slice(i, i + needle.byte_len()) == needle:
+    val nlen = needle.byte_len()
+    val slen = s.byte_len()
+    var i = if start < 0: 0 else: start
+    if nlen == 0:
+        return if i <= slen: i else: -1
+    while i + nlen <= slen:
+        if s.slice(i, i + nlen) == needle:
             return i
         i = i + 1
     -1
@@ -738,6 +757,8 @@ fn _gui_render_markdown_link_targets(row: i64, line: text) -> text:
                             close_label = line.len()
                         else:
                             close_target = close_target + 1
+                    if close_target >= line.len():
+                        close_label = line.len()
                 else:
                     close_label = close_label + 1
         if i < line.len():

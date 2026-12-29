@@ -4032,6 +4032,61 @@ impl<'a> MirLowerer<'a> {
         )
     }
 
+    /// Wrap an integer return value to a declared narrow integer return type
+    /// (`i8`/`i16`/`i32`/`u8`/`u16`/`u32`). Always emits `MirInst::Cast` for
+    /// narrow integer return types — even when `from_ty == ret_ty` — because
+    /// arithmetic in the body runs in 64-bit registers and can leave high bits
+    /// set.
+    pub(super) fn narrow_int_for_return(
+        &mut self,
+        ret_ty: TypeId,
+        from_ty: TypeId,
+        raw_reg: VReg,
+    ) -> MirLowerResult<VReg> {
+        if !Self::is_narrow_int_array_element(ret_ty) {
+            return Ok(raw_reg);
+        }
+        let source_ty = if matches!(
+            from_ty,
+            TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+        ) {
+            from_ty
+        } else {
+            TypeId::I64
+        };
+        self.with_func(|func, current_block| {
+            let narrowed = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Cast {
+                dest: narrowed,
+                source: raw_reg,
+                from_ty: source_ty,
+                to_ty: ret_ty,
+            });
+            narrowed
+        })
+    }
+
+    fn optional_narrow_int_inner(&self, ty: TypeId) -> Option<TypeId> {
+        let registry = self.type_registry?;
+        let inner = match registry.get(ty)? {
+            crate::hir::HirType::Pointer { inner, .. } => *inner,
+            crate::hir::HirType::Enum { name, variants, .. } if name == "Option" => variants
+                .iter()
+                .find(|(variant, _)| variant == "Some")
+                .and_then(|(_, fields)| fields.as_deref()?.first().copied())?,
+            _ => return None,
+        };
+        Self::is_narrow_int_array_element(inner).then_some(inner)
+    }
+
     pub(super) fn narrow_int_for_array_element(
         &mut self,
         elem_ty: TypeId,
@@ -5888,15 +5943,20 @@ impl<'a> MirLowerer<'a> {
                     .push(MirInst::BoxFloat { dest: boxed, value });
                 boxed
             }),
-            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 => self
-                .with_func(|func, current_block| {
+            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 => {
+                let value = match self.optional_narrow_int_inner(declared_ty) {
+                    Some(inner_ty) => self.narrow_int_for_return(inner_ty, value_ty, value)?,
+                    None => value,
+                };
+                self.with_func(|func, current_block| {
                     let boxed = func.new_vreg();
                     func.block_mut(current_block)
                         .unwrap()
                         .instructions
                         .push(MirInst::BoxInt { dest: boxed, value });
                     boxed
-                }),
+                })
+            }
             _ => Ok(value),
         }
     }
@@ -7906,13 +7966,28 @@ impl<'a> MirLowerer<'a> {
         // Handle implicit returns and void function terminators
         let is_void = func.return_type == TypeId::VOID;
         let last_expr = self.last_expr_value;
+        let current_is_unreachable = self.with_func(|mir_func, current_block| {
+            mir_func
+                .block(current_block)
+                .is_some_and(|block| matches!(block.terminator, Terminator::Unreachable))
+        })?;
+        let implicit_ret_vreg = if current_is_unreachable && !is_void {
+            if let Some(vreg) = last_expr {
+                let tail_ty = super::lowering_stmt::tail_expr_type(&func.body).unwrap_or(TypeId::I64);
+                Some(self.narrow_int_for_return(func.return_type, tail_ty, vreg)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.with_func(|mir_func, current_block| {
             if let Some(block) = mir_func.block_mut(current_block) {
                 if matches!(block.terminator, Terminator::Unreachable) {
                     if is_void {
                         // Void function: return nothing
                         block.terminator = Terminator::Return(None);
-                    } else if let Some(vreg) = last_expr {
+                    } else if let Some(vreg) = implicit_ret_vreg {
                         // Non-void function with implicit return: use last expression value
                         block.terminator = Terminator::Return(Some(vreg));
                     }
