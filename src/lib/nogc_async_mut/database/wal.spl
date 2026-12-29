@@ -39,9 +39,15 @@ fn wal_entry_type_from_text(s: text) -> WalEntryType?:
     else:
         nil
 
+fn _wal_sanitize_line_field(s: text) -> text:
+    s.replace("\r", " ").replace("\n", " ")
+
 fn wal_entry_to_line(entry: WalEntry) -> text:
     val type_str = wal_entry_type_to_text(entry.entry_type)
-    "{entry.sequence}|{type_str}|{entry.table_name}|{entry.row_key}|{entry.data}|{entry.timestamp}\n"
+    val safe_table = _wal_sanitize_line_field(entry.table_name).replace("|", "_")
+    val safe_key = _wal_sanitize_line_field(entry.row_key).replace("|", "_")
+    val safe_data = _wal_sanitize_line_field(entry.data)
+    "{entry.sequence}|{type_str}|{safe_table}|{safe_key}|{safe_data}|{entry.timestamp}\n"
 
 fn wal_entry_from_line(line: text) -> WalEntry?:
     val parts: [text] = line.split("|")
@@ -89,20 +95,23 @@ class WriteAheadLog:
         )
 
     me append(entry: WalEntry) -> bool:
-        self.sequence_counter = self.sequence_counter + 1
+        val next_seq = self.sequence_counter + 1
         val e = WalEntry(
-            sequence: self.sequence_counter,
+            sequence: next_seq,
             entry_type: entry.entry_type,
             table_name: entry.table_name,
             row_key: entry.row_key,
             data: entry.data,
             timestamp: entry.timestamp
         )
-        var entries = self.entries
-        entries.push(e)
-        self.entries = entries
         val line = wal_entry_to_line(e)
-        atomic_append(self.path, line)
+        val ok = atomic_append(self.path, line)
+        if ok:
+            self.sequence_counter = next_seq
+            var entries = self.entries
+            entries.push(e)
+            self.entries = entries
+        ok
 
     me flush() -> bool:
         # All writes go through atomic_append which syncs per call; nothing extra needed
@@ -149,9 +158,12 @@ class WriteAheadLog:
             val entry_opt = wal_entry_from_line(trimmed)
             match entry_opt:
                 Some(entry):
-                    if entry.entry_type != WalEntryType.Checkpoint:
+                    if entry.entry_type == WalEntryType.Checkpoint:
+                        # Checkpoint supersedes all earlier entries in the WAL.
+                        result = []
+                    else:
                         result.push(entry)
-                nil:
+                None:
                     pass_do_nothing("skip invalid WAL entry")
         result
 

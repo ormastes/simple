@@ -1,0 +1,107 @@
+use std.spec
+use std.nogc_async_mut.database.core.{SdnTable, SdnRow}
+use std.nogc_async_mut.database.fts.{trigram_overlap_count, fts_build, fts_search, fts_update}
+use std.nogc_async_mut.database.stats.{percentile, rolling_average}
+use std.nogc_async_mut.database.query.{QueryBuilder, CompareOp}
+use std.nogc_async_mut.database.feature.{create_feature_database, Feature, FeatureStatus}
+use std.nogc_async_mut.database.feature_utils.{compare_feature_id}
+use std.nogc_async_mut.database.test.{create_test_database, TestResult, TestStatus}
+use std.nogc_async_mut.database.wal.{WalEntry, WalEntryType, wal_entry_to_line}
+
+describe "async database fts, stats, and query hardening":
+    it "deduplicates trigrams per row and query and prunes empty posting lists":
+        expect(trigram_overlap_count(["aaa", "bbb", "ccc"], ["bbb", "ddd", "aaa"])).to_equal(2)
+        val table = SdnTable.new("docs", ["body"])
+        val r0 = SdnRow.empty()
+        r0.set("body", "aaaaaa")
+        table.add_row(r0)
+        var idx = fts_build(table, "body")
+        val hits = fts_search(idx, "aaaaaa", 5)
+        expect(hits.len()).to_equal(1)
+        expect(hits[0].score).to_equal(1.0)
+        expect(fts_search(idx, "aaaaaa", 0).len()).to_equal(0)
+        expect(fts_search(idx, "aaaaaa", -3).len()).to_equal(0)
+        fts_update(idx, 0, "aaaaaa", "xyz")
+        expect(fts_search(idx, "aaa", 5).len()).to_equal(0)
+        expect(idx.trigram_map.contains_key("aaa")).to_equal(false)
+
+    it "clamps percentile bounds and guards non-positive rolling_average window":
+        val sorted: [f64] = [10.0, 20.0, 30.0]
+        expect(percentile(sorted, -50.0)).to_equal(10.0)
+        expect(percentile(sorted, 150.0)).to_equal(30.0)
+        expect(rolling_average(sorted, 0)).to_equal(0.0)
+        expect(rolling_average(sorted, -2)).to_equal(0.0)
+
+    it "returns empty list for negative QueryBuilder limit":
+        val table = SdnTable.new("items", ["id"])
+        val r = SdnRow.empty()
+        r.set("id", "1")
+        table.add_row(r)
+        var qb = QueryBuilder.for_table(table)
+        qb.take(-1)
+        expect(qb.execute().len()).to_equal(0)
+
+describe "async database feature, test, and wal hardening":
+    it "compares extreme numeric feature IDs without subtraction overflow":
+        expect(compare_feature_id("1", "9000000000000000000")).to_equal(-1)
+        expect(compare_feature_id("9000000000000000000", "1")).to_equal(1)
+        expect(compare_feature_id("1.2", "1.10")).to_equal(-1)
+
+    it "reads all features and unique categories in single pass":
+        val fdb = create_feature_database("/tmp/async_feature_hardening_test.sdn")
+        fdb.add_feature(Feature(
+            id: "f1", category: "http", name: "n1", description: "d1", spec_file: "",
+            pure_status: FeatureStatus.Done, hybrid_status: FeatureStatus.Done,
+            llvm_status: FeatureStatus.Done, created_at: "t", updated_at: "t", valid: true
+        ))
+        fdb.add_feature(Feature(
+            id: "f2", category: "http", name: "n2", description: "d2", spec_file: "",
+            pure_status: FeatureStatus.Planned, hybrid_status: FeatureStatus.Planned,
+            llvm_status: FeatureStatus.Planned, created_at: "t", updated_at: "t", valid: true
+        ))
+        fdb.add_feature(Feature(
+            id: "f3", category: "db", name: "n3", description: "d3", spec_file: "",
+            pure_status: FeatureStatus.Done, hybrid_status: FeatureStatus.Done,
+            llvm_status: FeatureStatus.Done, created_at: "t", updated_at: "t", valid: true
+        ))
+        expect(fdb.all_features().len()).to_equal(3)
+        expect(fdb.all_categories().len()).to_equal(2)
+
+    it "computes flaky_tests, recent_runs, and distinct results_for_run":
+        val tdb = create_test_database("/tmp/async_test_hardening_test.sdn")
+        val run_id = tdb.start_run()
+        tdb.add_result(run_id, TestResult(
+            test_name: "spec_a", run_id: run_id, status: TestStatus.Passed,
+            duration_ms: 10.0, error_message: None, timestamp: "1"
+        ))
+        tdb.add_result(run_id, TestResult(
+            test_name: "spec_a", run_id: run_id, status: TestStatus.Failed,
+            duration_ms: 20.0, error_message: Some("boom"), timestamp: "2"
+        ))
+        tdb.add_result(run_id, TestResult(
+            test_name: "spec_b", run_id: run_id, status: TestStatus.Passed,
+            duration_ms: 5.0, error_message: None, timestamp: "3"
+        ))
+        expect(tdb.recent_runs(0).len()).to_equal(0)
+        expect(tdb.recent_runs(1).len()).to_equal(1)
+        val run_results = tdb.results_for_run(run_id)
+        expect(run_results.len()).to_equal(3)
+        expect(run_results[1].duration_ms).to_equal(20.0)
+        val flaky = tdb.flaky_tests()
+        expect(flaky.len()).to_equal(1)
+        expect(flaky[0]).to_equal("spec_a")
+
+    it "sanitizes newlines and delimiter characters in wal_entry_to_line":
+        val entry = WalEntry(
+            sequence: 1,
+            entry_type: WalEntryType.Insert,
+            table_name: "t|1\nfake",
+            row_key: "k\r\n2|x",
+            data: "a\nb",
+            timestamp: 123
+        )
+        val line = wal_entry_to_line(entry)
+        val trimmed = line.trim()
+        expect(trimmed.contains("\n")).to_equal(false)
+        expect(trimmed.contains("\r")).to_equal(false)
+        expect(trimmed).to_start_with("1|Insert|t_1 fake|k  2_x|a b|123")
