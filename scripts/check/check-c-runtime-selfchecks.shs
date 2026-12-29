@@ -1,0 +1,1046 @@
+#!/bin/sh
+# check-c-runtime-selfchecks.shs — compile and execute all C runtime selfchecks
+# under src/runtime/test/*.c against the canonical core-C runtime archive.
+#
+# Reads the canonical core-C source roster directly from
+# src/compiler/70.backend/backend/runtime_compiler.spl (never duplicates it),
+# builds libsimple_core_c.a once in a temporary directory, then compiles and
+# runs every src/runtime/test/*.c in deterministic sorted order with bounded
+# parallelism.
+#
+# Classifications (matching src/app/test_runner/nogc_sync_mut/test_kinds.spl):
+#   PASS     compiled cleanly and exited 0 within the per-test timeout
+#   SKIP     platform-gated at compile time (#error / foreign OS header) or runtime (exit 77)
+#   FIXTURE  helper/library .c unit with no main() entry point
+#   HARNESS  exited 64 (EX_USAGE) or requires a dedicated custom harness script
+#   FAIL     compiled cleanly but exited non-zero (or timed out)
+#   UNBUILT  failed to compile or link unexpectedly
+#
+# Usage:
+#   sh scripts/check/check-c-runtime-selfchecks.shs [--jobs N] [--timeout SEC]
+#       [--filter SUBSTR] [--root DIR] [--verbose]
+#   sh scripts/check/check-c-runtime-selfchecks.shs --selftest
+#
+# Verdict (last stdout line):
+#   PASS  — ...   (exit 0: >0 PASS, 0 FAIL, 0 UNBUILT)
+#   FAIL  — ...   (exit 1: >=1 FAIL or >=1 UNBUILT)
+#   ERROR — ...   (exit 2: setup/tool/vacuity/selftest error)
+set -eu
+export LC_ALL=C
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$REPO_ROOT/scripts/lib/host.shs"
+
+CFG_ROOT="$REPO_ROOT"
+CFG_JOBS="${SIMPLE_C_SELFCHECK_JOBS:-4}"
+CFG_TIMEOUT="${SIMPLE_C_SELFCHECK_TIMEOUT:-30}"
+CFG_FILTER=""
+CFG_VERBOSE=0
+CFG_SELFTEST=0
+CFG_WORKER_MODE=0
+
+verdict_pass() {
+    printf 'PASS — %s\n' "$1"
+    exit 0
+}
+
+verdict_fail() {
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+
+verdict_error() {
+    printf 'ERROR — nothing was checked (%s)\n' "$1"
+    exit 2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) CFG_SELFTEST=1; shift ;;
+        --verbose|-v) CFG_VERBOSE=1; shift ;;
+        --jobs|-j)
+            [ $# -ge 2 ] || verdict_error "--jobs requires a value"
+            CFG_JOBS="$2"; shift 2 ;;
+        --timeout)
+            [ $# -ge 2 ] || verdict_error "--timeout requires a value"
+            CFG_TIMEOUT="$2"; shift 2 ;;
+        --filter)
+            [ $# -ge 2 ] || verdict_error "--filter requires a value"
+            CFG_FILTER="$2"; shift 2 ;;
+        --root)
+            [ $# -ge 2 ] || verdict_error "--root requires a value"
+            CFG_ROOT="$2"; shift 2 ;;
+        --_worker)
+            # Internal single-item worker mode invoked via xargs -P
+            [ $# -ge 6 ] || exit 2
+            CFG_WORKER_MODE=1
+            W_ROOT="$2"
+            W_CORE_DIR="$3"
+            W_FILE="$4"
+            W_OUT_BASE="$5"
+            W_RES_FILE="$6"
+            shift 6 ;;
+        *) verdict_error "unknown argument: $1" ;;
+    esac
+done
+
+case "$CFG_JOBS" in
+    ''|*[!0-9]*) verdict_error "invalid --jobs value: $CFG_JOBS" ;;
+esac
+[ "$CFG_JOBS" -ge 1 ] || verdict_error "--jobs must be >= 1"
+
+case "$CFG_TIMEOUT" in
+    ''|*[!0-9]*) verdict_error "invalid --timeout value: $CFG_TIMEOUT" ;;
+esac
+[ "$CFG_TIMEOUT" -ge 1 ] || verdict_error "--timeout must be >= 1"
+
+detect_cc() {
+    if [ -n "${SIMPLE_CC:-}" ] && command -v "$SIMPLE_CC" >/dev/null 2>&1; then
+        printf '%s' "$SIMPLE_CC"
+        return 0
+    fi
+    if [ -n "${CC:-}" ] && command -v "$CC" >/dev/null 2>&1; then
+        printf '%s' "$CC"
+        return 0
+    fi
+    if command -v clang >/dev/null 2>&1; then
+        printf '%s' "clang"
+        return 0
+    fi
+    return 1
+}
+
+detect_ar() {
+    _cc_path=$(command -v "$1" 2>/dev/null || true)
+    if [ -n "$_cc_path" ]; then
+        _cc_dir=$(dirname "$_cc_path")
+        if [ -x "$_cc_dir/llvm-ar" ]; then
+            printf '%s' "$_cc_dir/llvm-ar"
+            return 0
+        fi
+        if [ -x "$_cc_dir/llvm-ar.exe" ]; then
+            printf '%s' "$_cc_dir/llvm-ar.exe"
+            return 0
+        fi
+    fi
+    if command -v llvm-ar >/dev/null 2>&1; then
+        printf '%s' "llvm-ar"
+        return 0
+    fi
+    if command -v ar >/dev/null 2>&1; then
+        printf '%s' "ar"
+        return 0
+    fi
+    return 1
+}
+
+detect_ld_flag() {
+    _cc_path=$(command -v "$1" 2>/dev/null || true)
+    if [ "$HOST_OS" = "linux" ] || [ "$HOST_OS" = "freebsd" ]; then
+        if [ -n "$_cc_path" ] && [ -x "$(dirname "$_cc_path")/ld.lld" ]; then
+            printf '%s' "-fuse-ld=lld"
+            return 0
+        fi
+        if command -v ld.lld >/dev/null 2>&1; then
+            printf '%s' "-fuse-ld=lld"
+            return 0
+        fi
+    fi
+    printf '%s' ""
+}
+
+CC_BIN=$(detect_cc) || verdict_error "no clang compiler found (set SIMPLE_CC or CC)"
+AR_BIN=$(detect_ar "$CC_BIN") || verdict_error "no archiver found (llvm-ar or ar)"
+HOST_OS=$(host_os)
+LD_FLAG=$(detect_ld_flag "$CC_BIN")
+
+HAS_TIMEOUT=0
+if command -v timeout >/dev/null 2>&1; then
+    HAS_TIMEOUT=1
+fi
+
+# Extract canonical core-C source names (without .c) from runtime_compiler.spl.
+# Reads runtime_core_c_sources_v1() and runtime_core_c_platform_sources_v1(HOST_OS).
+extract_core_c_roster() {
+    _roster_file="$1"
+    _target_os="$2"
+    [ -f "$_roster_file" ] || return 1
+    awk -v target_os="$_target_os" '
+        function emit_quoted(s,    rest, q1, q2, tok) {
+            rest = s
+            while ((q1 = index(rest, "\"")) > 0) {
+                rest = substr(rest, q1 + 1)
+                q2 = index(rest, "\"")
+                if (q2 <= 0) break
+                tok = substr(rest, 1, q2 - 1)
+                if (tok != "" && !seen[tok]++) print tok
+                rest = substr(rest, q2 + 1)
+            }
+        }
+        /^pub fn runtime_core_c_sources_v1\(/ { in_core = 1; next }
+        in_core && /^(pub fn |fn )/ { in_core = 0 }
+        in_core && /^[[:space:]]*\[/ {
+            emit_quoted($0)
+            in_core = 0
+            next
+        }
+        /^pub fn runtime_core_c_platform_sources_v1\(/ { in_plat = 1; matched_os = 0; next }
+        in_plat && /^(pub fn |fn )/ { in_plat = 0; matched_os = 0 }
+        in_plat && $0 ~ ("if target_os == \"" target_os "\"") { matched_os = 1; next }
+        in_plat && matched_os && /^[[:space:]]*if target_os == / { matched_os = 0 }
+        in_plat && matched_os && /^[[:space:]]*return \[/ {
+            emit_quoted($0)
+            matched_os = 0
+            next
+        }
+    ' "$_roster_file"
+}
+
+core_c_obj_path() {
+    _dir="$1"
+    _name="$2"
+    _flat=$(printf '%s' "$_name" | tr '/' '_')
+    printf '%s/%s.o' "$_dir" "$_flat"
+}
+
+build_core_c_archive() {
+    _root="$1"
+    _out_dir="$2"
+    _roster_file="$_root/src/compiler/70.backend/backend/runtime_compiler.spl"
+    _rt_dir="$_root/src/runtime"
+
+    mkdir -p "$_out_dir"
+    extract_core_c_roster "$_roster_file" "$HOST_OS" >"$_out_dir/roster.txt" || return 1
+    [ -s "$_out_dir/roster.txt" ] || return 1
+
+    : >"$_out_dir/objects.txt"
+    : >"$_out_dir/compile_tasks.txt"
+    while IFS= read -r _name; do
+        [ -n "$_name" ] || continue
+        _src="$_rt_dir/${_name}.c"
+        _obj=$(core_c_obj_path "$_out_dir" "$_name")
+        printf '%s\n' "$_obj" >>"$_out_dir/objects.txt"
+        if [ ! -f "$_src" ]; then
+            printf 'missing core-C source: %s\n' "$_src" >&2
+            return 1
+        fi
+        printf '%s\n' "$_name" >>"$_out_dir/compile_tasks.txt"
+    done <"$_out_dir/roster.txt"
+
+    _core_helper="$_out_dir/compile_one_core.sh"
+    cat >"$_core_helper" <<'EOF'
+#!/bin/sh
+set -eu
+_cc="$1"; _rt="$2"; _out="$3"; _name="$4"
+_flat=$(printf '%s' "$_name" | tr '/' '_')
+_obj="$_out/${_flat}.o"
+_log="${_obj}.log"
+"$_cc" -c -O1 -ffunction-sections -fdata-sections -std=gnu11 \
+    -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0 \
+    -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1 \
+    -DSIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1 -DSIMPLE_CORE_C_STANDALONE=1 \
+    -I "$_rt" -I "$_rt/platform" \
+    -o "$_obj" "$_rt/${_name}.c" >"$_log" 2>&1 || {
+    head -n 5 "$_log" >&2
+    exit 1
+}
+EOF
+    chmod +x "$_core_helper"
+
+    if ! xargs -P "$CFG_JOBS" -n 1 "$_core_helper" "$CC_BIN" "$_rt_dir" "$_out_dir" <"$_out_dir/compile_tasks.txt"; then
+        return 1
+    fi
+
+    _archive="$_out_dir/libsimple_core_c.a"
+    rm -f "$_archive"
+    # shellcheck disable=SC2046
+    "$AR_BIN" rcs "$_archive" $(cat "$_out_dir/objects.txt") >"$_out_dir/ar.log" 2>&1 || {
+        cat "$_out_dir/ar.log" >&2
+        return 1
+    }
+    return 0
+}
+
+host_link_libs() {
+    case "$HOST_OS" in
+        windows)
+            printf '%s' "-lpthread -lntdll -luserenv -lws2_32 -lwinhttp -lmswsock -ldbghelp -ladvapi32 -lbcrypt -lpdh -lpsapi -lole32 -lshell32 -lsynchronization -lcrypt32 -lsecur32 -liphlpapi -luser32 -lgdi32 -lshlwapi -lwinmm"
+            ;;
+        macos)
+            if [ -f /usr/include/openssl/ssl.h ] || [ -f /usr/local/include/openssl/ssl.h ]; then
+                printf '%s' "-lm -lpthread -ldl -lssl -lcrypto"
+            else
+                printf '%s' "-lm -lpthread -ldl"
+            fi
+            ;;
+        freebsd)
+            if [ -f /usr/include/openssl/ssl.h ] || [ -f /usr/local/include/openssl/ssl.h ]; then
+                printf '%s' "-lm -lpthread -Wl,--as-needed -lssl -lcrypto -Wl,--no-as-needed"
+            else
+                printf '%s' "-lm -lpthread"
+            fi
+            ;;
+        *)
+            if [ -f /usr/include/openssl/ssl.h ] || [ -f /usr/local/include/openssl/ssl.h ]; then
+                printf '%s' "-lm -lpthread -ldl -Wl,--as-needed -lssl -lcrypto -Wl,--no-as-needed"
+            else
+                printf '%s' "-lm -lpthread -ldl"
+            fi
+            ;;
+    esac
+}
+
+gc_link_flag() {
+    case "$HOST_OS" in
+        macos) printf '%s' "-Wl,-dead_strip" ;;
+        *) printf '%s' "-Wl,--gc-sections" ;;
+    esac
+}
+
+multi_def_flag() {
+    case "$HOST_OS" in
+        macos) printf '%s' "" ;;
+        *) printf '%s' "-Wl,--allow-multiple-definition" ;;
+    esac
+}
+
+# Detect if a .c file (or one-level sibling `#include "foo.c"`) defines main().
+c_source_has_main() {
+    _file="$1"
+    _tdir="$2"
+    if grep -Eq '(^|[[:space:]])(int|void)[[:space:]]+(main|wmain)[[:space:]]*\(|^[[:space:]]*(main|wmain)[[:space:]]*\(' "$_file" 2>/dev/null; then
+        return 0
+    fi
+    _sibs=$(sed -n 's/^[[:space:]]*#include[[:space:]]*"\([^"/]*\.c\)".*/\1/p' "$_file" 2>/dev/null || true)
+    for _sib in $_sibs; do
+        if [ -f "$_tdir/$_sib" ] && grep -Eq '(^|[[:space:]])(int|void)[[:space:]]+(main|wmain)[[:space:]]*\(|^[[:space:]]*(main|wmain)[[:space:]]*\(' "$_tdir/$_sib" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Detect link error indicating no main() entry point.
+is_fixture_link_error() {
+    _log="$1"
+    grep -Eq "undefined symbol: (_?main|WinMain)$|undefined reference to \`(main|WinMain)'" "$_log" 2>/dev/null
+}
+
+# Detect link error caused by duplicate symbol definitions (e.g. test defines local stub).
+is_multidef_link_error() {
+    _log="$1"
+    grep -Eq "multiple definition of|duplicate symbol:" "$_log" 2>/dev/null
+}
+
+# Detect compile-time `#error` host gate in the test file itself.
+detect_self_gate() {
+    _file="$1"
+    _log="$2"
+    _first=$(grep -E ': (fatal )?error:' "$_log" 2>/dev/null | head -n 1 || true)
+    [ -n "$_first" ] || return 1
+    case "$_first" in
+        "$_file":*)
+            _rest="${_first#"$_file":}"
+            _lineno="${_rest%%:*}"
+            case "$_lineno" in
+                ''|*[!0-9]*) return 1 ;;
+            esac
+            _src_line=$(sed -n "${_lineno}p" "$_file" 2>/dev/null | sed 's/^[[:space:]]*//')
+            case "$_src_line" in
+                '#error'*|'# error'*)
+                    printf '%s' "$_src_line"
+                    return 0 ;;
+            esac
+            ;;
+    esac
+    return 1
+}
+
+# Detect compile-time missing foreign-OS system header (e.g. windows.h on Linux,
+# mach-o/dyld.h on Linux). Never skips missing in-repo headers.
+detect_foreign_os_header() {
+    _log="$1"
+    _miss=$(sed -n "s/.*fatal error: '\\([^']*\\)' file not found.*/\\1/p" "$_log" 2>/dev/null | head -n 1 || true)
+    [ -n "$_miss" ] || return 1
+    case "$HOST_OS:$_miss" in
+        linux:windows.h|linux:winsock2.h|linux:winhttp.h|linux:dwmapi.h|linux:dbghelp.h|linux:psapi.h|linux:tlhelp32.h|linux:io.h|linux:process.h|macos:windows.h|freebsd:windows.h)
+            printf 'Windows-only header <%s>' "$_miss"
+            return 0 ;;
+        linux:mach-o/dyld.h|linux:crt_externs.h|linux:sys/sysctl.h|linux:mach/mach.h|linux:libproc.h|linux:Cocoa/Cocoa.h|windows:mach-o/dyld.h|windows:crt_externs.h|windows:sys/sysctl.h|freebsd:mach-o/dyld.h|freebsd:crt_externs.h)
+            printf 'macOS-only header <%s>' "$_miss"
+            return 0 ;;
+    esac
+    return 1
+}
+
+first_error_line() {
+    _log="$1"
+    _e=$(grep -E '(^error:| error:|fatal error:)' "$_log" 2>/dev/null | head -n 1 || true)
+    if [ -n "$_e" ]; then
+        printf '%s' "$_e"
+    else
+        head -n 1 "$_log" 2>/dev/null || true
+    fi
+}
+
+# Detect ELF --wrap=<sym> linker flags for tests that actively define __wrap_<sym>(...).
+# Preprocesses with -E -P only when __wrap_ appears in the source, so comments
+# and inactive #ifdef arms never inject undefined --wrap symbols.
+detect_wrap_flags() {
+    _file="$1"
+    _rt_dir="$2"
+    _tdir="$3"
+    case "$HOST_OS" in
+        linux|freebsd) ;;
+        *) return 0 ;;
+    esac
+    grep -q '__wrap_' "$_file" 2>/dev/null || return 0
+    _syms=$("$CC_BIN" -E -P -std=gnu11 -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+        -DSIMPLE_TEST_CORE_RUNTIME=1 "$_file" 2>/dev/null | awk '
+        {
+            s = $0
+            while (match(s, /__wrap_[A-Za-z0-9_]+[[:space:]]*\(/)) {
+                tok = substr(s, RSTART + 7, RLENGTH - 7)
+                sub(/[[:space:]]*\($/, "", tok)
+                if (tok != "" && !seen[tok]++) print tok
+                s = substr(s, RSTART + RLENGTH)
+            }
+        }
+    ' || true)
+    _out=""
+    for _s in $_syms; do
+        _out="${_out:+${_out} }-Wl,--wrap=${_s}"
+    done
+    printf '%s' "$_out"
+}
+
+# Find core-C owners unity-included by a test file via `#include "../<owner>.c"`.
+find_unity_owners() {
+    _file="$1"
+    _rt_dir="$2"
+    _tdir="$3"
+    _roster_file="$4"
+    _cand=$(sed -n 's/^[[:space:]]*#include[[:space:]]*"\.\.\/\([^"]*\.c\)".*/\1/p' "$_file" 2>/dev/null | sed 's/\.c$//' | sort -u || true)
+    [ -n "$_cand" ] || return 0
+
+    _matched=""
+    for _c in $_cand; do
+        if grep -Fxq "$_c" "$_roster_file"; then
+            _matched="$_matched $_c"
+        fi
+    done
+    [ -n "$_matched" ] || return 0
+
+    _deps=$("$CC_BIN" -MM -std=gnu11 -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+        -DSIMPLE_TEST_CORE_RUNTIME=1 "$_file" 2>/dev/null | tr '\n' ' ' | sed 's|/test/\.\./|/|g' || true)
+    if [ -z "$_deps" ]; then
+        for _c in $_matched; do printf '%s\n' "$_c"; done
+        return 0
+    fi
+    for _c in $_matched; do
+        case "$_deps" in
+            *"${_c}.c"*) printf '%s\n' "$_c" ;;
+        esac
+    done
+}
+
+# Explicit platform-SKIP table for selfchecks that are host-specific but exit
+# with a non-77 diagnostic code (e.g. exit 2 or 70) instead of 77 when run on
+# an unsupported OS.
+classify_platform_skip() {
+    _base="$1"
+    case "$HOST_OS:$_base" in
+        windows:*) ;;
+        *:hosted_win32_present_selfcheck.c)
+            printf 'Windows-only Win32 desktop selfcheck' ; return 0 ;;
+        *:rt_windows_command_line_quoting_selfcheck.c)
+            printf 'Windows-only command-line quoting selfcheck' ; return 0 ;;
+    esac
+    case "$HOST_OS:$_base" in
+        macos:*) ;;
+        *:rt_gui_event_dynload_selfcheck.c)
+            printf 'macOS-only GUI event session selfcheck' ; return 0 ;;
+        *:rt_sosix_darwin_constraint_fixture.c)
+            printf 'macOS-only Darwin dyld constraint fixture' ; return 0 ;;
+    esac
+    return 1
+}
+
+# Explicit dedicated-HARNESS table for selfchecks that require CLI arguments,
+# prebuilt external provider DSOs, Rust mixed-link archives, QEMU cross-target
+# execution, live GPU hardware, or privileged user/PID namespaces. Each entry
+# names its owning harness script or spec.
+classify_dedicated_harness() {
+    _base="$1"
+    case "$_base" in
+        cli_provider_v1_host_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-cli-provider-v1-host.shs (needs provider DSO arg)' ;;
+        cocoa_dynload_owner_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-macos-cocoa-runtime-owner.shs (needs dylib arg)' ;;
+        cpu_query_warm_cost.c)
+            printf 'dedicated harness: scripts/check/check-cpu-query-publication.shs (needs mode/budget args)' ;;
+        lexical_vulkan_amd_live_test.c)
+            printf 'dedicated harness: live AMD Vulkan GPU + prebuilt gpu-lexical provider DSO' ;;
+        vulkan_runtime_provider_amd_live_test.c)
+            printf 'dedicated harness: live AMD Vulkan GPU + prebuilt vulkan runtime provider DSO' ;;
+        local_unix_external_peer_v1_selfcheck.c)
+            printf 'dedicated harness: two-UID --server/--client peer protocol (needs SOCKET_PATH + UID)' ;;
+        mixed_link_packed_bytes_selfcheck.c)
+            printf 'dedicated harness: test/01_unit/runtime/mixed_link_packed_bytes_test.shs (needs Rust libsimple_runtime.a)' ;;
+        rt_bdd_exit_status_selfcheck.c)
+            printf 'dedicated harness: test/01_unit/runtime/runtime_bdd_exit_status_spec.spl (needs mode arg)' ;;
+        rt_bounded_read_allocation_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-rt-bounded-read-allocation.shs (needs logic/bench args)' ;;
+        rt_bounded_read_fifo_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-rt-bounded-read-allocation.shs (needs SCRATCH_PARENT arg)' ;;
+        rt_dynload_exact_lifecycle_selfcheck.c)
+            printf 'dedicated harness: scripts/check/replay-dynload-exact-lifecycle.shs (needs provider fixture DSO)' ;;
+        rt_file_atomic_write_failure_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-runtime-link-completeness.shs (needs scratch dir arg)' ;;
+        rt_file_copy_mode_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-runtime-file-copy-mode.shs (needs scratch dir arg)' ;;
+        rt_tls_engine_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-runtime-tls-engine.shs (needs cert/key args)' ;;
+        rt_winit_dlopen_x11_selfcheck.c)
+            printf 'dedicated harness: test/01_unit/runtime/winit_dlopen_bridge_and_xwd_capture_prevention_spec.spl (needs mode arg)' ;;
+        runtime_file_lock_owned_origin_v2_test.c)
+            printf 'dedicated harness: requires privileged Linux CLONE_NEWUSER|CLONE_NEWPID unshare' ;;
+        runtime_linux_group_argv_env_cwd_selfcheck.c)
+            printf 'dedicated harness: needs systemd unit + private evidence dir args' ;;
+        runtime_process_deferred_admission_v6_selfcheck.c)
+            printf 'dedicated harness: needs scratch/mode CLI arg (argc==2)' ;;
+        runtime_process_managed_session_selfcheck.c)
+            printf 'dedicated harness: run-process-group-timeout.shs (needs --managed + session env)' ;;
+        runtime_process_owned_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-mci-v2-process-safety.shs (-DRT_PROCESS_OWNED_CORE_ONLY)' ;;
+        simd_rvv_qemu_freestanding_test.c)
+            printf 'dedicated harness: test/02_integration/runtime/simd_riscv_qemu_spec.spl (RISC-V RVV QEMU)' ;;
+        vector_bitmap_target_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-vector-bitmap-targets.shs (needs provider DSO args)' ;;
+        vector_http_avx512_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-vector-http-avx512.shs (needs provider DSO args)' ;;
+        vector_provider_event_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-vector-provider-test-events.shs (needs provider DSO + scenario)' ;;
+        windows_timestamp_provider_selfcheck.c)
+            printf 'dedicated harness: scripts/check/check-windows-timestamp-providers.shs (Windows timestamp owner)' ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+build_filtered_archive() {
+    _core_dir="$1"
+    _drop_list="$2"
+    _out_archive="$3"
+    _custom_objs=""
+    while IFS= read -r _rname; do
+        [ -n "$_rname" ] || continue
+        _skip_owner=0
+        for _o in $_drop_list; do
+            if [ "$_o" = "$_rname" ]; then
+                _skip_owner=1
+                break
+            fi
+        done
+        if [ "$_skip_owner" -eq 0 ]; then
+            _custom_objs="$_custom_objs $(core_c_obj_path "$_core_dir" "$_rname")"
+        fi
+    done <"$_core_dir/roster.txt"
+    if [ -n "$_custom_objs" ]; then
+        rm -f "$_out_archive"
+        # shellcheck disable=SC2086
+        "$AR_BIN" rcs "$_out_archive" $_custom_objs >/dev/null 2>&1 || return 1
+        printf '%s' "$_out_archive"
+        return 0
+    fi
+    return 1
+}
+
+# Run a single C test file; writes one result file "$res_file" with:
+#   STATUS<TAB>RELPATH<TAB>DETAIL
+run_one_test() {
+    _root="$1"
+    _core_dir="$2"
+    _file="$3"
+    _out_base="$4"
+    _res_file="$5"
+
+    _rt_dir="$_root/src/runtime"
+    _tdir="$_rt_dir/test"
+    _rel="${_file#"$_root"/}"
+    _base=$(basename "$_file")
+
+    if ! c_source_has_main "$_file" "$_tdir"; then
+        printf 'FIXTURE\t%s\tno main()\n' "$_rel" >"$_res_file"
+        return 0
+    fi
+
+    _pskip=$(classify_platform_skip "$_base" || true)
+    if [ -n "$_pskip" ]; then
+        printf 'SKIP\t%s\t%s\n' "$_rel" "$_pskip" >"$_res_file"
+        return 0
+    fi
+
+    _hreason=$(classify_dedicated_harness "$_base" || true)
+    if [ -n "$_hreason" ]; then
+        printf 'HARNESS\t%s\t%s\n' "$_rel" "$_hreason" >"$_res_file"
+        return 0
+    fi
+
+    _bin="${_out_base}.bin"
+    _blog="${_out_base}.build.log"
+    _rlog="${_out_base}.run.log"
+    _libs=$(host_link_libs)
+    _gc=$(gc_link_flag)
+    _mdef=$(multi_def_flag)
+    _wraps=$(detect_wrap_flags "$_file" "$_rt_dir" "$_tdir")
+
+    # Custom compile recipes for selfchecks that test optional/non-core-C owners
+    # or require specific compile-time feature macros.
+    _rc=0
+    _custom_handled=1
+    case "$_base" in
+        bootstrap_process_bridge_unavailable_selfcheck.c)
+            # Tests the seed-lane unavailable bridge owner (not runtime_process.c).
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=c11 -O0 $LD_FLAG -I "$_rt_dir" \
+                "$_file" "$_rt_dir/runtime_bootstrap_process_bridge_unavailable.c" \
+                -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+            ;;
+        rt_db_update_by_pk_selfcheck.c)
+            # Tests optional runtime_db.c owner linked with core-C runtime.
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=gnu11 -O0 -ffunction-sections -fdata-sections $LD_FLAG \
+                -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+                -DSIMPLE_TEST_CORE_RUNTIME=1 \
+                "$_file" "$_rt_dir/runtime_db.c" "$_core_dir/libsimple_core_c.a" \
+                $_libs $_gc -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+            ;;
+        rt_dynload_exact_selfcheck.c)
+            # Tests runtime_dynload.c exact TOCTOU-safe DSO admission owner.
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=gnu11 -O0 -D_GNU_SOURCE -ffunction-sections -fdata-sections $LD_FLAG \
+                -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+                "$_file" "$_rt_dir/runtime_dynload.c" "$_core_dir/libsimple_core_c.a" \
+                $_libs $_gc $_mdef -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+            ;;
+        runtime_hal_buffer_dispatch_selfcheck.c|runtime_hal_process_socket_lifecycle_v4_selfcheck.c)
+            # Tests standalone runtime_hal_buffer_dispatch.c owner.
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=c11 -D_POSIX_C_SOURCE=200809L -O0 $LD_FLAG -pthread \
+                -I "$_rt_dir" "$_file" "$_rt_dir/runtime_hal_buffer_dispatch.c" \
+                -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+            ;;
+        rt_pool_closure_retain_selfcheck.c)
+            # Exercises simple_note_user_threads_started hook (omitted when
+            # SIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1 is set on runtime_thread.c).
+            _arch=$(build_filtered_archive "$_core_dir" "runtime_thread" "${_out_base}.rt.a" || printf '%s' "$_core_dir/libsimple_core_c.a")
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=gnu11 -O0 -ffunction-sections -fdata-sections $LD_FLAG \
+                -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0 \
+                -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1 \
+                -DSIMPLE_CORE_C_STANDALONE=1 \
+                -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+                "$_file" "$_rt_dir/runtime_thread.c" "$_arch" \
+                $_libs $_gc -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+            ;;
+        rt_hosted_safe_artifact_v1_selfcheck.c)
+            # Requires runtime_native.c compiled with SIMPLE_HOSTED_SAFE_ARTIFACT_TEST_V1.
+            _arch=$(build_filtered_archive "$_core_dir" "runtime_native" "${_out_base}.rt.a" || printf '%s' "$_core_dir/libsimple_core_c.a")
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=gnu11 -O0 -ffunction-sections -fdata-sections $LD_FLAG \
+                -DSIMPLE_HOSTED_SAFE_ARTIFACT_TEST_V1=1 \
+                -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0 \
+                -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1 \
+                -DSIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1 -DSIMPLE_CORE_C_STANDALONE=1 \
+                -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+                "$_file" "$_rt_dir/runtime_native.c" "$_arch" \
+                $_libs $_gc -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+            ;;
+        rt_hosted_safe_artifact_v1_unsupported_selfcheck.c)
+            # Tests the fail-closed unsupported hosted-safe-artifact branch.
+            _arch=$(build_filtered_archive "$_core_dir" "runtime_native" "${_out_base}.rt.a" || printf '%s' "$_core_dir/libsimple_core_c.a")
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=gnu11 -O0 -ffunction-sections -fdata-sections $LD_FLAG \
+                -DSIMPLE_HOSTED_SAFE_ARTIFACT_UNSUPPORTED_V1=1 \
+                -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0 \
+                -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1 \
+                -DSIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1 -DSIMPLE_CORE_C_STANDALONE=1 \
+                -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+                "$_file" "$_rt_dir/runtime_native.c" "$_arch" \
+                $_libs $_gc -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+            ;;
+        runtime_host_file_exports_selfcheck.c)
+            # Tests runtime_host_file_exports.c owner (linked before core-C archive).
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=gnu11 -O0 -ffunction-sections -fdata-sections $LD_FLAG \
+                -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+                "$_file" "$_rt_dir/runtime_host_file_exports.c" "$_core_dir/libsimple_core_c.a" \
+                $_libs $_gc $_mdef -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+            ;;
+        runtime_linux_group_start_ownership_selfcheck.c)
+            # Self-contained fault-injected lifecycle test (see check-linux-group-start-ownership.shs).
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=c11 -O1 $LD_FLAG "$_file" -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+            ;;
+        runtime_process_owned_adapter_selfcheck.c)
+            # Defines local rt_string_* test stubs and links core-C process/native helpers.
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=gnu11 -O0 -ffunction-sections -fdata-sections $LD_FLAG \
+                -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+                "$_file" "$_core_dir/libsimple_core_c.a" \
+                $_libs $_gc $_mdef -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+            ;;
+        *)
+            _custom_handled=0
+            ;;
+    esac
+
+    if [ "$_custom_handled" -eq 0 ]; then
+        _owned=$(find_unity_owners "$_file" "$_rt_dir" "$_tdir" "$_core_dir/roster.txt")
+        _archive="$_core_dir/libsimple_core_c.a"
+        if [ -n "$_owned" ]; then
+            _archive=$(build_filtered_archive "$_core_dir" "$_owned" "${_out_base}.rt.a" || printf '')
+        fi
+
+        # Attempt 1: standard link against canonical core-C archive
+        _rc=0
+        # shellcheck disable=SC2086
+        "$CC_BIN" -std=gnu11 -O0 -ffunction-sections -fdata-sections $LD_FLAG \
+            -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+            ${_archive:+-DSIMPLE_TEST_CORE_RUNTIME=1} \
+            "$_file" $_archive $_wraps $_libs $_gc -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+
+        # Attempt 2: unity-including test with core-C owner defines
+        if [ "$_rc" -ne 0 ] && [ -n "$_owned" ]; then
+            _rc=0
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=gnu11 -O0 -ffunction-sections -fdata-sections $LD_FLAG \
+                -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0 \
+                -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1 \
+                -DSIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1 -DSIMPLE_CORE_C_STANDALONE=1 \
+                -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+                ${_archive:+-DSIMPLE_TEST_CORE_RUNTIME=1} \
+                "$_file" $_archive $_wraps $_libs $_gc -o "$_bin" >"$_blog" 2>&1 || _rc=$?
+        fi
+
+        # Attempt 3: if duplicate symbol definitions occurred (test defines local
+        # stubs/mocks or is fully self-contained), try standalone first, then
+        # core-C archive with --allow-multiple-definition so test stubs win.
+        if [ "$_rc" -ne 0 ] && is_multidef_link_error "$_blog"; then
+            _s_rc=0
+            # shellcheck disable=SC2086
+            "$CC_BIN" -std=gnu11 -O0 -ffunction-sections -fdata-sections $LD_FLAG \
+                -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+                "$_file" $_wraps $_libs $_gc -o "$_bin" >"${_blog}.standalone" 2>&1 || _s_rc=$?
+            if [ "$_s_rc" -eq 0 ]; then
+                _rc=0
+            elif [ -n "$_mdef" ]; then
+                _m_rc=0
+                # shellcheck disable=SC2086
+                "$CC_BIN" -std=gnu11 -O0 -ffunction-sections -fdata-sections $LD_FLAG \
+                    -I "$_rt_dir" -I "$_rt_dir/platform" -I "$_tdir" \
+                    ${_archive:+-DSIMPLE_TEST_CORE_RUNTIME=1} \
+                    "$_file" $_archive $_wraps $_libs $_gc $_mdef -o "$_bin" >"${_blog}.mdef" 2>&1 || _m_rc=$?
+                if [ "$_m_rc" -eq 0 ]; then
+                    _rc=0
+                fi
+            fi
+        fi
+    fi
+
+    if [ "$_rc" -ne 0 ]; then
+        if is_fixture_link_error "$_blog"; then
+            printf 'FIXTURE\t%s\tno main() (link)\n' "$_rel" >"$_res_file"
+            return 0
+        fi
+        _gate=$(detect_self_gate "$_file" "$_blog" || true)
+        if [ -n "$_gate" ]; then
+            printf 'SKIP\t%s\thost-gated: %s\n' "$_rel" "$_gate" >"$_res_file"
+            return 0
+        fi
+        _fosh=$(detect_foreign_os_header "$_blog" || true)
+        if [ -n "$_fosh" ]; then
+            printf 'SKIP\t%s\t%s\n' "$_rel" "$_fosh" >"$_res_file"
+            return 0
+        fi
+        _err=$(first_error_line "$_blog" | tr '\t\r\n' '   ')
+        printf 'UNBUILT\t%s\t%s\n' "$_rel" "$_err" >"$_res_file"
+        return 0
+    fi
+
+    _run_cwd="${_out_base}.cwd"
+    mkdir -p "$_run_cwd/build"
+    # Run every test inside an isolated per-test cwd so stray files (e.g. "nul")
+    # never pollute the invoking repository. Expose GIT_DIR for tests that invoke
+    # `git log -1` (e.g. rt_core_exports_behaviour_selfcheck.c).
+    _git_dir=""
+    if [ "$_base" = "rt_core_exports_behaviour_selfcheck.c" ] && [ -e "$_root/.git" ]; then
+        _git_dir=$(git -C "$_root" rev-parse --absolute-git-dir 2>/dev/null || true)
+    fi
+    _run_rc=0
+    if [ "$HAS_TIMEOUT" -eq 1 ]; then
+        if [ -n "$_git_dir" ]; then
+            ( cd "$_run_cwd" && GIT_DIR="$_git_dir" timeout "$CFG_TIMEOUT" "$_bin" ) >"$_rlog" 2>&1 || _run_rc=$?
+        else
+            ( cd "$_run_cwd" && timeout "$CFG_TIMEOUT" "$_bin" ) >"$_rlog" 2>&1 || _run_rc=$?
+        fi
+    else
+        if [ -n "$_git_dir" ]; then
+            ( cd "$_run_cwd" && GIT_DIR="$_git_dir" "$_bin" ) >"$_rlog" 2>&1 || _run_rc=$?
+        else
+            ( cd "$_run_cwd" && "$_bin" ) >"$_rlog" 2>&1 || _run_rc=$?
+        fi
+    fi
+    rm -rf "$_run_cwd"
+
+    if [ "$_run_rc" -eq 0 ]; then
+        printf 'PASS\t%s\tok\n' "$_rel" >"$_res_file"
+    elif [ "$_run_rc" -eq 77 ]; then
+        printf 'SKIP\t%s\texit 77\n' "$_rel" >"$_res_file"
+    elif [ "$_run_rc" -eq 64 ]; then
+        printf 'HARNESS\t%s\texit 64\n' "$_rel" >"$_res_file"
+    elif [ "$_run_rc" -eq 124 ]; then
+        printf 'FAIL\t%s\ttimed out after %ss\n' "$_rel" "$CFG_TIMEOUT" >"$_res_file"
+    else
+        _tail=$(tail -n 1 "$_rlog" 2>/dev/null | tr '\t\r\n' '   ' || true)
+        printf 'FAIL\t%s\texit %s: %s\n' "$_rel" "$_run_rc" "$_tail" >"$_res_file"
+    fi
+    rm -f "$_bin" "${_out_base}.rt.a"
+    return 0
+}
+
+# Worker entrypoint when invoked via xargs -P
+if [ "$CFG_WORKER_MODE" -eq 1 ]; then
+    run_one_test "$W_ROOT" "$W_CORE_DIR" "$W_FILE" "$W_OUT_BASE" "$W_RES_FILE"
+    exit 0
+fi
+
+WORK=""
+cleanup() {
+    if [ -n "$WORK" ] && [ -d "$WORK" ]; then
+        rm -rf "$WORK"
+    fi
+}
+on_signal() {
+    cleanup
+    printf 'ERROR — nothing was checked (interrupted)\n'
+    exit 2
+}
+trap cleanup EXIT
+trap on_signal INT TERM HUP
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/simple-c-selfchecks.XXXXXX") || verdict_error "mktemp failed"
+
+# Run full suite against a root directory. Sets global counters.
+run_suite() {
+    _s_root="$1"
+    _s_work="$2"
+    _s_filter="$3"
+
+    S_TOTAL=0
+    S_PASS=0
+    S_SKIP=0
+    S_FIXTURE=0
+    S_HARNESS=0
+    S_FAIL=0
+    S_UNBUILT=0
+    S_FAIL_LIST=""
+    S_UNBUILT_LIST=""
+
+    _tdir="$_s_root/src/runtime/test"
+    [ -d "$_tdir" ] || return 2
+
+    mkdir -p "$_s_work"
+    _list="$_s_work/tests.txt"
+    find "$_tdir" -maxdepth 1 -type f -name '*.c' -print | LC_ALL=C sort >"$_list.all"
+    if [ -n "$_s_filter" ]; then
+        grep -F "$_s_filter" "$_list.all" >"$_list" || : >"$_list"
+    else
+        cp "$_list.all" "$_list"
+    fi
+    [ -s "$_list" ] || return 2
+
+    _core_dir="$_s_work/core_c"
+    build_core_c_archive "$_s_root" "$_core_dir" || return 3
+
+    _res_dir="$_s_work/results"
+    _bin_dir="$_s_work/bins"
+    mkdir -p "$_res_dir" "$_bin_dir"
+
+    _idx=0
+    : >"$_s_work/work_args.txt"
+    while IFS= read -r _f; do
+        [ -n "$_f" ] || continue
+        _idx=$((_idx + 1))
+        _pad=$(printf '%05d' "$_idx")
+        printf '%s\n%s\n%s\n' "$_f" "$_bin_dir/$_pad" "$_res_dir/$_pad.res" >>"$_s_work/work_args.txt"
+    done <"$_list"
+
+    xargs -P "$CFG_JOBS" -n 3 sh "$0" --timeout "$CFG_TIMEOUT" --_worker "$_s_root" "$_core_dir" <"$_s_work/work_args.txt"
+
+    _tab=$(printf '\t')
+    for _rf in "$_res_dir"/*.res; do
+        [ -f "$_rf" ] || continue
+        IFS="$_tab" read -r _st _rel _det <"$_rf"
+        S_TOTAL=$((S_TOTAL + 1))
+        case "$_st" in
+            PASS)
+                S_PASS=$((S_PASS + 1))
+                [ "$CFG_VERBOSE" -eq 1 ] && printf '  PASS     %s\n' "$_rel"
+                ;;
+            SKIP)
+                S_SKIP=$((S_SKIP + 1))
+                [ "$CFG_VERBOSE" -eq 1 ] && printf '  SKIP     %s (%s)\n' "$_rel" "$_det"
+                ;;
+            FIXTURE)
+                S_FIXTURE=$((S_FIXTURE + 1))
+                [ "$CFG_VERBOSE" -eq 1 ] && printf '  FIXTURE  %s (%s)\n' "$_rel" "$_det"
+                ;;
+            HARNESS)
+                S_HARNESS=$((S_HARNESS + 1))
+                [ "$CFG_VERBOSE" -eq 1 ] && printf '  HARNESS  %s (%s)\n' "$_rel" "$_det"
+                ;;
+            FAIL)
+                S_FAIL=$((S_FAIL + 1))
+                S_FAIL_LIST="${S_FAIL_LIST:+${S_FAIL_LIST} }${_rel}"
+                printf '  FAIL     %s (%s)\n' "$_rel" "$_det"
+                ;;
+            UNBUILT)
+                S_UNBUILT=$((S_UNBUILT + 1))
+                S_UNBUILT_LIST="${S_UNBUILT_LIST:+${S_UNBUILT_LIST} }${_rel}"
+                printf '  UNBUILT  %s (%s)\n' "$_rel" "$_det"
+                ;;
+        esac
+    done
+    return 0
+}
+
+selftest() {
+    _fx="$WORK/selftest_repo"
+    mkdir -p "$_fx/src/compiler/70.backend/backend" "$_fx/src/runtime/platform" "$_fx/src/runtime/test"
+
+    cat >"$_fx/src/compiler/70.backend/backend/runtime_compiler.spl" <<'EOF'
+pub fn runtime_core_c_sources_v1() -> [text]:
+    ["fx_core_owner"]
+
+pub fn runtime_core_c_platform_sources_v1(target_os: text) -> [text]:
+    if target_os == "linux":
+        return ["platform/fx_plat"]
+    if target_os == "macos":
+        return ["platform/fx_plat"]
+    if target_os == "freebsd":
+        return ["platform/fx_plat"]
+    if target_os == "windows":
+        return ["platform/fx_plat"]
+    []
+EOF
+
+    cat >"$_fx/src/runtime/fx_core_owner.c" <<'EOF'
+int fx_core_add(int a, int b) { return a + b; }
+EOF
+
+    cat >"$_fx/src/runtime/platform/fx_plat.c" <<'EOF'
+int fx_plat_magic(void) { return 42; }
+EOF
+
+    # 1. PASS: links against core-C archive + platform owner
+    cat >"$_fx/src/runtime/test/01_pass_selfcheck.c" <<'EOF'
+extern int fx_core_add(int a, int b);
+extern int fx_plat_magic(void);
+int main(void) { return (fx_core_add(20, 22) == fx_plat_magic()) ? 0 : 1; }
+EOF
+
+    # 2. PASS with unity include of core owner (no duplicate symbol error)
+    cat >"$_fx/src/runtime/test/02_unity_selfcheck.c" <<'EOF'
+#include "../fx_core_owner.c"
+int main(void) { return (fx_core_add(3, 4) == 7) ? 0 : 1; }
+EOF
+
+    # 3. FIXTURE: helper with no main()
+    cat >"$_fx/src/runtime/test/03_fixture.c" <<'EOF'
+int fx_helper_only(int x) { return x * 2; }
+EOF
+
+    # 4. SKIP via compile-time #error host gate
+    cat >"$_fx/src/runtime/test/04_skip_error_selfcheck.c" <<'EOF'
+#error "unsupported host OS for this test"
+int main(void) { return 0; }
+EOF
+
+    # 5. SKIP via runtime exit 77
+    cat >"$_fx/src/runtime/test/05_skip_77_selfcheck.c" <<'EOF'
+int main(void) { return 77; }
+EOF
+
+    # 6. HARNESS via runtime exit 64
+    cat >"$_fx/src/runtime/test/06_harness_64_selfcheck.c" <<'EOF'
+int main(void) { return 64; }
+EOF
+
+    # 7. FAIL via runtime exit 1
+    cat >"$_fx/src/runtime/test/07_fail_selfcheck.c" <<'EOF'
+int main(void) { return 1; }
+EOF
+
+    # 8. UNBUILT via real C error
+    cat >"$_fx/src/runtime/test/08_unbuilt_selfcheck.c" <<'EOF'
+int main(void) { return undefined_symbol_xyz(); }
+EOF
+
+    # 9. PASS with comment mentioning __wrap_nonexistent( (must not inject bogus --wrap)
+    cat >"$_fx/src/runtime/test/09_comment_wrap_selfcheck.c" <<'EOF'
+/* Reference note: __wrap_nonexistent(0) in comment must be ignored. */
+extern int fx_core_add(int a, int b);
+int main(void) { return (fx_core_add(1, 2) == 3) ? 0 : 1; }
+EOF
+
+    _rc=0
+    run_suite "$_fx" "$WORK/selftest_run" "" >/dev/null 2>&1 || _rc=$?
+    [ "$_rc" -eq 0 ] || { printf 'selftest: suite rc=%s\n' "$_rc" >&2; return 1; }
+    [ "$S_TOTAL" -eq 9 ] || { printf 'selftest: total=%s want 9\n' "$S_TOTAL" >&2; return 1; }
+    [ "$S_PASS" -eq 3 ] || { printf 'selftest: pass=%s want 3\n' "$S_PASS" >&2; return 1; }
+    [ "$S_FIXTURE" -eq 1 ] || { printf 'selftest: fixture=%s want 1\n' "$S_FIXTURE" >&2; return 1; }
+    [ "$S_SKIP" -eq 2 ] || { printf 'selftest: skip=%s want 2\n' "$S_SKIP" >&2; return 1; }
+    [ "$S_HARNESS" -eq 1 ] || { printf 'selftest: harness=%s want 1\n' "$S_HARNESS" >&2; return 1; }
+    [ "$S_FAIL" -eq 1 ] || { printf 'selftest: fail=%s want 1\n' "$S_FAIL" >&2; return 1; }
+    [ "$S_UNBUILT" -eq 1 ] || { printf 'selftest: unbuilt=%s want 1\n' "$S_UNBUILT" >&2; return 1; }
+
+    # 10. Non-vacuity: empty test dir returns 2
+    _empty="$WORK/selftest_empty"
+    mkdir -p "$_empty/src/runtime/test"
+    _erc=0
+    run_suite "$_empty" "$WORK/selftest_empty_run" "" >/dev/null 2>&1 || _erc=$?
+    [ "$_erc" -eq 2 ] || { printf 'selftest: empty dir rc=%s want 2\n' "$_erc" >&2; return 1; }
+
+    return 0
+}
+
+if [ "$CFG_SELFTEST" -eq 1 ]; then
+    if selftest; then
+        verdict_pass "selftest 10 fixture(s) checked (PASS/unity/comment-wrap/FIXTURE/SKIP-#error/SKIP-77/HARNESS-64/FAIL/UNBUILT/non-vacuity)"
+    else
+        verdict_error "selftest failed"
+    fi
+fi
+
+_suite_rc=0
+run_suite "$CFG_ROOT" "$WORK/run" "$CFG_FILTER" || _suite_rc=$?
+if [ "$_suite_rc" -eq 2 ]; then
+    verdict_error "no C selfcheck files found under $CFG_ROOT/src/runtime/test"
+elif [ "$_suite_rc" -eq 3 ]; then
+    verdict_error "failed to build canonical core-C runtime archive"
+elif [ "$_suite_rc" -ne 0 ]; then
+    verdict_error "unexpected runner error (rc=$_suite_rc)"
+fi
+
+_summary="$S_TOTAL C selfcheck file(s): $S_PASS PASS, $S_SKIP SKIP, $S_FIXTURE FIXTURE, $S_HARNESS HARNESS, $S_FAIL FAIL, $S_UNBUILT UNBUILT"
+if [ "$S_FAIL" -gt 0 ] || [ "$S_UNBUILT" -gt 0 ]; then
+    verdict_fail "$_summary"
+fi
+if [ "$S_PASS" -eq 0 ]; then
+    verdict_error "0 tests passed ($_summary)"
+fi
+verdict_pass "$_summary"
