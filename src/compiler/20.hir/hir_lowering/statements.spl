@@ -363,7 +363,10 @@ impl HirLowering:
             if bind_optional_payload or (source.implicit_option_binding and hir_accessor_reads_place(binding_kind)):
                 val element: HirType = self.binding_optional_read_element(binding_kind, source.span)
                 if binding_int_is_sized(element): return element
-            self.binding_kind_type(binding_kind, source.span)
+            val looked_up: HirType = self.dict_get_result_type(binding_kind, source.span)
+            match looked_up.kind:
+                case HirTypeKind.Error: self.binding_kind_type(binding_kind, source.span)
+                case _: looked_up
         # Attribute and symbol lookup must share the same optional projection.
         # Unwrap exactly once so nested optionals retain their inner optional.
         if bind_optional_payload:
@@ -371,6 +374,23 @@ impl HirLowering:
                 case HirTypeKind.Optional(payload): return payload
                 case _: ()
         resolved
+
+    fn dict_get_result_type(kind: HirExprKind, span: Span) -> HirType:
+        """`Result<T, E>?` for `d.get(k)` over a dictionary of Results, so that
+        `d.get(k)?.is_err()` navigates to the Result; Error otherwise."""
+        match kind:
+            case HirExprKind.MethodCall(receiver, "get", args, _):
+                val container: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, span)
+                match container.kind:
+                    case HirTypeKind.Dict(_, value):
+                        match value.kind:
+                            case HirTypeKind.Result(_, _):
+                                if args.len() == 1:
+                                    return HirType(kind: HirTypeKind.Optional(value), span: span)
+                            case _: ()
+                    case _: ()
+            case _: ()
+        HirType(kind: HirTypeKind.Error, span: span)
 
     fn class_equality_owner_v1(ty: HirType) -> i64:
         """Symbol id of the class when `ty` is a class, or an optional, tuple,

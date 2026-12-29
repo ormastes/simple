@@ -36,6 +36,7 @@ fn find(there: bool) -> Leaf?:
     if there: Some(Leaf(size: 4)) else: None
 fn note():
     pass
+type Loaded = Result<Leaf, text>
 """
 val ON_RESULT = """
 fn field(ok: bool) -> Result<i64, text>:
@@ -48,6 +49,10 @@ fn local(ok: bool) -> Result<i64, text>:
     Ok(r?.size)
 fn chain(a: bool, b: bool) -> Result<i64, text>:
     Ok(load(a)?.parent(b)?.size)
+fn aliased(ok: bool) -> Loaded:
+    load(ok)
+fn alias_field(ok: bool) -> Result<i64, text>:
+    Ok(aliased(ok)?.size)
 fn deferred(a: bool, b: bool) -> Result<i64, text>:
     defer:
         note()
@@ -62,6 +67,9 @@ fn navigate_deferred(there: bool) -> Result<i64, text>:
     Ok(find(there)?.doubled() ?? 0)
 fn then_result(there: bool, ok: bool) -> Result<i64, text>:
     Ok(find(there)?.parent(ok)?.size ?? 0)
+fn then_local(there: bool, ok: bool) -> Result<i64, text>:
+    val r = find(there)?.parent(ok)
+    Ok(r?.size ?? 0)
 """
 val ON_UNKNOWN = """
 fn length(x: Any) -> Result<i64, text>:
@@ -90,6 +98,10 @@ fn type_errors(source: text) -> [text]:
         found.push("{e}")
     found
 
+# The type errors that stop a build.
+fn build_errors(source: text) -> [text]:
+    collect_module_fn_value_receipt_v1("chain", lowered(source)).errors
+
 # Fatal MIR errors, then the functions that test a value for an Err at run time.
 fn mir_report(source: text) -> [text]:
     val hir = lowered(source)
@@ -109,6 +121,11 @@ describe "`?.` on a Result in the later stages":
     it "type checks a Result chain":
         expect(type_errors(DECLS + ON_RESULT)).to_equal([])
 
+    it "type checks an optional and a mixed chain":
+        expect(build_errors(DECLS + ON_OPTIONAL)).to_equal([])
+        val wrong = "fn bad(there: bool) -> Result<text, text>:\n    val s: text = find(there)?.parent(true)?.size ?? 0\n    Ok(s)\n"
+        expect(type_errors(DECLS + wrong).len()).to_be_greater_than(type_errors(DECLS).len())
+
     it "lowers a Result and an optional receiver without a run-time type test":
         expect(mir_report(DECLS + ON_RESULT)).to_equal([])
         expect(mir_report(DECLS + ON_OPTIONAL)).to_equal([])
@@ -116,8 +133,7 @@ describe "`?.` on a Result in the later stages":
     it "lowers the program of the native fence without an error":
         val program = read_file_text("test/fixtures/language/result_member_chain/main.spl")
         expect(program).to_contain("fn chain_optional")
-        # The receipt holds the type errors that stop a build.
-        expect(collect_module_fn_value_receipt_v1("chain", lowered(program)).errors).to_equal([])
+        expect(build_errors(program)).to_equal([])
         expect(mir_report(program)).to_equal([])
 
     it "tests an unknown receiver for an Err at run time":

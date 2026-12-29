@@ -459,6 +459,8 @@ impl HirLowering:
         payload and is never marked."""
         self.if_val_scope = if bind_optional_payload: self.symbols.current_scope.id else: -1
         if bind_optional_payload: self.name_if_val_shadow_v1(symbol_id)
+        if not has_annotation and not bind_optional_payload and self.is_chain_link_value(init):
+            self.chain_result_locals[symbol_id] = true
         if has_annotation or bind_optional_payload or sym_type.is_some():
             return
         match init.kind:
@@ -3573,7 +3575,8 @@ impl HirLowering:
 #     non-nil value) is accessed, an absent one yields nil, and a chain
 #     short-circuits on the first absent link.
 # OC_BY_VALUE: the type is unknown here, or it is the value of a navigating link
-#     whose member returns a Result (nil, Ok or Err). Navigates as above, and
+#     whose member returns a Result (nil, Ok or Err), also when an unannotated
+#     local holds that value. Navigates as above, and
 #     the opened receiver goes through `?`: an Err returns, an Ok is opened, any
 #     other value is itself (`hir_is_chain_temp`). So an Err is never dropped.
 #
@@ -3662,14 +3665,23 @@ impl HirLowering:
                     return OC_BY_VALUE
                 match payload.kind:
                     # A declared `Result<T, E>?` navigates to the Result. Only
-                    # the value of an inner link is a Result that may be nil.
+                    # the value of a link is a Result that may be nil.
                     case HirTypeKind.Result(_, _):
-                        if optional_chain_spine_depth(operand) > 0: return OC_BY_VALUE
+                        if self.is_chain_link_value(operand): return OC_BY_VALUE
                     case _: ()
             case _:
                 if self.type_may_hide_result(probe_type):
                     return OC_BY_VALUE
         OC_NAVIGATE
+
+    fn is_chain_link_value(value: Expr) -> bool:
+        """The value of a `?.` link, or an unannotated local that holds one."""
+        match value.kind:
+            case ExprKind.Ident(name):
+                val raw: i64 = self.symbols.lookup_or_invalid(name).id
+                return raw >= 0 and self.chain_result_locals.contains_key(raw)
+            case _: ()
+        optional_chain_spine_depth(value) > 0
 
     fn type_may_hide_result(ty: HirType) -> bool:
         """True when a value of static type `ty` can be a `Result` that the type
