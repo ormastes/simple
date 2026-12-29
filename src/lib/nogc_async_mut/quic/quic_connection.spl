@@ -118,6 +118,11 @@ class _QuicLiveSess:
     outgoing: [[u8]]
     pending_events: [QuicStreamEventItem]
 
+val QUIC_MAX_LIVE_SESSIONS: i64 = 1024
+val QUIC_MAX_PENDING_EVENTS: i64 = 256
+val QUIC_MAX_OUTGOING_PACKETS: i64 = 256
+val QUIC_MAX_STREAM_FRAME_BYTES: i64 = 65536
+
 var _QSESS: Dict<i64, _QuicLiveSess> = {}
 var _QNEXT: i64 = 1
 
@@ -442,7 +447,8 @@ fn _qfac_feed_sess_at(mut s: _QuicLiveSess, data: [u8], now_ms: i64):
                                 val fin = has_fin and st.receive_fin(soff + flen)
                                 s.streams[sid] = st
                                 if fresh.len() > 0 or fin:
-                                    s.pending_events.push(QuicStreamEventItem(stream_id: sid, data: fresh, fin: fin, closed: fin and st.is_closed()))
+                                    if s.pending_events.len() < QUIC_MAX_PENDING_EVENTS:
+                                        s.pending_events.push(QuicStreamEventItem(stream_id: sid, data: fresh, fin: fin, closed: fin and st.is_closed()))
                             else:
                                 break
                 if pkt.total_len <= 0 or s.closed:
@@ -453,7 +459,11 @@ fn _qfac_feed_sess(mut s: _QuicLiveSess, data: [u8]):
     _qfac_feed_sess_at(s, data, 0)
 
 fn _qfac_sync(h: i64, s: _QuicLiveSess) -> QuicConnection:
-    _QSESS[h] = s
+    if s.closed:
+        if _QSESS.contains(h):
+            _QSESS.remove(h)
+    else:
+        _QSESS[h] = s
     QuicConnection { handle: h, is_server: s.is_server, established: s.established, closed: s.closed }
 
 # ============================================================================
@@ -467,6 +477,8 @@ pub fn quic_connection_is_usable(conn: QuicConnection) -> bool:
 
 pub fn quic_accept(scid: text, config: QuicConfig) -> QuicConnection:
     if not quic_provider_is_usable(quic_provider_check()):
+        return _qfac_closed(true)
+    if _QSESS.len() >= QUIC_MAX_LIVE_SESSIONS:
         return _qfac_closed(true)
     val cid = _qfac_decode_cid(scid)
     if cid.len() == 0 or config.cert_chain.len() == 0 or config.private_key_der_or_seed.len() == 0 or config.now_unix_seconds <= 0:
@@ -499,6 +511,8 @@ pub fn quic_accept(scid: text, config: QuicConfig) -> QuicConnection:
 
 pub fn quic_connect(server_name: text, scid: text, config: QuicConfig) -> QuicConnection:
     if not quic_provider_is_usable(quic_provider_check()):
+        return _qfac_closed(false)
+    if _QSESS.len() >= QUIC_MAX_LIVE_SESSIONS:
         return _qfac_closed(false)
     val cid = _qfac_decode_cid(scid)
     val host = if server_name.len() > 0: server_name else: config.server_name
@@ -604,10 +618,10 @@ pub fn quic_stream_recv(conn: QuicConnection, stream_id: i64, buf_size: i64) -> 
 
 @allow(primitive_api)
 pub fn quic_stream_send_bytes(conn: QuicConnection, stream_id: i64, data: [u8], fin: bool) -> i64:
-    if not quic_connection_is_usable(conn):
+    if not quic_connection_is_usable(conn) or stream_id < 0 or data.len() > QUIC_MAX_STREAM_FRAME_BYTES:
         return -1
     var s = _QSESS[conn.handle]
-    if not s.established:
+    if not s.established or s.outgoing.len() >= QUIC_MAX_OUTGOING_PACKETS:
         return -1
     val tx = if s.is_server: s.crypto.server_app_keys else: s.crypto.client_app_keys
     if tx.is_none():
@@ -620,6 +634,8 @@ pub fn quic_stream_send_bytes(conn: QuicConnection, stream_id: i64, data: [u8], 
         if fin: st.apply_event(StreamEvent.LocalFinished)
         s.streams[stream_id] = st
     else:
+        if s.streams.len() >= 100:
+            return -1
         var st = QuicStream.create(stream_id, 65536)
         st.send_offset = data.len()
         if fin: st.apply_event(StreamEvent.LocalFinished)
@@ -640,7 +656,7 @@ pub fn quic_close(conn: QuicConnection, _reason: text) -> QuicConnection:
     if conn.handle > 0 and _QSESS.contains(conn.handle):
         var s = _QSESS[conn.handle]
         _qfac_cancel(s)
-        _QSESS[conn.handle] = s
+        _QSESS.remove(conn.handle)
     _qfac_closed(conn.is_server)
 
 @allow(primitive_api)
@@ -677,10 +693,16 @@ fn quic_handle_feed(handle: i64, data: [u8]) -> (bool, bool):
         return (false, true)
     var s = _QSESS[handle]
     if s.closed:
+        _QSESS.remove(handle)
         return (false, true)
     _qfac_feed_sess(s, data)
-    _QSESS[handle] = s
-    (s.established, s.closed)
+    val est = s.established
+    val closed = s.closed
+    if closed:
+        _QSESS.remove(handle)
+    else:
+        _QSESS[handle] = s
+    (est, closed)
 
 fn quic_handle_take_outgoing(handle: i64) -> [[u8]]:
     if handle <= 0 or not _QSESS.contains(handle):
@@ -701,10 +723,10 @@ fn quic_handle_take_events(handle: i64) -> [QuicStreamEventItem]:
     evs
 
 fn quic_handle_send_bytes(handle: i64, stream_id: i64, data: [u8], fin: bool) -> i64:
-    if handle <= 0 or not _QSESS.contains(handle):
+    if handle <= 0 or not _QSESS.contains(handle) or stream_id < 0 or data.len() > QUIC_MAX_STREAM_FRAME_BYTES:
         return -1
     var s = _QSESS[handle]
-    if s.closed or not s.established:
+    if s.closed or not s.established or s.outgoing.len() >= QUIC_MAX_OUTGOING_PACKETS:
         return -1
     val tx = if s.is_server: s.crypto.server_app_keys else: s.crypto.client_app_keys
     if tx.is_none():
@@ -717,6 +739,8 @@ fn quic_handle_send_bytes(handle: i64, stream_id: i64, data: [u8], fin: bool) ->
         if fin: st.apply_event(StreamEvent.LocalFinished)
         s.streams[stream_id] = st
     else:
+        if s.streams.len() >= 100:
+            return -1
         var st = QuicStream.create(stream_id, 65536)
         st.send_offset = data.len()
         if fin: st.apply_event(StreamEvent.LocalFinished)
@@ -733,7 +757,7 @@ fn quic_handle_close(handle: i64):
     if handle > 0 and _QSESS.contains(handle):
         var s = _QSESS[handle]
         _qfac_cancel(s)
-        _QSESS[handle] = s
+        _QSESS.remove(handle)
 
 export quic_handle_feed, quic_handle_take_outgoing, quic_handle_take_events
 export quic_handle_send_bytes, quic_handle_close
