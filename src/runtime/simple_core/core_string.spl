@@ -670,13 +670,13 @@ fn remove_string_record_locked(record: i64, ptr: i64):
         string_registry_occupied = 0
         string_char_cursor_reset()
 
-# Transient-string support (2026-08-31, spec: runtime_native.c
-# RT_CORE_STRING_FLAG_TRANSIENT on RtCoreString.reserved). The pure-lane
-# string header keeps its kind magic in the LOW 32 bits of the first word
-# (string_ptr masks with 4294967295), so bit 32 of that word is free and
-# carries the transient flag here. This lane has no shared short cache or
-# literal intern, so C's RT_CORE_STRING_FLAG_SHARED exemption has no
-# pure-lane counterpart (nothing ever sets shared).
+# Transient and shared string flags (spec: runtime_native.c
+# RT_CORE_STRING_FLAG_TRANSIENT / RT_CORE_STRING_FLAG_SHARED on
+# RtCoreString.reserved). The pure-lane string header keeps its kind magic in
+# the LOW 32 bits of word 0 (string_ptr masks with 4294967295), bit 32 is the
+# transient flag, bits 33-34 are the lazy is-ASCII cache, and bit 35 is the
+# shared flag (set on rt_string_new_literal and len <= 1 strings so
+# rt_string_free and scope-end reclamation always refuse them, matching C/Rust).
 
 # On the Linux AArch64 pthread lane the low four bytes are immutable after
 # publication. Reading only these bytes keeps kind probes independent of
@@ -721,8 +721,24 @@ fn string_transient_flag(ptr: i64) -> i64:
 # ADR-005 is-ASCII cache, also in the free high bits of header word 0:
 # bit 33 = state computed, bit 34 = every byte < 128. Computed once, lazily,
 # by the first char-indexed read (strings are immutable once returned).
+# Bit 35 = shared/immortal string flag (matching C's RT_CORE_STRING_FLAG_SHARED
+# and Rust's RT_STRING_FLAG_SHARED; fits in byte 4 for AArch64 byte-locked updates).
 val STRING_ASCII_KNOWN_BIT = 8589934592
 val STRING_ASCII_YES_BIT = 17179869184
+val STRING_SHARED_BIT = 34359738368
+
+fn string_shared_flag(ptr: i64) -> i64:
+    return string_flags_locked(ptr) & STRING_SHARED_BIT
+
+fn mark_string_shared(value: i64):
+    val held = string_metadata_enter()
+    val ptr = registered_string_ptr_locked(value)
+    if ptr > 0:
+        # Shared strings are never reclaimed by rt_string_free or transient
+        # scope end: clear the transient bit and set STRING_SHARED_BIT together.
+        val word = string_flags_locked(ptr)
+        string_write_flags_locked(ptr, (word & -4294967297) | STRING_SHARED_BIT)
+    string_metadata_leave(held)
 
 # 1 = all-ASCII, 0 = contains a non-ASCII byte. O(len) once, then O(1).
 fn string_ascii_state(ptr: i64) -> i64:
@@ -775,9 +791,9 @@ fn string_promote_clear_locked(ptr: i64) -> i64:
     string_write_flags_locked(ptr, word & -4294967297)
     return 1
 
-# Same caller-owned unique-reference contract as the public C primitive.
-# This lane has no shared short-string/literal cache (see above). A borrowed
-# data pointer or retired/non-string handle is refused, never guessed freeable.
+# Same caller-owned unique-reference contract as the public C/Rust primitive:
+# refuses non-strings, unregistered/already-freed handles, and STRING_SHARED_BIT
+# strings (rt_string_new_literal and len <= 1 strings), returning 0 without free.
 pub fn rt_string_free(value: i64) -> i64:
     if (value & 7) != 1:
         return 0
@@ -791,6 +807,9 @@ fn string_release_owner(ptr: i64, expected: i64, transient_only: bool) -> i64:
     val held = string_metadata_enter()
     val record = string_registry_record_locked(ptr)
     if record == 0:
+        string_metadata_leave(held)
+        return 0
+    if string_shared_flag(ptr) != 0:
         string_metadata_leave(held)
         return 0
     val generation = _sffi_core_string_spl_load_i64(record, 8)
@@ -818,7 +837,7 @@ fn string_release_owner(ptr: i64, expected: i64, transient_only: bool) -> i64:
     val current = string_registry_record_locked(ptr)
     var removable = false
     if current != 0 and _sffi_core_string_spl_load_i64(current, 8) == generation:
-        removable = not transient_only or string_transient_flag(ptr) != 0
+        removable = string_shared_flag(ptr) == 0 and (not transient_only or string_transient_flag(ptr) != 0)
         if removable:
             remove_string_record_locked(current, ptr)
     string_metadata_leave(acquired)
@@ -1018,10 +1037,15 @@ pub fn rt_string_new(bytes: i64, len: i64) -> i64:
         return 3
     if len > 0:
         _sffi_core_string_memcpy(ptr + 16, bytes, len)
+    if len <= 1:
+        mark_string_shared(out)
     return out
 
 pub fn rt_string_new_literal(bytes: i64, len: i64) -> i64:
-    rt_string_new(bytes, len)
+    val out = rt_string_new(bytes, len)
+    if out != 3:
+        mark_string_shared(out)
+    return out
 
 pub fn rt_text_slice_audit_note_range(src: i64, src_len: i64, begin: i64, finish: i64) -> i64:
     if src < 1 or src_len < 0 or begin < 0 or finish < begin or finish > src_len:
@@ -3211,7 +3235,10 @@ pub fn rt_string_to_upper(value: i64) -> i64:
         return value
     val len = string_len_ptr(ptr)
     if len < 1:
-        return value
+        val empty = alloc_string(0)
+        if empty != 3:
+            mark_string_shared(empty)
+        return empty
     val out = alloc_string(len)
     val out_ptr = string_ptr(out)
     if out_ptr < 1:
@@ -3232,7 +3259,10 @@ pub fn rt_string_to_lower(value: i64) -> i64:
         return value
     val len = string_len_ptr(ptr)
     if len < 1:
-        return value
+        val empty = alloc_string(0)
+        if empty != 3:
+            mark_string_shared(empty)
+        return empty
     val out = alloc_string(len)
     val out_ptr = string_ptr(out)
     if out_ptr < 1:

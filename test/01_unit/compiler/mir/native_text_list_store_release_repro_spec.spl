@@ -1,0 +1,71 @@
+# @cover src/compiler/50.mir/array_move/text_array_elem_release_v1.spl
+# @cover src/compiler/50.mir/array_move/text_accum_release_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Replacing or dropping fresh text elements in a sole-owner `[text]` list frees them
+
+Reproducer for `native_text_list_store_leaks_replaced_element_2026-12-24`:
+Storing fresh strings (`o[0] = "n{i}"`, fresh locals, `trim`/`to_upper`/`to_text`,
+or `[""; N]` slots) into a sole-owner `[text]` list and dropping sole-owner `[text]`
+lists filled with fresh strings previously leaked ~80 bytes per string (~80 MiB per
+1M strings). With `text_array_elem_release_v1`, peak `VmHWM` stays flat under 16 MiB
+with glibc `M_PERTURB=165` active.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Fresh text list store and drop release, native repro":
+    if host_os() != "linux":
+        skip("keeps VmHWM flat across fresh text stores and dropped [text] lists", "the link line uses Linux linker flags")
+    else:
+        it "frees replaced fresh texts across interp, local, call, repeat, and literal stores":
+            step("Run 200000 stores per category (~1M fresh text stores total) and check VmHWM < 16384 KiB")
+            val src = r"""extern fn rt_process_hwm_kib() -> i64
+
+fn main():
+    var o1: [text] = [""]
+    for i in 0..200000:
+        o1[0] = "n{i}-0123456789012345678901234"
+    var o2: [text] = [""]
+    for i in 0..200000:
+        val s = "m{i}-0123456789012345678901234"
+        o2[0] = s
+    var o3: [text] = [""]
+    val raw = "  hello world 01234567890123456789  "
+    for i in 0..200000:
+        o3[0] = raw.trim()
+    var o4: [text] = [""]
+    for i in 0..200000:
+        o4[0] = raw.to_upper()
+    var o5: [text] = [""; 4]
+    for i in 0..200000:
+        o5[i % 4] = "r{i}-0123456789012345678901234"
+    val hwm = rt_process_hwm_kib()
+    val bounded = hwm > 0 and hwm < 16384
+    print "o1={o1[0]} o2={o2[0]} o3={o3[0]} o5={o5[3]} bounded={bounded}"
+"""
+            expect(native_program_output(src, "text_list_store_replace_repro")).to_equal(
+                "o1=n199999-0123456789012345678901234 o2=m199999-0123456789012345678901234 o3=hello world 01234567890123456789 o5=r199999-0123456789012345678901234 bounded=true\n"
+            )
+
+        it "frees fresh texts inside sole-owner [text] lists dropped in a loop":
+            step("Create and drop 200 lists of 1000 fresh strings each and check VmHWM < 16384 KiB")
+            val src = r"""extern fn rt_process_hwm_kib() -> i64
+
+fn main():
+    var total = 0
+    for j in 0..200:
+        var o: [text] = []
+        for i in 0..1000:
+            o.push("d{j}-{i}-012345678901234567890")
+        total = total + o.len()
+    val hwm = rt_process_hwm_kib()
+    val bounded = hwm > 0 and hwm < 16384
+    print "total={total} bounded={bounded}"
+"""
+            expect(native_program_output(src, "text_list_drop_loop_repro")).to_equal(
+                "total=200000 bounded=true\n"
+            )

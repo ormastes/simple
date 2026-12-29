@@ -1,0 +1,1147 @@
+# Release replaced and dropped elements of a proven sole-owner `[text]` array.
+#
+# Bug: doc/08_tracking/bug/db/native_text_list_store_leaks_replaced_element_2026-12-24.sdn
+#
+# In native AOT LLVM mode (without SIMPLE_NATIVE_TEXT_RC=2/3):
+#   1. Storing a fresh text (`o[0] = "n{i}"`, a fresh local, a fresh string call
+#      result, or a boxed literal) via `rt_array_set(o, idx, new_val)` never
+#      freed the replaced element (~80 bytes leaked per store).
+#   2. Dropping a sole-owner `[text]` list only emitted shallow `rt_array_free`
+#      (because `rt_array_free_deep` refuses the whole array if any slot holds
+#      a shared literal such as `""`).
+#
+# Safety contract (fail-closed):
+#   A container `o` qualifies ONLY when EVERY condition holds across the entire
+#   function MIR:
+#   1. Every instruction and terminator in the function is modelled, and no
+#      transient-scope / heap-promotion hazard call appears in the function.
+#   2. `o` is created freshly in this function by:
+#      - `Aggregate(Array, ops)` where every initial `op` passes rule 5, OR
+#      - `rt_array_new`, OR
+#      - `rt_array_repeat(fill, count)` where `fill` is provably a shared
+#        literal / short-string cache entry (never a non-shared heap string
+#        duplicated across `count` slots).
+#      Parameters, globals, field loads, and call returns never qualify.
+#   3. `o` has at most ONE `LocalKind.Var` in its single-def alias set (blocks
+#      `val q = o` aliasing), is never in `already_freed` (blocks double-free
+#      with `rt_array_free_deep` / `rt_free_deep`), and EVERY use of `o` or any
+#      alias is dominated by its creation and is ONLY:
+#      - receiver (arg 0, non-repeated) of `rt_array_len` / `rt_len`,
+#      - receiver of `rt_array_push(o, v)` / `rt_array_set(o, i, v)` /
+#        `rt_array_insert(o, i, v)` where `v` passes rule 5,
+#      - receiver of `rt_array_get(o, i)` whose result passes rule 4, or
+#      - receiver of `rt_array_free(o)`.
+#      Any return, field/array/dict/global store, capture, user call, pop,
+#      remove, clear, slice, concat, copy, or second `Var` alias disqualifies `o`.
+#   4. Every element read `g = rt_array_get(o, i)` and all of its single-def
+#      aliases (`Copy`/`Move`/`Cast`/`Bitcast`/`rt_interp_cstr`) are consumed
+#      STRICTLY inside the same basic block after `g` by allowlisted borrowing
+#      runtime calls only, with NO `rt_array_set` / `rt_array_insert` /
+#      `rt_array_free` on `o` between `g` and its last use. Any read surviving
+#      across an overwrite, drop, or block boundary disqualifies `o`.
+#   5. Every value `v` stored into `o` (initial aggregate element, push, set,
+#      insert) is EITHER:
+#      - provably a shared/interned/short-cache string (`rt_string_free` safely
+#        returns 0), OR
+#      - a single-def, single-use, never-previously-freed chain rooted at a
+#        known always-fresh runtime string producer (`rt_strcat_tagged`,
+#        `rt_string_new`, `rt_raw_*_to_string`, `rt_string_to_{lower,upper}`,
+#        `rt_text_to_{lower,upper}_ascii`, `rt_string_trim*`), dynamically
+#        re-executed on every cycle reaching the store site (blocks storing the
+#        same local into two slots, reading the RHS local after overwrite, or
+#        storing a loop-invariant fresh string across iterations).
+#
+# Rewrites for proven `o`:
+#   - At `rt_array_set(o, idx, new_val)`:
+#       old = rt_array_get(o, idx)
+#       new_w = Bitcast(new_val, i64)
+#       rt_array_set(o, idx, new_val)
+#       if old != new_w: rt_string_free(old)
+#   - Before `rt_array_free(o)`:
+#       for k in 0..rt_array_len(o): rt_string_free(rt_array_get(o, k))
+#       rt_array_free(o)
+
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirFunction, MirBlock}
+use compiler.mir.mir_types.{MirLocal}
+use compiler.common.diagnostics.span.{Span}
+
+val TAER_SCOPE_HAZARD_FNS: [text] = [
+    "rt_transient_array_scope_begin", "rt_transient_array_scope_pause",
+    "rt_transient_array_scope_end", "rt_transient_heap_promote",
+    "transient_scope_begin", "transient_scope_pause", "transient_scope_end",
+    "transient_promote", "promote_and_release_transient_owner_roots",
+    "promote_and_release_transient_owner_root"
+]
+
+val TAER_EXISTING_FREE_FNS: [text] = [
+    "rt_free", "rt_free_deep", "rt_array_free_deep", "rt_dict_free_deep",
+    "rt_string_free", "rt_string_release_fresh", "rt_enum_release_fresh",
+    "rt_enum_box_free", "rt_option_release_local", "rt_float_option_release_word",
+    "rt_closure_release_fresh", "rt_rc_release", "rt_rc_release_value"
+]
+
+val TAER_FRESH_STR_FNS: [text] = [
+    "rt_strcat_tagged", "rt_string_new",
+    "rt_raw_i64_to_string", "rt_raw_u64_to_string",
+    "rt_raw_f32_to_string", "rt_raw_f64_to_string", "rt_raw_bool_to_string",
+    "rt_string_to_lower", "rt_string_to_upper",
+    "rt_text_to_lower_ascii", "rt_text_to_upper_ascii",
+    "rt_string_trim", "rt_string_trim_start", "rt_string_trim_end"
+]
+
+val TAER_STR_BORROW_FNS: [text] = [
+    "rt_println", "rt_print", "rt_eprint", "rt_eprintln",
+    "rt_strcat_tagged", "rt_string_char_count", "rt_string_len",
+    "rt_strlen", "rt_len", "rt_text_eq_any", "rt_text_cmp_any",
+    "rt_string_eq", "rt_string_contains", "rt_string_starts_with",
+    "rt_string_ends_with", "rt_string_count",
+    "rt_string_to_lower", "rt_string_to_upper",
+    "rt_text_to_lower_ascii", "rt_text_to_upper_ascii",
+    "rt_string_trim", "rt_string_trim_start", "rt_string_trim_end",
+    "rt_string_bytes", "rt_string_split", "rt_string_new",
+    "rt_string_to_int", "rt_string_index_of", "rt_string_hash"
+]
+
+struct TaerUse:
+    block_id: i64
+    index: i64
+    def_id: i64
+    callee: text
+    is_runtime: bool
+    is_copy: bool
+    is_cast: bool
+    is_bounds_check: bool
+    arg_pos: i64
+    arg_count: i64
+    arg_repeated: bool
+    is_term: bool
+
+fn taer_bare_leaf(raw_name: text) -> text:
+    if raw_name == "":
+        return ""
+    var leaf = raw_name
+    val dcol = leaf.rfind("::")
+    if dcol >= 0 and dcol + 2 < leaf.byte_len():
+        leaf = leaf.substring(dcol + 2)
+    val dot = leaf.rfind(".")
+    if dot >= 0 and dot + 1 < leaf.byte_len():
+        leaf = leaf.substring(dot + 1)
+    leaf
+
+fn taer_op_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(l): l.id
+        case Move(l): l.id
+        case _: -1
+
+fn taer_copy_op(op: MirOperand) -> MirOperand:
+    match op.kind:
+        case Move(l): mir_operand_copy(l)
+        case _: op
+
+fn taer_callee_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(MirConstValue.Str(name), _): name
+        case _: ""
+
+fn taer_opt_dest(dest: LocalId?) -> i64:
+    if val d = dest:
+        return d.id
+    -1
+
+fn taer_term_succs(term: MirTerminator) -> [i64]:
+    match term:
+        case Goto(t): [t.id]
+        case If(_, t, e): [t.id, e.id]
+        case Switch(_, cases, def_t):
+            var out: [i64] = []
+            for c in cases:
+                out.push(c.target.id)
+            out.push(def_t.id)
+            out
+        case _: []
+
+fn taer_term_reads(term: MirTerminator) -> [i64]?:
+    match term:
+        case Goto(_) | Unreachable | Abort(_): Some([])
+        case If(c, _, _):
+            val id = taer_op_local(c)
+            Some(if id >= 0: [id] else: [])
+        case Switch(v, _, _):
+            val id = taer_op_local(v)
+            Some(if id >= 0: [id] else: [])
+        case Ret(v_opt):
+            if val v = v_opt:
+                val id = taer_op_local(v)
+                return Some(if id >= 0: [id] else: [])
+            Some([])
+        case _: None
+
+fn taer_record_use(uses: Dict<i64, [TaerUse]>, lid: i64, u: TaerUse) -> Dict<i64, [TaerUse]>:
+    if lid < 0:
+        return uses
+    var out = uses
+    var list: [TaerUse] = []
+    for old_u in out.get(lid) ?? []:
+        list.push(old_u)
+    list.push(u)
+    out[lid] = list
+    out
+
+fn taer_compute_dominators(entry_id: i64, block_ids: [i64], succ_of: Dict<i64, [i64]>) -> (Dict<i64, bool>, Dict<i64, Dict<i64, bool>>):
+    var reachable: Dict<i64, bool> = {}
+    var work: [i64] = [entry_id]
+    var wi = 0
+    while wi < work.len():
+        val b = work[wi]
+        wi = wi + 1
+        if reachable.contains(b):
+            continue
+        reachable[b] = true
+        for nb in succ_of.get(b) ?? []:
+            if not reachable.contains(nb):
+                work.push(nb)
+    var preds_of: Dict<i64, [i64]> = {}
+    var all_reach: Dict<i64, bool> = {}
+    for bid in block_ids:
+        if reachable.contains(bid):
+            all_reach[bid] = true
+            for nb in succ_of.get(bid) ?? []:
+                if reachable.contains(nb):
+                    var ps: [i64] = []
+                    for p in preds_of.get(nb) ?? []:
+                        ps.push(p)
+                    ps.push(bid)
+                    preds_of[nb] = ps
+    var dom: Dict<i64, Dict<i64, bool>> = {}
+    var edom: Dict<i64, bool> = {}
+    edom[entry_id] = true
+    dom[entry_id] = edom
+    for bid in block_ids:
+        if reachable.contains(bid) and bid != entry_id:
+            dom[bid] = all_reach
+    var changed = true
+    while changed:
+        changed = false
+        for bid in block_ids:
+            if not reachable.contains(bid) or bid == entry_id:
+                continue
+            val preds = preds_of.get(bid) ?? []
+            var next_set: Dict<i64, bool> = {}
+            if preds.len() > 0:
+                val first_dom = dom[preds[0]]
+                for cand in block_ids:
+                    if first_dom.contains(cand):
+                        var in_all = true
+                        var pi = 1
+                        while pi < preds.len():
+                            if not dom[preds[pi]].contains(cand):
+                                in_all = false
+                                break
+                            pi = pi + 1
+                        if in_all:
+                            next_set[cand] = true
+            next_set[bid] = true
+            if next_set.len() != dom[bid].len():
+                dom[bid] = next_set
+                changed = true
+    (reachable, dom)
+
+fn taer_can_reach_avoiding(succ_of: Dict<i64, [i64]>, start_bid: i64, target_bid: i64, avoid_bid: i64) -> bool:
+    var seen: Dict<i64, bool> = {}
+    var work: [i64] = []
+    for s in succ_of.get(start_bid) ?? []:
+        if s != avoid_bid:
+            work.push(s)
+    var wi = 0
+    while wi < work.len():
+        val cur = work[wi]
+        wi = wi + 1
+        if cur == target_bid:
+            return true
+        if seen.contains(cur):
+            continue
+        seen[cur] = true
+        for nxt in succ_of.get(cur) ?? []:
+            if nxt != avoid_bid and not seen.contains(nxt):
+                work.push(nxt)
+    false
+
+fn taer_peel_any_uses(
+    start_id: i64,
+    alias_src_of: Dict<i64, i64>,
+    def_count: Dict<i64, i64>,
+    non_var_locals: Dict<i64, bool>
+) -> i64:
+    if start_id < 0 or non_var_locals.contains(start_id) or (def_count.get(start_id) ?? 0) != 1:
+        return -1
+    var cur = start_id
+    var steps = 0
+    while steps < 16 and alias_src_of.contains(cur):
+        val prev = alias_src_of[cur]
+        if prev < 0 or non_var_locals.contains(prev) or (def_count.get(prev) ?? 0) != 1:
+            return -1
+        cur = prev
+        steps = steps + 1
+    cur
+
+fn taer_is_proven_shared_string(
+    op: MirOperand,
+    alias_src_of: Dict<i64, i64>,
+    def_count: Dict<i64, i64>,
+    non_var_locals: Dict<i64, bool>,
+    shared_str_defs: Dict<i64, bool>,
+    const_str_len: Dict<i64, i64>,
+    const_int_val: Dict<i64, i64>,
+    str_new_bytes_src: Dict<i64, i64>,
+    str_new_len_op: Dict<i64, MirOperand>,
+    strlen_src: Dict<i64, i64>,
+    cstr_src: Dict<i64, i64>
+) -> bool:
+    match op.kind:
+        case MirOperandKind.Const(MirConstValue.Str(_), ty):
+            match ty.kind:
+                case MirTypeKind.FuncPtr(_): return false
+                case _: return true
+        case _: ()
+    val lid = taer_op_local(op)
+    val root = taer_peel_any_uses(lid, alias_src_of, def_count, non_var_locals)
+    if root < 0:
+        return false
+    if shared_str_defs.contains(root) or const_str_len.contains(root):
+        return true
+    # `rt_string_new(rt_interp_cstr(Const(Str(s))), len)` where `s.len() <= 1`
+    # AND `len` is `rt_strlen(arg0)` or a constant integer `0..=1` always
+    # returns a shared short-string entry with FLAG_SHARED.
+    if str_new_bytes_src.contains(root) and str_new_len_op.contains(root):
+        val bsrc = taer_peel_any_uses(str_new_bytes_src[root], alias_src_of, def_count, non_var_locals)
+        if bsrc >= 0 and cstr_src.contains(bsrc):
+            val orig = taer_peel_any_uses(cstr_src[bsrc], alias_src_of, def_count, non_var_locals)
+            if orig >= 0 and const_str_len.contains(orig) and const_str_len[orig] <= 1:
+                val lop = str_new_len_op[root]
+                var len_ok = false
+                match lop.kind:
+                    case MirOperandKind.Const(MirConstValue.Int(n), _):
+                        if n >= 0 and n <= 1:
+                            len_ok = true
+                    case _:
+                        val lroot = taer_peel_any_uses(taer_op_local(lop), alias_src_of, def_count, non_var_locals)
+                        if lroot >= 0:
+                            if const_int_val.contains(lroot):
+                                val nv = const_int_val[lroot]
+                                if nv >= 0 and nv <= 1:
+                                    len_ok = true
+                            elif strlen_src.contains(lroot):
+                                val sl_arg = taer_peel_any_uses(strlen_src[lroot], alias_src_of, def_count, non_var_locals)
+                                if sl_arg == bsrc:
+                                    len_ok = true
+                if len_ok:
+                    return true
+    false
+
+fn taer_is_sole_owned_fresh_string(
+    op: MirOperand,
+    site_bid: i64,
+    site_idx: i64,
+    alias_src_of: Dict<i64, i64>,
+    def_count: Dict<i64, i64>,
+    use_count: Dict<i64, i64>,
+    def_block: Dict<i64, i64>,
+    def_index: Dict<i64, i64>,
+    non_var_locals: Dict<i64, bool>,
+    already_freed: Dict<i64, bool>,
+    fresh_str_defs: Dict<i64, bool>,
+    shared_str_defs: Dict<i64, bool>,
+    const_str_len: Dict<i64, i64>,
+    const_int_val: Dict<i64, i64>,
+    str_new_bytes_src: Dict<i64, i64>,
+    str_new_len_op: Dict<i64, MirOperand>,
+    strlen_src: Dict<i64, i64>,
+    cstr_src: Dict<i64, i64>,
+    dom: Dict<i64, Dict<i64, bool>>,
+    succ_of: Dict<i64, [i64]>
+) -> bool:
+    if taer_is_proven_shared_string(op, alias_src_of, def_count, non_var_locals,
+            shared_str_defs, const_str_len, const_int_val,
+            str_new_bytes_src, str_new_len_op, strlen_src, cstr_src):
+        return true
+    val lid = taer_op_local(op)
+    if lid < 0:
+        return false
+    var cur = lid
+    var steps = 0
+    while steps < 16:
+        if non_var_locals.contains(cur) or already_freed.contains(cur):
+            return false
+        if (def_count.get(cur) ?? 0) != 1 or (use_count.get(cur) ?? 0) != 1:
+            return false
+        if not alias_src_of.contains(cur):
+            break
+        cur = alias_src_of[cur]
+        if cur < 0:
+            return false
+        steps = steps + 1
+    if not fresh_str_defs.contains(cur):
+        return false
+    val rb = def_block.get(cur) ?? -1
+    val ri = def_index.get(cur) ?? -1
+    if rb < 0 or not (dom.get(site_bid) ?? {}).contains(rb):
+        return false
+    if rb == site_bid and ri >= site_idx:
+        return false
+    not taer_can_reach_avoiding(succ_of, site_bid, site_bid, rb)
+
+fn taer_rt_string_free_inst(str_local: LocalId, span: Span?) -> MirInst:
+    val no_dest: LocalId? = None
+    val callee = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_string_free"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    MirInst(kind: MirInstKind.Call(no_dest, callee, [mir_operand_copy(str_local)]), span: span)
+
+fn taer_rt_array_get_inst(dest: LocalId, arr_op: MirOperand, idx_op: MirOperand, span: Span?) -> MirInst:
+    val callee = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_array_get"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [MirType.ptr(MirType.i64(), false), MirType.i64()],
+            return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    MirInst(kind: MirInstKind.Call(Some(dest), callee, [arr_op, idx_op]), span: span)
+
+fn taer_rt_array_len_inst(dest: LocalId, arr_op: MirOperand, span: Span?) -> MirInst:
+    val callee = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_array_len"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [MirType.ptr(MirType.i64(), false)],
+            return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    MirInst(kind: MirInstKind.Call(Some(dest), callee, [arr_op]), span: span)
+
+pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
+    """Release replaced elements on `rt_array_set` and remaining elements before
+    `rt_array_free` for local `[text]` arrays proven exclusively owned and
+    holding only fresh single-use or shared strings."""
+    if func.blocks.len() == 0 or func.blocks.len() > 512:
+        return func
+
+    var local_kind: Dict<i64, i64> = {}
+    var non_var_locals: Dict<i64, bool> = {}
+    var next_lid: i64 = 0
+    for l in func.locals:
+        val lid = l.id.id
+        if lid >= next_lid:
+            next_lid = lid + 1
+        match l.kind:
+            case LocalKind.Temp:
+                local_kind[lid] = 0
+            case LocalKind.Var:
+                local_kind[lid] = 1
+            case _:
+                local_kind[lid] = 2
+                non_var_locals[lid] = true
+
+    var def_count: Dict<i64, i64> = {}
+    var use_count: Dict<i64, i64> = {}
+    var def_block: Dict<i64, i64> = {}
+    var def_index: Dict<i64, i64> = {}
+    var uses: Dict<i64, [TaerUse]> = {}
+    var copy_edges: [(i64, i64)] = []
+    var freed_seeds: [i64] = []
+
+    var cand_order: [i64] = []
+    var cand_birth_kind: Dict<i64, i64> = {}     # 1=AggregateArray, 2=rt_array_new, 3=rt_array_repeat
+    var cand_agg_ops: Dict<i64, [MirOperand]> = {}
+    var cand_repeat_fill: Dict<i64, MirOperand> = {}
+
+    var fresh_str_defs: Dict<i64, bool> = {}
+    var shared_str_defs: Dict<i64, bool> = {}
+    var const_str_len: Dict<i64, i64> = {}
+    var const_int_val: Dict<i64, i64> = {}
+    var str_new_bytes_src: Dict<i64, i64> = {}
+    var str_new_len_op: Dict<i64, MirOperand> = {}
+    var strlen_src: Dict<i64, i64> = {}
+    var cstr_src: Dict<i64, i64> = {}
+    var call_args_at: Dict<text, [MirOperand]> = {}
+
+    var block_ids: [i64] = []
+    var succ_of: Dict<i64, [i64]> = {}
+    var max_bid: i64 = 0
+
+    for block in func.blocks:
+        val bid = block.id.id
+        block_ids.push(bid)
+        if bid >= max_bid:
+            max_bid = bid + 1
+        var idx: i64 = 0
+        for inst in block.instructions:
+            match inst.kind:
+                case Const(dest, value, ty):
+                    def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
+                    def_block[dest.id] = bid
+                    def_index[dest.id] = idx
+                    var is_func_ptr = false
+                    match ty.kind:
+                        case MirTypeKind.FuncPtr(_): is_func_ptr = true
+                        case _: ()
+                    match value:
+                        case MirConstValue.Str(s):
+                            if not is_func_ptr:
+                                const_str_len[dest.id] = s.byte_len()
+                        case MirConstValue.Int(n):
+                            const_int_val[dest.id] = n
+                        case _: ()
+                case Copy(dest, src) | Move(dest, src):
+                    def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
+                    def_block[dest.id] = bid
+                    def_index[dest.id] = idx
+                    use_count[src.id] = (use_count.get(src.id) ?? 0) + 1
+                    copy_edges.push((dest.id, src.id))
+                    uses = taer_record_use(uses, src.id, TaerUse(
+                        block_id: bid, index: idx, def_id: dest.id, callee: "",
+                        is_runtime: false, is_copy: true, is_cast: false,
+                        is_bounds_check: false, arg_pos: 0, arg_count: 1,
+                        arg_repeated: false, is_term: false))
+                case Cast(dest, op, _) | Bitcast(dest, op, _):
+                    def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
+                    def_block[dest.id] = bid
+                    def_index[dest.id] = idx
+                    val sid = taer_op_local(op)
+                    if sid >= 0:
+                        use_count[sid] = (use_count.get(sid) ?? 0) + 1
+                        copy_edges.push((dest.id, sid))
+                        uses = taer_record_use(uses, sid, TaerUse(
+                            block_id: bid, index: idx, def_id: dest.id, callee: "",
+                            is_runtime: false, is_copy: false, is_cast: true,
+                            is_bounds_check: false, arg_pos: 0, arg_count: 1,
+                            arg_repeated: false, is_term: false))
+                case BinOp(dest, _, l, r) | CheckedBinOp(dest, _, l, r):
+                    def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
+                    def_block[dest.id] = bid
+                    def_index[dest.id] = idx
+                    for op in [l, r]:
+                        val oid = taer_op_local(op)
+                        if oid >= 0:
+                            use_count[oid] = (use_count.get(oid) ?? 0) + 1
+                            uses = taer_record_use(uses, oid, TaerUse(
+                                block_id: bid, index: idx, def_id: dest.id, callee: "",
+                                is_runtime: false, is_copy: false, is_cast: false,
+                                is_bounds_check: false, arg_pos: 0, arg_count: 2,
+                                arg_repeated: false, is_term: false))
+                case UnaryOp(dest, _, op):
+                    def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
+                    def_block[dest.id] = bid
+                    def_index[dest.id] = idx
+                    val oid = taer_op_local(op)
+                    if oid >= 0:
+                        use_count[oid] = (use_count.get(oid) ?? 0) + 1
+                        uses = taer_record_use(uses, oid, TaerUse(
+                            block_id: bid, index: idx, def_id: dest.id, callee: "",
+                            is_runtime: false, is_copy: false, is_cast: false,
+                            is_bounds_check: false, arg_pos: 0, arg_count: 1,
+                            arg_repeated: false, is_term: false))
+                case Alloc(dest, _) | LoadGlobal(dest, _) | GlobalAddr(dest, _, _):
+                    def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
+                    def_block[dest.id] = bid
+                    def_index[dest.id] = idx
+                case Load(dest, ptr):
+                    def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
+                    def_block[dest.id] = bid
+                    def_index[dest.id] = idx
+                    val pid = taer_op_local(ptr)
+                    if pid >= 0:
+                        use_count[pid] = (use_count.get(pid) ?? 0) + 1
+                        uses = taer_record_use(uses, pid, TaerUse(
+                            block_id: bid, index: idx, def_id: dest.id, callee: "",
+                            is_runtime: false, is_copy: false, is_cast: false,
+                            is_bounds_check: false, arg_pos: 0, arg_count: 1,
+                            arg_repeated: false, is_term: false))
+                case Store(ptr, v):
+                    for op in [ptr, v]:
+                        val oid = taer_op_local(op)
+                        if oid >= 0:
+                            use_count[oid] = (use_count.get(oid) ?? 0) + 1
+                            uses = taer_record_use(uses, oid, TaerUse(
+                                block_id: bid, index: idx, def_id: -1, callee: "",
+                                is_runtime: false, is_copy: false, is_cast: false,
+                                is_bounds_check: false, arg_pos: 0, arg_count: 2,
+                                arg_repeated: false, is_term: false))
+                case StoreGlobal(_, v):
+                    val vid = taer_op_local(v)
+                    if vid >= 0:
+                        use_count[vid] = (use_count.get(vid) ?? 0) + 1
+                        uses = taer_record_use(uses, vid, TaerUse(
+                            block_id: bid, index: idx, def_id: -1, callee: "",
+                            is_runtime: false, is_copy: false, is_cast: false,
+                            is_bounds_check: false, arg_pos: 0, arg_count: 1,
+                            arg_repeated: false, is_term: false))
+                case GetField(dest, base, _):
+                    def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
+                    def_block[dest.id] = bid
+                    def_index[dest.id] = idx
+                    val b_id = taer_op_local(base)
+                    if b_id >= 0:
+                        use_count[b_id] = (use_count.get(b_id) ?? 0) + 1
+                        uses = taer_record_use(uses, b_id, TaerUse(
+                            block_id: bid, index: idx, def_id: dest.id, callee: "",
+                            is_runtime: false, is_copy: false, is_cast: false,
+                            is_bounds_check: false, arg_pos: 0, arg_count: 1,
+                            arg_repeated: false, is_term: false))
+                case SetField(base, _, v):
+                    for op in [base, v]:
+                        val oid = taer_op_local(op)
+                        if oid >= 0:
+                            use_count[oid] = (use_count.get(oid) ?? 0) + 1
+                            uses = taer_record_use(uses, oid, TaerUse(
+                                block_id: bid, index: idx, def_id: -1, callee: "",
+                                is_runtime: false, is_copy: false, is_cast: false,
+                                is_bounds_check: false, arg_pos: 0, arg_count: 2,
+                                arg_repeated: false, is_term: false))
+                case GetElementPtr(dest, base, indices):
+                    def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
+                    def_block[dest.id] = bid
+                    def_index[dest.id] = idx
+                    var all_gep: [MirOperand] = [base]
+                    for ix in indices:
+                        all_gep.push(ix)
+                    for op in all_gep:
+                        val oid = taer_op_local(op)
+                        if oid >= 0:
+                            use_count[oid] = (use_count.get(oid) ?? 0) + 1
+                            uses = taer_record_use(uses, oid, TaerUse(
+                                block_id: bid, index: idx, def_id: dest.id, callee: "",
+                                is_runtime: false, is_copy: false, is_cast: false,
+                                is_bounds_check: false, arg_pos: 0, arg_count: all_gep.len(),
+                                arg_repeated: false, is_term: false))
+                case Aggregate(dest, agg_kind, ops):
+                    def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
+                    def_block[dest.id] = bid
+                    def_index[dest.id] = idx
+                    match agg_kind:
+                        case AggregateKind.Array(_):
+                            if not non_var_locals.contains(dest.id):
+                                if not cand_birth_kind.contains(dest.id):
+                                    cand_order.push(dest.id)
+                                cand_birth_kind[dest.id] = 1
+                                cand_agg_ops[dest.id] = ops
+                        case _: ()
+                    var oi = 0
+                    while oi < ops.len():
+                        val oid = taer_op_local(ops[oi])
+                        if oid >= 0:
+                            use_count[oid] = (use_count.get(oid) ?? 0) + 1
+                            uses = taer_record_use(uses, oid, TaerUse(
+                                block_id: bid, index: idx, def_id: dest.id, callee: "",
+                                is_runtime: false, is_copy: false, is_cast: false,
+                                is_bounds_check: false, arg_pos: oi, arg_count: ops.len(),
+                                arg_repeated: false, is_term: false))
+                        oi = oi + 1
+                case Intrinsic(dest_opt, intr_name, args):
+                    val did = taer_opt_dest(dest_opt)
+                    if did >= 0:
+                        def_count[did] = (def_count.get(did) ?? 0) + 1
+                        def_block[did] = bid
+                        def_index[did] = idx
+                    val is_bc = intr_name == "bounds_check" or intr_name == "index_check"
+                    var ai = 0
+                    while ai < args.len():
+                        val aid = taer_op_local(args[ai])
+                        if aid >= 0:
+                            use_count[aid] = (use_count.get(aid) ?? 0) + 1
+                            uses = taer_record_use(uses, aid, TaerUse(
+                                block_id: bid, index: idx, def_id: did, callee: intr_name,
+                                is_runtime: false, is_copy: false, is_cast: false,
+                                is_bounds_check: is_bc, arg_pos: ai, arg_count: args.len(),
+                                arg_repeated: false, is_term: false))
+                        ai = ai + 1
+                case CallIndirect(dest_opt, ptr_op, args, _):
+                    val did = taer_opt_dest(dest_opt)
+                    if did >= 0:
+                        def_count[did] = (def_count.get(did) ?? 0) + 1
+                        def_block[did] = bid
+                        def_index[did] = idx
+                    val pid = taer_op_local(ptr_op)
+                    if pid >= 0:
+                        use_count[pid] = (use_count.get(pid) ?? 0) + 1
+                        uses = taer_record_use(uses, pid, TaerUse(
+                            block_id: bid, index: idx, def_id: did, callee: "",
+                            is_runtime: false, is_copy: false, is_cast: false,
+                            is_bounds_check: false, arg_pos: -1, arg_count: args.len(),
+                            arg_repeated: false, is_term: false))
+                    var ai = 0
+                    while ai < args.len():
+                        val aid = taer_op_local(args[ai])
+                        if aid >= 0:
+                            use_count[aid] = (use_count.get(aid) ?? 0) + 1
+                            uses = taer_record_use(uses, aid, TaerUse(
+                                block_id: bid, index: idx, def_id: did, callee: "",
+                                is_runtime: false, is_copy: false, is_cast: false,
+                                is_bounds_check: false, arg_pos: ai, arg_count: args.len(),
+                                arg_repeated: false, is_term: false))
+                        ai = ai + 1
+                case Call(dest_opt, callee_op, args):
+                    val did = taer_opt_dest(dest_opt)
+                    val cname = taer_callee_name(callee_op)
+                    val bare = taer_bare_leaf(cname)
+                    if TAER_SCOPE_HAZARD_FNS.contains(cname) or TAER_SCOPE_HAZARD_FNS.contains(bare):
+                        return func
+                    val is_rt = callee_op.call_origin == MirCallOrigin.Runtime and taer_op_local(callee_op) < 0
+                    if did >= 0:
+                        def_count[did] = (def_count.get(did) ?? 0) + 1
+                        def_block[did] = bid
+                        def_index[did] = idx
+                    if TAER_EXISTING_FREE_FNS.contains(cname):
+                        for a in args:
+                            val aid = taer_op_local(a)
+                            if aid >= 0:
+                                freed_seeds.push(aid)
+                    if is_rt:
+                        if cname == "rt_array_push" or cname == "rt_array_set" or cname == "rt_array_insert":
+                            call_args_at["{bid}:{idx}"] = args
+                        if did >= 0 and not non_var_locals.contains(did):
+                            if cname == "rt_array_new":
+                                if not cand_birth_kind.contains(did):
+                                    cand_order.push(did)
+                                cand_birth_kind[did] = 2
+                            elif cname == "rt_array_repeat" and args.len() == 2:
+                                if not cand_birth_kind.contains(did):
+                                    cand_order.push(did)
+                                cand_birth_kind[did] = 3
+                                cand_repeat_fill[did] = args[0]
+                            elif cname == "rt_string_new_literal":
+                                shared_str_defs[did] = true
+                            elif cname == "rt_interp_cstr" and args.len() == 1:
+                                val cs = taer_op_local(args[0])
+                                if cs >= 0:
+                                    cstr_src[did] = cs
+                            elif cname == "rt_strlen" and args.len() == 1:
+                                val ss = taer_op_local(args[0])
+                                if ss >= 0:
+                                    strlen_src[did] = ss
+                            elif TAER_FRESH_STR_FNS.contains(cname):
+                                fresh_str_defs[did] = true
+                                if cname == "rt_string_new" and args.len() == 2:
+                                    val bs = taer_op_local(args[0])
+                                    if bs >= 0:
+                                        str_new_bytes_src[did] = bs
+                                        str_new_len_op[did] = args[1]
+                    val cid_loc = taer_op_local(callee_op)
+                    if cid_loc >= 0:
+                        use_count[cid_loc] = (use_count.get(cid_loc) ?? 0) + 1
+                        uses = taer_record_use(uses, cid_loc, TaerUse(
+                            block_id: bid, index: idx, def_id: did, callee: cname,
+                            is_runtime: false, is_copy: false, is_cast: false,
+                            is_bounds_check: false, arg_pos: -1, arg_count: args.len(),
+                            arg_repeated: false, is_term: false))
+                    var ai = 0
+                    while ai < args.len():
+                        val aid = taer_op_local(args[ai])
+                        if aid >= 0:
+                            var rep = false
+                            var aj = 0
+                            while aj < args.len():
+                                if aj != ai and taer_op_local(args[aj]) == aid:
+                                    rep = true
+                                aj = aj + 1
+                            use_count[aid] = (use_count.get(aid) ?? 0) + 1
+                            uses = taer_record_use(uses, aid, TaerUse(
+                                block_id: bid, index: idx, def_id: did, callee: cname,
+                                is_runtime: is_rt, is_copy: false, is_cast: false,
+                                is_bounds_check: false, arg_pos: ai, arg_count: args.len(),
+                                arg_repeated: rep, is_term: false))
+                        ai = ai + 1
+                case DebugValue(_, _) | Nop:
+                    ()
+                case Drop(l):
+                    freed_seeds.push(l.id)
+                    use_count[l.id] = (use_count.get(l.id) ?? 0) + 1
+                    uses = taer_record_use(uses, l.id, TaerUse(
+                        block_id: bid, index: idx, def_id: -1, callee: "drop",
+                        is_runtime: false, is_copy: false, is_cast: false,
+                        is_bounds_check: false, arg_pos: 0, arg_count: 1,
+                        arg_repeated: false, is_term: false))
+                case ResultMatchSemantic(scrut, dest_r, _, _, _, ok_p, err_p):
+                    for xid in [scrut.id, dest_r.id, ok_p.id, err_p.id]:
+                        use_count[xid] = (use_count.get(xid) ?? 0) + 1
+                        uses = taer_record_use(uses, xid, TaerUse(
+                            block_id: bid, index: idx, def_id: -1, callee: "",
+                            is_runtime: false, is_copy: false, is_cast: false,
+                            is_bounds_check: false, arg_pos: 0, arg_count: 4,
+                            arg_repeated: false, is_term: false))
+                case _:
+                    return func
+            idx = idx + 1
+        match taer_term_reads(block.terminator):
+            case Some(treads):
+                for tr in treads:
+                    use_count[tr] = (use_count.get(tr) ?? 0) + 1
+                    uses = taer_record_use(uses, tr, TaerUse(
+                        block_id: bid, index: idx, def_id: -1, callee: "",
+                        is_runtime: false, is_copy: false, is_cast: false,
+                        is_bounds_check: false, arg_pos: 0, arg_count: 1,
+                        arg_repeated: false, is_term: true))
+            case None:
+                return func
+        succ_of[bid] = taer_term_succs(block.terminator)
+
+    if cand_order.len() == 0:
+        return func
+
+    var alias_src_of: Dict<i64, i64> = {}
+    for edge in copy_edges:
+        val d = edge.0
+        val s = edge.1
+        if not non_var_locals.contains(d) and (def_count.get(d) ?? 0) == 1 and s >= 0:
+            alias_src_of[d] = s
+
+    var already_freed: Dict<i64, bool> = {}
+    for fs in freed_seeds:
+        already_freed[fs] = true
+    var prop = true
+    while prop:
+        prop = false
+        for edge in copy_edges:
+            val d = edge.0
+            val s = edge.1
+            if already_freed.contains(d) and not already_freed.contains(s):
+                already_freed[s] = true
+                prop = true
+            elif already_freed.contains(s) and not already_freed.contains(d):
+                already_freed[d] = true
+                prop = true
+
+    val (reachable, dom) = taer_compute_dominators(func.entry_block.id, block_ids, succ_of)
+
+    var approved_set_sites: Dict<text, bool> = {}
+    var approved_free_sites: Dict<text, bool> = {}
+
+    for root in cand_order:
+        if (def_count.get(root) ?? 0) != 1 or already_freed.contains(root):
+            continue
+        val home = def_block.get(root) ?? -1
+        val home_idx = def_index.get(root) ?? -1
+        if home < 0 or not reachable.contains(home):
+            continue
+
+        val bkind = cand_birth_kind.get(root) ?? 0
+        var ok = true
+        var has_any_elem = false
+        if bkind == 1:
+            val init_ops = cand_agg_ops.get(root) ?? []
+            for iop in init_ops:
+                if not taer_is_sole_owned_fresh_string(iop, home, home_idx,
+                        alias_src_of, def_count, use_count, def_block, def_index,
+                        non_var_locals, already_freed, fresh_str_defs, shared_str_defs,
+                        const_str_len, const_int_val, str_new_bytes_src, str_new_len_op,
+                        strlen_src, cstr_src, dom, succ_of):
+                    ok = false
+                    break
+            has_any_elem = init_ops.len() > 0
+        elif bkind == 2:
+            has_any_elem = false
+        elif bkind == 3:
+            if cand_repeat_fill.contains(root):
+                val fill_op = cand_repeat_fill[root]
+                if not taer_is_proven_shared_string(fill_op, alias_src_of, def_count,
+                        non_var_locals, shared_str_defs, const_str_len, const_int_val,
+                        str_new_bytes_src, str_new_len_op, strlen_src, cstr_src):
+                    ok = false
+                has_any_elem = true
+            else:
+                ok = false
+        else:
+            ok = false
+        if not ok:
+            continue
+
+        var aliases: [i64] = [root]
+        var alias_set: Dict<i64, bool> = {}
+        alias_set[root] = true
+        var var_count: i64 = if (local_kind.get(root) ?? 0) == 1: 1 else: 0
+        var set_sites: [text] = []
+        var free_sites: [text] = []
+        var mut_in_block: Dict<i64, [i64]> = {}
+        var get_reads: [(i64, i64, i64)] = []
+        var has_push_or_set = false
+
+        var ai = 0
+        while ai < aliases.len() and ok:
+            val cur = aliases[ai]
+            ai = ai + 1
+            for u in uses.get(cur) ?? []:
+                if not (dom.get(u.block_id) ?? {}).contains(home):
+                    ok = false
+                    break
+                if u.block_id == home and u.index <= home_idx:
+                    ok = false
+                    break
+                if u.is_term:
+                    ok = false
+                    break
+                if u.is_copy or u.is_cast:
+                    val dst = u.def_id
+                    if dst < 0 or non_var_locals.contains(dst) or (def_count.get(dst) ?? 0) != 1 or already_freed.contains(dst):
+                        ok = false
+                        break
+                    if not alias_set.contains(dst):
+                        if (local_kind.get(dst) ?? 0) == 1:
+                            var_count = var_count + 1
+                            if var_count > 1:
+                                ok = false
+                                break
+                        alias_set[dst] = true
+                        aliases.push(dst)
+                elif u.is_bounds_check:
+                    ()
+                elif u.is_runtime and u.arg_pos == 0 and not u.arg_repeated:
+                    if u.callee == "rt_array_len" or u.callee == "rt_len":
+                        ()
+                    elif u.callee == "rt_array_push" and u.arg_count == 2:
+                        val skey = "{u.block_id}:{u.index}"
+                        val cargs = call_args_at.get(skey) ?? []
+                        if cargs.len() != 2 or not taer_is_sole_owned_fresh_string(cargs[1], u.block_id, u.index,
+                                alias_src_of, def_count, use_count, def_block, def_index,
+                                non_var_locals, already_freed, fresh_str_defs, shared_str_defs,
+                                const_str_len, const_int_val, str_new_bytes_src, str_new_len_op,
+                                strlen_src, cstr_src, dom, succ_of):
+                            ok = false
+                            break
+                        has_push_or_set = true
+                    elif u.callee == "rt_array_set" and u.arg_count == 3:
+                        val skey = "{u.block_id}:{u.index}"
+                        val cargs = call_args_at.get(skey) ?? []
+                        if cargs.len() != 3 or not taer_is_sole_owned_fresh_string(cargs[2], u.block_id, u.index,
+                                alias_src_of, def_count, use_count, def_block, def_index,
+                                non_var_locals, already_freed, fresh_str_defs, shared_str_defs,
+                                const_str_len, const_int_val, str_new_bytes_src, str_new_len_op,
+                                strlen_src, cstr_src, dom, succ_of):
+                            ok = false
+                            break
+                        set_sites.push(skey)
+                        var mlist: [i64] = []
+                        for m in mut_in_block.get(u.block_id) ?? []:
+                            mlist.push(m)
+                        mlist.push(u.index)
+                        mut_in_block[u.block_id] = mlist
+                        has_push_or_set = true
+                    elif u.callee == "rt_array_insert" and u.arg_count == 3:
+                        val skey = "{u.block_id}:{u.index}"
+                        val cargs = call_args_at.get(skey) ?? []
+                        if cargs.len() != 3 or not taer_is_sole_owned_fresh_string(cargs[2], u.block_id, u.index,
+                                alias_src_of, def_count, use_count, def_block, def_index,
+                                non_var_locals, already_freed, fresh_str_defs, shared_str_defs,
+                                const_str_len, const_int_val, str_new_bytes_src, str_new_len_op,
+                                strlen_src, cstr_src, dom, succ_of):
+                            ok = false
+                            break
+                        var mlist: [i64] = []
+                        for m in mut_in_block.get(u.block_id) ?? []:
+                            mlist.push(m)
+                        mlist.push(u.index)
+                        mut_in_block[u.block_id] = mlist
+                        has_push_or_set = true
+                    elif u.callee == "rt_array_get" and u.arg_count == 2:
+                        if u.def_id >= 0:
+                            if non_var_locals.contains(u.def_id) or (def_count.get(u.def_id) ?? 0) != 1:
+                                ok = false
+                                break
+                            get_reads.push((u.def_id, u.block_id, u.index))
+                    elif u.callee == "rt_array_free" and u.arg_count == 1:
+                        free_sites.push("{u.block_id}:{u.index}")
+                        var mlist: [i64] = []
+                        for m in mut_in_block.get(u.block_id) ?? []:
+                            mlist.push(m)
+                        mlist.push(u.index)
+                        mut_in_block[u.block_id] = mlist
+                    else:
+                        ok = false
+                        break
+                else:
+                    ok = false
+                    break
+
+        if not ok:
+            continue
+        if set_sites.len() == 0 and (free_sites.len() == 0 or not (has_push_or_set or has_any_elem)):
+            continue
+
+        # Rule 4: verify every element read is strictly same-block borrowed and
+        # never interleaved with any rt_array_set / rt_array_insert / rt_array_free on `o`.
+        for gr in get_reads:
+            val g_id = gr.0
+            val g_bid = gr.1
+            val g_idx = gr.2
+            var g_work: [i64] = [g_id]
+            var g_seen: Dict<i64, bool> = {}
+            g_seen[g_id] = true
+            var max_use_idx = g_idx
+            var gi = 0
+            while gi < g_work.len() and ok:
+                val cur_g = g_work[gi]
+                gi = gi + 1
+                if g_work.len() > 32:
+                    ok = false
+                    break
+                val cur_def_idx = def_index.get(cur_g) ?? -1
+                if (def_block.get(cur_g) ?? -1) != g_bid or cur_def_idx < g_idx:
+                    ok = false
+                    break
+                for gu in uses.get(cur_g) ?? []:
+                    if gu.is_term or gu.block_id != g_bid or gu.index <= cur_def_idx:
+                        ok = false
+                        break
+                    if gu.index > max_use_idx:
+                        max_use_idx = gu.index
+                    if gu.is_copy or gu.is_cast:
+                        val gdst = gu.def_id
+                        if gdst < 0 or non_var_locals.contains(gdst) or (def_count.get(gdst) ?? 0) != 1:
+                            ok = false
+                            break
+                        if not g_seen.contains(gdst):
+                            g_seen[gdst] = true
+                            g_work.push(gdst)
+                    elif gu.is_runtime and gu.callee == "rt_interp_cstr" and gu.arg_count == 1:
+                        val gdst = gu.def_id
+                        if gdst < 0 or non_var_locals.contains(gdst) or (def_count.get(gdst) ?? 0) != 1:
+                            ok = false
+                            break
+                        if not g_seen.contains(gdst):
+                            g_seen[gdst] = true
+                            g_work.push(gdst)
+                    elif gu.is_runtime and TAER_STR_BORROW_FNS.contains(gu.callee):
+                        ()
+                    else:
+                        ok = false
+                        break
+            if not ok:
+                break
+            for m_idx in mut_in_block.get(g_bid) ?? []:
+                if m_idx > g_idx and m_idx <= max_use_idx:
+                    ok = false
+                    break
+            if not ok:
+                break
+
+        if not ok:
+            continue
+
+        for sk in set_sites:
+            approved_set_sites[sk] = true
+        if has_push_or_set or has_any_elem:
+            for fk in free_sites:
+                approved_free_sites[fk] = true
+
+    if approved_set_sites.len() == 0 and approved_free_sites.len() == 0:
+        return func
+
+    var locals = func.locals
+    var out_blocks: [MirBlock] = []
+    var next_bid = max_bid
+
+    for block in func.blocks:
+        val orig_bid = block.id.id
+        var cur_bid = block.id
+        var cur_label = block.label
+        var cur_insts: [MirInst] = []
+        var idx: i64 = 0
+        for inst in block.instructions:
+            val skey = "{orig_bid}:{idx}"
+            if approved_set_sites.contains(skey):
+                match inst.kind:
+                    case Call(dest_opt, callee_op, args):
+                        if args.len() == 3:
+                            val arr_copy = taer_copy_op(args[0])
+                            val idx_copy = taer_copy_op(args[1])
+                            val val_copy = taer_copy_op(args[2])
+                            val old_loc = LocalId(id: next_lid)
+                            val new_w_loc = LocalId(id: next_lid + 1)
+                            val is_diff_loc = LocalId(id: next_lid + 2)
+                            next_lid = next_lid + 3
+                            locals.push(MirLocal(id: old_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: new_w_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: is_diff_loc, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+
+                            cur_insts.push(taer_rt_array_get_inst(old_loc, arr_copy, idx_copy, inst.span))
+                            cur_insts.push(MirInst(kind: MirInstKind.Bitcast(new_w_loc, val_copy, MirType.i64()), span: inst.span))
+                            cur_insts.push(MirInst(kind: MirInstKind.Call(dest_opt, callee_op, [arr_copy, idx_copy, val_copy]), span: inst.span))
+                            cur_insts.push(MirInst(kind: MirInstKind.BinOp(is_diff_loc, MirBinOp.Ne, mir_operand_copy(old_loc), mir_operand_copy(new_w_loc)), span: inst.span))
+
+                            val free_bid = BlockId(id: next_bid)
+                            val cont_bid = BlockId(id: next_bid + 1)
+                            next_bid = next_bid + 2
+                            out_blocks.push(MirBlock(id: cur_bid, label: cur_label, instructions: cur_insts,
+                                terminator: MirTerminator.If(mir_operand_copy(is_diff_loc), free_bid, cont_bid)))
+                            out_blocks.push(MirBlock(id: free_bid, label: Some("taer_set_free"),
+                                instructions: [taer_rt_string_free_inst(old_loc, inst.span)],
+                                terminator: MirTerminator.Goto(cont_bid)))
+                            cur_bid = cont_bid
+                            cur_label = Some("taer_set_cont")
+                            cur_insts = []
+                        else:
+                            cur_insts.push(inst)
+                    case _:
+                        cur_insts.push(inst)
+            elif approved_free_sites.contains(skey):
+                match inst.kind:
+                    case Call(_, _, args):
+                        if args.len() == 1:
+                            val arr_copy = taer_copy_op(args[0])
+                            val len_loc = LocalId(id: next_lid)
+                            val zero_loc = LocalId(id: next_lid + 1)
+                            val one_loc = LocalId(id: next_lid + 2)
+                            val loop_idx_loc = LocalId(id: next_lid + 3)
+                            val cond_loc = LocalId(id: next_lid + 4)
+                            val elem_loc = LocalId(id: next_lid + 5)
+                            val next_idx_loc = LocalId(id: next_lid + 6)
+                            next_lid = next_lid + 7
+                            locals.push(MirLocal(id: len_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: zero_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: one_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: loop_idx_loc, name: None, type_: MirType.i64(), kind: LocalKind.Var, is_ghost: false))
+                            locals.push(MirLocal(id: cond_loc, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: elem_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: next_idx_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+
+                            cur_insts.push(taer_rt_array_len_inst(len_loc, arr_copy, inst.span))
+                            cur_insts.push(MirInst(kind: MirInstKind.Const(zero_loc, MirConstValue.Int(0), MirType.i64()), span: inst.span))
+                            cur_insts.push(MirInst(kind: MirInstKind.Const(one_loc, MirConstValue.Int(1), MirType.i64()), span: inst.span))
+                            cur_insts.push(MirInst(kind: MirInstKind.Copy(loop_idx_loc, zero_loc), span: inst.span))
+
+                            val cond_bid = BlockId(id: next_bid)
+                            val body_bid = BlockId(id: next_bid + 1)
+                            val done_bid = BlockId(id: next_bid + 2)
+                            next_bid = next_bid + 3
+
+                            out_blocks.push(MirBlock(id: cur_bid, label: cur_label, instructions: cur_insts,
+                                terminator: MirTerminator.Goto(cond_bid)))
+                            out_blocks.push(MirBlock(id: cond_bid, label: Some("taer_drop_cond"),
+                                instructions: [MirInst(kind: MirInstKind.BinOp(cond_loc, MirBinOp.Lt, mir_operand_copy(loop_idx_loc), mir_operand_copy(len_loc)), span: inst.span)],
+                                terminator: MirTerminator.If(mir_operand_copy(cond_loc), body_bid, done_bid)))
+                            val body_insts = [
+                                taer_rt_array_get_inst(elem_loc, arr_copy, mir_operand_copy(loop_idx_loc), inst.span),
+                                taer_rt_string_free_inst(elem_loc, inst.span),
+                                MirInst(kind: MirInstKind.BinOp(next_idx_loc, MirBinOp.Add, mir_operand_copy(loop_idx_loc), mir_operand_copy(one_loc)), span: inst.span),
+                                MirInst(kind: MirInstKind.Copy(loop_idx_loc, next_idx_loc), span: inst.span)
+                            ]
+                            out_blocks.push(MirBlock(id: body_bid, label: Some("taer_drop_body"),
+                                instructions: body_insts,
+                                terminator: MirTerminator.Goto(cond_bid)))
+                            cur_bid = done_bid
+                            cur_label = Some("taer_drop_done")
+                            cur_insts = [inst]
+                        else:
+                            cur_insts.push(inst)
+                    case _:
+                        cur_insts.push(inst)
+            else:
+                cur_insts.push(inst)
+            idx = idx + 1
+        out_blocks.push(MirBlock(id: cur_bid, label: cur_label, instructions: cur_insts, terminator: block.terminator))
+
+    var result = func
+    result.locals = locals
+    result.blocks = out_blocks
+    result
+
+export text_array_elem_release_v1
