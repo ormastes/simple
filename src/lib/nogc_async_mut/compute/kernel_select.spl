@@ -85,11 +85,22 @@ fn _kernel_implements(k: KernelDescriptor, b: ComputeBackend) -> bool:
             return true
     false
 
+val _KERNEL_MAX_I64: i64 = 9223372036854775807
+
+fn _checked_bytes(count: i64, elem_bytes: i64) -> i64:
+    if count <= 0 or elem_bytes <= 0:
+        return 0
+    if count > _KERNEL_MAX_I64 / elem_bytes:
+        return -1
+    count * elem_bytes
+
 # T_submit + T_transfer_in + T_kernel + T_sync + T_transfer_out (device), or
 # call overhead + T_kernel (CPU). A resident input skips T_transfer_in.
 fn kernel_predicted_ns(p: ProviderProfile, k: KernelDescriptor) -> i64:
     val n = k.element_count
-    val bytes = n * k.element_bytes
+    val bytes = _checked_bytes(n, k.element_bytes)
+    if bytes < 0:
+        return _KERNEL_MAX_I64
     var total = p.fixed_ns + (n * p.kernel_ps_per_element) / 1000
     if p.is_device:
         if not k.input_resident:
@@ -106,7 +117,8 @@ fn _ineligible_reason(p: ProviderProfile, k: KernelDescriptor) -> text:
         return "{name}: decimal never runs on a device"
     if not _dtype_supported(p, k.dtype):
         return "{name}: lacks {kernel_dtype_name(k.dtype)} (no silent precision reduction)"
-    if p.is_device and p.free_memory_bytes < k.element_count * k.element_bytes:
+    val needed_bytes = _checked_bytes(k.element_count, k.element_bytes)
+    if p.is_device and (needed_bytes < 0 or p.free_memory_bytes < needed_bytes):
         return "{name}: insufficient device memory"
     ""
 

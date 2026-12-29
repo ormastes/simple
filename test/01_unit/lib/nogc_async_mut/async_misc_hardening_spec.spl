@@ -1,0 +1,315 @@
+# Focused unit spec for S94c3b nogc_async_mut hardening fixes.
+# @cover src/lib/nogc_async_mut/remote_fs/remote_fs.spl
+# @cover src/lib/nogc_async_mut/compute/bitset.spl
+# @cover src/lib/nogc_async_mut/compute/containers.spl
+# @cover src/lib/nogc_async_mut/compute/kernel_select.spl
+# @cover src/lib/nogc_async_mut/kernel_plugin/runtime.spl
+# @cover src/lib/nogc_async_mut/kernel_plugin/lifecycle_supervisor.spl
+# @cover src/lib/nogc_async_mut/jit/jit_layout.spl
+# @cover src/lib/nogc_async_mut/jit/jit_util.spl
+# @cover src/lib/nogc_async_mut/steam/proton_launcher.spl
+# @cover src/lib/nogc_async_mut/steam/controller_hid.spl
+# @cover src/lib/nogc_async_mut/steam/service_ecs.spl
+# @cover src/lib/nogc_async_mut/steam/steamworks_bridge.spl
+# @cover src/lib/nogc_async_mut/ml/data_pipeline.spl
+# @cover src/lib/nogc_async_mut/spec/feature_doc.spl
+# @cover src/lib/nogc_async_mut/dependency_tracker/resolution.spl
+# @cover src/lib/nogc_async_mut/link_working_set/planner.spl
+# @cover src/lib/nogc_async_mut/ecs/entity.spl
+# @cover src/lib/nogc_async_mut/ecs/component_store.spl
+# @cover src/lib/nogc_async_mut/ptr/handle.spl
+# @cover src/lib/nogc_async_mut/ptr/weak.spl
+# @cover src/lib/nogc_async_mut/ndarray/ndarray_generators.spl
+# @cover src/lib/nogc_async_mut/torch/ops.spl
+# @cover src/lib/nogc_async_mut/torch/optim.spl
+
+use std.spec.*
+use std.nogc_async_mut.remote_fs.remote_fs.{remote_stat, remote_path_normalize}
+use std.nogc_async_mut.compute.bitset.{Bitset}
+use std.nogc_async_mut.compute.containers.{ComputeSpan, FixedArray, InplaceVector}
+use std.nogc_async_mut.compute.exec_target.{ComputeBackend}
+use std.nogc_async_mut.compute.kernel_select.{
+    KernelDtype, ProviderProfile, KernelDescriptor, KernelSelectRequest,
+    kernel_predicted_ns, select_kernel_provider
+}
+use std.nogc_async_mut.kernel_plugin.runtime.{
+    KpfQueueStatus, KpfSessionTableV1, KpfRequestTableV1,
+    KpfSubmissionRingV1, KpfCompletionRingV1, KpfRequestHandleV1,
+    KpfRequestEnvelopeV1
+}
+use std.nogc_async_mut.kernel_plugin.lifecycle_supervisor.{
+    KpfLifecyclePlacementV1, KpfRestartPolicyV1, KpfLifecycleSupervisorV1
+}
+use std.nogc_async_mut.jit.jit_types.{JitBinary}
+use std.nogc_async_mut.jit.jit_layout.{plan_binary_layout, plan_binary_layout_arm32}
+use std.nogc_async_mut.jit.jit_util.{parse_mdw_bytes, parse_hex}
+use std.nogc_sync_mut.debug.remote.types.{Architecture}
+use std.nogc_async_mut.debug.remote.exec.types.{MemoryMap}
+use std.nogc_async_mut.steam.proton_launcher.{proton_launcher_plan}
+use std.nogc_async_mut.steam.controller_hid.{controller_hid_open, controller_hid_close}
+use std.nogc_async_mut.steam.service_ecs.{steam_ecs_create_session, steam_ecs_destroy}
+use std.nogc_async_mut.steam.steamworks_bridge.{steamworks_connect, steamworks_disconnect}
+use std.nogc_async_mut.ml.data_pipeline.{shuffle_indices, prefetch_batches}
+use std.pure.data.dataset.{ArrayDataset}
+use std.nogc_async_mut.spec.feature_doc.{
+    format_feature_filename, clear_feature_registry, generate_feature_doc
+}
+use std.nogc_async_mut.dependency_tracker.resolution.{Segment}
+use std.nogc_async_mut.link_working_set.{plan_link_working_set_v1, LinkWorkingSetStatus}
+use std.nogc_async_mut.ecs.entity.{Entity, EntityAllocator}
+use std.nogc_async_mut.ecs.component_store.{ComponentStore}
+use std.nogc_async_mut.ptr.handle.{
+    handle_pool_new, handle_pool_capacity, handle_alloc, handle_free, handle_deref
+}
+use std.nogc_async_mut.ptr.weak.{
+    weak_reset, weak_register, weak_create, weak_add_strong,
+    weak_remove_strong, weak_strong_count, weak_is_alive, weak_invalidate
+}
+use std.nogc_async_mut.ndarray.ndarray_generators.{eye, random_uniform}
+use std.nogc_async_mut.ndarray.mod.{Index, Int64}
+use std.nogc_async_mut.torch.ops.{lr_warmup_linear, lr_warmup_cosine}
+use std.nogc_async_mut.torch.optim.{pow_f64}
+
+describe "remote_fs hardening":
+    it "computes blocks without i64 overflow at max size":
+        val st = remote_stat(false, 9223372036854775807, -1, -1)
+        expect(st.size.to_i64()).to_equal(9223372036854775807)
+        expect(st.blocks.to_i64()).to_be_greater_than(0)
+
+    it "clamps negative size and rejects traversal or NUL":
+        val st = remote_stat(true, -42, 0, -1)
+        expect(st.size.to_i64()).to_equal(0)
+        expect(st.blocks.to_i64()).to_equal(0)
+        expect(remote_path_normalize("/jail", "a/b/../c").unwrap()).to_equal("/jail/a/c")
+        expect(remote_path_normalize("/jail", "../etc/passwd").is_err()).to_equal(true)
+        expect(remote_path_normalize("/jail", "bad\0name").is_err()).to_equal(true)
+
+describe "compute hardening":
+    it "clamps Bitset negative size and ignores out-of-range indices":
+        var neg = Bitset.zeros(-10)
+        expect(neg.size()).to_equal(0)
+        expect(neg.test(-1)).to_equal(false)
+        expect(neg.test(0)).to_equal(false)
+        var b = Bitset.zeros(8)
+        b.set(-1)
+        b.set(100)
+        b.set(3)
+        expect(b.count()).to_equal(1)
+        expect(b.test(3)).to_equal(true)
+        b.clear_bit(-2)
+        b.clear_bit(99)
+        expect(b.test(3)).to_equal(true)
+
+    it "clamps ComputeSpan, FixedArray, and InplaceVector bounds":
+        val span = ComputeSpan.slice([10, 20, 30], -5, 100)
+        expect(span.len()).to_equal(3)
+        expect(span.first()).to_equal(10)
+        expect(span.last()).to_equal(30)
+        val clamped = ComputeSpan.slice([10, 20, 30], 5, -2)
+        expect(clamped.len()).to_equal(0)
+        expect(FixedArray.filled(7, -3).len()).to_equal(0)
+        var vec = InplaceVector.with_cap(0, -4)
+        expect(vec.len()).to_equal(0)
+        expect(vec.push(1)).to_equal(false)
+
+    it "rejects overflowing kernel byte counts instead of wrapping negative":
+        val desc = KernelDescriptor(
+            name: "huge",
+            dtype: KernelDtype.F32,
+            element_count: 9223372036854775807,
+            element_bytes: 8,
+            providers: [ComputeBackend.Cuda],
+            input_resident: false
+        )
+        val cpu = ProviderProfile(
+            backend: ComputeBackend.Scalar,
+            is_device: false,
+            dtypes: [KernelDtype.F32],
+            free_memory_bytes: 0,
+            fixed_ns: 10,
+            kernel_ps_per_element: 1,
+            transfer_in_ps_per_byte: 0,
+            transfer_out_ps_per_byte: 0
+        )
+        val gpu = ProviderProfile(
+            backend: ComputeBackend.Cuda,
+            is_device: true,
+            dtypes: [KernelDtype.F32],
+            free_memory_bytes: 1024,
+            fixed_ns: 10,
+            kernel_ps_per_element: 1,
+            transfer_in_ps_per_byte: 1,
+            transfer_out_ps_per_byte: 1
+        )
+        expect(kernel_predicted_ns(gpu, desc)).to_equal(9223372036854775807)
+        val choice = select_kernel_provider(KernelSelectRequest(
+            kernel: desc,
+            cpu_scalar: cpu,
+            accelerators: [gpu],
+            deadline_ns: 0,
+            allow_cpu: false
+        ))
+        expect(choice.is_err()).to_equal(true)
+
+describe "kernel_plugin hardening":
+    it "clamps negative table and ring capacities to zero":
+        val st = KpfSessionTableV1.create(-5)
+        val rt = KpfRequestTableV1.create(-5)
+        var sub = KpfSubmissionRingV1.create(-5)
+        val comp = KpfCompletionRingV1.create(-5)
+        expect(st.capacity).to_equal(0)
+        expect(rt.capacity).to_equal(0)
+        expect(sub.capacity).to_equal(0)
+        expect(comp.capacity).to_equal(0)
+        val env = KpfRequestEnvelopeV1(
+            handle: KpfRequestHandleV1(generation: 1, session_slot: 0, request_slot: 0, request_epoch: 1),
+            operation_slot: 1,
+            batch_id: 1
+        )
+        expect(sub.offer(env)).to_equal(KpfQueueStatus.WouldBlock)
+
+    it "clamps negative supervisor maximum_restarts":
+        val sup = KpfLifecycleSupervisorV1.create(
+            KpfRestartPolicyV1(maximum_restarts: -10, window_ns: 1000),
+            KpfLifecyclePlacementV1.Static
+        )
+        expect(sup.restart_times.len()).to_equal(0)
+
+describe "jit hardening":
+    it "rejects undersized binaries and out-of-bounds entry_offset":
+        val limits = MemoryMap.qemu_rv32()
+        val tiny = JitBinary(name: "tiny", bytes: [0x01], entry_offset: 0, stack_bytes: 64, arch: Architecture.RiscV32)
+        expect(plan_binary_layout(tiny, limits, Architecture.RiscV32).is_err()).to_equal(true)
+        expect(plan_binary_layout_arm32(tiny, limits).is_err()).to_equal(true)
+        val neg_entry = JitBinary(name: "neg", bytes: [0x01, 0x02, 0x03, 0x04], entry_offset: -1, stack_bytes: 64, arch: Architecture.RiscV32)
+        expect(plan_binary_layout(neg_entry, limits, Architecture.RiscV32).is_err()).to_equal(true)
+        val oob_entry = JitBinary(name: "oob", bytes: [0x01, 0x02, 0x03, 0x04], entry_offset: 4, stack_bytes: 64, arch: Architecture.RiscV32)
+        expect(plan_binary_layout(oob_entry, limits, Architecture.RiscV32).is_err()).to_equal(true)
+
+    it "handles negative size in parse_mdw_bytes and caps parse_hex width":
+        expect(parse_mdw_bytes("0x0: 0x01020304", -4).len()).to_equal(0)
+        expect(parse_mdw_bytes("0x0: 0x01020304", 0).len()).to_equal(0)
+        expect(parse_hex("0x1a2b")).to_equal(0x1a2b)
+
+describe "steam hardening":
+    it "rejects NUL bytes and traversal in proton_launcher_plan":
+        expect(proton_launcher_plan("480", "../evil.exe", []).status).to_equal("error")
+        expect(proton_launcher_plan("480", "a\\b.exe", []).status).to_equal("error")
+        expect(proton_launcher_plan("480", "game\0.exe", []).status).to_equal("error")
+        expect(proton_launcher_plan("48\0", "game.exe", []).status).to_equal("error")
+        expect(proton_launcher_plan("480", "game.exe", []).status).to_equal("planned")
+
+    it "rejects NUL paths and reuses dead slots with distinct ids":
+        expect(controller_hid_open("/dev/input/event\0").is_ok).to_equal(false)
+        val h1 = controller_hid_open("/dev/input/event0")
+        controller_hid_close(h1.device_id)
+        val h2 = controller_hid_open("/dev/input/event0")
+        expect(h2.is_ok).to_equal(true)
+        expect(h2.device_id).to_be_greater_than(h1.device_id)
+
+        expect(steam_ecs_create_session("480", "HL2", "pfx\0")).to_equal(0)
+        val e1 = steam_ecs_create_session("480", "HL2", "pfx")
+        steam_ecs_destroy(e1)
+        val e2 = steam_ecs_create_session("480", "HL2", "pfx")
+        expect(e2).to_be_greater_than(e1)
+
+        expect(steamworks_connect("/tmp/s\0.sock").is_ok).to_equal(false)
+        val c1 = steamworks_connect("/tmp/s.sock")
+        steamworks_disconnect(c1.conn_id)
+        val c2 = steamworks_connect("/tmp/s.sock")
+        expect(c2.is_ok).to_equal(true)
+        expect(c2.conn_id).to_be_greater_than(c1.conn_id)
+
+describe "ml data_pipeline hardening":
+    it "handles negative seed and invalid lengths in shuffle_indices":
+        expect(shuffle_indices(-3, 42).len()).to_equal(0)
+        expect(shuffle_indices(0, 42).len()).to_equal(0)
+        val out = shuffle_indices(8, -1234567)
+        expect(out.len()).to_equal(8)
+        for idx in out:
+            expect(idx).to_be_greater_than(-1)
+            expect(idx).to_be_less_than(8)
+
+    it "rejects non-positive batch_size or num_batches in prefetch_batches":
+        val ds = ArrayDataset(data: [[1.0, 2.0], [3.0, 4.0]])
+        expect(prefetch_batches(ds, 0, 2).len()).to_equal(0)
+        expect(prefetch_batches(ds, -1, 2).len()).to_equal(0)
+        expect(prefetch_batches(ds, 2, 0).len()).to_equal(0)
+        expect(prefetch_batches(ds, 1, 5).len()).to_equal(2)
+
+describe "spec feature_doc and dependency_tracker resolution hardening":
+    it "sanitizes feature filenames and returns None for missing doc":
+        val name = format_feature_filename(-7, "a/../b\\c\0d")
+        expect(name).to_start_with("0000_")
+        expect(name).to_end_with(".md")
+        expect(name.contains("/")).to_equal(false)
+        expect(name.contains("\\")).to_equal(false)
+        expect(name.contains("..")).to_equal(false)
+        clear_feature_registry()
+        expect(generate_feature_doc(999)).to_be_nil()
+
+    it "rejects traversal and separator segments in Segment.from_name":
+        expect(Segment.from_name("")).to_be_nil()
+        expect(Segment.from_name(".")).to_be_nil()
+        expect(Segment.from_name("..")).to_be_nil()
+        expect(Segment.from_name("a/b")).to_be_nil()
+        expect(Segment.from_name("a\\b")).to_be_nil()
+        expect(Segment.from_name("a\0b")).to_be_nil()
+        expect(Segment.from_name("http").unwrap().name).to_equal("http")
+
+    it "preserves link_working_set planner status checks":
+        expect(plan_link_working_set_v1(1, 0xffffffffffffffffu64, 1, 0, 10).status).to_equal(LinkWorkingSetStatus.ArithmeticOverflow)
+
+describe "ecs and ptr hardening":
+    it "clamps negative EntityAllocator capacity and rejects invalid ComponentStore ids":
+        val alloc = EntityAllocator.with_capacity(-10)
+        expect(alloc.len()).to_equal(0)
+        var store: ComponentStore<i64> = ComponentStore.new()
+        expect(store.insert(Entity(id: -1, generation: 1), 42, 0)).to_equal(false)
+        expect(store.insert(Entity(id: 2000000, generation: 1), 42, 0)).to_equal(false)
+        expect(store.insert(Entity(id: 2, generation: 1), 42, 0)).to_equal(true)
+        expect(store.len()).to_equal(1)
+
+    it "clamps handle_pool_new negative capacity and reuses freed slots":
+        handle_pool_new(-5)
+        expect(handle_pool_capacity()).to_equal(0)
+        handle_pool_new(2)
+        val h1 = handle_alloc(11)
+        val h2 = handle_alloc(22)
+        expect(handle_free(h1)).to_equal(true)
+        val h3 = handle_alloc(33)
+        expect(handle_deref(h3)).to_equal(33)
+        expect(handle_deref(h2)).to_equal(22)
+        expect(handle_deref(h1)).to_equal(-1)
+
+    it "prevents double invalidation and negative strong count in weak refs":
+        weak_reset()
+        val tid = weak_register(99)
+        val w = weak_create(tid)
+        weak_remove_strong(tid)
+        expect(weak_is_alive(w)).to_equal(false)
+        expect(weak_strong_count(tid)).to_equal(0)
+        weak_remove_strong(tid)
+        expect(weak_strong_count(tid)).to_equal(0)
+        weak_add_strong(tid)
+        expect(weak_strong_count(tid)).to_equal(0)
+        weak_invalidate(tid)
+        expect(weak_is_alive(w)).to_equal(false)
+
+describe "ndarray and torch hardening":
+    it "rejects oversized eye and handles huge random_uniform seed":
+        expect(eye(Index.new(100000)).len()).to_equal(Index.new(0))
+        val r = random_uniform(Int64.new(9223372036854775807), Index.new(4))
+        expect(r.is_ok()).to_equal(true)
+        expect(r.unwrap().len()).to_equal(Index.new(4))
+
+    it "guards lr_warmup_linear, lr_warmup_cosine, and pow_f64 edge cases":
+        expect(lr_warmup_linear(-1, 10, 100, 0.1)).to_equal(0.0)
+        expect(lr_warmup_linear(0, 0, 10, 0.5)).to_equal(0.5)
+        expect(lr_warmup_linear(20, 0, 10, 0.5)).to_equal(0.0)
+        expect(lr_warmup_cosine(-1, 10, 100, 0.1, 0.01)).to_equal(0.0)
+        expect(lr_warmup_cosine(5, 5, 5, 0.1, 0.01)).to_equal(0.01)
+        expect(lr_warmup_cosine(0, 0, 10, 0.5, 0.1)).to_equal(0.5)
+        expect(pow_f64(2.0, 0)).to_equal(1.0)
+        expect(pow_f64(2.0, -3)).to_equal(1.0)
+        expect(pow_f64(2.0, 10)).to_equal(1024.0)
