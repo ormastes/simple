@@ -15,7 +15,7 @@ use std.gc_sync_mut.http.cookie.{parse_cookie_header, build_cookie, parse_set_co
 use std.gc_sync_mut.http.headers.{
     is_chunked, get_content_length, encode_chunked, decode_chunked,
     to_hex_text, header_is_hex_digits, header_find_char, parse_hex_text,
-    parse_range_header, parse_multipart
+    parse_range_header, parse_multipart, build_multipart
 }
 use std.gc_sync_mut.http.request.{parse_request, build_request}
 use std.gc_sync_mut.http.response.{parse_response, create_redirect_response}
@@ -109,11 +109,8 @@ describe "gc_sync_mut/http facade hardening":
         expect(is_chunked([("Transfer-Encoding", "gzip, chunked")])).to_equal(true)
         expect(is_chunked([("Transfer-Encoding", "xchunked")])).to_equal(false)
         expect(is_chunked([("Transfer-Encoding", "chunked, identity")])).to_equal(false)
-        # Note: conflicting Content-Length and CRLF build_multipart boundary assertions are
-        # omitted here because gc_async_mut/http/headers.spl line 6 imports
-        # std.nogc_async_mut.http.headers.{header_hex_fits_i64}, causing the two-hop
-        # gc_sync_mut facade in interpreter mode to bind get_content_length and
-        # build_multipart to the unhardened nogc_async_mut module (out-of-scope follow-up).
+        expect(get_content_length([("Content-Length", "10"), ("Content-Length", "20")])).to_equal(-1)
+        expect(get_content_length([("Content-Length", "10"), ("Content-Length", "10")])).to_equal(10)
         expect(get_content_length([("Content-Length", "abc")])).to_equal(-1)
         expect(to_hex_text(-5)).to_equal("0")
         val payload = "café"
@@ -127,6 +124,10 @@ describe "gc_sync_mut/http facade hardening":
         expect(parse_range_header("bytes=10-5").is_none()).to_equal(true)
         expect(parse_range_header("bytes=0-10").is_some()).to_equal(true)
         expect(parse_multipart("a--b", "").length()).to_equal(0)
+        expect(build_multipart([], "bad\r\nX: 1")).to_equal("")
+        expect(build_multipart([], "bad\0bound")).to_equal("")
+        expect(build_multipart([], "")).to_equal("")
+        expect(build_multipart([], "ok-bound")).to_equal("--ok-bound--\r\n")
 
     it "guards request/response CRLF injection and status/type bounds via request/response/types facades":
         expect(parse_request("GET /a HTTP/1.1\r\nHost: x\r\n\r\n")[0]).to_equal("GET")
