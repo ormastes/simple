@@ -1531,6 +1531,65 @@ pub extern "C" fn rt_unwrap_or_value(value: RuntimeValue, default: RuntimeValue)
     value
 }
 
+/// Unwrap the payload of a present `Result.Ok`/`Option.Some`/flat-nullable value
+/// without invoking `closure`. On absent `Option.None`/nil, invoke `closure()`
+/// (0-arg boxed entry: `fn(closure) -> RuntimeValue`). On `Result.Err(e)`,
+/// invoke `closure(e)` (1-arg boxed entry: `fn(closure, err) -> RuntimeValue`).
+/// Mirrors the interpreter's `unwrap_or_else` semantics in
+/// `interpreter_method/special/types.rs` and `interpreter_helpers/method_dispatch.rs`.
+/// Bug: seed_jit_unwrap_or_else_not_found_2026-12-24.
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn rt_unwrap_or_else(value: RuntimeValue, closure: RuntimeValue) -> RuntimeValue {
+    let call_zero = |c: RuntimeValue| -> RuntimeValue {
+        let func_ptr = rt_closure_func_ptr(c);
+        if func_ptr.is_null() {
+            return RuntimeValue::NIL;
+        }
+        let func: extern "C" fn(RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+        func(c)
+    };
+    let call_one = |c: RuntimeValue, arg: RuntimeValue| -> RuntimeValue {
+        let func_ptr = rt_closure_func_ptr(c);
+        if func_ptr.is_null() {
+            return RuntimeValue::NIL;
+        }
+        let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+        func(c, arg)
+    };
+
+    if value.is_nil() {
+        return call_zero(closure);
+    }
+    let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
+        // Bare/flat-nullable present payload (including 0, false, ""): return without calling closure.
+        return value;
+    };
+    let (enum_id, discriminant, payload) = unsafe { ((*p).enum_id, (*p).discriminant, (*p).payload) };
+
+    if enum_id == OPTION_ENUM_ID {
+        if discriminant == 0 || discriminant == hash_variant_discriminant("Some") {
+            return payload;
+        }
+        if discriminant == 1 || discriminant == hash_variant_discriminant("None") {
+            return call_zero(closure);
+        }
+        return value;
+    }
+
+    if is_result_enum_id(enum_id) {
+        if discriminant == 0 || discriminant == 2405352012 || discriminant == hash_variant_discriminant("Ok") {
+            return payload;
+        }
+        if discriminant == 1 || discriminant == 4200179024 || discriminant == hash_variant_discriminant("Err") {
+            return call_one(closure, payload);
+        }
+    }
+
+    // Arbitrary user enum: preserve the pre-existing "return self" fallback.
+    value
+}
+
 /// Same Ok/Some-payload-or-trap semantics as `rt_unwrap_or_trap`, but for
 /// `.expect(msg)`: on the absent variant, the trap prints the CALLER'S
 /// message (`msg`, a tagged runtime text value) instead of the fixed

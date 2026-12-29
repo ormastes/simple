@@ -383,6 +383,7 @@ impl LlvmEmitter<'_> {
             // would abort on the very receiver it exists to read.
             "unwrap" => Some("rt_unwrap_or_trap"),
             "unwrap_or" => Some("rt_unwrap_or_value"),
+            "unwrap_or_else" => Some("rt_unwrap_or_else"),
             "unwrap_err" => Some("rt_enum_payload"),
             _ => None,
         }
@@ -2342,6 +2343,9 @@ mod tests {
         // dropped `d` entirely; `rt_unwrap_or_value` is the two-argument one.
         assert_eq!(LlvmEmitter::runtime_method_name("unwrap_or"), Some("rt_unwrap_or_value"));
         assert_ne!(LlvmEmitter::runtime_method_name("unwrap_or"), Some("rt_enum_payload"));
+
+        assert_eq!(LlvmEmitter::runtime_method_name("unwrap_or_else"), Some("rt_unwrap_or_else"));
+        assert_ne!(LlvmEmitter::runtime_method_name("unwrap_or_else"), Some("rt_enum_payload"));
 
         assert_eq!(LlvmEmitter::runtime_method_name("unwrap_err"), Some("rt_enum_payload"));
     }

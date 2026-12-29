@@ -3569,7 +3569,14 @@ impl LlvmBackend {
                     let owner = dotted.rsplit_once('.').map(|(o, _)| o).unwrap_or("");
                     matches!(
                         leaf,
-                        "unwrap" | "unwrap_or" | "unwrap_err" | "is_some" | "is_none" | "is_ok" | "is_err"
+                        "unwrap"
+                            | "unwrap_or"
+                            | "unwrap_or_else"
+                            | "unwrap_err"
+                            | "is_some"
+                            | "is_none"
+                            | "is_ok"
+                            | "is_err"
                     ) && !owner.is_empty()
                         && !owner.contains("__")
                 };
@@ -3725,6 +3732,7 @@ impl LlvmBackend {
                     // would abort on the very receiver it exists to read.
                     "unwrap" => Some("rt_unwrap_or_trap"),
                     "unwrap_or" => Some("rt_unwrap_or_value"),
+                    "unwrap_or_else" => Some("rt_unwrap_or_else"),
                     "unwrap_err" => Some("rt_enum_payload"),
                     "is_none" => Some("rt_is_none"),
                     "is_some" => Some("rt_is_some"),

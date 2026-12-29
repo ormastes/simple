@@ -1,6 +1,6 @@
 # Seed LLVM native: `alias.Type.static_fn()` returns a wrong value
 
-Status: open
+Status: closed
 
 Found 2026-12-23 while fixing `seed_native_module_alias_constructor_2026-12-22`. P2.
 

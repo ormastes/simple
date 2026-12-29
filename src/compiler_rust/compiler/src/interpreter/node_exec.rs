@@ -2882,7 +2882,15 @@ pub(crate) fn exec_assignment(
         Ok(Control::Next)
     } else if let Expr::FieldAccess { receiver, field } = &assign.target {
         // Handle field assignment: obj.field = value
-        let value = evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?;
+        let field_expected_ty = if assign.op == AssignOp::Assign {
+            resolve_assign_slot_type(&assign.target, env, classes)
+        } else {
+            None
+        };
+        let value = {
+            let _expected_guard = super::push_expected_target_type(field_expected_ty);
+            evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?
+        };
         // A plain method's value receiver: keep a container / nested struct
         // this store replaces, so it does not reach the caller (no-op unless
         // the target is a `self.f...` chain inside such a method frame).
