@@ -846,11 +846,21 @@ fn mir_block_tail_may_alias_place(b: HirBlock) -> bool:
         return mir_expr_kind_may_alias_place(b.value.kind)
     false
 
+fn mir_is_builtin_container_receiver(receiver: HirExpr) -> bool:
+    if not receiver.has_type_:
+        return false
+    match receiver.type_.kind:
+        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Optional(_) | HirTypeKind.Result(_, _):
+            true
+        case _:
+            false
+
 # reason: a yes or no about an expression form
 @allow(primitive_api)
 pub fn mir_expr_kind_may_alias_place(k: HirExprKind) -> bool:
     """True when `k` may evaluate to an existing PLACE -- either a direct place
-    read, an `unwrap`/`unwrap_err`/`unwrap_or` projection off a place/fallback,
+    read, an `unwrap`/`expect`/`unwrap_err`/`unwrap_or`/`unwrap_or_else` or
+    built-in container `first`/`last`/`get`/`at` projection off a place/fallback,
     or an `if`/`elif`/`match`/`??` wrapper whose value arms can return
     one. Used by array/struct local-copy guards so `var m = if c: xs else: ys`
     and `var a = pending.unwrap()` copy instead of aliasing `xs`/`ys`/`pending`."""
@@ -860,7 +870,9 @@ pub fn mir_expr_kind_may_alias_place(k: HirExprKind) -> bool:
         case Unwrap(inner):
             mir_expr_kind_may_alias_place(inner.kind)
         case MethodCall(receiver, method, args, _):
-            val unwrap_receiver = (method == "unwrap" or method == "expect" or method == "unwrap_err" or method == "unwrap_or") and mir_expr_kind_may_alias_place(receiver.kind)
+            val is_extractor = method == "unwrap" or method == "expect" or method == "unwrap_err" or method == "unwrap_or" or method == "unwrap_or_else"
+            val is_builtin_container_extractor = (method == "first" or method == "last" or method == "get" or method == "at") and mir_is_builtin_container_receiver(receiver)
+            val unwrap_receiver = (is_extractor or is_builtin_container_extractor) and mir_expr_kind_may_alias_place(receiver.kind)
             val unwrap_or_fallback = method == "unwrap_or" and args.len() > 0 and mir_expr_kind_may_alias_place(args[0].value.kind)
             unwrap_receiver or unwrap_or_fallback
         case If(_, then_, else_):
@@ -1747,9 +1759,10 @@ impl MirLowering:
                                 elif let_type_present and not mir_let_type_unsettled(let_type_value):
                                     self.remember_local_hir_type(dict_copy_local.id, let_type_value, 0, 0)
                                 self.stamp_declared_container_flags_v1(dict_copy_local.id, effective_type)
+                                self.m6_owned_local_array_syms[symbol_value_id] = true
                                 self.bind_local(symbol_value_id, dict_copy_local)
                             else:
-                                if self.local_is_runtime_array(init_local) and (is_fresh_tuple_slot or (not mir_expr_kind_may_alias_place(let_init.kind) and not self.nested_pattern_slot_let(let_init))):
+                                if (self.local_is_runtime_array(init_local) or self.local_is_runtime_dict(init_local)) and (is_fresh_tuple_slot or (not mir_expr_kind_may_alias_place(let_init.kind) and not self.nested_pattern_slot_let(let_init))):
                                     self.m6_owned_local_array_syms[symbol_value_id] = true
                                 var b = self.builder
                                 val local = b.new_local(None, effective_type, LocalKind.Var)
@@ -2186,6 +2199,7 @@ impl MirLowering:
                             val array_copy2 = if has_init: self.maybe_copy_array_value(init_local, effective_type, init_is_place) else: None
                             val dict_needs_copy2 = has_init and array_copy2 == None and self.local_is_runtime_dict(init_local) and not self.option_value_locals.contains(init_local.id) and not self.nil_locals.contains(init_local.id) and (init_is_place or self.local_is_symbol_bound(init_local)) and (self.symbol_is_reassignable(symbol_id) or (init_src_sym >= 0 and (self.symbol_is_reassignable(init_src_sym) or self.mut_param_syms.contains(init_src_sym))))
                             if val array_copy2_local = array_copy2:
+                                self.m6_owned_local_array_syms[symbol_id] = true
                                 self.bind_local(symbol_id, array_copy2_local)
                             elif dict_needs_copy2:
                                 val (b_dc2, dict_copy2_local) = mir_copy_dict_value_v1(self.builder, init_local, effective_type)
@@ -2196,8 +2210,11 @@ impl MirLowering:
                                     self.runtime_elem_value_type[dict_copy2_local.id] = self.runtime_elem_value_type[init_local.id]
                                 self.copy_local_hir_type_metadata(init_local.id, dict_copy2_local.id)
                                 self.stamp_declared_container_flags_v1(dict_copy2_local.id, effective_type)
+                                self.m6_owned_local_array_syms[symbol_id] = true
                                 self.bind_local(symbol_id, dict_copy2_local)
                             else:
+                                if has_init and (self.local_is_runtime_array(init_local) or self.local_is_runtime_dict(init_local)) and not init_is_place:
+                                    self.m6_owned_local_array_syms[symbol_id] = true
                                 var b = self.builder
                                 val local = b.new_local(None, effective_type, LocalKind.Var)
                                 self.builder = b

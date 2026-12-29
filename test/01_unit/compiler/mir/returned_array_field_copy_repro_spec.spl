@@ -1,0 +1,43 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Returned array field preserves value semantics across compiled lanes
+
+Reproducer spec for `returned_array_field_shares_storage_when_compiled_2026-12-30`:
+`fn image_of(view: View) -> [u32]: view.image` must return an isolated array copy
+so that a subsequent `view.image[0] = 9u32` leaves `before[0] == 1u32` across
+seed interpreter, seed Cranelift JIT, and pure-Simple LLVM AOT native codegen
+(under `M_PERTURB=165`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read, cwd_process}
+use test.helpers.native_program_run.{native_program_output}
+
+class ReproView:
+    image: [u32]
+
+fn repro_image_of(view: ReproView) -> [u32]:
+    view.image
+
+describe "Returned array field value semantics reproducer":
+    it "isolates returned array field in the active execution engine (seed JIT / interpreter)":
+        step("Run exact returned_array_field logic directly in the host engine")
+        val view = ReproView(image: [1u32, 2u32])
+        val before = repro_image_of(view)
+        view.image[0] = 9u32
+        expect(before[0]).to_equal(1u32)
+        expect(view.image[0]).to_equal(9u32)
+        expect("before={before[0]} now={view.image[0]}").to_equal("before=1 now=9")
+
+    if host_os() != "linux":
+        skip("isolates returned array field in pure-Simple LLVM AOT native codegen", "the link line uses Linux linker flags")
+    else:
+        it "isolates exact test/fixtures/repro/value_semantics/returned_array_field.spl in pure-Simple LLVM AOT native":
+            step("Compile and execute exact returned_array_field.spl fixture natively under M_PERTURB=165")
+            val fixture_path = cwd_process() + "/test/fixtures/repro/value_semantics/returned_array_field.spl"
+            val fixture_src = file_read(fixture_path)
+            expect(fixture_src.contains("fn image_of(view: View) -> [u32]:")).to_equal(true)
+            expect(native_program_output(fixture_src, "returned_array_field_repro")).to_equal("before=1 now=9\n")
