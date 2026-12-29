@@ -1,7 +1,7 @@
 # Positional `t.N` on an `Any` receiver lowered to `rt_index_get` — native json values read as nil
 
 - **Date:** 2026-11-13
-- **Status:** FIXED (source; reaches native builds after the next Phase 2 rebuild)
+- **Status:** PARTLY FIXED; native json reads still fail on rc.87 (see "Rechecked on rc.87")
 - **Severity:** High — every `std.common.json.types` reader (`json_get_type`,
   `json_to_number`, ...) is broken in native builds; `json_to_number` then
   segfaults (rc 139)
@@ -73,3 +73,24 @@ Index whose IntLit carries a non-empty base span does not. Full spec: 8/8. The
   c69643f2a0e, unchanged here).
 - Native verification of the fixture needs a Phase 2 rebuild that carries this
   change.
+
+## Rechecked on rc.87 (2026-12-30)
+
+x86_64 Linux, `native-build --release --source src/lib --entry-closure`,
+library of `release/1.0.0` plus PR #22338 (that PR does not touch these reads).
+
+| Program | `SIMPLE_BOOTSTRAP=1` | variable not set |
+|---|---|---|
+| `fn first(value: any) -> text: value.0`, called with `("ab", "cd")`, one file | empty, "rejected invalid array handle" | `ab` |
+| `json_get_type(json_string("x"))` | empty | SIGSEGV |
+| `json_serialize(json_string("x"))` | `null` | not reached |
+
+- With `SIMPLE_BOOTSTRAP=1` this is the gap listed under Open. In
+  `src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl` the value
+  `by_getter` is true for every base that is not known to be a tuple, so the
+  read goes to `rt_array_get`. Leaving out `tuple_positional_read` there should
+  close it. Not tried: it needs a compiler rebuild.
+- Without the variable the fault address is inside
+  `lib.common.json.types.json_get_type`, 0x14 bytes after its start. The same
+  kind of read on a tuple made in the same file works, so the cause is
+  something else. It was not found.
