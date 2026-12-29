@@ -12,8 +12,18 @@ use std.nogc_sync_mut.editor.mode.{SceneEditorMode}
 # Trig helpers (Taylor-series, internal to this module)
 # ============================================================================
 
+fn _vp3d_is_finite(x: f64) -> bool:
+    x == x and x > -1e300 and x < 1e300
+
+fn _vp3d_clamp_dim(dim: f64) -> f64:
+    if not _vp3d_is_finite(dim) or dim < 1.0:
+        return 1.0
+    dim
+
 fn approx_sin(x: f64) -> f64:
     """Taylor-series sine. Reduces x to [-pi, pi] first."""
+    if not _vp3d_is_finite(x):
+        return 0.0
     val two_pi = 6.28318530717959
     val pi = MATH_PI
     var a = x % two_pi
@@ -84,26 +94,40 @@ impl OrbitCamera:
 
     static fn looking_at(tx: f64, ty: f64, tz: f64, dist: f64) -> OrbitCamera:
         """Camera looking at a specific point from the given distance."""
+        val cfg = default_orbit_config()
+        val safe_dist = if not _vp3d_is_finite(dist): 10.0 else: math_clamp(dist, cfg.min_distance, cfg.max_distance)
         OrbitCamera(
-            target_x: tx,
-            target_y: ty,
-            target_z: tz,
-            distance: dist,
+            target_x: if _vp3d_is_finite(tx): tx else: 0.0,
+            target_y: if _vp3d_is_finite(ty): ty else: 0.0,
+            target_z: if _vp3d_is_finite(tz): tz else: 0.0,
+            distance: safe_dist,
             yaw: 0.5,
             pitch: 0.3,
-            config: default_orbit_config()
+            config: cfg
         )
 
     me orbit(delta_yaw: f64, delta_pitch: f64):
         """Rotate around target by the given angular deltas (scaled by orbit_speed)."""
-        self.yaw = self.yaw + delta_yaw * self.config.orbit_speed
+        if not _vp3d_is_finite(delta_yaw) or not _vp3d_is_finite(delta_pitch):
+            return
+        val two_pi = 6.28318530717959
+        var y = (self.yaw + delta_yaw * self.config.orbit_speed) % two_pi
+        if y > MATH_PI:
+            y = y - two_pi
+        if y < -MATH_PI:
+            y = y + two_pi
+        self.yaw = y
         val raw_pitch = self.pitch + delta_pitch * self.config.orbit_speed
-        self.pitch = math_clamp(raw_pitch, self.config.min_pitch, self.config.max_pitch)
+        if _vp3d_is_finite(raw_pitch):
+            self.pitch = math_clamp(raw_pitch, self.config.min_pitch, self.config.max_pitch)
 
     me dolly(delta: f64):
         """Move closer/further from target (scaled by dolly_speed)."""
+        if not _vp3d_is_finite(delta):
+            return
         val raw = self.distance + delta * self.config.dolly_speed
-        self.distance = math_clamp(raw, self.config.min_distance, self.config.max_distance)
+        if _vp3d_is_finite(raw):
+            self.distance = math_clamp(raw, self.config.min_distance, self.config.max_distance)
 
     me pan(dx: f64, dy: f64):
         """Pan the target in camera-local right and up directions."""
@@ -148,25 +172,41 @@ impl OrbitCamera:
         val dx = self.target_x - eye.x
         val dy = self.target_y - eye.y
         val dz = self.target_z - eye.z
-        val len = (dx * dx + dy * dy + dz * dz) ** 0.5
-        if len < 0.000001:
+        val ax = math_abs(dx)
+        val ay = math_abs(dy)
+        val az = math_abs(dz)
+        var max_c = ax
+        if ay > max_c:
+            max_c = ay
+        if az > max_c:
+            max_c = az
+        if not (max_c >= 0.000001):
             return Vec3.forward()
-        Vec3(x: dx / len, y: dy / len, z: dz / len)
+        val sx = dx / max_c
+        val sy = dy / max_c
+        val sz = dz / max_c
+        val slen = (sx * sx + sy * sy + sz * sz) ** 0.5
+        if not (slen >= 0.000001):
+            return Vec3.forward()
+        Vec3(x: sx / slen, y: sy / slen, z: sz / slen)
 
     fn right_direction(self) -> Vec3:
         """Right direction via cross product of forward and world up (0,1,0)."""
         val fwd = self.forward_direction()
-        # cross(fwd, up) = (fwd.z * 1 - fwd.y * 0, fwd.x * 0 - fwd.z * 0 ... wait
-        # cross(fwd, (0,1,0)) = (fwd.y*0 - fwd.z*1, fwd.z*0 - fwd.x*0, fwd.x*1 - fwd.y*0)
-        # Actually: cross(a, b) = (a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x)
-        # cross(fwd, (0,1,0)) = (fwd.y*0 - fwd.z*1, fwd.z*0 - fwd.x*0, fwd.x*1 - fwd.y*0)
         val rx = -fwd.z
         val ry = 0.0
         val rz = fwd.x
-        val len = (rx * rx + rz * rz) ** 0.5
-        if len < 0.000001:
+        val ax = math_abs(rx)
+        val az = math_abs(rz)
+        val max_c = if ax > az: ax else: az
+        if not (max_c >= 0.000001):
             return Vec3(x: 1.0, y: 0.0, z: 0.0)
-        Vec3(x: rx / len, y: ry, z: rz / len)
+        val sx = rx / max_c
+        val sz = rz / max_c
+        val slen = (sx * sx + sz * sz) ** 0.5
+        if not (slen >= 0.000001):
+            return Vec3(x: 1.0, y: 0.0, z: 0.0)
+        Vec3(x: sx / slen, y: ry, z: sz / slen)
 
 # ============================================================================
 # Viewport3D — 3D viewport with camera, FOV, clipping, and overlays
@@ -190,16 +230,16 @@ impl Viewport3D:
             fov_degrees: 60.0,
             near_clip: 0.1,
             far_clip: 1000.0,
-            screen_width: width,
-            screen_height: height,
+            screen_width: _vp3d_clamp_dim(width),
+            screen_height: _vp3d_clamp_dim(height),
             show_grid: true,
             show_axes: true
         )
 
     me resize(width: f64, height: f64):
         """Update viewport dimensions."""
-        self.screen_width = width
-        self.screen_height = height
+        self.screen_width = _vp3d_clamp_dim(width)
+        self.screen_height = _vp3d_clamp_dim(height)
 
     me toggle_grid():
         """Toggle ground-grid visibility."""
@@ -210,7 +250,7 @@ impl Viewport3D:
         self.show_axes = !self.show_axes
 
     fn aspect_ratio(self) -> f64:
-        """Width / height, guarded against zero."""
-        if self.screen_height < 0.001:
+        """Width / height, guarded against zero and non-finite inputs."""
+        if not _vp3d_is_finite(self.screen_height) or not _vp3d_is_finite(self.screen_width) or self.screen_height < 0.001 or self.screen_width <= 0.0:
             return 1.0
         self.screen_width / self.screen_height

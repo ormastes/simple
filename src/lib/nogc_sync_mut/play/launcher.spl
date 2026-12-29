@@ -29,6 +29,12 @@ use std.io_runtime.{file_exists}
 use std.io_runtime.{mkdir_p}
 use std.io_runtime.{time_now_unix_micros}
 use std.io_runtime.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.sffi.system.{sleep_ms}
+
+val _MAX_POLL_TIMEOUT_MS: i64 = 600000
+val _MAX_STDERR_READ_BYTES: i64 = 262144
 
 # Where artifacts land. Everything under doc/08_tracking/test/play/ is
 # generated output; do not commit it.
@@ -58,13 +64,24 @@ fn extract_ws_url_from_text(log: text) -> text:
     val no_tab = no_space.split("\t")[0]
     no_tab
 
+fn _clamp_timeout_ms(timeout_ms: i64, default_ms: i64) -> i64:
+    if timeout_ms <= 0:
+        return default_ms
+    if timeout_ms > _MAX_POLL_TIMEOUT_MS:
+        return _MAX_POLL_TIMEOUT_MS
+    timeout_ms
+
 fn poll_for_ws_url(stderr_path: text, timeout_ms: i64) -> text:
-    val deadline = time_now_unix_micros() + (timeout_ms * 1000)
+    val bounded = _clamp_timeout_ms(timeout_ms, DEFAULT_LAUNCH_TIMEOUT_MS)
+    val deadline = time_now_unix_micros() + (bounded * 1000)
     while time_now_unix_micros() < deadline:
         if file_exists(stderr_path):
-            val contents = file_read_text(stderr_path)
+            val contents = match file_read_regular_no_follow_bounded(stderr_path, _MAX_STDERR_READ_BYTES):
+                case Ok(s): s
+                case Err(_): ""
             val url = extract_ws_url_from_text(contents)
             if url != "": return url
+        sleep_ms(50)
     ""
 
 # ============================================================================
@@ -112,7 +129,7 @@ fn launcher_build_args(base_args: [text], debug_port: i64) -> [text]:
     """Append --remote-debugging-port=<n> if not already present."""
     var has_flag = false
     for a in base_args:
-        if a.contains("--remote-debugging-port"):
+        if a == "--remote-debugging-port" or a.starts_with("--remote-debugging-port="):
             has_flag = true
     var out: [text] = []
     for a in base_args:
@@ -122,6 +139,8 @@ fn launcher_build_args(base_args: [text], debug_port: i64) -> [text]:
     out
 
 fn launcher_launch(opts: LaunchOptions) -> Result<PlaySession, PlayError>:
+    if opts.remote_debugging_port < 0 or opts.remote_debugging_port > 65535:
+        return Err(play_error(ERR_INVALID_ARGUMENT, "remote_debugging_port must be in 0..65535"))
     val sid = launcher_next_session_id()
     val art_dir = launcher_artifacts_dir(sid)
 
@@ -140,16 +159,12 @@ fn launcher_launch(opts: LaunchOptions) -> Result<PlaySession, PlayError>:
     val cdp_trace_path = "{art_dir}/cdp.log"
     val console_path = "{art_dir}/console.log"
 
-    # The native runtime's rt_process_spawn_async does not redirect stdio
-    # to files; we work around by using a shell invocation that redirects.
-    var shell_cmd = cmd
-    var shell_args: [text] = []
-    for a in wrapped_args:
-        shell_args.push(a)
-    shell_args.push("1>" + stdout_path)
-    shell_args.push("2>" + stderr_path)
+    # Always single-quote every command argument and append redirections separately
+    # so user arguments starting with ">" / "1>" / "2>" can never bypass quoting.
+    var shell_cmd = _join_shell(cmd, wrapped_args)
+    shell_cmd = shell_cmd + " 1>" + _shell_quote(stdout_path) + " 2>" + _shell_quote(stderr_path)
 
-    val pid = rt_process_spawn_async_value("sh", ["-c", _join_shell(shell_cmd, shell_args)])
+    val pid = rt_process_spawn_async_value("sh", ["-c", shell_cmd])
     if pid <= 0:
         return Err(play_error(ERR_LAUNCH_FAILED, "failed to spawn: " + shell_cmd))
 
@@ -194,27 +209,61 @@ fn _join_shell(cmd: text, args: [text]) -> text:
     parts.join(" ")
 
 fn _shell_quote(s: text) -> text:
-    if s.starts_with("1>") or s.starts_with("2>") or s.starts_with(">"):
-        return s
-    if s.contains(" ") or s.contains("\"") or s.contains("'"):
-        return "'" + _sq_escape(s) + "'"
-    s
+    "'" + _sq_escape(s) + "'"
 
 fn _sq_escape(s: text) -> text:
     s.replace("'", "'\\''")
 
+fn _is_digits_only(s: text) -> bool:
+    if s.byte_len() == 0:
+        return false
+    var i: i64 = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+fn _is_valid_loopback_host_port(host_port: text) -> bool:
+    if host_port == "" or host_port.contains("@") or host_port.contains("?") or host_port.contains("#"):
+        return false
+    if host_port.contains("\r") or host_port.contains("\n") or host_port.contains("\0") or host_port.contains(" "):
+        return false
+    var host = ""
+    var port_str = ""
+    if host_port.starts_with("["):
+        val close = host_port.find("]:")
+        if close < 0:
+            return false
+        host = host_port.substring(0, close + 1)
+        port_str = host_port.substring(close + 2, host_port.byte_len())
+    else:
+        val colon = host_port.find(":")
+        if colon < 0:
+            return false
+        host = host_port.substring(0, colon)
+        port_str = host_port.substring(colon + 1, host_port.byte_len())
+    if host != "127.0.0.1" and host != "localhost" and host != "[::1]":
+        return false
+    if not _is_digits_only(port_str):
+        return false
+    val port = int(port_str)
+    port >= 1 and port <= 65535
 
 fn probe_browser_ws(ws_url: text) -> text:
     """Query /json/version to find the browser-level webSocketDebuggerUrl."""
-    # Extract host:port from ws://host:port/path
+    # Extract host:port from ws://host:port/path and restrict to loopback
     if not ws_url.starts_with("ws://"):
         return ""
     val after_ws = ws_url.split("ws://")
     if after_ws.length() < 2: return ""
     val rest = after_ws[1]
     val host_port = rest.split("/")[0]
+    if not _is_valid_loopback_host_port(host_port):
+        return ""
     val url = "http://" + host_port + "/json/version"
-    val result = process_run("curl", ["-s", "--max-time", "5", url])
+    val result = process_run_bounded("curl", ["-s", "--max-time", "5", "--", url], 8000, 65536)
     if result.2 != 0: return ""
     val body = result.0
     val key = "\"webSocketDebuggerUrl\""

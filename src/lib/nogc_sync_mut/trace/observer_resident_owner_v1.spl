@@ -272,19 +272,30 @@ pub fn trace_resident_selection_candidate_v1(owner_name: text, keys: [text]
     # Fresh scalar IDs only: no internal binding, array, row or build-ID carrier
     # is returned to a caller that could mutate the trusted manifest.
     val manifest = owner.images[0].manifest
+    var by_key: Dict<text, u32> = {}
+    var dup_key: Dict<text, bool> = {}
+    for binding in manifest.bindings:
+        # An empty owner requests a globally unique emitted key (useful
+        # for exact C exports). Ambiguity never selects an arbitrary row.
+        if owner_name == "" or binding.row.owner == owner_name:
+            if by_key.contains_key(binding.row.key):
+                dup_key[binding.row.key] = true
+            else:
+                by_key[binding.row.key] = binding.site_id
     var sites: [TraceSiteV1] = []
+    var seen_site: Dict<i64, bool> = {}
     for key in keys:
-        var found = false
-        for binding in manifest.bindings:
-            # An empty owner requests a globally unique emitted key (useful
-            # for exact C exports). Ambiguity never selects an arbitrary row.
-            if (owner_name == "" or binding.row.owner == owner_name) and binding.row.key == key:
-                if found: return Err(TraceFailureV1.InvalidMap)
-                for previous in sites:
-                    if previous.site_id == binding.site_id: return Err(TraceFailureV1.InvalidMap)
-                sites.push(TraceSiteV1(module_instance: manifest.module_instance, site_id: binding.site_id))
-                found = true
-        if not found: return Err(TraceFailureV1.InvalidMap)
+        if dup_key.contains_key(key):
+            return Err(TraceFailureV1.InvalidMap)
+        match by_key.get(key):
+            case Some(site_id):
+                val sk = site_id as i64
+                if seen_site.contains_key(sk):
+                    return Err(TraceFailureV1.InvalidMap)
+                seen_site[sk] = true
+                sites.push(TraceSiteV1(module_instance: manifest.module_instance, site_id: site_id))
+            case None:
+                return Err(TraceFailureV1.InvalidMap)
     Ok(TraceSelectionV1(manifest_incarnation: manifest.incarnation, sites: sites))
 
 impl TraceObserverV1 for TraceResidentObserverV1:

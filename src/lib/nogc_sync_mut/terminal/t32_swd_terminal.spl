@@ -33,7 +33,41 @@ var t32_swd_conn_ids: [i64] = []
 var t32_swd_clients: [Trace32Client] = []
 var t32_swd_conn_id_counter: i64 = 0
 
-pub val T32_SWD_DEFAULT_CHANNEL: text = "TERM.A"
+val T32_SWD_DEFAULT_CHANNEL: text = "TERM.A"
+
+fn _valid_t32_host_port(host: text, port: i64) -> bool:
+    if host.trim() == "" or host.starts_with("-") or host.contains("\0") or host.contains("\r") or host.contains("\n"):
+        return false
+    port >= 1 and port <= 65535
+
+fn _valid_t32_channel(ch: text) -> bool:
+    if ch.byte_len() == 0 or ch.byte_len() > 64:
+        return false
+    var i: i64 = 0
+    while i < ch.byte_len():
+        val b = ch.byte_at(i)
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 46 or b == 95
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _t32_swd_remove_client(id: i64):
+    var i = 0
+    while i < t32_swd_conn_ids.length():
+        if t32_swd_conn_ids[i] == id:
+            var new_ids: [i64] = []
+            var new_clients: [Trace32Client] = []
+            var j = 0
+            while j < t32_swd_conn_ids.length():
+                if j != i:
+                    new_ids.push(t32_swd_conn_ids[j])
+                    new_clients.push(t32_swd_clients[j])
+                j = j + 1
+            t32_swd_conn_ids = new_ids
+            t32_swd_clients = new_clients
+            return
+        i = i + 1
 
 # ============================================================================
 # Internal Helpers
@@ -67,7 +101,7 @@ fn t32_swd_find_client(id: i64) -> Trace32Client:
 
 fn t32_swd_resolve_channel(config: TerminalConfig) -> text:
     """Resolve the TERM channel name from config, defaulting to TERM.A."""
-    if config.channel.length() > 0:
+    if _valid_t32_channel(config.channel):
         return config.channel
     T32_SWD_DEFAULT_CHANNEL
 
@@ -97,6 +131,16 @@ fn t32_swd_connect(config: TerminalConfig) -> TerminalConnection:
     t32_swd_conn_id_counter = t32_swd_conn_id_counter + 1
     val id = t32_swd_conn_id_counter
 
+    if not _valid_t32_host_port(config.t32_host, config.t32_port):
+        return TerminalConnection(
+            id: id,
+            kind: TERM_KIND_T32_SWD,
+            config: config,
+            connected: false,
+            session_handle: 0,
+            channel_handle: 0
+        )
+
     # Build a DebugConfig to connect via Trace32Client
     val debug_config = DebugConfig.for_trace32(config.t32_host, config.t32_port as i32)
 
@@ -116,6 +160,7 @@ fn t32_swd_connect(config: TerminalConfig) -> TerminalConnection:
             val gate_result = client.run_command("TERM.GATE SWD")
             match gate_result:
                 Err(e):
+                    client.disconnect()
                     return TerminalConnection(
                         id: id,
                         kind: TERM_KIND_T32_SWD,
@@ -130,6 +175,7 @@ fn t32_swd_connect(config: TerminalConfig) -> TerminalConnection:
             val method_result = client.run_command("TERM.Method SWD")
             match method_result:
                 Err(e):
+                    client.disconnect()
                     return TerminalConnection(
                         id: id,
                         kind: TERM_KIND_T32_SWD,
@@ -202,8 +248,12 @@ fn t32_swd_send(conn: TerminalConnection, data: text) -> bool:
     if not client.connected:
         return false
 
-    # Use TERM.Out to send data to target serial
-    val cmd = "TERM.Out {data}"
+    if data.contains("\0") or data.contains("\r") or data.contains("\n"):
+        return false
+
+    # Quote payload as a PRACTICE string literal so delimiters cannot inject commands.
+    val escaped = data.replace("\"", "\"\"")
+    val cmd = "TERM.Out \"{escaped}\""
     val result = client.run_command(cmd)
     match result:
         Ok(_):
@@ -261,4 +311,5 @@ fn t32_swd_close(conn: TerminalConnection) -> bool:
         return false
 
     client.disconnect()
+    _t32_swd_remove_client(conn.id)
     true
