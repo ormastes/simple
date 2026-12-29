@@ -5,10 +5,14 @@
 # Fields: name, version, description, author, license, dependencies.
 
 use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.parser.{parse_config}
 use std.common.sdn.value.{SdnValue}
 use app.pkg.version.{SemVer, VersionConstraint}
-use std.io_runtime.{file_exists, file_read}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.io_runtime.{file_exists}
+
+val MANIFEST_MAX_BYTES = 1048576
 
 # A single dependency entry
 pub struct Dependency:
@@ -217,6 +221,8 @@ fn _package_manifest_metadata(root: SdnValue, package: SdnValue, field: text, de
         case _: Ok(flat ?? default)
 
 fn parse_manifest(source: text, install_inputs: bool = false) -> Result<PackageManifest, text>:
+    if source.byte_len() > MANIFEST_MAX_BYTES:
+        return Err("package.sdn exceeds 1 MiB limit")
     match parse_config(source):
         case Err(e): Err("Failed to parse package.sdn: {e}")
         case Ok(root): _bind_package_manifest(root, install_inputs)
@@ -264,8 +270,8 @@ fn _install_manifest_dependencies(root: SdnValue, field: text) -> Result<[Depend
 pub fn parse_manifest_file(path: text) -> Result<PackageManifest, text>:
     if not file_exists(path):
         return Err("Manifest file not found: {path}")
-    val source = file_read(path)
-    if source == "" or source == nil:
+    val source = file_read_regular_no_follow_bounded(path, MANIFEST_MAX_BYTES)?
+    if source == "":
         return Err("Manifest file is empty: {path}")
     parse_manifest(source)
 
@@ -274,14 +280,14 @@ pub fn parse_manifest_file(path: text) -> Result<PackageManifest, text>:
 fn generate_manifest(name: text, version: text, description: text, author: text, license: text) -> text:
     var lines: [text] = []
     lines.push("package:")
-    lines.push("    name: {name}")
-    lines.push("    version: {version}")
+    lines.push("    name: " + sdn_encode_canonical(SdnValue.String(name)))
+    lines.push("    version: " + sdn_encode_canonical(SdnValue.String(version)))
     if description != "":
-        lines.push("    description: \"{description}\"")
+        lines.push("    description: " + sdn_encode_canonical(SdnValue.String(description)))
     if author != "":
-        lines.push("    author: \"{author}\"")
+        lines.push("    author: " + sdn_encode_canonical(SdnValue.String(author)))
     if license != "":
-        lines.push("    license: {license}")
+        lines.push("    license: " + sdn_encode_canonical(SdnValue.String(license)))
     lines.push("    main: src/main.spl")
     lines.push("")
     lines.push("dependencies:")

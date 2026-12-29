@@ -44,8 +44,23 @@ impl LockFile:
         self.find_entry(name).is_some()
 
 
+val LOCK_MAX_BYTES = 4194304
+val LOCK_MAX_ENTRIES = 16384
+
+fn _lock_name_has_control_byte(name: text) -> bool:
+    var i: i64 = 0
+    val n = name.byte_len()
+    while i < n:
+        val b = name.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
 # Parse lock file from source text
 fn parse_lock(source: text) -> Result<LockFile, text>:
+    if source.byte_len() > LOCK_MAX_BYTES:
+        return Err("Lock file exceeds 4 MiB limit")
     val result = parse_with_issues(source)
     match result:
         case Err(e):
@@ -99,9 +114,11 @@ fn parse_lock(source: text) -> Result<LockFile, text>:
             elif version == 2:
                 return Err("Package lock is missing its packages section")
 
+            if entries.len() > LOCK_MAX_ENTRIES:
+                return Err("Lock file exceeds maximum entry count")
             var seen: Dict<text, bool> = {}
             for entry in entries:
-                if entry.name == "" or seen.contains_key(entry.name):
+                if entry.name == "" or _lock_name_has_control_byte(entry.name) or seen.contains_key(entry.name):
                     return Err("Invalid or duplicate lock package name: '{entry.name}'")
                 seen[entry.name] = true
 
@@ -255,7 +272,8 @@ fn generate_lock_content(entries: [LockEntry], input_source: text = "") -> text:
         return lines.join("\n") + "\n"
     lines.push("packages:")
     for entry in entries:
-        lines.push("    {entry.name}:")
+        val encoded_name = sdn_encode_canonical(SdnValue.String(entry.name))
+        lines.push("    {encoded_name}:")
         lines.push("        version: " + sdn_encode_canonical(SdnValue.String(entry.version)))
         if entry.source_type == "git":
             # Separate fields are unambiguous even when a URL contains '#'.
