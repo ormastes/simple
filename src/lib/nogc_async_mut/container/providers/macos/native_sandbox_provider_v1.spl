@@ -245,9 +245,17 @@ impl MacOsNativeSandboxProviderV1:
             return submit.operation
 
         val user_home = home()
-        if user_home == "" or not user_home.starts_with("/"):
+        if user_home == "" or not user_home.starts_with("/") or user_home.contains("\0") or user_home.contains("\n") or user_home.contains("\r"):
             return _operation_v1(self.admission.state, "execute",
                 RUNTIME_STATUS_BLOCKED, "macos-native-home-missing")
+        for d in request.readonly_dirs:
+            if d == "" or d.contains("\0") or d.contains("\n") or d.contains("\r"):
+                return _operation_v1(self.admission.state, "execute",
+                    RUNTIME_STATUS_REJECTED, "macos-native-invalid-dir")
+        for d in request.writable_dirs:
+            if d == "" or d.contains("\0") or d.contains("\n") or d.contains("\r"):
+                return _operation_v1(self.admission.state, "execute",
+                    RUNTIME_STATUS_REJECTED, "macos-native-invalid-dir")
         val digest = sha256_text(
             "macos-provider-v1:" + self.base_identity.pod_uid + ":" +
             self.base_identity.operation_id + ":" + getpid().to_text() + ":" +
@@ -322,21 +330,32 @@ impl MacOsNativeSandboxProviderV1:
             darwin_appsandbox_rewrite_path_v1(request.workspace_dir, mappings)
         else:
             data_root
-        var control = mac_worker_bytes_to_hex(request.key) + "\n" +
-            mac_worker_bytes_to_hex(request.nonce) + "\n" +
-            self.base_identity.pod_uid + "\n" +
-            self.base_identity.attempt.to_text() + "\n" +
-            self.base_identity.provider_generation.to_text() + "\n" +
-            self.base_identity.operation_id + "\n" +
-            self.base_identity.node_boot_id + "\n" +
-            mac_worker_bytes_to_hex(submit.frame) + "\n" +
-            app_dir + "\n" + staged_launcher + "\n" + staged_workload + "\n" +
-            launcher_sha + "\n" + workload_sha + "\n" +
-            request.timeout_ms.to_text() + "\n" + staged_cwd + "\n"
+        if staged_cwd.contains("\0") or staged_cwd.contains("\n") or staged_cwd.contains("\r"):
+            darwin_appsandbox_unseal_tree_v1(ro_root)
+            val _rm_c = darwin_appsandbox_cleanup_container_v1(container_root)
+            val _rm_s = dir_remove_all(staging)
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_REJECTED, "macos-native-invalid-cwd")
+        var control_parts: [text] = [
+            mac_worker_bytes_to_hex(request.key), "\n",
+            mac_worker_bytes_to_hex(request.nonce), "\n",
+            self.base_identity.pod_uid, "\n",
+            self.base_identity.attempt.to_text(), "\n",
+            self.base_identity.provider_generation.to_text(), "\n",
+            self.base_identity.operation_id, "\n",
+            self.base_identity.node_boot_id, "\n",
+            mac_worker_bytes_to_hex(submit.frame), "\n",
+            app_dir, "\n", staged_launcher, "\n", staged_workload, "\n",
+            launcher_sha, "\n", workload_sha, "\n",
+            request.timeout_ms.to_text(), "\n", staged_cwd, "\n"
+        ]
         for arg in request.workload_args:
             val rewritten = darwin_appsandbox_rewrite_path_v1(arg, mappings)
-            control = control + "ARG_HEX:" + mac_worker_bytes_to_hex(text_to_utf8_bytes(rewritten)) + "\n"
-        control = control + "END_ARGS\n"
+            control_parts.push("ARG_HEX:")
+            control_parts.push(mac_worker_bytes_to_hex(text_to_utf8_bytes(rewritten)))
+            control_parts.push("\n")
+        control_parts.push("END_ARGS\n")
+        val control = control_parts.join("")
 
         val control_path = staging + "/control.txt"
         if not file_write_bytes(control_path, text_to_utf8_bytes(control)):

@@ -1,0 +1,140 @@
+use std.spec.*
+use std.common.contracts.container.runtime_v1.{RuntimeIdentityV1, RuntimeCommandV1}
+use std.nogc_async_mut.container.providers.freebsd.host_observation_v2.{freebsd_parse_boottime_v2}
+use std.nogc_async_mut.container.providers.freebsd.jail_runtime_v1.{
+    FREEBSD_JAIL_ENGINE_V1, freebsd_jls_parse_libxo_json_v1,
+    freebsd_jail_request_reason_v1, freebsd_native_jail_command_v1,
+    freebsd_rctl_command_v1, freebsd_jail_command_v1}
+use std.nogc_async_mut.container.providers.macos.worker_protocol_v1.{
+    mac_worker_hex_to_bytes, mac_worker_bytes_to_hex}
+use std.nogc_async_mut.container.providers.linux.cleanup_scope_v1.{cleanup_destroy_scope_error_v1}
+use std.nogc_async_mut.container.providers.linux.engine_exec_http_v3.{linux_engine_http_frame_decode_v3}
+use std.nogc_async_mut.container.providers.linux.engine_policy_v1.{
+    LinuxOciEnginePolicyV1, LINUX_OCI_ENGINE_MODE_TRUSTED_ADMIN_V1,
+    linux_oci_engine_policy_error_v1}
+use std.nogc_async_mut.container.providers.linux.whole_inventory_http_v1.{linux_whole_inventory_info_v1}
+use std.nogc_async_mut.container.providers.windows.docker_contract_v1.{
+    windows_docker_token_v1, windows_docker_id_v1, windows_docker_mount_path_v1}
+use std.nogc_async_mut.container.providers.windows.docker_inventory_v2.{windows_docker_inventory_ids_decode_v2}
+use std.nogc_async_mut.container.providers.windows.docker_policy_codec_v1.{windows_docker_policy_decode_v1}
+use std.nogc_async_mut.container.providers.windows.hcs_runtime_v1.{
+    WINDOWS_HCS_ENGINE_V1, windows_hcs_request_reason_v1}
+use std.nogc_async_mut.container.network.endpoint_identity_v1.{endpoint_token_valid_v1}
+use std.nogc_async_mut.container.shared.request_digest_v1.{container_digest_lines_v1}
+use std.nogc_async_mut.container.pressure_vessel.{
+    pressure_vessel_create, pressure_vessel_exec, pressure_vessel_exec_wine,
+    pressure_vessel_setup_wine_prefix, pressure_vessel_namespace_profile, pressure_vessel_destroy}
+use std.common.crypto.sha256.{sha256_text}
+
+fn _make_freebsd_id(pod: text) -> RuntimeIdentityV1:
+    RuntimeIdentityV1(pod_uid: pod, attempt: 1, provider_generation: 1,
+        operation_id: "op-1", engine: FREEBSD_JAIL_ENGINE_V1,
+        native_id: "", node_boot_id: "boot-1")
+
+fn _make_hcs_id(pod: text) -> RuntimeIdentityV1:
+    RuntimeIdentityV1(pod_uid: pod, attempt: 1, provider_generation: 1,
+        operation_id: "op-1", engine: WINDOWS_HCS_ENGINE_V1,
+        native_id: "", node_boot_id: "boot-1")
+
+describe "container hardening v1":
+    it "rejects overflowing FreeBSD boottime sec values":
+        expect(freebsd_parse_boottime_v2(r"{ sec = 9223372036854775808, usec = 0 }").is_err()).to_equal(true)
+        expect(freebsd_parse_boottime_v2(r"{ sec = 99999999999999999999, usec = 0 }").is_err()).to_equal(true)
+        expect(freebsd_parse_boottime_v2(r"{ sec = 1710000000, usec = 123456 }")).to_equal(Ok("freebsd-boot-1710000000-123456"))
+
+    it "rejects overflowing jid and unsafe jail arguments":
+        expect(freebsd_jls_parse_libxo_json_v1('{"jail-information":{"jail":[{"jid":99999999999999999999,"name":"j1"}]}}', "j1").is_err()).to_equal(true)
+        val id = _make_freebsd_id("pod1")
+        expect(freebsd_jail_request_reason_v1(id, "pod1-1", "img\0bad", "freebsd", "freebsd")).to_equal("freebsd-jail-image-ref-invalid")
+        expect(freebsd_native_jail_command_v1("exec", "pod1-1", "", ["echo", "a\0b"]).program).to_equal("")
+        expect(freebsd_rctl_command_v1("remove", "pod1-1", "-bad").program).to_equal("")
+        expect(freebsd_rctl_command_v1("remove", "pod1-1", "memoryuse:deny\0x").program).to_equal("")
+        expect(freebsd_jail_command_v1("create", "pod1-1", "-flag", "ocijail").program).to_equal("")
+        expect(freebsd_jail_command_v1("logs", "pod1-1", "/var/log/a\0b", "ocijail").program).to_equal("")
+        expect(freebsd_jail_command_v1("logs", "pod1-1", "-flag", "ocijail").program).to_equal("")
+
+    it "decodes mac worker hex without substring slicing bugs":
+        val sample: [u8] = [0x00u8, 0x0au8, 0x7fu8, 0xffu8]
+        val hex = mac_worker_bytes_to_hex(sample)
+        expect(hex).to_equal("000a7fff")
+        expect(mac_worker_hex_to_bytes(hex)).to_equal(Ok(sample))
+        expect(mac_worker_hex_to_bytes("0A7F")).to_equal(Ok([0x0au8, 0x7fu8]))
+        expect(mac_worker_hex_to_bytes("0").is_err()).to_equal(true)
+        expect(mac_worker_hex_to_bytes("zz").is_err()).to_equal(true)
+        expect(mac_worker_hex_to_bytes("é").is_err()).to_equal(true)
+
+    it "refuses flag-like empty or NUL native_id in cleanup scope":
+        val bad_flag = RuntimeCommandV1(operation: "destroy", program: "podman", args: ["rm", "--all"])
+        expect(cleanup_destroy_scope_error_v1("podman", bad_flag, "--all")).to_equal("cleanup-target-invalid")
+        expect(cleanup_destroy_scope_error_v1("podman", bad_flag, "")).to_equal("cleanup-target-invalid")
+        expect(cleanup_destroy_scope_error_v1("podman", bad_flag, "id\0x")).to_equal("cleanup-target-invalid")
+        val ok_rm = RuntimeCommandV1(operation: "destroy", program: "podman", args: ["rm", "--force", "abc123"])
+        expect(cleanup_destroy_scope_error_v1("podman", ok_rm, "abc123")).to_equal("")
+        val extra_rm = RuntimeCommandV1(operation: "destroy", program: "podman", args: ["rm", "--force", "abc123", "other"])
+        expect(cleanup_destroy_scope_error_v1("podman", extra_rm, "abc123")).to_equal("cleanup-command-out-of-scope")
+        val ok_runc = RuntimeCommandV1(operation: "destroy", program: "runc", args: ["--root", "/run/runc", "delete", "--force", "abc123"])
+        expect(cleanup_destroy_scope_error_v1("runc", ok_runc, "abc123")).to_equal("")
+        val bad_runc = RuntimeCommandV1(operation: "destroy", program: "runc", args: ["--root", "/run/runc", "delete", "--force", "abc123", "x"])
+        expect(cleanup_destroy_scope_error_v1("runc", bad_runc, "abc123")).to_equal("cleanup-command-out-of-scope")
+
+    it "enforces duplicate header rejection with Dict tracking":
+        val wire = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ncontent-type: text/plain\r\nContent-Length: 2\r\n\r\n" + r"{}").bytes()
+        expect(linux_engine_http_frame_decode_v3(wire, 200)).to_equal(Err("engine-exec-http-duplicate-header"))
+
+    it "validates engine policy byte bounds driver bytes and option uniqueness":
+        val bad_driver = LinuxOciEnginePolicyV1(mode: LINUX_OCI_ENGINE_MODE_TRUSTED_ADMIN_V1,
+            executable_path: "/usr/bin/podman", expected_uid: 1000,
+            expected_graph_root: "/tmp/g", expected_run_root: "/tmp/r",
+            expected_storage_driver: "overléy", storage_options: [])
+        expect(linux_oci_engine_policy_error_v1(bad_driver)).to_equal("engine-policy-storage-driver-invalid")
+        val dup_opt = LinuxOciEnginePolicyV1(mode: LINUX_OCI_ENGINE_MODE_TRUSTED_ADMIN_V1,
+            executable_path: "/usr/bin/podman", expected_uid: 1000,
+            expected_graph_root: "/tmp/g", expected_run_root: "/tmp/r",
+            expected_storage_driver: "overlay", storage_options: ["a=1", "a=2"])
+        expect(linux_oci_engine_policy_error_v1(dup_opt)).to_equal("engine-policy-storage-option-key-invalid")
+
+    it "fails closed on malformed storage option without equals in inventory info":
+        val body = '{"host":{"serviceIsRemote":false,"security":{"rootless":true}},"store":{"graphRoot":"/g","runRoot":"/r","graphDriverName":"overlay","graphOptions":{"k":"v"}},"version":{"Version":"5.2.5"}}'
+        val wire = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nLibpod-API-Version: 5.2.5\r\nContent-Length: " + body.byte_len().to_text() + "\r\n\r\n" + body).bytes()
+        val policy = LinuxOciEnginePolicyV1(mode: LINUX_OCI_ENGINE_MODE_TRUSTED_ADMIN_V1,
+            executable_path: "/usr/bin/podman", expected_uid: 1000,
+            expected_graph_root: "/g", expected_run_root: "/r",
+            expected_storage_driver: "overlay", storage_options: ["missingequals"])
+        expect(linux_whole_inventory_info_v1(policy, wire)).to_equal(Err("inventory-incomplete-store-options-mismatch"))
+
+    it "validates ASCII byte bounds on windows docker and endpoint tokens":
+        expect(windows_docker_token_v1("ok_1.:-")).to_equal(true)
+        expect(windows_docker_token_v1("badé")).to_equal(false)
+        expect(windows_docker_id_v1("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).to_equal(true)
+        expect(windows_docker_id_v1("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé")).to_equal(false)
+        expect(windows_docker_mount_path_v1("C:\\work")).to_equal(true)
+        expect(endpoint_token_valid_v1("tenant-1_a.b")).to_equal(true)
+        expect(endpoint_token_valid_v1("tenant-é")).to_equal(false)
+        val id = _make_hcs_id("pod1")
+        expect(windows_hcs_request_reason_v1(id, "pod1-1", "process", "sha256:bad\0digest")).to_equal("windows-hcs-image-digest-invalid")
+
+    it "deduplicates docker inventory ids and enforces policy byte bound":
+        val id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        expect(windows_docker_inventory_ids_decode_v2(id_a + "\n" + id_b + "\n", 4096)).to_equal(Ok([id_a, id_b]))
+        expect(windows_docker_inventory_ids_decode_v2(id_a + "\n" + id_a + "\n", 4096)).to_equal(Err("docker-inventory-duplicate-native-id"))
+        var chunks: [text] = []
+        for _i in 0..9000:
+            chunks.push("é")
+        val big_utf8 = chunks.join("")
+        expect(windows_docker_policy_decode_v1(big_utf8)).to_equal(Err("docker-policy-record-byte-limit"))
+
+    it "renders canonical digest lines with array join":
+        expect(container_digest_lines_v1([])).to_equal("")
+        val expected = "    - \"" + sha256_text("alpha") + "\"\n    - \"" + sha256_text("beta") + "\"\n"
+        expect(container_digest_lines_v1(["alpha", "beta"])).to_equal(expected)
+
+    it "rejects NUL bytes in pressure vessel inputs and preserves profile":
+        expect(pressure_vessel_create("/root\0fs", false).is_ok).to_equal(false)
+        val created = pressure_vessel_create("/rootfs", true)
+        expect(created.is_ok).to_equal(true)
+        expect(pressure_vessel_exec(created.container_id, "echo\0hi").is_ok).to_equal(false)
+        expect(pressure_vessel_exec_wine(created.container_id, "app\0.exe").is_ok).to_equal(false)
+        expect(pressure_vessel_setup_wine_prefix(created.container_id, "/p\0x").is_ok).to_equal(false)
+        expect(pressure_vessel_namespace_profile(created.container_id)).to_equal("ns-pid ns-fs ns-ipc ns-net ns-capability")
+        pressure_vessel_destroy(created.container_id)

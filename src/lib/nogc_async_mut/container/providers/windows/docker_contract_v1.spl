@@ -75,21 +75,23 @@ pub struct WindowsDockerScriptedResultV1:
     limit_exceeded: bool = false
 
 pub fn windows_docker_token_v1(value: text) -> bool:
-    if value == "" or value.len() > 128: return false
-    for ch in value.chars():
-        if not ((ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
-                (ch >= "0" and ch <= "9") or ch == "-" or ch == "_" or ch == "." or ch == ":"):
+    if value == "" or value.byte_len() > 128: return false
+    for byte in value.bytes():
+        val b = byte as i64
+        if not ((b >= 97 and b <= 122) or (b >= 65 and b <= 90) or
+                (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 58):
             return false
     true
 
 pub fn windows_docker_id_v1(value: text) -> bool:
-    if value.len() != 64: return false
-    for ch in value.chars():
-        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")): return false
+    if value.byte_len() != 64: return false
+    for byte in value.bytes():
+        val b = byte as i64
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)): return false
     true
 
 fn safe_field(value: text) -> bool:
-    value != "" and value.len() <= 512 and not value.contains("|") and
+    value != "" and value.byte_len() <= 512 and not value.contains("|") and
         not value.contains("\n") and not value.contains("\r") and not value.contains("\0")
 
 fn absolute_windows_path(value: text) -> bool:
@@ -102,8 +104,8 @@ fn absolute_windows_path(value: text) -> bool:
 # Restricted canonical drive paths for one literal --mount CSV value. No
 # separators/options can escape their field, and Win32 alias syntax is refused.
 pub fn windows_docker_mount_path_v1(value: text) -> bool:
-    if value.len() < 3 or value.len() > 512: return false
-    val drive = value.char_code_at(0)
+    if value.byte_len() < 3 or value.byte_len() > 512: return false
+    val drive = value.byte_at(0)
     if not ((drive >= 65 and drive <= 90) or (drive >= 97 and drive <= 122)): return false
     if value.byte_at(1) != 58 or value.byte_at(2) != 92: return false
     for character in value.substring(2, value.byte_len()).chars():
@@ -111,7 +113,7 @@ pub fn windows_docker_mount_path_v1(value: text) -> bool:
         if scalar < 32 or (scalar >= 127 and scalar <= 159): return false
         if scalar == 34 or scalar == 39 or scalar == 44 or scalar == 61 or scalar == 124 or scalar == 58 or scalar == 47 or scalar == 42 or scalar == 63: return false
     if value.contains(".."): return false
-    if value.len() == 3: return true
+    if value.byte_len() == 3: return true
     for component in value.substring(3, value.byte_len()).split("\\"):
         if component == "" or component == "." or component.ends_with(".") or component.ends_with(" "): return false
     true
@@ -178,13 +180,13 @@ pub fn windows_docker_policy_reason_v1(policy: WindowsDockerPolicyV1) -> text:
     if policy.timeout_ms <= 0 or policy.timeout_ms > 300000 or
             policy.max_output_bytes < 4096 or policy.max_output_bytes > 1048576:
         return "docker-execution-bounds-invalid"
-    if policy.workspace_root != "" and (policy.workspace_root.len() <= 3 or not windows_docker_mount_path_v1(policy.workspace_root)):
+    if policy.workspace_root != "" and (policy.workspace_root.byte_len() <= 3 or not windows_docker_mount_path_v1(policy.workspace_root)):
         return "docker-policy-workspace-root-invalid"
     if not absolute_windows_path(policy.system_root) or not absolute_windows_path(policy.temp_directory):
         return "docker-child-environment-invalid"
     if policy.network_id != "" or policy.network_name != "":
         if not windows_docker_id_v1(policy.network_id): return "docker-network-policy-id-invalid"
-        if (policy.network_name == "" or policy.network_name.len() > 128 or
+        if (policy.network_name == "" or policy.network_name.byte_len() > 128 or
                 not windows_docker_token_v1(policy.network_name) or policy.network_name.starts_with("-") or
                 policy.network_name.contains(":")): return "docker-network-policy-name-invalid"
     ""
@@ -195,9 +197,9 @@ pub fn windows_docker_request_reason_v1(policy: WindowsDockerPolicyV1,
     if reason != "": return reason
     if not windows_docker_token_v1(request.pod_uid) or not windows_docker_token_v1(request.operation_id) or
             request.attempt <= 0: return "docker-request-identity-invalid"
-    if request.image.len() > 584: return "docker-image-reference-invalid"
+    if request.image.byte_len() > 584: return "docker-image-reference-invalid"
     val parts = request.image.split("@sha256:")
-    if parts.len() != 2 or parts[0] == "" or parts[0].len() > 512 or
+    if parts.len() != 2 or parts[0] == "" or parts[0].byte_len() > 512 or
             not windows_docker_id_v1(parts[1]): return "docker-full-image-digest-required"
     if windows_docker_kernel_build_v1(policy.expected_kernel_version) != windows_docker_image_build_v1(policy.image_os_version) and
             request.image != WINDOWS_DOCKER_PINNED_IMAGE_REF_V1: return "docker-pinned-image-ref-required"
@@ -210,8 +212,8 @@ pub fn windows_docker_request_reason_v1(policy: WindowsDockerPolicyV1,
         return "docker-command-count-invalid"
     var size = 0
     for value in request.command + request.args:
-        if value.contains("\0") or value.len() > 8192: return "docker-argument-invalid"
-        size = size + value.len()
+        if value.contains("\0") or value.byte_len() > 8192: return "docker-argument-invalid"
+        size = size + value.byte_len()
     if request.command[0] == "" or size > 65536: return "docker-command-size-invalid"
     if request.cpu_count <= 0 or request.cpu_count > 256 or
             request.memory_limit_bytes < 16777216 or request.memory_limit_bytes > 1099511627776:
@@ -269,19 +271,24 @@ pub fn windows_docker_request_digest_v1(policy: WindowsDockerPolicyV1,
         fields.push(policy.network_id)
         fields.push(policy.network_name)
         body = "version: 6\nkind: windows-docker-request\nfields:\n"
-    body = body + container_digest_lines_v1(fields)
-    body = body + container_digest_vector_v1("commandCount", "command", request.command)
-    body = body + container_digest_vector_v1("argumentCount", "arguments", request.args)
+    var body_parts: [text] = [body,
+        container_digest_lines_v1(fields),
+        container_digest_vector_v1("commandCount", "command", request.command),
+        container_digest_vector_v1("argumentCount", "arguments", request.args)]
     if request.mounts.len() > 0:
-        body = body + "mountCount: " + request.mounts.len().to_text() + "\nmounts:\n"
+        body_parts.push("mountCount: ")
+        body_parts.push(request.mounts.len().to_text())
+        body_parts.push("\nmounts:\n")
         for mount in request.mounts:
-            body = body + container_digest_lines_v1([mount.host_root, mount.guest_root,
-                if mount.read_only: "true" else: "false"])
+            body_parts.push(container_digest_lines_v1([mount.host_root, mount.guest_root,
+                if mount.read_only: "true" else: "false"]))
     if request.environment.len() > 0:
-        body = body + "environmentCount: " + request.environment.len().to_text() + "\nenvironment:\n"
+        body_parts.push("environmentCount: ")
+        body_parts.push(request.environment.len().to_text())
+        body_parts.push("\nenvironment:\n")
         for entry in request.environment:
-            body = body + container_digest_lines_v1([entry.name, entry.value])
-    Ok(sha256_text(body))
+            body_parts.push(container_digest_lines_v1([entry.name, entry.value]))
+    Ok(sha256_text(body_parts.join("")))
 
 pub fn windows_docker_name_v1(policy: WindowsDockerPolicyV1,
         request: WindowsDockerRequestV1) -> text:
@@ -289,9 +296,11 @@ pub fn windows_docker_name_v1(policy: WindowsDockerPolicyV1,
     # prevents a second create from duplicating an ambiguous first create.
     val logical = [request.pod_uid, request.attempt.to_text(),
         policy.engine_id, policy.node_boot_id, policy.provider_generation.to_text()]
-    var body = "windows-docker-name-v1\n"
-    for value in logical: body = body + sha256_text(value) + "\n"
-    "simple-wpc-" + sha256_text(body)
+    var body_parts: [text] = ["windows-docker-name-v1\n"]
+    for value in logical:
+        body_parts.push(sha256_text(value))
+        body_parts.push("\n")
+    "simple-wpc-" + sha256_text(body_parts.join(""))
 
 pub fn windows_docker_command_v1(policy: WindowsDockerPolicyV1,
         operation: text, args: [text]) -> RuntimeCommandV1:
@@ -308,27 +317,38 @@ pub fn windows_docker_create_command_v1(policy: WindowsDockerPolicyV1,
         "simple.attempt=" + request.attempt.to_text(), "simple.operation=" + request.operation_id,
         "simple.boot=" + policy.node_boot_id, "simple.generation=" + policy.provider_generation.to_text(),
         "simple.request=" + digest]
-    for label in labels: args = args + ["--label", label]
-    if request.working_directory != "": args = args + ["--workdir", request.working_directory]
-    if request.terminal_tty: args = args + ["--tty"]
-    if request.stdin_open: args = args + ["--interactive"]
+    for label in labels:
+        args.push("--label")
+        args.push(label)
+    if request.working_directory != "":
+        args.push("--workdir")
+        args.push(request.working_directory)
+    if request.terminal_tty: args.push("--tty")
+    if request.stdin_open: args.push("--interactive")
     for mount in request.mounts:
         var specification = "type=bind,source=" + mount.host_root + ",target=" + mount.guest_root
         if mount.read_only: specification = specification + ",readonly"
-        args = args + ["--mount", specification]
+        args.push("--mount")
+        args.push(specification)
     val environment = windows_docker_server_environment_options_v5(request.environment)?
-    args = args + environment
+    for opt in environment: args.push(opt)
     # V5/V6 command semantics are exact argv: clear image ENTRYPOINT and pass
     # executable after IMAGE, avoiding ENTRYPOINT JSON interpretation.
     if request.environment.len() > 0 or request.network != "none":
-        args = args + ["--entrypoint", "", request.image] + request.command + request.args
+        args.push("--entrypoint")
+        args.push("")
+        args.push(request.image)
+        for c in request.command: args.push(c)
+        for a in request.args: args.push(a)
         return Ok(windows_docker_command_v1(policy, "create", args))
-    args = args + ["--entrypoint", request.command[0], request.image]
+    args.push("--entrypoint")
+    args.push(request.command[0])
+    args.push(request.image)
     var index = 1
     while index < request.command.len():
         args.push(request.command[index])
         index = index + 1
-    args = args + request.args
+    for a in request.args: args.push(a)
     Ok(windows_docker_command_v1(policy, "create", args))
 
 pub fn windows_docker_args_equal_v1(left: [text], right: [text]) -> bool:
