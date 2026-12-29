@@ -247,7 +247,7 @@ class RocmBackend:
         if not batch.valid or batch.atlas_width <= 0 or batch.atlas_height <= 0:
             return false
         val pixel_count = _i64(batch.atlas_width) * _i64(batch.atlas_height)
-        if pixel_count <= 0 or pixel_count > 2147483647 or font_atlas_pixel_count(batch.atlas) != pixel_count:
+        if pixel_count <= 0 or pixel_count > ROCM_MAX_FRAMEBUFFER_PIXELS or font_atlas_pixel_count(batch.atlas) != pixel_count:
             return false
         val required_bytes = pixel_count * 4
         val device_features = if self.device_identity > 0:
@@ -346,6 +346,8 @@ impl RenderBackend for RocmBackend:
         "rocm"
 
     me init(width: i32, height: i32) -> bool:
+        if self.initialized:
+            self.shutdown()
         # Check ROCm availability — record typed probe so callers can inspect
         # feature_gate without parsing error strings.
         self.last_probe = probe_rocm()
@@ -367,6 +369,9 @@ impl RenderBackend for RocmBackend:
         val fb_size = _i64(total) * 4
         self.d_framebuffer = rocm_backend_malloc(fb_size)
         if self.d_framebuffer == 0:
+            self.w = 0
+            self.h = 0
+            self.pixel_count = 0
             self.last_probe = _rocm_probe_failed("rocm-alloc-failed", "ROCm device framebuffer allocation failed")
             self.initialized = false
             return false
@@ -375,6 +380,9 @@ impl RenderBackend for RocmBackend:
         if not rocm_backend_memset(self.d_framebuffer, 0, fb_size):
             rocm_backend_free(self.d_framebuffer)
             self.d_framebuffer = 0
+            self.w = 0
+            self.h = 0
+            self.pixel_count = 0
             self.last_probe = _rocm_probe_failed("rocm-clear-failed", "ROCm device framebuffer clear failed")
             self.initialized = false
             return false
@@ -384,6 +392,7 @@ impl RenderBackend for RocmBackend:
         if self.host_buf.len() != _i64(total):
             rocm_backend_free(self.d_framebuffer)
             self.d_framebuffer = 0
+            self.host_buf = []
             self.pixel_count = 0
             self.w = 0
             self.h = 0
@@ -396,6 +405,10 @@ impl RenderBackend for RocmBackend:
         if self.hip_module == 0:
             rocm_backend_free(self.d_framebuffer)
             self.d_framebuffer = 0
+            self.host_buf = []
+            self.pixel_count = 0
+            self.w = 0
+            self.h = 0
             self.last_probe = _rocm_probe_failed("rocm-kernel-gap", "ROCm HIP kernel compilation failed during surface init")
             self.initialized = false
             return false
@@ -418,6 +431,10 @@ impl RenderBackend for RocmBackend:
             self.hip_module = 0
             rocm_backend_free(self.d_framebuffer)
             self.d_framebuffer = 0
+            self.host_buf = []
+            self.pixel_count = 0
+            self.w = 0
+            self.h = 0
             self.last_probe = _rocm_probe_failed("rocm-font-kernel-gap", "ROCm font-atlas composite kernel lookup failed")
             self.initialized = false
             return false
@@ -433,6 +450,10 @@ impl RenderBackend for RocmBackend:
             self.hip_module = 0
             rocm_backend_free(self.d_framebuffer)
             self.d_framebuffer = 0
+            self.host_buf = []
+            self.pixel_count = 0
+            self.w = 0
+            self.h = 0
             self.last_probe = _rocm_probe_failed("rocm-device-identity-gap", "ROCm device UUID identity unavailable")
             self.initialized = false
             return false
@@ -492,7 +513,7 @@ impl RenderBackend for RocmBackend:
             self.completion_unknown = true
 
     me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
-        if not self.initialized:
+        if not self.initialized or w <= 0 or h <= 0:
             return
         val args: [i64] = [self.d_framebuffer, _i64(x), _i64(y), _i64(w), _i64(h), _i64_from_u32(color), _i64(self.w), _i64(self.h)]
         val grid_dim = _grid_for_rect(w, h)
@@ -503,7 +524,7 @@ impl RenderBackend for RocmBackend:
             self.completion_unknown = true
 
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
-        if not self.initialized:
+        if not self.initialized or w <= 0 or h <= 0:
             return
         val args: [i64] = [self.d_framebuffer, _i64(x), _i64(y), _i64(w), _i64(h), _i64_from_u32(color), _i64(self.w), _i64(self.h)]
         val grid_dim = _grid_for_rect(w, h)
@@ -537,7 +558,7 @@ impl RenderBackend for RocmBackend:
             self.completion_unknown = true
 
     me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
-        if not self.initialized:
+        if not self.initialized or r < 0:
             return
         # Circle outline: launch kernel covering bounding box
         val bw = 2 * r + 1
@@ -551,7 +572,7 @@ impl RenderBackend for RocmBackend:
             self.completion_unknown = true
 
     me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
-        if not self.initialized:
+        if not self.initialized or r < 0:
             return
         val bw = 2 * r + 1
         val bh = 2 * r + 1
@@ -564,7 +585,7 @@ impl RenderBackend for RocmBackend:
             self.completion_unknown = true
 
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
-        if not self.initialized:
+        if not self.initialized or w <= 0 or h <= 0:
             return
         # Rounded rect kernel: each thread checks corner distance
         val grid_dim = _grid_for_rect(w, h)
@@ -603,7 +624,7 @@ impl RenderBackend for RocmBackend:
             self.completion_unknown = true
 
     me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
-        if not self.initialized:
+        if not self.initialized or w <= 0 or h <= 0:
             return
         val grid_dim = _grid_for_rect(w, h)
         val block_dim = _block_for_rect()
@@ -848,7 +869,7 @@ fn _draw_image_with_kernel(mut backend: RocmBackend, func: i64, x: i32, y: i32, 
     if w <= 0 or h <= 0:
         return false
     val pixel_count = _i64(w) * _i64(h)
-    if pixel_count > pixels.len() as i64:
+    if pixel_count <= 0 or pixel_count > ROCM_MAX_FRAMEBUFFER_PIXELS or pixel_count > pixels.len() as i64:
         return false
     val byte_size = pixel_count * 4
     val d_src = rocm_backend_malloc(byte_size)

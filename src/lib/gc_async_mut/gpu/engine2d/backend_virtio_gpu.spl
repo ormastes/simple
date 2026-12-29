@@ -47,6 +47,9 @@ fn virtio_gpu_framebuffer_fill32(fb_virt: u64, total: u64, color: u64):
 # VirtIO-GPU Backend
 # ============================================================================
 
+val VG_MAX_FRAMEBUFFER_DIM: i64 = 32768
+val VG_MAX_FRAMEBUFFER_PIXELS: i64 = 100000000
+
 class VirtioGpuBackend:
     """RenderBackend that draws into a local pixel buffer and presents
     frames through a VirtIO-GPU driver to the QEMU display.
@@ -134,6 +137,11 @@ impl RenderBackend for VirtioGpuBackend:
     me init(width: i32, height: i32) -> bool:
         if not self.gpu.virtio_gpu_initialized():
             return false
+        val total_i64 = width.to_i64() * height.to_i64()
+        if (width <= 0 or height <= 0 or
+            width.to_i64() > VG_MAX_FRAMEBUFFER_DIM or height.to_i64() > VG_MAX_FRAMEBUFFER_DIM or
+            total_i64 <= 0 or total_i64 > VG_MAX_FRAMEBUFFER_PIXELS):
+            return false
         self.w = width
         self.h = height
         self.direct_fb = self.fb_virt != 0 and self.fb_size >= total_pixels_to_bytes(width, height)
@@ -141,7 +149,7 @@ impl RenderBackend for VirtioGpuBackend:
             self.buf = []
             self.clear(rgb(0, 0, 0))
         else:
-            val total = width * height
+            val total = total_i64 as i32
             self.buf = [0u32; total]
             # Fill with opaque black
             var i = 0
@@ -217,6 +225,8 @@ impl RenderBackend for VirtioGpuBackend:
                 offset = offset + 1
 
     me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
+        if r < 0:
+            return
         var px = r
         var py = 0
         var d = 1 - r
@@ -237,6 +247,8 @@ impl RenderBackend for VirtioGpuBackend:
                 d = d + 2 * py - 2 * px + 1
 
     me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
+        if r < 0:
+            return
         var px = r
         var py = 0
         var d = 1 - r
@@ -253,7 +265,11 @@ impl RenderBackend for VirtioGpuBackend:
                 d = d + 2 * py - 2 * px + 1
 
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
+        if w <= 0 or h <= 0:
+            return
         var r = radius
+        if r < 0:
+            r = 0
         if r > w / 2:
             r = w / 2
         if r > h / 2:
@@ -324,11 +340,12 @@ impl RenderBackend for VirtioGpuBackend:
             y = y + 1
 
     me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
-        if h <= 0:
+        if w <= 0 or h <= 0:
             return
+        val denom = if h > 1: h - 1 else: 1
         var row = 0
         while row < h:
-            val t = _vg_i32_to_f32(row) / _vg_i32_to_f32(h - 1)
+            val t = _vg_i32_to_f32(row) / _vg_i32_to_f32(denom)
             val c = lerp_color(top_color, bottom_color, t)
             _vg_hline(self, x, y + row, w, c)
             row = row + 1
@@ -340,12 +357,16 @@ impl RenderBackend for VirtioGpuBackend:
             render_text_to_buffer(self.buf, self.w, self.h, x, y, text_val, color, font_size)
 
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        if w <= 0 or h <= 0 or w.to_i64() > VG_MAX_FRAMEBUFFER_DIM or h.to_i64() > VG_MAX_FRAMEBUFFER_DIM:
+            return
+        val pixel_len = pixels.len().to_i64()
         var row = 0
         while row < h:
+            val row_base = row.to_i64() * w.to_i64()
             var col = 0
             while col < w:
-                val src_idx = row * w + col
-                if src_idx < pixels.len():
+                val src_idx = row_base + col.to_i64()
+                if src_idx >= 0 and src_idx < pixel_len:
                     val px = x + col
                     val py = y + row
                     val c = pixels[src_idx]
@@ -414,10 +435,14 @@ impl RenderBackend for VirtioGpuBackend:
         self.read_pixels_with_source().pixels
 
     me read_pixels_with_source() -> Engine2DReadback:
-        var copy: [u32] = [0u32; self.w * self.h]
+        val total_i64 = self.w.to_i64() * self.h.to_i64()
+        if self.w <= 0 or self.h <= 0 or total_i64 <= 0 or total_i64 > VG_MAX_FRAMEBUFFER_PIXELS:
+            return engine2d_readback([], "not_initialized")
+        val total = total_i64 as i32
+        var copy: [u32] = [0u32; total]
         var i = 0
         val source = if self.direct_fb: "device_readback" else: "cpu_mirror"
-        while i < self.w * self.h:
+        while i < total:
             if self.direct_fb:
                 copy[i] = self.gpu.virtio_gpu_read_fb_argb(i.to_u64())
             else:
@@ -515,10 +540,12 @@ impl Engine2DExtended for VirtioGpuBackend:
 
 fn _vg_mask_blocks(backend: VirtioGpuBackend, x: i32, y: i32) -> bool:
     """Return true if the stencil mask blocks the pixel at (x, y)."""
-    if backend.mask_buf.len() == 0:
+    if backend.mask_buf.len() == 0 or backend.mask_w <= 0 or backend.mask_h <= 0:
         return false
-    val mi = y * backend.mask_w + x
-    if mi < 0 or mi >= backend.mask_buf.len():
+    if x < 0 or y < 0 or x >= backend.mask_w or y >= backend.mask_h:
+        return false
+    val mi = y.to_i64() * backend.mask_w.to_i64() + x.to_i64()
+    if mi < 0 or mi >= backend.mask_buf.len().to_i64():
         return false
     backend.mask_buf[mi] == 0u8
 

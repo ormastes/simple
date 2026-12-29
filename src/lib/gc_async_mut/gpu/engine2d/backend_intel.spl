@@ -58,6 +58,9 @@ use std.gpu.engine2d.backend_intel_kernels.{
 # Intel oneAPI Backend
 # ============================================================================
 
+val INTEL_MAX_FRAMEBUFFER_DIM: i64 = 32768
+val INTEL_MAX_FRAMEBUFFER_PIXELS: i64 = 100000000
+
 class IntelBackend:
     """GPU-accelerated 2D renderer using Intel oneAPI Level Zero.
 
@@ -144,6 +147,10 @@ impl RenderBackend for IntelBackend:
         "intel"
 
     me init(width: i32, height: i32) -> bool:
+        if self.initialized:
+            self.shutdown()
+        if width <= 0 or height <= 0 or _i64(width) > INTEL_MAX_FRAMEBUFFER_DIM or _i64(height) > INTEL_MAX_FRAMEBUFFER_DIM or _i64(width) * _i64(height) > INTEL_MAX_FRAMEBUFFER_PIXELS:
+            return false
         # Check oneAPI availability
         if not oneapi_available():
             return false
@@ -155,39 +162,44 @@ impl RenderBackend for IntelBackend:
         if oneapi_device_count() < 1:
             return false
 
-        self.w = width
-        self.h = height
-
         # Create command queue
-        self.queue = oneapi_create_queue()
-        if not self.queue.is_valid:
+        val queue = oneapi_create_queue()
+        if not queue.is_valid:
             return false
 
         # Allocate device framebuffer (4 bytes per pixel = u32 ARGB)
-        val fb_size = _i64(width) * _i64(height) * 4
-        self.d_framebuffer = oneapi_alloc_device(fb_size)
-        if not self.d_framebuffer.is_valid:
-            oneapi_destroy_queue(self.queue)
+        val total_i64 = _i64(width) * _i64(height)
+        val fb_size = total_i64 * 4
+        val d_fb = oneapi_alloc_device(fb_size)
+        if not d_fb.is_valid:
+            oneapi_destroy_queue(queue)
             return false
 
         # Clear device framebuffer to black
-        oneapi_memset(self.d_framebuffer, 0)
+        oneapi_memset(d_fb, 0)
 
         # Allocate host buffer
-        val total = width * height
-        self.host_buf = [0u32; total]
+        val total = total_i64 as i32
+        val host_buf: [u32] = [0u32; total]
 
         # Compile compute kernels: try OpenCL-C source first, fall back to SPIR-V
         val opencl_src = _engine2d_opencl_source()
-        self.spirv_module = oneapi_compile_opencl(opencl_src)
-        if not self.spirv_module.is_valid:
+        var mod_handle = oneapi_compile_opencl(opencl_src)
+        if not mod_handle.is_valid:
             # OpenCL-C compilation failed; fall back to pre-compiled SPIR-V
             val spirv_bytes = _engine2d_spirv()
-            self.spirv_module = oneapi_compile_spirv(spirv_bytes)
-            if not self.spirv_module.is_valid:
-                oneapi_free(self.d_framebuffer)
-                oneapi_destroy_queue(self.queue)
+            mod_handle = oneapi_compile_spirv(spirv_bytes)
+            if not mod_handle.is_valid:
+                oneapi_free(d_fb)
+                oneapi_destroy_queue(queue)
                 return false
+
+        self.w = width
+        self.h = height
+        self.queue = queue
+        self.d_framebuffer = d_fb
+        self.host_buf = host_buf
+        self.spirv_module = mod_handle
 
         # Cache kernel handles
         self.k_clear = oneapi_get_kernel(self.spirv_module, "kernel_clear")
@@ -229,34 +241,48 @@ impl RenderBackend for IntelBackend:
         self.initialized = false
 
     me clear(color: u32):
+        if not self.initialized or not self.d_framebuffer.is_valid:
+            return
         # Launch clear kernel: one work-item per pixel
         val total = _i64(self.w) * _i64(self.h)
         val local_size: i64 = 256
         val global_size = _align_up(total, local_size)
+        if global_size <= 0:
+            return
         _set_kernel_args_clear(self.d_framebuffer.ptr, color, self.w, self.h)
         oneapi_submit(self.queue, self.k_clear, global_size, local_size)
         self.dirty = true
 
     me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
+        if not self.initialized or not self.d_framebuffer.is_valid or w <= 0 or h <= 0:
+            return
         val total = _i64(w) * _i64(h)
         val local_size: i64 = 256
         val global_size = _align_up(total, local_size)
+        if global_size <= 0:
+            return
         _set_kernel_args_rect(self.d_framebuffer.ptr, x, y, w, h, color, self.w, self.h, 0)
         oneapi_submit(self.queue, self.k_rect_outline, global_size, local_size)
         self.dirty = true
 
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
+        if not self.initialized or not self.d_framebuffer.is_valid or w <= 0 or h <= 0:
+            return
         val total = _i64(w) * _i64(h)
         val local_size: i64 = 256
         val global_size = _align_up(total, local_size)
+        if global_size <= 0:
+            return
         _set_kernel_args_rect(self.d_framebuffer.ptr, x, y, w, h, color, self.w, self.h, 1)
         oneapi_submit(self.queue, self.k_rect_filled, global_size, local_size)
         self.dirty = true
 
     me draw_line(x1: i32, y1: i32, x2: i32, y2: i32, color: u32, thickness: i32):
+        if not self.initialized or not self.d_framebuffer.is_valid or thickness <= 0:
+            return
         # Line kernel: one work-item per pixel along the line length
-        var dx = x2 - x1
-        var dy = y2 - y1
+        var dx = _i64(x2) - _i64(x1)
+        var dy = _i64(y2) - _i64(y1)
         if dx < 0:
             dx = -dx
         if dy < 0:
@@ -267,41 +293,55 @@ impl RenderBackend for IntelBackend:
         if line_len == 0:
             line_len = 1
         val local_size: i64 = 256
-        val global_size = _align_up(_i64(line_len), local_size)
+        val global_size = _align_up(line_len, local_size)
+        if global_size <= 0:
+            return
         _set_kernel_args_line(self.d_framebuffer.ptr, x1, y1, x2, y2, color, thickness, self.w, self.h)
         oneapi_submit(self.queue, self.k_line, global_size, local_size)
         self.dirty = true
 
     me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
+        if not self.initialized or not self.d_framebuffer.is_valid or r < 0 or _i64(r) > INTEL_MAX_FRAMEBUFFER_DIM:
+            return
         # Circle outline: launch kernel covering bounding box
-        val bw = 2 * r + 1
-        val bh = 2 * r + 1
-        val total = _i64(bw) * _i64(bh)
+        val bw = 2 * _i64(r) + 1
+        val total = bw * bw
         val local_size: i64 = 256
         val global_size = _align_up(total, local_size)
+        if global_size <= 0:
+            return
         _set_kernel_args_circle(self.d_framebuffer.ptr, cx, cy, r, color, self.w, self.h, 0)
         oneapi_submit(self.queue, self.k_circle, global_size, local_size)
         self.dirty = true
 
     me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
-        val bw = 2 * r + 1
-        val bh = 2 * r + 1
-        val total = _i64(bw) * _i64(bh)
+        if not self.initialized or not self.d_framebuffer.is_valid or r < 0 or _i64(r) > INTEL_MAX_FRAMEBUFFER_DIM:
+            return
+        val bw = 2 * _i64(r) + 1
+        val total = bw * bw
         val local_size: i64 = 256
         val global_size = _align_up(total, local_size)
+        if global_size <= 0:
+            return
         _set_kernel_args_circle(self.d_framebuffer.ptr, cx, cy, r, color, self.w, self.h, 1)
         oneapi_submit(self.queue, self.k_circle_filled, global_size, local_size)
         self.dirty = true
 
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
+        if not self.initialized or not self.d_framebuffer.is_valid or w <= 0 or h <= 0:
+            return
         val total = _i64(w) * _i64(h)
         val local_size: i64 = 256
         val global_size = _align_up(total, local_size)
+        if global_size <= 0:
+            return
         _set_kernel_args_rounded_rect(self.d_framebuffer.ptr, x, y, w, h, radius, color, self.w, self.h)
         oneapi_submit(self.queue, self.k_rounded_rect, global_size, local_size)
         self.dirty = true
 
     me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32):
+        if not self.initialized or not self.d_framebuffer.is_valid:
+            return
         # Compute bounding box of triangle
         var min_x = x1
         if x2 < min_x: min_x = x2
@@ -316,26 +356,33 @@ impl RenderBackend for IntelBackend:
         if y2 > max_y: max_y = y2
         if y3 > max_y: max_y = y3
 
-        val bw = max_x - min_x + 1
-        val bh = max_y - min_y + 1
-        val total = _i64(bw) * _i64(bh)
+        val bw = _i64(max_x) - _i64(min_x) + 1
+        val bh = _i64(max_y) - _i64(min_y) + 1
+        if bw <= 0 or bh <= 0 or bw > INTEL_MAX_FRAMEBUFFER_DIM or bh > INTEL_MAX_FRAMEBUFFER_DIM:
+            return
+        val total = bw * bh
         val local_size: i64 = 256
         val global_size = _align_up(total, local_size)
+        if global_size <= 0:
+            return
         _set_kernel_args_triangle(self.d_framebuffer.ptr, x1, y1, x2, y2, x3, y3, color, self.w, self.h, min_x, min_y)
         oneapi_submit(self.queue, self.k_triangle_filled, global_size, local_size)
         self.dirty = true
 
     me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
+        if not self.initialized or not self.d_framebuffer.is_valid or w <= 0 or h <= 0:
+            return
         val total = _i64(w) * _i64(h)
         val local_size: i64 = 256
         val global_size = _align_up(total, local_size)
+        if global_size <= 0:
+            return
         _set_kernel_args_gradient(self.d_framebuffer.ptr, x, y, w, h, top_color, bottom_color, self.w, self.h)
         oneapi_submit(self.queue, self.k_gradient_rect, global_size, local_size)
         self.dirty = true
 
     me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
         if not self.initialized:
-            self.dirty = true
             return
         # Text rendering on GPU is complex; fall back to CPU-side rendering
         # then upload the affected region. For production, a glyph atlas
@@ -344,9 +391,13 @@ impl RenderBackend for IntelBackend:
         self.dirty = true
 
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        if not self.initialized or not self.d_framebuffer.is_valid or w <= 0 or h <= 0:
+            return
         # Upload pixel data to a temporary device buffer, then launch
         # a blit kernel to copy it into the framebuffer
         val pixel_count = _i64(w) * _i64(h)
+        if pixel_count <= 0 or pixel_count > INTEL_MAX_FRAMEBUFFER_PIXELS or pixel_count > pixels.len().to_i64():
+            return
         val byte_size = pixel_count * 4
         val d_src = oneapi_alloc_device(byte_size)
         if d_src.is_valid:
@@ -389,6 +440,8 @@ impl RenderBackend for IntelBackend:
         true
 
     me present():
+        if not self.initialized or not self.d_framebuffer.is_valid:
+            return
         # Copy GPU framebuffer to host memory
         if self.dirty:
             val fb_size = _i64(self.w) * _i64(self.h) * 4
@@ -400,6 +453,8 @@ impl RenderBackend for IntelBackend:
         self.read_pixels_with_source().pixels
 
     me read_pixels_with_source() -> Engine2DReadback:
+        if not self.initialized or not self.d_framebuffer.is_valid or self.w <= 0 or self.h <= 0:
+            return engine2d_readback([], "not_initialized")
         # Ensure host buffer is up to date
         var source = "host_cache_after_device_present"
         if self.dirty:
@@ -407,9 +462,12 @@ impl RenderBackend for IntelBackend:
             _download_framebuffer_intel(self.d_framebuffer, self.host_buf, fb_size)
             oneapi_queue_wait(self.queue)
             source = "device_readback"
-        var copy: [u32] = [0u32; self.w * self.h]
-        var i = 0
-        while i < self.w * self.h:
+        val total = _i64(self.w) * _i64(self.h)
+        if total <= 0 or total > INTEL_MAX_FRAMEBUFFER_PIXELS or self.host_buf.len().to_i64() < total:
+            return engine2d_readback([], "readback_failed")
+        var copy: [u32] = [0u32; total as i32]
+        var i: i64 = 0
+        while i < total:
             copy[i] = self.host_buf[i]
             i = i + 1
         if source == "device_readback":
@@ -482,18 +540,21 @@ impl RenderBackend for IntelBackend:
 impl Engine2DExtended for IntelBackend:
     me draw_text_bg(x: i32, y: i32, text_val: text, fg: u32, bg: u32, font_size: i32):
         if not self.initialized:
-            self.dirty = true
             return
         val gh = glyph_height()
         var scale = font_size / gh
         if scale < 1:
             scale = 1
         val advance = glyph_advance(scale)
-        val text_w = text_val.len().to_i32() * advance
-        val text_h = gh * scale
-        if text_w <= 0 or text_h <= 0:
+        val text_w64 = text_val.len().to_i64() * _i64(advance)
+        val text_h64 = _i64(gh) * _i64(scale)
+        if text_w64 <= 0 or text_h64 <= 0 or text_w64 > INTEL_MAX_FRAMEBUFFER_DIM or text_h64 > INTEL_MAX_FRAMEBUFFER_DIM:
             return
-        val buf_size = text_w * text_h
-        var buf: [u32] = [bg; buf_size]
+        val total = text_w64 * text_h64
+        if total <= 0 or total > INTEL_MAX_FRAMEBUFFER_PIXELS:
+            return
+        val text_w = text_w64 as i32
+        val text_h = text_h64 as i32
+        var buf: [u32] = [bg; total as i32]
         render_text_to_buffer(buf, text_w, text_h, 0, 0, text_val, fg, font_size)
         self.draw_image(x, y, text_w, text_h, buf)
