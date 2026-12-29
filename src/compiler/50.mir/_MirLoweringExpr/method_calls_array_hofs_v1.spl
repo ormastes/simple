@@ -1589,6 +1589,7 @@ impl MirLowering:
         """
         var elem_hir_type = HirType(kind: HirTypeKind.Error, span: receiver.span)
         var have_elem_hir = false
+        var is_poisoned_array = self.inferred_array_elem_state.contains(arr.id) and self.inferred_array_elem_state[arr.id] == 2
         if val arr_hir_type = self.find_local_hir_type(arr.id):
             match arr_hir_type.kind:
                 case HirTypeKind.Array(found_elem_hir, _):
@@ -1612,22 +1613,25 @@ impl MirLowering:
         # whose stores disagreed records `[Error]`); never decode with them.
         if have_elem_hir:
             match elem_hir_type.kind:
-                case HirTypeKind.Error | HirTypeKind.Infer(_, _): have_elem_hir = false
+                case HirTypeKind.Error:
+                    is_poisoned_array = true
+                    have_elem_hir = false
+                case HirTypeKind.Infer(_, _):
+                    have_elem_hir = false
                 case _: ()
 
         if not have_elem_hir:
-            # Neither the array local's own tracked HIR type nor the
-            # receiver expression's declared type could pin down the
-            # element type. Guessing (e.g. defaulting to `MirType.i64()`)
-            # is exactly how a `[text]` receiver would silently mis-decode:
-            # `decode_runtime_value`'s integer arm shifts a tagged string
-            # handle by 3, corrupting it, with nothing downstream to flag
-            # the wrong value (unlike a crash, which at least gets noticed).
-            # Fall through to the existing loud "unresolved method call"
-            # rt_panic placeholder below instead -- untyped/unrecognized
-            # receivers keep today's exact fail-closed behavior; only
-            # receivers whose element type IS known get real lowering.
-            return None
+            # Unpushed empty array literals (`val b = []`, `var b = []`) and
+            # runtime-verified untyped array parameters have no element type
+            # yet, but are not poisoned heterogeneous arrays. Keep elements as
+            # tagged `Any` words (line 1693 passes them through without scalar
+            # shifting). Poisoned heterogeneous arrays (`inferred_array_elem_state
+            # == 2` / `[Error]`) and unrecognized receivers stay fail-closed.
+            if not is_poisoned_array and (self.local_is_runtime_array(arr) or self.local_is_list_element_word_v1(arr)):
+                elem_hir_type = HirType(kind: HirTypeKind.Any, span: receiver.span)
+                have_elem_hir = true
+            else:
+                return None
 
         var elem_type = MirType.i64()
         match elem_hir_type.kind:
@@ -1652,6 +1656,11 @@ impl MirLowering:
         val elem_is_scalar_optional = self.is_scalar_optional_type(elem_hir_type)
         val name_prefix = if access_index != None: "get" else: if want_last: "last" else: "first"
 
+        var resolved_access_index = access_index
+        if val requested_index = access_index:
+            if self.is_runtime_value_local(requested_index.id):
+                resolved_access_index = Some(self.decode_runtime_value(requested_index, MirType.i64()))
+
         var b_len = self.builder
         val len_call = b_len.emit_call(self.rt_array_len_operand(), [mir_operand_copy(arr)], MirType.i64())
         val len_local = len_call ?? b_len.new_temp(MirType.i64())
@@ -1660,7 +1669,7 @@ impl MirLowering:
         var b_split = self.builder
         val zero = b_split.emit_const_int(0)
         var selected_index = zero
-        if val requested_index = access_index:
+        if val requested_index = resolved_access_index:
             selected_index = requested_index
         val some_block = b_split.new_block(Some("{name_prefix}_some"))
         val none_block = b_split.new_block(Some("{name_prefix}_none"))
