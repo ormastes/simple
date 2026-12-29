@@ -105,6 +105,7 @@ static int rt_persistent_raw_resize_locked(size_t next_cap) {
     if (next_cap == 0 || next_cap > max_entries) return 0;
     RtPersistentRawAllocation* fresh = (RtPersistentRawAllocation*)rt_observed_calloc_v1(
         next_cap, sizeof(RtPersistentRawAllocation));
+    rt_huge_pages(fresh, next_cap * sizeof(RtPersistentRawAllocation));
     if (!fresh) return 0;
     RtPersistentRawAllocation* old = rt_persistent_raw_allocs;
     size_t old_cap = rt_persistent_raw_cap;
