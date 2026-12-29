@@ -1,0 +1,265 @@
+# Unit tests for nogc_sync_mut hardware/HAL/LLM/desktop/baremetal/QEMU hardening.
+
+use std.spec.*
+use std.nogc_sync_mut.qemu.qmp_client.{
+    QmpClient,
+    qmp_is_valid_snapshot_name,
+    qmp_is_safe_path,
+    qmp_build_hmc_json,
+    qmp_write_line,
+    qmp_read_line,
+    qmp_savevm,
+    qmp_loadvm,
+    qmp_screendump
+}
+use std.nogc_sync_mut.llm.notify.{sanitize_notify_field}
+use std.nogc_sync_mut.desktop.lifecycle.{
+    AppLifecycle,
+    LifecycleEvent,
+    sanitize_app_id,
+    is_safe_lock_path,
+    is_valid_pid_text,
+    acquire_single_instance_lock
+}
+use std.nogc_sync_mut.desktop.protocol.{
+    ProtocolConfig,
+    is_valid_protocol_scheme,
+    sanitize_desktop_value,
+    is_safe_binary_path,
+    register_protocol,
+    unregister_protocol,
+    is_protocol_registered
+}
+use std.nogc_sync_mut.desktop.tray.{TrayMenuItem, _escape_xml_attr, _build_tray_menu_xml}
+use std.nogc_sync_mut.desktop.updater.{UpdateInfo, UpdateConfig, check_for_update, download_update, suggest_update_from_feed}
+use std.nogc_sync_mut.baremetal.transport.stlink.{StlinkTransport, is_valid_stlink_serial}
+use std.nogc_sync_mut.baremetal.transport.dedicated_hw.{DedicatedHwTransport, is_safe_uart_device_path, detect_adapter}
+use std.nogc_sync_mut.baremetal.config.{apply_hostcomm_setting}
+use std.nogc_sync_mut.baremetal.types.{default_hostcomm_config}
+use std.nogc_sync_mut.baremetal.host_comm.{HostComm}
+use std.nogc_sync_mut.baremetal.terminal.{HostTerminal}
+use std.nogc_sync_mut.hardware.qor.types.{RtlQorRun}
+use std.nogc_sync_mut.hardware.qor.store.{RtlQorStore}
+use std.nogc_sync_mut.hardware.qor.report.{rtl_qor_run_markdown}
+use std.nogc_sync_mut.hardware.rv64.pipeline.types.{create_rv64_memory}
+use std.nogc_sync_mut.hardware.rv64.pipeline.decoder.{sign_extend}
+use std.nogc_sync_mut.rt_hal.dual_run_ledger.{LedgerRow, dual_ledger_row_text, dual_ledger_parse}
+use std.nogc_sync_mut.rt_hal.dual_runner.{
+    dual_args, arg_i64, arg_text, arg_bool, dual_args_repr,
+    bytes_repr, StateSnapshot, snapshot_set, snapshot_repr
+}
+use std.nogc_sync_mut.rt_hal.virtual_device.{effect_record, effect_log_repr}
+
+describe "S93c1 sync hardware/llm/desktop/baremetal/qemu hardening":
+    describe "QMP client validation and JSON escaping":
+        it "validates snapshot names":
+            expect(qmp_is_valid_snapshot_name("golden_v1.0-rc")).to_equal(true)
+            expect(qmp_is_valid_snapshot_name("")).to_equal(false)
+            expect(qmp_is_valid_snapshot_name("-bad")).to_equal(false)
+            expect(qmp_is_valid_snapshot_name(".hidden")).to_equal(false)
+            expect(qmp_is_valid_snapshot_name("a..b")).to_equal(false)
+            expect(qmp_is_valid_snapshot_name("snap;quit")).to_equal(false)
+            expect(qmp_is_valid_snapshot_name("snap\"x")).to_equal(false)
+            expect(qmp_is_valid_snapshot_name("snap\nquit")).to_equal(false)
+
+        it "validates QMP output paths":
+            expect(qmp_is_safe_path("/tmp/frame.ppm")).to_equal(true)
+            expect(qmp_is_safe_path("out/frame.png")).to_equal(true)
+            expect(qmp_is_safe_path("")).to_equal(false)
+            expect(qmp_is_safe_path("-bad")).to_equal(false)
+            expect(qmp_is_safe_path("../escape.ppm")).to_equal(false)
+            expect(qmp_is_safe_path("/tmp/../etc/passwd")).to_equal(false)
+            expect(qmp_is_safe_path("/tmp/a\"b.ppm")).to_equal(false)
+            expect(qmp_is_safe_path("/tmp/a\nb.ppm")).to_equal(false)
+
+        it "escapes HMP command line as JSON string":
+            val payload = qmp_build_hmc_json("screendump /tmp/a\"b\\c\nd.ppm")
+            expect(payload).to_contain("\\\"b\\\\c\\nd.ppm")
+            expect(payload.contains("\n")).to_equal(false)
+
+        it "rejects invalid fd, payloads, snapshot names, and screendump args":
+            expect(qmp_write_line(-1, "{}")).to_equal(false)
+            expect(qmp_write_line(1, "bad\nline")).to_equal(false)
+            expect(qmp_write_line(1, "")).to_equal(false)
+            expect(qmp_read_line(-1)).to_equal("")
+            val client = QmpClient(socket_path: "/tmp/test.qmp", fd: -1)
+            expect(qmp_savevm(client, "bad;cmd")).to_equal(false)
+            expect(qmp_loadvm(client, "../bad")).to_equal(false)
+            expect(qmp_screendump(client, "/tmp/../x.ppm", "ppm")).to_equal(false)
+            expect(qmp_screendump(client, "/tmp/x.ppm", "bmp")).to_equal(false)
+
+    describe "LLM notify field sanitization":
+        it "strips control characters and record delimiters and caps length":
+            expect(sanitize_notify_field("policy-block", 64)).to_equal("policy-block")
+            expect(sanitize_notify_field("a;b=c\nd\re", 64)).to_equal("a_b_c_d_e")
+            expect(sanitize_notify_field("abcdefghij", 4)).to_equal("abcd")
+            expect(sanitize_notify_field("abc", 0)).to_equal("")
+
+    describe "Desktop lifecycle hardening":
+        it "sanitizes app_id for lock_path while keeping app_id unchanged":
+            expect(sanitize_app_id("my-app_1")).to_equal("my-app_1")
+            expect(sanitize_app_id("../../evil;id")).to_equal("______evil_id")
+            expect(sanitize_app_id("---")).to_equal("app")
+            val app = AppLifecycle.new("../../evil;id")
+            expect(app.app_id).to_equal("../../evil;id")
+            expect(app.lock_path.contains("..")).to_equal(false)
+            expect(app.lock_path.contains(";")).to_equal(false)
+
+        it "validates lock paths and PID text":
+            expect(is_safe_lock_path("/tmp/simple-app.lock")).to_equal(true)
+            expect(is_safe_lock_path("/tmp/../etc/passwd")).to_equal(false)
+            expect(is_safe_lock_path("-flag")).to_equal(false)
+            expect(is_safe_lock_path("/tmp/a\nb.lock")).to_equal(false)
+            expect(is_valid_pid_text("12345")).to_equal(true)
+            expect(is_valid_pid_text("0")).to_equal(false)
+            expect(is_valid_pid_text("123;id")).to_equal(false)
+            expect(is_valid_pid_text("")).to_equal(false)
+
+        it "rejects unsafe lock_path on acquire":
+            val bad = AppLifecycle(phase: AppLifecycle.new("a").phase, app_id: "a", lock_path: "/tmp/../escape.lock", handlers: [])
+            val res = acquire_single_instance_lock(bad)
+            expect(res.is_err()).to_equal(true)
+
+        it "registers and retrieves multiple handlers in order":
+            val app = AppLifecycle.new("demo")
+                .on(LifecycleEvent.Ready, "h1")
+                .on(LifecycleEvent.Activate, "h2")
+                .on(LifecycleEvent.Ready, "h3")
+            val ready = app.get_handlers(LifecycleEvent.Ready)
+            expect(ready.len()).to_equal(2)
+            expect(ready[0]).to_equal("h1")
+            expect(ready[1]).to_equal("h3")
+
+    describe "Desktop protocol hardening":
+        it "validates protocol schemes, values, and binary paths":
+            expect(is_valid_protocol_scheme("my-app+1.0")).to_equal(true)
+            expect(is_valid_protocol_scheme("1bad")).to_equal(false)
+            expect(is_valid_protocol_scheme("bad;id")).to_equal(false)
+            expect(is_valid_protocol_scheme("a..b")).to_equal(false)
+            expect(sanitize_desktop_value("My\nExec=evil\rApp", 64)).to_equal("MyExec=evilApp")
+            expect(is_safe_binary_path("/usr/bin/myapp")).to_equal(true)
+            expect(is_safe_binary_path("/usr/bin/../bin/app")).to_equal(false)
+            expect(is_safe_binary_path("/usr/bin/a'b")).to_equal(false)
+            expect(is_safe_binary_path("-bad")).to_equal(false)
+
+        it "fails closed on invalid protocol registration requests":
+            val bad_scheme = ProtocolConfig(scheme: "x;id", app_name: "Test", binary_path: "/usr/bin/test")
+            expect(register_protocol(bad_scheme).is_err()).to_equal(true)
+            val bad_bin = ProtocolConfig(scheme: "myapp", app_name: "Test", binary_path: "/tmp/../bin/x")
+            expect(register_protocol(bad_bin).is_err()).to_equal(true)
+            expect(unregister_protocol("bad/scheme").is_err()).to_equal(true)
+            expect(is_protocol_registered("bad;id").is_err()).to_equal(true)
+
+    describe "Desktop tray XML escaping":
+        it "escapes XML attribute metacharacters":
+            expect(_escape_xml_attr("a & <b c='1' d=\"2\">")).to_equal("a &amp; &lt;b c=&apos;1&apos; d=&quot;2&quot;&gt;")
+            val xml = _build_tray_menu_xml([
+                TrayMenuItem(label: "Open & Run", action_id: "a'1", checked: false, separator: false),
+                TrayMenuItem(label: "", action_id: "", checked: false, separator: true)
+            ])
+            expect(xml).to_equal("<item label='Open &amp; Run' action='a&apos;1'/><separator/>")
+
+    describe "Desktop updater validation":
+        it "rejects unsafe URLs, destination paths, and oversized feeds":
+            val bad_cfg = UpdateConfig(feed_url: "file:///etc/passwd", current_version: "1.0.0", auto_download: false)
+            expect(check_for_update(bad_cfg).is_err()).to_equal(true)
+            val bad_info = UpdateInfo(version: "2.0.0", url: "file:///tmp/x", release_notes: "", mandatory: false)
+            expect(download_update(bad_info, "/tmp/out").is_err()).to_equal(true)
+            val ok_info = UpdateInfo(version: "2.0.0", url: "https://example.com/app", release_notes: "", mandatory: false)
+            expect(download_update(ok_info, "/tmp/../evil").is_err()).to_equal(true)
+            expect(download_update(ok_info, "-o").is_err()).to_equal(true)
+
+    describe "Baremetal transport and config hardening":
+        it "validates STLink serial and SWO frequency":
+            expect(is_valid_stlink_serial("")).to_equal(true)
+            expect(is_valid_stlink_serial("066DFF3034:01")).to_equal(true)
+            expect(is_valid_stlink_serial("abc;id")).to_equal(false)
+            expect(is_valid_stlink_serial("--bad")).to_equal(false)
+            var bad_serial = StlinkTransport.create("abc;id", 2000000)
+            expect(bad_serial.connect().is_err()).to_equal(true)
+            var bad_freq = StlinkTransport.create("066DFF", 0)
+            expect(bad_freq.connect().is_err()).to_equal(true)
+
+        it "validates dedicated UART device path and baud rate":
+            expect(is_safe_uart_device_path("/dev/ttyUSB0")).to_equal(true)
+            expect(is_safe_uart_device_path("/dev/../etc/passwd")).to_equal(false)
+            expect(is_safe_uart_device_path("-name")).to_equal(false)
+            expect(detect_adapter("/dev/../etc/passwd")).to_equal("unknown")
+            var bad_hw = DedicatedHwTransport.create("/dev/../etc/passwd", 115200)
+            expect(bad_hw.connect().is_err()).to_equal(true)
+            var bad_baud = DedicatedHwTransport.create("/dev/ttyUSB0", 0)
+            expect(bad_baud.connect().is_err()).to_equal(true)
+
+        it "range-checks hostcomm config values":
+            val base = default_hostcomm_config()
+            expect(apply_hostcomm_setting(base, "ssh_port", "70000").is_err()).to_equal(true)
+            expect(apply_hostcomm_setting(base, "ssh_port", "0").is_err()).to_equal(true)
+            expect(apply_hostcomm_setting(base, "baud_rate", "99999999999").is_err()).to_equal(true)
+            expect(apply_hostcomm_setting(base, "baud_rate", "-9600").is_err()).to_equal(true)
+            expect(apply_hostcomm_setting(base, "timeout_ms", "-1").is_err()).to_equal(true)
+            expect(apply_hostcomm_setting(base, "data_bits", "9").is_err()).to_equal(true)
+            expect(apply_hostcomm_setting(base, "stop_bits", "3").is_err()).to_equal(true)
+            expect(apply_hostcomm_setting(base, "parity", "bogus").is_err()).to_equal(true)
+            expect(apply_hostcomm_setting(base, "swo_freq", "0").is_err()).to_equal(true)
+            val ok = apply_hostcomm_setting(base, "ssh_port", "2222")
+            expect(ok.is_ok()).to_equal(true)
+
+        it "respects non-positive max_history in HostTerminal":
+            var term = HostTerminal.create(HostComm.create_loopback())
+            term.max_history = 0
+            term.add_history("cmd")
+            expect(term.get_history().len()).to_equal(0)
+
+    describe "Hardware QoR and RV64 hardening":
+        it "clamps overflowing area_score and escapes SDN/markdown output":
+            var big = RtlQorRun.create("r\"1\n2", "d\\|x", "t", "tc")
+            big.lut_count = 2000000000
+            big.ff_count = 1000000000
+            expect(big.area_score()).to_equal(2147483647)
+            val sdn = big.to_sdn()
+            expect(sdn).to_contain("r\\\"1\\n2")
+            expect(sdn).to_contain("d\\\\|x")
+            val md = rtl_qor_run_markdown(big)
+            expect(md).to_contain("\\|")
+            var store = RtlQorStore.empty()
+            store.add(big)
+            store.add(RtlQorRun.create("r2", "d2", "t2", "tc2"))
+            expect(store.to_sdn().split("\n").len()).to_equal(2)
+
+        it "clamps negative memory sizes and guards sign_extend width":
+            val mem = create_rv64_memory(-16)
+            expect(mem.size).to_equal(0)
+            expect(mem.data.len()).to_equal(0)
+            expect(sign_extend(0xFF, 0)).to_equal(0)
+            expect(sign_extend(0xFF, -4)).to_equal(0)
+            expect(sign_extend(0x1234, 64)).to_equal(0x1234)
+            expect(sign_extend(0x1234, 128)).to_equal(0x1234)
+
+    describe "RT HAL ledger and repr helpers":
+        it "escapes control chars and quotes in ledger rows without row injection":
+            val row = LedgerRow(
+                pair: "p1\n  - pair: forged",
+                mode: "value",
+                run_id: "r1\r2",
+                cases: 10,
+                mismatches: 1,
+                first_mismatch_repr: "ref=\"a\"\rcand=\\b\nc",
+                binary_identity: "id1"
+            )
+            val text_out = dual_ledger_row_text(row)
+            val parsed = dual_ledger_parse(text_out)
+            expect(parsed.len()).to_equal(1)
+            expect(parsed[0].cases).to_equal(10)
+            expect(parsed[0].first_mismatch_repr).to_equal("ref=\"a\" cand=\\b c")
+
+        it "formats DualArgs, bytes, snapshots, and effect logs via join":
+            val args = dual_args([arg_i64(7), arg_bool(true), arg_text("hi")])
+            expect(dual_args_repr(args)).to_equal("i64:7,bool:true,text:hi")
+            expect(bytes_repr([0x0a, 0xff])).to_equal("0aff")
+            var snap = StateSnapshot(names: [], values: [])
+            snap = snapshot_set(snap, "a", "1")
+            snap = snapshot_set(snap, "b", "2")
+            expect(snapshot_repr(snap)).to_equal("a=1 b=2")
+            val log = [effect_record(0, "w", 0x1000, 8, 0x41), effect_record(1, "r", 0x1005, 8, 0x20)]
+            expect(effect_log_repr(log)).to_contain("w8@0x1000=0x41")
+            expect(effect_log_repr(log)).to_contain("r8@0x1005=0x20")
