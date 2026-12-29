@@ -1,0 +1,333 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# GC Async GPU Engine3D & Backends — Hardening Spec
+#
+# Verifies bounds checks, integer overflow guards, invalid handle guards,
+# lifecycle/init validation, and DoS caps across:
+#   - gpu/graphics.spl (GpuTexture, GpuFramebuffer)
+#   - gpu/tile.spl (TileDomain, PipelineRange)
+#   - gpu/cuda/cuda_compute.spl (lib names, pack args, buffer/launch guards)
+#   - gpu/directx/dx_compute.spl (closed handle / overflow guards)
+#   - gpu/rocm/hip_compute.spl (buffer / download / launch guards)
+#   - gpu/vulkan/vk_compute.spl (closed device / scratch limit guards)
+#   - gpu/session/render_surface_event_damage.spl (rect & damage overflow)
+#   - gpu/game2d/game2d_session.spl (FPS & particle count validation)
+#   - gpu/engine3d/compositor3d.spl (RenderPass3D / Compositor3D dim caps)
+#   - gpu/engine3d/mesh_buffer.spl (allocate & byte_size overflow guards)
+#   - gpu/engine3d/camera3d.spl (aspect ratio positive guard)
+#   - gpu/engine3d/resource_pool.spl (GC threshold guards)
+#   - gpu/engine3d/backend_cpu.spl (init, render target, stencil, specular cap)
+#   - gpu/engine3d/backend_software.spl (init, render target, stencil)
+#   - gpu/engine3d/backend_emu*.spl (OOB indices, tonemap, occlusion overflow)
+#   - gpu/engine3d/backend_vulkan_ext.spl (multi_draw negative count guard)
+#   - gpu/engine3d/backend_webgpu_ext.spl (copy/query bounds guards)
+#   - gpu/engine3d/backend_directx.spl (init overflow & viewport guards)
+#   - gpu/engine3d/backend_metal.spl (init dim guards & shutdown cleanup)
+
+use std.spec.step
+use std.spec.{describe, it, expect, assert_true, assert_false, assert_equal}
+use std.gpu.graphics.{GpuFormat, GpuTexture, GpuFramebuffer}
+use std.gpu.tile.{tiles, pipeline}
+use std.gc_async_mut.gpu.cuda.cuda_compute.{
+    CudaDevice, cuda_nvrtc_lib_names, cuda_pack_args, cuda_buffer_alloc,
+    cuda_buffer_free, cuda_buffer_download_bytes, cuda_launch
+}
+use std.gc_async_mut.gpu.directx.dx_compute.{
+    DxDevice, DxBuffer, DxKernel, dx_buffer_alloc, dx_buffer_alloc_raw,
+    dx_buffer_upload_bytes, dx_buffer_download_bytes, dx_kernel_hlsl,
+    dx_dispatch_3d, dx_wait_idle
+}
+use std.gc_async_mut.gpu.rocm.hip_compute.{
+    RocmDevice, rocm_buffer_alloc, rocm_buffer_free,
+    rocm_buffer_download_bytes, rocm_launch
+}
+use std.gc_async_mut.gpu.vulkan.vk_compute.{
+    VkDevice, VkBuffer, VkKernel, vk_buffer_alloc, vk_buffer_upload_bytes,
+    vk_buffer_download_bytes, vk_kernel, vk_dispatch
+}
+use std.common.gpu.render_surface_contract.{GpuRenderSurfaceId}
+use std.common.ui.gpu_web_event_model.{GpuNormalizedEventBatch}
+use std.gc_async_mut.gpu.session.render_surface_state.{gpu_render_surface_create}
+use std.gc_async_mut.gpu.session.render_surface_event_damage.{
+    gpu_pending_event_damage_for_surface, gpu_event_damage_accumulate,
+    gpu_event_damage_freeze
+}
+use std.gc_async_mut.gpu.game2d.game2d_session.{Game2DSession}
+use std.gc_async_mut.gpu.engine3d.compositor3d.{RenderPass3D, Compositor3D}
+use std.gc_async_mut.gpu.engine3d.mesh_buffer.{MeshBuffer}
+use std.gc_async_mut.gpu.engine3d.camera3d.{Camera3D}
+use std.gc_async_mut.gpu.engine3d.resource_pool.{ResourcePool3D}
+use std.gc_async_mut.gpu.engine3d.backend_cpu.{CpuBackend3D}
+use std.gc_async_mut.gpu.engine3d.backend_software.{SoftwareBackend3D}
+use std.gc_async_mut.gpu.engine3d.backend_vulkan.{VulkanBackend3D}
+use std.gc_async_mut.gpu.engine3d.backend_vulkan_ext
+use std.gc_async_mut.gpu.engine3d.backend_webgpu.{WebGpuBackend3D}
+use std.gc_async_mut.gpu.engine3d.backend_webgpu_ext
+use std.gc_async_mut.gpu.engine3d.backend_directx.{DirectXRenderBackend3D}
+use std.gc_async_mut.gpu.engine3d.backend_metal.{MetalBackend3D}
+use std.gc_async_mut.gpu.engine3d.backend_emu.{
+    emu_submit_indexed_mesh, emu_submit_mesh_instanced,
+    emu_apply_tonemap, emu_occlusion_query
+}
+use std.gc_async_mut.gpu.engine3d.backend_emu_primitives.{emu_draw_line_3d, emu_draw_wireframe}
+use std.gc_async_mut.gpu.engine3d.types3d.{
+    Vertex3D, Material3DParams, MATERIAL_PHONG, MATERIAL_UNLIT, mat4_identity
+}
+
+fn _closed_cuda() -> CudaDevice:
+    CudaDevice(
+        name: "", ctx: 0, f_setctx: 0, f_malloc: 0, f_free: 0,
+        f_htod: 0, f_dtoh: 0, f_sync: 0, f_modload: 0, f_getfn: 0,
+        f_launch: 0, f_modunload: 0, f_rtc_create: 0, f_rtc_compile: 0,
+        f_rtc_log_size: 0, f_rtc_log: 0, f_rtc_code_size: 0, f_rtc_code: 0,
+        f_rtc_cubin_size: 0, f_rtc_cubin: 0, f_rtc_destroy: 0, cc: 0,
+        c_malloc: 0, c_free: 0, c_memcpy: 0, scratch: 0, launch_scratch: 0,
+        kernels: {}, modules: [], cu_dev: 0, f_release: 0,
+        lib_c: 0, lib_drv: 0, lib_rtc: 0
+    )
+
+fn _closed_dx() -> DxDevice:
+    DxDevice(name: "", lib: 0, handle: 0, fns: {}, kernels: {})
+
+fn _closed_rocm() -> RocmDevice:
+    RocmDevice(
+        name: "", f_malloc: 0, f_free: 0, f_htod: 0, f_dtoh: 0, f_sync: 0,
+        f_modload: 0, f_getfn: 0, f_launch: 0, f_rtc_create: 0,
+        f_rtc_compile: 0, f_rtc_log_size: 0, f_rtc_log: 0,
+        f_rtc_code_size: 0, f_rtc_code: 0, f_rtc_destroy: 0,
+        c_malloc: 0, c_free: 0, c_memcpy: 0, scratch: 0, launch_scratch: 0,
+        kernels: {}
+    )
+
+fn _closed_vk() -> VkDevice:
+    VkDevice(
+        name: "", loader: 0, libc: 0, fns: {}, instance: 0, phys: 0, device: 0,
+        queue: 0, family: 0, cmd_pool: 0, cmd_buf: 0, fence: 0, desc_pool: 0,
+        mem_types: [], max_storage_range: 0, max_groups_x: 0,
+        c_malloc: 0, c_free: 0, c_memcpy: 0, scratch: 0, kernels: {}
+    )
+
+fn _vtx(x: f32, y: f32, z: f32) -> Vertex3D:
+    Vertex3D(px: x, py: y, pz: z, nx: 0.0, ny: 0.0, nz: 1.0, u: 0.0, v: 0.0, color: 0xFFFFFFFF)
+
+describe "GPU graphics and tile overflow guards":
+
+    it "GpuTexture.size_bytes returns 0 for invalid or overflowing dims":
+        # @req REQ-SSPEC-UNIT
+        step("reject negative and overflowing texture dimensions")
+        val neg = GpuTexture(handle: 1, width: -4, height: 10, format: GpuFormat.RGBA8)
+        assert_equal(neg.size_bytes(), 0)
+        val big = GpuTexture(handle: 1, width: 4611686018427387904, height: 2, format: GpuFormat.RGBA8)
+        assert_equal(big.size_bytes(), 0)
+        val ok = GpuTexture(handle: 1, width: 16, height: 16, format: GpuFormat.RGBA8)
+        assert_equal(ok.size_bytes(), 1024)
+
+    it "GpuFramebuffer.size_pixels returns 0 for negative or overflowing dims":
+        # @req REQ-SSPEC-UNIT
+        step("reject negative and overflowing framebuffer dimensions")
+        val neg = GpuFramebuffer(handle: 1, width: 0, height: 100)
+        assert_equal(neg.size_pixels(), 0)
+        val big = GpuFramebuffer(handle: 1, width: 4611686018427387904, height: 4)
+        assert_equal(big.size_pixels(), 0)
+
+    it "TileDomain and PipelineRange avoid overflow on huge bounds":
+        # @req REQ-SSPEC-UNIT
+        step("check tile_count and iterations overflow safety")
+        val td = tiles(100, 100, 64, 64)
+        assert_equal(td.tile_count(), 4)
+        val td_big = tiles(9223372036854775807, 9223372036854775807, 1, 1)
+        assert_equal(td_big.tile_count(), 0)
+        val pr = pipeline(0, 100, 32, 2)
+        assert_equal(pr.iterations(), 4)
+        val pr_big = pipeline(-10, 9223372036854775807, 1, 2)
+        assert_equal(pr_big.iterations(), 0)
+
+describe "Compute backend closed-handle, NUL, and bounds guards":
+
+    it "CUDA rejects NUL bytes in override/bin_dir and null pack base":
+        # @req REQ-SSPEC-UNIT
+        step("reject NUL-injected library paths and null scratch base")
+        val names = cuda_nvrtc_lib_names("linux", "/tmp/bad\0.so", "/opt/bad\0dir", 12)
+        for n in names:
+            assert_false(n.contains("\0"))
+        val packed = cuda_pack_args(0, [1], [2])
+        assert_true(packed.is_err())
+
+    it "CUDA rejects operations on closed device":
+        # @req REQ-SSPEC-UNIT
+        step("reject alloc, free, download, launch on closed CUDA device")
+        val dev = _closed_cuda()
+        assert_true(cuda_buffer_alloc(dev, 4).is_err())
+        assert_true(cuda_buffer_free(dev, 0).is_err())
+        assert_true(cuda_buffer_download_bytes(dev, 1, -4).is_err())
+        assert_true(cuda_launch(dev, 0, 1, 1, [], []).is_err())
+
+    it "DirectX rejects closed device and negative sizes":
+        # @req REQ-SSPEC-UNIT
+        step("reject DX ops when device handle is 0")
+        val dev = _closed_dx()
+        val buf = DxBuffer(handle: 1, byte_len: 16, n: 4)
+        val kern = DxKernel(handle: 1, name: "k")
+        assert_true(dx_buffer_alloc(dev, 4).is_err())
+        assert_true(dx_buffer_alloc_raw(dev, -1).is_err())
+        assert_true(dx_buffer_upload_bytes(dev, buf, 0, [1u8, 2u8], 0, 2).is_err())
+        assert_true(dx_buffer_download_bytes(dev, buf, 4).is_err())
+        assert_true(dx_kernel_hlsl(dev, "k", "", "main").is_err())
+        assert_true(dx_dispatch_3d(dev, kern, [], [], [], 1, 1, 1).is_err())
+        assert_false(dx_wait_idle(dev))
+
+    it "ROCm rejects invalid handles, negative downloads, and empty block sizes":
+        # @req REQ-SSPEC-UNIT
+        step("reject invalid ROCm calls before WFFI dispatch")
+        val dev = _closed_rocm()
+        assert_true(rocm_buffer_alloc(dev, 4).is_err())
+        assert_true(rocm_buffer_free(dev, 0).is_err())
+        assert_true(rocm_buffer_download_bytes(dev, 1, -1).is_err())
+        assert_true(rocm_launch(dev, 1, 1, 0, [], []).is_err())
+        assert_true(rocm_launch(dev, 0, 1, 1, [], []).is_err())
+
+    it "Vulkan compute rejects closed device and oversized scratch counts":
+        # @req REQ-SSPEC-UNIT
+        step("reject Vulkan compute calls on closed device")
+        val dev = _closed_vk()
+        val buf = VkBuffer(buf: 1, mem: 1, mapped: 0, n: 4)
+        val kern = VkKernel(pipeline: 1, layout: 1, set_layout: 1, dset: 1, desc_pool: 1, n_bufs: 0, push_size: 0)
+        assert_true(vk_buffer_alloc(dev, -1).is_err())
+        assert_true(vk_buffer_upload_bytes(dev, buf, 0, [1u8], 0, 1).is_err())
+        assert_true(vk_buffer_download_bytes(dev, buf, 4).is_err())
+        assert_true(vk_kernel(dev, "k", [0u8, 0u8], 0, 0).is_err())
+        assert_true(vk_dispatch(dev, kern, [], [], 1).is_err())
+
+describe "Session damage and Game2D guards":
+
+    it "event damage ignores inverted rects and rejects byte-size overflow":
+        # @req REQ-SSPEC-UNIT
+        step("verify damage rect and bytes_per_pixel overflow guards")
+        val state = gpu_render_surface_create(7, 100, 100, 2, 0, 0)
+        val pending0 = gpu_pending_event_damage_for_surface(state.surface, 1u64)
+        val batch = GpuNormalizedEventBatch(scene_generation: 1u64, events: [], rejects: [])
+        val (p1, status) = gpu_event_damage_accumulate(pending0, batch, 1, [10, 10, -5, 20, 10, 10, 20, 20], 100, 100)
+        assert_equal(status, "accumulated")
+        assert_true(p1.has_damage)
+        assert_equal(p1.left, 10)
+        assert_equal(p1.right, 30)
+        val (_, _, slot, fstatus) = gpu_event_damage_freeze(state, p1, 9223372036854775807)
+        assert_equal(slot, -1)
+        assert_equal(fstatus, "damage-size-overflow")
+
+    it "Game2DSession rejects negative particles and non-positive FPS":
+        # @req REQ-SSPEC-UNIT
+        step("reject negative particle delta and invalid FPS target")
+        var s = Game2DSession.create_managed(320, 240)
+        assert_equal(s.add_particles(0, 0, 10), 10)
+        assert_equal(s.add_particles(0, 0, -5), 10)
+        s.set_fps_target(0)
+        assert_equal(s.fps_target, 60)
+        s.set_fps_target(-30)
+        assert_equal(s.fps_target, 60)
+
+describe "Engine3D core resource and backend guards":
+
+    it "Compositor3D and RenderPass3D reject invalid or overflowing dims":
+        # @req REQ-SSPEC-UNIT
+        step("check compositor pixel count guards")
+        val rp = RenderPass3D.create("bad", -10, 20)
+        assert_equal(rp.pixels.len(), 0)
+        val comp = Compositor3D.create(100000, 100000)
+        assert_equal(comp.composite().len(), 0)
+
+    it "MeshBuffer guards negative counts and byte_size overflow":
+        # @req REQ-SSPEC-UNIT
+        step("check MeshBuffer allocate and byte_size guards")
+        var bad_idx = MeshBuffer.create("pos3", 4, -1)
+        assert_true(bad_idx.allocate(1).len() > 0)
+        assert_equal(bad_idx.byte_size(), 0)
+        var huge = MeshBuffer.create("pos3_norm3_uv2", 9223372036854775807, 0)
+        assert_equal(huge.byte_size(), 0)
+
+    it "Camera3D ignores non-positive aspect ratios":
+        # @req REQ-SSPEC-UNIT
+        step("keep previous aspect ratio on zero/negative input")
+        var cam = Camera3D.create("main", "perspective")
+        cam.set_aspect(0, 9)
+        assert_equal(cam.aspect_w, 16)
+        assert_equal(cam.aspect_h, 9)
+        cam.set_aspect(4, 3)
+        assert_equal(cam.aspect_w, 4)
+        assert_equal(cam.aspect_h, 3)
+
+    it "ResourcePool3D ignores negative GC threshold and prevents cutoff underflow":
+        # @req REQ-SSPEC-UNIT
+        step("keep resources on negative or oversized GC threshold")
+        var pool = ResourcePool3D.create()
+        _ = pool.allocate_texture(8, 8, 1, 0, 1, 1)
+        pool.advance_frame()
+        assert_equal(pool.gc_unused(-5), 0)
+        assert_equal(pool.texture_count(), 1)
+        assert_equal(pool.gc_unused(100), 0)
+        assert_equal(pool.texture_count(), 1)
+
+    it "CPU and Software backends reject invalid init and mismatched targets":
+        # @req REQ-SSPEC-UNIT
+        step("verify CpuBackend3D and SoftwareBackend3D bounds guards")
+        var cpu = CpuBackend3D.create()
+        assert_false(cpu.init(0, 10))
+        assert_false(cpu.init(100000, 100000))
+        assert_true(cpu.init(4, 4))
+        cpu.set_render_target([1u32, 2u32], 4, 4)
+        assert_equal(cpu.buf.len(), 16)
+        cpu.set_stencil_mask([1u8], 4, 4)
+        assert_equal(cpu.mask_w, 0)
+        cpu.draw_image(0, 0, -2, 2, [1u32])
+        var sw = SoftwareBackend3D.create()
+        assert_false(sw.init(-4, 4))
+        assert_true(sw.init(4, 4))
+        assert_equal(sw.buf.len(), 16)
+
+    it "Metal and DirectX reject invalid init dimensions":
+        # @req REQ-SSPEC-UNIT
+        step("verify MetalBackend3D and DirectXRenderBackend3D init guards")
+        var mtl = MetalBackend3D.create()
+        assert_false(mtl.init(0, 8))
+        assert_false(mtl.init(100000, 100000))
+        assert_true(mtl.init(4, 4))
+        mtl.shutdown()
+        assert_false(mtl.initialized)
+        var dx = DirectXRenderBackend3D.create()
+        assert_false(dx.init(100000, 100000))
+        dx.set_viewport(0, 0, -5, 10)
+        assert_equal(dx.vp_w, 0)
+
+    it "emulation layer guards OOB indices, negative exposure, and degenerate lines":
+        # @req REQ-SSPEC-UNIT
+        step("verify emulation helpers stay safe on bad inputs")
+        var cpu = CpuBackend3D.create()
+        assert_true(cpu.init(4, 4))
+        val mat = Material3DParams(
+            kind: MATERIAL_PHONG, albedo: 0xFFFFFFFF, specular: 0xFFFFFFFF,
+            shininess: 1000000.0, roughness: 0.01, metallic: 0.0, texture_id: -1
+        )
+        val verts = [_vtx(0.0, 0.0, 0.0), _vtx(1.0, 0.0, 0.0), _vtx(0.0, 1.0, 0.0)]
+        emu_submit_indexed_mesh(cpu, verts, [0u32, 1u32, 99u32], mat, mat4_identity())
+        emu_draw_wireframe(cpu, verts, [0u32, 99u32, 2u32], mat4_identity(), 0xFFFFFFFF)
+        emu_submit_mesh_instanced(cpu, verts, [0u32, 1u32, 2u32], [mat4_identity()], 50, mat)
+        emu_draw_line_3d(cpu, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0xFFFFFFFF, 1.0)
+        emu_apply_tonemap(cpu, -1.0)
+        assert_equal(emu_occlusion_query(cpu, 0, 0, -1, 4), 0)
+
+    it "Vulkan and WebGPU extension helpers reject negative counts and offsets":
+        # @req REQ-SSPEC-UNIT
+        step("verify extension method bounds guards")
+        var vk = VulkanBackend3D.create()
+        assert_true(vk.init(4, 4))
+        vk.multi_draw_indirect(1, 0, -5, 16)
+        vk.multi_draw_indexed_indirect(1, 0, -3, 20)
+        assert_equal(vk.stats.draw_calls, 0)
+        var wg = WebGpuBackend3D.create()
+        assert_true(wg.init(4, 4))
+        assert_equal(wg.create_timestamp_query_set(-1), -1)
+        assert_equal(wg.read_timestamp_ns(1, -1), 0)
+        wg.resolve_query_set(1, 0, -2, 1, 0)
+        wg.copy_buffer_to_buffer(1, -4, 2, 0, 8)

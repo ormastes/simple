@@ -20,12 +20,14 @@ use std.gpu.engine3d.backend_emu_primitives.{_emu3_clamp_i32, _emu3_clamp_f32, _
 
 fn emu_submit_indexed_mesh(core: RenderBackend3D, vertices: [Vertex3D], indices: [u32], material: Material3DParams, model: [f32]):
     val n = indices.len()
+    val vlen = vertices.len().to_i64()
     var i: i32 = 0
     while i + 2 < n:
-        val i0 = indices[i] as i32
-        val i1 = indices[i + 1] as i32
-        val i2 = indices[i + 2] as i32
-        core.submit_triangle(vertices[i0], vertices[i1], vertices[i2], material, model)
+        val i0 = indices[i].to_i64()
+        val i1 = indices[i + 1].to_i64()
+        val i2 = indices[i + 2].to_i64()
+        if i0 >= 0 and i0 < vlen and i1 >= 0 and i1 < vlen and i2 >= 0 and i2 < vlen:
+            core.submit_triangle(vertices[i0 as i32], vertices[i1 as i32], vertices[i2 as i32], material, model)
         i = i + 3
 
 # ============================================================================
@@ -33,8 +35,11 @@ fn emu_submit_indexed_mesh(core: RenderBackend3D, vertices: [Vertex3D], indices:
 # ============================================================================
 
 fn emu_submit_mesh_instanced(core: RenderBackend3D, vertices: [Vertex3D], indices: [u32], transforms: [[f32]], count: i32, material: Material3DParams):
+    if count <= 0:
+        return
+    val eff_count = _emu3_clamp_i32(count, 0, transforms.len())
     var i: i32 = 0
-    while i < count:
+    while i < eff_count:
         emu_submit_indexed_mesh(core, vertices, indices, material, transforms[i])
         i = i + 1
 
@@ -67,19 +72,33 @@ fn emu_submit_shadow_caster(core: RenderBackend3D, vertices: [Vertex3D], indices
 # Post-Processing: Fog — Depth-based lerp toward fog color
 # ============================================================================
 
+val EMU_MAX_FRAME_PIXELS: i64 = 67108864
+
+fn _emu_total_pixels(w: i32, h: i32) -> i64:
+    if w <= 0 or h <= 0:
+        return 0
+    val wl = w.to_i64()
+    val hl = h.to_i64()
+    if wl > EMU_MAX_FRAME_PIXELS / hl:
+        return 0
+    wl * hl
+
 fn emu_apply_fog(core: RenderBackend3D, color: u32, density: f32, near: f32, far: f32):
     val w = core.width()
     val h = core.height()
-    if w <= 0 or h <= 0:
+    val total = _emu_total_pixels(w, h)
+    if total <= 0:
         return
     val pixels = core.read_pixels()
     val depth = core.read_depth()
+    if pixels.len().to_i64() < total or depth.len().to_i64() < total:
+        return
     val fr = color3d_r(color)
     val fg = color3d_g(color)
     val fb = color3d_b(color)
     val fa = color3d_a(color)
     val range = far - near
-    var result: [u32] = [0u32; w * h]
+    var result: [u32] = [0u32; total]
 
     var py: i32 = 0
     while py < h:
@@ -113,14 +132,17 @@ fn emu_apply_fog(core: RenderBackend3D, color: u32, density: f32, near: f32, far
 fn emu_apply_bloom(core: RenderBackend3D, threshold: f32, intensity: f32):
     val w = core.width()
     val h = core.height()
-    if w <= 0 or h <= 0:
+    val total = _emu_total_pixels(w, h)
+    if total <= 0:
         return
     val pixels = core.read_pixels()
+    if pixels.len().to_i64() < total:
+        return
     val thresh_i = (threshold * 255.0) as i32
 
-    var bright: [u32] = [0u32; w * h]
+    var bright: [u32] = [0u32; total]
     var i: i32 = 0
-    while i < w * h:
+    while i < total:
         val p = pixels[i]
         val pr = color3d_r(p)
         val pg = color3d_g(p)
@@ -180,21 +202,25 @@ fn emu_apply_bloom(core: RenderBackend3D, threshold: f32, intensity: f32):
 fn emu_apply_tonemap(core: RenderBackend3D, exposure: f32):
     val w = core.width()
     val h = core.height()
-    if w <= 0 or h <= 0:
+    val total = _emu_total_pixels(w, h)
+    if total <= 0:
         return
     val pixels = core.read_pixels()
-    var result: [u32] = [0u32; w * h]
+    if pixels.len().to_i64() < total:
+        return
+    val safe_exp = if exposure < 0.0: 0.0 else: exposure
+    var result: [u32] = [0u32; total]
 
     var i: i32 = 0
-    while i < w * h:
+    while i < total:
         val p = pixels[i]
         val pr = (color3d_r(p) as f32) / 255.0
         val pg = (color3d_g(p) as f32) / 255.0
         val pb = (color3d_b(p) as f32) / 255.0
 
-        val tr = pr * exposure / (1.0 + pr * exposure)
-        val tg = pg * exposure / (1.0 + pg * exposure)
-        val tb = pb * exposure / (1.0 + pb * exposure)
+        val tr = pr * safe_exp / (1.0 + pr * safe_exp)
+        val tg = pg * safe_exp / (1.0 + pg * safe_exp)
+        val tb = pb * safe_exp / (1.0 + pb * safe_exp)
 
         val rr = _emu3_clamp_i32((tr * 255.0) as i32, 0, 255)
         val rg = _emu3_clamp_i32((tg * 255.0) as i32, 0, 255)
@@ -265,8 +291,13 @@ fn emu_end_render_pass(core: RenderBackend3D):
 fn emu_apply_ssao(core: RenderBackend3D, radius: f32, bias: f32, intensity: f32):
     val w = core.width()
     val h = core.height()
+    val total = _emu_total_pixels(w, h)
+    if total <= 0:
+        return
     val pixels = core.read_pixels()
     val depth = core.read_depth()
+    if pixels.len().to_i64() < total or depth.len().to_i64() < total:
+        return
     var result: [u32] = []
     var i = 0
     while i < pixels.len():
@@ -296,7 +327,12 @@ fn emu_apply_ssao(core: RenderBackend3D, radius: f32, bias: f32, intensity: f32)
 fn emu_apply_fxaa(core: RenderBackend3D):
     val w = core.width()
     val h = core.height()
+    val total = _emu_total_pixels(w, h)
+    if total <= 0:
+        return
     val pixels = core.read_pixels()
+    if pixels.len().to_i64() < total:
+        return
     var result: [u32] = []
     var i = 0
     while i < pixels.len():
@@ -326,11 +362,14 @@ fn emu_apply_fxaa(core: RenderBackend3D):
 fn emu_apply_ssr(core: RenderBackend3D, max_steps: i32, thickness: f32):
     val w = core.width()
     val h = core.height()
-    if w <= 0 or h <= 0:
+    val total = _emu_total_pixels(w, h)
+    if total <= 0:
         return
-    val steps = if max_steps < 4: 4 else: max_steps
+    val steps = _emu3_clamp_i32(max_steps, 4, 256)
     val pixels = core.read_pixels()
     val depth = core.read_depth()
+    if pixels.len().to_i64() < total or depth.len().to_i64() < total:
+        return
     var result: [u32] = []
     var i = 0
     while i < pixels.len():
@@ -411,17 +450,25 @@ fn emu_apply_ssr(core: RenderBackend3D, max_steps: i32, thickness: f32):
 
 fn emu_occlusion_query(core: RenderBackend3D, x: i32, y: i32, w: i32, h: i32) -> i32:
     val fw = core.width()
+    val fh = core.height()
+    if fw <= 0 or fh <= 0 or w <= 0 or h <= 0:
+        return 0
     val pixels = core.read_pixels()
+    val x0 = if x < 0: 0 else: x.to_i64()
+    val y0 = if y < 0: 0 else: y.to_i64()
+    val x_lim = x.to_i64() + w.to_i64()
+    val y_lim = y.to_i64() + h.to_i64()
+    val x1 = if x_lim > fw.to_i64(): fw.to_i64() else: x_lim
+    val y1 = if y_lim > fh.to_i64(): fh.to_i64() else: y_lim
     var count = 0
-    var row = y
-    while row < y + h:
-        var col = x
-        while col < x + w:
-            if row >= 0 and row < core.height() and col >= 0 and col < fw:
-                val idx = row * fw + col
-                if idx >= 0 and idx < pixels.len():
-                    if pixels[idx] != 0xFF000000:
-                        count = count + 1
+    var row = y0
+    while row < y1:
+        var col = x0
+        while col < x1:
+            val idx = row * fw.to_i64() + col
+            if idx >= 0 and idx < pixels.len().to_i64():
+                if pixels[idx as i32] != 0xFF000000:
+                    count = count + 1
             col = col + 1
         row = row + 1
     count
