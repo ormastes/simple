@@ -1,0 +1,135 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, getpid}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.process_limits.{ResourceProfile}
+use app.io.file_shell.{file_write as shell_file_write, file_delete as shell_file_delete, file_size as shell_file_size}
+use app.io._CliCommands.run_commands.{cli_run_code}
+use app.io.dir_ops.{is_dir as app_is_dir, dir_list as app_dir_list}
+use app.io.editor_temp_file.{editor_temp_create}
+use app.io.process_env_ops.{process_spawn_async_env}
+use app.io.bootstrap_adhoc_ops.{bootstrap_adhoc_process_run_limited}
+use app.io.process_limit_enforcer.{build_ulimit_command, build_timeout_wrapper, profile_to_ulimit_params}
+use app.io.cli_parallel_children.{cli_fanout_worthwhile}
+use app.io.process_governor.{_proc_gov_positive_int_or_zero}
+use app.io.mod.{shell_bc_calc, math_random}
+use app.io.thread.{thread_sleep_ms}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+describe "app.io hardening regressions":
+    it "writes and deletes files with shell metacharacters and heredoc markers without shell execution":
+        val dir_res = secure_temp_dir(TMP_ROOT, "appio_harden_fs")
+        expect(dir_res.is_ok()).to_equal(true)
+        val dir = dir_res.unwrap()
+        val sentinel = "{dir}/injected_marker"
+        val tricky = "{dir}/a'$(touch {sentinel})'b.txt"
+        val payload = "line1\nSIMPLE_WRITE_EOF\nline3"
+        expect(shell_file_write(tricky, payload)).to_equal(true)
+        expect(file_exists(sentinel)).to_equal(false)
+        expect(file_read(tricky)).to_equal(payload)
+        expect(shell_file_size(tricky)).to_be_greater_than(0)
+        expect(shell_file_delete(tricky)).to_equal(true)
+        expect(file_exists(tricky)).to_equal(false)
+        expect(shell_file_delete("{dir}/does_not_exist.txt")).to_equal(true)
+        expect(shell_file_size("{dir}/does_not_exist.txt")).to_equal(0)
+        dir_remove_all(dir)
+
+    it "checks and lists directories with shell metacharacters safely":
+        val dir_res = secure_temp_dir(TMP_ROOT, "appio_harden_dir")
+        expect(dir_res.is_ok()).to_equal(true)
+        val dir = dir_res.unwrap()
+        val sentinel = "{dir}/dir_injected"
+        val tricky = "{dir}/d'$(touch {sentinel})'"
+        expect(app_is_dir(tricky)).to_equal(false)
+        expect(file_exists(sentinel)).to_equal(false)
+        expect(app_dir_list(tricky).len()).to_equal(0)
+        expect(file_exists(sentinel)).to_equal(false)
+        expect(app_is_dir(dir)).to_equal(true)
+        dir_remove_all(dir)
+
+    it "rejects backslash and control characters in editor temp labels":
+        expect(editor_temp_create("bad\\kind", "txt", "x").is_ok()).to_equal(false)
+        expect(editor_temp_create("bad\nkind", "txt", "x").is_ok()).to_equal(false)
+        expect(editor_temp_create("bad\rkind", "txt", "x").is_ok()).to_equal(false)
+        expect(editor_temp_create("bad\u{0}kind", "txt", "x").is_ok()).to_equal(false)
+        expect(editor_temp_create("ok", "bad\\ext", "x").is_ok()).to_equal(false)
+        expect(editor_temp_create("ok", "bad\next", "x").is_ok()).to_equal(false)
+        expect(editor_temp_create("ok", "bad\u{0}ext", "x").is_ok()).to_equal(false)
+
+    it "rejects NUL bytes in process_spawn_async_env command, keys, values, and args":
+        val empty_env: {text: text} = {}
+        expect(process_spawn_async_env("", [], empty_env)).to_equal(-22)
+        expect(process_spawn_async_env("echo\u{0}bad", [], empty_env)).to_equal(-22)
+        val nul_key: {text: text} = {"A\u{0}B": "1"}
+        expect(process_spawn_async_env("true", [], nul_key)).to_equal(-22)
+        val nul_val: {text: text} = {"GOOD": "a\u{0}b"}
+        expect(process_spawn_async_env("true", [], nul_val)).to_equal(-22)
+        val ok_env: {text: text} = {"GOOD": "1"}
+        expect(process_spawn_async_env("true", ["a\u{0}b"], ok_env)).to_equal(-22)
+
+    it "rejects invalid resource bounds in bootstrap_adhoc_process_run_limited":
+        val bad_timeout = bootstrap_adhoc_process_run_limited("true", [], 0, 1024, 1024)
+        expect(bad_timeout.exit_code).to_equal(-22)
+        val bad_mem = bootstrap_adhoc_process_run_limited("true", [], 1000, -1, 1024)
+        expect(bad_mem.exit_code).to_equal(-22)
+        val bad_out = bootstrap_adhoc_process_run_limited("true", [], 1000, 1024, -1)
+        expect(bad_out.exit_code).to_equal(-22)
+
+    it "guards ulimit and timeout wrapper calculations against overflow and negatives":
+        val huge = ResourceProfile(
+            name: "huge",
+            cpu_ms: -5000,
+            mem_mb: 9007199254740999,
+            timeout_ms: 9223372036854775807,
+            max_fds: 100,
+            max_procs: 10
+        )
+        val (mem_kb, cpu_s, fds, procs) = profile_to_ulimit_params(huge)
+        expect(mem_kb).to_be_greater_than(0)
+        expect(cpu_s).to_equal(0)
+        expect(fds).to_equal(100)
+        expect(procs).to_equal(10)
+        val cmd = build_ulimit_command(huge)
+        expect(cmd).to_contain("ulimit -v ")
+        val wrapped = build_timeout_wrapper(9223372036854775807, "echo hi")
+        expect(wrapped).to_contain("timeout --kill-after=5s ")
+        expect(wrapped).to_contain("echo hi")
+
+    it "guards cli_fanout_worthwhile against negative and overflowing sizes":
+        expect(cli_fanout_worthwhile([9223372036854775807, 10])).to_equal(true)
+        expect(cli_fanout_worthwhile([-100, -200])).to_equal(false)
+
+    it "guards process_governor integer parsing against huge strings":
+        expect(_proc_gov_positive_int_or_zero("999999999999999999999999")).to_equal(0)
+        expect(_proc_gov_positive_int_or_zero("16")).to_equal(16)
+        expect(_proc_gov_positive_int_or_zero("abc")).to_equal(0)
+
+    it "rejects unsafe bc expressions and returns bounded random value":
+        val marker = "{TMP_ROOT}/simple_bc_inject_{getpid()}.marker"
+        expect(shell_bc_calc("1'; touch {marker}; echo '2", -7.5)).to_equal(-7.5)
+        expect(file_exists(marker)).to_equal(false)
+        val r = math_random()
+        expect(r >= 0.0).to_equal(true)
+        expect(r < 1.0).to_equal(true)
+
+    it "ignores non-positive thread_sleep_ms durations":
+        thread_sleep_ms(0)
+        thread_sleep_ms(-100)
+        expect(true).to_equal(true)
+
+    it "runs cli_run_code in-process and cleans up its private staging directory":
+        val before = app_dir_list("/tmp")
+        var before_stage = 0
+        for entry in before:
+            if entry.starts_with("simple_stage"):
+                before_stage = before_stage + 1
+        val rc = cli_run_code("val x = 1 + 1", false, false)
+        expect(rc).to_equal(0)
+        val after = app_dir_list("/tmp")
+        var after_stage = 0
+        for entry in after:
+            if entry.starts_with("simple_stage"):
+                after_stage = after_stage + 1
+        expect(after_stage).to_equal(before_stage)

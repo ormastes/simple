@@ -4,8 +4,33 @@
 
 use std.nogc_sync_mut.debug.remote.types.{DebugConfig, Architecture}
 use std.nogc_sync_mut.debug.remote.protocol.gdb_mi.GdbMiClient
+use std.io.{thread_sleep_ms}
+use std.io_runtime.{process_spawn_async, process_kill}
 use std.nogc_sync_mut.debug.remote.protocol.process_command.{debug_shell_output}
 use std.nogc_async_mut.debug.coordinator.{VarInfo, FrameInfo}
+
+fn _openocd_valid_port(port: i32) -> bool:
+    port > 0 and port <= 65535
+
+fn _openocd_has_ctrl(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n")
+
+fn _openocd_valid_cfg_path(path: text) -> bool:
+    val trimmed = path.trim()
+    if trimmed == "" or trimmed.starts_with("-"):
+        return false
+    for bad in ["\0", "\r", "\n", " ", "\t", "'", "\"", ";", "[", "]", "{", "}", "\\", "$"]:
+        if path.contains(bad):
+            return false
+    true
+
+fn _openocd_valid_serial(serial: text) -> bool:
+    if serial == "":
+        return true
+    for bad in ["\0", "\r", "\n", " ", "\t", "'", "\"", ";", "[", "]", "{", "}", "\\", "$"]:
+        if serial.contains(bad):
+            return false
+    true
 
 # Manages an OpenOCD process and its telnet interface
 class OpenocdProcess:
@@ -29,27 +54,46 @@ impl OpenocdProcess:
 
     # Start OpenOCD process in background
     me start() -> Result<text, text>:
-        val serial_cmd = if self.serial.len() > 0: " -c \"adapter serial {self.serial}\"" else: ""
-        val cmd = "openocd -f {self.cfg_path}{serial_cmd} -c \"gdb_port {self.gdb_port}\" -c \"telnet_port {self.telnet_port}\" &"
-        val result = rt_system(cmd)
-        if result < 0:
-            return Err("failed to start openocd: exit code {result}")
+        if not _openocd_valid_cfg_path(self.cfg_path):
+            return Err("invalid openocd config path")
+        if not _openocd_valid_serial(self.serial):
+            return Err("invalid openocd adapter serial")
+        if not (_openocd_valid_port(self.gdb_port) and _openocd_valid_port(self.telnet_port)):
+            return Err("invalid openocd port configuration")
+        var argv: [text] = ["-f", self.cfg_path]
+        if self.serial.len() > 0:
+            argv.push("-c")
+            argv.push("adapter serial {self.serial}")
+        argv.push("-c")
+        argv.push("gdb_port {self.gdb_port}")
+        argv.push("-c")
+        argv.push("telnet_port {self.telnet_port}")
+        val pid = process_spawn_async("openocd", argv)
+        if pid <= 0:
+            return Err("failed to start openocd")
+        self.pid = pid
         self.running = true
         # Wait for OpenOCD to initialize
-        thread_sleep(500)
+        thread_sleep_ms(500)
         Ok("openocd started on gdb:{self.gdb_port} telnet:{self.telnet_port}")
 
     # Send a command via telnet to OpenOCD
     fn send_telnet_command(cmd: text) -> Result<text, text>:
         if not self.running:
             return Err("openocd not running")
+        if _openocd_has_ctrl(cmd):
+            return Err("openocd command must not contain control characters")
+        if not _openocd_valid_port(self.telnet_port):
+            return Err("invalid openocd telnet port")
         debug_shell_output(
-            "printf '%s\\n' \"$1\" | nc -q 1 localhost \"$2\"",
+            "printf '%s\\n' \"$1\" | nc -q 1 127.0.0.1 \"$2\"",
             [cmd, "{self.telnet_port}"]
         )
 
     # Flash an ELF file to target
     fn flash_elf(elf_path: text) -> Result<text, text>:
+        if not _openocd_valid_cfg_path(elf_path):
+            return Err("invalid ELF path for openocd flash")
         self.send_telnet_command("program {elf_path} verify reset")
 
     # Reset and halt target
@@ -71,7 +115,10 @@ impl OpenocdProcess:
     # Stop OpenOCD process
     me stop():
         if self.running:
-            self.send_telnet_command("shutdown")
+            val _ = self.send_telnet_command("shutdown")
+            if self.pid > 0:
+                process_kill(self.pid)
+                self.pid = 0
             self.running = false
 
     fn is_running() -> bool:
@@ -98,14 +145,18 @@ impl OpenocdClient:
             program: program,
             options: {}
         )
-        val gdb = GdbMiClient.connect(gdb_config)?
-
-        Ok(OpenocdClient(
-            process: process,
-            gdb: Some(gdb),
-            program: program,
-            attached: true
-        ))
+        val gdb = GdbMiClient.connect(gdb_config)
+        match gdb:
+            Ok(client):
+                Ok(OpenocdClient(
+                    process: process,
+                    gdb: Some(client),
+                    program: program,
+                    attached: true
+                ))
+            Err(err):
+                process.stop()
+                Err(err)
 
     # Create client wrapping existing process and GDB connection
     static fn from_parts(process: OpenocdProcess, gdb: GdbMiClient, program: text) -> OpenocdClient:
@@ -251,15 +302,18 @@ impl OpenocdClient:
 pub fn rt_hex(value: i64) -> text:
     if value == 0:
         return "0"
-    var result = ""
+    if value < 0:
+        return "0"
+    var rev: [text] = []
     var v = value
     val hex_chars = "0123456789abcdef"
     while v > 0:
         val digit = v % 16
-        result = hex_chars[digit] + result
+        rev.push(hex_chars[digit:digit + 1])
         v = v / 16
-    result
-
-# SFFI declarations for process management
-extern fn rt_system(cmd: text) -> i64
-use std.io_runtime.{thread_sleep}
+    var out: [text] = []
+    var i = rev.len() - 1
+    while i >= 0:
+        out.push(rev[i])
+        i = i - 1
+    out.join("")

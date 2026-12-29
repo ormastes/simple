@@ -11,14 +11,15 @@ use std.json.builder.{JsonBuilder}
 fn basename(path: text) -> text:
     var last_slash = -1
     var i = 0
-    while i < path.len():
-        if path.char_at(i) == "/":
+    val n = path.byte_len()
+    while i < n:
+        if path.byte_at(i) == 47:
             last_slash = i
         i = i + 1
 
     if last_slash < 0:
         return path
-    path.slice(last_slash + 1, path.byte_len())
+    path.slice(last_slash + 1, n)
 
 fn strip_upload_url_template(upload_url: text) -> text:
     val brace = upload_url.find("{")
@@ -101,7 +102,15 @@ fn asset_upload_body(file_path: text) -> [u8]:
     """Raw asset bytes for the upload body; never decoded as text."""
     file_read_bytes(file_path)
 
+fn _contains_header_ctl(value: text) -> bool:
+    value.contains("\r") or value.contains("\n") or value.contains("\0")
+
+fn _safe_asset_name(name: text) -> bool:
+    name != "" and name != "." and name != ".." and not name.contains("/") and not name.contains("\\") and not _contains_header_ctl(name)
+
 fn upload_asset(upload_url: text, token: text, file_path: text) -> Result<text, text>:
+    if _contains_header_ctl(token) or _contains_header_ctl(upload_url):
+        return Err("Invalid control character in upload request")
     if not file_exists(file_path):
         return Err("Asset not found: {file_path}")
 
@@ -118,6 +127,8 @@ fn upload_asset(upload_url: text, token: text, file_path: text) -> Result<text, 
 
 fn create_github_release(repo: text, token: text, tag: text, name: text, body: text,
         target: text, draft: bool, prerelease: bool, files_dir: text) -> Result<text, text>:
+    if _contains_header_ctl(token) or _contains_header_ctl(repo) or _contains_header_ctl(tag):
+        return Err("Invalid control character in GitHub release request")
     val url = "https://api.github.com/repos/{repo}/releases"
     val payload = build_release_payload(tag: tag, name: name, body: body, target: target, draft: draft, prerelease: prerelease)
     val headers = release_headers(token: token, content_type: "application/json")
@@ -129,6 +140,8 @@ fn create_github_release(repo: text, token: text, tag: text, name: text, body: t
     if files_dir != "" and is_dir(files_dir):
         val files = dir_list(files_dir)
         for file_name in files:
+            if not _safe_asset_name(file_name):
+                continue
             val file_path = "{files_dir}/{file_name}"
             if file_exists(file_path):
                 match upload_asset(upload_url: upload_url, token: token, file_path: file_path):

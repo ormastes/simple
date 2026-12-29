@@ -1,6 +1,6 @@
 # SimpleOS three-architecture QEMU execution evidence
 
-Status: **BLOCKED — structural admission implemented; no live run authorized in this session.**
+Status: CLOSED (reconciled 2026-12-29 with `todo_db.sdn` id=334; prior header: Status: **BLOCKED — structural admission implemented; no live run authorized in this session.**)
 
 The canonical adapter is
 `scripts/check/check-simpleos-three-arch-qemu-bundle.shs`. It consumes SOSIX

@@ -1,6 +1,6 @@
 # QRB2210 SimpleOS physical 2D device bindings
 
-Status: blocked on physical QRB2210 SimpleOS driver bring-up and an attached
+Status: CLOSED (reconciled 2026-12-29 with `todo_db.sdn` id=328; prior header: Status: blocked on physical QRB2210 SimpleOS driver bring-up and an attached)
 UNO Q. This is not satisfied by ADB transcripts, Debian/Android observations,
 QEMU devices, replay files, or constructed receipt objects.
 

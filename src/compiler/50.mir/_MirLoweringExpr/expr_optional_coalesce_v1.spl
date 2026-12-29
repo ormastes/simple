@@ -1303,6 +1303,61 @@ impl MirLowering:
         val left_is_decoded_presence = nc_presence_bit >= 0 and not self.option_value_locals.contains(left_value.id) and not self.runtime_array_locals.contains(left_value.id) and not self.runtime_dict_locals.contains(left_value.id) and not self.local_is_erased_type_param_option_v1(left_local) and coalesce_optional_fallback == None
         if result_type.kind == MirTypeKind.Char and not coalesce_keep_optional_handle:
             self.remember_local_hir_type(result_local.id, HirType(kind: HirTypeKind.Char, span: expr_value.span), 0, 0)
+        if not coalesce_keep_optional_handle and coalesce_optional_fallback == None and coalesce_nested_optional == None and not coalesce_of_any and coalesce_erased_type_param == None and coalesce_array_type == None and coalesce_dict_type == None and coalesce_record_type == None and coalesce_trait_type == None and coalesce_tuple_type == None and self.find_local_hir_type(result_local.id) == None:
+            var coalesce_scalar_type: HirType? = None
+            if not coalesce_missing_type:
+                val ann_scalar = expr_value.type_
+                match ann_scalar.kind:
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                        coalesce_scalar_type = Some(ann_scalar)
+                    case _: ()
+            if coalesce_scalar_type == None:
+                if val nc_inner = nc_inner_opt:
+                    match nc_inner.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                            coalesce_scalar_type = Some(nc_inner)
+                        case _: ()
+            if val raw_scalar = coalesce_scalar_type:
+                var present_scalar = raw_scalar
+                match (raw_scalar.kind, result_type.kind):
+                    case (HirTypeKind.Float(32), MirTypeKind.F64):
+                        present_scalar = HirType(kind: HirTypeKind.Float(64), span: expr_value.span)
+                    case _: ()
+                var scalar_matches_mir = false
+                match (present_scalar.kind, result_type.kind):
+                    case (HirTypeKind.Int(64, true), MirTypeKind.I64): scalar_matches_mir = true
+                    case (HirTypeKind.Int(64, false), MirTypeKind.U64): scalar_matches_mir = true
+                    case (HirTypeKind.Int(32, true), MirTypeKind.I32): scalar_matches_mir = true
+                    case (HirTypeKind.Int(32, false), MirTypeKind.U32): scalar_matches_mir = true
+                    case (HirTypeKind.Int(16, true), MirTypeKind.I16): scalar_matches_mir = true
+                    case (HirTypeKind.Int(16, false), MirTypeKind.U16): scalar_matches_mir = true
+                    case (HirTypeKind.Int(8, true), MirTypeKind.I8): scalar_matches_mir = true
+                    case (HirTypeKind.Int(8, false), MirTypeKind.U8): scalar_matches_mir = true
+                    case (HirTypeKind.Float(64), MirTypeKind.F64): scalar_matches_mir = true
+                    case (HirTypeKind.Float(32), MirTypeKind.F32): scalar_matches_mir = true
+                    case (HirTypeKind.Bool, MirTypeKind.Bool): scalar_matches_mir = true
+                    case (HirTypeKind.Char, MirTypeKind.Char): scalar_matches_mir = true
+                    case _: ()
+                var scalar_fallback_ok = true
+                if scalar_matches_mir and not right_terminated:
+                    val sk = self.builtin_numeric_kind_of_hir(present_scalar)
+                    if sk != 0:
+                        val rk = self.builtin_numeric_receiver_kind(right, right_local)
+                        if sk == 3:
+                            scalar_fallback_ok = rk == 3
+                        elif sk == 1:
+                            scalar_fallback_ok = rk == 1
+                        elif sk == 2:
+                            var right_nonneg_plain_int = false
+                            match right.kind:
+                                case HirExprKind.IntLit(int_val, int_suffix):
+                                    val suffix_text = int_suffix ?? ""
+                                    if suffix_text == "" and int_val >= 0:
+                                        right_nonneg_plain_int = true
+                                case _: ()
+                            scalar_fallback_ok = rk == 2 or right_nonneg_plain_int
+                if scalar_matches_mir and scalar_fallback_ok:
+                    self.remember_local_hir_type(result_local.id, present_scalar, 0, 0)
         if (not left_is_decoded_presence and self.is_runtime_value_local(left_value.id)) or (not right_terminated and self.is_runtime_value_local(right_value.id)):
             self.mark_runtime_value_local(result_local.id)
         if coalesce_optional_fallback == None:

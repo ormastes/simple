@@ -39,9 +39,12 @@ fn decode_ppm_local(data: [u8]) -> LocalPpm:
     Hand-rolled to use `as i32` rather than `.to_i32()` so it works under
     the bootstrap interpreter that types `[u8].len()` as i64.
     """
-    val n: i32 = data.len() as i32
-    if n < 11:
-        return _local_ppm_err("ppm too short ({n} bytes)")
+    val n_i64 = data.len()
+    if n_i64 < 11:
+        return _local_ppm_err("ppm too short ({n_i64} bytes)")
+    if n_i64 > 2147483647:
+        return _local_ppm_err("ppm too large ({n_i64} bytes)")
+    val n: i32 = n_i64 as i32
     # Magic must be P6 (binary) or P3 (ASCII).
     val is_p6 = (data[0] as i32) == 80 and (data[1] as i32) == 54
     val is_p3 = (data[0] as i32) == 80 and (data[1] as i32) == 51
@@ -54,18 +57,25 @@ fn decode_ppm_local(data: [u8]) -> LocalPpm:
 
     if width <= 0 or height <= 0:
         return _local_ppm_err("invalid dimensions {width}x{height}")
+    if (width as i64) > 2147483647 / (height as i64):
+        return _local_ppm_err("dimensions overflow {width}x{height}")
     if maxval != 255:
         return _local_ppm_err("unsupported maxval {maxval} (only 255)")
 
+    val total_i64: i64 = (width as i64) * (height as i64)
     if is_p3:
         var ppos = p3
-        val total_p3: i32 = width * height
+        val total_p3: i32 = total_i64 as i32
         var pixels_p3: [u32] = [0u32; total_p3]
         var pi = 0
         while pi < total_p3:
             val (r_i, rp) = _read_int_at(data, ppos)
             val (g_i, gp) = _read_int_at(data, rp)
             val (b_i, bp) = _read_int_at(data, gp)
+            if rp == ppos or gp == rp or bp == gp:
+                return _local_ppm_err("P3 body truncated at pixel {pi}")
+            if r_i < 0 or r_i > 255 or g_i < 0 or g_i > 255 or b_i < 0 or b_i > 255:
+                return _local_ppm_err("P3 channel out of range at pixel {pi}")
             val r: u32 = r_i as u32
             val g: u32 = g_i as u32
             val b: u32 = b_i as u32
@@ -84,19 +94,18 @@ fn decode_ppm_local(data: [u8]) -> LocalPpm:
         if sep == 10 or sep == 32 or sep == 13:
             pos = pos + 1
 
-    val expected: i32 = width * height * 3
-    if n - pos < expected:
-        return _local_ppm_err("ppm body too short: have {n - pos}, need {expected}")
+    val avail: i64 = (n as i64) - (pos as i64)
+    if total_i64 > avail / 3:
+        return _local_ppm_err("ppm body too short: have {avail}, need {total_i64} pixels")
 
-    var i: i32 = 0
-    val total: i32 = width * height
+    var i: i64 = 0
     var pixels: [u32] = []
-    while i < total:
+    while i < total_i64:
         val r: u32 = data[pos] as u32
         val g: u32 = data[pos + 1] as u32
         val b: u32 = data[pos + 2] as u32
         val argb: u32 = (0xFF000000 as u32) | (r << 16) | (g << 8) | b
-        pixels = pixels + [argb]
+        pixels.push(argb)
         pos = pos + 3
         i = i + 1
 
@@ -111,6 +120,10 @@ fn _write_ppm_local(pixels: [u32], width: i32, height: i32, path: text) -> bool:
     under the bootstrap path used by this harness, while text writes are stable.
     """
     if pixels.len() == 0 or width <= 0 or height <= 0:
+        return false
+    val w64 = width as i64
+    val h64 = height as i64
+    if w64 > pixels.len() / h64 or w64 * h64 != pixels.len():
         return false
     val sb = StringBuilder.new()
     sb.push("P3\n")

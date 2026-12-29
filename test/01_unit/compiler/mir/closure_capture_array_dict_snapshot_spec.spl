@@ -1,0 +1,164 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_capture_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl
+"""
+# Closures snapshot captured mutable arrays and dicts by value in native code
+
+Bug native_closure_index_write_reaches_captured_array_2026-12-22:
+In self-hosted native code, `snapshot_lambda_capture` gated array capture
+copying on `m6_value_ownership_enabled_v1()`, and `lower_lambda_value_for_type`
+never snapshotted captured mutable arrays (or dicts) at all. As a result,
+`var xs = ["a"]; val h = \j: xs[0] + j; xs[0] = "new"; h("!")` saw `"new!"`
+natively instead of `"a!"` as in the interpreter. Both inlined and lifted
+closures must snapshot captured `var` arrays and `var` dicts unconditionally,
+while immutable `val` captures remain zero-copy aliases.
+"""
+
+# @tag: unit, compiler, mir, lambda
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run, ae_native_ir}
+
+fn ir_for_fn(ir: text, fn_name: text) -> text:
+    val needle = "@ae." + fn_name + "("
+    val start = ir.index_of(needle) ?? -1
+    if start < 0:
+        return ""
+    val rest = ir.substring(start, ir.len())
+    val end = rest.index_of("\n}\n") ?? rest.len()
+    rest.substring(0, end)
+
+describe "Closure by-value capture of mutable arrays and dicts":
+    it "snapshots var arrays and var dicts in both inlined and lifted closures even with M6 disabled":
+        val ir = ae_native_ir(r"""fn cap_inline_arr() -> text:
+    var xs = ["a1"]
+    val h = \j: xs[0] + j
+    xs[0] = "new"
+    h("!") + xs[0]
+
+fn cap_lifted_arr() -> text:
+    var xs = ["a1"]
+    val hs: [fn(text) -> text] = [\j: xs[0] + j]
+    xs[0] = "new"
+    hs[0]("!") + xs[0]
+
+fn cap_inline_dict() -> text:
+    var d: Dict<text, text> = {"k": "a1"}
+    val h = \j: d["k"] + j
+    d["k"] = "new"
+    h("!") + d["k"]
+
+fn cap_lifted_dict() -> text:
+    var d: Dict<text, text> = {"k": "a1"}
+    val hs: [fn(text) -> text] = [\j: d["k"] + j]
+    d["k"] = "new"
+    hs[0]("!") + d["k"]
+
+fn cap_val_arr_no_copy() -> text:
+    val xs = ["a1"]
+    val h = \j: xs[0] + j
+    h("!")
+
+fn cap_val_dict_no_copy() -> text:
+    val d: Dict<text, text> = {"k": "a1"}
+    val h = \j: d["k"] + j
+    h("!")
+
+fn main():
+    print "{cap_inline_arr()} {cap_lifted_arr()} {cap_inline_dict()} {cap_lifted_dict()} {cap_val_arr_no_copy()} {cap_val_dict_no_copy()}"
+""", false)
+        val inl_arr = ir_for_fn(ir, "cap_inline_arr")
+        expect(inl_arr.split("@rt_array_new(").len()).to_be_greater_than(2)
+        expect(inl_arr).to_contain("@rt_array_get(")
+
+        val lift_arr = ir_for_fn(ir, "cap_lifted_arr")
+        expect(lift_arr.split("@rt_array_new(").len()).to_be_greater_than(2)
+        expect(lift_arr).to_contain("@rt_closure_set_capture(")
+
+        val inl_dict = ir_for_fn(ir, "cap_inline_dict")
+        expect(inl_dict).to_contain("@rt_dict_keys(")
+        expect(inl_dict).to_contain("@rt_array_free(")
+
+        val lift_dict = ir_for_fn(ir, "cap_lifted_dict")
+        expect(lift_dict).to_contain("@rt_dict_keys(")
+        expect(lift_dict).to_contain("@rt_closure_set_capture(")
+
+        val val_arr = ir_for_fn(ir, "cap_val_arr_no_copy")
+        expect(val_arr.split("@rt_array_new(").len()).to_equal(2)
+
+        val val_dict = ir_for_fn(ir, "cap_val_dict_no_copy")
+        expect(val_dict.contains("@rt_dict_keys(")).to_equal(false)
+
+    it "keeps captured array snapshot isolated from later outer mutations in native execution":
+        if host_os() != "linux":
+            return
+        val out = ae_run(r"""fn f_inline(i: i64) -> text:
+    var xs = ["a{i}"]
+    val h = \j: xs[0] + j
+    xs[0] = "new"
+    h("!") + xs[0]
+
+fn f_stored(i: i64) -> text:
+    var xs = ["a{i}"]
+    val hs: [fn(text) -> text] = [\j: xs[0] + j]
+    xs[0] = "new"
+    hs[0]("!") + xs[0]
+
+fn f_leaving(i: i64) -> text:
+    var xs = ["a{i}"]
+    val h = \j:
+        if j == "?": return "q"
+        xs[0] + j
+    xs[0] = "new"
+    h("!") + h("?") + xs[0]
+
+fn f_push_and_index() -> text:
+    var xs = [1, 2]
+    val h = \j: xs[0] + xs.len() + j
+    xs.push(9)
+    xs[0] = 50
+    val r = h(10)
+    val x0 = xs[0]
+    val xl = xs.len()
+    "{r},{x0},{xl}"
+
+fn main():
+    val r1 = f_inline(1)
+    val r2 = f_stored(1)
+    val r3 = f_leaving(1)
+    val r4 = f_push_and_index()
+    print "{r1}|{r2}|{r3}|{r4}"
+""", "closure_cap_arr_snap")
+        expect(out).to_equal("a1!new|a1!new|a1!qnew|13,50,3\n")
+
+    it "keeps captured dict snapshot isolated from later outer mutations in native execution":
+        if host_os() != "linux":
+            return
+        val out = ae_run(r"""fn d_inline(i: i64) -> text:
+    var d: Dict<text, text> = {"k": "a{i}"}
+    val h = \j: d["k"] + j
+    d["k"] = "new"
+    h("!") + d["k"]
+
+fn d_stored(i: i64) -> text:
+    var d: Dict<text, text> = {"k": "a{i}"}
+    val hs: [fn(text) -> text] = [\j: d["k"] + j]
+    d["k"] = "new"
+    hs[0]("!") + d["k"]
+
+fn d_leaving(i: i64) -> text:
+    var d: Dict<text, text> = {"k": "a{i}"}
+    val h = \j:
+        if j == "?": return "q"
+        d["k"] + j
+    d["k"] = "new"
+    h("!") + h("?") + d["k"]
+
+fn main():
+    val r1 = d_inline(1)
+    val r2 = d_stored(1)
+    val r3 = d_leaving(1)
+    print "{r1}|{r2}|{r3}"
+""", "closure_cap_dict_snap")
+        expect(out).to_equal("a1!new|a1!new|a1!qnew\n")

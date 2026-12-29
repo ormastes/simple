@@ -10,6 +10,13 @@ use std.sffi.debug.{
     rt_ptrace_get_registers, rt_ptrace_wait_stop
 }
 
+val SMF_MAX_BREAKPOINTS: i64 = 1024
+
+fn _smf_valid_path(path: text) -> bool:
+    if path.trim() == "":
+        return false
+    not (path.contains("\0") or path.contains("\r") or path.contains("\n"))
+
 # SMF source map entry
 class SourceMapEntry:
     bytecode_offset: Int
@@ -51,6 +58,8 @@ impl DebugBackend for SmfBackend:
         "smf"
 
     fn attach(program_path: String, args: [String]) -> Result<(), String>:
+        if not _smf_valid_path(program_path):
+            return Err("Invalid SMF program path")
         self.program_path = program_path
         self.args = args
         # Launch SMF runner as subprocess, get PID
@@ -61,7 +70,11 @@ impl DebugBackend for SmfBackend:
 
     fn detach() -> Result<(), String>:
         if self.pid > 0:
+            for addr in self.original_bytes.keys():
+                rt_ptrace_write_memory(self.pid, addr, self.original_bytes[addr])
             rt_ptrace_detach(self.pid)
+        self.breakpoint_addrs = {}
+        self.original_bytes = {}
         self.attached = false
         Ok(())
 
@@ -98,6 +111,10 @@ impl DebugBackend for SmfBackend:
         Ok(())
 
     fn add_breakpoint(file: String, line: Int) -> Result<Int, String>:
+        if not self.attached or self.pid <= 0:
+            return Err("Not attached to a live SMF process")
+        if self.breakpoint_addrs.keys().len() >= SMF_MAX_BREAKPOINTS:
+            return Err("Breakpoint table capacity reached")
         # Look up bytecode address from source map
         val key = "{file}:{line}"
         for entry in self.source_map:
@@ -119,7 +136,9 @@ impl DebugBackend for SmfBackend:
                 # Restore original byte
                 match self.original_bytes.get(addr):
                     case Some(orig):
-                        rt_ptrace_write_memory(self.pid, addr, orig)
+                        if self.pid > 0:
+                            rt_ptrace_write_memory(self.pid, addr, orig)
+                        self.original_bytes.remove(addr)
                     case None:
                         pass
                 self.breakpoint_addrs.remove(key)
