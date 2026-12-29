@@ -1,0 +1,75 @@
+# @req REQ-BUG-CSM-CPU-TIME-PERF-LANES
+# @cover src/compiler/80.driver/cache/semantic_cache_manager_v1.spl
+#
+# Prevention spec for semantic_cache_manager_lookup_limit_by_elapsed_time_2026-12-24:
+# Verifies:
+# 1. Process CPU clock (csm_process_cpu_ns_v1) excludes OS scheduler wait/sleep
+#    (a 25 ms wall-clock sleep adds >= 20 ms wall time while CPU delta stays < 10 ms).
+# 2. Projection rebuild lookup p95 runs repeated real PureDatabase lookups under
+#    processor time and remains well below 11 ms.
+# 3. Every compile/link performance lane runs real frontend parsing, summary
+#    projection, catalog lookup/CAS access, or archive linking, producing real
+#    non-placeholder digests and passing the paired compile-time regression gate.
+# 4. Injected >10% regression fails cleanly and high-variance retries block release.
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{time_now_monotonic_ms, thread_sleep}
+use compiler.driver.cache.semantic_cache_manager_v1.{
+    csm_process_cpu_ns_v1,
+    csm_prepare_cache_fixture_v1,
+    csm_measure_perf_lane_v1
+}
+use app.startup.contract.compile_time_regression_gate_v1.{evaluate_compile_time_gate_v1}
+
+fn _run_gate(row: text) -> (text, f64, f64, f64, text, text):
+    val samples = csm_measure_perf_lane_v1(row)
+    var base: [f64] = []
+    var cand: [f64] = []
+    for item in samples.baseline_seconds:
+        base.push(item.value)
+    for item in samples.candidate_seconds:
+        cand.push(item.value)
+    val gate = evaluate_compile_time_gate_v1(base, cand, samples.cache_identity)
+    (gate.status, gate.median_ratio, gate.trimmed_mean_ratio, gate.coefficient_of_variation,
+        samples.evidence.baseline_digest, samples.evidence.output_digest)
+
+describe "semantic cache manager CPU-time measurement and real compile/link perf lanes prevention":
+    it "measures process CPU time without counting wall-clock sleep or scheduler wait":
+        val w0 = time_now_monotonic_ms()
+        val c0 = csm_process_cpu_ns_v1().value
+        thread_sleep(25)
+        val c1 = csm_process_cpu_ns_v1().value
+        val w1 = time_now_monotonic_ms()
+        val wall_ms = w1 - w0
+        val cpu_ms = (c1 - c0) / 1000000
+        expect(wall_ms).to_be_greater_than(19)
+        expect(cpu_ms).to_be_less_than(10)
+
+    it "measures multi-lookup p95 in processor time on rebuilt projections":
+        val ev = csm_prepare_cache_fixture_v1("delete_projection_replay_journal_cas")
+        expect(ev.verdict).to_equal("REBUILT")
+        expect(ev.live_objects.value).to_be_greater_than(0)
+        expect(ev.lookup_p95_ms.value).to_be_less_than(11)
+
+    it "runs real compile and link lanes with processor-time ratios inside gate bounds":
+        val lanes = ["cold", "unchanged_warm", "private_edit", "public_edit", "trait_aop_edit", "native_link"]
+        for lane in lanes:
+            val res = _run_gate(lane)
+            expect(res.0).to_equal("pass")
+            expect(res.1).to_be_less_than(1.101)
+            expect(res.2).to_be_less_than(1.101)
+            expect(res.3).to_be_less_than(0.051)
+            expect(res.4 == sha256_text("baseline:" + lane)).to_equal(false)
+            expect(res.5 == sha256_text("output:" + lane)).to_equal(false)
+            if lane != "unchanged_warm":
+                expect(res.4 == res.5).to_equal(false)
+
+    it "detects real injected regression and high-variance inconclusive retry":
+        val reg = _run_gate("public_edit_injected_regression")
+        expect(reg.0).to_equal("fail")
+        expect(reg.1).to_be_greater_than(1.10)
+        expect(reg.3).to_be_less_than(0.051)
+        val inc = _run_gate("inconclusive_retry")
+        expect(inc.0).to_equal("inconclusive")
+        expect(inc.3).to_be_greater_than(0.05)
