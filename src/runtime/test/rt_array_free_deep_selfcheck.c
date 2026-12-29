@@ -46,6 +46,21 @@ extern void rt_array_free(SplArray* array);
 extern int64_t rt_array_free_deep(int64_t value);
 extern int64_t rt_array_free_deep_numbers(int64_t value);
 extern int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload);
+extern int64_t rt_slice(int64_t value, int64_t start, int64_t end, int64_t step);
+extern SplArray* rt_array_concat(SplArray* a, SplArray* b);
+extern SplArray* rt_array_copy(SplArray* a);
+extern SplArray* rt_array_repeat(int64_t value, int64_t count);
+extern int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count);
+extern int64_t rt_array_write_span(SplArray* dst, SplArray* src, int64_t dst_off, int64_t src_off, int64_t count);
+extern int64_t rt_array_take(int64_t array, int64_t n);
+extern int64_t rt_take(int64_t receiver, int64_t n);
+extern int64_t rt_drop(int64_t receiver, int64_t n);
+extern int64_t rt_dict_new(int64_t cap_hint);
+extern int8_t rt_dict_set(int64_t dict, int64_t key, int64_t value);
+extern int64_t rt_dict_values(int64_t dict);
+extern int8_t rt_rc_share(int64_t value);
+extern int64_t rt_rc_share_fresh_value(int64_t value);
+extern int64_t rt_rc_release_value(int64_t value);
 extern int64_t rt_value_float(double value);
 extern double  rt_value_as_float(int64_t value);
 extern int64_t rt_value_int_wide(int64_t value);
@@ -403,6 +418,87 @@ int main(void) {
         check(rt_array_len(inner) == 0, "inner array still live");
         rt_array_free(with_nested);
         rt_array_free(inner);
+    }
+
+    /* ---- 16. RC=3 num-rc cascade, RC dict no double-release, and tagged-slot
+     *  array/dict copier num-rc retention ---- */
+    {
+        /* RC=3 rooted array cascades into num-rc boxes: rc==1 freed, rc==2 survives */
+        base = rt_heap_registry_count();
+        SplArray* rc3_arr = rt_array_new(4);
+        check(rt_rc_share_fresh_value(handle(rc3_arr)) == 1, "rc3_arr rc-rooted");
+        int64_t rc3_f1 = rt_value_float(9.25);
+        check(rt_num_box_rc_share_fresh(rc3_f1) == 1, "rc3_f1 num-rc rooted");
+        int64_t rc3_f2 = rt_value_float(11.75);
+        check(rt_num_box_rc_share_fresh(rc3_f2) == 1, "rc3_f2 num-rc rooted");
+        check(rt_num_box_rc_retain(rc3_f2) == 1, "rc3_f2 retained for outer holder");
+        rt_array_push(rc3_arr, rc3_f1);
+        rt_array_push(rc3_arr, rc3_f2);
+        check(rt_rc_release_value(handle(rc3_arr)) == 1, "rc3_arr released via rt_rc_release_value");
+        check(rt_heap_registry_count() == base + 1, "rc3 cascade freed rc==1 box and kept outer rc==2 box");
+        check(rt_value_as_float(rc3_f2) == 11.75, "outer rc3_f2 float intact");
+        check(rt_num_box_rc_release(rc3_f2) == 1, "outer rc3_f2 released");
+        check(rt_heap_registry_count() == base, "rc3 + num-rc cascade reclaimed completely");
+
+        /* Tagged-word slot copiers retain num-rc boxes so freeing clones never UAFs caller */
+        base = rt_heap_registry_count();
+        SplArray* src_wide = rt_array_new(4);
+        int64_t wide_val = rt_value_int_wide((int64_t)1LL << 60);
+        check(rt_num_box_rc_share_fresh(wide_val) == 1, "wide_val num-rc rooted");
+        rt_array_push(src_wide, wide_val);
+        SplArray* src_wide2 = rt_array_new(4);
+        int64_t wide_val2 = rt_value_int_wide(((int64_t)1LL << 60) + 7);
+        check(rt_num_box_rc_share_fresh(wide_val2) == 1, "wide_val2 num-rc rooted");
+        rt_array_push(src_wide2, wide_val2);
+
+        int64_t sliced = rt_slice(handle(src_wide), 0, 1, 1);
+        SplArray* concated = rt_array_concat(src_wide, src_wide2);
+        SplArray* copied_arr = rt_array_copy(src_wide);
+        check(rt_num_box_rc_retain(wide_val) == 1, "caller retains once before rt_array_repeat");
+        SplArray* repeated = rt_array_repeat(wide_val, 4);
+        check(rt_rc_share_fresh_value(handle(repeated)) == 1, "repeated rc-rooted for 4-slot cascade");
+        SplArray* extended = rt_array_new(2);
+        check(rt_array_extend_i64(handle(extended), handle(src_wide), -1) == 1 && rt_array_len(extended) == 1,
+              "rt_array_extend_i64 copied 1 element");
+        SplArray* spanned = rt_array_new(2);
+        rt_array_push(spanned, 0);
+        check(rt_array_write_span(spanned, src_wide, 0, 0, 1) == 1, "rt_array_write_span succeeded");
+        int64_t taken_arr = rt_array_take(handle(src_wide), 1);
+        int64_t taken_gen = rt_take(handle(src_wide), 1);
+        int64_t dropped_gen = rt_drop(handle(src_wide), 0);
+
+        check(rt_array_free_deep_numbers(sliced) == 1, "sliced wide array deep-freed");
+        check(rt_array_free_deep_numbers(handle(concated)) == 1, "concat wide array deep-freed");
+        check(rt_array_free_deep_numbers(handle(copied_arr)) == 1, "copied wide array deep-freed");
+        check(rt_rc_release_value(handle(repeated)) == 1, "repeated 4-slot wide array rc-released");
+        check(rt_array_free_deep_numbers(handle(extended)) == 1, "extended wide array deep-freed");
+        check(rt_array_free_deep_numbers(handle(spanned)) == 1, "write_span wide array deep-freed");
+        check(rt_array_free_deep_numbers(taken_arr) == 1, "rt_array_take wide array deep-freed");
+        check(rt_array_free_deep_numbers(taken_gen) == 1, "rt_take wide array deep-freed");
+        check(rt_array_free_deep_numbers(dropped_gen) == 1, "rt_drop wide array deep-freed");
+        check(rt_value_as_int_wide(rt_array_get(src_wide, 0)) == ((int64_t)1LL << 60),
+              "caller src_wide element survived all clone deep-frees");
+        check(rt_value_as_int_wide(rt_array_get(src_wide2, 0)) == (((int64_t)1LL << 60) + 7),
+              "caller src_wide2 element survived concat deep-free");
+        check(rt_array_free_deep_numbers(handle(src_wide)) == 1, "caller src_wide deep-freed");
+        check(rt_array_free_deep_numbers(handle(src_wide2)) == 1, "caller src_wide2 deep-freed");
+        check(rt_heap_registry_count() == base, "all cloned wide arrays and boxes reclaimed");
+
+        /* RC-rooted RtCoreDict with num-rc float (rc==2): rt_dict_values retains
+         * its own count, and rt_rc_release_value decrements dict's count ONCE. */
+        base = rt_heap_registry_count();
+        int64_t d_rc = rt_dict_new(4);
+        int64_t d_f = rt_value_float(42.5);
+        check(rt_num_box_rc_share_fresh(d_f) == 1, "d_f num-rc rooted");
+        check(rt_dict_set(d_rc, 8, d_f) == 1, "dict stores d_f (retains rc 1->2)");
+        int64_t d_vals = rt_dict_values(d_rc);
+        check(rt_array_free_deep_numbers(d_vals) == 1, "rt_dict_values deep-freed without dropping dict count");
+        check(rt_rc_share(d_rc) == 1, "dict shared as rc root");
+        check(rt_rc_release_value(d_rc) == 1, "dict released via rt_rc_release_value");
+        check(rt_heap_registry_count() == base + 1, "dict freed while outer d_f (rc==1) survived");
+        check(rt_value_as_float(d_f) == 42.5, "outer d_f still readable after rc-dict release");
+        check(rt_num_box_rc_release(d_f) == 1, "outer d_f released cleanly");
+        check(rt_heap_registry_count() == base, "rc-dict + num-rc float reclaimed with no double-release");
     }
 
     printf("%s (%d failure%s)\n", failures ? "SELFCHECK FAILED" : "SELFCHECK PASSED",

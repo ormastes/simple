@@ -631,7 +631,7 @@ impl MirLowering:
                         return false
                 true
             case _:
-                self.rsf_scalar_prim_array_call_link_v1(kind) != ""
+                self.rsf_scalar_prim_array_call_link_v1(kind) != "" or self.rsf_expr_is_packed_var_list_source_v1(kind)
 
     fn rsf_kind_array_call_link_v1(kind: HirExprKind) -> text:
         """`rsf_expr_array_call_link_v1` on an expression kind."""
@@ -970,6 +970,11 @@ impl MirLowering:
                 val is_scalar_prim = layout == "" and self.rsf_array_scalar_prim_elem_v1(fn_def.return_type)
                 if layout == "" and (self.rsf_array_prim_elem_v1(fn_def.return_type) or self.hir_is_untyped_list_v1(fn_def.return_type)):
                     layout = RSF_PRIM_LAYOUT_V1
+                elif layout == "" and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+                    match fn_def.return_type.kind:
+                        case HirTypeKind.Array(el, _) if el.kind == HirTypeKind.Str:
+                            layout = RSF_TEXT_LAYOUT_V1
+                        case _: ()
                 if layout == "" or not self.rsf_def_returns_fresh_array_v1(fn_def, layout):
                     bad_names[fn_def.name] = true
                     bad_links[link_name] = true
@@ -1858,6 +1863,8 @@ impl MirLowering:
                 else:
                     mode = 2
                     elem_layout = self.fresh_array_returns[link]
+                    if elem_layout == RSF_TEXT_LAYOUT_V1 and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+                        return
                 if rsf_let_type_present_v1(stmt.kind):
                     val declared_call: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
                     val declared_layout = self.rsf_array_value_elem_layout_v1(declared_call)
@@ -2242,7 +2249,11 @@ impl MirLowering:
     fn rsf_array_field_buffer_only_type_v1(ty: HirType) -> bool:
         """True when a struct/class field holds a buffer-only array (`[i64]`,
         `[u64]`, `[f64]`, `[u8]`, `[bool]`, `[char]`, `[text]`, or `list`)."""
-        self.rsf_array_prim_elem_v1(ty) or self.hir_is_untyped_list_v1(ty)
+        if self.rsf_array_prim_elem_v1(ty) or self.hir_is_untyped_list_v1(ty):
+            return true
+        match ty.kind:
+            case HirTypeKind.Array(el, _): el.kind == HirTypeKind.Str
+            case _: false
 
     fn rsf_expr_is_fresh_buffer_array_v1(fn_: HirFunction, expr: HirExpr, typed_buffer_only: bool) -> bool:
         match expr.kind:
@@ -2251,7 +2262,7 @@ impl MirLowering:
             case HirExprKind.ArrayRepeat(_, _, _):
                 true
             case _:
-                self.rsf_prim_array_call_link_v1(expr.kind) != ""
+                self.rsf_buffer_only_array_call_link_v1(expr.kind) != ""
 
     fn rsf_is_field_of_sym_v1(expr: HirExpr, sid: i64, field_name: text) -> bool:
         match expr.kind:
@@ -2388,7 +2399,7 @@ impl MirLowering:
                 if self.rsf_is_field_of_sym_v1(target, sid, field_name):
                     if not allow_overwrites or op.?:
                         return (false, 0)
-                    val m6_place_copy_ok = (not deep_only) and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and rsf_is_place_expr_v1(value) and not self.m6_is_dead_store_site_v1(value)
+                    val m6_place_copy_ok = ((not deep_only) or self.rsf_expr_is_packed_var_list_source_v1(value.kind)) and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and rsf_is_place_expr_v1(value) and not self.m6_is_dead_store_site_v1(value)
                     if not self.rsf_expr_is_fresh_buffer_array_v1(fn_, value, true) and not m6_place_copy_ok:
                         return (false, 0)
                     val (vok, vov) = self.rsf_check_array_field_expr_v1(fn_, value, sid, field_name, false, false, deep_only)
@@ -2523,7 +2534,7 @@ impl MirLowering:
             case HirExprKind.ArrayLit(elems, _):
                 elems.len() > 0 and self.rsf_expr_is_deep_owned_list_source_v1(kind)
             case _:
-                self.rsf_scalar_prim_array_call_link_v1(kind) != ""
+                self.rsf_scalar_prim_array_call_link_v1(kind) != "" or self.rsf_expr_is_packed_var_list_source_v1(kind)
 
     fn rsf_field_has_nontrivial_deep_overwrite_v1(body: HirBlock, sid: i64, field_name: text) -> bool:
         var work: [HirNode] = hir_children_of_block(body)
@@ -2649,7 +2660,7 @@ impl MirLowering:
                 b_rev.emit_copy(deep_slot_rev, false_rev)
                 self.builder = b_rev
             return
-        val call_link = self.rsf_prim_array_call_link_v1(value_kind)
+        val call_link = self.rsf_buffer_only_array_call_link_v1(value_kind)
         val eff_call_id = if call_local_id >= 0: call_local_id else: self.last_plain_struct_call_local
         val eff_call_name = if call_local_id >= 0: call_local_name else: self.last_plain_struct_call_name
         val fresh_call = call_link != "" and (
@@ -2688,6 +2699,15 @@ impl MirLowering:
         val done_block = b.new_block(Some("arr_field_replace_done"))
         b.terminate_if(mir_operand_copy(should_free), free_block, done_block)
         b.switch_to_block(free_block)
+        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+            val rc_handled = b.emit_call(
+                rsf_rt_operand_v1("rt_rc_release_value", [MirType.i64()], MirType.i64()),
+                [mir_operand_copy(old_arr)], MirType.i64()) ?? b.emit_const_int(0)
+            val zero_rc = b.emit_const_int(0)
+            val not_rc = b.emit_binop(MirBinOp.Eq, mir_operand_copy(rc_handled), mir_operand_copy(zero_rc), MirType.bool())
+            val rc_fallback = b.new_block(Some("arr_field_replace_rc_fallback"))
+            b.terminate_if(mir_operand_copy(not_rc), rc_fallback, done_block)
+            b.switch_to_block(rc_fallback)
         if has_deep_slot:
             val deep_slot = LocalId(id: _rsf_array_field_deep_slot_v1[key])
             val deep_block = b.new_block(Some("arr_field_replace_deep"))
@@ -2713,7 +2733,8 @@ impl MirLowering:
             val fresh_scalar_lit = match value_kind:
                 case HirExprKind.ArrayLit(_, _): self.rsf_expr_is_deep_owned_list_source_v1(value_kind)
                 case _: false
-            val next_deep_val = b_done.emit_const_bool(fresh_scalar_call or fresh_scalar_lit)
+            val fresh_packed_var = self.m6_copied_array_locals.has(store_value.id) and self.rsf_expr_is_packed_var_list_source_v1(value_kind)
+            val next_deep_val = b_done.emit_const_bool(fresh_scalar_call or fresh_scalar_lit or fresh_packed_var)
             b_done.emit_copy(deep_slot, next_deep_val)
             self.builder = b_done
         else:
@@ -2737,6 +2758,8 @@ impl MirLowering:
             if spec_link == "" or not self.fresh_array_returns.has(spec_link) or self.generic_spec_call_kind_v1(expr) != 2:
                 return false
         elif self.last_plain_struct_call_local != result_local.id or self.last_plain_struct_call_name != link:
+            return false
+        if link != "" and self.fresh_array_returns[link] == RSF_TEXT_LAYOUT_V1 and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
             return false
         self.emit_fresh_array_release_v1(result_local, link == "" or not rsf_buffer_only_layout_v1(self.fresh_array_returns[link]))
         true
