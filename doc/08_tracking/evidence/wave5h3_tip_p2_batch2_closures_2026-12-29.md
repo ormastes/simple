@@ -4,10 +4,10 @@
 
 - **Host:** `linux_x86_64`
 - **Checkout Base:** `origin/release/1.0.0` (`43e19a5bc254a812abfe8750c1a9f1308c9c778b`)
-- **Tip Native Compiler (`TIP_BIN`, Stage 2):** `/home/yoon/dev/wt-tip-stage1-file-obj/build/bootstrap/stage1/simple`
+- **Tip Native Compiler (`TIP_BIN`, stage1):** `/home/yoon/dev/wt-tip-stage1-file-obj/build/bootstrap/stage1/simple`
   - **Source SHA:** `de200d5e0bd1efb3d1fc730e710e35bc090655a4`
   - **Binary SHA256:** `9ef49f3ad0dfdead886a8eb68e6da45e0ec177fb14d6b40b4d779c48d5268bcf`
-  - **Stage Identity:** `stage=stage2`, `backend=llvm` / `cranelift`, `environment_id=linux_x86_64` (per `doc/07_guide/compiler/build.md:258` and `phase_ladder_ci.md:104`, a seed-built pure-Simple native compiler binary is Stage 2)
+  - **Stage Identity:** `stage=stage1`, pure seed-native `file -> obj` build (NO `stage2-provenance.receipt`; matches `doc/08_tracking/evidence/wave5h2_tip_p2_vp_closures_2026-12-29.md:6-8`). Does **not** satisfy `stage=stage2` selectors or rebuilt Stage-3a self-hosted compiler blockers. `backend=llvm` / `cranelift` for native builds; `backend=interpreter` for `TIP_BIN run` (`execution_mode=interpreter`). `environment_id=linux_x86_64`.
   - **Scope-reuse hygiene check:** `scripts/check/check-stage2-interp-scope-reuse.shs --stage2 "$TIP_BIN"` -> `PASS - 7 of 7 form(s) compared, no name of a finished call is visible` (`RC=0`)
 - **Fresh Seed (`SEED`):** `/home/yoon/.gemini/antigravity-cli/brain/23ebe0f2-f747-49f1-b586-954ad47829fe/scratch/fresh-seed-bin/simple`
   - **Binary SHA256:** `bb5668539aaa64c751060858f82138a55f6cb5c2dfca253e6be86461ea6ed395`
@@ -28,17 +28,17 @@
 | 9 | `selfhosted_nested_fn_self_call_unresolved_2026-12-22` | HELD `verification_pending` | `TIP_BIN` passed `check-stage2-interp-scope-reuse.shs` (7/7) and nested `fact(5)` -> `120` on `run`, LLVM, and Cranelift (`RC=0`), but `persistent_sorted_map_spec.spl` failed at line 240 (`m.min_entry()` -> `indexing requires an array`, `RC=1`). |
 | 10 | `native_build_shared_hir_cache_provider_entry_vanishes_2026-12-23` | HELD `verification_pending` | Exact `blk_r2b_stage2` concurrent sweep on `TIP_BIN` triggered 30 `[unit-tldr] import interface-hir vanished path=` recoveries with 0 `E-UNIT-TLDR-PROVIDER-METADATA` errors, but MIR shard phase failed with `ICE[mir_lower]: MIR lowering missing HIR module` and timed out (`RC=124`). |
 | 11 | `core_interpreter_star_import_misses_reexported_names_2026-12-26` | HELD `verification_pending` | Compiled Stage-2 `core_jit_interpret` star-import probe (`261`-module closure) reached 39/261 HIR modules before 120s timeout (`RC=124`). |
-| 12 | `dict_var_copy_interp_copies_native_aliases_2026-12-24` | **CLOSED** | `TIP_BIN native-build --backend llvm` on mutable Dict copy/reassignment probe exited 0 and printed `a=1 b=2 c=77 has_extra=false` (`RC=0`); `dict_var_copy_native_spec.spl` **4/4 PASS** and `closure_capture_array_dict_snapshot_spec.spl` **3/3 PASS**. |
-| 13 | `interp_omitted_optional_field_missing_2026-12-26` | **CLOSED** | `TIP_BIN run` on omitted optional struct/class field probe printed `s=2 x=40 c=ok y=none tag=7` (`RC=0`); `interpreter_omitted_optional_field_spec.spl` **6/6 PASS** and `interpreter_omitted_optional_field_prevention_spec.spl` **6/6 PASS**. |
-| 14 | `native_closure_index_write_reaches_captured_array_2026-12-22` | **CLOSED** | `TIP_BIN native-build` on captured var array & dict snapshot probe passed on BOTH `--backend llvm` (`a! 6 a:v1? outer=new:99`, `RC=0`) and `--backend cranelift` (`a! 6 a:v1? outer=new:99`, `RC=0`), and rejected `xs[0] = 9` inside closure with HIR error (`RC=1`); `closure_captured_write_spec.spl` **14/14 PASS** and `closure_capture_array_dict_snapshot_spec.spl` **3/3 PASS**. |
-| 15 | `native_method_on_coalesced_optional_unresolved_2026-12-25` | **CLOSED** | `TIP_BIN native-build --backend llvm` on `fn f(q: i64?) -> i64: (q ?? 0).abs()` and `f64?` coalesce probe exited 0 and printed `3 0 2.5` (`RC=0`); `coalesced_optional_numeric_method_spec.spl` **9/9 PASS** and `coalesced_receiver_identity_spec.spl` **5/5 PASS**. |
-| 16 | `native_result_unwrap_or_refuses_bool_and_named_payloads_2026-12-24` | **CLOSED** | `TIP_BIN native-build --backend llvm` built & ran `test/fixtures/repro/result_unwrap_or_bool/main.spl` (`true false`, `RC=0`) and an all-payloads probe covering Bool, Optional, Dict, Tuple, Struct, Class, Enum, and TypeAlias (`bool=true,false opt=7,99 dict=1,8 tup=3,9 st=1,8 cls=9,4 en=R,B al=5,0`, `RC=0`); `result_payload_shape_gaps_spec.spl` **13/13 PASS** and `result_unwrap_or_all_payloads_spec.spl` **9/9 PASS**. |
+| 12 | `dict_var_copy_interp_copies_native_aliases_2026-12-24` | HELD `verification_pending` | `TIP_BIN` (`stage1`) `native-build --backend llvm` on mutable Dict copy/reassignment probe exited 0 and printed `a=1 b=2 c=77 has_extra=false` (`RC=0`); `dict_var_copy_native_spec.spl` **4/4 PASS** and `closure_capture_array_dict_snapshot_spec.spl` **3/3 PASS**. Held strictly on `blk_stage3a_native_verify_20261229` and `stage=stage2` selector (`stage1 != stage2`). |
+| 13 | `interp_omitted_optional_field_missing_2026-12-26` | **CLOSED** | `TIP_BIN` (`stage1`) `run` (`execution_mode=interpreter`, `backend=interpreter`) on inline 2-struct/class probe (`S(b: 2).v ?? 40`, `C(name: "ok").note ?? "none"`) printed `s=2 x=40 c=ok y=none tag=7` (`RC=0`); `interpreter_omitted_optional_field_spec.spl` **6/6 PASS** and `interpreter_omitted_optional_field_prevention_spec.spl` **6/6 PASS**. |
+| 14 | `native_closure_index_write_reaches_captured_array_2026-12-22` | HELD `verification_pending` | `TIP_BIN` (`stage1`) `native-build` on captured var array & dict snapshot probe passed on BOTH `--backend llvm` (`a! 6 a:v1? outer=new:99`, `RC=0`) and `--backend cranelift` (`a! 6 a:v1? outer=new:99`, `RC=0`), and rejected `xs[0] = 9` inside closure with HIR error (`RC=1`); `closure_captured_write_spec.spl` **14/14 PASS** and `closure_capture_array_dict_snapshot_spec.spl` **3/3 PASS**. Held strictly on `blk_stage3a_native_verify_20261229` and `stage=stage2` selectors (`stage1 != stage2`). |
+| 15 | `native_method_on_coalesced_optional_unresolved_2026-12-25` | HELD `verification_pending` | `TIP_BIN` (`stage1`) `native-build --backend llvm` on `fn f(q: i64?) -> i64: (q ?? 0).abs()` and `f64?` coalesce probe exited 0 and printed `3 0 2.5` (`RC=0`); `coalesced_optional_numeric_method_spec.spl` **9/9 PASS** and `coalesced_receiver_identity_spec.spl` **5/5 PASS**. Held strictly on `blk_stage3a_native_llvm_coalesce_method` and `stage=stage2` selector (`stage1 != stage2`). |
+| 16 | `native_result_unwrap_or_refuses_bool_and_named_payloads_2026-12-24` | HELD `verification_pending` | `TIP_BIN` (`stage1`) `native-build --backend llvm` built & ran `test/fixtures/repro/result_unwrap_or_bool/main.spl` (`true false`, `RC=0`) and an all-payloads probe covering Bool, Optional, Dict, Tuple, Struct, Class, Enum, and TypeAlias (`bool=true,false opt=7,99 dict=1,8 tup=3,9 st=1,8 cls=9,4 en=R,B al=5,0`, `RC=0`); `result_payload_shape_gaps_spec.spl` **13/13 PASS** and `result_unwrap_or_all_payloads_spec.spl` **9/9 PASS**. Held strictly on `blk_stage3a_native_result_unwrap_or` and `stage=stage2` selector (`stage1 != stage2`). |
 
-## Detailed Evidence for Closed Bugs
+## Detailed Evidence for Closed and Re-Held Bugs (6)
 
-### 1. `option_narrow_trait_field_assign_empty_owner_2026-11-29` (CLOSED)
+### 1. `option_narrow_trait_field_assign_empty_owner_2026-11-29` (CLOSED, `stage=stage1`)
 
-- **Stage-2 Native Spec Replay:**
+- **Tip Native (`stage1`) Spec Replay:**
   ```
   SIMPLE_LIB=$PWD/src SIMPLE_BINARY=$SEED SIMPLE_SPEC_COMPILER=$TIP_BIN \
     $SEED test test/01_unit/compiler/codegen/option_narrow_trait_field_native_spec.spl --mode=interpreter
@@ -51,9 +51,9 @@
   ```
   Result: `outcome=OK declared>=9 executed=9 passed=9 failed=0` (`RC=0`).
 
-### 2. `dict_var_copy_interp_copies_native_aliases_2026-12-24` (CLOSED)
+### 2. `dict_var_copy_interp_copies_native_aliases_2026-12-24` (HELD `verification_pending`, `stage1` probe logged)
 
-- **Stage-2 Native LLVM Build & Run:**
+- **Tip Native (`stage1`) LLVM Build & Run:**
   Probe (`var a = {"k": 1}; var b = a; b["k"] = 2; b["extra"] = 99; var c = {"x": 10}; c = a; c["k"] = 77`) compiled with:
   ```
   SIMPLE_LIB=$PWD/src SIMPLE_BINARY=$TIP_BIN \
@@ -63,22 +63,23 @@
 - **Reproducer & Prevention Specs (`SEED`):**
   - `test/01_unit/compiler/mir/dict_var_copy_native_spec.spl`: `outcome=OK declared>=4 executed=4 passed=4 failed=0` (`RC=0`).
   - `test/01_unit/compiler/mir/closure_capture_array_dict_snapshot_spec.spl`: `outcome=OK declared>=3 executed=3 passed=3 failed=0` (`RC=0`).
+- **Hold Reason:** Blocker `blk_stage3a_native_verify_20261229` and `stage=stage2` selector require a rebuilt Stage-3a self-hosted native compiler / `stage2` receipt (`TIP_BIN` is `stage1`).
 
-### 3. `interp_omitted_optional_field_missing_2026-12-26` (CLOSED)
+### 3. `interp_omitted_optional_field_missing_2026-12-26` (CLOSED, `stage=stage1`, `backend=interpreter`)
 
-- **Stage-2 Self-Hosted Interpreter Run:**
-  Probe constructing `struct S { b: i64, v: i64? }` with `S(b: 2)` and `class C { name: text, note: text?, tag: i64 = 7 }` with `C(name: "ok")`, reading `s.v ?? 40` and `c.note ?? "none"`:
+- **Tip (`stage1`) Self-Hosted Interpreter Run (inline 2-struct/class probe):**
+  Inline probe constructing `struct S { b: i64, v: i64? }` with `S(b: 2)` and `class C { name: text, note: text?, tag: i64 = 7 }` with `C(name: "ok")`, reading `s.v ?? 40` and `c.note ?? "none"` (not a full `_spec.spl` replay under `TIP_BIN`):
   ```
   SIMPLE_LIB=$PWD/src $TIP_BIN run build/wave5h3_probes/p13_omitted_opt.spl
   ```
-  Result: stdout `s=2 x=40 c=ok y=none tag=7`, `RC=0`.
+  Result: stdout `s=2 x=40 c=ok y=none tag=7`, `RC=0` (`execution_mode=interpreter`, `backend=interpreter`, `stage=stage1`, `executed_count=2`).
 - **Reproducer & Prevention Specs (`SEED`):**
   - `test/01_unit/compiler/backend/interpreter_omitted_optional_field_spec.spl`: `outcome=OK declared>=6 executed=6 passed=6 failed=0` (`RC=0`).
   - `test/01_unit/compiler/backend/interpreter_omitted_optional_field_prevention_spec.spl`: `outcome=OK declared>=6 executed=6 passed=6 failed=0` (`RC=0`).
 
-### 4. `native_closure_index_write_reaches_captured_array_2026-12-22` (CLOSED)
+### 4. `native_closure_index_write_reaches_captured_array_2026-12-22` (HELD `verification_pending`, `stage1` probe logged)
 
-- **Stage-2 Native LLVM & Cranelift Build & Run:**
+- **Tip Native (`stage1`) LLVM & Cranelift Build & Run:**
   - Snapshot probe (inlined, local, and escaping closures capturing `var xs` array and `var d` dict before outer mutations):
     - `--backend llvm`: `BUILD_RC=0`, stdout `a! 6 a:v1? outer=new:99`, `RUN_RC=0`.
     - `--backend cranelift`: `BUILD_RC=0`, stdout `a! 6 a:v1? outer=new:99`, `RUN_RC=0`.
@@ -87,10 +88,11 @@
 - **Reproducer & Prevention Specs (`SEED`):**
   - `test/01_unit/compiler/20.hir/closure_captured_write_spec.spl`: `outcome=OK declared>=14 executed=14 passed=14 failed=0` (`RC=0`).
   - `test/01_unit/compiler/mir/closure_capture_array_dict_snapshot_spec.spl`: `outcome=OK declared>=3 executed=3 passed=3 failed=0` (`RC=0`).
+- **Hold Reason:** Blocker `blk_stage3a_native_verify_20261229` and `stage=stage2` selectors require a rebuilt Stage-3a self-hosted native compiler / `stage2` receipt (`TIP_BIN` is `stage1`).
 
-### 5. `native_method_on_coalesced_optional_unresolved_2026-12-25` (CLOSED)
+### 5. `native_method_on_coalesced_optional_unresolved_2026-12-25` (HELD `verification_pending`, `stage1` probe logged)
 
-- **Stage-2 Native LLVM Build & Run:**
+- **Tip Native (`stage1`) LLVM Build & Run:**
   Probe (`fn f(q: i64?) -> i64: (q ?? 0).abs()` and `fn g(q: f64?) -> f64: (q ?? -2.5).abs()`) compiled with:
   ```
   SIMPLE_LIB=$PWD/src SIMPLE_BINARY=$TIP_BIN \
@@ -100,12 +102,14 @@
 - **Reproducer & Prevention Specs (`SEED`):**
   - `test/01_unit/compiler/mir/coalesced_optional_numeric_method_spec.spl`: `outcome=OK declared>=9 executed=9 passed=9 failed=0` (`RC=0`).
   - `test/01_unit/compiler/mir/coalesced_receiver_identity_spec.spl`: `outcome=OK declared>=5 executed=5 passed=5 failed=0` (`RC=0`).
+- **Hold Reason:** Blocker `blk_stage3a_native_llvm_coalesce_method` and `stage=stage2` selector require a rebuilt Stage-3a self-hosted native compiler / `stage2` receipt (`TIP_BIN` is `stage1`).
 
-### 6. `native_result_unwrap_or_refuses_bool_and_named_payloads_2026-12-24` (CLOSED)
+### 6. `native_result_unwrap_or_refuses_bool_and_named_payloads_2026-12-24` (HELD `verification_pending`, `stage1` probe logged)
 
-- **Stage-2 Native LLVM Build & Run:**
+- **Tip Native (`stage1`) LLVM Build & Run:**
   - `test/fixtures/repro/result_unwrap_or_bool/main.spl`: `BUILD_RC=0`, stdout `true false`, `RUN_RC=0`.
   - All-payloads probe (Bool, Optional, Dict, Tuple, Struct, Class, Enum, TypeAlias): `BUILD_RC=0`, stdout `bool=true,false opt=7,99 dict=1,8 tup=3,9 st=1,8 cls=9,4 en=R,B al=5,0`, `RUN_RC=0`.
 - **Reproducer & Prevention Specs (`SEED`):**
   - `test/01_unit/compiler/mir/result_payload_shape_gaps_spec.spl`: `outcome=OK declared>=13 executed=13 passed=13 failed=0` (`RC=0`).
   - `test/01_unit/compiler/mir/result_unwrap_or_all_payloads_spec.spl`: `outcome=OK declared>=8 executed=9 passed=9 failed=0` (`RC=0`).
+- **Hold Reason:** Blocker `blk_stage3a_native_result_unwrap_or` and `stage=stage2` selector require a rebuilt Stage-3a self-hosted native compiler / `stage2` receipt (`TIP_BIN` is `stage1`).
