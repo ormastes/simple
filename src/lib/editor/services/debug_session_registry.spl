@@ -629,14 +629,40 @@ fn _ed_join_text(values: [text], separator: text) -> text:
         i = i + 1
     out.to_text()
 
+val EDITOR_DEBUG_MAX_ITEMS: i64 = 1024
+
+fn _ed_extract_string_with_end(json: text, start: i64) -> (text, i64):
+    val n = json.byte_len()
+    var result = ""
+    var i = start + 1
+    var run_start = i
+    while i < n:
+        val b = json.byte_at(i)
+        if b == 34:
+            result = result + json.slice(run_start, i)
+            return (result, i + 1)
+        if b == 92:
+            result = result + json.slice(run_start, i)
+            i = i + 1
+            if i < n:
+                result = result + json.slice(i, i + 1)
+            run_start = i + 1
+        i = i + 1
+    (result + json.slice(run_start, n), n)
+
 fn _ed_json_string(json: text, field: text) -> text:
     val start = _ed_find_text(json, field, 0)
     if start < 0:
         return ""
-    var i = start + field.len()
-    while i < json.len() and (json[i:i + 1] == " " or json[i:i + 1] == "\n" or json[i:i + 1] == "\r" or json[i:i + 1] == "\t" or json[i:i + 1] == ":"):
-        i = i + 1
-    if i >= json.len() or json[i:i + 1] != "\"":
+    val n = json.byte_len()
+    var i = start + field.byte_len()
+    while i < n:
+        val b = json.byte_at(i)
+        if b == 32 or b == 10 or b == 13 or b == 9 or b == 58:
+            i = i + 1
+        else:
+            break
+    if i >= n or json.byte_at(i) != 34:
         return ""
     _ed_extract_string(json, i)
 
@@ -645,18 +671,18 @@ fn _ed_json_string_array(json: text, field: text) -> [text]:
     val start = _ed_find_text(json, field, 0)
     if start < 0:
         return result
-    val open = _ed_find_char(json, "[", start + field.len())
+    val open = _ed_find_char(json, "[", start + field.byte_len())
     if open < 0:
         return result
     val close = _ed_find_char(json, "]", open + 1)
     if close < 0:
         return result
     var i = open + 1
-    while i < close:
-        if json[i:i + 1] == "\"":
-            val value = _ed_extract_string(json, i)
-            result.push(value)
-            i = i + value.len() + 2
+    while i < close and result.len() < EDITOR_DEBUG_MAX_ITEMS:
+        if json.byte_at(i) == 34:
+            val parsed = _ed_extract_string_with_end(json, i)
+            result.push(parsed.0)
+            i = if parsed.1 > i: parsed.1 else: i + 1
         else:
             i = i + 1
     result
@@ -666,65 +692,54 @@ fn _ed_json_env_object(json: text, field: text) -> [EditorDebugEnv]:
     val start = _ed_find_text(json, field, 0)
     if start < 0:
         return result
-    val open = _ed_find_char(json, "{", start + field.len())
+    val open = _ed_find_char(json, "{", start + field.byte_len())
     if open < 0:
         return result
+    val n = json.byte_len()
     var i = open + 1
-    while i < json.len() and json[i:i + 1] != "}":
-        if json[i:i + 1] == "\"":
-            val key = _ed_extract_string(json, i)
-            i = i + key.len() + 2
-            while i < json.len() and json[i:i + 1] != ":":
+    while i < n and json.byte_at(i) != 125 and result.len() < EDITOR_DEBUG_MAX_ITEMS:
+        if json.byte_at(i) == 34:
+            val key_parsed = _ed_extract_string_with_end(json, i)
+            val key = key_parsed.0
+            i = if key_parsed.1 > i: key_parsed.1 else: i + 1
+            while i < n and json.byte_at(i) != 58:
                 i = i + 1
-            if i < json.len():
+            if i < n:
                 i = i + 1
-            while i < json.len() and (json[i:i + 1] == " " or json[i:i + 1] == "\n"):
+            while i < n and (json.byte_at(i) == 32 or json.byte_at(i) == 10 or json.byte_at(i) == 13 or json.byte_at(i) == 9):
                 i = i + 1
-            if i < json.len() and json[i:i + 1] == "\"":
-                val value = _ed_extract_string(json, i)
-                result.push(EditorDebugEnv(key: key, value: value))
-                i = i + value.len() + 2
+            if i < n and json.byte_at(i) == 34:
+                val val_parsed = _ed_extract_string_with_end(json, i)
+                result.push(EditorDebugEnv(key: key, value: val_parsed.0))
+                i = if val_parsed.1 > i: val_parsed.1 else: i + 1
             else:
-                while i < json.len() and json[i:i + 1] != "," and json[i:i + 1] != "}":
+                while i < n and json.byte_at(i) != 44 and json.byte_at(i) != 125:
                     i = i + 1
         else:
             i = i + 1
     result
 
 fn _ed_extract_string(json: text, start: i64) -> text:
-    # Span-append between escapes, never single bytes: the interpreter's
-    # strings are Rust Strings, so a mid-codepoint 1-byte slice
-    # materializes as U+FFFD there (native keeps raw bytes) and per-byte
-    # accumulation corrupted multi-byte values. The escaped character
-    # itself is ASCII in JSON.
-    var result = ""
-    var i = start + 1
-    var run_start = i
-    while i < json.len():
-        val ch = json[i:i + 1]
-        if ch == "\"":
-            return result + json[run_start:i]
-        if ch == "\\":
-            result = result + json[run_start:i]
-            i = i + 1
-            if i < json.len():
-                result = result + json[i:i + 1]
-            run_start = i + 1
-        i = i + 1
-    result + json[run_start:i]
+    _ed_extract_string_with_end(json, start).0
 
 fn _ed_find_char(haystack: text, needle: text, start: i64) -> i64:
-    var i = start
-    while i < haystack.len():
-        if haystack[i:i + 1] == needle:
+    if needle.byte_len() == 0:
+        return -1
+    val target = needle.byte_at(0)
+    val n = haystack.byte_len()
+    var i = if start < 0: 0 else: start
+    while i < n:
+        if haystack.byte_at(i) == target:
             return i
         i = i + 1
     -1
 
 fn _ed_find_text(haystack: text, needle: text, start: i64) -> i64:
-    var i = start
-    while i + needle.byte_len() <= haystack.byte_len():
-        if haystack.slice(i, i + needle.byte_len()) == needle:
+    var i = if start < 0: 0 else: start
+    val h_len = haystack.byte_len()
+    val n_len = needle.byte_len()
+    while i + n_len <= h_len:
+        if haystack.slice(i, i + n_len) == needle:
             return i
         i = i + 1
     -1
