@@ -169,12 +169,15 @@ pub fn sfnt_weight_axis_range(blob: [u8]) -> [i64]:
         None: return []
     var err: [i64] = [0]
     val fvar = _vi_table(font, 1719034226)
-    if fvar[0] < 0: return []
+    if fvar[0] < 0 or fvar[1] < 16: return []
+    val fvar_end = fvar[0] + fvar[1]
     val axes = fvar[0] + _vi_u16(blob, fvar[0] + 4, err)
     val count = _vi_u16(blob, fvar[0] + 8, err)
+    if axes < fvar[0] or count > (fvar_end - axes) / 20: return []
     var i: i64 = 0
     while i < count and err[0] == 0:
         val at = axes + i * 20
+        if at + 20 > fvar_end: return []
         if _vi_u32(blob, at, err) == 2003265652:
             val lo = _vi_i32(blob, at + 4, err)
             val def = _vi_i32(blob, at + 8, err)
@@ -194,10 +197,12 @@ pub fn sfnt_weight_coordinates(blob: [u8], weight: i64) -> [i64]:
         None: return []
     var err: [i64] = [0]
     val fvar = _vi_table(font, 1719034226)
-    if fvar[0] < 0: return []
+    if fvar[0] < 0 or fvar[1] < 16: return []
+    val fvar_end = fvar[0] + fvar[1]
     val axes = fvar[0] + _vi_u16(blob, fvar[0] + 4, err)
     val count = _vi_u16(blob, fvar[0] + 8, err)
     if err[0] != 0 or count < 1 or count > 16: return []
+    if axes < fvar[0] or count > (fvar_end - axes) / 20: return []
     var coords: [i64] = [0; count]
     var i: i64 = 0
     while i < count:
@@ -218,13 +223,17 @@ pub fn sfnt_weight_coordinates(blob: [u8], weight: i64) -> [i64]:
         i = i + 1
     val avar = _vi_table(font, 1635148146)
     if avar[0] < 0: return coords
+    if avar[1] < 8: return []
+    val avar_end = avar[0] + avar[1]
     var mapped = _vi_u16(blob, avar[0] + 6, err)
     if mapped > count: mapped = count
     var pos = avar[0] + 8
     i = 0
     while i < mapped:
+        if pos + 2 > avar_end: return []
         val pairs = _vi_u16(blob, pos, err)
         val first = pos + 2
+        if pairs > (avar_end - first) / 4: return []
         pos = first + pairs * 4
         val c = coords[i]
         var k: i64 = 1
@@ -375,42 +384,66 @@ fn _vi_gvar(blob: [u8], gvar: i64, gvar_len: i64, coords: [i64], gid: i64, n: i6
         sum_x[i] = 0
         sum_y[i] = 0
         i = i + 1
+    if gvar_len < 20:
+        err[0] = 1
+        return
+    val gvar_end = gvar + gvar_len
     val axes = _vi_u16(blob, gvar + 4, err)
     val shared_count = _vi_u16(blob, gvar + 6, err)
     val shared_at = gvar + _vi_u32(blob, gvar + 8, err)
     val glyphs = _vi_u16(blob, gvar + 12, err)
     val long_offsets = _vi_u16(blob, gvar + 14, err) % 2 == 1
     val data_at = gvar + _vi_u32(blob, gvar + 16, err)
-    if axes != coords.len():
+    if axes != coords.len() or shared_at > gvar_end or data_at > gvar_end:
         err[0] = 1
         return
     if gid >= glyphs: return
     var from: i64 = 0
     var to: i64 = 0
     if long_offsets:
+        if gvar + 28 + gid * 4 > gvar_end:
+            err[0] = 1
+            return
         from = _vi_u32(blob, gvar + 20 + gid * 4, err)
         to = _vi_u32(blob, gvar + 24 + gid * 4, err)
     else:
+        if gvar + 24 + gid * 2 > gvar_end:
+            err[0] = 1
+            return
         from = _vi_u16(blob, gvar + 20 + gid * 2, err) * 2
         to = _vi_u16(blob, gvar + 22 + gid * 2, err) * 2
     if to <= from: return
-    val base = data_at + from
-    if data_at + to > gvar + gvar_len:
+    if to > gvar_end - data_at or to - from < 4:
         err[0] = 1
         return
+    val base = data_at + from
+    val entry_end = data_at + to
     val tuple_word = _vi_u16(blob, base, err)
     val tuples = tuple_word % 4096
-    var data = base + _vi_u16(blob, base + 2, err)
+    val data_off = _vi_u16(blob, base + 2, err)
+    if data_off > entry_end - base:
+        err[0] = 1
+        return
+    var data = base + data_off
     var head = base + 4
     var shared_n: i64 = 0 - 1
     if tuple_word >= 32768:
         data = _vi_points(blob, data, cap, shared, err)
+        if data > entry_end:
+            err[0] = 1
+            return
         shared_n = shared[cap]
     var t: i64 = 0
     while t < tuples and err[0] == 0:
+        if head + 4 > entry_end:
+            err[0] = 1
+            return
         val size = _vi_u16(blob, head, err)
         val index_word = _vi_u16(blob, head + 2, err)
         head = head + 4
+        if size > entry_end - data:
+            err[0] = 1
+            return
         val index = index_word % 4096
         val own_points = (index_word / 8192) % 2 == 1
         val between = (index_word / 16384) % 2 == 1
@@ -418,12 +451,19 @@ fn _vi_gvar(blob: [u8], gvar: i64, gvar_len: i64, coords: [i64], gid: i64, n: i6
         if index_word >= 32768:
             peak_at = head
             head = head + axes * 2
-        elif index >= shared_count:
+            if head > entry_end:
+                err[0] = 1
+                return
+        elif index >= shared_count or peak_at + axes * 2 > gvar_end:
             err[0] = 1
+            return
         val start_at = head
         val last_at = head + axes * 2
         if between:
             head = head + axes * 4
+            if head > entry_end:
+                err[0] = 1
+                return
         var scalar: i64 = 65536
         var a: i64 = 0
         while a < axes:
@@ -499,9 +539,24 @@ fn _vi_gvar(blob: [u8], gvar: i64, gvar_len: i64, coords: [i64], gid: i64, n: i6
 
 # 16.16 delta of item (outer, inner) of the item variation store at `store`.
 fn _vi_store_delta(blob: [u8], store: i64, coords: [i64], outer: i64, inner: i64, mut err: [i64]) -> i64:
-    val regions = store + _vi_u32(blob, store + 2, err)
+    val limit = blob.len()
+    if store < 0 or store + 8 > limit:
+        err[0] = 1
+        return 0
+    val regions_off = _vi_u32(blob, store + 2, err)
+    if regions_off > limit - store or store + regions_off + 4 > limit:
+        err[0] = 1
+        return 0
+    val regions = store + regions_off
     if outer >= _vi_u16(blob, store + 6, err): return 0
-    val data = store + _vi_u32(blob, store + 8 + outer * 4, err)
+    if store + 12 + outer * 4 > limit:
+        err[0] = 1
+        return 0
+    val data_off = _vi_u32(blob, store + 8 + outer * 4, err)
+    if data_off > limit - store or store + data_off + 6 > limit:
+        err[0] = 1
+        return 0
+    val data = store + data_off
     val items = _vi_u16(blob, data, err)
     val word_field = _vi_u16(blob, data + 2, err)
     val used = _vi_u16(blob, data + 4, err)
@@ -510,11 +565,18 @@ fn _vi_store_delta(blob: [u8], store: i64, coords: [i64], outer: i64, inner: i64
     val words = word_field % 32768
     val axes = _vi_u16(blob, regions, err)
     val region_count = _vi_u16(blob, regions + 2, err)
-    if axes != coords.len() or words > used:
+    if axes != coords.len() or words > used or used > 1024:
         err[0] = 1
         return 0
     val row = if wide: (used + words) * 2 else: used + words
-    var pos = data + 6 + used * 2 + row * inner
+    val header_bytes = 6 + used * 2
+    if header_bytes > limit - data or inner > (limit - data - header_bytes) / (if row > 0: row else: 1):
+        err[0] = 1
+        return 0
+    var pos = data + header_bytes + row * inner
+    if pos + row > limit:
+        err[0] = 1
+        return 0
     var sum: i64 = 0
     var k: i64 = 0
     while k < used and err[0] == 0:
@@ -532,6 +594,9 @@ fn _vi_store_delta(blob: [u8], store: i64, coords: [i64], outer: i64, inner: i64
         if region >= region_count:
             err[0] = 1
             return 0
+        if regions + 4 + (region * axes + axes) * 6 > limit:
+            err[0] = 1
+            return 0
         var scalar: i64 = 65536
         var a: i64 = 0
         while a < axes:
@@ -543,7 +608,11 @@ fn _vi_store_delta(blob: [u8], store: i64, coords: [i64], outer: i64, inner: i64
             val part = if void_axis: 65536 else: _vi_tent(coords[a], start, peak, last)
             scalar = (scalar * part + 32768) / 65536
             a = a + 1
-        sum = sum + delta * scalar
+        val term = delta * scalar
+        if (term > 0 and sum > 9223372036854775807 - term) or (term < 0 and sum < -9223372036854775807 - term):
+            err[0] = 1
+            return 0
+        sum = sum + term
         k = k + 1
     sum
 
@@ -611,6 +680,9 @@ fn _vi_glyph_size(blob: [u8], start: i64, stop: i64, cap: i64, mut err: [i64]) -
     var more = true
     var count: i64 = 0
     while more and err[0] == 0:
+        if pos + 4 > stop:
+            err[0] = 1
+            return 0
         val part = _vi_component(blob, pos, err)
         size = size + 8 + _vi_transform_size(part)
         pos = pos + _vi_component_size(part)
@@ -677,7 +749,7 @@ fn _vi_bake_kerning(blob: [u8], coords: [i64], devices: [i64], from: i64, size: 
     if devices.len() == 0 or gdef < 0 or gdef_len < 18: return
     if _vi_u32(blob, gdef, err) < 65539: return
     val store_at = _vi_u32(blob, gdef + 14, err)
-    if store_at == 0: return
+    if store_at == 0 or store_at >= gdef_len: return
     var i: i64 = 0
     while i < devices.len():
         val device = devices[i]
@@ -712,7 +784,7 @@ fn _vi_kern_devices(blob: [u8]) -> [i64]:
             val format = groups[g + 4]
             var record = groups[g]
             var k: i64 = 0
-            budget = budget - count
+            budget = budget - count - 1
             if budget < 0: return [0 - 1]
             while k < count and (format / 64) % 2 == 1:
                 val device = sfnt_gpos_advance_device(blob, parent, record, format)
@@ -1015,6 +1087,8 @@ pub fn sfnt_weight_instance(blob: [u8], weight: i64) -> SfntWeightInstance:
                 val plain = if (words / 256) % 2 == 1: words - 256 else: words
                 _vi_put16(out, to_at, plain)
                 _vi_put16(out, to_at + 2, child)
+                if xs[i] < 0 - 32768 or xs[i] > 32767 or ys[i] < 0 - 32768 or ys[i] > 32767:
+                    return _vi_fail("point-range")
                 _vi_put16(out, to_at + 4, xs[i])
                 _vi_put16(out, to_at + 6, ys[i])
                 val transform = _vi_transform_size(part)

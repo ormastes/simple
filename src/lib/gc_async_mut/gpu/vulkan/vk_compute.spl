@@ -128,6 +128,8 @@ fn _vk_read_uint(addr: i64, width: i64) -> i64:
     v
 
 fn _vk_text_at(addr: i64, cap: i64) -> text:
+    if addr == 0 or cap <= 0:
+        return ""
     val raw = bytes_from_raw(addr, cap)
     var out: [u8] = []
     var i: i64 = 0
@@ -142,6 +144,8 @@ fn _vk_err(what: text, rc: i64) -> text:
     "Vulkan: {what} failed VkResult={rc}"
 
 fn _vk_host_write(dev: VkDevice, dst: i64, bytes: [u8], offset: i64, length: i64) -> i64:
+    if dst == 0 or length <= 0:
+        return 0
     spl_wffi_call_i64_with_bytes(dev.c_memcpy, [dst], bytes, offset, length, [length])
 
 # Write `bytes` at scratch+off.
@@ -197,15 +201,22 @@ pub fn vk_open() -> Result<VkDevice, text>:
         return Err("Vulkan: cannot load {vk_loader_name(os)} / {host_libc_name(os)}")
     val c_malloc = spl_dlsym(ucrt, "malloc")
     val c_memset = spl_dlsym(ucrt, "memset")
-    if c_malloc == 0 or c_memset == 0:
+    val c_free = spl_dlsym(ucrt, "free")
+    val c_memcpy = spl_dlsym(ucrt, "memcpy")
+    if c_malloc == 0 or c_memset == 0 or c_free == 0 or c_memcpy == 0:
         spl_dlclose(loader)
         spl_dlclose(ucrt)
-        return Err("Vulkan: cannot resolve malloc/memset in {host_libc_name(os)}")
+        return Err("Vulkan: cannot resolve malloc/memset/free/memcpy in {host_libc_name(os)}")
+    val scratch = spl_wffi_call_i64(c_malloc, [SCRATCH_SIZE], 1)
+    if scratch == 0:
+        spl_dlclose(loader)
+        spl_dlclose(ucrt)
+        return Err("Vulkan: failed to allocate host scratch buffer")
     val dev = VkDevice(
         name: "", loader: loader, libc: ucrt, fns: {}, instance: 0, phys: 0, device: 0, queue: 0, family: 0,
         cmd_pool: 0, cmd_buf: 0, fence: 0, desc_pool: 0, mem_types: [], max_storage_range: 0, max_groups_x: 0,
-        c_malloc: c_malloc, c_free: spl_dlsym(ucrt, "free"), c_memcpy: spl_dlsym(ucrt, "memcpy"),
-        scratch: spl_wffi_call_i64(c_malloc, [SCRATCH_SIZE], 1), kernels: {})
+        c_malloc: c_malloc, c_free: c_free, c_memcpy: c_memcpy,
+        scratch: scratch, kernels: {})
     spl_wffi_call_i64(c_memset, [dev.scratch, 0, SCRATCH_SIZE], 3)
     val r = _vk_init(dev)
     match r:
@@ -240,10 +251,15 @@ pub fn vk_close(dev: VkDevice):
         _vk_call_void(dev, "vkDestroyInstance", [dev.instance, 0])
         dev.instance = 0
     if dev.scratch != 0:
-        spl_wffi_call_i64(dev.c_free, [dev.scratch], 1)
+        if dev.c_free != 0:
+            spl_wffi_call_i64(dev.c_free, [dev.scratch], 1)
         dev.scratch = 0
-    spl_dlclose(dev.loader)
-    spl_dlclose(dev.libc)
+    if dev.loader != 0:
+        spl_dlclose(dev.loader)
+        dev.loader = 0
+    if dev.libc != 0:
+        spl_dlclose(dev.libc)
+        dev.libc = 0
 
 fn _vk_init(dev: VkDevice) -> Result<i64, text>:
     val loader = dev.loader
@@ -256,9 +272,11 @@ fn _vk_init(dev: VkDevice) -> Result<i64, text>:
     # Physical devices: count at scratch+0, handles at scratch+256.
     _vk_put(dev, 0, _vk_u32(16))
     _vk_call(dev, "vkEnumeratePhysicalDevices", [dev.instance, dev.scratch, dev.scratch + 256])?
-    val count = _vk_read_uint(dev.scratch, 4)
-    if count == 0:
+    var count = _vk_read_uint(dev.scratch, 4)
+    if count <= 0:
         return Err("Vulkan: no physical devices")
+    if count > 16:
+        count = 16
     val want = host_env("SLANG_VK_DEVICE")
     var chosen: i64 = -1
     var chosen_family: i64 = 0
@@ -280,7 +298,9 @@ fn _vk_init(dev: VkDevice) -> Result<i64, text>:
         val dname = _vk_text_at(dev.scratch + 1024 + 20, 256)
         _vk_put(dev, 0, _vk_u32(16))
         _vk_call_void(dev, "vkGetPhysicalDeviceQueueFamilyProperties", [pd, dev.scratch, dev.scratch + 2304])
-        val nfam = _vk_read_uint(dev.scratch, 4)
+        var nfam = _vk_read_uint(dev.scratch, 4)
+        if nfam > 16:
+            nfam = 16
         val fam_bytes = bytes_from_raw(dev.scratch + 2304, nfam * 24)
         var fam: i64 = -1
         var fi: i64 = 0
@@ -321,7 +341,9 @@ fn _vk_init(dev: VkDevice) -> Result<i64, text>:
     dev.queue = _vk_read_uint(dev.scratch, 8)
     # Memory types: VkPhysicalDeviceMemoryProperties, types at 4 (8 bytes each).
     _vk_call_void(dev, "vkGetPhysicalDeviceMemoryProperties", [chosen, dev.scratch + 1024])
-    val ntypes = _vk_read_uint(dev.scratch + 1024, 4)
+    var ntypes = _vk_read_uint(dev.scratch + 1024, 4)
+    if ntypes > 32:
+        ntypes = 32
     val tb = bytes_from_raw(dev.scratch + 1028, ntypes * 8)
     var ti: i64 = 0
     while ti < ntypes:
@@ -351,6 +373,12 @@ fn _vk_find_mem_type(dev: VkDevice, type_bits: i64, want: i64) -> i64:
 
 # Storage buffer of `n_floats` f32 values, persistently mapped.
 pub fn vk_buffer_alloc(dev: VkDevice, n_floats: i64) -> Result<VkBuffer, text>:
+    if dev.device == 0 or dev.scratch == 0:
+        return Err("Vulkan: device is closed")
+    if n_floats < 0:
+        return Err("Vulkan: buffer size {n_floats} must be >= 0")
+    if n_floats > 9223372036854775807 / 4:
+        return Err("Vulkan: buffer size {n_floats} overflows i64")
     var size = n_floats * 4
     if size < 4:
         size = 4
@@ -393,21 +421,43 @@ pub fn vk_buffer_alloc(dev: VkDevice, n_floats: i64) -> Result<VkBuffer, text>:
     Ok(VkBuffer(buf: buf, mem: mem, mapped: _vk_read_uint(dev.scratch, 8), n: n_floats))
 
 pub fn vk_buffer_free(dev: VkDevice, t: VkBuffer):
-    _vk_call_void(dev, "vkDestroyBuffer", [dev.device, t.buf, 0])
-    _vk_call_void(dev, "vkFreeMemory", [dev.device, t.mem, 0])
+    if dev.device == 0:
+        return
+    if t.buf != 0:
+        _vk_call_void(dev, "vkDestroyBuffer", [dev.device, t.buf, 0])
+    if t.mem != 0:
+        _vk_call_void(dev, "vkFreeMemory", [dev.device, t.mem, 0])
 
 # Bulk upload: `byte_len` bytes of `bytes` from `offset` go to byte `dst_off` of the buffer.
 pub fn vk_buffer_upload_bytes(dev: VkDevice, t: VkBuffer, dst_off: i64, bytes: [u8], offset: i64, byte_len: i64) -> Result<i64, text>:
-    if offset < 0 or byte_len < 0 or offset + byte_len > bytes.len():
+    if dev.device == 0:
+        return Err("Vulkan: device is closed")
+    if offset < 0 or byte_len < 0 or offset > bytes.len() or byte_len > bytes.len() - offset:
         return Err("Vulkan: upload range {offset}+{byte_len} outside {bytes.len()} bytes")
-    if dst_off < 0 or dst_off + byte_len > t.n * 4:
-        return Err("Vulkan: upload of {byte_len} bytes at {dst_off} overruns buffer of {t.n * 4} bytes")
+    if t.n < 0 or t.n > 9223372036854775807 / 4:
+        return Err("Vulkan: invalid buffer capacity {t.n}")
+    val cap = t.n * 4
+    if dst_off < 0 or dst_off > cap or byte_len > cap - dst_off:
+        return Err("Vulkan: upload of {byte_len} bytes at {dst_off} overruns buffer of {cap} bytes")
+    if byte_len == 0:
+        return Ok(0)
+    if t.mapped == 0:
+        return Err("Vulkan: buffer is not mapped")
     _vk_host_write(dev, t.mapped + dst_off, bytes, offset, byte_len)
     Ok(byte_len)
 
 pub fn vk_buffer_download_bytes(dev: VkDevice, t: VkBuffer, byte_len: i64) -> Result<[u8], text>:
-    if byte_len < 0 or byte_len > t.n * 4:
-        return Err("Vulkan: download of {byte_len} bytes exceeds buffer of {t.n * 4} bytes")
+    if dev.device == 0:
+        return Err("Vulkan: device is closed")
+    if t.n < 0 or t.n > 9223372036854775807 / 4:
+        return Err("Vulkan: invalid buffer capacity {t.n}")
+    val cap = t.n * 4
+    if byte_len < 0 or byte_len > cap:
+        return Err("Vulkan: download of {byte_len} bytes exceeds buffer of {cap} bytes")
+    if byte_len == 0:
+        return Ok([])
+    if t.mapped == 0:
+        return Err("Vulkan: buffer is not mapped")
     Ok(bytes_from_raw(t.mapped, byte_len))
 
 # Host f64 -> little-endian f32 bytes.
@@ -428,11 +478,21 @@ pub fn vk_f32_word(v: f64) -> i64:
 # Pipeline for SPIR-V `spirv` with `n_bufs` storage buffers (set 0, bindings
 # 0..n-1) and `push_size` bytes of push constants; cached by `name`.
 pub fn vk_kernel(dev: VkDevice, name: text, spirv: [u8], n_bufs: i64, push_size: i64) -> Result<VkKernel, text>:
+    if dev.device == 0 or dev.scratch == 0:
+        return Err("Vulkan: device is closed")
     val cached = dev.kernels.get(name)
     if cached.is_some():
         return Ok(cached.unwrap())
+    if spirv.len() == 0 or spirv.len() % 4 != 0 or spirv.len() > 67108864:
+        return Err("Vulkan: invalid SPIR-V byte length {spirv.len()}")
+    if n_bufs < 0 or n_bufs > 16:
+        return Err("Vulkan: storage buffer count {n_bufs} outside 0..16")
+    if push_size < 0 or push_size > SCRATCH_SIZE - OFF_PUSH:
+        return Err("Vulkan: push constant size {push_size} outside 0..{SCRATCH_SIZE - OFF_PUSH}")
     # Shader module: the SPIR-V code lives in its own malloc block.
     val code = spl_wffi_call_i64(dev.c_malloc, [spirv.len() + 8], 1)
+    if code == 0:
+        return Err("Vulkan: failed to allocate SPIR-V staging buffer")
     _vk_host_write(dev, code, spirv, 0, spirv.len())
     _vk_put(dev, 256, _vk_u32(16) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(0) + _vk_u64(spirv.len()) + _vk_u64(code))
     val rc_mod = spl_wffi_call_i64(_vk_fn(dev, "vkCreateShaderModule"), [dev.device, dev.scratch + 256, 0, dev.scratch], 4) & 4294967295
@@ -448,28 +508,50 @@ pub fn vk_kernel(dev: VkDevice, name: text, spirv: [u8], n_bufs: i64, push_size:
         b = b + 1
     _vk_put(dev, 512, bind_bytes)
     _vk_put(dev, 256, _vk_u32(32) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(n_bufs) + _vk_u64(dev.scratch + 512))
-    _vk_call(dev, "vkCreateDescriptorSetLayout", [dev.device, dev.scratch + 256, 0, dev.scratch])?
+    val sl_res = _vk_call(dev, "vkCreateDescriptorSetLayout", [dev.device, dev.scratch + 256, 0, dev.scratch])
+    if sl_res.is_err():
+        _vk_call_void(dev, "vkDestroyShaderModule", [dev.device, shader, 0])
+        return Err(sl_res.unwrap_err())
     val set_layout = _vk_read_uint(dev.scratch, 8)
     # Pipeline layout: set layout handle at 1024, push range at 1040.
     _vk_put(dev, 1024, _vk_u64(set_layout))
     _vk_put(dev, 1040, _vk_u32(32) + _vk_u32(0) + _vk_u32(push_size))
     _vk_put(dev, 256, _vk_u32(30) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(1) + _vk_u64(dev.scratch + 1024) + _vk_u32(1) + _vk_u32(0) + _vk_u64(dev.scratch + 1040))
-    _vk_call(dev, "vkCreatePipelineLayout", [dev.device, dev.scratch + 256, 0, dev.scratch])?
+    val pl_res = _vk_call(dev, "vkCreatePipelineLayout", [dev.device, dev.scratch + 256, 0, dev.scratch])
+    if pl_res.is_err():
+        _vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
+        _vk_call_void(dev, "vkDestroyShaderModule", [dev.device, shader, 0])
+        return Err(pl_res.unwrap_err())
     val layout = _vk_read_uint(dev.scratch, 8)
     # "main" at 1100; VkComputePipelineCreateInfo (96 bytes) at 256.
     _vk_put(dev, 1100, [109, 97, 105, 110, 0])
     _vk_put(dev, 256, _vk_zeros(96))
     _vk_put(dev, 256, _vk_u32(29) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(0) + _vk_u32(18) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(32) + _vk_u64(shader) + _vk_u64(dev.scratch + 1100) + _vk_u64(0) + _vk_u64(layout) + _vk_u64(0) + _vk_u32(-1 & 4294967295) + _vk_u32(0))
-    _vk_call(dev, "vkCreateComputePipelines", [dev.device, 0, 1, dev.scratch + 256, 0, dev.scratch + 1200])?
-    val pipeline = _vk_read_uint(dev.scratch + 1200, 8)
+    val cp_res = _vk_call(dev, "vkCreateComputePipelines", [dev.device, 0, 1, dev.scratch + 256, 0, dev.scratch + 1200])
     _vk_call_void(dev, "vkDestroyShaderModule", [dev.device, shader, 0])
+    if cp_res.is_err():
+        _vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, layout, 0])
+        _vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
+        return Err(cp_res.unwrap_err())
+    val pipeline = _vk_read_uint(dev.scratch + 1200, 8)
     # One reusable descriptor set per pipeline (dispatches are serialized).
     _vk_put(dev, 512, _vk_u32(7) + _vk_u32(n_bufs))
     _vk_put(dev, 256, _vk_u32(33) + _vk_u32(0) + _vk_u64(0) + _vk_u32(0) + _vk_u32(1) + _vk_u32(1) + _vk_u32(0) + _vk_u64(dev.scratch + 512))
-    _vk_call(dev, "vkCreateDescriptorPool", [dev.device, dev.scratch + 256, 0, dev.scratch])?
+    val dp_res = _vk_call(dev, "vkCreateDescriptorPool", [dev.device, dev.scratch + 256, 0, dev.scratch])
+    if dp_res.is_err():
+        _vk_call_void(dev, "vkDestroyPipeline", [dev.device, pipeline, 0])
+        _vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, layout, 0])
+        _vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
+        return Err(dp_res.unwrap_err())
     val pool = _vk_read_uint(dev.scratch, 8)
     _vk_put(dev, 256, _vk_u32(34) + _vk_u32(0) + _vk_u64(0) + _vk_u64(pool) + _vk_u32(1) + _vk_u32(0) + _vk_u64(dev.scratch + 1024))
-    _vk_call(dev, "vkAllocateDescriptorSets", [dev.device, dev.scratch + 256, dev.scratch])?
+    val ds_res = _vk_call(dev, "vkAllocateDescriptorSets", [dev.device, dev.scratch + 256, dev.scratch])
+    if ds_res.is_err():
+        _vk_call_void(dev, "vkDestroyDescriptorPool", [dev.device, pool, 0])
+        _vk_call_void(dev, "vkDestroyPipeline", [dev.device, pipeline, 0])
+        _vk_call_void(dev, "vkDestroyPipelineLayout", [dev.device, layout, 0])
+        _vk_call_void(dev, "vkDestroyDescriptorSetLayout", [dev.device, set_layout, 0])
+        return Err(ds_res.unwrap_err())
     val dset = _vk_read_uint(dev.scratch, 8)
     val k = VkKernel(pipeline: pipeline, layout: layout, set_layout: set_layout, dset: dset, desc_pool: pool, n_bufs: n_bufs, push_size: push_size)
     dev.kernels[name] = k
@@ -478,6 +560,12 @@ pub fn vk_kernel(dev: VkDevice, name: text, spirv: [u8], n_bufs: i64, push_size:
 # Bind `bufs`, push `push_words` (32-bit words), dispatch `groups_x` workgroups,
 # submit and wait. Returns when the results are visible to the host.
 pub fn vk_dispatch(dev: VkDevice, k: VkKernel, bufs: [VkBuffer], push_words: [i64], groups_x: i64) -> Result<i64, text>:
+    if dev.device == 0 or dev.scratch == 0:
+        return Err("Vulkan: device is closed")
+    if k.pipeline == 0:
+        return Err("Vulkan: invalid kernel pipeline")
+    if bufs.len() > 16 or push_words.len() > (SCRATCH_SIZE - OFF_PUSH) / 4:
+        return Err("Vulkan: dispatch exceeds scratch limits")
     if bufs.len() != k.n_bufs or push_words.len() * 4 > k.push_size:
         return Err("Vulkan: dispatch argument mismatch ({bufs.len()} buffers / {push_words.len()} words for {k.n_bufs} / {k.push_size / 4})")
     if groups_x < 1 or groups_x > dev.max_groups_x:

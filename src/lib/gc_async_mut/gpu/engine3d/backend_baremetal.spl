@@ -209,7 +209,8 @@ fn _bm_shade_vertex(
             val ndh = _max3d(0.0, vec3_dot(nx, ny, nz, hv[0], hv[1], hv[2]))
             var spec: f32 = 1.0
             var pow_i = 0
-            val pow_target = (shininess as i32)
+            val pow_target_raw = (shininess as i32)
+            val pow_target = if pow_target_raw < 0: 0 else if pow_target_raw > 1024: 1024 else: pow_target_raw
             while pow_i < pow_target:
                 spec = spec * ndh
                 pow_i = pow_i + 1
@@ -413,6 +414,9 @@ impl RenderBackend3D for BaremetalBackend3D:
         "baremetal3d"
 
     me init(width: i32, height: i32) -> bool:
+        if width <= 0 or height <= 0 or width.to_i64() > 67108864 / height.to_i64():
+            self._initialized = false
+            return false
         self._w = width
         self._h = height
         val total = width * height
@@ -570,6 +574,11 @@ impl RenderBackend3D for BaremetalBackend3D:
         self._blend_mode = mode
 
     me set_stencil_mask(mask: [u8], w: i32, h: i32):
+        if w <= 0 or h <= 0 or w.to_i64() > 67108864 / h.to_i64() or mask.len().to_i64() < w.to_i64() * h.to_i64():
+            self._mask = []
+            self._mask_w = 0
+            self._mask_h = 0
+            return
         self._mask = mask
         self._mask_w = w
         self._mask_h = h
@@ -580,16 +589,28 @@ impl RenderBackend3D for BaremetalBackend3D:
         self._mask_h = 0
 
     me set_render_target(pixels: [u32], w: i32, h: i32):
+        if w <= 0 or h <= 0 or w.to_i64() > 67108864 / h.to_i64():
+            return
+        val total = w.to_i64() * h.to_i64()
+        if pixels.len().to_i64() < total:
+            return
         self._buf = pixels
+        self._depth = [1.0; total]
         self._w = w
         self._h = h
 
     me reset_render_target():
+        if self._w <= 0 or self._h <= 0 or self._w.to_i64() > 67108864 / self._h.to_i64():
+            self._buf = []
+            self._depth = []
+            return
         val total = self._w * self._h
         self._buf = [0u32; total]
         self._depth = [1.0; total]
 
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        if w <= 0 or h <= 0 or self._w <= 0 or self._h <= 0:
+            return
         var row = 0
         while row < h:
             var col = 0
@@ -598,8 +619,9 @@ impl RenderBackend3D for BaremetalBackend3D:
                 val py = y + row
                 if px >= 0 and px < self._w and py >= 0 and py < self._h:
                     val src_idx = row * w + col
-                    if src_idx < pixels.len():
-                        self._buf[py * self._w + px] = pixels[src_idx]
+                    val dst_idx = py * self._w + px
+                    if src_idx >= 0 and src_idx < pixels.len() and dst_idx >= 0 and dst_idx < self._buf.len():
+                        self._buf[dst_idx] = pixels[src_idx]
                 col = col + 1
             row = row + 1
 

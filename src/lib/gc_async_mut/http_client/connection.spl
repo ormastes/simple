@@ -1,15 +1,49 @@
 # HTTP Connection and Protocol Functions
 
-import std.gc_async_mut.http_client.types as types
+use std.gc_async_mut.http_client.types.{HTTP_VERSION, parse_url}
 import request
 import response
+
+val MAX_HTTP_CLIENT_HEADERS: i64 = 256
+
+fn _hc_has_control_bytes(value: text) -> bool:
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val c = value.byte_at(i) as i64
+        if c < 32 or c == 127:
+            return true
+        i = i + 1
+    false
+
+fn _is_http_token(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val c = name.byte_at(i) as i64
+        val ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+            or c == 33 or c == 35 or c == 36 or c == 37 or c == 38 or c == 39 or c == 42
+            or c == 43 or c == 45 or c == 46 or c == 94 or c == 95 or c == 96
+            or c == 124 or c == 126
+        if not ok:
+            return false
+        i = i + 1
+    true
 
 fn serialize_headers(headers: list) -> text:
     var parts: [text] = []
     var i = 0
-    while i < headers.length():
+    var limit = headers.length()
+    if limit > MAX_HTTP_CLIENT_HEADERS:
+        limit = MAX_HTTP_CLIENT_HEADERS
+    while i < limit:
         var header = headers[i]
-        parts.push(header.0 + ": " + header.1 + "\r\n")
+        val name = header.0
+        val value = header.1
+        if _is_http_token(name) and not _hc_has_control_bytes(value):
+            parts.push(name + ": " + value + "\r\n")
         i = i + 1
     parts.join("")
 
@@ -18,7 +52,9 @@ fn serialize_request(request: (text, text, list, text)) -> text:
     var url = request.1
     var headers = request.2
     var body = request.3
-    val parsed = types.parse_url(url)
+    if not _is_http_token(method):
+        return ""
+    val parsed = parse_url(url)
     if not parsed.?:
         # Fail closed: an unparseable URL yields no request at all rather
         # than a request aimed at a guessed host/path.
@@ -26,10 +62,12 @@ fn serialize_request(request: (text, text, list, text)) -> text:
     val u = parsed!
     var path = u.path
     var query = u.query
+    if _hc_has_control_bytes(path) or path.contains(" ") or _hc_has_control_bytes(query) or query.contains(" "):
+        return ""
     var request_line = method + " " + path
     if query.length() > 0:
         request_line = request_line + "?" + query
-    request_line = request_line + " " + types.HTTP_VERSION + "\r\n"
+    request_line = request_line + " " + HTTP_VERSION + "\r\n"
     var header_text = serialize_headers(headers)
     var result = request_line + header_text + "\r\n"
     if body.length() > 0:
@@ -41,10 +79,14 @@ fn parse_response(response_text: text) -> (i64, text, list, text):
         return (0, "", [], "")
     var lines = response_text.split("\r\n")
     var status_line = lines[0]
+    if _hc_has_control_bytes(status_line):
+        return (0, "", [], "")
     var parts = status_line.split(" ")
     if parts.length() < 3:
         return (0, "", [], "")
     var status_code = parts[1].parse_int() ?? 0
+    if status_code < 100 or status_code > 599:
+        return (0, "", [], "")
     var status_text = parts[2]
     var headers = []
     var i = 1
@@ -54,11 +96,15 @@ fn parse_response(response_text: text) -> (i64, text, list, text):
         if line.length() == 0:
             header_end = i
             break
-        var colon = line.index_of(":")
-        if colon >= 0:
-            var name = line.substring(0, colon).trim()
-            var value = line.substring(colon + 1, line.byte_len()).trim()
-            headers.append((name, value))
+        if _hc_has_control_bytes(line):
+            return (0, "", [], "")
+        if headers.length() < MAX_HTTP_CLIENT_HEADERS:
+            var colon = line.index_of(":")
+            if colon > 0:
+                var name = line.substring(0, colon)
+                if _is_http_token(name):
+                    var value = line.substring(colon + 1, line.byte_len()).trim()
+                    headers.append((name, value))
         i = i + 1
     var body = ""
     if header_end + 1 < lines.length():

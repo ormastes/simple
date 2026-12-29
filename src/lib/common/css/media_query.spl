@@ -59,19 +59,20 @@ fn _split_top_level(source: text, keyword: text) -> [text]:
     var depth = 0
     var start = 0
     var i = 0
+    val slen = source.byte_len()
     val klen = keyword.byte_len()
-    while i < source.len():
+    while i < slen:
         val c = source.slice(i, i + 1)
         if c == "(":
             depth = depth + 1
         elif c == ")":
             if depth > 0:
                 depth = depth - 1
-        val fits = i + klen <= source.len()
+        val fits = i + klen <= slen
         if depth == 0 and fits and source.slice(i, i + klen) == keyword:
             val before_ok = i == 0 or _is_ws(source.slice(i - 1, i))
             val after_at = i + klen
-            val after_ok = after_at >= source.len() or _is_ws(source.slice(after_at, after_at + 1))
+            val after_ok = after_at >= slen or _is_ws(source.slice(after_at, after_at + 1))
             if before_ok and after_ok:
                 val part: text = source.slice(start, i)
                 out.push(part.trim())
@@ -79,7 +80,7 @@ fn _split_top_level(source: text, keyword: text) -> [text]:
                 start = i
                 continue
         i = i + 1
-    val tail: text = source.slice(start, source.byte_len())
+    val tail: text = source.slice(start, slen)
     out.push(tail.trim())
     out
 
@@ -93,7 +94,8 @@ fn _split_commas(source: text) -> [text]:
     var depth = 0
     var start = 0
     var i = 0
-    while i < source.len():
+    val slen = source.byte_len()
+    while i < slen:
         val c = source.slice(i, i + 1)
         if c == "(":
             depth = depth + 1
@@ -105,7 +107,7 @@ fn _split_commas(source: text) -> [text]:
             out.push(part.trim())
             start = i + 1
         i = i + 1
-    val tail: text = source.slice(start, source.byte_len())
+    val tail: text = source.slice(start, slen)
     out.push(tail.trim())
     out
 
@@ -119,14 +121,15 @@ fn _split_commas(source: text) -> [text]:
 fn _length_px(raw: text, env: MediaEnvironment) -> f64?:
     """Return the px value of length `raw`, or nil when the unit is unknown."""
     val s = _lower_trim(raw)
-    if s.len() == 0:
+    val slen = s.byte_len()
+    if slen == 0:
         return None
     var i = 0
     var digits = 0
     if s.slice(0, 1) == "-" or s.slice(0, 1) == "+":
         i = 1
     var seen_dot = false
-    while i < s.len():
+    while i < slen:
         val ch = s.slice(i, i + 1)
         val numeric = (ch == "0" or ch == "1" or ch == "2" or ch == "3" or ch == "4"
             or ch == "5" or ch == "6" or ch == "7" or ch == "8" or ch == "9")
@@ -142,8 +145,8 @@ fn _length_px(raw: text, env: MediaEnvironment) -> f64?:
         return None
     val num_text: text = s.slice(0, i)
     val magnitude = num_text.to_f64()
-    val unit: text = s.slice(i, s.byte_len())
-    if unit.len() == 0:
+    val unit: text = s.slice(i, slen)
+    if unit.byte_len() == 0:
         # A unitless non-zero length is invalid in a media query.
         if magnitude == 0.0:
             return 0.0
@@ -171,10 +174,11 @@ fn _length_px(raw: text, env: MediaEnvironment) -> f64?:
 fn _resolution_dppx(raw: text) -> f64?:
     """Return the dppx value of resolution `raw`, or nil when unknown."""
     val s = _lower_trim(raw)
+    val slen = s.byte_len()
     var i = 0
     var digits = 0
     var seen_dot = false
-    while i < s.len():
+    while i < slen:
         val ch = s.slice(i, i + 1)
         val numeric = (ch == "0" or ch == "1" or ch == "2" or ch == "3" or ch == "4"
             or ch == "5" or ch == "6" or ch == "7" or ch == "8" or ch == "9")
@@ -190,7 +194,7 @@ fn _resolution_dppx(raw: text) -> f64?:
         return None
     val num_text: text = s.slice(0, i)
     val magnitude = num_text.to_f64()
-    val unit: text = s.slice(i, s.byte_len())
+    val unit: text = s.slice(i, slen)
     if unit == "dppx" or unit == "x":
         return magnitude
     if unit == "dpi":
@@ -302,12 +306,17 @@ fn _eval_feature(name: text, op: text, raw_value: text, env: MediaEnvironment) -
     # Unknown feature. Not false — unevaluated.
     None
 
+fn _max_media_depth() -> i64:
+    64
+
 # Evaluate one parenthesised media condition, e.g. `(min-width: 600px)` or
 # `(width >= 600px)`.
-fn _eval_paren(source: text, env: MediaEnvironment) -> bool?:
+fn _eval_paren(source: text, env: MediaEnvironment, depth: i64) -> bool?:
     """Evaluate a single parenthesised media feature test, or nil."""
+    if depth > _max_media_depth():
+        return None
     var inner: text = source.trim()
-    if not inner.starts_with("("):
+    if inner.byte_len() < 2 or not inner.starts_with("("):
         return None
     if not inner.ends_with(")"):
         return None
@@ -316,10 +325,10 @@ fn _eval_paren(source: text, env: MediaEnvironment) -> bool?:
 
     # A nested condition inside the parens is a full condition again.
     if inner.starts_with("("):
-        return _eval_condition(inner, env)
+        return _eval_condition_depth(inner, env, depth + 1)
     val lowered_head = _lower_trim(inner)
     if lowered_head.starts_with("not ") or _split_top_level(inner, "and").len() > 1:
-        return _eval_condition(inner, env)
+        return _eval_condition_depth(inner, env, depth + 1)
 
     val colon = inner.index_of(":")
     if colon >= 0:
@@ -378,10 +387,12 @@ fn _known_feature(name: text) -> bool:
 
 # A media condition: `not`, `and`-chains, and parenthesised feature tests.
 # `or` is accepted at condition level (Media Queries Level 4).
-fn _eval_condition(source: text, env: MediaEnvironment) -> bool?:
+fn _eval_condition_depth(source: text, env: MediaEnvironment, depth: i64) -> bool?:
     """Evaluate a media condition, or nil when any part is unevaluatable."""
+    if depth > _max_media_depth():
+        return None
     val s: text = source.trim()
-    if s.len() == 0:
+    if s.byte_len() == 0:
         return None
 
     val or_parts = _split_top_level(s, "or")
@@ -390,7 +401,7 @@ fn _eval_condition(source: text, env: MediaEnvironment) -> bool?:
         var result = false
         var i = 0
         while i < or_parts.len():
-            if val part = _eval_condition(or_parts[i as i32], env):
+            if val part = _eval_condition_depth(or_parts[i as i32], env, depth + 1):
                 if part:
                     result = true
             else:
@@ -409,7 +420,7 @@ fn _eval_condition(source: text, env: MediaEnvironment) -> bool?:
         var any_unknown = false
         var i = 0
         while i < and_parts.len():
-            if val part = _eval_condition(and_parts[i as i32], env):
+            if val part = _eval_condition_depth(and_parts[i as i32], env, depth + 1):
                 if not part:
                     # A false operand settles an `and` regardless of unknowns.
                     return false
@@ -423,15 +434,18 @@ fn _eval_condition(source: text, env: MediaEnvironment) -> bool?:
     val lowered = _lower_trim(s)
     if lowered.starts_with("not "):
         val rest: text = s.slice(4, s.byte_len())
-        if val inner = _eval_condition(rest, env):
+        if val inner = _eval_condition_depth(rest, env, depth + 1):
             return not inner
         # Negating an unknown does not make it known.
         return None
 
     if s.starts_with("("):
-        return _eval_paren(s, env)
+        return _eval_paren(s, env, depth + 1)
 
     None
+
+fn _eval_condition(source: text, env: MediaEnvironment) -> bool?:
+    _eval_condition_depth(source, env, 0)
 
 # Evaluate one media query: an optional `only`/`not`, an optional media type,
 # and an optional `and`-chained condition.
@@ -514,19 +528,20 @@ fn _first_and(s: text) -> i64:
     """Return the index of the first top-level `and ` in `s`, or -1."""
     var depth = 0
     var i = 0
-    while i < s.len():
+    val slen = s.byte_len()
+    while i < slen:
         val c = s.slice(i, i + 1)
         if c == "(":
             depth = depth + 1
         elif c == ")":
             if depth > 0:
                 depth = depth - 1
-        val fits = i + 3 <= s.len()
+        val fits = i + 3 <= slen
         if depth == 0 and fits:
             val lowered: text = s.slice(i, i + 3).to_lower()
             if lowered == "and":
                 val before_ok = i == 0 or _is_ws(s.slice(i - 1, i))
-                val after_ok = i + 3 >= s.len() or _is_ws(s.slice(i + 3, i + 4))
+                val after_ok = i + 3 >= slen or _is_ws(s.slice(i + 3, i + 4))
                 if before_ok and after_ok:
                     return i
         i = i + 1

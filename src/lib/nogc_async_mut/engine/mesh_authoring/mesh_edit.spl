@@ -121,6 +121,8 @@ fn mesh_edit_apply(mesh: MeshData, cmd: MeshEditCommand) -> Result<MeshData, tex
     var out = mesh
     if cmd.kind == MESH_EDIT_MOVE_VERTEX:
         _check_vertex(mesh, cmd.index)?
+        if not (cmd.to_pos.x - cmd.to_pos.x == 0.0 and cmd.to_pos.y - cmd.to_pos.y == 0.0 and cmd.to_pos.z - cmd.to_pos.z == 0.0):
+            return Err("vertex {cmd.index} target position is not finite")
         if not _same(mesh.vertices[cmd.index].position, cmd.from_pos):
             return Err("stale move: vertex {cmd.index} is not at the recorded position")
         var verts: [Vertex3D] = []
@@ -275,25 +277,23 @@ class VertexEdit:
     positions: [Vec3]
 
 fn capture_vertex_edit(mesh: MeshData, ids: [i64]) -> VertexEdit:
+    var valid_ids: [i64] = []
     var ps: [Vec3] = []
     for id in ids:
-        ps.push(mesh.vertices[id].position)
-    VertexEdit(ids: ids, positions: ps)
-
-fn _contains(ids: [i64], v: i64) -> i64:
-    var k = 0
-    while k < ids.len():
-        if ids[k] == v:
-            return k
-        k = k + 1
-    -1
+        if id >= 0 and id < mesh.vertices.len():
+            valid_ids.push(id)
+            ps.push(mesh.vertices[id].position)
+    VertexEdit(ids: valid_ids, positions: ps)
 
 fn translate_vertices(mesh: MeshData, ids: [i64], delta: Vec3) -> MeshData:
+    var selected: Dict<i64, bool> = {}
+    for id in ids:
+        selected[id] = true
     var verts: [Vertex3D] = []
     var i = 0
     while i < mesh.vertices.len():
         val v = mesh.vertices[i]
-        if _contains(ids, i) >= 0:
+        if selected.contains_key(i):
             verts.push(Vertex3D.with_color(v.position.add(delta), v.normal, v.uv_x, v.uv_y, v.color))
         else:
             verts.push(v)
@@ -302,13 +302,19 @@ fn translate_vertices(mesh: MeshData, ids: [i64], delta: Vec3) -> MeshData:
 
 fn undo_vertex_edit(mesh: MeshData, edit: VertexEdit) -> MeshData:
     """Restore the captured snapshot exactly (not `position - delta`)."""
+    var pos_index: Dict<i64, i64> = {}
+    var k = 0
+    while k < edit.ids.len() and k < edit.positions.len():
+        val id = edit.ids[k]
+        if not pos_index.contains_key(id):
+            pos_index[id] = k
+        k = k + 1
     var verts: [Vertex3D] = []
     var i = 0
     while i < mesh.vertices.len():
         val v = mesh.vertices[i]
-        val k = _contains(edit.ids, i)
-        if k >= 0:
-            verts.push(Vertex3D.with_color(edit.positions[k], v.normal, v.uv_x, v.uv_y, v.color))
+        if pos_index.contains_key(i):
+            verts.push(Vertex3D.with_color(edit.positions[pos_index[i]], v.normal, v.uv_x, v.uv_y, v.color))
         else:
             verts.push(v)
         i = i + 1

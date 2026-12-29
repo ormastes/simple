@@ -275,6 +275,7 @@ pub fn symbol_tier_of(name: &str) -> RuntimeSymbolTier {
         || name.starts_with("rt_set_env")
         || name.starts_with("rt_get_args")
         || name.starts_with("rt_platform_name")
+        || name.starts_with("rt_package_host_evidence")
         || name == "rt_get_host_target_code"
         || name.starts_with("rt_term_enable_ansi")
         || name.starts_with("rt_term_get_size")
@@ -1134,6 +1135,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_tls_client_close",
     "rt_tls_get_protocol_version",
     "rt_platform_name",
+    "rt_package_host_evidence",
     "rt_get_host_target_code",
     "rt_term_enable_ansi",
     "rt_term_get_size",

@@ -12,10 +12,52 @@ use lib.nogc_sync_mut.package.installer.types (InstallerConfig, InstallerResult,
 use lib.nogc_sync_mut.package.installer.staging (create_staging_dir, clean_staging_dir, staging_dir)
 
 
+fn _has_ctl_or_nul(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _is_safe_dpkg_token(s: text) -> bool:
+    if s == "" or s == "." or s == ".." or s.starts_with("-"):
+        return false
+    if _has_ctl_or_nul(s) or s.contains("/") or s.contains("\\") or s.contains(".."):
+        return false
+    true
+
+fn _validate_dpkg_config(config: InstallerConfig) -> Result<(), text>:
+    if not _is_safe_dpkg_token(config.package_name):
+        return Err("Invalid Debian package name")
+    if not _is_safe_dpkg_token(config.version):
+        return Err("Invalid Debian package version")
+    if not _is_safe_dpkg_token(config.architecture):
+        return Err("Invalid Debian package architecture")
+    if (_has_ctl_or_nul(config.maintainer) or _has_ctl_or_nul(config.homepage) or
+            _has_ctl_or_nul(config.description) or _has_ctl_or_nul(config.output_dir)):
+        return Err("Invalid control characters in Debian package metadata")
+    Ok(())
+
+fn _sh_single_quote(s: text) -> text:
+    "'" + s.replace("'", "'\\''") + "'"
+
 fn build_with_dpkg(config: InstallerConfig) -> InstallerResult:
     """Build a .deb package using dpkg-deb directly."""
 
     val platform = InstallerPlatform.Deb
+
+    match _validate_dpkg_config(config):
+        case Ok(_): pass_do_nothing("config validated")
+        case Err(msg):
+            return InstallerResult(
+                platform: platform,
+                success: false,
+                output_path: "",
+                message: msg
+            )
 
     # Create staging directory with unix layout
     val staging_result = create_staging_dir(config, platform)
@@ -73,44 +115,55 @@ fn create_control_file(config: InstallerConfig, staging_path: text):
     val (size_out, _, _) = process_run("du", ["-sk", "{staging_path}/usr"])
     val size = size_out.split("\t")[0].trim()
 
-    var control = "Package: {config.package_name}\n"
-    control = control + "Version: {config.version}\n"
-    control = control + "Section: devel\n"
-    control = control + "Priority: optional\n"
-    control = control + "Architecture: {config.architecture}\n"
-    control = control + "Maintainer: {config.maintainer}\n"
-    control = control + "Homepage: {config.homepage}\n"
-    control = control + "Description: {config.description}\n"
-    control = control + " The Simple programming language - a modern, fast, and expressive language\n"
-    control = control + " designed for clarity and productivity.\n"
-    control = control + "Depends: libc6 (>= 2.31)\n"
-    control = control + "Installed-Size: {size}\n"
+    val lines: [text] = [
+        "Package: {config.package_name}",
+        "Version: {config.version}",
+        "Section: devel",
+        "Priority: optional",
+        "Architecture: {config.architecture}",
+        "Maintainer: {config.maintainer}",
+        "Homepage: {config.homepage}",
+        "Description: {config.description}",
+        " The Simple programming language - a modern, fast, and expressive language",
+        " designed for clarity and productivity.",
+        "Depends: libc6 (>= 2.31)",
+        "Installed-Size: {size}"
+    ]
 
-    file_write("{staging_path}/DEBIAN/control", control)
+    file_write("{staging_path}/DEBIAN/control", lines.join("\n") + "\n")
 
 
 fn create_postinst(config: InstallerConfig, staging_path: text):
     """Create post-installation script."""
-    var script = "#!/bin/bash\n"
-    script = script + "set -e\n\n"
-    script = script + "mkdir -p /var/cache/simple\n"
-    script = script + "chmod 755 /var/cache/simple\n\n"
-    script = script + "if [ -x \"$(command -v ldconfig)\" ]; then\n"
-    script = script + "    ldconfig\n"
-    script = script + "fi\n\n"
-    script = script + "echo \"Simple Language {config.version} installed successfully!\"\n"
+    val safe_msg = _sh_single_quote("Simple Language " + config.version + " installed successfully!")
+    val lines: [text] = [
+        "#!/bin/bash",
+        "set -e",
+        "",
+        "mkdir -p /var/cache/simple",
+        "chmod 755 /var/cache/simple",
+        "",
+        "if [ -x \"$(command -v ldconfig)\" ]; then",
+        "    ldconfig",
+        "fi",
+        "",
+        "printf '%s\\n' " + safe_msg
+    ]
 
-    file_write("{staging_path}/DEBIAN/postinst", script)
+    file_write("{staging_path}/DEBIAN/postinst", lines.join("\n") + "\n")
     val (_, _, _) = process_run("chmod", ["755", "{staging_path}/DEBIAN/postinst"])
 
 
 fn create_postrm(config: InstallerConfig, staging_path: text):
     """Create post-removal script."""
-    var script = "#!/bin/bash\n"
-    script = script + "set -e\n\n"
-    script = script + "if [ \"$1\" = \"purge\" ]; then\n"
-    script = script + "    rm -rf /var/cache/simple\n"
-    script = script + "fi\n"
+    val lines: [text] = [
+        "#!/bin/bash",
+        "set -e",
+        "",
+        "if [ \"$1\" = \"purge\" ]; then",
+        "    rm -rf /var/cache/simple",
+        "fi"
+    ]
 
-    file_write("{staging_path}/DEBIAN/postrm", script)
+    file_write("{staging_path}/DEBIAN/postrm", lines.join("\n") + "\n")
     val (_, _, _) = process_run("chmod", ["755", "{staging_path}/DEBIAN/postrm"])

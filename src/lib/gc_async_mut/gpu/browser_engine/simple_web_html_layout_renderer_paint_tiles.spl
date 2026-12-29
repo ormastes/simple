@@ -18,6 +18,7 @@ use std.gc_async_mut.io.mod_stub.{env_get}
 
 val TILE_PX: i32 = 256
 val TILE_MARGIN_PX: i32 = 512
+val TILE_MAX_COUNT: i32 = 65536
 
 # One paint-ordered culling record. `node` is the producer index (layout node
 # or DrawIR command index); `kind` distinguishes phases (0 = box, 1 = text /
@@ -62,14 +63,15 @@ fn tile_op(kind: i32, node: i32, x: i32, y: i32, w: i32, h: i32, hidden: bool, o
 # node. The bounded buffer followed by one ordered prefix trim remains linear
 # independent of bare-push growth behavior.
 fn tile_op_buffer_finish(buffer: [TileOp], used: i32) -> [TileOp]:
-    if used <= 0:
+    if used <= 0 or buffer.len() == 0:
         return []
-    if used == buffer.len():
+    val capped = if used > buffer.len(): buffer.len() as i32 else: used
+    if capped == buffer.len():
         return buffer
     val first = buffer[0]
-    var out: [TileOp] = [first; used]
+    var out: [TileOp] = [first; capped]
     var i = 1
-    while i < used:
+    while i < capped:
         out[i] = buffer[i]
         i = i + 1
     out
@@ -77,12 +79,16 @@ fn tile_op_buffer_finish(buffer: [TileOp], used: i32) -> [TileOp]:
 # Floor division that is correct for negative coordinates (plan acceptance
 # lists negative coords as a binning edge case).
 fn tile_floor_div(v: i32, d: i32) -> i32:
+    if d == 0:
+        return 0
     var q = v / d
     if v % d != 0 and ((v < 0) != (d < 0)):
         q = q - 1
     q
 
 fn _tile_floor_div_i64(v: i64, d: i64) -> i64:
+    if d == 0:
+        return 0
     var q = v / d
     if v % d != 0 and ((v < 0) != (d < 0)):
         q = q - 1
@@ -98,30 +104,53 @@ fn tile_grid_make(x0: i32, y0: i32, x1: i32, y1: i32) -> TileGrid:
     val ty0 = tile_floor_div(y0, TILE_PX)
     val tx1 = tile_floor_div(x1 - 1, TILE_PX)
     val ty1 = tile_floor_div(y1 - 1, TILE_PX)
+    val count_x = tx1.to_i64() - tx0.to_i64() + 1
+    val count_y = ty1.to_i64() - ty0.to_i64() + 1
+    val max_tiles = TILE_MAX_COUNT.to_i64()
+    if count_x <= 0 or count_y <= 0 or count_x > max_tiles or count_y > max_tiles or count_x > max_tiles / count_y:
+        return TileGrid(
+            origin_x: x0, origin_y: y0,
+            bound_x0: x0, bound_y0: y0, bound_x1: x0, bound_y1: y0,
+            tiles_x: 0, tiles_y: 0)
     TileGrid(
         origin_x: tx0 * TILE_PX, origin_y: ty0 * TILE_PX,
         bound_x0: x0, bound_y0: y0, bound_x1: x1, bound_y1: y1,
-        tiles_x: tx1 - tx0 + 1, tiles_y: ty1 - ty0 + 1
+        tiles_x: count_x.to_i32(), tiles_y: count_y.to_i32()
     )
 
 fn tile_count(grid: TileGrid) -> i32:
-    grid.tiles_x * grid.tiles_y
+    if grid.tiles_x <= 0 or grid.tiles_y <= 0:
+        return 0
+    val tx = grid.tiles_x.to_i64()
+    val ty = grid.tiles_y.to_i64()
+    val max_tiles = TILE_MAX_COUNT.to_i64()
+    if tx > max_tiles or ty > max_tiles or tx > max_tiles / ty:
+        return 0
+    (tx * ty).to_i32()
 
 fn tile_rect_x0(grid: TileGrid, t: i32) -> i32:
-    val edge = grid.origin_x + (t % grid.tiles_x) * TILE_PX
-    if edge > grid.bound_x0: edge else: grid.bound_x0
+    if grid.tiles_x <= 0 or grid.tiles_y <= 0 or t < 0 or t >= tile_count(grid):
+        return grid.bound_x0
+    val edge = grid.origin_x.to_i64() + (t % grid.tiles_x).to_i64() * TILE_PX.to_i64()
+    if edge > grid.bound_x0.to_i64(): edge.to_i32() else: grid.bound_x0
 
 fn tile_rect_y0(grid: TileGrid, t: i32) -> i32:
-    val edge = grid.origin_y + (t / grid.tiles_x) * TILE_PX
-    if edge > grid.bound_y0: edge else: grid.bound_y0
+    if grid.tiles_x <= 0 or grid.tiles_y <= 0 or t < 0 or t >= tile_count(grid):
+        return grid.bound_y0
+    val edge = grid.origin_y.to_i64() + (t / grid.tiles_x).to_i64() * TILE_PX.to_i64()
+    if edge > grid.bound_y0.to_i64(): edge.to_i32() else: grid.bound_y0
 
 fn tile_rect_x1(grid: TileGrid, t: i32) -> i32:
-    val edge = grid.origin_x + (t % grid.tiles_x + 1) * TILE_PX
-    if edge < grid.bound_x1: edge else: grid.bound_x1
+    if grid.tiles_x <= 0 or grid.tiles_y <= 0 or t < 0 or t >= tile_count(grid):
+        return grid.bound_x0
+    val edge = grid.origin_x.to_i64() + (t % grid.tiles_x + 1).to_i64() * TILE_PX.to_i64()
+    if edge < grid.bound_x1.to_i64(): edge.to_i32() else: grid.bound_x1
 
 fn tile_rect_y1(grid: TileGrid, t: i32) -> i32:
-    val edge = grid.origin_y + (t / grid.tiles_x + 1) * TILE_PX
-    if edge < grid.bound_y1: edge else: grid.bound_y1
+    if grid.tiles_x <= 0 or grid.tiles_y <= 0 or t < 0 or t >= tile_count(grid):
+        return grid.bound_y0
+    val edge = grid.origin_y.to_i64() + (t / grid.tiles_x + 1).to_i64() * TILE_PX.to_i64()
+    if edge < grid.bound_y1.to_i64(): edge.to_i32() else: grid.bound_y1
 
 # Covered tile-index column/row range of a device rect, clamped to the grid.
 # Returns (tx0, ty0, tx1, ty1) inclusive; tx1 < tx0 means no coverage.
@@ -193,15 +222,18 @@ fn tile_bin_ops(ops: [TileOp], grid: TileGrid) -> TileBins:
                     ty = ty + 1
         i = i + 1
     var starts: [i32] = [0; tiles + 1]
-    var total = 0
+    var total_64: i64 = 0
     var t = 0
     while t < tiles:
         val c = counts[t]
-        starts[t] = total
+        starts[t] = total_64.to_i32()
         # Reuse counts[] as the per-tile write cursor in Pass 2 (eliminates fill[]).
-        counts[t] = total
-        total = total + c
+        counts[t] = total_64.to_i32()
+        total_64 = total_64 + c.to_i64()
+        if total_64 > 67108864:
+            return TileBins(starts: [0; tiles + 1], items: [])
         t = t + 1
+    val total = total_64.to_i32()
     starts[tiles] = total
     if total == 0:
         return TileBins(starts: starts, items: [])
@@ -231,9 +263,26 @@ fn tile_bin_ops(ops: [TileOp], grid: TileGrid) -> TileBins:
 # px on every side (plan: viewport + 512px prefetch band).
 fn tile_live_set(grid: TileGrid, vx: i32, vy: i32, vw: i32, vh: i32, margin: i32) -> [bool]:
     val tiles = tile_count(grid)
+    if tiles <= 0:
+        return []
     var live: [bool] = [false; tiles]
+    val m_64 = if margin > 0: margin.to_i64() else: 0
+    val lx0_64 = vx.to_i64() - m_64
+    val ly0_64 = vy.to_i64() - m_64
+    val lw_64 = vw.to_i64() + m_64 * 2
+    val lh_64 = vh.to_i64() + m_64 * 2
+    if vw <= 0 or vh <= 0 or lw_64 <= 0 or lh_64 <= 0:
+        return live
+    val lx0 = if lx0_64 < grid.bound_x0.to_i64(): grid.bound_x0 else: lx0_64.to_i32()
+    val ly0 = if ly0_64 < grid.bound_y0.to_i64(): grid.bound_y0 else: ly0_64.to_i32()
+    val lx1_64 = lx0_64 + lw_64
+    val ly1_64 = ly0_64 + lh_64
+    val lx1 = if lx1_64 > grid.bound_x1.to_i64(): grid.bound_x1 else: lx1_64.to_i32()
+    val ly1 = if ly1_64 > grid.bound_y1.to_i64(): grid.bound_y1 else: ly1_64.to_i32()
+    if lx1 <= lx0 or ly1 <= ly0:
+        return live
     val (tx0, ty0, tx1, ty1) = tile_cover_range(
-        grid, vx - margin, vy - margin, vw + margin * 2, vh + margin * 2
+        grid, lx0, ly0, lx1 - lx0, ly1 - ly0
     )
     var ty = ty0
     while ty <= ty1:
@@ -264,17 +313,25 @@ fn tile_fnv_step(hash: i64, value: i64) -> i64:
 # tile's pixels can be reused instead of re-rastered.
 fn tile_checksum(ops: [TileOp], bins: TileBins, t: i32) -> i64:
     var h = TILE_FNV_OFFSET_BASIS
+    if t < 0 or t + 1 >= bins.starts.len():
+        return h
     var s = bins.starts[t]
     val e = bins.starts[t + 1]
-    while s < e:
-        val op = ops[bins.items[s]]
-        h = tile_fnv_step(h, op.kind as i64)
-        h = tile_fnv_step(h, op.x as i64)
-        h = tile_fnv_step(h, op.y as i64)
-        h = tile_fnv_step(h, op.w as i64)
-        h = tile_fnv_step(h, op.h as i64)
-        h = tile_fnv_step(h, op.style_hash)
-        h = tile_fnv_step(h, op.resource as i64)
+    val items_n = bins.items.len()
+    val ops_n = ops.len()
+    if s < 0:
+        s = 0
+    while s < e and s < items_n:
+        val op_idx = bins.items[s]
+        if op_idx >= 0 and op_idx < ops_n:
+            val op = ops[op_idx]
+            h = tile_fnv_step(h, op.kind as i64)
+            h = tile_fnv_step(h, op.x as i64)
+            h = tile_fnv_step(h, op.y as i64)
+            h = tile_fnv_step(h, op.w as i64)
+            h = tile_fnv_step(h, op.h as i64)
+            h = tile_fnv_step(h, op.style_hash)
+            h = tile_fnv_step(h, op.resource as i64)
         s = s + 1
     h
 
@@ -294,32 +351,36 @@ fn tile_checksums(ops: [TileOp], bins: TileBins, grid: TileGrid) -> [i64]:
 # op binned before that slot is invisible in this tile (back-to-front paint:
 # a later full-tile opaque fill hides all earlier content in the tile).
 fn tile_occluder_slot(ops: [TileOp], bins: TileBins, grid: TileGrid, t: i32) -> i32:
+    if grid.tiles_x <= 0 or grid.tiles_y <= 0 or t < 0 or t + 1 >= bins.starts.len():
+        return -1
     val start = bins.starts[t]
     val end = bins.starts[t + 1]
     if end <= start:
         return -1
     val col = t % grid.tiles_x
     val row = t / grid.tiles_x
-    val edge_x0 = grid.origin_x + col * TILE_PX
-    val edge_y0 = grid.origin_y + row * TILE_PX
-    val edge_x1 = edge_x0 + TILE_PX
-    val edge_y1 = edge_y0 + TILE_PX
-    val tx0: i32 = if edge_x0 > grid.bound_x0: edge_x0 else: grid.bound_x0
-    val ty0: i32 = if edge_y0 > grid.bound_y0: edge_y0 else: grid.bound_y0
-    val tx1: i32 = if edge_x1 < grid.bound_x1: edge_x1 else: grid.bound_x1
-    val ty1: i32 = if edge_y1 < grid.bound_y1: edge_y1 else: grid.bound_y1
-    val tx1_64 = tx1.to_i64()
-    val ty1_64 = ty1.to_i64()
+    val edge_x0 = grid.origin_x.to_i64() + col.to_i64() * TILE_PX.to_i64()
+    val edge_y0 = grid.origin_y.to_i64() + row.to_i64() * TILE_PX.to_i64()
+    val edge_x1 = edge_x0 + TILE_PX.to_i64()
+    val edge_y1 = edge_y0 + TILE_PX.to_i64()
+    val tx0_64: i64 = if edge_x0 > grid.bound_x0.to_i64(): edge_x0 else: grid.bound_x0.to_i64()
+    val ty0_64: i64 = if edge_y0 > grid.bound_y0.to_i64(): edge_y0 else: grid.bound_y0.to_i64()
+    val tx1_64: i64 = if edge_x1 < grid.bound_x1.to_i64(): edge_x1 else: grid.bound_x1.to_i64()
+    val ty1_64: i64 = if edge_y1 < grid.bound_y1.to_i64(): edge_y1 else: grid.bound_y1.to_i64()
+    val items_n = bins.items.len()
+    val ops_n = ops.len()
     # Scan backwards so the latest full-tile opaque op exits immediately.
-    var s = end - 1
-    while s >= start:
-        val op = ops[bins.items[s]]
-        if (
-            op.opaque and op.x <= tx0 and op.y <= ty0 and
-            op.x.to_i64() + op.w.to_i64() >= tx1_64 and
-            op.y.to_i64() + op.h.to_i64() >= ty1_64
-        ):
-            return s
+    var s = if end - 1 < items_n: end - 1 else: (items_n - 1) as i32
+    while s >= start and s >= 0:
+        val op_idx = bins.items[s]
+        if op_idx >= 0 and op_idx < ops_n:
+            val op = ops[op_idx]
+            if (
+                op.opaque and op.x.to_i64() <= tx0_64 and op.y.to_i64() <= ty0_64 and
+                op.x.to_i64() + op.w.to_i64() >= tx1_64 and
+                op.y.to_i64() + op.h.to_i64() >= ty1_64
+            ):
+                return s
         s = s - 1
     -1
 
@@ -332,8 +393,9 @@ fn tile_survivors(ops: [TileOp], bins: TileBins, grid: TileGrid, live: [bool]) -
         return []
     var out: [bool] = [false; op_count]
     val tiles = tile_count(grid)
+    val items_n = bins.items.len()
     var t = 0
-    while t < tiles:
+    while t < tiles and t < live.len() and t + 1 < bins.starts.len():
         if live[t]:
             var s = bins.starts[t]
             val e = bins.starts[t + 1]
@@ -341,8 +403,12 @@ fn tile_survivors(ops: [TileOp], bins: TileBins, grid: TileGrid, live: [bool]) -
                 val occ = tile_occluder_slot(ops, bins, grid, t)
                 if occ > s:
                     s = occ
-                while s < e:
-                    out[bins.items[s]] = true
+                if s < 0:
+                    s = 0
+                while s < e and s < items_n:
+                    val op_idx = bins.items[s]
+                    if op_idx >= 0 and op_idx < op_count:
+                        out[op_idx] = true
                     s = s + 1
         t = t + 1
     out

@@ -83,7 +83,8 @@ fn _xt_strip_padding(bytes: [u8]) -> [u8]:
     _xt_slice(bytes, start, bytes.len() - start)
 
 fn _xt_read_tlv(data: [u8], off: u64) -> _XtTlv:
-    if off + 2 > data.len():
+    val dlen = data.len()
+    if off >= dlen or dlen - off < 2:
         return _XtTlv.Err(msg: "InvalidDer: truncated TLV at {off}")
     val tag = data[off]
     val first = data[off + 1]
@@ -92,19 +93,19 @@ fn _xt_read_tlv(data: [u8], off: u64) -> _XtTlv:
     if (first & 0x80) == 0:
         length = first.to_u64()
     elif first == 0x81:
-        if off + 3 > data.len():
+        if dlen - off < 3:
             return _XtTlv.Err(msg: "InvalidDer: truncated len(0x81)")
         length = data[off + 2].to_u64()
         value_off = off + 3
     elif first == 0x82:
-        if off + 4 > data.len():
+        if dlen - off < 4:
             return _XtTlv.Err(msg: "InvalidDer: truncated len(0x82)")
         val hi = data[off + 2].to_u64()
         val lo = data[off + 3].to_u64()
         length = (hi << 8) | lo
         value_off = off + 4
     elif first == 0x83:
-        if off + 5 > data.len():
+        if dlen - off < 5:
             return _XtTlv.Err(msg: "InvalidDer: truncated len(0x83)")
         val b2 = data[off + 2].to_u64()
         val b3 = data[off + 3].to_u64()
@@ -116,7 +117,7 @@ fn _xt_read_tlv(data: [u8], off: u64) -> _XtTlv:
     # DER has one form for a length: the shortest.
     if (first & 0x80) != 0 and (length < 128 or data[off + 2] == 0x00):
         return _XtTlv.Err(msg: "InvalidDer: length not in the shortest form")
-    if value_off + length > data.len():
+    if value_off > dlen or length > dlen - value_off:
         return _XtTlv.Err(msg: "InvalidDer: value extends past buffer")
     _XtTlv.Ok(r: _XtTlvOk(
         tag: tag,
@@ -164,16 +165,16 @@ fn _xt_oid_arcs(raw: [u8]) -> [i64]:
 # Build text from a byte slice. DN string values (CN) are ASCII/UTF-8;
 # i64.chr() renders a code point (non-ASCII high bytes become '?').
 fn _xt_bytes_to_text(bytes: [u8]) -> text:
-    var s = ""
+    var parts: [text] = []
     var i: u64 = 0
     while i < bytes.len():
         val b = bytes[i].to_i64()
         if b < 0x80:
-            s = s + b.chr()
+            parts.push(b.chr())
         else:
-            s = s + "?"
+            parts.push("?")
         i = i + 1
-    s
+    parts.join("")
 
 fn _xt_digit(b: u8) -> i64:
     b.to_i64() - 48
@@ -591,12 +592,13 @@ fn _xt_b64_decode(s: text) -> [u8]:
         if bits >= 8:
             bits = bits - 8
             out.push(((acc >> bits) & 0xFF).to_u8())
+            acc = acc & ((1 << bits) - 1)
     out
 
 fn x509_parse_pem(pem: text) -> X509ParseResult:
     val begin = pem.find(_PEM_BEGIN)
     val end = pem.find(_PEM_END)
-    if begin < 0 or end < 0 or end <= begin:
+    if begin < 0 or end < 0 or end < begin + _PEM_BEGIN.byte_len():
         return X509ParseResult.Err(reason: "InvalidPem: missing BEGIN/END CERTIFICATE markers")
     # Body lies between the end of the BEGIN marker and the START of the END
     # marker. `find` returns a byte offset; markers are pure ASCII so byte and

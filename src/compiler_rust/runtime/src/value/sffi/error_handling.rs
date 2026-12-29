@@ -86,6 +86,7 @@ pub unsafe extern "C" fn rt_function_not_found(name_ptr: *const u8, name_len: u6
     abort_not_found(function_not_found_message(name))
 }
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_method_not_found(
     type_ptr: *const u8,
     type_len: u64,

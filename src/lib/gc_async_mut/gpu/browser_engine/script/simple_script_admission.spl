@@ -388,9 +388,13 @@ pub fn simple_script_security_check(source: text) -> text:
         return "SimpleScript: " + err_msg
     simple_script_security_check_tokens(tok_res.unwrap())
 
-fn _ssa_admit_expr_list(xs: [Expr], in_loop: bool) -> text:
+val _SSA_MAX_ADMIT_DEPTH: i32 = 256
+
+fn _ssa_admit_expr_list(xs: [Expr], in_loop: bool, depth: i32 = 0) -> text:
+    if depth > _SSA_MAX_ADMIT_DEPTH:
+        return "SimpleScript: maximum nesting depth exceeded"
     for x in xs:
-        val xe = _ssa_admit_expr(x, false, in_loop)
+        val xe = _ssa_admit_expr(x, false, in_loop, depth + 1)
         if xe != "":
             return xe
     ""
@@ -401,7 +405,9 @@ fn _ssa_is_reserved_binding_name(name: text) -> bool:
      name == "val" or name == "var" or name == "return" or name == "break" or
      name == "continue" or name == "pass")
 
-fn _ssa_admit_expr(expr: Expr, in_call_target: bool, in_loop: bool) -> text:
+fn _ssa_admit_expr(expr: Expr, in_call_target: bool, in_loop: bool, depth: i32 = 0) -> text:
+    if depth > _SSA_MAX_ADMIT_DEPTH:
+        return "SimpleScript: maximum nesting depth exceeded"
     match expr.kind:
         case ExprKind.Ident(name):
             if name == "while" or name == "for" or name == "elif" or name == "else":
@@ -415,7 +421,7 @@ fn _ssa_admit_expr(expr: Expr, in_call_target: bool, in_loop: bool) -> text:
                         return q
                 case _:
                     pass_dn
-            return _ssa_admit_expr(recv, false, in_loop)
+            return _ssa_admit_expr(recv, false, in_loop, depth + 1)
         case ExprKind.OptionalChain(recv, prop):
             match recv.kind:
                 case ExprKind.Ident(rname):
@@ -424,52 +430,52 @@ fn _ssa_admit_expr(expr: Expr, in_call_target: bool, in_loop: bool) -> text:
                         return q
                 case _:
                     pass_dn
-            return _ssa_admit_expr(recv, false, in_loop)
+            return _ssa_admit_expr(recv, false, in_loop, depth + 1)
         case ExprKind.Index(recv, idx):
-            val e1 = _ssa_admit_expr(recv, false, in_loop)
+            val e1 = _ssa_admit_expr(recv, false, in_loop, depth + 1)
             if e1 != "": return e1
-            return _ssa_admit_expr(idx, false, in_loop)
+            return _ssa_admit_expr(idx, false, in_loop, depth + 1)
         case ExprKind.StringLit(_, interps):
             if interps.?:
                 for it in interps.unwrap():
-                    val ie = _ssa_admit_expr(it.expr, false, in_loop)
+                    val ie = _ssa_admit_expr(it.expr, false, in_loop, depth + 1)
                     if ie != "": return ie
             return ""
         case ExprKind.ArrayLit(xs):
-            return _ssa_admit_expr_list(xs, in_loop)
+            return _ssa_admit_expr_list(xs, in_loop, depth + 1)
         case ExprKind.TupleLit(xs):
-            return _ssa_admit_expr_list(xs, in_loop)
+            return _ssa_admit_expr_list(xs, in_loop, depth + 1)
         case ExprKind.ArrayRepeat(v, c):
-            val e1 = _ssa_admit_expr(v, false, in_loop)
+            val e1 = _ssa_admit_expr(v, false, in_loop, depth + 1)
             if e1 != "": return e1
-            return _ssa_admit_expr(c, false, in_loop)
+            return _ssa_admit_expr(c, false, in_loop, depth + 1)
         case ExprKind.DictLit(pairs):
             for kv in pairs:
                 match kv.0.kind:
                     case ExprKind.Ident(_):
                         pass_dn
                     case _:
-                        val ke = _ssa_admit_expr(kv.0, false, in_loop)
+                        val ke = _ssa_admit_expr(kv.0, false, in_loop, depth + 1)
                         if ke != "": return ke
-                val ve = _ssa_admit_expr(kv.1, false, in_loop)
+                val ve = _ssa_admit_expr(kv.1, false, in_loop, depth + 1)
                 if ve != "": return ve
             return ""
         case ExprKind.Unary(_, inner):
-            return _ssa_admit_expr(inner, false, in_loop)
+            return _ssa_admit_expr(inner, false, in_loop, depth + 1)
         case ExprKind.ExistsCheck(inner):
-            return _ssa_admit_expr(inner, false, in_loop)
+            return _ssa_admit_expr(inner, false, in_loop, depth + 1)
         case ExprKind.ForceUnwrap(inner):
-            return _ssa_admit_expr(inner, false, in_loop)
+            return _ssa_admit_expr(inner, false, in_loop, depth + 1)
         case ExprKind.Cast(inner, _):
-            return _ssa_admit_expr(inner, false, in_loop)
+            return _ssa_admit_expr(inner, false, in_loop, depth + 1)
         case ExprKind.Binary(_, l, r):
-            val e1 = _ssa_admit_expr(l, false, in_loop)
+            val e1 = _ssa_admit_expr(l, false, in_loop, depth + 1)
             if e1 != "": return e1
-            return _ssa_admit_expr(r, false, in_loop)
+            return _ssa_admit_expr(r, false, in_loop, depth + 1)
         case ExprKind.NullCoalesce(l, r):
-            val e1 = _ssa_admit_expr(l, false, in_loop)
+            val e1 = _ssa_admit_expr(l, false, in_loop, depth + 1)
             if e1 != "": return e1
-            return _ssa_admit_expr(r, false, in_loop)
+            return _ssa_admit_expr(r, false, in_loop, depth + 1)
         case ExprKind.Assign(l, _, r):
             match l.kind:
                 case ExprKind.Ident(tname):
@@ -477,25 +483,25 @@ fn _ssa_admit_expr(expr: Expr, in_call_target: bool, in_loop: bool) -> text:
                         return "SimpleScript: unsupported construct: {tname}"
                 case _:
                     pass_dn
-            val e1 = _ssa_admit_expr(l, false, in_loop)
+            val e1 = _ssa_admit_expr(l, false, in_loop, depth + 1)
             if e1 != "": return e1
-            return _ssa_admit_expr(r, false, in_loop)
+            return _ssa_admit_expr(r, false, in_loop, depth + 1)
         case ExprKind.Range(s, e, _, st):
             if s.?:
-                val r1 = _ssa_admit_expr(s.unwrap(), false, in_loop)
+                val r1 = _ssa_admit_expr(s.unwrap(), false, in_loop, depth + 1)
                 if r1 != "": return r1
             if e.?:
-                val r2 = _ssa_admit_expr(e.unwrap(), false, in_loop)
+                val r2 = _ssa_admit_expr(e.unwrap(), false, in_loop, depth + 1)
                 if r2 != "": return r2
             if st.?:
-                val r3 = _ssa_admit_expr(st.unwrap(), false, in_loop)
+                val r3 = _ssa_admit_expr(st.unwrap(), false, in_loop, depth + 1)
                 if r3 != "": return r3
             return ""
         case ExprKind.Call(callee, args):
-            val ce = _ssa_admit_expr(callee, true, in_loop)
+            val ce = _ssa_admit_expr(callee, true, in_loop, depth + 1)
             if ce != "": return ce
             for a in args:
-                val ae = _ssa_admit_expr(a.value, false, in_loop)
+                val ae = _ssa_admit_expr(a.value, false, in_loop, depth + 1)
                 if ae != "": return ae
             return ""
         case ExprKind.MethodCall(recv, method, args):
@@ -505,45 +511,45 @@ fn _ssa_admit_expr(expr: Expr, in_call_target: bool, in_loop: bool) -> text:
                     if q != "": return q
                 case _:
                     pass_dn
-            val re = _ssa_admit_expr(recv, false, in_loop)
+            val re = _ssa_admit_expr(recv, false, in_loop, depth + 1)
             if re != "": return re
             for a in args:
-                val ae = _ssa_admit_expr(a.value, false, in_loop)
+                val ae = _ssa_admit_expr(a.value, false, in_loop, depth + 1)
                 if ae != "": return ae
             return ""
         case ExprKind.If(cond, then_b, else_opt):
-            val ce = _ssa_admit_expr(cond, false, in_loop)
+            val ce = _ssa_admit_expr(cond, false, in_loop, depth + 1)
             if ce != "": return ce
-            val te = _ssa_admit_stmts(then_b.stmts, in_loop)
+            val te = _ssa_admit_stmts(then_b.stmts, in_loop, depth + 1)
             if te != "": return te
             if else_opt.?:
-                return _ssa_admit_stmts(else_opt.unwrap().stmts, in_loop)
+                return _ssa_admit_stmts(else_opt.unwrap().stmts, in_loop, depth + 1)
             return ""
         case ExprKind.IfChain(arms, else_opt):
             for arm in arms:
-                val ce = _ssa_admit_expr(arm.cond, false, in_loop)
+                val ce = _ssa_admit_expr(arm.cond, false, in_loop, depth + 1)
                 if ce != "": return ce
-                val te = _ssa_admit_stmts(arm.then_.stmts, in_loop)
+                val te = _ssa_admit_stmts(arm.then_.stmts, in_loop, depth + 1)
                 if te != "": return te
             if else_opt.?:
-                return _ssa_admit_stmts(else_opt.unwrap().stmts, in_loop)
+                return _ssa_admit_stmts(else_opt.unwrap().stmts, in_loop, depth + 1)
             return ""
         case ExprKind.MatchCase(subj, arms):
-            val se = _ssa_admit_expr(subj, false, in_loop)
+            val se = _ssa_admit_expr(subj, false, in_loop, depth + 1)
             if se != "": return se
             for arm in arms:
                 if arm.has_guard:
-                    val ge = _ssa_admit_expr(arm.guard, false, in_loop)
+                    val ge = _ssa_admit_expr(arm.guard, false, in_loop, depth + 1)
                     if ge != "": return ge
-                val be = _ssa_admit_stmts(arm.body.stmts, in_loop)
+                val be = _ssa_admit_stmts(arm.body.stmts, in_loop, depth + 1)
                 if be != "": return be
             return ""
         case ExprKind.Lambda(_, body):
-            return _ssa_admit_expr(body, false, false)
+            return _ssa_admit_expr(body, false, false, depth + 1)
         case ExprKind.Block(b):
-            return _ssa_admit_stmts(b.stmts, in_loop)
+            return _ssa_admit_stmts(b.stmts, in_loop, depth + 1)
         case ExprKind.Return(oe):
-            if oe.?: return _ssa_admit_expr(oe.unwrap(), false, in_loop)
+            if oe.?: return _ssa_admit_expr(oe.unwrap(), false, in_loop, depth + 1)
             return ""
         case ExprKind.UnsafeBlock(_, _): return "SimpleScript: unsupported construct: unsafe"
         case ExprKind.AsmBlock(_): return "SimpleScript: forbidden syntax construct: asm"
@@ -575,22 +581,24 @@ fn _ssa_admit_expr(expr: Expr, in_call_target: bool, in_loop: bool) -> text:
         case _:
             return "SimpleScript: unsupported expression node"
 
-fn _ssa_admit_stmts(stmts: [Stmt], in_loop: bool) -> text:
+fn _ssa_admit_stmts(stmts: [Stmt], in_loop: bool, depth: i32 = 0) -> text:
+    if depth > _SSA_MAX_ADMIT_DEPTH:
+        return "SimpleScript: maximum nesting depth exceeded"
     for st in stmts:
         match st.kind:
             case StmtKind.Expr(e):
-                val err = _ssa_admit_expr(e, false, in_loop)
+                val err = _ssa_admit_expr(e, false, in_loop, depth + 1)
                 if err != "": return err
             case StmtKind.Val(vname, _, e):
                 if _ssa_is_reserved_binding_name(vname):
                     return "SimpleScript: unsupported construct: {vname}"
-                val err = _ssa_admit_expr(e, false, in_loop)
+                val err = _ssa_admit_expr(e, false, in_loop, depth + 1)
                 if err != "": return err
             case StmtKind.Var(vname, _, oe):
                 if _ssa_is_reserved_binding_name(vname):
                     return "SimpleScript: unsupported construct: {vname}"
                 if oe.?:
-                    val err = _ssa_admit_expr(oe.unwrap(), false, in_loop)
+                    val err = _ssa_admit_expr(oe.unwrap(), false, in_loop, depth + 1)
                     if err != "": return err
             case StmtKind.Assign(t, _, r):
                 match t.kind:
@@ -599,23 +607,23 @@ fn _ssa_admit_stmts(stmts: [Stmt], in_loop: bool) -> text:
                             return "SimpleScript: unsupported construct: {tname}"
                     case _:
                         pass_dn
-                val e1 = _ssa_admit_expr(t, false, in_loop)
+                val e1 = _ssa_admit_expr(t, false, in_loop, depth + 1)
                 if e1 != "": return e1
-                val e2 = _ssa_admit_expr(r, false, in_loop)
+                val e2 = _ssa_admit_expr(r, false, in_loop, depth + 1)
                 if e2 != "": return e2
             case StmtKind.For(_, it, body):
-                val e1 = _ssa_admit_expr(it, false, in_loop)
+                val e1 = _ssa_admit_expr(it, false, in_loop, depth + 1)
                 if e1 != "": return e1
-                val e2 = _ssa_admit_stmts(body.stmts, true)
+                val e2 = _ssa_admit_stmts(body.stmts, true, depth + 1)
                 if e2 != "": return e2
             case StmtKind.While(c, body):
-                val e1 = _ssa_admit_expr(c, false, in_loop)
+                val e1 = _ssa_admit_expr(c, false, in_loop, depth + 1)
                 if e1 != "": return e1
-                val e2 = _ssa_admit_stmts(body.stmts, true)
+                val e2 = _ssa_admit_stmts(body.stmts, true, depth + 1)
                 if e2 != "": return e2
             case StmtKind.Return(oe):
                 if oe.?:
-                    val err = _ssa_admit_expr(oe.unwrap(), false, in_loop)
+                    val err = _ssa_admit_expr(oe.unwrap(), false, in_loop, depth + 1)
                     if err != "": return err
             case StmtKind.Break(_):
                 if not in_loop:

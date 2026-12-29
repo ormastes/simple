@@ -1,0 +1,52 @@
+# @cover src/lib/gc_async_mut/slang/model_executor/pure/ 10%
+"""
+## Purpose and audience
+Focused robustness, overflow, and bounds regression specs for
+`std.gc_async_mut.slang.model_executor.pure`.
+
+## Compatibility and limitations
+Pure CPU-only tests; requires no native shim or GPU. Kept separate from
+`gc_slang_hardening_spec.spl` because `backend.spl` and `pure/sampler.spl`
+both define `SamplerConfig` and the bootstrap seed flags that transitive
+name collision when both are loaded in a single test entry.
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.slang.model_executor.pure.tensor_ops.{tensor_from_values, tensor_rmsnorm, tensor_softmax, tensor_attention, tensor_rope, tensor_zeros}
+use std.gc_async_mut.slang.model_executor.pure.llama_forward.{llama_config_from_json}
+use std.gc_async_mut.slang.model_executor.pure.sampler.{SamplerConfig, sampler_state_new, sampler_sample}
+use std.gc_async_mut.slang.model_executor.pure.tokenizer.{pure_tokenizer_from_json}
+use std.gc_async_mut.slang.model_executor.pure.compute_backend.{compute_open, compute_upload_f32_bytes}
+
+describe "slang pure tensor, config, sampler, and tokenizer guards":
+    it "guards compute_upload_f32_bytes against overflowing shape and negative offset":
+        val ops = compute_open("cpu").unwrap()
+        val buf: [u8] = [0, 0, 0, 0]
+        expect(compute_upload_f32_bytes(ops, buf, -1, [1]).is_err()).to_equal(true)
+        expect(compute_upload_f32_bytes(ops, buf, 0, [3000000000, 3000000000]).is_err()).to_equal(true)
+
+    it "rejects invalid llama_config_from_json dimensions":
+        val bad_heads = "{\"hidden_size\":16,\"num_attention_heads\":0,\"num_key_value_heads\":0,\"num_hidden_layers\":1,\"intermediate_size\":32,\"vocab_size\":10,\"max_position_embeddings\":16,\"rms_norm_eps\":0.00001,\"rope_theta\":10000.0,\"bos_token_id\":1,\"eos_token_id\":2}"
+        expect(llama_config_from_json(bad_heads).is_err()).to_equal(true)
+        val bad_div = "{\"hidden_size\":15,\"num_attention_heads\":4,\"num_key_value_heads\":4,\"num_hidden_layers\":1,\"intermediate_size\":32,\"vocab_size\":10,\"max_position_embeddings\":16,\"rms_norm_eps\":0.00001,\"rope_theta\":10000.0,\"bos_token_id\":1,\"eos_token_id\":2}"
+        expect(llama_config_from_json(bad_div).is_err()).to_equal(true)
+
+    it "handles empty tensors safely in tensor_ops":
+        val empty = tensor_from_values([], [0])
+        expect(tensor_rmsnorm(empty, empty, 1e-5).data.len()).to_equal(0)
+        expect(tensor_softmax(empty).data.len()).to_equal(0)
+        expect(tensor_attention(empty, empty, empty, 0, 0, 0).data.len()).to_equal(0)
+        expect(tensor_rope(empty, 0, 0, 0, 10000.0).data.len()).to_equal(0)
+        expect(tensor_zeros([-1, 4]).data.len()).to_equal(0)
+
+    it "handles empty logits and zero repetition_penalty in sampler":
+        val st = sampler_state_new(42)
+        val cfg0 = SamplerConfig(temperature: 1.0, top_k: 0, top_p: 1.0, repetition_penalty: 0.0, penalty_window: 0)
+        expect(sampler_sample(cfg0, st, tensor_from_values([], [0]), [0]).token).to_equal(0)
+        expect(sampler_sample(cfg0, st, tensor_from_values([1.0, 5.0, 2.0], [3]), [1]).token).to_equal(1)
+
+    it "rejects tokenizer json missing BOS or with negative token id":
+        val no_bos = "{\"model\":{\"vocab\": {\"a\": 0, \"b\": 1},\"merges\": [\"a b\"]}}"
+        expect(pure_tokenizer_from_json(no_bos).is_err()).to_equal(true)
+        val neg_id = "{\"model\":{\"vocab\": {\"<s>\": -1, \"a\": 0},\"merges\": [\"a a\"]}}"
+        expect(pure_tokenizer_from_json(neg_id).is_err()).to_equal(true)

@@ -7,6 +7,24 @@
 # PureTensor<T> - N-dimensional array
 # ============================================================================
 
+val _PURE_TENSOR_MAX_ELEMENTS: i64 = 16777216
+
+fn _checked_numel(shape: [i64]) -> i64:
+    """Compute element count safely, returning -1 on negative/overflow/oversized shape."""
+    var total: i64 = 1
+    var i = 0
+    while i < shape.len():
+        val dim = shape[i]
+        if dim < 0:
+            return -1
+        if dim == 0:
+            return 0
+        if total > _PURE_TENSOR_MAX_ELEMENTS / dim:
+            return -1
+        total = total * dim
+        i = i + 1
+    total
+
 class PureTensor<T>:
     """Pure Simple tensor with flat array storage."""
     data: [T]       # Flat array storage
@@ -26,16 +44,13 @@ class PureTensor<T>:
 
     fn numel() -> i64:
         """Get total number of elements."""
-        var total = 1
-        for dim in self.shape:
-            total = total * dim
-        total
+        total_elements(self.shape)
 
     static fn zeros(shape: [i64]) -> PureTensor<f64>:
         """Create tensor filled with zeros."""
-        var numel = 1
-        for dim in shape:
-            numel = numel * dim
+        val numel = _checked_numel(shape)
+        if numel < 0:
+            return PureTensor(data: [], shape: [0], strides: compute_strides([0]))
         var data: [f64] = []
         var i = 0
         while i < numel:
@@ -45,9 +60,9 @@ class PureTensor<T>:
 
     static fn ones(shape: [i64]) -> PureTensor<f64>:
         """Create tensor filled with ones."""
-        var numel = 1
-        for dim in shape:
-            numel = numel * dim
+        val numel = _checked_numel(shape)
+        if numel < 0:
+            return PureTensor(data: [], shape: [0], strides: compute_strides([0]))
         var data: [f64] = []
         var i = 0
         while i < numel:
@@ -61,9 +76,9 @@ class PureTensor<T>:
 
     static fn randn(shape: [i64]) -> PureTensor<f64>:
         """Create tensor with random values."""
-        var numel = 1
-        for dim in shape:
-            numel = numel * dim
+        val numel = _checked_numel(shape)
+        if numel < 0:
+            return PureTensor(data: [], shape: [0], strides: compute_strides([0]))
         var data: [f64] = []
         var i = 0
         while i < numel:
@@ -74,20 +89,31 @@ class PureTensor<T>:
 
     fn get(indices: [i64]) -> T:
         """Get element at multi-dimensional index."""
+        assert indices.len() == self.strides.len() and indices.len() == self.shape.len()
         var offset = 0
         var i = 0
         while i < indices.len():
-            offset = offset + indices[i] * self.strides[i]
+            val idx = indices[i]
+            assert idx >= 0 and idx < self.shape[i]
+            offset = offset + idx * self.strides[i]
             i = i + 1
+        assert offset >= 0 and offset < self.data.len()
         self.data[offset]
 
     fn set(indices: [i64], value: T):
         """Set element at multi-dimensional index."""
+        if indices.len() != self.strides.len() or indices.len() != self.shape.len():
+            return
         var offset = 0
         var i = 0
         while i < indices.len():
-            offset = offset + indices[i] * self.strides[i]
+            val idx = indices[i]
+            if idx < 0 or idx >= self.shape[i]:
+                return
+            offset = offset + idx * self.strides[i]
             i = i + 1
+        if offset < 0 or offset >= self.data.len():
+            return
         self.data[offset] = value
 
     # ------------------------------------------------------------------
@@ -120,6 +146,9 @@ class PureTensor<T>:
             return PureTensor(data: self.data, shape: self.shape, strides: self.strides)
         val rows = self.shape[0]
         val cols = self.shape[1]
+        val needed = _checked_numel([rows, cols])
+        if needed < 0 or needed > self.data.len():
+            return PureTensor(data: [], shape: [0, 0], strides: compute_strides([0, 0]))
         val out_shape = [cols, rows]
         var out: [T] = []
         var c = 0
@@ -133,23 +162,28 @@ class PureTensor<T>:
 
     fn to_string() -> text:
         """Human-readable rendering: includes both the shape and the elements."""
-        var body = ""
+        var parts: [text] = []
         var i = 0
         while i < self.data.len():
-            if i > 0:
-                body = body + ", "
-            body = body + "{self.data[i]}"
+            parts.push("{self.data[i]}")
             i = i + 1
+        val body = parts.join(", ")
         "PureTensor(shape={self.shape}, data=[{body}])"
 
 fn compute_strides(shape: [i64]) -> [i64]:
     """Compute strides for C-contiguous layout."""
     var rev_strides: [i64] = []
-    var stride = 1
+    var stride: i64 = 1
     var i = shape.len() - 1
     while i >= 0:
         rev_strides.push(stride)
-        stride = stride * shape[i]
+        val dim = if shape[i] < 0: 0 else: shape[i]
+        if dim == 0:
+            stride = 0
+        elif stride > 0 and stride <= _PURE_TENSOR_MAX_ELEMENTS / dim:
+            stride = stride * dim
+        else:
+            stride = 0
         i = i - 1
     var strides: [i64] = []
     var j = rev_strides.len() - 1
@@ -186,9 +220,9 @@ fn tensor_zeros(shape: [i64]) -> PureTensor<f64>:
 
     Workaround for: PureTensor.zeros(shape)
     """
-    var numel = 1
-    for dim in shape:
-        numel = numel * dim
+    val numel = _checked_numel(shape)
+    if numel < 0:
+        return PureTensor(data: [], shape: [0], strides: compute_strides([0]))
     var data: [f64] = []
     var i = 0
     while i < numel:
@@ -201,9 +235,9 @@ fn tensor_ones(shape: [i64]) -> PureTensor<f64>:
 
     Workaround for: PureTensor.ones(shape)
     """
-    var numel = 1
-    for dim in shape:
-        numel = numel * dim
+    val numel = _checked_numel(shape)
+    if numel < 0:
+        return PureTensor(data: [], shape: [0], strides: compute_strides([0]))
     var data: [f64] = []
     var i = 0
     while i < numel:
@@ -216,9 +250,9 @@ fn tensor_randn(shape: [i64]) -> PureTensor<f64>:
 
     Workaround for: PureTensor.randn(shape)
     """
-    var numel = 1
-    for dim in shape:
-        numel = numel * dim
+    val numel = _checked_numel(shape)
+    if numel < 0:
+        return PureTensor(data: [], shape: [0], strides: compute_strides([0]))
     var data: [f64] = []
     var i = 0
     while i < numel:
@@ -246,11 +280,9 @@ fn tensor_zeros_like(t: PureTensor<f64>) -> PureTensor<f64>:
 # ============================================================================
 
 fn total_elements(shape: [i64]) -> i64:
-    """Product of all dimension sizes (element count of `shape`)."""
-    var total = 1
-    for dim in shape:
-        total = total * dim
-    total
+    """Product of all dimension sizes (element count of `shape`). Returns 0 on negative/overflow."""
+    val total = _checked_numel(shape)
+    if total < 0: 0 else: total
 
 fn zeros_like(t: PureTensor<f64>) -> PureTensor<f64>:
     """Zero-filled tensor with the same shape as `t`."""

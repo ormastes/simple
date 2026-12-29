@@ -746,6 +746,13 @@ impl HmInferContext:
                 (kind == "struct" or kind == "class" or kind == "enum") and name != "Option" and name != "Result"
             case _: false
 
+    fn is_result_type_v1(ty: HirType) -> bool:
+        match ty.kind:
+            case HirTypeKind.Result(_, _): true
+            case HirTypeKind.Named(sym, args):
+                (args.len() == 0 or args.len() == 2) and self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Result"
+            case _: false
+
     me result_coalesce_type(ok_type: HirType, default_type: HirType, at: Span) -> HirType:
         """`result ?? d` takes d for an Err and for an Ok without a value, so it
         opens the Result and an optional payload (decision 25). The form hides
@@ -1587,13 +1594,6 @@ impl HmInferContext:
         val plain = ["int", "float", "bool", "text"]
         val is_plain = plain.contains(self.return_type_tag_v1(self.resolve(given))) and plain.contains(self.return_type_tag_v1(self.resolve(written)))
         self.report_return_type_v1(if is_plain: "plain" else: "other", value.span, given, written)
-
-    fn chain_temp_is_result_v1(opened: HirType) -> bool:
-        """Does `?` on the opened receiver of a `?.` link act on a Result?"""
-        match opened.kind:
-            case Result(_, _): true
-            case Named(sym, _): self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Result"
-            case _: false
 
     me note_try_error_v1(operand: HirType, at: Span):
         """The same for the value that `?` returns early: the error of a
@@ -2518,6 +2518,17 @@ impl HmInferContext:
             # when present, nil when absent — so its type stays optional and
             # a non-optional return position can reject it. See
             # doc/08_tracking/bug/dot_question_returns_optional_but_25_sites_return_it_as_bool_2026-08-09.md
+            case OptionalChain(oc_base, _):
+                match self.synthesize_expr(oc_base):
+                    case Ok(base_ty):
+                        val resolved_base = self.resolve(base_ty)
+                        if self.is_result_type_v1(resolved_base):
+                            # `(base?).member`; the member is not looked up here.
+                            self.note_try_error_v1(resolved_base, span)
+                            return Ok(self.fresh_var(span))
+                        Ok(HirType(kind: HirTypeKind.Optional(self.fresh_var(span)), span: span))
+                    case Err(e): Err(e)
+
             case ExistsCheck(base):
                 match self.synthesize_expr(base):
                     case Ok(base_ty):
@@ -2557,7 +2568,7 @@ impl HmInferContext:
                 match self.synthesize_expr(inner):
                     case Ok(inner_ty):
                         val resolved_inner = self.resolve(inner_ty)
-                        if hir_is_chain_temp(inner.kind) and not self.chain_temp_is_result_v1(resolved_inner):
+                        if hir_is_chain_temp(inner.kind) and not self.is_result_type_v1(resolved_inner):
                             return Ok(resolved_inner)
                         self.note_try_error_v1(resolved_inner, span)
                         match resolved_inner.kind:

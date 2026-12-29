@@ -132,3 +132,6 @@ Remaining (milestone_0058 scope):
   arithmetic temporaries, SHA-512 round locals, engine register/stack copies, the re-passed `mut` parameter
   assumption, which this change also relies on for `host_identity_key_generate_from_entropy_bytes_run_v1`).
 
+## Update 2026-12-29
+In native builds the SHA-512 state and block words were not fully wiped: wide values sat in heap boxes that the wipe
+did not reach. Fixed the same day, with the scalar limbs and the projective nonce point. See [the record](native_sha512_boxes_secret_words_unwiped_2026-12-29.md).

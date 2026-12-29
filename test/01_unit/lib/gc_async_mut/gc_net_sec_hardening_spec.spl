@@ -1,0 +1,178 @@
+"""Focused security, framing, and bounds tests for gc_async_mut net/protocol/security modules."""
+
+use std.spec.*
+use std.gc_async_mut.http_server.utilities.{is_safe_path, parse_range_header, parse_accept_header}
+use std.gc_async_mut.http_server.handler.{
+    parse_request_line, parse_cookies, parse_bearer_token, parse_multipart_boundary
+}
+use std.gc_async_mut.http_server.response.{
+    create_response, set_content_length, negotiate_content_type
+}
+use std.gc_async_mut.http_server.router.{match_route_pattern, extract_route_params}
+use std.gc_async_mut.http_client.connection.{serialize_headers, serialize_request, parse_response}
+use std.gc_async_mut.http_client.types.{parse_url, url_join}
+use std.gc_async_mut.smtp.connect.{
+    smtp_command_helo, smtp_command_ehlo, smtp_command_mail_from,
+    smtp_command_rcpt_to, smtp_command_vrfy
+}
+use std.gc_async_mut.smtp.mime.{mime_boundary_start, mime_boundary_end, mime_encode_header_value}
+use std.gc_async_mut.smtp.send.{
+    email_validate, email_format_address, email_sanitize_subject,
+    email_sanitize_body, message_build_forward, message_id_generate
+}
+use std.gc_async_mut.smtp.utilities.{base64_encode_with_line_breaks, qp_encode}
+use std.gc_async_mut.privilege.store_fs.{save_sdn, load_sdn}
+use lib.common.privilege.store.{PrivilegeStore}
+use std.gc_async_mut.security.auth.credential_store.{CredentialStore, CredentialHandle, credential_exists}
+use std.gc_async_mut.security.auth.env_config.{SecureEnvConfig}
+use std.gc_async_mut.security.auth.rotation.{SecretRotation}
+use std.gc_async_mut.security.auth.context_propagation.{
+    SecurityContextStore, current_security_context, with_security_context
+}
+use std.security.types.{SecurityContext}
+
+var _cred_callback_called = false
+
+fn _mark_cred_called(_v: text):
+    _cred_callback_called = true
+
+describe "gc_async_mut http_server hardening":
+    it "fails closed on deeply percent-encoded traversal and inverted ranges":
+        expect(is_safe_path("/srv/www/%2525252e%2525252e%2525252fsecret", "/srv/www")).to_equal(false)
+        expect(parse_range_header("bytes=100-50")).to_equal((0, -1))
+        expect(parse_range_header("bytes=10-50")).to_equal((10, 50))
+        val bad_accept = parse_accept_header("text/plain;q=9.9,application/json;q=-1")
+        expect(bad_accept.length()).to_equal(2)
+        expect(bad_accept[0][1]).to_equal(0.0)
+        expect(bad_accept[1][1]).to_equal(0.0)
+
+    it "rejects malformed request lines, cookie names, bearer tokens, and boundaries":
+        expect(parse_request_line("")).to_equal(["", "", ""])
+        expect(parse_request_line("GET /a HTTP/1.1 extra")).to_equal(["", "", ""])
+        expect(parse_request_line("GET /a")).to_equal(["", "", ""])
+        expect(parse_request_line("GET /a HTTP/1.1")).to_equal(["GET", "/a", "HTTP/1.1"])
+        expect(parse_cookies("good=1; bad name=2").length()).to_equal(1)
+        expect(parse_bearer_token("Bearer tok\r\nX: 1")).to_equal("")
+        expect(parse_bearer_token("Bearer tok extra")).to_equal("")
+        expect(parse_bearer_token("Bearer valid_tok")).to_equal("valid_tok")
+        expect(parse_multipart_boundary("multipart/form-data; boundary=a b")).to_equal("")
+
+    it "rejects negative content length and unsafe negotiated content types":
+        val r0 = create_response(200, "ok")
+        val r1 = set_content_length(r0, -5)
+        expect(r1[2].length()).to_equal(0)
+        val r2 = set_content_length(r0, 2)
+        expect(r2[2].length()).to_equal(1)
+        expect(negotiate_content_type("evil\r\nX: 1", ["application/json"])).to_equal("application/json")
+        expect(negotiate_content_type("text/html", ["application/json", "text/plain"])).to_equal("application/json")
+        expect(negotiate_content_type("text/plain", ["application/json", "text/plain"])).to_equal("text/plain")
+
+    it "rejects control bytes in router patterns":
+        expect(match_route_pattern("/users/:id\r\n", "/users/1")).to_equal(false)
+        expect(extract_route_params("/users/:id\0", "/users/1").length()).to_equal(0)
+
+describe "gc_async_mut http_client hardening":
+    it "filters injected headers and fails closed on unsafe request lines":
+        val wire_hdr = serialize_headers([("X-Ok", "1"), ("X-Bad", "a\r\nHost: evil"), ("Bad Name", "2")])
+        expect(wire_hdr).to_equal("X-Ok: 1\r\n")
+        expect(serialize_request(("GET\r\n", "http://example.com/a", [], ""))).to_equal("")
+        expect(serialize_request(("GET", "http://example.com/a\0b", [], ""))).to_equal("")
+        val ok_req = serialize_request(("GET", "http://example.com/a?x=1", [("Host", "example.com")], ""))
+        expect(ok_req).to_start_with("GET /a?x=1 HTTP/1.1\r\n")
+
+    it "validates response framing and URL controls":
+        val bad_resp = parse_response("HTTP/1.1 999 Weird\r\n\r\nbody")
+        expect(bad_resp.0).to_equal(0)
+        val ctrl_resp = parse_response("HTTP/1.1 200 OK\r\nX-A: 1\0\r\n\r\nbody")
+        expect(ctrl_resp.0).to_equal(0)
+        val good_resp = parse_response("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nBad Name: x\r\n\r\nhi")
+        expect(good_resp.0).to_equal(200)
+        expect(good_resp.2.length()).to_equal(1)
+        expect(good_resp.3).to_equal("hi")
+        expect(parse_url("http://example.com\0evil/").is_none()).to_equal(true)
+        val joined = url_join("http://example.com/a", "http://other.com/b\r\nc")
+        expect(joined.is_some()).to_equal(true)
+        expect(joined.unwrap().contains("\r")).to_equal(false)
+
+describe "gc_async_mut smtp hardening":
+    it "fails closed on CRLF, NUL, space, and angle-bracket command injection":
+        expect(smtp_command_helo("mail.example.com")).to_equal("HELO mail.example.com\r\n")
+        expect(smtp_command_helo("evil\r\nQUIT")).to_equal("")
+        expect(smtp_command_ehlo("evil\0host")).to_equal("")
+        expect(smtp_command_mail_from("a@example.com>\r\nRCPT TO:<evil@x.test")).to_equal("")
+        expect(smtp_command_rcpt_to("a b@example.com")).to_equal("")
+        expect(smtp_command_vrfy("root\r\n")).to_equal("")
+        expect(smtp_command_mail_from("ada@example.com")).to_equal("MAIL FROM:<ada@example.com>\r\n")
+
+    it "guards MIME boundaries, header values, email validation, and dot-stuffing":
+        expect(mime_boundary_start("abc\r\n")).to_equal("")
+        expect(mime_boundary_end("")).to_equal("")
+        expect(mime_encode_header_value("hello\r\nBcc: x").contains("\r")).to_equal(false)
+        expect(email_validate("a\r\nBcc:evil@x.com@b.com")).to_equal(false)
+        expect(email_validate("ada@example.com")).to_equal(true)
+        expect(email_format_address("a@b.com", "Bad\r\nName")).to_equal("")
+        expect(email_sanitize_subject("Hi\0There\r\n")).to_equal("HiThere")
+        expect(email_sanitize_body(".\n.\n.dot\nok")).to_equal("..\n..\n..dot\nok")
+        val fwd = message_build_forward("a@b.com\r\nBcc: evil@x.com", "s@b.com", "t@b.com", "Fwd", "body", "note")
+        expect(fwd.contains("\r\nBcc:")).to_equal(false)
+        expect(fwd.contains("\nBcc:")).to_equal(false)
+        expect(message_id_generate("evil.com>\r\n")).to_equal("")
+
+    it "terminates cleanly for non-positive line lengths":
+        expect(base64_encode_with_line_breaks("hi", 0)).to_equal("aGk=")
+        expect(base64_encode_with_line_breaks("hi", -4)).to_equal("aGk=")
+        expect(qp_encode("hello", 0)).to_equal("hello")
+
+describe "gc_async_mut privilege and security auth hardening":
+    it "rejects empty and control-byte privilege store paths":
+        expect(save_sdn(PrivilegeStore.new(), "").ok).to_equal(false)
+        expect(save_sdn(PrivilegeStore.new(), "/tmp/a\0b").ok).to_equal(false)
+        expect(load_sdn("").ok).to_equal(false)
+        expect(load_sdn("/tmp/a\nb").ok).to_equal(false)
+
+    it "rejects invalid credential names and negative handles":
+        var store = CredentialStore.new()
+        expect(store.resolve("").is_none()).to_equal(true)
+        expect(store.resolve("A=B").is_none()).to_equal(true)
+        expect(store.resolve("A\0B").is_none()).to_equal(true)
+        expect(credential_exists("")).to_equal(false)
+        _cred_callback_called = false
+        store.apply(CredentialHandle(_id: -2), _mark_cred_called)
+        expect(_cred_callback_called).to_equal(false)
+
+    it "rejects empty and control-byte env config paths":
+        expect(SecureEnvConfig.from_example("").is_err()).to_equal(true)
+        expect(SecureEnvConfig.from_example("/tmp/a\0b").is_err()).to_equal(true)
+
+    it "selects newest active key on same-ms rotation and rejects empty signatures":
+        var rot = SecretRotation.new()
+        val future = 4102444800000
+        rot.add_key("v1", "secret-one", future)
+        rot.rotate("v2", "secret-two", future)
+        expect(rot.current_version()).to_equal("v2")
+        expect(rot.verify_with_any("msg", "")).to_equal(false)
+        val sig = rot.sign_with_current("msg")
+        expect(rot.verify_with_any("msg", sig)).to_equal(true)
+
+    it "preserves outer context on nested same-id scope and clears expired entries":
+        var s = SecurityContextStore.new()
+        val c1 = SecurityContext.anonymous("cid-1")
+        s.set_context("cid-1", c1)
+        s.clear_expired(999999999)
+        expect(s.get_context("cid-1").is_some()).to_equal(true)
+        s.clear_expired(-1)
+        expect(s.get_context("cid-1").is_none()).to_equal(true)
+        var outer = SecurityContext.anonymous("127.0.0.1")
+        var inner = SecurityContext.anonymous("10.0.0.1")
+        val shared_id = outer.correlation_id
+        inner.correlation_id = shared_id
+        with_security_context(outer, \():
+            with_security_context(inner, \():
+                expect(current_security_context().correlation_id).to_equal(shared_id)
+                expect(current_security_context().peer_addr).to_equal("10.0.0.1")
+            )
+            expect(current_security_context().correlation_id).to_equal(shared_id)
+            expect(current_security_context().peer_addr).to_equal("127.0.0.1")
+        )
+        expect(current_security_context().is_authenticated()).to_equal(false)
+        expect(current_security_context().peer_addr).to_equal("unknown")

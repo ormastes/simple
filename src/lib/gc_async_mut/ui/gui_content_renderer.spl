@@ -190,9 +190,10 @@ class GuiRetainedRenderSession:
         self.engine = owned.engine
         val rendered = owned.result
         val gpu_fail = if not cpu_lane: _gui_gpu_lane_failure_reason(self.engine, rendered, true) else: ""
+        val expected_pixels = self.width.to_i64() * self.height.to_i64()
         if (gpu_fail != "" or rendered.fallback_required or rendered.rendered_command_count <= 0 or
             rendered.skipped_command_count != rendered.occluded_command_count or
-            rendered.pixels.len() != self.width * self.height):
+            rendered.pixels.len() != expected_pixels):
             self.seeded = false
             return false
         self.seeded = true
@@ -210,7 +211,8 @@ class GuiRetainedRenderSession:
         self.engine = owned.engine
         val rendered = owned.result
         val gpu_fail = if not cpu_lane: _gui_gpu_lane_failure_reason(self.engine, rendered, readback_frame) else: ""
-        val bad_pixels = readback_frame and rendered.pixels.len() != self.width * self.height
+        val expected_pixels = self.width.to_i64() * self.height.to_i64()
+        val bad_pixels = readback_frame and rendered.pixels.len() != expected_pixels
         if (gpu_fail != "" or rendered.fallback_required or rendered.rendered_command_count <= 0 or
             rendered.skipped_command_count != rendered.occluded_command_count or bad_pixels):
             val reason = if gpu_fail != "":
@@ -553,8 +555,9 @@ fn _gui_render_content_on_engine(
     val rendered = owned.result
     val resolved = target.backend_name()
     val gpu_fail = if not cpu_lane: _gui_gpu_lane_failure_reason(target, rendered, true) else: ""
+    val expected_pixels = width.to_i64() * height.to_i64()
     if (gpu_fail != "" or rendered.fallback_required or rendered.skipped_command_count != rendered.occluded_command_count or
-        rendered.pixels.len() != width * height):
+        rendered.pixels.len() != expected_pixels):
         val reason = if gpu_fail != "":
             gpu_fail
         elif rendered.fallback_reason != "":
@@ -1521,20 +1524,21 @@ fn _gui_content_target_index(window_id: text, width: i32, height: i32, backend: 
     -1
 
 fn _gui_cmd_signature(emb_x: i32, emb_y: i32, emb_w: i32, emb_h: i32, cmd: DrawIrCommand) -> text:
-    var style_sig = ""
+    var style_parts: [text] = []
     for prop in cmd.computed_style:
-        style_sig = style_sig + prop.key + "=" + prop.value + ";"
+        style_parts.push(prop.key + "=" + prop.value + ";")
+    val style_sig = style_parts.join("")
     val clip_sig = if cmd.clip_rect.present: "c({cmd.clip_rect.x},{cmd.clip_rect.y},{cmd.clip_rect.width},{cmd.clip_rect.height})" else: ""
     "{emb_x},{emb_y},{emb_w},{emb_h}|{cmd.kind}|{cmd.component_id}|{cmd.x},{cmd.y},{cmd.width},{cmd.height}|{cmd.color}|{cmd.text_value}|{cmd.image_uri}|{clip_sig}|{style_sig}"
 
 fn _gui_composition_signature(comp: DrawIrComposition) -> text:
-    var sig = ""
+    var parts: [text] = []
     for batch in comp.batches:
         val emb = batch.embedding
-        sig = sig + "[{batch.batch_id}:{emb.component_id}:{emb.x},{emb.y},{emb.width},{emb.height},{emb.opacity_milli}]"
+        parts.push("[{batch.batch_id}:{emb.component_id}:{emb.x},{emb.y},{emb.width},{emb.height},{emb.opacity_milli}]")
         for cmd in batch.commands:
-            sig = sig + _gui_cmd_signature(emb.x, emb.y, emb.width, emb.height, cmd) + "\n"
-    sig
+            parts.push(_gui_cmd_signature(emb.x, emb.y, emb.width, emb.height, cmd) + "\n")
+    parts.join("")
 
 fn _gui_content_damage_rects_are_local(rects: [i64], width: i32, height: i32) -> bool:
     if width <= 0 or height <= 0:
@@ -1553,7 +1557,7 @@ fn _gui_content_damage_rects_are_local(rects: [i64], width: i32, height: i32) ->
         val rect_h = rects[i + 3]
         if x < 0 or y < 0 or rect_w <= 0 or rect_h <= 0:
             return false
-        if x + rect_w > w64 or y + rect_h > h64:
+        if rect_w > w64 or rect_h > h64 or x > w64 - rect_w or y > h64 - rect_h:
             return false
         var j: i64 = 0
         while j < i:

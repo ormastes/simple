@@ -162,6 +162,8 @@ impl DbFsDriver:
         var inode_id: u64 = 0
         val idx = _find_inode_idx_locked(self.inst_id, raw)
         if idx >= 0:
+            if _dbfs_inodes[idx].kind == DbFsKind.Dir:
+                return Err(FsError.InvalidArg)
             if (flags.bits & 64u32) != 0u32 and (flags.bits & 128u32) != 0u32:
                 return Err(FsError.AlreadyExists)
             inode_id = _dbfs_inodes[idx].id
@@ -241,10 +243,12 @@ impl DbFsDriver:
 
     fn _read_handle_locked(handle: FileHandle, length: i64) -> Result<text, FsError>:
         """Read up to length bytes from open handle."""
+        if length < 0:
+            return Err(FsError.InvalidArg)
         val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
         if fd_idx < 0:
             return Err(FsError.NotFound)
-        if _dbfs_fds[fd_idx].closed:
+        if _dbfs_fds[fd_idx].closed or _dbfs_fds[fd_idx].is_dir:
             return Err(FsError.InvalidArg)
         val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
         if inode_idx < 0:
@@ -351,14 +355,10 @@ impl DbFsDriver:
         val available = inode.size - offset
         val count = if length < available: length else: available
         if self.arena_base >= 0:
-            val device = self._read_inode_bytes_from_device_locked(inode.id, offset + count)
+            val device = self._pread_inode_bytes_from_device_locked(inode.id, offset, count)
             match device:
                 Ok(bytes):
-                    val full = dbfs_bytes_to_text(bytes, bytes.len() as i64)
-                    val requested_end = offset + count
-                    val device_end: i64 = if requested_end < full.len(): requested_end else: full.len()
-                    val device_start: i64 = if offset < device_end: offset else: device_end
-                    return Ok(full[device_start:device_end])
+                    return Ok(dbfs_bytes_to_text(bytes, bytes.len() as i64))
                 Err(error):
                     return Err(error)
         val content = inode.content
@@ -374,7 +374,7 @@ impl DbFsDriver:
         val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
         if fd_idx < 0:
             return Err(FsError.NotFound)
-        if _dbfs_fds[fd_idx].closed:
+        if _dbfs_fds[fd_idx].closed or _dbfs_fds[fd_idx].is_dir:
             return Err(FsError.InvalidArg)
         val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
         if inode_idx < 0:
@@ -382,6 +382,7 @@ impl DbFsDriver:
         val old = _dbfs_inodes[inode_idx]
         if old.content_generation == 0x7FFFFFFFFFFFFFFFu64:
             return Err(FsError.TooLarge)
+        val bytes = dbfs_text_to_bytes(content)
         val new_inode = DbFsInode(
             inst_id:  old.inst_id,
             id:       old.id,
@@ -389,14 +390,14 @@ impl DbFsDriver:
             kind:     old.kind,
             name:     old.name,
             content:  content,
-            content_bytes: dbfs_text_to_bytes(content),
+            content_bytes: bytes,
             parent:   old.parent,
-            size:     content.len(),
+            size:     bytes.len() as i64,
             unlinked: old.unlinked,
         )
         _dbfs_remove_inode_locked(inode_idx)
         _dbfs_push_inode_locked(new_inode)
-        val committed = self._commit_inode_bytes_to_device_locked(old.id, dbfs_text_to_bytes(content))
+        val committed = self._commit_inode_bytes_to_device_locked(old.id, bytes)
         if committed.is_err():
             _restore_inode_locked(old)
             return Err(committed.unwrap_err())
@@ -407,7 +408,7 @@ impl DbFsDriver:
         val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
         if fd_idx < 0:
             return Err(FsError.NotFound)
-        if _dbfs_fds[fd_idx].closed:
+        if _dbfs_fds[fd_idx].closed or _dbfs_fds[fd_idx].is_dir:
             return Err(FsError.InvalidArg)
         val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
         if inode_idx < 0:
@@ -415,21 +416,22 @@ impl DbFsDriver:
         val old = _dbfs_inodes[inode_idx]
         if old.content_generation == 0x7FFFFFFFFFFFFFFFu64:
             return Err(FsError.TooLarge)
+        val copied = dbfs_slice_bytes(content, content.len() as i64)
         val new_inode = DbFsInode(
             inst_id:  old.inst_id,
             id:       old.id,
             content_generation: old.content_generation + 1u64,  # write_bytes_handle: content changed
             kind:     old.kind,
             name:     old.name,
-            content:  dbfs_bytes_to_text(content, content.len() as i64),
-            content_bytes: dbfs_slice_bytes(content, content.len() as i64),
+            content:  if self.arena_base < 0: dbfs_bytes_to_text(copied, copied.len() as i64) else: "",
+            content_bytes: copied,
             parent:   old.parent,
-            size:     content.len() as i64,
+            size:     copied.len() as i64,
             unlinked: old.unlinked,
         )
         _dbfs_remove_inode_locked(inode_idx)
         _dbfs_push_inode_locked(new_inode)
-        val committed = self._commit_inode_bytes_to_device_locked(old.id, dbfs_slice_bytes(content, content.len() as i64))
+        val committed = self._commit_inode_bytes_to_device_locked(old.id, copied)
         if committed.is_err():
             _restore_inode_locked(old)
             return Err(committed.unwrap_err())
@@ -453,36 +455,51 @@ impl DbFsDriver:
 
     fn _pwrite_handle_locked(handle: FileHandle, patch: text, offset: i64) -> Result<(), FsError>:
         """Write patch starting at offset (COW semantics)."""
-        if offset < 0:
+        val patch_len = patch.byte_len()
+        if offset < 0 or offset > 0x7FFFFFFFFFFFFFFF - patch_len:
+            return Err(FsError.InvalidArg)
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0 or _dbfs_fds[fd_idx].closed or _dbfs_fds[fd_idx].is_dir:
             return Err(FsError.InvalidArg)
         val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
         if inode_idx < 0:
             return Err(FsError.NotFound)
-        if patch.len() == 0:
+        if patch_len == 0:
             return Ok(())
         val old = _dbfs_inodes[inode_idx]
         if old.content_generation == 0x7FFFFFFFFFFFFFFFu64:
             return Err(FsError.TooLarge)
+        val patch_end = offset + patch_len
+        val image_size: i64 = if patch_end > old.size: patch_end else: old.size
+        val image_cap: i64 = if self.arena_base < 0:
+            DBFS_HOSTED_POSITIONED_MAX_BYTES
+        else:
+            dbfs_device_append_room_locked(self.inst_id, self.arena_block_count)
+        if image_cap >= 0 and image_size > image_cap:
+            return Err(FsError.TooLarge)
         val existing = match self._existing_content_bytes_locked(old):
             Ok(bytes): bytes
             Err(error): return Err(error)
-        val old_content = if self.arena_base < 0: old.content else: dbfs_bytes_to_text(existing, existing.len() as i64)
-        val old_len = old_content.len()
-        var prefix = ""
-        if offset <= old_len:
-            prefix = old_content[0:offset]
-        else:
-            var pad_parts: [text] = [old_content]
-            var p: i64 = old_len
-            while p < offset:
-                pad_parts.push("\0")
-                p = p + 1
-            prefix = pad_parts.join("")
-        val tail_start = offset + patch.len()
-        val suffix = if tail_start < old_len: old_content[tail_start:old_len] else: ""
-        val new_content = prefix + patch + suffix
-        val new_size: i64 = if new_content.len() > old.size: new_content.len() else: old.size
-        val new_bytes = dbfs_text_to_bytes(new_content)
+        val patch_bytes = dbfs_text_to_bytes(patch)
+        val old_len = existing.len() as i64
+        var new_bytes: [u8] = []
+        var i: i64 = 0
+        while i < offset:
+            if i < old_len:
+                new_bytes.push(existing[i as i32])
+            else:
+                new_bytes.push(0u8)
+            i = i + 1
+        var j: i64 = 0
+        while j < patch_bytes.len() as i64:
+            new_bytes.push(patch_bytes[j as i32])
+            j = j + 1
+        var k: i64 = offset + patch_bytes.len() as i64
+        while k < old_len:
+            new_bytes.push(existing[k as i32])
+            k = k + 1
+        val new_size = new_bytes.len() as i64
+        val new_content = if self.arena_base < 0: dbfs_bytes_to_text(new_bytes, new_size) else: ""
         val new_inode = DbFsInode(
             inst_id:  old.inst_id,
             id:       old.id,
@@ -636,7 +653,7 @@ impl DbFsDriver:
             content_generation: old.content_generation + 1u64,
             kind:     old.kind,
             name:     old.name,
-            content:  dbfs_bytes_to_text(new_bytes, new_len),
+            content:  if self.arena_base < 0: dbfs_bytes_to_text(new_bytes, new_len) else: "",
             content_bytes: new_bytes,
             parent:   old.parent,
             size:     new_size,
@@ -686,6 +703,8 @@ impl DbFsDriver:
         if idx < 0:
             return Err(FsError.NotFound)
         val old = _dbfs_inodes[idx]
+        if old.id == 1u64:
+            return Err(FsError.InvalidArg)
         val new_inode = DbFsInode(
             inst_id:  old.inst_id,
             id:       old.id,
@@ -716,15 +735,32 @@ impl DbFsDriver:
         if original_src_idx < 0:
             return Err(FsError.NotFound)
         val old = _dbfs_inodes[original_src_idx]
+        if old.id == 1u64:
+            return Err(FsError.InvalidArg)
         var replaced: Option<DbFsInode> = None
         val target_idx = _find_inode_idx_locked(self.inst_id, new_path)
         if target_idx >= 0:
-            replaced = Some(_dbfs_inodes[target_idx])
+            val target_inode = _dbfs_inodes[target_idx]
+            if target_inode.id == 1u64 or target_inode.kind != old.kind:
+                return Err(FsError.InvalidArg)
+            replaced = Some(target_inode)
             _dbfs_remove_inode_locked(target_idx)
+            _dbfs_push_inode_locked(DbFsInode(
+                inst_id: target_inode.inst_id,
+                id: target_inode.id,
+                content_generation: target_inode.content_generation,
+                kind: target_inode.kind,
+                name: target_inode.name,
+                content: target_inode.content,
+                content_bytes: target_inode.content_bytes,
+                parent: target_inode.parent,
+                size: target_inode.size,
+                unlinked: true,
+            ))
         val src_idx = _find_inode_idx_locked(self.inst_id, old_path)
         if src_idx < 0:
             match replaced:
-                Some(target): _dbfs_push_inode_locked(target)
+                Some(target): _restore_inode_locked(target)
                 None: ()
             return Err(FsError.NotFound)
         val new_inode = DbFsInode(
@@ -745,7 +781,7 @@ impl DbFsDriver:
         if persisted.is_err():
             _restore_inode_locked(old)
             match replaced:
-                Some(target): _dbfs_push_inode_locked(target)
+                Some(target): _restore_inode_locked(target)
                 None: ()
             return Err(persisted.unwrap_err())
         Ok(())
@@ -756,27 +792,35 @@ impl DbFsDriver:
         """Truncate or extend file to new_size."""
         if new_size < 0:
             return Err(FsError.InvalidArg)
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0 or _dbfs_fds[fd_idx].closed or _dbfs_fds[fd_idx].is_dir:
+            return Err(FsError.InvalidArg)
         val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
         if inode_idx < 0:
             return Err(FsError.NotFound)
         val old = _dbfs_inodes[inode_idx]
         if old.content_generation == 0x7FFFFFFFFFFFFFFFu64:
             return Err(FsError.TooLarge)
+        val image_cap: i64 = if self.arena_base < 0:
+            DBFS_HOSTED_POSITIONED_MAX_BYTES
+        else:
+            dbfs_device_append_room_locked(self.inst_id, self.arena_block_count)
+        if image_cap >= 0 and new_size > image_cap:
+            return Err(FsError.TooLarge)
         val existing = match self._existing_content_bytes_locked(old):
             Ok(bytes): bytes
             Err(error): return Err(error)
-        val old_content = if self.arena_base < 0: old.content else: dbfs_bytes_to_text(existing, existing.len() as i64)
-        var new_content: text = ""
-        if new_size <= old_content.len():
-            new_content = old_content[0:new_size]
-        else:
-            var pad_parts: [text] = [old_content]
-            var i: i64 = old_content.len()
-            while i < new_size:
-                pad_parts.push("\0")
-                i = i + 1
-            new_content = pad_parts.join("")
-        val new_bytes = dbfs_text_to_bytes(new_content)
+        val old_len = existing.len() as i64
+        var new_bytes: [u8] = []
+        val copy_len = if new_size < old_len: new_size else: old_len
+        var i: i64 = 0
+        while i < copy_len:
+            new_bytes.push(existing[i as i32])
+            i = i + 1
+        while i < new_size:
+            new_bytes.push(0u8)
+            i = i + 1
+        val new_content = if self.arena_base < 0: dbfs_bytes_to_text(new_bytes, new_size) else: ""
         val new_inode = DbFsInode(
             inst_id:  old.inst_id,
             id:       old.id,

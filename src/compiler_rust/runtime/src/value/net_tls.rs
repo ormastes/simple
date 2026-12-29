@@ -396,6 +396,7 @@ pub extern "C" fn rt_tls_client_write(conn: i64, data: crate::value::RuntimeValu
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_tls_client_write_timeout(
     conn: i64,
     data: crate::value::RuntimeValue,

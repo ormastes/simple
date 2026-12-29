@@ -34,10 +34,10 @@ pub class DxDevice:
 
 fn _dx_compute_dll_path() -> text:
     val explicit = env_get("SIMPLE_DIRECTX_DLL") ?? ""
-    if explicit != "" and file_exists(explicit):
+    if explicit != "" and not explicit.contains("\0") and file_exists(explicit):
         return explicit
     val simple_lib = env_get("SIMPLE_LIB") ?? ""
-    if simple_lib != "":
+    if simple_lib != "" and not simple_lib.contains("\0"):
         val candidate = simple_lib + "/../build/sffi/spl_directx.dll"
         if file_exists(candidate):
             return candidate
@@ -46,6 +46,8 @@ fn _dx_compute_dll_path() -> text:
     "spl_directx.dll"
 
 fn _dx_read_cstr(addr: i64, cap: i64) -> text:
+    if addr == 0 or cap <= 0:
+        return ""
     val raw = bytes_from_raw(addr, cap)
     var out: [u8] = []
     var i: i64 = 0
@@ -135,6 +137,12 @@ pub fn dx_close(dev: DxDevice):
         dev.lib = 0
 
 pub fn dx_buffer_alloc(dev: DxDevice, n_elements: i64) -> Result<DxBuffer, text>:
+    if dev.handle <= 0:
+        return Err("DirectX: device handle is closed")
+    if n_elements < 0:
+        return Err("DirectX: buffer element count {n_elements} must be >= 0")
+    if n_elements > 9223372036854775807 / 4:
+        return Err("DirectX: buffer element count {n_elements} overflows i64")
     var size = n_elements * 4
     if size < 4:
         size = 4
@@ -144,6 +152,12 @@ pub fn dx_buffer_alloc(dev: DxDevice, n_elements: i64) -> Result<DxBuffer, text>
     Ok(DxBuffer(handle: buf_h, byte_len: size, n: n_elements))
 
 pub fn dx_buffer_alloc_raw(dev: DxDevice, byte_len: i64) -> Result<DxBuffer, text>:
+    if dev.handle <= 0:
+        return Err("DirectX: device handle is closed")
+    if byte_len < 0:
+        return Err("DirectX: raw buffer byte_len {byte_len} must be >= 0")
+    if byte_len > 9223372036854775807 - 3:
+        return Err("DirectX: raw buffer byte_len {byte_len} overflows i64")
     val size = if byte_len < 4: 4 else: byte_len
     val buf_h = spl_wffi_call_i64(dev.fns["spl_dx_alloc_raw_buffer"], [dev.handle, size], 2)
     if buf_h <= 0:
@@ -151,13 +165,18 @@ pub fn dx_buffer_alloc_raw(dev: DxDevice, byte_len: i64) -> Result<DxBuffer, tex
     Ok(DxBuffer(handle: buf_h, byte_len: size, n: (size + 3) / 4))
 
 pub fn dx_buffer_free(dev: DxDevice, buf: DxBuffer):
-    if buf.handle > 0:
+    if dev.handle > 0 and buf.handle > 0:
         spl_wffi_call_i64(dev.fns["spl_dx_free_buffer"], [buf.handle], 1)
 
 pub fn dx_buffer_upload_bytes(dev: DxDevice, buf: DxBuffer, dst_off: i64, bytes: [u8], offset: i64, byte_len: i64) -> Result<i64, text>:
-    if offset < 0 or byte_len < 0 or offset + byte_len > bytes.len().to_i64():
-        return Err("DirectX: upload range {offset}+{byte_len} outside {bytes.len()} bytes")
-    if dst_off < 0 or dst_off + byte_len > buf.byte_len:
+    if dev.handle <= 0:
+        return Err("DirectX: device handle is closed")
+    if buf.handle <= 0:
+        return Err("DirectX: invalid buffer handle")
+    val src_len = bytes.len().to_i64()
+    if offset < 0 or byte_len < 0 or offset > src_len or byte_len > src_len - offset:
+        return Err("DirectX: upload range {offset}+{byte_len} outside {src_len} bytes")
+    if dst_off < 0 or dst_off > buf.byte_len or byte_len > buf.byte_len - dst_off:
         return Err("DirectX: upload of {byte_len} bytes at {dst_off} overruns buffer of {buf.byte_len} bytes")
     if byte_len == 0:
         return Ok(0)
@@ -179,6 +198,10 @@ pub fn dx_buffer_upload_bytes(dev: DxDevice, buf: DxBuffer, dst_off: i64, bytes:
     Ok(byte_len)
 
 pub fn dx_buffer_download_bytes(dev: DxDevice, buf: DxBuffer, byte_len: i64) -> Result<[u8], text>:
+    if dev.handle <= 0:
+        return Err("DirectX: device handle is closed")
+    if buf.handle <= 0:
+        return Err("DirectX: invalid buffer handle")
     if byte_len < 0 or byte_len > buf.byte_len:
         return Err("DirectX: download of {byte_len} bytes exceeds buffer of {buf.byte_len} bytes")
     if byte_len == 0:
@@ -214,6 +237,10 @@ pub fn dx_u32_bytes(values: [i64]) -> [u8]:
     out
 
 pub fn dx_kernel_hlsl(dev: DxDevice, name: text, hlsl: text, entry: text) -> Result<DxKernel, text>:
+    if dev.handle <= 0:
+        return Err("DirectX: device handle is closed")
+    if entry == "" or entry.contains("\0"):
+        return Err("DirectX: invalid HLSL entry point")
     val cached = dev.kernels.get(name)
     if cached.is_some():
         return Ok(cached.unwrap())
@@ -249,10 +276,12 @@ pub fn dx_kernel_hlsl(dev: DxDevice, name: text, hlsl: text, entry: text) -> Res
     Ok(k)
 
 pub fn dx_kernel_dxbc(dev: DxDevice, name: text, dxbc: [u8]) -> Result<DxKernel, text>:
+    if dev.handle <= 0:
+        return Err("DirectX: device handle is closed")
     val cached = dev.kernels.get(name)
     if cached.is_some():
         return Ok(cached.unwrap())
-    if dxbc.len() < 32:
+    if dxbc.len() < 32 or dxbc.len() > 67108864:
         return Err("DirectX: invalid DXBC payload length {dxbc.len()}")
     val n = dxbc.len().to_i64()
     val ptr = raw_alloc(n)
@@ -275,10 +304,26 @@ pub fn dx_kernel_dxbc(dev: DxDevice, name: text, dxbc: [u8]) -> Result<DxKernel,
     Ok(k)
 
 pub fn dx_dispatch_3d(dev: DxDevice, k: DxKernel, uavs: [DxBuffer], srvs: [DxBuffer], cbuf_bytes: [u8], gx: i64, gy: i64, gz: i64) -> Result<i64, text>:
+    if dev.handle <= 0:
+        return Err("DirectX: device handle is closed")
+    if k.handle <= 0:
+        return Err("DirectX: invalid kernel handle")
     if uavs.len() > 8 or srvs.len() > 16:
         return Err("DirectX: too many UAVs ({uavs.len()} > 8) or SRVs ({srvs.len()} > 16)")
+    if cbuf_bytes.len() > 16777216:
+        return Err("DirectX: constant buffer size {cbuf_bytes.len()} exceeds limit")
     if gx <= 0 or gy <= 0 or gz <= 0:
         return Err("DirectX: invalid grid ({gx}, {gy}, {gz})")
+    var chk_u: i64 = 0
+    while chk_u < uavs.len().to_i64():
+        if uavs[chk_u].handle <= 0:
+            return Err("DirectX: invalid UAV buffer handle at index {chk_u}")
+        chk_u = chk_u + 1
+    var chk_s: i64 = 0
+    while chk_s < srvs.len().to_i64():
+        if srvs[chk_s].handle <= 0:
+            return Err("DirectX: invalid SRV buffer handle at index {chk_s}")
+        chk_s = chk_s + 1
     val uptr = if uavs.len() > 0: raw_alloc(uavs.len().to_i64() * 8) else: 0
     val sptr = if srvs.len() > 0: raw_alloc(srvs.len().to_i64() * 8) else: 0
     val cptr = if cbuf_bytes.len() > 0: raw_alloc(cbuf_bytes.len().to_i64()) else: 0
@@ -330,4 +375,6 @@ pub fn dx_dispatch(dev: DxDevice, k: DxKernel, uavs: [DxBuffer], srvs: [DxBuffer
     dx_dispatch_3d(dev, k, uavs, srvs, dx_u32_bytes(cbuf_words), gx, 1, 1)
 
 pub fn dx_wait_idle(dev: DxDevice) -> bool:
+    if dev.handle <= 0:
+        return false
     spl_wffi_call_i64(dev.fns["spl_dx_wait_idle"], [dev.handle], 1) == 1

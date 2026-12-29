@@ -1,0 +1,148 @@
+# Focused security, robustness, and bounds unit specs for src/lib/gc_async_mut/web/**.
+
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session_html.{
+    escape_js_string, strip_script_blocks, strip_template_blocks,
+    extract_attr_value, strip_css_imports, extract_css_import_sources,
+    extract_css_import_href, _css_background_image_urls
+}
+use std.gc_async_mut.web.browser_session_cookies.{
+    parse_cookie_line, merge_cookie_text, merge_cookie_text_for_url,
+    cookie_max_age_is_expired
+}
+use std.gc_async_mut.web.browser_session_context.{
+    browser_csp_allows, browser_csp_policy_valid, browser_csp_header_sandbox,
+    BROWSER_CSP_SANDBOX_MAX_POLICY_BYTES
+}
+use std.gc_async_mut.web.browser_session_url.{
+    browser_url_form_encode, resolve_relative_url, url_protocol, url_pathname
+}
+use std.gc_async_mut.web.browser_session_ui_access.{
+    _browser_collapse_parent_segments, _browser_origin_from_url
+}
+use std.gc_async_mut.web.browser_session_loading.{
+    _simple_script_int, _url_search_params_plus_to_space,
+    _url_search_params_space_to_plus
+}
+use std.gc_async_mut.web.browser_session_modules_helpers.{split_text}
+use std.gc_async_mut.web.browser_session_modules.{module_symbol_suffix}
+use std.gc_async_mut.web.simple_browser_page.{
+    simple_browser_resolve_url, simple_browser_loading_page
+}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+
+describe "GC web HTML/JS/CSS hardening":
+    it "escapes single quotes, controls, script-closing angle brackets, and line separators in JS strings":
+        expect(escape_js_string("a\"b\\c")).to_equal("a\\\"b\\\\c")
+        expect(escape_js_string("it's")).to_equal("it\\'s")
+        expect(escape_js_string("a\nb\rc\0d")).to_equal("a\\nb\\rc\\0d")
+        expect(escape_js_string("</script>")).to_equal("\\u003c/script>")
+        expect(escape_js_string("x\u{2028}y\u{2029}z")).to_equal("x\\u2028y\\u2029z")
+
+    it "strips script and template blocks case-insensitively without eating prefix-matching tags":
+        expect(strip_script_blocks("<p>ok</p><SCRIPT>alert(1)</SCRIPT><p>end</p>")).to_equal("<p>ok</p><p>end</p>")
+        expect(strip_script_blocks("<p>ok</p><ScRiPt type='text/javascript'>x()</sCrIpT>!")).to_equal("<p>ok</p>!")
+        expect(strip_script_blocks("<scripting>keep</scripting>")).to_equal("<scripting>keep</scripting>")
+        expect(strip_template_blocks("a<TEMPLATE><div>hidden</div></TEMPLATE>b")).to_equal("ab")
+
+    it "enforces attribute name boundaries and ASCII case-insensitive lookup":
+        expect(extract_attr_value("<a data-href=\"https://evil.test\" href=\"https://good.test\">x</a>", "href")).to_equal("https://good.test")
+        expect(extract_attr_value("<a data-href=\"https://evil.test\">x</a>", "href")).to_equal("")
+        expect(extract_attr_value("<meta data-http-equiv=\"content-security-policy\" HTTP-EQUIV=\"content-type\" content=\"text/html\">", "http-equiv")).to_equal("content-type")
+        expect(extract_attr_value("<img alt=\"İ\" SRC=\"https://cdn.test/a.png\">", "src")).to_equal("https://cdn.test/a.png")
+
+    it "strips and extracts CSS @import case-insensitively and blocks unsafe background url schemes":
+        expect(strip_css_imports("@IMPORT url(https://evil.test/x.css); body { color: red; }").trim()).to_equal("body { color: red; }")
+        expect(extract_css_import_href("@IMPORT URL('https://cdn.test/a.css');")).to_equal("https://cdn.test/a.css")
+        val imports = extract_css_import_sources("https://site.test/app/", "@IMPORT 'next.css';")
+        expect(imports.len()).to_equal(1)
+        expect(imports[0].source).to_equal("https://site.test/app/next.css")
+        expect(_css_background_image_urls("background-image: url(javascript:alert(1));").len()).to_equal(0)
+        expect(_css_background_image_urls("background-image: url(vbscript:msgbox(1));").len()).to_equal(0)
+        expect(_css_background_image_urls("background-image: url(file:///etc/passwd);").len()).to_equal(0)
+        expect(_css_background_image_urls("background-image: url(https://cdn.test/bg.png);").len()).to_equal(1)
+
+describe "GC web cookie hardening":
+    it "rejects illegal ASCII control characters in cookie lines":
+        expect(parse_cookie_line("sid=abc\u{0001}def").is_none()).to_equal(true)
+        expect(parse_cookie_line("sid=abc\u{007f}def").is_none()).to_equal(true)
+        expect(parse_cookie_line("sid=abc\tdef").is_some()).to_equal(true)
+
+    it "enforces Max-Age precedence over Expires and recognizes +0/00":
+        expect(cookie_max_age_is_expired("0")).to_equal(true)
+        expect(cookie_max_age_is_expired("00")).to_equal(true)
+        expect(cookie_max_age_is_expired("+0")).to_equal(true)
+        expect(cookie_max_age_is_expired("-5")).to_equal(true)
+        expect(cookie_max_age_is_expired("60")).to_equal(false)
+        val parsed = parse_cookie_line("sid=abc; Max-Age=0; Expires=Fri, 01 Jan 2099 00:00:00 GMT")
+        match parsed:
+            Some(cookie): expect(cookie.expired).to_equal(true)
+            nil: fail("expected cookie to parse with expired=true")
+
+    it "drops oversized batch cookie headers without splitting":
+        var parts: [text] = []
+        var i = 0
+        while i < 18000:
+            parts.push("a=1")
+            i = i + 1
+        val huge = parts.join(";")
+        val existing = merge_cookie_text([], "keep=yes")
+        expect(merge_cookie_text(existing, huge).len()).to_equal(1)
+        expect(merge_cookie_text_for_url(existing, huge, "https://example.test/", true).len()).to_equal(1)
+
+describe "GC web CSP hardening":
+    it "fails closed on oversized CSP policies and normalizes CR/LF separators":
+        var parts: [text] = ["default-src "]
+        var i = 0
+        while i <= BROWSER_CSP_SANDBOX_MAX_POLICY_BYTES:
+            parts.push("a")
+            i = i + 1
+        val big = parts.join("")
+        expect(browser_csp_policy_valid(big)).to_equal(false)
+        expect(browser_csp_allows(big, "script-src", "https://a.test/", "https://a.test/app.js", false)).to_equal(false)
+        expect(browser_csp_header_sandbox(big).allow_scripts).to_equal(false)
+        expect(browser_csp_allows("script-src 'none'\r;\ndefault-src *", "script-src", "https://a.test/", "https://a.test/x.js", false)).to_equal(false)
+
+    it "does not allow wildcard source to match non-network schemes":
+        expect(browser_csp_allows("script-src *", "script-src", "https://a.test/", "https://cdn.test/a.js", false)).to_equal(true)
+        expect(browser_csp_allows("script-src *", "script-src", "https://a.test/", "javascript:alert(1)", false)).to_equal(false)
+        expect(browser_csp_allows("script-src *", "script-src", "https://a.test/", "data:text/javascript,alert(1)", false)).to_equal(false)
+        expect(browser_csp_allows("img-src *", "img-src", "https://a.test/", "file:///etc/passwd", false)).to_equal(false)
+        expect(browser_csp_allows("img-src *", "img-src", "https://a.test/", "blob:https://a.test/1", false)).to_equal(false)
+
+describe "GC web URL, UI access, and bounds hardening":
+    it "handles uppercase schemes consistently in URL helpers":
+        expect(url_protocol("HTTPS://example.test/p")).to_equal("https:")
+        expect(url_protocol("HTTP://example.test/p")).to_equal("http:")
+        expect(url_pathname("FILE:///tmp/a?q=1")).to_equal("/tmp/a")
+        expect(resolve_relative_url("https://a.test/dir/p", "HTTPS://b.test/q")).to_equal("HTTPS://b.test/q")
+        expect(simple_browser_resolve_url("https://a.test/dir/p", "HTTPS://b.test/q")).to_equal("HTTPS://b.test/q")
+        expect(simple_browser_resolve_url("https://a.test/dir/p", "DATA:text/html,hi")).to_equal("DATA:text/html,hi")
+
+    it "preserves origin when collapsing dot segments and strips credentials/query from UI origin":
+        expect(_browser_collapse_parent_segments("https://example.test/../foo")).to_equal("https://example.test/foo")
+        expect(_browser_origin_from_url("https://user:secret@example.test:8443?token=abc#frag")).to_equal("https://example.test:8443")
+        expect(_browser_origin_from_url("https://user:secret@example.test:443/path")).to_equal("https://example.test")
+
+    it "guards integer parsing overflow, NUL header injection, and UTF-8 split delimiter lengths":
+        expect(_simple_script_int("42", -1)).to_equal(42)
+        expect(_simple_script_int("-42", 0)).to_equal(-42)
+        expect(_simple_script_int("99999999999999999999", -1)).to_equal(-1)
+        expect(_simple_script_int("-99999999999999999999", -1)).to_equal(-1)
+        expect(_url_search_params_plus_to_space("a+b+c")).to_equal("a b c")
+        expect(_url_search_params_space_to_plus("a b c")).to_equal("a+b+c")
+        expect(browser_url_form_encode("a b&c")).to_equal("a+b%26c")
+        expect(split_text("a가b가c", "가").len()).to_equal(3)
+        expect(module_symbol_suffix("https://a.test/x-y.js")).to_equal("https___a_test_x_y_js")
+
+        var session = BrowserSession.new_without_runtime()
+        val hdrs = session._headers_with_session_cookie("X-Ok: 1\nX-Null: bad\0val\nHost: evil.test", "https://example.test/")
+        expect(hdrs.contains("X-Ok: 1")).to_equal(true)
+        expect(hdrs.contains("X-Null")).to_equal(false)
+        expect(hdrs.contains("Host:")).to_equal(false)
+
+    it "escapes title/url in simple_browser_loading_page":
+        val page = simple_browser_loading_page("https://a.test/<script>alert(1)</script>", 320, 240)
+        expect(page.source_html.contains("<script>alert(1)</script>")).to_equal(false)
+        expect(page.source_html).to_contain("&lt;script&gt;")

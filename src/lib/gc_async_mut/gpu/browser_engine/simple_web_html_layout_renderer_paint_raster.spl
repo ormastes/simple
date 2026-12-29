@@ -108,16 +108,17 @@ fn _fb_paint_svg_rects_clip(mut out: [u32], fbw: i32, fbh: i32, nodes: [HNode], 
     if view_parts.len() == 4:
         val view_w = view_parts[2]
         val view_h = view_parts[3]
-        view_x = view_parts[0]
-        view_y = view_parts[1]
-        if box_w.to_i64() * view_h <= box_h.to_i64() * view_w:
-            scale_num = box_w.to_i64() * 1000
-            scale_den = view_w
-        else:
-            scale_num = box_h.to_i64() * 1000
-            scale_den = view_h
-        offset_x = (box_w.to_i64() * 1000 - view_w * scale_num / scale_den) / 2
-        offset_y = (box_h.to_i64() * 1000 - view_h * scale_num / scale_den) / 2
+        if view_w > 0 and view_h > 0:
+            view_x = view_parts[0]
+            view_y = view_parts[1]
+            if box_w.to_i64() * view_h <= box_h.to_i64() * view_w:
+                scale_num = box_w.to_i64() * 1000
+                scale_den = view_w
+            else:
+                scale_num = box_h.to_i64() * 1000
+                scale_den = view_h
+            offset_x = (box_w.to_i64() * 1000 - view_w * scale_num / scale_den) / 2
+            offset_y = (box_h.to_i64() * 1000 - view_h * scale_num / scale_den) / 2
     val node_count = nodes.len() as i32
     var j = i + 1
     while j < node_count and nodes[j].parent >= i.to_i64():
@@ -1361,6 +1362,8 @@ fn _raster_clips_equal(a: ClipRect, b: ClipRect) -> bool:
 fn _raster_affine_opens_context(st: Style) -> bool:
     st.position_absolute or st.position_fixed or st.position_relative or st.position_sticky
 
+val _RASTER_PAINT_ORDER_MAX_DEPTH: i32 = 128
+
 fn _raster_emit_paint_order_ctx(
     ctx_id: i32,
     styles: [Style],
@@ -1369,6 +1372,19 @@ fn _raster_emit_paint_order_ctx(
     ctx_children: [[i32]],
     mut out: [i32]
 ) -> [i32]:
+    _raster_emit_paint_order_ctx_depth(ctx_id, styles, ctx_blocks, ctx_floats, ctx_children, 0, out)
+
+fn _raster_emit_paint_order_ctx_depth(
+    ctx_id: i32,
+    styles: [Style],
+    ctx_blocks: [[i32]],
+    ctx_floats: [[i32]],
+    ctx_children: [[i32]],
+    depth: i32,
+    mut out: [i32]
+) -> [i32]:
+    if depth >= _RASTER_PAINT_ORDER_MAX_DEPTH or ctx_id < 0 or ctx_id >= ctx_children.len():
+        return out
     if ctx_id > 0:
         out.push(ctx_id - 1)
     val children = ctx_children[ctx_id]
@@ -1391,8 +1407,8 @@ fn _raster_emit_paint_order_ctx(
         if best_idx >= 0:
             neg_used[best_idx] = true
             emitted = true
-            out = _raster_emit_paint_order_ctx(
-                children[best_idx] + 1, styles, ctx_blocks, ctx_floats, ctx_children, out)
+            out = _raster_emit_paint_order_ctx_depth(
+                children[best_idx] + 1, styles, ctx_blocks, ctx_floats, ctx_children, depth + 1, out)
     # Normal-flow blocks then floats inside this context.
     for b in ctx_blocks[ctx_id]:  # cpu-lane-loop-ok: normal-flow nodes of this context
         out.push(b)
@@ -1401,8 +1417,8 @@ fn _raster_emit_paint_order_ctx(
     # z == 0 positioned/transformed child contexts in tree order.
     for cnode in children:  # cpu-lane-loop-ok: zero-z child contexts of this context
         if styles[cnode].z_index == 0:
-            out = _raster_emit_paint_order_ctx(
-                cnode + 1, styles, ctx_blocks, ctx_floats, ctx_children, out)
+            out = _raster_emit_paint_order_ctx_depth(
+                cnode + 1, styles, ctx_blocks, ctx_floats, ctx_children, depth + 1, out)
     # Positive z-index child contexts sorted ascending (ties in tree order).
     var pos_used: [bool] = [false; children.len()]
     emitted = true
@@ -1422,8 +1438,8 @@ fn _raster_emit_paint_order_ctx(
         if best_idx >= 0:
             pos_used[best_idx] = true
             emitted = true
-            out = _raster_emit_paint_order_ctx(
-                children[best_idx] + 1, styles, ctx_blocks, ctx_floats, ctx_children, out)
+            out = _raster_emit_paint_order_ctx_depth(
+                children[best_idx] + 1, styles, ctx_blocks, ctx_floats, ctx_children, depth + 1, out)
     out
 
 fn _raster_paint_order(nodes: [HNode], styles: [Style]) -> [i32]:

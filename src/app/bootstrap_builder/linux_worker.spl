@@ -7,7 +7,7 @@ use app.io.env_ops.{env_vars, env_get}
 use app.io.file_ops.{file_exists, file_hash_sha256, file_is_regular_no_follow, file_read_regular_no_follow_bounded, file_atomic_write}
 use app.io.time_ops.{sleep_ms}
 use app.bootstrap_builder.cli_args.{builder_cli_parse_v1}
-use app.bootstrap_builder.contracts.{BuildTaskV1, BuildInputV1, BuildResultV1, builder_validate_task_v1, builder_task_identity_v1, builder_identifier_valid_v1}
+use app.bootstrap_builder.contracts.{BuildTaskV1, BuildInputV1, BuildResultV1, builder_validate_task_v1, builder_task_identity_v1, builder_identifier_valid_v1, builder_digest_valid_v1}
 use app.bootstrap_builder.codec.{builder_read_task_v1, builder_write_result_v1}
 use app.bootstrap_builder.link_inputs.{builder_link_inputs_match_v1,
     builder_regular_input_parents_safe_v1}
@@ -25,14 +25,15 @@ use std.nogc_sync_mut.io.linux_process_owner.{LinuxProcessInputV1, LinuxProcessR
 
 fn builder_linux_absolute_v1(path: text) -> bool:
     path.starts_with("/") and not path.contains("\0") and
+        not path.contains("\r") and not path.contains("\n") and
         not path.contains("/../") and not path.ends_with("/..")
 
 pub fn builder_linux_parse_required_memory_v1(value: text) -> Result<i64, text>:
-    if value == "" or value.byte_len() > 16 or value.substring(0, 1) == "0":
+    if value == "" or value.byte_len() > 16 or (value.byte_at(0) as i64) == 48:
         return Err("pre-spawn memory requirement missing or invalid")
     var bytes: i64 = 0
-    for index in 0..value.len():
-        val digit = value.char_code_at(index) - 48
+    for index in 0..value.byte_len():
+        val digit = (value.byte_at(index) as i64) - 48
         if digit < 0 or digit > 9:
             return Err("pre-spawn memory requirement missing or invalid")
         bytes = bytes * 10 + digit
@@ -115,7 +116,7 @@ fn builder_linux_outputs_v1(task: BuildTaskV1, root: text) -> Result<[BuildInput
         val digest_opt = file_hash_sha256(path)
         if digest_opt.is_none(): return Err("cannot hash output: " + relative)
         val digest = digest_opt.unwrap()
-        if digest.len() != 64: return Err("cannot hash output: " + relative)
+        if not builder_digest_valid_v1(digest): return Err("cannot hash output: " + relative)
         outputs = outputs.push(BuildInputV1(relative, digest))
     Ok(outputs)
 

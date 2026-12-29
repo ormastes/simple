@@ -2,6 +2,7 @@
 # All integers are explicit little-endian values; no native structs or pointers
 # are serialized. The reader validates the complete directory before decoding.
 
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
 use std.common.crypto.sha256.{sha256_bytes}
 use std.common.crypto.types.{bytes_to_hex}
 use std.common.encoding.external_text.{bytes_to_text_checked}
@@ -63,13 +64,7 @@ fn _append_digest(out: [u8], digest: [u8]):
 fn _digest_matches(data: [u8], expected: [u8]) -> bool:
     if expected.len() != 32:
         return false
-    val actual = _digest(data)
-    var i = 0
-    while i < 32:
-        if actual[i] != expected[i]:
-            return false
-        i = i + 1
-    true
+    constant_time_compare_bytes(_digest(data), expected)
 
 fn _text_bytes(value: text) -> [u8]:
     value.to_bytes()
@@ -290,18 +285,18 @@ fn _text_in(values: [text], wanted: text) -> bool:
     false
 
 fn _is_hex_digest(value: text) -> bool:
-    if value.len() != 64: return false
+    if value.byte_len() != 64: return false
     var i = 0
-    while i < value.len():
-        val ch = value.slice(i, i + 1)
-        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
+    while i < 64:
+        val b = value.byte_at(i)
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)):
             return false
         i = i + 1
     true
 
 fn _safe_provider_path(value: text) -> bool:
     val approved = value.starts_with("build/providers/") or value.starts_with("/sys/providers/") or value.starts_with("/usr/lib/simple/providers/") or value.starts_with("/usr/local/lib/simple/providers/")
-    approved and not value.contains("/../") and not value.ends_with("/..") and not value.contains("//") and not value.contains("\\")
+    approved and not value.contains("\0") and not value.contains("/../") and not value.ends_with("/..") and not value.contains("/./") and not value.ends_with("/.") and not value.ends_with("/") and not value.contains("//") and not value.contains("\\")
 
 fn _decode_provider_cli(image: SimpleCompositionImageV1, data: [u8], offset: i64, length: i64) -> Result<SimpleCompositionImageV1, text>:
     val cur = _SciCursorV1(data: data, pos: offset, end: offset + length, error: "")
@@ -424,7 +419,7 @@ fn _decode_apps(data: [u8], offset: i64, length: i64) -> Result<SimpleCompositio
         while j < apps.len():
             if apps[j].app_id == app_id: return Err("composition-error: duplicate-app-id: " + app_id)
             j = j + 1
-        if not artifact.starts_with("/") or artifact.contains("/../") or artifact.ends_with("/..") or artifact.contains("//"):
+        if not artifact.starts_with("/") or artifact.contains("\0") or artifact.contains("\\") or artifact.contains("/../") or artifact.ends_with("/..") or artifact.contains("/./") or artifact.ends_with("/.") or artifact.ends_with("/") or artifact.contains("//"):
             return Err("composition-error: unsafe-artifact-path: " + artifact)
         apps.push(SimpleAppRecordV1(app_id: app_id, display_name: name, artifact_path: artifact, icon: icon, shortcut: shortcut, associations: associations, capabilities: capabilities))
         i = i + 1

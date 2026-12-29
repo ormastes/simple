@@ -25,11 +25,25 @@ class SimpleDapSession:
     breakpoints: [SimpleDapBreakpoint]
     exception_filters: [text]
 
+val DAP_MAX_CONTENT_LENGTH: i64 = 16777216
+val DAP_MAX_HEADER_LINES: i64 = 100
+
+fn _dap_has_nul(s: text) -> bool:
+    for ch in s.chars():
+        if ch.char_code_at(0) == 0:
+            return true
+    false
+
 impl SimpleDapSession:
     static fn new() -> SimpleDapSession:
         SimpleDapSession(program: "", content: "", current_line: 1, breakpoints: [], exception_filters: [])
 
     me launch(program: text):
+        if _dap_has_nul(program):
+            self.program = ""
+            self.content = ""
+            self.current_line = 1
+            return
         self.program = program
         if val content = rt_file_read_text(program):
             self.content = content
@@ -63,22 +77,27 @@ impl SimpleDapSession:
         _dap_line_has_exception(self.content, self.current_line)
 
     me continue_to_next_breakpoint() -> text:
-        var target: i64 = 0
-        var target_index = -1
-        var i = 0
-        while i < self.breakpoints.len():
-            val bp = self.breakpoints[i]
-            if bp.line > self.current_line:
-                if target == 0 or bp.line < target:
-                    target = bp.line
-                    target_index = i
-            i = i + 1
-        if self.exception_active():
-            val exception_line = _dap_next_exception_line(self.content, self.current_line)
-            if exception_line > 0 and (target == 0 or exception_line < target):
-                self.current_line = exception_line
-                return "exception"
-        if target > 0:
+        # Iterative loop guarantees O(1) stack space when skipping unmet breakpoints.
+        var steps = 0
+        while steps <= self.breakpoints.len():
+            steps = steps + 1
+            var target: i64 = 0
+            var target_index = -1
+            var i = 0
+            while i < self.breakpoints.len():
+                val bp = self.breakpoints[i]
+                if bp.line > self.current_line:
+                    if target == 0 or bp.line < target:
+                        target = bp.line
+                        target_index = i
+                i = i + 1
+            if self.exception_active():
+                val exception_line = _dap_next_exception_line(self.content, self.current_line)
+                if exception_line > 0 and (target == 0 or exception_line < target):
+                    self.current_line = exception_line
+                    return "exception"
+            if target <= 0:
+                return "terminated"
             self.current_line = target
             if target_index >= 0:
                 var bp = self.breakpoints[target_index]
@@ -87,9 +106,9 @@ impl SimpleDapSession:
                 if bp.log_message != "":
                     return "log"
                 if not _dap_breakpoint_hit_condition_met(bp):
-                    return self.continue_to_next_breakpoint()
+                    continue
                 if not _dap_breakpoint_condition_met(self.content, self.current_line, bp.condition):
-                    return self.continue_to_next_breakpoint()
+                    continue
             return "breakpoint"
         "terminated"
 
@@ -110,46 +129,30 @@ fn _dap_log(message: text):
     rt_stderr_write("[simple-dap] " + message + "\n")
 
 fn _dap_json_escape(s: text) -> text:
-    var result = ""
-    var i = 0
-    while i < s.len():
-        val ch = s.char_at(i)
+    var parts: [text] = []
+    for ch in s.chars():
         if ch == "\"":
-            result = result + "\\\""
+            parts.push("\\\"")
         elif ch == "\\":
-            result = result + "\\\\"
+            parts.push("\\\\")
         elif ch == "\n":
-            result = result + "\\n"
+            parts.push("\\n")
         elif ch == "\r":
-            result = result + "\\r"
+            parts.push("\\r")
         elif ch == "\t":
-            result = result + "\\t"
+            parts.push("\\t")
         else:
-            result = result + ch
-        i = i + 1
-    result
+            parts.push(ch)
+    parts.join("")
 
 fn _dap_split_lines(content: text) -> [text]:
-    var lines: [text] = []
-    var start = 0
-    var i = 0
-    while i < content.len():
-        if content.char_at(i) == "\n":
-            lines.push(content.slice(start, i))
-            start = i + 1
-        i = i + 1
-    if start <= content.len():
-        lines.push(content.slice(start, content.byte_len()))
-    lines
+    content.split("\n")
 
 fn _dap_basename(path: text) -> text:
-    var start = 0
-    var i = 0
-    while i < path.len():
-        if path.char_at(i) == "/":
-            start = i + 1
-        i = i + 1
-    path.slice(start, path.byte_len())
+    val idx = path.last_index_of("/") ?? -1
+    if idx < 0:
+        return path
+    path.slice(idx + 1, path.byte_len())
 
 fn _dap_line_exists(content: text, line: i64) -> bool:
     val lines = _dap_split_lines(content)
@@ -167,7 +170,7 @@ fn _dap_first_executable_line(content: text) -> i64:
 
 fn _dap_next_executable_line(content: text, current_line: i64) -> i64:
     val lines = _dap_split_lines(content)
-    var i = current_line
+    var i = if current_line < 0: 0 else: current_line
     while i < lines.len():
         val trimmed = lines[i].trim()
         if trimmed != "" and not trimmed.starts_with("#"):
@@ -175,18 +178,21 @@ fn _dap_next_executable_line(content: text, current_line: i64) -> i64:
         i = i + 1
     current_line
 
+fn _dap_line_text_has_exception(line_text: text) -> bool:
+    val trimmed = line_text.trim()
+    trimmed.starts_with("panic(") or trimmed.starts_with("raise ") or trimmed.contains(" panic(")
+
 fn _dap_line_has_exception(content: text, line: i64) -> bool:
     val lines = _dap_split_lines(content)
     if line < 1 or line > lines.len():
         return false
-    val trimmed = lines[line - 1].trim()
-    trimmed.starts_with("panic(") or trimmed.starts_with("raise ") or trimmed.contains(" panic(")
+    _dap_line_text_has_exception(lines[line - 1])
 
 fn _dap_next_exception_line(content: text, current_line: i64) -> i64:
     val lines = _dap_split_lines(content)
-    var i = current_line
+    var i = if current_line < 0: 0 else: current_line
     while i < lines.len():
-        if _dap_line_has_exception(content, i + 1):
+        if _dap_line_text_has_exception(lines[i]):
             return i + 1
         i = i + 1
     0
@@ -196,18 +202,14 @@ fn _dap_source_variables_json(content: text) -> text:
 
 fn _dap_source_variables_json_until(content: text, max_line: i64) -> text:
     val lines = _dap_split_lines(content)
-    var vars = "["
-    var first = true
+    var entries: [text] = []
     var i = 0
     while i < lines.len() and i < max_line:
         val parsed = _dap_parse_variable_line(lines[i])
         if parsed.0 != "":
-            if not first:
-                vars = vars + ","
-            vars = vars + "{\"name\":\"" + _dap_json_escape(parsed.0) + "\",\"value\":\"" + _dap_json_escape(parsed.1) + "\",\"type\":\"text\",\"variablesReference\":0}"
-            first = false
+            entries.push("{\"name\":\"" + _dap_json_escape(parsed.0) + "\",\"value\":\"" + _dap_json_escape(parsed.1) + "\",\"type\":\"text\",\"variablesReference\":0}")
         i = i + 1
-    vars + "]"
+    "[" + entries.join(",") + "]"
 
 fn _dap_source_variable_value(content: text, name: text) -> text:
     _dap_source_variable_value_until(content, name, _dap_split_lines(content).len())
@@ -275,15 +277,18 @@ fn _dap_read_chars(count: i64) -> text:
 fn _dap_parse_content_length(header_line: text) -> i64:
     val prefix = "Content-Length:"
     if not header_line.starts_with(prefix):
-        return 0
+        return -1
     val trimmed = header_line.slice(prefix.byte_len(), header_line.byte_len()).trim()
+    if trimmed.byte_len() == 0:
+        return -1
     var result: i64 = 0
-    var i = 0
-    while i < trimmed.len():
-        val ch = trimmed.char_at(i)
-        if ch >= "0" and ch <= "9":
-            result = result * 10 + (ch.char_code_at(0) - "0".char_code_at(0))
-        i = i + 1
+    for ch in trimmed.chars():
+        if ch < "0" or ch > "9":
+            return -1
+        val digit = (ch.char_code_at(0) - "0".char_code_at(0)) as i64
+        if result > (DAP_MAX_CONTENT_LENGTH - digit) / 10:
+            return -1
+        result = result * 10 + digit
     result
 
 fn _dap_find_text(s: text, needle: text) -> i64:
@@ -303,37 +308,35 @@ fn _dap_extract_field(json: text, key: text) -> text:
         return ""
     val after = json.slice(idx + search.byte_len(), json.byte_len()).trim()
     if after.starts_with("\""):
-        var result = ""
-        var i = 1
+        var parts: [text] = []
         var escaped = false
-        while i < after.len():
-            val ch = after.char_at(i)
+        var first = true
+        for ch in after.chars():
+            if first:
+                first = false
+                continue
             if escaped:
                 if ch == "n":
-                    result = result + "\n"
+                    parts.push("\n")
                 elif ch == "r":
-                    result = result + "\r"
+                    parts.push("\r")
                 elif ch == "t":
-                    result = result + "\t"
+                    parts.push("\t")
                 else:
-                    result = result + ch
+                    parts.push(ch)
                 escaped = false
             elif ch == "\\":
                 escaped = true
             elif ch == "\"":
-                return result
+                return parts.join("")
             else:
-                result = result + ch
-            i = i + 1
-        return result
+                parts.push(ch)
+        return parts.join("")
     var parts: [text] = []
-    var j = 0
-    while j < after.len():
-        val ch2 = after.char_at(j)
+    for ch2 in after.chars():
         if ch2 == "," or ch2 == "}" or ch2 == "]" or ch2 == " " or ch2 == "\n" or ch2 == "\r":
             return parts.join("")
         parts.push(ch2)
-        j = j + 1
     parts.join("")
 
 fn _dap_extract_string_array_field(json: text, key: text) -> [text]:
@@ -342,31 +345,39 @@ fn _dap_extract_string_array_field(json: text, key: text) -> [text]:
     val idx = _dap_find_text(json, search)
     if idx < 0:
         return result
-    val open = _dap_find_text(json.slice(idx + search.byte_len(), json.byte_len()), "[")
+    val tail = json.slice(idx + search.byte_len(), json.byte_len())
+    val open = _dap_find_text(tail, "[")
     if open < 0:
         return result
-    var i = idx + search.byte_len() + open + 1
-    while i < json.len() and json.char_at(i) != "]":
-        if json.char_at(i) == "\"":
-            var value = ""
-            var j = i + 1
-            var escaped = false
-            while j < json.len():
-                val ch = json.char_at(j)
-                if escaped:
-                    value = value + ch
-                    escaped = false
-                elif ch == "\\":
-                    escaped = true
-                elif ch == "\"":
-                    result.push(value)
-                    i = j + 1
-                    j = json.len()
+    val arr_text = tail.slice(open + 1, tail.byte_len())
+    var in_str = false
+    var escaped = false
+    var current: [text] = []
+    for ch in arr_text.chars():
+        if in_str:
+            if escaped:
+                if ch == "n":
+                    current.push("\n")
+                elif ch == "r":
+                    current.push("\r")
+                elif ch == "t":
+                    current.push("\t")
                 else:
-                    value = value + ch
-                j = j + 1
+                    current.push(ch)
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                result.push(current.join(""))
+                current = []
+                in_str = false
+            else:
+                current.push(ch)
         else:
-            i = i + 1
+            if ch == "\"":
+                in_str = true
+            elif ch == "]":
+                return result
     result
 
 fn _dap_extract_breakpoints(json: text) -> [SimpleDapBreakpoint]:
@@ -377,33 +388,51 @@ fn _dap_extract_breakpoints(json: text) -> [SimpleDapBreakpoint]:
         val line = _dap_extract_field(json, "line").to_int() ?? 1
         result.push(SimpleDapBreakpoint(line: line, condition: "", log_message: "", hit_condition: "", hits: 0))
         return result
-    val open = _dap_find_text(json.slice(idx + search.byte_len(), json.byte_len()), "[")
+    val tail = json.slice(idx + search.byte_len(), json.byte_len())
+    val open = _dap_find_text(tail, "[")
     if open < 0:
         return result
-    var i = idx + search.byte_len() + open + 1
+    val arr_text = tail.slice(open + 1, tail.byte_len())
     var depth = 0
-    var start = -1
-    while i < json.len():
-        val ch = json.char_at(i)
-        if ch == "{":
-            if depth == 0:
-                start = i
+    var in_str = false
+    var escaped = false
+    var item_parts: [text] = []
+    for ch in arr_text.chars():
+        if in_str:
+            if depth > 0:
+                item_parts.push(ch)
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_str = false
+            continue
+        if ch == "\"":
+            in_str = true
+            if depth > 0:
+                item_parts.push(ch)
+        elif ch == "{":
             depth = depth + 1
+            item_parts.push(ch)
         elif ch == "}":
-            depth = depth - 1
-            if depth == 0 and start >= 0:
-                val item = json.slice(start, i + 1)
-                result.push(SimpleDapBreakpoint(
-                    line: _dap_extract_field(item, "line").to_int() ?? 1,
-                    condition: _dap_extract_field(item, "condition"),
-                    log_message: _dap_extract_field(item, "logMessage"),
-                    hit_condition: _dap_extract_field(item, "hitCondition"),
-                    hits: 0
-                ))
-                start = -1
+            if depth > 0:
+                item_parts.push(ch)
+                depth = depth - 1
+                if depth == 0:
+                    val item = item_parts.join("")
+                    item_parts = []
+                    result.push(SimpleDapBreakpoint(
+                        line: _dap_extract_field(item, "line").to_int() ?? 1,
+                        condition: _dap_extract_field(item, "condition"),
+                        log_message: _dap_extract_field(item, "logMessage"),
+                        hit_condition: _dap_extract_field(item, "hitCondition"),
+                        hits: 0
+                    ))
         elif ch == "]" and depth == 0:
             return result
-        i = i + 1
+        elif depth > 0:
+            item_parts.push(ch)
     result
 
 fn _dap_request_seq(json: text) -> i64:
@@ -416,37 +445,34 @@ fn _dap_frame(json: text) -> text:
     "Content-Length: " + str(json.byte_len()) + "\r\n\r\n" + json
 
 fn _dap_response(req_seq: i64, command: text, body: text) -> text:
-    var json = "{"
-    json = json + "\"seq\":" + str(req_seq + 1000)
-    json = json + ",\"type\":\"response\""
-    json = json + ",\"request_seq\":" + str(req_seq)
-    json = json + ",\"success\":true"
-    json = json + ",\"command\":\"" + command + "\""
+    val esc_cmd = _dap_json_escape(command)
+    var parts: [text] = [
+        "{\"seq\":" + str(req_seq + 1000),
+        ",\"type\":\"response\"",
+        ",\"request_seq\":" + str(req_seq),
+        ",\"success\":true",
+        ",\"command\":\"" + esc_cmd + "\""
+    ]
     if body != "":
-        json = json + ",\"body\":" + body
-    json = json + "}"
-    json
+        parts.push(",\"body\":" + body)
+    parts.push("}")
+    parts.join("")
 
 fn _dap_error_response(req_seq: i64, command: text, message: text) -> text:
-    var json = "{"
-    json = json + "\"seq\":" + str(req_seq + 1000)
-    json = json + ",\"type\":\"response\""
-    json = json + ",\"request_seq\":" + str(req_seq)
-    json = json + ",\"success\":false"
-    json = json + ",\"command\":\"" + command + "\""
-    json = json + ",\"message\":\"" + _dap_json_escape(message) + "\""
-    json = json + "}"
-    json
+    val esc_cmd = _dap_json_escape(command)
+    "{\"seq\":" + str(req_seq + 1000) + ",\"type\":\"response\",\"request_seq\":" + str(req_seq) + ",\"success\":false,\"command\":\"" + esc_cmd + "\",\"message\":\"" + _dap_json_escape(message) + "\"}"
 
 fn _dap_event(seq: i64, event: text, body: text) -> text:
-    var json = "{"
-    json = json + "\"seq\":" + str(seq)
-    json = json + ",\"type\":\"event\""
-    json = json + ",\"event\":\"" + event + "\""
+    val esc_event = _dap_json_escape(event)
+    var parts: [text] = [
+        "{\"seq\":" + str(seq),
+        ",\"type\":\"event\"",
+        ",\"event\":\"" + esc_event + "\""
+    ]
     if body != "":
-        json = json + ",\"body\":" + body
-    json = json + "}"
-    json
+        parts.push(",\"body\":" + body)
+    parts.push("}")
+    parts.join("")
 
 fn _dap_body_for(command: text, json: text, session: SimpleDapSession) -> text:
     if command == "initialize":
@@ -463,22 +489,21 @@ fn _dap_body_for(command: text, json: text, session: SimpleDapSession) -> text:
         return session.evaluate_body(_dap_extract_field(json, "expression"))
     if command == "setBreakpoints":
         val requested = _dap_extract_breakpoints(json)
-        var body = "{\"breakpoints\":["
-        var first = true
+        var entries: [text] = []
         for bp in requested:
             val verified = session.set_breakpoint(bp)
-            if not first:
-                body = body + ","
-            body = body + "{\"verified\":" + (if verified then "true" else "false") + ",\"line\":" + str(bp.line)
+            var bp_parts: [text] = [
+                "{\"verified\":" + (if verified then "true" else "false") + ",\"line\":" + str(bp.line)
+            ]
             if bp.condition != "":
-                body = body + ",\"message\":\"condition: " + _dap_json_escape(bp.condition) + "\""
+                bp_parts.push(",\"message\":\"condition: " + _dap_json_escape(bp.condition) + "\"")
             if bp.log_message != "":
-                body = body + ",\"message\":\"logpoint: " + _dap_json_escape(bp.log_message) + "\""
+                bp_parts.push(",\"message\":\"logpoint: " + _dap_json_escape(bp.log_message) + "\"")
             if bp.hit_condition != "":
-                body = body + ",\"message\":\"hit: " + _dap_json_escape(bp.hit_condition) + "\""
-            body = body + "}"
-            first = false
-        return body + "]}"
+                bp_parts.push(",\"message\":\"hit: " + _dap_json_escape(bp.hit_condition) + "\"")
+            bp_parts.push("}")
+            entries.push(bp_parts.join(""))
+        return "{\"breakpoints\":[" + entries.join(",") + "]}"
     if command == "setExceptionBreakpoints":
         session.set_exception_filters(_dap_extract_string_array_field(json, "filters"))
         return "{}"
@@ -492,7 +517,7 @@ fn _dap_handle(json: text, session: SimpleDapSession) -> [text]:
         return out
     if command == "launch":
         val program = _dap_extract_field(json, "program")
-        if program == "" or not file_exists(program):
+        if program == "" or _dap_has_nul(program) or not file_exists(program):
             out.push(_dap_error_response(req_seq, command, "program not found: " + program))
             return out
         session.launch(program)
@@ -533,7 +558,7 @@ fn simple_dap_server_main():
         if not running:
             return
         var content_length: i64 = 0
-        for _hiter in range(0, 100):
+        for _hiter in range(0, DAP_MAX_HEADER_LINES):
             val header_line = _dap_read_line()
             if header_line == "":
                 running = false
@@ -541,10 +566,14 @@ fn simple_dap_server_main():
             if header_line.starts_with("Content-Length:"):
                 content_length = _dap_parse_content_length(header_line)
                 break
-        if content_length <= 0:
+        if content_length <= 0 or content_length > DAP_MAX_CONTENT_LENGTH:
             continue
         val _sep = _dap_read_line()
         val json = _dap_read_chars(content_length)
+        if json.byte_len() < content_length:
+            _dap_log("short read on framed body; stopping")
+            running = false
+            return
         val command = _dap_extract_field(json, "command")
         _dap_log("recv command=" + command)
         val responses = _dap_handle(json, session)

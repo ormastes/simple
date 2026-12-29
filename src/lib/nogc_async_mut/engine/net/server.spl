@@ -7,6 +7,14 @@ struct ClientInfo:
     connected: bool
     last_tick: i32
 
+fn _is_safe_net_address(address: text) -> bool:
+    if address.len() == 0 or address.len() > 256:
+        return false
+    not address.contains("\0") and not address.contains("\r") and not address.contains("\n")
+
+fn _is_valid_latency(latency: f64) -> bool:
+    latency == latency and latency - latency == 0.0 and latency >= 0.0
+
 class GameServer:
     clients: [ClientInfo]
     max_clients: i32
@@ -17,8 +25,10 @@ class GameServer:
 
 impl GameServer:
     static fn new(max_clients: i32, tick_rate: i32) -> GameServer:
+        val safe_max = if max_clients < 0: 0 else: max_clients
+        val safe_rate = if tick_rate < 1: 1 else: tick_rate
         GameServer(
-            clients: [], max_clients: max_clients, tick_rate: tick_rate,
+            clients: [], max_clients: safe_max, tick_rate: safe_rate,
             current_tick: 0, next_client_id: 1, running: false
         )
 
@@ -29,7 +39,9 @@ impl GameServer:
         self.running = false
 
     me connect_client(address: text) -> i32:
-        if self.clients.len() >= self.max_clients:
+        if not _is_safe_net_address(address):
+            return -1
+        if self.max_clients <= 0 or self.client_count() >= self.max_clients:
             return -1
         val cid = self.next_client_id
         self.next_client_id = self.next_client_id + 1
@@ -37,6 +49,15 @@ impl GameServer:
             client_id: cid, address: address, latency_ms: 0.0,
             connected: true, last_tick: self.current_tick
         )
+        # Reuse a disconnected slot once the table reaches max_clients to avoid unbounded growth.
+        if self.clients.len() >= self.max_clients:
+            var i = 0
+            while i < self.clients.len():
+                if not self.clients[i].connected:
+                    self.clients[i] = info
+                    return cid
+                i = i + 1
+            return -1
         self.clients.push(info)
         cid
 
@@ -60,6 +81,8 @@ impl GameServer:
         self.current_tick = self.current_tick + 1
 
     me update_client_latency(client_id: i32, latency: f64):
+        if not _is_valid_latency(latency):
+            return
         var i = 0
         while i < self.clients.len():
             if self.clients[i].client_id == client_id:

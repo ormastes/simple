@@ -18,7 +18,10 @@
 type Exists = bool
 type Deleted = bool
 
-use std.io.{dir_create, file_hash_sha256}
+use std.io.{dir_create}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
 
 # Import app.io functions used via local wrappers to avoid name collisions
 extern fn rt_file_read_text(path: text) -> text?
@@ -36,6 +39,32 @@ val RUNS_DIR = "build/experiments/runs"
 val BLOBS_DIR = "build/experiments/blobs"
 val INDEX_FILE = "build/experiments/index.sdn"
 
+fn _is_safe_id(id: text) -> bool:
+    """Validate run identifiers against path separators, traversal, and NUL bytes."""
+    if id == "" or id == "." or id == "..":
+        return false
+    if id.contains("/") or id.contains("\\") or id.contains("..") or id.contains("\0"):
+        return false
+    true
+
+fn _is_valid_blob_hash(hash: text) -> bool:
+    """Validate content-addressed blob hash (at least 2 ASCII hex characters)."""
+    if hash.len() < 2:
+        return false
+    var i = 0
+    while i < hash.len():
+        val ch = hash[i:i + 1]
+        val is_digit = ch >= "0" and ch <= "9"
+        val is_lower = ch >= "a" and ch <= "f"
+        val is_upper = ch >= "A" and ch <= "F"
+        if not is_digit and not is_lower and not is_upper:
+            return false
+        i = i + 1
+    true
+
+fn _encode_sdn_str(value: text) -> text:
+    sdn_encode_canonical(SdnValue.String(value))
+
 pub fn init_exp_dir():
     """Initialize .exp/ directory structure."""
     ensure_dir(EXP_DIR)
@@ -46,15 +75,21 @@ pub fn init_exp_dir():
 
 pub fn ensure_run_dir(run_id: text):
     """Create directory for a specific run."""
+    if not _is_safe_id(run_id):
+        return
     val run_dir = "{RUNS_DIR}/{run_id}"
     ensure_dir(run_dir)
 
 pub fn run_dir_path(run_id: text) -> text:
     """Get path to a run's directory."""
+    if not _is_safe_id(run_id):
+        return ""
     "{RUNS_DIR}/{run_id}"
 
 pub fn run_exists(run_id: text) -> Exists:
     """Check if a run directory exists."""
+    if not _is_safe_id(run_id):
+        return false
     file_exists("{RUNS_DIR}/{run_id}/meta.sdn")
 
 # ============================================================================
@@ -70,19 +105,26 @@ struct Event:
 impl Event:
     fn to_sdnl() -> text:
         """Serialize event to SDN-lines format (one line)."""
-        var parts: [text] = ["timestamp: \"{self.timestamp}\"", "kind: \"{self.kind}\""]
+        var parts: [text] = [
+            "timestamp: {_encode_sdn_str(self.timestamp)}",
+            "kind: {_encode_sdn_str(self.kind)}"
+        ]
         for key in self.data.keys():
-            parts.push("data.{key}: \"{self.data[key]}\"")
+            parts.push("data.{key}: {_encode_sdn_str(self.data[key])}")
         parts.join(", ")
 
 pub fn append_event(run_id: text, event: Event):
     """Append an event to the run's event log."""
+    if not _is_safe_id(run_id):
+        return
     val log_path = "{RUNS_DIR}/{run_id}/events.sdnl"
     val line = event.to_sdnl() + "\n"
     file_append(log_path, line)
 
 pub fn read_events(run_id: text) -> [Event]:
     """Read all events from a run's event log."""
+    if not _is_safe_id(run_id):
+        return []
     val log_path = "{RUNS_DIR}/{run_id}/events.sdnl"
     if not file_exists(log_path):
         return []
@@ -145,16 +187,20 @@ fn parse_event_line(line: text) -> Event?:
 
 pub fn write_run_meta(run_id: text, meta: Dict<text, text>):
     """Write run metadata SDN file."""
+    if not _is_safe_id(run_id):
+        return
     var lines: [text] = ["# Run metadata"]
-    lines.push("run_id: \"{run_id}\"")
+    lines.push("run_id: {_encode_sdn_str(run_id)}")
     for key in meta.keys():
-        lines.push("{key}: \"{meta[key]}\"")
+        lines.push("{key}: {_encode_sdn_str(meta[key])}")
 
     val content = lines.join("\n") + "\n"
     file_write("{RUNS_DIR}/{run_id}/meta.sdn", content)
 
 pub fn read_run_meta(run_id: text) -> Dict<text, text>:
     """Read run metadata."""
+    if not _is_safe_id(run_id):
+        return {}
     val path = "{RUNS_DIR}/{run_id}/meta.sdn"
     if not file_exists(path):
         return {}
@@ -165,35 +211,43 @@ pub fn read_run_meta(run_id: text) -> Dict<text, text>:
 # ============================================================================
 
 pub fn store_blob(data: text) -> text?:
-    """Store data as content-addressed blob, return SHA256 hash (nil when it cannot be hashed)."""
+    """Store data as content-addressed blob, return SHA256 hash (None when write fails)."""
     val hash_opt = sha256_hex(data)
-    if hash_opt == nil:
-        return None
-    val hash = hash_opt.unwrap()
-    val prefix = hash[0:2]
-    val blob_dir = "{BLOBS_DIR}/{prefix}"
-    val blob_path = "{blob_dir}/{hash}"
-    if not file_exists(blob_path):
-        ensure_dir(blob_dir)
-        file_write(blob_path, data)
-    hash
+    match hash_opt:
+        None: return None
+        Some(hash):
+            if not _is_valid_blob_hash(hash):
+                return None
+            val prefix = hash[0:2]
+            val blob_dir = "{BLOBS_DIR}/{prefix}"
+            val blob_path = "{blob_dir}/{hash}"
+            if not file_exists(blob_path):
+                ensure_dir(blob_dir)
+                if not file_write(blob_path, data):
+                    return None
+            Some(hash)
 
 pub fn store_blob_file(source_path: text) -> text?:
-    """Store a file as content-addressed blob, return SHA256 hash (nil when it cannot be hashed)."""
-    val data = file_read(source_path)
-    store_blob(data)
+    """Store a file as content-addressed blob, return SHA256 hash (None when unreadable)."""
+    match rt_file_read_text(source_path):
+        Some(data): store_blob(data)
+        None: None
 
 pub fn read_blob(hash: text) -> text?:
     """Read a blob by its hash."""
+    if not _is_valid_blob_hash(hash):
+        return None
     val prefix = hash[0:2]
     val blob_path = "{BLOBS_DIR}/{prefix}/{hash}"
     if file_exists(blob_path):
         Some(file_read(blob_path))
     else:
-        nil
+        None
 
 pub fn blob_exists(hash: text) -> Exists:
     """Check if a blob exists."""
+    if not _is_valid_blob_hash(hash):
+        return false
     val prefix = hash[0:2]
     file_exists("{BLOBS_DIR}/{prefix}/{hash}")
 
@@ -204,8 +258,13 @@ pub fn blob_exists(hash: text) -> Exists:
 # @tag(run_id=run_id, status=status, tags=tags)
 pub fn update_index(run_id: text, status: text, tags: [text]):
     """Update the run index with a run entry."""
-    val tag_str = tags.join(", ")
-    val line = "  {run_id}: status=\"{status}\", tags=[{tag_str}]\n"
+    if not _is_safe_id(run_id):
+        return
+    var encoded_tags: [text] = []
+    for tag in tags:
+        encoded_tags.push(_encode_sdn_str(tag))
+    val tag_str = encoded_tags.join(", ")
+    val line = "  {run_id}: status={_encode_sdn_str(status)}, tags=[{tag_str}]\n"
     file_append(INDEX_FILE, line)
 
 pub fn list_run_ids() -> [text]:
@@ -226,11 +285,14 @@ pub fn list_blob_hashes() -> [text]:
     val prefixes = dir_list(BLOBS_DIR)
     for prefix in prefixes:
         val blobs = dir_list("{BLOBS_DIR}/{prefix}")
-        hashes = hashes.merge(blobs)
+        for blob in blobs:
+            hashes.push(blob)
     hashes
 
 pub fn delete_blob(hash: text) -> Deleted:
     """Delete a blob by hash."""
+    if not _is_valid_blob_hash(hash):
+        return false
     val prefix = hash[0:2]
     file_delete("{BLOBS_DIR}/{prefix}/{hash}")
 
@@ -275,7 +337,7 @@ fn file_read(path: text) -> text:
     val raw = rt_file_read_text(path)
     raw ?? ""
 
-fn file_write(path: text, content: text):
+fn file_write(path: text, content: text) -> bool:
     rt_file_write_text(path, content)
 
 fn file_append(path: text, content: text):
@@ -285,13 +347,11 @@ fn dir_list(path: text) -> [text]:
     dir_list_or_empty(path)
 
 fn sha256_hex(data: text) -> text?:
-    # nil when the temp file cannot be written back or hashed.
-    # Write to temp file and use file_hash_sha256
-    val tmp_path = "build/experiments/.tmp_hash"
-    file_write(tmp_path, data)
-    val hash = file_hash_sha256(tmp_path)
-    file_delete(tmp_path)
-    hash
+    val digest = sha256_text(data)
+    if digest == "":
+        None
+    else:
+        Some(digest)
 
 # ============================================================================
 # Exports

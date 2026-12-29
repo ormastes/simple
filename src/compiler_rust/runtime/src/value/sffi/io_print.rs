@@ -230,6 +230,7 @@ impl Default for FormatSpec {
 /// # Safety
 /// ptr must be a valid pointer to len bytes of UTF-8 data.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
     if ptr.is_null() {
         return;
@@ -259,6 +260,7 @@ pub unsafe extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
 /// # Safety
 /// ptr must be a valid pointer to len bytes of UTF-8 data.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_println_str(ptr: *const u8, len: u64) {
     rt_print_str(ptr, len);
     if is_stdout_capturing() {
@@ -278,6 +280,7 @@ pub unsafe extern "C" fn rt_println_str(ptr: *const u8, len: u64) {
 /// # Safety
 /// ptr must be a valid pointer to len bytes of UTF-8 data.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_eprint_str(ptr: *const u8, len: u64) {
     if ptr.is_null() {
         return;
@@ -353,6 +356,7 @@ pub extern "C" fn rt_stdout_flush() -> i64 {
 
 /// Runtime-prefixed stderr flush alias used by native-built entry closures.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_stderr_flush() -> i64 {
     let _ = std::io::stderr().flush();
     0
@@ -369,6 +373,7 @@ pub extern "C" fn stderr_flush() -> i64 {
 /// # Safety
 /// ptr must be a valid pointer to len bytes of UTF-8 data.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_eprintln_str(ptr: *const u8, len: u64) {
     rt_eprint_str(ptr, len);
     if is_stderr_capturing() {
@@ -387,6 +392,7 @@ pub unsafe extern "C" fn rt_eprintln_str(ptr: *const u8, len: u64) {
 /// Nil values are silently skipped to prevent stdout pollution
 /// (e.g., MCP JSON-RPC servers, binary protocol output).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_print_value(v: RuntimeValue) {
     if v.is_nil() {
         return;
@@ -408,6 +414,7 @@ pub extern "C" fn rt_print_alias(v: RuntimeValue) {
 /// Print a RuntimeValue to stdout with newline.
 /// Nil values print just a newline (matching `print` with no args behavior).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_println_value(v: RuntimeValue) {
     if v.is_nil() {
         unsafe {
@@ -453,6 +460,7 @@ pub extern "C" fn rt_value_println_alias(v: RuntimeValue) {
 /// Print a RuntimeValue to stderr.
 /// Nil values are silently skipped.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_eprint_value(v: RuntimeValue) {
     if v.is_nil() {
         return;
@@ -553,6 +561,7 @@ fn format_i64_to_runtime_string(n: i64) -> RuntimeValue {
 /// Convert a RuntimeValue to a string RuntimeValue.
 /// This is used for f-string interpolation in native compiled code.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_value_to_string(v: RuntimeValue) -> RuntimeValue {
     if v.tag() == tags::TAG_INT {
         return format_i64_to_runtime_string(v.as_int());
@@ -1328,6 +1337,7 @@ use std::io::{self, BufRead};
 
 /// Read a line from stdin (checks mock first, then real stdin)
 #[export_name = "rt_read_stdin_line"]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_read_stdin_line_sffi() -> RuntimeValue {
     // First try mock stdin for testing
     if let Some(line) = read_stdin_line_internal() {

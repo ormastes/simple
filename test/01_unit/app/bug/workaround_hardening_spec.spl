@@ -1,0 +1,80 @@
+# Hardening checks for app.bug (calendar validation, SDN builder/bounds, commit validation, JSON escaping).
+
+use std.spec.*
+use app.bug.workaround_index.{
+    WorkaroundCheckV1, WorkaroundCompleteness, WorkaroundIndex, WorkaroundLineNumber, WorkaroundLink,
+    workaround_expires_valid, workaround_sdn_fields, encode_workaround_index, decode_workaround_index
+}
+use app.bug.workaround_recover.{
+    WorkaroundRecoverCounts, WorkaroundRecoverEntry, WorkaroundRecoverResult,
+    workaround_verify_fix_commit, workaround_recover_render_json, workaround_recover_render_sdn
+}
+
+describe "bug workaround hardening":
+    it "validates calendar dates accurately in workaround_expires_valid":
+        expect(workaround_expires_valid("2024-02-29")).to_equal(WorkaroundCheckV1.Valid)
+        expect(workaround_expires_valid("2025-02-29")).to_equal(WorkaroundCheckV1.Invalid)
+        expect(workaround_expires_valid("2026-02-31")).to_equal(WorkaroundCheckV1.Invalid)
+        expect(workaround_expires_valid("2026-04-31")).to_equal(WorkaroundCheckV1.Invalid)
+        expect(workaround_expires_valid("2026-04-30")).to_equal(WorkaroundCheckV1.Valid)
+
+    it "round-trips SDN index and rejects oversized line numbers and duplicates":
+        val idx = WorkaroundIndex(
+            revision: "0123456789abcdef0123456789abcdef01234567",
+            complete: WorkaroundCompleteness.Complete,
+            links: [
+                WorkaroundLink(
+                    bug_id: "bug_1", path: "src/a.spl", line: WorkaroundLineNumber(value: 12),
+                    recover: "", reason: "quoted \"x\" and\nnewline", expires: "2026-12-31")
+            ])
+        val encoded = encode_workaround_index(idx)
+        val decoded = decode_workaround_index(encoded)
+        expect(decoded.is_ok()).to_equal(true)
+        expect(decoded.unwrap().links[0].reason).to_equal("quoted \"x\" and\nnewline")
+
+        val bad_line = (
+            "workaround_index |schema, revision, complete|\n" +
+            "    1, \"0123456789abcdef0123456789abcdef01234567\", true\n" +
+            "workarounds |bug_id, path, line, recover, reason|\n" +
+            "    \"bug_1\", \"src/a.spl\", 9999999999999999999, \"\", \"x\"\n"
+        )
+        expect(decode_workaround_index(bad_line).is_err()).to_equal(true)
+
+        val dup_loc = (
+            "workaround_index |schema, revision, complete|\n" +
+            "    1, \"0123456789abcdef0123456789abcdef01234567\", true\n" +
+            "workarounds |bug_id, path, line, recover, reason|\n" +
+            "    \"bug_1\", \"src/a.spl\", 5, \"\", \"a\"\n" +
+            "    \"bug_2\", \"src/a.spl\", 5, \"\", \"b\"\n"
+        )
+        expect(decode_workaround_index(dup_loc).is_err()).to_equal(true)
+
+        val fields = workaround_sdn_fields("\"a\\nb\", plain")
+        expect(fields.is_ok()).to_equal(true)
+        expect(fields.unwrap()[0]).to_equal("a\nb")
+
+    it "rejects option injection and control chars in workaround_verify_fix_commit":
+        expect(workaround_verify_fix_commit(".", "--help").is_err()).to_equal(true)
+        expect(workaround_verify_fix_commit(".", "abc\0def").is_err()).to_equal(true)
+        expect(workaround_verify_fix_commit(".", "abc\ndef").is_err()).to_equal(true)
+
+    it "escapes control characters in workaround_recover_render_json":
+        val res = WorkaroundRecoverResult(
+            ok: false, mode: "recover", apply: false,
+            counts: WorkaroundRecoverCounts(
+                recovered: 0, linked: 0, would_recover: 0, would_link: 0,
+                skipped_stage2_gated: 0, conflict: 0, no_recover_ref: 0,
+                skipped_pinned: 0, skipped_excluded: 0, not_eligible: 0, error: 1),
+            entries: [
+                WorkaroundRecoverEntry(
+                    bug_id: "b1", path: "src/a.spl", line: 1, status: "error",
+                    recover: "", fix_commit: "", action: "none", detail: "bad\u0007bell\nend")
+            ],
+            message: "err\u0001msg")
+        val json = workaround_recover_render_json(res)
+        expect(json).to_contain("\\u0007")
+        expect(json).to_contain("\\u0001")
+        expect(json.contains("\n")).to_equal(false)
+        val sdn = workaround_recover_render_sdn(res)
+        expect(sdn).to_contain("recover_plan |")
+        expect(sdn).to_contain("\"b1\"")

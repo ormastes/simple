@@ -1078,19 +1078,33 @@ fn _html_draw_ir_opens_group(st: Style) -> bool:
 fn _html_draw_ir_lays_out_items(st: Style) -> bool:
     st.display == "flex" or st.display == "inline-flex" or st.display == "grid" or st.display == "inline-grid"
 
+val _HTML_DRAW_IR_SCOPE_MAX_DEPTH: i32 = 128
+
 fn _html_draw_ir_emit_scope_into(
     nodes: [HNode], styles: [Style],
     ctx_to_slot: [i32], scope_self: [i32], scope_blocks: [[i32]], scope_floats: [[i32]], scope_inlines: [[i32]],
     child_contexts: [[i32]], slot_id: i32, emit_contexts: bool, mut result: [i32]
 ):
-    if slot_id >= 0 and slot_id < scope_self.len():
+    _html_draw_ir_emit_scope_into_depth(
+        nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
+        child_contexts, slot_id, emit_contexts, 0, result
+    )
+
+fn _html_draw_ir_emit_scope_into_depth(
+    nodes: [HNode], styles: [Style],
+    ctx_to_slot: [i32], scope_self: [i32], scope_blocks: [[i32]], scope_floats: [[i32]], scope_inlines: [[i32]],
+    child_contexts: [[i32]], slot_id: i32, emit_contexts: bool, depth: i32, mut result: [i32]
+):
+    if depth >= _HTML_DRAW_IR_SCOPE_MAX_DEPTH or slot_id < 0 or slot_id >= scope_blocks.len():
+        return
+    if slot_id < scope_self.len():
         val root_node = scope_self[slot_id]
         if root_node >= 0:
             result.push(root_node)
     # Child stacking contexts, z ascending, ties in tree order.
     var children: [i32] = []
     var next_child = 0
-    if emit_contexts:
+    if emit_contexts and slot_id < child_contexts.len():
         val ctx_list = child_contexts[slot_id]
         if ctx_list.len() > 0:
             children = _sort_positive_z_indices(ctx_list, ctx_list.len(), styles)
@@ -1127,9 +1141,9 @@ fn _html_draw_ir_emit_scope_into(
         # context's own background, before its in-flow blocks.
         # cpu-lane-loop-ok: recurses into the z<0 prefix of the sorted child contexts once each
         while next_child < children.len() and styles[children[next_child]].z_index < 0:
-            _html_draw_ir_emit_scope_into(
+            _html_draw_ir_emit_scope_into_depth(
                 nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
-                child_contexts, ctx_to_slot[children[next_child] + 1], true, result
+                child_contexts, ctx_to_slot[children[next_child] + 1], true, depth + 1, result
             )
             next_child = next_child + 1
     # CSS 2.2 Appendix E Step 4: non-positioned normal-flow blocks in tree order.
@@ -1144,9 +1158,9 @@ fn _html_draw_ir_emit_scope_into(
     # CSS 2.2 Appendix E Step 5: non-positioned floats & their non-positioned subtrees.
     # cpu-lane-loop-ok: appends each float subtree of one scope once after normal-flow blocks
     for f in scope_floats[slot_id]:
-        _html_draw_ir_emit_scope_into(
+        _html_draw_ir_emit_scope_into_depth(
             nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
-            child_contexts, ctx_to_slot[f + 1], false, result
+            child_contexts, ctx_to_slot[f + 1], false, depth + 1, result
         )
     # CSS 2.2 Appendix E Step 7: non-positioned inline boxes & #text runs. An
     # atomic inline (`inline-*`), a flex or grid item and an inline
@@ -1155,9 +1169,9 @@ fn _html_draw_ir_emit_scope_into(
     for inl in scope_inlines[slot_id]:
         val inl_slot = ctx_to_slot[inl + 1]
         if inl_slot >= 0:
-            _html_draw_ir_emit_scope_into(
+            _html_draw_ir_emit_scope_into_depth(
                 nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
-                child_contexts, inl_slot, false, result
+                child_contexts, inl_slot, false, depth + 1, result
             )
         else:
             result.push(inl)
@@ -1169,16 +1183,16 @@ fn _html_draw_ir_emit_scope_into(
         for b in scope_blocks[slot_id]:
             val b_slot = ctx_to_slot[b + 1]
             if b_slot >= 0:
-                _html_draw_ir_emit_scope_into(
+                _html_draw_ir_emit_scope_into_depth(
                     nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
-                    child_contexts, b_slot, false, result
+                    child_contexts, b_slot, false, depth + 1, result
                 )
     # CSS 2.2 Appendix E Steps 8-9: z-index 0 / auto, then positive contexts.
     # cpu-lane-loop-ok: recurses into the z>=0 rest of the sorted child contexts once each
     while next_child < children.len():
-        _html_draw_ir_emit_scope_into(
+        _html_draw_ir_emit_scope_into_depth(
             nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
-            child_contexts, ctx_to_slot[children[next_child] + 1], true, result
+            child_contexts, ctx_to_slot[children[next_child] + 1], true, depth + 1, result
         )
         next_child = next_child + 1
 

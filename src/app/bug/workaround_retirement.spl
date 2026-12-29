@@ -40,7 +40,7 @@ pub fn workaround_commit_valid_v1(value: text) -> WorkaroundCheckV1:
 
 pub fn workaround_retirement_validate_v1(value: WorkaroundRetirementV1) -> Result<WorkaroundRetirementV1, text>:
     for field in [value.id, value.bug_id, value.proof_task, value.removal_test]:
-        if field.len() > 4096: return Err("retirement metadata exceeds bound")
+        if field.byte_len() > 4096: return Err("retirement metadata exceeds bound")
     if workaround_bug_id_valid(value.id) != WorkaroundCheckV1.Valid or workaround_bug_id_valid(value.bug_id) != WorkaroundCheckV1.Valid:
         return Err("invalid workaround or bug ID")
     if value.kind != "source-hunks" and value.kind != "config-restore":
@@ -54,40 +54,46 @@ pub fn workaround_retirement_validate_v1(value: WorkaroundRetirementV1) -> Resul
         return Err("missing root-fix proof task or original-form removal test")
     if value.backends.len() == 0 or value.backends.len() > 8:
         return Err("retirement backend coverage is empty or oversized")
-    var seen: [text] = []
+    var seen: Dict<text, bool> = {}
     for backend in value.backends:
-        if workaround_bug_id_valid(backend) != WorkaroundCheckV1.Valid or seen.contains(backend):
+        if workaround_bug_id_valid(backend) != WorkaroundCheckV1.Valid or seen.contains_key(backend):
             return Err("invalid or duplicate retirement backend")
-        seen.push(backend)
+        seen[backend] = true
     if value.hunks.len() == 0 or value.hunks.len() > 128:
         return Err("retirement hunk count exceeds bounds")
     var size: i64 = 0
     for hunk in value.hunks:
-        if hunk.path.len() > 4096 or workaround_path_valid(hunk.path) != WorkaroundCheckV1.Valid or hunk.path.starts_with(".git/") or
+        if hunk.path.byte_len() > 4096 or workaround_path_valid(hunk.path) != WorkaroundCheckV1.Valid or hunk.path.starts_with(".git/") or
                 hunk.path == ".git" or hunk.path.starts_with(".simple/"):
             return Err("unsafe retirement path")
         if hunk.workaround == "" or hunk.original == "" or
                 hunk.workaround == hunk.original or hunk.workaround.contains("\0") or
                 hunk.original.contains("\0"):
             return Err("retirement requires two distinct nonempty exact hunks")
-        size = size + hunk.workaround.len() + hunk.original.len() + hunk.path.len()
+        size = size + hunk.workaround.byte_len() + hunk.original.byte_len() + hunk.path.byte_len()
         if size > 1048576: return Err("retirement payload exceeds bound")
     Ok(value)
 
 pub fn workaround_retirement_encode_v1(value: WorkaroundRetirementV1) -> Result<text, text>:
     workaround_retirement_validate_v1(value)?
-    var out = "workaround_retirement |schema, id, bug_id, kind, workaround_commit, fix_commit, proof_task, removal_test, backends|\n    1"
+    var parts: [text] = ["workaround_retirement |schema, id, bug_id, kind, workaround_commit, fix_commit, proof_task, removal_test, backends|\n    1"]
     for field in [value.id, value.bug_id, value.kind, value.workaround_commit,
             value.fix_commit, value.proof_task, value.removal_test, value.backends.join(";")]:
-        out = out + ", " + workaround_sdn_quote(field)
-    out = out + "\nhunks |path, workaround, original|\n"
+        parts.push(", ")
+        parts.push(workaround_sdn_quote(field))
+    parts.push("\nhunks |path, workaround, original|\n")
     for hunk in value.hunks:
-        out = out + "    " + workaround_sdn_quote(hunk.path) + ", " +
-            workaround_sdn_quote(hunk.workaround) + ", " + workaround_sdn_quote(hunk.original) + "\n"
-    Ok(out)
+        parts.push("    ")
+        parts.push(workaround_sdn_quote(hunk.path))
+        parts.push(", ")
+        parts.push(workaround_sdn_quote(hunk.workaround))
+        parts.push(", ")
+        parts.push(workaround_sdn_quote(hunk.original))
+        parts.push("\n")
+    Ok(parts.join(""))
 
 pub fn workaround_retirement_decode_v1(payload: text) -> Result<WorkaroundRetirementV1, text>:
-    if payload.len() > 4194304 or payload.contains("\0"):
+    if payload.byte_len() > 4194304 or payload.contains("\0"):
         return Err("retirement SDN exceeds bound")
     val lines = payload.split("\n")
     if lines.len() < 4 or lines[0] != "workaround_retirement |schema, id, bug_id, kind, workaround_commit, fix_commit, proof_task, removal_test, backends|" or
@@ -119,12 +125,12 @@ pub fn workaround_retirement_hunk_v1(content: text, hunk: WorkaroundHunkV1) -> R
         return Err("blocked-retirement: workaround hunk changed or missing")
     if content.substring(at + 1).find(hunk.workaround) >= 0:
         return Err("blocked-retirement: ambiguous workaround hunk")
-    if content.byte_len() - hunk.workaround.byte_len() + hunk.original.byte_len() > 8388608:
+    if hunk.original.byte_len() > 8388608 - (content.byte_len() - hunk.workaround.byte_len()):
         return Err("retired source exceeds bound")
     Ok(content.substring(0, at) + hunk.original + content.substring(at + hunk.workaround.byte_len()))
 
 pub fn workaround_retirement_source_v1(revision: text, patch: text) -> Result<text, text>:
-    if workaround_commit_valid_v1(revision) != WorkaroundCheckV1.Valid or patch.len() > 16777216:
+    if workaround_commit_valid_v1(revision) != WorkaroundCheckV1.Valid or patch.byte_len() > 16777216:
         return Err("invalid retirement source identity")
     Ok(sha256_text("SIMPLE-RETIREMENT-SOURCE-1\n" + revision + "\n" + patch))
 
@@ -135,13 +141,13 @@ pub fn workaround_retirement_proofs_v1(proofs: [WorkaroundTestProofV1], task: te
     if backends.len() == 0 or backends.len() > 8:
         return Err("invalid retirement proof backend count")
     if proofs.len() != backends.len(): return Err("incomplete retirement proof coverage")
-    var seen: [text] = []
+    var seen: Dict<text, bool> = {}
     for proof in proofs:
         val identity = proof.identity
         val attempt = proof.attempt
         if identity.kind != "test" or identity.task_id != task or
                 identity.source_digest != source or identity.producer_digest != producer or
-                not backends.contains(identity.backend) or seen.contains(identity.backend):
+                not backends.contains(identity.backend) or seen.contains_key(identity.backend):
             return Err("retirement proof does not match exact task, source, producer and backend")
         if task_runner_identity_v1(identity)? != attempt.identity_digest or
                 task_runner_attempt_error_v1(attempt) != "" or attempt.status != "passed" or
@@ -149,16 +155,18 @@ pub fn workaround_retirement_proofs_v1(proofs: [WorkaroundTestProofV1], task: te
             return Err("retirement proof is not a validated successful reaped task")
         if proof.registered.value <= 0 or proof.passed.value != proof.registered.value or proof.failed.value != 0:
             return Err("retirement proof lacks positive complete original-form tests")
-        seen.push(identity.backend)
+        seen[identity.backend] = true
     Ok(proofs)
 
 pub fn workaround_retirement_proof_encode_v1(proofs: [WorkaroundTestProofV1]) -> Result<text, text>:
-    var out = "retirement_tests |identity, transport, result, stdout, stderr, registered, passed, failed|\n"
+    var parts: [text] = ["retirement_tests |identity, transport, result, stdout, stderr, registered, passed, failed|\n"]
     for proof in proofs:
         val attempt = proof.attempt
-        out = out + "    " + workaround_sdn_quote(task_runner_identity_v1(proof.identity)?)
+        parts.push("    ")
+        parts.push(workaround_sdn_quote(task_runner_identity_v1(proof.identity)?))
         for field in [attempt.transport_execution_digest, attempt.result_digest,
                 attempt.stdout_digest, attempt.stderr_digest]:
-            out = out + ", " + workaround_sdn_quote(field)
-        out = out + ", {proof.registered.value}, {proof.passed.value}, {proof.failed.value}\n"
-    Ok(out)
+            parts.push(", ")
+            parts.push(workaround_sdn_quote(field))
+        parts.push(", {proof.registered.value}, {proof.passed.value}, {proof.failed.value}\n")
+    Ok(parts.join(""))

@@ -1,7 +1,24 @@
 # 116 of 325 C self-checks of the runtime are run by no script or workflow
 
-**Status:** OPEN (P2, a red check would go unnoticed)
+**Status:** CLOSED (2026-12-29)
 **Date:** 2026-12-24
+**Closed:** 2026-12-29 (Wave 5F-11b)
+
+## Resolution (2026-12-29)
+
+- Added `scripts/check/check-c-runtime-selfchecks.shs`: a POSIX `sh` runner that parses the canonical core-C source roster directly from `src/compiler/70.backend/backend/runtime_compiler.spl`, builds `libsimple_core_c.a` once in a temp directory, and compiles/executes every `src/runtime/test/*.c` in deterministic sorted order with bounded parallelism (`--jobs 4`), strict verdict classification (`PASS`, `SKIP`, `FIXTURE`, `HARNESS`, `FAIL`, `UNBUILT`), and a 10-fixture `--selftest`.
+- Audited all 376 `src/runtime/test/*.c` files on Linux x86_64 (`clang` + `lld`, `--jobs 4`):
+  - **255 PASS, 55 SKIP, 21 FIXTURE, 45 HARNESS, 0 FAIL, 0 UNBUILT** in **47s**.
+  - Fixed 6 test issues uncovered by the full sweep:
+    1. `rt_cranelift_bridge_stub_named_trap_selfcheck.c` & `rt_cranelift_bridge_stub_smoke_selfcheck.c`: set `prctl(PR_SET_DUMPABLE, 0)` on Linux child processes before intentional `SIGABRT` traps so `apport`/coredump handlers do not stall >30s.
+    2. `rt_bootstrap_c_lane_fs_env_selfcheck.c`: updated `rt_file_canonicalize` check from stale lexical normalization to the real `realpath(3)` contract (existing path resolution + `nil` on missing path).
+    3. `rt_core_exports_behaviour_selfcheck.c`: updated `bytes.round_trip` from stale lossy UTF-8 repair to the strict UTF-8 contract matching `runtime_core_io_exports.c`.
+    4. `rt_core_c_utf8_math_array_twin_parity_selfcheck.c`: passed tagged `rt_value_int(...)` to packed `[u8]` `rt_array_push` and checked exact `rt_math_cbrt(-8.0) == -2.0` plus 1-ULP tolerance for glibc `cbrt(-27.0)`.
+    5. `runtime_linux_group_start_ownership_selfcheck.c`: resolved `/bin/true` via `realpath()` so `usrmerge`/`uutils` symlinks do not trip `O_NOFOLLOW` `ELOOP`.
+- Wired into `.github/workflows/runtime-link-completeness-platforms.yml` (Linux lane + `pull_request`/`push` `paths` filters).
+- Pinned by `test/01_unit/runtime/c_runtime_selfcheck_runner_repro_spec.spl` (3/3 PASS) and `test/01_unit/runtime/c_runtime_selfcheck_runner_prevention_spec.spl` (3/3 PASS).
+
+## Original report (2026-12-24)
 
 Found by text search on release 4ad7e1b71c2; `src/runtime/test` is unchanged up to d5e2b129740. None of the 116 was run for
 this record, so nothing here says that one of them is red.

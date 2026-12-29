@@ -583,7 +583,7 @@ impl RenderBackend3D for DirectXRenderBackend3D:
 
     me init(width: i32, height: i32) -> bool:
         self.last_error = ""
-        if width <= 0 or height <= 0:
+        if width <= 0 or height <= 0 or width.to_i64() > 67108864 / height.to_i64():
             self.last_error = "init: invalid dimensions"
             return false
         if self.initialized:
@@ -866,6 +866,8 @@ impl RenderBackend3D for DirectXRenderBackend3D:
         self.proj_mat = proj
 
     me set_viewport(x: i32, y: i32, w: i32, h: i32):
+        if w <= 0 or h <= 0:
+            return
         self.vp_x = x
         self.vp_y = y
         self.vp_w = w
@@ -874,7 +876,7 @@ impl RenderBackend3D for DirectXRenderBackend3D:
         if self.initialized:
             var cb = self.cmd_builder
             cb.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0)
-            cb.set_scissor(x.to_i64(), y.to_i64(), (x + w).to_i64(), (y + h).to_i64())
+            cb.set_scissor(x.to_i64(), y.to_i64(), x.to_i64() + w.to_i64(), y.to_i64() + h.to_i64())
             self.cmd_builder = cb
 
     me clear(color: u32):
@@ -1012,7 +1014,13 @@ impl RenderBackend3D for DirectXRenderBackend3D:
     fn read_pixels() -> [u32]:
         if not self.initialized or self.color_tex_h <= 0 or self.w <= 0 or self.h <= 0:
             return []
-        val byte_len = self.w.to_i64() * self.h.to_i64() * dx3d_format_bpp(self.color_tex_fmt)
+        val bpp = dx3d_format_bpp(self.color_tex_fmt)
+        if bpp <= 0 or self.w.to_i64() > 9223372036854775807 / bpp:
+            return []
+        val row_bytes = self.w.to_i64() * bpp
+        if self.h.to_i64() > 9223372036854775807 / row_bytes:
+            return []
+        val byte_len = row_bytes * self.h.to_i64()
         val bytes = unsafe(capabilities: [ffi, raw_ptr]):
             dx3d_sffi_readback_texture(self.dev_h, self.color_tex_h, byte_len)
         if self.color_tex_fmt == SPL_DX3D_FMT_BGRA8_UNORM:
@@ -1427,6 +1435,8 @@ impl RenderBackend3D for DirectXRenderBackend3D:
         if not self.initialized or size <= 0:
             return -1
         val padded = dx3d_pad_cbuffer_bytes(size.to_i64())
+        if padded <= 0 or padded > 2147483647:
+            return -1
         val native = unsafe(capabilities: [ffi, raw_ptr]):
             dx3d_sffi_create_buffer(self.dev_h, padded, SPL_DX3D_BIND_SRV | SPL_DX3D_BIND_UAV, [])
         if native <= 0:
@@ -1439,8 +1449,12 @@ impl RenderBackend3D for DirectXRenderBackend3D:
         id
 
     me update_buffer(buffer_id: i32, data: [u8]):
-        val native = _dx_find_native_i32(self.buf_ids, self.buf_native, buffer_id)
-        if self.initialized and native > 0 and data.len() > 0:
+        val idx = _dx_find_slot(self.buf_ids, buffer_id)
+        if not self.initialized or idx < 0 or data.len() == 0:
+            return
+        val native = self.buf_native[idx]
+        val cap = self.buf_sizes[idx]
+        if native > 0 and data.len() <= cap:
             unsafe(capabilities: [ffi, raw_ptr]):
                 _ = dx3d_sffi_upload_buffer(self.dev_h, native, 0, data)
 
@@ -1466,6 +1480,8 @@ impl RenderBackend3D for DirectXRenderBackend3D:
         if rt <= 0:
             val ct = if color_target > 0: _dx_find_native_i32(self.tex_ids, self.tex_native, color_target) else: self.color_tex_h
             val dt = if depth_target > 0: _dx_find_native_i32(self.tex_ids, self.tex_native, depth_target) else: self.depth_tex_h
+            if ct <= 0 or dt <= 0:
+                return
             rt = unsafe(capabilities: [ffi]):
                 dx3d_sffi_create_render_target(self.dev_h, ct, dt)
             if rt > 0:
@@ -1550,9 +1566,14 @@ impl RenderBackend3D for DirectXRenderBackend3D:
         val tw = self.tex_widths[idx].to_i64()
         val th = self.tex_heights[idx].to_i64()
         val bpp = dx3d_format_bpp(self.tex_fmts[idx])
-        if native <= 0 or tw <= 0 or th <= 0:
+        if native <= 0 or tw <= 0 or th <= 0 or bpp <= 0:
             return []
-        val byte_len = tw * th * bpp
+        if tw > 9223372036854775807 / bpp:
+            return []
+        val row_bytes = tw * bpp
+        if th > 9223372036854775807 / row_bytes:
+            return []
+        val byte_len = row_bytes * th
         unsafe(capabilities: [ffi, raw_ptr]):
             dx3d_sffi_readback_texture(self.dev_h, native, byte_len)
 

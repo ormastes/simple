@@ -9,6 +9,7 @@
 # and the engine falls back to software rendering.
 
 use std.common.engine.color.{EngineColor}
+use std.common.gpu.device.{GpuBackend}
 use std.gc_async_mut.gpu.context.{Context}
 use std.gc_async_mut.gpu.graphics.{
     GpuFormat, GpuTextureUsage, GpuTextureDesc, GpuTexture,
@@ -57,7 +58,34 @@ impl GpuRenderState:
 # Initialization — create GPU resources via Context
 # ============================================================================
 
+val MAX_GPU_BRIDGE_DIMENSION: i64 = 16384
+val MAX_GPU_BRIDGE_INDEX_COUNT: i64 = 2147483647
+
 fn init_gpu_render_state(ctx: Context, width: i64, height: i64, window_handle: i64) -> GpuRenderState:
+    if width <= 0 or height <= 0 or width > MAX_GPU_BRIDGE_DIMENSION or height > MAX_GPU_BRIDGE_DIMENSION:
+        return GpuRenderState(
+            render_pass: GpuRenderPass(handle: 0),
+            pipeline: GpuGraphicsPipeline(handle: 0),
+            swapchain: GpuSwapchain(handle: 0, width: 0, height: 0, format: GpuFormat.RGBA8),
+            framebuffer: GpuFramebuffer(handle: 0, width: 0, height: 0),
+            color_texture: GpuTexture(handle: 0, width: 0, height: 0, format: GpuFormat.RGBA8),
+            is_initialized: false,
+            screen_width: 0,
+            screen_height: 0,
+            last_error: "GPU render dimensions out of range"
+        )
+    if ctx.backend == GpuBackend.None_:
+        return GpuRenderState(
+            render_pass: GpuRenderPass(handle: 0),
+            pipeline: GpuGraphicsPipeline(handle: 0),
+            swapchain: GpuSwapchain(handle: 0, width: width, height: height, format: GpuFormat.BGRA8),
+            framebuffer: GpuFramebuffer(handle: 0, width: width, height: height),
+            color_texture: GpuTexture(handle: 0, width: width, height: height, format: GpuFormat.BGRA8),
+            is_initialized: true,
+            screen_width: width,
+            screen_height: height,
+            last_error: ""
+        )
     # Create render pass
     val rp_desc = GpuRenderPassDesc(
         color_format: GpuFormat.BGRA8,
@@ -129,7 +157,7 @@ fn begin_gpu_frame(ctx: Context, state: GpuRenderState, clear_color: EngineColor
     ctx.bind_pipeline(state.pipeline)
 
 fn submit_gpu_batch(ctx: Context, state: GpuRenderState, batch: SpriteBatch) -> DrawStats:
-    if not state.is_initialized:
+    if not state.is_initialized or batch.indices.len() <= 0 or batch.indices.len() > MAX_GPU_BRIDGE_INDEX_COUNT:
         return DrawStats.zero()
     val tri_count = batch.indices.len() / 3
     ctx.draw_indexed(batch.indices.len())
@@ -144,7 +172,8 @@ fn end_gpu_frame(ctx: Context, state: GpuRenderState):
 fn destroy_gpu_render_state(ctx: Context, state: GpuRenderState):
     if not state.is_initialized:
         return
-    ctx.destroy_texture(state.color_texture)
+    if state.color_texture.handle > 0:
+        ctx.destroy_texture(state.color_texture)
 
 # ============================================================================
 # Batch Data Conversion

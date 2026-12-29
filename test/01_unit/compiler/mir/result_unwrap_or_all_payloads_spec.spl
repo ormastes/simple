@@ -1,0 +1,398 @@
+"""MIR lowering regression tests for Result<T, E>.unwrap_or(default) across all payload kinds.
+
+Covers bug native_result_unwrap_or_refuses_bool_and_named_payloads_2026-12-24:
+- Bool and Char defaults
+- Optional<T> defaults (None, Some(v), nil, Optional<Struct>)
+- Dict<K, V> defaults ({}, non-empty literal, variable)
+- Tuple defaults ((i64, text))
+- Named defaults (Struct, Class, Enum payloadless/payload-bearing, TypeAlias)
+- Terminated fallbacks (early return on mismatch edge)
+- Negative controls: bare nil and mismatched types must fail closed
+"""
+use std.spec.*
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind, SymbolTable}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.mir.mir.*
+use compiler.mir.mir_types.{MirType, MirTypeKind, MirSignature}
+use compiler.mir.mir_instruction_support.{MirTerminator}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+use test.helpers.native_program_run.{native_program_output}
+
+fn lower_unwrap_or_fn(source: text, target: text) -> (text, text):
+    val parsed = parse_full_frontend(source, "result_unwrap_or_all.spl", "result_unwrap_or_all", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("result_unwrap_or_all.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var errors = ""
+    for err in mir_lowering.errors:
+        errors = errors + err.message + "\n"
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with(".{target}"):
+            return (serialize_mir_function(function), errors)
+    ("", errors)
+
+struct UnwrapOrCoreProbe:
+    diagnostics: [text]
+    output_type: MirType?
+    hir_type: HirType?
+    is_optional: bool
+    is_dict: bool
+    is_runtime: bool
+    struct_owner: text
+    mismatch_is_goto: bool
+
+fn run_unwrap_or_core_probe(payload: HirType, fallback: HirExpr, symbols: SymbolTable) -> UnwrapOrCoreProbe:
+    var lowering = MirLowering.new(symbols)
+    var builder = lowering.builder
+    builder.begin_function(SymbolId(id: 81), "unwrap_or_core_probe",
+        MirSignature(params: [], return_type: MirType.unit(), is_variadic: false), Span.empty())
+    val prelowered = builder.emit_const_int(81)
+    lowering.builder = builder
+    val text_t = HirType(kind: HirTypeKind.Str, span: Span.empty())
+    val recv_t = HirType(kind: HirTypeKind.Result(payload, text_t), span: Span.empty())
+    val receiver = HirExpr(kind: HirExprKind.Error, has_type_: true, type_: recv_t, span: Span.empty())
+    val out = lowering.lower_result_unwrap_core(receiver, payload, Some(fallback), false, prelowered, true)
+    var diags: [text] = []
+    for e in lowering.errors:
+        diags.push(e.message)
+    val out_ty = lowering.local_mir_type_of(out)
+    val hir_ty = lowering.find_local_hir_type(out.id)
+    val is_opt = lowering.option_value_locals.get(out.id) ?? false
+    val is_dict = lowering.runtime_dict_locals.get(out.id) ?? false
+    val is_rt = lowering.is_runtime_value_local(out.id)
+    val owner = lowering.struct_value_syms.get(out.id) ?? ""
+    var finished = lowering.builder
+    finished.terminate_return(nil)
+    val func = finished.end_function()
+    var mismatch_goto = false
+    for blk in func.blocks:
+        if blk.label == Some("result_unwrap_mismatch"):
+            match blk.terminator:
+                case MirTerminator.Goto(_): mismatch_goto = true
+                case _: ()
+    UnwrapOrCoreProbe(
+        diagnostics: diags,
+        output_type: out_ty,
+        hir_type: hir_ty,
+        is_optional: is_opt,
+        is_dict: is_dict,
+        is_runtime: is_rt,
+        struct_owner: owner,
+        mismatch_is_goto: mismatch_goto
+    )
+
+describe "Result<T, E>.unwrap_or(default) across all payload kinds":
+    it "lowers Bool and Char unwrap_or defaults cleanly":
+        val source = "fn run_bool(r: Result<bool, text>) -> bool:\n    r.unwrap_or(false)\n\nfn run_char(r: Result<char, text>) -> char:\n    r.unwrap_or('x')\n"
+        val (mir_b, err_b) = lower_unwrap_or_fn(source, "run_bool")
+        expect(err_b).to_equal("")
+        expect(mir_b).to_contain("rt_enum_discriminant")
+        expect(mir_b).to_contain("rt_enum_payload")
+        val (mir_c, err_c) = lower_unwrap_or_fn(source, "run_char")
+        expect(err_c).to_equal("")
+        expect(mir_c).to_contain("rt_enum_payload")
+
+    it "lowers Optional payload unwrap_or with None, Some(v), and Optional<Struct>":
+        val source = "struct Pt:\n    x: i64\n    y: i64\n\nfn opt_none(r: Result<i64?, text>) -> i64:\n    val o = r.unwrap_or(None)\n    o.unwrap_or(0)\n\nfn opt_some(r: Result<i64?, text>) -> i64:\n    val o = r.unwrap_or(Some(7))\n    if val Some(v) = o:\n        return v\n    0\n\nfn opt_struct(r: Result<Pt?, text>) -> i64:\n    val o = r.unwrap_or(Some(Pt(x: 3, y: 4)))\n    if val Some(p) = o:\n        return p.x + p.y\n    0\n"
+        val (mir1, err1) = lower_unwrap_or_fn(source, "opt_none")
+        expect(err1).to_equal("")
+        expect(mir1).to_contain("rt_enum_payload")
+        expect(mir1).to_contain("rt_is_some")
+        val (mir2, err2) = lower_unwrap_or_fn(source, "opt_some")
+        expect(err2).to_equal("")
+        expect(mir2).to_contain("rt_enum_payload")
+        val (mir3, err3) = lower_unwrap_or_fn(source, "opt_struct")
+        expect(err3).to_equal("")
+        expect(mir3).to_contain("rt_enum_payload")
+
+    it "lowers Dict payload unwrap_or with empty and populated dict defaults":
+        val source = "fn dict_empty(r: Result<Dict<text, i64>, text>) -> i64:\n    val d = r.unwrap_or({})\n    d.len()\n\nfn dict_lit(r: Result<Dict<text, i64>, text>) -> i64:\n    val d = r.unwrap_or({\"a\": 1})\n    d[\"a\"]\n"
+        val (mir1, err1) = lower_unwrap_or_fn(source, "dict_empty")
+        expect(err1).to_equal("")
+        expect(mir1).to_contain("rt_dict_new")
+        expect(mir1).to_contain("rt_enum_payload")
+        val (mir2, err2) = lower_unwrap_or_fn(source, "dict_lit")
+        expect(err2).to_equal("")
+        expect(mir2).to_contain("rt_dict_set")
+        expect(mir2).to_contain("rt_dict_get")
+
+    it "lowers Tuple payload unwrap_or with matching tuple default":
+        val source = "fn tup_default(r: Result<(i64, text), text>) -> i64:\n    val pair = r.unwrap_or((0, \"d\"))\n    pair.0 + pair.1.len()\n"
+        val (mir, err) = lower_unwrap_or_fn(source, "tup_default")
+        expect(err).to_equal("")
+        expect(mir).to_contain("rt_enum_payload")
+        expect(mir).to_contain("result_unwrap_merge")
+
+    it "lowers Struct, Class, Enum, and TypeAlias payload unwrap_or with full provenance":
+        val source = "struct Pt:\n    x: i64\n    y: i64\n\nimpl Pt:\n    fn sum(self) -> i64: self.x + self.y\n\nclass Counter:\n    n: i64\n\nimpl Counter:\n    fn get(self) -> i64: self.n\n\nenum Color:\n    Red\n    Green\n    Blue\n\nenum Shape:\n    Dot\n    Circle(r: i64)\n\ntype PtAlias = Pt\n\nfn use_struct(r: Result<Pt, text>) -> i64:\n    val p = r.unwrap_or(Pt(x: 1, y: 2))\n    p.sum()\n\nfn use_class(r: Result<Counter, text>) -> i64:\n    val c = r.unwrap_or(Counter(n: 5))\n    c.get()\n\nfn use_enum(r: Result<Color, text>) -> i64:\n    val col = r.unwrap_or(Color.Red)\n    match col:\n        case Color.Red: 1\n        case Color.Green: 2\n        case Color.Blue: 3\n\nfn use_shape(r: Result<Shape, text>) -> i64:\n    val s = r.unwrap_or(Shape.Circle(5))\n    match s:\n        case Shape.Dot: 0\n        case Shape.Circle(rad): rad\n\nfn use_alias(r: Result<PtAlias, text>) -> i64:\n    val p = r.unwrap_or(Pt(x: 3, y: 4))\n    p.sum()\n"
+        val (mir_s, err_s) = lower_unwrap_or_fn(source, "use_struct")
+        expect(err_s).to_equal("")
+        expect(mir_s).to_contain("result_unwrap_or_all.Pt.sum")
+        val (mir_c, err_c) = lower_unwrap_or_fn(source, "use_class")
+        expect(err_c).to_equal("")
+        expect(mir_c).to_contain("result_unwrap_or_all.Counter.get")
+        val (mir_e, err_e) = lower_unwrap_or_fn(source, "use_enum")
+        expect(err_e).to_equal("")
+        expect(mir_e).to_contain("rt_enum_discriminant")
+        val (mir_sh, err_sh) = lower_unwrap_or_fn(source, "use_shape")
+        expect(err_sh).to_equal("")
+        expect(mir_sh).to_contain("rt_enum_payload")
+        val (mir_a, err_a) = lower_unwrap_or_fn(source, "use_alias")
+        expect(err_a).to_equal("")
+        expect(mir_a).to_contain("result_unwrap_or_all.Pt.sum")
+
+    it "handles diverging fallbacks (early return) cleanly across all newly admitted payload kinds":
+        val source = "struct Pt:\n    x: i64\n\nfn ret_struct(r: Result<Pt, text>) -> Pt:\n    r.unwrap_or(return Pt(x: 0))\n\nfn ret_dict(r: Result<Dict<text, i64>, text>) -> Dict<text, i64>:\n    r.unwrap_or(return {})\n\nfn ret_tuple(r: Result<(i64, text), text>) -> (i64, text):\n    r.unwrap_or(return (0, \"x\"))\n\nfn ret_opt(r: Result<i64?, text>) -> i64?:\n    r.unwrap_or(return None)\n"
+        val (_, err1) = lower_unwrap_or_fn(source, "ret_struct")
+        expect(err1).to_equal("")
+        val (_, err2) = lower_unwrap_or_fn(source, "ret_dict")
+        expect(err2).to_equal("")
+        val (_, err3) = lower_unwrap_or_fn(source, "ret_tuple")
+        expect(err3).to_equal("")
+        val (_, err4) = lower_unwrap_or_fn(source, "ret_opt")
+        expect(err4).to_equal("")
+
+    it "propagates Optional and Dict metadata through lower_result_unwrap_core":
+        val opt_payload = HirType(kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())), span: Span.empty())
+        val nil_user = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty())
+        val opt_probe = run_unwrap_or_core_probe(opt_payload, nil_user, SymbolTable.new())
+        expect(opt_probe.diagnostics).to_equal([])
+        expect(opt_probe.is_optional).to_equal(true)
+        expect(opt_probe.is_runtime).to_equal(true)
+        expect(opt_probe.hir_type).to_equal(Some(opt_payload))
+        expect(opt_probe.mismatch_is_goto).to_equal(true)
+
+        val dict_payload = HirType(kind: HirTypeKind.Dict(HirType(kind: HirTypeKind.Str, span: Span.empty()), HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())), span: Span.empty())
+        val empty_dict = HirExpr(kind: HirExprKind.DictLit([], nil, nil), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty())
+        val dict_probe = run_unwrap_or_core_probe(dict_payload, empty_dict, SymbolTable.new())
+        expect(dict_probe.diagnostics).to_equal([])
+        expect(dict_probe.is_dict).to_equal(true)
+        expect(dict_probe.is_runtime).to_equal(true)
+        expect(dict_probe.hir_type).to_equal(Some(dict_payload))
+        expect(dict_probe.mismatch_is_goto).to_equal(true)
+
+    it "fails closed on bare nil or mismatched defaults for Struct, Class, Enum, Dict, Tuple, and Optional":
+        val bad_struct_nil = "struct Pt:\n    x: i64\n\nfn bad(r: Result<Pt, text>) -> i64:\n    val p = r.unwrap_or(nil)\n    p.x\n"
+        val (_, err_sn) = lower_unwrap_or_fn(bad_struct_nil, "bad")
+        expect(err_sn != "").to_equal(true)
+
+        val bad_class_nil = "class Counter:\n    n: i64\n\nfn bad(r: Result<Counter, text>) -> i64:\n    val c = r.unwrap_or(nil)\n    c.n\n"
+        val (_, err_cn) = lower_unwrap_or_fn(bad_class_nil, "bad")
+        expect(err_cn != "").to_equal(true)
+
+        val bad_enum_nil = "enum Color:\n    Red\n\nfn bad(r: Result<Color, text>) -> Color:\n    r.unwrap_or(nil)\n"
+        val (_, err_en) = lower_unwrap_or_fn(bad_enum_nil, "bad")
+        expect(err_en != "").to_equal(true)
+
+        val bad_struct_wrong = "struct Pt:\n    x: i64\n\nstruct Other:\n    a: i64\n\nfn bad(r: Result<Pt, text>) -> i64:\n    val p = r.unwrap_or(Other(a: 1))\n    p.x\n"
+        val (_, err_sw) = lower_unwrap_or_fn(bad_struct_wrong, "bad")
+        expect(err_sw != "").to_equal(true)
+
+        val bad_dict_int = "fn bad(r: Result<Dict<text, i64>, text>) -> i64:\n    val d = r.unwrap_or(42)\n    d.len()\n"
+        val (_, err_di) = lower_unwrap_or_fn(bad_dict_int, "bad")
+        expect(err_di != "").to_equal(true)
+
+        val bad_dict_nil = "fn bad(r: Result<Dict<text, i64>, text>) -> i64:\n    val d = r.unwrap_or(nil)\n    d.len()\n"
+        val (_, err_dn) = lower_unwrap_or_fn(bad_dict_nil, "bad")
+        expect(err_dn != "").to_equal(true)
+
+        val bad_tuple_mismatch = "fn bad(r: Result<(i64, text), text>) -> i64:\n    val p = r.unwrap_or((0, 1))\n    p.0\n"
+        val (_, err_tm) = lower_unwrap_or_fn(bad_tuple_mismatch, "bad")
+        expect(err_tm != "").to_equal(true)
+
+        val bad_tuple_nil = "fn bad(r: Result<(i64, text), text>) -> i64:\n    val p = r.unwrap_or(nil)\n    p.0\n"
+        val (_, err_tn) = lower_unwrap_or_fn(bad_tuple_nil, "bad")
+        expect(err_tn != "").to_equal(true)
+
+        val bad_opt_mismatch = "fn bad(r: Result<i64?, text>) -> i64?:\n    r.unwrap_or(\"wrong\")\n"
+        val (_, err_om) = lower_unwrap_or_fn(bad_opt_mismatch, "bad")
+        expect(err_om != "").to_equal(true)
+
+        val bad_dict_mismatch = "fn bad(r: Result<Dict<text, i64>, text>) -> i64:\n    val other: Dict<i64, text> = {}\n    val d = r.unwrap_or(other)\n    d.len()\n"
+        val (_, err_dm) = lower_unwrap_or_fn(bad_dict_mismatch, "bad")
+        expect(err_dm != "").to_equal(true)
+
+        val bad_unit_nil = "unit Ratio: f64\n\nfn bad(r: Result<Ratio, text>) -> f64:\n    r.unwrap_or(nil) as f64\n"
+        val (_, err_un) = lower_unwrap_or_fn(bad_unit_nil, "bad")
+        expect(err_un != "").to_equal(true)
+
+        val bad_unit_raw = "unit Ratio: f64\n\nfn bad(r: Result<Ratio, text>) -> f64:\n    r.unwrap_or(3.5) as f64\n"
+        val (_, err_ur) = lower_unwrap_or_fn(bad_unit_raw, "bad")
+        expect(err_ur != "").to_equal(true)
+
+        var alias_syms = SymbolTable.new()
+        val alias_sym = alias_syms.define("OpaqueAlias", SymbolKind.TypeAlias, nil, Span.empty(),
+            Visibility.Public, false, Some("unwrap_or_alias_probe"))
+        val alias_payload = HirType(kind: HirTypeKind.Named(alias_sym, []), span: Span.empty())
+        val nil_user = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty())
+        val alias_nil_probe = run_unwrap_or_core_probe(alias_payload, nil_user, alias_syms)
+        expect(alias_nil_probe.diagnostics.len() > 0).to_equal(true)
+
+    if host_os() != "linux":
+        skip("compiles and executes natively across Bool, Char, Optional, Dict, Tuple, Struct, Class, Enum, TypeAlias, and transparent units", "the link line uses Linux linker flags")
+    else:
+        it "compiles and executes natively across Bool, Char, Optional, Dict, Tuple, Struct, Class, Enum, TypeAlias, and transparent units":
+            val repro_src = file_read("test/fixtures/repro/result_unwrap_or_bool/main.spl") ?? ""
+            expect(native_program_output(repro_src, "result_unwrap_or_bool_repro")).to_equal("true false\n")
+            val native_src = [
+                "struct Pt:",
+                "    x: i64",
+                "    y: i64",
+                "",
+                "impl Pt:",
+                "    fn sum(self) -> i64: self.x + self.y",
+                "",
+                "class Counter:",
+                "    n: i64",
+                "",
+                "impl Counter:",
+                "    fn get(self) -> i64: self.n",
+                "",
+                "enum Color:",
+                "    Red",
+                "    Green",
+                "    Blue",
+                "",
+                "enum Shape:",
+                "    Dot",
+                "    Circle(r: i64)",
+                "",
+                "type PtAlias = Pt",
+                "",
+                "unit Ratio: f64",
+                "unit Big: u64",
+                "unit Flag: bool",
+                "unit Label: text",
+                "unit Count: i64",
+                "",
+                "fn mk_bool(ok: bool) -> Result<bool, text>:",
+                "    if ok: Ok(true) else: Err(\"no\")",
+                "",
+                "fn mk_char(ok: bool) -> Result<char, text>:",
+                "    if ok: Ok('a') else: Err(\"no\")",
+                "",
+                "fn mk_opt(mode: i64) -> Result<i64?, text>:",
+                "    if mode == 0: Ok(Some(3))",
+                "    elif mode == 1: Ok(None)",
+                "    else: Err(\"no\")",
+                "",
+                "fn mk_opt_pt(mode: i64) -> Result<Pt?, text>:",
+                "    if mode == 0: Ok(Some(Pt(x: 5, y: 6)))",
+                "    elif mode == 1: Ok(None)",
+                "    else: Err(\"no\")",
+                "",
+                'fn mk_dict(ok: bool) -> Result<Dict<text, i64>, text>:',
+                '    if ok: Ok({"a": 9}) else: Err("no")',
+                "",
+                "fn mk_tup(ok: bool) -> Result<(i64, text), text>:",
+                "    if ok: Ok((4, \"ok\")) else: Err(\"no\")",
+                "",
+                "fn mk_pt(ok: bool) -> Result<Pt, text>:",
+                "    if ok: Ok(Pt(x: 10, y: 20)) else: Err(\"no\")",
+                "",
+                "fn mk_cnt(ok: bool) -> Result<Counter, text>:",
+                "    if ok: Ok(Counter(n: 42)) else: Err(\"no\")",
+                "",
+                "fn mk_col(ok: bool) -> Result<Color, text>:",
+                "    if ok: Ok(Color.Blue) else: Err(\"no\")",
+                "",
+                "fn mk_shape(ok: bool) -> Result<Shape, text>:",
+                "    if ok: Ok(Shape.Circle(9)) else: Err(\"no\")",
+                "",
+                "fn mk_alias(ok: bool) -> Result<PtAlias, text>:",
+                "    if ok: Ok(Pt(x: 7, y: 8)) else: Err(\"no\")",
+                "",
+                "fn mk_ratio(ok: bool) -> Result<Ratio, text>:",
+                "    if ok: Ok(Ratio(3.5)) else: Err(\"no\")",
+                "",
+                "fn mk_big(ok: bool) -> Result<Big, text>:",
+                "    if ok: Ok(Big(10 as u64)) else: Err(\"no\")",
+                "",
+                "fn mk_flag(ok: bool) -> Result<Flag, text>:",
+                "    if ok: Ok(Flag(true)) else: Err(\"no\")",
+                "",
+                "fn mk_label(ok: bool) -> Result<Label, text>:",
+                "    if ok: Ok(Label(\"hi\")) else: Err(\"no\")",
+                "",
+                "fn mk_count(ok: bool) -> Result<Count, text>:",
+                "    if ok: Ok(Count(7)) else: Err(\"no\")",
+                "",
+                "fn color_code(c: Color) -> i64:",
+                "    match c:",
+                "        case Color.Red: 1",
+                "        case Color.Green: 2",
+                "        case Color.Blue: 3",
+                "",
+                "fn shape_val(s: Shape) -> i64:",
+                "    match s:",
+                "        case Shape.Dot: 0",
+                "        case Shape.Circle(r): r",
+                "",
+                "fn pt_opt_sum(o: Pt?) -> i64:",
+                "    if val Some(p) = o:",
+                "        return p.sum()",
+                "    0",
+                "",
+                "fn main() -> i64:",
+                "    val b1 = mk_bool(true).unwrap_or(false)",
+                "    val b2 = mk_bool(false).unwrap_or(false)",
+                "    val c1 = mk_char(true).unwrap_or('x')",
+                "    val c2 = mk_char(false).unwrap_or('x')",
+                "    val o0 = mk_opt(0).unwrap_or(Some(7)).unwrap_or(99)",
+                "    val o1 = mk_opt(1).unwrap_or(Some(7)).unwrap_or(99)",
+                "    val o2 = mk_opt(2).unwrap_or(Some(7)).unwrap_or(99)",
+                "    val o3 = mk_opt(2).unwrap_or(None).unwrap_or(88)",
+                "    val o4 = mk_opt(0).unwrap_or(nil).unwrap_or(77)",
+                "    val o5 = mk_opt(2).unwrap_or(nil).unwrap_or(77)",
+                "    val o6 = mk_opt(2).unwrap_or(3).unwrap_or(99)",
+                "    val op0 = pt_opt_sum(mk_opt_pt(0).unwrap_or(Some(Pt(x: 3, y: 4))))",
+                "    val op1 = pt_opt_sum(mk_opt_pt(1).unwrap_or(Some(Pt(x: 3, y: 4))))",
+                "    val op2 = pt_opt_sum(mk_opt_pt(2).unwrap_or(Some(Pt(x: 3, y: 4))))",
+                "    val op3 = pt_opt_sum(mk_opt_pt(2).unwrap_or(None))",
+                '    val d1 = mk_dict(true).unwrap_or({"a": 1})',
+                '    val d2 = mk_dict(false).unwrap_or({"a": 1})',
+                '    val d3 = mk_dict(false).unwrap_or({})',
+                "    val t1 = mk_tup(true).unwrap_or((0, \"d\"))",
+                "    val t2 = mk_tup(false).unwrap_or((0, \"d\"))",
+                "    val p1 = mk_pt(true).unwrap_or(Pt(x: 1, y: 2))",
+                "    val p2 = mk_pt(false).unwrap_or(Pt(x: 1, y: 2))",
+                "    val k1 = mk_cnt(true).unwrap_or(Counter(n: 5))",
+                "    val k2 = mk_cnt(false).unwrap_or(Counter(n: 5))",
+                "    val e1 = color_code(mk_col(true).unwrap_or(Color.Red))",
+                "    val e2 = color_code(mk_col(false).unwrap_or(Color.Red))",
+                "    val s1 = shape_val(mk_shape(true).unwrap_or(Shape.Circle(5)))",
+                "    val s2 = shape_val(mk_shape(false).unwrap_or(Shape.Circle(5)))",
+                "    val a1 = mk_alias(true).unwrap_or(Pt(x: 1, y: 2))",
+                "    val a2 = mk_alias(false).unwrap_or(Pt(x: 1, y: 2))",
+                "    val r1 = mk_ratio(true).unwrap_or(Ratio(1.25)) as f64",
+                "    val r2 = mk_ratio(false).unwrap_or(Ratio(1.25)) as f64",
+                "    val g1 = mk_big(true).unwrap_or(Big(20 as u64)) as u64",
+                "    val g2 = mk_big(false).unwrap_or(Big(20 as u64)) as u64",
+                "    val f1 = mk_flag(true).unwrap_or(Flag(false)) as bool",
+                "    val f2 = mk_flag(false).unwrap_or(Flag(false)) as bool",
+                "    val l1 = mk_label(true).unwrap_or(Label(\"def\")) as text",
+                "    val l2 = mk_label(false).unwrap_or(Label(\"def\")) as text",
+                "    val n1 = mk_count(true).unwrap_or(Count(9)) as i64",
+                "    val n2 = mk_count(false).unwrap_or(Count(9)) as i64",
+                '    val dv1 = d1["a"]',
+                '    val dv2 = d2["a"]',
+                '    print "{b1},{b2}|{c1},{c2}|{o0},{o1},{o2},{o3},{o4},{o5},{o6}|{op0},{op1},{op2},{op3}|{dv1},{dv2},{d3.len()}|{t1.0}:{t1.1},{t2.0}:{t2.1}|{p1.sum()},{p2.sum()}|{k1.get()},{k2.get()}|{e1},{e2}|{s1},{s2}|{a1.sum()},{a2.sum()}|{r1},{r2}|{g1},{g2}|{f1},{f2}|{l1},{l2}|{n1},{n2}"',
+                "    0"
+            ].join("\n")
+            val out = native_program_output(native_src, "result_unwrap_or_all_payloads_v1")
+            expect(out.trim()).to_equal("true,false|a,x|3,99,7,88,3,77,3|11,0,7,0|9,1,0|4:ok,0:d|30,3|42,5|3,1|9,5|15,3|3.5,1.25|10,20|true,false|hi,def|7,9")

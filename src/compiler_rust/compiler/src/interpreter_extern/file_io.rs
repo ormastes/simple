@@ -47,17 +47,18 @@ static MEM_SNAPSHOT_FILES: LazyLock<Mutex<(i64, HashMap<i64, std::fs::File>)>> =
 
 struct LockState {
     next_id: i64,
-    active: HashMap<i64, std::path::PathBuf>,
-    /// Open lock files whose OS lock this process holds, keyed by lock path.
-    files: HashMap<std::path::PathBuf, std::fs::File>,
+    /// Open lock files whose OS lock this process holds, keyed by handle id.
+    /// Each `rt_file_lock` acquires its own OS lock on its own open file
+    /// description (matching `runtime_native.c` and `runtime/.../file_ops.rs`)
+    /// without mutating the lock file contents.
+    handles: HashMap<i64, std::fs::File>,
 }
 
 impl LockState {
     fn new() -> Self {
         LockState {
             next_id: 1,
-            active: HashMap::new(),
-            files: HashMap::new(),
+            handles: HashMap::new(),
         }
     }
 }
@@ -2880,34 +2881,22 @@ mod tests {
         assert_eq!(rt_file_unlock(&[h]).unwrap(), Value::Bool(true));
     }
 
-    /// Re-entrant handles share one file, released only after the last unlock.
+    /// Holding a lock refuses same-process contention and keeps an empty lock file untouched.
     #[test]
-    fn file_lock_reentrant_handles_preserve_exclusive_ownership() {
+    fn file_lock_contended_same_process_fails_and_preserves_empty_lock_file() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (supplied, lock) = lock_test_path(&dir);
+        fs::write(&lock, b"").expect("create empty lock file");
         let first = rt_file_lock(&lock_arg(&supplied, 0)).unwrap();
-        let second = rt_file_lock(&lock_arg(&supplied, 0)).unwrap();
         assert!(matches!(first, Value::Int(n) if n > 0));
-        assert!(matches!(second, Value::Int(n) if n > 0));
-        assert_ne!(first, second);
+        assert_eq!(fs::read(&lock).expect("read lock file").len(), 0);
+        let second = rt_file_lock(&lock_arg(&supplied, 0)).unwrap();
+        assert_eq!(second, Value::Int(-1));
         assert_eq!(rt_file_unlock(&[first]).unwrap(), Value::Bool(true));
-        let contender = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .open(&lock)
-            .expect("contender open");
-        assert!(
-            contender.try_lock().is_err(),
-            "first unlock released the shared OS lock"
-        );
-        drop(contender);
-        assert_eq!(rt_file_unlock(&[second]).unwrap(), Value::Bool(true));
-        let reacquired = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .open(&lock)
-            .expect("reacquire open");
-        reacquired.try_lock().expect("last unlock must release the OS lock");
+        assert_eq!(fs::read(&lock).expect("read lock file after unlock").len(), 0);
+        let reacquired = rt_file_lock(&lock_arg(&supplied, 0)).unwrap();
+        assert!(matches!(reacquired, Value::Int(n) if n > 0));
+        assert_eq!(rt_file_unlock(&[reacquired]).unwrap(), Value::Bool(true));
     }
 
     #[cfg(unix)]
@@ -4190,22 +4179,6 @@ pub fn rt_file_lock(args: &[Value]) -> Result<Value, CompileError> {
 
     let lock_path = std::path::PathBuf::from(path);
 
-    // Re-entrant same-process acquisition: the seed fires both unsafe lanes
-    // of process helpers, so a compiled file_lock executes twice and the
-    // second attempt previously deadlocked against the first. If this process
-    // already holds the lock for this path, hand out another handle to the
-    // same lock instead.
-    {
-        let mut state = LOCK_HANDLES.lock().unwrap();
-        let state = state.get_or_insert_with(LockState::new);
-        if state.files.contains_key(&lock_path) {
-            let handle = state.next_id;
-            state.next_id += 1;
-            state.active.insert(handle, lock_path);
-            return Ok(Value::Int(handle));
-        }
-    }
-
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(0) as u64);
     let mut backoff_ms = 10u64;
 
@@ -4216,16 +4189,13 @@ pub fn rt_file_lock(args: &[Value]) -> Result<Value, CompileError> {
         };
         match file.try_lock() {
             Ok(()) => {
-                // Informational only; the OS lock is the source of truth.
-                let mut f = &file;
-                let _ = f.set_len(0);
-                let _ = f.write_all(format!("{}:{}", std::process::id(), get_hostname()).as_bytes());
+                // Leave the lock file's contents untouched (matching the native C
+                // and Rust runtimes: e.g. `.publication.lock` must stay 0 bytes).
                 let mut state = LOCK_HANDLES.lock().unwrap();
                 let state = state.get_or_insert_with(LockState::new);
                 let handle = state.next_id;
                 state.next_id += 1;
-                state.files.insert(lock_path.clone(), file);
-                state.active.insert(handle, lock_path);
+                state.handles.insert(handle, file);
                 return Ok(Value::Int(handle));
             }
             Err(_) => {
@@ -4251,13 +4221,7 @@ pub fn rt_file_unlock(args: &[Value]) -> Result<Value, CompileError> {
 
     let mut state = LOCK_HANDLES.lock().unwrap();
     if let Some(state) = state.as_mut() {
-        if let Some(lock_path) = state.active.remove(&handle) {
-            // Release the OS lock only when no other handle (re-entrant
-            // same-process acquisition) still references it.
-            let still_held = state.active.values().any(|p| p == &lock_path);
-            if !still_held {
-                state.files.remove(&lock_path);
-            }
+        if state.handles.remove(&handle).is_some() {
             return Ok(Value::Bool(true));
         }
     }

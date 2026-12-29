@@ -67,24 +67,33 @@ fn ws_read_transport_fd(tls_conn: TlsConnection?, tcp_fd: i64, max_bytes: i64) -
         case Ok(decoded): Ok(decoded)
         case Err(e): Err(network_error("ws: received invalid UTF-8 at byte {e.byte_offset}: {e.reason}"))
 
+fn _ws_strip_ctl(value: text) -> text:
+    value.replace("\r", "").replace("\n", "").replace("\0", "")
+
 fn build_upgrade_request(host: text, port: i64, path: text, key: text, protocols: [text]) -> text:
     # Build the HTTP/1.1 upgrade request for the WebSocket handshake.
     # RFC 6455 Section 4.1
-    val request_path = if path.len() > 0: path else: "/"
-    val host_header = if port == 80 or port == 443: host else: "{host}:{port}"
+    val safe_host = _ws_strip_ctl(host)
+    val safe_path = _ws_strip_ctl(path)
+    val safe_key = _ws_strip_ctl(key)
+    val request_path = if safe_path.len() > 0: safe_path else: "/"
+    val host_header = if port == 80 or port == 443: safe_host else: "{safe_host}:{port}"
 
     var request = "GET {request_path} HTTP/1.1\r\n"
     request = request + "Host: {host_header}\r\n"
     request = request + "Upgrade: websocket\r\n"
     request = request + "Connection: Upgrade\r\n"
-    request = request + "Sec-WebSocket-Key: {key}\r\n"
+    request = request + "Sec-WebSocket-Key: {safe_key}\r\n"
     request = request + "Sec-WebSocket-Version: {WS_VERSION}\r\n"
 
     if not protocols.is_empty():
-        val proto_str = join_text(protocols, ", ")
+        var safe_protocols: [text] = []
+        for proto in protocols:
+            safe_protocols.push(_ws_strip_ctl(proto))
+        val proto_str = join_text(safe_protocols, ", ")
         request = request + "Sec-WebSocket-Protocol: {proto_str}\r\n"
 
-    request = request + "Origin: https://{host}\r\n"
+    request = request + "Origin: https://{safe_host}\r\n"
     request = request + "User-Agent: SimpleBrowser/1.0\r\n"
     request = request + "\r\n"
 
@@ -92,6 +101,8 @@ fn build_upgrade_request(host: text, port: i64, path: text, key: text, protocols
 
 fn ws_request_path(url: Url) -> text:
     url.request_target()
+
+val WS_MAX_HANDSHAKE_RESPONSE_BYTES: i64 = 65536
 
 fn read_ws_response_text(tls_conn: TlsConnection?, tcp_fd: i64) -> BrowserResult<text>:
     var response = ""
@@ -101,6 +112,8 @@ fn read_ws_response_text(tls_conn: TlsConnection?, tcp_fd: i64) -> BrowserResult
         if chunk.len() == 0:
             done = true
         else:
+            if response.byte_len() + chunk.byte_len() > WS_MAX_HANDSHAKE_RESPONSE_BYTES:
+                return Err(network_error("ws: handshake response exceeds 64 KiB limit"))
             response = response + chunk
             if response.contains("\r\n\r\n"):
                 done = true
@@ -148,10 +161,14 @@ fn validate_handshake_response(raw: text, key: text, requested_protocols: [text]
     else:
         return Err(network_error("ws: missing Upgrade header"))
 
-    # Validate Connection header
+    # Validate Connection header (token match per RFC 6455 §4.2.2)
     val connection = find_header(headers, "connection")
     if val c = connection:
-        if not net_ascii_lower(c).contains("upgrade"):
+        var has_upgrade_token = false
+        for tok in net_ascii_lower(c).split(","):
+            if tok.trim() == "upgrade":
+                has_upgrade_token = true
+        if not has_upgrade_token:
             return Err(network_error("ws: Connection header does not include Upgrade: {c}"))
     else:
         return Err(network_error("ws: missing Connection header"))

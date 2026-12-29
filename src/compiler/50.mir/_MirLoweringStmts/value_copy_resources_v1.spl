@@ -922,6 +922,7 @@ impl MirLowering:
         # keep the bit-preserving raw-word path below.
         var copy_is_u8_array = false
         var copy_is_u64_array = false
+        var copy_is_f64_array = false
         var source_type_observed = false
         var source_element_type_known = false
         if val source_hir_type = self.find_local_hir_type(init_local.id):
@@ -931,6 +932,7 @@ impl MirLowering:
                     source_element_type_known = true
                     copy_is_u8_array = element_hir_type.kind == HirTypeKind.Int(8, false)
                     copy_is_u64_array = element_hir_type.kind == HirTypeKind.Int(64, false)
+                    copy_is_f64_array = element_hir_type.kind == HirTypeKind.Float(64)
                 case _: ()
         if val source_mir_type = self.local_mir_type_of(init_local):
             source_type_observed = true
@@ -940,6 +942,7 @@ impl MirLowering:
                         source_element_type_known = true
                         copy_is_u8_array = element_mir_type.kind == MirTypeKind.U8
                         copy_is_u64_array = element_mir_type.kind == MirTypeKind.U64
+                        copy_is_f64_array = element_mir_type.kind == MirTypeKind.F64
                     case _: ()
         # Only use the destination as the final fallback when source metadata
         # is absent. In particular, an Any destination must not erase a known
@@ -949,6 +952,7 @@ impl MirLowering:
                 case MirTypeKind.Array(element_mir_type, _):
                     copy_is_u8_array = element_mir_type.kind == MirTypeKind.U8
                     copy_is_u64_array = element_mir_type.kind == MirTypeKind.U64
+                    copy_is_f64_array = element_mir_type.kind == MirTypeKind.F64
                 case _: ()
 
         # `rt_array_copy` keeps packed bytes and packed u64 words packed; the
@@ -1025,11 +1029,41 @@ impl MirLowering:
         var b_get = self.builder
         var elem_tagged = b_get.new_temp(MirType.i64())
         if as_list:
-            # rt_index_get answers a tagged word for packed bytes, words and floats too.
-            self.builder = b_get
-            val listed_word = self.lower_any_runtime_index_get(init_local, counter)
-            b_get = self.builder
-            b_get.emit_copy(elem_tagged, listed_word)
+            if copy_is_f64_array and self.packed_f64_lane_target_v1():
+                # Read raw f64 and box via rt_value_float so boxed_number_rc_v1
+                # tracks every HeapFloat box under both default and RC=3.
+                val f64_getter = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_typed_f64_at"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                        params: [MirType(kind: MirTypeKind.Ptr(MirType.f64(), false)), MirType.i64()],
+                        return_type: MirType.f64(), is_variadic: false, params_known: true)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val raw_f64 = b_get.emit_call_value(f64_getter,
+                    [mir_operand_copy(init_local), mir_operand_copy(counter)], MirType.f64())
+                self.builder = b_get
+                elem_tagged = self.box_runtime_value(raw_f64)
+                b_get = self.builder
+            elif copy_is_u64_array and self.packed_f64_lane_target_v1():
+                # Read raw u64 and box via rt_value_u64_compact so boxed_number_rc_v1
+                # tracks wide HeapUInt boxes under both default and RC=3.
+                val u64_type = MirType(kind: MirTypeKind.U64)
+                val u64_getter = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_typed_words_u64_at"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                        params: [MirType(kind: MirTypeKind.Ptr(MirType.i64(), false)), MirType.i64()],
+                        return_type: u64_type, is_variadic: false, params_known: true)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val raw_u64 = b_get.emit_call_value(u64_getter,
+                    [mir_operand_copy(init_local), mir_operand_copy(counter)], u64_type)
+                self.builder = b_get
+                elem_tagged = self.box_runtime_value(raw_u64)
+                b_get = self.builder
+            else:
+                # rt_index_get answers a tagged word for packed bytes, words and floats too.
+                self.builder = b_get
+                val listed_word = self.lower_any_runtime_index_get(init_local, counter)
+                b_get = self.builder
+                b_get.emit_copy(elem_tagged, listed_word)
         elif copy_is_u8_array:
             val u8_type = MirType(kind: MirTypeKind.U8)
             val byte_getter = MirOperand(kind: MirOperandKind.Const(
@@ -1125,6 +1159,56 @@ impl MirLowering:
             [mir_operand_copy(array)], MirType.unit())
         self.builder = b
 
+    me emit_rc_release_or_array_free_v1(array: LocalId):
+        """Release `array`: under `SIMPLE_NATIVE_TEXT_RC=3`, try `rt_rc_release_value`
+        first and fall back to shallow `rt_array_free` only when not RC-rooted."""
+        if (env_get_opt("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+            val rel_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)))
+            var b = self.builder
+            val handled = b.emit_call(MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_rc_release_value"), rel_type), call_origin: MirCallOrigin.Runtime),
+                [mir_operand_copy(array)], MirType.i64()) ?? b.new_temp(MirType.i64())
+            val zero = b.emit_const_int(0)
+            val not_rc = b.emit_binop(MirBinOp.Eq, mir_operand_copy(handled), mir_operand_copy(zero), MirType.bool())
+            val fallback_blk = b.new_block(Some("arr_rc_release_fallback"))
+            val done_blk = b.new_block(Some("arr_rc_release_done"))
+            b.terminate_if(mir_operand_copy(not_rc), fallback_blk, done_blk)
+            b.switch_to_block(fallback_blk)
+            self.builder = b
+            self.emit_array_buffer_free_v1(array)
+            var b2 = self.builder
+            b2.terminate_goto(done_blk)
+            b2.switch_to_block(done_blk)
+            self.builder = b2
+            return
+        self.emit_array_buffer_free_v1(array)
+
+    fn rsf_buffer_only_array_call_link_v1(kind: HirExprKind) -> text:
+        """Link name of a direct call returning a fresh buffer-only array
+        (`RSF_PRIM_LAYOUT_V1` or `RSF_TEXT_LAYOUT_V1`), else \"\"."""
+        val link = self.rsf_kind_array_call_link_v1(kind)
+        if link != "":
+            val layout = self.fresh_array_returns[link]
+            if layout == RSF_PRIM_LAYOUT_V1 or layout == RSF_TEXT_LAYOUT_V1:
+                return link
+        ""
+
+    fn rsf_expr_is_packed_var_list_source_v1(kind: HirExprKind) -> bool:
+        """True when `kind` is a bare variable of packed `[u8]`/`[u64]`/`[f64]`
+        whose copy into a `list` field freshly boxes every scalar element."""
+        val vsid = match kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _): sym.id
+            case _: -1
+        if vsid < 0:
+            return false
+        if val vinfo = self.symbols.get_symbol_raw(vsid):
+            if val vty = vinfo.type_:
+                match vty.kind:
+                    case HirTypeKind.Array(el, _):
+                        return el.kind == HirTypeKind.Int(8, false) or el.kind == HirTypeKind.Int(64, false) or el.kind == HirTypeKind.Float(64)
+                    case _: ()
+        false
+
     me list_of_typed_array_v1(source: HirExprKind, value: LocalId, declared: HirType?) -> LocalId?:
         """`var g: list = a` with a typed array `a`: a copy that holds tagged words.
         The storage of a `[u8]`, `[u64]` or `[f64]` is packed and takes no other kind.
@@ -1140,7 +1224,7 @@ impl MirLowering:
                             match element.kind:
                                 case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str:
                                     val word_array = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
-                                    val fresh = self.rsf_prim_array_call_link_v1(source) != ""
+                                    val fresh = self.rsf_buffer_only_array_call_link_v1(source) != ""
                                     val packed = element.kind == HirTypeKind.Int(8, false) or element.kind == HirTypeKind.Int(64, false) or element.kind == HirTypeKind.Float(64)
                                     if fresh and not packed:
                                         var b_same = self.builder
@@ -1152,8 +1236,10 @@ impl MirLowering:
                                         self.read_as_list_of_any_v1(same)
                                         return Some(same)
                                     val copied = self.maybe_copy_array_value(value, word_array, true, true)
+                                    if val cid = copied:
+                                        self.m6_copied_array_locals[cid.id] = true
                                     if fresh and copied.is_some():
-                                        self.emit_array_buffer_free_v1(value)
+                                        self.emit_rc_release_or_array_free_v1(value)
                                     return copied
                                 case _: ()
                         case _: ()
@@ -1182,7 +1268,13 @@ impl MirLowering:
 
     fn m6_module_or_target_is_noalloc_v1() -> bool:
         val os_name = self.target_context.os.trim().lower()
-        if os_name == "none" or os_name == "baremetal" or os_name == "freestanding" or os_name == "simpleos":
+        if os_name == "none" or os_name == "baremetal" or os_name == "freestanding" or os_name == "simpleos" or os_name == "wasm" or os_name == "wasi":
+            return true
+        val arch_name = self.target_context.arch.trim().lower()
+        if arch_name == "wasm32" or arch_name == "wasm64":
+            return true
+        val backend_name = self.target_context.backend.trim().lower()
+        if backend_name == "wasm":
             return true
         val mid = self.current_module_id
         if mid.contains("_noalloc") or mid.starts_with("os.") or mid.contains("baremetal") or mid.contains("remote_payload") or mid.contains(".jtag"):
@@ -1227,6 +1319,8 @@ impl MirLowering:
         if not self.local_is_runtime_array(value_local):
             return value_local
         if self.local_hir_type_isolation_state(value_local.id) == 1:
+            return value_local
+        if self.m6_copied_array_locals.has(value_local.id) and not self.local_is_symbol_bound(value_local):
             return value_local
         val is_place = mir_expr_kind_may_alias_place(expr.kind) or self.local_is_symbol_bound(value_local)
         if not is_place:

@@ -14,7 +14,8 @@ use super::core_types::{
 use super::async_support::await_value;
 use super::expr::evaluate_expr;
 use super::interpreter_helpers::{
-    bind_pattern_value, counted_from_end, handle_functional_update, handle_method_call_with_self_update, write_index,
+    bind_pattern_value, counted_store_index, handle_functional_update, handle_method_call_with_self_update,
+    write_index_value,
 };
 use super::interpreter_control::{
     assert_stmt_failure, exec_if, exec_while, exec_loop, exec_for, exec_match, exec_context, exec_with,
@@ -40,6 +41,7 @@ fn check_unit_field_write(class_name: &str, field: &str) -> Result<(), CompileEr
 }
 
 fn checked_write_place(env: &mut Env, place: &super::place::Place, value: Value) -> Result<bool, CompileError> {
+    super::place::validate_place_index_types(env, place)?;
     if let Some((class_name, field)) = super::place::find_unit_field_write_target(env, place) {
         check_unit_field_write(&class_name, &field)?;
     }
@@ -109,7 +111,11 @@ fn reject_absent_accessor_into_plain(
 
 /// `val n: i64 = o` and `P(x: o)` with a present `o: i64?` take the payload,
 /// as a parameter does. Not bool, which takes the presence.
-fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
+pub(crate) fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
+    let mut ty = ty;
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner.as_ref());
+    }
     let Some(Type::Simple(name)) = ty else { return value };
     let scalar = matches!(
         name.as_str(),
@@ -123,10 +129,31 @@ fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
     }
 }
 
+/// A `Result` stored in a slot declared `Result<T, E>?` is `Some(result)`, as a
+/// declared `-> Result<T, E>?` return already is, so `slot?.is_err()` navigates
+/// to the `Result` (JIT and self-hosted) instead of returning its `Err`.
+fn wrap_result_into_optional(value: Value, ty: Option<&Type>) -> Value {
+    let inner = match ty {
+        Some(Type::Optional(inner)) => inner.as_ref(),
+        Some(Type::Generic { name, args }) if name == "Option" && args.len() == 1 => &args[0],
+        _ => return value,
+    };
+    if !matches!(inner, Type::Generic { name, .. } if name == "Result") {
+        return value;
+    }
+    match &value {
+        Value::Enum { enum_name, .. } if enum_name == "Result" => Value::some(value),
+        _ => value,
+    }
+}
+
 pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value {
     let resolved_ty = ty.map(super::resolve_declared_type_alias);
-    let ty = resolved_ty.as_ref();
-    let value = open_present_option(value, ty);
+    let mut ty = resolved_ty.as_ref();
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner.as_ref());
+    }
+    let value = wrap_result_into_optional(open_present_option(value, ty), ty);
     match ty {
         // A `bool`-declared binding: absent (`Value::Nil`) is false and an
         // Option wrapper is its presence. Other payloads pass through (an
@@ -252,7 +279,7 @@ pub(crate) fn has_coercible_slot_type(ty: &Type) -> bool {
             }
             Type::Simple(name) => matches!(
                 name.as_str(),
-                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
+                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" | "text"
             ),
             _ => false,
         }
@@ -275,10 +302,22 @@ pub(crate) fn should_record_declared_slot_type(ty: &Type) -> bool {
 }
 
 fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {
+    let mut ty = ty;
+    while let Type::Capability { inner, .. } = ty {
+        ty = inner.as_ref();
+    }
     match ty {
         Type::Simple(name) => match (name.as_str(), value) {
             ("bool", Value::Nil) => true,
             ("bool", Value::Enum { enum_name, .. }) if enum_name == "Option" => true,
+            (
+                "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "text",
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(_),
+                },
+            ) if enum_name == "Option" && variant == "Some" => true,
             ("f32", Value::Int(_) | Value::UInt { .. } | Value::Float(_)) => true,
             ("f64", Value::Int(_) | Value::UInt { .. } | Value::Float32(_)) => true,
             ("text", Value::Symbol(_)) => true,
@@ -375,7 +414,11 @@ pub(crate) fn coerce_to_array_element_type(ty: Option<&Type>, whole_list: bool, 
 }
 
 pub(crate) fn coerce_to_named_list_element(env: &Env, name: &str, whole_list: bool, value: Value) -> Value {
-    coerce_to_array_element_type(env.declared_slot_type(name), whole_list, value)
+    let slot_ty = env
+        .declared_slot_type(name)
+        .cloned()
+        .or_else(|| super::global_declared_slot_type(env, name));
+    coerce_to_array_element_type(slot_ty.as_ref(), whole_list, value)
 }
 
 fn coerce_to_declared_array(value: Value, element: &Type) -> Value {
@@ -416,10 +459,25 @@ fn coerce_to_declared_array(value: Value, element: &Type) -> Value {
             let coerced: Vec<Value> = if float_kind.is_some() {
                 items
                     .iter()
-                    .map(|elem| match (float_kind, elem) {
-                        (Some(crate::value::FloatArrayKind::F32), Value::Float(f)) => Value::Float32(*f as f32),
-                        (Some(crate::value::FloatArrayKind::F64), Value::Float32(f)) => Value::Float(f64::from(*f)),
-                        _ => elem.clone(),
+                    .map(|elem| {
+                        let inner = match elem {
+                            Value::Enum {
+                                enum_name,
+                                variant,
+                                payload: Some(p),
+                            } if enum_name == "Option"
+                                && variant == "Some"
+                                && matches!(p.as_ref(), Value::Float(_) | Value::Float32(_)) =>
+                            {
+                                p.as_ref()
+                            }
+                            other => other,
+                        };
+                        match (float_kind, inner) {
+                            (Some(crate::value::FloatArrayKind::F32), Value::Float(f)) => Value::Float32(*f as f32),
+                            (Some(crate::value::FloatArrayKind::F64), Value::Float32(f)) => Value::Float(f64::from(*f)),
+                            _ => inner.clone(),
+                        }
                     })
                     .collect()
             } else {
@@ -782,8 +840,11 @@ fn float_to_declared_unsigned(f: f64, width: u8) -> Value {
 /// omitted undefaulted `class` fields preserve `Value::Nil`.
 fn coerce_field_value(value: Value, ty: &Type, init: Option<&Expr>) -> Value {
     let resolved = super::resolve_declared_type_alias(ty);
-    let ty = &resolved;
-    let value = open_present_option(value, Some(ty));
+    let mut ty = &resolved;
+    while let Type::Capability { inner, .. } = ty {
+        ty = inner.as_ref();
+    }
+    let value = wrap_result_into_optional(open_present_option(value, Some(ty)), Some(ty));
     if init.is_some() {
         if matches!(init, Some(Expr::ExistsCheck(_))) {
             if let Some(b) = crate::interpreter::interpreter_call::present_value_as_bool_arg(&value, Some(ty)) {
@@ -1054,6 +1115,14 @@ fn pack_u8_array(value: Value) -> Value {
     };
     let mut bytes = Vec::with_capacity(data.len());
     for element in data.iter() {
+        let element = match element {
+            Value::Enum {
+                enum_name,
+                variant,
+                payload: Some(inner),
+            } if enum_name == "Option" && variant == "Some" => inner.as_ref(),
+            other => other,
+        };
         match element {
             // Truncate numeric elements to u8 (modulo 256), matching
             // `coerce_to_declared_unsigned` for scalar `u8` and `[u16]`/`[u32]`
@@ -2159,7 +2228,7 @@ fn try_assign_module_global_index(
         match container {
             Value::Array(arc) => {
                 let arr = Arc::make_mut(arc);
-                let idx = write_index(index_val.as_int()?, arr.len())?;
+                let idx = write_index_value(index_val, arr.len())?;
                 arr.checked_assign_index(idx, value)?;
                 synced_container = Some(container.clone());
                 Ok(None)
@@ -2172,7 +2241,7 @@ fn try_assign_module_global_index(
                 Ok(None)
             }
             Value::Tuple(tuple) => {
-                let idx = counted_from_end(index_val.as_int()?, tuple.len());
+                let idx = counted_store_index(index_val, tuple.len(), "tuple")?;
                 if idx >= tuple.len() {
                     let ctx = ErrorContext::new()
                         .with_code(codes::INDEX_OUT_OF_BOUNDS)
@@ -2934,7 +3003,7 @@ pub(crate) fn exec_assignment(
                     // "cannot convert string to int" before the place path
                     // below could handle it.
                     let items = Arc::make_mut(&mut values);
-                    let idx = counted_from_end(index_value.as_int()?, items.len());
+                    let idx = counted_store_index(&index_value, items.len(), "array")?;
                     if idx >= items.len() {
                         let ctx = ErrorContext::new()
                             .with_code(codes::INVALID_ASSIGNMENT)
@@ -3384,7 +3453,7 @@ pub(crate) fn exec_assignment(
                     Some(Value::Array(items)) => items.len(),
                     _ => 0,
                 };
-                let idx = write_index(index_val.as_int()?, len)?;
+                let idx = write_index_value(&index_val, len)?;
                 if super::interpreter_helpers::release_global_aliases(container_name, env) {
                     if let Some(Value::Array(arc)) = env.get_mut(container_name) {
                         crate::perf_counters::bump(&crate::perf_counters::INDEX_STORE_GLOBAL_IN_PLACE, 1);
@@ -3423,14 +3492,14 @@ pub(crate) fn exec_assignment(
                         Value::ByteArray(arc) => {
                             if let Some(bytes) = Arc::get_mut(arc) {
                                 let byte = value.as_int()? as u8;
-                                let idx = write_index(index_val.as_int()?, bytes.len())?;
+                                let idx = write_index_value(&index_val, bytes.len())?;
                                 bytes[idx] = byte;
                                 return Ok(Control::Next);
                             }
                         }
                         Value::Array(arc) => {
                             if let Some(arr) = Arc::get_mut(arc) {
-                                let idx = write_index(index_val.as_int()?, arr.len())?;
+                                let idx = write_index_value(&index_val, arr.len())?;
                                 arr.checked_assign_index(idx, value)?;
                                 return Ok(Control::Next);
                             }
@@ -3464,14 +3533,14 @@ pub(crate) fn exec_assignment(
                             crate::perf_counters::trace_array("index_store_cow", container_name, arc.len());
                         }
                         let arr = Arc::make_mut(&mut arc);
-                        let idx = write_index(index_val.as_int()?, arr.len())?;
+                        let idx = write_index_value(&index_val, arr.len())?;
                         arr.checked_assign_index(idx, value)?;
                         Value::Array(arc)
                     }
                     // Fixed-size array module state (`var t: [T; N]`): in-bounds
                     // element write only; the size is part of the type.
                     Value::FixedSizeArray { size, mut data } => {
-                        let idx = counted_from_end(index_val.as_int()?, data.len());
+                        let idx = counted_store_index(&index_val, data.len(), "array")?;
                         if idx >= data.len() {
                             let ctx = ErrorContext::new()
                                 .with_code(codes::INDEX_OUT_OF_BOUNDS)
@@ -3495,7 +3564,7 @@ pub(crate) fn exec_assignment(
                     Value::ByteArray(mut arc) => {
                         let byte = value.as_int()? as u8;
                         let bytes = Arc::make_mut(&mut arc);
-                        let idx = write_index(index_val.as_int()?, bytes.len())?;
+                        let idx = write_index_value(&index_val, bytes.len())?;
                         bytes[idx] = byte;
                         Value::ByteArray(arc)
                     }
@@ -3506,7 +3575,7 @@ pub(crate) fn exec_assignment(
                         Value::Dict(dict)
                     }
                     Value::Tuple(mut tup) => {
-                        let idx = counted_from_end(index_val.as_int()?, tup.len());
+                        let idx = counted_store_index(&index_val, tup.len(), "tuple")?;
                         if idx < tup.len() {
                             tup[idx] = value;
                             Value::Tuple(tup)
@@ -3634,7 +3703,7 @@ pub(crate) fn exec_assignment(
                                 match slot {
                                     Value::Array(arc) => {
                                         if let Some(arr) = Arc::get_mut(arc) {
-                                            let idx = write_index(index_val.as_int()?, arr.len())?;
+                                            let idx = write_index_value(&index_val, arr.len())?;
                                             arr.checked_assign_index(idx, value)?;
                                             return Ok(Control::Next);
                                         }
@@ -3647,7 +3716,7 @@ pub(crate) fn exec_assignment(
                                     Value::ByteArray(arc) => {
                                         if let Some(bytes) = Arc::get_mut(arc) {
                                             let byte = value.as_int()? as u8;
-                                            let idx = write_index(index_val.as_int()?, bytes.len())?;
+                                            let idx = write_index_value(&index_val, bytes.len())?;
                                             bytes[idx] = byte;
                                             return Ok(Control::Next);
                                         }
@@ -3676,16 +3745,12 @@ pub(crate) fn exec_assignment(
                             // taking the field lock: index_val could reference this
                             // same instance, and re-entering its RwLock inside
                             // field_mut would deadlock.
-                            let pre_idx = index_val.as_int().ok();
                             let pre_key = index_val.to_key_string();
                             let mutated = instance.field_mut(field_name, |slot| -> Result<(), CompileError> {
                                 match slot {
                                     Value::Array(arc) => {
-                                        let raw = pre_idx.ok_or_else(|| {
-                                            CompileError::semantic("array index must be an integer".to_string())
-                                        })?;
                                         let arr = Arc::make_mut(arc);
-                                        let idx = write_index(raw, arr.len())?;
+                                        let idx = write_index_value(&index_val, arr.len())?;
                                         arr.checked_assign_index(idx, value.clone())?;
                                         Ok(())
                                     }
@@ -3702,12 +3767,9 @@ pub(crate) fn exec_assignment(
                                     // Frozen variants are deliberately NOT accepted:
                                     // rejecting a write to a frozen buffer is correct.
                                     Value::ByteArray(arc) => {
-                                        let raw = pre_idx.ok_or_else(|| {
-                                            CompileError::semantic("array index must be an integer".to_string())
-                                        })?;
                                         let byte = value.as_int()? as u8;
                                         let bytes = Arc::make_mut(arc);
-                                        let idx = write_index(raw, bytes.len())?;
+                                        let idx = write_index_value(&index_val, bytes.len())?;
                                         bytes[idx] = byte;
                                         Ok(())
                                     }
@@ -3715,10 +3777,7 @@ pub(crate) fn exec_assignment(
                                     // index assignment must not change, so an
                                     // out-of-range index is an error rather than a grow.
                                     Value::FixedSizeArray { data, .. } => {
-                                        let raw = pre_idx.ok_or_else(|| {
-                                            CompileError::semantic("array index must be an integer".to_string())
-                                        })?;
-                                        let idx = counted_from_end(raw, data.len());
+                                        let idx = counted_store_index(&index_val, data.len(), "array")?;
                                         if idx < data.len() {
                                             data[idx] = value.clone();
                                             Ok(())
@@ -3743,10 +3802,7 @@ pub(crate) fn exec_assignment(
                                         Ok(())
                                     }
                                     Value::Tuple(tup) => {
-                                        let raw = pre_idx.ok_or_else(|| {
-                                            CompileError::semantic("tuple index must be an integer".to_string())
-                                        })?;
-                                        let idx = counted_from_end(raw, tup.len());
+                                        let idx = counted_store_index(&index_val, tup.len(), "tuple")?;
                                         if idx < tup.len() {
                                             tup[idx] = value.clone();
                                             Ok(())
@@ -3802,7 +3858,7 @@ pub(crate) fn exec_assignment(
                                 let new_container = match container {
                                     Value::Array(mut arc) => {
                                         let arr = Arc::make_mut(&mut arc);
-                                        let idx = write_index(index_val.as_int()?, arr.len())?;
+                                        let idx = write_index_value(&index_val, arr.len())?;
                                         arr.checked_assign_index(idx, value)?;
                                         Value::Array(arc)
                                     }
@@ -3814,12 +3870,12 @@ pub(crate) fn exec_assignment(
                                     Value::ByteArray(mut arc) => {
                                         let byte = value.as_int()? as u8;
                                         let bytes = Arc::make_mut(&mut arc);
-                                        let idx = write_index(index_val.as_int()?, bytes.len())?;
+                                        let idx = write_index_value(&index_val, bytes.len())?;
                                         bytes[idx] = byte;
                                         Value::ByteArray(arc)
                                     }
                                     Value::FixedSizeArray { mut data, size } => {
-                                        let idx = counted_from_end(index_val.as_int()?, data.len());
+                                        let idx = counted_store_index(&index_val, data.len(), "array")?;
                                         if idx < data.len() {
                                             data[idx] = value;
                                             Value::FixedSizeArray { data, size }
@@ -3845,7 +3901,7 @@ pub(crate) fn exec_assignment(
                                         Value::Dict(dict)
                                     }
                                     Value::Tuple(mut tup) => {
-                                        let idx = counted_from_end(index_val.as_int()?, tup.len());
+                                        let idx = counted_store_index(&index_val, tup.len(), "tuple")?;
                                         if idx < tup.len() {
                                             tup[idx] = value;
                                             Value::Tuple(tup)
@@ -3948,7 +4004,7 @@ pub(crate) fn exec_assignment(
                         match slot {
                             Value::Array(arc) => {
                                 let arr = Arc::make_mut(arc);
-                                let idx = write_index(index_val.as_int()?, arr.len())?;
+                                let idx = write_index_value(&index_val, arr.len())?;
                                 arr.checked_assign_index(idx, value)?;
                             }
                             // Same runtime-allocator buffer case as the
@@ -3959,11 +4015,11 @@ pub(crate) fn exec_assignment(
                             Value::ByteArray(arc) => {
                                 let byte = value.as_int()? as u8;
                                 let bytes = Arc::make_mut(arc);
-                                let idx = write_index(index_val.as_int()?, bytes.len())?;
+                                let idx = write_index_value(&index_val, bytes.len())?;
                                 bytes[idx] = byte;
                             }
                             Value::FixedSizeArray { data, .. } => {
-                                let idx = counted_from_end(index_val.as_int()?, data.len());
+                                let idx = counted_store_index(&index_val, data.len(), "array")?;
                                 if idx < data.len() {
                                     data[idx] = value;
                                 } else {
@@ -4175,14 +4231,23 @@ fn try_array_append_in_place(
         return Ok(false);
     }
     // Only fire when the current binding is a Value::Array.
-    if !matches!(env.get(name), Some(Value::Array(_))) {
+    match env.get(name) {
+        Some(Value::Array(arr)) if arr.float_kind().is_none() => {}
+        _ => return Ok(false),
+    }
+    if env
+        .numeric_kind(name)
+        .and_then(|kind| kind.float_element())
+        .is_some()
+    {
         return Ok(false);
     }
     // Evaluate all RHS elements first (so any side effects run before we take
     // ownership of the LHS array).
     let mut evaluated: Vec<Value> = Vec::with_capacity(items.len());
     for item in items {
-        evaluated.push(evaluate_expr(item, env, functions, classes, enums, impl_methods)?);
+        let val = evaluate_expr(item, env, functions, classes, enums, impl_methods)?;
+        evaluated.push(coerce_to_named_list_element(env, name, false, val));
     }
     // Re-check after side effects in case RHS evaluation rebound `name`.
     if let Some(Value::Array(arc)) = env.remove(name) {
@@ -4424,13 +4489,15 @@ pub(crate) fn exec_augmented_assignment(
         }
 
         // Evaluate the RHS (unless the string fast path already did it)
+        let slot_ty = resolve_assign_slot_type(&assign.target, env, classes);
         let declared_f32_ty = env
             .is_declared_f32(name)
             .then(|| Type::Simple("f32".to_string()));
+        let expected_ty = declared_f32_ty.clone().or_else(|| slot_ty.clone());
         let mut rhs_value = match pre_evaluated_rhs {
             Some(v) => v,
             None => {
-                let _expected_guard = super::push_expected_target_type(declared_f32_ty.clone());
+                let _expected_guard = super::push_expected_target_type(expected_ty);
                 evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?
             }
         };
@@ -4472,6 +4539,7 @@ pub(crate) fn exec_augmented_assignment(
             rhs_value
         };
         let new_value = coerce_to_declared_float(new_value, declared_f32_ty.as_ref());
+        let new_value = coerce_to_declared_type(new_value, slot_ty.as_ref());
 
         // A non-local name that lives in MODULE_GLOBALS (every top-level `var`)
         // is read back from there (expr/literals.rs), so sync it like the plain
@@ -6062,5 +6130,88 @@ mod block_enum_static_cost_tests {
             panic!("no Opt group");
         };
         assert_eq!(group.len(), 4);
+    }
+
+    #[test]
+    fn array_store_rejects_bool_float_text_and_struct_indices() {
+        let cases = [
+            (
+                "bool literal",
+                "fn probe() -> i64:\n    var xs = [1, 2]\n    xs[true] = 9\n    xs[1]\nmain = probe()\n",
+            ),
+            (
+                "bool param",
+                "struct One:\n    n: i64\nfn put(i: bool):\n    var xs = [One(n: 0)]\n    xs[i] = One(n: 1)\nfn main():\n    put(false)\n",
+            ),
+            (
+                "f64 param",
+                "struct One:\n    n: i64\nfn put(i: f64):\n    var xs = [One(n: 0)]\n    xs[i] = One(n: 1)\nfn main():\n    put(0.0)\n",
+            ),
+            (
+                "struct param",
+                "struct One:\n    n: i64\nfn put(i: One):\n    var xs = [One(n: 0)]\n    xs[i] = One(n: 1)\nfn main():\n    put(One(n: 0))\n",
+            ),
+            (
+                "text param",
+                "struct One:\n    n: i64\nfn put(i: text):\n    var xs = [One(n: 0)]\n    xs[i] = One(n: 1)\nfn main():\n    put(\"0\")\n",
+            ),
+            (
+                "compound bool",
+                "fn probe() -> i64:\n    var xs = [1, 2]\n    xs[true] += 5\n    xs[1]\nmain = probe()\n",
+            ),
+            (
+                "field array bool",
+                "class Box:\n    xs: [i64]\n    me put():\n        self.xs[true] = 9\nfn main():\n    var b = Box(xs: [1, 2])\n    b.put()\n",
+            ),
+            (
+                "nested grid bool",
+                "fn probe() -> i64:\n    var g = [[1, 2], [3, 4]]\n    g[true][0] = 9\n    g[1][0]\nmain = probe()\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let module = simple_parser::Parser::new(src).parse().expect("parse");
+            let err = crate::interpreter::evaluate_module(&module.items)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected non-integer array store index to be refused"));
+            let msg = err.to_string();
+            let accepted_msg = msg.contains("must be an integer")
+                || (label == "compound bool" && msg.contains("cannot index array with type `bool`"));
+            assert!(accepted_msg, "{label}: unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn array_store_accepts_integer_indices_and_stops_on_u64_max() {
+        let ok_src = "\
+fn probe() -> i64:
+    var xs = [10, 20, 30]
+    val i: u64 = 1u64
+    val j: u8 = 2u8
+    xs[0] = 1
+    xs[i] = 2
+    xs[j] = 3
+    xs[-1] = 4
+    xs[0] + xs[1] + xs[2]
+main = probe()
+";
+        let module = simple_parser::Parser::new(ok_src).parse().expect("parse");
+        assert_eq!(crate::interpreter::evaluate_module(&module.items).expect("eval"), 7);
+
+        let oob_src = "\
+fn probe() -> i64:
+    var xs = [1, 2]
+    val i: u64 = 0u64
+    xs[i - 1u64] = 9
+    xs[1]
+main = probe()
+";
+        let module = simple_parser::Parser::new(oob_src).parse().expect("parse");
+        let err = crate::interpreter::evaluate_module(&module.items)
+            .err()
+            .expect("u64::MAX must be out of bounds, not element -1");
+        assert!(
+            err.to_string().contains("out of bounds"),
+            "unexpected u64::MAX error: {err}"
+        );
     }
 }

@@ -3,7 +3,7 @@
 
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.io_runtime.{file_exists, file_copy, file_delete, dir_create_all, dir_remove_all}
-use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_list}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow, dir_list}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, package_chmod}
 use std.nogc_sync_mut.package_sffi.{create_symlink, set_permissions}
 use std.nogc_sync_mut.package.paths.{PackagePaths}
@@ -75,7 +75,7 @@ class PackageInstall:
 
         # Read manifest
         val manifest_path = tmp_dir + "/manifest.sdn"
-        if not file_exists(manifest_path):
+        if not file_exists(manifest_path) or not file_is_regular_no_follow(manifest_path):
             error("package", "Invalid package - missing manifest.sdn")
             dir_remove_all(tmp_dir)
             lock.release()
@@ -187,7 +187,7 @@ fn install_apps(tmp_dir: text, paths: PackagePaths, dry_run: bool):
         val dst = paths.app_dir() + "/" + app
         if dry_run:
             debug("package", "Would install: {app}/")
-        elif is_dir(src):
+        elif dir_is_real_no_follow(src):
             _copy_dir_recursive(src, dst)
         elif file_is_regular_no_follow(src):
             file_copy(src, dst)
@@ -197,7 +197,7 @@ fn _copy_dir_recursive(src_dir: text, dst_dir: text):
     for item in dir_list(src_dir):
         val src = src_dir + "/" + item
         val dst = dst_dir + "/" + item
-        if is_dir(src):
+        if dir_is_real_no_follow(src):
             _copy_dir_recursive(src, dst)
         elif file_is_regular_no_follow(src):
             file_copy(src, dst)
@@ -217,12 +217,13 @@ fn create_symlinks(paths: PackagePaths, dry_run: bool):
 fn configure_path(paths: PackagePaths):
     val bin_dir = paths.bin_dir()
 
-    # Check if bin_dir is already in PATH
+    # Check if bin_dir is already in PATH as an exact entry
     val current_path = env_get("PATH")
-    if current_path.contains(bin_dir):
-        info("package", "PATH is already configured.")
-        info("package", "You can now run: simple --version")
-        return
+    for entry in current_path.split(":"):
+        if entry == bin_dir:
+            info("package", "PATH is already configured.")
+            info("package", "You can now run: simple --version")
+            return
 
     # Detect shell
     val shell = env_get("SHELL")

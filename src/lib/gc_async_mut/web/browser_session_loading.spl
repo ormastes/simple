@@ -9,6 +9,7 @@
 # - _update_history / _refresh_current_history
 # - bounded active-load warning retention
 
+use common.string_builder.{StringBuilder}
 use std.common.js.types.pair.{Pair}
 use lib.js.types.js_types.{JsValue}
 use std.common.encoding.external_text.{bytes_to_text_checked}
@@ -174,24 +175,24 @@ fn _url_search_params_query(url: text) -> text:
     tail
 
 fn _url_search_params_plus_to_space(value: text) -> text:
-    var out = ""
+    val sb = StringBuilder.new()
     var i = 0
     val value_len = value.byte_len()
     while i < value_len:
         val ch = value.slice(i, i + 1)
-        out = out + if ch == "+": " " else: ch
+        sb.push(if ch == "+": " " else: ch)
         i = i + 1
-    out
+    sb.to_text()
 
 fn _url_search_params_space_to_plus(value: text) -> text:
-    var out = ""
+    val sb = StringBuilder.new()
     var i = 0
     val value_len = value.byte_len()
     while i < value_len:
         val ch = value.slice(i, i + 1)
-        out = out + if ch == " ": "+" else: ch
+        sb.push(if ch == " ": "+" else: ch)
         i = i + 1
-    out
+    sb.to_text()
 
 fn _url_search_params_key(pair: text) -> text:
     val eq = pair.index_of("=")
@@ -263,17 +264,23 @@ fn _simple_script_int(value: text, fallback: i32) -> i32:
     val trimmed = value.trim()
     if not _simple_script_int_is_valid(trimmed):
         return fallback
-    var result = 0
-    var sign = 1
+    var result: i64 = 0
+    var sign: i64 = 1
     var started = false
     for ch in trimmed:
         if ch == "-" and not started:
             sign = -1
             started = true
         else:
-            result = result * 10 + _simple_script_digit_value(ch)
+            val d = _simple_script_digit_value(ch).to_i64()
+            if result > (2147483648 - d) / 10:
+                return fallback
+            result = result * 10 + d
             started = true
-    result * sign
+    val signed = result * sign
+    if signed < -2147483648 or signed > 2147483647:
+        return fallback
+    signed.to_i32()
 
 fn _simple_script_digit_value(ch: text) -> i32:
     match ch:
@@ -1375,9 +1382,16 @@ impl BrowserSession:
             ) ?? dep_url
             if self._module_is_loaded(dep_final_url):
                 continue
-            if dep_url.starts_with("file://"):
+            val dep_lower = dep_url.lower()
+            if dep_lower.starts_with("file://"):
                 self.module_eval_stack = remove_text_once(self.module_eval_stack, module_url)
                 return Err("unsupported scheme: file")
+            if (dep_lower.starts_with("javascript:") or
+                dep_lower.starts_with("vbscript:") or
+                dep_lower.starts_with("data:") or
+                dep_lower.starts_with("blob:")):
+                self.module_eval_stack = remove_text_once(self.module_eval_stack, module_url)
+                return Err("unsupported scheme: {dep_url}")
             if val Some(dep_source) = self._module_source_for_url(dep_url):
                 val dep_result = self._execute_module_source(
                     dep_final_url, dep_source, load, csp_policy
@@ -1757,7 +1771,9 @@ impl BrowserSession:
                 value
         if not normalized.starts_with("http://"):
             return url
-        val parsed = Url.parse(normalized)
+        val parsed = match Url.parse(normalized):
+            Some(p): p
+            None: return url
         val host = parsed.host
         for policy in self.hsts_policies:
             val subdomain_match = (

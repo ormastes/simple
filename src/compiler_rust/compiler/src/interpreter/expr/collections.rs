@@ -381,6 +381,11 @@ pub(super) fn eval_collection_expr(
             let _element_guard = crate::interpreter::push_expected_target_type(element_target);
             let mut arr = Vec::with_capacity(items.len());
             let mut append = |value, allow_int_widen: bool| -> Result<(), CompileError> {
+                let value = if optional_inner.is_none() {
+                    crate::interpreter::open_present_option(value, resolved_element_target.as_ref())
+                } else {
+                    value
+                };
                 let value = match numeric_element {
                     Some(kind) => kind.checked_element(value, allow_int_widen)?,
                     None => value,
@@ -497,6 +502,11 @@ pub(super) fn eval_collection_expr(
                     == Some(crate::interpreter::numeric_array::NumericKind::INTEGER);
             let _element_target = crate::interpreter::push_expected_target_type(target);
             let val = evaluate_expr(value, env, functions, classes, enums, impl_methods)?;
+            let val = if optional_inner.is_none() {
+                crate::interpreter::open_present_option(val, resolved_target.as_ref())
+            } else {
+                val
+            };
             let val = match kind { Some(kind) => kind.checked_element(val, allow_int_widen)?, None => val };
             let val = match optional_inner.as_ref() {
                 Some(inner) => crate::interpreter::normalize_optional_array_element(val, inner),

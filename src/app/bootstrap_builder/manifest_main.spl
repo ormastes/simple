@@ -22,7 +22,9 @@ use app.bootstrap_builder.managed_inventory_join.{managed_inventory_join_v1}
 fn bootstrap_manifest_absolute_v1(path: text) -> bool:
     if path == "" or path.contains("\n") or path.contains("\r") or path.contains("\0"): return false
     if path.starts_with("/"): return true
-    path.byte_len() > 3 and path.substring(1, 3) == ":/"
+    if path.byte_len() <= 3 or path.substring(1, 3) != ":/": return false
+    val drive = path.byte_at(0) as i64
+    (drive >= 65 and drive <= 90) or (drive >= 97 and drive <= 122)
 
 fn bootstrap_manifest_hash_v1(path: text) -> Result<text, text>:
     if not file_is_regular_no_follow(path): return Err("missing regular input: " + path)
@@ -36,7 +38,7 @@ fn bootstrap_manifest_memory_limit_v2(value: text) -> Result<i64, text>:
     if value == "" or value.byte_len() > 16 or value.starts_with("0"):
         return Err("memory limit must be canonical decimal 1..2^50")
     var limit: i64 = 0
-    for index in 0..value.len():
+    for index in 0..value.byte_len():
         val digit_byte = value.byte_at(index) as i64
         if digit_byte < 48 or digit_byte > 57:
             return Err("memory limit must be canonical decimal 1..2^50")
@@ -98,31 +100,31 @@ fn bootstrap_manifest_job_v1(args: [text]) -> Result<text, text>:
     val root = args[3]
     if file_exists(root + "/manifest.sdn"): return Err("job manifest already exists")
     var inputs: [BuildInputV1] = []
-    var source_identity = "bootstrap-canonical-job-inputs-v1"
+    var source_pieces: [text] = ["bootstrap-canonical-job-inputs-v1"]
     var index: i64 = 10
     while index < args.len() and args[index] != "--":
         val path = args[index]
         if not builder_relative_path_valid_v1(path): return Err("invalid relative input")
         val digest = bootstrap_manifest_hash_v1(root + "/" + path)?
         inputs = inputs.push(BuildInputV1(path: path, digest: digest))
-        source_identity = source_identity + "{path.len()}:" + path + digest
+        source_pieces.push("{path.len()}:" + path + digest)
         index = index + 1
     if inputs.len() == 0 or index >= args.len() - 1: return Err("job requires inputs and argv")
     index = index + 1
     var command: [text] = []
-    var identity = "bootstrap-canonical-job-v3|" + root + "|" + args[4] +
-        "|memory=" + str(memory_limit)
+    var identity_pieces: [text] = ["bootstrap-canonical-job-v3|" + root + "|" + args[4] +
+        "|memory=" + str(memory_limit)]
     while index < args.len():
         val argument = args[index]
         command = command.push(argument)
-        identity = identity + "{argument.len()}:" + argument
+        identity_pieces.push("{argument.len()}:" + argument)
         index = index + 1
-    val source_sha = sha256_text(source_identity)
+    val source_sha = sha256_text(source_pieces.join(""))
     val tools_sha = sha256_text(program_sha + template_sha)
     val task = BuildTaskV1(id: args[4], attempt: 1, phase: args[5], producer_digest: program_sha,
         source_digest: source_sha, toolchain_digest: tools_sha, dependencies: [],
         program: args[2], args: command, inputs: inputs, outputs: [args[6]],
-        cache_key: sha256_text(identity + source_sha + tools_sha),
+        cache_key: sha256_text(identity_pieces.join("") + source_sha + tools_sha),
         timeout_ms: 86400000, memory_limit_bytes: memory_limit, links: [])
     val run = BuildRunV1(tasks: [task], hosts: template.hosts,
         keep_going: template.keep_going, max_attempts: template.max_attempts)
@@ -144,7 +146,7 @@ fn bootstrap_manifest_text_lt_v1(left: text, right: text) -> bool:
 # An inventory is a canonical LF-terminated list. The inventory itself uses
 # one input slot; the codec has a separate 16 MiB bound on the complete run.
 fn bootstrap_manifest_inventory_paths_v1(payload: text, inventory: text) -> Result<[text], text>:
-    if payload == "" or payload.len() > 8388608 or not payload.ends_with("\n") or
+    if payload == "" or payload.byte_len() > 8388608 or not payload.ends_with("\n") or
             payload.contains("\r") or payload.contains("\0"):
         return Err("inventory must be a bounded LF-terminated UTF-8 path list")
     val lines = payload.split("\n")
@@ -184,7 +186,7 @@ fn bootstrap_manifest_lower_hex_text_v1(encoded: text) -> Result<text, text>:
 
 # Exact Stage2 authority link rows, sorted by their encoded row bytes.
 fn bootstrap_manifest_link_rows_v1(payload: text) -> Result<[BuildLinkV1], text>:
-    if payload.len() > 8388608 or payload.contains("\r") or
+    if payload.byte_len() > 8388608 or payload.contains("\r") or
             payload.contains("\0") or (payload != "" and not payload.ends_with("\n")):
         return Err("link inventory must be bounded LF-terminated UTF-8")
     if payload == "": return Ok([])
@@ -366,17 +368,17 @@ fn bootstrap_manifest_job_from_inventory_v1(args: [text]) -> Result<text, text>:
             source_pieces = source_pieces.push("{field.len()}:")
             source_pieces = source_pieces.push(field)
     var command: [text] = []
-    var identity = "bootstrap-canonical-job-v3|" + root + "|" + args[4] +
-        "|memory=" + str(memory_limit)
+    var identity_pieces: [text] = ["bootstrap-canonical-job-v3|" + root + "|" + args[4] +
+        "|memory=" + str(memory_limit)]
     # Preserve existing default identities; an explicit policy change is bound.
     if work_timeout_ms != 86400000:
-        identity = identity + "|work-timeout=" + str(work_timeout_ms)
+        identity_pieces.push("|work-timeout=" + str(work_timeout_ms))
     if memory_policy != "enforce":
-        identity = identity + "|memory-policy=" + memory_policy
+        identity_pieces.push("|memory-policy=" + memory_policy)
     for index in first_argument..args.len():
         val argument = args[index]
         command = command.push(argument)
-        identity = identity + "{argument.len()}:" + argument
+        identity_pieces.push("{argument.len()}:" + argument)
     val source_sha = sha256_text(source_pieces.join(""))
     val tools_sha = sha256_text(program_sha + template_sha)
     var published_outputs = [args[6]]
@@ -387,7 +389,7 @@ fn bootstrap_manifest_job_from_inventory_v1(args: [text]) -> Result<text, text>:
     val task = BuildTaskV1(id: args[4], attempt: 1, phase: args[5], producer_digest: program_sha,
         source_digest: source_sha, toolchain_digest: tools_sha, dependencies: [],
         program: args[2], args: command, inputs: inputs, outputs: published_outputs,
-        cache_key: sha256_text(identity + source_sha + tools_sha),
+        cache_key: sha256_text(identity_pieces.join("") + source_sha + tools_sha),
         timeout_ms: work_timeout_ms, memory_limit_bytes: memory_limit, links: links,
         memory_policy: memory_policy)
     val task_error = builder_validate_task_v1(task)
@@ -451,7 +453,7 @@ fn bootstrap_manifest_emit_v1(args: [text]) -> Result<text, text>:
     var output_count: i64 = 0
     var task_args: [text] = ["bootstrap-managed-stage.shs", root, script_sha, manager_sha, output,
         "source.inputs", source_sha, args[1], shell_sha, "--"]
-    var identity = "bootstrap-outer-stage2-v1|" + invocation + "|" + job_root
+    var identity_pieces: [text] = ["bootstrap-outer-stage2-v1|" + invocation + "|" + job_root]
     for i in 11..args.len():
         val argument = args[i]
         if argument == "--full-bootstrap": full = full + 1
@@ -460,7 +462,7 @@ fn bootstrap_manifest_emit_v1(args: [text]) -> Result<text, text>:
             if argument != "--output=" + output: return Err("bootstrap output does not match pinned output root")
             output_count = output_count + 1
         task_args = task_args.push(argument)
-        identity = identity + "{argument.len()}:" + argument
+        identity_pieces.push("{argument.len()}:" + argument)
     if full != 1 or stage2 != 1 or output_count != 1:
         return Err("outer invocation requires full-bootstrap, stop-after-stage2 and exactly one matching output")
     val tool_identity = sha256_text(tools_sha + shell_sha + manager_sha + worker_sha + template_sha + wrapper_sha)
@@ -470,7 +472,7 @@ fn bootstrap_manifest_emit_v1(args: [text]) -> Result<text, text>:
         inputs: [BuildInputV1(path: "bootstrap-managed-stage.shs", digest: wrapper_sha),
             BuildInputV1(path: "source.inputs", digest: source_sha),
             BuildInputV1(path: "tools.inputs", digest: tools_sha)],
-        outputs: ["bootstrap-stage2.exit.env"], cache_key: sha256_text(identity + source_sha + tool_identity),
+        outputs: ["bootstrap-stage2.exit.env"], cache_key: sha256_text(identity_pieces.join("") + source_sha + tool_identity),
         timeout_ms: 604800000,
         memory_limit_bytes: template.tasks[0].memory_limit_bytes, links: [],
         memory_policy: template.tasks[0].memory_policy)

@@ -12,6 +12,7 @@ use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 
 # A longer style value reads as absent (`_E2D_DRAW_IR_MAX_STYLE_VALUE_BYTES`).
 val GRADIENT_LAYER_VALUE_MAX_BYTES: i64 = 65536
+val _GLL_MAX_PIXELS: i64 = 67108864
 
 # Every signed integer of a style value, in order: the tokens
 # `_engine2d_draw_ir_nth_int` counts, read in one pass. Reading stops at a
@@ -52,12 +53,15 @@ fn _gll_at(values: [i64], i: i64) -> i64:
 # One tile's pixels (tw x th at tx, ty) written into `image`, the rw x rh image
 # at (rx, ry) that holds the tile. `image` is written in place.
 fn _gll_put_tile(mut image: [u32], rx: i32, ry: i32, rw: i32, tile: [u32], tx: i32, ty: i32, tw: i32, th: i32) -> [u32]:
-    if tile.len() != (tw as i64) * (th as i64):
+    if rw <= 0 or tw <= 0 or th <= 0 or tile.len() != (tw as i64) * (th as i64):
         return image
+    val img_len = image.len()
     var row: i32 = 0
     # cpu-lane-loop-ok: copies one evaluated tile into the layer image, row by row
     while row < th:
-        image.write_span(tile, ((ty + row - ry) * rw + tx - rx) as i64, (row * tw) as i64, tw as i64)
+        val dst_off = ((ty as i64) + (row as i64) - (ry as i64)) * (rw as i64) + (tx as i64) - (rx as i64)
+        if dst_off >= 0 and dst_off + (tw as i64) <= img_len:
+            image.write_span(tile, dst_off, (row as i64) * (tw as i64), tw as i64)
         row = row + 1
     image
 
@@ -76,6 +80,11 @@ fn _gll_pixels(radial: bool, x0: i32, y0: i32, w: i32, h: i32, g0: i64, g1: i64,
 pub fn gradient_layer_list_round_image(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32, base_color: u32, shape: [i32], geometry: text, stops: text, tiles: text, repeat: text) -> [u32]:
     if rw <= 0 or rh <= 0 or shape.len() != 8:
         return []
+    val pixel_count: i64 = (rw as i64) * (rh as i64)
+    if pixel_count <= 0 or pixel_count > _GLL_MAX_PIXELS:
+        return []
+    if stops.len() > GRADIENT_LAYER_VALUE_MAX_BYTES or repeat.len() > GRADIENT_LAYER_VALUE_MAX_BYTES:
+        return []
     val key_x = rx - x
     val key_y = ry - y
     val key_color = base_color as i64
@@ -90,7 +99,6 @@ pub fn gradient_layer_list_round_image(x: i32, y: i32, rx: i32, ry: i32, rw: i32
     val tile_values = _gll_ints(tiles)
     val repeats = repeat.split(",")
     val layers = stops.split(";")
-    val pixel_count: i64 = (rw as i64) * (rh as i64)
     var image: [u32] = [base_color; pixel_count]
     var li: i64 = layers.len() - 1
     # cpu-lane-loop-ok: one box's own gradient layer list, bottom layer first; bound is that list

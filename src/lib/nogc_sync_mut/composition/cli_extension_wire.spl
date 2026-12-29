@@ -115,7 +115,10 @@ fn _values_from_entry(entry: SdnValue) -> Result<[text], text>:
 # spelling, and duplicate option keys are all explicit errors.
 fn cli_extension_from_sdn_v1(source: text) -> Result<SimpleCliExtensionV1, text>:
     match parse_with_issues(source):
-        case Ok(parsed): _extension_from_root(parsed.0)
+        case Ok(parsed):
+            if parsed.1.len() > 0:
+                return Err("cli-extension-wire-error: duplicate key: " + parsed.1[0].path)
+            _extension_from_root(parsed.0)
         case Err(e): Err("cli-extension-wire-error: malformed sdn: " + e)
 
 fn _extension_from_root(root: SdnValue) -> Result<SimpleCliExtensionV1, text>:
@@ -123,7 +126,11 @@ fn _extension_from_root(root: SdnValue) -> Result<SimpleCliExtensionV1, text>:
     if schema != CLI_EXTENSION_WIRE_SCHEMA_V1:
         return Err("cli-extension-wire-error: unsupported schema: " + schema)
     val ns_name = _wire_text(root, "namespace")?
+    if not cli_namespace_shape_valid_v1(ns_name):
+        return Err("cli-extension-wire-error: invalid namespace: " + ns_name)
     val provider_id = _wire_text(root, "provider_id")?
+    if provider_id == "" or provider_id.contains("\0"):
+        return Err("cli-extension-wire-error: invalid provider_id")
     val opts_value = match root.get("options"):
         case Some(v): v
         case None: return Err("cli-extension-wire-error: missing field: options")
@@ -131,15 +138,16 @@ fn _extension_from_root(root: SdnValue) -> Result<SimpleCliExtensionV1, text>:
         case Some(a): a
         case None: return Err("cli-extension-wire-error: options must be an array")
     var options: [CliExtensionOptionV1] = []
+    var seen_keys: Dict<text, bool> = {}
     var i = 0
     while i < entries.len():
         val entry = entries[i]
         val key = _wire_text(entry, "key")?
-        var j = 0
-        while j < options.len():
-            if options[j].key == key:
-                return Err("cli-extension-wire-error: duplicate option key: " + key)
-            j = j + 1
+        if key == "" or key.contains("=") or key.contains("\0"):
+            return Err("cli-extension-wire-error: invalid option key: " + key)
+        if seen_keys.contains_key(key):
+            return Err("cli-extension-wire-error: duplicate option key: " + key)
+        seen_keys[key] = true
         val kind = _kind_from_text(_wire_text(entry, "kind")?)?
         val values = _values_from_entry(entry)?
         val help = _wire_optional_text(entry, "help")?
@@ -150,20 +158,20 @@ fn _extension_from_root(root: SdnValue) -> Result<SimpleCliExtensionV1, text>:
 # --- describe ---------------------------------------------------------------
 
 fn _declared_keys_text(ext: SimpleCliExtensionV1) -> text:
-    var out = ""
+    var parts: [text] = []
     var i = 0
     while i < ext.options.len():
-        if i > 0: out = out + ", "
-        out = out + ext.options[i].key
+        parts.push(ext.options[i].key)
         i = i + 1
-    out
+    parts.join(", ")
 
 # Deterministic description: one grammar line per declared option, in
 # declaration order. Never empty — an option-less extension states so.
 fn cli_extension_describe_v1(ext: SimpleCliExtensionV1) -> text:
-    var out = "extension " + ext.ns + " (provider: " + ext.provider_id + "):\n"
+    var lines: [text] = ["extension " + ext.ns + " (provider: " + ext.provider_id + "):"]
     if ext.options.len() == 0:
-        return out + "  (no options declared)\n"
+        lines.push("  (no options declared)")
+        return lines.join("\n") + "\n"
     var i = 0
     while i < ext.options.len():
         val opt = ext.options[i]
@@ -171,18 +179,12 @@ fn cli_extension_describe_v1(ext: SimpleCliExtensionV1) -> text:
         if opt.kind == CLI_EXT_OPT_VALUE:
             line = line + "=<value>"
             if opt.values.len() > 0:
-                var vs = ""
-                var j = 0
-                while j < opt.values.len():
-                    if j > 0: vs = vs + "|"
-                    vs = vs + opt.values[j]
-                    j = j + 1
-                line = line + "  (one of: " + vs + ")"
+                line = line + "  (one of: " + opt.values.join("|") + ")"
         if opt.help != "":
             line = line + "  " + opt.help
-        out = out + line + "\n"
+        lines.push(line)
         i = i + 1
-    out
+    lines.join("\n") + "\n"
 
 # --- validate (fail-closed) -------------------------------------------------
 
@@ -212,25 +214,25 @@ fn _split_extension_token(token: text) -> CliExtensionSplitV1:
     var eq = -1
     var i = body_start
     while i < n:
-        val ch = token.slice(i, i + 1)
-        if ch == "=":
+        val ch = token.byte_at(i)
+        if ch == 61:
             eq = i
             break
-        if ch == "-" and dash < 0:
+        if ch == 45 and dash < 0:
             dash = i
         i = i + 1
     val bad = CliExtensionSplitV1(is_extension: false, malformed: true, ns: "", key: "", value: "", has_value: false)
     if dash < 0 or dash == body_start:
         return bad
-    val ns_part = token.slice(body_start, dash)
+    val ns_part = token.substring(body_start, dash)
     if not cli_namespace_shape_valid_v1(ns_part):
         return bad
     val key_end = if eq >= 0: eq else: n
-    val key_part = token.slice(dash + 1, key_end)
-    if key_part.len() == 0:
+    val key_part = token.substring(dash + 1, key_end)
+    if key_part.byte_len() == 0:
         return bad
     if eq >= 0:
-        return CliExtensionSplitV1(is_extension: true, malformed: false, ns: ns_part, key: key_part, value: token.slice(eq + 1, n), has_value: true)
+        return CliExtensionSplitV1(is_extension: true, malformed: false, ns: ns_part, key: key_part, value: token.substring(eq + 1, n), has_value: true)
     CliExtensionSplitV1(is_extension: true, malformed: false, ns: ns_part, key: key_part, value: "", has_value: false)
 
 fn cli_extension_validate_v1(ext: SimpleCliExtensionV1, token: text) -> Result<CliExtensionInvocationV1, text>:

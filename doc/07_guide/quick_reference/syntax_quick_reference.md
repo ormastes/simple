@@ -950,6 +950,8 @@ fn owner_name(path: text) -> Result<text, text>:
 `??` after such a chain does not catch the `Err`: it has returned already. Use
 `match`, or `load(path).ok?.size ?? 0`, to continue after an `Err`. In a function
 whose return type has no `Err`, `recv?.member` does what `(recv?).member` does.
+A declared `Result<T, E>?` is an optional: `?.` navigates to the `Result`, so
+`slot?.is_err()` is the test, and `slot?.size` is not a member of the value.
 In a chain that starts with an optional, a missing value gives nil and an `Err`
 from a later member returns: `find(id)?.load()?.size`.
 

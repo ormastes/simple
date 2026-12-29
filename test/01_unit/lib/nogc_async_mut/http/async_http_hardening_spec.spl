@@ -1,0 +1,180 @@
+use std.spec
+use std.http.headers.{
+    is_chunked, encode_chunked, decode_chunked, chunked_body_end,
+    header_is_hex_digits, deduplicate_headers_last_wins,
+    validate_no_duplicate_singletons
+}
+use std.http.request.{parse_request_safe}
+use std.http.limits.{http_limits_default, HttpLimits, http_parse_error_status}
+use std.http.common.{hex_to_int, index_of}
+use std.http.utilities.{base64_encode_simple, base64_decode_simple, trim}
+use std.http.accept_encoding.{parse_accept_encoding}
+use std.http.server_runtime.{ServerRuntime, WorkerConfig, bounded_logger_new, bounded_logger_log, bounded_logger_dropped}
+use std.http.url.{percent_encode_char}
+use std.nogc_async_mut.http.auth.basic.{http_basic_encode, http_basic_parse}
+use std.nogc_async_mut.http.auth.digest.{http_digest_make_challenge, http_digest_make_response}
+use std.crypto.types.{crypto_text_to_bytes, crypto_bytes_to_text}
+use std.http.ws.ws_frame.{WsFrame, WsTextFrame}
+use std.http.ws.ws_parser.{ws_parse_frame_header, ws_parse_frame}
+use std.http.ws.ws_writer.{ws_write_frame}
+use std.http.ws.ws_messages.{WsMessageReader}
+use std.http.h2.h2_parser.{H2BoundedParseResult, h2_parse_frame_bounded}
+use std.http.h2.h2_hpack.{hpack_static_table, hpack_decode}
+use std.http.h2.hpack_primitives.{hpack_encode_int, hpack_decode_string, HpackStringResult}
+
+describe "async http headers hardening":
+    it "enforces exact final Transfer-Encoding token in is_chunked":
+        expect(is_chunked([("Transfer-Encoding", "chunked")])).to_equal(true)
+        expect(is_chunked([("Transfer-Encoding", "gzip, chunked")])).to_equal(true)
+        expect(is_chunked([("Transfer-Encoding", "xchunked")])).to_equal(false)
+        expect(is_chunked([("Transfer-Encoding", "chunked, identity")])).to_equal(false)
+
+    it "encodes and decodes UTF-8 chunked payloads by byte length":
+        val payload = "café"
+        val wire = encode_chunked(payload)
+        expect(wire).to_start_with("5\r\n")
+        expect(chunked_body_end(wire)).to_equal(wire.byte_len())
+        match decode_chunked(wire):
+            Ok(decoded):
+                expect(decoded).to_equal(payload)
+            Err(msg):
+                fail("decode_chunked failed on UTF-8 payload: {msg}")
+
+    it "validates hex digits via byte checks":
+        expect(header_is_hex_digits("")).to_equal(false)
+        expect(header_is_hex_digits("09afAF")).to_equal(true)
+        expect(header_is_hex_digits("12g")).to_equal(false)
+        expect(header_is_hex_digits("é")).to_equal(false)
+
+    it "deduplicates and validates duplicate singleton headers":
+        val dups = [("Host", "a.example"), ("X-A", "1"), ("host", "b.example"), ("X-A", "2")]
+        val deduped = deduplicate_headers_last_wins(dups)
+        expect(deduped.length()).to_equal(3)
+        expect(deduped[2][1]).to_equal("2")
+        expect(validate_no_duplicate_singletons(dups).is_err()).to_equal(true)
+        expect(validate_no_duplicate_singletons([("Host", "a.example"), ("X-A", "1")]).is_ok()).to_equal(true)
+
+describe "async http request, common, url, utilities, accept_encoding":
+    it "checks body limit using UTF-8 byte length":
+        val limits = HttpLimits(
+            max_request_line_bytes: 128,
+            max_header_count: 10,
+            max_header_size_bytes: 64,
+            max_body_bytes: 4,
+            idle_timeout_seconds: 10,
+            max_requests_per_connection: 10
+        )
+        # "café" is 4 characters but 5 UTF-8 bytes.
+        val raw = "POST /u HTTP/1.1\r\nHost: x\r\n\r\ncafé"
+        match parse_request_safe(raw, limits):
+            Ok(_):
+                fail("expected body byte limit rejection")
+            Err(err):
+                expect(http_parse_error_status(err)).to_equal(413)
+
+    it "checks size of header lines without colon":
+        val limits = HttpLimits(
+            max_request_line_bytes: 128,
+            max_header_count: 10,
+            max_header_size_bytes: 8,
+            max_body_bytes: 100,
+            idle_timeout_seconds: 10,
+            max_requests_per_connection: 10
+        )
+        val raw = "GET / HTTP/1.1\r\nMALFORMED_OVERLONG_HEADER\r\n\r\n"
+        expect(parse_request_safe(raw, limits).is_err()).to_equal(true)
+
+    it "rejects empty and multi-byte inputs in hex_to_int and handles index_of edge cases":
+        expect(hex_to_int("")).to_equal(0)
+        expect(hex_to_int("12")).to_equal(0)
+        expect(hex_to_int("f")).to_equal(15)
+        expect(index_of("abc", "d", 10)).to_equal(-1)
+        expect(index_of("abc", "", 1)).to_equal(1)
+
+    it "handles base64 UTF-8 encode, invalid decode, and byte-safe trim":
+        val b64 = base64_encode_simple("café")
+        expect(b64).to_equal("Y2Fmw6k=")
+        expect(base64_decode_simple("===")).to_equal("")
+        expect(trim("  café \t\r\n")).to_equal("café")
+        expect(percent_encode_char("é")).to_equal("%C3%A9")
+
+    it "clamps huge Accept-Encoding q values without overflow":
+        val entries = parse_accept_encoding("gzip;q=99999999999999999999999999999")
+        expect(entries.len()).to_equal(1)
+        expect(entries[0].q).to_equal(1000)
+
+    it "builds ServerRuntime workers and clamps negative logger capacity":
+        val rt = ServerRuntime.new(WorkerConfig(
+            worker_count: 3,
+            backpressure_limit: 8,
+            log_bound: 8,
+            enable_reuseport: true
+        ))
+        expect(rt.worker_count()).to_equal(3)
+        val logger = bounded_logger_log(bounded_logger_new(-5), "drop")
+        expect(bounded_logger_dropped(logger)).to_equal(1)
+
+describe "async http auth hardening":
+    it "rejects invalid and mid-stream base64 padding in Basic auth":
+        expect(http_basic_parse(crypto_text_to_bytes("Basic AA=A")).is_none()).to_equal(true)
+        expect(http_basic_parse(crypto_text_to_bytes("Basic AA==AAAA")).is_none()).to_equal(true)
+        val encoded = http_basic_encode(crypto_text_to_bytes("alice"), crypto_text_to_bytes("pw"))
+        val parsed = http_basic_parse(encoded)
+        expect(parsed.is_some()).to_equal(true)
+        expect(crypto_bytes_to_text(parsed.0)).to_equal("alice")
+
+    it "rejects CRLF, quotes, colons, and unsupported algorithms in Digest auth":
+        expect(http_digest_make_challenge("r\"x", "n", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r", "n\r\nX: 1", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r", "n", "SHA-1", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r", "n", "SHA-256", "auth-int")).to_equal("")
+        val bad_params = ("u:1", "r", "p", "SHA-256", "GET", "/", "n", "00000001", "c", "auth")
+        expect(http_digest_make_response(bad_params)).to_equal("")
+        val ok_challenge = http_digest_make_challenge("r:1", "n:2", "SHA-256", "auth")
+        expect(ok_challenge).to_contain("realm=\"r:1\"")
+
+describe "async http websocket and h2 hardening":
+    it "rejects MSB-set 64-bit WebSocket length and handles short mask keys safely":
+        val msb_set_64: [u8] = [0x82, 127, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+        val bad_hdr = ws_parse_frame_header(msb_set_64, 0)
+        expect(bad_hdr.is_some()).to_equal(true)
+        expect((bad_hdr ?? ws_parse_frame_header([0x82 as u8, 0x00 as u8], 0).unwrap()).payload_len < 0).to_equal(true)
+
+        val frame = WsFrame.Text(WsTextFrame(
+            fin: true, rsv1: false, rsv2: false, rsv3: false, payload: [65 as u8, 66 as u8]
+        ))
+        val wire = ws_write_frame(frame, true, [0x01 as u8, 0x02 as u8])
+        val parsed = ws_parse_frame(wire, 0)
+        expect(parsed.is_some()).to_equal(true)
+
+    it "stops buffering in WsMessageReader after terminal event":
+        var reader = WsMessageReader.new(-10)
+        val bad: [u8] = [0x88, 0x81, 0, 0, 0, 0, 0]
+        val evs = reader.take(bad)
+        expect(evs.len()).to_equal(1)
+        val after = reader.take([1 as u8, 2 as u8, 3 as u8])
+        expect(after.len()).to_equal(0)
+        expect(reader.held_bytes()).to_equal(0)
+
+    it "rejects PUSH_PROMISE with zero promised stream ID":
+        # length=4, type=5 (PUSH_PROMISE), flags=0, stream_id=1, promised_stream_id=0
+        val wire: [u8] = [0, 0, 4, 5, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+        match h2_parse_frame_bounded(wire, 0, 16384):
+            case Rejected(_):
+                expect(true).to_equal(true)
+            case _:
+                fail("expected PUSH_PROMISE with promised_stream_id=0 to be rejected")
+
+    it "rejects out-of-range HPACK name index and guards negative encode_int":
+        val table = hpack_static_table()
+        # 0x0f 0x40 => literal without indexing, name_index = 15 + 64 = 79 (> 61 static)
+        val bad_hpack: [u8] = [0x0f, 0x40, 0x01, 0x61]
+        val decoded = hpack_decode(bad_hpack, table)
+        expect(decoded.headers.len()).to_equal(0)
+        expect(hpack_encode_int(-1, 7, 0).len()).to_equal(0)
+        val raw: [u8] = [3, 97, 98, 99]
+        match hpack_decode_string(raw, 0):
+            case Ok(ok):
+                expect(ok.value).to_equal("abc")
+            case Err(msg):
+                fail("hpack_decode_string failed: {msg}")

@@ -1,0 +1,147 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native `list.enumerate()` preserves tagged `Any` elements (Wave 5F-8b)
+
+Regression spec for `native_list_enumerate_refused_2026-12-24`:
+- `for (i, e) in d.enumerate():` on a declared `list` (`[any]`) lowers cleanly
+  with native `(i64, any)` tuples: slot 0 (index) is decoded to raw `i64`, while
+  slot 1 (element) preserves its tagged `RuntimeValue` word without scalar
+  decoding, so `e + i` uses dynamic `rt_any_add` and mixed elements `[1, "a", true]`
+  keep their runtime tags intact.
+- Unknown `Infer`/empty/unannotated-mixed arrays remain fail-closed.
+"""
+
+# @tag: unit, compiler, mir, stage2
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_json.{serialize_mir_inst_kind}
+
+fn lower_to_mir_and_errors(source: text) -> (MirModule, text):
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["hir"] = hir
+    mir_lowering.prescan_module_struct_names(prescan_mods, "hir")
+    val mir = mir_lowering.lower_module(hir, [hir])
+    var out = ""
+    for e in lowering.errors:
+        out = out + "hir: " + e.message + "\n"
+    for e in mir_lowering.errors:
+        if e.fatal:
+            out = out + "mir: " + e.message + "\n"
+    (mir, out)
+
+fn count_calls_in_block(mir: MirModule, fn_suffix: text, block_label: text, callee_name: text) -> i64:
+    var count: i64 = 0
+    for _, func in mir.functions:
+        if func.name.ends_with(fn_suffix):
+            for blk in func.blocks:
+                val label = blk.label ?? ""
+                if block_label == "" or label.contains(block_label):
+                    for inst in blk.instructions:
+                        val s = serialize_mir_inst_kind(inst.kind)
+                        if s.contains(callee_name):
+                            count = count + 1
+    count
+
+val NOT_KNOWN = "element type is not statically known"
+
+describe "list.enumerate() native MIR lowering":
+    it "REPRO: lowers fn en(d: list) with for (i, e) in d.enumerate() and e + i":
+        val src = "fn en(d: list) -> i64:\n    var s = 0\n    for (i, e) in d.enumerate():\n        s += e + i\n    s\nfn main() -> i64:\n    en([1, 2, 3])\n"
+        val (mir, errs) = lower_to_mir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(count_calls_in_block(mir, "en", "", "rt_array_enumerate")).to_equal(1)
+        # Slot 0 (index) is decoded once; slot 1 (any element) must NOT be decoded as int.
+        expect(count_calls_in_block(mir, "en", "tuple_native_body", "rt_tuple_get")).to_equal(2)
+        val slot_int_decodes = count_calls_in_block(mir, "en", "tuple_native_body", "rt_value_as_int_wide") + count_calls_in_block(mir, "en", "tuple_native_body", "rt_unbox_int")
+        expect(slot_int_decodes).to_equal(1)
+        # e keeps its tagged Any word into both `e + i` and `s += (e + i)`, dispatching dynamically via rt_tagged_add.
+        expect(count_calls_in_block(mir, "en", "", "rt_tagged_add")).to_equal(2)
+
+    it "lowers empty declared list.enumerate()":
+        val src = "fn en_empty() -> i64:\n    val d: list = []\n    var s = 0\n    for (i, e) in d.enumerate():\n        s += i\n    s\n"
+        val (_, errs) = lower_to_mir_and_errors(src)
+        expect(errs).to_equal("")
+
+    it "lowers mixed declared list.enumerate() without int-decoding slot 1":
+        val src = r"""fn en_mixed() -> text:
+    val d: list = [1, "a", true]
+    var out = ""
+    for (i, e) in d.enumerate():
+        out = out + "{i}:{e} "
+    out
+"""
+        val (mir, errs) = lower_to_mir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(count_calls_in_block(mir, "en_mixed", "tuple_native_body", "rt_tuple_get")).to_equal(2)
+        val slot_int_decodes = count_calls_in_block(mir, "en_mixed", "tuple_native_body", "rt_value_as_int_wide") + count_calls_in_block(mir, "en_mixed", "tuple_native_body", "rt_unbox_int")
+        expect(slot_int_decodes).to_equal(1)
+
+    it "lowers chained d.reversed().enumerate() on a list":
+        val src = "fn en_rev(d: list) -> i64:\n    var s = 0\n    for (i, e) in d.reversed().enumerate():\n        s += i\n    s\n"
+        val (_, errs) = lower_to_mir_and_errors(src)
+        expect(errs).to_equal("")
+
+    it "PREVENTION: unknown empty literal [] still fails closed":
+        val src = "fn f() -> i64:\n    val xs = []\n    var t = 0\n    for (i, x) in xs.enumerate():\n        t = t + i\n    t\n"
+        val (_, errs) = lower_to_mir_and_errors(src)
+        expect(errs.contains(NOT_KNOWN)).to_equal(true)
+
+    it "PREVENTION: unannotated mixed literal [1, \"a\"] still fails closed":
+        val src = "fn f() -> i64:\n    val xs = [1, \"a\"]\n    var t = 0\n    for (i, x) in xs.enumerate():\n        t = t + i\n    t\n"
+        val (_, errs) = lower_to_mir_and_errors(src)
+        expect(errs.contains(NOT_KNOWN)).to_equal(true)
+
+    it "native LLVM execution: en([1, 2, 3]) == 9, empty == 0, mixed [1, a, true], reversed":
+        if host_os() == "linux":
+            val native_src = r"""fn en(d: list) -> i64:
+    var s = 0
+    for (i, e) in d.enumerate():
+        s += e + i
+    s
+
+fn fmt_enum(d: list) -> text:
+    var out = ""
+    for (i, e) in d.enumerate():
+        if out != "":
+            out = out + " "
+        out = out + "{i}:{e}"
+    out
+
+fn main():
+    print "sum={en([1, 2, 3])}"
+    val empty: list = []
+    print "empty={en(empty)}"
+    val mixed: list = [1, "a", true]
+    print "mixed={fmt_enum(mixed)}"
+    val rev_src: list = [10, 20, 30]
+    var rev_out = ""
+    for (i, e) in rev_src.reversed().enumerate():
+        if rev_out != "":
+            rev_out = rev_out + " "
+        rev_out = rev_out + "{i}:{e}"
+    print "rev={rev_out}"
+"""
+            expect(native_program_output(native_src, "list_enumerate_any_elements_w5f8b")).to_equal("sum=9\nempty=0\nmixed=0:1 1:a 2:true\nrev=0:30 1:20 2:10\n")

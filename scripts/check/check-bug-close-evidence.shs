@@ -164,23 +164,31 @@ snapshot() {
 # all other transitions (including status=fixed) require close_evidence specs.
 # When POLICY_OUT is set, also write "<bug_id>\t<reason>" lines for v2
 # tracking-policy violations detectable without a Simple binary (mirroring
-# tracking_policy_v2.spl; skipped for non-fix dispositions duplicate, obsolete,
-# invalid, wontfix, superseded):
-#   - bug_classification.component_id outside the 18-family canonical taxonomy
-#     or with invalid child segments (mirrors tracking_taxonomy.spl)
-#   - bug_classification.applicability empty or unknown (needs_triage)
-#   - bug_classification.confidence != reviewed (refused_unreviewed_scope)
-#   - reviewed common with empty root_owner_ref or review_ref
-#   - bug_classification present with zero bug_acceptance criteria
-#   - bug_acceptance.route_ref naming a group with no bug_scope_selectors row
-#   - bug_scope_selectors having conflicting distinct values for one
-#     (bug_id, group_id, dimension) tuple
-#   - bug_acceptance_receipts having result=fail (refused_contradictory_fail)
-#   - bug_acceptance_receipts having result=pass with missing source_sha or
-#     evidence_ref, or (for non-artifact_review policy) executed_count <= 0 or
-#     missing environment_id
-collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
-    OLD_SDN="$1" POLICY_OUT="${3:-}" "$AWK_BIN" '
+# tracking_policy_v2.spl and tracking_taxonomy.spl):
+#   - For EVERY changed bug row/shard in the range (regardless of status):
+#     * bug_classification.component_id or bug_affected_components.component_id
+#       outside the 18-family canonical taxonomy or with invalid child segments
+#   - For non-superseded bugs transitioning into fixed/closed (skipped for
+#     non-fix dispositions duplicate, obsolete, invalid, wontfix, superseded):
+#     * active bug_blockers rows prevent closure (verification_pending)
+#     * bug_classification.applicability empty, unknown, or invalid (needs_triage)
+#     * bug_classification.work_kind invalid (needs_triage)
+#     * bug_classification.confidence != reviewed (refused_unreviewed_scope)
+#     * reviewed common with empty root_owner_ref or review_ref
+#     * scoped applicability (not common/unknown/not_applicable) requires at
+#       least one valid non-empty, non-unknown, non-* bug_scope_selectors row
+#     * invalid bug_scope_selectors dimension, empty/unknown/* value, or
+#       conflicting distinct values for one (bug_id, group_id, dimension)
+#     * bug_classification present with zero bug_acceptance criteria
+#     * bug_acceptance.route_ref naming a group with no valid selector group
+#     * bug_acceptance_receipts having result=fail (refused_contradictory_fail)
+#     * every bug_acceptance criterion (and every required selector group under
+#       all_required_routes or multi_platform+one_eligible) must have at least
+#       one valid result=pass receipt matching its selector group on platform
+#       (host_os/target_os/host_arch/target_arch vs environment_id) and route
+#       (execution/backend/stage vs execution_mode/backend/stage)
+collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>] [<changed_shards>]
+    OLD_SDN="$1" POLICY_OUT="${3:-}" CHANGED_SHARDS="${4:-}" "$AWK_BIN" '
     function trim_q(s) {
         sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s)
         if (length(s) >= 2 && substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") {
@@ -226,9 +234,110 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
         }
         return 1
     }
+    function valid_applicability(a) {
+        return (a == "common" || a == "platform_specific" || a == "multi_platform" ||
+                a == "configuration_specific" || a == "environment_specific" ||
+                a == "not_applicable" || a == "unknown")
+    }
+    function valid_work_kind(w) {
+        return (w == "implementation" || w == "verification" || w == "investigation" ||
+                w == "research" || w == "design" || w == "test_development" ||
+                w == "refactor" || w == "performance" || w == "documentation" ||
+                w == "migration" || w == "integration" || w == "maintenance" ||
+                w == "release_qualification" || w == "triage" || w == "mixed" ||
+                w == "unknown")
+    }
+    function valid_selector_dim(d) {
+        return (d == "host_os" || d == "target_os" || d == "host_arch" ||
+                d == "target_arch" || d == "abi" || d == "object_format" ||
+                d == "execution" || d == "backend" || d == "stage" ||
+                d == "memory_profile" || d == "environment" ||
+                d == "toolchain" || d == "provider" || d == "device")
+    }
+    function norm_selector_val(d, raw,    v) {
+        v = tolower(raw)
+        if (v == "" || v == "unknown" || v == "*") return ""
+        if (d == "host_os" || d == "target_os") {
+            if (v == "linux") return "linux"
+            if (v == "windows" || v == "win32") return "windows"
+            if (v == "macos" || v == "darwin") return "macos"
+            if (v == "freebsd") return "freebsd"
+            if (v == "simpleos" || v == "sosix") return "simpleos"
+            if (v == "baremetal") return "baremetal"
+            if (v == "web") return "web"
+            return ""
+        }
+        if (d == "host_arch" || d == "target_arch") {
+            if (v == "x86_64" || v == "amd64" || v == "x64") return "x86_64"
+            if (v == "aarch64" || v == "arm64") return "aarch64"
+            if (v == "riscv64" || v == "rv64" || v == "rv64gc") return "riscv64"
+            if (v == "arm32" || v == "armv7") return "arm32"
+            if (v == "x86_32" || v == "x86" || v == "i686") return "x86_32"
+            if (v == "riscv32" || v == "rv32") return "riscv32"
+            if (v == "wasm32") return "wasm32"
+            if (v == "wasm64") return "wasm64"
+            return ""
+        }
+        return v
+    }
+    function valid_acceptance_policy(p) {
+        return (p == "one_eligible" || p == "all_required_routes" ||
+                p == "specific_env" || p == "artifact_review")
+    }
     function is_non_fix_disposition(d) {
         return (d == "duplicate" || d == "obsolete" || d == "invalid" ||
                 d == "wontfix" || d == "superseded")
+    }
+    function receipt_valid_pass(id, ri, pol,    rr) {
+        rr = rc_res[id, ri]
+        if (rr == "fail") return "contradictory_fail"
+        if (rr != "pass") return "non_pass_outcome"
+        if (rc_sha[id, ri] == "" || rc_ev[id, ri] == "") {
+            return "invalid_receipt: receipt " rc_id[id, ri] " missing source_sha or evidence_ref"
+        }
+        if (pol == "artifact_review") return ""
+        if (rc_cnt[id, ri] !~ /^[0-9]+$/ || rc_cnt[id, ri] + 0 <= 0) {
+            return "invalid_receipt: receipt " rc_id[id, ri] " requires executed_count > 0"
+        }
+        if (rc_env[id, ri] == "") {
+            return "invalid_receipt: receipt " rc_id[id, ri] " missing environment_id"
+        }
+        return ""
+    }
+    function receipt_matches_group(id, ri, target_grp,    si, n, env_l, mode_l, be_l, st_l, dim, want) {
+        n = (id in sel_n ? sel_n[id] : 0)
+        if (n == 0) return ""
+        env_l = tolower(rc_env[id, ri])
+        mode_l = tolower(rc_mode[id, ri])
+        be_l = tolower(rc_be[id, ri])
+        st_l = tolower(rc_st[id, ri])
+        for (si = 1; si <= n; si++) {
+            if (target_grp != "" && sel_g[id, si] != target_grp) continue
+            dim = sel_d[id, si]
+            want = sel_v[id, si]
+            if (dim == "host_os" || dim == "target_os" || dim == "host_arch" || dim == "target_arch") {
+                if (index(env_l, want) == 0) {
+                    return "wrong_platform: expected " dim "=" want ", got environment_id=" rc_env[id, ri]
+                }
+            } else if (dim == "execution") {
+                if (mode_l != want) {
+                    return "wrong_route: expected execution=" want ", got execution_mode=" rc_mode[id, ri]
+                }
+            } else if (dim == "backend") {
+                if (be_l != want) {
+                    return "wrong_route: expected backend=" want ", got backend=" rc_be[id, ri]
+                }
+            } else if (dim == "stage") {
+                if (st_l != want) {
+                    return "wrong_route: expected stage=" want ", got stage=" rc_st[id, ri]
+                }
+            } else {
+                if (index(env_l, want) == 0 && mode_l != want && be_l != want && st_l != want) {
+                    return "wrong_route: selector " dim "=" want " unmatched"
+                }
+            }
+        }
+        return ""
     }
     function valid_superseded_ref(id, ref,    rest, sha, tail, p) {
         if (ref !~ /^https:\/\/github\.com\/ormastes\/simple-[A-Za-z0-9._-]+\/blob\/[0-9a-f]+\/doc\/08_tracking\/bug\/db\/[^\/]+\.sdn$/) return 0
@@ -243,19 +352,38 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
     BEGIN {
         oldf = ENVIRON["OLD_SDN"]
         polf = ENVIRON["POLICY_OUT"]
-        insec = 0
+        chgf = ENVIRON["CHANGED_SHARDS"]
+        if (chgf != "") {
+            while ((rc = (getline p < chgf)) > 0) {
+                if (p == "") continue
+                sub(/.*\//, "", p)
+                sub(/\.sdn$/, "", p)
+                if (p != "") changed_id[p] = 1
+            }
+            if (rc < 0) { err = 2; exit 2 }
+            close(chgf)
+        }
+        osec = ""
         while ((rc = (getline line < oldf)) > 0) {
             if (line ~ /^[A-Za-z_]+ \|/) {
-                h = line; sub(/ .*/, "", h)
-                insec = (h == "bugs" || h == "bugs_active")
+                osec = line; sub(/ .*/, "", osec)
                 continue
             }
-            if (line ~ /^[ \t]*$/) { insec = 0; continue }
-            if (insec && line ~ /^[ \t]+[^ \t#]/) {
-                split(line, f, ",[ \t]*")
-                id = f[1]; sub(/^[ \t]+/, "", id); sub(/[ \t]+$/, "", id)
-                sub(/[ \t]+$/, "", f[3])
-                if (f[3] == "fixed" || f[3] == "closed") old_closed[id] = 1
+            if (line ~ /^[ \t]*$/) { osec = ""; continue }
+            if (line ~ /^[ \t]+[^ \t#]/) {
+                if (osec == "bugs" || osec == "bugs_active") {
+                    split(line, f, ",[ \t]*")
+                    id = f[1]; sub(/^[ \t]+/, "", id); sub(/[ \t]+$/, "", id)
+                    sub(/[ \t]+$/, "", f[3])
+                    if (f[3] == "fixed" || f[3] == "closed") old_closed[id] = 1
+                    old_bug_raw[id] = old_bug_raw[id] "\n" line
+                } else if (osec == "bug_classification") {
+                    nf = split_csv(line, cf)
+                    if (nf >= 1 && cf[1] != "") old_cls_raw[cf[1]] = old_cls_raw[cf[1]] "\n" line
+                } else if (osec == "bug_affected_components") {
+                    nf = split_csv(line, afc)
+                    if (nf >= 1 && afc[1] != "") old_aff_raw[afc[1]] = old_aff_raw[afc[1]] "\n" line
+                }
             }
         }
         if (rc < 0) { err = 2; exit 2 }
@@ -268,6 +396,7 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
         split($0, f, ",[ \t]*")
         id = f[1]; sub(/^[ \t]+/, "", id); sub(/[ \t]+$/, "", id)
         sub(/[ \t]+$/, "", f[3])
+        new_bug_raw[id] = new_bug_raw[id] "\n" $0
         if ((f[3] == "fixed" || f[3] == "closed") && !(id in old_closed) && !(id in seen_new)) {
             seen_new[id] = 1
             closed[++nc] = id
@@ -276,58 +405,107 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
         next
     }
     sec == "bug_disposition" && /^[ \t]+[^ \t#]/ {
-        split($0, df, ",")
-        id = trim_q(df[1])
-        eff_disp[id] = trim_q(df[2])
-        eff_dref[id] = trim_q(df[4])
+        nf = split_csv($0, df)
+        id = df[1]
+        eff_disp[id] = (nf >= 2 ? tolower(df[2]) : "")
+        eff_dref[id] = (nf >= 4 ? df[4] : "")
         next
     }
     sec == "bug_classification" && /^[ \t]+[^ \t#]/ {
         nf = split_csv($0, cf)
         id = cf[1]
+        new_cls_raw[id] = new_cls_raw[id] "\n" $0
         cls_seen[id] = 1
-        if (nf >= 2) cls_app[id] = tolower(cf[2])
-        if (nf >= 3) cls_comp[id] = cf[3]
-        if (nf >= 5) cls_conf[id] = tolower(cf[5])
-        if (nf >= 6) cls_owner[id] = cf[6]
-        if (nf >= 7) cls_rev[id] = cf[7]
+        cls_comp_all[id, ++cls_comp_n[id]] = (nf >= 3 ? cf[3] : "")
+        cdate = (nf >= 8 ? cf[8] : "")
+        if (!(id in cls_date) || cdate >= cls_date[id]) {
+            cls_date[id] = cdate
+            cls_app[id] = (nf >= 2 ? tolower(cf[2]) : "")
+            cls_comp[id] = (nf >= 3 ? cf[3] : "")
+            cls_wk[id] = (nf >= 4 ? tolower(cf[4]) : "")
+            cls_conf[id] = (nf >= 5 ? tolower(cf[5]) : "")
+            cls_owner[id] = (nf >= 6 ? cf[6] : "")
+            cls_rev[id] = (nf >= 7 ? cf[7] : "")
+        }
+        next
+    }
+    sec == "bug_affected_components" && /^[ \t]+[^ \t#]/ {
+        nf = split_csv($0, afc)
+        id = afc[1]
+        new_aff_raw[id] = new_aff_raw[id] "\n" $0
+        aff_comp_all[id, ++aff_comp_n[id]] = (nf >= 2 ? afc[2] : "")
+        next
+    }
+    sec == "bug_blockers" && /^[ \t]+[^ \t#]/ {
+        nf = split_csv($0, bf)
+        id = bf[1]
+        if (id != "") {
+            blk_n[id]++
+            blk_id[id, blk_n[id]] = (nf >= 2 && bf[2] != "" ? bf[2] : "unknown")
+        }
         next
     }
     sec == "bug_acceptance" && /^[ \t]+[^ \t#]/ {
         nf = split_csv($0, af)
         id = af[1]
         ac_total[id]++
-        if (nf >= 2 && nf >= 5) ac_pol[id, af[2]] = tolower(af[5])
-        if (nf >= 4 && af[4] != "") {
-            ac_n[id]++
-            ac_route[id, ac_n[id]] = af[4]
-        }
+        ai = ac_total[id]
+        ac_cid[id, ai] = (nf >= 2 ? af[2] : "")
+        ac_rt[id, ai] = (nf >= 4 ? af[4] : "")
+        ac_pol_row[id, ai] = (nf >= 5 ? tolower(af[5]) : "")
         next
     }
     sec == "bug_acceptance_receipts" && /^[ \t]+[^ \t#]/ {
         nf = split_csv($0, rf)
         id = rf[1]
         rc_n[id]++
-        rc_crit[id, rc_n[id]] = (nf >= 2 ? rf[2] : "")
-        rc_id[id, rc_n[id]] = (nf >= 3 ? rf[3] : "")
-        rc_res[id, rc_n[id]] = (nf >= 4 ? tolower(rf[4]) : "")
-        rc_cnt[id, rc_n[id]] = (nf >= 5 ? rf[5] : "")
-        rc_env[id, rc_n[id]] = (nf >= 6 ? rf[6] : "")
-        rc_sha[id, rc_n[id]] = (nf >= 10 ? rf[10] : "")
-        rc_ev[id, rc_n[id]] = (nf >= 12 ? rf[12] : "")
+        ri = rc_n[id]
+        rc_crit[id, ri] = (nf >= 2 ? rf[2] : "")
+        rc_id[id, ri] = (nf >= 3 ? rf[3] : "")
+        rc_res[id, ri] = (nf >= 4 ? tolower(rf[4]) : "")
+        rc_cnt[id, ri] = (nf >= 5 ? rf[5] : "")
+        rc_env[id, ri] = (nf >= 6 ? rf[6] : "")
+        rc_mode[id, ri] = (nf >= 7 ? rf[7] : "")
+        rc_be[id, ri] = (nf >= 8 ? rf[8] : "")
+        rc_st[id, ri] = (nf >= 9 ? rf[9] : "")
+        rc_sha[id, ri] = (nf >= 10 ? rf[10] : "")
+        rc_ev[id, ri] = (nf >= 12 ? rf[12] : "")
         next
     }
     sec == "bug_scope_selectors" && /^[ \t]+[^ \t#]/ {
         nf = split_csv($0, sf)
         id = sf[1]
-        if (nf >= 4) {
-            grp = sf[2]; dim = sf[3]; val = sf[4]
-            sel_grp[id, grp] = 1
-            k = id SUBSEP grp SUBSEP dim
-            if ((k in sel_dim_val) && sel_dim_val[k] != val) {
-                sel_conflict[id] = grp "/" dim " has conflicting values: " sel_dim_val[k] " vs " val
+        grp = (nf >= 2 ? sf[2] : "")
+        dim = (nf >= 3 ? tolower(sf[3]) : "")
+        raw_val = (nf >= 4 ? sf[4] : "")
+        val_low = tolower(raw_val)
+        if (grp == "") {
+            sel_bad[id, ++sel_bad_n[id]] = "selector missing group_id"
+        } else if (val_low == "" || val_low == "unknown" || val_low == "*") {
+            sel_bad[id, ++sel_bad_n[id]] = "selector " grp "/" dim " cannot use empty, unknown, or wildcard value"
+        } else if (!valid_selector_dim(dim)) {
+            sel_bad[id, ++sel_bad_n[id]] = "invalid selector dimension " dim " in group " grp
+        } else {
+            nval = norm_selector_val(dim, raw_val)
+            if (nval == "") {
+                sel_bad[id, ++sel_bad_n[id]] = "invalid selector value " raw_val " for dimension " dim " in group " grp
             } else {
-                sel_dim_val[k] = val
+                sel_n[id]++
+                si = sel_n[id]
+                sel_g[id, si] = grp
+                sel_d[id, si] = dim
+                sel_v[id, si] = nval
+                sel_grp[id, grp] = 1
+                if (!((id, grp) in sel_grp_seen)) {
+                    sel_grp_seen[id, grp] = 1
+                    sel_grps[id, ++sel_grp_n[id]] = grp
+                }
+                k = id SUBSEP grp SUBSEP dim
+                if ((k in sel_dim_val) && sel_dim_val[k] != nval) {
+                    sel_conflict[id] = grp "/" dim " has conflicting values: " sel_dim_val[k] " vs " nval
+                } else {
+                    sel_dim_val[k] = nval
+                }
             }
         }
         next
@@ -344,6 +522,30 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
     }
     END {
         if (err) exit err
+        if (polf != "") {
+            for (id in cls_comp_n) {
+                if ((id in changed_id) || (id in seen_new) ||
+                    (new_cls_raw[id] != old_cls_raw[id]) ||
+                    (new_bug_raw[id] != old_bug_raw[id])) {
+                    for (j = 1; j <= cls_comp_n[id]; j++) {
+                        if (!valid_component_id(cls_comp_all[id, j])) {
+                            printf "%s\tnon-canonical component_id: %s\n", id, cls_comp_all[id, j] >> polf
+                        }
+                    }
+                }
+            }
+            for (id in aff_comp_n) {
+                if ((id in changed_id) || (id in seen_new) ||
+                    (new_aff_raw[id] != old_aff_raw[id]) ||
+                    (new_bug_raw[id] != old_bug_raw[id])) {
+                    for (j = 1; j <= aff_comp_n[id]; j++) {
+                        if (!valid_component_id(aff_comp_all[id, j])) {
+                            printf "%s\tnon-canonical affected component_id: %s\n", id, aff_comp_all[id, j] >> polf
+                        }
+                    }
+                }
+            }
+        }
         for (i = 1; i <= nc; i++) {
             id = closed[i]
             if (closed_st[id] == "closed" && (id in eff_disp) && eff_disp[id] == "superseded" && valid_superseded_ref(id, eff_dref[id])) {
@@ -352,51 +554,135 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
                 printf "%s\tspec\t%s\n", id, (id in ev ? ev[id] : "")
                 if (polf != "") {
                     non_fix = ((id in eff_disp) && is_non_fix_disposition(eff_disp[id]))
-                    if ((id in cls_comp) && !valid_component_id(cls_comp[id])) {
-                        printf "%s\tnon-canonical component_id: %s\n", id, cls_comp[id] >> polf
+                    if (!non_fix && (id in blk_n) && blk_n[id] > 0) {
+                        blist = ""
+                        for (j = 1; j <= blk_n[id]; j++) {
+                            blist = (blist == "" ? "" : blist ", ") "blocker:" blk_id[id, j]
+                        }
+                        printf "%s\tverification_pending: active blocker(s) prevent fix closure: %s\n", id, blist >> polf
                     }
                     if (!non_fix && (id in cls_seen)) {
-                        if (!(id in cls_app) || cls_app[id] == "" || cls_app[id] == "unknown") {
-                            printf "%s\tneeds_triage: applicability is unknown\n", id >> polf
+                        if (!(id in cls_app) || cls_app[id] == "" || cls_app[id] == "unknown" || !valid_applicability(cls_app[id])) {
+                            printf "%s\tneeds_triage: applicability is %s\n", id, ((id in cls_app) && cls_app[id] != "" ? cls_app[id] : "missing") >> polf
+                        }
+                        if ((id in cls_wk) && cls_wk[id] != "" && !valid_work_kind(cls_wk[id])) {
+                            printf "%s\tneeds_triage: invalid work_kind: %s\n", id, cls_wk[id] >> polf
                         }
                         if (!(id in cls_conf) || cls_conf[id] != "reviewed") {
                             printf "%s\trefused_unreviewed_scope: confidence is %s (reviewed required)\n", id, ((id in cls_conf) && cls_conf[id] != "" ? cls_conf[id] : "missing") >> polf
                         } else if (cls_app[id] == "common" && (!(id in cls_owner) || cls_owner[id] == "" || !(id in cls_rev) || cls_rev[id] == "")) {
                             printf "%s\trefused_unreviewed_scope: reviewed common requires non-empty root_owner_ref and review_ref\n", id >> polf
                         }
+                        if (valid_applicability(cls_app[id]) && cls_app[id] != "common" && cls_app[id] != "unknown" && cls_app[id] != "not_applicable") {
+                            if (!(id in sel_n) || sel_n[id] == 0) {
+                                printf "%s\trefused_invalid_scope: %s requires at least one valid bug_scope_selectors row\n", id, cls_app[id] >> polf
+                            }
+                        }
                         if (!(id in ac_total) || ac_total[id] == 0) {
                             printf "%s\trefused_missing_evidence: no bug_acceptance criteria recorded\n", id >> polf
                         }
                     }
-                    if (id in ac_n) {
-                        for (j = 1; j <= ac_n[id]; j++) {
-                            rt = ac_route[id, j]
-                            if (!((id, rt) in sel_grp)) {
-                                printf "%s\tacceptance route_ref has no bug_scope_selectors group: %s\n", id, rt >> polf
+                    if (!non_fix && (id in sel_bad_n) && sel_bad_n[id] > 0) {
+                        for (j = 1; j <= sel_bad_n[id]; j++) {
+                            printf "%s\trefused_invalid_scope: %s\n", id, sel_bad[id, j] >> polf
+                        }
+                    }
+                    if (!non_fix && (id in sel_conflict)) {
+                        printf "%s\tbug_scope_selectors conflict: %s\n", id, sel_conflict[id] >> polf
+                    }
+                    has_fail = 0
+                    if (!non_fix && (id in rc_n)) {
+                        for (j = 1; j <= rc_n[id]; j++) {
+                            if (rc_res[id, j] == "fail") {
+                                has_fail = 1
+                                printf "%s\trefused_contradictory_fail: receipt %s has result=fail\n", id, rc_id[id, j] >> polf
                             }
                         }
                     }
-                    if (id in sel_conflict) {
-                        printf "%s\tbug_scope_selectors conflict: %s\n", id, sel_conflict[id] >> polf
-                    }
-                    if (!non_fix && (id in rc_n)) {
-                        for (j = 1; j <= rc_n[id]; j++) {
-                            rr = rc_res[id, j]
-                            rid = rc_id[id, j]
-                            if (rr == "fail") {
-                                printf "%s\trefused_contradictory_fail: receipt %s has result=fail\n", id, rid >> polf
-                            } else if (rr == "pass") {
-                                if (rc_sha[id, j] == "" || rc_ev[id, j] == "") {
-                                    printf "%s\tinvalid_receipt: receipt %s missing source_sha or evidence_ref\n", id, rid >> polf
+                    if (!non_fix && !has_fail && (id in ac_total) && ac_total[id] > 0) {
+                        for (ci = 1; ci <= ac_total[id]; ci++) {
+                            cid = ac_cid[id, ci]
+                            rt = ac_rt[id, ci]
+                            cpol = ac_pol_row[id, ci]
+                            if (!valid_acceptance_policy(cpol)) {
+                                printf "%s\tinvalid_acceptance: criterion %s has invalid policy %s\n", id, cid, (cpol != "" ? cpol : "missing") >> polf
+                                continue
+                            }
+                            if (rt != "" && !((id, rt) in sel_grp)) {
+                                printf "%s\trefused_wrong_route: acceptance route_ref has no valid bug_scope_selectors group: %s\n", id, rt >> polf
+                                continue
+                            }
+                            eff_pol = cpol
+                            if ((id in cls_app) && cls_app[id] == "multi_platform" && cpol == "one_eligible") {
+                                eff_pol = "all_required_routes"
+                            }
+                            n_crit_rc = 0
+                            if (id in rc_n) {
+                                for (ri = 1; ri <= rc_n[id]; ri++) {
+                                    if (rc_crit[id, ri] == cid) n_crit_rc++
                                 }
-                                cpol = ((id, rc_crit[id, j]) in ac_pol ? ac_pol[id, rc_crit[id, j]] : "")
-                                if (cpol != "artifact_review") {
-                                    if (rc_cnt[id, j] !~ /^[0-9]+$/ || rc_cnt[id, j] + 0 <= 0) {
-                                        printf "%s\tinvalid_receipt: receipt %s requires executed_count > 0\n", id, rid >> polf
+                            }
+                            if (n_crit_rc == 0) {
+                                printf "%s\tverification_pending: missing passing receipt for criterion %s\n", id, cid >> polf
+                                continue
+                            }
+                            if (eff_pol == "all_required_routes") {
+                                delete tgt_grps
+                                n_tg = 0
+                                if (rt != "") {
+                                    tgt_grps[++n_tg] = rt
+                                } else if (id in sel_grp_n) {
+                                    for (gi = 1; gi <= sel_grp_n[id]; gi++) {
+                                        tgt_grps[++n_tg] = sel_grps[id, gi]
                                     }
-                                    if (rc_env[id, j] == "") {
-                                        printf "%s\tinvalid_receipt: receipt %s missing environment_id\n", id, rid >> polf
+                                }
+                                if (n_tg == 0) {
+                                    printf "%s\tverification_pending: criterion %s requires selector group(s) for all_required_routes\n", id, cid >> polf
+                                    continue
+                                }
+                                for (gi = 1; gi <= n_tg; gi++) {
+                                    grp = tgt_grps[gi]
+                                    grp_ok = 0; saw_wp = 0; saw_wr = 0; saw_inv = 0; last_why = ""
+                                    for (ri = 1; ri <= rc_n[id]; ri++) {
+                                        if (rc_crit[id, ri] != cid) continue
+                                        pv = receipt_valid_pass(id, ri, eff_pol)
+                                        if (pv != "") {
+                                            if (index(pv, "invalid_receipt") == 1) { saw_inv = 1; last_why = pv }
+                                            continue
+                                        }
+                                        mv = receipt_matches_group(id, ri, grp)
+                                        if (mv == "") {
+                                            grp_ok = 1
+                                            break
+                                        }
+                                        if (index(mv, "wrong_platform") == 1) { saw_wp = 1; last_why = mv }
+                                        else if (index(mv, "wrong_route") == 1) { saw_wr = 1; last_why = mv }
                                     }
+                                    if (!grp_ok) {
+                                        verdict = (saw_wp ? "refused_wrong_platform" : (saw_wr ? "refused_wrong_route" : (saw_inv ? "refused_invalid_receipt" : "verification_pending")))
+                                        printf "%s\t%s: criterion %s:%s %s\n", id, verdict, cid, grp, (last_why != "" ? last_why : "missing passing receipt") >> polf
+                                    }
+                                }
+                            } else {
+                                crit_ok = 0; saw_wp = 0; saw_wr = 0; saw_inv = 0; last_why = ""
+                                for (ri = 1; ri <= rc_n[id]; ri++) {
+                                    if (rc_crit[id, ri] != cid) continue
+                                    pv = receipt_valid_pass(id, ri, eff_pol)
+                                    if (pv != "") {
+                                        if (index(pv, "invalid_receipt") == 1) { saw_inv = 1; last_why = pv }
+                                        continue
+                                    }
+                                    mv = receipt_matches_group(id, ri, rt)
+                                    if (mv == "") {
+                                        crit_ok = 1
+                                        break
+                                    }
+                                    if (index(mv, "wrong_platform") == 1) { saw_wp = 1; last_why = mv }
+                                    else if (index(mv, "wrong_route") == 1) { saw_wr = 1; last_why = mv }
+                                }
+                                if (!crit_ok) {
+                                    verdict = (saw_wp ? "refused_wrong_platform" : (saw_wr ? "refused_wrong_route" : (saw_inv ? "refused_invalid_receipt" : "verification_pending")))
+                                    printf "%s\t%s: criterion %s %s\n", id, verdict, cid, (last_why != "" ? last_why : "missing passing receipt") >> polf
                                 }
                             }
                         }
@@ -461,8 +747,12 @@ run_scan() {
         _scan_end 2; return $?
     fi
     _new_sdn=$_SNAP_OUT
+    if ! git -c core.quotePath=false diff --name-only --diff-filter=d "$_mb" "$_new" -- ":(glob)$SHARDS/*.sdn" > "$_tmp/changed_shards"; then
+        echo "ERROR — nothing was checked (cannot list changed bug shards for $_range)"
+        _scan_end 2; return $?
+    fi
     : > "$_tmp/policy_bad"
-    if ! collect_closed_evidence "$_old_sdn" "$_new_sdn" "$_tmp/policy_bad" > "$_tmp/closed_ev"; then
+    if ! collect_closed_evidence "$_old_sdn" "$_new_sdn" "$_tmp/policy_bad" "$_tmp/changed_shards" > "$_tmp/closed_ev"; then
         echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
         _scan_end 2; return $?
     fi
@@ -682,7 +972,9 @@ selftest() (
           echo "bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|"
           printf '    %s, common, %s, implementation, reviewed, f.spl, doc.md, 2026-12-24, t\n' "$1" "$3"; echo
           echo "bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|"
-          printf '    %s, crit_1, t/a_spec.spl, %s, one_eligible, doc.md\n' "$1" "$4"
+          printf '    %s, crit_1, t/a_spec.spl, %s, one_eligible, doc.md\n' "$1" "$4"; echo
+          echo "bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|"
+          printf '    %s, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-24\n' "$1"
           if [ -n "$5" ]; then
               echo
               echo "bug_scope_selectors |bug_id, group_id, dimension, value|"
@@ -700,9 +992,9 @@ selftest() (
     _commit_tracked pol-good-comp; _expect "canonical compiler.mir component passes" 0
     _shard_pol b1 closed "infrastructure.ci" "primary" ""
     _commit_tracked pol-missing-sel; _expect "route_ref without selector group fails" 1
-    _shard_pol b1 closed "infrastructure.ci" "primary" "$(printf '    b1, primary, os, linux\n    b1, primary, os, macos')"
+    _shard_pol b1 closed "infrastructure.ci" "primary" "$(printf '    b1, primary, host_os, linux\n    b1, primary, host_os, macos')"
     _commit_tracked pol-conflict-sel; _expect "conflicting selector values on one dimension fail" 1
-    _shard_pol b1 closed "infrastructure.ci" "primary" "    b1, primary, os, linux"
+    _shard_pol b1 closed "infrastructure.ci" "primary" "    b1, primary, host_os, linux"
     _commit_tracked pol-good-all; _expect "valid classification, route_ref, and selector pass" 0
     _shard_pol_ext() { # <id> <applicability> <confidence> <owner> <review> <with_ac> <receipt_line>
         { echo "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
@@ -731,17 +1023,86 @@ selftest() (
     _commit_tracked pol-common-norev; _expect "reviewed common without review_ref fails" 1
     _shard_pol_ext b1 common reviewed f.spl doc.md 0 ""
     _commit_tracked pol-no-ac; _expect "classification without bug_acceptance fails" 1
-    _shard_pol_ext b1 common reviewed f.spl doc.md 1 "    b1, crit_1, r1, fail, 1, linux, interpreter, none, stage2, abc123, , doc.md, 2026-12-24"
+    _shard_pol_ext b1 common reviewed f.spl doc.md 1 "    b1, crit_1, r1, fail, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-24"
     _commit_tracked pol-fail-rcpt; _expect "receipt result=fail fails" 1
-    _shard_pol_ext b1 common reviewed f.spl doc.md 1 "    b1, crit_1, r1, pass, 1, linux, interpreter, none, stage2, , , doc.md, 2026-12-24"
+    _shard_pol_ext b1 common reviewed f.spl doc.md 1 "    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, , , doc.md, 2026-12-24"
     _commit_tracked pol-pass-nosha; _expect "receipt pass without source_sha fails" 1
-    _shard_pol_ext b1 common reviewed f.spl doc.md 1 "    b1, crit_1, r1, pass, 1, linux, interpreter, none, stage2, abc123, , doc.md, 2026-12-24"
+    _shard_pol_ext b1 common reviewed f.spl doc.md 1 "    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-24"
     _commit_tracked pol-pass-good; _expect "valid reviewed classification, criterion, and pass receipt pass" 0
+    _shard_v2() { # <id> <status> <app> <comp> <sels> <acc> <rcpts> <blks>
+        { echo "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
+          _row "$1" "$2"; echo
+          echo "bug_investigation_logs |bug_id, line_num, content|"
+          printf '    %s, 1, "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"\n' "$1"; echo
+          echo "bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|"
+          printf '    %s, %s, %s, implementation, reviewed, f.spl, doc.md, 2026-12-29, t\n' "$1" "$3" "$4"
+          if [ -n "$5" ]; then
+              echo; echo "bug_scope_selectors |bug_id, group_id, dimension, value|"
+              printf '%s\n' "$5"
+          fi
+          if [ -n "$6" ]; then
+              echo; echo "bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|"
+              printf '%s\n' "$6"
+          fi
+          if [ -n "$7" ]; then
+              echo; echo "bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|"
+              printf '%s\n' "$7"
+          fi
+          if [ -n "$8" ]; then
+              echo; echo "bug_blockers |bug_id, blocker_id, kind, target_ref, resume_condition, recorded_at|"
+              printf '%s\n' "$8"
+          fi; } > "$SHARDS/$1.sdn"
+    }
+    _shard b1 open ""; _commit_tracked shard-reopen-v2; _head_sha || return 2
+    _shard_v2 b1 open common "mir" "" "" "" ""
+    _commit_tracked v2-open-bad-comp; _expect "changed open row with non-taxonomy component_id fails" 1
+    _shard_v2 b1 verification_pending common "compiler_hir" "" "" "" ""
+    _commit_tracked v2-vp-bad-comp; _expect "changed verification_pending row with non-taxonomy component_id fails" 1
+    _shard_v2 b1 open common "compiler.mir" "" "" "" ""
+    _commit_tracked v2-open-good-comp; _expect "changed open row with canonical component_id passes" 0
+    _shard_v2 b1 closed common "infrastructure.ci" "" \
+        "    b1, crit_1, t/a_spec.spl, , one_eligible, doc.md" \
+        "    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-29" \
+        "    b1, blk_1, stage_dependency, f.spl, wait for stage3, 2026-12-29"
+    _commit_tracked v2-close-blocker; _expect "closing bug with active bug_blockers fails" 1
+    _shard_v2 b1 closed platform_specific "infrastructure.ci" \
+        "$(printf '    b1, primary, host_os, windows\n    b1, primary, execution, interpreter')" \
+        "    b1, crit_1, t/a_spec.spl, primary, specific_env, doc.md" \
+        "    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-29" ""
+    _commit_tracked v2-wrong-plat; _expect "closing bug with wrong-platform receipt vs selector fails" 1
+    _shard_v2 b1 closed platform_specific "infrastructure.ci" \
+        "$(printf '    b1, primary, host_os, linux\n    b1, primary, execution, native\n    b1, primary, backend, llvm\n    b1, primary, stage, stage2')" \
+        "    b1, crit_1, t/a_spec.spl, primary, specific_env, doc.md" \
+        "    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, cranelift, seed, abc123, , doc.md, 2026-12-29" ""
+    _commit_tracked v2-wrong-route; _expect "closing bug with wrong-route receipt vs selector fails" 1
+    _shard_v2 b1 closed common "infrastructure.ci" "" \
+        "$(printf '    b1, crit_1, t/a_spec.spl, , one_eligible, doc.md\n    b1, crit_2, t/b_spec.spl, , one_eligible, doc.md')" \
+        "    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-29" ""
+    _commit_tracked v2-uncovered-crit; _expect "closing bug with uncovered bug_acceptance criterion fails" 1
+    _shard_v2 b1 closed platform_specific "infrastructure.ci" \
+        "    b1, primary, host_os, *" \
+        "    b1, crit_1, t/a_spec.spl, primary, specific_env, doc.md" \
+        "    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-29" ""
+    _commit_tracked v2-wild-sel; _expect "closing scoped bug with wildcard selector fails" 1
+    _shard_v2 b1 closed platform_specific "infrastructure.ci" "" \
+        "    b1, crit_1, t/a_spec.spl, , one_eligible, doc.md" \
+        "    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-29" ""
+    _commit_tracked v2-empty-sel; _expect "closing scoped bug with zero selectors fails" 1
+    _shard_v2 b1 closed multi_platform "infrastructure.ci" \
+        "$(printf '    b1, g_lin, host_os, linux\n    b1, g_win, host_os, windows')" \
+        "    b1, crit_1, t/a_spec.spl, , one_eligible, doc.md" \
+        "    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-29" ""
+    _commit_tracked v2-multi-partial; _expect "closing multi_platform bug missing one selector group receipt fails" 1
+    _shard_v2 b1 closed platform_specific "infrastructure.ci" \
+        "$(printf '    b1, primary, host_os, linux\n    b1, primary, execution, native\n    b1, primary, backend, llvm\n    b1, primary, stage, stage2')" \
+        "    b1, crit_1, t/a_spec.spl, primary, specific_env, doc.md" \
+        "    b1, crit_1, r1, pass, 1, linux_x86_64, native, llvm, stage2, abc123, , doc.md, 2026-12-29" ""
+    _commit_tracked v2-scoped-good; _expect "closing scoped bug with matching selectors and pass receipt passes" 0
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
-    echo "selftest ok (38 fixtures)"; return 0
+    echo "selftest ok (49 fixtures)"; return 0
 )
 
-# Cache only a successful implicit run of the hermetic 38 fixtures.
+# Cache only a successful implicit run of the hermetic 49 fixtures.
 # Key each input independently and check every read, then hash the manifest.
 # The shared marker library is the storage owner; never cache run_scan.
 implicit_selftest_key() (
@@ -795,7 +1156,7 @@ if [ -r "$HERE/lib/selftest-green-marker.shs" ]; then
     _stk=$(implicit_selftest_key) || _stk=""
 fi
 if [ -n "$_stk" ] && selftest_marker_hit "$_stk"; then
-    echo "selftest ok (38 fixtures; exact content/toolchain previously verified on this host)"
+    echo "selftest ok (49 fixtures; exact content/toolchain previously verified on this host)"
 else
     _st=$(selftest 2>&1) || { echo "$_st"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
     [ -z "$_stk" ] || selftest_marker_record "$_stk"

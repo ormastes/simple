@@ -22,7 +22,8 @@ use compiler.core.tokens.{TOK_EOF, TOK_ERROR}
 use compiler.frontend.core.parser_warning_report.{parser_warning_report_begin, parser_warning_report_finish}
 use app.io.cli_ops.{_CliProcessResult, _cli_shell, _cli_eprint, _cli_print_raw, _cli_process_run, _cli_driver_binary}
 use app.io.cli_ops.{cli_execution_intent_rejected_v1}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.io_runtime.{env_get, dir_create_all}
 use app.io.process_ops.{process_run_inherit, process_spawn_inherit, process_wait}
 use app.io.file_ops.{file_write}
@@ -93,22 +94,25 @@ pub fn cli_run_code(code: text, gc_log: bool, gc_off: bool) -> i64:
         return result.2
 
     # Self-exec guard fallback (driver IS this binary): interpret in-process
-    # via a staged temp file instead of spawning ourselves recursively.
-    # Randomize the private staging directory to avoid predictable /tmp names.
+    # via a private OS-created temp directory instead of predictable /tmp names.
+    val stage_dir = match secure_temp_dir("/tmp", "simple_stage"):
+        case Ok(dir): dir
+        case Err(msg):
+            _cli_eprint("error: failed to create staging directory for -c snippet: {msg}")
+            emit_interpreter_mode_receipt()
+            return 1
     val pid = getpid()
     val micros = time_now_unix_micros()
-    var stage_dir = "/tmp/simple_stage_{pid}_{micros}"
-    if not dir_create_all(stage_dir):
-        stage_dir = "/tmp/simple_stage_{pid}"
-        dir_create_all(stage_dir)
     val tmp_path = "{stage_dir}/run_code_{pid}_{micros}.spl"
     val main_source = "fn main():\n    " + code.replace("\n", "\n    ") + "\n"
     if not file_write(tmp_path, main_source):
+        val _ = dir_remove(stage_dir, false)
         _cli_eprint("error: failed to stage -c snippet at {tmp_path}")
         emit_interpreter_mode_receipt()
         return 1
     val result = interpret_file(tmp_path)
-    file_delete(tmp_path)
+    val _ = file_delete(tmp_path)
+    val _ = dir_remove(stage_dir, false)
     emit_interpreter_mode_receipt()
     match result:
         # `Some` is the status the snippet gave to rt_exit.
@@ -369,31 +373,43 @@ pub fn cli_run_diff(args: [text]) -> i64:
         elif not arg.starts_with("-"):
             paths.push(arg)
         i = i + 1
-    # Try jj first
-    var cmd = "jj --no-pager --color never diff"
-    if revision != "":
-        cmd = cmd + " -r " + revision
+    if revision.contains("\u{0}") or revision.contains("\r") or revision.contains("\n"):
+        _cli_eprint("error: invalid revision argument")
+        return 2
     for p in paths:
-        cmd = cmd + " " + p
-    cmd = cmd + " 2>&1"
-    val result: _CliProcessResult = _cli_shell(cmd)
-    if result.exit_code == 0:
-        if result.stdout.len() > 0:
-            print result.stdout
+        if p.contains("\u{0}"):
+            _cli_eprint("error: invalid path argument")
+            return 2
+    # Try jj first (direct argv, no shell interpolation)
+    var jj_args: [text] = ["--no-pager", "--color", "never", "diff"]
+    if revision != "":
+        jj_args.push("-r")
+        jj_args.push(revision)
+    if paths.len() > 0:
+        jj_args.push("--")
+        for p in paths:
+            jj_args.push(p)
+    val (jj_out, jj_err, jj_code) = _cli_process_run("jj", jj_args)
+    if jj_code == 0:
+        val combined = jj_out + jj_err
+        if combined.len() > 0:
+            print combined
         else:
             print "(no changes)"
         return 0
-    # Fall back to git diff
-    var git_cmd = "git diff"
-    for p in paths:
-        git_cmd = git_cmd + " " + p
-    git_cmd = git_cmd + " 2>&1"
-    val git_result: _CliProcessResult = _cli_shell(git_cmd)
-    if git_result.stdout.len() > 0:
-        print git_result.stdout
+    # Fall back to git diff (direct argv, -- separates revisions from paths)
+    var git_args: [text] = ["diff"]
+    if paths.len() > 0:
+        git_args.push("--")
+        for p in paths:
+            git_args.push(p)
+    val (git_out, git_err, git_code) = _cli_process_run("git", git_args)
+    val git_combined = git_out + git_err
+    if git_combined.len() > 0:
+        print git_combined
     else:
         print "(no changes)"
-    git_result.exit_code
+    git_code
 
 pub fn cli_constr(args: [text]) -> i64:
     print "[experimental] Constraint checker is not yet implemented"

@@ -3,7 +3,7 @@
 # touching the active installation, backs up config under lock, and cleans staging.
 
 use std.io_runtime.{file_exists, file_copy, dir_create_all, dir_remove_all}
-use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_list}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow, dir_list}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, secure_temp_dir}
 use std.nogc_sync_mut.package.paths.{PackagePaths}
 use std.nogc_sync_mut.package.manifest.{PackageManifest}
@@ -26,6 +26,11 @@ class PackageUpgrade:
         if not file_exists(package_path):
             error("package", "Package file not found: {package_path}")
             return
+
+        var expected_sha256 = ""
+        for arg in install_args:
+            if arg.starts_with("--sha256="):
+                expected_sha256 = arg.substring(9, arg.byte_len())
 
         val paths = PackagePaths.from_args(install_args)
 
@@ -54,7 +59,7 @@ class PackageUpgrade:
         val extract_res = extract_targz_file_to_private_stage(
             package_path,
             stage_parent,
-            "",
+            expected_sha256,
             ExtractionLimits.defaults()
         )
         val receipt = match extract_res:
@@ -104,7 +109,13 @@ class PackageUpgrade:
 
         print ""
         info("package", "Installing new version...")
-        PackageInstall.run(args)
+        var pinned_install_args: [text] = [package_path]
+        for arg in install_args:
+            if not arg.starts_with("--sha256="):
+                pinned_install_args.push(arg)
+        if receipt.archive_sha256 != "":
+            pinned_install_args.push("--sha256=" + receipt.archive_sha256)
+        PackageInstall.run(pinned_install_args)
 
         if config_backup != "":
             info("package", "Restoring configuration...")
@@ -120,7 +131,7 @@ fn _copy_tree(src_dir: text, dst_dir: text):
     for item in dir_list(src_dir):
         val src = src_dir + "/" + item
         val dst = dst_dir + "/" + item
-        if is_dir(src):
+        if dir_is_real_no_follow(src):
             _copy_tree(src, dst)
         elif file_is_regular_no_follow(src):
             file_copy(src, dst)

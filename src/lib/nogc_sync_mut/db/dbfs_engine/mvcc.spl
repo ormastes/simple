@@ -215,6 +215,12 @@ pub fn mvcc_is_visible(tuple: MvccTuple, snapshot: MvccSnapshot) -> bool:
     """
     val xmin = tuple.header.xmin
     val xmax = tuple.header.xmax
+    val xmin_key = "{xmin}"
+    val xmax_key = "{xmax}"
+
+    # Rule 0: aborted inserting transaction is never visible
+    if _txn_status_map.contains_key(xmin_key) and _txn_status_map[xmin_key] == "aborted":
+        return false
 
     # Rule 1: inserting transaction still active
     if snapshot.is_txn_active(xmin):
@@ -224,12 +230,14 @@ pub fn mvcc_is_visible(tuple: MvccTuple, snapshot: MvccSnapshot) -> bool:
     if xmin >= snapshot.xmax:
         return false
 
-    # Rule 3: committed before snapshot, not deleted
-    if xmin < snapshot.xmin and xmax == 0:
+    val xmax_aborted = xmax != 0 and _txn_status_map.contains_key(xmax_key) and _txn_status_map[xmax_key] == "aborted"
+
+    # Rule 3: committed before snapshot, not deleted (or delete aborted)
+    if xmin < snapshot.xmin and (xmax == 0 or xmax_aborted):
         return true
 
-    # Rule 4: deleting transaction still active → tuple still visible
-    if xmax != 0 and snapshot.is_txn_active(xmax):
+    # Rule 4: deleting transaction still active or aborted -> tuple still visible
+    if xmax != 0 and (xmax_aborted or snapshot.is_txn_active(xmax)):
         return true
 
     # Rule 5: deleted by committed transaction before snapshot

@@ -185,7 +185,10 @@ fn interp_read_accessor(found: Value, ctx: EvalContext) -> Value:
                     ctx.env.mark_array_accessor("{method}:none")
             else:
                 ctx.env.mark_array_accessor("some")
-        case _: ()
+        case _:
+            val method = ctx.env.take_array_accessor()
+            if method != "":
+                ctx.env.mark_array_accessor("{method}:ok")
     interp_read_option(found)
 
 fn interp_mark_opens_element(marked: text) -> bool:
@@ -263,17 +266,119 @@ pub fn interp_open_into(v: Value, slot: HirType, ctx: EvalContext, span: Span) -
     declared with a plain type opens there, as in native code (decision 34,
     until such a program is refused). A bare nil reaching a float place is left
     for `interp_float_place` so it emits the compiled float refusal."""
+    match v:
+        case Value.Result(ok_v, err_v):
+            match slot.kind:
+                case HirTypeKind.Result(ok_slot, err_slot):
+                    if val held_ok = ok_v:
+                        val ok_needs = match held_ok:
+                            case Value.Option(_) | Value.Nil | Value.Result(_, _): true
+                            case _: false
+                        if not ok_needs:
+                            return Ok(v)
+                        var ok_opt_res = false
+                        match ok_slot.kind:
+                            case HirTypeKind.Optional(_):
+                                match held_ok:
+                                    case Value.Option(inner_opt):
+                                        if val inner_val = inner_opt:
+                                            match inner_val:
+                                                case Value.Result(_, _): ok_opt_res = true
+                                                case _: ()
+                                    case Value.Result(_, _): ok_opt_res = true
+                                    case _: ()
+                            case _: ()
+                        if not ok_opt_res and not interp_is_plain_slot(ok_slot, ctx):
+                            if ctx.env.array_accessor != "":
+                                ctx.env.take_array_accessor()
+                            return Ok(v)
+                        if interp_absent(held_ok):
+                            val mark = ctx.env.array_accessor
+                            if mark != "" and mark != "some" and not mark.ends_with(":ok"):
+                                ctx.env.take_array_accessor()
+                                return Err(BackendError.runtime_error(interp_accessor_absent_message(mark, "access"), Some(span)))
+                            if mark != "":
+                                ctx.env.take_array_accessor()
+                            interp_open_number(held_ok, span)?
+                        val opened_ok = interp_open_into(held_ok, ok_slot, ctx, span)?
+                        if ctx.env.array_accessor != "":
+                            ctx.env.take_array_accessor()
+                        val none_err: Value? = None
+                        return Ok(backend_value_result_v1(Some(opened_ok), none_err))
+                    if val held_err = err_v:
+                        val err_needs = match held_err:
+                            case Value.Option(_) | Value.Nil | Value.Result(_, _): true
+                            case _: false
+                        if not err_needs:
+                            return Ok(v)
+                        var err_opt_res = false
+                        match err_slot.kind:
+                            case HirTypeKind.Optional(_):
+                                match held_err:
+                                    case Value.Option(inner_opt):
+                                        if val inner_val = inner_opt:
+                                            match inner_val:
+                                                case Value.Result(_, _): err_opt_res = true
+                                                case _: ()
+                                    case Value.Result(_, _): err_opt_res = true
+                                    case _: ()
+                            case _: ()
+                        if not err_opt_res and not interp_is_plain_slot(err_slot, ctx):
+                            if ctx.env.array_accessor != "":
+                                ctx.env.take_array_accessor()
+                            return Ok(v)
+                        if interp_absent(held_err):
+                            val mark = ctx.env.array_accessor
+                            if mark != "" and mark != "some" and not mark.ends_with(":ok"):
+                                ctx.env.take_array_accessor()
+                                return Err(BackendError.runtime_error(interp_accessor_absent_message(mark, "access"), Some(span)))
+                            if mark != "":
+                                ctx.env.take_array_accessor()
+                            interp_open_number(held_err, span)?
+                        val opened_err = interp_open_into(held_err, err_slot, ctx, span)?
+                        if ctx.env.array_accessor != "":
+                            ctx.env.take_array_accessor()
+                        val none_ok: Value? = None
+                        return Ok(backend_value_result_v1(none_ok, Some(opened_err)))
+                    return Ok(v)
+                case HirTypeKind.Optional(inner_slot):
+                    return interp_open_into(v, inner_slot, ctx, span)
+                case _:
+                    return Ok(v)
+        case Value.Option(opt_inner):
+            match slot.kind:
+                case HirTypeKind.Optional(inner_slot):
+                    if val held_inner = opt_inner:
+                        match held_inner:
+                            case Value.Result(_, _):
+                                val opened_inner = interp_open_into(held_inner, inner_slot, ctx, span)?
+                                val some_opened: Value? = Some(opened_inner)
+                                return Ok(backend_value_option_v1(some_opened))
+                            case _: ()
+                    if ctx.env.array_accessor != "":
+                        ctx.env.take_array_accessor()
+                    return Ok(v)
+                case _: ()
+        case _: ()
     if not interp_is_option(v):
         if not interp_absent(v) or env_is_float(slot):
             return Ok(v)
     if not interp_is_plain_slot(slot, ctx):
-        if interp_accessor_is_none_element(ctx.env.array_accessor):
+        if ctx.env.array_accessor != "":
             ctx.env.take_array_accessor()
         return Ok(v)
     if interp_absent(v) and interp_accessor_is_none_element(ctx.env.array_accessor):
         val mark = ctx.env.take_array_accessor()
         return Err(BackendError.runtime_error(interp_accessor_absent_message(mark, "access"), Some(span)))
-    interp_open_number(v, span)
+    val opened = interp_open_number(v, span)?
+    match opened:
+        case Value.Result(_, _):
+            match slot.kind:
+                case HirTypeKind.Result(_, _):
+                    return interp_open_into(opened, slot, ctx, span)
+                case _: ()
+        case _: ()
+    Ok(opened)
 
 fn interp_open_operand(v: Value, span: Span) -> Result<Value, BackendError>:
     """The payload of a `T?` operand; an absent one stops the program."""
@@ -817,15 +922,26 @@ impl InterpreterBackendImpl:
         for df in decl_fields:
             val dfield: HirField = df
             if dfield.has_default and not res.has(dfield.name):
-                val narrow = self.check_narrow_slot(dfield.default, dfield.type_, ctx)?
+                var eff_def_ty: HirType = dfield.type_
+                if ctx.env.has_active_type_params() and rt_heap_ref_wellformed(eff_def_ty):
+                    if val def_tp = ctx.env.current_type_params():
+                        eff_def_ty = interp_subst_hir_type(eff_def_ty, def_tp)
+                val narrow = self.check_narrow_slot(dfield.default, eff_def_ty, ctx)?
+                if ctx.env.array_accessor != "":
+                    ctx.env.take_array_accessor()
                 ctx.env.enter_module(ctx.module.name)
                 val evaluated = self.eval_expr(dfield.default, ctx)
                 ctx.env.leave_module()
                 var raw_default = evaluated?
-                if (interp_is_option(raw_default) or interp_absent(raw_default)) and not interp_is_uninit_marker_init(dfield.default):
-                    raw_default = interp_open_into(raw_default, dfield.type_, ctx, dfield.default.span)?
-                val dvalue = interp_check_scalar_place_v1(raw_default, dfield.type_, "field '{type_name}.{dfield.name}'", dfield.default.span)?
-                res[dfield.name] = if narrow: interp_narrow_init(dfield.default, dvalue, dfield.type_) else: dvalue
+                val def_needs_open = match raw_default:
+                    case Value.Option(_) | Value.Nil | Value.Result(_, _): true
+                    case _: false
+                if def_needs_open and not interp_is_uninit_marker_init(dfield.default):
+                    raw_default = interp_open_into(raw_default, eff_def_ty, ctx, dfield.default.span)?
+                if ctx.env.array_accessor != "":
+                    ctx.env.take_array_accessor()
+                val dvalue = interp_check_scalar_place_v1(raw_default, eff_def_ty, "field '{type_name}.{dfield.name}'", dfield.default.span)?
+                res[dfield.name] = if narrow: interp_narrow_init(dfield.default, dvalue, eff_def_ty) else: dvalue
         Ok(res)
 
     fn eval_struct_lit(type_: HirType, fields: [(text, HirExpr)], ctx: EvalContext) -> Result<Value, BackendError>:
@@ -855,17 +971,30 @@ impl InterpreterBackendImpl:
             val fexpr: HirExpr = f[1]
             var slot_type: HirType? = None
             var decl_type: HirType? = None
+            var open_type: HirType? = None
             for df_ in decl_fields:
                 val df: HirField = df_
                 if df.name == fname:
-                    val eff_df_ty: HirType = if tp_bindings.len() > 0: interp_subst_hir_type(df.type_, tp_bindings) else: df.type_
+                    val subst_df: HirType = if tp_bindings.len() > 0: interp_subst_hir_type(df.type_, tp_bindings) else: df.type_
+                    var eff_df_ty: HirType = subst_df
+                    if ctx.env.has_active_type_params() and rt_heap_ref_wellformed(eff_df_ty):
+                        if val lit_tp = ctx.env.current_type_params():
+                            eff_df_ty = interp_subst_hir_type(eff_df_ty, lit_tp)
                     decl_type = Some(df.type_)
+                    open_type = Some(eff_df_ty)
                     if self.check_narrow_slot(fexpr, eff_df_ty, ctx)?:
                         slot_type = Some(eff_df_ty)
                     break
+            if ctx.env.array_accessor != "":
+                ctx.env.take_array_accessor()
             var fvalue = self.eval_expr(fexpr, ctx)?
-            if (interp_is_option(fvalue) or interp_absent(fvalue)) and decl_type.is_some():
-                fvalue = interp_open_into(fvalue, decl_type.unwrap(), ctx, fexpr.span)?
+            val fval_needs_open = match fvalue:
+                case Value.Option(_) | Value.Nil | Value.Result(_, _): true
+                case _: false
+            if fval_needs_open and open_type.is_some():
+                fvalue = interp_open_into(fvalue, open_type.unwrap(), ctx, fexpr.span)?
+            if ctx.env.array_accessor != "":
+                ctx.env.take_array_accessor()
             if decl_type.is_some():
                 fvalue = interp_check_scalar_place_v1(fvalue, decl_type.unwrap(), "field '{type_name}.{fname}'", fexpr.span)?
             out[fname] = if slot_type.is_some(): interp_narrow_init(fexpr, fvalue, slot_type.unwrap()) else: fvalue

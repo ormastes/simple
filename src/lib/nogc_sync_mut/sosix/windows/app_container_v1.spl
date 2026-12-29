@@ -65,16 +65,16 @@ fn _contains_nul(values: [text]) -> bool:
 # "" when the directories, compared in one form, are distinct, no readonly one lies inside a
 # writable one (it would inherit the modify grant), and `directory` is one of them.
 fn _grants_reason(readonly_dirs: [text], writable_dirs: [text], directory: text) -> text:
-    var granted: [text] = []
+    var granted: Dict<text, bool> = {}
     for dir in readonly_dirs + writable_dirs:
         val form = windows_process_path_form_v1(dir)
-        if form == "" or granted.contains(form): return "app-sandbox-request-invalid"
-        granted = granted.push(form)
+        if form == "" or granted.contains_key(form): return "app-sandbox-request-invalid"
+        granted[form] = true
     for writable in writable_dirs:
         val parent = windows_process_path_form_v1(writable) + "/"
         for readonly in readonly_dirs:
             if windows_process_path_form_v1(readonly).starts_with(parent): return "app-sandbox-request-invalid"
-    if not granted.contains(windows_process_path_form_v1(directory)): return "app-sandbox-directory-not-granted"
+    if not granted.contains_key(windows_process_path_form_v1(directory)): return "app-sandbox-directory-not-granted"
     ""
 
 # True when both output files have a comparison form and the forms differ.
@@ -108,9 +108,12 @@ fn _request_reason(request: SosixAppSandboxRequestV1) -> text:
 # Per-run profile name: the AppContainer SID derives from the name, so a name unique to this run
 # means a grant leaked by a crashed run can never be valid for a later one. 24 hex digits of
 # sha256(scope, pid, monotonic ms) keep it far inside the 64-character profile limit.
+var _profile_seq: i64 = 0
+
 fn _profile_name(scope: text) -> text:
-    val digest = sha256_text("sosix-app-sandbox-v1:{scope}:{getpid()}:{time_now_monotonic_ms()}")
-    "sosix-" + digest[0:24]
+    _profile_seq = _profile_seq + 1
+    val digest = sha256_text("sosix-app-sandbox-v1:{scope}:{getpid()}:{time_now_monotonic_ms()}:{_profile_seq}")
+    "sosix-" + digest.substring(0, 24)
 
 # Creates this run's own profile. An existing profile of that name is refused, never deleted: it
 # belongs to someone else. The SID Create returned must equal the one derived from the name.
@@ -210,11 +213,14 @@ fn _system_root() -> text:
 fn _environment_block(directory: text) -> text:
     val work = _native(directory)
     val system_root = _system_root()
-    "APPDATA=" + work + "\0LOCALAPPDATA=" + work + "\0PATH=" + system_root + "\\System32\0SystemDrive=C:\0SystemRoot=" + system_root + "\0TEMP=" + work + "\0TMP=" + work + "\0USERPROFILE=" + work + "\0windir=" + system_root + "\0"
+    val system_drive = if system_root.byte_len() >= 2 and system_root.substring(1, 2) == ":": system_root.substring(0, 2) else: "C:"
+    "APPDATA=" + work + "\0LOCALAPPDATA=" + work + "\0PATH=" + system_root + "\\System32\0SystemDrive=" + system_drive + "\0SystemRoot=" + system_root + "\0TEMP=" + work + "\0TMP=" + work + "\0USERPROFILE=" + work + "\0windir=" + system_root + "\0"
 
 fn _launch(request: SosixAppSandboxRequestV1, sid: i64) -> LaunchV1:
-    var command = windows_process_quote_arg_linear_v1(request.program)
-    for arg in request.args: command = command + " " + windows_process_quote_arg_linear_v1(arg)
+    var command_parts: [text] = [windows_process_quote_arg_linear_v1(request.program)]
+    for arg in request.args:
+        command_parts.push(windows_process_quote_arg_linear_v1(arg))
+    val command = command_parts.join(" ")
     val app = sec_wide_v1(_native(request.program))
     val argv = sec_wide_v1(command)
     val cwd = sec_wide_v1(_native(request.directory))

@@ -47,6 +47,12 @@ pub val IO_LISTENER_OVER: i64 = 2
 
 # A refused listener is tried again after 100, 200, 400, 800 and 1600 ms.
 val _LISTENER_TRIES: i64 = 6
+val _MAX_TIMEOUT_MS: i64 = 1152921504606846975
+
+fn _clamp_timeout_deadline(now_ms: i64, timeout_ms: i64) -> i64:
+    val clamped = if timeout_ms < 0: 0 elif timeout_ms > _MAX_TIMEOUT_MS: _MAX_TIMEOUT_MS else: timeout_ms
+    val max_i64: i64 = 9223372036854775807
+    if now_ms > max_i64 - clamped: max_i64 else: now_ms + clamped
 
 # A row whose operation ended in the running poll; it is compacted at the end.
 val _OP_DONE: i64 = 0
@@ -777,14 +783,14 @@ class IoDriver:
     # Other operations go on meanwhile; only a host without non-blocking
     # sockets or an event loop connects inside the next poll and blocks it.
     me submit_connect_timeout(addr: text, timeout_ms: i64) -> i64:
-        val limit = if timeout_ms > 0: timeout_ms else: 1
+        val limit = if timeout_ms <= 0: 1 elif timeout_ms > _MAX_TIMEOUT_MS: _MAX_TIMEOUT_MS else: timeout_ms
         # The interpreter's socket numbers are no event-loop descriptors, so
         # poll them with io_tcp_connect_poll (fd2 == 1 sentinel) instead of
         # blocking inside rt_io_tcp_connect_timeout.
         if is_interpreter_runtime():
             val pending_fd = io_tcp_connect_start(addr)
             if pending_fd >= 0:
-                return self._push_op(_OP_CONNECT, pending_fd, 1, "", 0, 0, 0, "", self._now_ms() + limit)
+                return self._push_op(_OP_CONNECT, pending_fd, 1, "", 0, 0, 0, "", _clamp_timeout_deadline(self._now_ms(), limit))
             return self._push_op(_OP_CONNECT, -1, -1, addr, 0, 0, 0, "", 0)
         val fd = io_tcp_socket_create(0)
         if fd >= 0:
@@ -795,7 +801,7 @@ class IoDriver:
                 io_socket_connect_start(fd, addr)
                 self._ev_register_write(fd)
                 if self._rows.registered_mode(fd) >= 0:
-                    return self._push_op(_OP_CONNECT, fd, 0, "", 0, 0, 0, "", self._now_ms() + limit)
+                    return self._push_op(_OP_CONNECT, fd, 0, "", 0, 0, 0, "", _clamp_timeout_deadline(self._now_ms(), limit))
             self._close_connect_socket(fd)
         self._push_op(_OP_CONNECT, -1, limit, addr, 0, 0, 0, "", 0)
 
@@ -893,7 +899,7 @@ class IoDriver:
     # ---- Timer ----
 
     me submit_timeout(timeout_ms: i64) -> i64:
-        val target = self._now_ms() + timeout_ms
+        val target = _clamp_timeout_deadline(self._now_ms(), timeout_ms)
         return self._push_op(_OP_TIMEOUT, -1, 0, "", 0, 0, 0, "", target)
 
     # ---- Cancellation ----
@@ -1239,6 +1245,9 @@ class IoDriver:
             else:
                 val rsize = self._rows.size_of(i)
                 val roff = self._rows.offset_of(i)
+                if rsize < 0 or roff < 0:
+                    self._complete_fd(oid, -22, 0, "", fd)
+                    return true
                 match file_read_text_at(fpath, roff, rsize):
                     case Ok(chunk):
                         self._complete_fd(oid, chunk.len(), 0, chunk, fd)
@@ -1253,6 +1262,9 @@ class IoDriver:
             else:
                 val wdata = self._rows.data_of(i)
                 val woff = self._rows.offset_of(i)
+                if woff < 0:
+                    self._complete_fd(oid, -22, 0, "", fd)
+                    return true
                 val written = file_write_text_at(fpath, woff, wdata)
                 if written < 0:
                     self._complete_fd(oid, -5, 0, "", fd)
@@ -1265,6 +1277,9 @@ class IoDriver:
             val fpath = self._find_file_path(fhandle)
             val off = self._rows.offset_of(i)
             val req_len = self._rows.length_of(i)
+            if off < 0 or req_len < 0:
+                self._complete_fd(oid, -22, 0, "", fd)
+                return true
             var chunk = ""
             if fpath != "":
                 match file_read_text_at(fpath, off, req_len):
@@ -1272,10 +1287,8 @@ class IoDriver:
                     case Err(_): chunk = ""
             else:
                 val content = self._find_file(fhandle)
-                var end_pos = off + req_len
-                if end_pos > content.len():
-                    end_pos = content.len()
-                if off < end_pos:
+                if off < content.len():
+                    val end_pos = if req_len > content.len() - off: content.len() else: off + req_len
                     chunk = content.slice(off, end_pos)
             val res = unsafe(capabilities: [ffi]):
                 rt_io_tcp_write_text(fd, chunk)
@@ -1343,32 +1356,32 @@ class IoDriver:
         false
 
     fn poll_id(index: i64) -> i64:
-        if index < self._c_id.len():
+        if index >= 0 and index < self._c_id.len():
             return self._c_id[index]
         0
 
     fn poll_result(index: i64) -> i64:
-        if index < self._c_result.len():
+        if index >= 0 and index < self._c_result.len():
             return self._c_result[index]
         0
 
     fn poll_flags(index: i64) -> i64:
-        if index < self._c_flags.len():
+        if index >= 0 and index < self._c_flags.len():
             return self._c_flags[index]
         0
 
     fn poll_data(index: i64) -> text:
-        if index < self._c_data.len():
+        if index >= 0 and index < self._c_data.len():
             return self._c_data[index]
         ""
 
     fn poll_fd(index: i64) -> i64:
-        if index < self._c_fd.len():
+        if index >= 0 and index < self._c_fd.len():
             return self._c_fd[index]
         -1
 
     fn poll_data_len(self, index: i64) -> i64:
-        if index < self._c_data.len():
+        if index >= 0 and index < self._c_data.len():
             return self._c_data[index].len()
         0
 
@@ -1376,7 +1389,7 @@ class IoDriver:
     # Only populated for receive completions; returns [] for all other ops.
     # Use this instead of poll_data when binary-safe access is needed (e.g. H2 frames).
     me poll_recv_bytes(index: i64) -> [u8]:
-        if index >= self._c_id.len():
+        if index < 0 or index >= self._c_id.len():
             return []
         if index < self._c_recv_byte_data.len():
             # Binding the element to a local would copy it byte by byte.

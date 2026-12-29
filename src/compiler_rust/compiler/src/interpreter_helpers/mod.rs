@@ -29,7 +29,10 @@ pub(crate) use objects::{
 
 pub(crate) use lambda_body::{bind_lambda_params, eval_lambda_body};
 
-pub(crate) use args::{counted_from_end, eval_arg, eval_arg_int, eval_arg_usize, index_out_of_bounds, write_index};
+pub(crate) use args::{
+    counted_from_end, counted_store_index, eval_arg, eval_arg_int, eval_arg_usize, index_out_of_bounds, write_index,
+    write_index_value,
+};
 
 pub(crate) use collections::{
     call_callable, eval_array_all, eval_array_any, eval_array_filter, eval_array_find, eval_array_map, eval_array_reduce,

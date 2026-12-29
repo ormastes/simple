@@ -162,6 +162,9 @@ fn webgpu_strict_init_check() -> WebGpuFallbackError:
 # WebGPU Backend
 # ============================================================================
 
+val WEBGPU_MAX_FRAMEBUFFER_DIM: i64 = 32768
+val WEBGPU_MAX_FRAMEBUFFER_PIXELS: i64 = 100000000
+
 class WebGpuBackend:
     """2D RenderBackend that renders into a CPU-side ARGB buffer and
     uploads each frame to a WebGPU surface on `present()`.
@@ -215,10 +218,12 @@ class WebGpuBackend:
         )
 
 fn _wgpu_mask_blocks(backend: WebGpuBackend, x: i32, y: i32) -> bool:
-    if backend.mask_buf.len() == 0:
+    if backend.mask_buf.len() == 0 or backend.mask_w <= 0 or backend.mask_h <= 0:
         return false
-    val mi = y * backend.mask_w + x
-    if mi < 0 or mi >= backend.mask_buf.len():
+    if x < 0 or y < 0 or x >= backend.mask_w or y >= backend.mask_h:
+        return false
+    val mi = y.to_i64() * backend.mask_w.to_i64() + x.to_i64()
+    if mi < 0 or mi >= backend.mask_buf.len().to_i64():
         return false
     backend.mask_buf[mi] == 0u8
 
@@ -254,9 +259,21 @@ impl RenderBackend for WebGpuBackend:
         "webgpu"
 
     me init(width: i32, height: i32) -> bool:
+        if self.gpu_ready or self.surface > 0:
+            self.shutdown()
+        val total_i64 = width.to_i64() * height.to_i64()
+        if (width <= 0 or height <= 0 or
+            width.to_i64() > WEBGPU_MAX_FRAMEBUFFER_DIM or height.to_i64() > WEBGPU_MAX_FRAMEBUFFER_DIM or
+            total_i64 <= 0 or total_i64 > WEBGPU_MAX_FRAMEBUFFER_PIXELS):
+            self.w = 0
+            self.h = 0
+            self.buf = []
+            self.gpu_ready = false
+            self.initialized = false
+            return false
         self.w = width
         self.h = height
-        val total = width * height
+        val total = total_i64 as i32
         self.buf = [0u32; total]
         var i = 0
         while i < total:
@@ -276,9 +293,11 @@ impl RenderBackend for WebGpuBackend:
         if webgpu_sffi_is_available():
             if webgpu_sffi_init():
                 val h = webgpu_sffi_create_surface(width, height)
-                if h != 0:
+                if h > 0:
                     self.surface = h
                     self.gpu_ready = true
+                else:
+                    webgpu_sffi_shutdown()
         # HONESTY (site 11, doc/04_architecture/ui/wm_host_platform_matrix.md):
         # `initialized` and the return value used to be bare `true` regardless
         # of `gpu_ready`, so `probe_backend("webgpu")` reported "WebGPU
@@ -290,7 +309,7 @@ impl RenderBackend for WebGpuBackend:
 
     me shutdown():
         if self.gpu_ready:
-            if self.surface != 0:
+            if self.surface > 0:
                 webgpu_sffi_destroy_surface(self.surface)
                 self.surface = 0
             webgpu_sffi_shutdown()
@@ -299,15 +318,24 @@ impl RenderBackend for WebGpuBackend:
         self.mask_buf = []
         self.mask_w = 0
         self.mask_h = 0
+        self.w = 0
+        self.h = 0
+        self.clip_enabled = false
         self.initialized = false
 
     # -- Clipping helpers --
 
     me in_clip(x: i32, y: i32) -> bool:
+        if x < 0 or x >= self.w or y < 0 or y >= self.h:
+            return false
         if not self.clip_enabled:
-            return x >= 0 and x < self.w and y >= 0 and y < self.h
-        x >= self.clip_x and x < (self.clip_x + self.clip_w) and
-            y >= self.clip_y and y < (self.clip_y + self.clip_h)
+            return true
+        val xi = x.to_i64()
+        val yi = y.to_i64()
+        val cx0 = self.clip_x.to_i64()
+        val cy0 = self.clip_y.to_i64()
+        xi >= cx0 and xi < (cx0 + self.clip_w.to_i64()) and
+            yi >= cy0 and yi < (cy0 + self.clip_h.to_i64())
 
     me put_pixel(x: i32, y: i32, color: u32):
         if self.in_clip(x, y):
@@ -368,12 +396,18 @@ impl RenderBackend for WebGpuBackend:
         # Bresenham line with optional thickness via adjacent-pixel stamp.
         var x = x1
         var y = y1
-        val dx = if x2 > x1 then x2 - x1 else x1 - x2
-        val dy = if y2 > y1 then y2 - y1 else y1 - y2
+        val dx64 = if x2 > x1 then x2.to_i64() - x1.to_i64() else x1.to_i64() - x2.to_i64()
+        val dy64 = if y2 > y1 then y2.to_i64() - y1.to_i64() else y1.to_i64() - y2.to_i64()
+        if dx64 > WEBGPU_MAX_FRAMEBUFFER_DIM or dy64 > WEBGPU_MAX_FRAMEBUFFER_DIM:
+            return
+        val dx = dx64 as i32
+        val dy = dy64 as i32
         val sx = if x1 < x2 then 1 else -1
         val sy = if y1 < y2 then 1 else -1
         var err = dx - dy
-        val t = if thickness < 1 then 1 else thickness
+        var t = if thickness < 1 then 1 else thickness
+        if t > 256:
+            t = 256
         while true:
             var ty = 0
             while ty < t:
@@ -418,14 +452,16 @@ impl RenderBackend for WebGpuBackend:
                 err = err + 2 * (y - x) + 1
 
     me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
-        if r <= 0:
+        if r <= 0 or r.to_i64() > WEBGPU_MAX_FRAMEBUFFER_DIM:
             return
-        var dy = -r
-        while dy <= r:
-            var dx = -r
-            while dx <= r:
-                if dx * dx + dy * dy <= r * r:
-                    self.put_pixel(cx + dx, cy + dy, color)
+        val r64 = r.to_i64()
+        val r_sq = r64 * r64
+        var dy: i64 = -r64
+        while dy <= r64:
+            var dx: i64 = -r64
+            while dx <= r64:
+                if dx * dx + dy * dy <= r_sq:
+                    self.put_pixel((cx.to_i64() + dx) as i32, (cy.to_i64() + dy) as i32, color)
                 dx = dx + 1
             dy = dy + 1
 
@@ -435,6 +471,8 @@ impl RenderBackend for WebGpuBackend:
         if w <= 0 or h <= 0:
             return
         var r = radius
+        if r < 0:
+            r = 0
         if r > w / 2:
             r = w / 2
         if r > h / 2:
@@ -524,11 +562,15 @@ impl RenderBackend for WebGpuBackend:
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         if w <= 0 or h <= 0:
             return
+        val pixel_count = w.to_i64() * h.to_i64()
+        if pixel_count <= 0 or pixel_count > WEBGPU_MAX_FRAMEBUFFER_PIXELS or pixel_count > pixels.len().to_i64():
+            return
         var yy = 0
         while yy < h:
+            val row_base = yy.to_i64() * w.to_i64()
             var xx = 0
             while xx < w:
-                self.put_pixel(x + xx, y + yy, pixels[yy * w + xx])
+                self.put_pixel(x + xx, y + yy, pixels[row_base + xx.to_i64()])
                 xx = xx + 1
             yy = yy + 1
 

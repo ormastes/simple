@@ -24,7 +24,7 @@ fn _inline_program_v2(limits: ParseProgramLimitsV1) -> Result<ParseProgramV2, te
     # Array -> '[' (Value (',' Value)*)? ']'; Dict -> '{' (Pair (',' Pair)*)? '}'.
     # Pair -> (Word / QuotedKey) ':' Value. Choice rollback owns all actions.
     val grammar = GrammarProgram(contract_version: 1, entry_rules: [0],
-        production_offsets: [0, 6, 105, 144, 183, 207], opcodes: [
+        production_offsets: [0, 6, 105, 144, 183, 210], opcodes: [
         PG_CALL_V1, 1, 0,
         PG_END_V1, 0, 0,
         PG_CHOICE_V1, 15, 0,
@@ -86,11 +86,12 @@ fn _inline_program_v2(limits: ParseProgramLimitsV1) -> Result<ParseProgramV2, te
         PG_COMMIT_V1, 162, 0,
         PG_MATCH_BYTE_V1, 125, 0,
         PG_RETURN_V1, 0, 0,
-        PG_CHOICE_V1, 192, 0,
+        PG_CHOICE_V1, 195, 0,
         PG_MATCH_KIND_V1, 5, 0,
-        PG_COMMIT_V1, 195, 0,
-        PG_MATCH_KIND_V1, 10, 0,
         PG_ACTION_V1, 4, 0,
+        PG_COMMIT_V1, 201, 0,
+        PG_MATCH_KIND_V1, 10, 0,
+        PG_ACTION_V1, 10, 0,
         PG_MATCH_BYTE_V1, 58, 0,
         PG_CALL_V1, 1, 0,
         PG_RETURN_V1, 0, 0])
@@ -104,12 +105,103 @@ fn _inline_program_v2(limits: ParseProgramLimitsV1) -> Result<ParseProgramV2, te
     parse_program_validate_v2(grammar, actions, [0, 4, 8, 13],
         "nulltruefalse".bytes(), limits)
 
+fn _inline_materialize_v2(
+    source: text,
+    output: ParseProgramOutputV1,
+    bytes: [u8],
+    prev_idx: [i64],
+    key_idx: [i64],
+    item_idx: [i64],
+    idx: i64,
+    depth: i64
+) -> Result<SdnValue, text>:
+    if depth > 256:
+        return Err("nesting_depth_exceeded")
+    if idx < 0 or idx >= output.nodes.len():
+        return Err("invalid_semantic_output")
+    val node = output.nodes[idx]
+    if node.kind == 100:
+        return Ok(SdnValue.Array([]))
+    if node.kind == 110:
+        return Ok(SdnValue.Dict({}))
+    if node.kind == 102:
+        var chain: [i64] = []
+        var cur = idx
+        while output.nodes[cur].kind == 102:
+            chain.push(item_idx[cur])
+            cur = prev_idx[cur]
+            if cur < 0 or cur >= output.nodes.len():
+                return Err("invalid_semantic_output")
+        if output.nodes[cur].kind != 100:
+            return Err("invalid_semantic_output")
+        var items: [SdnValue] = []
+        var ci = chain.len() - 1
+        while ci >= 0:
+            items.push(_inline_materialize_v2(source, output, bytes, prev_idx, key_idx, item_idx, chain[ci], depth + 1)?)
+            ci = ci - 1
+        return Ok(SdnValue.Array(items))
+    if node.kind == 112:
+        var kchain: [i64] = []
+        var vchain: [i64] = []
+        var cur = idx
+        while output.nodes[cur].kind == 112:
+            kchain.push(key_idx[cur])
+            vchain.push(item_idx[cur])
+            cur = prev_idx[cur]
+            if cur < 0 or cur >= output.nodes.len():
+                return Err("invalid_semantic_output")
+        if output.nodes[cur].kind != 110:
+            return Err("invalid_semantic_output")
+        var dict_out: Dict<text, SdnValue> = {}
+        var ci = kchain.len() - 1
+        while ci >= 0:
+            val kv = _inline_materialize_v2(source, output, bytes, prev_idx, key_idx, item_idx, kchain[ci], depth + 1)?
+            val vv = _inline_materialize_v2(source, output, bytes, prev_idx, key_idx, item_idx, vchain[ci], depth + 1)?
+            match kv:
+                case SdnValue.String(name):
+                    dict_out[name] = vv
+                case _:
+                    return Err("invalid_semantic_output")
+            ci = ci - 1
+        return Ok(SdnValue.Dict(dict_out))
+    if node.child_count != 0:
+        return Err("invalid_semantic_output")
+    if node.kind == 200:
+        Ok(SdnValue.Null)
+    elif node.kind == 201:
+        Ok(SdnValue.Bool(true))
+    elif node.kind == 202:
+        Ok(SdnValue.Bool(false))
+    elif node.kind == 203:
+        Ok(SdnValue.Int(sdn_integer_from_span_v1(bytes, node.start, node.count)?))
+    elif node.kind == 206:
+        if node.start < 0 or node.count < 2 or node.start + node.count > bytes.len():
+            return Err("invalid_semantic_output")
+        val spelling = source.substring(node.start + 1, node.start + node.count - 1)
+        Ok(SdnValue.String(sdn_unescape_scalar_v1(spelling)))
+    elif node.kind == 205:
+        if node.start < 0 or node.count <= 0 or node.start + node.count > bytes.len():
+            return Err("invalid_semantic_output")
+        val spelling = source.substring(node.start, node.start + node.count)
+        Ok(SdnValue.Float(spelling.to_float()))
+    elif node.kind == 204:
+        if node.start < 0 or node.count <= 0 or node.start + node.count > bytes.len():
+            return Err("invalid_semantic_output")
+        Ok(SdnValue.String(source.substring(node.start, node.start + node.count)))
+    else:
+        Err("invalid_semantic_output")
+
 fn _inline_value_v2(source: text, output: ParseProgramOutputV1) -> Result<SdnValue, text>:
     if output.roots.len() != 1 or output.diagnostics.len() != 0:
         return Err("invalid_semantic_output")
     val bytes = source.bytes()
-    var values: [SdnValue] = []
-    for node in output.nodes:
+    val n = output.nodes.len()
+    var prev_idx: [i64] = [-1; n]
+    var key_idx: [i64] = [-1; n]
+    var item_idx: [i64] = [-1; n]
+    var i: i64 = 0
+    while i < n:
+        val node = output.nodes[i]
         if node.kind == 112:
             if node.child_count != 3 or node.child_start < 0 or
                 node.child_start + 3 > output.children.len():
@@ -117,69 +209,33 @@ fn _inline_value_v2(source: text, output: ParseProgramOutputV1) -> Result<SdnVal
             val prior = output.children[node.child_start]
             val key = output.children[node.child_start + 1]
             val item = output.children[node.child_start + 2]
-            if prior < 0 or key < 0 or item < 0 or prior >= values.len() or
-                key >= values.len() or item >= values.len():
+            if prior < 0 or key < 0 or item < 0 or prior >= i or key >= i or item >= i:
                 return Err("invalid_semantic_output")
-            match values[prior]:
-                case SdnValue.Dict(entries):
-                    match values[key]:
-                        case SdnValue.String(name):
-                            var next: Dict<text, SdnValue> = {}
-                            for entry in entries.keys(): next[entry] = entries[entry]
-                            next[name] = values[item]
-                            values.push(SdnValue.Dict(next))
-                        case _: return Err("invalid_semantic_output")
-                case _: return Err("invalid_semantic_output")
+            val pk = output.nodes[prior].kind
+            if pk != 110 and pk != 112:
+                return Err("invalid_semantic_output")
+            prev_idx[i] = prior
+            key_idx[i] = key
+            item_idx[i] = item
         elif node.kind == 102:
             if node.child_count != 2 or node.child_start < 0 or
                 node.child_start + 2 > output.children.len():
                 return Err("invalid_semantic_output")
             val prior = output.children[node.child_start]
             val item = output.children[node.child_start + 1]
-            if prior < 0 or item < 0 or prior >= values.len() or item >= values.len():
+            if prior < 0 or item < 0 or prior >= i or item >= i:
                 return Err("invalid_semantic_output")
-            match values[prior]:
-                case SdnValue.Array(items):
-                    # Build a fresh list: a nested array must never mutate a
-                    # previously committed semantic value through aliasing.
-                    var next: [SdnValue] = []
-                    for element in items: next.push(element)
-                    next.push(values[item])
-                    values.push(SdnValue.Array(next))
-                case _: return Err("invalid_semantic_output")
-        else:
-            if node.child_count != 0: return Err("invalid_semantic_output")
-            if node.kind == 100:
-                values.push(SdnValue.Array([]))
-            elif node.kind == 110:
-                values.push(SdnValue.Dict({}))
-            elif node.kind == 200:
-                values.push(SdnValue.Null)
-            elif node.kind == 201:
-                values.push(SdnValue.Bool(true))
-            elif node.kind == 202:
-                values.push(SdnValue.Bool(false))
-            elif node.kind == 203:
-                values.push(SdnValue.Int(sdn_integer_from_span_v1(bytes, node.start, node.count)?))
-            elif node.kind == 206:
-                if node.start < 0 or node.count < 2 or node.start + node.count > bytes.len():
-                    return Err("invalid_semantic_output")
-                val spelling = source.substring(node.start + 1, node.start + node.count - 1)
-                values.push(SdnValue.String(sdn_unescape_scalar_v1(spelling)))
-            elif node.kind == 205:
-                if node.start < 0 or node.count <= 0 or node.start + node.count > bytes.len():
-                    return Err("invalid_semantic_output")
-                val spelling = source.substring(node.start, node.start + node.count)
-                values.push(SdnValue.Float(spelling.to_float()))
-            elif node.kind == 204:
-                if node.start < 0 or node.count <= 0 or node.start + node.count > bytes.len():
-                    return Err("invalid_semantic_output")
-                values.push(SdnValue.String(source.substring(node.start, node.start + node.count)))
-            else:
+            val pk = output.nodes[prior].kind
+            if pk != 100 and pk != 102:
                 return Err("invalid_semantic_output")
+            prev_idx[i] = prior
+            item_idx[i] = item
+        elif node.child_count != 0:
+            return Err("invalid_semantic_output")
+        i = i + 1
     val root = output.roots[0]
-    if root < 0 or root != values.len() - 1: return Err("invalid_semantic_output")
-    Ok(values[root])
+    if root < 0 or root != n - 1: return Err("invalid_semantic_output")
+    _inline_materialize_v2(source, output, bytes, prev_idx, key_idx, item_idx, root, 0)
 
 pub fn sdn_inline_parse_candidate_v2(source: text,
     limits: ParseProgramLimitsV1) -> Result<SdnInlineCandidateV2, text>:

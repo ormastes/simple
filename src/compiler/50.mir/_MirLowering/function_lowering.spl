@@ -1946,7 +1946,8 @@ impl MirLowering:
                                 self.fresh_rc_tuple_returns[ek] = 1
                     case _: ()
         val text_rc_fn = if frees_structs: native_text_rc_v1(elem_released_fn, self.fresh_rc_tuple_returns, rc_tuples_ok) else: elem_released_fn
-        var fn_result = if frees_structs: boxed_number_rc_v1(text_rc_fn, self.noalloc_callee_names) else: text_rc_fn
+        val frees_boxed_nums = (self.free_returned_structs or self.free_boxed_numbers) and not fn_is_noalloc
+        var fn_result = if frees_boxed_nums: boxed_number_rc_v1(text_rc_fn, self.noalloc_callee_names) else: text_rc_fn
         # Cold record (driver manifest, VHDL metadata, contract) carried as one
         # value; MIR keeps @export as is_export_c/export_name below.
         fn_result.cold = cold_for_mir_v1(fn_.cold)
@@ -2852,10 +2853,15 @@ impl MirLowering:
                     "<none>"
                 eprint("[mir-lower-stmt-probe] stmt={blk_i} fn={stmt_probe_fn} kind_disc={mir_stmt_kind_probe_disc(stmt.kind)}\n")
             self.lower_stmt(stmt)
-            # A return/break/continue owns the completed block. Lowering its
-            # unreachable suffix (including the tail) would finalize it again
-            # and replace both the live instructions and its terminator.
-            if self.builder.current_block_has_explicit_terminator():
+            # A return/break/continue/panic/exit owns the completed block.
+            # Lowering its unreachable suffix (including the tail) would
+            # finalize it again and replace both the live instructions and
+            # its terminator. A diverging call (`panic`/`exit`) switches into
+            # a dead orphan block whose default terminator is Unreachable;
+            # seal it with Abort so enclosing joins see an explicit terminator.
+            if self.builder.current_block_has_explicit_terminator() or self.builder.current_block_is_dead():
+                if not self.builder.current_block_has_explicit_terminator():
+                    self.builder.terminate_abort("unreachable after diverging statement")
                 # todo 611: an unreachable suffix is never lowered, so a lend
                 # counted there is never confirmed (not a failed proof). Only a
                 # lend COUNT per symbol is recorded, so a skipped lend can
@@ -3029,6 +3035,15 @@ impl MirLowering:
             if self.builder.current_block_has_explicit_terminator():
                 self.pop_struct_release_frame_v1(false)
                 return None
+            if self.builder.current_block_is_dead():
+                # A diverging tail (`panic(...)` / `exit(...)`) already aborted
+                # the live block and switched into an unreachable continuation.
+                # Seal it with Abort so enclosing joins and trait-returning
+                # tails treat this path as diverging instead of coercing or
+                # copying the unreachable unit temp.
+                self.builder.terminate_abort("unreachable after diverging block tail")
+                self.pop_struct_release_frame_v1(false)
+                return None
             var tail_trait_converted = false
             var tail_tuple_narrowed = false
             if val found_expected = expected_type:
@@ -3097,6 +3112,10 @@ impl MirLowering:
         else:
             if bootstrap_trace:
                 print "[mir-lower] block:no-value"
+            if not self.builder.current_block_has_explicit_terminator() and self.builder.current_block_is_dead():
+                self.builder.terminate_abort("unreachable after diverging block")
+                self.pop_struct_release_frame_v1(false)
+                return None
             self.pop_struct_release_frame_v1(true)
             None
 

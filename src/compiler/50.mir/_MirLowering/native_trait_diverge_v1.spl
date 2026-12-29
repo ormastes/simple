@@ -1,0 +1,44 @@
+# Dead-block / diverging-expression helpers for native trait coercion.
+# Leaf module (depends only on mir_data, mir_types, mir_instruction_support) so
+# both MIR lowering and focused CFG unit specs can exercise post-panic/post-exit
+# dead-block sealing and placeholder emission.
+use compiler.mir.mir_data.{MirBuilder, mir_operand_copy}
+use compiler.mir.mir_types.{LocalId, MirType, MirTypeKind}
+use compiler.mir.mir_instruction_support.{AggregateKind}
+
+fn mir_builder_is_diverged_v1(builder: MirBuilder) -> bool:
+    """True when the builder's current block has already been explicitly
+    terminated (Ret/Abort/Goto/If/Switch) or is an unreachable continuation
+    block created after a diverging builtin (`panic(...)` / `exit(...)`)."""
+    builder.current_block_has_explicit_terminator() or builder.current_block_is_dead()
+
+fn mir_builder_seal_dead_block_v1(builder: MirBuilder, reason: text) -> (MirBuilder, bool):
+    """Seal an open dead continuation block (`after_panic` / `after_exit`) with
+    an explicit `Abort` terminator so enclosing joins see that the path does
+    not reach the merge block."""
+    if not builder.current_block_has_explicit_terminator() and builder.current_block_is_dead():
+        var b = builder
+        b.terminate_abort(reason)
+        return (b, true)
+    (builder, false)
+
+fn mir_builder_emit_dead_trait_object_v1(builder: MirBuilder) -> (MirBuilder, LocalId):
+    """Emit a typed `(null, null)` trait-object aggregate in an unreachable
+    continuation block so any dead downstream use stays ABI-valid."""
+    val ptr_type = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false))
+    val object_type = MirType(kind: MirTypeKind.Tuple([ptr_type, ptr_type]))
+    var b = builder
+    val zero_word = b.emit_const_int(0)
+    val zero_ptr = b.emit_bitcast(mir_operand_copy(zero_word), ptr_type)
+    val object = b.emit_aggregate(AggregateKind.Tuple,
+        [mir_operand_copy(zero_ptr), mir_operand_copy(zero_ptr)], object_type)
+    (b, object)
+
+fn mir_builder_emit_dead_optional_trait_nil_v1(builder: MirBuilder) -> (MirBuilder, LocalId):
+    """Emit the canonical nil Option word (`3 : i64`) in an unreachable
+    continuation block for an optional trait slot."""
+    var b = builder
+    val nil_word = b.emit_const_int(3)
+    (b, nil_word)
+
+export mir_builder_is_diverged_v1, mir_builder_seal_dead_block_v1, mir_builder_emit_dead_trait_object_v1, mir_builder_emit_dead_optional_trait_nil_v1

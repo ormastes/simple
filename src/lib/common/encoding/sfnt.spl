@@ -565,14 +565,29 @@ fn sfnt_ttc_extract_face(blob: [u8], index: i64) -> [u8]:
     if table_count <= 0 or table_count > 512: return []
     val directory_end = 12 + table_count * 16
     if directory_end > blob.len() - face: return []
-    # Pass 1: validate every record and total the padded payload size.
+    # Pass 1: validate every record, reject overlaps/duplicates within face, total padded payload.
     var payload: i64 = 0
+    var seen_tags: [u32] = []
+    var seen_starts: [i64] = []
+    var seen_ends: [i64] = []
     var i: i64 = 0
     while i < table_count:
         val record = face + 12 + i * 16
+        val tag = read_u32_be(blob, record)
         val start = read_u32_be(blob, record + 8) as i64
         val size = read_u32_be(blob, record + 12) as i64
         if start < 0 or size < 0 or start > blob.len() or size > blob.len() - start: return []
+        if size > 0 and start < face + directory_end and face < start + size: return []
+        val end_pos = start + size
+        var j: i64 = 0
+        while j < seen_tags.len():
+            if seen_tags[j] == tag: return []
+            if size > 0 and seen_ends[j] > seen_starts[j] and start < seen_ends[j] and seen_starts[j] < end_pos:
+                return []
+            j = j + 1
+        seen_tags.push(tag)
+        seen_starts.push(start)
+        seen_ends.push(end_pos)
         if size > 268435456 - 3: return []
         val padded = ((size + 3) / 4) * 4
         if payload > 268435456 - directory_end - padded: return []
@@ -609,7 +624,8 @@ fn sfnt_ttc_extract_face(blob: [u8], index: i64) -> [u8]:
 # One entry point for both shapes: a collection is repacked at `index`, a plain
 # single-face file is returned unchanged (any index other than 0 is rejected
 # rather than silently answering face 0).
-fn sfnt_face_blob(blob: [u8], index: i64) -> [u8]:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn sfnt_face_blob(blob: [u8], index: i64) -> [u8]:
     if sfnt_is_ttc(blob): return sfnt_ttc_extract_face(blob, index)
     if index != 0: return []
     blob
@@ -633,6 +649,7 @@ pub fn parse_ttc_offset_table(blob: [u8], face_index: i64) -> Option<OtFont>:
         return None
     if table_count > (blob.len() - face - 12) / 16:
         return None
+    val directory_end = 12 + table_count * 16
     var tables: [OtTable] = []
     var index: i64 = 0
     while index < table_count:
@@ -646,17 +663,48 @@ pub fn parse_ttc_offset_table(blob: [u8], face_index: i64) -> Option<OtFont>:
             return None
         if size > 0 and start < 12:
             return None
+        if size > 0 and start < face + directory_end and face < start + size:
+            return None
+        val end_pos = start + size
         for existing in tables:
             if existing.tag == tag:
+                return None
+            val e_start = existing.offset as i64
+            val e_size = existing.length as i64
+            val e_end = e_start + e_size
+            if size > 0 and e_size > 0 and start < e_end and e_start < end_pos:
                 return None
         tables.push(OtTable(tag: tag, offset: offset, length: length))
         index = index + 1
     Some(OtFont(blob: blob, tables: tables))
 
-pub fn parse_offset_table(blob: [u8]) -> Option<OtFont>:
+# The fonts parsed last. The glyph, advance and kerning helpers take a blob and
+# parse it on every call, and an `OtFont` holds its own copy of the bytes: in
+# native code that kept 55 MB per new Hangul glyph (AppleSDGothicNeo.ttc).
+# The bytes are compared, in place as in `_sfnt_font_memo`, so two fonts of one
+# length never mix. Callers must not change the `OtFont` they get.
+# ponytail: more than 8 fonts in turn parse again; raise the limit if one page needs it.
+val _SFNT_PARSED_LIMIT: i64 = 8
+var _sfnt_parsed: [OtFont] = []
+
+fn _parse_first_font(blob: [u8]) -> Option<OtFont>:
     if sfnt_is_ttc(blob):
         return parse_ttc_offset_table(blob, 0)
     _parse_single_offset_table(blob)
+
+pub fn parse_offset_table(blob: [u8]) -> Option<OtFont>:
+    for known in _sfnt_parsed:
+        if blob.len() == known.blob.len() and blob == known.blob:
+            return Some(known)
+    val font = match _parse_first_font(blob):
+        Some(value): value
+        None: return None
+    var kept: [OtFont] = [font]
+    for old in _sfnt_parsed:
+        if kept.len() < _SFNT_PARSED_LIMIT:
+            kept.push(old)
+    _sfnt_parsed = kept
+    Some(font)
 
 # A font path may name one face of a collection as `<path>#<index>`. Only a
 # TRAILING run of decimal digits after the last `#` counts, so a real filename
@@ -747,12 +795,14 @@ pub fn font_face_spec_index(spec: text) -> i64:
 # from its identity string (engine2d `engine.spl`, `draw_ir_target_metal.spl`),
 # and an identity it cannot reverse silently drops that face to the vector
 # fallback instead of drawing it.
-fn font_unmanaged_face_identity(face_spec: text, byte_length: i64) -> text:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn font_unmanaged_face_identity(face_spec: text, byte_length: i64) -> text:
     "unmanaged=" + face_spec + ";bytes=" + byte_length.to_text() + ";axes=default"
 
 # Answers the `<path>#<index>` spec an unmanaged identity was built from, or ""
 # for a managed (`sha256=…`) identity or anything malformed.
-fn font_unmanaged_identity_face_spec(identity: text) -> text:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn font_unmanaged_identity_face_spec(identity: text) -> text:
     val prefix = "unmanaged="
     if not identity.starts_with(prefix): return ""
     val rest = identity.slice(prefix.byte_len(), identity.byte_len())

@@ -10,7 +10,7 @@
 - The S0 "before" rows still match live `data/projects.sdn:2` and `:24`.
 - The added capability IDs are a mapping, not proof (`data/registry.sdn:16,23,29` stay `unproven`).
 - `simple_registry` is a development scaffold, not a governance scaffold (`README.md:11` at `a946bd22`).
-- Open question for the owner: the `simple` row tracks `main` (observed `78d25402` in `data/project_observations.sdn`), while new work lands on release/1.0.0.
+- Owner decision, 2026-12-29: the `simple` row keeps tracking `main` (observed `78d25402` in `data/project_observations.sdn`). New work lands on release/1.0.0, so it shows in the catalog only after promotion to `main`.
 
 Use Simply to show which CI components exist, where to get them and what has passed on each platform. The authenticated SCI audit service remains the place to inspect individual host and key identities. Publish only a sanitized, independently verifiable summary to the public catalog.
 

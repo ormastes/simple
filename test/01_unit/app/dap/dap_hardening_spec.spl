@@ -1,0 +1,215 @@
+# Purpose and audience: executable specification evidence for DAP hardening and robustness fixes.
+# @req REQ-SSPEC-UNIT
+# Focused regression tests covering framing bounds, JSON escaping/parsing,
+# UTF-8 unit safety, overflow guards, handle epoch clamping, and adapter validation.
+
+use std.spec.step
+use std.io_runtime.{file_delete, file_write_exact, file_exists}
+use app.dap.nogc_sync_mut.adapter.lldb_dap.{
+    dap_parse_content_length, dap_request, json_get_text, LldbDapAdapter
+}
+use app.dap.simple_dap_main.{
+    SimpleDapSession, SimpleDapBreakpoint,
+    _dap_parse_content_length, _dap_json_escape, _dap_split_lines, _dap_basename,
+    _dap_extract_field, _dap_extract_string_array_field, _dap_extract_breakpoints,
+    _dap_response, _dap_event, _dap_handle
+}
+use app.dap.target_session.{
+    target_dap_session_launch, json_string_field, json_bool_field, json_int_field,
+    json_all_int_fields
+}
+use app.dap.host_debug_target.{HostDebugTarget}
+use app.dap.dap_broker.{
+    DapBrokerClientV1, dap_client_new_v1, dap_handles_issue_v1, dap_handle_valid_v1,
+    dap_client_save_v1, dap_client_load_v1, dap_broker_cli_v1
+}
+use app.dap.dap_stop_payload.{dap_stop_frames_v1}
+use app.dap.hooks.{evaluate_hit_condition, interpolate_log_message}
+use app.dap.nogc_sync_mut.adapter.stlink_tools.{parse_hex}
+use app.dap.nogc_sync_mut.adapter.mod.{AdapterConfig}
+use app.dap.nogc_sync_mut.adapter.openocd.{OpenocdAdapter}
+use app.dap.nogc_sync_mut.adapter.t32_gdb.{T32GdbAdapter}
+use app.dap.adapter.trace32.{Trace32Adapter}
+use app.notebook.nogc_sync_mut.gpu_config.{default_gpu_config}
+use app.notebook.nogc_sync_mut.gpu_mode_resolver.{GpuBackendProbe}
+
+class DummyGpuProbe:
+    calls: i64
+
+impl GpuBackendProbe for DummyGpuProbe:
+    me probe_backend(backend: text) -> text:
+        self.calls = self.calls + 1
+        "skip:{backend}"
+
+val FIXTURE = "test/fixtures/dap/host_debug_target_program.spl"
+
+describe "lldb_dap hardening":
+    it "rejects negative, malformed, empty, and oversized Content-Length headers":
+        step("rejects invalid Content-Length headers")
+        expect(dap_parse_content_length("Content-Length: 42")).to_equal(42)
+        expect(dap_parse_content_length("Content-Length: 0")).to_equal(0)
+        expect(dap_parse_content_length("Content-Length: -5")).to_equal(-1)
+        expect(dap_parse_content_length("Content-Length: 12abc")).to_equal(-1)
+        expect(dap_parse_content_length("Content-Length: ")).to_equal(-1)
+        expect(dap_parse_content_length("Content-Length: 16777217")).to_equal(-1)
+        expect(dap_parse_content_length("Content-Length: 99999999999999999999")).to_equal(-1)
+
+    it "escapes command and breakpoint fields in JSON requests":
+        step("escapes JSON control characters in requests")
+        val req = dap_request(1, "ev\"il\\cmd\n", "{}")
+        expect(req).to_contain("\"command\":\"ev\\\"il\\\\cmd\\n\"")
+        val bp_json = LldbDapAdapter.build_breakpoints_json("/a\"b\\c\n.spl", [7])
+        expect(bp_json).to_contain("\"/a\\\"b\\\\c\\n.spl\"")
+        val rich = LldbDapAdapter.build_rich_bp_entry(3, Some("x == \"a\""), Some("h\\1"), Some("line\n2"))
+        expect(rich).to_contain("\"condition\":\"x == \\\"a\\\"\"")
+        expect(rich).to_contain("\"hitCondition\":\"h\\\\1\"")
+        expect(rich).to_contain("\"logMessage\":\"line\\n2\"")
+
+    it "unescapes JSON strings and preserves UTF-8 content":
+        step("handles escaped quotes and UTF-8 in json_get_text")
+        val json = "{\"prefix\":\"éé\",\"msg\":\"hi \\\"there\\\"\\\\\\nend\"}"
+        expect(json_get_text(json, "msg")).to_equal("hi \"there\"\\\nend")
+        val parsed = LldbDapAdapter.parse_variables("{\"variables\":[{\"name\":\"αβ\",\"value\":\"é\",\"type\":\"text\"}]}")
+        expect(parsed.is_ok()).to_equal(true)
+        val vars = parsed.ok.unwrap()
+        expect(vars.len()).to_equal(1)
+        expect(vars[0].name).to_equal("αβ")
+        expect(vars[0].value).to_equal("é")
+
+    it "handles negative and minimum i64 in to_hex without overflow":
+        step("formats negative and i64 min values")
+        expect(LldbDapAdapter.to_hex(0)).to_equal("0x0")
+        expect(LldbDapAdapter.to_hex(-16)).to_equal("-0x10")
+        expect(LldbDapAdapter.to_hex(-9223372036854775808)).to_equal("-0x8000000000000000")
+
+describe "simple_dap_main hardening":
+    it "rejects malformed and oversized Content-Length headers":
+        step("checks _dap_parse_content_length bounds")
+        expect(_dap_parse_content_length("Content-Length: 128")).to_equal(128)
+        expect(_dap_parse_content_length("Content-Length: 1a2")).to_equal(-1)
+        expect(_dap_parse_content_length("Content-Length: -1")).to_equal(-1)
+        expect(_dap_parse_content_length("Content-Length: ")).to_equal(-1)
+        expect(_dap_parse_content_length("Content-Length: 16777217")).to_equal(-1)
+        expect(_dap_parse_content_length("Content-Length: 99999999999999999999")).to_equal(-1)
+
+    it "escapes command and event names in framed responses":
+        step("escapes command and event fields")
+        val resp = _dap_response(1, "bad\"cmd\n", "")
+        expect(resp).to_contain("\"command\":\"bad\\\"cmd\\n\"")
+        val ev = _dap_event(2, "bad\"ev\t", "")
+        expect(ev).to_contain("\"event\":\"bad\\\"ev\\t\"")
+        expect(_dap_json_escape("a\"b\\c\n\r\t")).to_equal("a\\\"b\\\\c\\n\\r\\t")
+
+    it "handles UTF-8 safely in split_lines, basename, and JSON scanners":
+        step("verifies UTF-8 safe line split and basename")
+        val lines = _dap_split_lines("héllo\nwörld\n")
+        expect(lines.len()).to_equal(3)
+        expect(lines[0]).to_equal("héllo")
+        expect(lines[1]).to_equal("wörld")
+        expect(_dap_basename("/dir/日本語/file.spl")).to_equal("file.spl")
+        expect(_dap_extract_field("{\"k\":\"héllo \\\"w\\\"\"}", "k")).to_equal("héllo \"w\"")
+        val arr = _dap_extract_string_array_field("{\"note\":\"é\",\"filters\":[\"a\\\"b\",\"c\\nd\"]}", "filters")
+        expect(arr.len()).to_equal(2)
+        expect(arr[0]).to_equal("a\"b")
+        expect(arr[1]).to_equal("c\nd")
+
+    it "ignores braces and brackets inside breakpoint condition strings":
+        step("parses breakpoints containing brace characters in strings")
+        val json = "{\"note\":\"é\",\"breakpoints\":[{\"line\":4,\"condition\":\"s == \\\"}\\\"]\\\"\"},{\"line\":7}]}"
+        val bps = _dap_extract_breakpoints(json)
+        expect(bps.len()).to_equal(2)
+        expect(bps[0].line).to_equal(4)
+        expect(bps[1].line).to_equal(7)
+
+    it "skips multiple unmet breakpoints iteratively without recursion":
+        step("continues iteratively past unmet conditional breakpoints")
+        var session = SimpleDapSession.new()
+        session.launch(FIXTURE)
+        session.set_breakpoint(SimpleDapBreakpoint(line: 5, condition: "false", log_message: "", hit_condition: "", hits: 0))
+        session.set_breakpoint(SimpleDapBreakpoint(line: 6, condition: "false", log_message: "", hit_condition: "", hits: 0))
+        session.set_breakpoint(SimpleDapBreakpoint(line: 7, condition: "true", log_message: "", hit_condition: "", hits: 0))
+        expect(session.continue_to_next_breakpoint()).to_equal("breakpoint")
+        expect(session.current_line).to_equal(7)
+
+describe "target_session JSON hardening":
+    it "parses fields safely after UTF-8 and requires colons and delimiters":
+        step("checks target_session JSON helpers with UTF-8 and edge inputs")
+        val json = "{\"note\":\"héllo\",\"gpu\":trueish,\"ok\":true,\"line\":12}"
+        expect(json_bool_field(json, "gpu")).to_equal(false)
+        expect(json_bool_field(json, "ok")).to_equal(true)
+        expect(json_int_field(json, "line")).to_equal(12)
+        expect(json_string_field("{\"note\":\"é\",\"program\":\"a.spl\"}", "program")).to_equal("a.spl")
+        expect(json_string_field("{\"program\" \"a.spl\"}", "program")).to_equal("")
+        expect(json_int_field("{\"seq\":99999999999999999999999}", "seq")).to_equal(-1)
+        val nums = json_all_int_fields("{\"note\":\"é\",\"breakpoints\":[{\"line\":3},{\"line\":9}]}", "line")
+        expect(nums.len()).to_equal(2)
+        expect(nums[0]).to_equal(3)
+        expect(nums[1]).to_equal(9)
+
+describe "host_debug_target read_mem overflow guard":
+    it "returns empty buffer when offset + len would overflow i64":
+        step("guards against integer overflow in read_mem")
+        var t = HostDebugTarget.launch(FIXTURE)
+        val max_i64: i64 = 9223372036854775807
+        expect(t.read_mem(max_i64, 1).len()).to_equal(0)
+        expect(t.read_mem(max_i64 - 2, 10).len()).to_equal(0)
+        expect(t.read_mem(-1, 4).len()).to_equal(0)
+        expect(t.read_mem(0, 0).len()).to_equal(0)
+
+describe "dap_broker hardening":
+    it "refuses to overflow handles into the next epoch":
+        step("clamps handle issuance before HANDLES_PER_EPOCH")
+        val full = DapBrokerClientV1(daemon: "dap", sid: "s1", incarnation: 1, epoch: 1, issued: 999999, stop_gen: 0)
+        val res = dap_handles_issue_v1(full)
+        expect(res.handle).to_equal(0)
+        expect(dap_handle_valid_v1(res.client, 2000000)).to_equal(false)
+        expect(dap_handle_valid_v1(res.client, 1999999)).to_equal(true)
+        expect(dap_handle_valid_v1(res.client, 0)).to_equal(false)
+
+    it "rejects newline injection and invalid counters on save and load":
+        step("rejects corrupted or injected client records")
+        val path = "/tmp/simple_dap_hardening_broker_test"
+        val bad_daemon = DapBrokerClientV1(daemon: "dap\nepoch=99", sid: "s1", incarnation: 1, epoch: 1, issued: 0, stop_gen: 0)
+        expect(dap_client_save_v1(path, bad_daemon)).to_equal(false)
+        val bad_epoch = dap_client_new_v1("dap", "s1", -1)
+        expect(dap_client_save_v1(path, bad_epoch)).to_equal(false)
+        expect(file_write_exact(path, "daemon=dap\nsid=s1\nincarnation=1\nepoch=0\nissued=0\nstop_gen=0\n")).to_equal(true)
+        expect(dap_client_load_v1(path).is_none()).to_equal(true)
+        expect(file_write_exact(path, "daemon=dap\nsid=s1\nincarnation=1\nepoch=1\nissued=1000000\nstop_gen=0\n")).to_equal(true)
+        expect(dap_client_load_v1(path).is_none()).to_equal(true)
+        if file_exists(path):
+            file_delete(path)
+        expect(dap_broker_cli_v1(["capabilities"], "").code).to_equal(1)
+
+describe "dap_stop_payload hardening":
+    it "rejects malformed assert stop records with inverted bounds or negative line":
+        step("rejects malformed stop frame cores")
+        expect(dap_stop_frames_v1("assert at thread=main").len()).to_equal(0)
+        expect(dap_stop_frames_v1("assert at foo.spl:-3 thread=main").len()).to_equal(0)
+        expect(dap_stop_frames_v1("assert at foo.spl: thread=main").len()).to_equal(0)
+
+describe "hooks hardening":
+    it "does not divide by zero on malformed modulo hit conditions":
+        step("returns false on zero or non-numeric modulo divisor")
+        expect(evaluate_hit_condition(4, "% 0 == 0")).to_equal(false)
+        expect(evaluate_hit_condition(4, "% abc == 0")).to_equal(false)
+        expect(evaluate_hit_condition(4, "% 2 == 0")).to_equal(true)
+
+    it "preserves UTF-8 and unescapes double braces in log messages":
+        step("checks UTF-8 preservation in interpolate_log_message")
+        expect(interpolate_log_message(r"héllo {{x}} }}")).to_equal(r"héllo {x} }")
+
+describe "adapter bounds hardening":
+    it "saturates parse_hex on oversized input":
+        step("checks parse_hex saturation")
+        expect(parse_hex("0xff")).to_equal(255)
+        expect(parse_hex("0xffffffffffffffffffff")).to_equal(9223372036854775807)
+
+    it "rejects out-of-range ports on OpenOCD, T32-GDB, and Trace32 adapters":
+        step("checks port bounds before connecting")
+        expect(OpenocdAdapter.connect(AdapterConfig.openocd("x.cfg", 0, "a.elf")).is_err()).to_equal(true)
+        expect(OpenocdAdapter.connect(AdapterConfig.openocd("x.cfg", 65000, "a.elf")).is_err()).to_equal(true)
+        expect(T32GdbAdapter.connect(AdapterConfig.t32_gdb_bridge("localhost", 0, 2331, "a.elf")).is_err()).to_equal(true)
+        expect(T32GdbAdapter.connect(AdapterConfig.t32_gdb_bridge("localhost", 65500, 2331, "a.elf")).is_err()).to_equal(true)
+        expect(Trace32Adapter.connect(AdapterConfig.trace32("localhost", -1, "a.elf")).is_err()).to_equal(true)
+        expect(Trace32Adapter.connect(AdapterConfig.trace32("localhost", 70000, "a.elf")).is_err()).to_equal(true)

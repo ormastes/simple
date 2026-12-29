@@ -49,28 +49,44 @@ fn _gp_value_bytes(format: i64, bits: i64) -> i64:
         bit = bit + 1
     size
 
+fn _gp_in(at: i64, size: i64, limit: i64) -> bool:
+    at >= 0 and size >= 0 and at <= limit and size <= limit - at
+
+fn _gp_u16_in(blob: [u8], at: i64, limit: i64) -> i64:
+    if not _gp_in(at, 2, limit): return 0
+    (blob[at] as i64) * 256 + (blob[at + 1] as i64)
+
+fn _gp_u32_in(blob: [u8], at: i64, limit: i64) -> i64:
+    if not _gp_in(at, 4, limit): return 0
+    _gp_u16(blob, at) * 65536 + _gp_u16(blob, at + 2)
+
 # Offset of the language system to use: default language of `latn`, else of
 # `DFLT` or `dflt`; 0 when there is none.
-fn _gp_language_system(blob: [u8], gpos: i64) -> i64:
-    val list_at = _gp_u16(blob, gpos + 4)
+fn _gp_language_system(blob: [u8], gpos: i64, gpos_end: i64) -> i64:
+    if not _gp_in(gpos, 10, gpos_end): return 0
+    val list_at = _gp_u16_in(blob, gpos + 4, gpos_end)
     if list_at == 0: return 0
     val scripts = gpos + list_at
-    val count = _gp_u16(blob, scripts)
+    if not _gp_in(scripts, 2, gpos_end): return 0
+    val count = _gp_u16_in(blob, scripts, gpos_end)
     var best: i64 = 0
     var best_rank: i64 = 0
     var i: i64 = 0
-    while i < count:
-        val tag = _gp_u32(blob, scripts + 2 + i * 6)
+    while i < count and _gp_in(scripts + 2 + i * 6, 6, gpos_end):
+        val tag = _gp_u32_in(blob, scripts + 2 + i * 6, gpos_end)
         var rank: i64 = 0
         if tag == 1818326126: rank = 3
         if tag == 1145457748: rank = 2
         if tag == 1684434036: rank = 1
         if rank > best_rank:
-            val script = scripts + _gp_u16(blob, scripts + 6 + i * 6)
-            val system = _gp_u16(blob, script)
-            if system > 0:
-                best = script + system
-                best_rank = rank
+            val s_off = _gp_u16_in(blob, scripts + 6 + i * 6, gpos_end)
+            if s_off > 0:
+                val script = scripts + s_off
+                if _gp_in(script, 2, gpos_end):
+                    val system = _gp_u16_in(blob, script, gpos_end)
+                    if system > 0 and _gp_in(script + system, 6, gpos_end):
+                        best = script + system
+                        best_rank = rank
         i = i + 1
     best
 
@@ -82,38 +98,46 @@ fn _gp_language_system(blob: [u8], gpos: i64) -> i64:
 # @allow(primitive_api)
 pub fn sfnt_gpos_kern_subtables(blob: [u8]) -> [i64]:
     var gpos: i64 = 0
+    var gpos_end: i64 = 0
     val font_opt = parse_offset_table(blob)
     if val Some(font) = font_opt:
         val table_opt = find_table(font, GPOS_TAG)
         if val Some(table) = table_opt:
             gpos = table.offset as i64
-    if gpos <= 0 or _gp_u16(blob, gpos) != 1: return [0]
-    val system = _gp_language_system(blob, gpos)
-    val features_at = _gp_u16(blob, gpos + 6)
-    val lookups_at = _gp_u16(blob, gpos + 8)
+            val glen = table.length as i64
+            if gpos > 0 and glen >= 10 and gpos <= blob.len() and glen <= blob.len() - gpos:
+                gpos_end = gpos + glen
+    if gpos_end == 0 or _gp_u16_in(blob, gpos, gpos_end) != 1: return [0]
+    val system = _gp_language_system(blob, gpos, gpos_end)
+    val features_at = _gp_u16_in(blob, gpos + 6, gpos_end)
+    val lookups_at = _gp_u16_in(blob, gpos + 8, gpos_end)
     if system == 0 or features_at == 0 or lookups_at == 0: return [0]
     val features = gpos + features_at
-    val feature_count = _gp_u16(blob, features)
+    val table_at = gpos + lookups_at
+    if not _gp_in(features, 2, gpos_end) or not _gp_in(table_at, 2, gpos_end): return [0]
+    val feature_count = _gp_u16_in(blob, features, gpos_end)
     var lookups: [i64] = []
     var found = false
     var i: i64 = 0
     # The first `kern` of the language system counts.
-    val named = _gp_u16(blob, system + 4)
-    while i < named and not found:
-        val index = _gp_u16(blob, system + 6 + i * 2)
-        if index < feature_count and _gp_u32(blob, features + 2 + index * 6) == 1801810542:
-            found = true
-            val feature = features + _gp_u16(blob, features + 6 + index * 6)
-            val used = _gp_u16(blob, feature + 2)
-            var k: i64 = 0
-            while k < used and lookups.len() < GPOS_MAX_LOOKUPS:
-                lookups.push(_gp_u16(blob, feature + 4 + k * 2))
-                k = k + 1
+    val named = _gp_u16_in(blob, system + 4, gpos_end)
+    while i < named and not found and _gp_in(system + 6 + i * 2, 2, gpos_end):
+        val index = _gp_u16_in(blob, system + 6 + i * 2, gpos_end)
+        if index < feature_count and _gp_in(features + 2 + index * 6, 6, gpos_end) and _gp_u32_in(blob, features + 2 + index * 6, gpos_end) == 1801810542:
+            val f_off = _gp_u16_in(blob, features + 6 + index * 6, gpos_end)
+            if f_off > 0:
+                val feature = features + f_off
+                if _gp_in(feature, 4, gpos_end):
+                    found = true
+                    val used = _gp_u16_in(blob, feature + 2, gpos_end)
+                    var k: i64 = 0
+                    while k < used and lookups.len() < GPOS_MAX_LOOKUPS and _gp_in(feature + 4 + k * 2, 2, gpos_end):
+                        lookups.push(_gp_u16_in(blob, feature + 4 + k * 2, gpos_end))
+                        k = k + 1
         i = i + 1
     if not found: return [0]
     var out: [i64] = [1]
-    val table_at = gpos + lookups_at
-    val lookup_count = _gp_u16(blob, table_at)
+    val lookup_count = _gp_u16_in(blob, table_at, gpos_end)
     # Lookups apply in list order, each once.
     var last: i64 = 0 - 1
     var round: i64 = 0
@@ -121,21 +145,28 @@ pub fn sfnt_gpos_kern_subtables(blob: [u8]) -> [i64]:
         var next: i64 = 65536
         for candidate in lookups:
             if candidate > last and candidate < next: next = candidate
-        if next < lookup_count:
-            val lookup = table_at + _gp_u16(blob, table_at + 2 + next * 2)
-            val kind = _gp_u16(blob, lookup)
-            val subtables = _gp_u16(blob, lookup + 4)
-            var s: i64 = 0
-            while s < subtables and out.len() < GPOS_MAX_SUBTABLES * 2:
-                var at = lookup + _gp_u16(blob, lookup + 6 + s * 2)
-                var pair = kind == 2
-                if kind == 9 and _gp_u16(blob, at) == 1 and _gp_u16(blob, at + 2) == 2:
-                    at = at + _gp_u32(blob, at + 4)
-                    pair = true
-                if pair and at > gpos and at + 10 <= blob.len():
-                    out.push(next)
-                    out.push(at)
-                s = s + 1
+        if next < lookup_count and _gp_in(table_at + 2 + next * 2, 2, gpos_end):
+            val l_off = _gp_u16_in(blob, table_at + 2 + next * 2, gpos_end)
+            if l_off > 0:
+                val lookup = table_at + l_off
+                if _gp_in(lookup, 6, gpos_end):
+                    val kind = _gp_u16_in(blob, lookup, gpos_end)
+                    val subtables = _gp_u16_in(blob, lookup + 4, gpos_end)
+                    var s: i64 = 0
+                    while s < subtables and out.len() < GPOS_MAX_SUBTABLES * 2 and _gp_in(lookup + 6 + s * 2, 2, gpos_end):
+                        val s_off = _gp_u16_in(blob, lookup + 6 + s * 2, gpos_end)
+                        if s_off > 0:
+                            var at = lookup + s_off
+                            var pair = kind == 2
+                            if kind == 9 and _gp_in(at, 8, gpos_end) and _gp_u16_in(blob, at, gpos_end) == 1 and _gp_u16_in(blob, at + 2, gpos_end) == 2:
+                                val ext_off = _gp_u32_in(blob, at + 4, gpos_end)
+                                if ext_off > 0 and ext_off <= gpos_end - at:
+                                    at = at + ext_off
+                                    pair = true
+                            if pair and at > gpos and _gp_in(at, 10, gpos_end):
+                                out.push(next)
+                                out.push(at)
+                        s = s + 1
         last = next
         round = round + 1
     out
@@ -215,6 +246,8 @@ fn _gp_advance(blob: [u8], parent: i64, record: i64, format: i64) -> i64:
 # reason: offsets into a font blob, for the instancer.
 # @allow(primitive_api)
 pub fn sfnt_gpos_pair_value_groups(blob: [u8], subtable: i64) -> [i64]:
+    val limit = blob.len()
+    if not _gp_in(subtable, 10, limit): return []
     val format = _gp_u16(blob, subtable)
     val first = _gp_u16(blob, subtable + 4)
     val second = _gp_u16(blob, subtable + 6)
@@ -222,23 +255,32 @@ pub fn sfnt_gpos_pair_value_groups(blob: [u8], subtable: i64) -> [i64]:
     var out: [i64] = []
     if format == 1:
         val sets = _gp_u16(blob, subtable + 8)
+        val stride = values + 2
         var i: i64 = 0
-        while i < sets:
+        while i < sets and _gp_in(subtable + 10 + i * 2, 2, limit):
             val offset = _gp_u16(blob, subtable + 10 + i * 2)
-            if offset > 0:
+            if offset > 0 and offset <= limit - subtable:
                 val pair_set = subtable + offset
-                out.push(pair_set + 4)
-                out.push(_gp_u16(blob, pair_set))
-                out.push(values + 2)
-                out.push(pair_set)
-                out.push(first)
+                if _gp_in(pair_set, 2, limit):
+                    val count = _gp_u16(blob, pair_set)
+                    if stride > 0 and count <= (limit - (pair_set + 2)) / stride:
+                        out.push(pair_set + 4)
+                        out.push(count)
+                        out.push(stride)
+                        out.push(pair_set)
+                        out.push(first)
             i = i + 1
-    if format == 2:
-        out.push(subtable + 16)
-        out.push(_gp_u16(blob, subtable + 12) * _gp_u16(blob, subtable + 14))
-        out.push(values)
-        out.push(subtable)
-        out.push(first)
+    if format == 2 and _gp_in(subtable, 16, limit):
+        val c1 = _gp_u16(blob, subtable + 12)
+        val c2 = _gp_u16(blob, subtable + 14)
+        if c1 > 0 and c2 > 0 and values > 0:
+            val max_pairs = (limit - (subtable + 16)) / values
+            if c1 <= max_pairs / c2:
+                out.push(subtable + 16)
+                out.push(c1 * c2)
+                out.push(values)
+                out.push(subtable)
+                out.push(first)
     out
 
 # Kerning of an ordered glyph pair in 16.16 font units. `info` holds
@@ -248,45 +290,53 @@ pub fn sfnt_gpos_pair_value_groups(blob: [u8], subtable: i64) -> [i64]:
 # reason: glyph ids and font units, like sfnt_blob_kern_pair_units.
 # @allow(primitive_api)
 pub fn sfnt_gpos_pair_units_16_16(blob: [u8], info: [i64], start: i64, left: i64, right: i64) -> i64:
+    val limit = blob.len()
     var total: i64 = 0
     var done: i64 = 0 - 1
     var i = start
     while i + 1 < info.len():
         val lookup = info[i]
         val at = info[i + 1]
-        if lookup != done:
-            val covered = _gp_coverage(blob, at + _gp_u16(blob, at + 2), left)
+        if lookup != done and _gp_in(at, 10, limit):
+            val cov_off = _gp_u16(blob, at + 2)
+            val covered = if cov_off > 0 and cov_off <= limit - at: _gp_coverage(blob, at + cov_off, left) else: -1
             val format = _gp_u16(blob, at)
             val first = _gp_u16(blob, at + 4)
             val size = _gp_value_bytes(first, 8) + _gp_value_bytes(_gp_u16(blob, at + 6), 8)
-            if covered >= 0 and format == 1 and covered < _gp_u16(blob, at + 8):
-                val pair_set = at + _gp_u16(blob, at + 10 + covered * 2)
-                var lo: i64 = 0
-                var hi = _gp_u16(blob, pair_set) - 1
-                while lo <= hi:
-                    val mid = (lo + hi) / 2
-                    val record = pair_set + 2 + mid * (size + 2)
-                    val here = _gp_u16(blob, record)
-                    if here == right:
-                        val step = _gp_advance(blob, pair_set, record + 2, first)
-                        total = total + step
-                        done = lookup
-                        lo = hi + 1
-                    elif here < right:
-                        lo = mid + 1
-                    else:
-                        hi = mid - 1
-            if covered >= 0 and format == 2:
-                val left_class = _gp_class(blob, at + _gp_u16(blob, at + 8), left)
-                val right_class = _gp_class(blob, at + _gp_u16(blob, at + 10), right)
-                val right_count = _gp_u16(blob, at + 14)
-                # Class 0 on the right is "not listed": HarfBuzz lets the next
-                # subtable have its say.
-                if left_class < _gp_u16(blob, at + 12) and right_class > 0 and right_class < right_count:
-                    val record = at + 16 + (left_class * right_count + right_class) * size
-                    val step = _gp_advance(blob, at, record, first)
-                    total = total + step
-                    done = lookup
+            if covered >= 0 and format == 1 and covered < _gp_u16(blob, at + 8) and _gp_in(at + 10 + covered * 2, 2, limit):
+                val ps_off = _gp_u16(blob, at + 10 + covered * 2)
+                if ps_off > 0 and ps_off <= limit - at:
+                    val pair_set = at + ps_off
+                    var lo: i64 = 0
+                    var hi = _gp_u16(blob, pair_set) - 1
+                    while lo <= hi:
+                        val mid = (lo + hi) / 2
+                        val record = pair_set + 2 + mid * (size + 2)
+                        val here = _gp_u16(blob, record)
+                        if here == right:
+                            val step = _gp_advance(blob, pair_set, record + 2, first)
+                            total = total + step
+                            done = lookup
+                            lo = hi + 1
+                        elif here < right:
+                            lo = mid + 1
+                        else:
+                            hi = mid - 1
+            if covered >= 0 and format == 2 and _gp_in(at, 16, limit):
+                val c1_off = _gp_u16(blob, at + 8)
+                val c2_off = _gp_u16(blob, at + 10)
+                if c1_off > 0 and c2_off > 0 and c1_off <= limit - at and c2_off <= limit - at:
+                    val left_class = _gp_class(blob, at + c1_off, left)
+                    val right_class = _gp_class(blob, at + c2_off, right)
+                    val right_count = _gp_u16(blob, at + 14)
+                    # Class 0 on the right is "not listed": HarfBuzz lets the next
+                    # subtable have its say.
+                    if left_class < _gp_u16(blob, at + 12) and right_class > 0 and right_class < right_count:
+                        val record = at + 16 + (left_class * right_count + right_class) * size
+                        if _gp_in(record, size, limit):
+                            val step = _gp_advance(blob, at, record, first)
+                            total = total + step
+                            done = lookup
         i = i + 2
     total
 

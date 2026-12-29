@@ -1,0 +1,241 @@
+# @cover src/lib/nogc_sync_mut/orchestration/assignment_objects_v1.spl
+# @cover src/lib/nogc_sync_mut/orchestration/desired_input_objects_v1.spl
+# @cover src/lib/nogc_sync_mut/orchestration/host_service_enrollment_v2.spl
+# @cover src/lib/nogc_sync_mut/orchestration/host_linux_service_remote_build_v4.spl
+# @cover src/lib/nogc_sync_mut/orchestration/netboot_command_v1.spl
+# @cover src/lib/nogc_sync_mut/orchestration/netboot_server_v1.spl
+# @cover src/lib/nogc_sync_mut/orchestration/netboot_store_v1.spl
+# @cover src/lib/nogc_sync_mut/orchestration/worker_auto_registry_v1.spl
+use std.spec.*
+use std.common.crypto.sha256.sha256_text
+use std.common.config_core.server_policy_types_v1.*
+use std.common.contracts.orchestration.worker_auto_registration_v1.*
+use std.common.contracts.orchestration.netboot_profile_v1.*
+use std.nogc_sync_mut.orchestration.desired_input_objects_v1.desired_object_put_v1
+use std.nogc_sync_mut.orchestration.host_service_enrollment_v2.{
+    HostServiceEnrollmentBindingV2, host_service_enrollment_payload_bytes_v2
+}
+use std.nogc_sync_mut.orchestration.host_linux_service_remote_build_v4.host_remote_build_failed_cause_v4
+use std.nogc_sync_mut.orchestration.netboot_command_v1.orchestrator_netboot_command_v1
+use std.nogc_sync_mut.orchestration.netboot_server_v1.{
+    netboot_tftp_serve_bounded_v1, netboot_tftp_client_fetch_v1
+}
+use std.nogc_sync_mut.orchestration.netboot_store_v1.{
+    netboot_store_init_v1, netboot_store_profile_get_v1, netboot_store_host_get_v1,
+    netboot_store_image_get_v1, netboot_store_volume_put_v1, netboot_store_volume_get_v1,
+    netboot_store_volume_fence_v1, netboot_store_job_get_v1,
+    netboot_store_job_record_receipt_v1, netboot_store_write_receipt_v1
+}
+use std.nogc_sync_mut.orchestration.worker_auto_registry_v1.*
+use std.nogc_sync_mut.io.file_ops.secure_temp_dir
+use std.nogc_sync_mut.io_runtime.dir_remove
+
+fn _policy_enabled() -> ServerMachinePolicyV1:
+    var p = default_server_machine_policy_v1()
+    p.allow_inbound_controller = true
+    p.allow_worker_auto_join = true
+    p
+
+fn _caps() -> WorkerCapabilitiesV1:
+    WorkerCapabilitiesV1(
+        os_name: "linux",
+        arch: "x86_64",
+        runtime_class: "podman-rootless",
+        cpu_capacity_millis: 8000,
+        mem_capacity_mib: 32768,
+        gpu_summary: "none",
+        max_concurrent_launches: 2,
+        package_version: "1.0.0-rc.1",
+        package_digest: sha256_text("pkg-digest")
+    )
+
+fn _grant(grant_id: text, worker_id: text, fp: text, generation: i64) -> WorkerEnrollmentGrantV1:
+    WorkerEnrollmentGrantV1(
+        grant_id: grant_id,
+        worker_id: worker_id,
+        expected_host_key_fp: fp,
+        controller_id: "ctrl-1",
+        controller_generation: generation,
+        issued_at_unix_ms: 1000,
+        expires_at_unix_ms: 9000000,
+        allowed_os: "linux",
+        allowed_arch: "x86_64",
+        allowed_runtime_class: "podman-rootless",
+        authorized_principals: ["alice"]
+    )
+
+fn _hello(worker_id: text, boot_id: text, nonce: text, fp: text,
+        grant_id: text, generation: i64) -> WorkerChannelHelloV1:
+    WorkerChannelHelloV1(
+        protocol_version: 1,
+        worker_id: worker_id,
+        boot_id: boot_id,
+        controller_id: "ctrl-1",
+        controller_generation: generation,
+        session_nonce: nonce,
+        host_key_fp: fp,
+        grant_id: grant_id,
+        capabilities: _caps()
+    )
+
+fn _enrollment_binding(parent: text) -> HostServiceEnrollmentBindingV2:
+    val d = sha256_text("d")
+    HostServiceEnrollmentBindingV2(
+        physical_host_id: "host-1",
+        service_scope_id: "scope-1",
+        config_digest: d,
+        policy_digest: d,
+        policy_revision: 1,
+        native_machine_id: "machine-1",
+        provider_identity_digest: d,
+        engine_policy_digest: d,
+        machine_parent: parent,
+        backend: "windows-docker-process",
+        broker_policy_digest: d,
+        physical_cpu_millis: 4000,
+        physical_memory_bytes: 4096,
+        reserved_cpu_millis: 1000,
+        reserved_memory_bytes: 1024
+    )
+
+describe "orchestration hardening and bounds checks":
+    it "enforces byte length and positive maximum in desired_object_put_v1":
+        # 3-byte UTF-8 chars: 3 chars == 9 bytes
+        val utf8_text = "가나다"
+        val digest = sha256_text(utf8_text)
+        expect(desired_object_put_v1("/tmp/unused-dir", digest, utf8_text, 0).unwrap_err()).to_equal("desired-object-invalid")
+        expect(desired_object_put_v1("/tmp/unused-dir", digest, utf8_text, 5).unwrap_err()).to_equal("desired-object-invalid")
+
+    it "validates Windows drive prefix at byte level in host_service_enrollment_v2":
+        expect(host_service_enrollment_payload_bytes_v2(_enrollment_binding("C:/ProgramData/simple")).is_ok()).to_equal(true)
+        expect(host_service_enrollment_payload_bytes_v2(_enrollment_binding("é:/ProgramData/simple")).unwrap_err()).to_equal("host-service-enrollment-parent-invalid")
+        expect(host_service_enrollment_payload_bytes_v2(_enrollment_binding("1:/ProgramData/simple")).unwrap_err()).to_equal("host-service-enrollment-parent-invalid")
+
+    it "truncates remote build failure cause on a UTF-8 character boundary":
+        # "failed:" is 7 bytes; 52 * 3-byte Hangul chars = 156 bytes -> 163 bytes total.
+        # Byte 160 falls inside the 52nd char; clamping must stop at 157 (or earlier valid lead).
+        var body = ""
+        var i = 0
+        while i < 52:
+            body = body + "가"
+            i = i + 1
+        val cause = host_remote_build_failed_cause_v4(body)
+        expect(cause.byte_len() <= 160).to_equal(true)
+        expect(cause.byte_len()).to_equal(160)
+        # Shift by 1 ASCII byte so byte 160 lands on a continuation byte (0x80..0xBF).
+        val cause2 = host_remote_build_failed_cause_v4("a" + body)
+        expect(cause2.byte_len() < 160).to_equal(true)
+        expect(cause2.byte_len()).to_equal(158)
+
+    it "rejects NUL root and handles integer flag bounds in netboot_command_v1":
+        val nul_reply = orchestrator_netboot_command_v1(["netboot-init", "--root=/tmp/a\0b"])
+        expect(nul_reply.exit_code).to_equal(1)
+        expect(nul_reply.output).to_contain("INVALID_ROOT")
+        # Overflowing max-requests falls back to default 1; bare '-' falls back to default 1.
+        # Use non-existent NUL-free empty root to verify invalid root fails fast before network bind.
+        val empty_reply = orchestrator_netboot_command_v1(["netboot-serve", "--root=", "--protocol=tftp", "--max-requests=-"])
+        expect(empty_reply.exit_code).to_equal(1)
+        expect(empty_reply.output).to_contain("SERVE_FAILED")
+        val ovf_reply = orchestrator_netboot_command_v1(["netboot-serve", "--root=", "--protocol=tftp", "--max-requests=999999999999999999999"])
+        expect(ovf_reply.exit_code).to_equal(1)
+        expect(ovf_reply.output).to_contain("SERVE_FAILED")
+
+    it "validates netboot TFTP server and client bounds before socket I/O":
+        expect(netboot_tftp_serve_bounded_v1("127.0.0.1:0", "", 1, 100).unwrap_err()).to_equal("invalid TFTP root_dir")
+        expect(netboot_tftp_serve_bounded_v1("127.0.0.1:0", "/tmp/a\0b", 1, 100).unwrap_err()).to_equal("invalid TFTP root_dir")
+        expect(netboot_tftp_client_fetch_v1("127.0.0.1:69", "boot.efi", 512, 0).unwrap_err()).to_equal("timeout_ms must be positive")
+        expect(netboot_tftp_client_fetch_v1("127.0.0.1:69", "boot.efi", 7, 100).is_err()).to_equal(true)
+        expect(netboot_tftp_client_fetch_v1("127.0.0.1:69", "boot.efi", 65465, 100).is_err()).to_equal(true)
+        expect(netboot_tftp_client_fetch_v1("127.0.0.1:69", "boot.efi", -1, 100).is_err()).to_equal(true)
+
+    it "rejects bad roots, empty effect_id, and epoch overflow in netboot_store_v1":
+        expect(netboot_store_init_v1("").is_err()).to_equal(true)
+        expect(netboot_store_init_v1("/tmp/a\0b").is_err()).to_equal(true)
+        expect(netboot_store_profile_get_v1("", "prof1").is_err()).to_equal(true)
+        expect(netboot_store_host_get_v1("", "host1").is_err()).to_equal(true)
+        expect(netboot_store_image_get_v1("", "img1").is_err()).to_equal(true)
+        expect(netboot_store_volume_get_v1("", "vol1").is_err()).to_equal(true)
+        expect(netboot_store_job_get_v1("", "job1").is_err()).to_equal(true)
+        expect(netboot_store_write_receipt_v1("", "rcpt1", "k", "s", "d").is_err()).to_equal(true)
+        val digest = sha256_text("receipt")
+        expect(netboot_store_job_record_receipt_v1("/tmp", "job1", "", digest, ProvisionJobStateV1.Completed).unwrap_err()).to_contain("invalid effect_id")
+
+        val tmp = secure_temp_dir("/tmp", "orch-netboot-hardening-").unwrap()
+        val max_vol = HostVolumeV1(
+            volume_id: "vol-max",
+            host_id: "host-1",
+            backing_image_ref: "img-1",
+            fencing_epoch: 9223372036854775807,
+            active_writer: "host-1",
+            capacity_bytes: 1024,
+            acl_initiator: "",
+            persistence_policy: "preserve"
+        )
+        expect(netboot_store_volume_put_v1(tmp, max_vol).is_ok()).to_equal(true)
+        expect(netboot_store_volume_fence_v1(tmp, "vol-max", 9223372036854775807).unwrap_err()).to_equal("fencing-epoch-overflow")
+        val _rm = dir_remove(tmp, true)
+
+    it "hardens worker_auto_registry_v1 against clock overflow, regression, negative counters, and sorts >16 workers":
+        val fp = "SHA256:WorkerHardeningFingerprint0123456789abcde"
+        val policy = _policy_enabled()
+        var reg = worker_auto_registry_new_v1("ctrl-1", 1).unwrap()
+        reg = worker_auto_registry_issue_grant_v1(reg, _grant("g-1", "w-1", fp, 1)).unwrap()
+
+        # Clock near i64::MAX must fail closed rather than overflow lease expiry.
+        val h1 = _hello("w-1", "b-1", "session-nonce-9001", fp, "g-1", 1)
+        expect(worker_auto_registry_register_channel_v1(reg, policy, h1, 5000, 9223372036854775800).unwrap_err()).to_equal("worker-clock-invalid")
+        expect(worker_auto_registry_register_channel_v1(reg, policy, h1, 5000, -1).unwrap_err()).to_equal("worker-clock-invalid")
+
+        val (r1, ack) = worker_auto_registry_register_channel_v1(reg, policy, h1, 5000, 10000).unwrap()
+        # Clock regression must be treated as stale (fail closed).
+        expect(worker_auto_registry_check_placeable_v1(r1, "w-1", "alice", 100, 100, "x86_64", 9999).unwrap_err()).to_equal("worker-stale")
+        # Negative resource request rejected.
+        expect(worker_auto_registry_check_placeable_v1(r1, "w-1", "alice", -1, 100, "x86_64", 10000).unwrap_err()).to_equal("worker-request-invalid")
+        expect(worker_auto_registry_check_placeable_v1(r1, "w-1", "alice", 100, -1, "x86_64", 10000).unwrap_err()).to_equal("worker-request-invalid")
+
+        val hb1 = WorkerHeartbeatV1(
+            worker_id: "w-1", boot_id: "b-1", session_nonce: "session-nonce-9001",
+            controller_generation: 1, seq: 1, active_launches: 0,
+            cpu_reserved_millis: 0, mem_reserved_mib: 0, free_slots: 2
+        )
+        expect(worker_auto_registry_record_heartbeat_v1(r1, hb1, 6000, 9223372036854775800).unwrap_err()).to_equal("worker-clock-invalid")
+
+        # Decode rejects negative counters.
+        val encoded = worker_auto_registry_encode_v1(r1)
+        val bad_encoded = encoded.replace("activeLaunches: 0", "activeLaunches: -1")
+        expect(bad_encoded != encoded).to_equal(true)
+        expect(worker_auto_registry_decode_v1(bad_encoded).unwrap_err()).to_equal("worker-registry-worker-counters-invalid")
+
+        # Agent clock regression & overflow guards.
+        var agent = worker_agent_state_new_v1("w-1", "b-1", "ctrl-1", 1).unwrap()
+        agent = worker_agent_begin_connect_v1(agent, policy, "session-nonce-9001", 10000).unwrap()
+        agent = worker_agent_accept_ack_v1(agent, ack, 10000).unwrap()
+        expect(worker_agent_heartbeat_due_v1(agent, 9999)).to_equal(false)
+        expect(worker_agent_next_heartbeat_v1(agent, -1, 0, 0, 2, 25000).unwrap_err()).to_equal("worker-heartbeat-usage-invalid")
+        var max_agent = agent
+        max_agent.heartbeat_seq = 9223372036854775807
+        expect(worker_agent_next_heartbeat_v1(max_agent, 0, 0, 0, 2, 25000).unwrap_err()).to_equal("worker-heartbeat-seq-exhausted")
+        val disc_max = worker_agent_on_disconnect_v1(agent, 9223372036854775800, 1)
+        expect(disc_max.next_reconnect_mono_ms).to_equal(9223372036854775807)
+
+        # Generation advance saturates at i64::MAX instead of wrapping negative.
+        var max_reg = r1
+        max_reg.controller_generation = 9223372036854775807
+        expect(worker_auto_registry_advance_generation_v1(max_reg).controller_generation).to_equal(9223372036854775807)
+
+        # Merge sort path (> 16 entries) produces sorted deterministic roster.
+        var big_reg = worker_auto_registry_new_v1("ctrl-1", 1).unwrap()
+        var idx = 18
+        while idx >= 1:
+            val suffix = if idx < 10: "0" + idx.to_text() else: idx.to_text()
+            val wid = "worker-" + suffix
+            val gid = "grant-" + suffix
+            val nonce = "session-nonce-80" + suffix
+            big_reg = worker_auto_registry_issue_grant_v1(big_reg, _grant(gid, wid, fp, 1)).unwrap()
+            val (next_reg, _) = worker_auto_registry_register_channel_v1(big_reg, policy, _hello(wid, "b-" + suffix, nonce, fp, gid, 1), 5000, 10000).unwrap()
+            big_reg = next_reg
+            idx = idx - 1
+        val roster = worker_auto_registry_list_roster_v1(big_reg, "alice", false, "linux", "x86_64", 1000, 1024, "podman-rootless", 10000)
+        expect(roster.entries.len()).to_equal(18)
+        expect(roster.entries[0].worker_id).to_equal("worker-01")
+        expect(roster.entries[17].worker_id).to_equal("worker-18")

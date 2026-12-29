@@ -27,6 +27,9 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
 
 val MAX_KEYFRAMES_PER_RULE: i32 = 256
 val MAX_KEYFRAME_RULES: i32 = 1024
+val MAX_CSS_RULES: i32 = 16384
+val MAX_CSS_VAR_RESOLVED_BYTES: i64 = 65536
+val MAX_NESTED_SELECTOR_BYTES: i64 = 1024
 
 pub class KeyframeEntry:
     name: text
@@ -42,7 +45,33 @@ pub class KeyframeRegistry:
     me add(name: text, frames: [Keyframe]):
         self.entries.push(KeyframeEntry(name: name, frames: frames))
 
+fn _ascii_eq_ci(b: i64, lower_byte: i64) -> bool:
+    b == lower_byte or b == (lower_byte - 32)
+
+fn _has_keyframes_keyword_ci(css: text) -> bool:
+    val n = css.byte_len()
+    if n < 10:
+        return false
+    var i: i64 = 0
+    val limit = n - 10
+    while i <= limit:
+        if (css.byte_at(i) as i64) == 64:
+            if (_ascii_eq_ci(css.byte_at(i + 1) as i64, 107) and
+                _ascii_eq_ci(css.byte_at(i + 2) as i64, 101) and
+                _ascii_eq_ci(css.byte_at(i + 3) as i64, 121) and
+                _ascii_eq_ci(css.byte_at(i + 4) as i64, 102) and
+                _ascii_eq_ci(css.byte_at(i + 5) as i64, 114) and
+                _ascii_eq_ci(css.byte_at(i + 6) as i64, 97) and
+                _ascii_eq_ci(css.byte_at(i + 7) as i64, 109) and
+                _ascii_eq_ci(css.byte_at(i + 8) as i64, 101) and
+                _ascii_eq_ci(css.byte_at(i + 9) as i64, 115)):
+                return true
+        i = i + 1
+    false
+
 pub fn extract_keyframes(css: text) -> KeyframeRegistry:
+    if not _has_keyframes_keyword_ci(css):
+        return KeyframeRegistry.new()
     val clean_css = css_strip_comments(css)
     val registry = KeyframeRegistry.new()
     val lower = clean_css.lower()
@@ -314,6 +343,12 @@ pub fn extract_style_blocks(html: text) -> [text]:
         val style_open = sb_find(lower, "<style", pos)
         if style_open >= 999999999:
             break
+        val after_name = style_open + 6
+        if after_name < lower_blen:
+            val nb = lower.byte_at(after_name) as i64
+            if nb != 62 and nb != 32 and nb != 9 and nb != 10 and nb != 13 and nb != 47:
+                pos = after_name
+                continue
         val gt = sb_find(html, ">", style_open)
         if gt >= 999999999:
             break
@@ -361,7 +396,7 @@ pub fn parse_css_rules(css_text: text) -> [CssRule]:
     val normalized_css = flatten_simple_nested_rules(flatten_layer_blocks(after_keyframes))
     val len = normalized_css.byte_len()
 
-    while pos < len:
+    while pos < len and rules.len() < MAX_CSS_RULES:
         pos = sb_skip_ws_comments(normalized_css, pos)
         if pos >= len:
             break
@@ -381,7 +416,7 @@ pub fn parse_css_rules(css_text: text) -> [CssRule]:
         val declarations = parse_declarations(decl_text)
         val selectors = sb_split_selector_list(selector_text)
         var sel_idx = 0
-        while sel_idx < selectors.len():
+        while sel_idx < selectors.len() and rules.len() < MAX_CSS_RULES:
             val sel = selectors[sel_idx]
             sel_idx = sel_idx + 1
             val trimmed = sel.trim()
@@ -485,9 +520,15 @@ fn last_nested_selector_start(body: text, start: i32, nested_open: i32) -> i32:
 
 fn combine_nested_selector(parent: text, nested_selector: text) -> text:
     val nested = nested_selector.trim()
+    val parent_trim = parent.trim()
     if nested.len() == 0 or nested.starts_with("@") or not nested.contains("&"):
         return ""
-    nested.replace("&", parent.trim()).trim()
+    if nested.byte_len() > MAX_NESTED_SELECTOR_BYTES or parent_trim.byte_len() > MAX_NESTED_SELECTOR_BYTES:
+        return ""
+    val combined = nested.replace("&", parent_trim).trim()
+    if combined.byte_len() > MAX_NESTED_SELECTOR_BYTES:
+        return ""
+    combined
 
 pub fn parse_declarations(text_val: text) -> [CssDecl]:
     var decls: [CssDecl] = []
@@ -613,6 +654,8 @@ fn resolve_css_vars_in_value(value: text, vars: [CssDecl]) -> text:
             break
         val before = resolved.slice(0, var_start)
         val after = resolved.slice(var_end + 1, resolved.byte_len())
+        if before.byte_len().to_i64() + replacement.byte_len().to_i64() + after.byte_len().to_i64() > MAX_CSS_VAR_RESOLVED_BYTES:
+            break
         resolved = before + replacement + after
     resolved
 

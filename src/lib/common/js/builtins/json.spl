@@ -26,14 +26,17 @@ fn _json_hex_digit_slice(c: text) -> i64:
         return c.char_code_at(0) - 55
     -1
 
+fn _max_json_depth() -> i64:
+    128
+
 fn _json_hex4_slice(input: text, pos: i64) -> i64:
     """Parse exactly 4 hex digits at byte pos; -1 if short or invalid."""
-    if pos + 4 > input.len():
+    if pos < 0 or pos + 4 > input.byte_len():
         return -1
     var value = 0
     var k = 0
     while k < 4:
-        val d = _json_hex_digit_slice(input[pos + k:pos + k + 1])
+        val d = _json_hex_digit_slice(input.substring(pos + k, pos + k + 1))
         if d < 0:
             return -1
         value = value * 16 + d
@@ -44,11 +47,13 @@ fn _json_hex4_slice(input: text, pos: i64) -> i64:
 
 fn json_parse(input: text) -> JsBrowserResult<JsValue>:
     val trimmed_pos = skip_whitespace(input, 0)
-    if trimmed_pos >= input.len():
+    if trimmed_pos >= input.byte_len():
         return Result.Err(js_script_error("Unexpected end of JSON input"))
-    val result = parse_value(input, trimmed_pos)
+    val result = parse_value(input, trimmed_pos, 0)
+    if result.second <= trimmed_pos:
+        return Result.Err(js_script_error("Invalid JSON value or nesting depth exceeded"))
     val end_pos = skip_whitespace(input, result.second)
-    if end_pos != input.len():
+    if end_pos != input.byte_len():
         return Result.Err(js_script_error("Unexpected token after JSON value"))
     Result.Ok(result.first)
 
@@ -57,18 +62,20 @@ fn json_stringify(value: JsValue, indent: i64) -> text:
 
 # --- Internal parsing ---
 
-fn parse_value(input: text, pos: i64) -> JsonParseValueStep:
+fn parse_value(input: text, pos: i64, depth: i64) -> JsonParseValueStep:
+    if depth > _max_json_depth():
+        return JsonParseValueStep(first: JsValue.Undefined, second: pos)
     val p = skip_whitespace(input, pos)
-    if p >= input.len():
+    if p >= input.byte_len():
         return JsonParseValueStep(first: JsValue.Undefined, second: p)
-    val ch = input[p:p + 1]
+    val ch = input.substring(p, p + 1)
     if ch == "\"":
         val str_result = parse_string(input, p)
         return JsonParseValueStep(first: JsValue.String(v: str_result.first), second: str_result.second)
     if ch == "{":
-        return parse_object(input, p)
+        return parse_object(input, p, depth + 1)
     if ch == "[":
-        return parse_array(input, p)
+        return parse_array(input, p, depth + 1)
     if ch == "t":
         if _has_literal(input, p, "true"):
             return JsonParseValueStep(first: JsValue.Boolean(v: true), second: p + 4)
@@ -87,34 +94,36 @@ fn parse_value(input: text, pos: i64) -> JsonParseValueStep:
 
 fn parse_string(input: text, pos: i64) -> JsonParseStringStep:
     # pos points to opening quote
+    val len = input.byte_len()
+    if pos < 0 or pos >= len or input.substring(pos, pos + 1) != "\"":
+        return JsonParseStringStep(first: "", second: pos)
     var i = pos + 1
-    var result = ""
-    val len = input.len()
+    var parts: [text] = []
     while i < len:
-        val ch = input[i:i + 1]
+        val ch = input.substring(i, i + 1)
         if ch == "\"":
-            return JsonParseStringStep(first: result, second: i + 1)
+            return JsonParseStringStep(first: parts.join(""), second: i + 1)
         if ch == "\\":
             i = i + 1
             if i >= len:
                 break
-            val esc = input[i:i + 1]
+            val esc = input.substring(i, i + 1)
             if esc == "\"":
-                result = result + "\""
+                parts.push("\"")
             else if esc == "\\":
-                result = result + "\\"
+                parts.push("\\")
             else if esc == "/":
-                result = result + "/"
+                parts.push("/")
             else if esc == "n":
-                result = result + "\n"
+                parts.push("\n")
             else if esc == "t":
-                result = result + "\t"
+                parts.push("\t")
             else if esc == "r":
-                result = result + "\r"
+                parts.push("\r")
             else if esc == "b":
-                result = result + "\b"
+                parts.push("\b")
             else if esc == "f":
-                result = result + "\f"
+                parts.push("\f")
             else if esc == "u":
                 # RFC 8259 \uXXXX decoding: append the codepoint's UTF-8
                 # bytes; a high surrogate followed by \uDC00-\uDFFF combines
@@ -126,146 +135,163 @@ fn parse_string(input: text, pos: i64) -> JsonParseStringStep:
                 # doc/08_tracking/bug/bracket_slice_byte_index_survey_2026-07-29.md)
                 val hi = _json_hex4_slice(input, i + 1)
                 if hi < 0:
-                    result = result + 65533.chr()
+                    parts.push(65533.chr())
                     i = i + 4
                 else if hi >= 0xD800 and hi <= 0xDBFF:
                     var lo = -1
-                    if i + 6 < len and input[i + 5:i + 6] == "\\" and input[i + 6:i + 7] == "u":
+                    if i + 6 < len and input.substring(i + 5, i + 6) == "\\" and input.substring(i + 6, i + 7) == "u":
                         lo = _json_hex4_slice(input, i + 7)
                     if lo >= 0xDC00 and lo <= 0xDFFF:
                         val combined = 0x10000 + ((hi - 0xD800) * 1024) + (lo - 0xDC00)
-                        result = result + combined.chr()
+                        parts.push(combined.chr())
                         i = i + 10
                     else:
-                        result = result + 65533.chr()
+                        parts.push(65533.chr())
                         i = i + 4
                 else if hi >= 0xDC00 and hi <= 0xDFFF:
-                    result = result + 65533.chr()
+                    parts.push(65533.chr())
                     i = i + 4
                 else:
-                    result = result + hi.chr()
+                    parts.push(hi.chr())
                     i = i + 4
             else:
-                result = result + esc
+                parts.push(esc)
         else:
-            result = result + ch
+            parts.push(ch)
         i = i + 1
-    JsonParseStringStep(first: result, second: i)
+    JsonParseStringStep(first: parts.join(""), second: i)
 
 fn parse_number(input: text, pos: i64) -> JsonParseNumberStep:
     var i = pos
-    val len = input.len()
-    var num_str = ""
+    val len = input.byte_len()
+    var parts: [text] = []
     # Optional negative sign
     if i < len:
-        val ch = input[i:i + 1]
+        val ch = input.substring(i, i + 1)
         if ch == "-":
-            num_str = "-"
+            parts.push("-")
             i = i + 1
     # Integer part
     while i < len:
-        val ch = input[i:i + 1]
+        val ch = input.substring(i, i + 1)
         if ch >= "0" and ch <= "9":
-            num_str = num_str + ch
+            parts.push(ch)
             i = i + 1
         else:
             break
     # Decimal part
     if i < len:
-        val dot = input[i:i + 1]
+        val dot = input.substring(i, i + 1)
         if dot == ".":
-            num_str = num_str + "."
+            parts.push(".")
             i = i + 1
             while i < len:
-                val ch = input[i:i + 1]
+                val ch = input.substring(i, i + 1)
                 if ch >= "0" and ch <= "9":
-                    num_str = num_str + ch
+                    parts.push(ch)
                     i = i + 1
                 else:
                     break
     # Exponent part
     if i < len:
-        val exp_ch = input[i:i + 1]
+        val exp_ch = input.substring(i, i + 1)
         if exp_ch == "e" or exp_ch == "E":
-            num_str = num_str + exp_ch
+            parts.push(exp_ch)
             i = i + 1
             if i < len:
-                val sign = input[i:i + 1]
+                val sign = input.substring(i, i + 1)
                 if sign == "+" or sign == "-":
-                    num_str = num_str + sign
+                    parts.push(sign)
                     i = i + 1
             while i < len:
-                val ch = input[i:i + 1]
+                val ch = input.substring(i, i + 1)
                 if ch >= "0" and ch <= "9":
-                    num_str = num_str + ch
+                    parts.push(ch)
                     i = i + 1
                 else:
                     break
     # Convert string to f64 — simplified
-    val value = _simple_parse_f64(num_str)
+    val value = _simple_parse_f64(parts.join(""))
     JsonParseNumberStep(first: value, second: i)
 
-fn parse_array(input: text, pos: i64) -> JsonParseValueStep:
+fn parse_array(input: text, pos: i64, depth: i64) -> JsonParseValueStep:
     # pos points to '['
+    if depth > _max_json_depth():
+        return JsonParseValueStep(first: JsValue.Undefined, second: pos)
     var i = pos + 1
     i = skip_whitespace(input, i)
-    val len = input.len()
+    val len = input.byte_len()
     if i < len:
-        val ch = input[i:i + 1]
+        val ch = input.substring(i, i + 1)
         if ch == "]":
             return JsonParseValueStep(first: JsValue.Array(id: -1), second: i + 1)
     # Parse elements
     var count = 0
     while i < len:
-        val element = parse_value(input, i)
+        val before = i
+        val element = parse_value(input, i, depth)
+        if element.second <= before:
+            return JsonParseValueStep(first: JsValue.Undefined, second: pos)
         count = count + 1
         i = skip_whitespace(input, element.second)
         if i >= len:
             break
-        val next = input[i:i + 1]
+        val next = input.substring(i, i + 1)
         if next == "]":
             return JsonParseValueStep(first: JsValue.Array(id: -1), second: i + 1)
         if next == ",":
             i = i + 1
-    JsonParseValueStep(first: JsValue.Array(id: -1), second: i)
+        else:
+            return JsonParseValueStep(first: JsValue.Undefined, second: pos)
+    JsonParseValueStep(first: JsValue.Undefined, second: pos)
 
-fn parse_object(input: text, pos: i64) -> JsonParseValueStep:
+fn parse_object(input: text, pos: i64, depth: i64) -> JsonParseValueStep:
     # pos points to '{'
+    if depth > _max_json_depth():
+        return JsonParseValueStep(first: JsValue.Undefined, second: pos)
     var i = pos + 1
     i = skip_whitespace(input, i)
-    val len = input.len()
+    val len = input.byte_len()
     if i < len:
-        val ch = input[i:i + 1]
+        val ch = input.substring(i, i + 1)
         if ch == "}":
             return JsonParseValueStep(first: JsValue.Object(id: -1), second: i + 1)
     # Parse key-value pairs
     while i < len:
         i = skip_whitespace(input, i)
+        if i >= len or input.substring(i, i + 1) != "\"":
+            return JsonParseValueStep(first: JsValue.Undefined, second: pos)
         # Parse key (must be string)
         val key = parse_string(input, i)
+        if key.second <= i:
+            return JsonParseValueStep(first: JsValue.Undefined, second: pos)
         i = skip_whitespace(input, key.second)
-        # Skip colon
-        if i < len:
-            val colon = input[i:i + 1]
-            if colon == ":":
-                i = i + 1
+        # Expect colon
+        if i >= len or input.substring(i, i + 1) != ":":
+            return JsonParseValueStep(first: JsValue.Undefined, second: pos)
+        i = i + 1
         # Parse value
-        val value = parse_value(input, i)
+        val before_val = i
+        val value = parse_value(input, i, depth)
+        if value.second <= before_val:
+            return JsonParseValueStep(first: JsValue.Undefined, second: pos)
         i = skip_whitespace(input, value.second)
         if i >= len:
             break
-        val next = input[i:i + 1]
+        val next = input.substring(i, i + 1)
         if next == "}":
             return JsonParseValueStep(first: JsValue.Object(id: -1), second: i + 1)
         if next == ",":
             i = i + 1
-    JsonParseValueStep(first: JsValue.Object(id: -1), second: i)
+        else:
+            return JsonParseValueStep(first: JsValue.Undefined, second: pos)
+    JsonParseValueStep(first: JsValue.Undefined, second: pos)
 
 fn skip_whitespace(input: text, pos: i64) -> i64:
     var i = pos
-    val len = input.len()
+    val len = input.byte_len()
     while i < len:
-        val ch = input[i:i + 1]
+        val ch = input.substring(i, i + 1)
         if ch == " " or ch == "\t" or ch == "\n" or ch == "\r":
             i = i + 1
         else:
@@ -273,10 +299,10 @@ fn skip_whitespace(input: text, pos: i64) -> i64:
     i
 
 fn _has_literal(input: text, pos: i64, literal: text) -> bool:
-    val end_pos = pos + literal.len()
-    if end_pos > input.len():
+    val llen = literal.byte_len()
+    if pos < 0 or llen > input.byte_len() - pos:
         return false
-    input[pos:end_pos] == literal
+    input.substring(pos, pos + llen) == literal
 
 # --- Stringify ---
 
@@ -297,53 +323,64 @@ fn stringify_value(value: JsValue, indent: i64, depth: i64) -> text:
         JsValue.Function(id): "undefined"
         JsValue.Symbol(id): "undefined"
 
+fn _hex_nibble(n: i64) -> text:
+    val digits = "0123456789abcdef"
+    val d = n & 0x0F
+    digits[d:d + 1]
+
 fn escape_json_string(s: text) -> text:
-    var result = ""
+    var parts: [text] = []
     var i = 0
-    val len = s.len()
+    val len = s.byte_len()
     while i < len:
-        val ch = s[i:i + 1]
-        if ch == "\"":
-            result = result + "\\\""
-        else if ch == "\\":
-            result = result + "\\\\"
-        else if ch == "\n":
-            result = result + "\\n"
-        else if ch == "\r":
-            result = result + "\\r"
-        else if ch == "\t":
-            result = result + "\\t"
+        val b = s.byte_at(i).to_i64()
+        if b == 34:
+            parts.push("\\\"")
+        else if b == 92:
+            parts.push("\\\\")
+        else if b == 8:
+            parts.push("\\b")
+        else if b == 12:
+            parts.push("\\f")
+        else if b == 10:
+            parts.push("\\n")
+        else if b == 13:
+            parts.push("\\r")
+        else if b == 9:
+            parts.push("\\t")
+        else if b < 32:
+            parts.push("\\u00" + _hex_nibble(b / 16) + _hex_nibble(b % 16))
         else:
-            result = result + ch
+            parts.push(s.substring(i, i + 1))
         i = i + 1
-    result
+    parts.join("")
 
 fn _make_indent(indent: i64, depth: i64) -> text:
-    if indent <= 0:
+    if indent <= 0 or depth <= 0:
         return ""
     val total = indent * depth
-    var result = ""
+    var parts: [text] = []
     var i = 0
     while i < total:
-        result = result + " "
+        parts.push(" ")
         i = i + 1
-    result
+    parts.join("")
 
 # --- Internal number parsing ---
 
 fn _simple_parse_f64(s: text) -> f64:
     var result: f64 = 0.0
     var i = 0
-    val len = s.len()
+    val len = s.byte_len()
     var negative = false
     if len > 0:
-        val first = s[0:1]
+        val first = s.substring(0, 1)
         if first == "-":
             negative = true
             i = 1
     # Integer part
     while i < len:
-        val ch = s[i:i + 1]
+        val ch = s.substring(i, i + 1)
         if ch == "." or ch == "e" or ch == "E":
             break
         val d = _char_digit(ch)
@@ -353,13 +390,13 @@ fn _simple_parse_f64(s: text) -> f64:
         i = i + 1
     # Decimal part
     if i < len:
-        val dot = s[i:i + 1]
+        val dot = s.substring(i, i + 1)
         if dot == ".":
             i = i + 1
             var frac: f64 = 0.0
             var divisor: f64 = 10.0
             while i < len:
-                val ch = s[i:i + 1]
+                val ch = s.substring(i, i + 1)
                 if ch == "e" or ch == "E":
                     break
                 val d = _char_digit(ch)

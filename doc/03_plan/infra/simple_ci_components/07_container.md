@@ -64,9 +64,10 @@ The mounted result view for collection is created after completion. A read-only 
 
 Against the prior design phases: C0 matches Phase 0 (truthful capabilities). C0.5 and C1 are the Linux part of Phase 2 (real isolation, limits and cleanup). C2 reuses the Phase 1 store. Other operating systems stay in Phase 4.
 
-Open questions:
+Owner decision, 2026-12-29: the receipt key gets its own host user, and the workload must never run under that UID. A single-entry user mapping keeps the supervisor's host UID, so the mount namespace alone is not enough. Enrollment provisions the separate UID.
 
-- A single-entry user mapping keeps the supervisor's host UID. Is the mount namespace enough to protect the receipt key, or must enrollment provision a subordinate UID?
+Open question:
+
 - The current Linux launcher needs a host Python (`src/lib/nogc_sync_mut/sosix/linux/containment_v1.spl:238-294`, `:433`). Does the replacement use `linux_process_owner`, as the architecture table says?
 
 ## Failure, operations and performance

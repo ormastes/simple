@@ -5,6 +5,7 @@ use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.cli.cli_util (get_cli_args)
 use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir}
 use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+use std.common.json.serializer.{json_escape_string}
 use std.nogc_sync_mut.sffi.io.{path_absolute, path_join2}
 
 struct CoverageCounts:
@@ -243,7 +244,7 @@ fn print_terminal_report(request: CoveragePathRequest):
 
 # Print JSON-format coverage report
 fn print_json_report(request: CoveragePathRequest):
-    val path = request.display
+    val path = json_escape_string(request.display)
     val facts = dc_report_facts(request.roots)
     val total = facts.requested.total
     val documented = facts.requested.documented
@@ -364,40 +365,41 @@ fn print_md_report(request: CoveragePathRequest):
 # strings -- both are corrupted by a confirmed interpreter defect (returns
 # garbage instead of the parsed value or the `??` fallback; repros even on a
 # flat, non-nested `"42".to_int() ?? 0`). Comparison below stays string-only.
+fn _dc_collect_missing_resolved(path: text, mut out: [text], limit: i64):
+    if out.len() >= limit or path == "":
+        return
+    if is_dir(path):
+        for entry in dir_list(path):
+            if out.len() >= limit:
+                return
+            val child = path_join2(path, entry)
+            val resolved = path_absolute(child) ?? ""
+            if resolved == child:
+                _dc_collect_missing_resolved(child, out, limit)
+        return
+    if file_exists(path) and path.ends_with(".spl"):
+        val lines = file_read(path).split("\n")
+        var i = 0
+        while i < lines.len() and out.len() < limit:
+            val line = lines[i]
+            if line.starts_with("pub fn "):
+                val documented = i > 0 and lines[i - 1].starts_with("#")
+                if not documented:
+                    out.push("{path}:{i + 1}:{line}")
+            i = i + 1
+
 fn print_missing(path: text):
     print "Undocumented public functions in {path}:"
     print ""
-    val all_cmd = "grep -rnH '^pub fn ' {path} --include='*.spl' 2>/dev/null | head -20"
-    val all_output = dc_run_cmd(all_cmd)
-    if all_output == "0" or all_output == "":
+    var missing: [text] = []
+    for root in dc_path_roots(path):
+        val resolved = path_absolute(root) ?? ""
+        _dc_collect_missing_resolved(resolved, missing, 20)
+    if missing.len() == 0:
         print "(none found or all documented)"
         return
-
-    # Documented pub fns, captured as "path-N-pub fn ..." (via -A1 on the
-    # comment line) -- the SAME line-number format `all_output` uses, so
-    # membership can be checked with a plain substring `contains`.
-    val doc_cmd = "grep -rnH -A1 '^#' {path} --include='*.spl' 2>/dev/null | grep -E -- '-[0-9]+-pub fn '"
-    val doc_output = dc_run_cmd(doc_cmd)
-
-    var missing_count = 0
-    for line in all_output.split("\n"):
-        if line.trim() == "":
-            continue
-        val parts = line.split(":")
-        if parts.len() < 2:
-            print line
-            missing_count = missing_count + 1
-            continue
-        val file = parts[0]
-        val line_no = parts[1]
-        val key = "{file}-{line_no}-pub fn "
-        if doc_output.contains(key):
-            continue
+    for line in missing:
         print line
-        missing_count = missing_count + 1
-
-    if missing_count == 0:
-        print "(none found or all documented)"
 
 # Main entry point for doc-coverage command
 fn run_doc_coverage(args: [text]) -> i64:
