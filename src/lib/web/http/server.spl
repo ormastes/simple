@@ -22,7 +22,7 @@ use std.common.text_bytes.{text_to_utf8_bytes}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.http_server.connection.{Connection}
 use std.http_server.send_queue.{SendQueue}
-use std.common.net.http_core.{request_path_refusal, header_field_injects}
+use std.common.net.http_core.{request_path_refusal, header_field_injects, header_field_name_is_token}
 use std.http_server.shared.{parse_http_request, serialize_http_response}
 use std.http_server.types.{ConnectionAction, HttpRequestData, default_server_config}
 
@@ -139,16 +139,15 @@ impl HttpResponse:
             return "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         var header_lines: [text] = []
         header_lines.push("HTTP/1.1 {self.status_code} {self.status_text}")
-        var has_cl = false
         for key in self.headers.keys():
             val v = self.headers.get(key) ?? ""
             if not _is_safe_header_name(key) or not _is_safe_header_value(v):
-                continue
+                return "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             if _header_key_eq_lower(key, "content-length"):
-                has_cl = true
                 continue
             header_lines.push("{key}: {v}")
-        if has_cl or self.body.byte_len() > 0:
+        val allow_content_length = self.status_code >= 200 and self.status_code != 204 and self.status_code != 304
+        if allow_content_length:
             header_lines.push("Content-Length: {self.body.byte_len()}")
         header_lines.push("")
         header_lines.push(self.body)
@@ -562,13 +561,7 @@ fn _header_key_eq_lower(name: text, lower_target: text) -> bool:
     name.lower() == lower_target
 
 fn _is_safe_header_name(name: text) -> bool:
-    if name.byte_len() == 0:
-        return false
-    if header_field_injects(name, "") or _has_ctl(name, false):
-        return false
-    if name.contains(":") or name.contains(" ") or name.contains("\t"):
-        return false
-    true
+    header_field_name_is_token(name)
 
 fn _is_safe_header_value(value: text) -> bool:
     if header_field_injects("", value) or _has_ctl(value, true):
@@ -577,7 +570,7 @@ fn _is_safe_header_value(value: text) -> bool:
 
 fn _is_server_owned_header(name: text) -> bool:
     val lower = name.lower()
-    lower == "connection" or lower == "transfer-encoding" or lower == "keep-alive" or lower == "trailer"
+    lower == "connection" or lower == "transfer-encoding" or lower == "keep-alive" or lower == "trailer" or lower == "content-length"
 
 fn error_response_text(status: i64, message: text) -> text:
     serialize_http_response(status, message, [("Connection", "close")])

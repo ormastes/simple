@@ -33,7 +33,7 @@ use std.nogc_sync_mut.http.h3.h3_stream.{
 use std.nogc_sync_mut.http.h3.qpack_static.{qpack_static_lookup}
 use std.nogc_sync_mut.http.h3.qpack_encoder.{
     QpackHeader, qpack_encode_prefixed_int, qpack_encode_indexed_static,
-    qpack_encode_literal_with_static_name, qpack_encode_header_block
+    qpack_encode_literal_with_static_name, qpack_encode_literal, qpack_encode_header_block
 }
 use std.nogc_sync_mut.http.h3.qpack_decoder.{
     QpackDecodeBlockResult, qpack_decode_header_block
@@ -87,6 +87,7 @@ fn _framing_override_handler(req: HttpRequest) -> HttpResponse:
     var resp = HttpResponse.ok().text_body("hi")
     resp = resp.header("Transfer-Encoding", "chunked")
     resp = resp.header("Connection", "keep-alive")
+    resp = resp.header("Content-Length", "999")
     resp
 
 describe "H2 hardening (RFC 9113)":
@@ -137,6 +138,8 @@ describe "H2 hardening (RFC 9113)":
         expect(h2_connection_consume_recv(c, -100).recv_window).to_equal(65535)
         expect(h2_connection_apply_window_update(c, 9223372036854775807).is_none()).to_equal(true)
         expect(h2_apply_window_update(c, s, -1, 10).is_none()).to_equal(true)
+        expect(h2_apply_window_update(c, s, 3, 10).is_none()).to_equal(true)
+        expect(h2_apply_window_update(c, s, 1, 10).is_some()).to_equal(true)
 
 describe "H3 and QPACK hardening (RFC 9114 / RFC 9204)":
     it "guards h3_varint_decode against huge offset overflow":
@@ -159,6 +162,8 @@ describe "H3 and QPACK hardening (RFC 9114 / RFC 9204)":
         expect(qpack_encode_prefixed_int(1, 9, 0).len()).to_equal(0)
         expect(qpack_encode_indexed_static(99).len()).to_equal(0)
         expect(qpack_encode_literal_with_static_name(-1, "x").len()).to_equal(0)
+        expect(qpack_encode_literal_with_static_name(1, "/a\r\nb").len()).to_equal(0)
+        expect(qpack_encode_literal("x-test", "a\nb").len()).to_equal(0)
         val bad = [QpackHeader(name: "x-test", value: "a\r\nb")]
         expect(qpack_encode_header_block(bad).len()).to_equal(0)
 
@@ -182,6 +187,12 @@ describe "H3 and QPACK hardening (RFC 9114 / RFC 9204)":
     it "rejects non-zero RIC, invalid static index, and CRLF header values in QPACK decode":
         # RIC = 1, Delta Base = 0
         expect(_is_qpack_err(qpack_decode_header_block(_u8([1, 0])))).to_equal(true)
+        # RIC = 0, Delta Base = 1 (invalid)
+        expect(_is_qpack_err(qpack_decode_header_block(_u8([0, 1])))).to_equal(true)
+        # RIC = 0, S = 1 (invalid)
+        expect(_is_qpack_err(qpack_decode_header_block(_u8([0, 0x80])))).to_equal(true)
+        # Literal name containing uppercase 'A' (0x41)
+        expect(_is_qpack_err(qpack_decode_header_block(_u8([0, 0, 0x21, 0x41, 0x01, 0x78])))).to_equal(true)
         # Indexed static index 99 (out of range: 0b11_111111=0xff, 99-63=36=0x24)
         expect(_is_qpack_err(qpack_decode_header_block(_u8([0, 0, 0xff, 0x24])))).to_equal(true)
         # Literal with static name ref :path (1), value containing CR (0x0d)
@@ -191,9 +202,12 @@ describe "HTTP Basic and Digest auth hardening":
     it "rejects colon in Basic user and CRLF/NUL in credentials or header":
         expect(http_basic_encode(text_to_bytes("a:b"), text_to_bytes("pw")).len()).to_equal(0)
         expect(http_basic_encode(text_to_bytes("u\r\n"), text_to_bytes("pw")).len()).to_equal(0)
+        expect(http_basic_encode(_u8([117, 1]), text_to_bytes("pw")).len()).to_equal(0)
         expect(http_basic_parse(text_to_bytes("Basic dXNlcjpwYXNz\r\n")).is_none()).to_equal(true)
         # base64("a:b\nc") = "YTpiCmM="
         expect(http_basic_parse(text_to_bytes("Basic YTpiCmM=")).is_none()).to_equal(true)
+        expect(http_basic_ct_verify(text_to_bytes("u"), text_to_bytes("p"), text_to_bytes("u"), text_to_bytes("p"))).to_equal(true)
+        expect(http_basic_ct_verify(text_to_bytes("u"), text_to_bytes("x"), text_to_bytes("u"), text_to_bytes("p"))).to_equal(false)
 
     it "rejects non-canonical Base64 padding and non-zero padding bits":
         # Non-final padding quantum
@@ -205,6 +219,9 @@ describe "HTTP Basic and Digest auth hardening":
 
     it "validates Digest challenge/response/verify inputs against CRLF, quote, colon, and bad nc/qop":
         expect(http_digest_make_challenge("r\"m", "n", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("", "n", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r", "", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r:1", "n:2", "SHA-256", "auth")).to_contain("realm=\"r:1\"")
         expect(http_digest_make_challenge("r", "n\r\n", "SHA-256", "auth")).to_equal("")
         expect(http_digest_make_challenge("r", "n", "BADALG", "auth")).to_equal("")
         expect(http_digest_make_challenge("r", "n", "SHA-256", "auth-int")).to_equal("")
@@ -220,8 +237,13 @@ describe "std.web.http.server hardening":
         var resp = HttpResponse.ok().text_body("ok")
         resp = resp.header("X-Bad", "v\r\nEvil: 1")
         expect(resp.headers.contains_key("X-Bad")).to_equal(false)
+        resp = resp.header("X(Bad)", "ok")
+        expect(resp.headers.contains_key("X(Bad)")).to_equal(false)
         resp.headers["X-Raw"] = "v\nEvil: 2"
-        expect(resp.to_text()).not_to_contain("Evil:")
+        expect(resp.to_text()).to_start_with("HTTP/1.1 500")
+
+        val no_content = HttpResponse.new(204, "No Content")
+        expect(no_content.to_text()).not_to_contain("Content-Length:")
 
         val bad_status = HttpResponse.new(200, "OK\r\nEvil: 1").text_body("ok")
         expect(bad_status.to_text()).to_start_with("HTTP/1.1 500")
@@ -232,10 +254,12 @@ describe "std.web.http.server hardening":
         var s2 = HttpServer.localhost(0).handler(_bad_status_handler)
         expect(s2.dispatch_raw("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")).to_start_with("HTTP/1.1 500")
 
-    it "strips handler-supplied Connection and Transfer-Encoding headers":
+    it "strips handler-supplied Connection, Transfer-Encoding, and Content-Length headers":
         var s = HttpServer.localhost(0).handler(_framing_override_handler)
         val out = s.dispatch_raw("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         expect(out).to_start_with("HTTP/1.1 200")
         expect(out).not_to_contain("Transfer-Encoding:")
+        expect(out).not_to_contain("Content-Length: 999")
+        expect(out).to_contain("Content-Length: 2")
         expect(out).not_to_contain("keep-alive")
         expect(out).to_contain("Connection: close")
