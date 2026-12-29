@@ -1,6 +1,6 @@
 # Defects found by the drawable/CAD/Office lanes and not fixed there (2026-12-29)
 
-**Status:** items 1-9, 12 and 16 fixed; 10, 11 and 13-15 open (after the second round,
+**Status:** items 1-9, 12 and 16 fixed; 10, 11, 13-15 and part of 17 open (after the second round,
 2026-12-29). Found while implementing
 `doc/03_plan/app/drawable_cad_office/replan_2026-12-29.md`. Items 1-6 were
 confirmed by reading `release/1.0.0` at `26cd118c5cb`. The fixes brought
@@ -83,3 +83,10 @@ Three more reports from the engineering lane did not reproduce in the first run:
     returned an inverted normal in three copies.
     **Fixed:** #22016. The unused CUDA kernel text in
     `backend_gpu/gpu_solver.spl` still has the old formula.
+
+17. **The IDE calls private helpers of `src/lib/editor/extensions/host.spl`.**
+    Palette commands that fall through to the extension lookup, Save and Quit
+    among them, stopped with "private fn ... is not visible".
+    **Fixed in the IDE:** ormastes/simple-ide#47 reads the fields instead.
+    **Open, found by reading only:** `src/ide/capabilities.spl` imports
+    `extension_host_with_builtin_handlers`, which is private too.
