@@ -1117,3 +1117,71 @@ fn consume(x: u32) -> Result<u64, text>:
         consume.blocks
     );
 }
+
+#[test]
+fn value_struct_exists_check_emits_zero_aggregate_copy() {
+    let source = r#"
+struct Sub:
+    a: i64
+    b: i64
+    c: i64
+
+struct Big:
+    s: text
+    n: i64
+    sub: Sub
+    opt: Sub?
+
+fn check_param_eq_none(x: Big) -> bool:
+    x.? == None
+
+fn check_param_ne_none(x: Big) -> bool:
+    x.? != None
+
+fn check_param_cond(x: Big) -> bool:
+    if x.?:
+        true
+    else:
+        false
+
+fn check_field_eq_none(x: Big) -> bool:
+    x.sub.? == None
+
+fn check_index_eq_none(xs: [Big], i: i64) -> bool:
+    xs[i].? == None
+
+fn check_index_ne_none(xs: [Big], i: i64) -> bool:
+    xs[i].? != None
+
+fn check_opt_param_eq_none(x: Big?) -> bool:
+    x.? == None
+"#;
+    let mir = compile_to_mir(source).expect("value-struct exists-check source must lower");
+    for name in [
+        "check_param_eq_none",
+        "check_param_ne_none",
+        "check_param_cond",
+        "check_field_eq_none",
+        "check_index_eq_none",
+        "check_index_ne_none",
+        "check_opt_param_eq_none",
+    ] {
+        let f = mir_fn(&mir, name);
+        let copies = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, MirInst::AggregateCopy { .. }))
+            .count();
+        assert_eq!(
+            copies, 0,
+            "{name} must emit 0 AggregateCopy instructions, got {copies}; blocks: {:?}",
+            f.blocks
+        );
+        assert!(
+            has_call(f, "rt_is_present"),
+            "{name} must probe presence via rt_is_present; blocks: {:?}",
+            f.blocks
+        );
+    }
+}

@@ -1,0 +1,214 @@
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Memory-safety prevention spec for M6 loop lambda closure release
+
+Verifies all negative/escaping safety invariants for
+`lambda_made_in_loop_not_freed_natively_2026-12-25` under glibc `M_PERTURB=165`
+(and `SIMPLE_MEM_HARDEN=1 SIMPLE_ARRAY_FREE_QUARANTINE=1`):
+1. Returning a capturing closure from a function (must stay live after heap churn).
+2. Storing capturing closures in an array, struct/class field, dict, and Option.
+3. Passing a capturing closure to a callee that stores or returns it (direct,
+   transitive, wrapper-escaping, mixed borrow+escape params, and reordered named args).
+4. Closure capturing heap values (text, array, struct, another closure) read
+   and invoked AFTER the temporary closure is freed and heap is churned.
+5. Closure returning a captured heap text value (captured text must stay live).
+6. Nested closures where an outer closure is escaped while inner temporary
+   closures are freed in a loop.
+7. Loop-carried mutable `var f: fn(i64) -> i64` overwritten in a loop and called
+   after loop exit, plus early-return / break paths inside loops.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Native loop lambda closure M6 release, safety prevention":
+    if host_os() != "linux":
+        skip("preserves memory safety on escaping, stored, nested, captured-heap, and loop-carried closures", "the link line uses Linux linker flags")
+    else:
+        it "never frees escaping, stored, returned, mixed-param, or loop-carried closures and never frees captures":
+            step("Compile and run all adversarial closure memory-safety cases with glibc M_PERTURB")
+            val src = r"""struct Rec:
+    a: i64
+    b: i64
+
+class Box:
+    cb: fn(i64) -> i64
+
+fn ap_i64(f: fn(i64) -> i64, x: i64) -> i64:
+    f(x)
+
+fn ap_text(f: fn() -> text) -> text:
+    f()
+
+fn make_adder(k: i64) -> fn(i64) -> i64:
+    \x: x + k
+
+fn id_fn(f: fn(i64) -> i64) -> fn(i64) -> i64:
+    f
+
+fn wrap_escape(f: fn(i64) -> i64) -> fn(i64) -> i64:
+    \x: f(x) + 1
+
+fn forward_escape(f: fn(i64) -> i64) -> fn(i64) -> i64:
+    id_fn(f)
+
+fn push_and_call(arr: [fn(i64) -> i64], f: fn(i64) -> i64, x: i64) -> i64:
+    arr.push(f)
+    f(x)
+
+fn store_in_box(b: Box, f: fn(i64) -> i64) -> i64:
+    b.cb = f
+    f(2)
+
+fn mix_borrow_and_escape(borrow_f: fn(i64) -> i64, escape_f: fn(i64) -> i64, out: [fn(i64) -> i64]) -> i64:
+    out.push(escape_f)
+    borrow_f(3)
+
+fn pass_same_to_mix(f: fn(i64) -> i64, out: [fn(i64) -> i64]) -> i64:
+    mix_borrow_and_escape(f, f, out)
+
+struct Runner:
+    base: i64
+
+impl Runner:
+    fn run_borrow(self, f: fn(i64) -> i64) -> i64:
+        f(self.base)
+
+    fn run_escape(self, f: fn(i64) -> i64, out: [fn(i64) -> i64]) -> i64:
+        out.push(f)
+        f(self.base)
+
+    static fn static_borrow(f: fn(i64) -> i64, v: i64) -> i64:
+        f(v)
+
+    static fn static_escape(f: fn(i64) -> i64, out: [fn(i64) -> i64]) -> i64:
+        out.push(f)
+        f(1)
+
+fn sneaky_lambda_escape(f: fn(i64) -> i64, b: Box) -> i64:
+    ap_i64(\x:
+        b.cb = f
+        f(x), 4)
+
+fn churn_closures(n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        val k = i % 11
+        acc = acc + ap_i64(\x: x + k, 1)
+        i = i + 1
+    acc
+
+fn loop_early_return(limit: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < limit:
+        val k = i % 5
+        val g: fn(i64) -> i64 = \x: x + k
+        if i == 10:
+            return acc + ap_i64(g, 100)
+        acc = acc + ap_i64(g, 1)
+        i = i + 1
+    acc
+
+fn main() -> i64:
+    # 1. Returned closures (direct, id_fn, wrap_escape, forward_escape)
+    val c1 = make_adder(10)
+    val c2 = id_fn(\x: x + 20)
+    val c3 = wrap_escape(\x: x + 30)
+    val c4 = forward_escape(\x: x + 40)
+    val _ = churn_closures(2000)
+    val r_ret = c1(1) + c2(1) + c3(1) + c4(1)
+
+    # 2. Closures stored in array, class Box, dict, and Option
+    var arr: [fn(i64) -> i64] = []
+    var i = 0
+    while i < 16:
+        val k = i + 1
+        arr.push(\x: x + k)
+        val _ = push_and_call(arr, \x: x + k * 10, 0)
+        i = i + 1
+    val box = Box(cb: \x: x + 1)
+    val box_k = 77
+    val _ = store_in_box(box, \x: x + box_k)
+    var d: Dict<text, fn(i64) -> i64> = {}
+    val dk = 88
+    d["k"] = \x: x + dk
+    val opt_k = 99
+    val opt_cb: (fn(i64) -> i64)? = Some(\x: x + opt_k)
+    val _ = churn_closures(2000)
+    var r_arr = 0
+    for f in arr:
+        r_arr = r_arr + f(1)
+    val r_box = box.cb(3)
+    val dcb = d["k"]
+    val r_dict = dcb(2)
+    val r_opt = match opt_cb:
+        Some(ocb): ocb(1)
+        None: 0
+
+    # 3. Mixed borrow + escape params (same closure, distinct closures, named args, sneaky lambda)
+    var esc_out: [fn(i64) -> i64] = []
+    val mk1 = 15
+    val shared: fn(i64) -> i64 = \x: x + mk1
+    val m1 = mix_borrow_and_escape(shared, shared, esc_out)
+    val mk2 = 25
+    val mk3 = 35
+    val m2 = mix_borrow_and_escape(\x: x + mk2, \x: x + mk3, esc_out)
+    val mk4 = 45
+    val mk5 = 55
+    val m3 = mix_borrow_and_escape(escape_f: \x: x + mk4, borrow_f: \x: x + mk5, out: esc_out)
+    val mk6 = 65
+    val sneaky_box = Box(cb: \x: x)
+    val m4 = sneaky_lambda_escape(\x: x + mk6, sneaky_box)
+    val mk7 = 75
+    val m5 = pass_same_to_mix(\x: x + mk7, esc_out)
+    val runner = Runner(base: 5)
+    val mk8 = 85
+    val mk9 = 95
+    val m6 = runner.run_borrow(\x: x + mk8) + runner.run_escape(\x: x + mk9, esc_out)
+    val mk10 = 105
+    val mk11 = 115
+    val m7 = Runner.static_borrow(\x: x + mk10, 2) + Runner.static_escape(\x: x + mk11, esc_out)
+    val _ = churn_closures(2000)
+    var r_esc = m1 + m2 + m3 + m4 + m5 + m6 + m7 + sneaky_box.cb(1)
+    for ef in esc_out:
+        r_esc = r_esc + ef(1)
+
+    # 4. Closures capturing heap values (text, array, struct, closure) read AFTER temp closure freed
+    var r_cap = 0
+    var ci = 0
+    while ci < 200:
+        val s = "item_" + ci.to_text()
+        val nums = [ci, ci + 1, ci + 2]
+        val rec = Rec(a: ci, b: ci + 3)
+        val saved: fn(i64) -> i64 = \x: x + ci
+        val inside = ap_i64(\x: s.len() + nums.len() + rec.a + saved(x), 2)
+        val ret_s = ap_text(\: s)
+        val _ = churn_closures(20)
+        r_cap = r_cap + inside + ret_s.len() + s.len() + nums[2] + rec.b + saved(1)
+        ci = ci + 1
+
+    # 5. Loop-carried mutable closure var overwritten in loop & called after exit + early return
+    var carried: fn(i64) -> i64 = \x: x
+    var li = 0
+    while li < 50:
+        val k = li * 2
+        carried = \x: x + k
+        val _ = ap_i64(carried, 1)
+        li = li + 1
+    val _ = churn_closures(2000)
+    val r_carried = carried(2)
+    val r_early = loop_early_return(20)
+
+    print "ret={r_ret} arr={r_arr} box={r_box} dict={r_dict} opt={r_opt} esc={r_esc} cap={r_cap} carried={r_carried} early={r_early}"
+    0
+"""
+            val out = native_program_output(src, "m6_loop_lambda_safety_prevention")
+            expect(out).to_equal(
+                "ret=105 arr=1528 box=80 dict=90 opt=100 esc=1116 cap=106170 carried=100 early=130\n"
+            )
