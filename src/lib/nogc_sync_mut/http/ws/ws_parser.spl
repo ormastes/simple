@@ -64,23 +64,7 @@ fn _slice_bytes(data: [u8], start: i64, count: i64) -> [u8]:
 # ============================================================================
 
 fn _xor_u8(a: i64, b: i64) -> i64:
-    var result: i64 = 0
-    var bit_value: i64 = 1
-    var va = a & 0xff
-    var vb = b & 0xff
-    var bit = 0
-    loop:
-        if bit >= 8:
-            break
-        val bit_a = va % 2
-        val bit_b = vb % 2
-        if bit_a != bit_b:
-            result = result + bit_value
-        va = va / 2
-        vb = vb / 2
-        bit_value = bit_value * 2
-        bit = bit + 1
-    return result
+    return (a ^ b) & 0xff
 
 # Unmask `len` bytes starting at `start` in `data` using the 4-byte `key`.
 # Returns a fresh [u8] holding the unmasked payload.
@@ -114,12 +98,12 @@ class WsFrameHeader:
     mask_key: [u8]
 
 # Parse the WebSocket frame header starting at `offset`. Returns nil if
-# the buffer is truncated mid-header.
+# the buffer is truncated mid-header or uses a non-minimal length encoding.
 fn ws_parse_frame_header(data: [u8], offset: i64) -> WsFrameHeader?:
     if offset < 0:
         return None
-    # Need at least 2 bytes for the fixed header.
-    if data.len() < offset + 2:
+    # Need at least 2 bytes for the fixed header (overflow-safe subtraction).
+    if data.len() - offset < 2:
         return None
     val b1 = data[offset]
     val b2 = data[offset + 1]
@@ -137,20 +121,29 @@ fn ws_parse_frame_header(data: [u8], offset: i64) -> WsFrameHeader?:
     if len7 < WS_LEN_EXT_16:
         payload_len = len7
     elif len7 == WS_LEN_EXT_16:
-        if data.len() < cursor + 2:
+        if data.len() - cursor < 2:
             return None
         payload_len = _read_u16_be(data, cursor)
+        # RFC 6455 §5.2: 16-bit extended length MUST be minimal (>= 126).
+        if payload_len < 126:
+            return None
         cursor = cursor + 2
     else:
         # len7 == WS_LEN_EXT_64
-        if data.len() < cursor + 8:
+        if data.len() - cursor < 8:
+            return None
+        # RFC 6455 §5.2: most significant bit of 64-bit length MUST be 0.
+        if (data[cursor] & 0x80) != 0:
             return None
         payload_len = _read_u64_be(data, cursor)
+        # RFC 6455 §5.2: 64-bit extended length MUST be minimal (>= 65536).
+        if payload_len < 65536:
+            return None
         cursor = cursor + 8
 
     var mask_key: [u8] = []
     if masked:
-        if data.len() < cursor + WS_MASK_KEY_LEN:
+        if data.len() - cursor < WS_MASK_KEY_LEN:
             return None
         mask_key = _slice_bytes(data, cursor, WS_MASK_KEY_LEN)
         cursor = cursor + WS_MASK_KEY_LEN
@@ -171,12 +164,21 @@ fn ws_parse_frame_header(data: [u8], offset: i64) -> WsFrameHeader?:
 # Per-type construction helpers
 # ============================================================================
 
+fn _ws_valid_wire_close_code(code: i64) -> bool:
+    if code >= 1000 and code <= 1003:
+        return true
+    if code >= 1007 and code <= 1014:
+        return true
+    if code >= 3000 and code <= 4999:
+        return true
+    false
+
 fn _build_close_frame(header: WsFrameHeader, payload: [u8]) -> WsFrame?:
     # Control frame size MUST be <= 125 bytes (RFC 6455 §5.5).
     if payload.len() > WS_MAX_CONTROL_PAYLOAD:
         return None
-    # Control frames MUST NOT be fragmented (RFC 6455 §5.5: FIN=1).
-    if not header.fin:
+    # Control frames MUST NOT be fragmented (RFC 6455 §5.5: FIN=1) or carry RSV bits.
+    if not header.fin or header.rsv1 or header.rsv2 or header.rsv3:
         return None
     # Empty Close payload = "no status" form (RFC 6455 §5.5.1).
     if payload.len() == 0:
@@ -192,6 +194,8 @@ fn _build_close_frame(header: WsFrameHeader, payload: [u8]) -> WsFrame?:
     if payload.len() < 2:
         return None
     val code = _read_u16_be(payload, 0)
+    if not _ws_valid_wire_close_code(code):
+        return None
     val reason = _slice_bytes(payload, 2, payload.len() - 2)
     return WsFrame.Close(WsCloseFrame(
         fin: true,
@@ -203,14 +207,14 @@ fn _build_close_frame(header: WsFrameHeader, payload: [u8]) -> WsFrame?:
 fn _build_ping_frame(header: WsFrameHeader, payload: [u8]) -> WsFrame?:
     if payload.len() > WS_MAX_CONTROL_PAYLOAD:
         return None
-    if not header.fin:
+    if not header.fin or header.rsv1 or header.rsv2 or header.rsv3:
         return None
     return WsFrame.Ping(WsPingFrame(fin: true, payload: payload))
 
 fn _build_pong_frame(header: WsFrameHeader, payload: [u8]) -> WsFrame?:
     if payload.len() > WS_MAX_CONTROL_PAYLOAD:
         return None
-    if not header.fin:
+    if not header.fin or header.rsv1 or header.rsv2 or header.rsv3:
         return None
     return WsFrame.Pong(WsPongFrame(fin: true, payload: payload))
 
@@ -293,6 +297,8 @@ fn ws_parse_frame(data: [u8], offset: i64) -> WsFrame?:
 # Compute the wire size that a frame with `payload_len` would consume.
 # Useful for caller-side framing chunking. Does not include masking key bytes.
 fn ws_frame_wire_size(payload_len: i64, masked: bool) -> i64:
+    if payload_len < 0:
+        return -1
     var size: i64 = 2
     if payload_len >= 65536:
         size = size + 8

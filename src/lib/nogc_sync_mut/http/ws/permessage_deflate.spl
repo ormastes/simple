@@ -20,12 +20,17 @@
 #   - Stateful sliding-window context (context_takeover modes)
 #   - window_bits negotiation (uses defaults)
 
-use std.common.compress.deflate.{deflate_compress_sync_flush, deflate_decompress_eof}
+use std.common.compress.deflate.{deflate_compress_sync_flush}
 use std.common.compress.types.{CompressionError}
+use std.nogc_sync_mut.compression.gzip.inflate.{inflate_bounded}
 
 # RSV1 MUST be set on the first frame of a compressed message (RFC 7692 §6.1).
 # Callers should OR this into byte 1 of the frame header when building frames.
 val WS_PMCE_RSV1_BIT: i64 = 0x40
+
+# Maximum inflated message size (10 MiB, matching http_core.MAX_BODY_SIZE)
+# to guard against permessage-deflate decompression bombs (RFC 7692).
+val _PMCE_MAX_DECOMPRESSED_BYTES: i64 = 10485760
 
 # The 4-byte sync-flush tail that RFC 7692 §7.2.1 requires be stripped from
 # the compressed payload before transmission, and re-appended before inflate.
@@ -67,14 +72,11 @@ pub fn ws_compress_message(payload: [u8]) -> Result<[u8], WsPmceError>:
                 i = i + 1
             return Ok(result)
 
-# Decompress a WebSocket message payload per RFC 7692 §7.2.2.
-#
-# Steps:
-#   1. Re-append the 4-byte sync-flush tail (0x00 0x00 0xFF 0xFF).
-#   2. Inflate using DEFLATE.
-#
-# Input is the raw compressed payload bytes (RSV1 was set on the first frame).
-pub fn ws_decompress_message(compressed: [u8]) -> Result<[u8], WsPmceError>:
+fn _decompress_message_bounded(compressed: [u8], max_bytes: i64) -> Result<[u8], WsPmceError>:
+    if max_bytes < 0:
+        return Err(WsPmceError.DecompressError("negative decompression limit"))
+    if compressed.len() > max_bytes:
+        return Err(WsPmceError.DecompressError("compressed payload exceeds maximum allowed size"))
     var buf: [u8] = []
     var i = 0
     while i < compressed.len():
@@ -85,9 +87,19 @@ pub fn ws_decompress_message(compressed: [u8]) -> Result<[u8], WsPmceError>:
     buf.push(0x00u8)
     buf.push(0xFFu8)
     buf.push(0xFFu8)
-    val decomp_result = deflate_decompress_eof(buf)
-    match decomp_result:
-        case Err(e):
-            return Err(WsPmceError.DecompressError(e.message()))
-        case Ok(data):
-            return Ok(data)
+    val maybe_data = inflate_bounded(buf, max_bytes)
+    if maybe_data == None:
+        return Err(WsPmceError.DecompressError("deflate payload corrupt or exceeds decompression limit"))
+    Ok(maybe_data ?? [])
+
+# Decompress a WebSocket message payload per RFC 7692 §7.2.2 with a bounded
+# output cap to prevent decompression-bomb DoS.
+#
+# Steps:
+#   1. Reject oversized compressed payloads up front.
+#   2. Re-append the 4-byte sync-flush tail (0x00 0x00 0xFF 0xFF).
+#   3. Inflate using bounded DEFLATE (_PMCE_MAX_DECOMPRESSED_BYTES).
+#
+# Input is the raw compressed payload bytes (RSV1 was set on the first frame).
+pub fn ws_decompress_message(compressed: [u8]) -> Result<[u8], WsPmceError>:
+    _decompress_message_bounded(compressed, _PMCE_MAX_DECOMPRESSED_BYTES)
