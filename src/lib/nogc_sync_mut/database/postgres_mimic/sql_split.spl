@@ -7,9 +7,16 @@ one uncommented statement at a time, and its own `exec_sql` splits on every
 
 fn _pg_skip_quoted(bytes: [i64], start: i64, quote: i64) -> i64:
     var i = start + 1
-    while i < bytes.len() and bytes[i] != quote:
-        i = i + 1
-    i + 1
+    while i < bytes.len():
+        if bytes[i] == quote:
+            # SQL escapes a literal quote inside quotes by doubling it.
+            if i + 1 < bytes.len() and bytes[i + 1] == quote:
+                i = i + 2
+            else:
+                return i + 1
+        else:
+            i = i + 1
+    bytes.len()
 
 fn _pg_skip_block_comment(bytes: [i64], start: i64) -> i64:
     # PostgreSQL block comments nest.
@@ -36,7 +43,7 @@ fn pg_split_statements(sql: text) -> [text]:
         return out
     val bytes = sql.bytes()
     val end = sql.byte_len()
-    var current = ""
+    var parts: [text] = []
     var from = 0
     var i = 0
     while i < end:
@@ -45,13 +52,15 @@ fn pg_split_statements(sql: text) -> [text]:
         if byte == 39 or byte == 34:
             i = _pg_skip_quoted(bytes, i, byte)
         elif byte == 59:
-            val statement = (current + sql.slice(from, i)).trim()
+            parts.push(sql.slice(from, i))
+            val statement = parts.join("").trim()
             if statement != "": out.push(statement)
-            current = ""
+            parts = []
             i = i + 1
             from = i
         elif (byte == 45 and next == 45) or (byte == 47 and next == 42):
-            current = current + sql.slice(from, i) + " "
+            parts.push(sql.slice(from, i))
+            parts.push(" ")
             if byte == 47:
                 i = _pg_skip_block_comment(bytes, i)
             else:
@@ -60,17 +69,21 @@ fn pg_split_statements(sql: text) -> [text]:
             from = i
         else:
             i = i + 1
-    val last = if from < end: (current + sql.slice(from, end)).trim() else: current.trim()
+    if from < end: parts.push(sql.slice(from, end))
+    val last = parts.join("").trim()
     if last != "": out.push(last)
     out
 
 fn pg_first_keyword(sql: text) -> text:
     """Upper-case leading word: `SELECT` for both `select 1` and `SELECT(1)`."""
     val bytes = sql.bytes()
-    var i = 0
+    var start = 0
+    while start < bytes.len() and (bytes[start] == 32 or bytes[start] == 9 or bytes[start] == 10 or bytes[start] == 13):
+        start = start + 1
+    var i = start
     while i < bytes.len() and ((bytes[i] >= 65 and bytes[i] <= 90) or (bytes[i] >= 97 and bytes[i] <= 122)):
         i = i + 1
-    sql.slice(0, i).to_upper()
+    sql.slice(start, i).to_upper()
 
 fn pg_transaction_command(sql: text) -> text:
     """BEGIN, COMMIT or ROLLBACK for every spelling of those, else "".
