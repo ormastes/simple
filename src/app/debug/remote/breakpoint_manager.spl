@@ -242,26 +242,33 @@ impl BreakpointManager:
         self.gdb.send_command("break-after {bp_id} {ignore_count}")?
         Ok("breakpoint {bp_id} will stop after {count} hits")
 
+    # Build a single-line GDB MI command that sets a logpoint without
+    # double-escaping the newline or interpreting message '%' as printf format.
+    static fn format_log_message_command(bp_id: i64, message: text) -> Result<text, text>:
+        if _bp_has_ctrl(message):
+            return Err("log message must not contain control characters")
+        val msg_arg = GdbMiClient.quote_mi_argument(message)
+        val console_cmd = "commands {bp_id}\nprintf \"%s\\n\", {msg_arg}\ncontinue\nend"
+        val console_arg = GdbMiClient.quote_mi_argument(console_cmd)
+        Ok("interpreter-exec console {console_arg}")
+
     # Set a log message on a breakpoint (GDB "commands" for a breakpoint).
     # When hit, GDB prints the message instead of stopping.
     me set_log_message(bp_id: i64, message: text) -> Result<text, text>:
-        if _bp_has_ctrl(message):
-            return Err("log message must not contain control characters")
+        val cmd = BreakpointManager.format_log_message_command(bp_id, message)?
+        self.gdb.send_command(cmd)?
         val info = self.breakpoints.get("{bp_id}")
         if info != nil:
             info.log_message = message
             self.breakpoints["{bp_id}"] = info
-
-        # Escape the message as a C string and keep the MI command on one line.
-        val console_cmd = "commands {bp_id}\nprintf {GdbMiClient.quote_mi_argument(message + \"\\n\")}\ncontinue\nend"
-        self.gdb.send_command("interpreter-exec console {GdbMiClient.quote_mi_argument(console_cmd)}")?
         Ok("log message set on breakpoint {bp_id}")
 
     # Modify the condition expression on an existing breakpoint.
     me set_condition(bp_id: i64, condition: text) -> Result<text, text>:
         if _bp_has_ctrl(condition):
             return Err("breakpoint condition must not contain control characters")
-        self.gdb.send_command("break-condition {bp_id} {condition}")?
+        val cond_arg = GdbMiClient.quote_mi_argument(condition)
+        self.gdb.send_command("break-condition {bp_id} {cond_arg}")?
         val info = self.breakpoints.get("{bp_id}")
         if info != nil:
             info.condition = condition

@@ -11,6 +11,7 @@ use std.nogc_sync_mut.debug.remote.types.{DebugConfig, Architecture}
 use app.debug.remote.protocol.gdb_mi.{GdbMiClient}
 use app.debug.remote.protocol.gdb_mi_parser.{GdbMiParser}
 use app.debug.remote.protocol.trace32.{Trace32Client, Trace32Parser}
+use app.debug.remote.breakpoint_manager.{BreakpointManager}
 use app.debug.remote.feature.emulation.{emulate_flash_program}
 use app.debug.remote.frame_inspector.{FrameInspector}
 use app.debug.remote.test.qemu_runner.{build_rv32_test}
@@ -119,9 +120,22 @@ describe "Trace32 hardening":
         expect(Trace32Parser.parse_register_value("0x1a").unwrap()).to_equal(26)
 
 describe "Emulation, FrameInspector, and QemuRunner hardening":
+    it "formats logpoint MI commands safely without double-escaping or format-string risk":
+        val hit_cmd = BreakpointManager.format_log_message_command(1, "hit").unwrap()
+        expect(hit_cmd).to_equal("interpreter-exec console \"commands 1\\nprintf \\\"%s\\\\n\\\", \\\"hit\\\"\\ncontinue\\nend\"")
+        val pct_cmd = BreakpointManager.format_log_message_command(2, "100% done").unwrap()
+        expect(pct_cmd).to_equal("interpreter-exec console \"commands 2\\nprintf \\\"%s\\\\n\\\", \\\"100% done\\\"\\ncontinue\\nend\"")
+        val esc_cmd = BreakpointManager.format_log_message_command(3, "a\"b\\c").unwrap()
+        expect(esc_cmd).to_equal("interpreter-exec console \"commands 3\\nprintf \\\"%s\\\\n\\\", \\\"a\\\\\\\"b\\\\\\\\c\\\"\\ncontinue\\nend\"")
+        expect(BreakpointManager.format_log_message_command(1, "bad\nline").is_err()).to_equal(true)
+        expect(BreakpointManager.format_log_message_command(1, "bad\rline").is_err()).to_equal(true)
+        expect(BreakpointManager.format_log_message_command(1, "bad\0line").is_err()).to_equal(true)
+
     it "rejects unsafe ELF paths in emulate_flash_program":
         expect(emulate_flash_program([]).is_err()).to_equal(true)
         expect(emulate_flash_program(["-bad.elf"]).is_err()).to_equal(true)
+        expect(emulate_flash_program(["fw.elf 0x08000000"]).is_err()).to_equal(true)
+        expect(emulate_flash_program(["fw.elf\tverify"]).is_err()).to_equal(true)
         expect(emulate_flash_program(["a;rm -rf /.elf"]).is_err()).to_equal(true)
         expect(emulate_flash_program(["a'b.elf"]).is_err()).to_equal(true)
         expect(emulate_flash_program(["a\"b.elf"]).is_err()).to_equal(true)
