@@ -3,9 +3,55 @@
 # lldb-dap speaks DAP natively over stdio, so this adapter manages the
 # subprocess lifetime and DAP JSON-RPC framing.
 
-use std.nogc_sync_mut.io.process_ops.{shell, ProcessResult}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_run_bounded, ProcessResult}
+use std.io_runtime.{env_get_or, file_exists, file_delete, file_write_exact, dir_remove, thread_sleep}
+use std.common.base_encoding.base64.{base64_encode_bytes, base64_decode_bytes_strict}
 use std.nogc_async_mut.debug.coordinator.{VarInfo, FrameInfo, LocationInfo}
 use app.dap.nogc_sync_mut.adapter.mod.{DebugAdapter, AdapterCapabilities, AdapterConfig}
+
+val LLDB_MAX_CONTENT_LENGTH: i32 = 16777216
+val LLDB_MAX_MEMORY_READ: i32 = 16777216
+val LLDB_MAX_PARSE_ITEMS: i32 = 100000
+
+fn _lldb_is_digits_only(s: text) -> bool:
+    if s.byte_len() == 0:
+        return false
+    for ch in s.chars():
+        if ch < "0" or ch > "9":
+            return false
+    true
+
+fn _lldb_has_control_crlf_or_nul(s: text) -> bool:
+    for ch in s.chars():
+        if ch == "\n" or ch == "\r" or ch.char_code_at(0) == 0:
+            return true
+    false
+
+fn _lldb_json_escape(s: text) -> text:
+    var parts: [text] = []
+    for ch in s.chars():
+        if ch == "\"":
+            parts.push("\\\"")
+        elif ch == "\\":
+            parts.push("\\\\")
+        elif ch == "\n":
+            parts.push("\\n")
+        elif ch == "\r":
+            parts.push("\\r")
+        elif ch == "\t":
+            parts.push("\\t")
+        elif ch.char_code_at(0) < 32:
+            val code = ch.char_code_at(0) as i32
+            parts.push("\\u00" + LldbDapAdapter.hex_digit(code / 16) + LldbDapAdapter.hex_digit(code % 16))
+        else:
+            parts.push(ch)
+    parts.join("")
+
+fn _lldb_parent_dir(path: text) -> text:
+    val idx = path.last_index_of("/") ?? -1
+    if idx <= 0:
+        return ""
+    path.slice(0, idx)
 
 # ============================================================================
 # DAP Content-Length framing helpers (pure functions for testability)
@@ -17,7 +63,7 @@ pub fn dap_encode(body: text) -> text:
     "Content-Length: {length}\r\n\r\n{body}"
 
 # Parse a DAP Content-Length header, returning the expected body length.
-# Returns -1 on malformed input.
+# Returns -1 on malformed, negative, or oversized input.
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
 pub fn dap_parse_content_length(header: text) -> i32:
     val trimmed = header.trim()
@@ -25,17 +71,26 @@ pub fn dap_parse_content_length(header: text) -> i32:
         return -1
     val after_colon = trimmed.slice(15, trimmed.byte_len())
     val num_str = after_colon.trim()
-    val parsed = num_str.parse_int() ?? -1
-    parsed
+    if not _lldb_is_digits_only(num_str):
+        return -1
+    var total: i64 = 0
+    val limit = LLDB_MAX_CONTENT_LENGTH as i64
+    for ch in num_str.chars():
+        val digit = (ch.char_code_at(0) - "0".char_code_at(0)) as i64
+        if total > (limit - digit) / 10:
+            return -1
+        total = total * 10 + digit
+    total as i32
 
 # Build a DAP JSON-RPC request
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
 pub fn dap_request(seq: i32, command: text, arguments: text) -> text:
-    if arguments.len() == 0:
-        return "{\"seq\":{seq},\"type\":\"request\",\"command\":\"{command}\"}"
-    "{\"seq\":{seq},\"type\":\"request\",\"command\":\"{command}\",\"arguments\":{arguments}}"
+    val esc_cmd = _lldb_json_escape(command)
+    if arguments.byte_len() == 0:
+        return "{\"seq\":{seq},\"type\":\"request\",\"command\":\"{esc_cmd}\"}"
+    "{\"seq\":{seq},\"type\":\"request\",\"command\":\"{esc_cmd}\",\"arguments\":{arguments}}"
 
-# Extract a text field from a flat JSON object (simple key lookup)
+# Extract a text field from a flat JSON object (simple key lookup, escape-aware)
 pub fn json_get_text(json: text, key: text) -> text:
     val search = "\"{key}\":"
     val idx = json.index_of(search)
@@ -45,21 +100,36 @@ pub fn json_get_text(json: text, key: text) -> text:
     val after = json.slice(after_start, json.byte_len())
     val trimmed = after.trim()
     if trimmed.starts_with("\""):
-        var end = 1
-        while end < trimmed.len():
-            if trimmed.slice(end, end + 1) == "\"":
-                break
-            end = end + 1
-        if end >= trimmed.len():
-            return ""
-        return trimmed.slice(1, end)
-    var end_idx = 0
-    while end_idx < trimmed.len():
-        val ch = trimmed.slice(end_idx, end_idx + 1)
+        var parts: [text] = []
+        var escaped = false
+        var first = true
+        for ch in trimmed.chars():
+            if first:
+                first = false
+                continue
+            if escaped:
+                if ch == "n":
+                    parts.push("\n")
+                elif ch == "r":
+                    parts.push("\r")
+                elif ch == "t":
+                    parts.push("\t")
+                else:
+                    parts.push(ch)
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                return parts.join("")
+            else:
+                parts.push(ch)
+        return ""
+    var val_parts: [text] = []
+    for ch in trimmed.chars():
         if ch == "," or ch == "}" or ch == "]":
             break
-        end_idx = end_idx + 1
-    trimmed.slice(0, end_idx).trim()
+        val_parts.push(ch)
+    val_parts.join("").trim()
 
 # Extract a boolean field from JSON
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
@@ -99,33 +169,43 @@ impl LldbDapAdapter:
             Err(err):
                 return Err(err)
 
-        # Generate unique FIFO names
-        val ts = shell("date +%s%N").stdout.trim()
-        val fifo_in = "/tmp/simple_lldb_dap_{ts}_in"
-        val fifo_out = "/tmp/simple_lldb_dap_{ts}_out"
+        # Create private owner-only temp directory and mode-0600 FIFOs (no symlink race)
+        val mkd = process_run("mktemp", ["-d", "/tmp/simple_lldb_dap.XXXXXX"])
+        if mkd.2 != 0:
+            return Err("failed to create private temp directory: {mkd.1}")
+        val tmp_dir = mkd.0.trim()
+        if tmp_dir.byte_len() == 0 or _lldb_has_control_crlf_or_nul(tmp_dir):
+            return Err("invalid temp directory path returned by mktemp")
+        val fifo_in = "{tmp_dir}/in"
+        val fifo_out = "{tmp_dir}/out"
 
-        # Create FIFOs
-        val mk1 = shell("mkfifo {fifo_in}")
-        if mk1.exit_code != 0:
-            return Err("failed to create input FIFO: {mk1.stderr}")
-        val mk2 = shell("mkfifo {fifo_out}")
-        if mk2.exit_code != 0:
-            shell("rm -f {fifo_in}")
-            return Err("failed to create output FIFO: {mk2.stderr}")
+        val mk1 = process_run("mkfifo", ["-m", "600", fifo_in])
+        if mk1.2 != 0:
+            dir_remove(tmp_dir, true)
+            return Err("failed to create input FIFO: {mk1.1}")
+        val mk2 = process_run("mkfifo", ["-m", "600", fifo_out])
+        if mk2.2 != 0:
+            file_delete(fifo_in)
+            dir_remove(tmp_dir, true)
+            return Err("failed to create output FIFO: {mk2.1}")
 
-        # Launch lldb-dap with stdin/stdout redirected through FIFOs
-        val start_result = shell("sh -c 'exec 3<>\"{fifo_in}\"; exec 4<>\"{fifo_out}\"; {lldb_dap_bin} <&3 >&4 2>&1 & echo $!'")
-        if start_result.exit_code != 0:
-            shell("rm -f {fifo_in} {fifo_out}")
-            return Err("failed to start lldb-dap: {start_result.stderr}")
+        # Launch lldb-dap with stdin/stdout redirected through FIFOs using positional args (no shell interpolation)
+        val start_result = process_run("sh", ["-c", "exec 3<>\"$1\"; exec 4<>\"$2\"; exec \"$3\" <&3 >&4 2>&1 & echo $!", "--", fifo_in, fifo_out, lldb_dap_bin])
+        if start_result.2 != 0:
+            file_delete(fifo_in)
+            file_delete(fifo_out)
+            dir_remove(tmp_dir, true)
+            return Err("failed to start lldb-dap: {start_result.1}")
 
-        val pid = start_result.stdout.trim()
-        if pid.len() == 0:
-            shell("rm -f {fifo_in} {fifo_out}")
-            return Err("failed to capture lldb-dap pid")
+        val pid = start_result.0.trim()
+        if not _lldb_is_digits_only(pid):
+            file_delete(fifo_in)
+            file_delete(fifo_out)
+            dir_remove(tmp_dir, true)
+            return Err("failed to capture valid lldb-dap pid")
 
         # Small delay for lldb-dap to start
-        shell("sleep 0.3")
+        thread_sleep(300)
 
         var adapter = LldbDapAdapter(
             fifo_in: fifo_in,
@@ -156,32 +236,23 @@ impl LldbDapAdapter:
 
     # Find the lldb-dap binary on the system
     static fn find_lldb_dap_binary() -> Result<text, text>:
-        # Try lldb-dap first (LLDB 17+)
-        val dap = shell("which lldb-dap 2>/dev/null")
-        if dap.exit_code == 0:
-            return Ok(dap.stdout.trim())
-
-        # Try versioned names
-        val dap18 = shell("which lldb-dap-18 2>/dev/null")
-        if dap18.exit_code == 0:
-            return Ok(dap18.stdout.trim())
-
-        val dap17 = shell("which lldb-dap-17 2>/dev/null")
-        if dap17.exit_code == 0:
-            return Ok(dap17.stdout.trim())
-
-        # Try lldb-vscode (older name, pre-17)
-        val vscode = shell("which lldb-vscode 2>/dev/null")
-        if vscode.exit_code == 0:
-            return Ok(vscode.stdout.trim())
+        # Try lldb-dap first (LLDB 17+) and versioned names without shell interpolation
+        val candidates = ["lldb-dap", "lldb-dap-18", "lldb-dap-17", "lldb-vscode"]
+        for cand in candidates:
+            val found = process_run("which", [cand])
+            if found.2 == 0:
+                val bin = found.0.trim()
+                if bin.byte_len() > 0 and not _lldb_has_control_crlf_or_nul(bin):
+                    return Ok(bin)
 
         # Check user-local installs
-        val home = shell("echo $HOME").stdout.trim()
-        if home.len() > 0:
+        val home = env_get_or("HOME", "").trim()
+        if home.byte_len() > 0 and not _lldb_has_control_crlf_or_nul(home):
             val local_path = "{home}/.local/bin/lldb-dap"
-            val probe = shell("test -x '{local_path}'")
-            if probe.exit_code == 0:
-                return Ok(local_path)
+            if file_exists(local_path):
+                val probe = process_run("test", ["-x", local_path])
+                if probe.2 == 0:
+                    return Ok(local_path)
 
         Err("lldb-dap not found (need LLDB 17+ with lldb-dap binary)")
 
@@ -193,44 +264,56 @@ impl LldbDapAdapter:
         self.seq = self.seq + 1
         current
 
+    # Write a framed message to the input FIFO via a private staging file (no shell injection, no ARG_MAX limit)
+    fn _write_fifo_message(message: text) -> Result<(), text>:
+        if message.byte_len() > LLDB_MAX_CONTENT_LENGTH + 4096:
+            return Err("DAP request exceeds maximum frame size")
+        val tmp_dir = _lldb_parent_dir(self.fifo_in)
+        if tmp_dir.byte_len() == 0:
+            return Err("invalid FIFO directory")
+        val stage = "{tmp_dir}/req_{self.seq}.msg"
+        if not file_write_exact(stage, message):
+            return Err("failed to stage DAP request")
+        val write_result = process_run_bounded("sh", ["-c", "cat \"$1\" > \"$2\"", "--", stage, self.fifo_in], 10000, 65536)
+        file_delete(stage)
+        if write_result.2 != 0:
+            return Err("failed to send DAP request: {write_result.1}")
+        Ok(())
+
     # Send a DAP request and read the response
     fn send_request(command: text, arguments: text) -> Result<text, text>:
         val seq_num = self.next_seq()
         val body = dap_request(seq_num, command, arguments)
         val message = dap_encode(body)
-
-        # Write message to lldb-dap stdin FIFO
-        # Use printf to preserve \r\n framing
-        val write_result = shell("printf '%s' '{message}' > {self.fifo_in}")
-        if write_result.exit_code != 0:
-            return Err("failed to send DAP request: {write_result.stderr}")
-
+        self._write_fifo_message(message)?
         # Read response from stdout FIFO
         self.read_response()
 
     # Read a DAP response from the stdout FIFO
     fn read_response() -> Result<text, text>:
-        # Read the Content-Length header line
-        val header_result = shell("timeout 10 head -n1 {self.fifo_out}")
-        if header_result.exit_code != 0:
+        # Read the Content-Length header line without shell interpolation
+        val header_result = process_run_bounded("timeout", ["10", "head", "-n1", self.fifo_out], 11000, 4096)
+        if header_result.2 != 0:
             return Err("timeout reading DAP response header")
 
-        val header = header_result.stdout.trim()
+        val header = header_result.0.trim()
         val content_length = dap_parse_content_length(header)
-        if content_length < 0:
-            return Err("malformed DAP response header: {header}")
+        if content_length <= 0 or content_length > LLDB_MAX_CONTENT_LENGTH:
+            return Err("malformed or oversized DAP response header: {header}")
 
-        # Skip the blank line, then read exactly content_length bytes
-        val body_result = shell("timeout 10 sh -c 'read -r blank; head -c {content_length}' < {self.fifo_out}")
-        if body_result.exit_code != 0:
+        # Skip the blank line, then read exactly content_length bytes via positional args
+        val body_result = process_run_bounded("timeout", ["10", "sh", "-c", "read -r _blank && head -c \"$1\" < \"$2\"", "--", "{content_length}", self.fifo_out], 11000, LLDB_MAX_CONTENT_LENGTH as i64)
+        if body_result.2 != 0:
             return Err("timeout reading DAP response body")
 
-        val body = body_result.stdout
+        val body = body_result.0
+        if body.byte_len() < content_length:
+            return Err("truncated DAP response body")
         # Check for success
         val success = json_get_bool(body, "success")
         if not success:
             val msg = json_get_text(body, "message")
-            if msg.len() > 0:
+            if msg.byte_len() > 0:
                 return Err(msg)
             # Some responses (events) don't have success field — treat as ok
             if body.contains("\"type\":\"event\""):
@@ -251,13 +334,14 @@ impl LldbDapAdapter:
         self.attached
 
     fn attach(program: text, args: [text]) -> Result<text, text>:
-        # Build arguments JSON array
+        # Build JSON-escaped arguments array
         var arg_parts: [text] = []
         for arg in args:
-            arg_parts.push("\"{arg}\"")
+            arg_parts.push("\"{_lldb_json_escape(arg)}\"")
         val args_json = "[{arg_parts.join(",")}]"
+        val esc_program = _lldb_json_escape(program)
 
-        val launch_args = "{\"program\":\"{program}\",\"args\":{args_json},\"cwd\":\".\",\"stopOnEntry\":true}"
+        val launch_args = "{\"program\":\"{esc_program}\",\"args\":{args_json},\"cwd\":\".\",\"stopOnEntry\":true}"
         val result = self.send_request("launch", launch_args)?
         self.attached = true
         self.program = program
@@ -367,7 +451,8 @@ impl LldbDapAdapter:
             "write": "write"
             "access": "readWrite"
             _: "write"
-        val args = "{\"dataId\":\"{expr}\",\"accessType\":\"{access_type}\"}"
+        val esc_expr = _lldb_json_escape(expr)
+        val args = "{\"dataId\":\"{esc_expr}\",\"accessType\":\"{access_type}\"}"
         val result = self.send_request("setDataBreakpoints", "{\"breakpoints\":[{args}]}")?
         Ok(0)
 
@@ -401,7 +486,8 @@ impl LldbDapAdapter:
     fn evaluate(expr: text) -> Result<text, text>:
         if not self.attached:
             return Err("not attached")
-        val args = "{\"expression\":\"{expr}\",\"context\":\"watch\"}"
+        val esc_expr = _lldb_json_escape(expr)
+        val args = "{\"expression\":\"{esc_expr}\",\"context\":\"watch\"}"
         val result = self.send_request("evaluate", args)?
         val value = json_get_text(result, "result")
         Ok(value)
@@ -437,36 +523,33 @@ impl LldbDapAdapter:
     fn read_memory(addr: i64, size: i32) -> Result<[i32], text>:
         if not self.attached:
             return Err("not attached")
+        if size < 0 or size > LLDB_MAX_MEMORY_READ:
+            return Err("invalid memory read size: {size}")
         val hex_addr = LldbDapAdapter.to_hex(addr)
         val args = "{\"memoryReference\":\"{hex_addr}\",\"count\":{size}}"
         val result = self.send_request("readMemory", args)?
-        # Response contains base64-encoded data; decode via shell
+        # Decode base64 in pure Simple (no shell)
         val b64_data = json_get_text(result, "data")
-        if b64_data.len() == 0:
+        if b64_data.byte_len() == 0:
             return Ok([])
-        val decoded = shell("echo '{b64_data}' | base64 -d | od -An -tu1")
+        val raw = base64_decode_bytes_strict(b64_data)?
         var bytes: [i32] = []
-        for part in decoded.stdout.split(" "):
-            val trimmed = part.trim()
-            if trimmed.len() > 0:
-                val byte_val = trimmed.parse_int() ?? -1
-                if byte_val >= 0:
-                    bytes.push(byte_val)
+        for b in raw:
+            bytes.push((b as i32) & 255)
         Ok(bytes)
 
     fn write_memory(addr: i64, data: [i32]) -> Result<text, text>:
         if not self.attached:
             return Err("not attached")
-        # Encode data as base64 via shell
-        var hex_parts: [text] = []
+        if data.len() > LLDB_MAX_MEMORY_READ:
+            return Err("memory write exceeds limit")
+        # Encode base64 in pure Simple (no shell)
+        var raw: [u8] = []
         for byte in data:
-            val hi = LldbDapAdapter.hex_digit(byte / 16)
-            val lo = LldbDapAdapter.hex_digit(byte % 16)
-            hex_parts.push(hi)
-            hex_parts.push(lo)
-        val hex_str = hex_parts.join("")
-        val b64_result = shell("echo '{hex_str}' | xxd -r -p | base64 -w0")
-        val b64_data = b64_result.stdout.trim()
+            if byte < 0 or byte > 255:
+                return Err("byte value out of range [0, 255]: {byte}")
+            raw.push(byte as u8)
+        val b64_data = base64_encode_bytes(raw)
         val hex_addr = LldbDapAdapter.to_hex(addr)
         val args = "{\"memoryReference\":\"{hex_addr}\",\"data\":\"{b64_data}\"}"
         self.send_request("writeMemory", args)?
@@ -478,7 +561,8 @@ impl LldbDapAdapter:
         if not self.attached:
             return Err("not attached")
         # Use LLDB evaluate to read register
-        val args = "{\"expression\":\"${reg_name}\",\"context\":\"watch\"}"
+        val esc_reg = _lldb_json_escape(reg_name)
+        val args = "{\"expression\":\"${esc_reg}\",\"context\":\"watch\"}"
         val result = self.send_request("evaluate", args)?
         val value_str = json_get_text(result, "result")
         val value = LldbDapAdapter.parse_hex_i64(value_str)
@@ -494,7 +578,7 @@ impl LldbDapAdapter:
         var regs: Dict<text, i64> = {}
         for line in output.split("\n"):
             val trimmed = line.trim()
-            if trimmed.len() == 0:
+            if trimmed.byte_len() == 0:
                 continue
             # Format: "regname = 0xvalue"
             val parts = trimmed.split("=")
@@ -508,8 +592,9 @@ impl LldbDapAdapter:
     fn write_register(reg_name: text, value: i64) -> Result<text, text>:
         if not self.attached:
             return Err("not attached")
+        val esc_reg = _lldb_json_escape(reg_name)
         val hex_val = LldbDapAdapter.to_hex(value)
-        val args = "{\"expression\":\"register write {reg_name} {hex_val}\",\"context\":\"repl\"}"
+        val args = "{\"expression\":\"register write {esc_reg} {hex_val}\",\"context\":\"repl\"}"
         self.send_request("evaluate", args)?
         Ok("register {reg_name} set")
 
@@ -542,7 +627,8 @@ impl LldbDapAdapter:
             else:
                 all_bps.push("{\"line\":{l}}")
         val bps_json = all_bps.join(",")
-        val args = "{\"source\":{\"path\":\"{file}\"},\"breakpoints\":[{bps_json}]}"
+        val esc_file = _lldb_json_escape(file)
+        val args = "{\"source\":{\"path\":\"{esc_file}\"},\"breakpoints\":[{bps_json}]}"
         self.send_request("setBreakpoints", args)?
         Ok(line)
 
@@ -566,15 +652,21 @@ impl LldbDapAdapter:
             val seq_num = self.next_seq()
             val body = dap_request(seq_num, "disconnect", "{\"terminateDebuggee\":true}")
             val message = dap_encode(body)
-            shell("printf '%s' '{message}' > {self.fifo_in}")
-            shell("sleep 0.2")
+            val _ = self._write_fifo_message(message)
+            thread_sleep(200)
             self.attached = false
         self.cleanup()
 
     fn cleanup():
-        if self.pid.len() > 0:
-            shell("kill {self.pid} 2>/dev/null")
-        shell("rm -f {self.fifo_in} {self.fifo_out}")
+        if _lldb_is_digits_only(self.pid):
+            process_run("kill", [self.pid])
+        if self.fifo_in.byte_len() > 0:
+            file_delete(self.fifo_in)
+        if self.fifo_out.byte_len() > 0:
+            file_delete(self.fifo_out)
+        val tmp_dir = _lldb_parent_dir(self.fifo_in)
+        if tmp_dir.starts_with("/tmp/simple_lldb_dap."):
+            dir_remove(tmp_dir, true)
 
     # --- Static Helpers ---
 
@@ -583,38 +675,41 @@ impl LldbDapAdapter:
         for l in lines:
             bp_entries.push("{\"line\":{l}}")
         val bps = bp_entries.join(",")
-        "{\"source\":{\"path\":\"{file}\"},\"breakpoints\":[{bps}]}"
+        val esc_file = _lldb_json_escape(file)
+        "{\"source\":{\"path\":\"{esc_file}\"},\"breakpoints\":[{bps}]}"
 
     static fn build_rich_bp_entry(line: i32, condition: Option<text>,
                                    hit_condition: Option<text>, log_message: Option<text>) -> text:
         var cond_part = ""
         match condition:
             Some(c):
-                cond_part = ",\"condition\":\"{c}\""
-            nil: pass
+                cond_part = ",\"condition\":\"{_lldb_json_escape(c)}\""
+            None: pass
         var hit_part = ""
         match hit_condition:
             Some(h):
-                hit_part = ",\"hitCondition\":\"{h}\""
-            nil: pass
+                hit_part = ",\"hitCondition\":\"{_lldb_json_escape(h)}\""
+            None: pass
         var log_part = ""
         match log_message:
             Some(m):
-                log_part = ",\"logMessage\":\"{m}\""
-            nil: pass
+                log_part = ",\"logMessage\":\"{_lldb_json_escape(m)}\""
+            None: pass
         "{\"line\":{line}{cond_part}{hit_part}{log_part}}"
 
     static fn parse_variables(json: text) -> Result<[VarInfo], text>:
         var result: [VarInfo] = []
         var pos = json.index_of("\"name\"")
-        while pos >= 0:
+        var count = 0
+        while pos >= 0 and count < LLDB_MAX_PARSE_ITEMS:
             val chunk = json.slice(pos, json.byte_len())
             val name = json_get_text(chunk, "name")
             val vl = json_get_text(chunk, "value")
             val type_name = json_get_text(chunk, "type")
             result.push(VarInfo.of(name, vl, type_name))
+            count = count + 1
             val next_search = pos + 6
-            if next_search >= json.len():
+            if next_search >= json.byte_len():
                 break
             val rest = json.slice(next_search, json.byte_len())
             val next_pos = rest.index_of("\"name\"")
@@ -627,7 +722,7 @@ impl LldbDapAdapter:
         var result: [FrameInfo] = []
         var pos = json.index_of("\"id\"")
         var frame_idx = 0
-        while pos >= 0:
+        while pos >= 0 and frame_idx < LLDB_MAX_PARSE_ITEMS:
             val chunk = json.slice(pos, json.byte_len())
             val id = json_get_int(chunk, "id")
             val func_name = json_get_text(chunk, "name")
@@ -640,7 +735,7 @@ impl LldbDapAdapter:
             result.push(FrameInfo.of(frame_idx, func_name, file, line))
             frame_idx = frame_idx + 1
             val next_search = pos + 4
-            if next_search >= json.len():
+            if next_search >= json.byte_len():
                 break
             val rest = json.slice(next_search, json.byte_len())
             val next_pos = rest.index_of("\"id\"")
@@ -652,6 +747,10 @@ impl LldbDapAdapter:
     static fn to_hex(value: i64) -> text:
         if value == 0:
             return "0x0"
+        if value < 0:
+            if value == -9223372036854775808:
+                return "-0x8000000000000000"
+            return "-{LldbDapAdapter.to_hex(0 - value)}"
         var n = value
         var parts: [text] = []
         while n > 0:
