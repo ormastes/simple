@@ -73,7 +73,14 @@
 #    If skips leave ZERO executable binaries and no offenders, the verdict is
 #    ERROR — nothing was checked, never PASS.
 # 3b. For each remaining binary, run each supported command on a three-line
-#    hello world in a private temp directory, under `timeout` when available.
+#    hello world (`src/hello.spl`) in a private, committed one-file git
+#    checkout, with cwd in that checkout, under `timeout` when available.
+#    Running inside the scanned repo root would trigger full-tree SCV cold
+#    scans (180s timeout on compile), and an out-of-checkout or root-level
+#    entry is rejected by SCV admission (source-inventory-scope-unsupported).
+#    SIMPLE_ASSET_ROOT (never SIMPLE_PROJECT_ROOT) points back at the scanned
+#    repo root so native-build still locates src/runtime/ without redirecting
+#    SCV admission away from the tiny probe checkout.
 # 4. Take the exit status DIRECTLY into a variable on the line after the
 #    invocation. NEVER through a pipe: a pipeline's `$?` is the LAST
 #    command's status, and this repo has produced false greens exactly that
@@ -226,15 +233,56 @@ PB_BAD=0
 PB_BADNAMES=''
 
 probe_binary() {
-    _label="$1"; _exe="$2"; _wd="$3"
-    _hello="$_wd/hello.spl"
+    _label="$1"; _exe="$2"; _wd="$3"; _asset_root="${4:-}"; _ptriple="${5:-}"
+    _hello_rel="src/hello.spl"
+    _hello="$_wd/$_hello_rel"
     _out="$_wd/out.txt"
-    write_hello "$_hello"
     _local_bad=0
+    if ! mkdir -p "$_wd/src"; then
+        PB_BAD=$((PB_BAD + 1))
+        PB_BADNAMES="$PB_BADNAMES $_label:probe-setup(fail,rc=2)"
+        return 1
+    fi
+    write_hello "$_hello"
+    # Stage binaries enforce SCV admission against the cwd git checkout and
+    # require a non-root entry (src/hello.spl). Give each probe its own tiny
+    # committed checkout and clear inherited git/SCV vars so hooks or parent
+    # builds cannot redirect admission back onto the large repo.
+    if ! (
+        unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+            SIMPLE_PROJECT_ROOT SIMPLE_SCV_SNAPSHOT_ROOT \
+            SIMPLE_SCV_SOURCE_INVENTORY_DIGEST SIMPLE_SCV_INVENTORY_GENERATION
+        cd "$_wd" \
+        && git init -q . >/dev/null 2>&1 \
+        && git -c core.autocrlf=false add "$_hello_rel" >/dev/null 2>&1 \
+        && git -c user.email=fx@example.invalid -c user.name=fx commit -qm probe >/dev/null 2>&1
+    ); then
+        PB_BAD=$((PB_BAD + 1))
+        PB_BADNAMES="$PB_BADNAMES $_label:probe-git-init(fail,rc=2)"
+        return 1
+    fi
+    _probe_asset="${SIMPLE_ASSET_ROOT:-$_asset_root}"
+    _nb_target=''
+    case "$_ptriple" in
+        *-pc-windows-msvc) _nb_target="--target=$_ptriple" ;;
+    esac
+
+    _run_in_wd() {
+        (
+            unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+                SIMPLE_PROJECT_ROOT SIMPLE_SCV_SNAPSHOT_ROOT \
+                SIMPLE_SCV_SOURCE_INVENTORY_DIGEST SIMPLE_SCV_INVENTORY_GENERATION
+            cd "$_wd" || exit 2
+            [ -n "$_probe_asset" ] && export SIMPLE_ASSET_ROOT="$_probe_asset"
+            run_probe "$_exe" "$_out" "$@"
+            exit "$PROBE_RC"
+        )
+        PROBE_RC=$?
+    }
 
     # Liveness precondition. A binary whose --version fails is not merely
     # broken at its job, it is not running at all.
-    run_probe "$_exe" "$_out" --version
+    _run_in_wd --version
     PB_RUNS=$((PB_RUNS + 1))
     _cls=$(classify_rc "$PROBE_RC")
     [ "$CFG_VERBOSE" -eq 1 ] && printf '%s:   %s --version -> rc=%s (%s)\n' \
@@ -243,17 +291,20 @@ probe_binary() {
         _local_bad=1
         PB_BAD=$((PB_BAD + 1))
         PB_BADNAMES="$PB_BADNAMES $_label:--version($_cls,rc=$PROBE_RC)"
+        [ "$CFG_VERBOSE" -eq 1 ] && [ -s "$_out" ] && tail -n 3 "$_out" | sed "s/^/$SELF_NAME:     /"
     fi
 
     for _cmd in $CFG_COMMANDS; do
         case "$_cmd" in
             compile)
-                run_probe "$_exe" "$_out" compile "$_hello" --format=smf \
-                    -o "$_wd/hello.smf"
+                _run_in_wd compile "$_hello_rel" --format=smf -o hello.smf
                 ;;
             native-build)
-                run_probe "$_exe" "$_out" native-build "$_hello" \
-                    -o "$_wd/hello.bin"
+                if [ -n "$_nb_target" ]; then
+                    _run_in_wd native-build "$_nb_target" "$_hello_rel" -o hello.bin
+                else
+                    _run_in_wd native-build "$_hello_rel" -o hello.bin
+                fi
                 ;;
             *)
                 # Unreachable by construction; fail loudly rather than skip.
@@ -268,6 +319,7 @@ probe_binary() {
             _local_bad=1
             PB_BAD=$((PB_BAD + 1))
             PB_BADNAMES="$PB_BADNAMES $_label:$_cmd($_cls,rc=$PROBE_RC)"
+            [ "$CFG_VERBOSE" -eq 1 ] && [ -s "$_out" ] && tail -n 3 "$_out" | sed "s/^/$SELF_NAME:     /"
         fi
     done
 
@@ -331,7 +383,10 @@ SCAN_SKIPNAMES=''
 SCAN_ERR=''
 
 scan_tree() {
-    _root="$1"
+    _root=$(cd "$1" && pwd) || {
+        SCAN_ERR="cannot resolve root $1"
+        return 0
+    }
     SCAN_BINS=0; SCAN_RUNS=0; SCAN_BAD=0; SCAN_BADNAMES=''; SCAN_ERR=''
     SCAN_SKIP=0; SCAN_SKIPNAMES=''
     PB_RUNS=0; PB_BAD=0; PB_BADNAMES=''
@@ -359,6 +414,7 @@ scan_tree() {
         _n=$((_n + 1))
         # @workaround bug=native_build_entry_main_undefined_when_source_path_has_dot_2026_10_20 reason=dotted-source-dir-drops-__simple_main
         _wd="$TMPROOT/probe_$_n"
+        rm -rf "$_wd"
         mkdir -p "$_wd" || { SCAN_ERR="could not create $_wd"; return 0; }
         _exe=''
 
@@ -432,7 +488,7 @@ scan_tree() {
             continue
         fi
         printf '%s: probing %s\n' "$SELF_NAME" "$_p"
-        probe_binary "$_p" "$_exe" "$_wd" </dev/null
+        probe_binary "$_p" "$_exe" "$_wd" "$_root" "$_ptriple" </dev/null
         SCAN_BINS=$((SCAN_BINS + 1))
     done < "$TMPROOT/stage-paths"
 
@@ -747,6 +803,46 @@ exit 0
         _pass=$((_pass + 1))
     else
         _bad="$_bad partial-inventory"
+    fi
+
+    # 15: probe isolation -- each probe runs inside its own committed one-file
+    # git checkout at src/hello.spl (not the scanned repo root, not a root-level
+    # entry), with SIMPLE_PROJECT_ROOT/GIT_DIR cleared and SIMPLE_ASSET_ROOT
+    # pointing back at the scanned repo root.
+    _total=$((_total + 1))
+    _d="$TMPROOT/fx_probe_scv_iso"
+    _scv_check='#!/bin/sh
+case "$1" in
+  --version) exit 0 ;;
+esac
+_top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 11
+_top_dir=$(cd "$_top" && pwd) || exit 12
+[ "$_top_dir" = "$(pwd)" ] || exit 12
+[ -z "${SIMPLE_PROJECT_ROOT:-}" ] || exit 13
+[ -z "${GIT_DIR:-}" ] || exit 14
+[ -n "${SIMPLE_ASSET_ROOT:-}" ] || exit 15
+[ -d "$SIMPLE_ASSET_ROOT/bootstrap" ] || exit 16
+case "$1" in
+  compile)      [ "$2" = "src/hello.spl" ] && [ -f "$2" ] || exit 17 ;;
+  native-build) [ "$2" = "src/hello.spl" ] && [ -f "$2" ] || exit 18 ;;
+  *) exit 19 ;;
+esac
+git ls-files --error-unmatch src/hello.spl >/dev/null 2>&1 || exit 20
+exit 0
+'
+    make_fake_repo "$_d" "$_scv_check"
+    (
+        SIMPLE_PROJECT_ROOT="$_d"
+        GIT_DIR="$_d/.git"
+        export SIMPLE_PROJECT_ROOT GIT_DIR
+        unset SIMPLE_ASSET_ROOT
+        scan_tree "$_d"
+        [ -z "$SCAN_ERR" ] && [ "$SCAN_BAD" -eq 0 ] && [ "$SCAN_RUNS" -eq 3 ]
+    )
+    if [ $? -eq 0 ]; then
+        _pass=$((_pass + 1))
+    else
+        _bad="$_bad fixture15_probe_scv_isolation"
     fi
 
     printf '%s: selftest %s/%s fixtures correct\n' "$SELF_NAME" "$_pass" "$_total"

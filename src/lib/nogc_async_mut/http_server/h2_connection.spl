@@ -423,9 +423,12 @@ class H2Connection:
             hpack.push(72)
             _append_hpack_string(hpack, "{st}")
         for pair in resp.headers:
-            # RFC 9113 8.2: names in lower case, nothing about the connection.
+            # RFC 9113 8.2: names in lower case, nothing about the connection,
+            # no pseudo-headers, and no CR/LF/NUL in name or value.
             val name = pair.0.lower()
-            if name != "connection" and name != "keep-alive" and name != "transfer-encoding" and name != "upgrade" and name != "proxy-connection":
+            if (name.len() > 0 and not name.starts_with(":") and
+                not _h2_has_crlf_or_nul(pair.0) and not _h2_has_crlf_or_nul(pair.1) and
+                name != "connection" and name != "keep-alive" and name != "transfer-encoding" and name != "upgrade" and name != "proxy-connection"):
                 hpack.push(0)
                 _append_hpack_string(hpack, name)
                 _append_hpack_string(hpack, pair.1)
@@ -700,8 +703,11 @@ class H2Connection:
                 for sid in self.streams.keys():
                     var stream = self.streams[sid]
                     self.streams.remove(sid)
-                    stream.adjust_send_window(delta)
-                    too_large = too_large or stream.send_window > H2_MAX_WINDOW
+                    if delta > H2_MAX_WINDOW - stream.send_window:
+                        too_large = true
+                    else:
+                        stream.adjust_send_window(delta)
+                        too_large = too_large or stream.send_window > H2_MAX_WINDOW
                     self.streams[sid] = stream
                 if too_large:
                     self.queue_goaway(self.last_stream_id, H2_ERR_FLOW_CONTROL_ERROR)
@@ -778,18 +784,18 @@ class H2Connection:
             self.idle.take_back()
         if wf.stream_id == 0:
             # Connection-level window update
-            self.send_window = self.send_window + wf.increment
-            if self.send_window > H2_MAX_WINDOW:
+            if wf.increment > H2_MAX_WINDOW - self.send_window:
                 self.queue_goaway(self.last_stream_id, H2_ERR_FLOW_CONTROL_ERROR)
                 return
+            self.send_window = self.send_window + wf.increment
         else:
             if self.streams.contains_key(wf.stream_id):
                 var s = self.streams[wf.stream_id]
                 self.streams.remove(wf.stream_id)
-                s.adjust_send_window(wf.increment)
-                if s.send_window > H2_MAX_WINDOW:
+                if wf.increment > H2_MAX_WINDOW - s.send_window:
                     self._refuse_stream(wf.stream_id, H2_ERR_FLOW_CONTROL_ERROR)
                     return
+                s.adjust_send_window(wf.increment)
                 self.streams[wf.stream_id] = s
         self.send_answers()
 
@@ -962,9 +968,12 @@ class H2Connection:
         the request is complete — decode and buffer it for worker to drain.
         """
         val sid = df.stream_id
-        # Credit the connection-level receive window, also for refused data.
+        # RFC 9113 §6.9: reject flow-control violations before crediting window.
         val data_len = df.data.len()
         if data_len > 0:
+            if data_len > self.recv_window:
+                self.queue_goaway(self.last_stream_id, H2_ERR_FLOW_CONTROL_ERROR)
+                return
             self.recv_window = self.recv_window - data_len
             if self.recv_window < DEFAULT_CONNECTION_WINDOW / 2:
                 val increment = DEFAULT_CONNECTION_WINDOW - self.recv_window
@@ -981,6 +990,9 @@ class H2Connection:
         for id in self.streams.keys():
             held = held + self.streams[id].recv_data_bytes
         var s = self.streams[sid]
+        if data_len > s.recv_window:
+            self._refuse_stream(sid, H2_ERR_FLOW_CONTROL_ERROR)
+            return
         if held > self.max_connection_body or s.recv_data_bytes + data_len > self.max_body:
             self._refuse_stream(sid, H2_ERR_ENHANCE_YOUR_CALM)
             return
@@ -1002,6 +1014,9 @@ class H2Connection:
 
     me handle_rst_stream(rf: H2RstStreamFrame):
         """Process a RST_STREAM — forget the stream and its request."""
+        if rf.stream_id <= 0:
+            self.queue_goaway(self.last_stream_id, H2_ERR_PROTOCOL_ERROR)
+            return
         if self.streams.contains_key(rf.stream_id):
             self.resets.count(self.last_activity)
             if self.resets.too_many():
@@ -1046,6 +1061,16 @@ class H2Connection:
 # ============================================================================
 # Buffer helpers
 # ============================================================================
+
+fn _h2_has_crlf_or_nul(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b == 13 or b == 10 or b == 0:
+            return true
+        i = i + 1
+    false
 
 fn _slice_from(buf: [u8], start: i64) -> [u8]:
     """Return buf[start..] as a new [u8]."""
