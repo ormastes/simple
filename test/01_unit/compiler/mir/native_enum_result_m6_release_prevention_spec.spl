@@ -1,0 +1,165 @@
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Memory-safety prevention spec for M6 Result<Struct, E> and scalar enum release
+
+Verifies all negative safety invariants for
+`native_enum_and_result_with_a_value_never_freed_2026-12-26` under glibc
+`M_PERTURB=165` (and `SIMPLE_MEM_HARDEN=1 SIMPLE_ARRAY_FREE_QUARANTINE=1`):
+1. Escaping `Ok(r)` returned to caller (payload MUST stay live, zero UAF).
+2. `Err("boom")` branch (Err text literal payload MUST NOT be freed).
+3. Unit variant `Step.Wait` (unit singleton MUST NOT be freed and retains identity).
+4. Aliased `val x = ok(i); val y = x` (both borrowed match and escaping return).
+5. Nested `Result<Item, text>` passed to helper function (zero premature free).
+6. Inline `Ok(Item(...))` escaping and non-escaping paths, plus escaping `Step.Done`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Native Result<Struct, E> and scalar enum M6 release, safety prevention":
+    if host_os() != "linux":
+        skip("preserves memory safety on escaping, Err, unit, aliased, and helper-passed cases", "the link line uses Linux linker flags")
+    else:
+        it "never frees escaping Ok(r), Err literals, unit variants, aliases, or helper-passed Results":
+            step("Compile and run all negative memory-safety cases with glibc M_PERTURB")
+            val src = r"""struct Item:
+    path: text
+    size: i64
+
+enum Step:
+    Wait
+    Done(size: i64)
+
+fn ok(i: i64) -> Result<Item, text>:
+    Ok(Item(path: "ok-path", size: i))
+
+fn maybe_ok(i: i64) -> Result<Item, text>:
+    if i % 2 == 0:
+        Ok(Item(path: "even", size: i))
+    else:
+        Err("boom")
+
+fn step_mix(i: i64) -> Step:
+    if i % 3 == 0:
+        Step.Wait
+    else:
+        Step.Done(size: i)
+
+fn escape_ok_direct(i: i64) -> Item:
+    match ok(i):
+        Ok(r): r
+        Err(_): Item(path: "fallback", size: -1)
+
+fn escape_ok_via_var(i: i64) -> Item:
+    var out = Item(path: "init", size: 0)
+    match ok(i):
+        Ok(r): out = r
+        Err(_): ()
+    out
+
+fn read_res_helper(r: Result<Item, text>) -> i64:
+    match r:
+        Ok(it): it.size + it.path.len()
+        Err(msg): msg.len()
+
+fn pass_nested_to_helper(i: i64) -> i64:
+    val r = maybe_ok(i)
+    read_res_helper(r)
+
+fn alias_non_escaping(i: i64) -> i64:
+    val x = ok(i)
+    val y = x
+    match y:
+        Ok(r): r.size
+        Err(_): 0
+
+fn alias_escaping(i: i64) -> Result<Item, text>:
+    val x = ok(i)
+    val y = x
+    y
+
+fn inline_ok_escaping(i: i64) -> Item:
+    val res: Result<Item, text> = Ok(Item(path: "inline-esc", size: i))
+    match res:
+        Ok(r): r
+        Err(_): Item(path: "no", size: 0)
+
+fn escape_step(i: i64) -> Step:
+    val s = step_mix(i)
+    s
+
+fn churn_heap(n: i64) -> i64:
+    var acc = 0
+    for k in 0..n:
+        val tmp = Item(path: "churn", size: k)
+        acc = acc + tmp.size
+    acc
+
+fn main() -> i64:
+    # 1. Escaping Ok(r) returned to caller, verified after heap churn
+    val e1 = escape_ok_direct(123)
+    val e2 = escape_ok_via_var(456)
+    val e3 = inline_ok_escaping(789)
+    val _ = churn_heap(500)
+    val esc_sum = e1.size + e1.path.len() + e2.size + e2.path.len() + e3.size + e3.path.len()
+
+    # 2. Err("boom") mixed with Ok(Item) across 10k iterations
+    var err_ok_sum = 0
+    for i in 0..10000:
+        val v = match maybe_ok(i):
+            Ok(r): r.size
+            Err(_): 1
+        err_ok_sum = err_ok_sum + v
+    # Also read Err("boom") payload text directly
+    var err_msg_sum = 0
+    for i in 0..2000:
+        val v = match maybe_ok(i):
+            Ok(r): r.size
+            Err(m): m.len()
+        err_msg_sum = err_msg_sum + v
+
+    # 3. Unit variant Step.Wait mixed with Step.Done(size: i)
+    var step_sum = 0
+    for i in 0..10000:
+        val v = match step_mix(i):
+            Step.Wait: 1
+            Step.Done(n): n
+        step_sum = step_sum + v
+    val w1 = step_mix(0)
+    val w2 = step_mix(3)
+    val wait_eq = w1 == w2
+
+    # 4. Aliased val x = ok(i); val y = x (borrowed + escaping)
+    var alias_sum = 0
+    for i in 0..5000:
+        alias_sum = alias_sum + alias_non_escaping(i)
+    val aliased_res = alias_escaping(42)
+    val _ = churn_heap(500)
+    val aliased_esc_val = read_res_helper(aliased_res)
+
+    # 5. Nested Result<Item, text> passed to helper
+    var helper_sum = 0
+    for i in 0..2000:
+        helper_sum = helper_sum + pass_nested_to_helper(i)
+
+    # 6. Escaping Step stored in array
+    var steps: [Step] = []
+    for i in 0..20:
+        steps.push(escape_step(i))
+    var stored_step_sum = 0
+    for s in steps:
+        stored_step_sum = stored_step_sum + (match s:
+            Step.Wait: 1
+            Step.Done(n): n)
+
+    print "esc={esc_sum} errok={err_ok_sum} errmsg={err_msg_sum} step={step_sum} weq={wait_eq} alias={alias_sum} aesc={aliased_esc_val} helper={helper_sum} stored={stored_step_sum}"
+    0
+"""
+            expect(native_program_output(src, "m6_enum_result_safety_prev")).to_equal(
+                "esc=1392 errok=25000000 errmsg=1003000 step=33330001 weq=true alias=12497500 aesc=49 helper=1007000 stored=134\n"
+            )

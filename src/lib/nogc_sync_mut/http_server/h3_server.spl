@@ -53,6 +53,8 @@ use std.nogc_sync_mut.http.h3.h3_stream.{
     H3StreamKind, h3_stream_kind_from_type_byte,
     h3_stream_id_is_client_initiated, h3_stream_id_is_bidi
 }
+use std.common.net.http_core.{header_field_injects}
+use std.nogc_sync_mut.http_server.response.{response_header_name_is_token, response_header_value_is_safe}
 use std.nogc_sync_mut.http.h3.qpack_encoder.{qpack_encode_header_block, QpackHeader}
 use std.nogc_sync_mut.http.h3.qpack_decoder.{qpack_decode_header_block}
 
@@ -98,13 +100,22 @@ fn h3_frame_encode_data(body_bytes: [u8]) -> [u8]:
     val frame_type: i64 = 0  # H3_FRAME_DATA = 0x00
     return h3_frame_emit(frame_type, body_bytes)
 
+# Safe regular response header check for HTTP/3 (mirrors HTTP/2 policy).
+fn h3_response_header_is_safe(name: text, value: text) -> bool:
+    if name.starts_with(":") or not response_header_name_is_token(name):
+        return false
+    val normalized = name.to_lower()
+    response_header_value_is_safe(value) and normalized != "connection" and normalized != "keep-alive" and normalized != "proxy-connection" and normalized != "transfer-encoding" and normalized != "upgrade" and normalized != "content-length"
+
 # Build an H3 HEADERS frame for `name_value_pairs` using QPACK static-only
 # encoding (no dynamic table, as QPACK encoder/decoder streams are absent).
 # `name_value_pairs` is a list of (name, value) text tuples.
+# Pairs containing CR, LF or NUL are skipped to prevent header injection.
 fn h3_frame_encode_headers(name_value_pairs: [(text, text)]) -> [u8]:
     var qpack_headers: [QpackHeader] = []
     for pair in name_value_pairs:
-        qpack_headers.push(QpackHeader(name: pair.0, value: pair.1))
+        if not header_field_injects(pair.0, pair.1):
+            qpack_headers.push(QpackHeader(name: pair.0, value: pair.1))
     val encoded = qpack_encode_header_block(qpack_headers)
     val frame_type: i64 = 1  # H3_FRAME_HEADERS = 0x01
     return h3_frame_emit(frame_type, encoded)
@@ -116,7 +127,9 @@ fn h3_encode_response(status_code: i64, body_bytes: [u8], extra_headers: [(text,
     val body_len = body_bytes.len()
     pairs.push(("content-length", "{body_len}"))
     for pair in extra_headers:
-        pairs.push(pair)
+        val lower_name = pair.0.to_lower()
+        if h3_response_header_is_safe(lower_name, pair.1):
+            pairs.push((lower_name, pair.1))
 
     val headers_frame = h3_frame_encode_headers(pairs)
     val data_frame = h3_frame_encode_data(body_bytes)
@@ -154,5 +167,5 @@ fn h3_session_config_default() -> H3SessionConfig:
 export H3ServerGap, h3_server_gap
 export H3SessionConfig, h3_session_config_default
 export h3_frame_encode_settings, h3_server_settings_bytes
-export h3_frame_encode_data, h3_frame_encode_headers
+export h3_frame_encode_data, h3_frame_encode_headers, h3_response_header_is_safe
 export h3_encode_response

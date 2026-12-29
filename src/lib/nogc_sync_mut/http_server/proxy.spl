@@ -1,7 +1,7 @@
 # codex-impl
 # Worker-level reverse proxy helpers for the lightweight sync HTTP server.
 
-use std.common.net.http_core.{decimal_length}
+use std.common.net.http_core.{decimal_length, header_field_line_decision, header_field_name_is_token}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpMethod, HttpStatus, http_method_to_text}
 use std.nogc_sync_mut.http_server.router.{request_path_refusal}
@@ -105,12 +105,43 @@ fn reverse_proxy_request_upgrade(req: HttpRequest) -> bool:
             has_upgrade = true
     connection_upgrade or has_upgrade
 
+fn _proxy_token_text_safe(s: text) -> bool:
+    for raw_b in s.bytes():
+        val b = raw_b as i64
+        if b <= 32 or b >= 127:
+            return false
+    true
+
+fn _proxy_header_value_safe(s: text) -> bool:
+    for raw_b in s.bytes():
+        val b = raw_b as i64
+        if (b < 32 and b != 9) or b == 127:
+            return false
+    true
+
+fn _proxy_connection_tokens(headers: [(text, text)]) -> [text]:
+    var tokens: [text] = []
+    for h in headers:
+        if h.0.to_lower() == "connection":
+            for raw in h.1.split(","):
+                val tok = raw.trim().to_lower()
+                if tok != "":
+                    tokens.push(tok)
+    tokens
+
+fn _proxy_name_in_list(name: text, list: [text]) -> bool:
+    val lower = name.to_lower()
+    for item in list:
+        if item == lower:
+            return true
+    false
+
 fn reverse_proxy_request_body_streaming_required(req: HttpRequest, route: ReverseProxyRoute) -> bool:
     if req.body == "":
         return false
     if route.max_buffered_request_body_bytes < 0:
         return false
-    req.body.len() > route.max_buffered_request_body_bytes
+    req.body.byte_len() > route.max_buffered_request_body_bytes
 
 fn reverse_proxy_drop_header(name: text) -> bool:
     val lower = name.to_lower()
@@ -121,6 +152,8 @@ fn reverse_proxy_drop_header(name: text) -> bool:
     if lower == "proxy-authenticate":
         return true
     if lower == "proxy-authorization":
+        return true
+    if lower == "proxy-connection":
         return true
     if lower == "te":
         return true
@@ -146,6 +179,8 @@ fn reverse_proxy_drop_response_header(name: text) -> bool:
         return true
     if lower == "proxy-authorization":
         return true
+    if lower == "proxy-connection":
+        return true
     if lower == "te":
         return true
     if lower == "trailer":
@@ -163,53 +198,61 @@ fn reverse_proxy_target_path(req: HttpRequest) -> text:
 
 fn reverse_proxy_status_line_valid(line: text) -> bool:
     val trimmed = line.trim()
+    for raw_b in trimmed.bytes():
+        val b = raw_b as i64
+        if b < 32 or b == 127:
+            return false
     if not trimmed.starts_with("HTTP/1."):
         return false
-    if trimmed.len() < 12:
+    val n = trimmed.byte_len()
+    if n < 12:
         return false
-    val code_text = trimmed.slice(9, 12)
-    val first = code_text.slice(0, 1)
-    val second = code_text.slice(1, 2)
-    val third = code_text.slice(2, 3)
-    val first_ok = first == "1" or first == "2" or first == "3" or first == "4" or first == "5"
-    val second_ok = second >= "0" and second <= "9"
-    val third_ok = third >= "0" and third <= "9"
-    first_ok and second_ok and third_ok
-
-fn reverse_proxy_serialize_request(req: HttpRequest, route: ReverseProxyRoute) -> text:
-    val method_text = http_method_to_text(req.method)
-    val target = reverse_proxy_target_path(req)
-    var wire = "{method_text} {target} HTTP/1.1\r\n"
-    wire = "{wire}Host: {route.upstream_addr}\r\n"
-    wire = "{wire}Connection: close\r\n"
-    if req.body != "":
-        wire = "{wire}Content-Length: {req.body.byte_len()}\r\n"
-    if req.remote_addr != "":
-        wire = "{wire}X-Forwarded-For: {req.remote_addr}\r\n"
-    wire = "{wire}X-Forwarded-Proto: http\r\n"
-    for h in req.headers:
-        if not reverse_proxy_drop_header(h.0):
-            wire = "{wire}{h.0}: {h.1}\r\n"
-    wire = "{wire}\r\n"
-    if req.body != "":
-        wire = "{wire}{req.body}"
-    wire
+    val minor = trimmed.byte_at(7) as i64
+    if minor != 48 and minor != 49:
+        return false
+    if (trimmed.byte_at(8) as i64) != 32:
+        return false
+    val first = trimmed.byte_at(9) as i64
+    val second = trimmed.byte_at(10) as i64
+    val third = trimmed.byte_at(11) as i64
+    val first_ok = first >= 49 and first <= 53
+    val second_ok = second >= 48 and second <= 57
+    val third_ok = third >= 48 and third <= 57
+    val boundary_ok = n == 12 or (trimmed.byte_at(12) as i64) == 32
+    first_ok and second_ok and third_ok and boundary_ok
 
 fn reverse_proxy_serialize_request_headers(req: HttpRequest, route: ReverseProxyRoute) -> text:
     val method_text = http_method_to_text(req.method)
     val target = reverse_proxy_target_path(req)
-    var wire = "{method_text} {target} HTTP/1.1\r\n"
-    wire = "{wire}Host: {route.upstream_addr}\r\n"
-    wire = "{wire}Connection: close\r\n"
+    if target == "" or not _proxy_token_text_safe(target) or not _proxy_token_text_safe(route.upstream_addr):
+        return ""
+    if req.remote_addr != "" and not _proxy_header_value_safe(req.remote_addr):
+        return ""
+    val conn_tokens = _proxy_connection_tokens(req.headers)
+    var parts: [text] = [
+        "{method_text} {target} HTTP/1.1\r\n",
+        "Host: {route.upstream_addr}\r\n",
+        "Connection: close\r\n"
+    ]
     if req.body != "":
-        wire = "{wire}Content-Length: {req.body.byte_len()}\r\n"
+        parts.push("Content-Length: {req.body.byte_len()}\r\n")
     if req.remote_addr != "":
-        wire = "{wire}X-Forwarded-For: {req.remote_addr}\r\n"
-    wire = "{wire}X-Forwarded-Proto: http\r\n"
+        parts.push("X-Forwarded-For: {req.remote_addr}\r\n")
+    parts.push("X-Forwarded-Proto: http\r\n")
     for h in req.headers:
-        if not reverse_proxy_drop_header(h.0):
-            wire = "{wire}{h.0}: {h.1}\r\n"
-    "{wire}\r\n"
+        if not reverse_proxy_drop_header(h.0) and not _proxy_name_in_list(h.0, conn_tokens):
+            if header_field_name_is_token(h.0) and _proxy_header_value_safe(h.1):
+                parts.push("{h.0}: {h.1}\r\n")
+    parts.push("\r\n")
+    parts.join("")
+
+fn reverse_proxy_serialize_request(req: HttpRequest, route: ReverseProxyRoute) -> text:
+    val head = reverse_proxy_serialize_request_headers(req, route)
+    if head == "":
+        return ""
+    if req.body != "":
+        return [head, req.body].join("")
+    head
 
 fn reverse_proxy_stream_request_chunk_size(route: ReverseProxyRoute) -> i64:
     if route.max_buffered_request_body_bytes > 0:
@@ -224,10 +267,11 @@ fn reverse_proxy_request_body_streaming_supported(req: HttpRequest, route: Rever
 fn reverse_proxy_request_body_stream_chunk_count(req: HttpRequest, route: ReverseProxyRoute) -> i64:
     if req.body == "":
         return 0
+    val body_len = req.body.byte_len()
     val chunk_size = reverse_proxy_stream_request_chunk_size(route)
     var count: i64 = 0
     var offset: i64 = 0
-    while offset < req.body.len():
+    while offset < body_len:
         count = count + 1
         offset = offset + chunk_size
     count
@@ -245,10 +289,12 @@ fn reverse_proxy_header_value(line: text) -> text:
     line.slice(colon + 1, line.byte_len()).trim()
 
 fn reverse_proxy_response_header_valid(line: text) -> bool:
-    reverse_proxy_header_name(line) != ""
+    header_field_line_decision(line).0 == ""
 
 fn reverse_proxy_response_header_allowed(line: text, route: ReverseProxyRoute, header_count: i64) -> bool:
-    if line.len() > route.max_response_header_line:
+    if route.max_response_header_line < 0 or route.max_response_headers < 0:
+        return false
+    if line.byte_len() > route.max_response_header_line:
         return false
     if header_count > route.max_response_headers:
         return false
@@ -257,7 +303,9 @@ fn reverse_proxy_response_header_allowed(line: text, route: ReverseProxyRoute, h
 # Nothing reaches the client before all of it is checked, so that a refusal can
 # still be answered with a status.
 fn reverse_proxy_write_response_headers(client: TcpStream, upstream: TcpStream, route: ReverseProxyRoute) -> HttpStatus:
-    var head = ""
+    if route.max_response_bytes < 0 or route.max_response_headers < 0 or route.max_response_header_line < 0:
+        return HttpStatus.BadGateway
+    var head_parts: [text] = []
     match upstream.read_line():
         Err(_):
             return HttpStatus.BadGateway
@@ -265,12 +313,13 @@ fn reverse_proxy_write_response_headers(client: TcpStream, upstream: TcpStream, 
             val trimmed_status = status_line.trim()
             if trimmed_status == "":
                 return HttpStatus.BadGateway
-            if trimmed_status.len() > route.max_response_header_line:
+            if trimmed_status.byte_len() > route.max_response_header_line:
                 return HttpStatus.BadGateway
             if not reverse_proxy_status_line_valid(trimmed_status):
                 return HttpStatus.BadGateway
-            head = "{trimmed_status}\r\n"
+            head_parts.push("{trimmed_status}\r\n")
 
+    var parsed_headers: [(text, text)] = []
     var header_count: i64 = 0
     var content_length: i64 = -1
     loop:
@@ -284,24 +333,38 @@ fn reverse_proxy_write_response_headers(client: TcpStream, upstream: TcpStream, 
                 header_count = header_count + 1
                 if not reverse_proxy_response_header_allowed(trimmed, route, header_count):
                     return HttpStatus.BadGateway
-                val name = reverse_proxy_header_name(trimmed)
-                if not reverse_proxy_response_header_valid(trimmed):
+                val field = header_field_line_decision(trimmed)
+                if field.0 != "":
                     return HttpStatus.BadGateway
-                if name.to_lower() == "content-length":
-                    val declared = decimal_length(reverse_proxy_header_value(trimmed))
+                val name = field.1
+                val value = field.2
+                val lower = name.to_lower()
+                # Reject upstream Transfer-Encoding: dropping it without decoding
+                # would forward raw chunk framing as a plain Connection: close body.
+                if lower == "transfer-encoding":
+                    return HttpStatus.BadGateway
+                if lower == "content-length":
+                    val declared = decimal_length(value)
                     if declared < 0 or declared > route.max_response_bytes or (content_length >= 0 and declared != content_length):
                         return HttpStatus.BadGateway
                     content_length = declared
-                if name != "" and not reverse_proxy_drop_response_header(name):
-                    head = "{head}{trimmed}\r\n"
+                parsed_headers.push((name, value))
 
-    match client.write_text("{head}Connection: close\r\n\r\n"):
+    val conn_tokens = _proxy_connection_tokens(parsed_headers)
+    for h in parsed_headers:
+        if not reverse_proxy_drop_response_header(h.0) and not _proxy_name_in_list(h.0, conn_tokens):
+            head_parts.push("{h.0}: {h.1}\r\n")
+
+    head_parts.push("Connection: close\r\n\r\n")
+    match client.write_text(head_parts.join("")):
         Err(_):
             return HttpStatus.BadGateway
         Ok(_):
             HttpStatus.Ok
 
 fn reverse_proxy_stream_response_body(client: TcpStream, upstream: TcpStream, route: ReverseProxyRoute) -> HttpStatus:
+    if route.max_response_bytes < 0:
+        return HttpStatus.BadGateway
     var sent: i64 = 0
     loop:
         match upstream.read(8192):
@@ -310,9 +373,9 @@ fn reverse_proxy_stream_response_body(client: TcpStream, upstream: TcpStream, ro
             Ok(chunk):
                 if chunk.len() == 0:
                     break
-                sent = sent + chunk.len()
-                if sent > route.max_response_bytes:
+                if chunk.len() > route.max_response_bytes - sent:
                     return HttpStatus.BadGateway
+                sent = sent + chunk.len()
                 match client.write_all(chunk):
                     Err(_):
                         return HttpStatus.BadGateway
@@ -322,18 +385,22 @@ fn reverse_proxy_stream_response_body(client: TcpStream, upstream: TcpStream, ro
 
 fn reverse_proxy_write_streaming_request(upstream: TcpStream, req: HttpRequest,
                                          route: ReverseProxyRoute) -> HttpStatus:
-    match upstream.write_text(reverse_proxy_serialize_request_headers(req, route)):
+    val head = reverse_proxy_serialize_request_headers(req, route)
+    if head == "":
+        return HttpStatus.BadRequest
+    match upstream.write_text(head):
         Err(_):
             return HttpStatus.BadGateway
         Ok(_):
             pass_dn
+    val body_bytes = req.body.bytes()
     val chunk_size = reverse_proxy_stream_request_chunk_size(route)
     var offset: i64 = 0
-    while offset < req.body.len():
+    while offset < body_bytes.len():
         var end = offset + chunk_size
-        if end > req.body.len():
-            end = req.body.len()
-        match upstream.write_text(req.body.slice(offset, end)):
+        if end > body_bytes.len():
+            end = body_bytes.len()
+        match upstream.write_all(body_bytes.slice(offset, end)):
             Err(_):
                 return HttpStatus.BadGateway
             Ok(_):
@@ -354,6 +421,13 @@ fn reverse_proxy_stream(client: TcpStream, req: HttpRequest, route: ReverseProxy
         return HttpStatus.NotImplemented
     if reverse_proxy_request_transfer_chunked(req):
         return HttpStatus.NotImplemented
+    val target = reverse_proxy_target_path(req)
+    if target == "" or not _proxy_token_text_safe(target) or not _proxy_token_text_safe(route.upstream_addr):
+        return HttpStatus.BadRequest
+    if req.remote_addr != "" and not _proxy_header_value_safe(req.remote_addr):
+        return HttpStatus.BadRequest
+    if route.max_response_bytes < 0 or route.max_response_headers < 0 or route.max_response_header_line < 0:
+        return HttpStatus.BadGateway
 
     match TcpStream.connect_timeout(route.upstream_addr, route.connect_timeout_ms):
         Err(_):
@@ -368,6 +442,9 @@ fn reverse_proxy_stream(client: TcpStream, req: HttpRequest, route: ReverseProxy
                     return stream_status
             else:
                 val request_wire = reverse_proxy_serialize_request(req, route)
+                if request_wire == "":
+                    val _ = upstream.close()
+                    return HttpStatus.BadRequest
                 match upstream.write_text(request_wire):
                     Err(_):
                         val _ = upstream.close()
