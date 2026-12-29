@@ -12,6 +12,8 @@
 # Used by: power/controller.spl dispatch layer
 
 use std.terminal.types.{PowerConfig, PowerState, TerminalConfig, TERM_KIND_SSH, POWER_STATE_ON, POWER_STATE_OFF, POWER_STATE_UNKNOWN, make_power_state}
+use std.common.types.{DurationMs, PortNumber}
+use std.io.types.{IoError, IoErrorKind}
 use std.nogc_async_mut.net_service.host_reach.{HostPort, broadcast_datagram, host_port_state}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.io_runtime.{time_now_unix_micros}
@@ -179,19 +181,18 @@ fn send_wol_packet(mac_address: text) -> bool:
     Returns:
         true if packet was sent successfully, false otherwise
     """
-    send_wol_packet_to(mac_address, "255.255.255.255:9")
+    send_wol_packet_to(mac_address, "255.255.255.255:9").is_ok()
 
-@allow(primitive_api)  # Low-level Wake-on-LAN helper matching send_wol_packet bool return contract
-pub fn send_wol_packet_to(mac_address: text, address: text) -> bool:
+pub fn send_wol_packet_to(mac_address: text, address: text) -> Result<(), IoError>:
     """Send a Wake-on-LAN magic packet to one "ipv4:port" address, for example
     the broadcast address of another subnet.
 
     Returns:
-        true if the whole packet was handed to the network
+        Ok when the whole packet was handed to the network
     """
     val mac_bytes = parse_mac_address(mac_address)
     if mac_bytes.len() != 6:
-        return false
+        return Err(IoError(kind: IoErrorKind.InvalidInput, message: "not a MAC address: {mac_address}", source: None))
 
     # Build magic packet: 6x 0xFF + 16x MAC address
     var packet: [u8] = []
@@ -319,7 +320,7 @@ fn host_power_state(config: PowerConfig) -> PowerState:
     val port = if config.port == 0: 22 else: config.port
     if not _valid_tcp_port(port):
         return make_power_state(POWER_STATE_UNKNOWN, timestamp)
-    match host_port_state(config.host, port, 3000):
+    match host_port_state(config.host, PortNumber(value: port.to_i32()), DurationMs(value: 3000)):
         case HostPort.Open: make_power_state(POWER_STATE_ON, timestamp)
         # Host is off or unreachable
         case HostPort.Closed: make_power_state(POWER_STATE_OFF, timestamp)

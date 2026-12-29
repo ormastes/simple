@@ -30,7 +30,14 @@ struct Memo:
     length: i64
     inner: Inner
 
+struct ArrMemo:
+    items: [i64]
+    length: i64
+
 var STASH: [Memo] = []
+
+fn mk_arr(n: i64) -> ArrMemo:
+    ArrMemo(items: [n], length: n)
 
 fn take(g: any) -> i64:
     0
@@ -200,6 +207,17 @@ fn pos_typed_param_readonly() -> i64:
     var b = mk(3)
     val f: fn(Memo) -> i64 = \x: x.length
     f(b)
+
+fn pos_reads_text_returned() -> text:
+    var b = mk(3)
+    val f = \x: x.content
+    f(b)
+
+fn neg_reads_array_field() -> i64:
+    var b = mk_arr(3)
+    val f = \x: x.items
+    val xs = f(b)
+    xs.len()
 "#;
 
 fn frees_in(func_name: &str) -> usize {
@@ -264,13 +282,26 @@ fn snapshot_is_kept_when_the_closure_may_hold_or_hand_out_the_argument() {
     ] {
         assert_eq!(frees_in(name), 0, "{name}");
     }
-    // These three take `Memo` by value under a concrete inferred signature:
-    // the outlined lambda copies `x` at entry and frees its own non-escaping
-    // copy, so the caller no longer leaks a call-site snapshot and instead
-    // frees `b` itself once at exit (`Inner` is all-scalar and inline).
-    for name in ["neg_nonscalar_hands_out_inner", "neg_nonscalar_reads_text", "neg_inner_handed_out"] {
+    // Under a concrete inferred signature:
+    // - `neg_nonscalar_hands_out_inner` and `neg_inner_handed_out` hand out the
+    //   nested value-struct `x.inner`, so the outlined lambda copies `x` at
+    //   entry and frees its outer copy (`1` free in the outlined lambda, caller
+    //   keeps `b`);
+    // - `neg_nonscalar_reads_text` only reads immutable `x.content` (`text`),
+    //   so the outlined lambda borrows `x` with 0 copies/frees and the caller
+    //   frees `b` itself once at exit (`1` free in caller, `(0, 0)` outlined).
+    for name in ["neg_nonscalar_hands_out_inner", "neg_inner_handed_out"] {
         assert_eq!(frees_in(name), 1, "{name}");
+        let (copies, out_frees) = outlined_lambda_counts(name);
+        assert!(copies >= 1, "{name} should copy param at lambda entry");
+        assert_eq!(out_frees, 1, "{name} should free outer entry copy in outlined lambda");
     }
+    assert_eq!(frees_in("neg_nonscalar_reads_text"), 1, "neg_nonscalar_reads_text");
+    assert_eq!(outlined_lambda_counts("neg_nonscalar_reads_text"), (0, 0));
+    assert_eq!(frees_in("pos_reads_text_returned"), 1, "pos_reads_text_returned");
+    assert_eq!(outlined_lambda_counts("pos_reads_text_returned"), (0, 0));
+    // Array fields are mutable/freed separately and must NOT be treated like immutable text.
+    assert_eq!(frees_in("neg_reads_array_field"), 0, "neg_reads_array_field");
 }
 
 // `\x: x` has an inferred concrete `fn(Memo) -> Memo` signature: the outlined
@@ -284,11 +315,14 @@ fn closure_returning_its_param_hands_the_snapshot_to_the_result_release() {
     assert_eq!(frees_in("pos_returns_param_loop"), 1);
 }
 
-// A non-scalar result that cannot hold the parameter: the snapshot is freed
-// after the call; the result itself is a closure-made literal and stays.
+// A non-scalar struct-literal result that only reads scalar `x.length`: with a
+// concrete inferred `fn(Memo) -> Memo` signature and `StructInit` read-only
+// leaf elision, neither the call site nor the outlined lambda copies `b`
+// `(0, 0)`, and the caller frees `b` once at exit (`1`).
 #[test]
 fn snapshot_is_freed_when_the_result_is_non_scalar_but_never_holds_the_param() {
-    assert_eq!(frees_in("pos_nonscalar_result"), 3);
+    assert_eq!(frees_in("pos_nonscalar_result"), 1);
+    assert_eq!(outlined_lambda_counts("pos_nonscalar_result"), (0, 0));
 }
 
 // A struct-literal local handed to a read-only closure stays the caller's:

@@ -579,6 +579,7 @@ pub struct MirLowerer<'a> {
     /// copy-elided `Let`s, `LetIn` aliases, and uncopied lambda captures).
     pub(super) uncopied_struct_params: HashSet<usize>,
     pub(super) uncopied_for_struct_locals: HashSet<usize>,
+    pub(super) uncopied_for_array_locals: HashSet<usize>,
     pub(super) uncopied_shared_locals: HashSet<usize>,
     pub(super) uncopied_lambda_captures: HashSet<usize>,
     /// Synthetic subject locals (`$try_subject` / `$coalesce_subject` / match)
@@ -934,6 +935,7 @@ impl<'a> MirLowerer<'a> {
             fresh_value_struct_regs: HashSet::new(),
             uncopied_struct_params: HashSet::new(),
             uncopied_for_struct_locals: HashSet::new(),
+            uncopied_for_array_locals: HashSet::new(),
             uncopied_shared_locals: HashSet::new(),
             uncopied_lambda_captures: HashSet::new(),
             fresh_wrapped_subject_locals: HashSet::new(),
@@ -1094,6 +1096,7 @@ impl<'a> MirLowerer<'a> {
             fresh_value_struct_regs: HashSet::new(),
             uncopied_struct_params: HashSet::new(),
             uncopied_for_struct_locals: HashSet::new(),
+            uncopied_for_array_locals: HashSet::new(),
             uncopied_shared_locals: HashSet::new(),
             uncopied_lambda_captures: HashSet::new(),
             fresh_wrapped_subject_locals: HashSet::new(),
@@ -1915,6 +1918,86 @@ impl<'a> MirLowerer<'a> {
         Ok(dest)
     }
 
+    /// Snapshot a returned value whose backing storage is still held outside
+    /// this function (field, element, global, uncopied loop/local/capture).
+    /// Covers value structs (including their array/dict fields), arrays (deep-
+    /// copying nested containers and value-struct elements), dicts, and
+    /// container/struct-bearing `Option`/`Result`/`Tuple` values, without ever
+    /// copying raw `TypeId::ANY`.
+    pub(super) fn copy_returned_value_if_needed(&mut self, src: VReg, ty: TypeId) -> MirLowerResult<VReg> {
+        if self.copies_as_value_struct(ty) {
+            let had_pending = self.pending_struct_array_copies.contains_key(&src);
+            let dest = self.copy_if_value_type(src, ty)?;
+            if !had_pending && dest != src {
+                let paths = self.value_struct_array_paths(ty);
+                if !paths.is_empty() {
+                    self.copy_struct_array_fields(src, dest, ty, &paths)?;
+                }
+            }
+            return Ok(dest);
+        }
+        let Some(registry) = self.type_registry else {
+            return Ok(src);
+        };
+        if let Some(elem_ty) = registry.get_array_element(ty) {
+            if self.is_array_copy_reg(src)? {
+                return Ok(src);
+            }
+            if self.copies_as_value_struct(elem_ty)
+                && !super::stored_array_copy::type_holds_mutable_container(registry, &self.type_value_kinds, elem_ty)
+            {
+                return self.copy_array_container_with_depth(src, ty, elem_ty, None);
+            }
+            return self.copy_container_value_with_depth(src, ty, None);
+        }
+        if matches!(registry.get(ty), Some(crate::hir::HirType::Dict { .. })) {
+            if self.is_array_copy_reg(src)? {
+                return Ok(src);
+            }
+            return self.copy_stored_array(src, ty);
+        }
+        if let Some(inner_ty) = super::stored_array_copy::optional_container_inner(registry, ty) {
+            if self.copies_as_value_struct(inner_ty) {
+                return self.copy_optional_container_with_depth(src, inner_ty, None);
+            }
+            if super::stored_array_copy::type_holds_mutable_container(registry, &self.type_value_kinds, inner_ty) {
+                return self.copy_container_value_with_depth(src, ty, None);
+            }
+            return Ok(src);
+        }
+        match registry.get(ty).cloned() {
+            Some(crate::hir::HirType::Enum { name, variants, .. })
+                if name == "Result" || name.starts_with("Result<") =>
+            {
+                let has_container = variants.iter().any(|(v_name, payload)| {
+                    matches!(v_name.as_str(), "Ok" | "Err")
+                        && matches!(payload.as_deref(), Some([pty])
+                            if super::stored_array_copy::type_holds_mutable_container(registry, &self.type_value_kinds, *pty))
+                });
+                if has_container {
+                    return self.copy_container_value_with_depth(src, ty, None);
+                }
+                let has_value_struct = variants.iter().any(|(v_name, payload)| {
+                    matches!(v_name.as_str(), "Ok" | "Err")
+                        && matches!(payload.as_deref(), Some([pty]) if self.copies_as_value_struct(*pty))
+                });
+                if has_value_struct {
+                    return self.copy_result_container_with_depth(src, &variants, None);
+                }
+            }
+            Some(crate::hir::HirType::Tuple(elem_tys))
+                if elem_tys.iter().any(|&t| {
+                    super::stored_array_copy::type_holds_mutable_container(registry, &self.type_value_kinds, t)
+                        || self.copies_as_value_struct(t)
+                }) =>
+            {
+                return self.copy_container_value_with_depth(src, ty, None);
+            }
+            _ => {}
+        }
+        Ok(src)
+    }
+
     pub(super) fn current_return_value_type(&self) -> Option<TypeId> {
         if let Some(frame) = self.lambda_frames.last() {
             return Some(frame.body_type);
@@ -1981,9 +2064,11 @@ impl<'a> MirLowerer<'a> {
                 self.aliased_struct_params.contains(idx)
                     || self.uncopied_struct_params.contains(idx)
                     || self.uncopied_for_struct_locals.contains(idx)
+                    || self.uncopied_for_array_locals.contains(idx)
                     || self.uncopied_shared_locals.contains(idx)
                     || self.uncopied_lambda_captures.contains(idx)
             }
+            HirExprKind::Cast { expr: inner, .. } => self.expr_is_still_held_at_return(inner),
             HirExprKind::BuiltinCall { name, args }
                 if matches!(
                     name.as_str(),
@@ -7861,6 +7946,7 @@ impl<'a> MirLowerer<'a> {
         self.fresh_value_struct_regs.clear();
         self.uncopied_struct_params.clear();
         self.uncopied_for_struct_locals.clear();
+        self.uncopied_for_array_locals.clear();
         self.uncopied_shared_locals.clear();
         self.uncopied_lambda_captures.clear();
         self.fresh_wrapped_subject_locals.clear();

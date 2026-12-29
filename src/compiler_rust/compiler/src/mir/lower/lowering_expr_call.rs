@@ -1555,15 +1555,15 @@ impl<'a> MirLowerer<'a> {
         value: VReg,
         arg_ty: TypeId,
         call_is_return_value: bool,
+        is_option_or_result: bool,
     ) -> MirLowerResult<VReg> {
         let Some(arg_expr) = arg_expr else {
             return Ok(value);
         };
-        let needs_copy = if call_is_return_value {
-            self.expr_is_still_held_at_return(arg_expr)
-        } else {
-            self.hir_expr_yields_shared_struct(arg_expr)
-        };
+        if (call_is_return_value || is_option_or_result) && self.expr_is_still_held_at_return(arg_expr) {
+            return self.copy_returned_value_if_needed(value, arg_ty);
+        }
+        let needs_copy = !call_is_return_value && self.hir_expr_yields_shared_struct(arg_expr);
         if needs_copy || self.pending_struct_array_copies.contains_key(&value) {
             self.copy_if_value_type(value, arg_ty)
         } else {
@@ -1673,7 +1673,7 @@ impl<'a> MirLowerer<'a> {
             match (name.as_str(), arg_regs.as_slice()) {
                 ("Some", [value]) => {
                     let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                    let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value)?;
+                    let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
                     let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                     let value = self.mark_typed_f64_option_payload(value, arg_ty)?;
                     return self.with_func(|func, current_block| {
@@ -1685,7 +1685,7 @@ impl<'a> MirLowerer<'a> {
                 }
                 ("Ok", [value]) => {
                     let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                    let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value)?;
+                    let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
                     let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                     return self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
@@ -1696,7 +1696,7 @@ impl<'a> MirLowerer<'a> {
                 }
                 ("Err", [value]) => {
                     let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                    let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value)?;
+                    let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
                     let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                     return self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
@@ -1810,7 +1810,7 @@ impl<'a> MirLowerer<'a> {
                 match (enum_name, variant_name, arg_regs.as_slice()) {
                     ("Option", "Some" | "some", [value]) => {
                         let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                        let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value)?;
+                        let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
                         let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                         let value = self.mark_typed_f64_option_payload(value, arg_ty)?;
                         return self.with_func(|func, current_block| {
@@ -1830,7 +1830,7 @@ impl<'a> MirLowerer<'a> {
                     }
                     ("Result", "Ok", [value]) => {
                         let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                        let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value)?;
+                        let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
                         let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                         return self.with_func(|func, current_block| {
                             let dest = func.new_vreg();
@@ -1841,7 +1841,7 @@ impl<'a> MirLowerer<'a> {
                     }
                     ("Result", "Err", [value]) => {
                         let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                        let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value)?;
+                        let value = self.copy_wrapped_struct_payload_if_shared(args.first(), *value, arg_ty, call_is_return_value, true)?;
                         let value = self.box_enum_payload_if_needed(value, arg_ty)?;
                         return self.with_func(|func, current_block| {
                             let dest = func.new_vreg();
@@ -1933,7 +1933,7 @@ impl<'a> MirLowerer<'a> {
                                 boxed
                             })?
                         } else {
-                            self.copy_wrapped_struct_payload_if_shared(args.first(), arg_regs[0], arg_ty, call_is_return_value)?
+                            self.copy_wrapped_struct_payload_if_shared(args.first(), arg_regs[0], arg_ty, call_is_return_value, false)?
                         }
                     } else {
                         // The native rt_array_new ABI takes one capacity argument.
@@ -2008,7 +2008,7 @@ impl<'a> MirLowerer<'a> {
                                     boxed
                                 })?
                             } else {
-                                self.copy_wrapped_struct_payload_if_shared(args.get(i), *arg, arg_ty, call_is_return_value)?
+                                self.copy_wrapped_struct_payload_if_shared(args.get(i), *arg, arg_ty, call_is_return_value, false)?
                             };
                             self.with_func(|func, current_block| {
                                 let block = func.block_mut(current_block).unwrap();
