@@ -1,5 +1,9 @@
 use std.io_runtime.{file_exists, file_size, read_file, list_dir, is_dir}
 
+val MAX_JSONL_FILE_BYTES: i64 = 16777216
+val MAX_WATCHED_FILES: i64 = 1024
+val MAX_EVENTS_PER_POLL: i64 = 1000
+
 pub class JsonlWatcher:
     root: text
     paths: [text]
@@ -20,39 +24,62 @@ pub class JsonlWatcher:
         self.discover_new_files()
         var events: [text] = []
         var i: i64 = 0
-        while i < self.paths.len():
+        while i < self.paths.len() and events.len() < MAX_EVENTS_PER_POLL:
             val path = self.paths[i]
             if file_exists(path):
                 val size = file_size(path)
+                if size < 0:
+                    i = i + 1
+                    continue
+                if size > MAX_JSONL_FILE_BYTES:
+                    self.offsets[i] = size
+                    i = i + 1
+                    continue
                 if size < self.offsets[i]:
                     self.offsets[i] = 0
                 if size > self.offsets[i]:
                     val content = read_file(path) ?? ""
-                    val tail = content.slice(self.offsets[i], content.byte_len())
-                    val complete_len = _complete_jsonl_tail_len(tail)
-                    if complete_len > 0:
-                        val complete_tail = tail.slice(0, complete_len)
-                        for raw in complete_tail.split("\n"):
-                            val line = raw.trim()
-                            if line != "":
-                                events.push(line)
-                        self.offsets[i] = self.offsets[i] + complete_len
+                    val content_bytes = content.byte_len()
+                    if content_bytes < self.offsets[i]:
+                        self.offsets[i] = 0
+                    if content_bytes > self.offsets[i]:
+                        val tail = content.slice(self.offsets[i], content_bytes)
+                        val complete_len = _complete_jsonl_tail_len(tail)
+                        if complete_len > 0:
+                            var line_start: i64 = 0
+                            var pos: i64 = 0
+                            while pos < complete_len and events.len() < MAX_EVENTS_PER_POLL:
+                                if tail.byte_at(pos) == 10:
+                                    val line = tail.slice(line_start, pos).trim()
+                                    if line != "":
+                                        events.push(line)
+                                    line_start = pos + 1
+                                pos = pos + 1
+                            self.offsets[i] = self.offsets[i] + line_start
             i = i + 1
         events
 
-    me scan_existing_from_eof():
+    me _register_new_files():
+        if self.paths.len() >= MAX_WATCHED_FILES:
+            return
+        var seen: {text: bool} = {}
+        for existing in self.paths:
+            seen[existing] = true
         val found = _jsonl_files(self.root)
         for path in found:
-            if not self._has_path(path):
+            if self.paths.len() >= MAX_WATCHED_FILES:
+                return
+            if not seen.contains_key(path):
+                seen[path] = true
                 self.paths.push(path)
-                self.offsets.push(file_size(path))
+                val sz = file_size(path)
+                self.offsets.push(if sz > 0: sz else: 0)
+
+    me scan_existing_from_eof():
+        self._register_new_files()
 
     me discover_new_files():
-        val found = _jsonl_files(self.root)
-        for path in found:
-            if not self._has_path(path):
-                self.paths.push(path)
-                self.offsets.push(file_size(path))
+        self._register_new_files()
 
     fn _has_path(path: text) -> bool:
         for existing in self.paths:
@@ -66,26 +93,32 @@ fn _join_path(base: text, name: text) -> text:
     base + "/" + name
 
 fn _complete_jsonl_tail_len(tail: text) -> i64:
-    var last_newline: i64 = -1
-    var i: i64 = 0
-    while i < tail.len():
-        if tail[i] == "\n":
-            last_newline = i
-        i = i + 1
-    if last_newline < 0:
-        return 0
-    last_newline + 1
+    var i: i64 = tail.byte_len() - 1
+    while i >= 0:
+        if tail.byte_at(i) == 10:
+            return i + 1
+        i = i - 1
+    0
+
+fn _is_safe_dir_entry(entry: text) -> bool:
+    entry != "" and entry != "." and entry != ".." and not entry.contains("/") and not entry.contains("..")
 
 fn _jsonl_files(root: text) -> [text]:
     var out: [text] = []
     if root.trim() == "" or not is_dir(root):
         return out
     for project in list_dir(root):
+        if out.len() >= MAX_WATCHED_FILES:
+            return out
+        if not _is_safe_dir_entry(project):
+            continue
         val project_path = _join_path(root, project)
         if not is_dir(project_path):
             continue
         for entry in list_dir(project_path):
-            if entry.ends_with(".jsonl"):
+            if out.len() >= MAX_WATCHED_FILES:
+                return out
+            if _is_safe_dir_entry(entry) and entry.ends_with(".jsonl"):
                 out.push(_join_path(project_path, entry))
     out
 

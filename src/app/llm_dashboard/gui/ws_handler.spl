@@ -6,9 +6,88 @@
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.thread_sffi.{thread_sleep}
 use app.llm_dashboard.data.store.{AgentDashboardStore}
-use app.llm_dashboard.data.types.{format_tokens, provider_name}
-use app.ui.web.ws_handler.{extract_ws_key, compute_ws_accept, send_ws_text}
+use app.llm_dashboard.data.types.{format_tokens, provider_name, truncate_text}
+use app.llm_dashboard.http_auth_boundary.{dashboard_header}
+use app.ui.web.ws_handler.{compute_ws_accept, send_ws_text}
 use std.json.builder.{escape_json}
+
+val MAX_WS_PAYLOAD_BYTES: i64 = 65536
+val MAX_WS_FIELD_BYTES: i64 = 256
+
+# =========================================================================
+# WebSocket Validation Helpers
+# =========================================================================
+
+fn _ws_is_valid_key(key: text) -> bool:
+    val n = key.byte_len()
+    if n != 24:
+        return false
+    var i = 0
+    while i < n:
+        val b = key.byte_at(i)
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 43 or b == 47 or (b == 61 and i >= 22)
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _ws_is_loopback_host(host: text) -> bool:
+    if host.starts_with("127.0.0.1:"):
+        val port_s = host.slice(10, host.byte_len())
+        val port = port_s.to_int() ?? 0
+        return port >= 1 and port <= 65535
+    if host.starts_with("localhost:"):
+        val port_s = host.slice(10, host.byte_len())
+        val port = port_s.to_int() ?? 0
+        return port >= 1 and port <= 65535
+    host == "127.0.0.1" or host == "localhost"
+
+fn _ws_connection_has_upgrade(headers: text) -> bool:
+    val conn_opt = dashboard_header(headers, "connection")
+    if conn_opt.is_none():
+        return false
+    for part in conn_opt!.split(","):
+        if part.trim().lower() == "upgrade":
+            return true
+    false
+
+fn _ws_origin_allowed(headers: text) -> bool:
+    val host_opt = dashboard_header(headers, "host")
+    if host_opt.is_none():
+        return false
+    val host = host_opt!
+    if not _ws_is_loopback_host(host):
+        return false
+    val origin_opt = dashboard_header(headers, "origin")
+    if origin_opt.is_none():
+        return true
+    val origin = origin_opt!
+    origin == "http://" + host or origin == "https://" + host
+
+fn _ws_upgrade_status(headers: text) -> (i32, text):
+    """Validate RFC 6455 upgrade headers and loopback Origin. Returns (0, key) on ok."""
+    val upgrade_opt = dashboard_header(headers, "upgrade")
+    if upgrade_opt.is_none() or upgrade_opt!.lower() != "websocket":
+        return (400, "")
+    if not _ws_connection_has_upgrade(headers):
+        return (400, "")
+    val version_opt = dashboard_header(headers, "sec-websocket-version")
+    if version_opt.is_none() or version_opt! != "13":
+        return (400, "")
+    if not _ws_origin_allowed(headers):
+        return (403, "")
+    val key_opt = dashboard_header(headers, "sec-websocket-key")
+    if key_opt.is_none() or not _ws_is_valid_key(key_opt!):
+        return (400, "")
+    (0, key_opt!)
+
+fn _ws_reject_response(status: i32) -> text:
+    val reason = if status == 403: "Forbidden" else: "Bad Request"
+    "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+fn _ws_handshake_response(key: text) -> text:
+    val accept = compute_ws_accept(key).replace("\r", "").replace("\n", "")
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
 
 # =========================================================================
 # WebSocket Message Types
@@ -20,25 +99,23 @@ fn ws_refresh_message() -> text:
 
 fn ws_status_message(store: AgentDashboardStore) -> text:
     """Generate a WebSocket status update message with current state."""
-    var providers = "["
-    var first = true
+    var provider_parts: [text] = []
     for status in store.llm_statuses:
-        if not first:
-            providers = "{providers},"
-        val pname = escape_json(provider_name(status.provider))
-        val model = escape_json(status.model)
+        val pname = escape_json(truncate_text(provider_name(status.provider), MAX_WS_FIELD_BYTES))
+        val model = escape_json(truncate_text(status.model, MAX_WS_FIELD_BYTES))
         val tokens = status.tokens_used
         val connected = if status.connected: "true" else: "false"
-        providers = "{providers}{\"name\":\"{pname}\",\"connected\":{connected},\"model\":\"{model}\",\"tokens\":{tokens}}"
-        first = false
-    providers = "{providers}]"
+        provider_parts.push("{\"name\":\"{pname}\",\"connected\":{connected},\"model\":\"{model}\",\"tokens\":{tokens}}")
 
     val agents = store.tree.agent_count()
     val files_r = store.total_files_read()
     val files_w = store.total_files_written()
     val urls = store.total_urls()
 
-    return "{\"type\":\"status\",\"providers\":{providers},\"agents\":{agents},\"files_read\":{files_r},\"files_written\":{files_w},\"urls\":{urls}}"
+    val full = "{\"type\":\"status\",\"providers\":[" + provider_parts.join(",") + "],\"agents\":{agents},\"files_read\":{files_r},\"files_written\":{files_w},\"urls\":{urls}}"
+    if full.byte_len() > MAX_WS_PAYLOAD_BYTES:
+        return ws_refresh_message()
+    full
 
 # =========================================================================
 # Agent WebSocket Handler
@@ -46,27 +123,28 @@ fn ws_status_message(store: AgentDashboardStore) -> text:
 
 fn handle_agents_ws(stream: TcpStream, headers: text, store: AgentDashboardStore):
     """Upgrade to WebSocket and push refresh messages when agent data changes."""
-    val key = extract_ws_key(headers)
-    if key == "":
+    val check = _ws_upgrade_status(headers)
+    if check.0 != 0:
+        val _ = stream.write_text(_ws_reject_response(check.0))
+        val _ = stream.close()
         return
 
-    val accept = compute_ws_accept(key)
-
-    var response = "HTTP/1.1 101 Switching Protocols\r\n"
-    response = "{response}Upgrade: websocket\r\n"
-    response = "{response}Connection: Upgrade\r\n"
-    response = "{response}Sec-WebSocket-Accept: {accept}\r\n"
-    response = "{response}\r\n"
-    stream.write_all(response)
+    val response = _ws_handshake_response(check.1)
+    if stream.write_text(response).is_err():
+        val _ = stream.close()
+        return
 
     store.poll()
-    var handler = AgentWsHandler.new(store)
-    handler.last_event_count = store.total_events
+    var last_event_count = store.total_events
 
     while stream.is_open():
         thread_sleep(2000)
-        if handler.check_and_get_message().is_some():
-            send_ws_text(stream, ws_refresh_message())
+        store.poll()
+        if store.total_events > last_event_count:
+            last_event_count = store.total_events
+            if not send_ws_text(stream, ws_refresh_message()):
+                val _ = stream.close()
+                return
 
 class AgentWsHandler:
     store: AgentDashboardStore

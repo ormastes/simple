@@ -6,11 +6,70 @@
 use app.llm_dashboard.scheduler.scheduler.{
     scheduler_create_loop, scheduler_create_schedule, scheduler_cancel
 }
+use std.convert.{try_parse_int}
+use std.json.builder.{escape_json}
+
+val MAX_TASKS_API_BODY_BYTES: i64 = 16384
+val MAX_TASK_PROMPT_BYTES: i64 = 4096
+val MAX_CRON_EXPR_BYTES: i64 = 128
+val MAX_TASK_ID_BYTES: i64 = 128
+val MAX_INTERVAL_SECONDS: i64 = 31536000
+
+fn _is_safe_task_id(task_id: text) -> bool:
+    val n = task_id.byte_len()
+    if n < 1 or n > MAX_TASK_ID_BYTES:
+        return false
+    var i = 0
+    while i < n:
+        val b = task_id.byte_at(i)
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _is_valid_cron_expr(expr: text) -> bool:
+    if expr.byte_len() < 9 or expr.byte_len() > MAX_CRON_EXPR_BYTES:
+        return false
+    if expr.contains("\r") or expr.contains("\n") or expr.contains("\x00"):
+        return false
+    var fields: [text] = []
+    for raw in expr.trim().replace("\t", " ").split(" "):
+        if raw != "":
+            fields.push(raw)
+    if fields.len() != 5:
+        return false
+    for f in fields:
+        if f == "*":
+            continue
+        if f.starts_with("*/"):
+            val step_opt = try_parse_int(f.slice(2, f.byte_len()))
+            if step_opt.is_none() or step_opt! <= 0:
+                return false
+            continue
+        var ok = true
+        for part in f.split(","):
+            val item = part.trim()
+            val dash = item.index_of("-")
+            if dash > 0:
+                val lo_opt = try_parse_int(item.slice(0, dash))
+                val hi_opt = try_parse_int(item.slice(dash + 1, item.byte_len()))
+                if lo_opt.is_none() or hi_opt.is_none() or lo_opt! < 0 or hi_opt! < lo_opt!:
+                    ok = false
+            else:
+                val n_opt = try_parse_int(item)
+                if n_opt.is_none() or n_opt! < 0:
+                    ok = false
+        if not ok:
+            return false
+    true
 
 fn handle_tasks_api(method: text, path: text, body: text) -> (i32, text, text):
     """Route tasks API requests. Returns (status_code, content_type, body)."""
     if method != "POST":
         return (405, "application/json", "{\"error\":\"Method Not Allowed\"}")
+    if body.byte_len() > MAX_TASKS_API_BODY_BYTES:
+        return (413, "application/json", "{\"error\":\"Payload Too Large\"}")
 
     if path == "/api/tasks/create":
         return _handle_create(body)
@@ -24,47 +83,97 @@ fn _handle_create(body: text) -> (i32, text, text):
     val prompt = _json_str(body, "prompt")
     val cron_expr = _json_str(body, "cron_expr")
     val interval_str = _json_str(body, "interval_seconds")
-    val interval: i64 = interval_str.to_int() ?? 0
 
     if prompt == "":
         return (400, "application/json", "{\"error\":\"prompt required\"}")
+    if prompt.byte_len() > MAX_TASK_PROMPT_BYTES or prompt.contains("\x00"):
+        return (400, "application/json", "{\"error\":\"invalid prompt\"}")
+    if kind != "" and kind != "loop" and kind != "schedule":
+        return (400, "application/json", "{\"error\":\"invalid kind\"}")
 
     if kind == "schedule":
         if cron_expr == "":
             return (400, "application/json", "{\"error\":\"cron_expr required for schedule\"}")
+        if not _is_valid_cron_expr(cron_expr):
+            return (400, "application/json", "{\"error\":\"invalid cron_expr\"}")
         val task = scheduler_create_schedule(prompt, cron_expr)
-        return (200, "application/json", "{\"ok\":true,\"id\":\"{task.id}\"}")
+        val safe_id = escape_json(task.id)
+        return (200, "application/json", "{\"ok\":true,\"id\":\"{safe_id}\"}")
 
     # Default: loop
-    val loop_interval = if interval > 0: interval else: 300
+    var loop_interval: i64 = 300
+    if interval_str != "":
+        val parsed = try_parse_int(interval_str)
+        if parsed.is_none():
+            return (400, "application/json", "{\"error\":\"invalid interval_seconds\"}")
+        val interval = parsed!
+        if interval < 0 or interval > MAX_INTERVAL_SECONDS:
+            return (400, "application/json", "{\"error\":\"interval_seconds out of range\"}")
+        if interval > 0:
+            loop_interval = interval
     val task = scheduler_create_loop(prompt, loop_interval)
-    return (200, "application/json", "{\"ok\":true,\"id\":\"{task.id}\"}")
+    val safe_id = escape_json(task.id)
+    return (200, "application/json", "{\"ok\":true,\"id\":\"{safe_id}\"}")
 
 fn _handle_cancel(body: text) -> (i32, text, text):
     val task_id = _json_str(body, "task_id")
     if task_id == "":
         return (400, "application/json", "{\"error\":\"task_id required\"}")
+    if not _is_safe_task_id(task_id):
+        return (400, "application/json", "{\"error\":\"invalid task_id\"}")
     scheduler_cancel(task_id)
     return (200, "application/json", "{\"ok\":true}")
 
 fn _json_str(json: text, key: text) -> text:
-    """Extract a string value from a simple flat JSON object."""
+    """Extract a string or numeric value for a key from a simple flat JSON object."""
     val needle = "\"{key}\":"
     val idx = json.index_of(needle)
     if idx < 0:
         return ""
-    val after = json.slice(idx + needle.byte_len()).trim()
+    val json_bytes = json.byte_len()
+    val start = idx + needle.byte_len()
+    if start >= json_bytes:
+        return ""
+    val after = json.slice(start, json_bytes).trim()
+    val after_bytes = after.byte_len()
+    if after_bytes == 0:
+        return ""
     if not after.starts_with("\""):
-        # Numeric value — return raw digits
+        # Numeric/literal value — read raw token
         var i = 0
-        while i < after.len():
-            val ch = after.slice(i, i + 1)
-            if ch == "," or ch == "}" or ch == " " or ch == "\n":
+        while i < after_bytes:
+            val b = after.byte_at(i)
+            if b == 44 or b == 125 or b == 32 or b == 10 or b == 13 or b == 9:
                 break
             i = i + 1
         return after.slice(0, i)
-    val content = after.slice(1)
-    val end = content.index_of("\"")
-    if end < 0:
-        return content
-    return content.slice(0, end)
+    var i = 1
+    var seg_start = 1
+    var parts: [text] = []
+    while i < after_bytes:
+        val b = after.byte_at(i)
+        if b == 92 and i + 1 < after_bytes:
+            if i > seg_start:
+                parts.push(after.slice(seg_start, i))
+            val esc = after.byte_at(i + 1)
+            if esc == 34:
+                parts.push("\"")
+            elif esc == 92:
+                parts.push("\\")
+            elif esc == 110:
+                parts.push("\n")
+            elif esc == 114:
+                parts.push("\r")
+            elif esc == 116:
+                parts.push("\t")
+            else:
+                parts.push(after.slice(i + 1, i + 2))
+            i = i + 2
+            seg_start = i
+        elif b == 34:
+            if i > seg_start:
+                parts.push(after.slice(seg_start, i))
+            return parts.join("")
+        else:
+            i = i + 1
+    return ""
