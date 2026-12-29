@@ -28,6 +28,7 @@ rapid warm retry, and perspective depth-buffered software rendering.
 2. Step simulation and confirm moving cargo platform advances deterministically.
 3. Verify warm retry resets cargo position, tick, and state hash.
 4. Verify perspective depth-buffered software 3D frame renders non-background pixels.
+5. Verify `src/main.spl` starts this controller, then play it from start to finish, restart and quit with controller frames.
 
 ## Syntax
 ```simple
@@ -48,10 +49,38 @@ Executed on software/headless interpreter; skinned mesh lighting and R04 Unreal 
 
 use std.spec.step
 use std.spec.{describe, it, expect}
-use std.game.{ActionFrame}
-use app.game_suite.g4_sky_steps.{ScaffoldMasteryGame}
+use std.game.{ActionFrame, GameScreenMode, InputContext, action_frame_from_controller}
+use std.nogc_async_mut.io.file_ops.{file_read_text}
+use app.game_suite.g4_sky_steps.{ScaffoldMasteryGame, run_gale_gantry}
+use app.game_suite.title_session.{TitleInput}
 
+val G4_DIR: text = "examples/11_advanced/game3d/sky_steps"
 val G4_SCAFFOLD_MANIFEST: text = "examples/11_advanced/game3d/sky_steps/data/game_scaffold.sdn"
+
+# Controller frames only: left stick (up runs forward), A (jump / confirm), Start.
+fn _pad(stick_x: f64, stick_y: f64, a: bool) -> ActionFrame:
+    action_frame_from_controller(stick_x, stick_y, a, a, false, false, InputContext.Gameplay)
+
+fn _hold(frame: ActionFrame, ticks: i64) -> [ActionFrame]:
+    [frame; ticks]
+
+# Teach deck, practice cargo (checkpoint), forgiving bridge, finish deck.
+fn _course_frames() -> [ActionFrame]:
+    val fwd = _pad(0.0, 1.0, false)
+    val idle = _pad(0.0, 0.0, false)
+    val jump = _pad(0.0, 1.0, true)
+    var out: [ActionFrame] = _hold(idle, 8) + _hold(fwd, 20)
+    out = out + [jump] + _hold(fwd, 29) + _hold(idle, 35)
+    out = out + [jump] + _hold(fwd, 44) + _hold(idle, 25)
+    out = out + _hold(fwd, 25) + [jump] + _hold(fwd, 70)
+    out + _hold(idle, 2)
+
+# From the results screen: focus "back", confirm, then down to "quit", confirm.
+fn _quit_frames() -> [ActionFrame]:
+    val idle = _pad(0.0, 0.0, false)
+    val down = _pad(0.0, -1.0, false)
+    val confirm = _pad(0.0, 0.0, true)
+    [down, idle, confirm, idle, down, idle, down, idle, confirm]
 
 describe "G4 Sky Steps Extended — Scaffold Mastery":
     it "exposes forgiving and mastery routes, drives cargo platform, and resets via warm retry":
@@ -87,4 +116,71 @@ describe "G4 Sky Steps Extended — Scaffold Mastery":
                 non_bg = non_bg + 1
             i = i + 1
         expect(non_bg).to_be_greater_than(0)
+        game.close()
+
+    it "default entry starts the Scaffold Mastery controller, not the generic host":
+        step("Resolve [entry] main from simple.toml and read the entry source")
+        val toml = file_read_text("{G4_DIR}/simple.toml") ?? ""
+        expect(toml).to_contain("main = \"src/main.spl\"")
+        val entry = file_read_text("{G4_DIR}/src/main.spl") ?? ""
+        # oracle: the entry delegates to the title module on the scaffold manifest
+        expect(entry).to_contain("run_gale_gantry(\"data/game_scaffold.sdn\"")
+        expect(entry.contains("Game3D.open")).to_equal(false)
+
+    it "plays start, finish, restart, finish and quit from the entry with controller input only":
+        step("Run the entry function with two full courses and a quit through the menus")
+        val restart = [_pad(0.0, 0.0, true), _pad(0.0, 0.0, false)]
+        val script = _course_frames() + restart + _course_frames() + _quit_frames()
+        val run = run_gale_gantry(G4_SCAFFOLD_MANIFEST, TitleInput.Frames(script)).unwrap()
+        expect(run.game_id).to_equal("sky_steps_scaffold")
+        expect(run.finishes).to_equal(2)
+        expect(run.restarts).to_equal(1)
+        expect(run.quit).to_equal(true)
+        expect(run.frames).to_equal(script.len())
+
+    it "restarts to the opening state after a finish and from the pause menu":
+        step("Finish the course through the practice checkpoint without falling")
+        var game = ScaffoldMasteryGame.open(G4_SCAFFOLD_MANIFEST, false).unwrap()
+        val opening = game.state_hash()
+        val avatar = game.host.avatar_gen
+        for frame in _course_frames():
+            game.session_frame(frame)
+        expect(game.shell.view_model.screen_mode).to_equal(GameScreenMode.Results)
+        expect(game.host.active_checkpoint_id).to_equal("midway")
+        expect(game.checkpoint_reached).to_equal(true)
+        expect(game.host.avatar_gen).to_equal(avatar)
+
+        step("Confirm restart on the results screen")
+        game.session_frame(_pad(0.0, 0.0, true))
+        # oracle: the state hash after a restart equals the opening hash
+        expect(game.state_hash()).to_equal(opening)
+        expect(game.host.active_checkpoint_id).to_equal("")
+
+        step("Move, pause with Start, move to restart and confirm")
+        game.session_frame(_pad(0.0, 1.0, false))
+        game.session_frame(_pad(0.0, 0.0, false).with_pause_pressed(true))
+        expect(game.shell.view_model.screen_mode).to_equal(GameScreenMode.Paused)
+        game.session_frame(_pad(0.0, -1.0, false))
+        game.session_frame(_pad(0.0, 0.0, true))
+        expect(game.state_hash()).to_equal(opening)
+        expect(game.restarts).to_equal(2)
+        game.close()
+
+    it "does not finish on the finish deck before the checkpoint":
+        var game = ScaffoldMasteryGame.open(G4_SCAFFOLD_MANIFEST, false).unwrap()
+        val idle = _pad(0.0, 0.0, false)
+        game.host.motor.reset_at(0.0, 0.6, -16.5)
+        for frame in _hold(idle, 8):
+            game.session_frame(frame)
+        expect(game.host.active_checkpoint_id).to_equal("")
+        expect(game.completed).to_equal(false)
+        step("Touch the checkpoint, then the finish")
+        game.host.motor.reset_at(0.0, 0.5, -5.0)
+        for frame in _hold(idle, 8):
+            game.session_frame(frame)
+        expect(game.host.active_checkpoint_id).to_equal("midway")
+        game.host.motor.reset_at(0.0, 0.6, -16.5)
+        for frame in _hold(idle, 8):
+            game.session_frame(frame)
+        expect(game.finishes).to_equal(1)
         game.close()

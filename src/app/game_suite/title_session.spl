@@ -1,0 +1,177 @@
+# Shared by the G1 and G4 title entries: where input frames come from, where
+# pictures go, and how a controller frame drives the shell menus.
+#
+# The menus have no picture of their own yet, so the focused button is shown in
+# the window's header text.
+
+use std.game.{
+    ActionFrame, GameError, GameManifestV1, GameScreenMode, GameUiCommand, GameWebShellBridge,
+    GameRunMode, GAME_HEADLESS_WATCHDOG_MS, game_run_mode_without_limit
+}
+use std.nogc_async_mut.io_runtime.{env_get}
+use std.nogc_async_mut.io.time_ops.{time_now_micros}
+use std.nogc_async_mut.game2d.host.live_window_host.{
+    GameLiveWindowConfig, GameLiveWindowHost, GameScriptedWindow
+}
+
+# What one run of a title did.
+struct TitleRun:
+    game_id: text
+    frames: i64
+    finishes: i64
+    restarts: i64
+    quit: bool
+
+impl TitleRun:
+    fn summary() -> text:
+        "title={self.game_id} frames={self.frames} finishes={self.finishes} restarts={self.restarts} quit={self.quit}"
+
+# Command for one frame while a menu is open. Stick moves count once per push,
+# so holding the stick through a screen change does not move the focus.
+fn title_menu_command(frame: ActionFrame, prev: ActionFrame) -> GameUiCommand?:
+    if frame.pause_pressed:
+        return Some(GameUiCommand.Resume)
+    if frame.jump_pressed:
+        return Some(GameUiCommand.ActivateFocused)
+    val next_now = frame.move_y < -0.5 or frame.move_x > 0.5
+    val next_before = prev.move_y < -0.5 or prev.move_x > 0.5
+    if next_now and not next_before:
+        return Some(GameUiCommand.FocusNext)
+    val back_now = frame.move_y > 0.5 or frame.move_x < -0.5
+    val back_before = prev.move_y > 0.5 or prev.move_x < -0.5
+    if back_now and not back_before:
+        return Some(GameUiCommand.FocusPrev)
+    None
+
+# Applies one frame to an open menu. True when a fresh run has to start.
+fn title_menu_step(mut shell: GameWebShellBridge, frame: ActionFrame, prev: ActionFrame) -> bool:
+    val from_library = shell.view_model.screen_mode == GameScreenMode.Library
+    match title_menu_command(frame, prev):
+        case Some(cmd):
+            val _ = shell.dispatch_command(cmd)
+        case None:
+            return false
+    if shell.view_model.restart_requested:
+        return true
+    from_library and shell.view_model.screen_mode == GameScreenMode.Playing
+
+# Who plays. Frames are controller frames for a run without a window. Window is
+# a scripted stand-in for the OS window.
+enum TitleInput:
+    Player
+    Frames(frames: [ActionFrame])
+    Window(window: GameScriptedWindow)
+
+# Input and picture side of a run. For a player, the SIMPLE_GAME_* variables and
+# the end of the run are those of Game2D.run and Game3D.run: without a frame
+# limit the run needs a window and lasts until it is closed or the player quits.
+class TitleHost:
+    script: [ActionFrame]
+    # 0 means no limit: an interactive run.
+    limit: i64
+    deadline_us: i64
+    frames: i64
+    live: GameLiveWindowHost?
+
+    static fn open(window_id: text, manifest: GameManifestV1, input: TitleInput) -> Result<TitleHost, text>:
+        match input:
+            case TitleInput.Frames(frames):
+                return Ok(TitleHost(script: frames, limit: frames.len(), deadline_us: 0, frames: 0, live: None))
+            case TitleInput.Window(window):
+                return TitleHost._interactive(window_id, manifest, "software", Some(window))
+            case TitleInput.Player:
+                pass_do_nothing
+        val headless = env_get("SIMPLE_GAME_HEADLESS") == "1"
+        var limit = env_get("SIMPLE_GAME_MAX_FRAMES").trim().to_int() ?? 0
+        var profile = env_get("SIMPLE_GAME_PROFILE").trim()
+        if profile == "":
+            profile = if headless: "headless" else: "vulkan"
+        var deadline_us: i64 = 0
+        if limit > 0:
+            if headless:
+                deadline_us = time_now_micros() + GAME_HEADLESS_WATCHDOG_MS * 1000
+        else:
+            match game_run_mode_without_limit(headless, profile):
+                case GameRunMode.Interactive:
+                    return TitleHost._interactive(window_id, manifest, profile, None)
+                case GameRunMode.Headless(max_frames, watchdog_ms):
+                    limit = max_frames
+                    deadline_us = time_now_micros() + watchdog_ms * 1000
+        if profile != "vulkan" and profile != "software_window":
+            return Ok(TitleHost(script: [], limit: limit, deadline_us: deadline_us, frames: 0, live: None))
+        val has_display = env_get("DISPLAY").trim() != "" or env_get("WAYLAND_DISPLAY").trim() != ""
+        val live = GameLiveWindowHost.open(_window_config(window_id, manifest, profile, has_display and not headless, has_display and not headless))
+        Ok(TitleHost(script: [], limit: limit, deadline_us: deadline_us, frames: 0, live: Some(live)))
+
+    static fn _interactive(window_id: text, manifest: GameManifestV1, profile: text, window: GameScriptedWindow?) -> Result<TitleHost, text>:
+        match GameLiveWindowHost.open_window(_window_config(window_id, manifest, profile, true, window.is_none()), window):
+            case Err(e):
+                Err(e.to_string())
+            case Ok(live):
+                live.start_clock()
+                Ok(TitleHost(script: [], limit: 0, deadline_us: 0, frames: 0, live: Some(live)))
+
+    fn is_done() -> bool:
+        if self.limit > 0 and self.frames >= self.limit:
+            return true
+        match self.live:
+            case Some(live): live.exit_requested() or self.timed_out()
+            case None: self.limit == 0 or self.timed_out()
+
+    # Fixed ticks to play before the next picture.
+    me ticks_due(fixed_dt_sec: f64) -> i64:
+        if self.limit > 0:
+            return 1
+        match self.live:
+            case Some(live): live.ticks_due(fixed_dt_sec)
+            case None: 1
+
+    me next_input() -> ActionFrame:
+        if self.script.len() > 0:
+            return self.script[self.frames]
+        match self.live:
+            case Some(live): live.next_action_frame()
+            case None: ActionFrame.neutral()
+
+    # Call after the picture. An interactive run then waits for the next tick.
+    me end_frame(fixed_dt_sec: f64):
+        self.frames = self.frames + 1
+        if self.limit == 0:
+            match self.live:
+                case Some(live): live.wait_for_tick(fixed_dt_sec)
+                case None: pass_do_nothing
+
+    # Closes the window. Err when the run ended for a reason other than its
+    # limit, a closed window or a quit.
+    me close() -> Result<i64, text>:
+        var lost = false
+        match self.live:
+            case Some(live):
+                lost = live.window_lost
+                live.close()
+            case None: pass_do_nothing
+        if lost:
+            return Err(GameError.setup("GAME-WINDOW-002", "the game window was lost after {self.frames} frame(s)").to_string())
+        if self.timed_out():
+            return Err(GameError.setup("GAME-RUN-002", "headless run hit its watchdog after {self.frames} of {self.limit} frame(s)").to_string())
+        Ok(self.frames)
+
+    fn timed_out() -> bool:
+        self.deadline_us > 0 and self.frames < self.limit and time_now_micros() > self.deadline_us
+
+fn _window_config(window_id: text, manifest: GameManifestV1, profile: text, windowed: bool, full_size: bool) -> GameLiveWindowConfig:
+    val raw_w = if manifest.window_width > 0: manifest.window_width else: 800
+    val raw_h = if manifest.window_height > 0: manifest.window_height else: 600
+    val backend = if profile == "vulkan": "vulkan" else: "software"
+    GameLiveWindowConfig.create(
+        window_id, manifest.title,
+        if full_size: raw_w else: 160, if full_size: raw_h else: 120, backend, windowed
+    )
+
+# Header text for the window: the title, plus the focused button in a menu.
+fn title_header(title: text, shell: GameWebShellBridge) -> text:
+    if shell.consumes_gameplay_input():
+        return "{title} > {shell.focused_control_id()}"
+    title
+
+export TitleRun, TitleInput, TitleHost, title_menu_command, title_menu_step, title_header

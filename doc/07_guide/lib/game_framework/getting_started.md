@@ -55,7 +55,8 @@ All gameplay rules use pure-Simple typed wrappers in `std.game`:
 
 ## 3. Writing a 2D Course (`std.game2d`)
 
-Look at `examples/11_advanced/game2d/coin_garden/src/main.spl`:
+`simple game new --template platformer-2d` writes this starter code to `src/main.spl`. The part that
+opens and runs the game is left out here:
 
 ```simple
 use std.game.{GameError, Player, Pickup, Checkpoint, Goal}
@@ -72,6 +73,12 @@ fn finish_course(player: Player, goal: Goal):
     if player.score.value() >= 3:
         player.finish(goal)
 ```
+
+The `src/main.spl` of the Coin Garden and Sky Steps examples is not this starter code. It starts the title
+games Terrace Sluice and Gale Gantry (`src/app/game_suite/`), which add menus, restart and quit. Known limits:
+- The menus are not drawn. The focused button is named in the window header.
+- In a window the menus take keyboard input only.
+- The lift and the cargo do not move the platforms the player stands on, and the valve is not needed to finish.
 
 For custom canvas rendering:
 - Load real decoded PNG/JPEG/WebP/PPM images with `Image.load(path)` and draw rotated sprites with `canvas.draw_transformed(img, Transform2D(...))`.
