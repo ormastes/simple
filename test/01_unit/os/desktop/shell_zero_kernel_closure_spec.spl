@@ -1,0 +1,74 @@
+# Purpose and audience: zero-kernel static closure & SOSIX mediation unit spec for DesktopShell.
+# @req REQ-SSPEC-OS
+# @cover src/os/sosix/wm_shell_runtime_v1.spl 100%
+# @cover src/os/desktop/shell_sosix_provider.spl 100%
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use os.services.vfs.vfs.{VfsManager}
+use os.sosix.wm_shell_runtime_v1.{
+    sosix_wm_shell_reset_backend_v1,
+    sosix_wm_shell_monotonic_now_us_v1,
+    sosix_wm_shell_ipc_send_bytes_v1,
+    sosix_wm_shell_vfs_read_text_v1,
+    sosix_wm_shell_vfs_write_text_v1,
+    sosix_wm_shell_vfs_manager_v1
+}
+
+describe "DesktopShell zero-kernel SOSIX closure":
+    it "has zero direct kernel, syscall, or boot-VFS imports across unified shell files":
+        val files = [
+            "src/os/desktop/shell.spl",
+            "src/os/desktop/_DesktopShell/shell_input_methods.spl",
+            "src/os/desktop/_DesktopShell/shell_runtime_methods.spl",
+            "src/os/desktop/_DesktopShell/shell_workspace_methods.spl",
+            "src/os/desktop/shell_sosix_provider.spl",
+            "src/os/desktop/shell_ui_builders.spl",
+            "src/os/desktop/shell_types.spl",
+            "src/os/sosix/wm_shell_runtime_v1.spl",
+            "src/os/compositor/wm_gui_session_store.spl"
+        ]
+        val forbidden = [
+            "os.kernel.",
+            "os.userlib.syscall_raw",
+            "os.services.vfs.vfs_boot_state",
+            "os.services.vfs.vfs_init",
+            "os.services.vfs.vfs_write_ops",
+            "vfs_get_manager",
+            "g_vfs_read_file_text",
+            "g_vfs_write_file_text",
+            "boot_monotonic_",
+            "ipc_queue_changes",
+            "serial_println"
+        ]
+        var violations: [text] = []
+        for path in files:
+            val text = file_read(path)
+            expect(text.len()).to_be_greater_than(0)
+            for line in text.split("\n"):
+                val trimmed = line.trim()
+                if trimmed.starts_with("#") or trimmed == "":
+                    continue
+                val norm = trimmed.replace("sosix_wm_shell_serial_println_v1", "").replace("wm_shell_serial_println", "").replace("sosix_wm_shell_ipc_queue_changes_v1", "").replace("wm_shell_ipc_queue_changes", "")
+                for token in forbidden:
+                    if norm.contains(token):
+                        violations.push("{path}:{token}")
+        expect(violations.len()).to_equal(0)
+
+        val provider = file_read("src/os/desktop/shell_sosix_provider.spl")
+        expect(provider.contains("os.sosix.wm_shell_runtime_v1")).to_be(true)
+        val input_m = file_read("src/os/desktop/_DesktopShell/shell_input_methods.spl")
+        expect(input_m.contains("wm_shell_vfs_manager()")).to_be(true)
+        val runtime_m = file_read("src/os/desktop/_DesktopShell/shell_runtime_methods.spl")
+        expect(runtime_m.contains("wm_shell_vfs_manager()")).to_be(true)
+        expect(runtime_m.contains("compositor.gui_sessions")).to_be(true)
+
+    it "provides pure freestanding no-op defaults after reset":
+        sosix_wm_shell_reset_backend_v1()
+        val empty_bytes: [u8] = []
+        expect(sosix_wm_shell_monotonic_now_us_v1()).to_equal(0u64)
+        expect(sosix_wm_shell_ipc_send_bytes_v1(1u64, 2u64, 3u64, empty_bytes, 0u64)).to_equal(-38)
+        expect(sosix_wm_shell_vfs_read_text_v1("/missing.txt")).to_equal("")
+        expect(sosix_wm_shell_vfs_write_text_v1("/missing.txt", "x")).to_equal(false)
+        val mgr: VfsManager = sosix_wm_shell_vfs_manager_v1()
+        expect(mgr.mounts.len()).to_equal(0)

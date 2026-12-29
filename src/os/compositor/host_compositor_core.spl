@@ -120,6 +120,12 @@ use os.compositor.wm_external_content_slot.{
     wm_external_content_theme_admitted,
     wm_external_content_theme_required_admitted
 }
+use os.compositor.wm_gui_session_store.{
+    WM_GUI_MOD_ALT, WM_GUI_MOD_CTRL, WM_GUI_MOD_SHIFT, WM_GUI_MOD_SUPER,
+    WmGuiDispatchStatus, WmGuiKeyModifierMask, WmGuiScrollDeltaMilli,
+    WmGuiSessionKey, WmGuiSessionStore, WmGuiSlotIndex, WmGuiWindowId,
+    wm_gui_project_pointer
+}
 use os.compositor.wm_platform_variation.{WmScaleMilli}
 use os.services.wm.wm_action.{WmAction}
 use common.window_protocol.compositor_methods.{COMP_MINIMIZE, COMP_MAXIMIZE, COMP_RESTORE}
@@ -749,9 +755,8 @@ class HostCompositor:
     # dispatch reconstructs a UISession per event and stores the mutated
     # tree + focused widget back, mirroring compositor.spl semantics
     # (focus gating, client-area translation, pointer capture).
+    gui_sessions: WmGuiSessionStore
     gui_content_window_ids: [i64]
-    gui_content_trees: [UITree]
-    gui_content_focused_ids: [text]
     gui_pointer_capture_window_id: i64
     # Pixel-free per-render receipts of GUI-session content frames (selected/resolved
     # backend, readback provenance, explicit CPU-fallback reason), and the
@@ -845,9 +850,8 @@ class HostCompositor:
             external_child_frames: [],
             web_text_overlay_window_id: 0,
             web_text_overlay: browser_text_input_overlay_empty(),
+            gui_sessions: WmGuiSessionStore.empty(),
             gui_content_window_ids: [],
-            gui_content_trees: [],
-            gui_content_focused_ids: [],
             gui_pointer_capture_window_id: 0,
             gui_content_receipts: [],
             gui_content_fallback_logged: "",
@@ -1529,13 +1533,12 @@ class HostCompositor:
             i = i + 1
         hit
 
+    me _sync_gui_session_mirrors():
+        self.gui_content_window_ids = self.gui_sessions.keys
+        self.gui_pointer_capture_window_id = self.gui_sessions.pointer_capture_window_id.value
+
     fn _gui_content_index(window_id: i64) -> i32:
-        var i = 0
-        while i < self.gui_content_window_ids.len():
-            if self.gui_content_window_ids[i] == window_id:
-                return i
-            i = i + 1
-        -1
+        self.gui_sessions.index_of(WmGuiSessionKey(value: window_id)).value
 
     fn is_gui_content_window(window_id: i64) -> bool:
         val index = self._find_window_index(window_id)
@@ -1548,14 +1551,8 @@ class HostCompositor:
         if window_index < 0:
             return false
         self._drop_external_web_frame(window_id)
-        val registry_index = self._gui_content_index(window_id)
-        if registry_index >= 0:
-            self.gui_content_trees[registry_index] = tree
-            self.gui_content_focused_ids[registry_index] = ""
-        else:
-            self.gui_content_window_ids.push(window_id)
-            self.gui_content_trees.push(tree)
-            self.gui_content_focused_ids.push("")
+        val _slot = self.gui_sessions.upsert_tree(WmGuiSessionKey(value: window_id), tree)
+        self._sync_gui_session_mirrors()
         var window = self.windows[window_index]
         window.content_owner = HOST_CONTENT_OWNER_GUI
         self.windows[window_index] = window
@@ -1563,20 +1560,13 @@ class HostCompositor:
         true
 
     fn gui_content_tree(window_id: i64) -> UITree?:
-        val registry_index = self._gui_content_index(window_id)
-        if registry_index < 0:
-            return nil
-        Some(self.gui_content_trees[registry_index])
+        self.gui_sessions.tree_for(WmGuiSessionKey(value: window_id))
 
     me _release_gui_content(window_id: i64):
-        val drop_index = self._gui_content_index(window_id)
-        if drop_index >= 0:
-            self.gui_content_window_ids.remove(drop_index)
-            self.gui_content_trees.remove(drop_index)
-            self.gui_content_focused_ids.remove(drop_index)
+        val _rel = self.gui_sessions.release(WmGuiSessionKey(value: window_id))
         self.gui_content_engines.release(ui_native_i64_text(window_id))
-        if self.gui_pointer_capture_window_id == window_id:
-            self.gui_pointer_capture_window_id = 0
+        self.gui_sessions.clear_capture_for_window(WmGuiWindowId(value: window_id))
+        self._sync_gui_session_mirrors()
 
     me dispatch_gui_pointer_event(
         window_id: i64,
@@ -1585,57 +1575,38 @@ class HostCompositor:
         button: text,
         kind: text
     ) -> bool:
-        var route_window_id = window_id
-        val captured = (
-            self.gui_pointer_capture_window_id > 0 and kind != "down"
-        )
-        if captured:
-            route_window_id = self.gui_pointer_capture_window_id
+        self.gui_sessions.pointer_capture_window_id = WmGuiWindowId(value: self.gui_pointer_capture_window_id)
+        val route = self.gui_sessions.resolve_pointer_route(WmGuiWindowId(value: window_id), kind)
+        val route_window_id = route.target_window_id.value
         val window_index = self._find_window_index(route_window_id)
         if window_index < 0:
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
+            self.gui_sessions.clear_capture_on_up(kind)
+            self._sync_gui_session_mirrors()
             return false
         val window = self.windows[window_index]
         if not self.is_gui_content_window(route_window_id) or window.minimized:
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
+            self.gui_sessions.clear_capture_on_up(kind)
+            self._sync_gui_session_mirrors()
             return false
         val extra = shared_wm_browser_content_extra_height(window.app_id)
-        val insets = shared_wm_content_insets(28)
-        val client_x = desktop_x - window.x - insets.left
-        val client_y = desktop_y - window.y - insets.top - extra
-        val client_w = window.w - insets.left - insets.right
-        val client_h = window.h - insets.top - insets.bottom - extra
-        val inside = (
-            client_x >= 0 and client_y >= 0 and
-            client_x < client_w and client_y < client_h
+        val point = wm_gui_project_pointer(
+            WmPxCoord(value: window.x), WmPxCoord(value: window.y),
+            WmPxExtent(value: window.w), WmPxExtent(value: window.h),
+            WmPxExtent(value: 28), WmPxExtent(value: extra),
+            WmPxCoord(value: desktop_x), WmPxCoord(value: desktop_y)
         )
-        if not inside and not captured:
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
-            return false
-        val registry_index = self._gui_content_index(route_window_id)
-        if registry_index < 0:
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
-            return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        session.dispatch(UIEvent.Resize(client_w, client_h))
-        session.dispatch(UIEvent.MouseEvent(
-            client_x.to_f64(), client_y.to_f64(), button, kind
-        ))
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
-        if kind == "down":
-            self.gui_pointer_capture_window_id = route_window_id
-        elif kind == "up":
-            self.gui_pointer_capture_window_id = 0
-        self.dirty.add_rect(window.x, window.y, window.w, window.h)
-        true
+        val status = self.gui_sessions.dispatch_pointer_at(
+            WmGuiSessionKey(value: route_window_id),
+            WmGuiWindowId(value: route_window_id),
+            point, route.capture_mode, button, kind
+        )
+        self._sync_gui_session_mirrors()
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if handled:
+            self.dirty.add_rect(window.x, window.y, window.w, window.h)
+        handled
 
     me dispatch_gui_scroll_event(
         window_id: i64,
@@ -1651,32 +1622,24 @@ class HostCompositor:
         if not self.is_gui_content_window(window_id) or window.minimized:
             return false
         val extra = shared_wm_browser_content_extra_height(window.app_id)
-        val insets = shared_wm_content_insets(28)
-        val client_x = desktop_x - window.x - insets.left
-        val client_y = desktop_y - window.y - insets.top - extra
-        val client_w = window.w - insets.left - insets.right
-        val client_h = window.h - insets.top - insets.bottom - extra
-        if (client_x < 0 or client_y < 0 or
-            client_x >= client_w or client_y >= client_h):
-            return false
-        val registry_index = self._gui_content_index(window_id)
-        if registry_index < 0:
-            return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        session.dispatch(UIEvent.Resize(client_w, client_h))
-        # Same milli-delta normalization as HostGuiEventRouter's wheel lane.
-        session.dispatch(UIEvent.ScrollEvent(
-            client_x.to_f64(), client_y.to_f64(),
-            (0 - delta_x_milli).to_f64() / 100.0,
-            (0 - delta_y_milli).to_f64() / 100.0
-        ))
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
-        self.dirty.add_rect(window.x, window.y, window.w, window.h)
-        true
+        val point = wm_gui_project_pointer(
+            WmPxCoord(value: window.x), WmPxCoord(value: window.y),
+            WmPxExtent(value: window.w), WmPxExtent(value: window.h),
+            WmPxExtent(value: 28), WmPxExtent(value: extra),
+            WmPxCoord(value: desktop_x), WmPxCoord(value: desktop_y)
+        )
+        val status = self.gui_sessions.dispatch_scroll_milli_at(
+            WmGuiSessionKey(value: window_id),
+            point,
+            WmGuiScrollDeltaMilli(value: delta_x_milli),
+            WmGuiScrollDeltaMilli(value: delta_y_milli)
+        )
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if handled:
+            self.dirty.add_rect(window.x, window.y, window.w, window.h)
+        handled
 
     me dispatch_gui_key_event(
         window_id: i64,
@@ -1695,25 +1658,22 @@ class HostCompositor:
         if (not self.is_gui_content_window(window_id) or
             window.minimized or not window.focused):
             return false
-        val registry_index = self._gui_content_index(window_id)
-        if registry_index < 0:
-            return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        if key == "tab":
-            session.dispatch(
-                if shift: UIEvent.FocusPrev else: UIEvent.FocusNext
-            )
-        else:
-            session.dispatch_key_with_modifiers(
-                key, ctrl, shift, alt, super_key
-            )
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
-        self.dirty.add_rect(window.x, window.y, window.w, window.h)
-        true
+        var mask: i32 = 0
+        if ctrl: mask = mask | WM_GUI_MOD_CTRL
+        if shift: mask = mask | WM_GUI_MOD_SHIFT
+        if alt: mask = mask | WM_GUI_MOD_ALT
+        if super_key: mask = mask | WM_GUI_MOD_SUPER
+        val status = self.gui_sessions.dispatch_key(
+            WmGuiSessionKey(value: window_id),
+            key,
+            WmGuiKeyModifierMask(value: mask)
+        )
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if handled:
+            self.dirty.add_rect(window.x, window.y, window.w, window.h)
+        handled
 
     me dispatch_gui_text_event(window_id: i64, committed_text: text) -> bool:
         if committed_text == "":
@@ -1725,31 +1685,19 @@ class HostCompositor:
         if (not self.is_gui_content_window(window_id) or
             window.minimized or not window.focused):
             return false
-        val registry_index = self._gui_content_index(window_id)
-        if registry_index < 0:
-            return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        session.dispatch(UIEvent.CompositionCommit(committed_text))
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
-        self.dirty.add_rect(window.x, window.y, window.w, window.h)
-        true
+        val status = self.gui_sessions.dispatch_text(
+            WmGuiSessionKey(value: window_id),
+            committed_text
+        )
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if handled:
+            self.dirty.add_rect(window.x, window.y, window.w, window.h)
+        handled
 
     me take_gui_content_action(window_id: i64) -> text:
-        val registry_index = self._gui_content_index(window_id)
-        if registry_index < 0:
-            return ""
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        val action = session.take_pending_action()
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
-        action
+        self.gui_sessions.take_pending_action(WmGuiSessionKey(value: window_id))
 
     fn content_owner_for(window_id: i64) -> i32:
         val window_index = self._find_window_index(window_id)
@@ -2297,15 +2245,11 @@ class HostCompositor:
                 elif self.is_gui_content_window(win.id):
                     val gui_index = self._gui_content_index(win.id)
                     if gui_index >= 0 and cw > 0 and ch > 0:
-                        var gui_session = UISession.new(
-                            self.gui_content_trees[gui_index]
+                        var gui_session = self.gui_sessions.build_resized_session_at(
+                            WmGuiSlotIndex(value: gui_index),
+                            WmPxExtent(value: cw),
+                            WmPxExtent(value: ch)
                         )
-                        val focused_id = self.gui_content_focused_ids[gui_index]
-                        if focused_id != "":
-                            gui_session.dispatch(
-                                UIEvent.FocusEvent(focused_id, "focus")
-                            )
-                        gui_session.dispatch(UIEvent.Resize(cw, ch))
                         val device = self._gui_content_device_frame(
                             gui_session, win.id, cw, ch, web_backend_name,
                             gui_device_identity)
