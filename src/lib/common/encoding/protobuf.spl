@@ -127,6 +127,9 @@ fn pb_decode_varint(data: [u8], pos: i64) -> list:
             return [0, pos]
         val b = _pb_read8(data, cur)
         val bits = b & 0x7F
+        # On the 10th byte (shift == 63) only bit 0 fits in 64 bits and continuation must stop.
+        if shift == 63 and (bits > 1 or (b & 0x80) != 0):
+            return [0, pos]
         result = result | (bits << shift)
         cur = cur + 1
         shift = shift + 7
@@ -134,8 +137,8 @@ fn pb_decode_varint(data: [u8], pos: i64) -> list:
             if cur - pos > 1 and bits == 0:
                 return [0, pos]
             done = true
-        if shift >= 70:
-            done = true
+        elif shift >= 70:
+            return [0, pos]
     [result, cur]
 
 fn pb_encode_zigzag(n: i64) -> i64:
@@ -170,10 +173,9 @@ fn pb_encode_field_string(field_num: i64, s: text) -> [u8]:
     """Encode a complete string field as UTF-8 length-delimited bytes."""
     var body: [u8] = []
     var i = 0
-    val slen = s.len()
+    val slen = s.byte_len()
     while i < slen:
-        var ch = s[i]
-        body = _pb_push(body, ch.ord())
+        body = _pb_push(body, s.byte_at(i))
         i = i + 1
     pb_encode_field_bytes(field_num, body)
 
@@ -226,7 +228,7 @@ fn pb_decode_field(data: [u8], pos: i64) -> list:
         return [field_num, wire_type, value, new_pos]
     elif wire_type == 1:
         # 64-bit fixed
-        if after_tag + 8 > data.len():
+        if 8 > data.len() - after_tag:
             return [field_num, wire_type, 0, after_tag]
         val v = _pb_read8(data, after_tag) |
             (_pb_read8(data, after_tag + 1) << 8) |
@@ -257,7 +259,7 @@ fn pb_decode_field(data: [u8], pos: i64) -> list:
         return [field_num, wire_type, body, new_pos]
     elif wire_type == 5:
         # 32-bit fixed
-        if after_tag + 4 > data.len():
+        if 4 > data.len() - after_tag:
             return [field_num, wire_type, 0, after_tag]
         val v32 = _pb_read8(data, after_tag) |
             (_pb_read8(data, after_tag + 1) << 8) |

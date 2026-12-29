@@ -34,6 +34,8 @@ pub fn qpack_encode_prefixed_int(value: i64, prefix_bits: i64, prefix_byte: i64)
     prefix_byte: the high bits of the first byte (already shifted into position).
     Returns: encoded bytes.
     """
+    if prefix_bits < 1 or prefix_bits > 8 or value < 0:
+        return []
     val max_prefix = (1 << prefix_bits) - 1
     var out: [u8] = []
     if value < max_prefix:
@@ -63,13 +65,13 @@ pub fn qpack_encode_string_literal(s: text) -> [u8]:
 
     Format: 0(H=0) + length(7-bit prefix) + raw bytes.
     """
-    val slen = s.len()
+    val slen = s.byte_len()
     # H=0 bit is already 0, prefix_byte=0x00, prefix_bits=7
     var out = qpack_encode_prefixed_int(slen, 7, 0x00)
-    var i = 0
+    var i: i64 = 0
     while i < slen:
-        val c = s[i]
-        out.push(c & 0xff)
+        val c = s.byte_at(i).to_i64()
+        out.push((c & 0xff).to_u8())
         i = i + 1
     return out
 
@@ -106,6 +108,8 @@ pub fn qpack_encode_indexed_static(index: i64) -> [u8]:
 
     Wire: 0b11 + index(6-bit prefix). For static table entries only.
     """
+    if index < 0 or index >= 99:
+        return []
     # Prefix byte: 0b11000000 = 0xc0, prefix_bits = 6
     return qpack_encode_prefixed_int(index, 6, 0xc0)
 
@@ -122,6 +126,8 @@ pub fn qpack_encode_literal_with_static_name(name_index: i64, value: text) -> [u
     Wire: 0b0101 + name_index(4-bit prefix) + value_string(H + length + data).
     N (never-indexed) = 0, T (static) = 1.
     """
+    if name_index < 0 or name_index >= 99 or _qpack_has_ctl(value):
+        return []
     # Prefix byte: 0b01010000 = 0x50, prefix_bits = 4
     var out = qpack_encode_prefixed_int(name_index, 4, 0x50)
     val value_bytes = qpack_encode_string_literal(value)
@@ -143,15 +149,17 @@ pub fn qpack_encode_literal(name: text, value: text) -> [u8]:
 
     Wire: 0b0010(N=0) + name_string(3-bit prefix len + data) + value_string.
     """
+    if name.byte_len() == 0 or _qpack_has_ctl(name) or _qpack_has_ctl(value):
+        return []
     # Name is encoded with 3-bit prefix (H bit is bit 3)
     # prefix_byte: 0b00100000 = 0x20, but we use H=0 so name string prefix = 0x20
-    val name_len = name.len()
+    val name_len = name.byte_len()
     var out = qpack_encode_prefixed_int(name_len, 3, 0x20)
     # Append name bytes
-    var i = 0
+    var i: i64 = 0
     while i < name_len:
-        val c = name[i]
-        out.push(c & 0xff)
+        val c = name.byte_at(i).to_i64()
+        out.push((c & 0xff).to_u8())
         i = i + 1
     # Append value as string literal
     val value_bytes = qpack_encode_string_literal(value)
@@ -170,6 +178,16 @@ class QpackHeader:
     name: text
     value: text
 
+fn _qpack_has_ctl(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b == 0 or b == 10 or b == 13:
+            return true
+        i = i + 1
+    return false
+
 pub fn qpack_encode_header_block(headers: [QpackHeader]) -> [u8]:
     """Encode a complete QPACK header block (prefix + field lines).
 
@@ -187,6 +205,8 @@ pub fn qpack_encode_header_block(headers: [QpackHeader]) -> [u8]:
         if i >= n:
             break
         val h = headers[i]
+        if h.name.byte_len() == 0 or _qpack_has_ctl(h.name) or _qpack_has_ctl(h.value):
+            return []
         # Try exact match in static table
         val exact_idx = _qpack_find_exact(h.name, h.value)
         if exact_idx >= 0:

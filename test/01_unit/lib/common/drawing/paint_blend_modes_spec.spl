@@ -1,0 +1,130 @@
+"""
+## Purpose and audience
+Every layer blend mode of the paint document against hand-computed pixels.
+Audience: engineers who change the compositor or add a mode.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/drawing/paint_blend_modes_spec.spl
+## Compatibility and limitations
+The separable modes follow W3C Compositing and Blending Level 1, section 10.1,
+on straight 8-bit channels. Erase is not a W3C mode: it is destination-out that
+reveals the configured background. Hue, saturation, colour and luminosity are
+not declared by `BlendMode`.
+## Verification guidance and troubleshooting
+The backdrop (40,180,90) and source (200,60,220) are asymmetric, so swapping
+them, or overlay with hard-light, changes the result. They also reach all three
+branches of soft-light: 40 is below a quarter, 60 is below a half, 90 is above
+a quarter.
+"""
+
+use std.spec
+use std.spec.step
+use std.common.drawing.document.{BlendMode, DrawingDocument}
+use std.nogc_sync_mut.drawing.compositor.{
+    CompositorConfig, default_compositor_config, flatten_document, transparent_compositor_config
+}
+
+fn rgba(word: i64) -> text:
+    "{word / 16777216 % 256},{word / 65536 % 256},{word / 256 % 256},{word % 256}"
+
+# Flatten a 1x1 document: `source` with `mode` above `backdrop`.
+fn mixed(mode: BlendMode, backdrop: i64, source: i64, config: CompositorConfig) -> text:
+    val doc = DrawingDocument.create(1, 1).add_layer("Top")
+    val low = doc.with_layer(doc.layers[0].with_pixels([backdrop])).unwrap()
+    val both = low.with_layer(low.layers[1].with_pixels([source]).with_blend_mode(mode)).unwrap()
+    match flatten_document(both, config):
+        case Ok(flat): rgba(flat.pixels[0])
+        case Err(error): error.message()
+
+# oracle words: (40,180,90,255) under (200,60,220,255)
+fn opaque(mode: BlendMode) -> text:
+    mixed(mode, 682908415, 3359431935, transparent_compositor_config())
+
+# oracle words: (40,180,90,200) under (200,60,220,128)
+fn translucent(mode: BlendMode) -> text:
+    mixed(mode, 682908360, 3359431808, transparent_compositor_config())
+
+describe "paint blend modes: opaque pixels":
+    # b and s are the backdrop and source channels in 0..255
+    it "multiply and screen":
+        step("Blend (200,60,220) over (40,180,90)")
+        # b*s/255 = 31.37 ; 42.35 ; 77.65
+        expect(opaque(BlendMode.Multiply)).to_equal("31,42,78,255")
+        # b + s - b*s/255 = 208.63 ; 197.65 ; 232.35
+        expect(opaque(BlendMode.Screen)).to_equal("209,198,232,255")
+
+    it "overlay and hard-light are each other with the operands swapped":
+        step("Blend the same pair with both modes")
+        # overlay, b decides: 2*40*200/255 = 62.75 ;
+        #   255 - 2*75*195/255 = 140.29 ; 2*90*220/255 = 155.29
+        expect(opaque(BlendMode.Overlay)).to_equal("63,140,155,255")
+        # hard-light, s decides: 255 - 2*215*55/255 = 162.25 ;
+        #   2*180*60/255 = 84.71 ; 255 - 2*165*35/255 = 209.71
+        expect(opaque(BlendMode.HardLight)).to_equal("162,85,210,255")
+
+    it "darken and lighten":
+        step("Take the smaller and the larger channel")
+        expect(opaque(BlendMode.Darken)).to_equal("40,60,90,255")
+        expect(opaque(BlendMode.Lighten)).to_equal("200,180,220,255")
+
+    it "color-dodge and color-burn":
+        step("Blend, then use the limits of both formulas")
+        # 255*b/(255-s): 255*40/55 = 185.45 ; 255*180/195 = 235.38 ; over 255
+        expect(opaque(BlendMode.ColorDodge)).to_equal("185,235,255,255")
+        # 255 - 255*(255-b)/s: below 0 ; below 0 ; 255 - 255*165/220 = 63.75
+        expect(opaque(BlendMode.ColorBurn)).to_equal("0,0,64,255")
+        val clear = transparent_compositor_config()
+        # dodge: b = 0 stays 0 even at s = 255 ; b = 10 at s = 255 is 255 ; b = 0 is 0
+        # words: (0,10,0,255) under (255,255,100,255)
+        expect(mixed(BlendMode.ColorDodge, 655615, 4294927615, clear)).to_equal("0,255,0,255")
+        # burn: b = 255 stays 255 even at s = 0 ; b = 200 at s = 0 is 0 ; b = 255 is 255
+        # words: (255,200,255,255) under (0,0,90,255)
+        expect(mixed(BlendMode.ColorBurn, 4291362815, 23295, clear)).to_equal("255,0,255,255")
+
+    it "soft-light in all three branches":
+        step("Blend channels that take each branch")
+        # In 0..1 (b, s):
+        #   0.15686, 0.78431: D = ((16b-12)b+4)b = 0.39393 ; b + 0.56863*(D-b) = 0.29167 -> 74.38
+        #   0.70588, 0.23529: b - 0.52941*b*(1-b) = 0.59597 -> 151.97
+        #   0.35294, 0.86275: D = sqrt(b) = 0.59409 ; b + 0.72549*(D-b) = 0.52789 -> 134.61
+        expect(opaque(BlendMode.SoftLight)).to_equal("74,152,135,255")
+
+    it "difference and exclusion":
+        step("Subtract the channels")
+        expect(opaque(BlendMode.Difference)).to_equal("160,120,130,255")
+        # b + s - 2*b*s/255 = 177.25 ; 155.29 ; 154.71
+        expect(opaque(BlendMode.Exclusion)).to_equal("177,155,155,255")
+
+describe "paint blend modes: translucent pixels":
+    # as = 128/255, ab = 200/255, ao = as + ab*(1-as) = 0.892580 -> 227.61
+    # co = (as*((1-ab)*s + ab*B) + (1-as)*ab*b) / ao, with B from the opaque cases
+    it "mixes each mode by both alphas":
+        step("Blend alpha 128 over alpha 200")
+        # red, multiply: (0.501961*(0.215686*200 + 0.784314*31.373) + 0.390619*40)/0.892580 = 55.60
+        expect(translucent(BlendMode.Multiply)).to_equal("56,105,100,228")
+        expect(translucent(BlendMode.Screen)).to_equal("134,173,169,228")
+        expect(translucent(BlendMode.Overlay)).to_equal("69,148,135,228")
+        expect(translucent(BlendMode.Darken)).to_equal("59,113,106,228")
+        expect(translucent(BlendMode.Lighten)).to_equal("130,165,163,228")
+        expect(translucent(BlendMode.ColorDodge)).to_equal("124,190,179,228")
+        expect(translucent(BlendMode.ColorBurn)).to_equal("42,86,94,228")
+        expect(translucent(BlendMode.HardLight)).to_equal("113,123,159,228")
+        expect(translucent(BlendMode.SoftLight)).to_equal("75,153,125,228")
+        expect(translucent(BlendMode.Difference)).to_equal("112,139,123,228")
+        expect(translucent(BlendMode.Exclusion)).to_equal("120,155,134,228")
+
+    it "shows the plain source where the backdrop is transparent":
+        step("Multiply over an empty pixel")
+        expect(mixed(BlendMode.Multiply, 0, 3359431808, transparent_compositor_config())).to_equal("200,60,220,128")
+
+describe "paint blend modes: erase layer":
+    it "lowers the alpha of the layers below and keeps their colour":
+        step("Erase with alpha 128, then with alpha 255")
+        # oracle: 200 * 127/255 = 99.61
+        expect(translucent(BlendMode.Erase)).to_equal("40,180,90,100")
+        expect(opaque(BlendMode.Erase)).to_equal("0,0,0,0")
+
+    it "reveals an opaque background instead of cutting a hole in it":
+        step("Erase half of (40,180,90) over white")
+        # oracle: 40*127/255 + 128 = 147.92 ; 217.65 ; 172.82
+        expect(mixed(BlendMode.Erase, 682908415, 3359431808, default_compositor_config())).to_equal("148,218,173,255")
+        expect(mixed(BlendMode.Erase, 682908415, 3359431935, default_compositor_config())).to_equal("255,255,255,255")
