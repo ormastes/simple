@@ -3,7 +3,7 @@
 # Tools: status, log, diff, show, revset, interdiff, evolog
 
 use app.mcp.nogc_sync_mut.jj.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int, extract_nested_string, extract_arguments_dict, handle_jj_result, handle_jj_result_stdout}
-use app.mcp.nogc_sync_mut.jj.jj_runner.{JjResult, jj_run, jj_run_with_args, shell_quote}
+use app.mcp.nogc_sync_mut.jj.jj_runner.{JjResult, jj_run_with_args, is_safe_jj_arg, is_safe_jj_limit, parse_jj_multi_args}
 
 # --- 15. jj_status ---
 
@@ -11,7 +11,7 @@ pub fn schema_jj_status() -> String:
     make_no_param_tool("jj_status", "Show working copy status and tracked file changes", true, false, true)
 
 fn handle_jj_status(id: String, body: String, repo_path: String) -> String:
-    handle_jj_result_stdout(id, jj_run("status", repo_path))
+    handle_jj_result_stdout(id, jj_run_with_args(["status"], repo_path))
 
 # --- 16. jj_log ---
 
@@ -27,14 +27,23 @@ fn handle_jj_log(id: String, body: String, repo_path: String) -> String:
     val revisions = extract_nested_string(body, "arguments", "revisions")
     val limit = extract_nested_string(body, "arguments", "limit")
     val tmpl = extract_nested_string(body, "arguments", "template")
-    var cmd = "log"
+    var args: [String] = ["log"]
     if revisions != "":
-        cmd = cmd + " -r " + revisions
+        if not is_safe_jj_arg(revisions):
+            return make_error_response(id, -32602, "Invalid parameter: revisions")
+        args.push("-r")
+        args.push(revisions)
     if limit != "":
-        cmd = cmd + " -n " + limit
+        if not is_safe_jj_limit(limit):
+            return make_error_response(id, -32602, "Invalid parameter: limit must be an integer between 1 and 10000")
+        args.push("-n")
+        args.push(limit)
     if tmpl != "":
-        cmd = cmd + " -T " + tmpl
-    handle_jj_result_stdout(id, jj_run(cmd, repo_path))
+        if not is_safe_jj_arg(tmpl):
+            return make_error_response(id, -32602, "Invalid parameter: template")
+        args.push("-T")
+        args.push(tmpl)
+    handle_jj_result_stdout(id, jj_run_with_args(args, repo_path))
 
 # --- 17. jj_diff ---
 
@@ -54,18 +63,33 @@ fn handle_jj_diff(id: String, body: String, repo_path: String) -> String:
     val to = extract_nested_string(body, "arguments", "to")
     val paths = extract_nested_string(body, "arguments", "paths")
     val summary = extract_nested_string(body, "arguments", "summary")
-    var cmd = "diff"
+    var args: [String] = ["diff"]
     if summary == "true":
-        cmd = cmd + " --summary"
+        args.push("--summary")
     if revision != "":
-        cmd = cmd + " -r " + revision
+        if not is_safe_jj_arg(revision):
+            return make_error_response(id, -32602, "Invalid parameter: revision")
+        args.push("-r")
+        args.push(revision)
     if from != "":
-        cmd = cmd + " --from " + from
+        if not is_safe_jj_arg(from):
+            return make_error_response(id, -32602, "Invalid parameter: from")
+        args.push("--from")
+        args.push(from)
     if to != "":
-        cmd = cmd + " --to " + to
+        if not is_safe_jj_arg(to):
+            return make_error_response(id, -32602, "Invalid parameter: to")
+        args.push("--to")
+        args.push(to)
     if paths != "":
-        cmd = cmd + " " + paths
-    handle_jj_result_stdout(id, jj_run(cmd, repo_path))
+        match parse_jj_multi_args(paths):
+            case Ok(path_list):
+                args.push("--")
+                for p in path_list:
+                    args.push(p)
+            case Err(err):
+                return make_error_response(id, -32602, err)
+    handle_jj_result_stdout(id, jj_run_with_args(args, repo_path))
 
 # --- 18. jj_show ---
 
@@ -79,12 +103,15 @@ fn schema_jj_show() -> String:
 fn handle_jj_show(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
     val summary = extract_nested_string(body, "arguments", "summary")
-    var cmd = "show"
+    var args: [String] = ["show"]
     if summary == "true":
-        cmd = cmd + " --summary"
+        args.push("--summary")
     if revision != "":
-        cmd = cmd + " " + revision
-    handle_jj_result_stdout(id, jj_run(cmd, repo_path))
+        if not is_safe_jj_arg(revision):
+            return make_error_response(id, -32602, "Invalid parameter: revision")
+        args.push("--")
+        args.push(revision)
+    handle_jj_result_stdout(id, jj_run_with_args(args, repo_path))
 
 # --- 19. jj_revset ---
 
@@ -95,8 +122,9 @@ fn handle_jj_revset(id: String, body: String, repo_path: String) -> String:
     val expression = extract_nested_string(body, "arguments", "expression")
     if expression == "":
         return make_error_response(id, -32602, "Missing required parameter: expression")
-    var cmd = "log -r " + expression
-    handle_jj_result_stdout(id, jj_run(cmd, repo_path))
+    if not is_safe_jj_arg(expression):
+        return make_error_response(id, -32602, "Invalid parameter: expression")
+    handle_jj_result_stdout(id, jj_run_with_args(["log", "-r", expression], repo_path))
 
 # --- 20. jj_interdiff ---
 
@@ -110,12 +138,18 @@ fn schema_jj_interdiff() -> String:
 fn handle_jj_interdiff(id: String, body: String, repo_path: String) -> String:
     val from = extract_nested_string(body, "arguments", "from")
     val to = extract_nested_string(body, "arguments", "to")
-    var cmd = "interdiff"
+    var args: [String] = ["interdiff"]
     if from != "":
-        cmd = cmd + " --from " + from
+        if not is_safe_jj_arg(from):
+            return make_error_response(id, -32602, "Invalid parameter: from")
+        args.push("--from")
+        args.push(from)
     if to != "":
-        cmd = cmd + " --to " + to
-    handle_jj_result_stdout(id, jj_run(cmd, repo_path))
+        if not is_safe_jj_arg(to):
+            return make_error_response(id, -32602, "Invalid parameter: to")
+        args.push("--to")
+        args.push(to)
+    handle_jj_result_stdout(id, jj_run_with_args(args, repo_path))
 
 # --- 21. jj_evolog ---
 
@@ -124,8 +158,11 @@ fn schema_jj_evolog() -> String:
 
 fn handle_jj_evolog(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
-    var cmd = "evolog"
+    var args: [String] = ["evolog"]
     if revision != "":
-        cmd = cmd + " -r " + revision
-    handle_jj_result_stdout(id, jj_run(cmd, repo_path))
+        if not is_safe_jj_arg(revision):
+            return make_error_response(id, -32602, "Invalid parameter: revision")
+        args.push("-r")
+        args.push(revision)
+    handle_jj_result_stdout(id, jj_run_with_args(args, repo_path))
 
