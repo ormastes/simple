@@ -47,7 +47,11 @@
 # doc/08_tracking/bug/ for a similar module-resolution-ambiguity class of bug.
 use std.common.sdn.parser.{parse_with_spans}
 use std.common.sdn.value.{SdnValue, SdnSpan}
-use std.nogc_async_mut.io_runtime.{file_exists, file_read}
+use std.common.numeric_round.{is_nan_f64, is_inf_f64}
+use std.nogc_async_mut.io_runtime.{file_exists}
+use std.nogc_async_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+
+val MAX_SOUND_SDN_BYTES: i64 = 4_194_304
 
 class SoundSource:
     kind: text
@@ -121,6 +125,8 @@ class SoundAsset:
 
 fn _f64_of(v: SdnValue, what: text, fallback: f64) -> Result<f64, text>:
     if val Some(f) = v.as_f64():
+        if is_nan_f64(f) or is_inf_f64(f):
+            return Err("{what}: expected a finite number")
         return Ok(f)
     Err("{what}: expected a number (got {v.type_name()})")
 
@@ -292,6 +298,8 @@ fn _parse_event(v: SdnValue, idx: i64) -> Result<SoundEvent, text>:
         if val Err(e) = r:
             return Err(e)
         if val Ok(s) = r:
+            if s.contains("\0"):
+                return Err("{what}.clip: path contains NUL byte")
             clip = s
     else:
         return Err("{what}: missing required field `clip`")
@@ -314,6 +322,8 @@ fn _parse_pattern_track(v: SdnValue, idx: i64) -> Result<SoundPatternTrack, text
         if val Err(e) = r:
             return Err(e)
         if val Ok(s) = r:
+            if s.contains("\0"):
+                return Err("{what}.clip: path contains NUL byte")
             clip = s
     else:
         return Err("{what}: missing required field `clip`")
@@ -377,10 +387,11 @@ fn _parse_pattern(v: SdnValue, what: text) -> Result<SoundPattern, text>:
                 if val Err(e) = r:
                     return Err(e)
                 if val Ok(t) = r:
+                    val cur_len = t.steps.byte_len()
                     if step_len < 0:
-                        step_len = t.steps.len()
-                    elif t.steps.len() != step_len:
-                        return Err("{what}.tracks[{i}].steps: length {t.steps.len()} does not match tracks[0].steps length {step_len}")
+                        step_len = cur_len
+                    elif cur_len != step_len:
+                        return Err("{what}.tracks[{i}].steps: length {cur_len} does not match tracks[0].steps length {step_len}")
                     tracks.push(t)
                 i = i + 1
             pat.tracks = tracks
@@ -397,15 +408,17 @@ fn _parse_pattern(v: SdnValue, what: text) -> Result<SoundPattern, text>:
 pub fn load_sound_asset(path: text) -> Result<SoundAsset, text>:
     """Parse and validate a sound.sdn file. Defaults applied for any missing
     optional key; required keys report a path-qualified error."""
-    if not file_exists(path):
+    if path.trim() == "" or path.contains("\0") or not file_exists(path):
         return Err("sound file not found: {path}")
-    val src = file_read(path)
-    val parsed = parse(src)
+    val src = match file_read_regular_no_follow_bounded(path, MAX_SOUND_SDN_BYTES):
+        case Ok(t): t
+        case Err(msg): return Err("{path}: read failed: {msg}")
+    val parsed = parse_with_spans(src)
     if val Err(e) = parsed:
-        return Err("{path}: invalid SDN: {e}")
+        return Err("{path}: invalid SDN: {e.message()}")
     var root = SdnValue.null()
-    if val Ok(v) = parsed:
-        root = v
+    if val Ok(pair) = parsed:
+        root = pair.0
     var sd = SdnValue.null()
     if val Some(s) = root.get("sound"):
         sd = s
