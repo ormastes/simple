@@ -1,0 +1,54 @@
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.gc_async_mut.gpu.engine2d.engine.{engine2d_scale_pixel_alpha}
+
+describe "shared WM and browser perf wave 2":
+    it "scales pixel alpha bit-exactly with zero/full/partial opacity fast paths":
+        val pixels: [u32] = [0xFF112233u32, 0x80445566u32, 0x00778899u32]
+        val zeroed = engine2d_scale_pixel_alpha(pixels, 0)
+        expect(zeroed[0]).to_equal(0x00112233u32)
+        expect(zeroed[1]).to_equal(0x00445566u32)
+        val unchanged = engine2d_scale_pixel_alpha(pixels, 1000)
+        expect(unchanged[0]).to_equal(0xFF112233u32)
+        expect(unchanged[1]).to_equal(0x80445566u32)
+        val half = engine2d_scale_pixel_alpha(pixels, 500)
+        expect(half[0]).to_equal(0x7F112233u32)
+        expect(half[1]).to_equal(0x40445566u32)
+        expect(half[2]).to_equal(0x00778899u32)
+        val empty: [u32] = []
+        expect(engine2d_scale_pixel_alpha(empty, 500).len()).to_equal(0)
+
+    it "keeps CSS kept-sheet media mask cache and avoids double lowercasing":
+        val kept = file_read("src/lib/gc_async_mut/gpu/browser_engine/style/kept_sheet.spl")
+        expect(kept.contains("_kept_page_media_masks")).to_be(true)
+        expect(kept.contains("css_root_attrs(head)")).to_be(true)
+        expect(kept.contains("_sheet_media_mask(")).to_be(true)
+
+    it "replaces split scans with zero-split cache in simple_web_window_renderer":
+        val wr = file_read("src/os/compositor/simple_web_window_renderer.spl")
+        expect(wr.contains("css.split(name + \":\")")).to_be(false)
+        expect(wr.contains("_wm_css_cache_ensure(")).to_be(true)
+
+    it "eliminates full-document .lower() in prune and template elide fast paths":
+        val core = file_read("src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core.spl")
+        expect(core.contains("_find_html_tag_ci(")).to_be(true)
+        val rules = file_read("src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_css_rules.spl")
+        expect(rules.contains("_html_template_tag_present_raw(")).to_be(true)
+        val draw_ir = file_read("src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_draw_ir.spl")
+        expect(draw_ir.contains("val can_memo = txt.len() <= 256")).to_be(true)
+
+    it "avoids DrawIR composition clone, diffs WM window sigs, and gates virtio-gpu trace":
+        val adv = file_read("src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl")
+        expect(adv.contains("_engine2d_draw_ir_fresh_device_reason_square(")).to_be(true)
+        val exec = file_read("src/os/compositor/engine2d_wm_frame_executor.spl")
+        expect(exec.contains("last_successful_window_sigs")).to_be(true)
+        val vgpu = file_read("src/os/drivers/virtio/virtio_gpu.spl")
+        expect(vgpu.contains("val _VIRTIO_GPU_CMD_TRACE: bool = false")).to_be(true)
+        expect(vgpu.contains("if _VIRTIO_GPU_CMD_TRACE:")).to_be(true)
+
+    it "caches metal interpreter probe and optimizes ARM64 SIMD row/blend kernels":
+        val metal = file_read("src/lib/nogc_sync_mut/io/metal_sffi.spl")
+        expect(metal.contains("_metal_interp_mode_checked")).to_be(true)
+        val stubs = file_read("examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c")
+        expect(stubs.contains("uint32_t sr_a = ((sp >> 16) & 0xFFu) * a + 128u;")).to_be(true)
+        expect(stubs.contains("return rt_engine2d_simd_fill_span_u32((int64_t)ENCODE_PTR(da), 0, count, color);")).to_be(true)

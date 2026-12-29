@@ -312,12 +312,29 @@ pub fn engine2d_scale_pixel_alpha(pixels: [u32], opacity_milli: i32) -> [u32]:
     change), used by draw_engine_opacity() to fade an embedded surface before
     compositing it into a parent Engine2D."""
     val count = pixels.len()
+    if count == 0:
+        return []
     var out: [u32] = [0u32; count]
     var i = 0
+    if opacity_milli <= 0:
+        while i < count:
+            out[i] = pixels[i] & 0x00FFFFFFu32
+            i = i + 1
+        return out
+    if opacity_milli == 1000:
+        while i < count:
+            out[i] = pixels[i]
+            i = i + 1
+        return out
     while i < count:
         val p = pixels[i]
-        val scaled_a = (color_a(p) * opacity_milli) / 1000
-        out[i] = rgba(color_r(p), color_g(p), color_b(p), scaled_a)
+        val a = ((p >> 24u32) & 0xFFu32) as i32
+        var scaled_a = (a * opacity_milli) / 1000
+        if scaled_a < 0:
+            scaled_a = 0
+        elif scaled_a > 255:
+            scaled_a = 255
+        out[i] = (p & 0x00FFFFFFu32) | ((scaled_a as u32) << 24u32)
         i = i + 1
     out
 
@@ -2796,13 +2813,15 @@ class Engine2D with DrawIrRenderTarget:
             var cpu_simd = CpuBackend.create_simd()
             if not cpu_simd.init(width, height):
                 return Err("backend unavailable: cpu_simd init failed")
-            return Ok(Engine2D(backend: cpu_simd, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu_simd"))
+            val sw_simd = cpu_simd.sw
+            return Ok(Engine2D(backend: sw_simd, capability: sw_simd.capability(), software_backend: Some(sw_simd), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu_simd"))
 
         if requested_backend == "cpu":
             var cpu = CpuBackend.create()
             if not cpu.init(width, height):
                 return Err("backend unavailable: cpu init failed")
-            return Ok(Engine2D(backend: cpu, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu"))
+            val sw_cpu = cpu.sw
+            return Ok(Engine2D(backend: sw_cpu, capability: sw_cpu.capability(), software_backend: Some(sw_cpu), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu"))
 
         Err("backend unavailable: " + requested_backend)
 
@@ -7477,7 +7496,9 @@ class Engine2D with DrawIrRenderTarget:
             if val Some(rocm) = self.rocm_backend:
                 rocm.shutdown()
                 return
-        if self.selected_backend_name == "software":
+        if (self.selected_backend_name == "software" or
+            self.selected_backend_name == "cpu" or
+            self.selected_backend_name == "cpu_simd"):
             if val Some(software) = self.software_backend:
                 # todo 611: the seed JIT never frees a shut-down engine's
                 # framebuffer, so give it back here. This engine is the

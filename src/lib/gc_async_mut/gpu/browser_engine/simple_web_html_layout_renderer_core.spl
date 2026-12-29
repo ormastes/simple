@@ -3689,14 +3689,37 @@ fn _prune_style_block_unmatched_vars(css: text, present_classes: Dict<text, bool
     out.push(css.substring(copied, n))
     out.join("")
 
+fn _prune_ascii_lower_byte(b: i64) -> i64:
+    if b >= 65 and b <= 90: b + 32 else: b
+
+fn _find_html_tag_ci(s: text, lower_tag: text, start: i64) -> i64:
+    val n = s.byte_len()
+    val tlen = lower_tag.byte_len()
+    var scan = start
+    while scan < n:  # cpu-lane-loop-ok: jumps between `<` occurrences via find_from
+        val lt = find_from(s, "<", scan)
+        if lt < 0 or lt + tlen > n:
+            return -1
+        var j: i64 = 1
+        var matched = true
+        while j < tlen:  # cpu-lane-loop-ok: fixed short ASCII tag literal (<= 7 bytes)
+            if _prune_ascii_lower_byte(s.byte_at(lt + j) as i64) != (lower_tag.byte_at(j) as i64):
+                matched = false
+                break
+            j = j + 1
+        if matched:
+            return lt
+        scan = lt + 1
+    -1
+
 pub fn simple_web_prune_unmatched_rule_css_vars(html: text, nodes: [HNode]) -> text:
     """Mask `--*` declarations inside stylesheet rules whose selectors cannot match
     any DOM element (`nodes`), preventing inactive theme blocks like `.gb_K` dark
     mode rules from polluting global CSS custom properties."""
     if find_from(html, "--", 0) < 0:
         return html
-    val html_low = html.lower()
-    if find_from(html_low, "<style", 0) < 0:
+    var sp = _find_html_tag_ci(html, "<style", 0)
+    if sp < 0:
         return html
     var present_classes: Dict<text, bool> = {}
     var present_ids: Dict<text, bool> = {}
@@ -3713,26 +3736,30 @@ pub fn simple_web_prune_unmatched_rule_css_vars(html: text, nodes: [HNode]) -> t
                     present_classes[c_clean] = true
         ni = ni + 1
     var out: [text] = []
+    var any_changed = false
+    var copied: i64 = 0
     var pos: i64 = 0
     val n = html.byte_len()
     while pos < n:  # cpu-lane-loop-ok: inspects <style> blocks in html
-        val sp = find_from(html_low, "<style", pos)
         if sp < 0:
-            if pos == 0:
-                return html
-            out.push(html.substring(pos, n))
             break
-        val gt = find_from(html_low, ">", sp)
+        val gt = find_from(html, ">", sp)
         if gt < 0:
-            out.push(html.substring(pos, n))
             break
         val body_start = gt + 1
-        val close = find_from(html_low, "</style", body_start)
+        val close = _find_html_tag_ci(html, "</style", body_start)
         if close < 0:
-            out.push(html.substring(pos, n))
             break
-        out.push(html.substring(pos, body_start))
         val raw_css = html.substring(body_start, close)
-        out.push(_prune_style_block_unmatched_vars(raw_css, present_classes, present_ids))
+        val pruned = _prune_style_block_unmatched_vars(raw_css, present_classes, present_ids)
+        if pruned != raw_css:
+            out.push(html.substring(copied, body_start))
+            out.push(pruned)
+            copied = close
+            any_changed = true
         pos = close
+        sp = _find_html_tag_ci(html, "<style", pos)
+    if not any_changed:
+        return html
+    out.push(html.substring(copied, n))
     out.join("")
