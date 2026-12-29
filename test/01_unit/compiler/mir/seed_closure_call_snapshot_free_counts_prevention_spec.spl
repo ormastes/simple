@@ -1,0 +1,100 @@
+# Prevention spec for seed_test_closure_call_snapshot_free_counts_2026-12-23
+#
+# Prevents regressions in:
+# 1. Text-field-reading local closures freeing caller-owned value structs cleanly
+#    across 50k iterations without UAF or leaking the outer struct block.
+# 2. Array-field-reading, nested-struct-returning, and capturing closures
+#    preserving value semantics without premature frees.
+# 3. Rust MIR release-plan and integration test guards staying in place.
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{shell, file_read, file_write, dir_create_all, dir_remove_all, env_get, getpid}
+use std.nogc_sync_mut.io.sysinfo_ops.{self_exe_path}
+
+val PREVENTION_LIVE_SRC = """struct Inner:
+    label: text
+    v: i64
+
+struct Memo:
+    content: text
+    length: i64
+    inner: Inner
+
+struct ArrMemo:
+    items: [i64]
+    length: i64
+
+fn mk(n: i64) -> Memo:
+    Memo(content: "alpha", length: n, inner: Inner(label: "beta", v: n))
+
+fn mk_arr(n: i64) -> ArrMemo:
+    ArrMemo(items: [n, n + 1], length: 2)
+
+fn loop_reads_text_and_nested_text(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        var b = mk(i)
+        val f = \x: x.content.len() + x.inner.label.len()
+        acc = acc + f(b)
+        i = i + 1
+    acc
+
+fn array_field_closure_keeps_buffer_live() -> i64:
+    var b = mk_arr(10)
+    val f = \x: x.items
+    val xs = f(b)
+    xs[0] + xs[1]
+
+fn nested_struct_mutated_copy_isolated() -> i64:
+    var b = mk(7)
+    val f = \x: x.inner
+    var out = f(b)
+    out.v = 99
+    b.inner.v * 100 + out.v
+
+fn captured_closure_keeps_struct_live() -> i64:
+    var b = mk(4)
+    val f = \x: Memo(content: "m", length: (\: x.length)(), inner: Inner(label: "z", v: 1))
+    val c = f(b)
+    c.length + b.length
+
+fn main() -> i64:
+    val lp = loop_reads_text_and_nested_text(50000)
+    val ar = array_field_closure_keeps_buffer_live()
+    val ns = nested_struct_mutated_copy_isolated()
+    val cp = captured_closure_keeps_struct_live()
+    print "LP={lp} AR={ar} NS={ns} CP={cp}"
+    0
+"""
+
+describe "Closure call snapshot free counts prevention":
+    it "runs 50k text-reading closure loop and negative alias/capture cases cleanly under strict JIT":
+        step("Run 50k text-reading closure loop and negative cases on interpreter and strict JIT")
+        val runner = self_exe_path() ?? ""
+        expect(runner).to_not_equal("")
+        val base = env_get("TMPDIR")
+        val root = if base != "": base else: "/tmp"
+        val dir = "{root}/closure_snap_prev_{getpid()}"
+        dir_create_all(dir)
+        file_write("{dir}/probe.spl", PREVENTION_LIVE_SRC)
+
+        val interp_res = shell("SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run " + dir + "/probe.spl --mode=interpreter 2>&1")
+        val jit_res = shell("SIMPLE_JIT_STRICT=1 SIMPLE_ENGINE_RECEIPT=1 SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run " + dir + "/probe.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(interp_res.exit_code).to_equal(0)
+        expect(interp_res.stdout).to_contain("LP=450000 AR=21 NS=799 CP=8")
+        expect(jit_res.exit_code).to_equal(0)
+        expect(jit_res.stdout).to_contain("LP=450000 AR=21 NS=799 CP=8")
+        expect(jit_res.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
+
+    it "retains scalar-or-text closure release helper and outlined-lambda count pins":
+        step("Verify returned_struct_free.rs helper and closure_call_copy_free.rs assertions")
+        val rsf_src = file_read("src/compiler_rust/compiler/src/mir/lower/returned_struct_free.rs")
+        val test_src = file_read("src/compiler_rust/compiler/tests/closure_call_copy_free.rs")
+
+        expect(rsf_src.contains("fn mentions_are_scalar_or_text_field_reads(")).to_equal(true)
+        expect(test_src.contains("assert_eq!(outlined_lambda_counts(\"pos_nonscalar_result\"), (0, 0));")).to_equal(true)
+        expect(test_src.contains("assert_eq!(outlined_lambda_counts(\"neg_nonscalar_reads_text\"), (0, 0));")).to_equal(true)
+        expect(test_src.contains("assert_eq!(frees_in(\"neg_reads_array_field\"), 0, \"neg_reads_array_field\");")).to_equal(true)
