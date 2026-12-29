@@ -22,6 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 #if defined(_WIN32)
 #define SMOKE_POPEN _popen
@@ -76,6 +79,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && strcmp(argv[1], "--child") == 0) {
         int idx = atoi(argv[2]);
         if (idx < 0 || idx >= N_CASES) return 2;
+#if defined(__linux__)
+        /* Disable core dump pipe (apport/systemd-coredump) for intentional SIGABRT trap checks. */
+        (void)prctl(PR_SET_DUMPABLE, 0);
+#endif
         CASES[idx].call();
         printf("CHILD-RETURNED\n"); /* reaching here is the failure */
         return 0;

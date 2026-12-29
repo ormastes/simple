@@ -196,11 +196,12 @@ static void free_receipt(SplArray *receipt) {
 }
 
 static SplArray *start(const char *root, const char *identity) {
-    char out[4096], err[4096];
+    char out[4096], err[4096], resolved_bin[4096];
     snprintf(out, sizeof(out), "%s/stdout", root);
     snprintf(err, sizeof(err), "%s/stderr", root);
+    const char *bin_path = realpath("/bin/true", resolved_bin) ? resolved_bin : "/bin/true";
     SplArray empty = {0};
-    return rt_linux_group_start_v1("/bin/true", 9, identity, 64,
+    return rt_linux_group_start_v1(bin_path, strlen(bin_path), identity, 64,
         &empty, &empty, root, strlen(root), root, strlen(root), identity, 64,
         1048576, 1000, out, strlen(out), err, strlen(err));
 }

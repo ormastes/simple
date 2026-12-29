@@ -305,25 +305,32 @@ int main(int argc, char** argv) {
     CHECK(xxh3_bad && strlen(xxh3_bad) == 0, "rt_xxh3_128_text returns the EMPTY fallback sentinel for a non-text value");
     free(xxh3_bad);
 
-    /* ---- rt_file_canonicalize: lexical ".." popping + cwd-relative join ---- */
+    /* ---- rt_file_canonicalize: realpath(3) resolution + nil on missing ---- */
+    mkdir("/tmp/rt_selfcheck_dir", 0700);
     const char* dotdot_path = "/tmp/rt_selfcheck_dir/../rt_selfcheck_file.txt";
+    char* expected_canon = realpath(path, NULL);
     char* canon = read_string_value(
         rt_file_canonicalize((const uint8_t*)dotdot_path, (uint64_t)strlen(dotdot_path)), NULL);
-    CHECK(canon && strcmp(canon, "/tmp/rt_selfcheck_file.txt") == 0,
-          "rt_file_canonicalize pops a \"..\" component lexically");
+    CHECK(canon && expected_canon && strcmp(canon, expected_canon) == 0,
+          "rt_file_canonicalize resolves an existing path with a \"..\" component");
     free(canon);
+    free(expected_canon);
+    rmdir("/tmp/rt_selfcheck_dir");
 
-    char cwd[4096];
-    if (getcwd(cwd, sizeof(cwd))) {
-        char expected[8192];
-        snprintf(expected, sizeof(expected), "%s/rt_selfcheck_relative.txt", cwd);
-        const char* rel_path = "rt_selfcheck_relative.txt";
+    char* expected_cwd = realpath(".", NULL);
+    if (expected_cwd) {
+        const char* rel_path = ".";
         char* canon_rel = read_string_value(
             rt_file_canonicalize((const uint8_t*)rel_path, (uint64_t)strlen(rel_path)), NULL);
-        CHECK(canon_rel && strcmp(canon_rel, expected) == 0,
-              "rt_file_canonicalize joins a relative path onto the real cwd");
+        CHECK(canon_rel && strcmp(canon_rel, expected_cwd) == 0,
+              "rt_file_canonicalize resolves a relative existing path onto real cwd");
         free(canon_rel);
+        free(expected_cwd);
     }
+    const char* missing_canon_path = "/tmp/rt_selfcheck_canonicalize_missing_99999.txt";
+    CHECK(rt_file_canonicalize((const uint8_t*)missing_canon_path,
+                               (uint64_t)strlen(missing_canon_path)) == RT_TEST_NIL,
+          "rt_file_canonicalize returns nil for a missing path");
 
     /* ---- rt_file_read_lines: real \n / \r\n split, no spurious trailing line ---- */
     SplArray* lines = (SplArray*)(uintptr_t)
