@@ -5,8 +5,8 @@
 #
 # Depends on: types.spl, verify.spl, key_derivation.spl, hash.spl, salt.spl
 
-use std.bcrypt.types.{BCRYPT_BASE64_ALPHABET, DEFAULT_COST, MAX_COST, MIN_COST, RECOMMENDED_COST}
-use std.bcrypt.verify.{get_cost_from_hash, parse_cost_field, parse_hash}
+use std.bcrypt.types.{BCRYPT_BASE64_ALPHABET, BCRYPT_HASH_ENCODED_LEN, BCRYPT_SALT_ENCODED_LEN, DEFAULT_COST, MAX_COST, MIN_COST, RECOMMENDED_COST}
+use std.bcrypt.verify.{get_cost_from_hash, is_supported_version, parse_cost_field, parse_hash}
 use std.bcrypt.key_derivation.{blowfish_encrypt_block, blowfish_init_state}
 use std.bcrypt.hash.{bcrypt_hash_with_salt}
 use std.common.crypto.constant_time.{constant_time_compare}
@@ -16,22 +16,26 @@ use std.common.crypto.constant_time.{constant_time_compare}
 # ============================================================================
 
 # Check if string is valid bcrypt hash format
+fn _is_bcrypt_b64_text(s: text) -> bool:
+    var i = 0
+    while i < s.byte_len():
+        val ch = s.substring(i, i + 1)
+        if not BCRYPT_BASE64_ALPHABET.contains(ch):
+            return false
+        i = i + 1
+    true
+
 fn is_bcrypt_hash(text_val: text) -> bool:
-    # Must start with $2a$, $2b$, or $2y$
-    var starts_valid = false
-    if text_val.byte_len() >= 4:
-        var prefix = text_val.substring(0, 4)
-        if prefix == "$2a$": starts_valid = true
-        if prefix == "$2b$": starts_valid = true
-        if prefix == "$2y$": starts_valid = true
-
-    # Must be correct length (60 chars total)
-    var correct_len = (text_val.byte_len() == 60)
-
-    var is_valid = starts_valid
-    if not correct_len:
-        is_valid = false
-    is_valid
+    if text_val.byte_len() != 60:
+        return false
+    val parsed = parse_hash(text_val)
+    if not is_supported_version(parsed[0]):
+        return false
+    if parse_cost_field(parsed[1]) == None:
+        return false
+    if parsed[2].byte_len() != BCRYPT_SALT_ENCODED_LEN or parsed[3].byte_len() != BCRYPT_HASH_ENCODED_LEN:
+        return false
+    _is_bcrypt_b64_text(parsed[2]) and _is_bcrypt_b64_text(parsed[3])
 
 # Parse hash into all components
 fn hash_to_components(hash_str: text) -> [text]:
@@ -44,13 +48,14 @@ fn compare_hashes(hash1: text, hash2: text) -> bool:
 # Estimate hash time for given cost (in milliseconds, approximate)
 fn estimate_hash_time(cost: i64) -> i64:
     # Rough estimate: cost 10 takes ~100ms, doubles with each increment
+    val bounded = if cost < 0: 0 elif cost > MAX_COST: MAX_COST else: cost
     var base_time = 100  # milliseconds for cost 10
     var time = base_time
     var i = 10
-    while i < cost:
+    while i < bounded:
         time = time * 2
         i = i + 1
-    while i > cost:
+    while i > bounded:
         time = time / 2
         i = i - 1
     time

@@ -638,7 +638,7 @@ pub fn canonical_decode_process_observation_request_v4(
         return Err("process observation V4 request cwd identity digest is truncated")
     val cwd_identity_digest = input[cwd_pin_claim.offset:cwd_pin_claim.offset + PROCESS_OBSERVATION_V4_DIGEST_BYTES]
     val argc = pov4_read_u64_le(input, cwd_pin_claim.offset + PROCESS_OBSERVATION_V4_DIGEST_BYTES)?
-    if argc.value == 0 or argc.value > input.len() - argc.offset:
+    if argc.value == 0 or argc.value > (input.len() - argc.offset) / 8:
         return Err("process observation V4 argv count is invalid")
     var argv: [text] = []
     var offset = argc.offset
@@ -705,6 +705,12 @@ fn pov4_cleanup_status_v4(status: ProcessObservationStatusV4) -> bool:
 # POSIX "/a/b", or the Windows native drive form "c:/a/b" (host_path_native)
 # under the same segment rules; the drive root alone is not a directory pin.
 fn pov4_canonical_directory(value: text) -> bool:
+    var ci = 0
+    while ci < value.byte_len():
+        val b = value.byte_at(ci) as i64
+        if b < 32 or b == 127 or b == 92:
+            return false
+        ci = ci + 1
     var rooted = value
     if value.byte_len() >= 3 and value.substring(1, 3) == ":/" and
             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(value.substring(0, 1)):
@@ -719,6 +725,7 @@ pub fn process_observation_request_valid_v4(request: ProcessObservationRequestV4
             request.executable_digest.len() != PROCESS_OBSERVATION_V4_DIGEST_BYTES or
             request.cwd_pin_claim <= 0 or request.cwd_identity_digest.len() != PROCESS_OBSERVATION_V4_DIGEST_BYTES or
             request.capability_bits <= 0 or request.wall_budget_ns < 0 or
+            request.wall_budget_ns > PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS or
             request.term_grace_ns < 0 or request.cleanup_budget_ns < 0 or
             request.stdout_limit_bytes < 0 or request.stderr_limit_bytes < 0 or
             request.memory_limit_bytes < 0 or request.max_clock_resolution_ns <= 0 or
@@ -961,6 +968,9 @@ pub fn decode_process_observation_v4(wire: ProcessObservationWireV4) -> Result<P
             (leader_reaped and words[POV4_LEADER_WAITED_NS] >= 0 and
             words[POV4_PROCESS_STARTED_NS] >= 0 and
             words[POV4_LEADER_WAITED_NS] < words[POV4_PROCESS_STARTED_NS]) or
+            (leader_reaped and words[POV4_LEADER_WAITED_NS] >= 0 and
+            words[POV4_EXEC_CONFIRMED_NS] >= 0 and
+            words[POV4_LEADER_WAITED_NS] < words[POV4_EXEC_CONFIRMED_NS]) or
             (not leader_reaped and words[POV4_LEADER_WAITED_NS] != -1):
         return Err("process observation V4 leader reap presence is inconsistent")
     if (tree_empty and words[POV4_TREE_EMPTY_NS] == -1 and
@@ -1011,15 +1021,19 @@ pub fn freeze_process_observation_receipt_v4(
             receipt.packet.status != ProcessObservationStatusV4.Terminal or
             receipt.packet.phase != ProcessObservationPhaseV4.Frozen or
             (receipt.packet.validity_bits & POV4_VALID_FROZEN) == 0 or
+            receipt.packet.process_started_ns < 0 or
             not receipt.packet.leader_reaped or
             receipt.packet.leader_waited_ns < receipt.packet.process_started_ns or
-            (receipt.packet.tree_empty and receipt.packet.tree_empty_ns < receipt.packet.process_started_ns) or
-            (not receipt.packet.tree_empty and receipt.packet.tree_empty_ns != -1) or
+            receipt.packet.leader_waited_ns < receipt.packet.exec_confirmed_ns or
+            not receipt.packet.tree_empty or
+            receipt.packet.tree_empty_ns < receipt.packet.leader_waited_ns or
             receipt.packet.exec_state != ProcessObservationExecStateV4.Confirmed or
             (receipt.packet.validity_bits & POV4_VALID_EXEC_CONFIRMED) == 0 or
             receipt.packet.exec_confirmed_ns < receipt.packet.process_started_ns or
             receipt.stdout.len() != receipt.packet.stdout.delivered_bytes or
             receipt.stderr.len() != receipt.packet.stderr.delivered_bytes or
+            receipt.packet.stdout.delivered_bytes != receipt.packet.stdout.retained_bytes or
+            receipt.packet.stderr.delivered_bytes != receipt.packet.stderr.retained_bytes or
             not pov4_stream_valid(receipt.packet.stdout, receipt.stdout.len()) or
             not pov4_stream_valid(receipt.packet.stderr, receipt.stderr.len()) or
             receipt.binding_digest.len() != PROCESS_OBSERVATION_V4_DIGEST_BYTES:

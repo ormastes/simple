@@ -242,20 +242,32 @@ pub fn tracking_policy_estimate_remaining(
             TrackingEstimateMetric.Active:
                 match est.state:
                     TrackingEstimateState.Estimated:
-                        active_known = active_known + 1
-                        active_low = active_low + (est.low_min ?? 0)
-                        active_likely = active_likely + (est.likely_min ?? 0)
-                        active_high = active_high + (est.high_min ?? 0)
+                        val low = est.low_min ?? -1
+                        val likely = est.likely_min ?? -1
+                        val high = est.high_min ?? -1
+                        if low < 0 or likely < 0 or high < 0 or low > likely or likely > high:
+                            active_unknown = active_unknown + 1
+                        else:
+                            active_known = active_known + 1
+                            active_low = if active_low > 9223372036854775807 - low: 9223372036854775807 else: active_low + low
+                            active_likely = if active_likely > 9223372036854775807 - likely: 9223372036854775807 else: active_likely + likely
+                            active_high = if active_high > 9223372036854775807 - high: 9223372036854775807 else: active_high + high
                     TrackingEstimateState.Unknown:
                         active_unknown = active_unknown + 1
                     _: pass
             TrackingEstimateMetric.Machine:
                 match est.state:
                     TrackingEstimateState.Estimated:
-                        machine_known = machine_known + 1
-                        machine_low = machine_low + (est.low_min ?? 0)
-                        machine_likely = machine_likely + (est.likely_min ?? 0)
-                        machine_high = machine_high + (est.high_min ?? 0)
+                        val low = est.low_min ?? -1
+                        val likely = est.likely_min ?? -1
+                        val high = est.high_min ?? -1
+                        if low < 0 or likely < 0 or high < 0 or low > likely or likely > high:
+                            machine_unknown = machine_unknown + 1
+                        else:
+                            machine_known = machine_known + 1
+                            machine_low = if machine_low > 9223372036854775807 - low: 9223372036854775807 else: machine_low + low
+                            machine_likely = if machine_likely > 9223372036854775807 - likely: 9223372036854775807 else: machine_likely + likely
+                            machine_high = if machine_high > 9223372036854775807 - high: 9223372036854775807 else: machine_high + high
                     TrackingEstimateState.Unknown:
                         machine_unknown = machine_unknown + 1
                     _: pass
@@ -282,27 +294,34 @@ pub fn tracking_policy_estimate_remaining(
         blocked_unknown_lead_count: blocked_unknown_lead
     )
 
+fn _tpol_env_tokens(env_low: text) -> [text]:
+    val norm = env_low.replace("/", "-").replace(":", "-").replace(" ", "-").replace(",", "-")
+    norm.split("-")
+
 fn _tpol_receipt_matches_group(r: TrackingAcceptanceReceipt, group_sels: [TrackingScopeSelector]) -> (bool, text):
     if group_sels.len() == 0:
         return (true, "")
     val env_low = r.environment_id.trim().lower()
+    val env_tokens = _tpol_env_tokens(env_low)
     val mode_low = r.execution_mode.trim().lower()
     val be_low = r.backend.trim().lower()
     val st_low = r.stage.trim().lower()
     for sel in group_sels:
         val want = sel.value.trim().lower()
+        if want == "" or want == "*" or want == "unknown":
+            return (false, "wrong_route: invalid selector '{want}'")
         match sel.dimension:
             TrackingSelectorDim.HostOs:
-                if not env_low.contains(want):
+                if env_low != want and not env_tokens.contains(want):
                     return (false, "wrong_platform: expected host_os '{want}', got '{r.environment_id}'")
             TrackingSelectorDim.TargetOs:
-                if not env_low.contains(want):
+                if env_low != want and not env_tokens.contains(want):
                     return (false, "wrong_platform: expected target_os '{want}', got '{r.environment_id}'")
             TrackingSelectorDim.HostArch:
-                if not env_low.contains(want):
+                if env_low != want and not env_tokens.contains(want):
                     return (false, "wrong_platform: expected host_arch '{want}', got '{r.environment_id}'")
             TrackingSelectorDim.TargetArch:
-                if not env_low.contains(want):
+                if env_low != want and not env_tokens.contains(want):
                     return (false, "wrong_platform: expected target_arch '{want}', got '{r.environment_id}'")
             TrackingSelectorDim.Execution:
                 if mode_low != want:
@@ -314,7 +333,7 @@ fn _tpol_receipt_matches_group(r: TrackingAcceptanceReceipt, group_sels: [Tracki
                 if st_low != want:
                     return (false, "wrong_route: expected stage '{want}', got '{r.stage}'")
             _:
-                if not env_low.contains(want) and mode_low != want and be_low != want and st_low != want:
+                if env_low != want and not env_tokens.contains(want):
                     return (false, "wrong_route: selector '{want}' unmatched")
     (true, "")
 
@@ -434,6 +453,28 @@ pub fn tracking_policy_evaluate_acceptance_with_blockers(
                 release_qualification_independent: true
             )
 
+    match tracking_policy_classify(c):
+        case Err(msg):
+            return TrackingClosureEvaluationV2(
+                verdict: TrackingClosureVerdictV2.RefusedUnreviewedScope,
+                summary: msg,
+                missing_criteria: ["review:scope"],
+                covered_by_common: [],
+                release_qualification_independent: true
+            )
+        case Ok(_): pass
+
+    match tracking_policy_validate_scope(c, selectors):
+        case Err(msg):
+            return TrackingClosureEvaluationV2(
+                verdict: TrackingClosureVerdictV2.NeedsTriage,
+                summary: msg,
+                missing_criteria: ["triage:selectors"],
+                covered_by_common: [],
+                release_qualification_independent: true
+            )
+        case Ok(_): pass
+
     if criteria.len() == 0:
         return TrackingClosureEvaluationV2(
             verdict: TrackingClosureVerdictV2.RefusedMissingEvidence,
@@ -463,6 +504,9 @@ pub fn tracking_policy_evaluate_acceptance_with_blockers(
     var detail_reason = ""
 
     for crit in criteria:
+        if crit.item_id != c.item_id:
+            missing.push(crit.criterion_id)
+            continue
         if crit.route_ref != "" and _tpol_selectors_for_group(selectors, crit.route_ref).len() == 0:
             saw_wrong_route = true
             detail_reason = "wrong_route: no scope selector matches route_ref '{crit.route_ref}'"
@@ -470,7 +514,7 @@ pub fn tracking_policy_evaluate_acceptance_with_blockers(
             continue
         var crit_receipts: [TrackingAcceptanceReceipt] = []
         for r in receipts:
-            if r.criterion_id == crit.criterion_id:
+            if r.item_id == c.item_id and r.criterion_id == crit.criterion_id:
                 crit_receipts.push(r)
         if crit_receipts.len() == 0:
             missing.push(crit.criterion_id)
@@ -486,6 +530,15 @@ pub fn tracking_policy_evaluate_acceptance_with_blockers(
 
         match effective_policy:
             TrackingAcceptancePolicy.AllRequiredRoutes:
+                var has_ungrouped = false
+                if crit.route_ref == "":
+                    for s in selectors:
+                        if s.group_id == "":
+                            has_ungrouped = true
+                            break
+                if has_ungrouped:
+                    missing.push(crit.criterion_id + ":ungrouped")
+                    continue
                 val groups = if crit.route_ref != "": [crit.route_ref] else: _tpol_distinct_groups(selectors)
                 if groups.len() == 0:
                     missing.push(crit.criterion_id)
@@ -518,6 +571,11 @@ pub fn tracking_policy_evaluate_acceptance_with_blockers(
                     continue
             _:
                 val gsels = _tpol_selectors_for_group(selectors, crit.route_ref)
+                if effective_policy == TrackingAcceptancePolicy.SpecificEnv and gsels.len() == 0:
+                    saw_wrong_platform = true
+                    detail_reason = "wrong_platform: specific_env requires at least one scope selector"
+                    missing.push(crit.criterion_id)
+                    continue
                 var crit_ok = false
                 for r in crit_receipts:
                     val (valid_pass, p_why) = _tpol_receipt_is_valid_pass(r, effective_policy)

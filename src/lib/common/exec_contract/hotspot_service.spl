@@ -372,8 +372,10 @@ pub class HotspotService:
             return admission
         val existing = self._find_slot(key)
         if existing >= 0:
+            self.invalidate(key, "unit-reregistered")
             self.units[existing] = unit
             self.recoveries[existing] = recovery
+            self.tiers[existing] = SharedExecTier.Interpreted
             return ""
         if self.keys.len() >= _HOTSPOT_MAX_UNITS:
             self.e3_rejected_count = self.e3_rejected_count + 1
@@ -445,23 +447,43 @@ pub class HotspotService:
         self.record_counter(key, ProfileCounterKind.Backedges, count)
 
     me record_call_slot(slot: i64) -> SharedHotspotDecision:
+        if slot < 0 or slot >= self.keys.len():
+            return SharedHotspotDecision(
+                key: ProfileKey(target_id: 0, host_abi_id: 0, unit_id: 0, specialization_id: 0, language: SharedExecLanguage.Simple, semantic_version: 0),
+                from_tier: SharedExecTier.Interpreted,
+                to_tier: SharedExecTier.Interpreted,
+                should_compile: false,
+                eligibility: TierEligibility(max_tier: ExecTier.Interpreter, reason: "invalid-slot"),
+                reason: "invalid-slot",
+                total_hotness: 0
+            )
         self._record_at_slot(slot, self.keys[slot], ProfileCounterKind.Calls, 1)
 
     me record_backedge_slot(slot: i64, count: i64) -> SharedHotspotDecision:
+        if slot < 0 or slot >= self.keys.len():
+            return SharedHotspotDecision(
+                key: ProfileKey(target_id: 0, host_abi_id: 0, unit_id: 0, specialization_id: 0, language: SharedExecLanguage.Simple, semantic_version: 0),
+                from_tier: SharedExecTier.Interpreted,
+                to_tier: SharedExecTier.Interpreted,
+                should_compile: false,
+                eligibility: TierEligibility(max_tier: ExecTier.Interpreter, reason: "invalid-slot"),
+                reason: "invalid-slot",
+                total_hotness: 0
+            )
         self._record_at_slot(slot, self.keys[slot], ProfileCounterKind.Backedges, count)
 
     me _record_at_slot(slot: i64, key: ProfileKey, kind: ProfileCounterKind, n: i64) -> SharedHotspotDecision:
         if n > 0:
             match kind:
                 case Calls:
-                    self.calls_by_slot[slot] = self.calls_by_slot[slot] + n
+                    self.calls_by_slot[slot] = _sat_add(self.calls_by_slot[slot], n)
                 case Backedges:
-                    self.backedges_by_slot[slot] = self.backedges_by_slot[slot] + n
+                    self.backedges_by_slot[slot] = _sat_add(self.backedges_by_slot[slot], n)
                 case NativeEntries:
-                    self.native_entries_by_slot[slot] = self.native_entries_by_slot[slot] + n
+                    self.native_entries_by_slot[slot] = _sat_add(self.native_entries_by_slot[slot], n)
                 case _:
                     self.profiles.record(key, kind, n)
-        val hotness = self.calls_by_slot[slot] + self.backedges_by_slot[slot]
+        val hotness = _sat_add(self.calls_by_slot[slot], self.backedges_by_slot[slot])
         val cur = self.tiers[slot]
         val cur_code = shared_exec_tier_code(cur)
         val elig = function_unit_eligibility(self.units[slot], self.recoveries[slot])
@@ -484,6 +506,9 @@ pub class HotspotService:
                 rec.cooldown_remaining = rec.cooldown_remaining - 1
                 self.failures[fail_idx] = rec
                 failure_blocks_jit = true
+            elif rec.cooldown_remaining == 1:
+                rec.cooldown_remaining = 0
+                self.failures[fail_idx] = rec
             elif self.config.failure_cooldown == 0:
                 failure_blocks_jit = true
 

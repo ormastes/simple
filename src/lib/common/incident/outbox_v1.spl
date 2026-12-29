@@ -155,6 +155,15 @@ fn _validate_text_field(name: text, value: text, required: bool, max_bytes: i64)
         return Err("outbox field '{name}' contains NUL byte")
     Ok(())
 
+fn _validate_no_control_bytes(name: text, value: text) -> Result<(), text>:
+    var i = 0
+    while i < value.byte_len():
+        val b = value.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return Err("outbox field '{name}' contains control byte")
+        i = i + 1
+    Ok(())
+
 fn _clip_masked_reason(reason: text) -> text:
     val clean = secret_mask_v1(RedactRawText(body: reason.replace("\0", ""))).body
     val cap = OUTBOX_MAX_TEXT_FIELD_BYTES_V1.value
@@ -177,6 +186,7 @@ fn _validate_entry(entry: OutboxEntryV1) -> Result<(), text>:
     _validate_text_field("target", entry.target, true, max_field)?
     _validate_text_field("last_error", entry.last_error, false, max_field)?
     _validate_text_field("external_ref", entry.external_ref, false, max_field)?
+    _validate_no_control_bytes("external_ref", entry.external_ref)?
     _validate_text_field("payload_sdn", entry.payload_sdn, false, OUTBOX_MAX_PAYLOAD_BYTES_V1.value)?
     if entry.attempts.value < 0:
         return Err("outbox attempts must be non-negative")
@@ -415,7 +425,7 @@ fn _sdn_quote(value: text) -> text:
 
 fn _sdn_split_row(line: text) -> Result<[text], text>:
     var fields: [text] = []
-    var current = ""
+    var current_parts: [text] = []
     var quoted = false
     var escaped = false
     var closed = false
@@ -423,11 +433,11 @@ fn _sdn_split_row(line: text) -> Result<[text], text>:
     for ch in line.chars():
         if escaped:
             match ch:
-                case "n": current = current + "\n"
-                case "r": current = current + "\r"
-                case "t": current = current + "\t"
-                case "\\": current = current + "\\"
-                case "\"": current = current + "\""
+                case "n": current_parts.push("\n")
+                case "r": current_parts.push("\r")
+                case "t": current_parts.push("\t")
+                case "\\": current_parts.push("\\")
+                case "\"": current_parts.push("\"")
                 case _: return Err("invalid escape sequence in outbox SDN row")
             escaped = false
         elif quoted:
@@ -437,28 +447,30 @@ fn _sdn_split_row(line: text) -> Result<[text], text>:
                 quoted = false
                 closed = true
             else:
-                current = current + ch
+                current_parts.push(ch)
         elif ch == ",":
-            fields.push(if closed: current else: current.trim())
-            current = ""
+            val cell = current_parts.join("")
+            fields.push(if closed: cell else: cell.trim())
+            current_parts = []
             started = false
             closed = false
         elif ch == "\"":
             if started or closed:
                 return Err("unexpected quote in outbox SDN row")
-            current = ""
+            current_parts = []
             started = true
             quoted = true
         elif closed:
             if ch != " " and ch != "\t":
                 return Err("trailing characters after closing quote in outbox SDN row")
         else:
-            current = current + ch
+            current_parts.push(ch)
             if ch != " " and ch != "\t":
                 started = true
     if quoted or escaped:
         return Err("unterminated string literal in outbox SDN row")
-    fields.push(if closed: current else: current.trim())
+    val last = current_parts.join("")
+    fields.push(if closed: last else: last.trim())
     Ok(fields)
 
 fn _parse_nonneg_i64(raw: text, field: text) -> Result<i64, text>:
