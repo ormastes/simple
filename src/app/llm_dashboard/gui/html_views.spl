@@ -171,7 +171,11 @@ function markPanelUpdated(name) {
 }
 
 function refreshPanel(name) {
-    fetch('/api/panel/' + name).then(function(r) { return r.text(); }).then(function(html) {
+    fetch('/api/panel/' + encodeURIComponent(name)).then(function(r) {
+        if (!r.ok) { return null; }
+        return r.text();
+    }).then(function(html) {
+        if (html === null) { return; }
         var mount = document.getElementById('panel-' + name);
         if (mount) { mount.innerHTML = html; }
         markPanelUpdated(name);
@@ -209,17 +213,31 @@ setInterval(tickPanelTimestamps, 1000);
 // per-room live updates are tracked as deferred (see per-app guide); until
 // then the room grid/tree/feed are as fresh as the last full page load.
 (function() {
+    var retryDelay = 3000;
     function connectWs() {
         try {
-            var ws = new WebSocket('ws://' + window.location.host + '/ws/agents');
+            var proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+            var ws = new WebSocket(proto + window.location.host + '/ws/agents');
+            ws.onopen = function() {
+                retryDelay = 3000;
+            };
             ws.onmessage = function(e) {
-                var data = JSON.parse(e.data);
-                if (data.type === 'refresh') {
-                    window.location.reload();
+                try {
+                    var data = JSON.parse(e.data);
+                    if (data && data.type === 'refresh') {
+                        window.location.reload();
+                    }
+                } catch(parseErr) {
+                    // Ignore malformed WebSocket frames.
                 }
             };
+            ws.onerror = function() {
+                // onclose handles reconnect backoff.
+            };
             ws.onclose = function() {
-                setTimeout(connectWs, 3000);
+                var delay = retryDelay;
+                retryDelay = Math.min(retryDelay * 2, 30000);
+                setTimeout(connectWs, delay);
             };
         } catch(e) {
             // No live-push transport available; panels still self-refresh above.

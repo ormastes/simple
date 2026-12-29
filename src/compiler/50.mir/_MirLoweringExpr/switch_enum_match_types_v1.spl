@@ -1,0 +1,1461 @@
+# Enum match subject type resolution, generic receiver/call return type
+# instantiation, and enum pattern owner lookup split from
+# switch_operators_calls.spl to keep per-module MIR lowering RSS bounded.
+
+use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.frontend.core.unit_constraint.{unit_constraint_find}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1}
+use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_ledger_child, mir_symbol_write_ledger_adopt}
+use compiler.mir._MirLoweringExpr.enum_semantic_capture_v1.*
+use compiler.mir._MirLoweringExpr.enum_pattern_expansion_v1.*
+use compiler.mir._MirLowering.verification_calls_v1.*
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirBinOp}
+use compiler.mir.mir_instruction_support.{MirOperand, MirOperandKind}
+use compiler.mir.mir_instruction_graph.{MirInst}
+use compiler.mir.mir_types.{LocalId, MirType, MirConstValue}
+use compiler.mir.mir_lowering_stmts.{mir_stmts_unambiguous_array_hir_type, hir_type_is_declared_float_slot, hir_unsuffixed_int_literal_value, mir_expected_join_type_v1, mir_join_slot_is_payloadless, mir_join_slot_is_unit, mir_merge_arm_types, mir_block_unsuffixed_int_lit_v1, mir_narrow_int_literal_join_v1}
+use compiler.mir._MirLowering.declaration_enum_metadata_v1.*
+use compiler.mir._MirLoweringExpr.optional_record_owner.*
+use compiler.mir._MirLowering.declaration_providers_v1.*
+use compiler.mir._MirLowering.resident_default_global_owner.*
+use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use compiler.mir._MirLoweringExpr.lambda_abi.{lambda_abi_type_resolved, lambda_scalar_source_signature_v1}
+use compiler.mir._MirLoweringExpr.leaving_lambda_v1.{lambda_body_leaves_v1}
+use compiler.mir._MirLoweringExpr.lambda_match_scope.{lambda_match_pattern_scope_v1, lambda_match_bound_union_v1}
+use compiler.mir.nominal_owner_diagnostics.{mir_nominal_profile_take_receipt}
+use compiler.mir._MirLoweringExpr.function_signature_owner.*
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_exists_places_v1.*
+use compiler.hir.hir_types.{SymbolKind}
+use compiler.hir.hir_kind_carrier.{hir_type_kind_discriminant}
+use compiler.hir.return_type_interface_v1.*
+use compiler.mir._MirLoweringExpr.result_tuple_payload.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
+use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
+use compiler.mir._MirLowering.native_trait_conversion.*
+use compiler.mir._MirLowering.native_trait_registration.*
+use compiler.mir.array_move.rc_retain_v1.{native_text_rc_v1}
+use compiler.mir.array_move.mir_m6_ownership_v1.{m6_callee_is_pointer_identity_v1}
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.generic_struct_spec_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+use compiler.mir._MirLoweringExpr.text_static_builtins.*
+use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
+use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_nominal_kind}
+use compiler.mir._MirLowering.global_initializer_guard.*
+use compiler.mir._MirLowering.named_call_arguments_v1.*
+use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
+use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_roots}
+use compiler.mir.mir_data.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_definitions.{hir_narrow_int_code}
+use compiler.hir.ownership_types.{hir_type_requires_move, hir_type_ownership_is_known}
+use compiler.common.diagnostics.span.{Span}
+use compiler.blocks.value.BlockValue
+use compiler.mir.mir_instructions.{MirPlace}
+use compiler.hir.presence_tested_symbols_v1.{hir_value_is_nil_v1}
+use compiler.mir._MirLoweringExpr.result_tuple_payload.{narrow_integer_slot_type_v1}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, JoinArmsV1, MirAdaptedFileWriteBytesExternReceiptV1, mir_error_is_fatal, MirMutRefArgWriteback}
+use compiler.mir.text_extern_abi.{text_arg_indices, text_extern_semantic_arity, boxed_text_arg_indices, boxed_text_copy_freed_after_call, tagged_text_value_arg_indices, tagged_text_value_arg_is_identity, byte_array_data_ptr_arg_indices, file_write_bytes_array_alias_target}
+use compiler.semantics.match_exhaustiveness.{build_match_coverage, match_coverage_profile_is_critical, match_coverage_critical_missing_ids, match_coverage_requires_hard_error}
+use compiler.mir._MirLowering.bootstrap_globals.{bootstrap_mir_logical_module_name}
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_provider_callable_identity}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use compiler.semantics.rt_hal_tag.{rt_hal_compilation_requires_finalize}
+use compiler.mir.mir_rt_hal_boundary.{inject_rt_hal_worker_complete}
+use std.io_runtime.{env_get_opt}
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_deep_v1.*
+use compiler.mir._MirLoweringExpr.switch_enum_match_flat_v1.*
+use compiler.mir._MirLoweringExpr.switch_try_construct_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_capture_v1.*
+use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
+use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
+use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
+
+impl MirLowering:
+    fn symbol_bound_local(symbol_id: i64) -> LocalId:
+        """The local currently bound to `symbol_id`, or LocalId(-1).
+
+        Delegates to `find_local` so `local_symbol_ids`/`local_symbol_values`
+        (`linear_local_symbol_slot`) and tombstone checks (`mirrored.id >= 0`)
+        are never bypassed by raw `Dict` reads."""
+        self.find_local(symbol_id)
+
+    fn hir_type_is_uninstantiated_or_typeparam_v1(ty: HirType) -> bool:
+        if self.hir_type_mentions_type_param(ty, self.symbols):
+            return true
+        match ty.kind:
+            case HirTypeKind.Named(sym, args):
+                if args.len() == 0:
+                    if self.lookup_owner_type_param_names_v1(sym).len() > 0:
+                        return true
+                    if val sym_info = self.symbols.get_symbol_raw(sym.id):
+                        if sym_info.generic_param_count > 0:
+                            return true
+            case _: ()
+        false
+
+    me symbol_expr_type(symbol_id: i64, expr: HirExpr) -> HirType?:
+        """Resolve a symbol's inferred local type before falling back to raw symbol type."""
+        var weak_local: HirType? = None
+        val bound_local = self.symbol_bound_local(symbol_id)
+        if bound_local.id >= 0:
+            match self.find_local_hir_type(bound_local.id):
+                case Some(local_type):
+                    if local_type != None and local_type != 0:
+                        match local_type.kind:
+                            case HirTypeKind.Infer(_, _): ()
+                            case HirTypeKind.Error: ()
+                            case _:
+                                if self.hir_type_is_uninstantiated_or_typeparam_v1(local_type):
+                                    weak_local = Some(local_type)
+                                else:
+                                    return Some(local_type)
+                case _: ()
+        val sym = self.symbols.get_symbol_raw(symbol_id)
+        if val found = sym:
+            if found.type_ != None:
+                val found_type = found.type_ ?? HirType(kind: HirTypeKind.Error, span: expr.span)
+                if found_type != None and found_type != 0:
+                    match found_type.kind:
+                        case HirTypeKind.Infer(_, _): ()
+                        case HirTypeKind.Error: ()
+                        case _:
+                            if not self.hir_type_is_uninstantiated_or_typeparam_v1(found_type) or weak_local == None:
+                                return Some(found_type)
+        weak_local
+
+    me enum_match_expr_type(expr: HirExpr) -> HirType?:
+        """Recover a match scrutinee type without depending on lowering order."""
+        # Flat/cache transport retains a placeholder even when no expression
+        # type was inferred. Only the presence bit admits that metadata.
+        var weak_explicit: HirType? = None
+        if expr.has_type_ and expr.type_ != None:
+            val explicit_type = expr.type_ ?? HirType(kind: HirTypeKind.Error, span: expr.span)
+            if explicit_type != None and explicit_type != 0:
+                match explicit_type.kind:
+                    case HirTypeKind.Infer(_, _): ()
+                    case HirTypeKind.Error: ()
+                    case _:
+                        # Inside a trait default method injected onto a concrete
+                        # impl (impl Trait for text/Struct), `Var(self)` in the
+                        # shared body still carries `expr.type_ = Named(Trait)`
+                        # while `local_hir_types` holds the retyped concrete
+                        # owner from `params[0].type_`. Let `Var`/`NamedVar`
+                        # consult `symbol_expr_type` first, falling back to
+                        # `weak_explicit` for genuine trait-object bindings.
+                        var explicit_is_var_trait = false
+                        match expr.kind:
+                            case Var(_) | NamedVar(_, _):
+                                match explicit_type.kind:
+                                    case HirTypeKind.Named(explicit_sym, _):
+                                        if val explicit_sym_info = self.symbols.get_symbol_raw(explicit_sym.id):
+                                            if explicit_sym_info.kind == SymbolKind.Trait:
+                                                explicit_is_var_trait = true
+                                    case _: ()
+                            case _: ()
+                        if self.hir_type_is_uninstantiated_or_typeparam_v1(explicit_type) or explicit_is_var_trait:
+                            weak_explicit = Some(explicit_type)
+                        else:
+                            return Some(explicit_type)
+        match expr.kind:
+            case Var(symbol):
+                # Function-local provenance belongs to this binding; a raw
+                # symbol entry can still carry a pre-inference owner/type.
+                match self.symbol_expr_type(symbol.id, expr):
+                    case Some(resolved): return Some(resolved)
+                    case _: ()
+            case NamedVar(symbol, _):
+                match self.symbol_expr_type(symbol.id, expr):
+                    case Some(resolved): return Some(resolved)
+                    case _: ()
+            case Call(callee, call_args, _):
+                # Try RTI first
+                val (rti_answered, rti_type) = self.rti_enum_match_subject_type(expr, None)
+                if rti_answered:
+                    return rti_type
+                val callee_type = self.enum_match_expr_type(callee)
+                if callee_type != None:
+                    val found_callee_type = callee_type ?? HirType(kind: HirTypeKind.Error, span: callee.span)
+                    match found_callee_type.kind:
+                        case HirTypeKind.Function(params, ret, _):
+                            return Some(self.generic_call_instantiated_return(params, ret, call_args))
+                        case _: ()
+                # A generic free function's callee carries no Function type
+                # (its symbol type is the unsubstituted scheme): instantiate
+                # non-scalar binders from the call arguments when concrete
+                # (e.g. `id(w)` -> `Word`), else fall back to the callee's
+                # DECLARED return type (`Result<...>`, a named enum).
+                match callee.kind:
+                    case Var(call_sym) | NamedVar(call_sym, _):
+                        val declared_params = self.resolved_call_hir_param_types(call_sym)
+                        if self.module_fn_declared_returns.contains(call_sym.id):
+                            val declared_ret = self.module_fn_declared_returns[call_sym.id]
+                            match declared_ret.kind:
+                                case HirTypeKind.Infer(_, _): ()
+                                case HirTypeKind.Error: ()
+                                case _:
+                                    if declared_params.len() == call_args.len() and self.hir_type_mentions_type_param(declared_ret, self.symbols):
+                                        return Some(self.instantiate_generic_receiver_return_v1(declared_params, declared_ret, call_args, false, 0))
+                                    return Some(declared_ret)
+                        if val call_sym_info = self.symbols.get_symbol_raw(call_sym.id):
+                            match call_sym_info.kind:
+                                case SymbolKind.Function | SymbolKind.Method:
+                                    if val resolved_ret = self.resolved_call_hir_return_type(call_sym):
+                                        match resolved_ret.kind:
+                                            case HirTypeKind.Infer(_, _): ()
+                                            case HirTypeKind.Error: ()
+                                            case _:
+                                                if declared_params.len() == call_args.len() and self.hir_type_mentions_type_param(resolved_ret, self.symbols):
+                                                    return Some(self.instantiate_generic_receiver_return_v1(declared_params, resolved_ret, call_args, false, 0))
+                                                return Some(resolved_ret)
+                                case _: ()
+                    case _: ()
+            case MethodCall(receiver, method, method_args, resolution):
+                # Try RTI first (with declared receiver type if available,
+                # including container element types for `xs[0].m(...)`).
+                var receiver_type_for_rti = self.method_call_receiver_declared_type_v1(receiver)
+                if receiver_type_for_rti == None:
+                    receiver_type_for_rti = self.rti_generic_receiver_type_v1(receiver)
+                val (rti_answered, rti_type) = self.rti_enum_match_subject_type(expr, receiver_type_for_rti)
+                if rti_answered:
+                    if val present_rti = rti_type:
+                        if self.hir_type_mentions_type_param(present_rti, self.symbols) and receiver_type_for_rti != None:
+                            if val method_id = wa_method_resolution_symbol_id(resolution):
+                                return self.resolved_method_return_hir_type_v1(method_id, receiver_type_for_rti)
+                    return rti_type
+                # ROOT-FIX (native_try_op_on_option_silent_wrong_2026-07-14):
+                # the `resolution.get_symbol_id()` arm below was landed by
+                # 8b332df02b9 ("reject resolved Option method try") but was
+                # accidentally dropped by an unrelated struct-init hunk in
+                # ae57d190640 ("mirror seed struct-init order/nil-fill... into
+                # self-hosted compiler") -- confirmed via `git log -S` on this
+                # exact case arm. Restored, but empirically (native-build
+                # --entry rebuild of
+                # test/fixtures/compiler/native_option_try_unresolved_method_loud.spl,
+                # expected "6") it alone was NOT sufficient: HIR lowering
+                # always constructs MethodCall with `MethodResolution.
+                # Unresolved` (20.hir/hir_lowering/expressions.spl); the
+                # `resolution` field is only ever populated by the type-
+                # inference pass (30.types), which native-build's --entry
+                # fast path does not run (confirmed by method_calls_literals.
+                # spl's own docstring: "native-build's --entry path never runs
+                # the HIR type-inference pass"). So `get_symbol_id()` always
+                # returned nil here and this arm was dead in that path.
+                #
+                # method_calls_literals.spl resolves the SAME calls a
+                # different way in that path: a name-keyed
+                # `self.struct_method_syms["StructName::method"]` map built at
+                # HIR-lowering time (trait_impl_lowering.spl). Mirror that
+                # here so `?` on a struct method's Option return recovers the
+                # SAME return type method_calls_literals.spl would use to
+                # lower the call itself, without depending on the
+                # inference-only `resolution` field.
+                if val method_id = wa_method_resolution_symbol_id(resolution):
+                    return self.resolved_method_return_hir_type_v1(method_id, receiver_type_for_rti)
+                # Builtin Option/Result `.unwrap()` / `.expect(msg)` has no
+                # method symbol on the --entry path; its type is the
+                # receiver's own declared payload.
+                if (method == "unwrap" and method_args.len() == 0) or (method == "expect" and method_args.len() == 1):
+                    if val unwrapped = self.enum_match_unwrapped_type(receiver): return Some(unwrapped)
+                val receiver_type = receiver_type_for_rti
+                if receiver_type != None:
+                    val found_receiver_type = receiver_type ?? HirType(kind: HirTypeKind.Error, span: expr.span)
+                    val struct_name = match found_receiver_type.kind:
+                        case Named(symbol, _):
+                            # Presence alone (.?:) does not unwrap HirSymbol?:
+                            # read .name on the concrete payload.
+                            var s_name = ""
+                            if val present_s = self.symbols.get_symbol_raw(symbol.id):
+                                val s: HirSymbol = present_s
+                                s_name = s.name
+                            s_name
+                        case _: ""
+                    # Imported inline class methods are registered on their
+                    # declared type owner, not the receiver variable symbol.
+                    match found_receiver_type.kind:
+                        case Named(owner_symbol, _):
+                            if val owner_method = self.symbols.lookup_method_in_type(owner_symbol, method):
+                                return self.resolved_method_return_hir_type_v1(owner_method, Some(found_receiver_type))
+                            # Trait-object receiver (`self.codegen.compile_module(m)`
+                            # with `codegen: Codegen`): the declared trait
+                            # signature is the result type every impl shares.
+                            if val trait_method = self.symbols.lookup_trait_method(owner_symbol, method):
+                                if val trait_method_ret = self.resolved_method_return_hir_type_v1(trait_method, Some(found_receiver_type)):
+                                    return Some(trait_method_ret)
+                            # IMPORTED trait: this table has the trait type but
+                            # no method symbols. Use the provider's declared
+                            # signature (prescan, symbol-free shapes only).
+                            val trait_ret_key = mir_trait_method_ret_key_v1(self.symbols, owner_symbol.id, method)
+                            if trait_ret_key != "":
+                                if val imported_trait_ret = bootstrap_fn_ret_hir_type_lookup(trait_ret_key):
+                                    return Some(imported_trait_ret)
+                        case _: ()
+                    if struct_name != "":
+                        val method_key = "{struct_name}::{method}"
+                        if self.struct_method_syms != None and self.struct_method_key_present_v1(method_key):
+                            return self.resolved_method_return_hir_type_v1(self.struct_method_syms[method_key], Some(found_receiver_type))
+                # Static-receiver symbol-table fallback (cross-module inline
+                # class methods -- native_build_cross_module_result_payload_
+                # struct_name_collision_2026-08-09 mechanism #2):
+                # struct_method_syms is module.impls-derived AND reset per
+                # lower_module, so `class FileHandle: static fn open(...)`
+                # (inline class method, the shape all real stdlib code uses)
+                # defined in a not-yet-lowered dependency module has NO entry
+                # there -- module.impls never carries a class's own inline
+                # methods at all. The active SymbolTable, however, already
+                # holds the owner-qualified method symbol
+                # ("{module}.{Type}::{method}", registered at HIR-lowering
+                # time) for imported types too -- resolve through it directly.
+                # Instance receivers have already been checked above using
+                # their declared type symbol; this fallback keeps static
+                # class-qualified calls working when no receiver value exists.
+                val static_recv_sym: SymbolId? = match receiver.kind:
+                    case Var(recv_sym): Some(recv_sym)
+                    case NamedVar(recv_sym, _): Some(recv_sym)
+                    case _: None
+                if val recv_type_sym = static_recv_sym:
+                    val fb = self.symbols.lookup_method_in_type(recv_type_sym, method)
+                    if val fallback_method_id = fb:
+                        val rt = self.resolved_method_return_hir_type_v1(fallback_method_id, receiver_type_for_rti)
+                        return rt
+            case HirExprKind.Unwrap(unwrap_base):
+                return self.enum_match_unwrapped_type(unwrap_base)
+            case HirExprKind.Try(try_base):
+                # `?` produces the same declared Optional/Result payload
+                # owner as unwrap. Preserve it for unannotated local bindings;
+                # do not guess a nominal owner from a method spelling.
+                return self.enum_match_unwrapped_type(try_base)
+            case HirExprKind.Index(index_base, index_expr):
+                # `t.0` desugars to Index(t, IntLit 0). Element type of a
+                # declared tuple/array base; dict/text bases stay unresolved.
+                # A range index `xs[a..b]` / `s[a..=b]` yields a slice of the
+                # same container type, never a single element.
+                val index_is_range = match index_expr.kind:
+                    case HirExprKind.Range(_, _, _, _): true
+                    case _: false
+                if val index_base_type = self.enum_match_expr_type(index_base):
+                    match index_base_type.kind:
+                        case HirTypeKind.Tuple(tuple_elements):
+                            val tuple_slot = self.tuple_index_literal(index_expr)
+                            if tuple_slot >= 0 and tuple_slot < tuple_elements.len():
+                                return Some(tuple_elements[tuple_slot])
+                        case HirTypeKind.Array(array_element, _):
+                            if index_is_range:
+                                return Some(HirType(kind: HirTypeKind.Array(array_element, None), span: expr.span))
+                            return Some(array_element)
+                        case HirTypeKind.Slice(slice_element):
+                            if index_is_range:
+                                return Some(HirType(kind: HirTypeKind.Array(slice_element, None), span: expr.span))
+                            return Some(slice_element)
+                        case HirTypeKind.Str:
+                            if index_is_range:
+                                return Some(HirType(kind: HirTypeKind.Str, span: expr.span))
+                        case _: ()
+            case Field(base, field_name, _):
+                # HIR field expressions on the native entry path retain no
+                # `type_`, so nested `Result<Result<T, E>, F>.ok.ok` must
+                # recover the inner Result from the field's receiver rather
+                # than falling through to generic struct-field lowering.
+                if field_name == "ok" or field_name == "err":
+                    if val base_type = self.enum_match_expr_type(base):
+                        match base_type.kind:
+                            case HirTypeKind.Result(ok_type, err_type):
+                                if field_name == "ok": return Some(ok_type)
+                                return Some(err_type)
+                            case _: ()
+                # A declared nominal field of a typed binding / field chain
+                # (`match r.kind:` with `r: HirType?` narrowed by the source).
+                # Only a non-generic class/struct/enum field type is admitted;
+                # anything else stays with the lowered local's retained type.
+                if val declared_field = self.declared_field_hir_type(base, field_name):
+                    match declared_field.kind:
+                        case HirTypeKind.Named(field_owner, field_args):
+                            val field_kind = enum_payload_nominal_kind(field_owner, self.symbols)
+                            # A trait-typed field (kind 4) is a native trait
+                            # object; lower_method_call dispatches it through
+                            # the trait table only when this type is known.
+                            if field_args.len() == 0 and (field_kind == 1 or field_kind == 2 or field_kind == 3 or field_kind == 4):
+                                return Some(declared_field)
+                        # A declared builtin `Result<..>` field
+                        # (`owned.query.is_err()` with `query: Result<[Row], E>`)
+                        # is the same declared-owner evidence. Without it the
+                        # unannotated field receiver carries no type on the
+                        # native entry path and is_ok/is_err fall through to
+                        # `unresolved method call`. Generic owners stay out:
+                        # an unsubstituted payload must not leak to unwrap.
+                        case HirTypeKind.Result(_, _):
+                            if not self.hir_type_mentions_type_param(declared_field, self.symbols):
+                                return Some(declared_field)
+                        case _: ()
+            case _: ()
+        weak_explicit
+
+    me scalar_trait_receiver_type_v1(expr: HirExpr) -> HirType?:
+        """Recover scalar receiver types (including untyped literals, casts, and
+        conversions) for primitive trait/inherent dispatch."""
+        if val resolved = self.enum_match_expr_type(expr):
+            return Some(resolved)
+        match expr.kind:
+            case HirExprKind.StringLit(_, _):
+                return Some(HirType(kind: HirTypeKind.Str, span: expr.span))
+            case HirExprKind.BoolLit(_):
+                return Some(HirType(kind: HirTypeKind.Bool, span: expr.span))
+            case HirExprKind.CharLit(_):
+                return Some(HirType(kind: HirTypeKind.Char, span: expr.span))
+            case HirExprKind.IntLit(_, suffix):
+                if val s = suffix:
+                    if val prim = mir_scalar_suffix_type_kind_v1(s):
+                        return Some(HirType(kind: prim, span: expr.span))
+                    return None
+                return Some(HirType(kind: HirTypeKind.Int(64, true), span: expr.span))
+            case HirExprKind.FloatLit(_, suffix) | HirExprKind.FloatLexeme(_, suffix):
+                if val s = suffix:
+                    if val prim = mir_scalar_suffix_type_kind_v1(s):
+                        return Some(HirType(kind: prim, span: expr.span))
+                    return None
+                return Some(HirType(kind: HirTypeKind.Float(64), span: expr.span))
+            case HirExprKind.Cast(_, target) | HirExprKind.ConvertCall(_, target):
+                if mir_scalar_trait_owner_key_v1(target.kind) != "":
+                    return Some(target)
+            case HirExprKind.Unary(un_op, un_operand):
+                match un_op:
+                    case HirUnaryOp.Neg | HirUnaryOp.BitNot:
+                        if val inner = self.scalar_trait_receiver_type_v1(un_operand):
+                            match inner.kind:
+                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_):
+                                    return Some(inner)
+                                case _: ()
+                    case _: ()
+            case _: ()
+        None
+
+    me method_call_receiver_declared_type_v1(receiver: HirExpr) -> HirType?:
+        """Declared receiver type for method calls, including indexed container reads
+        and instantiated generic call / method chains
+        (native_method_chain_on_generic_call_result_e_rti_003_2026-12-26)."""
+        if val declared = self.receiver_declared_type(receiver):
+            return Some(declared)
+        match receiver.kind:
+            case HirExprKind.Index(_, _): self.declared_container_read_type(receiver)
+            case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _):
+                self.call_chain_receiver_type_v1(receiver, 0)
+            case _: None
+
+    me static_arg_type_for_generic_receiver_v1(arg: HirExpr, depth: i64) -> HirType?:
+        """Recover the static concrete type of a positional argument without
+        lowering it, for instantiating generic call/method receivers."""
+        if depth > 12:
+            return None
+        match arg.kind:
+            case HirExprKind.StringLit(_, _):
+                return Some(HirType(kind: HirTypeKind.Str, span: arg.span))
+            case HirExprKind.IntLit(_, suffix):
+                if val suffix_name = suffix:
+                    if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                        return Some(HirType(kind: suffix_kind, span: arg.span))
+                return Some(HirType(kind: HirTypeKind.Int(64, true), span: arg.span))
+            case HirExprKind.FloatLit(_, suffix) | HirExprKind.FloatLexeme(_, suffix):
+                if val suffix_name = suffix:
+                    if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                        return Some(HirType(kind: suffix_kind, span: arg.span))
+                return Some(HirType(kind: HirTypeKind.Float(64), span: arg.span))
+            case HirExprKind.BoolLit(_):
+                return Some(HirType(kind: HirTypeKind.Bool, span: arg.span))
+            case HirExprKind.CharLit(_):
+                return Some(HirType(kind: HirTypeKind.Char, span: arg.span))
+            case HirExprKind.ArrayLit(elements, elem_opt):
+                if val et = elem_opt:
+                    match et.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                        case _: return Some(HirType(kind: HirTypeKind.Array(et, None), span: arg.span))
+                if elements.len() > 0:
+                    if val first_t = self.static_arg_type_for_generic_receiver_v1(elements[0], depth + 1):
+                        return Some(HirType(kind: HirTypeKind.Array(first_t, None), span: arg.span))
+                return Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: arg.span), None), span: arg.span))
+            case HirExprKind.DictLit(entries, key_t, val_t_opt):
+                var rk = key_t
+                var rv = HirType(kind: HirTypeKind.Any, span: arg.span)
+                var v_unknown = true
+                if val vt = val_t_opt:
+                    rv = vt
+                    v_unknown = match vt.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
+                        case _: false
+                val k_unknown = match rk.kind:
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
+                    case _: false
+                if (k_unknown or v_unknown) and entries.len() > 0:
+                    if k_unknown:
+                        if val ek = self.static_arg_type_for_generic_receiver_v1(entries[0].0, depth + 1):
+                            rk = ek
+                    if v_unknown:
+                        if val ev = self.static_arg_type_for_generic_receiver_v1(entries[0].1, depth + 1):
+                            rv = ev
+                return Some(HirType(kind: HirTypeKind.Dict(rk, rv), span: arg.span))
+            case HirExprKind.TupleLit(members):
+                var mtypes: [HirType] = []
+                for m in members:
+                    if val mt = self.static_arg_type_for_generic_receiver_v1(m, depth + 1):
+                        mtypes.push(mt)
+                    else:
+                        return None
+                return Some(HirType(kind: HirTypeKind.Tuple(mtypes), span: arg.span))
+            case HirExprKind.Var(arg_sym) | HirExprKind.NamedVar(arg_sym, _):
+                if val declared = self.receiver_declared_type(arg):
+                    return Some(declared)
+                val arg_local = self.find_local(arg_sym.id)
+                if arg_local.id >= 0:
+                    if self.struct_value_syms.contains(arg_local.id):
+                        val rec_sym = self.symbols.lookup_or_invalid(layout_key_bare_name(self.struct_value_syms[arg_local.id]))
+                        if rec_sym.is_valid():
+                            return Some(HirType(kind: HirTypeKind.Named(rec_sym, []), span: arg.span))
+                    if self.local_is_str(arg_local):
+                        return Some(HirType(kind: HirTypeKind.Str, span: arg.span))
+                    if self.local_is_runtime_dict(arg_local):
+                        return Some(HirType(kind: HirTypeKind.Dict(HirType(kind: HirTypeKind.Any, span: arg.span), HirType(kind: HirTypeKind.Any, span: arg.span)), span: arg.span))
+                    if self.local_is_runtime_array(arg_local):
+                        return Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: arg.span), None), span: arg.span))
+            case HirExprKind.Field(_, _, _) | HirExprKind.Unwrap(_):
+                if val declared = self.receiver_declared_type(arg):
+                    return Some(declared)
+            case HirExprKind.Index(_, _):
+                if val elem = self.declared_container_read_type(arg):
+                    return Some(elem)
+            case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _):
+                if val chained = self.call_chain_receiver_type_v1(arg, depth + 1):
+                    return Some(chained)
+            case _: ()
+        if arg.has_type_ and arg.type_ != None:
+            match arg.type_.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.TypeParam(_, _): ()
+                case _: return Some(arg.type_)
+        None
+
+    me instantiate_generic_receiver_return_v1(params: [HirType], ret: HirType, call_args: [HirCallArg], allow_scalar: bool, depth: i64) -> HirType:
+        """Instantiate `ret` from positional `call_args` using static argument types."""
+        if not self.hir_type_mentions_type_param(ret, self.symbols):
+            return ret
+        if params.len() != call_args.len():
+            return ret
+        val names: [text] = self.hir_type_param_names_into(ret, self.symbols, [])
+        if names.len() == 0:
+            return ret
+        var merged: Dict<text, HirType> = {}
+        var i = 0
+        while i < params.len():
+            val arg: HirCallArg = call_args[i]
+            if arg.has_name:
+                return ret
+            if val actual = self.static_arg_type_for_generic_receiver_v1(arg.value, depth + 1):
+                val single = self.bind_struct_type_params(params[i], actual, names, {})
+                for name in names:
+                    val bound_name: text = name
+                    if single.has(bound_name):
+                        if merged.has(bound_name):
+                            if not hir_types_equal(merged[bound_name], single[bound_name]):
+                                return ret
+                        else:
+                            merged[bound_name] = single[bound_name]
+            i = i + 1
+        var bound_args: [HirType] = []
+        for name in names:
+            val wanted: text = name
+            if not merged.has(wanted):
+                return ret
+            val bound: HirType = merged[wanted]
+            if not allow_scalar and hir_type_is_plain_scalar(bound):
+                return ret
+            bound_args.push(bound)
+        val instantiated = self.substitute_struct_type_params(ret, names, bound_args)
+        if self.hir_type_mentions_type_param(instantiated, self.symbols):
+            return ret
+        instantiated
+
+    me builtin_receiver_method_return_type_v1(receiver_type: HirType, method: text, span: Span) -> HirType?:
+        """Concrete return type of a builtin method on a positively-known
+        builtin receiver type. Never fires on Named/user types or unknown types."""
+        match receiver_type.kind:
+            case HirTypeKind.Str:
+                match method:
+                    case "trim" | "trim_start" | "trim_end" | "to_lower" | "to_upper" | "lower" | "upper" | "replace" | "substring" | "slice" | "repeat" | "reverse" | "to_text" | "to_string":
+                        return Some(HirType(kind: HirTypeKind.Str, span: span))
+                    case "split" | "lines" | "split_lines" | "chars":
+                        return Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Str, span: span), None), span: span))
+                    case "bytes":
+                        return Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Int(8, false), span: span), None), span: span))
+                    case "len" | "length" | "byte_len" | "count":
+                        return Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+                    case "contains" | "starts_with" | "ends_with" | "is_empty":
+                        return Some(HirType(kind: HirTypeKind.Bool, span: span))
+                    case _: ()
+            case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                match method:
+                    case "reverse" | "reversed" | "sort" | "sorted" | "slice" | "filter" | "take" | "skip" | "clone" | "copy" | "concat":
+                        return Some(HirType(kind: HirTypeKind.Array(elem, None), span: span))
+                    case "len" | "length":
+                        return Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+                    case "first" | "last" | "pop" | "get":
+                        return Some(HirType(kind: HirTypeKind.Optional(elem), span: span))
+                    case "join" | "to_text" | "to_string":
+                        return Some(HirType(kind: HirTypeKind.Str, span: span))
+                    case "is_empty" | "contains" | "any" | "all":
+                        return Some(HirType(kind: HirTypeKind.Bool, span: span))
+                    case _: ()
+            case HirTypeKind.Dict(k, v):
+                match method:
+                    case "keys":
+                        return Some(HirType(kind: HirTypeKind.Array(k, None), span: span))
+                    case "values":
+                        return Some(HirType(kind: HirTypeKind.Array(v, None), span: span))
+                    case "get":
+                        return Some(HirType(kind: HirTypeKind.Optional(v), span: span))
+                    case "len" | "length":
+                        return Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+                    case "contains" | "has" | "contains_key" | "is_empty":
+                        return Some(HirType(kind: HirTypeKind.Bool, span: span))
+                    case _: ()
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                match method:
+                    case "to_text" | "to_string":
+                        return Some(HirType(kind: HirTypeKind.Str, span: span))
+                    case _: ()
+            case HirTypeKind.Optional(inner):
+                match method:
+                    case "unwrap" | "expect":
+                        return Some(inner)
+                    case "is_some" | "is_none":
+                        return Some(HirType(kind: HirTypeKind.Bool, span: span))
+                    case _: ()
+            case HirTypeKind.Result(ok_t, err_t):
+                match method:
+                    case "unwrap" | "expect":
+                        return Some(ok_t)
+                    case "unwrap_err":
+                        return Some(err_t)
+                    case "is_ok" | "is_err":
+                        return Some(HirType(kind: HirTypeKind.Bool, span: span))
+                    case _: ()
+            case _: ()
+        None
+
+    me call_chain_receiver_type_v1(expr: HirExpr, depth: i64) -> HirType?:
+        """Recover the concrete static type of a Call or MethodCall receiver
+        without lowering it, instantiating generic parameters from call args."""
+        if depth > 12:
+            return None
+        match expr.kind:
+            case HirExprKind.Call(callee, call_args, _):
+                match callee.kind:
+                    case Var(call_sym) | NamedVar(call_sym, _):
+                        if val sym_info = self.symbols.get_symbol_raw(call_sym.id):
+                            match sym_info.kind:
+                                case SymbolKind.Struct | SymbolKind.Class:
+                                    return Some(HirType(kind: HirTypeKind.Named(call_sym, []), span: expr.span))
+                                case _: ()
+                        var declared_ret: HirType? = None
+                        if self.module_fn_declared_returns.contains(call_sym.id):
+                            declared_ret = Some(self.module_fn_declared_returns[call_sym.id])
+                        else:
+                            declared_ret = self.resolved_call_hir_return_type(call_sym)
+                        if val ret = declared_ret:
+                            match ret.kind:
+                                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: return None
+                                case _: ()
+                            if not self.hir_type_mentions_type_param(ret, self.symbols):
+                                return Some(ret)
+                            val params = self.resolved_call_hir_param_types(call_sym)
+                            if params.len() == call_args.len():
+                                val inst = self.instantiate_generic_receiver_return_v1(params, ret, call_args, true, depth + 1)
+                                if not self.hir_type_mentions_type_param(inst, self.symbols):
+                                    return Some(inst)
+                    case _: ()
+            case HirExprKind.MethodCall(inner_recv, inner_method, inner_args, inner_res):
+                val recv_type_opt = self.static_arg_type_for_generic_receiver_v1(inner_recv, depth + 1)
+                if val recv_type = recv_type_opt:
+                    match recv_type.kind:
+                        case HirTypeKind.Named(owner_sym, _):
+                            var method_sym: SymbolId? = wa_method_resolution_symbol_id(inner_res)
+                            if method_sym == None:
+                                method_sym = self.symbols.lookup_method_in_type(owner_sym, inner_method)
+                            if method_sym == None:
+                                if val osym = self.symbols.get_symbol_raw(owner_sym.id):
+                                    val mkey = "{osym.name}::{inner_method}"
+                                    if self.struct_method_syms != None and self.struct_method_key_present_v1(mkey):
+                                        method_sym = Some(self.struct_method_syms[mkey])
+                            if val mid = method_sym:
+                                if val mret = self.resolved_method_return_hir_type_v1(mid, Some(recv_type)):
+                                    if not self.hir_type_mentions_type_param(mret, self.symbols):
+                                        return Some(mret)
+                                    val all_params = self.resolved_call_hir_param_types(mid)
+                                    var explicit_params: [HirType] = []
+                                    if all_params.len() == inner_args.len() + 1:
+                                        var pi = 1
+                                        while pi < all_params.len():
+                                            explicit_params.push(all_params[pi])
+                                            pi = pi + 1
+                                    elif all_params.len() == inner_args.len():
+                                        explicit_params = all_params
+                                    if explicit_params.len() == inner_args.len():
+                                        val inst = self.instantiate_generic_receiver_return_v1(explicit_params, mret, inner_args, true, depth + 1)
+                                        if not self.hir_type_mentions_type_param(inst, self.symbols):
+                                            return Some(inst)
+                            return None
+                        case _:
+                            return self.builtin_receiver_method_return_type_v1(recv_type, inner_method, expr.span)
+            case _: ()
+        None
+
+    me enum_match_declared_owner_key(scrutinee: HirExpr, owner_keys: [text]) -> text:
+        """Owner key, among `owner_keys`, of the builtin Result/Option that a
+        method-call subject's callee declares as its return
+        (`stores[0].get(i)` with `fn get(..) -> Result<T, E>` on a generic
+        class). Attribution only: no type is recorded for the subject, its
+        payload or the call result, so value conventions are untouched
+        (bug native_generic_class_result_payload_times_8_2026-11-15). Empty
+        when the declaration is unknown or names another type."""
+        var wanted = ""
+        match scrutinee.kind:
+            case MethodCall(receiver, method, _, _):
+                val receiver_type = self.method_call_receiver_declared_type_v1(receiver)
+                if val found_receiver = receiver_type:
+                    match found_receiver.kind:
+                        case HirTypeKind.Named(owner_symbol, _):
+                            if val method_id = self.symbols.lookup_method_in_type(owner_symbol, method):
+                                if val declared = self.resolved_call_hir_return_type(method_id):
+                                    match declared.kind:
+                                        case HirTypeKind.Result(_, _): wanted = "Result"
+                                        case HirTypeKind.Optional(_): wanted = "Option"
+                                        case _: ()
+                        case _: ()
+            case _: ()
+        if wanted == "":
+            return ""
+        var found = ""
+        for raw_key in owner_keys:
+            val key: text = raw_key
+            if self.enum_bare_of(key) == wanted:
+                if found != "":
+                    return ""
+                found = key
+        found
+
+    me enum_match_unwrapped_type(receiver: HirExpr) -> HirType?:
+        """Payload type of a builtin Option/Result unwrap on `receiver`."""
+        if val source_type = self.enum_match_expr_type(receiver):
+            return enum_match_unwrap_inner_type(source_type)
+        if val declared_type = self.receiver_declared_type(receiver):
+            return enum_match_unwrap_inner_type(declared_type)
+        None
+
+    me generic_call_declared_params_v1(call_sym: SymbolId) -> [HirType]:
+        """Declared parameter types for a free function or method symbol,
+        without relying on the inference-only `Function` symbol type."""
+        if val declared_params = self.independent_call_hir_param_types_v1(call_sym):
+            if declared_params.len() > 0:
+                return declared_params
+        val resolved_params = self.resolved_call_hir_param_types(call_sym)
+        if resolved_params.len() > 0:
+            return resolved_params
+        if self.module_fn_params.contains(call_sym.id):
+            var is_free_fn = false
+            if val sym_row = self.symbols.get_symbol_raw(call_sym.id):
+                is_free_fn = sym_row.kind == SymbolKind.Function
+            if is_free_fn:
+                val mod_params: [HirParam] = self.module_fn_params[call_sym.id]
+                var out: [HirType] = []
+                for mp in mod_params:
+                    out.push(mp.type_)
+                return out
+        []
+
+    me generic_call_arg_hir_type_v1(arg_expr: HirExpr) -> HirType?:
+        """Static type of a generic call argument expression, including common
+        literal forms that carry no `expr.type_` on the native `--entry` path."""
+        if val resolved = self.enum_match_expr_type(arg_expr):
+            return Some(resolved)
+        match arg_expr.kind:
+            case HirExprKind.StringLit(_, _):
+                return Some(HirType(kind: HirTypeKind.Str, span: arg_expr.span))
+            case HirExprKind.BoolLit(_):
+                return Some(HirType(kind: HirTypeKind.Bool, span: arg_expr.span))
+            case HirExprKind.CharLit(_):
+                return Some(HirType(kind: HirTypeKind.Char, span: arg_expr.span))
+            case HirExprKind.IntLit(_, suffix):
+                if val s = suffix:
+                    if val prim = mir_scalar_suffix_type_kind_v1(s):
+                        return Some(HirType(kind: prim, span: arg_expr.span))
+                    return None
+                return Some(HirType(kind: HirTypeKind.Int(64, true), span: arg_expr.span))
+            case HirExprKind.FloatLit(_, suffix) | HirExprKind.FloatLexeme(_, suffix):
+                if val s = suffix:
+                    if val prim = mir_scalar_suffix_type_kind_v1(s):
+                        return Some(HirType(kind: prim, span: arg_expr.span))
+                    return None
+                return Some(HirType(kind: HirTypeKind.Float(64), span: arg_expr.span))
+            case HirExprKind.ArrayLit(_, _):
+                return self.array_literal_type_v1(arg_expr)
+            case HirExprKind.DictLit(entries, _, _):
+                if entries.len() > 0:
+                    val first_entry = entries[0]
+                    if val key_ty = self.generic_call_arg_hir_type_v1(first_entry.0):
+                        if val val_ty = self.generic_call_arg_hir_type_v1(first_entry.1):
+                            return Some(HirType(kind: HirTypeKind.Dict(key_ty, val_ty), span: arg_expr.span))
+            case HirExprKind.Unary(un_op, un_operand):
+                match un_op:
+                    case HirUnaryOp.Neg | HirUnaryOp.BitNot:
+                        return self.generic_call_arg_hir_type_v1(un_operand)
+                    case _: ()
+            case HirExprKind.Cast(_, target):
+                return Some(target)
+            case _: ()
+        None
+
+    me generic_call_instantiated_return(params: [HirType], ret: HirType, call_args: [HirCallArg]) -> HirType:
+        """Return type of a call to a generic callee, instantiated from the
+        positional argument types (`stored<T>(r: Result<T, text>)` called with
+        `Result<text, text>` returns `Result<text, text>`). Generics are
+        erased, so this types the use site only. Same representation rule as
+        infer_erased_call_result_instance: a scalar binder keeps the declared
+        type (its word may be tagged by the erased body). Fails closed to the
+        declared `ret` when an argument is named, the arity differs, two
+        arguments bind a parameter differently, or a parameter stays unbound."""
+        self.generic_call_instantiated_return_with_scalars(params, ret, call_args, false)
+
+    me generic_call_instantiated_return_with_scalars(params: [HirType], ret: HirType, call_args: [HirCallArg], allow_scalars: bool) -> HirType:
+        """Like `generic_call_instantiated_return`, optionally permitting plain
+        scalar bindings for read-only receiver-owner discovery in RTI (never
+        for value representation decoding)."""
+        if not self.hir_type_mentions_type_param(ret, self.symbols): return ret
+        if params.len() != call_args.len(): return ret
+        val names: [text] = self.hir_type_param_names_into(ret, self.symbols, [])
+        if names.len() == 0: return ret
+        var merged: Dict<text, HirType> = {}
+        var i = 0
+        while i < params.len():
+            val arg: HirCallArg = call_args[i]
+            if arg.has_name: return ret
+            if val actual = self.generic_call_arg_hir_type_v1(arg.value):
+                val single = self.bind_struct_type_params(params[i], actual, names, {})
+                for name in names:
+                    val bound_name: text = name
+                    if single.has(bound_name):
+                        if merged.has(bound_name):
+                            if not hir_types_equal(merged[bound_name], single[bound_name]): return ret
+                        else:
+                            merged[bound_name] = single[bound_name]
+            i = i + 1
+        var bound_args: [HirType] = []
+        for name in names:
+            val wanted: text = name
+            if not merged.has(wanted): return ret
+            val bound: HirType = merged[wanted]
+            if not allow_scalars and hir_type_is_plain_scalar(bound): return ret
+            bound_args.push(bound)
+        val instantiated = self.substitute_struct_type_params(ret, names, bound_args)
+        if self.hir_type_mentions_type_param(instantiated, self.symbols): return ret
+        instantiated
+
+    me rti_generic_receiver_type_v1(receiver: HirExpr) -> HirType?:
+        """Recover a concrete receiver type for RTI owner discovery when the
+        receiver is a generic call (`id(w)`, `id(" abc ")`, `id(p)`) or a
+        method chain rooted in one (`id(w).trim()`, `id(" abc ").trim()`,
+        `b.twice(" xy ").trim()`). Used only as `receiver_type_for_rti` so
+        concrete builtin receivers route to E-RTI-001 and nominal receivers
+        dispatch to their own methods rather than failing with E-RTI-003."""
+        match receiver.kind:
+            case HirExprKind.Call(callee, call_args, _):
+                val callee_type = self.enum_match_expr_type(callee)
+                if val found_callee = callee_type:
+                    match found_callee.kind:
+                        case HirTypeKind.Function(params, ret, _):
+                            if self.hir_type_mentions_type_param(ret, self.symbols):
+                                val inst = self.generic_call_instantiated_return_with_scalars(params, ret, call_args, true)
+                                if not self.hir_type_mentions_type_param(inst, self.symbols):
+                                    return Some(inst)
+                        case _: ()
+                match callee.kind:
+                    case Var(call_sym) | NamedVar(call_sym, _):
+                        var fn_ret_opt: HirType? = None
+                        if self.module_fn_declared_returns.contains(call_sym.id):
+                            fn_ret_opt = Some(self.module_fn_declared_returns[call_sym.id])
+                        else:
+                            fn_ret_opt = self.resolved_call_hir_return_type(call_sym)
+                        if val fn_ret = fn_ret_opt:
+                            if self.hir_type_mentions_type_param(fn_ret, self.symbols):
+                                val fn_params = self.generic_call_declared_params_v1(call_sym)
+                                if fn_params.len() > 0:
+                                    val inst = self.generic_call_instantiated_return_with_scalars(fn_params, fn_ret, call_args, true)
+                                    if not self.hir_type_mentions_type_param(inst, self.symbols):
+                                        return Some(inst)
+                    case _: ()
+            case HirExprKind.MethodCall(inner_recv, inner_method, inner_args, inner_res):
+                var inner_recv_type = self.method_call_receiver_declared_type_v1(inner_recv)
+                if inner_recv_type == None:
+                    inner_recv_type = self.rti_generic_receiver_type_v1(inner_recv)
+                if val found_recv_type = inner_recv_type:
+                    match found_recv_type.kind:
+                        case HirTypeKind.Named(owner_sym, _):
+                            var method_id_opt = wa_method_resolution_symbol_id(inner_res)
+                            if method_id_opt == None:
+                                method_id_opt = self.symbols.lookup_method_in_type(owner_sym, inner_method)
+                            if method_id_opt == None and self.struct_method_syms != None:
+                                if val owner_info = self.symbols.get_symbol_raw(owner_sym.id):
+                                    val mkey = "{owner_info.name}::{inner_method}"
+                                    if self.struct_method_key_present_v1(mkey):
+                                        method_id_opt = Some(self.struct_method_syms[mkey])
+                            if val method_id = method_id_opt:
+                                if val mret = self.resolved_method_return_hir_type_v1(method_id, Some(found_recv_type)):
+                                    if not self.hir_type_mentions_type_param(mret, self.symbols):
+                                        return Some(mret)
+                                    val mparams = self.generic_call_declared_params_v1(method_id)
+                                    var arg_params: [HirType] = []
+                                    if mparams.len() == inner_args.len() + 1:
+                                        var pi = 1
+                                        while pi < mparams.len():
+                                            arg_params.push(mparams[pi])
+                                            pi = pi + 1
+                                    elif mparams.len() == inner_args.len():
+                                        arg_params = mparams
+                                    if arg_params.len() > 0:
+                                        val inst = self.generic_call_instantiated_return_with_scalars(arg_params, mret, inner_args, true)
+                                        if not self.hir_type_mentions_type_param(inst, self.symbols):
+                                            return Some(inst)
+                        case HirTypeKind.Str:
+                            match inner_method:
+                                case "trim" | "trim_start" | "trim_end" | "trim_left" | "trim_right" | "to_upper" | "to_lower" | "upper" | "lower" | "replace" | "substring" | "slice" | "reverse" | "repeat" | "to_text" | "to_string":
+                                    return Some(HirType(kind: HirTypeKind.Str, span: receiver.span))
+                                case "split" | "lines" | "chars":
+                                    return Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Str, span: receiver.span), None), span: receiver.span))
+                                case _: ()
+                        case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                            match inner_method:
+                                case "reverse" | "reversed" | "clone" | "copy" | "sort" | "sorted" | "slice" | "concat" | "filter" | "take" | "drop":
+                                    return Some(HirType(kind: HirTypeKind.Array(elem, None), span: receiver.span))
+                                case _: ()
+                        case HirTypeKind.Dict(key_ty, val_ty):
+                            match inner_method:
+                                case "keys":
+                                    return Some(HirType(kind: HirTypeKind.Array(key_ty, None), span: receiver.span))
+                                case "values":
+                                    return Some(HirType(kind: HirTypeKind.Array(val_ty, None), span: receiver.span))
+                                case _: ()
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                            match inner_method:
+                                case "to_text" | "to_string":
+                                    return Some(HirType(kind: HirTypeKind.Str, span: receiver.span))
+                                case _: ()
+                        case _: ()
+            case _: ()
+        None
+
+    me rti_enum_match_subject_type(expr: HirExpr, receiver_type: HirType?) -> (bool, HirType?):
+        """Try to recover a match scrutinee type via RTI. Returns (answered, type):
+        - (true, Some(type)): RTI answered with a concrete type
+        - (true, None): RTI answered but type is not concrete (should not occur after require_concrete)
+        - (false, None): RTI could not answer (E-RTI-001, fall through to existing logic unless SIMPLE_RTI_STRICT=1)
+        On other errors, calls error_fatal and returns (true, None) as a bailout."""
+        match self.rti.callee_return(expr, self.symbols, receiver_type, self.current_rti_consumer_params):
+            case Ok(entry):
+                match self.rti.resolve(entry):
+                    case Ok(resolved):
+                        match self.rti.require_concrete(resolved):
+                            case Ok(term):
+                                match self.rti.bind(term, self.symbols):
+                                    case Ok(hir_type):
+                                        self.rti_last_error = ""
+                                        if (_mir_expr_sffi_env_get("SIMPLE_RTI_DIAGNOSTICS") ?? "") == "1":
+                                            val resolved_key = rti_term_canonical_text(term)
+                                            val bound_key = result_err_field_type_key(hir_type, self.symbols)
+                                            val resolved_hint = if resolved_key.byte_len() > 200: resolved_key.substring(0, 200) + "..." else: resolved_key
+                                            val bound_hint = if bound_key.byte_len() > 200: bound_key.substring(0, 200) + "..." else: bound_key
+                                            self.rti_last_error = "diagnostic resolved={resolved_hint}; bound_before_tuple={bound_hint}"
+                                        return (true, Some(hir_type))
+                                    case Err(err):
+                                        self.rti_last_error = err.message
+                                        self.error_fatal(err.message, Some(expr.span))
+                                        return (true, None)
+                            case Err(err):
+                                self.rti_last_error = err.message
+                                # E-RTI-003: RTI answered, but with an
+                                # unsubstituted type parameter (a generic free
+                                # function such as `fn ident<T>(x: T) -> T`
+                                # called as `Box<i64>(v: ident(3))`, capmap
+                                # t1_generic 2026-11-04). RTI.instantiate has
+                                # no callers yet, so argument-driven
+                                # substitution is not available here; treat
+                                # the answer as "cannot answer" exactly like
+                                # E-RTI-001 so the caller's generic-callee
+                                # fallback (module_fn_declared_returns) runs.
+                                # SIMPLE_RTI_STRICT keeps it fatal.
+                                if err.code == "E-RTI-003":
+                                    if (_mir_expr_sffi_env_get("SIMPLE_RTI_STRICT") ?? "") == "1":
+                                        self.error_fatal(err.message, Some(expr.span))
+                                        return (true, None)
+                                    return (false, None)
+                                self.error_fatal(err.message, Some(expr.span))
+                                return (true, None)
+                    case Err(err):
+                        self.rti_last_error = err.message
+                        self.error_fatal(err.message, Some(expr.span))
+                        return (true, None)
+            case Err(err):
+                if err.code == "E-RTI-001":
+                    self.rti_last_error = err.message
+                    if (_mir_expr_sffi_env_get("SIMPLE_RTI_STRICT") ?? "") == "1":
+                        self.error_fatal(err.message, Some(expr.span))
+                        return (true, None)
+                    return (false, None)
+                self.rti_last_error = err.message
+                self.error_fatal(err.message, Some(expr.span))
+                return (true, None)
+
+    me receiver_declared_type(receiver: HirExpr) -> HirType?:
+        """Declared receiver type for enum_match_expr_type's MethodCall arm.
+        Recover typed bindings and declared field chains without lowering or
+        evaluating the receiver. Field recursion consumes one base expression
+        per step and retains the exact registered owner/type. Returns via
+        `return Some(...)`/falls through to
+        the trailing `nil`, deliberately NOT a `var`-mutated local re-narrowed
+        by `if val x = <var>:` -- that pattern was empirically observed to
+        misbehave here (a `match Src(v: 9).get(): case Ok(x): ...` build
+        crashed with "semantic: undefined field 'kind': cannot access field
+        on value of type 'nil'" purely from that shape existing in the source,
+        even on inputs where the mutable var provably stayed nil). Mirrors the
+        already-proven-safe `Var`/`NamedVar` cases directly above in
+        enum_match_expr_type."""
+        if receiver == None:
+            return None
+        match receiver.kind:
+            case Var(rsym):
+                # The MIR binding is function-local and records the exact
+                # declaration. Prefer it over the global/raw symbol entry,
+                # whose leaf-name recovery may refer to a different owner in
+                # a full entry closure.
+                val rlocal = self.find_local(rsym.id)
+                if rlocal.id >= 0:
+                    if val local_type = self.find_local_hir_type(rlocal.id):
+                        return Some(local_type)
+                val rs = self.symbols.get_symbol_raw(rsym.id)
+                if val found_rs = rs:
+                    if found_rs.type_ != None:
+                        return found_rs.type_
+            case NamedVar(rsym, _):
+                val rlocal = self.find_local(rsym.id)
+                if rlocal.id >= 0:
+                    if val local_type = self.find_local_hir_type(rlocal.id):
+                        return Some(local_type)
+                val rs = self.symbols.get_symbol_raw(rsym.id)
+                if val found_rs = rs:
+                    if found_rs.type_ != None:
+                        return found_rs.type_
+            case Field(base, field_name, _):
+                return self.declared_field_hir_type(base, field_name)
+            # `opt!` names the declared payload (`self.bitmap!.reducer` with
+            # `bitmap: Slot?`). Without this the field chain behind a force
+            # unwrap lost its declared type and a trait-typed field below it
+            # fell to `unresolved method call ... route=runtime-fallback`.
+            case HirExprKind.Unwrap(unwrap_base):
+                if val wrapped = self.receiver_declared_type(unwrap_base):
+                    return enum_match_unwrap_inner_type(wrapped)
+            case _: ()
+        None
+
+    me declared_container_read_type(expr: HirExpr) -> HirType?:
+        """Declared result of a builtin container read the entry path leaves
+        untyped: `d[k]` / `xs[i]` (the Dict value / element type) and
+        `d.get(k)` (`V?`). The container itself must be a declared binding or
+        field chain (receiver_declared_type); nothing is lowered here.
+        Placeholder element types (`any`, unresolved) stay unknown.
+
+        Deliberately NOT folded into enum_match_expr_type: that feeds match
+        subjects and Option method dispatch everywhere. Callers opt in where a
+        missing element type is the proven failure (`??` over an array-valued
+        dict -> #143; a Dict<text, Trait> read re-wrapped as a trait object)."""
+        var element: HirType? = None
+        var optional_read = false
+        match expr.kind:
+            case HirExprKind.Index(index_base, index):
+                if val container = self.method_call_receiver_declared_type_v1(index_base):
+                    # `xs[a..b]` is a container of the same type, not an element.
+                    match index.kind:
+                        case HirExprKind.Range(_, _, _, _): return Some(container)
+                        case _: ()
+                    match container.kind:
+                        case HirTypeKind.Dict(_, dict_value): element = Some(dict_value)
+                        case HirTypeKind.Array(array_element, _): element = Some(array_element)
+                        case HirTypeKind.Slice(slice_element): element = Some(slice_element)
+                        case _: ()
+            case HirExprKind.MethodCall(get_receiver, get_method, get_args, _):
+                if get_method == "get" and get_args.len() == 1:
+                    if val container = self.method_call_receiver_declared_type_v1(get_receiver):
+                        match container.kind:
+                            case HirTypeKind.Dict(_, dict_value):
+                                element = Some(dict_value)
+                                optional_read = true
+                            case HirTypeKind.Array(array_elem, _):
+                                element = Some(array_elem)
+                                optional_read = true
+                            case HirTypeKind.Slice(slice_elem):
+                                element = Some(slice_elem)
+                                optional_read = true
+                            case _: ()
+                elif get_method == "map" and get_args.len() == 1:
+                    # `xs.map(_.f)`: a placeholder-lambda field projection over a
+                    # declared `[T]` is `[type of T.f]` (bug
+                    # enum_payload_type_mismatch_untyped_map_2026-10-24).
+                    if val mapped = self.placeholder_projection_map_type(get_receiver, get_args[0].value):
+                        return Some(mapped)
+                elif (get_method == "from_char_code" or get_method == "from_bytes") and get_args.len() == 1:
+                    if self.is_builtin_text_static_receiver(get_receiver):
+                        return Some(HirType(kind: HirTypeKind.Str, span: expr.span))
+            case _: ()
+        if val element_type = element:
+            match element_type.kind:
+                case HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error: return None
+                case _: ()
+            if optional_read:
+                return Some(HirType(kind: HirTypeKind.Optional(element_type), span: expr.span))
+            return Some(element_type)
+        None
+
+    me placeholder_projection_map_type(receiver: HirExpr, mapper: HirExpr) -> HirType?:
+        """`[T]` receiver mapped by `|p| p.field` gives `[declared type of T.field]`;
+        nil for any other shape (no guessing)."""
+        val container = self.receiver_declared_type(receiver)
+        if container == None: return None
+        val container_type: HirType = container ?? receiver.type_
+        var element_type: HirType = container_type
+        match container_type.kind:
+            case HirTypeKind.Array(array_element, _): element_type = array_element
+            case HirTypeKind.Slice(slice_element): element_type = slice_element
+            case _: return None
+        match mapper.kind:
+            case HirExprKind.Lambda(lambda_params, lambda_body, _):
+                if lambda_params.len() != 1: return None
+                match lambda_body.kind:
+                    case HirExprKind.Field(field_base, field_name, _):
+                        match field_base.kind:
+                            case HirExprKind.Var(base_sym):
+                                if base_sym.id != lambda_params[0].symbol.id: return None
+                            case HirExprKind.NamedVar(base_sym, _):
+                                if base_sym.id != lambda_params[0].symbol.id: return None
+                            case _: return None
+                        if val field_type = self.declared_field_hir_type_of_owner(element_type, field_name):
+                            match field_type.kind:
+                                case HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error: return None
+                                case _: ()
+                            return Some(HirType(kind: HirTypeKind.Array(field_type, None), span: receiver.span))
+                        return None
+                    case _: return None
+            case _: return None
+
+    me enum_match_ambiguity_subject_hint(scrutinee: HirExpr, subject_type: HirType?) -> text:
+        """Describe unavailable enum ownership without guessing a variant owner."""
+        var type_hint = "unresolved"
+        if val found_subject_type = subject_type:
+            match found_subject_type.kind:
+                case HirTypeKind.Result(_, _): type_hint = "Result"
+                case HirTypeKind.Optional(_): type_hint = "Optional"
+                case HirTypeKind.Named(type_symbol, _):
+                    if val owner = self.symbols.get_symbol_raw(type_symbol.id):
+                        type_hint = mir_class_identity_raw(self.symbols, type_symbol.id)
+                    else:
+                        type_hint = "named type with unavailable owner"
+                case HirTypeKind.Infer(_, _): type_hint = "inference variable"
+                case HirTypeKind.Error: type_hint = "error type"
+                case _: type_hint = "known non-enum type"
+        var expression_hint = "expression"
+        match scrutinee.kind:
+            case MethodCall(receiver, method, _, _):
+                var receiver_hint = "unknown receiver"
+                if val receiver_type = self.method_call_receiver_declared_type_v1(receiver):
+                    match receiver_type.kind:
+                        case Named(receiver_symbol, _):
+                            if val receiver_owner = self.symbols.get_symbol_raw(receiver_symbol.id):
+                                receiver_hint = mir_class_identity_raw(self.symbols, receiver_symbol.id)
+                        case _: ()
+                expression_hint = "method call {receiver_hint}.{method}()"
+            case Call(_, _, _): expression_hint = "call expression"
+            case _: ()
+        var hint = "subject {expression_hint} at {scrutinee.span.file}:{scrutinee.span.line}:{scrutinee.span.col} has type {type_hint}"
+        if self.rti_last_error != "":
+            hint = hint + " ; rti: " + self.rti_last_error
+        hint
+
+    me enum_match_subject_type(scrutinee: HirExpr, lowered_local_id: i64) -> HirType?:
+        """Retain a declared Result/Optional on an already evaluated subject.
+        Function-field MethodCalls can have no expression-type answer while
+        their checked call result already carries its declaration. Never
+        reevaluate the subject or infer a payload from its physical word."""
+        # This context belongs to this subject, not an earlier call lowered by
+        # the same owner. Only diagnostics consume rti_last_error.
+        self.rti_last_error = ""
+        val expression_type = self.enum_match_expr_type(scrutinee)
+        if lowered_local_id < 0: return expression_type
+        if val retained = self.find_local_hir_type(lowered_local_id):
+            if retained != None:
+                match retained.kind:
+                    case HirTypeKind.Result(_, _) | HirTypeKind.Optional(_):
+                        val retained_key = result_err_field_type_key(retained, self.symbols)
+                        if retained_key == "":
+                            # The record-field formatter is intentionally
+                            # partial. Preserve an agreeing authoritative
+                            # expression declaration outside its vocabulary.
+                            if val declared = expression_type:
+                                if declared != None and hir_types_equal(declared, retained):
+                                    return expression_type
+                            # A checked function signature also proves nested
+                            # function payload owners without a record key.
+                            val retained_proof = self.function_signature_ownership_proof(retained, self.symbols)
+                            if expression_type == None and not retained_proof.contains("!unknown"):
+                                return Some(retained)
+                            # A generic-self method call retains the callee's DECLARED
+                            # return (`Result<Op?, RErr>`, remember_call_hir_return)
+                            # while the expression answer is that signature already
+                            # substituted from the receiver (`Result<i64?, RErr>`,
+                            # de667f5662e). Accept the expression only when it is an
+                            # exact, concrete instantiation of the retained type and
+                            # its own ownership proof is complete.
+                            if val expr_t = expression_type:
+                                if self.hir_type_mentions_type_param(expr_t, self.symbols) and not self.hir_type_mentions_type_param(retained, self.symbols) and not retained_proof.contains("!unknown"):
+                                    return Some(retained)
+                            if val instantiated = expression_type:
+                                if instantiated != None and hir_type_instantiates_to(retained, instantiated) and not self.function_signature_ownership_proof(instantiated, self.symbols).contains("!unknown"):
+                                    return expression_type
+                                if instantiated != None and hir_type_instantiates_to(instantiated, retained) and not self.function_signature_ownership_proof(retained, self.symbols).contains("!unknown"):
+                                    return Some(retained)
+                            if (_mir_expr_sffi_env_get("SIMPLE_RTI_DIAGNOSTICS") ?? "") == "1":
+                                # Preserve the rejecting boundary while retaining
+                                # enough semantic evidence to locate a lost owner.
+                                # Proofs contain declaration identities only;
+                                # never inspect source text or runtime payloads.
+                                val retained_hint = if retained_proof.byte_len() > 512: retained_proof.substring(0, 512) + "..." else: retained_proof
+                                var expression_hint = "unavailable"
+                                if val declared = expression_type:
+                                    val expression_proof = self.function_signature_ownership_proof(declared, self.symbols)
+                                    expression_hint = if expression_proof.byte_len() > 512: expression_proof.substring(0, 512) + "..." else: expression_proof
+                                var receiver_hint = "not a method call"
+                                match scrutinee.kind:
+                                    case HirExprKind.MethodCall(receiver, _, _, _):
+                                        receiver_hint = "unavailable"
+                                        if val receiver_type = self.receiver_declared_type(receiver):
+                                            val receiver_proof = self.function_signature_ownership_proof(receiver_type, self.symbols)
+                                            receiver_hint = if receiver_proof.byte_len() > 512: receiver_proof.substring(0, 512) + "..." else: receiver_proof
+                                    case _: ()
+                                val subject_hint = self.enum_match_ambiguity_subject_hint(scrutinee, expression_type)
+                                val bounded_subject = if subject_hint.byte_len() > 1024: subject_hint.substring(0, 1024) + "..." else: subject_hint
+                                self.error_fatal("enum match retained Result/Optional has no complete declaration ownership; retained_proof={retained_hint}; expression_proof={expression_hint}; receiver_proof={receiver_hint}; {bounded_subject}", Some(scrutinee.span))
+                            else:
+                                self.error_fatal("enum match retained Result/Optional has no complete declaration ownership", Some(scrutinee.span))
+                            return None
+                        if val declared = expression_type:
+                            if declared != None:
+                                val expression_key = result_err_field_type_key(declared, self.symbols)
+                                if expression_key == "" or expression_key != retained_key:
+                                    # A free generic call whose T payload was
+                                    # decoded and rebuilt at the call site
+                                    # (decode_erased_scalar_call_payload)
+                                    # retains the concrete instance of the
+                                    # expression's generic declaration.
+                                    if hir_type_instantiates_to(declared, retained):
+                                        return Some(retained)
+                                    # Keep the rejecting guard. Bounded semantic
+                                    # keys distinguish an erased call signature
+                                    # from a genuinely conflicting declaration;
+                                    # no source text or runtime values are read.
+                                    if (_mir_expr_sffi_env_get("SIMPLE_RTI_DIAGNOSTICS") ?? "") == "1":
+                                        val expression_hint = if expression_key.byte_len() > 512: expression_key.substring(0, 512) + "..." else: expression_key
+                                        val retained_hint = if retained_key.byte_len() > 512: retained_key.substring(0, 512) + "..." else: retained_key
+                                        val rti_context = if self.rti_last_error.byte_len() > 512: self.rti_last_error.substring(0, 512) + "..." else: self.rti_last_error
+                                        self.error_fatal("enum match expression and retained Result/Optional declarations conflict; expression={expression_hint}; retained={retained_hint}; rti_context={rti_context}", Some(scrutinee.span))
+                                    else:
+                                        self.error_fatal("enum match expression and retained Result/Optional declarations conflict", Some(scrutinee.span))
+                                    return None
+                                return expression_type
+                        return Some(retained)
+                    case HirTypeKind.Named(_, _):
+                        # A nominal subject whose expression carries no type
+                        # (`match nodes[0].kind:`, `match self.resolve(x).kind:`
+                        # -- the native --entry path runs no type inference)
+                        # still has the declared field/element type recorded
+                        # on its lowered local. Use it to own bare arms instead
+                        # of reporting every multiply-declared variant as
+                        # ambiguous. A typed expression still wins.
+                        if expression_type == None:
+                            return Some(retained)
+                        if val expr_named = expression_type:
+                            if self.hir_type_mentions_type_param(expr_named, self.symbols) and not self.hir_type_mentions_type_param(retained, self.symbols):
+                                return Some(retained)
+                    case _: ()
+        expression_type
+
+    me result_variant_payload_type(scrutinee: HirExpr, variant: text, lowered_local_id: i64 = -1) -> HirType?:
+        """Recover the selected payload from an instantiated Result/Optional type."""
+        val scrutinee_type = self.enum_match_subject_type(scrutinee, lowered_local_id)
+        if scrutinee_type != None:
+            val found_type = scrutinee_type ?? HirType(kind: HirTypeKind.Error, span: scrutinee.span)
+            match found_type.kind:
+                case HirTypeKind.Result(ok_type, err_type):
+                    if variant == "Ok":
+                        return Some(ok_type)
+                    if variant == "Err":
+                        return Some(err_type)
+                case HirTypeKind.Optional(optional_payload_type):
+                    # `Optional<T>` is the exact sibling of `Result<T, E>` here
+                    # and had NO arm at all, so `case Some(x): x.field` was the
+                    # one payload shape with no type-directed path in front of
+                    # the bare-keyed `enum_payload_struct_names` global -- whose
+                    # "Optional::Some" slot is shared by EVERY `Some(...)` in
+                    # the whole compiled closure, last-lowered construction
+                    # wins. `enum_payload_value` only transforms U64/F64/F32
+                    # and returns the raw word for everything else, so adding
+                    # this arm changes nothing for struct payloads beyond
+                    # giving them their real provenance.
+                    if variant == "Some":
+                        return Some(optional_payload_type)
+                case HirTypeKind.Named(_, _): ()
+                case HirTypeKind.Error: ()
+                case HirTypeKind.Infer(_, _): ()
+                case _: ()
+        # An untyped `Ok(n)` / `Err(n)`: its constructor recorded the payload's type.
+        # Without it the caller falls back to a mark that one text payload
+        # anywhere in the module sets for every `Ok`.
+        if variant == "Ok" and self.untyped_ok_ctor_payload_types.contains(lowered_local_id):
+            return known_ctor_payload_type(self.untyped_ok_ctor_payload_types[lowered_local_id])
+        if variant == "Err" and self.untyped_err_ctor_payload_types.contains(lowered_local_id):
+            return known_ctor_payload_type(self.untyped_err_ctor_payload_types[lowered_local_id])
+        None
+
+    me result_variant_payload_struct_name(scrutinee: HirExpr, variant: text) -> text?:
+        """Cross-module-safe struct/class NAME for a Result<T,E>'s Ok payload,
+        resolved via the name-keyed `bootstrap_fn_ret_ok_shape_*` registry
+        instead of dereferencing the `Named(SymbolId)` inside the HirType
+        `result_variant_payload_type` returns -- that SymbolId may have been
+        minted in a DIFFERENT module's per-module SymbolTable id-space (see
+        native_build_cross_module_result_payload_struct_name_collision_
+        2026-08-09, 6th/7th layer). Mirrors enum_match_expr_type's MethodCall
+        resolution chain, but ends at `resolved_call_result_ok_shape` (a NAME)
+        instead of `resolved_call_hir_return_type` (a possibly-foreign-id-
+        bearing HirType).
+
+        `Some` is accepted alongside `Ok` and routes to the Optional sibling
+        registry (`bootstrap_fn_ret_opt_shape_*`, registered by the same
+        prescan); a FREE `Call` scrutinee is accepted alongside `MethodCall`,
+        resolving the callee symbol the way `enum_match_expr_type`'s own `Call`
+        arm does. Without those two, `case Some(x): x.field` and every free
+        function's payload fell back to the bare-keyed
+        `enum_payload_struct_names` global, whose `"{enum}::{variant}"` key is
+        shared by EVERY instantiation in the compiled closure -- last-lowered
+        construction wins (see the Mechanism #1 note at the single-payload bind
+        arm below)."""
+        if variant != "Ok" and variant != "Some":
+            return None
+        match scrutinee.kind:
+            case Call(call_callee, _, _):
+                match call_callee.kind:
+                    case Var(call_symbol) | NamedVar(call_symbol, _):
+                        return self.resolved_call_payload_shape(call_symbol, variant)
+                    case _: ()
+            case MethodCall(receiver, method, _, resolution):
+                if val method_id = wa_method_resolution_symbol_id(resolution):
+                    return self.resolved_call_payload_shape(method_id, variant)
+                val receiver_type = self.method_call_receiver_declared_type_v1(receiver)
+                if receiver_type != None:
+                    val found_receiver_type = receiver_type ?? HirType(kind: HirTypeKind.Error, span: scrutinee.span)
+                    val struct_name = match found_receiver_type.kind:
+                        case Named(symbol, _):
+                            # Presence alone (.?:) does not unwrap HirSymbol?:
+                            # read .name on the concrete payload.
+                            var s_name = ""
+                            if val present_s = self.symbols.get_symbol_raw(symbol.id):
+                                val s: HirSymbol = present_s
+                                s_name = s.name
+                            s_name
+                        case _: ""
+                    if struct_name != "":
+                        val method_key = "{struct_name}::{method}"
+                        if self.struct_method_syms != None and self.struct_method_key_present_v1(method_key):
+                            return self.resolved_call_payload_shape(self.struct_method_syms[method_key], variant)
+                val static_recv_sym: SymbolId? = match receiver.kind:
+                    case Var(recv_sym): Some(recv_sym)
+                    case NamedVar(recv_sym, _): Some(recv_sym)
+                    case _: None
+                if val recv_type_sym = static_recv_sym:
+                    if val fallback_method_id = self.symbols.lookup_method_in_type(recv_type_sym, method):
+                        return self.resolved_call_payload_shape(fallback_method_id, variant)
+            case _: ()
+        None
+
+    me resolve_enum_pattern_owner(etype: HirType, variant: text, span: Span, owner_hint: text = "") -> text:
+        """Owning enum NAME for a NESTED enum sub-pattern (`case W(Inner.A(n))`
+        -> "Inner"). Prefers the pattern's own qualifier type; falls back to a
+        unique-owner search over every registered enum for bare variants.
+        Returns "" after recording a loud error when the owner cannot be
+        determined — the caller then makes the arm permanently dead instead of
+        silently always-matching."""
+        var ename = ""
+        var equalified = ""
+        match etype.kind:
+            case Named(esym, _):
+                # Keep the sibling name lookup on the same scalar-only path as
+                # enum_qualified_key; do not reintroduce HirSymbol? transport.
+                ename = self.symbols.symbol_name_scalar_raw(esym.id)
+                equalified = self.enum_qualified_key(esym)
+            case _:
+                ()
+        # Step (c): prefer the pattern type's own runtime_name so a contested
+        # bare name resolves to THIS declaration, not the last one registered.
+        val elookup = if equalified != "" and self.enum_variant_index_q.has(equalified): equalified else: ename
+        if elookup != "" and self.enum_has_variants(elookup):
+            if self.enum_variant_discriminant(elookup, variant) >= 0:
+                return elookup
+            val known_variants = self.enum_variant_names(elookup)
+            val known_text = known_variants.join(", ")
+            self.error_fatal("enum match: nested pattern enum '{elookup}' has no variant '{variant}' (known variants: {known_text})", Some(span))
+            return ""
+        # Scan the QUALIFIED keyspace so the owner count is truthful (see
+        # `variant_owner_keys`). Returns a runtime_name; callers that need the
+        # bare name route through `enum_bare_of`.
+        val owner_keys = self.variant_owner_keys(variant)
+        val owner_count = owner_keys.len()
+        var owner = if owner_count > 0: owner_keys[0] else: ""
+        if owner_count == 1:
+            return owner
+        # Bare sub-pattern whose slot's declared enum is known (subject
+        # payload or enclosing variant's slot type): it owns the variant,
+        # whatever other enums also declare it.
+        if owner_count > 1 and owner_hint != "" and self.enum_variant_discriminant(owner_hint, variant) >= 0:
+            return owner_hint
+        if owner_count > 1:
+            self.error_fatal("enum match: bare nested variant '{variant}' is ambiguous (declared in multiple enums); qualify it as EnumName.{variant}", Some(span))
+        else:
+            self.error_fatal("enum match: unknown nested variant '{variant}' (no registered enum declares it)", Some(span))
+        ""
+

@@ -189,7 +189,7 @@ pub fn sealer_new(
     start_counter: i64,
     max_messages: i64
 ) -> NonceCounterSealer:
-    val ok = (key.len() == 32) and (key_id != "") and (writer_id >= 0) and (start_counter >= 0) and (max_messages > start_counter)
+    val ok = (key.len() == 32) and (key_id != "") and (writer_id >= 0) and (writer_id <= 0xFFFFFFFF) and (start_counter >= 0) and (max_messages > start_counter)
     NonceCounterSealer(
         key: key,
         key_id: key_id,
@@ -219,7 +219,11 @@ pub fn sealer_seal(sealer: NonceCounterSealer, plaintext: [u8], aad: [u8]) -> Se
         return SealResult.Err(reason: "invalid sealer configuration")
     if sealer.key.len() != 32:
         return SealResult.Err(reason: "aes-256-gcm key must be 32 bytes")
-    if sealer.next_counter < 0 or sealer.next_counter >= sealer.max_messages:
+    if sealer.key_id == "":
+        return SealResult.Err(reason: "sealer key_id must not be empty")
+    if sealer.writer_id < 0 or sealer.writer_id > 0xFFFFFFFF:
+        return SealResult.Err(reason: "writer_id outside u32 nonce domain")
+    if sealer.max_messages <= 0 or sealer.next_counter < 0 or sealer.next_counter >= sealer.max_messages:
         return SealResult.Err(reason: "nonce counter exhausted; rotate key")
 
     val nonce = _derive_counter_nonce(sealer.writer_id, sealer.next_counter)
@@ -249,13 +253,14 @@ pub fn sealer_seal(sealer: NonceCounterSealer, plaintext: [u8], aad: [u8]) -> Se
         ciphertext: ct,
         tag: tag
     )
+    val next_counter = sealer.next_counter + 1
     val updated = NonceCounterSealer(
         key: sealer.key,
         key_id: sealer.key_id,
         writer_id: sealer.writer_id,
-        next_counter: sealer.next_counter + 1,
+        next_counter: next_counter,
         max_messages: sealer.max_messages,
-        valid: true
+        valid: next_counter < sealer.max_messages
     )
     SealResult.Ok(record: record, next_sealer: updated)
 
@@ -342,7 +347,11 @@ pub fn password_policy_validate(
     salt_len: i64,
     tag_len: i64
 ) -> PasswordPolicyCheckResult:
-    if lanes < policy.lanes or lanes > policy.max_lanes:
+    if policy.lanes < 1 or policy.time_cost < 1 or policy.memory_kib < 8 or policy.salt_bytes < 8 or policy.tag_bytes < 4:
+        return PasswordPolicyCheckResult.Err(reason: "invalid password policy minimum bounds")
+    if policy.max_lanes < policy.lanes or policy.max_time_cost < policy.time_cost or policy.max_memory_kib < policy.memory_kib:
+        return PasswordPolicyCheckResult.Err(reason: "invalid password policy upper bounds")
+    if lanes < policy.lanes or lanes > policy.max_lanes or lanes > 16777215:
         return PasswordPolicyCheckResult.Err(reason: "argon2id lanes outside policy bounds")
     if time_cost < policy.time_cost or time_cost > policy.max_time_cost:
         return PasswordPolicyCheckResult.Err(reason: "argon2id time_cost outside policy bounds")
@@ -423,6 +432,8 @@ val _PASSWORD_WRONG: text = "password verification failed"
 # The time of a check without a record to check against: whoever measures must
 # not learn that there is no account, or none with a readable record.
 fn _password_reject(policy: PasswordPolicyV1, password: [u8], reason: text) -> PasswordVerifyResult:
+    if policy.lanes < 1 or policy.lanes > 16777215 or policy.time_cost < 1 or policy.memory_kib < 8 * policy.lanes or policy.tag_bytes < 4:
+        return PasswordVerifyResult.Rejected(reason: reason)
     val salt = [0u8; 16]
     val tag = argon2id_bytes(password, salt, policy.time_cost, policy.memory_kib, policy.lanes, policy.tag_bytes)
     # Compared, so that no compiler can leave the work out.
@@ -458,7 +469,7 @@ pub fn password_verify_argon2id(
 
     if policy.max_lanes < 1 or policy.max_time_cost < 1 or policy.max_memory_kib < 8:
         return _password_reject(policy, password, "invalid password policy upper bounds")
-    if lanes < 1 or lanes > policy.max_lanes:
+    if lanes < 1 or lanes > policy.max_lanes or lanes > 16777215:
         return _password_reject(policy, password, "argon2id lanes outside policy bounds")
     if t_cost < 1 or t_cost > policy.max_time_cost:
         return _password_reject(policy, password, "argon2id time_cost outside policy bounds")

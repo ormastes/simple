@@ -1,0 +1,242 @@
+"""Focused regression specs for async http_server core hardening & perf fixes."""
+
+use std.spec
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, PhaseResult, default_server_config}
+use std.http_server.parser.{HttpRequestParser}
+use std.http_server.request_validation.{request_validation_handler, validate_headers}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.http_capability_router.{HttpBackendCaps, http_acceleration_tier}
+use std.http_server.response.{build_phase_response, build_redirect, refuse_header_injection}
+use std.http_server.multipart_response.{MultipartResponse}
+use std.http_server.range.{parse_range_header, build_range_response}
+use std.http_server.static_file.{StaticCompressionCache, is_safe_path as static_is_safe_path, strip_prefix}
+use std.http_server.utilities.{is_safe_path as util_is_safe_path}
+use std.http_server.security_headers.{SecurityHeadersConfig, collect_security_headers}
+use std.http_server.cors.{CorsConfig, cors_handler, handle_preflight, build_cors_headers, is_origin_allowed}
+use std.http_server.csrf.{get_cookie_value}
+use std.http_server.rate_limit.{RateLimitConfig, RateLimitStore, rate_limit_handler, parse_count}
+use std.http_server.response_cache.{ResponseCache}
+use std.http_server.tls13_record_adapter.{
+    HttpTls13OpenAction, HttpTls13ReceiveAction, HttpTls13SendAction,
+    http_tls13_open, http_tls13_receive, http_tls13_send
+}
+use os.tls13.server.{Tls13ServerContext}
+
+fn _req(method: text, path: text, query: text, headers: [(text, text)]) -> HttpRequestData:
+    HttpRequestData(
+        method: method,
+        path: path,
+        query: query,
+        version: "HTTP/1.1",
+        headers: headers,
+        body: "",
+        params: {},
+        peer_addr: "127.0.0.1:1234"
+    )
+
+fn _tls_ctx() -> Tls13ServerContext:
+    var key: [u8] = []
+    var iv: [u8] = []
+    var i: u64 = 0u64
+    while i < 16u64:
+        key.push((0x10u64 + i).to_u8())
+        i = i + 1u64
+    i = 0u64
+    while i < 12u64:
+        iv.push((0x30u64 + i).to_u8())
+        i = i + 1u64
+    Tls13ServerContext(
+        cipher_suite: 0x1301u16,
+        named_group: 0x001Du16,
+        server_random: [],
+        server_keyshare_pub: [],
+        client_app_key: key,
+        client_app_iv: iv,
+        server_app_key: key,
+        server_app_iv: iv,
+        client_seq: 0u64,
+        server_seq: 0u64
+    )
+
+describe "async http_server core hardening":
+    it "rejects Host ports above 65535":
+        var parser = HttpRequestParser.new()
+        val res = parser.feed("GET / HTTP/1.1\r\nHost: example.com:65536\r\n\r\n")
+        expect(res.is_err()).to_equal(true)
+        expect(parser.error_message).to_start_with("400")
+
+    it "rejects invalid header names and null bytes in query":
+        expect(validate_headers([("", "v")])).to_contain("invalid header name")
+        expect(validate_headers([("Bad Name", "v")])).to_contain("invalid header name")
+        expect(validate_headers([("X-Ok", "good")])).to_equal("")
+        val req = _req("GET", "/ok", "a=1%00b", [])
+        match request_validation_handler(req, default_server_config()):
+            case PhaseResult.Error(code, _): expect(code).to_equal(400)
+            case _: expect(false).to_equal(true)
+
+    it "prevents prefix confusion and encoded traversal in static_file and utilities":
+        expect(static_is_safe_path("/srv/www2/secret", "/srv/www")).to_equal(false)
+        expect(static_is_safe_path("/srv/www/index.html", "/srv/www")).to_equal(true)
+        expect(static_is_safe_path("/srv/www/%2e%2e/secret", "/srv/www")).to_equal(false)
+        expect(static_is_safe_path("/srv/www/a\\b", "/srv/www")).to_equal(false)
+        expect(static_is_safe_path("/srv/www/a%00.txt", "/srv/www")).to_equal(false)
+        expect(strip_prefix("/static2/a.js", "/static")).to_equal("/static2/a.js")
+        expect(strip_prefix("/static/a.js", "/static")).to_equal("a.js")
+
+        expect(util_is_safe_path("/srv/www2/secret", "/srv/www")).to_equal(false)
+        expect(util_is_safe_path("/srv/www/index.html", "/srv/www")).to_equal(true)
+        expect(util_is_safe_path("/srv/www/%2e%2e/etc/passwd", "/srv/www")).to_equal(false)
+        expect(util_is_safe_path("/srv/www/file%00.txt", "/srv/www")).to_equal(false)
+
+    it "rejects path traversal and absolute entries in multipart_response":
+        val multi = MultipartResponse.new("/tmp")
+        for bad in ["../etc/passwd", "/etc/passwd", "a/../../etc/passwd", "a\\b", "a%2e%2e/b", "a%00b"]:
+            val resp = multi.serve_bulk_download(_req("GET", "/download", "files={bad}&format=zip", []))
+            expect(resp.status).to_equal(400)
+
+    it "caps range count and rejects amplification and control chars in range.spl":
+        var spec = "bytes="
+        var parts: [text] = []
+        var i = 0
+        while i < 40:
+            parts.push("0-0")
+            i = i + 1
+        spec = spec + parts.join(",")
+        expect(parse_range_header(spec, 100).is_err()).to_equal(true)
+        expect(parse_range_header("bytes=0-99,0-99", 100).is_err()).to_equal(true)
+        expect(parse_range_header("bytes=0-9,10-19", 100).is_ok()).to_equal(true)
+        val bad_resp = build_range_response([(0, 1)], 10, "text/plain\r\nX-Evil: 1", "/tmp/a", "\"1\"")
+        expect(bad_resp.status).to_equal(416)
+        val empty_resp = build_range_response([], 10, "text/plain", "/tmp/a", "\"1\"")
+        expect(empty_resp.status).to_equal(416)
+
+    it "blocks CRLF and control characters in response, security_headers, and cors":
+        val redir = build_redirect("https://example.com/\r\nSet-Cookie: evil=1", 302)
+        expect(redir.status).to_equal(400)
+        val phase_resp = build_phase_response(200, "OK", [
+            ("X-Good", "ok"),
+            ("X-Null", "a\0b"),
+            ("X-Ctrl", "a\x01b"),
+            ("Bad:Name", "v"),
+            ("", "v")
+        ], "")
+        expect(phase_resp.headers.len()).to_equal(2)
+        val injected = HttpResponseData(
+            status: 200,
+            reason: "OK\r\nX-Evil: 1",
+            headers: [],
+            body: "",
+            body_bytes: [],
+            body_file: "",
+            body_offset: 0,
+            body_length: 0,
+            chunked: false
+        )
+        expect(refuse_header_injection(injected).status).to_equal(500)
+
+        var sec = SecurityHeadersConfig.default()
+        sec.csp_value = "default-src 'self'\r\nX-Evil: 1"
+        sec.frame_options_value = "DENY\nInjected"
+        val sec_hdrs = collect_security_headers(sec)
+        for h in sec_hdrs:
+            expect(h.1.contains("\r")).to_equal(false)
+            expect(h.1.contains("\n")).to_equal(false)
+
+        expect(is_origin_allowed("NULL", ["*"])).to_equal(false)
+        expect(is_origin_allowed("https://a.test\r\nX: 1", ["*"])).to_equal(false)
+        var cors = CorsConfig.permissive()
+        cors.allow_credentials = true
+        cors.max_age_seconds = -5
+        match cors_handler(_req("GET", "/", "", [("Origin", "https://a.test")]), default_server_config(), cors):
+            case PhaseResult.Error(code, _): expect(code).to_equal(403)
+            case _: expect(false).to_equal(true)
+        val direct_hdrs = build_cors_headers("*", cors)
+        for h in direct_hdrs:
+            expect(h.0 == "Access-Control-Allow-Credentials").to_equal(false)
+        match handle_preflight("*", _req("OPTIONS", "/", "", []), cors):
+            case PhaseResult.Respond(_, _, hdrs, _):
+                for h in hdrs:
+                    expect(h.0 == "Access-Control-Allow-Credentials").to_equal(false)
+                    if h.0 == "Access-Control-Max-Age":
+                        expect(h.1).to_equal("0")
+            case _: expect(false).to_equal(true)
+
+    it "parses cookies without space after semicolon":
+        val hdrs = [("Cookie", "a=1;csrf_token=tok123;b=2")]
+        expect(get_cookie_value(hdrs, "csrf_token")).to_equal("tok123")
+
+    it "hardens rate_limit parse_count and cache negative bounds":
+        expect(parse_count("-5")).to_equal(0)
+        expect(parse_count("abc")).to_equal(0)
+        expect(parse_count("42")).to_equal(42)
+        val rc = ResponseCache.create(-10)
+        expect(rc.max_entries).to_equal(0)
+        val sc = StaticCompressionCache.new(-5, -1)
+        expect(sc.capacity).to_equal(0)
+        expect(sc.max_bytes).to_equal(0)
+        var cache = ResponseCache.create_bounded(4, 10)
+        cache.put("/a", "12345", 5, 1)
+        cache.put("/a", "012345678901", 12, 2)
+        expect(cache.get("/a").is_none()).to_equal(true)
+
+    it "keeps acceleration tier consistent with sendfile capability":
+        val caps = HttpBackendCaps(backend_name: "bad", supports_sendfile: false, supports_zero_copy: true)
+        expect(http_acceleration_tier(caps)).to_equal("portable")
+
+    it "supports router add_location without copying array":
+        var router = AsyncRouter.empty()
+        val loc = LocationConfig(
+            pattern: "/api",
+            match_type: "prefix",
+            handler_type: "proxy",
+            root: "",
+            proxy_pass: "",
+            middlewares: []
+        )
+        router.add_location(loc)
+        expect(router.locations.len()).to_equal(1)
+
+    it "validates TLS 1.3 record header, length, plaintext size, and client sequence":
+        match http_tls13_open(_tls_ctx()):
+            case HttpTls13OpenAction.Ready(session):
+                # Wrong content type
+                match http_tls13_receive(session, [0x16u8, 0x03u8, 0x03u8, 0x00u8, 0x11u8]):
+                    case HttpTls13ReceiveAction.Close(_, reason):
+                        expect(reason).to_equal("tls13_unexpected_record_type")
+                    case _: expect(false).to_equal(true)
+                # Wrong legacy record version
+                match http_tls13_receive(session, [0x17u8, 0x03u8, 0x01u8, 0x00u8, 0x11u8]):
+                    case HttpTls13ReceiveAction.Close(_, reason):
+                        expect(reason).to_equal("tls13_invalid_record_version")
+                    case _: expect(false).to_equal(true)
+                # Oversized record length (> 16384 + 256)
+                match http_tls13_receive(session, [0x17u8, 0x03u8, 0x03u8, 0x41u8, 0x01u8]):
+                    case HttpTls13ReceiveAction.Close(_, reason):
+                        expect(reason).to_equal("tls13_invalid_record_length")
+                    case _: expect(false).to_equal(true)
+                # Too-short record length (< 17)
+                match http_tls13_receive(session, [0x17u8, 0x03u8, 0x03u8, 0x00u8, 0x10u8]):
+                    case HttpTls13ReceiveAction.Close(_, reason):
+                        expect(reason).to_equal("tls13_invalid_record_length")
+                    case _: expect(false).to_equal(true)
+                # Exhausted client sequence
+                var ctx = _tls_ctx()
+                ctx.client_seq = 9223372036854775807u64
+                match http_tls13_open(ctx):
+                    case HttpTls13OpenAction.Ready(exhausted):
+                        match http_tls13_receive(exhausted, [0x17u8, 0x03u8, 0x03u8, 0x00u8, 0x11u8]):
+                            case HttpTls13ReceiveAction.Close(_, reason):
+                                expect(reason).to_equal("tls13_sequence_exhausted")
+                            case _: expect(false).to_equal(true)
+                    case _: expect(false).to_equal(true)
+                # Oversized send plaintext (> 16384)
+                var big: [u8] = []
+                var k: i64 = 0
+                while k < 16385:
+                    big.push(0x61u8)
+                    k = k + 1
+                match http_tls13_send(session, big):
+                    case HttpTls13SendAction.Close(_, reason):
+                        expect(reason).to_equal("tls13_plaintext_too_large")
+                    case _: expect(false).to_equal(true)
+            case _: expect(false).to_equal(true)

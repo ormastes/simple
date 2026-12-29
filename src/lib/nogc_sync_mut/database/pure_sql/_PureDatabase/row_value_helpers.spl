@@ -176,7 +176,7 @@ fn _pdb_unescape_fast(value: text) -> text?:
     _pdb_v2_unescape(value)
 
 fn _serialize_row_v2(values: [DbValue]) -> text:
-    var result = ""
+    var parts: [text] = []
     for value in values:
         var kind = "N"
         var payload = ""
@@ -200,8 +200,8 @@ fn _serialize_row_v2(values: [DbValue]) -> text:
                 # contents. It still spells the empty Blob.
                 kind = if inner.len() == 0: "X" else: "H"
                 payload = if inner.len() == 0: "0" else: bytes_to_hex(inner)
-        result = result + kind + payload.byte_len().to_text() + ":" + payload
-    result
+        parts.push(kind + payload.byte_len().to_text() + ":" + payload)
+    parts.join("")
 
 # Strict, fallible decimal parse over char_code_at only. This deliberately does
 # NOT route through `text.parse_int`: the seed JIT lowers that method to
@@ -221,15 +221,16 @@ fn _pdb_decimal_parse_strict(value: text) -> i64?:
     if value.starts_with("-"):
         negative = true
         start = 1
-    val digits: i32 = value.byte_len() as i32 - start
+    val n: i32 = value.byte_len() as i32
+    val digits: i32 = n - start
     if digits < 1 or digits > 10: return None
-    if digits > 1 and value.char_code_at(start) == 48: return None
+    if digits > 1 and value.byte_at(start) == 48: return None
     var magnitude: i64 = 0
     var i: i32 = start
-    while i < value.byte_len() as i32:
-        val code = value.char_code_at(i)
+    while i < n:
+        val code = value.byte_at(i) as i64
         if code < 48 or code > 57: return None
-        magnitude = magnitude * 10 + (code - 48) as i64
+        magnitude = magnitude * 10 + (code - 48)
         i = i + 1
     if negative:
         if magnitude > 2147483648: return None
@@ -290,7 +291,7 @@ fn _deserialize_row_v2(data: text) -> [DbValue]?:
         if length.is_none(): return None
         cursor = cursor + 1
         val payload_length = length.unwrap() as i32
-        if payload_length > data.byte_len() as i32 - cursor: return None
+        if payload_length < 0 or payload_length > data.byte_len() as i32 - cursor: return None
         val payload = data.slice(cursor, cursor + payload_length)
         cursor = cursor + payload_length
         if kind == "I":
@@ -355,7 +356,7 @@ fn _pdb_v3_row_encoding_is_canonical(data: text) -> bool:
             return false
         cursor = cursor + 1
         val payload_length = length.unwrap() as i32
-        if payload_length > data.byte_len() as i32 - cursor:
+        if payload_length < 0 or payload_length > data.byte_len() as i32 - cursor:
             return false
         val payload = data.slice(cursor, cursor + payload_length)
         cursor = cursor + payload_length
@@ -414,17 +415,18 @@ fn _deserialize_row(data: text) -> [DbValue]:
     result
 
 fn _is_numeric_text(v: text) -> bool:
-    if v.len() == 0:
+    val n = v.byte_len()
+    if n == 0:
         return false
     var i: i64 = 0
     # Allow leading minus sign
-    if v.char_at(0) == "-":
-        if v.len() == 1:
+    if v.byte_at(0) == 45:
+        if n == 1:
             return false
         i = 1
-    while i < v.len():
-        val c = v.char_at(i)
-        if c < "0" or c > "9":
+    while i < n:
+        val c = v.byte_at(i)
+        if c < 48 or c > 57:
             return false
         i = i + 1
     true
@@ -484,6 +486,8 @@ fn _result_score_at(results: [PureSearchResult], idx: i32) -> f64:
     results[idx].score
 
 fn _push_ranked_result(results: [PureSearchResult], next: PureSearchResult, limit: i64) -> [PureSearchResult]:
+    if limit > 0 and results.len() >= limit and next.score <= _result_score_at(results, (results.len() - 1) as i32):
+        return results
     var ranked: [PureSearchResult] = []
     var inserted = false
     var i: i32 = 0

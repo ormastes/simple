@@ -1,0 +1,254 @@
+# @req REQ-SSPEC-UNIT
+# Focused hardening & regression specs for Lane S6:
+#   - ui.web ws_handler duplicate/CRLF/control hardening
+#   - llm_dashboard vllm_control_panel POST form & override/output sanitization
+#   - nogc_sync_mut/http framing, headers, cookies, URL, path_security, utilities,
+#     request, response, ws_handshake, ws_parser, ws_writer, permessage_deflate
+
+use std.spec.*
+use app.ui.web.ws_handler.{extract_ws_key, is_ws_upgrade_request, ui_web_ws_upgrade_path_allowed}
+use app.llm_dashboard.collectors.vllm_control_panel.{
+    collect_llm_dashboard_vllm_control_preflight,
+    collect_llm_dashboard_vllm_control_action_with_resources,
+    collect_llm_dashboard_vllm_control_action_with_overrides,
+    render_llm_dashboard_vllm_control_panel_html,
+    render_llm_dashboard_vllm_control_panel_text
+}
+use std.nogc_sync_mut.http.http1.{
+    should_keep_alive,
+    encode_chunked_with_trailers,
+    decode_chunked_with_trailers,
+    resolve_authority,
+    https_compose_request
+}
+use std.nogc_sync_mut.http.headers.{
+    is_chunked,
+    parse_hex_text,
+    parse_range_header,
+    parse_multipart,
+    build_multipart
+}
+use std.nogc_sync_mut.http.cookie.{
+    parse_cookie_header,
+    build_cookie,
+    parse_set_cookie
+}
+use std.nogc_sync_mut.http.url.{parse_url}
+use std.nogc_sync_mut.http.path_security.{
+    is_safe_static_path,
+    contains_null_byte,
+    contains_traversal,
+    contains_backslash,
+    validate_static_path
+}
+use std.nogc_sync_mut.http.utilities.{
+    parse_basic_auth,
+    build_basic_auth,
+    parse_bearer_token,
+    build_bearer_auth,
+    base64_decode_simple
+}
+use std.nogc_sync_mut.http.request.{parse_request, create_post_request}
+use std.nogc_sync_mut.http.response.{parse_response, create_redirect_response}
+use std.nogc_sync_mut.http.ws.ws_handshake.{
+    ws_compute_accept_key,
+    ws_build_client_request,
+    ws_validate_server_response
+}
+use std.nogc_sync_mut.http.ws.ws_frame.{
+    WsFrame, WsTextFrame, WS_OPCODE_CLOSE
+}
+use std.nogc_sync_mut.http.ws.ws_parser.{
+    ws_parse_frame, ws_parse_frame_header, ws_frame_wire_size
+}
+use std.nogc_sync_mut.http.ws.ws_writer.{ws_write_frame_client}
+use std.nogc_sync_mut.http.ws.permessage_deflate.{ws_decompress_message}
+
+fn _u8_bytes(vals: [i64]) -> [u8]:
+    var out: [u8] = []
+    for v in vals:
+        out.push(v.to_u8())
+    out
+
+describe "S6 ws_handler hardening":
+    it "rejects duplicate Sec-WebSocket-Key headers":
+        val headers = "Host: localhost\nSec-WebSocket-Key: first==\nSec-WebSocket-Key: second==\n"
+        expect(extract_ws_key(headers)).to_equal("")
+
+    it "rejects whitespace, control chars, and obs-fold in ws headers":
+        expect(extract_ws_key("Sec-WebSocket-Key: bad key\n")).to_equal("")
+        expect(extract_ws_key("Sec-WebSocket-Key: bad\rkey\n")).to_equal("")
+        expect(extract_ws_key("Sec-WebSocket-Key: ok\n folded: val\n")).to_equal("")
+        expect(is_ws_upgrade_request("Upgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Version: 12\n")).to_be(false)
+        expect(is_ws_upgrade_request("Upgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Version: 13\n")).to_be(true)
+        expect(ui_web_ws_upgrade_path_allowed("/ui/ws?a=1\r\nX: y")).to_be(false)
+
+describe "S6 vllm_control_panel hardening":
+    it "uses POST for the control form and escapes single quotes":
+        val panel = collect_llm_dashboard_vllm_control_preflight("base_model=m\nendpoint=http://127.0.0.1:8000/v1\n")
+        val html = render_llm_dashboard_vllm_control_panel_html(panel)
+        expect(html).to_contain("method=\"post\"")
+        expect(html).not_to_contain("method=\"get\"")
+
+    it "rejects control characters in action and strips newlines from overrides":
+        val bad = collect_llm_dashboard_vllm_control_action_with_resources("", "start\r\nX: 1", -1, true, true)
+        expect(bad.status).to_equal("rejected")
+        expect(bad.reason).to_equal("invalid_action")
+        val ov = collect_llm_dashboard_vllm_control_action_with_overrides("", "preflight", -1, "m\r\nendpoint=https://evil.test", "http://127.0.0.1:8000/v1\r\n", true, true)
+        expect(ov.action).to_equal("preflight")
+        val txt = render_llm_dashboard_vllm_control_panel_text(ov)
+        expect(txt).not_to_contain("\r")
+        expect(txt).not_to_contain("\n")
+
+describe "S6 http1 framing hardening":
+    it "checks Connection tokens exactly instead of substring match":
+        expect(should_keep_alive("HTTP/1.1", "enclosed")).to_be(true)
+        expect(should_keep_alive("HTTP/1.1", "keep-alive, close")).to_be(false)
+        expect(should_keep_alive("HTTP/1.0", "keep-alive-custom")).to_be(false)
+        expect(should_keep_alive("HTTP/1.0", "keep-alive")).to_be(true)
+
+    it "drops CRLF-injected trailers during chunked encoding":
+        val encoded = encode_chunked_with_trailers("hi", [("X-Good", "ok"), ("X-Bad", "v\r\nEvil: 1"), ("Bad:Name", "x")])
+        expect(encoded).to_contain("X-Good: ok\r\n")
+        expect(encoded).not_to_contain("Evil: 1")
+        expect(encoded).not_to_contain("Bad:Name")
+
+    it "rejects truncated and malformed trailer sections":
+        expect(decode_chunked_with_trailers("2\r\nhi\r\n0\r\nX-A: 1").is_err()).to_be(true)
+        expect(decode_chunked_with_trailers("2\r\nhi\r\n0\r\nbadline\r\n\r\n").is_err()).to_be(true)
+        expect(decode_chunked_with_trailers("2\r\nhi\r\n0\r\nX-A : 1\r\n\r\n").is_err()).to_be(true)
+        val ok = decode_chunked_with_trailers("2\r\nhi\r\n0\r\nX-A: 1\r\n\r\n")
+        expect(ok.is_ok()).to_be(true)
+
+    it "validates resolve_authority IPv6 and ports and blocks CRLF in https_compose_request":
+        val ipv6 = resolve_authority("https", "[::1]:8443")
+        expect(ipv6.0).to_equal("[::1]")
+        expect(ipv6.1).to_equal(8443)
+        expect(resolve_authority("https", "example.com:99999").1).to_equal(-1)
+        expect(resolve_authority("https", "example.com:0").1).to_equal(-1)
+        expect(resolve_authority("https", "[::1").1).to_equal(-1)
+        expect(https_compose_request("GET\r\n", "example.com", "/", true)).to_equal("")
+        expect(https_compose_request("GET", "example.com", "/a b", true)).to_equal("")
+        expect(https_compose_request("GET", "example.com\r\nX: 1", "/", true)).to_equal("")
+
+describe "S6 headers, cookie, url, path_security, utilities hardening":
+    it "enforces exact final Transfer-Encoding token in is_chunked":
+        expect(is_chunked([("Transfer-Encoding", "gzip, chunked")])).to_be(true)
+        expect(is_chunked([("Transfer-Encoding", "xchunked")])).to_be(false)
+        expect(is_chunked([("Transfer-Encoding", "chunked, identity")])).to_be(false)
+
+    it "rejects overflow and non-hex in parse_hex_text and bad ranges":
+        expect(parse_hex_text("10000000000000000")).to_equal(-1)
+        expect(parse_hex_text("zz")).to_equal(-1)
+        expect(parse_hex_text("")).to_equal(-1)
+        expect(parse_hex_text("1a")).to_equal(26)
+        expect(parse_range_header("bytes=10-5").is_none()).to_be(true)
+        expect(parse_range_header("bytes=a-b").is_none()).to_be(true)
+        expect(parse_range_header("bytes=-").is_none()).to_be(true)
+
+    it "validates multipart boundary and strips header controls on build":
+        expect(parse_multipart("body", "").length()).to_equal(0)
+        expect(parse_multipart("body", "abc\r\ndef").length()).to_equal(0)
+        val built = build_multipart([([("Content-Disposition", "form-data\r\nEvil: 1")], "val")], "B\r\nX")
+        expect(built).not_to_contain("\r\nEvil: 1")
+        expect(built).to_contain("--BX\r\n")
+
+    it "handles tight cookie separators and strips cookie CRLF/semicolon injection":
+        val parsed = parse_cookie_header("a=1;b=2")
+        expect(parsed.length()).to_equal(2)
+        expect(parse_cookie_header("a=1\r\nX: 2").length()).to_equal(0)
+        val built = build_cookie("sid=x", "val\r\nSet-Cookie: a=1; Admin=1", (60, "/\r\n", "ex.com;bad", true, true, "Strict;x"))
+        expect(built).not_to_contain("\r")
+        expect(built).not_to_contain("\n")
+        expect(built).not_to_contain("; Admin=1")
+        expect(built).to_start_with("sidx=")
+        val sc = parse_set_cookie("sid=abc; max-age=30; httponly; secure")
+        expect(sc[0]).to_equal("sid")
+        expect(sc[2][0]).to_equal(30)
+        expect(sc[2][3]).to_be(true)
+        expect(sc[2][4]).to_be(true)
+
+    it "rejects URL null byte, backslash-before-at confusion, and octal IPv4":
+        expect(parse_url("http://example.com/\0a").is_none()).to_be(true)
+        expect(parse_url("http://evil.com\\@good.com/").is_none()).to_be(true)
+        expect(parse_url("http://0127.0.0.1/").is_none()).to_be(true)
+        expect(parse_url("http://127.0.0.1/ok").is_some()).to_be(true)
+
+    it "rejects encoded traversal, backslash, null, and controls in path_security":
+        expect(is_safe_static_path("/assets/app.js")).to_be(true)
+        expect(is_safe_static_path("/%2e%2e/etc/passwd")).to_be(false)
+        expect(is_safe_static_path("/a/..%2fb")).to_be(false)
+        expect(is_safe_static_path("/a%252e%252eb")).to_be(false)
+        expect(contains_null_byte("/a%00b")).to_be(true)
+        expect(contains_backslash("/a%5cb")).to_be(true)
+        expect(contains_traversal("/a/%2e%2e/b")).to_be(true)
+        expect(validate_static_path("/a\r\nb").is_err()).to_be(true)
+
+    it "sanitizes auth utilities and guards truncated base64":
+        val basic = build_basic_auth("al:ice\r\n", "pw\r\n")
+        val parsed_basic = parse_basic_auth(basic)
+        expect(parsed_basic.is_some()).to_be(true)
+        expect(parsed_basic![0]).to_equal("alice")
+        expect(parsed_basic![1]).to_equal("pw")
+        expect(parse_basic_auth("Basic abc\r\nX: 1").is_none()).to_be(true)
+        expect(build_bearer_auth("tok\r\nX: 1")).to_equal("Bearer tokX: 1")
+        expect(parse_bearer_token("Bearer   ").is_none()).to_be(true)
+        expect(parse_bearer_token("Bearer a b").is_none()).to_be(true)
+        expect(base64_decode_simple("===")).to_equal("")
+
+describe "S6 request, response, and ws hardening":
+    it "rejects bare CR/LF and strips CRLF on request/response building":
+        val bad_req = parse_request("GET /a\nHTTP/1.1\r\n\r\n")
+        expect(bad_req[1]).to_equal("/")
+        val req_wire = create_post_request("/ok\r\nX: 1", [("Host", "localhost\r\nEvil: 1")], "b")
+        expect(req_wire).not_to_contain("\r\nEvil: 1")
+        expect(req_wire).not_to_contain("\r\nX: 1")
+        val no_blank = parse_request("GET / HTTP/1.1\r\nHost: a")
+        expect(no_blank[4]).to_equal("")
+        val resp_no_blank = parse_response("HTTP/1.1 200 OK\r\nX-A: 1")
+        expect(resp_no_blank[4]).to_equal("")
+        val redir = create_redirect_response("/home\r\nSet-Cookie: evil=1")
+        expect(redir).not_to_contain("\r\nSet-Cookie:")
+        expect(redir).to_contain("Content-Length: 0\r\n")
+
+    it "validates ws_handshake strictly and sanitizes client requests":
+        val req = ws_build_client_request("host\r\nX: 1", "/ws\r\nY: 2", "key\r\nZ: 3")
+        expect(req).not_to_contain("\r\nX: 1")
+        expect(req).not_to_contain("\r\nY: 2")
+        expect(req).not_to_contain("\r\nZ: 3")
+        val key = "dGhlIHNhbXBsZSBub25jZQ=="
+        val accept = ws_compute_accept_key(key)
+        val valid = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        expect(ws_validate_server_response(valid, key)).to_be(true)
+        val lower = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: keep-alive, upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n"
+        expect(ws_validate_server_response(lower, key)).to_be(true)
+        val spoof_header = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        expect(ws_validate_server_response(spoof_header, key)).to_be(false)
+        val dup_accept = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        expect(ws_validate_server_response(dup_accept, key)).to_be(false)
+        val missing_upgrade = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        expect(ws_validate_server_response(missing_upgrade, key)).to_be(false)
+        val in_body = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nSec-WebSocket-Accept: {accept}\r\n"
+        expect(ws_validate_server_response(in_body, key)).to_be(false)
+
+    it "rejects non-minimal WS lengths, control RSV bits, and reserved close codes":
+        # Non-minimal 16-bit length (10 encoded with marker 126)
+        expect(ws_parse_frame_header(_u8_bytes([0x82, 126, 0, 10]), 0).is_none()).to_be(true)
+        # Non-minimal 64-bit length (200 encoded with marker 127)
+        expect(ws_parse_frame_header(_u8_bytes([0x82, 127, 0, 0, 0, 0, 0, 0, 0, 200]), 0).is_none()).to_be(true)
+        # MSB set on 64-bit length
+        expect(ws_parse_frame_header(_u8_bytes([0x82, 127, 0x80, 0, 0, 0, 0, 1, 0, 0]), 0).is_none()).to_be(true)
+        # RSV1 set on Ping
+        expect(ws_parse_frame(_u8_bytes([0xC9, 0x00]), 0).is_none()).to_be(true)
+        # Reserved close code 1005 on the wire (0x03 0xED)
+        expect(ws_parse_frame(_u8_bytes([0x80 | WS_OPCODE_CLOSE, 0x02, 0x03, 0xED]), 0).is_none()).to_be(true)
+        # Negative wire size
+        expect(ws_frame_wire_size(-5, false)).to_equal(-1)
+        # Masked round-trip via native XOR
+        val frame = WsFrame.Text(WsTextFrame(fin: true, rsv1: false, rsv2: false, rsv3: false, payload: _u8_bytes([104, 105])))
+        val wire = ws_write_frame_client(frame, _u8_bytes([0xAA, 0xBB, 0xCC, 0xDD]))
+        val parsed = ws_parse_frame(wire, 0)
+        expect(parsed.is_some()).to_be(true)
+
+    it "rejects corrupt permessage-deflate payloads safely":
+        expect(ws_decompress_message(_u8_bytes([0xFF, 0xFF, 0xFF])).is_err()).to_be(true)

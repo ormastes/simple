@@ -35,12 +35,16 @@ fn cell_ptr(page: [u8], base: i64, header_len: i64, index: i64) -> i64:
 
 # Local (in-page) payload length for a spilled or unspilled payload.
 fn local_payload_len(payload_len: i64, usable: i64, is_index: bool) -> i64:
+    if payload_len < 0 or usable <= 35:
+        return -1
     var max_local: i64 = 0
     if is_index:
         max_local = ((usable - 12) * 64) / 255 - 23
     else:
         max_local = usable - 35
     val min_local = ((usable - 12) * 32) / 255 - 23
+    if max_local < 0 or min_local < 0:
+        return -1
     if payload_len <= max_local:
         return payload_len
     val surplus = min_local + (payload_len - min_local) % (usable - 4)
@@ -52,23 +56,26 @@ fn local_payload_len(payload_len: i64, usable: i64, is_index: bool) -> i64:
 # Read an overflow chain starting at `first_page`, appending up to `needed`
 # content bytes. Cycle- and bound-checked.
 fn read_overflow_chain(pager: SqlitePager, first_page: i64, needed: i64) -> Result<[u8], SqliteError>:
+    if needed < 0:
+        return Err(SqliteError.CorruptPage(message: "negative overflow payload length {needed}"))
+    val chunk_cap = pager.usable_size() - 4
+    if chunk_cap <= 0:
+        return Err(SqliteError.CorruptPage(message: "invalid usable page size for overflow chain"))
+    if needed > 0 and (pager.page_count < 1 or (needed - 1) / chunk_cap >= pager.page_count):
+        return Err(SqliteError.CorruptPage(message: "overflow payload of {needed} bytes exceeds file capacity"))
     var out: [u8] = []
-    var visited: [i64] = []
+    var visited: Dict<text, bool> = {}
     var page_no = first_page
     var steps: i64 = 0
-    val chunk_cap = pager.usable_size() - 4
     while out.len() < needed:
         if page_no == 0:
             return Err(SqliteError.CorruptPage( message: "overflow chain ended after {out.len()} of {needed} bytes"))
         if page_no < 1 or page_no > pager.page_count:
             return Err(SqliteError.PageOutOfRange(page: page_no, page_count: pager.page_count))
-        var seen = false
-        for v in visited:
-            if v == page_no:
-                seen = true
-        if seen:
+        val key = page_no.to_text()
+        if visited.contains_key(key):
             return Err(SqliteError.OverflowCycle(page: page_no))
-        visited.push(page_no)
+        visited[key] = true
         steps = steps + 1
         if steps > pager.page_count:
             return Err(SqliteError.OverflowLimitExceeded(page: first_page, steps: steps))
@@ -91,14 +98,24 @@ fn read_overflow_chain(pager: SqlitePager, first_page: i64, needed: i64) -> Resu
 # Returns (rowid, full record payload).
 fn parse_table_leaf_cell(pager: SqlitePager, page: [u8], ptr: i64) -> Result<(i64, [u8]), SqliteError>:
     val usable = pager.usable_size()
+    if usable < 480:
+        return Err(SqliteError.CorruptPage(message: "usable page size {usable} below 480 bytes"))
+    pager.check_span(ptr, 1)?
     val len_dec = sqlite_varint_decode(page, ptr)?
     val payload_len = len_dec.0 as i64
+    if payload_len < 0:
+        return Err(SqliteError.CorruptPage(message: "negative or overflowing cell payload length"))
+    pager.check_span(ptr + len_dec.1, 1)?
     val rowid_dec = sqlite_varint_decode(page, ptr + len_dec.1)?
     val rowid = rowid_dec.0 as i64
     val hdr = len_dec.1 + rowid_dec.1
     val local = local_payload_len(payload_len, usable, false)
+    if local < 0:
+        return Err(SqliteError.CorruptPage(message: "invalid local payload length for payload {payload_len}"))
 
     var payload: [u8] = []
+    if hdr > pager.page_size - ptr or local > pager.page_size - (ptr + hdr):
+        return Err(SqliteError.OffsetOutOfBounds(offset: ptr, length: hdr + local))
     pager.check_span(ptr, hdr + local)?
     var i: i64 = 0
     while i < local:
@@ -123,6 +140,8 @@ fn parse_table_interior_cell(pager: SqlitePager, page: [u8], ptr: i64) -> Result
 
 # Validate the b-tree page type byte; returns it as i64.
 fn page_kind(page: [u8], base: i64, page_no: i64) -> Result<i64, SqliteError>:
+    if base < 0 or base >= page.len():
+        return Err(SqliteError.OffsetOutOfBounds(offset: base, length: 1))
     val kind = page[base] as i64
     if kind == SQLITE_PAGE_TABLE_INTERIOR or kind == SQLITE_PAGE_TABLE_LEAF:
         Ok(kind)

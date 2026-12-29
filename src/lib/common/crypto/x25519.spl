@@ -380,9 +380,30 @@ fn _fe_invert(z: [u64]) -> [u64]:
 # ============================================================================
 
 fn _x25519_cswap(x1: [u64], x2: [u64], z1: [u64], z2: [u64], swap: i64) -> [list]:
-    if swap == 0:
-        return [x1, x2, z1, z2]
-    [x2, x1, z2, z1]
+    val m: u64 = (swap & 1).to_u64()
+    val nm: u64 = 1u64 - m
+    var nx1 = _fe_zero()
+    var nx2 = _fe_zero()
+    var nz1 = _fe_zero()
+    var nz2 = _fe_zero()
+    var i: i64 = 0
+    while i < 10:
+        nx1[i] = x1[i] * nm + x2[i] * m
+        nx2[i] = x2[i] * nm + x1[i] * m
+        nz1[i] = z1[i] * nm + z2[i] * m
+        nz2[i] = z2[i] * nm + z1[i] * m
+        i = i + 1
+    [nx1, nx2, nz1, nz2]
+
+fn _x25519_is_all_zero(buf: [u8]) -> bool:
+    if buf.len() != 32:
+        return true
+    var acc: u8 = 0u8
+    var i: i64 = 0
+    while i < 32:
+        acc = acc | buf[i]
+        i = i + 1
+    acc == 0u8
 
 fn _x25519_ladder_step(x2: [u64], z2: [u64], x3: [u64], z3: [u64], x1: [u64]) -> [list]:
     val a = _fe_add(x2, z2)
@@ -435,8 +456,11 @@ fn x25519(scalar: [u8], u_coord: [u8]) -> [u8]:
 
     scalar: 32-byte private key (clamped internally)
     u_coord: 32-byte peer public key (u coordinate)
-    Returns: 32-byte shared secret
+    Returns: 32-byte shared secret, or [] on invalid input length or
+    all-zero shared secret (RFC 7748 §6.1 contributory check).
     """
+    if scalar.len() != 32 or u_coord.len() != 32:
+        return []
     val k = _x25519_clamp(scalar)
     # Mask high bit of u coordinate
     var u_masked: [u8] = []
@@ -480,16 +504,24 @@ fn x25519(scalar: [u8], u_coord: [u8]) -> [u8]:
             z_2 = fs[2]
             val z_inv = _fe_invert(z_2)
             val result = _fe_mul(x_2, z_inv)
-            return _fe_to_bytes(result)
+            val secret = _fe_to_bytes(result)
+            if _x25519_is_all_zero(secret):
+                return []
+            return secret
 
         bit_pos = bit_pos - 1
 
     val z_inv = _fe_invert(z_2)
     val result = _fe_mul(x_2, z_inv)
-    _fe_to_bytes(result)
+    val secret = _fe_to_bytes(result)
+    if _x25519_is_all_zero(secret):
+        return []
+    secret
 
 fn x25519_pubkey(scalar: [u8]) -> [u8]:
     """Derive X25519 public key from private key (multiply with base point 9)."""
+    if scalar.len() != 32:
+        return []
     val base_point: [u8] = [9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
                              0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
                              0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,

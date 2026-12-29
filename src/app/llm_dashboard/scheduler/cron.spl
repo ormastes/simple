@@ -5,24 +5,54 @@
 #
 # Returns timestamps in unix milliseconds (seconds precision).
 
-# =========================================================================
-# Cron Matching
-# =========================================================================
+val CRON_I64_MAX: i64 = 9223372036854775807
 
-fn cron_matches(expr: text, unix_ms: i64) -> bool:
-    """Check if a cron expression matches a given unix timestamp (ms)."""
-    val fields = expr.trim().split(" ")
-    if fields.len() < 5:
-        return false
+fn _split_cron_fields(expr: text) -> [text]:
+    var fields: [text] = []
+    for raw in expr.trim().replace("\t", " ").split(" "):
+        if raw != "":
+            fields.push(raw)
+    fields
 
+fn _parse_non_neg_int(s: text) -> i64:
+    val n = s.byte_len()
+    if n == 0 or n > 10:
+        return -1
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        i = i + 1
+    s.to_int() ?? -1
+
+fn _field_valid(field: text) -> bool:
+    if field == "*":
+        return true
+    if field.starts_with("*/"):
+        val step = _parse_non_neg_int(field.slice(2, field.byte_len()))
+        return step > 0
+    for part in field.split(","):
+        val item = part.trim()
+        val dash_idx = item.index_of("-")
+        if dash_idx > 0:
+            val lo = _parse_non_neg_int(item.slice(0, dash_idx))
+            val hi = _parse_non_neg_int(item.slice(dash_idx + 1, item.byte_len()))
+            if lo < 0 or hi < lo:
+                return false
+        else:
+            if _parse_non_neg_int(item) < 0:
+                return false
+    true
+
+fn _fields_match_time(fields: [text], unix_ms: i64) -> bool:
     val secs = unix_ms / 1000
     val minute = (secs / 60) % 60
     val hour = (secs / 3600) % 24
     val dom = ((secs / 86400) % 31) + 1     # approximate day-of-month 1-31
     val month = ((secs / 2629800) % 12) + 1  # approximate month 1-12
     val dow = (secs / 86400) % 7             # approximate day-of-week 0-6
-
-    return (
+    (
         _field_matches(fields[0], minute) and
         _field_matches(fields[1], hour) and
         _field_matches(fields[2], dom) and
@@ -30,55 +60,98 @@ fn cron_matches(expr: text, unix_ms: i64) -> bool:
         _field_matches(fields[4], dow)
     )
 
+# =========================================================================
+# Cron Matching
+# =========================================================================
+
+fn cron_matches(expr: text, unix_ms: i64) -> bool:
+    """Check if a cron expression matches a given unix timestamp (ms)."""
+    if unix_ms < 0:
+        return false
+    val fields = _split_cron_fields(expr)
+    if fields.len() != 5:
+        return false
+    for f in fields:
+        if not _field_valid(f):
+            return false
+    _fields_match_time(fields, unix_ms)
+
 fn cron_next_time(expr: text, unix_ms: i64) -> i64:
     """Estimate the next run time (ms) for a cron expression after the given timestamp."""
-    val fields = expr.trim().split(" ")
-    if fields.len() < 5:
+    if unix_ms < 0:
+        return 60000
+    val fields = _split_cron_fields(expr)
+    if fields.len() != 5:
         return unix_ms + 60000  # default: 1 minute from now
+    for f in fields:
+        if not _field_valid(f):
+            return unix_ms + 86400000  # invalid expression: fallback 1 day
 
-    # Step forward minute by minute up to 366 days (527040 minutes)
-    var t = (unix_ms / 60000 + 1) * 60000  # round up to next minute
-    var i = 0
-    while i < 527040:
-        if cron_matches(expr, t):
+    # Step forward up to 366 days (527040 minutes); skip non-matching hours.
+    val base = if unix_ms > CRON_I64_MAX - 60000: unix_ms else: (unix_ms / 60000 + 1) * 60000
+    var t = base
+    var mins = 0
+    while mins < 527040:
+        if t > CRON_I64_MAX - 3600000:
+            break
+        val secs = t / 1000
+        val hour = (secs / 3600) % 24
+        if not _field_matches(fields[1], hour):
+            val cur_min = (secs / 60) % 60
+            val skip_mins = 60 - cur_min
+            t = t + skip_mins * 60000
+            mins = mins + skip_mins
+            continue
+        if _fields_match_time(fields, t):
             return t
         t = t + 60000
-        i = i + 1
+        mins = mins + 1
+    if unix_ms > CRON_I64_MAX - 86400000:
+        return CRON_I64_MAX
     return unix_ms + 86400000  # fallback: 1 day
 
 fn interval_next_time(interval_seconds: i64, last_run_ms: i64) -> i64:
     """Compute next run time for a fixed-interval task."""
-    return last_run_ms + (interval_seconds * 1000)
+    val base = if last_run_ms < 0: 0 else: last_run_ms
+    if interval_seconds <= 0:
+        return base
+    if interval_seconds > (CRON_I64_MAX - base) / 1000:
+        return CRON_I64_MAX
+    return base + (interval_seconds * 1000)
 
 # =========================================================================
 # Internal Field Matching
 # =========================================================================
 
+fn _part_matches(part: text, value: i64) -> bool:
+    val dash_idx = part.index_of("-")
+    if dash_idx > 0:
+        val lo = _parse_non_neg_int(part.slice(0, dash_idx))
+        val hi = _parse_non_neg_int(part.slice(dash_idx + 1, part.byte_len()))
+        if lo < 0 or hi < lo:
+            return false
+        return value >= lo and value <= hi
+    val n = _parse_non_neg_int(part)
+    if n < 0:
+        return false
+    return n == value
+
 fn _field_matches(field: text, value: i64) -> bool:
     """Check if a cron field string matches a given numeric value."""
+    if value < 0:
+        return false
     if field == "*":
         return true
     # Step: */N
     if field.starts_with("*/"):
-        val step_str = field.slice(2)
-        val step = step_str.to_int() ?? 1
+        val step = _parse_non_neg_int(field.slice(2, field.byte_len()))
         if step <= 0:
-            return true
+            return false
         return value % step == 0
-    # Range: N-M
-    val dash_idx = field.index_of("-")
-    if dash_idx > 0:
-        val lo = field.slice(0, dash_idx).to_int() ?? 0
-        val hi = field.slice(dash_idx + 1).to_int() ?? 0
-        return value >= lo and value <= hi
-    # List: N,M,K
+    # List: N,M,K (entries may be literals or N-M ranges)
     if field.contains(","):
-        val parts = field.split(",")
-        for part in parts:
-            val n = part.trim().to_int() ?? -1
-            if n == value:
+        for part in field.split(","):
+            if _part_matches(part.trim(), value):
                 return true
         return false
-    # Literal: N
-    val n = field.to_int() ?? -1
-    return n == value
+    _part_matches(field, value)

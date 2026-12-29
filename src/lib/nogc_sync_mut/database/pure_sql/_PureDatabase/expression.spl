@@ -234,7 +234,7 @@ fn _px_compile(expr: SqlExpr, scope: _PxScope) -> _Px:
     if expr.kind == SqlExprKind.Placeholder:
         val numbered = expr.value.starts_with("$")
         val ordinal = _pdb_i64_from_text(if numbered: expr.value.slice(1, expr.value.byte_len()) else: expr.value)
-        if ordinal >= scope.params.len():
+        if ordinal < 0 or ordinal >= scope.params.len():
             return _px_fail(scope, "no value bound to parameter {ordinal + 1}")
         val bound = _px_const(scope.params[ordinal])
         if numbered: bound.name = "$"
@@ -319,6 +319,8 @@ fn _px_compile_call(expr: SqlExpr, scope: _PxScope) -> _Px:
     for item in expr.args:
         args.push(if name == "cast" and args.len() == 1: _px_const(DbValue.Text(value: item.value)) else: _px_compile(item, scope))
     if name == "cast":
+        if count != 2:
+            return _px_fail(scope, "wrong number of arguments to function CAST()")
         val node = _px_node(_PX_CAST, args)
         node.affinity = _px_cast_affinity(expr.args[1].value.to_lower())
         return _px_fold(node)
@@ -561,6 +563,8 @@ fn _px_eval_call(px: _Px, row: [DbValue]) -> DbValue:
     DbValue.Text(value: _substr(a.to_text(), _cell_int(_cell_number(b)), _cell_int(_cell_number(c)), px.args.len() > 2))
 
 fn _round_half_away(value: f64, digits: i64) -> f64:
+    if value != value:
+        return value
     var scale = 1.0
     var i: i64 = 0
     while i < digits and i < 15:
@@ -597,9 +601,14 @@ fn _substr(s: text, start: i64, length: i64, has_length: bool) -> text:
     elif count > 0 and has_length:
         count = count - 1
     if count < 0:
+        val lowest: i64 = -9223372036854775807 - 1
+        if count == lowest:
+            return ""
         count = if count < 0 - from: from else: 0 - count
         from = from - count
-    if count > n: count = n
+    if from >= n or count <= 0:
+        return ""
+    if count > n - from: count = n - from
     var out: [text] = []
     var i = from
     while i < from + count and i < n:

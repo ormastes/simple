@@ -33,7 +33,7 @@ fn sha1_initial_hash() -> [i64]:
 # SHA-1 round selector f_t(b, c, d) per t in 0..79
 # reason: positional crypto sha1 API
 fn sha1_f(t: i64, b: i64, c: i64, d: i64) -> i64:
-    if t < 20:
+    val raw = if t < 20:
         # Ch: (b AND c) OR ((NOT b) AND d)
         (b & c) | ((~b) & d)
     else:
@@ -47,6 +47,7 @@ fn sha1_f(t: i64, b: i64, c: i64, d: i64) -> i64:
             else:
                 # Parity again
                 b ^ c ^ d
+    raw & 0xFFFFFFFF
 
 # SHA-1 K_t constant per t in 0..79 (FIPS 180-4 §4.2.1)
 fn sha1_k(t: i64) -> i64:
@@ -75,7 +76,6 @@ fn sha1_pad_message(bytes: [i64]) -> [i64]:
         i = i + 1
 
     val original_len = bytes.len()
-    val original_bit_len = original_len * 8
 
     # Append 0x80
     padded.push(0x80)
@@ -85,15 +85,15 @@ fn sha1_pad_message(bytes: [i64]) -> [i64]:
     while padded.len() < target_len - 8:
         padded.push(0)
 
-    # Append 64-bit big-endian length (assume fits in 32 bits — pure-Simple list ceiling)
-    padded.push(0)
-    padded.push(0)
-    padded.push(0)
-    padded.push(0)
-    padded.push((original_bit_len >> 24) & 0xFF)
-    padded.push((original_bit_len >> 16) & 0xFF)
-    padded.push((original_bit_len >> 8) & 0xFF)
-    padded.push(original_bit_len & 0xFF)
+    # Append full 64-bit big-endian bit length without multiplying by 8.
+    padded.push((original_len >> 53) & 0xFF)
+    padded.push((original_len >> 45) & 0xFF)
+    padded.push((original_len >> 37) & 0xFF)
+    padded.push((original_len >> 29) & 0xFF)
+    padded.push((original_len >> 21) & 0xFF)
+    padded.push((original_len >> 13) & 0xFF)
+    padded.push((original_len >> 5) & 0xFF)
+    padded.push((original_len << 3) & 0xFF)
 
     padded
 
@@ -111,10 +111,10 @@ fn sha1_process_block(h: [i64], block: [i64]) -> [i64]:
     # First 16 words from block (big-endian)
     while i < 16:
         val idx = i * 4
-        val b0 = block[idx]
-        val b1 = block[idx + 1]
-        val b2 = block[idx + 2]
-        val b3 = block[idx + 3]
+        val b0 = block[idx] & 0xFF
+        val b1 = block[idx + 1] & 0xFF
+        val b2 = block[idx + 2] & 0xFF
+        val b3 = block[idx + 3] & 0xFF
         val word = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
         w.push(word)
         i = i + 1
@@ -571,7 +571,6 @@ pub fn sha1_prefixed_u8_hex(prefix: [u8], body: [u8]) -> text:
     val message_size = prefix_size + body.len()
     # One padding byte and eight length bytes, rounded up to a full block.
     val padded_size = ((message_size + 72) / 64) * 64
-    val bit_size = message_size * 8
     var state = sha1_initial_hash()
     var block: [i64] = [0; 64]
     var offset = 0
@@ -585,7 +584,11 @@ pub fn sha1_prefixed_u8_hex(prefix: [u8], body: [u8]) -> text:
             elif position == message_size:
                 128
             elif position >= padded_size - 8:
-                (bit_size >> ((padded_size - 1 - position) * 8)) & 255
+                val byte_from_lsb = padded_size - 1 - position
+                if byte_from_lsb == 0:
+                    (message_size << 3) & 255
+                else:
+                    (message_size >> (byte_from_lsb * 8 - 3)) & 255
             else:
                 0
         state = sha1_process_block(state, block)

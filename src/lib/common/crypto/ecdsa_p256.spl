@@ -8,6 +8,72 @@
 # an empty signature or `false` manufactured from a malformed bridge value.
 
 use std.common.crypto.signature_sffi.{ecdsa_p256_sign_checked, ecdsa_p256_verify_checked}
+use std.common.math.field.fe_p256.{fe_add, fe_sub, fe_mul, fe_sq, fe_from_bytes, fe_eq}
+
+fn _ecdsa_p256_prime_p() -> [u8]:
+    [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+     0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+     0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+     0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+
+fn _ecdsa_p256_order_n() -> [u8]:
+    [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+     0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+     0xBCu8, 0xE6u8, 0xFAu8, 0xADu8, 0xA7u8, 0x17u8, 0x9Eu8, 0x84u8,
+     0xF3u8, 0xB9u8, 0xCAu8, 0xC2u8, 0xFCu8, 0x63u8, 0x25u8, 0x51u8]
+
+fn _ecdsa_p256_curve_b() -> [u8]:
+    [0x5Au8, 0xC6u8, 0x35u8, 0xD8u8, 0xAAu8, 0x3Au8, 0x93u8, 0xE7u8,
+     0xB3u8, 0xEBu8, 0xBDu8, 0x55u8, 0x76u8, 0x98u8, 0x86u8, 0xBCu8,
+     0x65u8, 0x1Du8, 0x06u8, 0xB0u8, 0xCCu8, 0x53u8, 0xB0u8, 0xF6u8,
+     0x3Bu8, 0xCEu8, 0x3Cu8, 0x3Eu8, 0x27u8, 0xD2u8, 0x60u8, 0x4Bu8]
+
+fn _ecdsa_p256_cmp_be(a: [u8], a_off: u64, b: [u8]) -> i64:
+    if a_off > a.len() or a.len() - a_off < 32 or b.len() < 32:
+        return 1
+    var i: u64 = 0
+    while i < 32:
+        val x = a[a_off + i].to_i64()
+        val y = b[i].to_i64()
+        if x < y:
+            return -1
+        if x > y:
+            return 1
+        i = i + 1
+    0
+
+fn _ecdsa_p256_slice32(src: [u8], off: u64) -> [u8]:
+    var out: [u8] = []
+    var i: u64 = 0
+    while i < 32:
+        out.push(src[off + i])
+        i = i + 1
+    out
+
+fn _ecdsa_p256_point_valid(pt: [u8]) -> bool:
+    if pt.len() != 65 or pt[0] != 0x04u8:
+        return false
+    val p = _ecdsa_p256_prime_p()
+    if _ecdsa_p256_cmp_be(pt, 1, p) >= 0:
+        return false
+    if _ecdsa_p256_cmp_be(pt, 33, p) >= 0:
+        return false
+    val x = fe_from_bytes(_ecdsa_p256_slice32(pt, 1))
+    val y = fe_from_bytes(_ecdsa_p256_slice32(pt, 33))
+    val x3 = fe_mul(fe_sq(x), x)
+    val three_x = fe_add(fe_add(x, x), x)
+    val rhs = fe_add(fe_sub(x3, three_x), fe_from_bytes(_ecdsa_p256_curve_b()))
+    fe_eq(fe_sq(y), rhs)
+
+fn _ecdsa_p256_scalar_in_range(buf: [u8], off: u64) -> bool:
+    if off > buf.len() or buf.len() - off < 32:
+        return false
+    var acc: u8 = 0u8
+    var i: u64 = 0
+    while i < 32:
+        acc = acc | buf[off + i]
+        i = i + 1
+    acc != 0u8 and _ecdsa_p256_cmp_be(buf, off, _ecdsa_p256_order_n()) < 0
 
 # Sign `message` with ECDSA P-256 SHA-256.
 #
@@ -46,7 +112,10 @@ fn _spki_to_ec_point(spki: [u8]) -> Result<[u8], text>:
         if spki[i] != prefix[i]:
             return Err("E-SFFI-010: invalid ECDSA P-256 SPKI header")
         i = i + 1
-    Ok(spki.slice(26, 91))
+    val pt = spki.slice(26, 91)
+    if not _ecdsa_p256_point_valid(pt):
+        return Err("E-SFFI-010: invalid ECDSA P-256 SPKI public point")
+    Ok(pt)
 
 # Verify an ECDSA P-256 SHA-256 signature.
 #
@@ -61,6 +130,8 @@ fn ecdsa_p256_verify(pubkey: [u8], message: [u8], signature: [u8]) -> Result<boo
     if signature.len() != 64:
         return Err("E-SFFI-010: invalid ECDSA P-256 signature length")
     val ec_point = _spki_to_ec_point(pubkey)?
+    if not _ecdsa_p256_scalar_in_range(signature, 0) or not _ecdsa_p256_scalar_in_range(signature, 32):
+        return Ok(false)
     ecdsa_p256_verify_checked(ec_point, message, signature)
 
 export ecdsa_p256_sign, ecdsa_p256_verify

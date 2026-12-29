@@ -41,8 +41,8 @@ struct HuffTable:
 
 fn huff_build_table(weights: [i64]) -> Result<HuffTable, CompressionError>:
     val num_syms = weights.len()
-    if num_syms == 0:
-        return Err(CompressionError.CorruptData("zstd huffman: empty weight table"))
+    if num_syms == 0 or num_syms > 255:
+        return Err(CompressionError.CorruptData("zstd huffman: invalid weight table size"))
 
     # Find max weight to determine max_bits
     var max_w = 0
@@ -361,6 +361,10 @@ fn huff_decode_stream(
     expected_out: i64,
     table: HuffTable
 ) -> Result<ZstdHuffStreamResult, CompressionError>:
+    if expected_out < 0 or expected_out > 131072:
+        return Err(CompressionError.CorruptData("zstd huffman: expected output out of range"))
+    if table.max_bits < 1 or table.max_bits > 11 or table.entries.len() == 0:
+        return Err(CompressionError.CorruptData("zstd huffman: invalid table"))
     if expected_out == 0:
         return Ok(ZstdHuffStreamResult(symbols: []))
 
@@ -407,6 +411,8 @@ fn huff_decode_4streams(
     regen_size:      i64,
     table:           HuffTable
 ) -> Result<[i64], CompressionError>:
+    if regen_size < 0 or regen_size > 131072:
+        return Err(CompressionError.CorruptData("zstd huffman 4-stream: regen_size out of range"))
     if compressed_data.len() < 6:
         return Err(CompressionError.TruncatedInput("zstd huffman 4-stream jump table"))
 
@@ -534,6 +540,8 @@ fn zstd_decode_huffman_literals(
         # Since zstd_parse_weights consumed from a sub-reader of cdata,
         # we need to know how many bytes it consumed. Use wr.reader.byte_pos.
         val weight_bytes_used = zstd_br_byte_pos(wr.reader)
+        if weight_bytes_used < 0 or weight_bytes_used > cdata.len():
+            return Err(CompressionError.TruncatedInput("zstd huffman weight table exceeds literal section"))
         var lit_cdata: [u8] = []
         var lci = weight_bytes_used
         while lci < cdata.len():

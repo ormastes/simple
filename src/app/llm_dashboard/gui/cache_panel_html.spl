@@ -5,7 +5,14 @@
 
 use std.common.web.html_escape.{html_escape_core}
 use app.llm_dashboard.data.store.{AgentDashboardStore}
-use app.llm_dashboard.data.types.{AgentNode, format_tokens, provider_name, total_tokens, cache_efficiency_pct}
+use app.llm_dashboard.data.types.{AgentNode, format_tokens, provider_name, total_tokens, cache_efficiency_pct, truncate_text}
+
+fn _clamp_pct(value: i64) -> i64:
+    if value < 0:
+        return 0
+    if value > 100:
+        return 100
+    value
 
 # =========================================================================
 # Cache Panel CSS
@@ -38,11 +45,11 @@ fn generate_cache_panel_css() -> text:
 # =========================================================================
 
 fn generate_cache_panel_html(store: AgentDashboardStore) -> text:
-    val cache_pct = store.session_cache_efficiency_pct()
+    val cache_pct = _clamp_pct(store.session_cache_efficiency_pct())
     val gauge_class = if cache_pct >= 70: "gauge-green" elif cache_pct >= 30: "gauge-yellow" else: "gauge-red"
 
-    val total_read = store.total_cache_reads
-    val total_create = store.total_cache_creates
+    val total_read = if store.total_cache_reads > 0: store.total_cache_reads else: 0
+    val total_create = if store.total_cache_creates > 0: store.total_cache_creates else: 0
     var total_uncached: i64 = 0
     for s in store.llm_statuses:
         val all_tokens = s.tokens_used
@@ -52,11 +59,11 @@ fn generate_cache_panel_html(store: AgentDashboardStore) -> text:
             total_uncached = total_uncached + uncached
 
     val grand_total = total_read + total_create + total_uncached
-    val read_pct = if grand_total > 0: (total_read * 100) / grand_total else: 0
-    val create_pct = if grand_total > 0: (total_create * 100) / grand_total else: 0
-    val uncached_pct = 100 - read_pct - create_pct
+    val read_pct = if grand_total > 0: _clamp_pct((total_read * 100) / grand_total) else: 0
+    val create_pct = if grand_total > 0: _clamp_pct((total_create * 100) / grand_total) else: 0
+    val uncached_pct = _clamp_pct(100 - read_pct - create_pct)
 
-    val savings_est = (total_read * 90) / 100  # cache reads ~90% cheaper
+    val savings_est = if total_read > 90000000000000000: (total_read / 100) * 90 else: (total_read * 90) / 100  # cache reads ~90% cheaper
 
     val gauges = """
     <div class="cache-gauge-row">
@@ -92,18 +99,17 @@ fn generate_cache_panel_html(store: AgentDashboardStore) -> text:
     </div>"""
 
     val agents: [AgentNode] = store.tree.all_agents()
-    var agent_rows = ""
+    var agent_rows: [text] = []
     for agent in agents:
-        val eff = cache_efficiency_pct(agent)
+        val eff = _clamp_pct(cache_efficiency_pct(agent))
         val bar_color = if eff >= 70: "var(--panel-ok)" elif eff >= 30: "var(--panel-warn)" else: "var(--panel-critical)"
-        val tok = format_tokens(total_tokens(agent))
-        agent_rows = "{agent_rows}<tr><td>{html_escape_core(agent.id.slice(0, 12))}</td><td>{format_tokens(agent.input_tokens)}</td><td>{format_tokens(agent.output_tokens)}</td><td>{format_tokens(agent.cache_read_tokens)}</td><td><span class=\"eff-bar\" style=\"width:{eff}px;background:{bar_color}\"></span> {eff}%</td></tr>"
+        agent_rows.push("<tr><td>{html_escape_core(truncate_text(agent.id, 12))}</td><td>{format_tokens(agent.input_tokens)}</td><td>{format_tokens(agent.output_tokens)}</td><td>{format_tokens(agent.cache_read_tokens)}</td><td><span class=\"eff-bar\" style=\"width:{eff}px;background:{bar_color}\"></span> {eff}%</td></tr>")
 
-    val agent_table = if agent_rows != "":
+    val agent_table = if agent_rows.len() > 0:
         """<h4 style="color:var(--panel-text-dim);font-size:0.85rem;margin:16px 0 6px">Per-Agent Token Breakdown</h4>
         <table class="cache-agent-table">
           <tr><th>Agent</th><th>Input</th><th>Output</th><th>Cached</th><th>Efficiency</th></tr>
-          """ + agent_rows + """
+          """ + agent_rows.join("") + """
         </table>"""
     else:
         "<p style=\"color:var(--panel-text-dim);font-size:0.85rem\">No agent token data yet.</p>"

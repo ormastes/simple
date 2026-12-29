@@ -508,6 +508,9 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_rc_retain", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_rc_release", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_rc_count", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_num_box_rc_share_fresh", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_num_box_rc_retain", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_num_box_rc_release", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_heap_ref_wellformed", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_heap_graph_bytes", &[I64], &[I64]),
     // Diagnostic heap counters. Compiled code needs these to observe whether a

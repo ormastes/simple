@@ -33,10 +33,11 @@ fn _reply_separator(bytes: [u8], start: i64, end: i64) -> i64:
     val c = bytes[start + 3] as i64
     if c == 32 or c == 45: c else: -1
 
-fn _has_nul(bytes: [u8], start: i64, end: i64) -> bool:
+fn _has_control_byte(bytes: [u8], start: i64, end: i64) -> bool:
     var i = start
     while i < end:
-        if (bytes[i] as i64) == 0:
+        val c = bytes[i] as i64
+        if c < 32 or c == 127:
             return true
         i = i + 1
     false
@@ -87,8 +88,8 @@ pub class FtpReplyReader:
             return self._refuse("reply has too many lines")
         # self._line.bytes is passed on, never bound to a name: compiled code
         # copies an array field that is, and keeps the copy.
-        if _has_nul(self._line.bytes, 0, end):
-            return self._refuse("reply holds a NUL byte")
+        if _has_control_byte(self._line.bytes, 0, end):
+            return self._refuse("reply holds a control byte")
         val line_code = _reply_code(self._line.bytes, 0, end)
         val separator = if line_code < 0: -1 else: _reply_separator(self._line.bytes, 0, end)
         if self._lines.len() == 0:
@@ -118,33 +119,45 @@ pub fn ftp_reply_parse(buffer: [u8]) -> Result<(FtpReply, i64)?, text>:
             return Ok(Some((reader.take(), used)))
     Ok(None)
 
-# A line break inside a reply line would forge the next reply.
-fn _push_line_text(out: [u8], value: text) -> [u8]:
-    var bytes = out
-    for b in text_to_bytes(value):
-        val c = b as i64
-        bytes.push(if c == 0 or c == 10 or c == 13: 32.to_u8() else: b)
-    bytes.push(13.to_u8())
-    bytes.push(10.to_u8())
-    bytes
-
 pub fn ftp_reply_render(reply: FtpReply) -> [u8]:
     """Wire bytes of a reply; an empty line list renders as a bare text-less reply."""
-    var out: [u8] = []
+    var parts: [text] = []
     val count = reply.lines.len()
+    val code_text = "{reply.code}"
     if count == 0:
-        return _push_line_text(out, "{reply.code} ")
+        parts.push(code_text)
+        parts.push(" \r\n")
+    else:
+        var i = 0
+        while i < count:
+            val line = reply.lines[i]
+            if i == count - 1:
+                parts.push(code_text)
+                parts.push(" ")
+            elif i == 0:
+                parts.push(code_text)
+                parts.push("-")
+            elif line != "" and (line.byte_at(0) as i64) >= 48 and (line.byte_at(0) as i64) <= 57:
+                # A continuation starting with digits could read as the end line.
+                parts.push(" ")
+            parts.push(_sanitize_line_text(line))
+            parts.push("\r\n")
+            i = i + 1
+    text_to_bytes(parts.join(""))
+
+# A line break or control byte inside a reply line would forge the next reply.
+fn _sanitize_line_text(value: text) -> text:
+    val bytes = text_to_bytes(value)
+    var clean = true
     var i = 0
-    while i < count:
-        val line = reply.lines[i]
-        if i == count - 1:
-            out = _push_line_text(out, "{reply.code} {line}")
-        elif i == 0:
-            out = _push_line_text(out, "{reply.code}-{line}")
-        elif line != "" and (line.byte_at(0) as i64) >= 48 and (line.byte_at(0) as i64) <= 57:
-            # A continuation starting with digits could read as the end line.
-            out = _push_line_text(out, " {line}")
-        else:
-            out = _push_line_text(out, line)
+    while clean and i < bytes.len():
+        val c = bytes[i] as i64
+        clean = c >= 32 and c != 127
         i = i + 1
-    out
+    if clean:
+        return value
+    var out: [u8] = []
+    for b in bytes:
+        val c = b as i64
+        out.push(if c < 32 or c == 127: 32.to_u8() else: b)
+    ftp_text_slice(out, 0, out.len())

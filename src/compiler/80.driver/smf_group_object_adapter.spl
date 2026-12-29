@@ -428,6 +428,17 @@ fn group_object_reloc_kind_coff(kind: i64) -> Result<i64, text>:
     if kind >= 4 and kind <= 9: return Ok(2) # REL32 .. REL32_5
     Err("unsupported x86_64 COFF relocation type {kind}")
 
+fn group_object_coff_section_skipped(name: text, characteristics: i64) -> bool:
+    # Non-loadable/metadata COFF sections outside the SMF loader ABI:
+    # unwind tables (.pdata*/.xdata*), debug info (.debug*), linker directives
+    # (.drectve), and discardable/info/remove sections.
+    val discardable = (characteristics & 0x02000000) != 0 # IMAGE_SCN_MEM_DISCARDABLE
+    val lnk_info = (characteristics & 0x00000200) != 0    # IMAGE_SCN_LNK_INFO
+    val lnk_remove = (characteristics & 0x00000800) != 0  # IMAGE_SCN_LNK_REMOVE
+    name.starts_with(".pdata") or name.starts_with(".xdata") or
+        name.starts_with(".debug") or name == ".drectve" or
+        discardable or lnk_info or lnk_remove
+
 fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
     if not group_object_in_bounds(bytes, 0, 20) or
             group_object_u16(bytes, 0) != 0x8664:
@@ -455,9 +466,12 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
     var i = 0
     while i < section_count:
         val at = section_base + i * 40
+        val name = group_object_coff_name(bytes, at,
+            string_base, string_size, true)?
         val characteristics = group_object_u32(bytes, at + 36)
         # Code, initialized or uninitialized data: the kinds loaded below.
-        if (characteristics & 0x200000E0) != 0:
+        if (characteristics & 0x200000E0) != 0 and
+                not group_object_coff_section_skipped(name, characteristics):
             total_size = group_object_add_section_size(total_size,
                 group_object_coff_section_size(bytes, at))?
         i = i + 1
@@ -477,8 +491,8 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
         val initialized = (characteristics & 0x40) != 0
         val uninitialized = (characteristics & 0x80) != 0
         var kind = 0
-        if name.starts_with(".pdata") or name.starts_with(".xdata"):
-            kind = 0 # Windows unwind metadata is outside the SMF loader ABI.
+        if group_object_coff_section_skipped(name, characteristics):
+            kind = 0 # Non-loadable/metadata sections are outside the SMF loader ABI.
         elif code:
             kind = 1
             code_count = code_count + 1
@@ -578,6 +592,9 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
     i = 0
     while i < section_count:
         val source = i + 1
+        if sections[source].kind == 0:
+            i = i + 1
+            continue
         val at = section_base + i * 40
         val reloc_at = group_object_u32(bytes, at + 24)
         val reloc_count = group_object_u16(bytes, at + 32)
@@ -592,29 +609,28 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
             val patch = group_object_u32(bytes, r_at)
             val sym_index = group_object_u32(bytes, r_at + 4)
             val coff_type = group_object_u16(bytes, r_at + 8)
-            if sections[source].kind != 0:
-                if sym_index >= symbols.len() or not symbols[sym_index].valid:
-                    return Err("COFF relocation symbol is missing")
-                if symbols[sym_index].kind == 3 and
-                        sections[symbols[sym_index].section].kind == 1:
-                    return Err("COFF code section-anchor relocation is unsupported")
-                if symbols[sym_index].section >= 0 and
-                        sections[symbols[sym_index].section].kind == 1 and
-                        symbols[sym_index].kind != 2 and symbols[sym_index].kind != 3:
-                    return Err("COFF code-label relocation is unsupported")
-                val kind = group_object_reloc_kind_coff(coff_type)?
-                val width = if kind == 1: 8 else: 4
-                if not group_object_in_bounds(sections[source].data,
-                        patch, width):
-                    return Err("COFF relocation patch extends beyond allocated section")
-                var addend = if width == 8:
-                    group_object_u64(sections[source].data, patch)
-                else:
-                    group_object_i32(sections[source].data, patch)
-                if coff_type >= 4 and coff_type <= 9:
-                    addend = addend - 4 - (coff_type - 4)
-                relocations.push(GroupObjectRelocationV1(source,
-                    patch, sym_index, kind, addend))
+            if sym_index >= symbols.len() or not symbols[sym_index].valid:
+                return Err("COFF relocation symbol is missing")
+            if symbols[sym_index].kind == 3 and
+                    sections[symbols[sym_index].section].kind == 1:
+                return Err("COFF code section-anchor relocation is unsupported")
+            if symbols[sym_index].section >= 0 and
+                    sections[symbols[sym_index].section].kind == 1 and
+                    symbols[sym_index].kind != 2 and symbols[sym_index].kind != 3:
+                return Err("COFF code-label relocation is unsupported")
+            val kind = group_object_reloc_kind_coff(coff_type)?
+            val width = if kind == 1: 8 else: 4
+            if not group_object_in_bounds(sections[source].data,
+                    patch, width):
+                return Err("COFF relocation patch extends beyond allocated section")
+            var addend = if width == 8:
+                group_object_u64(sections[source].data, patch)
+            else:
+                group_object_i32(sections[source].data, patch)
+            if coff_type >= 4 and coff_type <= 9:
+                addend = addend - 4 - (coff_type - 4)
+            relocations.push(GroupObjectRelocationV1(source,
+                patch, sym_index, kind, addend))
             j = j + 1
         i = i + 1
     Ok(GroupObjectV1(sections, symbols, relocations))

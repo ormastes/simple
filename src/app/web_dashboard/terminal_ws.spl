@@ -9,8 +9,9 @@ use std.tmux.mod.{
     tmux_send_checked, tmux_send_command_checked,
     TmuxSession, TmuxCaptureResult
 }
-use app.ui.web.ws_handler.{extract_ws_key, compute_ws_accept}
+use app.ui.web.ws_handler.{compute_ws_accept}
 use app.llm_dashboard.http_auth_boundary.{dashboard_header}
+use app.web_dashboard.tmux_api.{is_valid_tmux_session_name, tmux_truncate_utf8_tail}
 use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_get}
 use std.common.text_advanced.{escape_json}
 use std.common.text_bytes.{text_to_bytes}
@@ -20,6 +21,12 @@ use std.convert.{try_parse_int}
 
 val MAX_TERMINAL_WS_QUERY_BYTES: i64 = 4096
 val MAX_TERMINAL_WS_FRAME_BYTES: i64 = 16384
+val MAX_TERMINAL_WS_KEY_BYTES: i64 = 256
+val MAX_TERMINAL_WS_INPUT_BYTES: i64 = 8192
+val MAX_TERMINAL_WS_CONTROL_BYTES: i64 = 125
+val MAX_TERMINAL_WS_CONSECUTIVE_CTRL: i64 = 64
+val MAX_TERMINAL_WS_CAPTURE_BYTES: i64 = 16384
+val MAX_TERMINAL_WS_OUTBOUND_BYTES: i64 = 65535
 
 struct TerminalTarget:
     session: text
@@ -66,17 +73,63 @@ fn _tws_query_decode(value: text) -> Result<text, text>:
             index = index + 1
     validated_utf8_bytes_to_text_linear(decoded)
 
-fn _tws_valid_session_name(value: text) -> bool:
-    val bytes = text_to_bytes(value)
-    if bytes.len() == 0 or bytes.len() > 256 or value.contains(":") or value.contains("."):
+fn _tws_has_ascii_ctl(value: text) -> bool:
+    for byte in text_to_bytes(value):
+        if byte < 32 or byte == 127:
+            return true
+    false
+
+fn _tws_valid_ws_key(key: text) -> bool:
+    val bytes = text_to_bytes(key)
+    if bytes.len() == 0 or bytes.len() > 128:
         return false
-    for index in 0..bytes.len():
-        if bytes[index] < 32 or bytes[index] == 127:
+    for byte in bytes:
+        val ok = (byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 90) or
+            (byte >= 97 and byte <= 122) or byte == 43 or byte == 47 or byte == 61
+        if not ok:
             return false
-        if bytes[index] == 194 and index + 1 < bytes.len():
-            if bytes[index + 1] >= 128 and bytes[index + 1] <= 159:
-                return false
     true
+
+fn _tws_is_loopback_host(host: text) -> bool:
+    var port_str = ""
+    if host.starts_with("127.0.0.1:"):
+        port_str = host[10:]
+    elif host.starts_with("localhost:"):
+        port_str = host[10:]
+    elif host.starts_with("[::1]:"):
+        port_str = host[6:]
+    else:
+        return false
+    if port_str.len() == 0 or port_str.len() > 5:
+        return false
+    for byte in text_to_bytes(port_str):
+        if byte < 48 or byte > 57:
+            return false
+    val parsed = try_parse_int(port_str)
+    if parsed.is_none():
+        return false
+    val port = parsed.unwrap()
+    port >= 1 and port <= 65535
+
+fn _tws_validate_local_origin(headers: text) -> Result<bool, text>:
+    val host_opt = dashboard_header(headers, "host")
+    if host_opt.is_none():
+        return Err("Host header required")
+    val host = host_opt.unwrap()
+    if not _tws_is_loopback_host(host):
+        return Err("Loopback Host header required")
+    val origin_opt = dashboard_header(headers, "origin")
+    if origin_opt.is_none():
+        return Err("Same-origin Origin header required")
+    if origin_opt.unwrap() != "http://" + host:
+        return Err("Same-origin Origin header required")
+    val version_opt = dashboard_header(headers, "sec-websocket-version")
+    if version_opt.is_some() and version_opt.unwrap() != "13":
+        return Err("Unsupported Sec-WebSocket-Version")
+    Ok(true)
+
+fn _tws_valid_session_name(value: text) -> bool:
+    is_valid_tmux_session_name(value)
 
 fn _tws_parse_non_negative_index(raw: text, name: text) -> Result<i64, text>:
     if raw.len() == 0 or raw.len() > 9:
@@ -99,6 +152,8 @@ fn _tws_parse_query_checked(query: text) -> Result<TerminalTarget, text>:
     var seen_keys: [text] = []
     if q != "":
         for pair in q.split("&"):
+            if seen_keys.len() >= 3:
+                return Err("too many query fields")
             val at = pair.find("=")
             if at < 0:
                 return Err("query field requires a value")
@@ -122,14 +177,15 @@ fn _tws_parse_query_checked(query: text) -> Result<TerminalTarget, text>:
     Ok(TerminalTarget(session: session, window_index: window_index, pane_index: pane_index))
 
 fn _tws_parse_flat_json_object(body: text) -> Result<JsonValue, text>:
-    if text_to_bytes(body).len() > MAX_TERMINAL_WS_FRAME_BYTES:
+    val body_bytes = text_to_bytes(body)
+    if body_bytes.len() > MAX_TERMINAL_WS_FRAME_BYTES:
         return Err("message too large")
     if body.trim() == "":
         return Err("empty message")
     var depth = 0
     var quoted = false
     var escaped = false
-    for byte in text_to_bytes(body):
+    for byte in body_bytes:
         if quoted:
             if escaped: escaped = false
             elif byte == 92: escaped = true
@@ -139,7 +195,9 @@ fn _tws_parse_flat_json_object(body: text) -> Result<JsonValue, text>:
         elif byte == 123:
             depth = depth + 1
             if depth > 1: return Err("nested JSON is not supported")
-        elif byte == 125: depth = depth - 1
+        elif byte == 125:
+            depth = depth - 1
+            if depth < 0: return Err("unbalanced JSON braces")
     json_parse_value_strict(body)
 
 fn _tws_json_string_field(obj: JsonValue, name: text) -> Result<text, text>:
@@ -171,14 +229,20 @@ fn _tws_parse_ws_message(frame_data: text) -> Result<TerminalWsMessage, text>:
     val text_val = _tws_json_string_field(value, "text")?
     val command_val = _tws_json_string_field(value, "command")?
     if msg_type == "key":
-        if key_val == "" or text_val != "" or command_val != "":
+        if key_val.trim() == "" or text_val != "" or command_val != "":
             return Err("key message requires only key")
+        if text_to_bytes(key_val).len() > MAX_TERMINAL_WS_KEY_BYTES or _tws_has_ascii_ctl(key_val):
+            return Err("invalid key value")
     elif msg_type == "text":
         if text_val == "" or key_val != "" or command_val != "":
             return Err("text message requires only text")
+        if text_to_bytes(text_val).len() > MAX_TERMINAL_WS_INPUT_BYTES:
+            return Err("text message too large")
     elif msg_type == "command":
-        if command_val == "" or key_val != "" or text_val != "":
+        if command_val.trim() == "" or key_val != "" or text_val != "":
             return Err("command message requires only command")
+        if text_to_bytes(command_val).len() > MAX_TERMINAL_WS_INPUT_BYTES or command_val.contains("\r") or command_val.contains("\n"):
+            return Err("invalid command value")
     elif msg_type == "enter" or msg_type == "refresh":
         if key_val != "" or text_val != "" or command_val != "":
             return Err(msg_type + " message accepts no payload fields")
@@ -189,19 +253,26 @@ fn _tws_parse_ws_message(frame_data: text) -> Result<TerminalWsMessage, text>:
 pub fn validate_terminal_ws_request(headers: text, query: text) -> Result<text, text>:
     if not _tws_is_upgrade_request(headers):
         return Err("WebSocket upgrade headers required")
-    val key = extract_ws_key(headers)
-    if key == "" or key.len() > 128:
+    val _ = _tws_validate_local_origin(headers)?
+    val key_opt = dashboard_header(headers, "sec-websocket-key")
+    if key_opt.is_none():
         return Err("Sec-WebSocket-Key header required")
+    val key = key_opt.unwrap()
+    if not _tws_valid_ws_key(key):
+        return Err("Invalid Sec-WebSocket-Key header")
     val _ = _tws_parse_query_checked(query)?
     Ok(key)
 
 pub fn terminal_ws_handshake_response(ws_key: text) -> text:
     val accept = compute_ws_accept(ws_key)
-    var response = "HTTP/1.1 101 Switching Protocols\r\n"
-    response = response + "Upgrade: websocket\r\n"
-    response = response + "Connection: Upgrade\r\n"
-    response = response + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
-    response
+    [
+        "HTTP/1.1 101 Switching Protocols\r\n",
+        "Upgrade: websocket\r\n",
+        "Connection: Upgrade\r\n",
+        "Sec-WebSocket-Accept: ",
+        accept,
+        "\r\n\r\n"
+    ].join("")
 
 pub fn terminal_ws_parse_message_summary(frame_data: text) -> Result<text, text>:
     val parsed = _tws_parse_ws_message(frame_data)?
@@ -226,11 +297,24 @@ fn _tws_send_frame(stream: TcpStream, opcode: u8, payload: [u8]) -> bool:
         frame.push(b)
     stream.write_all(frame).is_ok()
 
+fn _tws_send_close(stream: TcpStream, code: i64):
+    val payload: [u8] = [((code / 256) & 0xFF).to_u8(), (code & 0xFF).to_u8()]
+    val _ = _tws_send_frame(stream, 0x08u8, payload)
+
 fn _tws_send_text_frame(stream: TcpStream, message: text) -> bool:
     _tws_send_frame(stream, 0x01u8, text_to_bytes(message))
 
 fn _tws_send_error(stream: TcpStream, message: text):
     val _ = _tws_send_text_frame(stream, "{\"type\":\"error\",\"message\":\"" + escape_json(message) + "\"}")
+
+fn _tws_build_output_msg(content: text, rows: i64) -> (text, text):
+    var limit = MAX_TERMINAL_WS_CAPTURE_BYTES
+    loop:
+        val bounded = tmux_truncate_utf8_tail(content, limit)
+        val msg = "{\"type\":\"output\",\"content\":\"" + escape_json(bounded) + "\",\"rows\":" + str(rows) + "}"
+        if text_to_bytes(msg).len() <= MAX_TERMINAL_WS_OUTBOUND_BYTES or limit <= 256:
+            return (bounded, msg)
+        limit = limit / 2
 
 fn _tws_read_exact(stream: TcpStream, count: i64) -> Result<[u8], text>:
     var buf: [u8] = []
@@ -246,26 +330,32 @@ fn _tws_read_exact(stream: TcpStream, count: i64) -> Result<[u8], text>:
     Ok(buf)
 
 fn _tws_read_client_text(stream: TcpStream) -> text?:
+    var consecutive_ctrl: i64 = 0
     loop:
         val hdr = match _tws_read_exact(stream, 2):
             case Ok(b): b
             case Err(_): return None
+        val fin = (hdr[0] & 0x80u8) != 0u8
+        val rsv = (hdr[0] & 0x70u8) as i64
         val opcode = (hdr[0] & 0x0Fu8) as i64
         val masked = (hdr[1] & 0x80u8) != 0u8
-        if not masked:
-            val _ = _tws_send_frame(stream, 0x08u8, [])
+        if not fin or rsv != 0 or not masked:
+            _tws_send_close(stream, 1002)
             return None
         var payload_len: i64 = (hdr[1] & 0x7Fu8) as i64
+        if opcode >= 0x08 and payload_len > MAX_TERMINAL_WS_CONTROL_BYTES:
+            _tws_send_close(stream, 1002)
+            return None
         if payload_len == 126:
             val ext = match _tws_read_exact(stream, 2):
                 case Ok(b): b
                 case Err(_): return None
             payload_len = (ext[0] as i64) * 256 + (ext[1] as i64)
         elif payload_len == 127:
-            val _ = _tws_send_frame(stream, 0x08u8, [])
+            _tws_send_close(stream, 1009)
             return None
         if payload_len > MAX_TERMINAL_WS_FRAME_BYTES:
-            val _ = _tws_send_frame(stream, 0x08u8, [])
+            _tws_send_close(stream, 1009)
             return None
         val mask_key = match _tws_read_exact(stream, 4):
             case Ok(b): b
@@ -282,20 +372,29 @@ fn _tws_read_client_text(stream: TcpStream) -> text?:
             decoded.push((raw[i] ^ mask_key[i % 4]) as u8)
             i = i + 1
         if opcode == 0x08:
-            val _ = _tws_send_frame(stream, 0x08u8, [])
+            _tws_send_close(stream, 1000)
             return None
         if opcode == 0x09:
-            val _ = _tws_send_frame(stream, 0x0Au8, decoded)
+            consecutive_ctrl = consecutive_ctrl + 1
+            if consecutive_ctrl > MAX_TERMINAL_WS_CONSECUTIVE_CTRL:
+                _tws_send_close(stream, 1008)
+                return None
+            if not _tws_send_frame(stream, 0x0Au8, decoded):
+                return None
             continue
         if opcode == 0x0A:
+            consecutive_ctrl = consecutive_ctrl + 1
+            if consecutive_ctrl > MAX_TERMINAL_WS_CONSECUTIVE_CTRL:
+                _tws_send_close(stream, 1008)
+                return None
             continue
         if opcode == 0x01:
             match validated_utf8_bytes_to_text_linear(decoded):
                 case Ok(s): return Some(s)
                 case Err(_):
-                    val _ = _tws_send_frame(stream, 0x08u8, [])
+                    _tws_send_close(stream, 1007)
                     return None
-        val _ = _tws_send_frame(stream, 0x08u8, [])
+        _tws_send_close(stream, 1003)
         return None
 
 # =========================================================================
@@ -308,6 +407,8 @@ fn _tws_resolve_live_target(parsed: TerminalTarget) -> Result<TerminalTarget, te
     val sessions: [TmuxSession] = tmux_list_sessions_checked()?
     if sessions.len() == 0:
         return Err("no tmux sessions available")
+    if not is_valid_tmux_session_name(sessions[0].name):
+        return Err("invalid tmux session name")
     Ok(TerminalTarget(
         session: sessions[0].name,
         window_index: parsed.window_index,
@@ -339,28 +440,33 @@ pub fn handle_terminal_ws(stream: TcpStream, headers: text, query: text):
     val probe = tmux_probe_checked()
     if probe.is_err():
         _tws_send_error(stream, "tmux unavailable: " + probe.unwrap_err())
+        _tws_send_close(stream, 1011)
         return
 
     val target = match _tws_resolve_live_target(parsed_target):
         case Ok(t): t
         case Err(e):
             _tws_send_error(stream, e)
+            _tws_send_close(stream, 1011)
             return
 
     val initial_res = tmux_capture_checked(target.session, target.window_index, target.pane_index, None)
     if initial_res.is_err():
         _tws_send_error(stream, initial_res.unwrap_err())
+        _tws_send_close(stream, 1011)
         return
     val initial: TmuxCaptureResult = initial_res.unwrap()
-    val init_msg = "{\"type\":\"output\",\"content\":\"" + escape_json(initial.content) + "\",\"rows\":" + str(initial.rows) + "}"
-    if not _tws_send_text_frame(stream, init_msg):
+    val init_pair = _tws_build_output_msg(initial.content, initial.rows)
+    if not _tws_send_text_frame(stream, init_pair.1):
+        _tws_send_close(stream, 1011)
         return
 
     val info_msg = "{\"type\":\"info\",\"session\":\"" + escape_json(target.session) + "\",\"window\":" + str(target.window_index) + ",\"pane\":" + str(target.pane_index) + "}"
     if not _tws_send_text_frame(stream, info_msg):
+        _tws_send_close(stream, 1011)
         return
 
-    var last_content = initial.content
+    var last_content = init_pair.0
     loop:
         val frame_opt = _tws_read_client_text(stream)
         if frame_opt.is_none():
@@ -379,8 +485,10 @@ pub fn handle_terminal_ws(stream: TcpStream, headers: text, query: text):
             _tws_send_error(stream, updated_res.unwrap_err())
             continue
         val updated: TmuxCaptureResult = updated_res.unwrap()
-        if updated.content != last_content:
-            last_content = updated.content
-            val update_msg = "{\"type\":\"output\",\"content\":\"" + escape_json(updated.content) + "\",\"rows\":" + str(updated.rows) + "}"
-            if not _tws_send_text_frame(stream, update_msg):
+        val update_pair = _tws_build_output_msg(updated.content, updated.rows)
+        if update_pair.0 != last_content:
+            last_content = update_pair.0
+            if not _tws_send_text_frame(stream, update_pair.1):
+                _tws_send_close(stream, 1011)
                 break
+    _tws_send_close(stream, 1000)
