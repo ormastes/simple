@@ -1,0 +1,143 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Text to a fixed-width integer, and a float operator converted to an integer
+
+Reproducer for `native_text_to_i32_casts_the_text_handle_2026-12-30`: on a text
+receiver `to_i32()` (and i8, i16, u16, u32, u64) cast the text handle to that
+width instead of parsing the text. `to_i64()` was right.
+
+The float cases hold the other form seen in rc.89, `(v / step).to_i64()`. Its
+cause is `selfhosted_llvm_float_truncated_across_blocks_2026-12-22`: the
+conversion branches, so the quotient is used in a later block.
+
+Each program is lowered to LLVM IR, built with clang and run. The C side passes
+a plain C string as the text and stands in for the runtime's parse.
+"""
+
+use std.spec.{describe, it, expect, skip}
+use std.io_runtime.{file_read, file_write, dir_create_all, cwd_process, process_run_timeout, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+use test.helpers.native_program_run.{native_program_output}
+
+fn ir_of(name: text, source: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "error: hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        return "error: mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "error: llvm: " + llvm.codegen_errors[0]
+    ir
+
+# Runs `<name>.f`, called from C as `call`, whose value must be an integer.
+fn native_answer(name: text, source: text, prototype: text, call: text) -> text:
+    val ir = ir_of(name, source)
+    if ir.starts_with("error: "): return ir
+    val dir = cwd_process() + "/build/test/text_to_fixed_width_int"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\n#include <stdlib.h>\n" +
+        "long long rt_string_to_int_lenient(const char* t) \{ return strtoll(t, 0, 10); \}\n" +
+        "const char* rt_interp_cstr(const char* t) \{ return t; \}\nlong long rt_string_len(const char* t) \{ return __builtin_strlen(t); \}\n" +
+        "const char* rt_string_new(const char* t, long long n) \{ return t; \}\nconst char* rt_string_data(const char* t) \{ return t; \}\n" +
+        "extern " + prototype + " __asm__(\"" + name + ".f\");\n" +
+        "int main(void) \{ printf(\"%lld\", (long long)" + call + "); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val (_, cerr, crc) = process_run_timeout(find_clang_portable(), ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn text_case(name: text, method: text, given: text) -> text:
+    native_answer(name, "pub fn f(t: text) -> i64:\n    t." + method + "() as i64\n",
+        "long long f(const char*)", "f(\"" + given + "\")")
+
+fn float_case(name: text, body: text) -> text:
+    native_answer(name, "pub fn f(v: f64, s: f64) -> i64:\n    " + body + "\n",
+        "long long f(double, double)", "f(7.5, 0.5)")
+
+describe "text to a fixed-width integer in LLVM code":
+    it "parses the text for to_i32":
+        expect(text_case("t_i32", "to_i32", "42")).to_equal("42")
+        expect(text_case("t_i32_neg", "to_i32", "-7")).to_equal("-7")
+
+    it "parses the text for the other signed widths":
+        expect(text_case("t_i8", "to_i8", "-7")).to_equal("-7")
+        expect(text_case("t_i16", "to_i16", "-300")).to_equal("-300")
+        expect(text_case("t_i64", "to_i64", "-300")).to_equal("-300")
+
+    it "parses the text for the unsigned widths":
+        expect(text_case("t_u16", "to_u16", "40000")).to_equal("40000")
+        expect(text_case("t_u32", "to_u32", "4000000000")).to_equal("4000000000")
+        expect(text_case("t_u64", "to_u64", "42")).to_equal("42")
+
+    it "wraps a number that does not fit, like to_i64().to_i32()":
+        expect(text_case("t_i8_wrap", "to_i8", "300")).to_equal("44")
+        expect(text_case("t_i32_wrap", "to_i32", "5000000000")).to_equal("705032704")
+
+    it "parses a declared i32 result, a local and an argument":
+        expect(native_answer("t_ret", "pub fn f(t: text) -> i32:\n    t.to_i32()\n", "int f(const char*)", "f(\"42\")")).to_equal("42")
+        expect(native_answer("t_local", "pub fn f(t: text) -> i64:\n    val u = t\n    val n = u.to_i32()\n    n + 1\n",
+            "long long f(const char*)", "f(\"42\")")).to_equal("43")
+        expect(native_answer("t_arg", "fn g(n: i32) -> i64:\n    n * 2\n\npub fn f(t: text) -> i64:\n    g(t.to_i32())\n",
+            "long long f(const char*)", "f(\"42\")")).to_equal("84")
+
+    it "never casts the text of a list element, a slice or a chained call":
+        val source = "pub fn f(xs: [text], t: text) -> i64:\n    xs[0].to_i32() + t[1:].to_i32() + t.trim().to_i32() + t.split(\" \")[0].to_i32()\n"
+        val ir = ir_of("t_forms", source)
+        expect(ir.starts_with("error: ")).to_equal(false)
+        expect(ir.contains("to i32")).to_equal(true)
+        expect(ir.contains("ptrtoint ptr %l1 to i32")).to_equal(false)
+        expect(ir.split("call i64 @rt_string_to_int_lenient").len() + ir.split("call i64 @rt_any_to_int(").len() - 2).to_equal(4)
+
+describe "a float operator converted to an integer in LLVM code":
+    it "computes in f64 and converts the result":
+        expect(float_case("d_div", "(v / s).to_i64()")).to_equal("15")
+        expect(float_case("d_mul", "(v * s).to_i64()")).to_equal("3")
+        expect(float_case("d_add", "(v + s).to_int()")).to_equal("8")
+        expect(float_case("d_sub", "(v - s).to_i64()")).to_equal("7")
+
+    it "computes a nested or negated operator in f64":
+        expect(float_case("d_nest", "((v / 10.0) * s.to_i64().to_f64() + v * s).to_i64()")).to_equal("3")
+        expect(float_case("d_neg", "(-(v / s)).to_i64()")).to_equal("-15")
+        expect(float_case("d_floor", "val k = (v / s).to_i64()\n    if k.to_f64() * s > v: k - 1 else: k")).to_equal("15")
+
+    it "computes in f64 for every other width":
+        expect(float_case("d_i8", "(v / s).to_i8() as i64")).to_equal("15")
+        expect(float_case("d_i16", "(v / s).to_i16() as i64")).to_equal("15")
+        expect(float_case("d_i32", "(v / s).to_i32() as i64")).to_equal("15")
+        expect(float_case("d_u8", "(v / s).to_u8() as i64")).to_equal("15")
+        expect(float_case("d_u16", "(v / s).to_u16() as i64")).to_equal("15")
+        expect(float_case("d_u32", "(v / s).to_u32() as i64")).to_equal("15")
+        expect(float_case("d_u64", "(v / s).to_u64() as i64")).to_equal("15")
+
+    it "computes in f32":
+        expect(native_answer("d_f32", "pub fn f(v: f32, s: f32) -> i64:\n    (v / s).to_i64()\n", "long long f(float, float)", "f(7.5f, 0.5f)")).to_equal("15")
+
+describe "the fixture that every engine can run":
+    if host_os() == "linux":
+        it "prints the expected text as a native program with the C runtime":
+            val dir = "test/fixtures/native/text_and_float_to_int/"
+            expect(native_program_output(file_read(dir + "main.spl"), "text_and_float_to_int")).to_equal(file_read(dir + "expected.txt"))
+    else:
+        skip("prints the expected text as a native program with the C runtime", "the link line uses Linux linker flags")
