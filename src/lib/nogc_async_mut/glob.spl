@@ -6,7 +6,88 @@
 use std.common.encoding.utf8.{utf8_seq_len}
 
 fn glob_match(path: text, pattern: text) -> bool:
-    _glob_at(s: path, si: 0, p: pattern, pi: 0)
+    val slen = path.byte_len()
+    val plen = pattern.byte_len()
+    var si = 0
+    var pi = 0
+    var star_pi = -1
+    var star_si = -1
+
+    while si < slen:
+        if pi < plen:
+            val pstep = _glob_codepoint_len_at(pattern, pi)
+            var pend = pi + pstep
+            if pend > plen:
+                pend = plen
+            val pc = pattern.substring(pi, pend)
+
+            if pc == "*":
+                star_pi = pend
+                star_si = si
+                pi = pend
+                continue
+
+            if pc == "?":
+                val step = _glob_codepoint_len_at(path, si)
+                si = si + step
+                if si > slen:
+                    si = slen
+                pi = pend
+                continue
+
+            if pc == "[":
+                var close = -1
+                var ci = pend
+                while ci < plen:
+                    val cstep = _glob_codepoint_len_at(pattern, ci)
+                    var cend = ci + cstep
+                    if cend > plen:
+                        cend = plen
+                    if close == -1 and pattern.substring(ci, cend) == "]":
+                        close = ci
+                        break
+                    ci = cend
+                if close > pend:
+                    val class_str = pattern.substring(pend, close)
+                    val sstep = _glob_codepoint_len_at(path, si)
+                    var send = si + sstep
+                    if send > slen:
+                        send = slen
+                    if _char_in_class(ch: path.substring(si, send), class_str: class_str):
+                        si = send
+                        pi = close + 1
+                        continue
+            else:
+                val sstep = _glob_codepoint_len_at(path, si)
+                var send = si + sstep
+                if send > slen:
+                    send = slen
+                if path.substring(si, send) == pc:
+                    si = send
+                    pi = pend
+                    continue
+
+        if star_pi >= 0:
+            val step = _glob_codepoint_len_at(path, star_si)
+            star_si = star_si + step
+            if star_si > slen:
+                star_si = slen
+            si = star_si
+            pi = star_pi
+        else:
+            return false
+
+    while pi < plen:
+        val pstep = _glob_codepoint_len_at(pattern, pi)
+        var pend = pi + pstep
+        if pend > plen:
+            pend = plen
+        if pattern.substring(pi, pend) == "*":
+            pi = pend
+        else:
+            return false
+
+    true
 
 # Byte length of the codepoint starting at byte offset `si` in `s` (>= 1;
 # an invalid lead byte, or `si` out of range, falls back to 1 so callers can
@@ -26,76 +107,6 @@ fn _glob_codepoint_len_at(s: text, si: i64) -> i64:
     if seqlen <= 0:
         return 1
     seqlen
-
-fn _glob_at(s: text, si: i64, p: text, pi: i64) -> bool:
-    val plen = p.byte_len()
-    val slen = s.byte_len()
-    if pi >= plen:
-        return si >= slen
-
-    val pstep = _glob_codepoint_len_at(p, pi)
-    var pend = pi + pstep
-    if pend > plen:
-        pend = plen
-    val pc = p.substring(pi, pend)
-
-    if pc == "*":
-        # Star: try matching 0..N characters from current position, stepping by
-        # whole UTF-8 codepoints in byte units.
-        var i = si
-        while i <= slen:
-            if _glob_at(s: s, si: i, p: p, pi: pend):
-                return true
-            if i >= slen:
-                break
-            val step = _glob_codepoint_len_at(s, i)
-            i = i + step
-            if i > slen:
-                i = slen
-        return false
-
-    if si >= slen:
-        return false
-
-    if pc == "?":
-        # '?' matches exactly one character (full UTF-8 byte sequence at `si`).
-        val step = _glob_codepoint_len_at(s, si)
-        var next_si = si + step
-        if next_si > slen:
-            next_si = slen
-        return _glob_at(s: s, si: next_si, p: p, pi: pend)
-
-    if pc == "[":
-        # Character class: find first closing ] in byte units
-        var close = -1
-        var ci = pend
-        while ci < plen:
-            val cstep = _glob_codepoint_len_at(p, ci)
-            var cend = ci + cstep
-            if cend > plen:
-                cend = plen
-            if close == -1 and p.substring(ci, cend) == "]":
-                close = ci
-            ci = cend
-        if close > pend:
-            val class_str = p.substring(pend, close)
-            val seqlen = _glob_codepoint_len_at(s, si)
-            var end = si + seqlen
-            if end > slen:
-                end = slen
-            if _char_in_class(ch: s.substring(si, end), class_str: class_str):
-                return _glob_at(s: s, si: end, p: p, pi: close + 1)
-        return false
-
-    # Literal match (whole codepoint at `si` vs whole codepoint `pc`)
-    val sstep = _glob_codepoint_len_at(s, si)
-    var send = si + sstep
-    if send > slen:
-        send = slen
-    if s.substring(si, send) == pc:
-        return _glob_at(s: s, si: send, p: p, pi: pend)
-
-    false
 
 fn _char_in_class(ch: text, class_str: text) -> bool:
     # Match character against class: abc, a-z, !abc

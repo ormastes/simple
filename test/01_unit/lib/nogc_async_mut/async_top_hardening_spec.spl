@@ -1,0 +1,205 @@
+# Focused unit specification for top-level nogc_async_mut hardening (S94d).
+# Covers bounds checks, overflow/underflow guards, escaping/validation,
+# iterative glob backtracking, float parsing accuracy, and lifecycle invariants.
+
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.glob.{glob_match}
+use std.nogc_async_mut.aws_sigv4.{sigv4_uri_encode, sigv4_presign_get_url, sigv4_authorization_header, SigV4Header, parse_s3_error}
+use std.nogc_async_mut.oauth2.{oauth2_client_credentials_request, oauth2_get_token, oauth2_parse_retry_after}
+use std.nogc_async_mut.process_monitor.{read_proc_stat_linux, count_file_descriptors_linux, count_threads_linux, read_proc_status_rss_linux, sample_process, to_float as pm_to_float}
+use std.nogc_async_mut.resource_tracker.{resource_db_query_worst_cpu, resource_db_query_worst_memory, to_float as rt_to_float}
+use std.nogc_async_mut.process_limits.{ResourceProfile, apply_limits}
+use std.nogc_async_mut.config_parser.{parse_sdn_config, find_section}
+use std.nogc_async_mut.proton_session.{proton_session_request_new, proton_session_request_gate}
+use std.nogc_async_mut.allocator.{ArenaAllocator, PoolAllocator, SlabAllocator, align_up, is_power_of_2, next_power_of_2}
+use std.nogc_async_mut.array.{array_chunk, array_rotate_left, array_rotate_right}
+use std.nogc_async_mut.array_advanced.{array_median}
+use std.nogc_async_mut.actor_heap.{ActorHeap, HeapConfig}
+use std.nogc_async_mut.actor_scheduler.{ActorScheduler, ActorState}
+use std.nogc_async_mut.mailbox_actor.{PriorityMailbox, MailboxConfig, SEND_SUCCESS}
+use std.nogc_async_mut.gc.{GcConfig, GcStats}
+use std.nogc_async_mut.mimalloc.{mi_mallocn}
+use std.nogc_async_mut.mimalloc_page.{_new_page, _page_free_to_local}
+use std.nogc_async_mut.perf.{BenchmarkResult, run_benchmark}
+use std.nogc_async_mut.types.{Count, Nanos}
+use std.nogc_async_mut.db_atomic.{DbConfig, FileLock, atomic_read}
+
+describe "nogc_async_mut top-level hardening":
+    describe "glob_match iterative backtracking":
+        it "matches complex repeated wildcards quickly without recursion blowup":
+            expect(glob_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "*a*a*a*a*a*a*a*b")).to_be(true)
+            expect(glob_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaac", "*a*a*a*a*a*a*a*b")).to_be(false)
+            expect(glob_match("abc", "****")).to_be(true)
+            expect(glob_match("", "***")).to_be(true)
+            expect(glob_match("abc", "a**c")).to_be(true)
+
+        it "preserves UTF-8 and character class semantics":
+            expect(glob_match("café.txt", "caf?.txt")).to_be(true)
+            expect(glob_match("日report.txt", "?report.txt")).to_be(true)
+            expect(glob_match("é/x", "[!/]/x")).to_be(true)
+            expect(glob_match("foo", "[a-z]oo")).to_be(true)
+            expect(glob_match("foo", "[abc")).to_be(false)
+
+    describe "aws_sigv4 validation and encoding":
+        it "encodes bucket segment, UTF-8 bytes, and handles short datetime safely":
+            val url = sigv4_presign_get_url(
+                "https://s3.example.com", "s3.example.com", "my bucket", "a b.txt",
+                "AKIA", "SECRET", "us-east-1", "s3", "2026", 60
+            )
+            expect(url).to_contain("/my%20bucket/a%20b.txt?")
+            expect(url).to_contain("X-Amz-Signature=")
+            expect(sigv4_uri_encode("café", true)).to_equal("caf%C3%A9")
+
+        it "rejects CRLF control bytes in signing fields":
+            val bad_url = sigv4_presign_get_url(
+                "https://s3.example.com", "evil\r\nX-Inject: 1", "b", "k",
+                "AKIA", "SECRET", "us-east-1", "s3", "20261026T000000Z", 60
+            )
+            expect(bad_url).to_equal("")
+            val bad_hdr = sigv4_authorization_header(
+                "GET", "/", "", [SigV4Header(name: "host", value: "a\nb")],
+                "UNSIGNED-PAYLOAD", "AKIA", "SECRET", "us-east-1", "s3", "20261026T000000Z"
+            )
+            expect(bad_hdr).to_equal("")
+
+        it "finds closing xml tag only after opening tag":
+            val body = "</Code><Error><Code>AccessDenied</Code><Message>No</Message></Error>"
+            val info = parse_s3_error(body)
+            expect(info.code).to_equal("AccessDenied")
+            expect(info.message).to_equal("No")
+
+    describe "oauth2 guards":
+        it "percent-encodes tenant_id and rejects unsafe env var names":
+            val req = oauth2_client_credentials_request("a/b?x=1", "cid", "sec", "scope")
+            expect(req.1).to_contain("a%2Fb%3Fx%3D1")
+            val (ok, tok) = oauth2_get_token("t", "c", "BAD VAR", "s", "")
+            expect(ok).to_be(false)
+            expect(tok).to_equal("")
+
+        it "saturates retry-after parsing on huge integer strings":
+            expect(oauth2_parse_retry_after("999999999999999999999999999999")).to_equal(9223372036854775807)
+            expect(oauth2_parse_retry_after("120")).to_equal(120)
+            expect(oauth2_parse_retry_after("abc")).to_equal(0)
+
+    describe "process_monitor, resource_tracker, process_limits, config_parser":
+        it "rejects non-positive pids and saturates process_limits memory_bytes":
+            expect(read_proc_stat_linux(-1)).to_equal("")
+            expect(read_proc_stat_linux(0)).to_equal("")
+            expect(count_file_descriptors_linux(-5)).to_equal(0)
+            expect(count_threads_linux(-5)).to_equal(1)
+            expect(read_proc_status_rss_linux(0)).to_equal(0)
+            val m = sample_process(-1, 123)
+            expect(m.thread_count).to_equal(0)
+            expect(m.timestamp_ms).to_equal(123)
+            val huge_prof = ResourceProfile(
+                name: "huge", cpu_ms: -5, mem_mb: 9223372036854775807,
+                timeout_ms: -1, max_fds: -2, max_procs: -3
+            )
+            val lim = apply_limits("cmd", [], huge_prof)
+            expect(lim.2).to_equal(0)
+            expect(lim.3).to_equal(9223372036854775807)
+            expect(lim.4).to_equal(0)
+            expect(lim.5).to_equal(0)
+            expect(lim.6).to_equal(0)
+
+        it "guards non-positive resource queries and parses floats accurately":
+            expect(resource_db_query_worst_cpu(0).len()).to_equal(0)
+            expect(resource_db_query_worst_memory(-3).len()).to_equal(0)
+            expect(pm_to_float("1.25")).to_equal(1.25)
+            expect(pm_to_float("-0.5")).to_equal(-0.5)
+            expect(rt_to_float("1.5")).to_equal(1.5)
+            expect(rt_to_float("-2.25")).to_equal(-2.25)
+
+        it "rejects empty section headers and empty keys in config_parser":
+            val parsed = parse_sdn_config(":\n    : val\nvalid:\n    k: v\n")
+            expect(parsed.errors.len()).to_be_greater_than(0)
+            expect(find_section(parsed, "missing").is_none()).to_be(true)
+            expect(find_section(parsed, "valid").is_some()).to_be(true)
+
+    describe "proton_session request validation":
+        it "rejects path traversal, control bytes, and shell metacharacters":
+            val trav = proton_session_request_new("480", "steamapps/compatdata/../pfx", "hl2.exe", [])
+            expect(proton_session_request_gate(trav)).to_equal("invalid-compat-prefix")
+            val bad_exe = proton_session_request_new("480", "steamapps/compatdata/480/pfx", "../hl2.exe", [])
+            expect(proton_session_request_gate(bad_exe)).to_equal("invalid-executable-path")
+            val bad_arg = proton_session_request_new("480", "steamapps/compatdata/480/pfx", "hl2.exe", ["-novid;id"])
+            expect(proton_session_request_gate(bad_arg)).to_equal("invalid-launch-arg")
+            val ok_req = proton_session_request_new("480", "steamapps/compatdata/480/pfx", "hl2.exe", ["-novid"])
+            expect(proton_session_request_gate(ok_req)).to_equal("ready")
+
+    describe "allocator, gc, mimalloc, array arithmetic safety":
+        it "computes is_power_of_2 bitwise and caps next_power_of_2":
+            expect(is_power_of_2(1)).to_be(true)
+            expect(is_power_of_2(8)).to_be(true)
+            expect(is_power_of_2(6)).to_be(false)
+            expect(is_power_of_2(3)).to_be(false)
+            expect(is_power_of_2(0)).to_be(false)
+            expect(next_power_of_2(4611686018427387904)).to_equal(4611686018427387904)
+            expect(next_power_of_2(9223372036854775807)).to_equal(4611686018427387904)
+
+        it "guards arena/pool/slab/gc/mimalloc negative and overflow inputs":
+            var arena = ArenaAllocator.new(64)
+            expect(arena.allocate(-1, 8).is_none()).to_be(true)
+            expect(arena.allocate(9223372036854775807, 8).is_none()).to_be(true)
+            expect(align_up(9223372036854775807, 16)).to_equal(9223372036854775807)
+            val bad_pool = PoolAllocator.new(1024, 9223372036854775807)
+            expect(bad_pool.capacity).to_equal(0)
+            val slab = SlabAllocator.new()
+            expect(slab.find_size_class(-1)).to_equal(-1)
+            val cfg = GcConfig.with_heap_size(9223372036854775807)
+            expect(cfg.young_size + cfg.old_size).to_equal(9223372036854775807)
+            val stats = GcStats(
+                collections: -1, objects_allocated: 1, objects_freed: 2,
+                bytes_allocated: 10, bytes_freed: 20, young_collections: 0,
+                full_collections: 0, total_pause_time: 10, last_pause_time: 10
+            )
+            expect(stats.avg_pause_time()).to_equal(0)
+            expect(stats.survival_rate()).to_equal(0.0)
+            expect(mi_mallocn(-2, 8).is_none()).to_be(true)
+            expect(mi_mallocn(2, 9223372036854775807).is_none()).to_be(true)
+            val empty_page = _new_page(64, 1, 0)
+            val freed = _page_free_to_local(empty_page, [0u8; 64])
+            expect(freed.used).to_equal(0)
+
+        it "handles overflowing chunk size, negative rotation, and extreme median":
+            expect(array_chunk([1, 2, 3], 9223372036854775807)).to_equal([[1, 2, 3]])
+            expect(array_rotate_left([1, 2, 3, 4], -1)).to_equal([4, 1, 2, 3])
+            expect(array_rotate_right([1, 2, 3, 4], -1)).to_equal([2, 3, 4, 1])
+            expect(array_median([9223372036854775805, 9223372036854775807])).to_equal(9223372036854775806)
+
+    describe "actor_heap, actor_scheduler, mailbox_actor, perf, db_atomic":
+        it "rejects negative/overflowing actor heap allocations":
+            var heap = ActorHeap.new(HeapConfig.small())
+            expect(heap.allocate(-16).is_success()).to_be(false)
+            expect(heap.allocate(9223372036854775807).is_success()).to_be(false)
+            expect(heap.used_bytes.value).to_equal(0)
+
+        it "prevents double-terminate count corruption and dead actor resurrection":
+            var sched = ActorScheduler.default()
+            val id = sched.spawn_actor("worker")
+            sched.terminate(id)
+            sched.terminate(id)
+            expect(sched.actor_count()).to_equal(0)
+            expect(sched.get_stats().total_actors_terminated.value).to_equal(1)
+            sched.resume_actor(id)
+            expect(sched.has_runnable()).to_be(false)
+
+        it "clamps negative mailbox message sizes":
+            var mb = PriorityMailbox.new(MailboxConfig.default())
+            expect(mb.send_normal(1, -50, None)).to_equal(SEND_SUCCESS)
+            expect(mb.get_stats().off_heap_bytes.value).to_equal(0)
+
+        it "guards benchmark negative iterations and non-positive mean time":
+            val br = run_benchmark("neg", -5, fn(): ())
+            expect(br.iterations.value).to_equal(0)
+            val res = BenchmarkResult(
+                name: "x", iterations: Count(value: 1), mean_time_ns: Nanos(value: -1),
+                min_time_ns: Nanos(value: 0), max_time_ns: Nanos(value: 0), stddev_ns: Nanos(value: 1)
+            )
+            expect(res.ops_per_second()).to_equal(0.0)
+            expect(res.coefficient_of_variation()).to_equal(0.0)
+
+        it "rejects negative lock timeout in FileLock.acquire":
+            match FileLock.acquire("/tmp/nonexistent_async_top_test.sdn", -1):
+                case Ok(_): expect(false).to_be(true)
+                case Err(msg): expect(msg).to_contain("negative")

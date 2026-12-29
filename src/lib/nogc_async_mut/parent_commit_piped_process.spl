@@ -153,17 +153,25 @@ impl ParentCommitPipedResultReaderV1:
         # prior parent scheduling budget.  Scan them before requiring another
         # child write; otherwise an idle child could strand an accepted result.
         val input = self.pending + chunk
+        val input_byte_len = input.byte_len()
         self.pending = ""
+        var pending_parts: [text] = []
+        var pending_len: i64 = 0
         var i = 0
-        while i < input.len():
+        while i < input_byte_len:
             if processed >= max_lines:
-                val suffix = input.substring(i, input.byte_len())
-                if self.pending.len() + suffix.len() > self.max_line_bytes:
+                val remaining = input_byte_len - i
+                if pending_len + remaining > self.max_line_bytes:
                     self.pending = ""
                     self.dropping_oversize_line = true
                     return parent_commit_piped_read_result_v1(false, accepted,
                         rejected + 1, 0, "pending-text-overflow")
-                self.pending = self.pending + suffix
+                val suffix = input.substring(i, input_byte_len)
+                if pending_parts.len() > 0:
+                    pending_parts.push(suffix)
+                    self.pending = pending_parts.join("")
+                else:
+                    self.pending = suffix
                 self.observe_pending_high_water()
                 return parent_commit_piped_read_result_v1(true, accepted, rejected,
                     self.pending.len(), "")
@@ -174,21 +182,27 @@ impl ParentCommitPipedResultReaderV1:
                     self.dropping_oversize_line = false
                 continue
             if ch != "\n":
-                if self.pending.len() >= self.max_line_bytes:
-                    self.pending = ""
+                if pending_len >= self.max_line_bytes:
+                    pending_parts = []
+                    pending_len = 0
                     self.dropping_oversize_line = true
                     rejected = rejected + 1
                 else:
-                    self.pending = self.pending + ch
-                    self.observe_pending_high_water()
+                    pending_parts.push(ch)
+                    pending_len = pending_len + 1
+                    if pending_len > self.pending_high_water_bytes:
+                        self.pending_high_water_bytes = pending_len
                 continue
             processed = processed + 1
+            val line = pending_parts.join("")
+            pending_parts = []
+            pending_len = 0
             var decoded_ok = false
             var decoded_wire: [u8] = []
             var authenticated = not self.auth_required
             if self.auth_required:
                 val decoded_auth = decode_process_transfer_authenticated_text_line(
-                    self.pending, ParallelExecutionDomain.Parent)
+                    line, ParallelExecutionDomain.Parent)
                 decoded_ok = decoded_auth.ok
                 decoded_wire = decoded_auth.wire
                 authenticated = decoded_auth.ok and process_transfer_frame_authenticated(
@@ -196,15 +210,17 @@ impl ParentCommitPipedResultReaderV1:
                     decoded_auth.wire, decoded_auth.tag)
             else:
                 val decoded = decode_process_transfer_text_line(
-                    self.pending, ParallelExecutionDomain.Parent)
+                    line, ParallelExecutionDomain.Parent)
                 decoded_ok = decoded.ok
                 decoded_wire = decoded.wire
-            self.pending = ""
             if not decoded_ok or not authenticated
                     or not self.inbox.offer_process_result_frame(decoded_wire):
                 rejected = rejected + 1
             else:
                 accepted = accepted + 1
+        if pending_len > 0:
+            self.pending = pending_parts.join("")
+            self.observe_pending_high_water()
         parent_commit_piped_read_result_v1(true, accepted, rejected,
             self.pending.len(), "")
 
