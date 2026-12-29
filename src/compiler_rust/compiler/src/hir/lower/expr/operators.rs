@@ -812,6 +812,39 @@ impl Lowerer {
             {
                 TypeId::F64
             }
+            // Narrow unsigned (`u8`/`u16`/`u32`) beside a signed integer in `/`
+            // or `%` widens the unsigned operand by value and performs signed
+            // 64-bit arithmetic, so the expression result is `i64` unless the
+            // RHS is a non-negative plain integer literal fitting in the narrow
+            // unsigned LHS (e.g. `x_u32 / 2`, which keeps `u32`).
+            // Bug: doc/08_tracking/bug/seed_narrow_unsigned_beside_i64_divides_unsigned_2026-12-26.md
+            ast::BinOp::Div | ast::BinOp::Mod
+                if matches!(left_hir.ty, TypeId::U8 | TypeId::U16 | TypeId::U32)
+                    && matches!(
+                        right_hir.ty,
+                        TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64
+                    ) =>
+            {
+                let max_val: i64 = match left_hir.ty {
+                    TypeId::U8 => 0xFF,
+                    TypeId::U16 => 0xFFFF,
+                    TypeId::U32 => 0xFFFF_FFFF,
+                    _ => unreachable!(),
+                };
+                let rhs_in_range_lit = matches!(right_hir.kind, HirExprKind::Integer(n) if (0..=max_val).contains(&n))
+                    && matches!(right, Expr::Integer(_));
+                if rhs_in_range_lit {
+                    left_hir.ty
+                } else {
+                    TypeId::I64
+                }
+            }
+            ast::BinOp::Div | ast::BinOp::Mod
+                if matches!(left_hir.ty, TypeId::I8 | TypeId::I16 | TypeId::I32)
+                    && matches!(right_hir.ty, TypeId::U8 | TypeId::U16 | TypeId::U32) =>
+            {
+                TypeId::I64
+            }
             _ => left_hir.ty,
         };
 
