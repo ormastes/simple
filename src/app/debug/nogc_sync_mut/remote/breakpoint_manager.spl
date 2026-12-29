@@ -6,6 +6,11 @@
 use app.debug.remote.protocol.gdb_mi.GdbMiClient
 use app.debug.remote.protocol.gdb_mi_parser.{GdbMiParser, parse_hex_value}
 
+val BP_MGR_MAX_BREAKPOINTS: i64 = 4096
+
+fn _bp_has_ctrl(value: text) -> bool:
+    value.contains("\0") or value.contains("\r") or value.contains("\n")
+
 # Information about a single breakpoint
 class BreakpointInfo:
     id: i64
@@ -90,6 +95,8 @@ impl BreakpointManager:
     # Add a line breakpoint at file:line.
     # Returns breakpoint ID on success, or error text.
     me add_breakpoint(file: text, line: i64) -> Result<i64, text>:
+        if self.count() >= BP_MGR_MAX_BREAKPOINTS:
+            return Err("breakpoint manager capacity reached")
         val location = "{file}:{line}"
         val gdb_id = self.gdb.set_breakpoint(location)?
         val bp_id = gdb_id
@@ -102,10 +109,16 @@ impl BreakpointManager:
     # Add a conditional breakpoint at file:line with a condition expression.
     # The condition is evaluated by GDB each time the breakpoint is hit.
     me add_conditional_breakpoint(file: text, line: i64, condition: text) -> Result<i64, text>:
+        if self.count() >= BP_MGR_MAX_BREAKPOINTS:
+            return Err("breakpoint manager capacity reached")
+        if _bp_has_ctrl(file) or _bp_has_ctrl(condition):
+            return Err("breakpoint argument must not contain control characters")
         val location = "{file}:{line}"
+        val cond_arg = GdbMiClient.quote_mi_argument(condition)
+        val loc_arg = GdbMiClient.quote_mi_argument(location)
 
         # Insert breakpoint with condition flag
-        val data = self.gdb.send_command("break-insert -c \"{condition}\" {location}")?
+        val data = self.gdb.send_command("break-insert -c {cond_arg} {loc_arg}")?
         val bkpt_raw = data.get("bkpt") ?? "{}"
         val bkpt = GdbMiParser.parse_kv_pairs(bkpt_raw)
         val bp_id_val = (bkpt.get("number") ?? "0").parse_int() ?? 0
@@ -119,6 +132,8 @@ impl BreakpointManager:
 
     # Add a breakpoint at the start of a named function.
     me add_function_breakpoint(func_name: text) -> Result<i64, text>:
+        if self.count() >= BP_MGR_MAX_BREAKPOINTS:
+            return Err("breakpoint manager capacity reached")
         val gdb_id = self.gdb.set_breakpoint(func_name)?
         val bp_id = gdb_id
 
@@ -129,10 +144,15 @@ impl BreakpointManager:
 
     # Add a temporary breakpoint that auto-deletes after first hit.
     me add_temporary_breakpoint(file: text, line: i64) -> Result<i64, text>:
+        if self.count() >= BP_MGR_MAX_BREAKPOINTS:
+            return Err("breakpoint manager capacity reached")
+        if _bp_has_ctrl(file):
+            return Err("breakpoint file must not contain control characters")
         val location = "{file}:{line}"
+        val loc_arg = GdbMiClient.quote_mi_argument(location)
 
         # -t flag creates a temporary breakpoint
-        val data = self.gdb.send_command("break-insert -t {location}")?
+        val data = self.gdb.send_command("break-insert -t {loc_arg}")?
         val bkpt_raw = data.get("bkpt") ?? "{}"
         val bkpt = GdbMiParser.parse_kv_pairs(bkpt_raw)
         val bp_id_val = (bkpt.get("number") ?? "0").parse_int() ?? 0
@@ -231,23 +251,33 @@ impl BreakpointManager:
         self.gdb.send_command("break-after {bp_id} {ignore_count}")?
         Ok("breakpoint {bp_id} will stop after {count} hits")
 
+    # Build a single-line GDB MI command that sets a logpoint without
+    # double-escaping the newline or interpreting message '%' as printf format.
+    static fn format_log_message_command(bp_id: i64, message: text) -> Result<text, text>:
+        if _bp_has_ctrl(message):
+            return Err("log message must not contain control characters")
+        val msg_arg = GdbMiClient.quote_mi_argument(message)
+        val console_cmd = "commands {bp_id}\nprintf \"%s\\n\", {msg_arg}\ncontinue\nend"
+        val console_arg = GdbMiClient.quote_mi_argument(console_cmd)
+        Ok("interpreter-exec console {console_arg}")
+
     # Set a log message on a breakpoint (GDB "commands" for a breakpoint).
     # When hit, GDB prints the message instead of stopping.
     me set_log_message(bp_id: i64, message: text) -> Result<text, text>:
-        # Use GDB's dprintf-style: make the breakpoint a log point
-        # We use break-commands to attach print + continue commands
+        val cmd = BreakpointManager.format_log_message_command(bp_id, message)?
+        self.gdb.send_command(cmd)?
         if self.breakpoints.contains_key("{bp_id}"):
             val info = self.breakpoints["{bp_id}"]
             info.log_message = message
             self.breakpoints["{bp_id}"] = info
-
-        # Set commands on the breakpoint via console interpreter
-        self.gdb.send_command("interpreter-exec console \"commands {bp_id}\nprintf \\\"{message}\\\\n\\\"\ncontinue\nend\"")?
         Ok("log message set on breakpoint {bp_id}")
 
     # Modify the condition expression on an existing breakpoint.
     me set_condition(bp_id: i64, condition: text) -> Result<text, text>:
-        self.gdb.send_command("break-condition {bp_id} {condition}")?
+        if _bp_has_ctrl(condition):
+            return Err("breakpoint condition must not contain control characters")
+        val cond_arg = GdbMiClient.quote_mi_argument(condition)
+        self.gdb.send_command("break-condition {bp_id} {cond_arg}")?
         if self.breakpoints.contains_key("{bp_id}"):
             val info = self.breakpoints["{bp_id}"]
             info.condition = condition
