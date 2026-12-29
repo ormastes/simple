@@ -87,13 +87,17 @@ fn _ace_is_deny(kind: i64) -> bool:
 # Address of the trustee SID inside an ACE, or 0 when the type's layout is not known.
 # Basic and callback ACEs (0, 1, 9, 10) carry it at +8; object ACEs (5, 6, 11, 12) after
 # a flags word and up to two GUIDs.
-fn _ace_sid(ace: i64, kind: i64) -> i64:
-    if kind == 0 or kind == 1 or kind == 9 or kind == 10: return ace + 8
+fn _ace_sid(ace: i64, kind: i64, ace_end: i64) -> i64:
+    if kind == 0 or kind == 1 or kind == 9 or kind == 10:
+        if ace + 16 > ace_end: return 0
+        return ace + 8
     if kind == 5 or kind == 6 or kind == 11 or kind == 12:
+        if ace + 12 > ace_end: return 0
         val flags = sec_u32_v1(ace + 8)
         var offset = ace + 12
         if (flags & 1) != 0: offset = offset + 16
         if (flags & 2) != 0: offset = offset + 16
+        if offset + 8 > ace_end: return 0
         return offset
     0
 
@@ -101,14 +105,18 @@ fn _ace_sid(ace: i64, kind: i64) -> i64:
 pub fn sosix_windows_dacl_has_scope_ace_v1(acl: SosixWindowsAclV1) -> Result<SosixContainFlagV1, text>:
     val dacl = acl.value
     if dacl == 0: return Ok(SosixContainFlagV1(false))
+    val acl_size = sec_u16_v1(dacl + 2)
+    if acl_size < 8: return Err("dacl-unreadable")
+    val acl_end = dacl + acl_size
     val count = sec_u16_v1(dacl + 4)
     var ace = dacl + 8
     var index = 0
     var found = false
     while index < count and index < 4096:
+        if ace + 8 > acl_end: return Err("dacl-unreadable")
         val size = sec_u16_v1(ace + 2)
-        if size < 8: return Err("dacl-unreadable")
-        val sid = _ace_sid(ace, sec_u8_v1(ace))
+        if size < 8 or ace + size > acl_end: return Err("dacl-unreadable")
+        val sid = _ace_sid(ace, sec_u8_v1(ace), ace + size)
         if sid != 0 and sec_sid_text_v1(sid).starts_with("{_SID_PREFIX}-"): found = true
         ace = ace + size
         index = index + 1
@@ -130,27 +138,35 @@ pub fn sosix_windows_dacl_grants_world_write_v1(acl: SosixWindowsAclV1) -> Resul
     var failed = groups == 0 or everyone == 0 or users == 0 or authenticated == 0
     if not failed:
         val logon = _logon_sid_in(groups)
-        val count = sec_u16_v1(dacl + 4)
-        var ace = dacl + 8
-        var index = 0
-        while index < count and index < 4096:
-            val kind = sec_u8_v1(ace)
-            val size = sec_u16_v1(ace + 2)
-            if size < 8:
-                failed = true
-                break
-            if not _ace_is_deny(kind):
-                val sid = _ace_sid(ace, kind)
-                if sid == 0:
-                    # unknown or unlocatable allow-like ACE: fail closed
-                    verdict = true
+        val acl_size = sec_u16_v1(dacl + 2)
+        if acl_size < 8:
+            failed = true
+        else:
+            val acl_end = dacl + acl_size
+            val count = sec_u16_v1(dacl + 4)
+            var ace = dacl + 8
+            var index = 0
+            while index < count and index < 4096:
+                if ace + 8 > acl_end:
+                    failed = true
                     break
-                if (sec_u32_v1(ace + 4) & _WRITE_BITS) != 0:
-                    if sec_sid_equal_v1(sid, everyone) or sec_sid_equal_v1(sid, users) or sec_sid_equal_v1(sid, authenticated) or (logon != 0 and sec_sid_equal_v1(sid, logon)):
+                val kind = sec_u8_v1(ace)
+                val size = sec_u16_v1(ace + 2)
+                if size < 8 or ace + size > acl_end:
+                    failed = true
+                    break
+                if not _ace_is_deny(kind):
+                    val sid = _ace_sid(ace, kind, ace + size)
+                    if sid == 0:
+                        # unknown or unlocatable allow-like ACE: fail closed
                         verdict = true
                         break
-            ace = ace + size
-            index = index + 1
+                    if (sec_u32_v1(ace + 4) & _WRITE_BITS) != 0:
+                        if sec_sid_equal_v1(sid, everyone) or sec_sid_equal_v1(sid, users) or sec_sid_equal_v1(sid, authenticated) or (logon != 0 and sec_sid_equal_v1(sid, logon)):
+                            verdict = true
+                            break
+                ace = ace + size
+                index = index + 1
     sec_local_free_v1(everyone)
     sec_local_free_v1(users)
     sec_local_free_v1(authenticated)
@@ -218,7 +234,7 @@ fn _verify(restricted: i64, expected: [i64]) -> text:
     var rid = 0
     if sid != 0:
         val subs = sec_u8_v1(sid + 1)
-        if subs >= 1: rid = sec_u32_v1(sid + 8 + (subs - 1) * 4)
+        if subs >= 1 and subs <= 15: rid = sec_u32_v1(sid + 8 + (subs - 1) * 4)
     sec_free_v1(integrity)
     if rid != SEC_LOW_INTEGRITY_RID_V1: return "token-integrity-not-low"
     val groups = sec_token_info_v1(restricted, _TOKEN_RESTRICTED_SIDS)

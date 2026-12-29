@@ -113,13 +113,17 @@ pub fn sosix_fs_grant_contained_write_v1(empty_dir: text, scope: text) -> text:
 # True when the path's DACL already holds an allow ACE for the reader SID with the read bits.
 fn _has_reader_ace(dacl: i64, reader: i64) -> bool:
     if dacl == 0: return false
+    val acl_size = sec_u16_v1(dacl + 2)
+    if acl_size < 8: return false
     val count = sec_u16_v1(dacl + 4)
+    val acl_end = dacl + acl_size
     var ace = dacl + 8
     var index = 0
     while index < count and index < 4096:
+        if ace + 8 > acl_end: return false
         val size = sec_u16_v1(ace + 2)
-        if size < 8: return false
-        if sec_u8_v1(ace) == 0 and (sec_u32_v1(ace + 4) & _READ_EXEC_MASK) == _READ_EXEC_MASK:
+        if size < 8 or ace + size > acl_end: return false
+        if size >= 16 and sec_u8_v1(ace) == 0 and (sec_u32_v1(ace + 4) & _READ_EXEC_MASK) == _READ_EXEC_MASK:
             if sec_sid_equal_v1(ace + 8, reader): return true
         ace = ace + size
         index = index + 1
@@ -168,7 +172,8 @@ pub fn sosix_fs_grant_contained_read_v1(tree: text) -> text:
                         reason = children.unwrap_err()
                     else:
                         for child in children.unwrap():
-                            pending.push(_join(current, child))
+                            if child != "." and child != "..":
+                                pending.push(_join(current, child))
     sec_local_free_v1(reader)
     reason
 
@@ -179,7 +184,7 @@ fn _join(parent: text, child: text) -> text:
 
 # Entry names of a directory; an unlistable directory is a refusal, never an empty one.
 fn _list(path: text) -> Result<[text], text>:
-    var listed: [text]? = nil
+    var listed: [text]? = None
     unsafe(capabilities: [ffi]):
         listed = rt_dir_list(_native(path))
     if listed.is_none(): return Err("grant-target-unlistable")

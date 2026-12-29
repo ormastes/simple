@@ -27,7 +27,7 @@ const _GRACE_MS = 15000
 const _EXIT_CODE = 37
 const _MODE_DIR_OWNER_ONLY = 448   # 0o700
 const _BITS_PERM = 511             # 0o777
-const _BITS_WORLD_WRITE = 2        # 0o002
+const _BITS_GROUP_OTHER_WRITE = 18 # 0o022
 
 struct LinuxHostCapsV1:
     probed: bool
@@ -103,6 +103,7 @@ fn _parse_nonneg(value: text) -> i64:
     while i < trimmed.byte_len():
         val d = trimmed.char_code_at(i) - 48
         if d < 0 or d > 9: return -1
+        if total > (9223372036854775807 - d) / 10: return -1
         total = total * 10 + d
         i = i + 1
     total
@@ -248,8 +249,8 @@ fn _launcher_script() -> text:
         "    env_list = sys.argv[idx+1:idx+1+n_e]",
         "    prog_argv = sys.argv[idx+1+n_e:]",
         "    if not prog_argv: os._exit(126)",
-        "    ofd = os.open(outp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
-        "    efd = os.open(errp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+        "    ofd = os.open(outp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)",
+        "    efd = os.open(errp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)",
         "    nfd = os.open('/dev/null', os.O_RDONLY)",
         "    os.chdir(cwd)",
         "    if cg:",
@@ -267,8 +268,10 @@ fn _launcher_script() -> text:
         "        rfd = libc.syscall(444, ctypes.c_char_p(attr), len(attr), 0)",
         "        if rfd < 0: os._exit(126)",
         "        for p in wdirs + ['/dev/null']:",
-        "            if not os.path.exists(p): continue",
-        "            pfd = os.open(p, os.O_PATH | os.O_CLOEXEC)",
+        "            if p != '/dev/null':",
+        "                pfd = os.open(p, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)",
+        "            else:",
+        "                pfd = os.open(p, os.O_PATH | os.O_CLOEXEC)",
         "            allow = wm if os.path.isdir(p) else ((1<<1) | ((1<<14) if abi >= 3 else 0))",
         "            rule = struct.pack('<Qi', allow, pfd)",
         "            rc = libc.syscall(445, rfd, 1, ctypes.c_char_p(rule), 0)",
@@ -321,7 +324,14 @@ fn _configure_cgroup(cg: text, limits: SosixContainLimitsV1, caps: LinuxHostCaps
             return "containment-cgroup-pids-verify-failed"
     if caps.has_cgroup_cpu and limits.cpu_rate.value > 0:
         val period: i64 = 100000
-        var quota: i64 = limits.cpu_rate.value * caps.cpu_count * 10
+        if caps.cpu_count <= 0 or limits.cpu_rate.value > 9223372036854775807 / caps.cpu_count:
+            val _r = dir_remove(cg, false)
+            return "containment-cgroup-cpu-limit-failed"
+        val scaled = limits.cpu_rate.value * caps.cpu_count
+        if scaled > 9223372036854775807 / 10:
+            val _r = dir_remove(cg, false)
+            return "containment-cgroup-cpu-limit-failed"
+        var quota: i64 = scaled * 10
         if quota < 1000: quota = 1000
         val expected = quota.to_string() + " " + period.to_string()
         if not file_write_text(cg + "/cpu.max", expected):
@@ -349,7 +359,7 @@ fn _dirs_refusal(request: SosixContainRequestV1) -> text:
                 return SOSIX_CONTAIN_REASON_WRITABLE_NOT_GRANTED_V1
         for dir in request.readonly_dirs:
             val mode = file_mode_bits(dir)
-            if mode < 0 or (mode & _BITS_WORLD_WRITE) != 0:
+            if mode < 0 or (mode & _BITS_GROUP_OTHER_WRITE) != 0:
                 return "containment-request-invalid"
     ""
 
@@ -360,8 +370,11 @@ fn _update_slot(index: i64) -> Result<LinuxContainSlotV1, text>:
     val now = time_now_monotonic_ms()
     if slot.timeout_ms > 0 and not slot.terminal and not slot.timed_out and now - slot.started_ms >= slot.timeout_ms:
         slot.timed_out = true
+        var killed = false
         if slot.cgroup_dir != "":
-            val _k = _cgroup_kill(slot.cgroup_dir)
+            killed = _cgroup_kill(slot.cgroup_dir)
+        if not killed:
+            val _kt = process_kill_tree(slot.pid)
         val _kp = process_kill(slot.pid)
     if not slot.leader_reaped:
         val waited = process_wait(slot.pid, 1)
