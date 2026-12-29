@@ -34,21 +34,50 @@ use std.nogc_sync_mut.sbom.sbom_model.{
 # Path + checksum helpers
 # ============================================================================
 
+fn _has_control_byte(s: text) -> bool:
+    for i in 0..s.byte_len():
+        val b = s.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+    false
+
+fn _has_windows_drive_prefix(s: text) -> bool:
+    if s.byte_len() < 2:
+        return false
+    val c0 = s.byte_at(0) as i64
+    val is_alpha = (c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122)
+    is_alpha and (s.byte_at(1) as i64) == 58
+
+fn _is_safe_sbom_rel_path(rel_path: text) -> bool:
+    if rel_path == "" or rel_path.starts_with("/") or rel_path.contains("\\"):
+        return false
+    if _has_control_byte(rel_path) or _has_windows_drive_prefix(rel_path):
+        return false
+    for seg in rel_path.split("/"):
+        if seg == ".." or seg == "":
+            return false
+    true
+
 fn join_root_path(root_dir: text, rel_path: text) -> text:
     """Join root dir + relative path with exactly one separating '/'.
-    Assumes rel_path has no leading '/' and root_dir has no trailing '/' —
-    both true for every call site in this module and its spec."""
+    Rejects absolute paths, Windows drive prefixes, backslashes, control
+    bytes, and parent-directory traversal by returning ""."""
+    if not _is_safe_sbom_rel_path(rel_path):
+        return ""
+    if _has_control_byte(root_dir):
+        return ""
     if root_dir == "":
         rel_path
     else:
         root_dir + "/" + rel_path
 
 fn sha256_hex_of_file(root_dir: text, rel_path: text) -> text:
-    """sha256 hex digest of the file's content. A missing file reads as ""
-    (io_runtime.read_file's documented miss behavior) and hashes to the
-    sha256("") constant — this module does not treat a missing file as an
-    error; callers who need that must check existence beforehand."""
+    """sha256 hex digest of the file's content. A missing or unsafe path
+    hashes to the sha256("") constant — this module does not treat a missing
+    file as an error; callers who need that must check existence beforehand."""
     val full_path = join_root_path(root_dir, rel_path)
+    if full_path == "":
+        return sha256_text("")
     val content = read_file(full_path)
     sha256_text(content)
 
@@ -99,25 +128,25 @@ fn build_file_packages(root_dir: text, files: [text], id_fn_is_vendor: bool) -> 
             files_analyzed: true,
             checksums: [make_sha256_checksum(digest)]
         )
-        out = out.push(pkg)
+        out.push(pkg)
         i = i + 1
     out
 
 fn build_relationships(file_packages: [SbomPackage], vendor_packages: [SbomPackage]) -> [SbomRelationship]:
     var out: [SbomRelationship] = []
-    out = out.push(SbomRelationship(
+    out.push(SbomRelationship(
         spdx_element_id: document_id(),
         related_spdx_element_id: root_package_id(),
         relationship_type: "DESCRIBES"
     ))
     for fp in file_packages:
-        out = out.push(SbomRelationship(
+        out.push(SbomRelationship(
             spdx_element_id: root_package_id(),
             related_spdx_element_id: fp.spdx_id,
             relationship_type: "CONTAINS"
         ))
     for vp in vendor_packages:
-        out = out.push(SbomRelationship(
+        out.push(SbomRelationship(
             spdx_element_id: root_package_id(),
             related_spdx_element_id: vp.spdx_id,
             relationship_type: "DEPENDS_ON"
@@ -147,9 +176,9 @@ fn generate_sbom_document(
     )
     var packages: [SbomPackage] = [root_pkg]
     for fp in file_packages:
-        packages = packages.push(fp)
+        packages.push(fp)
     for vp in vendor_packages:
-        packages = packages.push(vp)
+        packages.push(vp)
     val relationships = build_relationships(file_packages, vendor_packages)
     SbomDocument(
         spdx_version: "SPDX-2.3",
