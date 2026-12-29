@@ -102,3 +102,13 @@ natively and record non-zero allocation and capacity deltas.
 The reproduction above runs `--mode=interpreter`. There the counters are still missing on rc.78:
 `run test/fixtures/native_heap_counters/array_growth.spl` ends with
 `unbound extern function: rt_heap_alloc_count (no runtime binding)`, rc 1.
+
+## 2026-12-30 — closed (Wave 5F-26)
+
+Verified on genuine Stage-2 `simple` (`sha256=a302cade03a41b4d38de11bb560657b0dcc32c20218b193dad566afdb5c65528`, `source_sha=22f83b6c195eea7b55869a98cc67b3d157056a66`, provenance `087179d9` `pure-simple`, sanity `e24c4693` `pass`), which includes the `interpreter_run_abi.spl` binding fix:
+- `S2 run test/fixtures/native_heap_counters/array_growth.spl`: `alloc=true capacity=true len=64` (`rc=0`).
+- `test/01_unit/runtime/native_heap_counters_growth_native_spec.spl` (`SIMPLE_NATIVE_COMPILER=S2`): `1/1 PASS`.
+- `test/01_unit/runtime/native_heap_counters_scale_native_spec.spl` (`SIMPLE_NATIVE_COMPILER=S2`): `1/1 PASS`.
+- `test/01_unit/compiler/backend/interpreter_heap_counter_abi_spec.spl`: `2/2 PASS`.
+- `WidgetDrawIrStorage` / AC-6 storage receipt remains tracked in feature `FR-UI-RETAINED-WIDGET-DRAW-IR-0001`.
+- Evidence: `doc/08_tracking/evidence/wave5f26_cli_imports_and_stale_p2s_2026-12-30.md`.
