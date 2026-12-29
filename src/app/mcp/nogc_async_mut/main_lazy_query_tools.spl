@@ -41,12 +41,48 @@ fn _mcp_render_context_pack(format: text, file: text, target: text, line_count: 
         return "# Context Pack\n\nsource: " + file + "\nline_count: " + str(line_count) + "\ntarget: " + target + "\ntarget_lines: " + target_report + "\n\n" + content
     "source: " + file + "\nline_count: " + str(line_count) + "\ntarget: " + target + "\ntarget_lines: " + target_report + "\n\n" + content
 
+fn _mcp_json_ctrl_escape(b: i64) -> text:
+    if b == 10:
+        return "\\n"
+    if b == 13:
+        return "\\r"
+    if b == 9:
+        return "\\t"
+    val hex = "0123456789ABCDEF"
+    val hi = b / 16
+    val lo = b % 16
+    "\\u00" + hex.substring(hi, hi + 1) + hex.substring(lo, lo + 1)
+
 fn _mcp_json_escape(value: text) -> text:
-    if not value.contains("\\") and not value.contains("\"") and not value.contains("\n"):
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            break
+        i = i + 1
+    if i == n:
         return value
-    var escaped = value.replace("\\", "\\\\")
-    escaped = escaped.replace("\"", "\\\"")
-    escaped.replace("\n", "\\n")
+    var parts: [text] = []
+    if i > 0:
+        parts.push(value.substring(0, i))
+    var span_start = i
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            if i > span_start:
+                parts.push(value.substring(span_start, i))
+            if b == 34:
+                parts.push("\\\"")
+            elif b == 92:
+                parts.push("\\\\")
+            else:
+                parts.push(_mcp_json_ctrl_escape(b))
+            span_start = i + 1
+        i = i + 1
+    if span_start < n:
+        parts.push(value.substring(span_start, n))
+    parts.join("")
 
 fn _mcp_render_ponytail_report(path: text, mode: text, report: text, format: text) -> text:
     if format == "json":
@@ -403,7 +439,7 @@ pub fn handle_simple_context(id: text, body: text) -> text:
         ctx_args.push("--db=" + db_path)
     if source_filter != "":
         ctx_args.push("--source-filter=" + source_filter)
-    val (ctx_out, ctx_err, ctx_exit) = process_run_timeout(_mcp_find_simple_binary(), ctx_args, 15000)
+    val (ctx_out, ctx_err, ctx_exit) = process_run_bounded(_mcp_find_simple_binary(), ctx_args, 15000, 4194304)
     var target_report = "none"
     if target != "":
         target_report = "requested"
@@ -418,7 +454,7 @@ pub fn handle_simple_context(id: text, body: text) -> text:
 
     # 3. Diagnostics
     if not sourceless_sql_query:
-        val (check_stdout, check_stderr, check_exit) = process_run_timeout(_mcp_find_simple_binary(), ["check", file], 10000)
+        val (check_stdout, check_stderr, check_exit) = process_run_bounded(_mcp_find_simple_binary(), ["check", file], 10000, 4194304)
         val check_out = check_stdout + check_stderr
         out_parts.push("\n--- Diagnostics ---\n")
         if check_exit == 0:
@@ -552,7 +588,7 @@ fn _simple_pipe_context_sql_query(query: text, db_path: text, source_filter: tex
         args.push("--json")
     else:
         args.push("--text")
-    val (out, err, exit_code) = process_run_timeout(_mcp_find_simple_binary(), args, 15000)
+    val (out, err, exit_code) = process_run_bounded(_mcp_find_simple_binary(), args, 15000, 4194304)
     "-- simple_pipe codebase db exit=" + str(exit_code) + " --\n" + out + err
 
 fn handle_simple_pipe_codebase(id: text, body: text) -> text:

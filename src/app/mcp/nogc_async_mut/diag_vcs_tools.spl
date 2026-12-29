@@ -7,7 +7,7 @@
 #   simple_new    - jj new with baseline diagnostic snapshot
 
 use std.io.{file_read}
-use std.nogc_async_mut.io.process_ops.{shell}
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
 use std.io.{cwd}
 use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, parse_int_arg, min_int, extract_arg, make_tool_result, make_error_response, make_tool_schema_multi}
 use std.nogc_async_mut.mcp.helpers.{escape_json}
@@ -67,44 +67,68 @@ fn schema_simple_new() -> text:
     make_tool_schema_multi("simple_new", "Create new jj revision with baseline diagnostic snapshot", props, "[]", false, false, false)
 
 # ============================================================================
-# Local jj runner (same pattern as mcp_jj/jj_runner.spl)
+# Local jj runner (literal argv, no shell, bounded timeout/output)
 # ============================================================================
 
-fn jj_cmd(args_str: text) -> text:
-    val cmd = "jj --no-pager --color never " + args_str + " 2>&1"
-    val result = shell(cmd)
-    result.stdout ?? ""
+fn _diag_vcs_is_safe_operand(value: text) -> bool:
+    if value.contains("\u{0}"):
+        return false
+    val t = value.trim()
+    if t.starts_with("-"):
+        return false
+    true
 
-fn jj_cmd_exit(args_str: text) -> i64:
-    val cmd = "jj --no-pager --color never " + args_str + " 2>&1"
-    val result = shell(cmd)
-    result.exit_code ?? 1
+fn _diag_jj_run_in(args: [text], repo_path: text, timeout_ms: i64) -> (text, i64):
+    var argv: [text] = ["--no-pager", "--color", "never"]
+    if repo_path != "" and repo_path != ".":
+        argv.push("-R")
+        argv.push(repo_path)
+    for a in args:
+        argv.push(a)
+    val (stdout, stderr, exit_code) = process_run_bounded("jj", argv, timeout_ms, 4194304)
+    (stdout + stderr, exit_code)
+
+fn _diag_jj_run(args: [text], timeout_ms: i64) -> (text, i64):
+    _diag_jj_run_in(args, "", timeout_ms)
 
 # ============================================================================
 # Handlers
 # ============================================================================
 
 pub fn handle_simple_diff(id: text, body: text) -> text:
+    handle_simple_diff_in(id, body, "")
+
+pub fn handle_simple_diff_in(id: text, body: text, repo_path: text) -> text:
+    if not _diag_vcs_is_safe_operand(repo_path):
+        return make_error_response(id, -32602, "Invalid parameter repo_path: leading '-' or NUL byte disallowed")
     val revision = extract_arg(body, "revision")
     val paths_str = extract_arg(body, "paths")
 
     var rev = "@"
     if revision != "":
         rev = revision
+    if not _diag_vcs_is_safe_operand(rev):
+        return make_error_response(id, -32602, "Invalid parameter revision: leading '-' or NUL byte disallowed")
+    if paths_str.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter paths: NUL byte disallowed")
 
     # Get diff
-    var diff_cmd = "diff -r " + rev
+    var diff_args: [text] = ["diff", "--revisions=" + rev]
+    var diff_paths: [text] = []
     if paths_str != "":
         val path_parts = paths_str.split(",")
         for pp in path_parts:
             val pt = pp.trim()
             if pt != "":
-                diff_cmd = diff_cmd + " " + pt
-    val diff_output = jj_cmd(diff_cmd)
+                diff_paths.push(pt)
+    if diff_paths.len() > 0:
+        diff_args.push("--")
+        for p in diff_paths:
+            diff_args.push(p)
+    val (diff_output, _diff_exit) = _diag_jj_run_in(diff_args, repo_path, 30000)
 
     # Get changed .spl files from stat
-    var stat_cmd = "diff -r " + rev + " --stat"
-    val stat_output = jj_cmd(stat_cmd)
+    val (stat_output, _stat_exit) = _diag_jj_run_in(["diff", "--revisions=" + rev, "--stat"], repo_path, 15000)
     val changed_files = extract_spl_files_from_stat(stat_output)
 
     # Run diagnostics on changed files
@@ -138,8 +162,16 @@ pub fn handle_simple_diff(id: text, body: text) -> text:
     make_tool_result(id, out_parts.join(""))
 
 pub fn handle_simple_log(id: text, body: text) -> text:
+    handle_simple_log_in(id, body, "")
+
+pub fn handle_simple_log_in(id: text, body: text, repo_path: text) -> text:
+    if not _diag_vcs_is_safe_operand(repo_path):
+        return make_error_response(id, -32602, "Invalid parameter repo_path: leading '-' or NUL byte disallowed")
     val limit_str = extract_arg(body, "limit")
     val revsets = extract_arg(body, "revsets")
+
+    if not _diag_vcs_is_safe_operand(revsets):
+        return make_error_response(id, -32602, "Invalid parameter revsets: leading '-' or NUL byte disallowed")
 
     var limit = 10
     if limit_str != "":
@@ -147,15 +179,17 @@ pub fn handle_simple_log(id: text, body: text) -> text:
         match lr:
             Ok(v): limit = v
             Err(_): pass
+    if limit < 1:
+        limit = 10
 
     # Get log
-    var log_cmd = "log --limit " + limit.to_string()
+    var log_args: [text] = ["log", "--limit", limit.to_string()]
     if revsets != "":
-        log_cmd = log_cmd + " -r " + revsets
-    val log_output = jj_cmd(log_cmd)
+        log_args.push("--revisions=" + revsets)
+    val (log_output, _log_exit) = _diag_jj_run_in(log_args, repo_path, 15000)
 
     # Get changed files in current working copy for diagnostic counts
-    val stat_output = jj_cmd("diff -r @ --stat")
+    val (stat_output, _stat_exit) = _diag_jj_run_in(["diff", "--revisions=@", "--stat"], repo_path, 10000)
     val changed_files = extract_spl_files_from_stat(stat_output)
 
     var total_errors = 0
@@ -182,11 +216,21 @@ pub fn handle_simple_log(id: text, body: text) -> text:
     make_tool_result(id, out_parts.join(""))
 
 pub fn handle_simple_squash(id: text, body: text) -> text:
+    handle_simple_squash_in(id, body, "")
+
+pub fn handle_simple_squash_in(id: text, body: text, repo_path: text) -> text:
+    if not _diag_vcs_is_safe_operand(repo_path):
+        return make_error_response(id, -32602, "Invalid parameter repo_path: leading '-' or NUL byte disallowed")
     val revision = extract_arg(body, "revision")
     val message = extract_arg(body, "message")
 
+    if not _diag_vcs_is_safe_operand(revision):
+        return make_error_response(id, -32602, "Invalid parameter revision: leading '-' or NUL byte disallowed")
+    if message.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter message: NUL byte disallowed")
+
     # Pre-check diagnostics on changed files
-    val stat_output = jj_cmd("diff -r @ --stat")
+    val (stat_output, _stat_exit) = _diag_jj_run_in(["diff", "--revisions=@", "--stat"], repo_path, 10000)
     val changed_files = extract_spl_files_from_stat(stat_output)
 
     var total_errors = 0
@@ -197,14 +241,13 @@ pub fn handle_simple_squash(id: text, body: text) -> text:
         if diag.error_count > 0:
             file_warnings.push(fpath + ": " + diag.error_count.to_string() + " error(s)")
 
-    # Run squash
-    var squash_cmd = "squash"
+    # Run squash ONCE (was previously invoking jj squash twice!)
+    var squash_args: [text] = ["squash"]
     if revision != "":
-        squash_cmd = squash_cmd + " -r " + revision
+        squash_args.push("--revision=" + revision)
     if message != "":
-        squash_cmd = squash_cmd + " -m '" + message + "'"
-    val squash_output = jj_cmd(squash_cmd)
-    val squash_exit = jj_cmd_exit(squash_cmd)
+        squash_args.push("--message=" + message)
+    val (squash_output, squash_exit) = _diag_jj_run_in(squash_args, repo_path, 30000)
 
     var out_parts: [text] = []
     out_parts.push("-- simple_squash --{NL}")
@@ -225,20 +268,30 @@ pub fn handle_simple_squash(id: text, body: text) -> text:
     make_tool_result(id, out_parts.join(""))
 
 pub fn handle_simple_new(id: text, body: text) -> text:
+    handle_simple_new_in(id, body, "")
+
+pub fn handle_simple_new_in(id: text, body: text, repo_path: text) -> text:
+    if not _diag_vcs_is_safe_operand(repo_path):
+        return make_error_response(id, -32602, "Invalid parameter repo_path: leading '-' or NUL byte disallowed")
     val revision = extract_arg(body, "revision")
     val message = extract_arg(body, "message")
 
-    # Create new revision
-    var new_cmd = "new"
-    if revision != "":
-        new_cmd = new_cmd + " " + revision
+    if not _diag_vcs_is_safe_operand(revision):
+        return make_error_response(id, -32602, "Invalid parameter revision: leading '-' or NUL byte disallowed")
+    if message.contains("\u{0}"):
+        return make_error_response(id, -32602, "Invalid parameter message: NUL byte disallowed")
+
+    # Create new revision ONCE (was previously invoking jj new twice!)
+    var new_args: [text] = ["new"]
     if message != "":
-        new_cmd = new_cmd + " -m '" + message + "'"
-    val new_output = jj_cmd(new_cmd)
-    val new_exit = jj_cmd_exit(new_cmd)
+        new_args.push("--message=" + message)
+    if revision != "":
+        new_args.push("--")
+        new_args.push(revision)
+    val (new_output, _new_exit) = _diag_jj_run_in(new_args, repo_path, 30000)
 
     # Get baseline diagnostics for changed files
-    val stat_output = jj_cmd("diff -r @ --stat")
+    val (stat_output, _stat_exit) = _diag_jj_run_in(["diff", "--revisions=@", "--stat"], repo_path, 10000)
     val changed_files = extract_spl_files_from_stat(stat_output)
 
     var total_errors = 0
@@ -252,7 +305,7 @@ pub fn handle_simple_new(id: text, body: text) -> text:
             baseline_entries.push("  " + fpath + " " + diag.error_count.to_string() + "E " + diag.warning_count.to_string() + "W")
 
     # Get revision info
-    val rev_info = jj_cmd("log -r @ --limit 1")
+    val (rev_info, _rev_exit) = _diag_jj_run_in(["log", "--revisions=@", "--limit", "1"], repo_path, 10000)
 
     var out_parts: [text] = []
     out_parts.push("-- simple_new --{NL}")

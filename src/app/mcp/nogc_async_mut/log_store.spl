@@ -9,22 +9,50 @@ use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp}
 fn _nl() -> text:
     "\n"
 
+fn _log_json_ctrl_escape(b: i64) -> text:
+    if b == 10:
+        return "\\n"
+    if b == 13:
+        return "\\r"
+    if b == 9:
+        return "\\t"
+    val hex = "0123456789ABCDEF"
+    val hi = b / 16
+    val lo = b % 16
+    "\\u00" + hex.substring(hi, hi + 1) + hex.substring(lo, lo + 1)
+
 fn _escape_json_local(value: text) -> text:
-    var out = ""
-    for ch in value.chars():
-        if ch == "\\":
-            out = out + "\\\\"
-        elif ch == "\"":
-            out = out + "\\\""
-        elif ch == "\n":
-            out = out + "\\n"
-        elif ch == "\r":
-            out = out + "\\r"
-        elif ch == "\t":
-            out = out + "\\t"
-        else:
-            out = out + ch
-    out
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            break
+        i = i + 1
+    if i == n:
+        return value
+    var parts: [text] = []
+    if i > 0:
+        parts.push(value.substring(0, i))
+    var span_start = i
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            if i > span_start:
+                parts.push(value.substring(span_start, i))
+            if b == 34:
+                parts.push("\\\"")
+            elif b == 92:
+                parts.push("\\\\")
+            else:
+                parts.push(_log_json_ctrl_escape(b))
+            span_start = i + 1
+        i = i + 1
+    if span_start < n:
+        parts.push(value.substring(span_start, n))
+    parts.join("")
+
+val _MAX_LOG_TREE_DEPTH: i64 = 64
 
 fn _json_string(value: text) -> text:
     Q() + _escape_json_local(value) + Q()
@@ -115,7 +143,8 @@ fn log_tree_to_json_mode(entries: [DebugLogEntry], mode: text) -> text:
         elif entry.entry_type == "exit":
             duration_by_gid[entry.group_id] = entry.duration_ms
 
-    # Build JSON tree recursively via pre-built lookups
+    # Build JSON tree recursively via pre-built lookups (depth + cycle bounded)
+    var visited: {i64: bool} = {}
     var parts: [text] = []
     parts.push("[")
     var first_root = true
@@ -123,29 +152,31 @@ fn log_tree_to_json_mode(entries: [DebugLogEntry], mode: text) -> text:
         if not first_root:
             parts.push(",")
         first_root = false
-        parts.push(_build_tree_node_json(e, children_by_parent, duration_by_gid, mode, ""))
+        parts.push(_build_tree_node_json(e, children_by_parent, duration_by_gid, mode, "", 0, visited))
     parts.push("]")
     parts.join("")
 
-fn _build_tree_node_json(entry: DebugLogEntry, children_by_parent: {i64: [DebugLogEntry]}, duration_by_gid: {i64: i64}, mode: text, parent_package: text) -> text:
+fn _build_tree_node_json(entry: DebugLogEntry, children_by_parent: {i64: [DebugLogEntry]}, duration_by_gid: {i64: i64}, mode: text, parent_package: text, depth: i64, visited: {i64: bool}) -> text:
     # Find duration for this group - O(1) lookup
     var dur = 0
     if duration_by_gid.has(entry.group_id):
         dur = duration_by_gid[entry.group_id]
 
-    # Find children - O(1) lookup
+    # Guard against cyclic parent_group_id graphs and unbounded nesting
     var child_parts: [text] = []
     child_parts.push("[")
     var first_child = true
     var child_count = 0
-    if children_by_parent.has(entry.group_id):
-        val kids: [DebugLogEntry] = children_by_parent[entry.group_id]
-        child_count = kids.len()
-        for child in kids:
-            if not first_child:
-                child_parts.push(",")
-            first_child = false
-            child_parts.push(_build_tree_node_json(child, children_by_parent, duration_by_gid, mode, entry.package_path))
+    if depth < _MAX_LOG_TREE_DEPTH and not visited.has(entry.group_id):
+        visited[entry.group_id] = true
+        if children_by_parent.has(entry.group_id):
+            val kids: [DebugLogEntry] = children_by_parent[entry.group_id]
+            child_count = kids.len()
+            for child in kids:
+                if not first_child:
+                    child_parts.push(",")
+                first_child = false
+                child_parts.push(_build_tree_node_json(child, children_by_parent, duration_by_gid, mode, entry.package_path, depth + 1, visited))
     child_parts.push("]")
     val children = child_parts.join("")
     val default_open = _entry_default_open(entry)
@@ -296,8 +327,13 @@ fn _format_log_tree_llm_text(entries: [DebugLogEntry], expanded_groups: [i64]) -
     parts.join("")
 
 fn _make_indent(depth: i64) -> text:
+    var clamped = depth
+    if clamped < 0:
+        clamped = 0
+    elif clamped > _MAX_LOG_TREE_DEPTH:
+        clamped = _MAX_LOG_TREE_DEPTH
     var parts: [text] = []
-    for i in range(0, depth):
+    for i in range(0, clamped):
         parts.push("  ")
     parts.join("")
 

@@ -4,7 +4,10 @@
 # All jj invocations use --no-pager --color never for machine-readable output.
 
 use std.io (cwd, env_get, file_exists, is_dir)
-use std.nogc_async_mut.io.process_ops.{shell, shell_bool, shell_output_trimmed}
+use std.nogc_async_mut.io.process_ops.{process_run_bounded, shell}
+
+val _JJ_TIMEOUT_MS: i64 = 30000
+val _JJ_MAX_OUTPUT_BYTES: i64 = 4194304
 
 class JjResult:
     stdout: String
@@ -12,9 +15,96 @@ class JjResult:
     exit_code: Int
     success: Bool
 
+fn jj_is_safe_operand(s: String) -> Bool:
+    if s.contains("\u{0}"):
+        return false
+    val t = s.trim()
+    if t.starts_with("-"):
+        return false
+    true
+
+fn jj_is_safe_remote_url(url: String) -> Bool:
+    if url.contains("\u{0}") or url.contains("\r") or url.contains("\n"):
+        return false
+    val t = url.trim()
+    if t == "" or t.starts_with("-"):
+        return false
+    # Reject git remote-helper transport syntax (e.g. ext::, fd::, <helper>::)
+    if t.contains("::"):
+        return false
+    val lower = t.to_lower()
+    if lower.starts_with("https://"):
+        return t.byte_len() > 8
+    if lower.starts_with("http://"):
+        return t.byte_len() > 7
+    if lower.starts_with("ssh://"):
+        return t.byte_len() > 6
+    if lower.starts_with("git://"):
+        return t.byte_len() > 6
+    # Reject any other URI scheme (e.g. file://, ext://, gopher://)
+    if t.contains("://"):
+        return false
+    # Allow SCP-like remote syntax: [user@]host:path (no ::, no /, no whitespace in host)
+    val colon_idx = t.index_of(":")
+    if colon_idx > 0 and colon_idx + 1 < t.byte_len():
+        val host_part = t.substring(0, colon_idx)
+        for ch in host_part.chars():
+            val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "." or ch == "-" or ch == "_" or ch == "@"
+            if not ok:
+                return false
+        return true
+    false
+
+fn jj_is_safe_config_key(key: String) -> Bool:
+    if key.contains("\u{0}") or key.contains("\r") or key.contains("\n"):
+        return false
+    val t = key.trim()
+    if t == "" or t.starts_with("-") or t.starts_with(".") or t.ends_with(".") or t.contains(".."):
+        return false
+    # Disallow quoted/bracketed TOML key tricks (e.g. "ui"."editor")
+    for ch in t.chars():
+        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "." or ch == "-" or ch == "_"
+        if not ok:
+            return false
+    val lower = t.to_lower()
+    if lower == "git.executable-path" or lower.starts_with("git.executable-path."):
+        return false
+    if lower == "ui.editor" or lower.starts_with("ui.editor."):
+        return false
+    if lower == "ui.pager" or lower.starts_with("ui.pager."):
+        return false
+    if lower == "ui.diff-editor" or lower.starts_with("ui.diff-editor."):
+        return false
+    if lower == "ui.diff-formatter" or lower.starts_with("ui.diff-formatter."):
+        return false
+    if lower == "ui.merge-editor" or lower.starts_with("ui.merge-editor."):
+        return false
+    if lower == "merge-tools" or lower.starts_with("merge-tools."):
+        return false
+    if lower == "signing.backends" or lower.starts_with("signing.backends."):
+        return false
+    if lower == "signing.backend" or lower.starts_with("signing.backend."):
+        return false
+    if lower == "aliases" or lower.starts_with("aliases."):
+        return false
+    if lower == "fix.tools" or lower.starts_with("fix.tools."):
+        return false
+    true
+
+fn jj_split_words(s: String) -> [String]:
+    var out: [String] = []
+    for w in s.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" "):
+        if w != "":
+            out.push(w)
+    out
+
 pub fn jj_run(args_str: String, repo_path: String) -> JjResult:
+    if args_str.contains("\u{0}") or repo_path.contains("\u{0}"):
+        return JjResult(stdout: "", stderr: "Invalid argument: NUL byte disallowed", exit_code: 2, success: false)
+    if repo_path != "" and repo_path != "." and repo_path.trim().starts_with("-"):
+        return JjResult(stdout: "", stderr: "Invalid repo_path: leading '-' disallowed", exit_code: 2, success: false)
     var cmd = "jj --no-pager --color never"
-    if repo_path != "" and repo_path != "." and repo_path != nil:
+    if repo_path != "" and repo_path != ".":
         cmd = cmd + " -R " + shell_quote(repo_path)
     cmd = cmd + " " + args_str
     val result = shell(cmd)
@@ -24,47 +114,62 @@ pub fn jj_run(args_str: String, repo_path: String) -> JjResult:
     JjResult(stdout: stdout, stderr: stderr, exit_code: code, success: code == 0)
 
 fn jj_run_with_args(args: [String], repo_path: String) -> JjResult:
-    var parts = []
+    if repo_path.contains("\u{0}"):
+        return JjResult(stdout: "", stderr: "Invalid repo_path: NUL byte disallowed", exit_code: 2, success: false)
+    if repo_path != "" and repo_path != "." and repo_path.trim().starts_with("-"):
+        return JjResult(stdout: "", stderr: "Invalid repo_path: leading '-' disallowed", exit_code: 2, success: false)
+    var argv: [String] = ["--no-pager", "--color", "never"]
+    if repo_path != "" and repo_path != ".":
+        argv.push("-R")
+        argv.push(repo_path)
     for arg in args:
-        parts.append(shell_quote(arg))
-    val args_str = parts.join(" ")
-    jj_run(args_str=args_str, repo_path=repo_path)
+        if arg.contains("\u{0}"):
+            return JjResult(stdout: "", stderr: "Invalid argument: NUL byte disallowed", exit_code: 2, success: false)
+        argv.push(arg)
+    val (stdout, stderr, code) = process_run_bounded("jj", argv, _JJ_TIMEOUT_MS, _JJ_MAX_OUTPUT_BYTES)
+    JjResult(stdout: stdout, stderr: stderr, exit_code: code, success: code == 0)
 
 pub fn is_jj_repo(path: String) -> Bool:
     is_dir(path + "/.jj")
 
 pub fn get_jj_version() -> String:
-    shell_output_trimmed("jj --version", "unknown")
+    val (stdout, _stderr, code) = process_run_bounded("jj", ["--version"], 10000, 4096)
+    if code == 0 and stdout.trim() != "":
+        return stdout.trim()
+    "unknown"
 
 pub fn get_default_repo_path() -> String:
     val env_path = env_get("JJ_MCP_REPO_PATH")
-    if env_path != "" and env_path != nil:
+    if env_path != "" and env_path != None:
         return env_path
     val current = cwd()
-    if current == nil:
+    if current == None:
         return "."
     current
 
+fn _jj_is_safe_shell_char(ch: String) -> Bool:
+    if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9"):
+        return true
+    ch == "_" or ch == "@" or ch == "%" or ch == "+" or ch == "=" or ch == ":" or ch == "," or ch == "." or ch == "/" or ch == "-"
+
 fn shell_quote(s: String) -> String:
-    # Simple quoting: wrap in single quotes, escape existing single quotes
     if s == "":
         return "''"
-    # Check if it needs quoting (contains spaces, special chars)
     var needs_quote = false
     for ch in s:
-        if ch == " " or ch == "'" or ch == "\"" or ch == "\\" or ch == "\n" or ch == "\r" or ch == "(" or ch == ")" or ch == "&" or ch == "|" or ch == ";" or ch == "<" or ch == ">" or ch == "$" or ch == "`":
+        if not _jj_is_safe_shell_char(ch):
             needs_quote = true
             break
     if not needs_quote:
         return s
-    # Use single quotes and escape single quotes within
-    var parts = []
-    parts.append("'")
+    var parts: [String] = []
+    parts.push("'")
     for ch in s:
-        if ch == "'":
-            parts.append("'\\''")
+        if ch == "\u{0}":
+            continue
+        elif ch == "'":
+            parts.push("'\\''")
         else:
-            parts.append(ch)
-    parts.append("'")
-    val result = parts.join("")
-    result
+            parts.push(ch)
+    parts.push("'")
+    parts.join("")

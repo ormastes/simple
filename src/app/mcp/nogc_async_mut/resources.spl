@@ -11,7 +11,8 @@
 # Supports both static resources and dynamic resource templates.
 
 use std.io.{dir_list, is_dir}
-use std.nogc_async_mut.io.process_ops.{shell}
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
+use nogc_async_mut.path.{normalize_path}
 use app.mcp.nogc_async_mut.bugdb_resource (get_all_bugs, get_open_bugs, get_critical_bugs, get_bug_stats)
 use app.mcp.nogc_async_mut.debug_log_tools.{handle_debuglog_resource}
 use app.mcp.nogc_async_mut.featuredb_resource (get_all_features, get_features_by_category, get_features_by_status, get_feature_stats)
@@ -32,7 +33,18 @@ fn replace_text_all(value: text, from: text, to: text) -> text:
 fn domain_to_dir_name(domain: text) -> text:
     replace_text_all(domain, "-", "_")
 
+fn _has_unsafe_path_segment(p: text) -> bool:
+    if p == "" or p.contains("\u{0}") or p.starts_with("/") or p.contains("\\"):
+        return true
+    for seg in p.split("/"):
+        if seg == "..":
+            return true
+    false
+
 fn normalize_type_resource_path(module_path: text) -> text:
+    if _has_unsafe_path_segment(module_path):
+        return ""
+
     if module_path.ends_with(".spl"):
         return module_path
 
@@ -347,7 +359,8 @@ class ResourceManager:
 
         # Dynamic resources - match by prefix
         if uri.starts_with("file://"):
-            val path = uri.substring(7)  # Remove "file://"
+            val raw_path = uri.substring(7)  # Remove "file://"
+            val path = _normalize_uri_rel_or_confined(self.project_root, raw_path)
             val result = self.provide_file_contents(path)
             return self.result_to_resource_content(uri, result, self.get_mime_type_for_uri(uri))
 
@@ -362,12 +375,14 @@ class ResourceManager:
             return self.result_to_resource_content(uri, result, Some("application/json"))
 
         if uri.starts_with("docs://"):
-            val path = uri.substring(7)  # Remove "docs://"
+            val raw_path = uri.substring(7)  # Remove "docs://"
+            val path = if raw_path.starts_with("/"): raw_path.substring(1) else: raw_path
             val result = self.provide_documentation(path)
             return self.result_to_resource_content(uri, result, Some("text/markdown"))
 
         if uri.starts_with("tree://"):
-            val path = uri.substring(7)  # Remove "tree://"
+            val raw_path = uri.substring(7)  # Remove "tree://"
+            val path = _normalize_uri_rel_or_confined(self.project_root, raw_path)
             val result = self.provide_directory_tree(path)
             return self.result_to_resource_content(uri, result, Some("text/plain"))
 
@@ -429,12 +444,11 @@ class ResourceManager:
 
     # --- Resource Providers ---
 
-    # Provide file contents
+    # Provide file contents (confined to project_root)
     fn provide_file_contents(path: text) -> Result<text, text>:
-        val full_path = if path.starts_with("/"):
-            path
-        else:
-            self.project_root + "/" + path
+        val full_path = _resolve_confined_path(self.project_root, path)
+        if full_path == "":
+            return Err("Invalid path: " + path)
 
         if not file_exists(full_path):
             return Err("File not found: " + path)
@@ -442,22 +456,20 @@ class ResourceManager:
         val contents = file_read(full_path)
         Ok(contents)
 
-    # Provide symbol information via grep-based search
+    # Provide symbol information via literal-argv grep search (no shell)
     fn provide_symbol_info(symbol_name: text) -> Result<text, text>:
         # Strip leading slashes from URI path
         var name = symbol_name
         if name.starts_with("/"):
             name = name.substring(1)
-        if name == "":
+        if name == "" or name.contains("\u{0}"):
             return Err("Symbol name is required")
 
         # Search for function definitions matching the name
-        val fn_result = shell("grep -rn 'fn " + name + "(' --include='*.spl' " + self.project_root + "/src/ 2>/dev/null | head -20")
-        val fn_output = fn_result.stdout ?? ""
+        val fn_output = _resource_grep_first_lines("fn " + name + "(", self.project_root + "/src/", 20)
 
         # Search for method definitions
-        val me_result = shell("grep -rn 'me " + name + "(' --include='*.spl' " + self.project_root + "/src/ 2>/dev/null | head -20")
-        val me_output = me_result.stdout ?? ""
+        val me_output = _resource_grep_first_lines("me " + name + "(", self.project_root + "/src/", 20)
 
         var info = "Symbol: " + name + "{NL}{NL}"
 
@@ -470,26 +482,23 @@ class ResourceManager:
 
         Ok(info)
 
-    # Provide type information via grep-based search
+    # Provide type information via literal-argv grep search (no shell)
     fn provide_type_info(type_name: text) -> Result<text, text>:
         # Strip leading slashes from URI path
         var name = type_name
         if name.starts_with("/"):
             name = name.substring(1)
-        if name == "":
+        if name == "" or name.contains("\u{0}"):
             return Err("Type name is required")
 
         # Search for class definitions
-        val class_result = shell("grep -rn 'class " + name + "' --include='*.spl' " + self.project_root + "/src/ 2>/dev/null | head -20")
-        val class_output = class_result.stdout ?? ""
+        val class_output = _resource_grep_first_lines("class " + name, self.project_root + "/src/", 20)
 
         # Search for struct definitions
-        val struct_result = shell("grep -rn 'struct " + name + "' --include='*.spl' " + self.project_root + "/src/ 2>/dev/null | head -20")
-        val struct_output = struct_result.stdout ?? ""
+        val struct_output = _resource_grep_first_lines("struct " + name, self.project_root + "/src/", 20)
 
         # Search for enum definitions
-        val enum_result = shell("grep -rn 'enum " + name + "' --include='*.spl' " + self.project_root + "/src/ 2>/dev/null | head -20")
-        val enum_output = enum_result.stdout ?? ""
+        val enum_output = _resource_grep_first_lines("enum " + name, self.project_root + "/src/", 20)
 
         var info = "Type: " + name + "{NL}{NL}"
 
@@ -504,10 +513,11 @@ class ResourceManager:
 
         Ok(info)
 
-    # Provide documentation
+    # Provide documentation (confined to project_root/doc)
     fn provide_documentation(path: text) -> Result<text, text>:
-        # Look for .md files in doc/
-        val doc_path = self.project_root + "/doc/" + path
+        val doc_path = _resolve_confined_path(self.project_root + "/doc", path)
+        if doc_path == "":
+            return Err("Invalid documentation path: " + path)
 
         if not path.ends_with(".md"):
             val md_path = doc_path + ".md"
@@ -519,12 +529,11 @@ class ResourceManager:
 
         Err("Documentation not found: " + path)
 
-    # Provide directory tree
+    # Provide directory tree (confined to project_root)
     fn provide_directory_tree(path: text) -> Result<text, text>:
-        val full_path = if path.starts_with("/"):
-            path
-        else:
-            self.project_root + "/" + path
+        val full_path = _resolve_confined_path(self.project_root, path)
+        if full_path == "":
+            return Err("Invalid directory path: " + path)
 
         if not dir_exists(full_path):
             return Err("Directory not found: " + path)
@@ -737,36 +746,74 @@ class ResourceManager:
         Ok(out_parts.join(""))
 
     fn resolve_module_to_file(module_path: text) -> text:
-        """Resolve a dotted module path to a file path."""
+        """Resolve a dotted module path to a file path confined to project_root."""
+        if module_path == "" or module_path.contains("\u{0}"):
+            return ""
         val type_path = normalize_type_resource_path(module_path)
         if type_path != "":
-            val full_type = self.project_root + "/" + type_path
-            if file_exists(full_type):
+            val full_type = _resolve_confined_path(self.project_root, type_path)
+            if full_type != "" and file_exists(full_type):
                 return full_type
-            if file_exists(type_path):
-                return type_path
 
-        # If it already looks like a file path
+        # If it already looks like a file path (confined to project_root)
         if module_path.contains("/") or module_path.ends_with(".spl"):
-            val full = self.project_root + "/" + module_path
-            if file_exists(full):
+            val full = _resolve_confined_path(self.project_root, module_path)
+            if full != "" and file_exists(full):
                 return full
-            if file_exists(module_path):
-                return module_path
             return ""
 
         # Dotted path
+        if module_path.contains("..") or module_path.contains("\\"):
+            return ""
         val parts = module_path.split(".")
         val rel = parts.join("/")
-        val spl_path = self.project_root + "/src/" + rel + ".spl"
-        if file_exists(spl_path):
+        val spl_path = _resolve_confined_path(self.project_root, "src/" + rel + ".spl")
+        if spl_path != "" and file_exists(spl_path):
             return spl_path
-        val init_path = self.project_root + "/src/" + rel + "/__init__.spl"
-        if file_exists(init_path):
+        val init_path = _resolve_confined_path(self.project_root, "src/" + rel + "/__init__.spl")
+        if init_path != "" and file_exists(init_path):
             return init_path
         ""
 
 # --- Helper Functions ---
+
+fn _normalize_uri_rel_or_confined(root: text, raw_path: text) -> text:
+    if _resolve_confined_path(root, raw_path) != "":
+        return raw_path
+    if raw_path.starts_with("/") and not raw_path.starts_with("//"):
+        return raw_path.substring(1)
+    raw_path
+
+fn _resolve_confined_path(root: text, raw_path: text) -> text:
+    if raw_path.contains("\u{0}"):
+        return ""
+    val norm_root = normalize_path(root)
+    if norm_root == "":
+        return ""
+    val candidate = if raw_path.starts_with("/"):
+        normalize_path(raw_path)
+    else:
+        normalize_path(norm_root + "/" + raw_path)
+    val root_prefix = if norm_root.ends_with("/"): norm_root else: norm_root + "/"
+    if candidate == norm_root or candidate.starts_with(root_prefix):
+        return candidate
+    ""
+
+fn _resource_grep_first_lines(pattern: text, search_dir: text, max_lines: i64) -> text:
+    if pattern.contains("\u{0}") or search_dir.contains("\u{0}"):
+        return ""
+    val (stdout, _stderr, exit_code) = process_run_bounded("grep", ["-rnF", "--include=*.spl", "--", pattern, search_dir], 15000, 262144)
+    if exit_code != 0 or stdout == "":
+        return ""
+    var parts: [text] = []
+    var count: i64 = 0
+    for line in stdout.split("\n"):
+        if count >= max_lines:
+            break
+        if line != "":
+            parts.push(line + "\n")
+            count = count + 1
+    parts.join("")
 
 # Check if directory exists
 fn dir_exists(path: text) -> bool:
