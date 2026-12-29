@@ -273,34 +273,46 @@ fn _pipe_split_top_level_alt(pat: text) -> [text]:
     branches.push(pat.substring(start, n))
     branches
 
+const _PIPE_ERE_MAX_DEPTH: i64 = 64
+const _PIPE_ERE_MAX_STEPS: i64 = 10000
+
 fn _pipe_ere_matches(line: text, pat: text) -> bool:
     if pat == "":
         return true
     val branches = _pipe_split_top_level_alt(pat)
     if branches.len() == 0:
         return false
+    var steps_left = _PIPE_ERE_MAX_STEPS
     for branch in branches:
-        if _pipe_match_branch(line, branch):
+        if steps_left <= 0:
+            return false
+        val (matched, rem) = _pipe_match_branch(line, branch, steps_left)
+        steps_left = rem
+        if matched:
             return true
     false
 
-fn _pipe_match_branch(line: text, branch: text) -> bool:
+fn _pipe_match_branch(line: text, branch: text, steps_left: i64) -> (bool, i64):
     if branch == "":
-        return true
+        return (true, steps_left)
     val anchored_start = branch.starts_with("^")
     val body = if anchored_start: branch.substring(1) else: branch
     val line_len = line.byte_len()
     if anchored_start:
-        return _pipe_match_here(line, 0, body, 0) >= 0
+        val (end_pos, rem) = _pipe_match_here(line, 0, body, 0, 0, steps_left)
+        return (end_pos >= 0, rem)
     var pos: i64 = 0
-    while pos <= line_len:
-        if _pipe_match_here(line, pos, body, 0) >= 0:
-            return true
+    var rem = steps_left
+    while pos <= line_len and rem > 0:
+        val (end_pos, next_rem) = _pipe_match_here(line, pos, body, 0, 0, rem)
+        rem = next_rem
+        if end_pos >= 0:
+            return (true, rem)
         if pos == line_len:
             break
         val w = _pipe_utf8_char_width(line, pos)
         pos = pos + (if w > 0: w else: 1)
-    false
+    (false, rem)
 
 fn _pipe_find_class_end(pat: text, start: i64) -> i64:
     val n = pat.byte_len()
@@ -379,64 +391,73 @@ fn _pipe_class_matches_byte(pat: text, cls_start: i64, cls_end: i64, ch_b: i64) 
                 matched = true
     if negate: not matched else: matched
 
-fn _pipe_match_atom(line: text, l_pos: i64, pat: text, a_start: i64, a_end: i64) -> i64:
+fn _pipe_match_atom(line: text, l_pos: i64, pat: text, a_start: i64, a_end: i64, depth: i64, steps_left: i64) -> (i64, i64):
+    if depth >= _PIPE_ERE_MAX_DEPTH or steps_left <= 0:
+        return (-1, 0)
     val l_len = line.byte_len()
     val first = pat.byte_at(a_start)
     if first == 40:
         val inner = pat.substring(a_start + 1, a_end - 1)
         val alts = _pipe_split_top_level_alt(inner)
+        var rem = steps_left - 1
         for alt in alts:
-            val end_pos = _pipe_match_here(line, l_pos, alt, 0)
+            if rem <= 0:
+                return (-1, 0)
+            val (end_pos, next_rem) = _pipe_match_here(line, l_pos, alt, 0, depth + 1, rem)
+            rem = next_rem
             if end_pos >= 0:
-                return end_pos
-        return -1
+                return (end_pos, rem)
+        return (-1, rem)
     if l_pos >= l_len:
-        return -1
+        return (-1, steps_left - 1)
     val w = _pipe_utf8_char_width(line, l_pos)
     if first == 46:
-        return l_pos + w
+        return (l_pos + w, steps_left - 1)
     if first == 91:
         val b = line.byte_at(l_pos)
         if _pipe_class_matches_byte(pat, a_start, a_end - 1, b):
-            return l_pos + w
-        return -1
+            return (l_pos + w, steps_left - 1)
+        return (-1, steps_left - 1)
     if first == 92:
         val lit = pat.substring(a_start + 1, a_end)
         val lit_len = lit.byte_len()
         if l_pos + lit_len <= l_len and line.substring(l_pos, l_pos + lit_len) == lit:
-            return l_pos + lit_len
-        return -1
+            return (l_pos + lit_len, steps_left - 1)
+        return (-1, steps_left - 1)
     val lit = pat.substring(a_start, a_end)
     val lit_len = lit.byte_len()
     if l_pos + lit_len <= l_len and line.substring(l_pos, l_pos + lit_len) == lit:
-        return l_pos + lit_len
-    -1
+        return (l_pos + lit_len, steps_left - 1)
+    (-1, steps_left - 1)
 
-fn _pipe_match_here(line: text, l_pos: i64, pat: text, p_pos: i64) -> i64:
+fn _pipe_match_here(line: text, l_pos: i64, pat: text, p_pos: i64, depth: i64, steps_left: i64) -> (i64, i64):
+    if depth >= _PIPE_ERE_MAX_DEPTH or steps_left <= 0:
+        return (-1, 0)
+    var rem = steps_left - 1
     val p_len = pat.byte_len()
     val l_len = line.byte_len()
     if p_pos >= p_len:
-        return l_pos
+        return (l_pos, rem)
     val ch = pat.byte_at(p_pos)
     if ch == 36 and p_pos + 1 == p_len:
         if l_pos == l_len:
-            return l_pos
-        return -1
+            return (l_pos, rem)
+        return (-1, rem)
     var a_end = p_pos + 1
     if ch == 92:
         if p_pos + 1 >= p_len:
-            return -1
+            return (-1, rem)
         val w = _pipe_utf8_char_width(pat, p_pos + 1)
         a_end = p_pos + 1 + w
     elif ch == 91:
         val ce = _pipe_find_class_end(pat, p_pos)
         if ce < 0:
-            return -1
+            return (-1, rem)
         a_end = ce + 1
     elif ch == 40:
         val ge = _pipe_find_group_end(pat, p_pos)
         if ge < 0:
-            return -1
+            return (-1, rem)
         a_end = ge + 1
     else:
         val w = _pipe_utf8_char_width(pat, p_pos)
@@ -447,30 +468,36 @@ fn _pipe_match_here(line: text, l_pos: i64, pat: text, p_pos: i64) -> i64:
         if q == 42 or q == 43 or q == 63:
             val next_p = a_end + 1
             if q == 63:
-                val step = _pipe_match_atom(line, l_pos, pat, p_pos, a_end)
-                if step >= 0:
-                    val r1 = _pipe_match_here(line, step, pat, next_p)
+                val (step, rem1) = _pipe_match_atom(line, l_pos, pat, p_pos, a_end, depth, rem)
+                rem = rem1
+                if step >= 0 and rem > 0:
+                    val (r1, rem2) = _pipe_match_here(line, step, pat, next_p, depth + 1, rem)
+                    rem = rem2
                     if r1 >= 0:
-                        return r1
-                return _pipe_match_here(line, l_pos, pat, next_p)
+                        return (r1, rem)
+                return _pipe_match_here(line, l_pos, pat, next_p, depth + 1, rem)
             var positions: [i64] = []
             var cur = l_pos
             if q == 42:
                 positions.push(cur)
-            var step = _pipe_match_atom(line, cur, pat, p_pos, a_end)
-            while step > cur:
+            var (step, rem_s) = _pipe_match_atom(line, cur, pat, p_pos, a_end, depth, rem)
+            rem = rem_s
+            while step > cur and rem > 0:
                 positions.push(step)
                 cur = step
-                step = _pipe_match_atom(line, cur, pat, p_pos, a_end)
+                val (next_step, rem_n) = _pipe_match_atom(line, cur, pat, p_pos, a_end, depth, rem)
+                step = next_step
+                rem = rem_n
             var idx = positions.len() - 1
-            while idx >= 0:
-                val r = _pipe_match_here(line, positions[idx], pat, next_p)
+            while idx >= 0 and rem > 0:
+                val (r, rem_r) = _pipe_match_here(line, positions[idx], pat, next_p, depth + 1, rem)
+                rem = rem_r
                 if r >= 0:
-                    return r
+                    return (r, rem)
                 idx = idx - 1
-            return -1
+            return (-1, rem)
 
-    val step = _pipe_match_atom(line, l_pos, pat, p_pos, a_end)
+    val (step, rem_a) = _pipe_match_atom(line, l_pos, pat, p_pos, a_end, depth, rem)
     if step < 0:
-        return -1
-    _pipe_match_here(line, step, pat, a_end)
+        return (-1, rem_a)
+    _pipe_match_here(line, step, pat, a_end, depth + 1, rem_a)

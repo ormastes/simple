@@ -13,7 +13,24 @@ use std.common.math.{math_abs, math_sqrt}
 use std.nogc_async_mut.engine.physics.data.solver_body2d.{SolverBodyStore2D}
 use std.nogc_async_mut.engine.physics.data.constraint.{ContactConstraintSoA}
 
+# The bounce depends on the speed at impact, so it is taken once, before any impulse.
+fn record_bounce(bodies: SolverBodyStore2D, mut constraints: ContactConstraintSoA):
+    var ci = 0
+    while ci < constraints.count:
+        val a = constraints.body_a[ci]
+        val b = constraints.body_b[ci]
+        val px = constraints.point_x[ci]
+        val py = constraints.point_y[ci]
+        val va_x = bodies.vel_x[a] - bodies.ang_vel[a] * (py - bodies.pos_y[a])
+        val va_y = bodies.vel_y[a] + bodies.ang_vel[a] * (px - bodies.pos_x[a])
+        val vb_x = bodies.vel_x[b] - bodies.ang_vel[b] * (py - bodies.pos_y[b])
+        val vb_y = bodies.vel_y[b] + bodies.ang_vel[b] * (px - bodies.pos_x[b])
+        val vn = (vb_x - va_x) * constraints.normal_x[ci] + (vb_y - va_y) * constraints.normal_y[ci]
+        constraints.bounce[ci] = if vn < -1.0: constraints.restitution[ci] * vn else: 0.0
+        ci = ci + 1
+
 fn solve_velocity_constraints(mut bodies: SolverBodyStore2D, mut constraints: ContactConstraintSoA, iterations: i64):
+    record_bounce(bodies, constraints)
     var iter = 0
     while iter < iterations:
         var ci = 0
@@ -44,9 +61,7 @@ fn solve_velocity_constraints(mut bodies: SolverBodyStore2D, mut constraints: Co
             val eff_mass = bodies.inv_mass[a] + bodies.inv_mass[b] + (ra_cross_n * ra_cross_n * bodies.inv_inertia[a]) + (rb_cross_n * rb_cross_n * bodies.inv_inertia[b])
 
             if eff_mass > 0.0:
-                val restitution = constraints.restitution[ci]
-                val bias = if vn < -1.0: restitution * vn else: 0.0
-                val lambda_raw = -(vn + bias) / eff_mass
+                val lambda_raw = -(vn + constraints.bounce[ci]) / eff_mass
 
                 val old_lambda = constraints.lambda_n[ci]
                 var new_lambda = old_lambda + lambda_raw
@@ -117,4 +132,4 @@ fn solve_position_constraints(mut bodies: SolverBodyStore2D, mut constraints: Co
                     bodies.pos_y[b] = bodies.pos_y[b] + ny * correction * bodies.inv_mass[b]
             ci = ci + 1
         iter = iter + 1
-export solve_position_constraints, solve_velocity_constraints
+export record_bounce, solve_position_constraints, solve_velocity_constraints

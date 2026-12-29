@@ -12,6 +12,10 @@
 # Inverse inertia is stored as a diagonal in body axes and applied in world
 # space (R * D * transpose(R)) by SolverBodyStore3D.world_inv_inertia_mul.
 # Position correction is linear only and uses inverse mass alone.
+#
+# A ChunkCluster can be added as one body with a box collider per chunk. After each
+# fixed step it is struck with the normal impulses that the solver computed, and
+# pieces that come loose get bodies of their own (see break_clusters).
 
 use std.common.engine.ids.{NodeId}
 use std.common.math.{math_sqrt, math_abs}
@@ -21,15 +25,17 @@ use std.nogc_async_mut.engine.physics.backend.{PhysicsBackend, select_backend}
 use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
 use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
 use std.nogc_async_mut.engine.physics.events3d.{ContactEvent3D, ContactPairTracker3D}
-use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{collide_sphere_sphere, collide_obb_obb_3d, collide_sphere_obb_3d, rotation_matrix_3d, NarrowContact3D}
+use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{collide_sphere_sphere, collide_obb_obb_manifold_3d, collide_sphere_obb_3d, rotation_matrix_3d, NarrowContact3D}
 use std.nogc_async_mut.engine.physics.broadphase.sweep3d.{SweepBroadphase3D}
 use std.nogc_async_mut.engine.physics.narrowphase.capsule3d.{collide_capsule_obb_3d}
+use std.nogc_async_mut.engine.physics.destruction.{ChunkCluster, ClusterMotion, ClusterPiece, ClusterBody3D, ClusterBreak3D}
 
 enum ShapeType3D:
     Sphere
     Box
     Capsule
 
+# `offset` is the shape's centre relative to the body's centre of mass, in body axes.
 struct Collider3D:
     body_index: i64
     node_id: NodeId
@@ -38,6 +44,9 @@ struct Collider3D:
     half_x: f64
     half_y: f64
     half_z: f64
+    offset_x: f64
+    offset_y: f64
+    offset_z: f64
 
 struct Transform3D:
     node_id: NodeId
@@ -71,6 +80,13 @@ class PhysicsWorld3D:
     accumulator: f64
     node_to_body: [i64]
     max_node_index: i64
+    # Normal impulse on every collider during the current fixed step.
+    collider_impulse: [f64]
+    clusters: [ClusterBody3D]
+    piece_nodes: [NodeId]
+    used_piece_nodes: i64
+    max_new_bodies: i64
+    last_breaks: [ClusterBreak3D]
 
 impl PhysicsWorld3D:
     static fn create(config: PhysicsConfig3D) -> PhysicsWorld3D:
@@ -87,7 +103,13 @@ impl PhysicsWorld3D:
             last_events: [],
             accumulator: 0.0,
             node_to_body: [],
-            max_node_index: 0
+            max_node_index: 0,
+            collider_impulse: [],
+            clusters: [],
+            piece_nodes: [],
+            used_piece_nodes: 0,
+            max_new_bodies: 0,
+            last_breaks: []
         )
 
     me add_dynamic_body(node_id: NodeId, x: f64, y: f64, z: f64, mass: f64) -> i64:
@@ -103,45 +125,31 @@ impl PhysicsWorld3D:
         idx
 
     me add_sphere_collider(node_id: NodeId, radius: f64) -> i64:
-        val body_idx = self.body_of(node_id)
-        val c = Collider3D(
-            body_index: body_idx, node_id: node_id,
-            shape_type: ShapeType3D.Sphere,
-            radius: radius, half_x: radius, half_y: radius, half_z: radius
-        )
-        self.colliders.push(c)
-        val idx = self.collider_count
-        self.collider_count = self.collider_count + 1
-        idx
+        self.push_collider(node_id, ShapeType3D.Sphere, radius, radius, radius, radius, 0.0, 0.0, 0.0)
 
     me add_box_collider(node_id: NodeId, hx: f64, hy: f64, hz: f64) -> i64:
-        val body_idx = self.body_of(node_id)
-        val c = Collider3D(
-            body_index: body_idx, node_id: node_id,
-            shape_type: ShapeType3D.Box,
-            radius: 0.0, half_x: hx, half_y: hy, half_z: hz
-        )
-        self.colliders.push(c)
-        self.bodies.set_box_inertia(body_idx, hx, hy, hz)
-        val idx = self.collider_count
-        self.collider_count = self.collider_count + 1
+        val idx = self.push_collider(node_id, ShapeType3D.Box, 0.0, hx, hy, hz, 0.0, 0.0, 0.0)
+        self.bodies.set_box_inertia(self.body_of(node_id), hx, hy, hz)
         idx
 
     me add_capsule_collider(node_id: NodeId, radius: f64, half_height: f64) -> i64:
-        val body_idx = self.body_of(node_id)
-        val c = Collider3D(
-            body_index: body_idx, node_id: node_id,
-            shape_type: ShapeType3D.Capsule,
-            radius: radius, half_x: radius, half_y: half_height, half_z: radius
-        )
-        self.colliders.push(c)
-        val idx = self.collider_count
+        self.push_collider(node_id, ShapeType3D.Capsule, radius, radius, half_height, radius, 0.0, 0.0, 0.0)
+
+    me push_collider(node_id: NodeId, shape: ShapeType3D, radius: f64, hx: f64, hy: f64, hz: f64, ox: f64, oy: f64, oz: f64) -> i64:
+        self.colliders.push(Collider3D(
+            body_index: self.body_of(node_id), node_id: node_id,
+            shape_type: shape,
+            radius: radius, half_x: hx, half_y: hy, half_z: hz,
+            offset_x: ox, offset_y: oy, offset_z: oz
+        ))
+        self.collider_impulse.push(0.0)
         self.collider_count = self.collider_count + 1
-        idx
+        self.collider_count - 1
 
     # Resizes the first box collider of the node and, for a dynamic body, its
     # inertia; mass and velocities are kept. False, with nothing changed, when
-    # the node has no box collider or an extent is not finite and positive.
+    # the node has no box collider, is a cluster body, or an extent is not finite
+    # and positive.
     me resize_box_collider(node_id: NodeId, hx: f64, hy: f64, hz: f64) -> bool:
         if not _is_finite_positive(hx) or not _is_finite_positive(hy) or not _is_finite_positive(hz):
             return false
@@ -150,6 +158,8 @@ impl PhysicsWorld3D:
         while i < self.collider_count:
             if self.colliders[i].node_id.to_index() == target and self.colliders[i].shape_type == ShapeType3D.Box:
                 val old = self.colliders[i]
+                if self.is_cluster(old.body_index):
+                    return false
                 self.colliders[i] = Collider3D(
                     body_index: old.body_index,
                     node_id: old.node_id,
@@ -157,7 +167,10 @@ impl PhysicsWorld3D:
                     radius: 0.0,
                     half_x: hx,
                     half_y: hy,
-                    half_z: hz
+                    half_z: hz,
+                    offset_x: old.offset_x,
+                    offset_y: old.offset_y,
+                    offset_z: old.offset_z
                 )
                 self.bodies.set_box_inertia(old.body_index, hx, hy, hz)
                 return true
@@ -188,6 +201,7 @@ impl PhysicsWorld3D:
 
     me step(dt: f64):
         self.last_events = []
+        self.last_breaks = []
         self.accumulator = self.accumulator + dt
         val fixed_dt = self.config.fixed_timestep
         while self.accumulator >= fixed_dt:
@@ -197,11 +211,16 @@ impl PhysicsWorld3D:
 
     me fixed_step(dt: f64):
         val sub_dt = dt / self.config.sub_steps.to_f64()
+        var c = 0
+        while c < self.collider_count:
+            self.collider_impulse[c] = 0.0
+            c = c + 1
         var sub = 0
         while sub < self.config.sub_steps:
             self.bodies.integrate(sub_dt, self.config.gravity.x, self.config.gravity.y, self.config.gravity.z)
             self.detect_contacts()
             self.solve_contacts()
+            self.collect_impulses()
             sub = sub + 1
         # Contact events are frame-level (once per fixed step), not
         # per-substep — substepping is an internal solver detail.
@@ -210,22 +229,177 @@ impl PhysicsWorld3D:
         while ei < step_events.len():
             self.last_events.push(step_events[ei])
             ei = ei + 1
+        self.break_clusters()
 
     # Buffered Begin/Stay/End contact events produced by the most recent
     # step() call. Never dispatched as callbacks during the solve.
     me events() -> [ContactEvent3D]:
         self.last_events
 
+    # Adds the cluster as one dynamic body with a box collider per chunk. `motion`
+    # is that of its centre of mass and cluster axes. The world keeps its own copy of
+    # the cluster. False, with nothing changed, when the cluster has no chunks or a chunk
+    # is detached or lacks a finite, positive mass or extent.
+    me add_cluster_body(node_id: NodeId, cluster: ChunkCluster, motion: ClusterMotion) -> bool:
+        for c in cluster.chunks:
+            if not c.attached or not _is_finite_positive(c.mass) or not _is_finite_positive(c.half_x) or not _is_finite_positive(c.half_y) or not _is_finite_positive(c.half_z):
+                return false
+        if cluster.chunks.len() == 0:
+            return false
+        var all: [i64] = []
+        for _chunk in cluster.chunks:
+            all.push(all.len())
+        val own = cluster.extract(all)
+        val pieces = own.split(motion, 0)
+        val body = self.add_dynamic_body(node_id, motion.x, motion.y, motion.z, pieces[0].mass)
+        var colliders: [i64] = []
+        for c in cluster.chunks:
+            colliders.push(self.push_collider(node_id, ShapeType3D.Box, 0.0, c.half_x, c.half_y, c.half_z, 0.0, 0.0, 0.0))
+        val part = ClusterBody3D(body: body, cluster: own, colliders: colliders, chunk_ids: pieces[0].chunks, pending: true)
+        self.place_piece(body, part, pieces[0])
+        self.clusters.push(part)
+        true
+
+    # Gives the nodes that broken-off pieces use, in order, each once, and the most
+    # new bodies per fixed step. Pieces without a node stay with their body.
+    me set_breakage_pool(piece_nodes: [NodeId], max_new_bodies_per_step: i64):
+        self.piece_nodes = piece_nodes
+        self.used_piece_nodes = 0
+        self.max_new_bodies = max_new_bodies_per_step
+
+    # Pieces that left their body during the most recent step() call, oldest first.
+    me breaks() -> [ClusterBreak3D]:
+        self.last_breaks
+
+    # Adds the solved normal impulses to both colliders of every contact.
+    me collect_impulses():
+        var ci = 0
+        while ci < self.constraints.count:
+            val a = self.constraints.collider_a[ci]
+            val b = self.constraints.collider_b[ci]
+            if a >= 0 and b >= 0:
+                val impulse = self.constraints.lambda_normal[ci]
+                self.collider_impulse[a] = self.collider_impulse[a] + impulse
+                self.collider_impulse[b] = self.collider_impulse[b] + impulse
+            ci = ci + 1
+
+    # Strikes every cluster with the impulses of this fixed step and gives loose
+    # pieces their own bodies. The first piece keeps the body. All pieces keep the
+    # velocity field of the body, so mass and momentum do not change. Clusters are
+    # visited in creation order; pieces made here are struck from the next step on.
+    me break_clusters():
+        var budget = self.max_new_bodies
+        val count = self.clusters.len()
+        var k = 0
+        while k < count:
+            val part = self.clusters[k]
+            var i = 0
+            while i < part.colliders.len():
+                if part.cluster.chunks[i].attached and part.cluster.strike(i, self.collider_impulse[part.colliders[i]]) > 0:
+                    part.pending = true
+                i = i + 1
+            val spare = self.piece_nodes.len() - self.used_piece_nodes
+            val cap = if budget < spare: budget else: spare
+            if part.pending and cap > 0:
+                val pieces = part.cluster.split(self.motion_of(part.body), cap)
+                part.pending = pieces.len() > cap
+                budget = budget - (pieces.len() - 1)
+                self.release_pieces(part, pieces)
+            k = k + 1
+
+    me release_pieces(part: ClusterBody3D, pieces: [ClusterPiece]):
+        if pieces.len() < 2:
+            return
+        val source = self.bodies.node_ids[part.body]
+        var p = 1
+        while p < pieces.len():
+            val piece = pieces[p]
+            val node_id = self.piece_nodes[self.used_piece_nodes]
+            self.used_piece_nodes = self.used_piece_nodes + 1
+            val body = self.add_dynamic_body(node_id, piece.motion.x, piece.motion.y, piece.motion.z, piece.mass)
+            self.bodies.linear_damping[body] = self.bodies.linear_damping[part.body]
+            self.bodies.angular_damping[body] = self.bodies.angular_damping[part.body]
+            self.bodies.gravity_scale[body] = self.bodies.gravity_scale[part.body]
+            self.place_piece(body, part, piece)
+            var colliders: [i64] = []
+            var chunk_ids: [i64] = []
+            for chunk in piece.chunks:
+                colliders.push(part.colliders[chunk])
+                chunk_ids.push(part.chunk_ids[chunk])
+            self.last_breaks.push(ClusterBreak3D(source: source, piece: node_id, chunks: chunk_ids))
+            if piece.chunks.len() > 1:
+                self.clusters.push(ClusterBody3D(
+                    body: body, cluster: part.cluster.extract(piece.chunks),
+                    colliders: colliders, chunk_ids: chunk_ids, pending: false
+                ))
+            p = p + 1
+        self.place_piece(part.body, part, pieces[0])
+        self.constraints.drop_impulses(part.body)
+
+    # Gives a body the mass, inertia and motion of a piece and moves the colliders
+    # of its chunks to it.
+    me place_piece(body: i64, part: ClusterBody3D, piece: ClusterPiece):
+        val m = piece.motion
+        val node_id = self.bodies.node_ids[body]
+        self.bodies.inv_mass[body] = 1.0 / piece.mass
+        self.bodies.set_inverse_inertia(body, piece.inverse_inertia)
+        self.set_body_position(node_id, m.x, m.y, m.z)
+        self.set_body_rotation_quat(node_id, m.rot_w, m.rot_x, m.rot_y, m.rot_z)
+        self.bodies.vel_x[body] = m.vel_x
+        self.bodies.vel_y[body] = m.vel_y
+        self.bodies.vel_z[body] = m.vel_z
+        self.bodies.ang_vel_x[body] = m.ang_x
+        self.bodies.ang_vel_y[body] = m.ang_y
+        self.bodies.ang_vel_z[body] = m.ang_z
+        for i in piece.chunks:
+            val chunk = part.cluster.chunks[i]
+            self.colliders[part.colliders[i]] = Collider3D(
+                body_index: body, node_id: node_id,
+                shape_type: ShapeType3D.Box,
+                radius: 0.0, half_x: chunk.half_x, half_y: chunk.half_y, half_z: chunk.half_z,
+                offset_x: chunk.x - piece.center.0, offset_y: chunk.y - piece.center.1, offset_z: chunk.z - piece.center.2
+            )
+
+    fn motion_of(body: i64) -> ClusterMotion:
+        ClusterMotion(
+            x: self.bodies.pos_x[body], y: self.bodies.pos_y[body], z: self.bodies.pos_z[body],
+            rot_w: self.bodies.rot_w[body], rot_x: self.bodies.rot_x[body],
+            rot_y: self.bodies.rot_y[body], rot_z: self.bodies.rot_z[body],
+            vel_x: self.bodies.vel_x[body], vel_y: self.bodies.vel_y[body], vel_z: self.bodies.vel_z[body],
+            ang_x: self.bodies.ang_vel_x[body], ang_y: self.bodies.ang_vel_y[body], ang_z: self.bodies.ang_vel_z[body]
+        )
+
+    fn is_cluster(body: i64) -> bool:
+        for part in self.clusters:
+            if part.body == body:
+                return true
+        false
+
+    # World position of the collider's centre.
+    fn collider_center(c: Collider3D) -> (f64, f64, f64):
+        val b = c.body_index
+        val x = self.bodies.pos_x[b]
+        val y = self.bodies.pos_y[b]
+        val z = self.bodies.pos_z[b]
+        if c.offset_x == 0.0 and c.offset_y == 0.0 and c.offset_z == 0.0:
+            return (x, y, z)
+        val r = rotation_matrix_3d(self.bodies.rot_w[b], self.bodies.rot_x[b], self.bodies.rot_y[b], self.bodies.rot_z[b])
+        (
+            x + r[0] * c.offset_x + r[1] * c.offset_y + r[2] * c.offset_z,
+            y + r[3] * c.offset_x + r[4] * c.offset_y + r[5] * c.offset_z,
+            z + r[6] * c.offset_x + r[7] * c.offset_y + r[8] * c.offset_z
+        )
+
     # Contacts of all pairs whose bounds overlap, in collider order.
     me detect_contacts():
-        self.constraints.clear()
+        self.constraints.start_update()
         self.refresh_bounds()
         for pair in self.broadphase.candidate_pairs():
             self.add_contact(pair.0, pair.1)
 
     # The oracle for detect_contacts: tests every pair.
     me detect_contacts_bruteforce():
-        self.constraints.clear()
+        self.constraints.start_update()
         var i = 0
         while i < self.collider_count:
             var j = i + 1
@@ -258,14 +432,17 @@ impl PhysicsWorld3D:
                 ex = math_abs(r[0]) * c.half_x + math_abs(r[1]) * c.half_y + math_abs(r[2]) * c.half_z
                 ey = math_abs(r[3]) * c.half_x + math_abs(r[4]) * c.half_y + math_abs(r[5]) * c.half_z
                 ez = math_abs(r[6]) * c.half_x + math_abs(r[7]) * c.half_y + math_abs(r[8]) * c.half_z
-            self.broadphase.push_bounds(self.is_movable(c), self.bodies.pos_x[b], self.bodies.pos_y[b], self.bodies.pos_z[b], ex, ey, ez)
+            val center = self.collider_center(c)
+            self.broadphase.push_bounds(self.is_movable(c), center.0, center.1, center.2, ex, ey, ez)
 
-    # Runs the narrow phase on colliders i and j and stores a contact if they touch.
+    # Runs the narrow phase on colliders i and j and stores their contacts. Colliders
+    # of one body never touch each other.
     me add_contact(i: i64, j: i64):
         val ca = self.colliders[i]
         val cb = self.colliders[j]
-        val contact = self.collide_3d(ca, cb)
-        if contact.has_contact:
+        if ca.body_index == cb.body_index:
+            return
+        for contact in self.collide_3d(ca, cb):
             self.constraints.add(
                 ca.body_index, cb.body_index,
                 contact.normal_x, contact.normal_y, contact.normal_z,
@@ -275,25 +452,36 @@ impl PhysicsWorld3D:
                 self.config.friction,
                 contact.feature_id_a, contact.feature_id_b
             )
+            self.constraints.tag_last(i, j)
 
-    me collide_3d(ca: Collider3D, cb: Collider3D) -> NarrowContact3D:
-        val ax = self.bodies.pos_x[ca.body_index]
-        val ay = self.bodies.pos_y[ca.body_index]
-        val az = self.bodies.pos_z[ca.body_index]
-        val bx = self.bodies.pos_x[cb.body_index]
-        val by = self.bodies.pos_y[cb.body_index]
-        val bz = self.bodies.pos_z[cb.body_index]
-        if ca.shape_type == ShapeType3D.Sphere and cb.shape_type == ShapeType3D.Sphere:
-            return collide_sphere_sphere(ax, ay, az, ca.radius, bx, by, bz, cb.radius)
+    # The contact points of two colliders: up to four for boxes, else one.
+    me collide_3d(ca: Collider3D, cb: Collider3D) -> [NarrowContact3D]:
         if ca.shape_type == ShapeType3D.Box and cb.shape_type == ShapeType3D.Box:
-            return collide_obb_obb_3d(
-                ax, ay, az, ca.half_x, ca.half_y, ca.half_z,
+            val pa = self.collider_center(ca)
+            val pb = self.collider_center(cb)
+            return collide_obb_obb_manifold_3d(
+                pa.0, pa.1, pa.2, ca.half_x, ca.half_y, ca.half_z,
                 self.bodies.rot_w[ca.body_index], self.bodies.rot_x[ca.body_index],
                 self.bodies.rot_y[ca.body_index], self.bodies.rot_z[ca.body_index],
-                bx, by, bz, cb.half_x, cb.half_y, cb.half_z,
+                pb.0, pb.1, pb.2, cb.half_x, cb.half_y, cb.half_z,
                 self.bodies.rot_w[cb.body_index], self.bodies.rot_x[cb.body_index],
                 self.bodies.rot_y[cb.body_index], self.bodies.rot_z[cb.body_index]
             )
+        val contact = self.collide_round_3d(ca, cb)
+        if contact.has_contact: [contact] else: []
+
+    # The contact of two colliders of which at least one is a sphere or a capsule.
+    me collide_round_3d(ca: Collider3D, cb: Collider3D) -> NarrowContact3D:
+        val pa = self.collider_center(ca)
+        val pb = self.collider_center(cb)
+        val ax = pa.0
+        val ay = pa.1
+        val az = pa.2
+        val bx = pb.0
+        val by = pb.1
+        val bz = pb.2
+        if ca.shape_type == ShapeType3D.Sphere and cb.shape_type == ShapeType3D.Sphere:
+            return collide_sphere_sphere(ax, ay, az, ca.radius, bx, by, bz, cb.radius)
         if ca.shape_type == ShapeType3D.Box and cb.shape_type == ShapeType3D.Sphere:
             # Helper normal points box -> sphere == a -> b here.
             return collide_sphere_obb_3d(
@@ -350,8 +538,51 @@ impl PhysicsWorld3D:
     me solve_contacts():
         if self.constraints.count == 0:
             return
+        self.record_bounce()
+        self.apply_warm_start()
         self.solve_velocity_inline_3d(self.config.velocity_iterations)
         self.solve_position_inline_3d(self.config.position_iterations, self.config.baumgarte_factor, self.config.slop)
+
+    # The bounce depends on the speed at impact, so it is taken once, before any impulse.
+    me record_bounce():
+        var ci = 0
+        while ci < self.constraints.count:
+            val a = self.constraints.body_a[ci]
+            val b = self.constraints.body_b[ci]
+            val px = self.constraints.point_x[ci]
+            val py = self.constraints.point_y[ci]
+            val pz = self.constraints.point_z[ci]
+            val va = self.contact_velocity_3d(a, px - self.bodies.pos_x[a], py - self.bodies.pos_y[a], pz - self.bodies.pos_z[a])
+            val vb = self.contact_velocity_3d(b, px - self.bodies.pos_x[b], py - self.bodies.pos_y[b], pz - self.bodies.pos_z[b])
+            val vn = (vb[0] - va[0]) * self.constraints.normal_x[ci] + (vb[1] - va[1]) * self.constraints.normal_y[ci] + (vb[2] - va[2]) * self.constraints.normal_z[ci]
+            if vn < -1.0: self.constraints.bounce[ci] = self.constraints.restitution[ci] * vn
+            ci = ci + 1
+
+    # Applies the impulses that contacts kept from the previous substep. The solver
+    # then only has to correct them.
+    me apply_warm_start():
+        var ci = 0
+        while ci < self.constraints.count:
+            val jn = self.constraints.lambda_normal[ci]
+            val j1 = self.constraints.lambda_tangent1[ci]
+            val j2 = self.constraints.lambda_tangent2[ci]
+            if jn != 0.0 or j1 != 0.0 or j2 != 0.0:
+                val jx = self.constraints.normal_x[ci] * jn + self.constraints.tangent1_x[ci] * j1 + self.constraints.tangent2_x[ci] * j2
+                val jy = self.constraints.normal_y[ci] * jn + self.constraints.tangent1_y[ci] * j1 + self.constraints.tangent2_y[ci] * j2
+                val jz = self.constraints.normal_z[ci] * jn + self.constraints.tangent1_z[ci] * j1 + self.constraints.tangent2_z[ci] * j2
+                self.push_body_3d(self.constraints.body_a[ci], ci, -jx, -jy, -jz)
+                self.push_body_3d(self.constraints.body_b[ci], ci, jx, jy, jz)
+            ci = ci + 1
+
+    # Applies an impulse to body `idx` at the point of contact `ci`.
+    me push_body_3d(idx: i64, ci: i64, jx: f64, jy: f64, jz: f64):
+        self.bodies.apply_impulse_at(idx, jx, jy, jz)
+        val spin = vec3_cross(
+            self.constraints.point_x[ci] - self.bodies.pos_x[idx],
+            self.constraints.point_y[ci] - self.bodies.pos_y[idx],
+            self.constraints.point_z[ci] - self.bodies.pos_z[idx],
+            jx, jy, jz)
+        self.add_spin_3d(idx, spin[0], spin[1], spin[2])
 
     # Velocity at the contact point for body `idx`, given the lever arm r
     # (contact point minus body center): v_linear + omega x r. Returned as
@@ -411,9 +642,7 @@ impl PhysicsWorld3D:
                 val eff_mass = self.bodies.inv_mass[a] + self.bodies.inv_mass[b] + ang_a_n + ang_b_n
 
                 if eff_mass > 0.0:
-                    val restitution = self.constraints.restitution[ci]
-                    val bias = if vn < -1.0: restitution * vn else: 0.0
-                    val lambda_raw = -(vn + bias) / eff_mass
+                    val lambda_raw = -(vn + self.constraints.bounce[ci]) / eff_mass
                     val old_lambda = self.constraints.lambda_normal[ci]
                     var new_lambda = old_lambda + lambda_raw
                     if new_lambda < 0.0:
@@ -503,12 +732,27 @@ impl PhysicsWorld3D:
         val rb_cross_j = vec3_cross(rb_x, rb_y, rb_z, jx, jy, jz)
         self.add_spin_3d(b, rb_cross_j[0], rb_cross_j[1], rb_cross_j[2])
 
+    # Distance of body b from body a along the normal of contact `ci`.
+    fn separation_3d(ci: i64) -> f64:
+        val a = self.constraints.body_a[ci]
+        val b = self.constraints.body_b[ci]
+        (self.bodies.pos_x[b] - self.bodies.pos_x[a]) * self.constraints.normal_x[ci] +
+            (self.bodies.pos_y[b] - self.bodies.pos_y[a]) * self.constraints.normal_y[ci] +
+            (self.bodies.pos_z[b] - self.bodies.pos_z[a]) * self.constraints.normal_z[ci]
+
+    # Moves bodies apart by a part of the remaining depth. The depth is updated for
+    # what earlier corrections moved, so several points never push past the slop.
     me solve_position_inline_3d(iterations: i64, baumgarte: f64, slop: f64):
+        var detected: [f64] = []
+        var i = 0
+        while i < self.constraints.count:
+            detected.push(self.separation_3d(i))
+            i = i + 1
         var iter = 0
         while iter < iterations:
             var ci = 0
             while ci < self.constraints.count:
-                val pen = self.constraints.penetration[ci]
+                val pen = self.constraints.penetration[ci] - (self.separation_3d(ci) - detected[ci])
                 if pen > slop:
                     val a = self.constraints.body_a[ci]
                     val b = self.constraints.body_b[ci]

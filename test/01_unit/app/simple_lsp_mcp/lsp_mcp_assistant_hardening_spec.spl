@@ -1,0 +1,241 @@
+# Focused hardening and perf/mem regression specs for simple_lsp_mcp and
+# app.mcp.assistant session store.
+
+use std.spec
+use std.io_runtime.{file_delete, file_exists, file_read, file_write, dir_remove, mkdir_p}
+use std.nogc_sync_mut.platform.{temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+
+use app.mcp.assistant.session_store_helpers.{
+    assistant_store_session_path,
+    assistant_store_timeline_path,
+    assistant_store_notifications_path,
+    assistant_store_digest_path,
+    assistant_store_write_json,
+    assistant_store_append_jsonl,
+    assistant_store_session_record_to_json_text
+}
+use app.mcp.assistant.session_store.{
+    AssistantStore,
+    assistant_store_create_session_record,
+    assistant_store_load_session,
+    assistant_store_append_event_record,
+    assistant_store_prune_session_retention,
+    assistant_store_generate_session_digest
+}
+use app.mcp.assistant.types.{AssistantSessionRecord, AssistantTimelineRecord}
+use app.simple_lsp_mcp.json_helpers.{extract_field, _slice_text, _is_ascii_decimal_only}
+use app.simple_lsp_mcp.tools.{
+    arg_int_field,
+    parse_nonnegative_int_or_minus_one,
+    run_lsp_query,
+    run_visibility_query,
+    run_visibility_hover,
+    run_visibility_workspace_symbols,
+    run_visibility_sets,
+    run_saml_analyze
+}
+use app.simple_lsp_mcp.startup_log.{_sanitize_log_server_name}
+use app.simple_lsp_mcp.lsp_query_inproc.{lsp_query_inproc_dispatch_v1, lsp_query_inproc_is_member_access_v1}
+use app.simple_lsp_mcp.lsp_query_owned_process_v1.{
+    LspQueryOwnedLaunchV1,
+    LspQueryOwnedObservationV1,
+    LspQueryOwnedOutcomeV1,
+    LspQueryOwnedProviderV1,
+    lsp_query_owned_launch_reason_v1,
+    lsp_query_owned_run_observations_v1
+}
+use app.simple_lsp_mcp.lsp_diagnostics_structured_v1.{
+    _parse_int_or_default,
+    lsp_collect_structured_diagnostics_v1
+}
+
+fn _make_long_id(length: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < length:
+        parts.push("a")
+        i = i + 1
+    parts.join("")
+
+fn _make_nested_json(depth: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < depth:
+        parts.push("[")
+        i = i + 1
+    parts.push("1")
+    i = 0
+    while i < depth:
+        parts.push("]")
+        i = i + 1
+    "{\"a\":" + parts.join("") + "}"
+
+describe "assistant store session_id path traversal hardening":
+    it "rejects empty, traversal, separator, control, whitespace, and oversized ids":
+        val root = "/tmp/assistant-root-check"
+        val bad_ids = [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "a/../b",
+            "a..b",
+            "a/b",
+            "a\\b",
+            "a:b",
+            " leading",
+            "trailing ",
+            "bad\nid",
+            "bad\rid",
+            "bad\0id",
+            _make_long_id(129)
+        ]
+        for bad in bad_ids:
+            expect(assistant_store_session_path(root, bad)).to_equal("")
+            expect(assistant_store_timeline_path(root, bad)).to_equal("")
+            expect(assistant_store_notifications_path(root, bad)).to_equal("")
+            expect(assistant_store_digest_path(root, bad)).to_equal("")
+        expect(assistant_store_write_json("", "{}")).to_equal(false)
+        expect(assistant_store_append_jsonl("", "{}")).to_equal(false)
+
+    it "blocks store read/write/prune/digest operations for traversal ids and tampered session json":
+        val root = secure_temp_dir(temp_dir(), "lsp-assist-harden-").unwrap()
+        val store = AssistantStore.new(root)
+        val evil = AssistantSessionRecord.new("../../evil", "evil", "", "", "", "", "")
+        expect(store.create_session(evil).is_none()).to_equal(true)
+        expect(assistant_store_create_session_record(root, evil).is_none()).to_equal(true)
+        expect(store.load_session("../../evil").is_none()).to_equal(true)
+        expect(assistant_store_load_session(root, "../../evil").is_none()).to_equal(true)
+        val evil_event = AssistantTimelineRecord.new("../../evil", "note", "msg", "")
+        expect(store.append_event(evil_event).is_none()).to_equal(true)
+        expect(assistant_store_append_event_record(root, evil_event).is_none()).to_equal(true)
+        val pruned = assistant_store_prune_session_retention(root, "../../evil", 5, 5)
+        expect(pruned.status).to_equal("rejected")
+        expect(pruned.reason).to_equal("invalid_session_id")
+        val digested = assistant_store_generate_session_digest(root, "../../evil", 5)
+        expect(digested.status).to_equal("rejected")
+        expect(digested.reason).to_equal("invalid_session_id")
+
+        # Valid session still round-trips cleanly.
+        val good = AssistantSessionRecord.new("assistant-valid-1", "Valid", "ok", "", "", "", "ok")
+        val created = assistant_store_create_session_record(root, good)
+        expect(created.is_some()).to_equal(true)
+        expect(assistant_store_session_path(root, "assistant-valid-1")).to_equal(root + "/sessions/assistant-valid-1.json")
+
+        # Tampered session_id inside JSON file must not override requested session_id.
+        val tampered_path = assistant_store_session_path(root, "assistant-tampered")
+        var tampered = AssistantSessionRecord.new("../../escape", "Tampered", "", "", "", "", "")
+        expect(mkdir_p(root + "/sessions")).to_equal(true)
+        expect(file_write(tampered_path, assistant_store_session_record_to_json_text(tampered))).to_equal(true)
+        match assistant_store_load_session(root, "assistant-tampered"):
+            case Some(loaded):
+                expect(loaded.session_id).to_equal("assistant-tampered")
+            case None:
+                fail("expected tampered record to load under its own canonical session_id")
+
+        # Clean up created scratch directory.
+        expect(file_delete(root + "/sessions/assistant-valid-1.json")).to_equal(true)
+        expect(file_delete(tampered_path)).to_equal(true)
+        val _d1 = dir_remove(root + "/sessions", false)
+        val _d2 = dir_remove(root + "/timelines", false)
+        val _d3 = dir_remove(root + "/notifications", false)
+        val _d4 = dir_remove(root + "/digests", false)
+        val _d5 = dir_remove(root, false)
+
+describe "simple_lsp_mcp hardening and bounds":
+    it "validates strict decimal Content-Length values and JSON nesting depth cap":
+        expect(_is_ascii_decimal_only("42")).to_equal(true)
+        expect(_is_ascii_decimal_only("0")).to_equal(true)
+        expect(_is_ascii_decimal_only("")).to_equal(false)
+        expect(_is_ascii_decimal_only("-5")).to_equal(false)
+        expect(_is_ascii_decimal_only("+5")).to_equal(false)
+        expect(_is_ascii_decimal_only("12abc")).to_equal(false)
+        expect(_slice_text("a\u00e9b\u2014c", 1, 4)).to_equal("\u00e9b\u2014")
+        expect(extract_field(_make_nested_json(300), "a")).to_equal("")
+        expect(extract_field(_make_nested_json(4), "a")).to_equal("[[[[1]]]]")
+
+    it "rejects i64 overflow in integer argument and diagnostic parsers":
+        expect(arg_int_field("{\"line\":99999999999999999999999}", "line")).to_equal(-1)
+        expect(arg_int_field("{\"line\":9223372036854775807}", "line")).to_equal(9223372036854775807)
+        expect(arg_int_field("{\"line\":9223372036854775808}", "line")).to_equal(-1)
+        expect(parse_nonnegative_int_or_minus_one("99999999999999999999999")).to_equal(-1)
+        expect(parse_nonnegative_int_or_minus_one("42")).to_equal(42)
+        expect(_parse_int_or_default("99999999999999999999999", -9)).to_equal(-9)
+        expect(_parse_int_or_default("123", -9)).to_equal(123)
+
+    it "rejects flag-like positional paths and control chars in tool wrappers":
+        expect(run_lsp_query("definition", "--version", 0, 0)).to_contain("invalid file path")
+        expect(run_visibility_query("hover", "-bad", 0, 0)).to_contain("invalid file path")
+        expect(run_visibility_hover("--help", 0, 0, "")).to_contain("invalid file path")
+        expect(run_visibility_hover("src/a.spl", 0, 0, "bad\nreq")).to_contain("invalid file path")
+        expect(run_visibility_workspace_symbols("foo", "public", "", "", "--root")).to_contain("invalid workspace symbols argument")
+        expect(run_visibility_sets("-bad", "", "none")).to_contain("invalid visibility argument")
+        expect(run_saml_analyze("--help", "")).to_contain("invalid file path")
+        expect(run_saml_analyze("a.saml", "--specs")).to_contain("invalid spec_dir path")
+        val diag_env = lsp_collect_structured_diagnostics_v1("--version", false, "")
+        expect(diag_env.status).to_equal("failed")
+        expect(diag_env.reason).to_equal("invalid target file path")
+
+    it "sanitizes startup log server names against path traversal":
+        expect(_sanitize_log_server_name("simple-lsp_mcp")).to_equal("simple-lsp_mcp")
+        expect(_sanitize_log_server_name("../../evil/name")).to_equal("______evil_name")
+        expect(_sanitize_log_server_name("")).to_equal("server")
+        expect(_sanitize_log_server_name(_make_long_id(80)).byte_len()).to_equal(64)
+
+    it "guards inproc position bounds and oversized member-access columns":
+        val bad_pos = lsp_query_inproc_dispatch_v1("definition", "src/app/simple_lsp_mcp/main.spl", 0, 1)
+        expect(bad_pos.handled).to_equal(false)
+        expect(bad_pos.reason).to_equal("invalid_position")
+        val bad_col = lsp_query_inproc_dispatch_v1("definition", "src/app/simple_lsp_mcp/main.spl", 1, 0)
+        expect(bad_col.handled).to_equal(false)
+        expect(bad_col.reason).to_equal("invalid_position")
+        val dir = secure_temp_dir(temp_dir(), "lsp-inproc-oob-").unwrap()
+        val sample = dir + "/sample.spl"
+        expect(file_write(sample, "val x = a.b\n")).to_equal(true)
+        expect(lsp_query_inproc_is_member_access_v1(sample, 1, 9999)).to_equal(true)
+        expect(file_delete(sample)).to_equal(true)
+        val _rm = dir_remove(dir, false)
+
+    it "rejects traversal executables, control args, and elapsed overflow in owned process launcher":
+        val trav = LspQueryOwnedLaunchV1(
+            executable: "/workspace/../bin/sh",
+            args: [],
+            workspace_root: "/workspace",
+            timeout_ms: 1000,
+            term_grace_ms: 100,
+            max_output_bytes: 1024,
+            poll_wait_ms: 100
+        )
+        expect(lsp_query_owned_launch_reason_v1(trav)).to_equal("executable_path_traversal")
+
+        val bad_arg = LspQueryOwnedLaunchV1(
+            executable: "/workspace/bin/simple",
+            args: ["ok", "bad\narg"],
+            workspace_root: "/workspace",
+            timeout_ms: 1000,
+            term_grace_ms: 100,
+            max_output_bytes: 1024,
+            poll_wait_ms: 100
+        )
+        expect(lsp_query_owned_launch_reason_v1(bad_arg)).to_equal("invalid_launch_arg")
+
+        val ok_launch = LspQueryOwnedLaunchV1(
+            executable: "/workspace/bin/simple",
+            args: ["run"],
+            workspace_root: "/workspace",
+            timeout_ms: 100,
+            term_grace_ms: 50,
+            max_output_bytes: 1024,
+            poll_wait_ms: 9223372036854775807
+        )
+        expect(lsp_query_owned_launch_reason_v1(ok_launch)).to_equal("")
+        val provider = LspQueryOwnedProviderV1(available: true, mode: "native", reason: "")
+        val obs = [LspQueryOwnedObservationV1(
+            version: 1, live: true, terminal: false, timed_out: false,
+            reaped: false, cancel_requested: false, exit_code: 0,
+            stdout_bytes: 0, stderr_bytes: 0, runtime_error: 0
+        )]
+        val run = lsp_query_owned_run_observations_v1(provider, ok_launch, obs)
+        expect(run.outcome).to_equal(LspQueryOwnedOutcomeV1.TimedOut)
+        expect(run.elapsed_ms).to_equal(100)
