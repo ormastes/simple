@@ -2147,6 +2147,7 @@ pub extern "C" fn rt_byte_array_new(capacity: u64) -> RuntimeValue {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_byte_array_new_len(len: u64) -> RuntimeValue {
     let array = rt_byte_array_new(len);
     if array.is_nil() {
@@ -2284,6 +2285,7 @@ pub extern "C" fn rt_array_len(array: RuntimeValue) -> i64 {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_len_safe(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe { (*arr).len as i64 }
@@ -2386,6 +2388,7 @@ pub extern "C" fn rt_array_get_text(array: RuntimeValue, index: i64) -> RuntimeV
 /// what the `Pattern::Literal(Expr::Nil)` -> `rt_is_none` lowering in
 /// `stmt_lowering.rs` provides. `case None:` already used `rt_is_none`.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_at(array: RuntimeValue, index: i64) -> RuntimeValue {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, rt_option_none());
     unsafe {
@@ -2520,6 +2523,7 @@ pub extern "C" fn rt_array_u8_index_checked(array: RuntimeValue, index: i64) -> 
 
 /// Read a u32 element from a `[u32]`-style runtime array without generic index dispatch.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_typed_words_u32_at(array: RuntimeValue, index: i64) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe {
@@ -2853,6 +2857,7 @@ pub extern "C" fn rt_typed_words_byte_write_trap() {
 /// and the program ran on.
 /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_trap_index_oob(array: RuntimeValue, index: i64) {
     report_index_oob(index, rt_array_len_safe(array));
 }
@@ -2901,6 +2906,7 @@ fn report_div_zero_under_jit(is_modulo: i64) {
 /// to answer 0 (aarch64 `sdiv`) or die on SIGILL/SIGFPE.
 /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_trap_div_zero(is_modulo: i64) {
     crate::sandbox_exit::before_fatal_div_zero();
     if is_modulo != 0 {
@@ -3065,6 +3071,7 @@ fn typed_f64_store_type_trap() -> ! {
 /// Decided 2026-12-25 (Fable): `any` never converts an integer implicitly; only
 /// a runtime float value is accepted (`v as f64` is required for erased ints).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_float_array_numeric_input(value: RuntimeValue, bits: i64) -> f64 {
     if value.is_float() {
         let f = value.as_float();
@@ -3246,6 +3253,7 @@ pub extern "C" fn rt_typed_bytes_u8_push(array: RuntimeValue, value: i64) -> boo
 
 /// Push a raw u32 into a `[u32]`-style runtime array without RuntimeValue boxing.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_typed_words_u32_push(array: RuntimeValue, value: i64) -> bool {
     let arr = as_typed_ptr!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
@@ -3798,6 +3806,7 @@ pub extern "C" fn rt_array_new_with_cap_i64(cap: i64) -> RuntimeValue {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_new_with_cap(cap: i64) -> RuntimeValue {
     rt_array_new_uninit(cap as u64)
 }
@@ -3824,6 +3833,7 @@ pub extern "C" fn rt_array_new_with_cap_bool(cap: i64) -> RuntimeValue {
 
 /// Pop an element from an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_pop(array: RuntimeValue) -> RuntimeValue {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     unsafe {
@@ -3877,6 +3887,7 @@ pub extern "C" fn rt_array_pop(array: RuntimeValue) -> RuntimeValue {
 /// re-tagged with `from_int`; reading a packed array as `RuntimeValue` would
 /// hand back a raw, untagged integer that the caller then misdecodes.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_remove(array: RuntimeValue, index: i64) -> RuntimeValue {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     unsafe {
@@ -4175,6 +4186,7 @@ mod collection_set_tests {
 
 /// Clear all elements from an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_clear(array: RuntimeValue) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
@@ -4192,6 +4204,7 @@ pub extern "C" fn rt_array_clear(array: RuntimeValue) -> bool {
 /// stable address across the grow (only `data` may move), so callers holding
 /// the array handle need no rebind. A grow that fails stops the process.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_reserve(array: RuntimeValue, additional: i64) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
@@ -4344,6 +4357,7 @@ pub(crate) fn transient_scope_force_index_ambiguous() {
 
 /// Read this thread's actual scope; no mutation, allocation or lease grant.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_transient_array_scope_state_v1() -> i64 {
     TRANSIENT_HEAP_SCOPE.with(|slot| match slot.borrow().as_ref() {
         None => 0,
@@ -4366,12 +4380,14 @@ fn next_transient_scope_identity(counter: &std::sync::atomic::AtomicU32) -> Opti
 
 /// Current-thread allocator identity; observing it never opens or claims a scope.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_transient_array_scope_identity_v1() -> i64 {
     TRANSIENT_HEAP_SCOPE.with(|slot| slot.borrow().as_ref().map_or(0, |scope| i64::from(scope.id)))
 }
 
 /// Actual new-object owner, with disjoint signed domains; observation only.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_allocation_owner_identity_v1() -> i64 {
     TRANSIENT_HEAP_SCOPE.with(|scope| {
         let scope = scope.borrow();
@@ -4941,6 +4957,7 @@ pub extern "C" fn rt_session_alloc_end() -> bool {
 }
 
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_session_heap_id() -> u32 {
     SESSION_HEAP.with(|slot| slot.borrow().as_ref().map_or(0, |session| session.id))
 }
@@ -5582,6 +5599,7 @@ pub extern "C" fn rt_array_free_deep_numbers(value: RuntimeValue) -> i64 {
 /// A refusal leaks; a wrong free corrupts every other holder. The bias toward
 /// refusing is deliberate.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_free(value: RuntimeValue) -> i64 {
     let ptr = as_typed_ptr!(mut value, HeapObjectType::String, RuntimeString, 0);
     unsafe {
@@ -5772,6 +5790,7 @@ pub(crate) fn is_canonical_unit_tuple(value: RuntimeValue) -> bool {
 /// Allocate a new tuple with the given length. A zero-length tuple is the
 /// unit value: the shared immortal unit tuple, no allocation.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_tuple_new(len: u64) -> RuntimeValue {
     if len == 0 {
         tuple_new_census_note(0, false);
@@ -5793,6 +5812,7 @@ pub extern "C" fn rt_tuple_new(len: u64) -> RuntimeValue {
 
 /// Get an element from a tuple
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_tuple_get(tuple: RuntimeValue, index: u64) -> RuntimeValue {
     // Lenient typing lets array literals flow into tuple-typed slots
     // (e.g. `return [a, b, c]` from a function declared `-> (A, B, C)`),
@@ -5814,6 +5834,7 @@ pub extern "C" fn rt_tuple_get(tuple: RuntimeValue, index: u64) -> RuntimeValue 
 
 /// Set an element in a tuple (used during construction)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_tuple_set(tuple: RuntimeValue, index: u64, value: RuntimeValue) -> bool {
     let tup = as_typed_ptr!(mut tuple, HeapObjectType::Tuple, RuntimeTuple, false);
     unsafe {
@@ -5828,6 +5849,7 @@ pub extern "C" fn rt_tuple_set(tuple: RuntimeValue, index: u64, value: RuntimeVa
 
 /// Get the length of a tuple
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_tuple_len(tuple: RuntimeValue) -> i64 {
     let tup = as_typed_ptr!(tuple, HeapObjectType::Tuple, RuntimeTuple, -1);
     unsafe { (*tup).len as i64 }
@@ -5985,6 +6007,7 @@ pub extern "C" fn rt_string_data(mut string: RuntimeValue) -> *const u8 {
 /// sites, GPU entry names, interpreter extern shims) reads it immediately.
 /// See doc/08_tracking/bug/rt_interp_cstr_built_name_unterminated_runtime_path_2026-11-26.md
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_interp_cstr(mut value: RuntimeValue) -> *const u8 {
     for _ in 0..32 {
         let Some((_, inner)) = value.as_heap_unit() else {
@@ -6035,6 +6058,7 @@ mod interp_cstr_tests {
 
 /// Concatenate two strings
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeValue {
     let Some(ptr_a) = get_typed_ptr::<RuntimeString>(a, HeapObjectType::String) else {
         return RuntimeValue::NIL;
@@ -6589,6 +6613,7 @@ pub(crate) fn text_cp_len_memo(string: RuntimeValue, bytes: &[u8]) -> usize {
 /// `(data, len)` text extern ABI, every internal caller). Returns -1 for a
 /// non-text receiver, matching `rt_string_len` and `rt_len`.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_char_count(string: RuntimeValue) -> i64 {
     let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, -1);
     unsafe {
@@ -7588,6 +7613,7 @@ mod text_eq_any_tests {
 /// Returns the character as a new single-character string (RuntimeValue).
 /// Returns nil (TAG_SPECIAL 3) if index is out of bounds.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_char_at(string: RuntimeValue, index: i64) -> RuntimeValue {
     let len = rt_string_len(string);
     if len < 0 {
@@ -7883,6 +7909,7 @@ pub extern "C" fn text_dot_from_char_code(code: i64) -> RuntimeValue {
 /// Keep it on the same scalar-validation and UTF-8 allocation path as the
 /// legacy Text method symbol so the seed JIT can retain compiled execution.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_char_from_code(code: i64) -> RuntimeValue {
     text_dot_from_char_code(code)
 }
@@ -7948,6 +7975,7 @@ pub unsafe extern "C" fn rt_cstring_to_text(cstr: *const std::os::raw::c_char) -
 
 /// Split a string by a delimiter, returning an array of strings
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_split(string: RuntimeValue, delimiter: RuntimeValue) -> RuntimeValue {
     let str_len = rt_string_len(string);
     let del_len = rt_string_len(delimiter);
@@ -8098,6 +8126,7 @@ pub extern "C" fn rt_string_split_limit(string: RuntimeValue, delimiter: Runtime
 /// Mirrors the interpreter's `text.bytes()` (`interpreter_method/string.rs`)
 /// so JIT/native code can call `.bytes()` instead of only the interpreter.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_bytes(string: RuntimeValue) -> RuntimeValue {
     let str_len = rt_string_len(string);
     if str_len <= 0 {
@@ -8418,6 +8447,7 @@ pub extern "C" fn rt_string_to_lower(string: RuntimeValue) -> RuntimeValue {
 /// interpreter. Bug row:
 /// jit_to_i32_returns_zero_and_leaks_mistagged_value_2026-08-26.md
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_to_int(string: RuntimeValue) -> i64 {
     let len = rt_string_len(string);
     if len <= 0 {
@@ -8477,6 +8507,7 @@ pub extern "C" fn rt_to_int_dynamic(value: RuntimeValue) -> i64 {
 /// PNG. Only valid for a value KNOWN to be tagged (a raw i64 with low bits 0
 /// would be shifted). Twin: `src/runtime/runtime_native.c`.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_any_to_int(mut value: RuntimeValue) -> i64 {
     for depth in 0..32 {
         let Some((uid, inner)) = value.as_heap_unit() else {
@@ -8773,6 +8804,7 @@ mod mut_param_tests {
 /// doc/07_guide/quick_reference/syntax_quick_reference.md "int(text)
 /// Semantics" for the full matrix.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_to_int_lenient(string: RuntimeValue) -> i64 {
     let len = rt_string_len(string);
     if len <= 0 {
@@ -8852,6 +8884,7 @@ pub extern "C" fn rt_string_to_float(string: RuntimeValue) -> RuntimeValue {
 ///
 /// See doc/08_tracking/bug/parse_family_strips_option_jit_native_2026-08-02.md
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_parse_int(string: RuntimeValue) -> RuntimeValue {
     let len = rt_string_len(string);
     if len <= 0 {
@@ -8874,6 +8907,7 @@ pub extern "C" fn rt_string_parse_int(string: RuntimeValue) -> RuntimeValue {
 /// Find first occurrence of needle in string
 /// Returns the byte index, or -1 if not found
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_find(string: RuntimeValue, needle: RuntimeValue) -> i64 {
     let str_len = rt_string_len(string);
     let needle_len = rt_string_len(needle);
@@ -8919,6 +8953,7 @@ pub extern "C" fn rt_string_contains(string: RuntimeValue, needle: RuntimeValue)
 /// Find last occurrence of needle in string
 /// Returns the byte index, or -1 if not found
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_string_rfind(string: RuntimeValue, needle: RuntimeValue) -> i64 {
     // Seed objects share this ABI for text rfind and array last_index_of.
     if string.heap_type() == Some(HeapObjectType::Array) {
@@ -9087,6 +9122,7 @@ pub extern "C" fn rt_string_index_of(string: RuntimeValue, needle: RuntimeValue)
 /// DJB2, which silently diverged from the C oracle — see
 /// doc/08_tracking/bug/rt_hash_text_cross_lane_disagreement_2026-09-07.md.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_hash_text(string: RuntimeValue) -> i64 {
     let len = rt_string_len(string);
     if len < 0 {
@@ -9113,6 +9149,7 @@ pub extern "C" fn rt_str_hash(string: RuntimeValue) -> i64 {
 
 /// Convert any value to a string representation
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_to_string(value: RuntimeValue) -> RuntimeValue {
     use super::sffi::io_print::rt_value_to_string;
     rt_value_to_string(value)
@@ -9139,6 +9176,7 @@ pub extern "C" fn rt_for_iterable(collection: RuntimeValue) -> RuntimeValue {
 /// Index into a collection (array, tuple, string, dict)
 /// Returns NIL if out of bounds or wrong type
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_index_get(collection: RuntimeValue, index: RuntimeValue) -> RuntimeValue {
     match collection.heap_type() {
         Some(HeapObjectType::Array) => match index.as_index_i64() {
@@ -9244,6 +9282,7 @@ mod rt_get_optional_tests {
 /// Set a value in a collection (array, dict)
 /// Returns true on success, false on error
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_index_set(collection: RuntimeValue, index: RuntimeValue, value: RuntimeValue) -> bool {
     match collection.heap_type() {
         Some(HeapObjectType::Array) => match index.as_index_i64() {
@@ -9258,6 +9297,7 @@ pub extern "C" fn rt_index_set(collection: RuntimeValue, index: RuntimeValue, va
 /// Slice a collection (array, tuple, string)
 /// Returns a new collection with elements from start to end (exclusive)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step: i64) -> RuntimeValue {
     if step == 0 {
         return RuntimeValue::NIL;
@@ -9459,6 +9499,7 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
 /// `spl_str_slice` in the C runtime: no snapping and no U+FFFD. Every other
 /// receiver (array, tuple) is `rt_slice`.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_slice_text_bytes(collection: RuntimeValue, start: i64, end: i64, step: i64) -> RuntimeValue {
     let Some(str_ptr) = get_typed_ptr::<RuntimeString>(collection, HeapObjectType::String) else {
         return rt_slice(collection, start, end, step);
@@ -9605,6 +9646,7 @@ pub extern "C" fn rt_array_reversed(array: RuntimeValue) -> RuntimeValue {
 /// per-element accessors so no new unsafe raw-buffer reinterpretation is
 /// introduced.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_sort(array: RuntimeValue) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
@@ -9827,6 +9869,7 @@ fn is_packed_f64_array(array: RuntimeValue) -> bool {
 
 /// Return the first element for which the closure predicate is truthy.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_find(array: RuntimeValue, closure: RuntimeValue) -> RuntimeValue {
     let arr = as_typed_ptr!(array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     let func_ptr = rt_closure_func_ptr(closure);
@@ -9914,6 +9957,7 @@ pub extern "C" fn rt_find(receiver: RuntimeValue, arg: RuntimeValue) -> i64 {
 /// each call and returns NIL past the end, so a shrinking receiver terminates
 /// instead of reading freed memory.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_map(array: RuntimeValue, closure: RuntimeValue) -> RuntimeValue {
     let _ = as_typed_ptr!(array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     let result = rt_array_new(0);
@@ -10103,6 +10147,7 @@ fn array_index_elem_eq(a: RuntimeValue, b: RuntimeValue) -> bool {
 /// Find the index of a value in an array
 /// Returns -1 if not found
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_index_of(array: RuntimeValue, value: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, -1);
     unsafe {
@@ -10153,6 +10198,7 @@ pub extern "C" fn rt_index_of(haystack: RuntimeValue, needle: RuntimeValue) -> i
 /// Find the last index of a value in an array
 /// Returns -1 if not found
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_last_index_of(array: RuntimeValue, value: RuntimeValue) -> i64 {
     use super::sffi::rt_value_eq;
 
@@ -10179,6 +10225,7 @@ pub extern "C" fn rt_array_last_index_of(array: RuntimeValue, value: RuntimeValu
 
 /// Concatenate two arrays into a new array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeValue {
     let arr_a = as_typed_ptr_packed!(a, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     let arr_b = as_typed_ptr_packed!(b, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
@@ -10298,6 +10345,7 @@ pub extern "C" fn rt_array_concat_checked(left: RuntimeValue, right: RuntimeValu
 
 /// Create a shallow copy of an array
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_copy(array: RuntimeValue) -> RuntimeValue {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, RuntimeValue::NIL);
     unsafe {
@@ -10782,6 +10830,7 @@ pub extern "C" fn rt_array_join(array: RuntimeValue, separator: RuntimeValue) ->
 /// Check if all elements satisfy a condition (all non-falsy)
 /// Returns 1 if all elements are truthy, 0 otherwise
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_all_truthy(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
 
@@ -10886,6 +10935,7 @@ fn call_predicate_releasing(
 /// Check if any element is truthy
 /// Returns 1 if any element is truthy, 0 otherwise
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_array_any_truthy(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
 

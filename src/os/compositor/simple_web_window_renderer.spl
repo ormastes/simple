@@ -34,7 +34,53 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     SimpleWebLayoutMaterialWitness,
     simple_web_layout_material_provenance_after_backend_execution
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{web_find_from}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult}
+
+var _wm_css_cache_pkg: text = ""
+var _wm_css_cache_pkg_len: i64 = -1
+var _wm_css_cache_window: text = ""
+var _wm_css_cache_page: text = ""
+var _wm_css_cache_well: text = ""
+var _wm_css_cache_suf0: text = ""
+var _wm_css_cache_app0: text = ""
+var _wm_css_cache_suf1: text = ""
+var _wm_css_cache_app1: text = ""
+var _wm_css_cache_next_slot: i32 = 0
+
+fn _wm_css_cache_ensure(pkg_css: text):
+    val plen = pkg_css.byte_len()
+    if plen == _wm_css_cache_pkg_len and pkg_css == _wm_css_cache_pkg:
+        return
+    _wm_css_cache_pkg = pkg_css
+    _wm_css_cache_pkg_len = plen
+    _wm_css_cache_window = pkg_css + "\n" + _simple_web_structural_css()
+    _wm_css_cache_page = _wm_content_page_css(_wm_css_cache_window)
+    _wm_css_cache_well = _theme_opaque_content_well_css(pkg_css)
+    _wm_css_cache_suf0 = ""
+    _wm_css_cache_app0 = _wm_css_cache_page
+    _wm_css_cache_suf1 = ""
+    _wm_css_cache_app1 = _wm_css_cache_page
+    _wm_css_cache_next_slot = 0
+
+fn _wm_css_cache_app(pkg_css: text, suffix: text) -> text:
+    _wm_css_cache_ensure(pkg_css)
+    if suffix == "":
+        return _wm_css_cache_page
+    if suffix == _wm_css_cache_suf0:
+        return _wm_css_cache_app0
+    if suffix == _wm_css_cache_suf1:
+        return _wm_css_cache_app1
+    val joined = _wm_css_cache_page + suffix
+    if _wm_css_cache_next_slot == 0:
+        _wm_css_cache_suf0 = suffix
+        _wm_css_cache_app0 = joined
+        _wm_css_cache_next_slot = 1
+    else:
+        _wm_css_cache_suf1 = suffix
+        _wm_css_cache_app1 = joined
+        _wm_css_cache_next_slot = 0
+    joined
 
 fn _active_or_default_wm_theme_id() -> text:
     # Compatibility render entrypoints are still used by the freestanding
@@ -184,10 +230,19 @@ fn _wm_root_data_attrs_with_snapshot(
 
 # The last opaque `name` colour in the theme's CSS, or "".
 fn _theme_opaque_css_colour(css: text, name: text) -> text:
-    val declarations = css.split(name + ":")
-    if declarations.len() < 2:
+    val needle = name + ":"
+    val nlen = needle.byte_len()
+    var last: i64 = -1
+    var pos = web_find_from(css, needle, 0)
+    while pos >= 0:  # cpu-lane-loop-ok: jumps between exact CSS variable declarations via web_find_from
+        last = pos
+        pos = web_find_from(css, needle, pos + nlen)
+    if last < 0:
         return ""
-    val colour = declarations[declarations.len() - 1].split(";")[0].trim()
+    val val_start = last + nlen
+    val semi = web_find_from(css, ";", val_start)
+    val raw = if semi >= 0: css.substring(val_start, semi) else: css.substring(val_start, css.byte_len())
+    val colour = raw.trim()
     if colour.len() == 7 and colour.starts_with("#"): colour else: ""
 
 # The opaque colour a theme declares for window content, or "". A page is
@@ -198,16 +253,18 @@ fn _theme_opaque_content_well_css(css: text) -> text:
     val well = _theme_opaque_css_colour(css, "--app-content-well")
     if well != "": well else: _theme_opaque_css_colour(css, "--ui-solid-well")
 
+fn _wm_content_attributes_for_well(well_css: text, solid_css: text, text_css: text) -> text:
+    if well_css != "":
+        return "id='wm-app-content' class='wm-app-content wm-window-content' data-wm-theme-fallback='solid-material' data-wm-theme-bg='{well_css}' data-wm-theme-fg='{text_css}'"
+    "id='wm-app-content' class='wm-app-content widget-panel' data-wm-theme-material-mode='engine2d-cpu-composited-material-v1' data-wm-theme-fallback='solid-material' data-wm-theme-bg='{solid_css}' data-wm-theme-fg='{text_css}'"
+
 fn _wm_content_attributes(css: text, solid_css: text, text_css: text) -> text:
     """Attributes of the content root, with the material the theme declares.
 
     The theme's data decides, never a failed render: glass content whose rule
     is lost keeps its glass request and is rejected.
     """
-    val well_css = _theme_opaque_content_well_css(css)
-    if well_css != "":
-        return "id='wm-app-content' class='wm-app-content wm-window-content' data-wm-theme-fallback='solid-material' data-wm-theme-bg='{well_css}' data-wm-theme-fg='{text_css}'"
-    "id='wm-app-content' class='wm-app-content widget-panel' data-wm-theme-material-mode='engine2d-cpu-composited-material-v1' data-wm-theme-fallback='solid-material' data-wm-theme-bg='{solid_css}' data-wm-theme-fg='{text_css}'"
+    _wm_content_attributes_for_well(_theme_opaque_content_well_css(css), solid_css, text_css)
 
 fn _wm_content_open_tag(css: text, solid_css: text, text_css: text) -> text:
     "<div " + _wm_content_attributes(css, solid_css, text_css) + ">"
@@ -299,13 +356,13 @@ fn _simple_web_content_render_request_from_snapshot(
         return WebRenderRequest.html(
             WEB_RENDER_TARGET_SIMPLE_WEB, "", "", "", "", 0, 0
         )
-    val css = _simple_web_window_css_with_snapshot(snapshot)
-    val app_css = _wm_content_page_css(css) + _theme_content_css(snapshot.chrome, body_html)
+    val suffix = _theme_content_css(snapshot.chrome, body_html)
+    val app_css = _wm_css_cache_app(snapshot.composed_css, suffix)
     val solid_css = _theme_rgb_css(
         snapshot.material.solid_fallback_rgba
     )
     val text_css = _theme_rgb_css(snapshot.material.text_rgba)
-    val app_body = _wm_content_open_tag(css, solid_css, text_css) + body_html + "</div>"
+    val app_body = "<div " + _wm_content_attributes_for_well(_wm_css_cache_well, solid_css, text_css) + ">" + body_html + "</div>"
     WebRenderRequest.html(
         WEB_RENDER_TARGET_SIMPLE_WEB,
         title,
@@ -421,8 +478,8 @@ fn simple_web_content_render_request_with_theme(theme: text, title: text, body_h
         text_rgba = snap.material.text_rgba
     else:
         print "[wm-content] theme-missing id={_canonical_theme_id(theme)}"
-    val css = pkg_css + "\n" + _simple_web_structural_css()
-    val app_css = _wm_content_page_css(css) + _active_theme_content_css(theme, body_html)
+    val suffix = _active_theme_content_css(theme, body_html)
+    val app_css = _wm_css_cache_app(pkg_css, suffix)
     # Keep the canonical package CSS intact through parse/layout. The layout
     # engine owns capability-aware realization: when backdrop sampling is not
     # available it preserves the resolved surface as an opaque solid material
@@ -436,7 +493,7 @@ fn simple_web_content_render_request_with_theme(theme: text, title: text, body_h
     # stacks or unresolved variables as rejection witnesses. Preserve the
     # exact mode here so the supported Aetheric material reaches Draw IR; the
     # named opaque color remains the command-level fail-closed fallback.
-    val app_body = _wm_content_open_tag(css, solid_css, text_css) + body_html + "</div>"
+    val app_body = "<div " + _wm_content_attributes_for_well(_wm_css_cache_well, solid_css, text_css) + ">" + body_html + "</div>"
     WebRenderRequest.html(WEB_RENDER_TARGET_SIMPLE_WEB, title, app_body, app_css, "", viewport_w, viewport_h).with_root_attrs(_wm_root_data_attrs(theme))
 
 fn simple_web_content_render_request_with_active_theme(title: text, body_html: text, viewport_w: i32, viewport_h: i32) -> WebRenderRequest:
@@ -469,13 +526,13 @@ pub fn simple_web_content_host_style_parts(theme: text) -> SimpleWebContentHostS
         text_rgba = snap.material.text_rgba
     else:
         print "[wm-content] theme-missing id={_canonical_theme_id(theme)}"
-    val css = pkg_css + "\n" + _simple_web_structural_css()
+    _wm_css_cache_ensure(pkg_css)
     SimpleWebContentHostStyleParts(
-        css: _wm_content_page_css(css),
+        css: _wm_css_cache_page,
         root_attributes: _wm_root_data_attrs(theme),
         outer_attributes: "id=\"app\"",
-        content_attributes: _wm_content_attributes(
-            css, _theme_rgb_css(solid_rgba),
+        content_attributes: _wm_content_attributes_for_well(
+            _wm_css_cache_well, _theme_rgb_css(solid_rgba),
             _theme_rgb_css(text_rgba)
         )
     )

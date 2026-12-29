@@ -1,0 +1,180 @@
+# Unit tests for gc_async_mut small directories and facade hardening.
+
+use std.spec.*
+use std.gc_async_mut.jit.jit_util.{hex_i64, hex_i32, parse_mdw_bytes}
+use std.gc_async_mut.jit.jit_hal_stm32h7.{stm32h7_ocd_cmd, stm32h7_read_code}
+use std.gc_async_mut.jit.jit_types.{JitBinary}
+use std.gc_async_mut.jit.jit_layout.{plan_binary_layout, plan_binary_layout_arm32}
+use std.gc_async_mut.debug.remote.types.{Architecture}
+use std.gc_async_mut.debug.remote.exec.types.{MemoryMap}
+use std.gc_async_mut.aws_sigv4.{parse_s3_error, sigv4_presign_url}
+use std.gc_async_mut.oauth2.{oauth2_client_credentials_request, oauth2_parse_retry_after}
+use std.gc_async_mut.process_monitor.{read_proc_stat_linux, count_file_descriptors_linux, count_threads_linux, read_proc_status_rss_linux, to_float}
+use std.gc_async_mut.resource_tracker.{resource_db_query_worst_cpu, resource_db_query_worst_memory}
+use std.gc_async_mut.compute.compute_run.{compute_grid_for}
+use std.gc_async_mut.buffer.types.{Buffer}
+use std.gc_async_mut.buffer.create.{buffer_create, buffer_allocate}
+use std.gc_async_mut.buffer.seek.{buffer_skip, buffer_rewind, buffer_fill_range}
+use std.gc_async_mut.buffer.utilities.{slice_bytes, bytes_to_i32_be}
+use std.gc_async_mut.cache.create.{cache_lru_new, cache_ttl_new}
+use std.gc_async_mut.cache.set.{cache_lru_put, cache_ttl_put}
+use std.gc_async_mut.cache.evict.{cache_lru_size, cache_ttl_size}
+use std.gc_async_mut.game2d.camera.{Camera2D}
+use std.gc_async_mut.game2d.tilemap.{TileMap, tilemap_sample_tile}
+use std.gc_async_mut.game2d.texture_registry.{RegisteredTexture}
+use std.gc_async_mut.platform.config.{network_config}
+use std.gc_async_mut.platform.convert.{recv_bytes_u32}
+use std.gc_async_mut.platform.wire.{wire_reader_new}
+use std.gc_async_mut.ptr.handle.{handle_pool_new, handle_pool_capacity, handle_alloc}
+use std.gc_async_mut.ptr.weak.{weak_reset, weak_register, weak_create, weak_remove_strong, weak_strong_count, weak_is_alive}
+use std.gc_async_mut.ecs.entity.{Entity}
+use std.gc_async_mut.ecs.component_store.{ComponentStore}
+use std.gc_async_mut.file_system.file_ops.{file_exists, file_read_text, file_write_text, file_rename}
+use std.gc_async_mut.file_system.permissions.{file_set_mode}
+
+describe "gc_async_mut small dirs & facades hardening":
+
+    it "jit_util handles negative hex values and non-positive mdw size":
+        expect(hex_i32(-1)).to_equal("0xffffffff")
+        expect(hex_i64(-1)).to_equal("ffffffffffffffff")
+        expect(parse_mdw_bytes("0x0: 0x01020304", 0).len()).to_equal(0)
+        expect(parse_mdw_bytes("0x0: 0x01020304", -4).len()).to_equal(0)
+
+    it "jit_layout avoids halt_addr underflow on tiny binaries":
+        val mm = MemoryMap(
+            code_start: 0x1000,
+            code_end: 0x2000,
+            data_start: 0x2000,
+            data_end: 0x3000,
+            stack_top: 0x4000,
+            allow_expand: false
+        )
+        val tiny = JitBinary(name: "tiny", bytes: [], entry_offset: 0, stack_bytes: 0, arch: Architecture.Arm32)
+        val arm_plan = plan_binary_layout_arm32(tiny, mm)
+        expect(arm_plan.is_ok()).to_be(true)
+        if val Ok(p) = arm_plan:
+            expect(p.halt_addr).to_equal(0x1000)
+        val rv_plan = plan_binary_layout(tiny, mm, Architecture.RiscV32)
+        expect(rv_plan.is_ok()).to_be(true)
+        if val Ok(p) = rv_plan:
+            expect(p.halt_addr).to_equal(0x1000)
+
+    it "jit_hal_stm32h7 rejects control chars in ocd commands and non-positive reads":
+        expect(stm32h7_ocd_cmd("")).to_equal("")
+        expect(stm32h7_ocd_cmd("reset halt\nid")).to_equal("")
+        expect(stm32h7_ocd_cmd("reset halt\rid")).to_equal("")
+
+    it "aws_sigv4 parses S3 error XML after stray closing tag and encodes bucket":
+        val xml = "</Code><Error><Code>AccessDenied</Code><Message>No access</Message></Error>"
+        val err = parse_s3_error(xml)
+        expect(err.code).to_equal("AccessDenied")
+        expect(err.message).to_equal("No access")
+        val url = sigv4_presign_url("GET", "https://s3.example", "s3.example", "bkt/evil?x=1", "k", "ak", "sk", "us-east-1", "s3", "2026", 60)
+        expect(url).to_contain("/bkt%2Fevil%3Fx%3D1/k?")
+
+    it "oauth2 encodes tenant_id and saturates retry-after overflow":
+        val req = oauth2_client_credentials_request("t1/evil?x=1", "cid", "sec", "scope")
+        expect(req.1).to_contain("/t1%2Fevil%3Fx%3D1/")
+        val saturated = oauth2_parse_retry_after("999999999999999999999999999")
+        expect(saturated).to_equal(9223372036854775807)
+
+    it "process_monitor rejects non-positive pids and parses multi-digit floats":
+        expect(read_proc_stat_linux(0)).to_equal("")
+        expect(read_proc_stat_linux(-5)).to_equal("")
+        expect(count_file_descriptors_linux(-1)).to_equal(0)
+        expect(count_threads_linux(-1)).to_equal(0)
+        expect(read_proc_status_rss_linux(-1)).to_equal(0)
+        val small = to_float("1.25")
+        expect(small).to_be_greater_than(1.24)
+        expect(small).to_be_less_than(1.26)
+        val neg = to_float("-0.5")
+        expect(neg).to_be_less_than(-0.49)
+        expect(neg).to_be_greater_than(-0.51)
+
+    it "resource_tracker returns empty list for non-positive query limits":
+        expect(resource_db_query_worst_cpu(0).len()).to_equal(0)
+        expect(resource_db_query_worst_cpu(-3).len()).to_equal(0)
+        expect(resource_db_query_worst_memory(-1).len()).to_equal(0)
+
+    it "compute_grid_for avoids addition overflow on large positive counts":
+        expect(compute_grid_for(0)).to_equal(0)
+        expect(compute_grid_for(-10)).to_equal(0)
+        expect(compute_grid_for(256)).to_equal(1)
+        expect(compute_grid_for(257)).to_equal(2)
+
+    it "buffer operations clamp negative capacities, indices, and byte values":
+        val b = buffer_create(-8)
+        expect(b.capacity()).to_equal(0)
+        val filled = buffer_allocate(2, 0x1FF)
+        expect(filled.data[0]).to_equal(0xFF)
+        buffer_fill_range(filled, -5, 1, 0x42)
+        expect(filled.data[0]).to_equal(0x42)
+        buffer_skip(filled, -10)
+        expect(filled.get_read_pos()).to_equal(0)
+        buffer_rewind(filled, -10)
+        expect(filled.get_read_pos()).to_equal(2)
+        expect(filled.slice(-3, 1).len()).to_equal(1)
+        expect(slice_bytes([10, 20, 30], -2, 2).len()).to_equal(2)
+        expect(bytes_to_i32_be([0x100, 0x101, 0x102, 0x103])).to_equal(0x00010203)
+
+    it "cache enforces capacity bound and clamps huge TTL without overflow":
+        var lru = cache_lru_new(2)
+        lru = cache_lru_put(lru, "a", 1)
+        lru = cache_lru_put(lru, "b", 2)
+        lru = cache_lru_put(lru, "c", 3)
+        expect(cache_lru_size(lru)).to_equal(2)
+        var ttl = cache_ttl_new(2, 9999999999999999)
+        ttl = cache_ttl_put(ttl, "k", "v")
+        expect(cache_ttl_size(ttl)).to_equal(1)
+        val exps = ttl[r"expiry_times"]
+        expect(exps[0]).to_be_greater_than(0)
+
+    it "game2d Camera2D handles zero zoom and TileMap guards ragged/invalid tiles":
+        val cam = Camera2D.create_with_target(0.0, 0.0, 100.0, 100.0, Camera2D.create(0.0, 0.0, 100.0, 100.0).target, 0.0)
+        val (wx, wy) = cam.screen_to_world(50.0, 50.0)
+        expect(wx).to_equal(0.0)
+        expect(wy).to_equal(0.0)
+        val tm = TileMap.create(1u64, 4, 4, [[1, 2], [3]])
+        expect(tm.tile_at(1, 1)).to_equal(-1)
+        val tex = RegisteredTexture(width: 4, height: 4, pixels: [1u32])
+        expect(tilemap_sample_tile(tex, 0, 0, 4).len()).to_equal(0)
+        expect(tilemap_sample_tile(tex, -1, 2, 2).len()).to_equal(4)
+        expect(tilemap_sample_tile(tex, 0, 2, 2).len()).to_equal(4)
+
+    it "platform wire reader bounds-checks truncated buffers and malformed lengths":
+        val cfg = network_config()
+        var short_reader = wire_reader_new([1, 2], cfg)
+        expect(short_reader.read_u32()).to_equal(0)
+        var huge_len = wire_reader_new([0x7F, 0xFF, 0xFF, 0xFF, 65], cfg)
+        expect(huge_len.read_text()).to_equal("")
+        expect(recv_bytes_u32(cfg, cfg, [0x100, 0x101, 0x102, 0x103])).to_equal(0x00010203)
+
+    it "ptr handle pool clamps negative capacity and weak_remove_strong stays bounded":
+        handle_pool_new(-4)
+        expect(handle_pool_capacity()).to_equal(0)
+        val h = handle_alloc(7)
+        expect(h.index).to_equal(-1)
+        weak_reset()
+        val tid = weak_register(99)
+        val w = weak_create(tid)
+        weak_remove_strong(tid)
+        expect(weak_is_alive(w)).to_be(false)
+        expect(weak_strong_count(tid)).to_equal(0)
+        weak_remove_strong(tid)
+        expect(weak_strong_count(tid)).to_equal(0)
+
+    it "ecs ComponentStore rejects negative entity ids":
+        var store: ComponentStore<i64> = ComponentStore.new()
+        expect(store.insert(Entity.null(), 42, 1)).to_be(false)
+
+    it "file_system rejects empty, NUL, and out-of-range permission inputs":
+        expect(file_exists("")).to_be(false)
+        expect(file_exists("a\0b")).to_be(false)
+        expect(file_write_text("", "x")).to_be(false)
+        expect(file_rename("", "b")).to_be(false)
+        expect(file_set_mode("", 0o600)).to_be(false)
+        expect(file_set_mode("a\0b", 0o600)).to_be(false)
+        expect(file_set_mode("/tmp/nonexistent", -1)).to_be(false)
+        expect(file_set_mode("/tmp/nonexistent", 0o10000)).to_be(false)
+        val missing = file_read_text("")
+        expect(missing.is_none()).to_be(true)

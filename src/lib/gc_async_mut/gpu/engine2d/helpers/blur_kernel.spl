@@ -6,6 +6,9 @@ use std.nogc_sync_mut.ptr.raw.{rt_ptr_read_i64, rt_ptr_write_i64}
 use std.gc_async_mut.gpu.engine2d.framebuffer_hooks.{framebuffer_pixels_address}
 use std.common.ui.glass_blur_limits.{GLASS_BLUR_MAX_RADIUS_PX, glass_blur_box_px}
 
+val _E2D_BLUR_MAX_SIGMA_MILLI: i32 = 67000
+val _E2D_BLUR_MAX_PIXELS: i64 = 67108864
+
 # No libm here: `.ceil()` and `math_exp` lower to `rt_math_*`, which halt the
 # freestanding x86_64 kernel, and every blurred shadow and glass surface of the
 # SimpleOS CPU path comes through this file.
@@ -43,8 +46,9 @@ fn _e2d_exp_neg(x: f64) -> f64:
 # copy; a `mut` argument is never copied.
 pub fn engine2d_backdrop_blur_pixels(mut src: [u32], w: i32, h: i32, sigma_milli: i32) -> [u32]:
     val n = (w as i64) * (h as i64)
-    if w <= 0 or h <= 0 or sigma_milli <= 0 or src.len() != n:
+    if w <= 0 or h <= 0 or sigma_milli <= 0 or n > _E2D_BLUR_MAX_PIXELS or src.len() != n:
         return src
+    val sigma_m = if sigma_milli > _E2D_BLUR_MAX_SIGMA_MILLI: _E2D_BLUR_MAX_SIGMA_MILLI else: sigma_milli
     # Fast uniform-region check: mirror-extended Gaussian and SVG triple-box
     # blurs over a constant field equal the 1x1 blur of that single pixel.
     if n > 1:
@@ -57,14 +61,14 @@ pub fn engine2d_backdrop_blur_pixels(mut src: [u32], w: i32, h: i32, sigma_milli
                 break
             ui = ui + 1
         if uniform:
-            val one = engine2d_backdrop_blur_pixels([first_px], 1, 1, sigma_milli)
+            val one = engine2d_backdrop_blur_pixels([first_px], 1, 1, sigma_m)
             val fill_px = if one.len() == 1: one[0] else: first_px
             return [fill_px; n]
-    val sigma = sigma_milli.to_f64() / 1000.0
+    val sigma = sigma_m.to_f64() / 1000.0
     val d = (sigma * 3.0 * 2.5066282746310002 / 4.0 + 0.5) as i32
     if sigma >= 2.0 and d >= 1 and d <= 127:
         return _e2d_triple_box_swar_u32(src, w, h, d)
-    val rad = _e2d_blur_radius_px(sigma_milli)
+    val rad = _e2d_blur_radius_px(sigma_m)
     var wt: [i64] = []
     var total: i64 = 0
     var i = -rad
@@ -385,10 +389,11 @@ fn _e2d_triple_box_swar_u32(src: [u32], w: i32, h: i32, d: i32) -> [u32]:
 # @allow(primitive_api): raw 8-bit coverage plane and device-px sizes of a text-shadow mask
 pub fn engine2d_blur_coverage(cov: [i64], w: i32, h: i32, sigma_milli: i32) -> [i64]:
     val n = (w as i64) * (h as i64)
-    if w <= 0 or h <= 0 or sigma_milli <= 0 or cov.len() != n:
+    if w <= 0 or h <= 0 or sigma_milli <= 0 or n > _E2D_BLUR_MAX_PIXELS or cov.len() != n:
         return cov
-    val horizontal = _e2d_cov_axis(cov, w, h, sigma_milli, true)
-    val out = _e2d_cov_axis(horizontal, w, h, sigma_milli, false)
+    val sigma_m = if sigma_milli > _E2D_BLUR_MAX_SIGMA_MILLI: _E2D_BLUR_MAX_SIGMA_MILLI else: sigma_milli
+    val horizontal = _e2d_cov_axis(cov, w, h, sigma_m, true)
+    val out = _e2d_cov_axis(horizontal, w, h, sigma_m, false)
     unsafe(capabilities: [ffi]):
         heap_release_sole_array(horizontal)
     out
@@ -609,10 +614,17 @@ pub fn engine2d_blur_step_profile(start: i32, end: i32, lo: i32, hi: i32, sigma_
     var out: [i32] = []
     if hi <= lo:
         return out
-    val sigma = sigma_milli.to_f64() / 1000.0
+    val span64 = (hi as i64) - (lo as i64)
+    if span64 <= 0 or span64 > _E2D_BLUR_MAX_PIXELS:
+        return out
+    val sigma_m = if sigma_milli > _E2D_BLUR_MAX_SIGMA_MILLI: _E2D_BLUR_MAX_SIGMA_MILLI else: (if sigma_milli < 0: 0 else: sigma_milli)
+    val sigma = sigma_m.to_f64() / 1000.0
     val d = (sigma * 3.0 * 2.5066282746310002 / 4.0 + 0.5) as i32
-    val m = _e2d_blur_radius_px(sigma_milli) + 3 * (d / 2 + 1) + 1
-    val ext = hi - lo + 2 * m
+    val m = _e2d_blur_radius_px(sigma_m) + 3 * (d / 2 + 1) + 1
+    val ext64 = span64 + 2 * (m as i64)
+    if ext64 <= 0 or ext64 > _E2D_BLUR_MAX_PIXELS:
+        return out
+    val ext = ext64 as i32
     var buf: [i64] = [0; ext]
     var i = 0
     # cpu-lane-loop-ok: the step over the extended axis; bound hi - lo + 2m
@@ -628,8 +640,8 @@ pub fn engine2d_blur_step_profile(start: i32, end: i32, lo: i32, hi: i32, sigma_
         r = _e2d_box_line3(buf, d, lo_a, lo_b, d_c)
         unsafe(capabilities: [ffi]):
             heap_release_sole_array(buf)
-    elif sigma_milli > 0:
-        val wt = _e2d_mask_blur_weights(sigma_milli)
+    elif sigma_m > 0:
+        val wt = _e2d_mask_blur_weights(sigma_m)
         r = _e2d_mask_blur_line(buf, wt)
         unsafe(capabilities: [ffi]):
             heap_release_sole_array(buf)
@@ -647,11 +659,14 @@ pub fn engine2d_blur_step_profile(start: i32, end: i32, lo: i32, hi: i32, sigma_
 
 # Mirror index for Skia's kMirror tile mode: -1 -> 0, len -> len - 1.
 fn _e2d_mirror(i: i32, len: i32) -> i32:
-    val period = 2 * len
-    var m = i % period
+    if len <= 0:
+        return 0
+    val len64 = len as i64
+    val period = 2 * len64
+    var m = (i as i64) % period
     if m < 0:
         m = m + period
-    if m >= len: period - 1 - m else: m
+    (if m >= len64: period - 1 - m else: m) as i32
 
 # One separable Gaussian pass over 4 interleaved premultiplied channels,
 # rounded back to channel precision (alpha 0..255, colour 0..65025).
@@ -967,7 +982,9 @@ fn _e2d_rect_opaque(mut rect: [u32], shift: i64) -> bool:
 # fresh array), in place. `shift` is its slot layout. False, with nothing
 # changed, when the slots or the geometry do not fit.
 fn _e2d_glass_blur_slots(mut rect: [u32], w: i64, h: i64, m: i64, d: i64, passes: i32, shift: i64) -> bool:
-    if shift < 0 or w <= 0 or h <= 0 or rect.len() != w * h or d < 2 or m != 3 * (d / 2) + 1:
+    if (shift < 0 or w <= 0 or h <= 0 or w > 9223372036854775807 / h or
+        w > 9223372036854775807 / 8 or rect.len() != w * h or
+        d < 2 or m != 3 * (d / 2) + 1):
         return false
     val px = framebuffer_pixels_address(rect) as i64
     val longest = if w > h: w else: h
@@ -1102,6 +1119,13 @@ fn _e2d_glass_blur_region(fb: [u32], fb_w: i64, x: i64, y: i64, w: i64, h: i64, 
 # reason: raw ARGB framebuffer and device-px rect shared with the glass painters
 # @allow(primitive_api)
 pub fn engine2d_glass_region_copy(mut fb: [u32], fb_w: i64, x: i64, y: i64, w: i64, h: i64) -> [u32]:
+    if fb_w <= 0 or w <= 0 or h <= 0 or x < 0 or y < 0 or w > fb_w - x:
+        return []
+    if w > 9223372036854775807 / h or w * h > _E2D_BLUR_MAX_PIXELS:
+        return []
+    val fb_len = fb.len()
+    if y > fb_len / fb_w or h > fb_len / fb_w - y:
+        return []
     var out: [u32] = [0u32; w * h]
     var row: i64 = 0
     # cpu-lane-loop-ok: one bulk span per row; bound h
@@ -1120,10 +1144,10 @@ pub fn engine2d_glass_blur_own_plane(mut plane: [u32], w: i64, h: i64, sigma_px:
 # `plane` is `mut` and gets no second name in here: `var x = plane` copies every
 # pixel in compiled code, and nobody would release the caller's plane.
 fn _e2d_glass_blur_plane(mut plane: [u32], w: i64, h: i64, sigma_px: i32, slots: bool) -> [u32]:
-    if w <= 0 or h <= 0:
+    if w <= 0 or h <= 0 or w > 9223372036854775807 / h:
         return plane
     val n = w * h
-    if plane.len() != n:
+    if n > _E2D_BLUR_MAX_PIXELS or plane.len() != n:
         return plane
     val sigma = if sigma_px > GLASS_BLUR_MAX_RADIUS_PX: GLASS_BLUR_MAX_RADIUS_PX else: sigma_px
     var row: i64 = 0

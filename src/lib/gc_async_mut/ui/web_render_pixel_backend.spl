@@ -116,7 +116,12 @@ fn web_render_artifact_with_backend_readback_source_evidence(artifact: WebRender
 fn web_render_artifact_with_runtime_queue_evidence(artifact: WebRenderArtifact, backend_name: text) -> WebRenderArtifact:
     if not web_render_runtime_queue_available(backend_name):
         return artifact
-    val packet_bytes = artifact.viewport_w.to_i64() * artifact.viewport_h.to_i64() * 4
+    if artifact.viewport_w <= 0 or artifact.viewport_h <= 0:
+        return artifact
+    val pixel_count = artifact.viewport_w.to_i64() * artifact.viewport_h.to_i64()
+    if pixel_count <= 0 or pixel_count > 67108864:
+        return artifact
+    val packet_bytes = pixel_count * 4
     val backend_handle = web_render_backend_handle_evidence(backend_name)
     val queue = engine2d_host_gpu_runtime_queue_with_backend_handle(backend_name, 1, backend_handle, true, packet_bytes + 4096)
     val lane_result = engine2d_host_gpu_lane_schedule(
@@ -198,7 +203,7 @@ fn _draw_ir_realized_material_fallback(composition: DrawIrComposition, result: E
         result.cpu_composited_material_count != 0 or
         result.metal_device_glass_material_count != 0):
         return WebRenderMaterialFallbackProvenance.none()
-    var canonical = "simple-web-realized-solid-material-v1"
+    var canonical_parts: [text] = ["simple-web-realized-solid-material-v1"]
     var material_count = 0
     var batch_i = 0
     while batch_i < composition.batches.len():
@@ -214,7 +219,7 @@ fn _draw_ir_realized_material_fallback(composition: DrawIrComposition, result: E
                 val fg = _draw_ir_style_value(command, "color")
                 val raw_bg_img = _draw_ir_style_value(command, "background-image")
                 val bg_img = if raw_bg_img == "": "none" else: raw_bg_img
-                canonical = canonical + "\n{material_count}|kind=solid-material|reason=cpu-raster-backdrop-sampling-unavailable|bg=" + bg + "|fg=" + fg + "|backdrop=none|background-image=" + bg_img
+                canonical_parts.push("{material_count}|kind=solid-material|reason=cpu-raster-backdrop-sampling-unavailable|bg=" + bg + "|fg=" + fg + "|backdrop=none|background-image=" + bg_img)
                 material_count = material_count + 1
             elif fallback == "cpu-composited-material":
                 return WebRenderMaterialFallbackProvenance.none()
@@ -224,7 +229,7 @@ fn _draw_ir_realized_material_fallback(composition: DrawIrComposition, result: E
         return WebRenderMaterialFallbackProvenance.none()
     WebRenderMaterialFallbackProvenance.solid(
         "cpu-raster-backdrop-sampling-unavailable",
-        sha256_text(canonical)
+        sha256_text(canonical_parts.join("\n"))
     )
 
 pub fn web_render_draw_ir_request_to_pixel_artifact(req: WebRenderRequest, composition: DrawIrComposition, backend_name: text) -> WebRenderArtifact:
@@ -232,12 +237,15 @@ pub fn web_render_draw_ir_request_to_pixel_artifact(req: WebRenderRequest, compo
     val empty = web_render_pixel_artifact(req.with_pixel_output(), [])
     if req.viewport_w <= 0 or req.viewport_h <= 0:
         return web_render_engine2d_unavailable_artifact(empty, backend, "invalid Draw IR viewport")
+    val expected_pixels = req.viewport_w.to_i64() * req.viewport_h.to_i64()
+    if expected_pixels <= 0 or expected_pixels > 67108864:
+        return web_render_engine2d_unavailable_artifact(empty, backend, "Draw IR viewport exceeds pixel limit")
     var engine = Engine2D.create_with_backend_fast(req.viewport_w, req.viewport_h, backend)
     engine.clear(0u32)
     val selected = engine.backend_name()
     val result = engine2d_draw_ir_adv_composition(engine, composition, true)
     engine.shutdown()
-    if result.skipped_command_count != result.occluded_command_count or result.pixels.len() != req.viewport_w * req.viewport_h:
+    if result.skipped_command_count != result.occluded_command_count or result.pixels.len() != expected_pixels:
         return web_render_engine2d_unavailable_artifact(empty, selected, "Draw IR execution incomplete")
     val rendered = web_render_engine2d_rendered_artifact(web_render_pixel_artifact(req.with_pixel_output(), result.pixels), selected)
     val readback = web_render_artifact_with_backend_readback_source_evidence(rendered, selected, result.readback_source)

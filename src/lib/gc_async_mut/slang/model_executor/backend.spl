@@ -587,6 +587,8 @@ fn _read_bytes_into(fptr: i64, prefix: [i64]) -> Result<[u8], i64>:
     val need = probe.out_len
     if need <= 0:
         return if probe.status < 0: Err(probe.status) else: Ok([])
+    if need > 67108864:
+        return Err(-4)
     val res = unsafe(capabilities: [ffi, raw_ptr]):
         sffi_call_i64_into_bytes(fptr, prefix, need)
     if res.status < 0 or res.out_len != need or res.bytes.len() != need:
@@ -769,7 +771,8 @@ fn _prefill_request(input: BackendActiveGenerationRequest, max_tokens: i64) -> R
     val prompt_tokens = _call2(b.f_request_tokenize, request.handle, 1)
     if prompt_tokens <= 0:
         return Err(BackendError.TokenizeFailed)
-    if prompt_tokens + max_tokens > _call1(b.f_request_n_ctx, request.handle):
+    val req_n_ctx = _call1(b.f_request_n_ctx, request.handle)
+    if req_n_ctx <= 0 or prompt_tokens > req_n_ctx or max_tokens > req_n_ctx - prompt_tokens:
         return Err(BackendError.CapacityExceeded)
     val prepared = _call1(b.f_request_prefix_prepare, request.handle)
     if prepared == SLANG_ERR_BUSY:
@@ -834,6 +837,8 @@ fn gen_stream_step(st: GenStream) -> Result<GenStream, BackendError>:
     if st.produced >= st.max_tokens:
         return Ok(_gs_finish(st, st.text, "length", st.produced))
     val tok = _call1(b.f_request_sample, request.handle)
+    if tok < 0:
+        return Err(BackendError.DecodeFailed)
     if _request_eog(b, request, tok):
         return Ok(_gs_finish(st, st.text, "stop", st.produced))
     if _call2(b.f_request_piece, request.handle, tok) < 0:
@@ -960,7 +965,8 @@ fn _generate_media_active(input: BackendMediaGenerationRequest, request: GgmlReq
     if positions <= 0:
         _call1(b.f_mm_reset, request.handle)
         return Err(_mm_error(positions))
-    if positions + max_tokens > _call1(b.f_request_n_ctx, request.handle):
+    val mm_n_ctx = _call1(b.f_request_n_ctx, request.handle)
+    if mm_n_ctx <= 0 or positions > mm_n_ctx or max_tokens > mm_n_ctx - positions:
         _call1(b.f_mm_reset, request.handle)
         return Err(BackendError.CapacityExceeded)
     if _call1(b.f_mm_eval_prompt, request.handle) < 0:
@@ -998,7 +1004,8 @@ fn generate_observed_request(input: BackendGenerationRequest) -> Result<BackendG
     val shared_prompt_tokens = _call1(b.f_tokenize, 1)
     if shared_prompt_tokens <= 0:
         return Err(BackendError.TokenizeFailed)
-    if shared_prompt_tokens + max_tokens > _call0(b.f_n_ctx):
+    val shared_n_ctx = _call0(b.f_n_ctx)
+    if shared_n_ctx <= 0 or shared_prompt_tokens > shared_n_ctx or max_tokens > shared_n_ctx - shared_prompt_tokens:
         return Err(BackendError.CapacityExceeded)
     if _call0(b.f_prefix_prepare) < 0:
         return Err(BackendError.DecodeFailed)
@@ -1009,6 +1016,8 @@ fn generate_observed_request(input: BackendGenerationRequest) -> Result<BackendG
     var finish = "length"
     while produced < max_tokens:
         val tok = _call0(b.f_sample)
+        if tok < 0:
+            return Err(BackendError.DecodeFailed)
         if _call1(b.f_is_eog, tok) == 1:
             finish = "stop"
             break
@@ -1311,6 +1320,8 @@ fn backend_model_handles(b: GgmlBackend) -> bool:
 fn open_model_handle(b: GgmlBackend, model_path: text, n_gpu_layers: i64) -> Result<GgmlModelHandle, BackendError>:
     if not b.model_handles:
         return Err(BackendError.SymbolMissing)
+    if model_path == "" or model_path.contains("\0"):
+        return Err(BackendError.ModelLoadFailed)
     _call0(b.f_backend_init)
     val path = text_to_utf8_bytes(model_path)
     val h = spl_wffi_call_i64_with_bytes(b.f_model_open, [], path, 0, path.len(), [n_gpu_layers])

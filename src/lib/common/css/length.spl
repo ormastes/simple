@@ -264,6 +264,8 @@ fn _tokenize(src: text, ctx: LengthContext) -> TokResult:
                 return TokResult(ok: false, toks: [], error: "invalid numeric literal in length at offset {i}")
             val num_text = src.slice(i, j)
             val magnitude = num_text.to_f64()
+            if not _is_finite(magnitude):
+                return TokResult(ok: false, toks: [], error: "non-finite numeric literal in length")
             # Unit: letters, or a single `%`.
             var k = j
             while k < n and _is_alpha((src.byte_at(k) as i64)):
@@ -287,6 +289,8 @@ fn _tokenize(src: text, ctx: LengthContext) -> TokResult:
                     i = j + 1
                 else:
                     i = j
+            if not _is_finite(scaled):
+                return TokResult(ok: false, toks: [], error: "length overflowed finite float range")
             toks.push(Tok(kind: TOK_NUM, num: scaled, dim: dim, spaced: false))
             continue
         return TokResult(ok: false, toks: [], error: "unexpected character in length at offset {i}")
@@ -312,6 +316,12 @@ fn _eval_err(message: text) -> Eval:
 
 fn _eval_ok(num: f64, dim: i64, next: i64) -> Eval:
     Eval(ok: true, num: num, dim: dim, next: next, error: "")
+
+fn _is_finite(x: f64) -> bool:
+    if x != x:
+        return false
+    val inf = 1.0 / 0.0
+    x != inf and x != (0.0 - inf)
 
 fn _max_calc_depth() -> i64:
     64
@@ -374,9 +384,11 @@ fn _parse_product(toks: [Tok], pos: i64, depth: i64) -> Eval:
         else:
             if right.dim != 0:
                 return _eval_err("invalid division: the divisor must be unitless")
-            if right.num == 0.0:
+            if right.num == 0.0 or not _is_finite(right.num):
                 return _eval_err("division by zero")
             acc = acc / right.num
+        if not _is_finite(acc):
+            return _eval_err("non-finite result in expression")
         idx = right.next
     _eval_ok(acc, acc_dim, idx)
 
@@ -405,6 +417,8 @@ fn _parse_sum(toks: [Tok], pos: i64, depth: i64) -> Eval:
             acc = acc + right.num
         else:
             acc = acc - right.num
+        if not _is_finite(acc):
+            return _eval_err("non-finite result in expression")
         idx = right.next
     _eval_ok(acc, acc_dim, idx)
 

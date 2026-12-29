@@ -25,6 +25,8 @@ struct ProcessMetrics:
 
 fn read_proc_stat_linux(pid: i64) -> text:
     """Read /proc/{pid}/stat file"""
+    if pid <= 0:
+        return ""
     val stat_file = "/proc/{pid}/stat"
     if not file_exists(stat_file):
         return ""
@@ -67,6 +69,8 @@ fn extract_cpu_time_linux(stat_fields: [text]) -> i64:
 
 fn count_file_descriptors_linux(pid: i64) -> i64:
     """Count open file descriptors in /proc/{pid}/fd"""
+    if pid <= 0:
+        return 0
     val fd_dir = "/proc/{pid}/fd"
     if not file_exists(fd_dir):
         return 0
@@ -77,6 +81,8 @@ fn count_file_descriptors_linux(pid: i64) -> i64:
 
 fn count_threads_linux(pid: i64) -> i64:
     """Count threads in /proc/{pid}/task"""
+    if pid <= 0:
+        return 0
     val task_dir = "/proc/{pid}/task"
     if not file_exists(task_dir):
         return 1  # At least main thread
@@ -94,6 +100,8 @@ fn read_proc_status_rss_linux(pid: i64) -> i64:
     Read RSS (resident set size) from /proc/{pid}/status in KB.
     Returns memory in KB.
     """
+    if pid <= 0:
+        return 0
     val status_file = "/proc/{pid}/status"
     if not file_exists(status_file):
         return 0
@@ -122,6 +130,15 @@ fn read_proc_status_rss_linux(pid: i64) -> i64:
 
 fn sample_process_macos(pid: i64) -> ProcessMetrics:
     """Use ps command on macOS for metrics"""
+    if pid <= 0:
+        return ProcessMetrics(
+            pid: pid,
+            cpu_percent: 0.0,
+            memory_mb: 0,
+            open_fds: 0,
+            thread_count: 0,
+            timestamp_ms: 0
+        )
     # ps -p PID -o %cpu,rss
     val cpu_str = shell_output_trimmed("ps -p {pid} -o %cpu= 2>/dev/null", "0.0")
     val rss_str = shell_output_trimmed("ps -p {pid} -o rss= 2>/dev/null", "0")
@@ -301,7 +318,7 @@ fn to_float(s: text) -> f64:
     # Simple conversion - parse numeric prefix
     var num_chars: [text] = []
     var has_dot = false
-    for i in s.len():
+    for i in 0..s.len():
         val ch = s[i:i + 1]
         if ch >= "0" and ch <= "9":
             num_chars.push(ch)
@@ -321,10 +338,17 @@ fn to_float(s: text) -> f64:
     if has_dot:
         val parts = num_str.split(".")
         if parts.len() == 2:
-            val int_part = to_int(parts[0])
-            val frac_part = to_int(parts[1])
-            val frac_divisor = 10.0  # Simplified
-            int_part + (frac_part / frac_divisor)
+            val is_neg = parts[0].starts_with("-")
+            val abs_int = to_int(if is_neg: parts[0][1:] else: parts[0])
+            val frac_str = parts[1]
+            val frac_part = to_int(frac_str)
+            var frac_divisor = 1.0
+            var fi = 0
+            while fi < frac_str.len():
+                frac_divisor = frac_divisor * 10.0
+                fi = fi + 1
+            val mag = abs_int + (frac_part / frac_divisor)
+            if is_neg: 0.0 - mag else: mag
         else:
             to_int(num_str)
     else:

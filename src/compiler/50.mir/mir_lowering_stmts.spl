@@ -2324,6 +2324,8 @@ impl MirLowering:
                                 case HirExprKind.Lambda(_, _, _) | HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): ()
                                 case _:
                                     val _ = self.lower_expr(value)
+                                    if self.builder.current_block_is_dead() and not self.builder.current_block_has_explicit_terminator():
+                                        self.builder.terminate_abort("unreachable after diverging assignment value")
                             return
                         # Decision 49 for `PLACE op= value`: fix the place
                         # (owner and index/key value, left to right, each part
@@ -2335,7 +2337,12 @@ impl MirLowering:
                         if op.?:
                             match target.kind:
                                 case Field(f_base, _, _):
-                                    pre_place_base = self.option_record_receiver_payload_v1(f_base, self.lower_expr(f_base))
+                                    val raw_f_base = self.lower_expr(f_base)
+                                    if self.builder.current_block_has_explicit_terminator() or self.builder.current_block_is_dead():
+                                        if not self.builder.current_block_has_explicit_terminator():
+                                            self.builder.terminate_abort("unreachable after diverging assignment target")
+                                        return
+                                    pre_place_base = self.option_record_receiver_payload_v1(f_base, raw_f_base)
                                     pre_place_kind = 2
                                 case Index(i_base, i_idx):
                                     var idx_is_range = false
@@ -2349,6 +2356,10 @@ impl MirLowering:
                                             case _: ()
                                     if not idx_is_range and not idx_is_optional_elem:
                                         pre_place_base = self.lower_expr(i_base)
+                                        if self.builder.current_block_has_explicit_terminator() or self.builder.current_block_is_dead():
+                                            if not self.builder.current_block_has_explicit_terminator():
+                                                self.builder.terminate_abort("unreachable after diverging assignment target")
+                                            return
                                         if self.local_is_runtime_dict(pre_place_base):
                                             pre_place_index = self.lower_dict_key(i_idx, Some(i_base))
                                             pre_place_kind = 3
@@ -2358,6 +2369,10 @@ impl MirLowering:
                                                 raw_pre_idx, HirType(kind: HirTypeKind.Int(64, true), span: i_idx.span))
                                             pre_place_kind = 1
                                 case _: ()
+                            if self.builder.current_block_has_explicit_terminator() or self.builder.current_block_is_dead():
+                                if not self.builder.current_block_has_explicit_terminator():
+                                    self.builder.terminate_abort("unreachable after diverging assignment target")
+                                return
                         val declared_list = self.declared_list_target_v1(target)
                         val stored = self.declared_list_assigned_v1(target, self.int_assigned_value_v1(target, value))
                         var packed_literal: LocalId? = None
@@ -2366,6 +2381,10 @@ impl MirLowering:
                         val list_slot = if declared_list.is_some(): Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: stored.span), None), span: stored.span)) else: None
                         val typed_lambda = if op.?: None else: self.lower_assigned_lambda_v1(target, stored) ?? self.lower_assigned_function_field_v1(target, stored)
                         val lowered_value: LocalId = packed_literal ?? typed_lambda ?? self.lower_assigned_value_v1(target, op.?, stored)
+                        if self.builder.current_block_has_explicit_terminator() or self.builder.current_block_is_dead():
+                            if not self.builder.current_block_has_explicit_terminator():
+                                self.builder.terminate_abort("unreachable after diverging assignment value")
+                            return
                         val operand_value: LocalId = if op.?: self.open_operand_v1(stored, lowered_value) else: lowered_value
                         val value_local: LocalId = self.list_of_typed_array_v1(stored.kind, operand_value, list_slot) ?? operand_value
                         self.lower_assign_with_fixed_place_v1(target, op, value_local, stored.kind, pre_place_kind, pre_place_base, pre_place_index)

@@ -1,0 +1,115 @@
+"""
+Focused hardening unit spec for `std.gc_async_mut.processing`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.processing.processing_ir.{
+    ProcessingIr, PROCESSING_IR_OP_FILL_U32, processing_ir_fill_u32, processing_ir_fill_rect_u32
+}
+use std.gc_async_mut.processing.provider_descriptor.{
+    processing_provider_descriptor_path, processing_parse_provider_descriptor_v1,
+    processing_admit_provider_descriptor_v1
+}
+use std.gc_async_mut.processing.tile_cuda_native_provider.{
+    tile_cuda_native_descriptor_path, tile_cuda_native_parse_descriptor
+}
+use std.gc_async_mut.processing.tile_vulkan_ring_provider.{
+    tile_vulkan_ring_descriptor_path
+}
+use std.gc_async_mut.processing.metal_msl_backend.{
+    processing_metal_drawing_fill_rect, processing_metal_drawing_validate,
+    processing_metal_generate_artifact
+}
+use std.gc_async_mut.processing.metal_emulator.{processing_metal_emulate}
+use std.gc_async_mut.processing.directx_hlsl_d3d12.{run_cuda_directx_hlsl_d3d12_readback}
+use std.gc_async_mut.processing.cuda_fill_u32.{processing_ir_execute_cuda}
+use std.gc_async_mut.processing.metal_fill_u32.{processing_ir_execute_metal}
+
+fn _zeros(count: i64) -> [u32]:
+    var values: [u32] = []
+    var i: i64 = 0
+    while i < count:
+        values.push(0u32)
+        i = i + 1
+    values
+
+describe "gc_async_mut.processing descriptor path and parsing hardening":
+    it "rejects traversal, separators, empty, and NUL bytes in descriptor paths":
+        step("Verify valid descriptor paths still resolve under config/providers")
+        expect(processing_provider_descriptor_path("tile_vulkan_ring", "x86_64-unknown-linux-gnu")).to_equal("config/providers/tile_vulkan_ring.sdn")
+        expect(processing_provider_descriptor_path("tile_vulkan_ring", "aarch64-apple-darwin")).to_equal("config/providers/tile_vulkan_ring.aarch64-apple-darwin.sdn")
+        expect(tile_cuda_native_descriptor_path("x86_64-unknown-linux-gnu")).to_equal("config/providers/tile_cuda_native_ptx.sdn")
+        expect(tile_vulkan_ring_descriptor_path("x86_64-unknown-linux-gnu")).to_equal("config/providers/tile_vulkan_ring.sdn")
+
+        step("Verify invalid stems and host triples fail closed with empty path")
+        expect(processing_provider_descriptor_path("", "x86_64-unknown-linux-gnu")).to_equal("")
+        expect(processing_provider_descriptor_path("../secret", "x86_64-unknown-linux-gnu")).to_equal("")
+        expect(processing_provider_descriptor_path("a/b", "x86_64-unknown-linux-gnu")).to_equal("")
+        expect(processing_provider_descriptor_path("a\\b", "x86_64-unknown-linux-gnu")).to_equal("")
+        expect(processing_provider_descriptor_path("bad\0stem", "x86_64-unknown-linux-gnu")).to_equal("")
+        expect(processing_provider_descriptor_path("tile_vulkan_ring", "")).to_equal("")
+        expect(processing_provider_descriptor_path("tile_vulkan_ring", "../../etc/passwd")).to_equal("")
+        expect(processing_provider_descriptor_path("tile_vulkan_ring", "bad\\triple")).to_equal("")
+        expect(processing_provider_descriptor_path("tile_vulkan_ring", "bad\0triple")).to_equal("")
+        expect(tile_cuda_native_descriptor_path("../../etc/passwd")).to_equal("")
+        expect(tile_cuda_native_descriptor_path("bad\0triple")).to_equal("")
+        expect(tile_vulkan_ring_descriptor_path("../escape")).to_equal("")
+
+    it "fails closed on malformed provider descriptors without unwrap panics":
+        step("Reject unknown schema, missing fields, and mistyped capability arrays")
+        expect(processing_parse_provider_descriptor_v1("schema: other_v1\n").is_err()).to_equal(true)
+        expect(processing_parse_provider_descriptor_v1("schema: provider_descriptor_v1\ngroup: tile_vulkan_ring\n").is_err()).to_equal(true)
+        expect(processing_parse_provider_descriptor_v1("schema: provider_descriptor_v1\ngroup: tile_vulkan_ring\nhost_triple: x86_64-unknown-linux-gnu\nabi_version: \"not_an_int\"\ncapabilities: []\n").is_err()).to_equal(true)
+        expect(processing_parse_provider_descriptor_v1("schema: provider_descriptor_v1\ngroup: tile_vulkan_ring\nhost_triple: x86_64-unknown-linux-gnu\nabi_version: 1\ncapabilities: [123]\n").is_err()).to_equal(true)
+        expect(tile_cuda_native_parse_descriptor("schema: other_v1\n").is_err()).to_equal(true)
+        expect(processing_admit_provider_descriptor_v1("tile_vulkan_ring", "schema: other_v1\n", "x86_64-unknown-linux-gnu", []).is_err()).to_equal(true)
+
+describe "gc_async_mut.processing arithmetic overflow and bounds hardening":
+    it "rejects i64 overflow in Metal drawing rectangle validation":
+        step("Reject huge rect_width and rect_height that would wrap when added to x/y")
+        val max_i64: i64 = 9223372036854775807
+        val valid = processing_metal_drawing_fill_rect(8, 8, 1, 1, 3, 3, 1u32)
+        expect(processing_metal_drawing_validate(valid)).to_equal("ok")
+        val overflow_x = processing_metal_drawing_fill_rect(8, 8, 1, 0, max_i64, 1, 1u32)
+        expect(processing_metal_drawing_validate(overflow_x)).to_equal("drawing-rectangle-out-of-bounds")
+        val overflow_y = processing_metal_drawing_fill_rect(8, 8, 0, 1, 1, max_i64, 1u32)
+        expect(processing_metal_drawing_validate(overflow_y)).to_equal("drawing-rectangle-out-of-bounds")
+        val edge_x = processing_metal_drawing_fill_rect(8, 8, 8, 0, 1, 1, 1u32)
+        expect(processing_metal_drawing_validate(edge_x)).to_equal("drawing-rectangle-out-of-bounds")
+
+    it "rejects negative and overflowing prior_dispatch_count in Metal emulator":
+        step("Verify dispatch counter bounds")
+        val ir = processing_ir_fill_u32(4, 9u32)
+        val artifact = processing_metal_generate_artifact(ir)
+        val neg = processing_metal_emulate(ir, artifact, _zeros(4), 0, 1, 2, 4, 1, -1)
+        expect(neg.submitted).to_equal(false)
+        expect(neg.reason).to_equal("metal-emulator-dispatch-count-overflow")
+        val max_count = processing_metal_emulate(ir, artifact, _zeros(4), 0, 1, 2, 4, 1, 9223372036854775807)
+        expect(max_count.submitted).to_equal(false)
+        expect(max_count.reason).to_equal("metal-emulator-dispatch-count-overflow")
+
+    it "rejects unsafe evidence directories in DirectX readback entry point":
+        step("Verify path traversal, empty, and NUL evidence_dir inputs fail closed")
+        val ir = processing_ir_fill_rect_u32(8, 8, 8, 1, 1, 4, 4, 0xFF112233u32)
+        val empty_ev = run_cuda_directx_hlsl_d3d12_readback(ir, "")
+        expect(empty_ev.submitted).to_equal(false)
+        expect(empty_ev.reason).to_equal("invalid-evidence-dir")
+        val dotdot_ev = run_cuda_directx_hlsl_d3d12_readback(ir, "build/../etc")
+        expect(dotdot_ev.submitted).to_equal(false)
+        expect(dotdot_ev.reason).to_equal("invalid-evidence-dir")
+        val backslash_ev = run_cuda_directx_hlsl_d3d12_readback(ir, "build\\..\\etc")
+        expect(backslash_ev.submitted).to_equal(false)
+        expect(backslash_ev.reason).to_equal("invalid-evidence-dir")
+        val nul_ev = run_cuda_directx_hlsl_d3d12_readback(ir, "build/bad\0dir")
+        expect(nul_ev.submitted).to_equal(false)
+        expect(nul_ev.reason).to_equal("invalid-evidence-dir")
+
+    it "rejects invalid element_count before byte_count multiplication in CUDA and Metal fill":
+        step("Verify oversized ProcessingIr fails closed before allocation")
+        val oversized = ProcessingIr(
+            op: PROCESSING_IR_OP_FILL_U32, element_count: 2305843009213693952, value: 1u32,
+            width: 1, height: 1, stride: 1, x: 0, y: 0, rect_width: 1, rect_height: 1)
+        val cuda_res = processing_ir_execute_cuda(oversized)
+        expect(cuda_res.completed).to_equal(false)
+        val metal_res = processing_ir_execute_metal(oversized)
+        expect(metal_res.completed).to_equal(false)

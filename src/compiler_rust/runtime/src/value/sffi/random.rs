@@ -73,6 +73,7 @@ pub extern "C" fn rt_random_randint(min: i64, max: i64) -> i64 {
     min + (rt_random_next() % range)
 }
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_random_random() -> f64 {
     rt_random_next() as f64 / LCG_M_F
 }
@@ -114,6 +115,7 @@ pub extern "C" fn rt_entropy_fill(count: u64) -> crate::value::RuntimeValue {
 /// Entropy failure is reported as nil, never a zero-filled buffer that looks
 /// random, matching the C lane's contract.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_random_bytes_c(count: u64) -> crate::value::RuntimeValue {
     let len = match usize::try_from(count) {
         Ok(len) => len,

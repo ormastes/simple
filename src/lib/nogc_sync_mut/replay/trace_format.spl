@@ -8,6 +8,12 @@
 use std.nogc_sync_mut.replay.binary_io.{replay_ensure_dir, replay_write_text, replay_read_text, replay_write_bytes_i32}
 use std.nogc_sync_mut.replay.types.{Arch, Endian, TargetDesc}
 
+fn _tf_escape_sdn(value: text) -> text:
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+fn _tf_path_safe(path: text) -> bool:
+    path != "" and not path.contains("\0")
+
 # ============================================================================
 # Trace Manifest
 # ============================================================================
@@ -76,8 +82,8 @@ impl TraceManifest:
         if val stored_pointer_bits = pointer_bits_val:
             m.pointer_bits = stored_pointer_bits
         m.version = version_val
-        m.event_count = event_count_val
-        m.checkpoint_count = checkpoint_count_val
+        m.event_count = if event_count_val < 0: 0 else: event_count_val
+        m.checkpoint_count = if checkpoint_count_val < 0: 0 else: checkpoint_count_val
         m.created_at = created_at_val
         Ok(m)
 
@@ -85,16 +91,16 @@ impl TraceManifest:
         var lines: [text] = []
         lines.push("trace:")
         lines.push("  format: \"simple-replay-trace\"")
-        lines.push("  magic: \"{self.magic}\"")
+        lines.push("  magic: \"{_tf_escape_sdn(self.magic)}\"")
         lines.push("  version: {self.version}")
         lines.push("")
         lines.push("target:")
-        lines.push("  arch: \"{self.arch}\"")
+        lines.push("  arch: \"{_tf_escape_sdn(self.arch)}\"")
         lines.push("  pointer_bits: {self.pointer_bits}")
-        lines.push("  endian: \"{self.endian}\"")
+        lines.push("  endian: \"{_tf_escape_sdn(self.endian)}\"")
         lines.push("")
         lines.push("replay:")
-        lines.push("  mode: \"{self.replay_mode}\"")
+        lines.push("  mode: \"{_tf_escape_sdn(self.replay_mode)}\"")
         lines.push("")
         lines.push("stats:")
         lines.push("  event_count: {self.event_count}")
@@ -155,6 +161,8 @@ class TracePackage:
 
     me fn write_manifest() -> Result<text, text>:
         val dir = self.base_dir
+        if not _tf_path_safe(dir):
+            return Err("invalid trace directory")
         if not replay_ensure_dir(dir):
             return Err("failed to create trace directory: {dir}")
         val manifest_path = "{dir}/manifest.sdn"
@@ -164,6 +172,8 @@ class TracePackage:
         Ok(manifest_path)
 
     static fn read_manifest(base_dir: text) -> Result<TraceManifest, text>:
+        if not _tf_path_safe(base_dir):
+            return Err("invalid trace directory")
         val manifest_path = "{base_dir}/manifest.sdn"
         val sdn_content = match replay_read_text(manifest_path):
             case Ok(text): text
@@ -172,6 +182,10 @@ class TracePackage:
 
     me fn add_checkpoint(id: i32, data: [i32]) -> Result<text, text>:
         val dir = self.base_dir
+        if not _tf_path_safe(dir):
+            return Err("invalid trace directory")
+        if id < 0:
+            return Err("invalid checkpoint id: {id}")
         if not replay_ensure_dir("{dir}/checkpoints"):
             return Err("failed to create checkpoints directory")
         val cp_path = "{dir}/checkpoints/cp_{id}.bin"
@@ -183,6 +197,8 @@ class TracePackage:
 
     me fn add_events(events: [i32]) -> Result<text, text>:
         val dir = self.base_dir
+        if not _tf_path_safe(dir):
+            return Err("invalid trace directory")
         val events_path = "{dir}/events.bin"
         for b in events:
             self._event_data.push(b)

@@ -1,0 +1,80 @@
+use std.spec.*
+use std.nogc_sync_mut.ui.theme_package.{
+    validate_theme_install_candidate, stage_and_validate_theme_package, StagedThemeAsset
+}
+use std.nogc_sync_mut.ui.compare_view_host.{compare_view_inspect_with}
+use std.nogc_sync_mut.ui.wm_remote_surface.{
+    wm_remote_surface_byte_len, wm_remote_surface_create, wm_remote_surface_write,
+    wm_remote_surface_read_rect, wm_remote_surface_remove
+}
+use std.nogc_sync_mut.ui.shared_wm_pixel_buffer.{SharedWmPixelBufferBackend, shared_wm_pixel_buffer_count}
+use std.nogc_sync_mut.ui.parse.sdn.{parse_ui_file}
+use std.nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
+use std.nogc_sync_mut.ui.html_ui.pair_io.{pair_load, pair_save}
+use std.common.ui.html_ui.pair.{HtmlCssPair}
+use std.nogc_sync_mut.game2d.backend.gui_engine2d.{GuiEngine2dBackend}
+use std.nogc_sync_mut.game2d.backend.web_canvas.{WebCanvasBackend}
+
+describe "UI and game2d hardening":
+    it "rejects negative total_bytes, NUL, and empty paths in theme candidate validation":
+        val issues = validate_theme_install_candidate("my_theme", ["theme.sdn", "a\0b.css", ""], -10, "", false)
+        expect(issues.len()).to_be_greater_than(2)
+
+        val bad_id = stage_and_validate_theme_package(
+            "bad\nid",
+            [StagedThemeAsset(relative_path: "theme.sdn", content: "name: x")],
+            "/tmp/s64_theme_test",
+            ""
+        )
+        expect(bad_id.ok).to_equal(false)
+
+        val neg_max = stage_and_validate_theme_package(
+            "ok_id",
+            [StagedThemeAsset(relative_path: "theme.sdn", content: "name: x")],
+            "/tmp/s64_theme_test",
+            "",
+            "",
+            -1
+        )
+        expect(neg_max.ok).to_equal(false)
+
+    it "rejects invalid dimensions in compare_view_inspect_with":
+        val res = compare_view_inspect_with("html", 0, 0, "", 0, "t", "A", [], -2, -2, "B", [0u32], 1, 1)
+        expect(res).to_equal("bad-buffer:A")
+        val res2 = compare_view_inspect_with("html", 0, 0, "", 0, "t", "A", [0u32], 20000, 1, "B", [0u32], 1, 1)
+        expect(res2).to_equal("bad-buffer:A")
+
+    it "rejects NUL paths in wm_remote_surface":
+        expect(wm_remote_surface_byte_len(-4, -4)).to_equal(0)
+        expect(wm_remote_surface_create("/tmp/a\0b", 4, 4)).to_equal(false)
+        expect(wm_remote_surface_write("/tmp/a\0b", 4, 4, [])).to_equal(false)
+        expect(wm_remote_surface_read_rect("/tmp/a\0b", "/tmp/snap", 4, 4, 0, 0, 1, 1).len()).to_equal(0)
+        expect(wm_remote_surface_remove("/tmp/a\0b")).to_equal(false)
+
+    it "rejects negative*negative and oversized dimensions in SharedWmPixelBufferBackend":
+        val _ = SharedWmPixelBufferBackend.new(-8, -8)
+        expect(shared_wm_pixel_buffer_count()).to_equal(0)
+        val _ = SharedWmPixelBufferBackend.new(100000, 100000)
+        expect(shared_wm_pixel_buffer_count()).to_equal(0)
+
+    it "rejects invalid paths in ui parse wrappers and pair_io":
+        match parse_ui_file(""):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("Invalid path")
+        match parse_ui_to_tree("/tmp/a\0b"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("Invalid path")
+        val empty_pair = pair_load("/tmp/a\0b")
+        expect(empty_pair.css_paths.len()).to_equal(0)
+        expect(pair_save(HtmlCssPair(html_path: "", css_paths: []))).to_equal(false)
+
+    it "guards GuiEngine2dBackend and WebCanvasBackend against negative/huge dimensions":
+        var g = GuiEngine2dBackend.create(-4, -4)
+        expect(g.width).to_equal(0)
+        expect(g.height).to_equal(0)
+        expect(g.present_frame([])).to_equal(false)
+
+        var w = WebCanvasBackend.create(100000, 100000)
+        expect(w.width).to_equal(0)
+        expect(w.height).to_equal(0)
+        expect(w.present_frame([])).to_equal(false)

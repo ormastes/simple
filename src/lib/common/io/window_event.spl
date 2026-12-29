@@ -29,19 +29,27 @@ pub val WINDOW_MOD_ALT: i64 = 4
 pub val WINDOW_MOD_SUPER: i64 = 8
 
 val WINDOW_HANDLE_GENERATION_BASE: i64 = 4294967296
+val WINDOW_HANDLE_MAX_INDEX: i64 = 4294967294
+val WINDOW_HANDLE_MAX_GENERATION: i64 = 2147483646
+val WINDOW_EVENT_MAX_CAPACITY: i64 = 1048576
+val WINDOW_TEXT_MAX_CAPACITY: i64 = 1048576
+val WINDOW_TEXT_MAX_BYTES: i64 = 65536
 val WINDOW_EVENT_WORDS: i64 = 16
 
-fn window_generation_handle(index: i64, generation: i64) -> i64:
-    if index < 0 or generation <= 0:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn window_generation_handle(index: i64, generation: i64) -> i64:
+    if index < 0 or index > WINDOW_HANDLE_MAX_INDEX or generation <= 0 or generation > WINDOW_HANDLE_MAX_GENERATION:
         return 0
     generation * WINDOW_HANDLE_GENERATION_BASE + index + 1
 
-fn window_generation_handle_index(handle: i64) -> i64:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn window_generation_handle_index(handle: i64) -> i64:
     if handle <= 0:
         return -1
     (handle % WINDOW_HANDLE_GENERATION_BASE) - 1
 
-fn window_generation_handle_generation(handle: i64) -> i64:
+@allow(primitive_api)  # reason: existing signature, already called by SimpleOS and other library modules
+pub fn window_generation_handle_generation(handle: i64) -> i64:
     if handle <= 0:
         return 0
     handle / WINDOW_HANDLE_GENERATION_BASE
@@ -197,9 +205,11 @@ class WindowEventLoop:
 
 impl WindowEventLoop:
     static fn create(capacity: i64, text_capacity: i64) -> WindowEventLoop:
+        val cap = if capacity <= 0: 1 elif capacity > WINDOW_EVENT_MAX_CAPACITY: WINDOW_EVENT_MAX_CAPACITY else: capacity
+        val tcap = if text_capacity <= 0: 1 elif text_capacity > WINDOW_TEXT_MAX_CAPACITY: WINDOW_TEXT_MAX_CAPACITY else: text_capacity
         WindowEventLoop(
-            capacity: if capacity > 0: capacity else: 1,
-            text_capacity: if text_capacity > 0: text_capacity else: 1,
+            capacity: cap,
+            text_capacity: tcap,
             event_words: [],
             event_head: 0,
             event_count: 0,
@@ -240,7 +250,7 @@ impl WindowEventLoop:
     me allocate_text(value: text) -> i64:
         var i = 0
         while i < self.text_live.len():
-            if not self.text_live[i]:
+            if not self.text_live[i] and self.text_generations[i] <= WINDOW_HANDLE_MAX_GENERATION:
                 self.text_values = _replace_text_at(self.text_values, i, value)
                 self.text_live = _replace_bool_at(self.text_live, i, true)
                 return window_generation_handle(i, self.text_generations[i])
@@ -276,7 +286,9 @@ impl WindowEventLoop:
             return WINDOW_STATUS_INVALID_HANDLE
         self.text_live = _replace_bool_at(self.text_live, index, false)
         self.text_values = _replace_text_at(self.text_values, index, "")
-        self.text_generations = _replace_i64_at(self.text_generations, index, self.text_generations[index] + 1)
+        val cur_gen = self.text_generations[index]
+        val next_gen = if cur_gen <= WINDOW_HANDLE_MAX_GENERATION: cur_gen + 1 else: WINDOW_HANDLE_MAX_GENERATION + 1
+        self.text_generations = _replace_i64_at(self.text_generations, index, next_gen)
         WINDOW_STATUS_OK
 
     me _enqueue_values(
@@ -348,6 +360,8 @@ impl WindowEventLoop:
     me enqueue(event: WindowEventRecord) -> i64:
         if self.event_count >= self.capacity:
             self.dropped_event_count = self.dropped_event_count + 1
+            if event.kind == WINDOW_EVENT_TEXT and event.text_handle != 0:
+                self.release_text(event.text_handle)
             return WINDOW_STATUS_OVERFLOW
         val slot = (self.event_head + self.event_count) % self.capacity
         val base = slot * WINDOW_EVENT_WORDS
@@ -362,7 +376,8 @@ impl WindowEventLoop:
         WINDOW_STATUS_OK
 
     me enqueue_text(window_handle: i64, sequence: i64, timestamp_ns: i64, value: text) -> i64:
-        if value.len() == 0:
+        val byte_len = value.byte_len()
+        if byte_len == 0 or byte_len > WINDOW_TEXT_MAX_BYTES:
             return WINDOW_STATUS_INVALID_ARGUMENT
         val handle = self.allocate_text(value)
         if handle == 0:
@@ -378,7 +393,7 @@ impl WindowEventLoop:
             0,
             0,
             handle,
-            value.len(),
+            byte_len,
             0,
             0,
             0,
@@ -463,8 +478,9 @@ impl WindowEventLoop:
             val slot = (self.event_head + scan) % self.capacity
             val base = slot * WINDOW_EVENT_WORDS
             if self.event_words[base + 1] == window_handle:
+                val kind = self.event_words[base]
                 val text_handle = self.event_words[base + 8]
-                if text_handle != 0:
+                if kind == WINDOW_EVENT_TEXT and text_handle != 0:
                     self.release_text(text_handle)
                 dropped = dropped + 1
             else:

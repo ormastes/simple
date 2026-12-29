@@ -152,6 +152,7 @@ pub unsafe extern "C" fn rt_io_file_open_append(path_ptr: *const u8, path_len: u
 /// `0` ReadOnly, `1` WriteOnly, `2` ReadWrite, `3` Append,
 /// `4` ReadWriteExistingNoFollow, `5` ReadOnlyExistingNoFollow.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_io_file_open(path_ptr: *const u8, path_len: u64, mode: i64) -> i64 {
     let path = match path_from_raw(path_ptr, path_len) {
         Some(p) => p,
@@ -261,6 +262,7 @@ pub unsafe extern "C" fn rt_io_file_read(fd: i64, size: i64) -> RuntimeValue {
 
 /// Read from the current position to EOF. Returns a `[u8]`.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_io_file_read_all(fd: i64) -> RuntimeValue {
     require_fd(fd, "rt_io_file_read_all");
     with_fd(fd, RuntimeValue::NIL, |file| {
@@ -368,6 +370,7 @@ pub unsafe extern "C" fn rt_io_file_flush(fd: i64) -> bool {
 
 /// Close `fd`. Unlike the helpers above this genuinely drops the handle.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_io_file_close(fd: i64) -> bool {
     require_fd(fd, "rt_io_file_close");
     #[cfg(unix)]

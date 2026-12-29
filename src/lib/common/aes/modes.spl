@@ -91,6 +91,10 @@ fn _ctr_increment(counter: [i64]) -> [i64]:
 # iv: 16-byte initial counter block. Returns ciphertext of the same length
 # as the plaintext (the final partial block uses a truncated keystream).
 fn aes_ctr_encrypt(plaintext: [i64], key: [i64], iv: [i64]) -> [i64]:
+    if key.len() != 16 and key.len() != 32:
+        return []
+    if iv.len() != 16:
+        return []
     val is_256 = key.len() == 32
     val key_u8 = _i64_to_u8(key)
     val schedule = if is_256: aes256_key_expansion(key_u8) else: aes128_key_expansion(key_u8)
@@ -98,8 +102,8 @@ fn aes_ctr_encrypt(plaintext: [i64], key: [i64], iv: [i64]) -> [i64]:
     # Mutable big-endian counter, initialised to the IV.
     var counter: [i64] = []
     var c = 0
-    while c < iv.len():
-        counter.push(iv[c])
+    while c < 16:
+        counter.push(iv[c] & 0xFF)
         c = c + 1
 
     var out: [i64] = []
@@ -110,7 +114,7 @@ fn aes_ctr_encrypt(plaintext: [i64], key: [i64], iv: [i64]) -> [i64]:
         val keystream = if is_256: aes256_encrypt_block(ctr_u8, schedule) else: aes128_encrypt_block(ctr_u8, schedule)
         var b = 0
         while b < 16 and (off + b) < n:
-            out.push(plaintext[off + b] ^ rt_bytes_u8_at(keystream, b))
+            out.push((plaintext[off + b] & 0xFF) ^ rt_bytes_u8_at(keystream, b))
             b = b + 1
         counter = _ctr_increment(counter)
         off = off + 16
@@ -175,13 +179,19 @@ fn _pkcs7_unpad_16(data: [i64]) -> [i64]?:
     if n == 0 or (n % 16) != 0:
         return None
     val pad_len = data[n - 1] & 0xFF
+    var bad = 0
     if pad_len < 1 or pad_len > 16:
-        return None
+        bad = 1
+    # Check all 16 trailing byte positions without early exit (mitigates timing leaks).
     var p = 0
-    while p < pad_len:
-        if (data[n - 1 - p] & 0xFF) != pad_len:
-            return None
+    while p < 16:
+        val byte_val = data[n - 1 - p] & 0xFF
+        val mismatch = if byte_val != pad_len: 1 else: 0
+        val in_pad = if p < pad_len: 1 else: 0
+        bad = bad | (mismatch & in_pad)
         p = p + 1
+    if bad != 0:
+        return None
     var out: [i64] = []
     var i = 0
     val keep = n - pad_len

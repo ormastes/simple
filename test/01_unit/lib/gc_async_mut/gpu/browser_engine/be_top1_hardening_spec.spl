@@ -1,0 +1,189 @@
+# Hardening regression spec for top-level browser_engine core modules (S83a).
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_color.{parse_hsl_func_checked, pcc_find_dot, pcc_parse_int}
+use std.gc_async_mut.gpu.browser_engine.webgl_context.{
+    webgl_create_context, webgl_validate_shader_source_for_version,
+    webgl_texture_size_class, WebGLTextureSize, webgl_clamp_f64,
+    webgl_aligned_row_stride, webgl_replace_texture_region,
+    WEBGL_VERTEX_SHADER, WEBGL_TEXTURE_2D, WEBGL_RGBA, WEBGL_UNSIGNED_BYTE
+}
+use std.gc_async_mut.gpu.browser_engine.webgl_render_commands.{
+    webgl_render_command_uniform_1iv, webgl_render_command_uniform_4iv
+}
+use std.gc_async_mut.gpu.browser_engine.webgpu_context.{
+    webgpu_validate_wgsl, webgpu_brace_balance, webgpu_validate_required_limits,
+    webgpu_validate_wgsl_workgroup_size
+}
+use std.gc_async_mut.gpu.browser_engine.webgpu_types.{GPUDeviceLimits}
+use std.gc_async_mut.gpu.browser_engine.webgpu_resources.{webgpu_validate_sampler_descriptor}
+use std.gc_async_mut.gpu.browser_engine.webgpu_commands.{webgpu_validate_viewport}
+use std.gc_async_mut.gpu.browser_engine.webgpu_software_executor.{
+    WebGPUSoftwareExecutor
+}
+use std.gc_async_mut.gpu.browser_engine.webgpu_commands.{
+    webgpu_command_begin_render_pass, webgpu_command_empty,
+    WEBGPU_COMMAND_BEGIN_COMPUTE_PASS,
+    webgpu_command_draw as wg_cmd_draw,
+    webgpu_command_dispatch as wg_cmd_dispatch
+}
+use std.gc_async_mut.gpu.browser_engine.style_block.{
+    sb_parse_int, find_matching_brace, CssDecl
+}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{
+    extract_style_blocks, resolve_css_vars_in_value, parse_css_rules
+}
+use std.gc_async_mut.gpu.browser_engine.style_block_resolve.{
+    simple_selector_matches, sb_selector_specificity
+}
+use std.gc_async_mut.gpu.browser_engine.browser_script_parse.{browser_renderer_parse_html_with_scripts}
+use std.gc_async_mut.gpu.browser_engine.browser_script_execute.{execute_scripts_in_html}
+use std.gc_async_mut.gpu.browser_engine.selector_matcher.{
+    br_selector_list_contains_attr_self, br_tag_name_from_content
+}
+use std.gc_async_mut.gpu.browser_engine.html_string_parser.{browser_renderer_normalize_style_blocks}
+use std.gc_async_mut.gpu.browser_engine.widget_to_dom.{html_string_to_dom}
+use std.gc_async_mut.gpu.browser_engine.svg_data_image.{svg_data_image_resolve}
+use std.gc_async_mut.gpu.browser_engine.paint.{paint_scrollbar, compute_object_fit}
+use std.gc_async_mut.gpu.browser_engine.layout_table.{layout_table}
+use std.gc_async_mut.gpu.browser_engine.layout_m14_types.{WebLayoutContext}
+
+describe "browser_engine top-level hardening":
+
+    it "normalizes extreme HSL hues without hanging and rejects NaN":
+        val res = parse_hsl_func_checked("hsl(1e20, 50%, 50%)", false)
+        expect(res.is_some()).to_equal(true)
+        expect(pcc_find_dot("abc")).to_equal(999999999)
+        expect(pcc_parse_int("9999999999999999999999999")).to_equal(9223372036854775807)
+
+    it "rejects NUL bytes in WebGL shaders and handles large/overflow texture params":
+        val nul_err = webgl_validate_shader_source_for_version(
+            WEBGL_VERTEX_SHADER, r"void main() { gl_Position = vec4(0.0); }" + "\0", 1
+        )
+        expect(nul_err).to_contain("NUL")
+        val size_cls = webgl_texture_size_class(2000000000)
+        expect(size_cls == WebGLTextureSize.NonPowerOfTwo).to_equal(true)
+        val nan_val = 0.0 / 0.0
+        expect(webgl_clamp_f64(nan_val, 0.25, 1.0)).to_equal(0.25)
+        expect(webgl_aligned_row_stride(4, 4, 0)).to_equal(-1)
+        expect(webgl_aligned_row_stride(2000000000, 4, 4)).to_equal(-1)
+        val short_existing: [u8] = [0u8, 0u8]
+        val short_px: [u8] = [1u8, 2u8]
+        val out = webgl_replace_texture_region(short_existing, 1, 4, 0, 0, 1, 1, 1, short_px)
+        expect(out.len()).to_equal(2)
+
+    it "rejects i32 wraparound in tex_sub_image_2d and NaN line_width":
+        var gl = webgl_create_context(1, 64, 64)
+        val tex = gl.create_texture()
+        expect(gl.bind_texture(WEBGL_TEXTURE_2D, tex.id)).to_equal(true)
+        val pixels: [u8] = [0u8; 16]
+        expect(gl.tex_image_2d(WEBGL_TEXTURE_2D, 0, WEBGL_RGBA, 2, 2, 0, WEBGL_RGBA, WEBGL_UNSIGNED_BYTE, pixels)).to_equal(true)
+        expect(gl.tex_sub_image_2d(WEBGL_TEXTURE_2D, 0, 2147483647, 0, 1, 1, WEBGL_RGBA, WEBGL_UNSIGNED_BYTE, pixels)).to_equal(false)
+        val nan_val = 0.0 / 0.0
+        expect(gl.line_width(nan_val)).to_equal(false)
+
+    it "guards short uniform vector commands":
+        val c1 = webgl_render_command_uniform_1iv(1, 0, [])
+        val c4 = webgl_render_command_uniform_4iv(1, 0, [7])
+        expect(c1.mask).to_equal(0)
+        expect(c4.y).to_equal(7)
+        expect(c4.mask).to_equal(0)
+
+    it "hardens WebGPU validation against NUL, reversed braces, NaN, and overflow":
+        expect(webgpu_validate_wgsl(r"@vertex fn main() -> @builtin(position) vec4<f32> {}" + "\0")).to_contain("NUL")
+        expect(webgpu_brace_balance("} {")).to_equal(-1)
+        expect(webgpu_validate_wgsl_workgroup_size(r"@compute @workgroup_size(999999999999) fn main() {}")).to_contain("positive integer")
+        var neg_limits = GPUDeviceLimits.defaults()
+        neg_limits.max_buffer_size = -1
+        expect(webgpu_validate_required_limits(neg_limits, GPUDeviceLimits.defaults())).to_contain("non-negative")
+        val nan_val = 0.0 / 0.0
+        expect(webgpu_validate_sampler_descriptor("repeat", "repeat", "repeat", "linear", "linear", "nearest", nan_val, 1.0, "", 1)).to_contain("invalid")
+        expect(webgpu_validate_viewport(0, 0, 10, 10, nan_val, 1.0)).to_contain("between 0 and 1")
+
+    it "guards WebGPU software executor against count overflow":
+        var exec = WebGPUSoftwareExecutor.create()
+        expect(exec.execute_command(webgpu_command_begin_render_pass(0, -1, 1, 1, 1))).to_equal(true)
+        expect(exec.execute_command(wg_cmd_draw(2000000, 2000000))).to_equal(false)
+        var exec2 = WebGPUSoftwareExecutor.create()
+        expect(exec2.execute_command(webgpu_command_empty(WEBGPU_COMMAND_BEGIN_COMPUTE_PASS))).to_equal(true)
+        expect(exec2.execute_command(wg_cmd_dispatch(2000, 2000, 2000))).to_equal(false)
+
+    it "bounds CSS parsing, var expansion, and deeply nested functional selectors":
+        expect(sb_parse_int("999999999999")).to_equal(2147483647)
+        expect(find_matching_brace("} {", 0)).to_equal(999999999)
+        expect(extract_style_blocks(r"<styled>a{color:red}</styled><style>b{color:blue}</style>").len()).to_equal(1)
+        val vars = [
+            CssDecl(property: "--a", value: "var(--b) var(--b)"),
+            CssDecl(property: "--b", value: "var(--c) var(--c)"),
+            CssDecl(property: "--c", value: "12345678901234567890123456789012")
+        ]
+        var big_expr = "var(--a)"
+        var k = 0
+        while k < 12:
+            big_expr = big_expr + " " + big_expr
+            k = k + 1
+        val expanded = resolve_css_vars_in_value(big_expr, vars)
+        expect(expanded.byte_len() <= 65536).to_equal(true)
+        var nested_sel = "div"
+        var d = 0
+        while d < 80:
+            nested_sel = ":is(" + nested_sel + ")"
+            d = d + 1
+        val el = BeDomNode.element("div")
+        expect(simple_selector_matches(nested_sel, el, 1, 1)).to_equal(false)
+        expect(sb_selector_specificity(nested_sel)).to_equal(0)
+
+    it "enforces script tag and attribute boundaries":
+        val parsed = browser_renderer_parse_html_with_scripts(
+            "<scripting>x</scripting><script data-src=\"https://evil/x.js\">console.log('ok')</script><script src=https://evil/y.js></script>"
+        )
+        expect(parsed.scripts.len()).to_equal(1)
+        expect(parsed.src_paths.len()).to_equal(1)
+        expect(parsed.src_paths[0]).to_equal("https://evil/y.js")
+        val exec_res = execute_scripts_in_html(
+            "<scripting>x</scripting><script data-src=\"https://evil/a.js\">console.log(\"hi\")</script><script src=https://evil/b.js></script>"
+        )
+        expect(exec_res.scripts_executed).to_equal(1)
+        expect(exec_res.scripts_denied).to_equal(1)
+
+    it "respects attribute boundaries in selector matcher and tag name parsing":
+        expect(br_selector_list_contains_attr_self("[class=\"hit\"]", "div", "<div data-class=\"hit\">")).to_equal(false)
+        expect(br_tag_name_from_content("<div\tclass=\"x\">")).to_equal("div")
+        expect(br_tag_name_from_content("<br/>")).to_equal("br")
+
+    it "handles malformed style blocks and preserves tail CSS when normalizing":
+        val out = browser_renderer_normalize_style_blocks(r"<styled>a{}</styled><style>div { color: red; }")
+        expect(out).to_contain("<styled>")
+        expect(out).to_contain("div")
+
+    it "caps widget_to_dom nesting depth and rejects lone quote attr values":
+        var html = ""
+        var i = 0
+        while i < 600:
+            html = html + "<div>"
+            i = i + 1
+        html = html + "<span title=\">x</span>"
+        val dom = html_string_to_dom(html)
+        expect(dom.tag_name).to_equal("div")
+
+    it "refuses invalid svg_data_image_resolve dimensions and NaN paint inputs":
+        val bad = svg_data_image_resolve("data:image/svg+xml,<svg/>", 0, 10)
+        expect(bad.error).to_contain("range")
+        val bad_big = svg_data_image_resolve("data:image/svg+xml,<svg/>", 8192, 10)
+        expect(bad_big.error).to_contain("range")
+        val nan_val = 0.0 / 0.0
+        val bar = paint_scrollbar(0.0, 0.0, 100.0, 50.0, nan_val, nan_val)
+        expect(bar.len()).to_equal(1)
+        val fit = compute_object_fit(nan_val, 10.0, 100.0, 100.0, "contain", "center")
+        expect(fit.dest_width).to_equal(100.0)
+
+    it "caps table colspan in layout_table":
+        var table = BeDomNode.element("table")
+        var tr = BeDomNode.element("tr")
+        var td = BeDomNode.element("td")
+        td.set_attr("colspan", "99999999")
+        tr.children.push(td)
+        table.children.push(tr)
+        val box = layout_table(table, WebLayoutContext(available_width: 800, available_height: 600))
+        expect(box.width).to_equal(800)

@@ -1,0 +1,132 @@
+use std.spec.*
+use std.common.engine.ids.{TextureId}
+use std.common.engine.rect.{Rect2}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.units.{ZIndex}
+use std.nogc_async_mut.engine.render.command.{RenderCommandBuffer, RenderCommand}
+use std.nogc_async_mut.game2d.render.pixel_store.{pixel_store_register}
+use std.nogc_async_mut.game2d.render.texture_atlas.{AtlasRegion, TextureAtlas2D}
+use std.nogc_async_mut.game2d.render.sprite_batch.{SpriteBatch}
+use std.nogc_async_mut.game2d.render.evidence.{find_centroid, diff_count, dump_ppm}
+use std.nogc_async_mut.game2d.render.image.{Image}
+use std.nogc_async_mut.game2d.audio.{Sound, play}
+use std.nogc_async_mut.game2d.audio.sound_asset_sdn.{load_sound_asset}
+use std.nogc_async_mut.game2d.backend.frame_hash.{FNV_OFFSET_BASIS, i64_to_hex16}
+use std.nogc_async_mut.game2d.backend.headless.{HeadlessBackend}
+use std.nogc_async_mut.game2d.config.game_sdn.{load_game_config}
+use std.nogc_async_mut.game2d.asset.table.{load_assets}
+use std.nogc_async_mut.game2d.host.save_io.{SaveSlot}
+use std.nogc_async_mut.game2d.host.game2d_host.{Game2D}
+use std.nogc_async_mut.game2d.loop.driver.{LoopDriver}
+use std.nogc_async_mut.game2d.ports.doomgeneric.{DoomFrame, wad_parse, render_frame, DoomPortState, proof_wad}
+use std.nogc_async_mut.io.file_ops.{file_atomic_write, file_delete}
+
+describe "game2d hardening":
+    it "rejects invalid and overflowing pixel_store dimensions":
+        expect(pixel_store_register(0, 10, []).raw).to_equal(TextureId.invalid().raw)
+        expect(pixel_store_register(10, -1, []).raw).to_equal(TextureId.invalid().raw)
+        expect(pixel_store_register(1000000, 1000000, []).raw).to_equal(TextureId.invalid().raw)
+
+    it "handles invalid dimensions and radii in HeadlessBackend":
+        val empty = HeadlessBackend.create(0, 10)
+        expect(empty.width).to_equal(0)
+        expect(empty.fb.len()).to_equal(0)
+        val overflow = HeadlessBackend.create(1000000, 1000000)
+        expect(overflow.width).to_equal(0)
+        var hb = HeadlessBackend.create(8, 8)
+        hb._draw_rect_outlined(Rect2(x: 0.0, y: 0.0, width: -5.0, height: 4.0), EngineColor.white())
+        hb._draw_circle_filled(4, 4, -2, EngineColor.white())
+        hb._draw_circle_filled(4, 4, 9999999, EngineColor.white())
+        hb._draw_circle_outlined(4, 4, -2, EngineColor.white())
+        hb._draw_circle_outlined(4, 4, 9999999, EngineColor.white())
+        expect(hb.fb.len()).to_equal(64)
+
+    it "guards TextureAtlas2D and AtlasRegion against zero and overflow":
+        val reg = AtlasRegion.create(TextureId(raw: 1), 0, 0, 4, 4, 0, 0)
+        expect(reg.uv_w).to_equal(4.0)
+        val zero_atlas = TextureAtlas2D.create(-10, 10)
+        expect(zero_atlas.atlas_width).to_equal(0)
+        expect(zero_atlas.pack(TextureId(raw: 1), 4, 4).is_err()).to_equal(true)
+        var atlas = TextureAtlas2D.create(64, 64)
+        expect(atlas.pack(TextureId(raw: 1), 0, 4).is_err()).to_equal(true)
+        expect(atlas.pack(TextureId(raw: 1), 9223372036854775807, 4).is_err()).to_equal(true)
+        expect(atlas.pack(TextureId(raw: 1), 8, 8).is_ok()).to_equal(true)
+
+    it "sorts SpriteBatch entries without i64 key overflow":
+        var batch = SpriteBatch.create()
+        val r = Rect2(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
+        batch.add(TextureId(raw: 2), r, r, EngineColor.white(), ZIndex(value: 1000000000000))
+        batch.add(TextureId(raw: 1), r, r, EngineColor.white(), ZIndex(value: -5))
+        batch.add(TextureId(raw: -1), r, r, EngineColor.white(), ZIndex(value: 1000000000000))
+        var buf = RenderCommandBuffer.create()
+        batch.flush(buf)
+        expect(buf.commands.len()).to_equal(3)
+        match buf.commands[0]:
+            case RenderCommand.DrawSprite(texture_id: tid, src_rect: _, dst_rect: _, tint: _, z_order: z, blend_mode: _):
+                expect(z.value).to_equal(-5)
+                expect(tid.raw).to_equal(1)
+            case _:
+                expect(false).to_equal(true)
+        match buf.commands[1]:
+            case RenderCommand.DrawSprite(texture_id: tid, src_rect: _, dst_rect: _, tint: _, z_order: _, blend_mode: _):
+                expect(tid.raw).to_equal(-1)
+            case _:
+                expect(false).to_equal(true)
+
+    it "formats signed negative i64 values as unsigned hex16":
+        expect(i64_to_hex16(0)).to_equal("0000000000000000")
+        expect(i64_to_hex16(-1)).to_equal("ffffffffffffffff")
+        expect(i64_to_hex16(FNV_OFFSET_BASIS)).to_equal("cbf29ce484222325")
+        val min_i64: i64 = -9223372036854775807 - 1
+        expect(i64_to_hex16(min_i64)).to_equal("8000000000000000")
+
+    it "validates evidence helpers against bad dimensions and NUL paths":
+        val empty_px: [u32] = []
+        expect(find_centroid(empty_px, 0, 4, 1)[0]).to_equal(-1)
+        expect(find_centroid(empty_px, 4, 4, 1)[0]).to_equal(-1)
+        val a: [u32] = [1, 2]
+        val b: [u32] = [1, 3, 4]
+        expect(diff_count(a, b, 10)).to_equal(1)
+        expect(dump_ppm("bad\0.ppm", a, 2, 1)).to_equal(false)
+        expect(dump_ppm("build/test-scratch/bad.ppm", a, 2, 2)).to_equal(false)
+
+    it "rejects NUL-byte paths across image, audio, config, assets, save, and host":
+        expect(Image.new("sprite\0.png").is_err()).to_equal(true)
+        expect(Image.load("sprite\0.png").is_err()).to_equal(true)
+        expect(Sound.new("sfx\0.wav").is_err()).to_equal(true)
+        expect(play(Sound.sfx("sfx\0.wav")).is_err()).to_equal(true)
+        expect(load_game_config("game\0.sdn").is_err()).to_equal(true)
+        expect(load_assets("assets\0.sdn").is_err()).to_equal(true)
+        expect(load_sound_asset("sound\0.sdn").is_err()).to_equal(true)
+        expect(Game2D.open("game\0.sdn").is_err()).to_equal(true)
+        var slot = SaveSlot.open("save\0.sdn")
+        expect(slot.load().is_err()).to_equal(true)
+        expect(slot.simulate_interrupted_write("x").is_err()).to_equal(true)
+
+    it "parses sound_asset_sdn using parse_with_spans":
+        val tmp = "build/test-scratch/sound_hardening_test.sdn"
+        val sdn = "sound:\n  kind: \"sfx\"\n  source:\n    type: \"tone\"\n    wave: \"sine\"\n    freq_hz: 440\n"
+        expect(file_atomic_write(tmp, sdn)).to_equal(true)
+        val res = load_sound_asset(tmp)
+        val _ = file_delete(tmp)
+        expect(res.is_ok()).to_equal(true)
+        expect(res.unwrap().kind).to_equal("sfx")
+
+    it "guards doomgeneric frame dims, clipping, and wad directory overflow":
+        val bad = DoomFrame.create(0, 10)
+        expect(bad.width).to_equal(0)
+        val huge = DoomFrame.create(1000000, 1000000)
+        expect(huge.width).to_equal(0)
+        var f = DoomFrame.create(4, 4)
+        f.fill_rect(-2, -2, 10, 10, 1)
+        expect(f.non_black_count()).to_equal(16)
+        val st = DoomPortState.boot(proof_wad())
+        expect(render_frame(st, 0, 8).width).to_equal(0)
+        # IWAD header with huge numlumps=0xFFFFFFFF, diroff=12
+        val bad_wad: [u8] = [73u8, 87u8, 65u8, 68u8, 255u8, 255u8, 255u8, 255u8, 12u8, 0u8, 0u8, 0u8]
+        expect(wad_parse(bad_wad).ok).to_equal(false)
+
+    it "clamps negative dt and accumulator overflow in LoopDriver":
+        var drv = LoopDriver.new(60)
+        expect(drv.consume_fixed_steps(-100000000)).to_equal(0)
+        expect(drv.accumulator_ns).to_equal(0)

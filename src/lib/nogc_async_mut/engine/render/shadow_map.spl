@@ -39,6 +39,7 @@ struct CascadedShadowMap:
 
 impl CascadedShadowMap:
     static fn new(cascade_count: i32, config: ShadowMapConfig) -> CascadedShadowMap:
+        val safe_count: i32 = if cascade_count < 0: 0 elif cascade_count > 16: 16 else: cascade_count
         # Auto-generate cascade splits using exponential distribution
         # split_i = near * (far/near)^(i/n)
         val near = 0.1
@@ -46,9 +47,9 @@ impl CascadedShadowMap:
         val ratio = far / near
         var cascades: [CascadeLevel] = []
         var i = 0
-        while i < cascade_count:
+        while i < safe_count:
             # Compute split distance: near * ratio^((i+1)/n)
-            val frac = (i + 1) * 1.0 / (cascade_count * 1.0)
+            val frac = (i + 1) * 1.0 / (safe_count * 1.0)
             val split = near * _pow_simple(ratio, frac)
             # Higher cascades get lower resolution
             var res = config.resolution
@@ -61,7 +62,7 @@ impl CascadedShadowMap:
             val level = CascadeLevel(split_distance: split, resolution: res)
             cascades.push(level)
             i = i + 1
-        CascadedShadowMap(cascade_count: cascade_count, cascades: cascades, config: config)
+        CascadedShadowMap(cascade_count: safe_count, cascades: cascades, config: config)
 
     fn get_cascade(index: i32) -> CascadeLevel?:
         var idx: i64 = index
@@ -212,7 +213,7 @@ impl DirectionalShadowMap3D:
             max_x = math_max(max_x, q.x)
             max_y = math_max(max_y, q.y)
 
-        val res: i64 = if config.resolution < 1: 1 else: config.resolution as i64
+        val res: i64 = if config.resolution < 1: 1 elif config.resolution > 4096: 4096 else: config.resolution as i64
         var depths: [f64] = []
         for _i in 0..(res * res):
             depths.push(_NO_CASTER)
@@ -237,16 +238,22 @@ impl DirectionalShadowMap3D:
 
     me _raster(a: Vec3, b: Vec3, c: Vec3):
         val area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-        if area == 0.0:
+        if area == 0.0 or area != area:
             return
         val res = self.size
-        val x0 = ((math_min(a.x, math_min(b.x, c.x)) - self.min_x) / self.texel_x).to_i64()
-        val y0 = ((math_min(a.y, math_min(b.y, c.y)) - self.min_y) / self.texel_y).to_i64()
-        val x1 = ((math_max(a.x, math_max(b.x, c.x)) - self.min_x) / self.texel_x).to_i64()
-        val y1 = ((math_max(a.y, math_max(b.y, c.y)) - self.min_y) / self.texel_y).to_i64()
+        var x0 = ((math_min(a.x, math_min(b.x, c.x)) - self.min_x) / self.texel_x).to_i64()
+        var y0 = ((math_min(a.y, math_min(b.y, c.y)) - self.min_y) / self.texel_y).to_i64()
+        var x1 = ((math_max(a.x, math_max(b.x, c.x)) - self.min_x) / self.texel_x).to_i64()
+        var y1 = ((math_max(a.y, math_max(b.y, c.y)) - self.min_y) / self.texel_y).to_i64()
+        if x0 < 0: x0 = 0
+        if y0 < 0: y0 = 0
+        if x1 >= res: x1 = res - 1
+        if y1 >= res: y1 = res - 1
+        if x0 > x1 or y0 > y1:
+            return
         for ty in y0..(y1 + 1):
             for tx in x0..(x1 + 1):
-                if tx < res and ty < res:
+                if tx >= 0 and ty >= 0 and tx < res and ty < res:
                     val x = self.min_x + (tx.to_f64() + 0.5) * self.texel_x
                     val y = self.min_y + (ty.to_f64() + 0.5) * self.texel_y
                     val wa = ((c.x - b.x) * (y - b.y) - (c.y - b.y) * (x - b.x)) / area

@@ -30,6 +30,42 @@ fn text_len_mode(s: text) -> i64:
 # Mode-aware character access
 # ============================================================================
 
+fn _text_ops_strict_utf8_step(bytes: [u8], pos: i64) -> i64:
+    val n = bytes.len()
+    if pos < 0 or pos >= n:
+        return 1
+    val b0 = bytes[pos] as i64 & 0xFF
+    if b0 < 0x80:
+        return 1
+    if b0 >= 0xC2 and b0 <= 0xDF:
+        if pos + 1 < n and ((bytes[pos + 1] as i64 & 0xC0) == 0x80):
+            return 2
+        return 1
+    if b0 >= 0xE0 and b0 <= 0xEF:
+        if pos + 2 < n:
+            val b1 = bytes[pos + 1] as i64 & 0xFF
+            val b2 = bytes[pos + 2] as i64 & 0xFF
+            if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80:
+                if b0 == 0xE0 and b1 < 0xA0:
+                    return 1
+                if b0 == 0xED and b1 >= 0xA0:
+                    return 1
+                return 3
+        return 1
+    if b0 >= 0xF0 and b0 <= 0xF4:
+        if pos + 3 < n:
+            val b1 = bytes[pos + 1] as i64 & 0xFF
+            val b2 = bytes[pos + 2] as i64 & 0xFF
+            val b3 = bytes[pos + 3] as i64 & 0xFF
+            if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80:
+                if b0 == 0xF0 and b1 < 0x90:
+                    return 1
+                if b0 == 0xF4 and b1 >= 0x90:
+                    return 1
+                return 4
+        return 1
+    1
+
 fn text_char_at_mode(s: text, idx: i64) -> text:
     """Get character at index based on current CharMode.
     Utf8 mode: idx is byte offset, returns single byte as text.
@@ -40,22 +76,20 @@ fn text_char_at_mode(s: text, idx: i64) -> text:
             return ""
         return s.slice(idx, idx + 1)
 
+    if idx < 0:
+        return ""
     # FullUnicode mode: walk codepoints
     val bytes = s.bytes()
     var pos: i64 = 0
     var cp_idx: i64 = 0
     while pos < bytes.len():
+        val seq_len = _text_ops_strict_utf8_step(bytes, pos)
         if cp_idx == idx:
-            val seq_len = utf8_seq_len(bytes[pos])
-            val end_pos = pos + (if seq_len > 0: seq_len else: 1)
+            val end_pos = pos + seq_len
             if end_pos > bytes.len():
                 return ""
             return s.slice(pos, end_pos)
-        val seq_len = utf8_seq_len(bytes[pos])
-        if seq_len <= 0:
-            pos = pos + 1
-        else:
-            pos = pos + seq_len
+        pos = pos + seq_len
         cp_idx = cp_idx + 1
     ""
 
@@ -80,6 +114,9 @@ fn text_slice_mode(s: text, start: i64, end_idx: i64) -> text:
         return s.slice(s_val, e_val)
 
     # FullUnicode mode: map codepoint indices to byte offsets
+    val s_val = if start < 0: 0 else: start
+    if end_idx <= s_val:
+        return ""
     val bytes = s.bytes()
     var pos: i64 = 0
     var cp_idx: i64 = 0
@@ -87,17 +124,14 @@ fn text_slice_mode(s: text, start: i64, end_idx: i64) -> text:
     var byte_end: i64 = -1
 
     while pos <= bytes.len() and (byte_start < 0 or byte_end < 0):
-        if cp_idx == start:
+        if cp_idx == s_val:
             byte_start = pos
         if cp_idx == end_idx:
             byte_end = pos
         if pos >= bytes.len():
             break
-        val seq_len = utf8_seq_len(bytes[pos])
-        if seq_len <= 0:
-            pos = pos + 1
-        else:
-            pos = pos + seq_len
+        val seq_len = _text_ops_strict_utf8_step(bytes, pos)
+        pos = pos + seq_len
         cp_idx = cp_idx + 1
 
     # Handle end-of-string cases
@@ -143,8 +177,8 @@ fn text_chars_mode(s: text) -> [text]:
     var result: [text] = []
     var pos: i64 = 0
     while pos < bytes.len():
-        val seq_len = utf8_seq_len(bytes[pos])
-        val end_pos = pos + (if seq_len > 0: seq_len else: 1)
+        val seq_len = _text_ops_strict_utf8_step(bytes, pos)
+        val end_pos = pos + seq_len
         val actual_end = if end_pos > bytes.len(): bytes.len() else: end_pos
         result.push(s.slice(pos, actual_end))
         pos = actual_end

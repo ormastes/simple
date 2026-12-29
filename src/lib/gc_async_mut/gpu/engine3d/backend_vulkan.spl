@@ -176,10 +176,10 @@ fn _mask_blocks_vk(backend: VulkanBackend3D, x: i32, y: i32) -> bool:
     """Return true if the stencil mask blocks pixel (x, y)."""
     if backend.mask.len() == 0:
         return false
-    if x < 0 or y < 0 or x >= backend.mask_w or y >= backend.mask_h:
+    if backend.mask_w <= 0 or backend.mask_h <= 0 or x < 0 or y < 0 or x >= backend.mask_w or y >= backend.mask_h:
         return false
     val idx = y * backend.mask_w + x
-    if idx >= backend.mask.len():
+    if idx < 0 or idx >= backend.mask.len():
         return false
     backend.mask[idx] == 0
 
@@ -265,7 +265,7 @@ fn _shade_vertex_vk(
             val ndh = _max_f32_vk(0.0, vec3_dot(nx, ny, nz, hv[0], hv[1], hv[2]))
             var spec: f32 = 1.0
             var pow_i = 0
-            val pow_target = (shininess as i32)
+            val pow_target = _clamp_i32_vk((shininess as i32), 0, 1024)
             while pow_i < pow_target:
                 spec = spec * ndh
                 pow_i = pow_i + 1
@@ -470,7 +470,7 @@ impl RenderBackend3D for VulkanBackend3D:
 
     me init(width: i32, height: i32) -> bool:
         self.last_error = ""
-        if width <= 0 or height <= 0:
+        if width <= 0 or height <= 0 or width.to_i64() > 67108864 / height.to_i64():
             self.last_error = "init: invalid dimensions"
             return false
         self.w = width
@@ -656,6 +656,11 @@ impl RenderBackend3D for VulkanBackend3D:
         self.blend_mode = mode
 
     me set_stencil_mask(mask: [u8], w: i32, h: i32):
+        if w <= 0 or h <= 0 or w.to_i64() > 67108864 / h.to_i64() or mask.len().to_i64() < w.to_i64() * h.to_i64():
+            self.mask = []
+            self.mask_w = 0
+            self.mask_h = 0
+            return
         self.mask = mask
         self.mask_w = w
         self.mask_h = h
@@ -666,17 +671,27 @@ impl RenderBackend3D for VulkanBackend3D:
         self.mask_h = 0
 
     me set_render_target(pixels: [u32], w: i32, h: i32):
+        if w <= 0 or h <= 0 or w.to_i64() > 67108864 / h.to_i64():
+            return
+        val total = w.to_i64() * h.to_i64()
+        if pixels.len().to_i64() < total:
+            return
         self.buf = pixels
+        self.depth = [1.0; total]
         self.w = w
         self.h = h
 
     me reset_render_target():
+        if self.w <= 0 or self.h <= 0 or self.w.to_i64() > 67108864 / self.h.to_i64():
+            self.buf = []
+            self.depth = []
+            return
         val total = self.w * self.h
         self.buf = [0u32; total]
         self.depth = [1.0; total]
 
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
-        if not self.initialized:
+        if not self.initialized or w <= 0 or h <= 0 or self.w <= 0 or self.h <= 0:
             return
         var row = 0
         while row < h:
@@ -686,8 +701,9 @@ impl RenderBackend3D for VulkanBackend3D:
                 val py = y + row
                 if px >= 0 and px < self.w and py >= 0 and py < self.h:
                     val src_idx = row * w + col
-                    if src_idx < pixels.len():
-                        self.buf[py * self.w + px] = pixels[src_idx]
+                    val dst_idx = py * self.w + px
+                    if src_idx >= 0 and src_idx < pixels.len() and dst_idx >= 0 and dst_idx < self.buf.len():
+                        self.buf[dst_idx] = pixels[src_idx]
                 col = col + 1
             row = row + 1
 

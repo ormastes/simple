@@ -1,0 +1,38 @@
+# @tag:linux
+# Prevention spec for c_runtime_selfchecks_without_a_runner_2026-12-24.
+# Pins CI wiring in .github/workflows/runtime-link-completeness-platforms.yml,
+# canonical core-C roster parsing from runtime_compiler.spl, and fail-closed
+# behavior when a C selfcheck fails at runtime or fails to build.
+# @req REQ-RUNTIME-C-SELFCHECK-RUNNER
+# @cover scripts/check/check-c-runtime-selfchecks.shs
+# @cover .github/workflows/runtime-link-completeness-platforms.yml
+
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "C runtime selfcheck runner prevention (CI wiring & fail-closed contract)":
+    it "wires scripts/check/check-c-runtime-selfchecks.shs into runtime-link-completeness-platforms.yml":
+        val wf = file_read(".github/workflows/runtime-link-completeness-platforms.yml") ?? ""
+        expect(wf).to_contain("'scripts/check/check-c-runtime-selfchecks.shs'")
+        expect(wf).to_contain("sh scripts/check/check-c-runtime-selfchecks.shs --selftest")
+        expect(wf).to_contain("sh scripts/check/check-c-runtime-selfchecks.shs --jobs 4")
+
+    it "parses the canonical core-C roster from runtime_compiler.spl instead of duplicating it":
+        val runner = file_read("scripts/check/check-c-runtime-selfchecks.shs") ?? ""
+        expect(runner).to_contain("src/compiler/70.backend/backend/runtime_compiler.spl")
+        expect(runner).to_contain("runtime_core_c_sources_v1")
+        expect(runner).to_contain("runtime_core_c_platform_sources_v1")
+
+    it "fails closed with exit 1 when a C selfcheck returns non-zero in an isolated temp root":
+        val cmd = "d=$(mktemp -d /tmp/c-selfcheck-neg.XXXXXX); " +
+            "trap 'rm -rf \"$d\"' EXIT; " +
+            "mkdir -p \"$d/src/compiler/70.backend/backend\" \"$d/src/runtime/platform\" \"$d/src/runtime/test\"; " +
+            "printf 'pub fn runtime_core_c_sources_v1() -> [text]:\\n    [\"owner\"]\\npub fn runtime_core_c_platform_sources_v1(target_os: text) -> [text]:\\n    []\\n' > \"$d/src/compiler/70.backend/backend/runtime_compiler.spl\"; " +
+            "printf 'int owner_val(void) { return 7; }\\n' > \"$d/src/runtime/owner.c\"; " +
+            "printf 'extern int owner_val(void); int main(void) { return owner_val() == 99 ? 0 : 1; }\\n' > \"$d/src/runtime/test/red_selfcheck.c\"; " +
+            "sh scripts/check/check-c-runtime-selfchecks.shs --jobs 1 --root \"$d\""
+        val (out, err, rc) = process_run_bounded("sh", ["-c", cmd], 60000, 1048576)
+        expect(rc).to_equal(1)
+        expect(out).to_contain("FAIL")
+        expect(out).to_contain("1 FAIL")

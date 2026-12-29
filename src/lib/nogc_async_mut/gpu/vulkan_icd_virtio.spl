@@ -96,6 +96,35 @@ var VENUS_OP_DESTROY_INSTANCE: i64 = 5
 # Transport
 # ============================================================================
 
+fn _has_nul_byte(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        if s.byte_at(i) == 0:
+            return true
+        i = i + 1
+    false
+
+fn _find_key_byte_pos(haystack: text, needle: text) -> i64:
+    val h_len: i64 = haystack.byte_len()
+    val n_len: i64 = needle.byte_len()
+    if n_len == 0 or n_len > h_len:
+        return -1
+    var i: i64 = 0
+    val limit = h_len - n_len
+    while i <= limit:
+        var j: i64 = 0
+        var matched = true
+        while j < n_len:
+            if haystack.byte_at(i + j) != needle.byte_at(j):
+                matched = false
+                break
+            j = j + 1
+        if matched:
+            return i
+        i = i + 1
+    -1
+
 fn _trim_ws(s: text) -> text:
     var start: i64 = 0
     var stop: i64 = s.byte_len()
@@ -138,6 +167,8 @@ fn _parse_pci_hex_id(raw: text) -> i64:
             d = 10 + (b - 65)
         if d < 0:
             return 0
+        if acc > (9223372036854775807 - d) / 16:
+            return 0
         acc = acc * 16 + d
         idx = idx + 1
     acc
@@ -157,7 +188,7 @@ fn _vendor_name_from_pci(vendor_id: i64) -> text:
 
 fn _extract_icd_library_path(manifest_text: text) -> text:
     val key = "\"library_path\""
-    val key_pos: i64 = manifest_text.index_of(key)
+    val key_pos: i64 = _find_key_byte_pos(manifest_text, key)
     if key_pos < 0:
         return ""
     var pos: i64 = key_pos + key.byte_len()
@@ -186,15 +217,15 @@ fn _extract_icd_library_path(manifest_text: text) -> text:
     if pos >= total:
         return ""
     var span_start: i64 = pos
-    var out = ""
+    var parts: [text] = []
     while pos < total:
         val b = manifest_text.byte_at(pos)
         if b == 92:
             if pos + 1 < total:
                 val next_b = manifest_text.byte_at(pos + 1)
                 if next_b == 34 or next_b == 92:
-                    out = out + manifest_text.substring(span_start, pos)
-                    out = out + manifest_text.substring(pos + 1, pos + 2)
+                    parts.push(manifest_text.substring(span_start, pos))
+                    parts.push(manifest_text.substring(pos + 1, pos + 2))
                     pos = pos + 2
                     span_start = pos
                 else:
@@ -202,14 +233,14 @@ fn _extract_icd_library_path(manifest_text: text) -> text:
             else:
                 return ""
         elif b == 34:
-            out = out + manifest_text.substring(span_start, pos)
-            return out
+            parts.push(manifest_text.substring(span_start, pos))
+            return parts.join("")
         else:
             pos = pos + 1
     ""
 
 fn _icd_library_exists(lib_path: text, icd_dir: text) -> bool:
-    if lib_path == "":
+    if lib_path == "" or _has_nul_byte(lib_path) or _has_nul_byte(icd_dir):
         return false
     if lib_path.contains("/") or lib_path.contains("\\"):
         return file_exists(lib_path)
@@ -485,7 +516,7 @@ pub fn venus_icd_connect(device_path: text, ring_size: i64) -> bool:
     Returns:
         true on success, false if device_path is empty or ring_size <= 0.
     """
-    if device_path == "" or ring_size <= 0:
+    if device_path == "" or ring_size <= 0 or _has_nul_byte(device_path):
         return false
     _venus_device_path = device_path
     _venus_ring_size = ring_size

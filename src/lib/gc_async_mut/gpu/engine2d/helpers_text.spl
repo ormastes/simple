@@ -42,16 +42,21 @@ class Engine2dTextMetrics:
     width: i32
     height: i32
 
+val _TEXT_BUF_MAX_PIXELS: i64 = 67108864
+
 fn text_metrics(text_val: text, font_size: i32) -> Engine2dTextMetrics:
     val gh = glyph_height()
     var scale = font_size / gh
     if scale < 1:
         scale = 1
+    elif scale > 256:
+        scale = 256
     val advance = glyph_advance(scale)
     # Keep the scalar cast out of method dispatch: packaged native WM builds
     # have resolved chained `.to_i32()` to unrelated user methods.
     val char_count = text_val.len() as i32
-    val width = if char_count > 0: char_count * advance else: 0
+    val width64 = if char_count > 0: (char_count as i64) * (advance as i64) else: 0
+    val width = if width64 > 2147483647: 0 else: (width64 as i32)
     val height = gh * scale
     Engine2dTextMetrics(
         char_count: char_count,
@@ -114,7 +119,11 @@ pub fn text_render_metrics_to_buf(text_val: text, fg: u32, bg: u32, metrics: Eng
     val gh = metrics.glyph_height_px
     if scale == 1:
         return text_render_metrics_to_buf_scale1(text_val, fg, bg, text_w, text_h, advance, gh)
-    val buf_size = text_w * text_h
+    val buf_size64 = (text_w as i64) * (text_h as i64)
+    if buf_size64 <= 0 or buf_size64 > _TEXT_BUF_MAX_PIXELS:
+        var empty: [u32] = []
+        return empty
+    val buf_size = buf_size64 as i32
     var buf: [u32] = [bg; buf_size]
     var i: i64 = 0
     var cursor_x = 0
@@ -146,7 +155,11 @@ pub fn text_render_metrics_to_buf(text_val: text, fg: u32, bg: u32, metrics: Eng
     buf
 
 fn text_render_metrics_to_buf_scale1(text_val: text, fg: u32, bg: u32, text_w: i32, text_h: i32, advance: i32, gh: i32) -> [u32]:
-    val buf_size = text_w * text_h
+    val buf_size64 = (text_w as i64) * (text_h as i64)
+    if buf_size64 <= 0 or buf_size64 > _TEXT_BUF_MAX_PIXELS:
+        var empty: [u32] = []
+        return empty
+    val buf_size = buf_size64 as i32
     var buf: [u32] = [bg; buf_size]
     val text_len = text_val.len()
     var i: i64 = 0
@@ -211,7 +224,7 @@ pub fn floor_to_i32(v: f32) -> i32:
     truncated
 
 pub fn glyph_sample_point(bitmap: [i32], gx: i32, gy: i32, gh: i32) -> i32:
-    if gx < 0 or gx >= 5 or gy < 0 or gy >= gh:
+    if gx < 0 or gx >= 5 or gy < 0 or gy >= gh or (gy as i64) >= bitmap.len():
         return 0
     val row_data = bitmap[gy]
     ((row_data >> (4 - gx)) & 1) * 1000
@@ -242,10 +255,11 @@ fn text_aa_blit_buffer(text_val: text, fg: u32, bg: u32, font_size: i32) -> Text
     val metrics = text_metrics(text_val, font_size)
     val text_w = metrics.width
     val text_h = if font_size > metrics.height: font_size else: metrics.height
-    if text_w <= 0 or text_h <= 0:
+    val aa_size64 = (text_w as i64) * (text_h as i64)
+    if text_w <= 0 or text_h <= 0 or aa_size64 <= 0 or aa_size64 > _TEXT_BUF_MAX_PIXELS:
         var empty: [u32] = []
         return TextBlitBuffer(width: 0, height: 0, pixels: empty)
-    var buf: [u32] = [bg; text_w * text_h]
+    var buf: [u32] = [bg; aa_size64 as i32]
     val text_len = text_val.len()
     val scale = metrics.scale
     val scale_f = scale as f32
@@ -339,12 +353,12 @@ class TextBlitCache:
 
     me transparent_blit_buffer(text_val: text, fg: u32, font_size: i32) -> TextBlitBuffer:
         val key = text_blit_cache_key(text_val, fg, font_size)
-        if self.hot_slot >= 0 and self.keys[self.hot_slot] == key:
+        if self.hot_slot >= 0 and self.hot_slot < self.keys.len() and self.keys[self.hot_slot] == key:
             self.cache_hits = self.cache_hits + 1
             return self.buffers[self.hot_slot]
         val bucket = text_blit_cache_bucket(key)
         val bucket_slot = self.bucket_slots[bucket]
-        if bucket_slot >= 0 and self.keys[bucket_slot] == key:
+        if bucket_slot >= 0 and bucket_slot < self.keys.len() and self.keys[bucket_slot] == key:
             self.cache_hits = self.cache_hits + 1
             self.bucket_hits = self.bucket_hits + 1
             self.hot_slot = bucket_slot

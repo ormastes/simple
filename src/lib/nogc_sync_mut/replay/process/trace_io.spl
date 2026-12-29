@@ -11,6 +11,12 @@
 use std.nogc_sync_mut.replay.binary_io.{replay_ensure_dir, replay_write_text, replay_write_bytes_i32, replay_read_bytes_i32}
 use std.nogc_sync_mut.replay.process.event_types.{ProcessReplayEvent, ProcessEventKind}
 
+fn _pio_escape_sdn(value: text) -> text:
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+fn _pio_path_safe(path: text) -> bool:
+    path != "" and not path.contains("\0")
+
 # ============================================================================
 # Constants
 # ============================================================================
@@ -45,11 +51,11 @@ impl ProcessTraceMetadata:
         lines.push("  version: {self.format_version}")
         lines.push("")
         lines.push("recording:")
-        lines.push("  command: \"{self.command}\"")
-        lines.push("  arch: \"{self.arch}\"")
+        lines.push("  command: \"{_pio_escape_sdn(self.command)}\"")
+        lines.push("  arch: \"{_pio_escape_sdn(self.arch)}\"")
         lines.push("  event_count: {self.event_count}")
         if self.recorded_at.len() > 0:
-            lines.push("  recorded_at: \"{self.recorded_at}\"")
+            lines.push("  recorded_at: \"{_pio_escape_sdn(self.recorded_at)}\"")
         lines.join("\n")
 
 # ============================================================================
@@ -150,6 +156,8 @@ fn decode_process_event(bytes: [i32], offset: i64) -> Result<ProcessReplayEvent,
 # ============================================================================
 
 fn write_process_trace(dir_path: text, events: [ProcessReplayEvent], metadata: ProcessTraceMetadata) -> Result<Nil, text>:
+    if not _pio_path_safe(dir_path):
+        return Err("invalid trace directory")
     # Create trace directory
     if not replay_ensure_dir(dir_path):
         return Err("failed to create trace directory: {dir_path}")
@@ -178,6 +186,8 @@ fn write_process_trace(dir_path: text, events: [ProcessReplayEvent], metadata: P
     Ok(nil)
 
 fn read_process_trace(dir_path: text) -> Result<[ProcessReplayEvent], text>:
+    if not _pio_path_safe(dir_path):
+        return Err("invalid trace directory")
     val events_path = "{dir_path}/events.bin"
 
     val bytes = match replay_read_bytes_i32(events_path):
@@ -189,7 +199,7 @@ fn read_process_trace(dir_path: text) -> Result<[ProcessReplayEvent], text>:
     # Decode events
     var events: [ProcessReplayEvent] = []
     var offset: i64 = 0
-    while offset + PROCESS_EVENT_SIZE <= bytes.len():
+    while bytes.len() - offset >= PROCESS_EVENT_SIZE:
         match decode_process_event(bytes, offset):
             case Ok(ev):
                 events.push(ev)

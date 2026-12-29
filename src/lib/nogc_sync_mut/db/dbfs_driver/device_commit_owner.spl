@@ -370,7 +370,10 @@ fn _write_bytes(inst_id: i64, base_block: i64, block_count: i64, offset: i64, da
         if read_result.is_err():
             return Err(FsError.IoError(code: 0u32))
         var sector = match read_result:
-            Ok(bytes): _pad_sector(bytes, sector_size)
+            Ok(bytes):
+                if bytes.len() as i64 < sector_size:
+                    return Err(FsError.Corrupt)
+                _pad_sector(bytes, sector_size)
             Err(_): return Err(FsError.IoError(code: 0u32))
         var pos = intra
         while pos < sector_size and written < data.len() as i64:
@@ -489,9 +492,9 @@ fn _namespace_lba(base_block: i64, block_count: i64, slot: i32) -> u64:
 
 fn _valid_entry_shape(entry: DbfsNamespaceEntry, data_capacity: i64) -> bool:
     if entry.inode_id <= 1u64 or entry.content_generation == 0u64 or
-            entry.path.len() <= 0 or entry.path.len() > DBFS_NAMESPACE_MAX_PATH_BYTES:
+            entry.path.byte_len() <= 0 or entry.path.byte_len() > DBFS_NAMESPACE_MAX_PATH_BYTES:
         return false
-    if not entry.path.starts_with("/") or entry.path.contains("|") or entry.path.contains("\n") or entry.path.contains("\0"):
+    if not entry.path.starts_with("/") or entry.path.contains("|") or entry.path.contains("\n") or entry.path.contains("\r") or entry.path.contains("\0") or entry.path.contains("//") or entry.path.contains("/../") or entry.path.ends_with("/..") or entry.path.contains("/./") or entry.path.ends_with("/.") or (entry.path.byte_len() > 1 and entry.path.ends_with("/")):
         return false
     if entry.size < 0 or entry.blob_offset < 0 or entry.blob_length < 0 or entry.blob_checksum < 0:
         return false
@@ -603,6 +606,8 @@ fn _decode_snapshot(inst_id: i64, base_block: i64, block_count: i64, bytes: [u8]
         if not entry.is_dir:
             val read_result = _device_read_bytes_locked(inst_id, base_block, block_count, entry.blob_offset, entry.blob_length)
             if read_result.is_err() or adler32(read_result.unwrap()) != entry.blob_checksum:
+                return None
+            if entry.blob_offset > 0x7FFFFFFFFFFFFFFF - entry.blob_length:
                 return None
             if entry.blob_offset + entry.blob_length > next_offset:
                 next_offset = entry.blob_offset + entry.blob_length

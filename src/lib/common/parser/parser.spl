@@ -32,10 +32,27 @@ fn make_function_stmt(name: text, params: [Param], return_type: TypeExpr?, body:
         return Stmt.FunctionTyped(name, params, return_type, body)
     Stmt.Function(name, names, return_type, body)
 
+const _MAX_PARSE_DEPTH: i64 = 48
+
 # Parser state with all parsing methods
 class Parser:
     tokens: [Token]
     current: i64
+    depth: i64
+
+    me enter_depth() -> Result<(), ParseError>:
+        if self.depth >= _MAX_PARSE_DEPTH:
+            return Err(ParseError(
+                message: "Maximum nesting depth exceeded",
+                line: self.peek().line,
+                column: self.peek().column
+            ))
+        self.depth = self.depth + 1
+        Ok(())
+
+    me exit_depth():
+        if self.depth > 0:
+            self.depth = self.depth - 1
 
     # ===== Core Parser Methods =====
 
@@ -155,6 +172,14 @@ class Parser:
     # ===== Statement Parsing =====
 
     me parse_statement() -> Result<Stmt, ParseError>:
+        match self.enter_depth():
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        val res = self._parse_statement_inner()
+        self.exit_depth()
+        res
+
+    me _parse_statement_inner() -> Result<Stmt, ParseError>:
         # Skip newlines
         while self.match_token(TokenKind.Newline):
             ()
@@ -1084,6 +1109,14 @@ class Parser:
         Ok(Stmt.Export(names))
 
     me parse_block() -> Result<[Stmt], ParseError>:
+        match self.enter_depth():
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        val res = self._parse_block_inner()
+        self.exit_depth()
+        res
+
+    me _parse_block_inner() -> Result<[Stmt], ParseError>:
         var statements: [Stmt] = []
 
         # Expect newline after colon
@@ -1119,7 +1152,7 @@ class Parser:
 
 pub fn parse(source: text) -> Result<PureAstModule, ParseError>:
     val tokens = lex_source(source)
-    var parser = Parser(tokens: tokens, current: 0)
+    var parser = Parser(tokens: tokens, current: 0, depth: 0)
 
     var statements: [Stmt] = []
     while not parser.is_at_end():
@@ -1134,9 +1167,15 @@ pub fn parse(source: text) -> Result<PureAstModule, ParseError>:
 
     Ok(PureAstModule(statements: statements))
 
-pub fn parse_expr(source: text) -> Result<Expr, ParseError>:
+fn parse_expr_with_depth(source: text, start_depth: i64) -> Result<Expr, ParseError>:
+    if start_depth >= _MAX_PARSE_DEPTH:
+        return Err(ParseError(
+            message: "Maximum nesting depth exceeded",
+            line: LineNumber(value: 1),
+            column: ColumnNumber(value: 1)
+        ))
     val tokens = lex_source(source)
-    var parser = Parser(tokens: tokens, current: 0)
+    var parser = Parser(tokens: tokens, current: 0, depth: start_depth)
     match parser.parse_expression():
         case Ok(expr):
             while parser.match_token(TokenKind.Newline):
@@ -1151,7 +1190,10 @@ pub fn parse_expr(source: text) -> Result<Expr, ParseError>:
         case Err(e):
             Err(e)
 
+pub fn parse_expr(source: text) -> Result<Expr, ParseError>:
+    parse_expr_with_depth(source, 0)
+
 fn parse_stmt(source: text) -> Result<Stmt, ParseError>:
     val tokens = lex_source(source)
-    var parser = Parser(tokens: tokens, current: 0)
+    var parser = Parser(tokens: tokens, current: 0, depth: 0)
     parser.parse_statement()

@@ -36,6 +36,7 @@ use std.nogc_sync_mut.io.read_only_file_view.{
 use std.nogc_sync_mut.io.file_view_buffered.{FileViewIdentityV1, file_view_descriptor_identity_v1}
 use std.common.io.file_read_policy.{FileReadPolicyV1}
 use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.path.{dirname, basename}
 use std.nogc_sync_mut.sffi.dynlib_snapshot_registry_v1.{
     dynlib_snapshot_pin_process_v1
@@ -380,21 +381,21 @@ fn _bin_u64_le(bytes: [u8], off: i64) -> i64:
         return -1
     lo | (hi << 32)
 
-fn _bin_read_cstr(bytes: [u8], off: i64, end_limit: i64) -> text:
+fn _bin_read_cstr(bytes: [u8], off: i64, end_limit: i64) -> Result<text, text>:
     if off < 0 or off >= bytes.len():
-        return ""
+        return Err("binary string offset out of bounds")
     val cap = if end_limit < bytes.len(): end_limit else: bytes.len()
-    var out = ""
+    var raw: [u8] = []
     var cur = off
     var steps = 0
     while cur < cap and steps < 4096:
-        val b = bytes[cur] as i64
-        if b == 0:
-            return out
-        out = out + text.from_char_code(b)
+        val b = bytes[cur]
+        if (b as i64) == 0:
+            return bytes_to_text_checked(raw)
+        raw.push(b)
         cur = cur + 1
         steps = steps + 1
-    out
+    Err("unterminated binary string")
 
 fn _elf_vaddr_to_offset_v1(
     bytes: [u8], is64: bool, phoff: i64, phentsize: i64, phnum: i64, vaddr: i64
@@ -434,7 +435,7 @@ fn _extract_elf_dynamic_table_v1(
         if tag == 1:  # DT_NEEDED
             if val_u < 0 or val_u >= str_sz:
                 return Err("ELF DT_NEEDED string offset out of bounds")
-            val name = _bin_read_cstr(bytes, str_off + val_u, str_off + str_sz)
+            val name = _bin_read_cstr(bytes, str_off + val_u, str_off + str_sz)?
             if name != "" and not out.contains(name):
                 out.push(name)
         di = di + entry_sz
@@ -559,7 +560,7 @@ fn _extract_macho_needed_v1(bytes: [u8]) -> Result<[text], text>:
             val str_off = _bin_u32_le(bytes, off + 8)
             if str_off < 24 or str_off >= cmdsize:
                 return Err("invalid Mach-O dylib name offset")
-            val name = _bin_read_cstr(bytes, off + str_off, off + cmdsize)
+            val name = _bin_read_cstr(bytes, off + str_off, off + cmdsize)?
             if name != "" and not deps.contains(name):
                 deps.push(name)
         off = off + cmdsize
@@ -650,10 +651,11 @@ fn _extract_pe_needed_v1(bytes: [u8]) -> Result<[text], text>:
     val imp_off = _pe_rva_to_file_offset(bytes, sec_off, nsec, imp_rva)
     if imp_off < 0:
         return Err("PE import directory RVA unmapped")
+    val imp_end = if _bin_safe_add(imp_off, imp_sz, bytes.len()): imp_off + imp_sz else: bytes.len()
     var deps: [text] = []
     var cursor = imp_off
     var count = 0
-    while _bin_safe_add(cursor, 20, bytes.len()) and count < 4096:
+    while _bin_safe_add(cursor, 20, imp_end) and count < 4096:
         val ilt_rva = _bin_u32_le(bytes, cursor)
         val name_rva = _bin_u32_le(bytes, cursor + 12)
         val iat_rva = _bin_u32_le(bytes, cursor + 16)
@@ -664,7 +666,7 @@ fn _extract_pe_needed_v1(bytes: [u8]) -> Result<[text], text>:
         val name_off = _pe_rva_to_file_offset(bytes, sec_off, nsec, name_rva)
         if name_off < 0:
             return Err("PE import DLL name RVA unmapped")
-        val dll = _bin_read_cstr(bytes, name_off, bytes.len())
+        val dll = _bin_read_cstr(bytes, name_off, bytes.len())?
         if dll != "" and not deps.contains(dll):
             deps.push(dll)
         cursor = cursor + 20

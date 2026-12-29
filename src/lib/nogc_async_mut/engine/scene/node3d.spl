@@ -175,10 +175,18 @@ impl NodeStore3D:
         val maybe_parent = self.get_node(parent_id)
         if maybe_parent.is_none():
             return false
+        if child_id.eq(parent_id):
+            return false
 
         if val Some(child) = maybe_child:
-            # Remove from old parent
             val old_parent = child.parent
+            if old_parent.eq(parent_id):
+                self._add_child_to_parent(parent_id, child_id)
+                return true
+            if self._would_create_cycle(child_id, parent_id):
+                return false
+
+            # Remove from old parent
             if old_parent.is_valid():
                 self._remove_child_from_parent(old_parent, child_id)
             else:
@@ -301,6 +309,20 @@ impl NodeStore3D:
             )
             self.nodes[parent_id.to_index()] = updated
 
+    fn _would_create_cycle(child_id: NodeId, parent_id: NodeId) -> bool:
+        var current = parent_id
+        var depth = 0
+        while current.is_valid() and depth <= self.nodes.len():
+            if current.eq(child_id):
+                return true
+            val maybe_node = self.get_node(current)
+            if val Some(node) = maybe_node:
+                current = node.parent
+            else:
+                current = NodeId.invalid()
+            depth = depth + 1
+        false
+
     fn _node_list_contains(list: [NodeId], id: NodeId) -> bool:
         var i = 0
         while i < list.len():
@@ -314,18 +336,32 @@ impl NodeStore3D:
 # ============================================================================
 
 fn get_world_transform_3d(store: NodeStore3D, id: NodeId) -> Transform3D:
-    """Compute the world transform by walking up the parent chain."""
-    val maybe_node = store.get_node(id)
-    if maybe_node.is_none():
+    """Compute the world transform by walking up the parent chain iteratively."""
+    var transforms: [Transform3D] = []
+    var current = id
+    val max_steps = store.nodes.len()
+    var steps = 0
+    while current.is_valid() and steps < max_steps:
+        val maybe_node = store.get_node(current)
+        if maybe_node.is_none():
+            break
+        if val Some(node) = maybe_node:
+            transforms.push(node.get_transform())
+            current = node.parent
+        else:
+            break
+        steps = steps + 1
+
+    if transforms.len() == 0:
         return Transform3D.identity()
 
-    if val Some(node) = maybe_node:
-        val local = node.get_transform()
-        if not node.parent.is_valid():
-            return local
-        val parent_world = get_world_transform_3d(store, node.parent)
-        return parent_world.compose(local)
-    Transform3D.identity()
+    var i = transforms.len() - 1
+    var result = transforms[i]
+    i = i - 1
+    while i >= 0:
+        result = result.compose(transforms[i])
+        i = i - 1
+    result
 
 fn find_by_name_3d(store: NodeStore3D, name: text) -> NodeId?:
     """Find the first node with the given name."""

@@ -20,7 +20,12 @@ use std.common.task_runner.fiber_scheduler.{
     fiber_sched_carbon_receipt_sdn
 }
 use std.nogc_async_mut.io_runtime.{file_exists}
-use std.nogc_async_mut.io.file_ops.{file_read_text, file_atomic_write}
+use std.nogc_async_mut.io.file_ops.{file_read_regular_no_follow_bounded, file_atomic_write}
+
+val MAX_SAVE_SLOT_BYTES: i64 = 16_777_216
+
+fn _valid_slot_path(path: text) -> bool:
+    path.trim() != "" and not path.contains("\0")
 
 class SaveSlot:
     slot_path: text
@@ -35,9 +40,14 @@ class SaveSlot:
         )
 
     me load() -> Result<LoadOutcome, SaveError>:
+        if not _valid_slot_path(self.slot_path):
+            return Err(SaveError.io_failed(self.slot_path, "invalid save slot path"))
         if not file_exists(self.slot_path):
             return Ok(LoadOutcome.NewGame)
-        val raw = file_read_text(self.slot_path) ?? ""
+        val raw = match file_read_regular_no_follow_bounded(self.slot_path, MAX_SAVE_SLOT_BYTES):
+            case Ok(t): t
+            case Err(msg):
+                return Err(SaveError.io_failed(self.slot_path, "read failed: {msg}"))
         if raw.trim() == "":
             return Err(SaveError.corrupt(self.slot_path, "empty save file"))
         match decode_save_state_sdn(self.slot_path, raw):
@@ -49,6 +59,8 @@ class SaveSlot:
                 Ok(LoadOutcome.Loaded(st))
 
     me commit(state: SaveState) -> Result<text, SaveError>:
+        if not _valid_slot_path(self.slot_path):
+            return Err(SaveError.io_failed(self.slot_path, "invalid save slot path"))
         if state.revision.value <= self.last_committed_revision:
             return Err(SaveError.stale_revision(self.slot_path, state.revision.value, self.last_committed_revision))
         val encoded = encode_save_state_sdn(state)
@@ -68,6 +80,8 @@ class SaveSlot:
         Ok(self.last_receipt_sdn)
 
     me simulate_interrupted_write(temp_payload: text) -> Result<(), SaveError>:
+        if not _valid_slot_path(self.slot_path):
+            return Err(SaveError.io_failed(self.slot_path, "invalid save slot path"))
         val tmp_path = "{self.slot_path}.tmp"
         if not file_atomic_write(tmp_path, temp_payload):
             return Err(SaveError.io_failed(tmp_path, "failed writing temp staging file"))

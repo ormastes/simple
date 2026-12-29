@@ -2,7 +2,7 @@
 
 use std.common.crypto.sha256.{sha256_text}
 use app.llm_caret.multimodal_types.{ModelProfileV1}
-use app.io.mod.{dir_create_all, file_is_regular_no_follow,
+use app.io.mod.{dir_create_all, file_delete, file_exists, file_is_regular_no_follow,
     file_read_regular_no_follow_bounded, file_atomic_write}
 
 struct ExtractionCacheHitV1:
@@ -15,8 +15,21 @@ fn _cache_field_v1(value: text) -> text:
 
 fn _cache_fields_v1(values: [text]) -> text:
     var encoded: [text] = []
-    for value in values: encoded = encoded + [_cache_field_v1(value)]
+    for value in values: encoded.push(_cache_field_v1(value))
     encoded.join("|")
+
+fn _cache_key_valid_v1(key: text) -> bool:
+    if key.byte_len() != 64:
+        return false
+    var i: i64 = 0
+    while i < 64:
+        val b = key.byte_at(i) as i64
+        val is_digit = b >= 48 and b <= 57
+        val is_lower_hex = b >= 97 and b <= 102
+        if not is_digit and not is_lower_hex:
+            return false
+        i = i + 1
+    true
 
 fn _cache_path_v1(cache_root: text, key: text) -> text:
     cache_root + "/" + key + ".json"
@@ -47,7 +60,7 @@ fn image_extraction_cache_key_v1(
     )
 
 fn load_image_extraction_cache_v1(cache_root: text, key: text, max_bytes: i64) -> ExtractionCacheHitV1:
-    if cache_root == "" or key.len() != 64:
+    if cache_root == "" or cache_root.contains("\0") or not _cache_key_valid_v1(key):
         return ExtractionCacheHitV1(content: "", hit: false, error: "invalid cache identity")
     val path = _cache_path_v1(cache_root, key)
     val digest_path = path + ".sha256"
@@ -62,10 +75,17 @@ fn load_image_extraction_cache_v1(cache_root: text, key: text, max_bytes: i64) -
     ExtractionCacheHitV1(content: read.unwrap(), hit: true, error: "")
 
 fn store_image_extraction_cache_v1(cache_root: text, key: text, content: text) -> text:
-    if cache_root == "" or key.len() != 64: return "invalid cache identity"
+    if cache_root == "" or cache_root.contains("\0") or not _cache_key_valid_v1(key):
+        return "invalid cache identity"
     if not dir_create_all(cache_root): return "cannot create image extraction cache"
     val path = _cache_path_v1(cache_root, key)
+    val digest_path = path + ".sha256"
+    if (file_exists(path) and not file_is_regular_no_follow(path)) or
+            (file_exists(digest_path) and not file_is_regular_no_follow(digest_path)):
+        return "invalid cache entry path"
+    val content_sha = sha256_text(content)
     if not file_atomic_write(path, content): return "cannot write image extraction cache"
-    if not file_atomic_write(path + ".sha256", sha256_text(content) + "\n"):
+    if not file_atomic_write(digest_path, content_sha + "\n"):
+        val _ = file_delete(path)
         return "cannot write image extraction cache digest"
     ""

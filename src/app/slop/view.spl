@@ -12,22 +12,56 @@ fn slop_alias_expanded(collapsed: [text], widget_id: text) -> bool:
             return false
     true
 
-fn slop_tree_rows(aliases: [SlopAlias], collapsed: [text], parent_id: text, selected_id: text, focused_alias: text) -> [WidgetNode]:
+fn _slop_tree_rows_indexed(
+    aliases: [SlopAlias],
+    children_by_parent: Dict<text, [i64]>,
+    collapsed_set: Dict<text, bool>,
+    ancestors: [text],
+    parent_id: text,
+    selected_id: text,
+    focused_alias: text,
+    depth: i64
+) -> [WidgetNode]:
+    if depth > 64:
+        return []
     var rows: [WidgetNode] = []
-    for alias in aliases:
-        if alias.parent_id == parent_id:
-            var children: [WidgetNode] = []
-            if slop_alias_expanded(collapsed, alias.widget_id):
-                children = slop_tree_rows(aliases, collapsed, alias.widget_id, selected_id, focused_alias)
-            val focus_mark = if alias.widget_id == focused_alias: "[focus] " else: ""
-            val selection_mark = if alias.canonical_id == selected_id: "[selected] " else: ""
-            var node = tree_node(alias.widget_id, focus_mark + selection_mark + alias.label, children)
-            node = node.set_prop("action", "slop.select:" + alias.widget_id)
-            node = node.set_prop("canonical_id", alias.canonical_id)
-            node = node.set_prop("selected", if alias.canonical_id == selected_id: "true" else: "false")
-            node = node.set_prop("expanded", if slop_alias_expanded(collapsed, alias.widget_id): "true" else: "false")
-            rows.push(node)
+    val indices = children_by_parent.get(parent_id) ?? []
+    for ai in indices:
+        val alias = aliases[ai]
+        if ancestors.contains(alias.widget_id):
+            continue
+        val expanded = not collapsed_set.contains_key(alias.widget_id)
+        var children: [WidgetNode] = []
+        if expanded:
+            var next_ancestors = ancestors
+            next_ancestors.push(alias.widget_id)
+            children = _slop_tree_rows_indexed(
+                aliases, children_by_parent, collapsed_set, next_ancestors,
+                alias.widget_id, selected_id, focused_alias, depth + 1
+            )
+        val focus_mark = if alias.widget_id == focused_alias: "[focus] " else: ""
+        val selection_mark = if alias.canonical_id == selected_id: "[selected] " else: ""
+        var node = tree_node(alias.widget_id, focus_mark + selection_mark + alias.label, children)
+        node = node.set_prop("action", "slop.select:" + alias.widget_id)
+        node = node.set_prop("canonical_id", alias.canonical_id)
+        node = node.set_prop("selected", if alias.canonical_id == selected_id: "true" else: "false")
+        node = node.set_prop("expanded", if expanded: "true" else: "false")
+        rows.push(node)
     rows
+
+fn slop_tree_rows(aliases: [SlopAlias], collapsed: [text], parent_id: text, selected_id: text, focused_alias: text) -> [WidgetNode]:
+    var collapsed_set: Dict<text, bool> = {}
+    for item in collapsed:
+        collapsed_set[item] = true
+    var children_by_parent: Dict<text, [i64]> = {}
+    var ai: i64 = 0
+    while ai < aliases.len():
+        val pid = aliases[ai].parent_id
+        var kids = children_by_parent.get(pid) ?? []
+        kids.push(ai)
+        children_by_parent[pid] = kids
+        ai = ai + 1
+    _slop_tree_rows_indexed(aliases, children_by_parent, collapsed_set, [], parent_id, selected_id, focused_alias, 0)
 
 fn slop_build_tree(prefix: text, graph: TraceGraph, page: TraceQueryResult,
                    aliases: [SlopAlias], collapsed: [text], selected_id: text,
@@ -35,6 +69,12 @@ fn slop_build_tree(prefix: text, graph: TraceGraph, page: TraceQueryResult,
                    focused_alias: text = "", event_status: text = "",
                    matrix_state: SlopMatrixStateV1? = None,
                    defect_summary: text = "") -> UITree:
+    var defs_by_node: Dict<text, [i64]> = {}
+    for di in 0..graph.test_definitions.len():
+        val nid = graph.test_definitions[di].node_id
+        var list = defs_by_node.get(nid) ?? []
+        list.push(di)
+        defs_by_node[nid] = list
     var phases: [WidgetNode] = []
     val labels = ["Feature", "Requirement", "Acceptance criterion", "Test", "Implementation", "Supporting"]
     for phase in 0..6:
@@ -43,24 +83,33 @@ fn slop_build_tree(prefix: text, graph: TraceGraph, page: TraceQueryResult,
             val item = page.nodes[index]
             if slop_phase(item.kind) == phase:
                 var title = item.title
-                for definition in graph.test_definitions:
-                    if definition.node_id == item.id:
-                        title = title + " [" + trace_test_kind_name(definition.kind) + ": " + definition.definition_id + "]"
+                for di in defs_by_node.get(item.id) ?? []:
+                    val definition = graph.test_definitions[di]
+                    title = title + " [" + trace_test_kind_name(definition.kind) + ": " + definition.definition_id + "]"
                 var node = button("{prefix}.graph.{index}", title, "slop.select:{prefix}.node.{index}")
                 node = node.set_prop("canonical_id", item.id)
                 node = node.set_prop("selected", if item.id == selected_id: "true" else: "false")
                 nodes.push(node)
         phases.push(panel("{prefix}.phase.{phase}", labels[phase], nodes))
+    var origin_by_id: Dict<text, i64> = {}
+    for oi in 0..graph.origins.len():
+        origin_by_id[graph.origins[oi].id.value] = oi
+    var edge_origins_by_edge: Dict<text, [i64]> = {}
+    for eoi in 0..graph.edge_origins.len():
+        val eid = graph.edge_origins[eoi].edge_id
+        var list = edge_origins_by_edge.get(eid) ?? []
+        list.push(eoi)
+        edge_origins_by_edge[eid] = list
     var relations: [WidgetNode] = []
     for index in 0..page.edges.len():
         val edge = page.edges[index]
         relations.push(text_widget("{prefix}.relation.{index}", edge.from_id + " --" + relation_name(edge.relation) + "--> " + edge.to_id))
-        for edge_origin in graph.edge_origins:
-            if edge_origin.edge_id == edge.id:
-                for origin in graph.origins:
-                    if origin.id.value == edge_origin.origin_id.value:
-                        relations.push(text_widget("{prefix}.origin.{index}.{relations.len()}",
-                            origin_kind_name(origin.kind) + ": " + origin.owner_path.value + " " + origin.locator + " rule " + origin.rule_version.value))
+        for eoi in edge_origins_by_edge.get(edge.id) ?? []:
+            val oid = graph.edge_origins[eoi].origin_id.value
+            if origin_by_id.contains_key(oid):
+                val origin = graph.origins[origin_by_id.get(oid) ?? 0]
+                relations.push(text_widget("{prefix}.origin.{index}.{relations.len()}",
+                    origin_kind_name(origin.kind) + ": " + origin.owner_path.value + " " + origin.locator + " rule " + origin.rule_version.value))
     var details: [WidgetNode] = [
         text_widget(prefix + ".identity", "Selected: " + selected_id),
         text_widget(prefix + ".revision", "Snapshot: " + graph.subject.snapshot_id + " revision: " + graph.subject.revision_id),

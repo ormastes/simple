@@ -601,13 +601,30 @@ impl JsInterpreter:
         if method == "repeat":
             if args.len() > 0:
                 val count_val = self.eval_expression(args[0], env)?
-                val count = f64_to_i64(to_number(count_val))
-                var result = ""
-                var i = 0
-                while i < count:
-                    result = result + str_val
-                    i = i + 1
-                return Ok(JsValue.String(v: result))
+                val count_num = to_number(count_val)
+                if count_num < 0.0 or count_num == js_infinity() or count_num == js_neg_infinity():
+                    self._native_throw_error("RangeError", "Invalid count value")
+                    return Ok(JsValue.Undefined)
+                if is_nan(count_num):
+                    return Ok(JsValue.String(v: ""))
+                val count = f64_to_i64(count_num)
+                if count <= 0 or str_val.byte_len() == 0:
+                    return Ok(JsValue.String(v: ""))
+                val unit_len = self.js_text_unit_len(str_val)
+                val max_units: i64 = 16777216
+                if unit_len > 0 and count > max_units / unit_len:
+                    self._native_throw_error("RangeError", "Invalid string length")
+                    return Ok(JsValue.Undefined)
+                var parts: [text] = []
+                var chunk = str_val
+                var rem = count
+                while rem > 0:
+                    if (rem & 1) == 1:
+                        parts.push(chunk)
+                    rem = rem >> 1
+                    if rem > 0:
+                        chunk = chunk + chunk
+                return Ok(JsValue.String(v: parts.join("")))
             return Ok(JsValue.String(v: ""))
 
         if method == "padStart" or method == "padEnd":
@@ -622,14 +639,24 @@ impl JsInterpreter:
                 val needed = target_len - self.js_text_unit_len(str_val)
                 if pad_str.byte_len() == 0 or needed <= 0:
                     return Ok(JsValue.String(v: str_val))
-                # Repeat the filler, then cut it to `needed` code units.
+                val max_units: i64 = 16777216
+                if needed > max_units:
+                    self._native_throw_error("RangeError", "Invalid string length")
+                    return Ok(JsValue.Undefined)
+                # Repeat the filler via doubling, then cut it to `needed` code units.
                 val pad_units = self.js_text_unit_len(pad_str)
-                var fill = ""
-                var have = 0
-                while have < needed:
-                    fill = fill + pad_str
-                    have = have + pad_units
-                if have > needed:
+                val reps = (needed + pad_units - 1) / pad_units
+                var parts: [text] = []
+                var chunk = pad_str
+                var rem = reps
+                while rem > 0:
+                    if (rem & 1) == 1:
+                        parts.push(chunk)
+                    rem = rem >> 1
+                    if rem > 0:
+                        chunk = chunk + chunk
+                var fill = parts.join("")
+                if self.js_text_unit_len(fill) > needed:
                     fill = self.js_text_unit_slice(fill, 0, needed)
                 if method == "padStart":
                     return Ok(JsValue.String(v: fill + str_val))
@@ -732,38 +759,50 @@ impl JsInterpreter:
                 return Ok(js_to_string(r))
             _: pass_dn
         val tmpl = js_to_string(replace_val)
-        var out = ""
+        val tlen = tmpl.byte_len()
+        var parts: [text] = []
+        var run_start = 0
         var i = 0
-        while i < tmpl.len():
-            val ch = tmpl.slice(i, i + 1)
-            val nx = if i + 1 < tmpl.len(): tmpl.slice(i + 1, i + 2) else: ""
-            if ch == "$" and nx == "&":
-                out = out + matched
+        while i < tlen:
+            if tmpl.byte_at(i) != 36:
+                i = i + 1
+                continue
+            val nb = if i + 1 < tlen: tmpl.byte_at(i + 1) else: -1
+            if nb == 38:
+                if i > run_start:
+                    parts.push(tmpl.slice(run_start, i))
+                parts.push(matched)
                 i = i + 2
-            else if ch == "$" and nx == "$":
-                out = out + "$"
+                run_start = i
+            elif nb == 36:
+                if i > run_start:
+                    parts.push(tmpl.slice(run_start, i))
+                parts.push("$")
                 i = i + 2
-            else if ch == "$" and _replace_digit(nx) >= 0:
+                run_start = i
+            elif nb >= 48 and nb <= 57:
                 # `$nn` when both digits form a valid group number, else `$n`.
-                val nx2 = if i + 2 < tmpl.len(): tmpl.slice(i + 2, i + 3) else: ""
-                var num = _replace_digit(nx)
+                val nb2 = if i + 2 < tlen: tmpl.byte_at(i + 2) else: -1
+                var num = nb - 48
                 var width = 2
-                val d2 = _replace_digit(nx2)
-                if d2 >= 0:
-                    val two = num * 10 + d2
+                if nb2 >= 48 and nb2 <= 57:
+                    val two = num * 10 + (nb2 - 48)
                     if two >= 1 and two <= groups.len():
                         num = two
                         width = 3
                 if num >= 1 and num <= groups.len():
-                    out = out + _group_text(groups[num - 1])
+                    if i > run_start:
+                        parts.push(tmpl.slice(run_start, i))
+                    parts.push(_group_text(groups[num - 1]))
                     i = i + width
+                    run_start = i
                 else:
-                    out = out + ch
                     i = i + 1
             else:
-                out = out + ch
                 i = i + 1
-        Ok(out)
+        if tlen > run_start:
+            parts.push(tmpl.slice(run_start, tlen))
+        Ok(parts.join(""))
 
     # Allocate a JS array holding `values`; returns its object id.
     # `this` inside an arrow function: the `this` its creating function

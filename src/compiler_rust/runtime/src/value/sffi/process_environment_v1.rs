@@ -426,6 +426,7 @@ pub unsafe extern "C" fn rt_windows_pipe_file_mode_v1(
 
 /// Uses the same Rust Child registry consumed by wait, kill and liveness.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_process_spawn_async_environment_v1(ptr:*const u8,len:u64,args:RuntimeValue,env:RuntimeValue,mode:i64)->i64 {
     #[cfg(windows)] {
         let mut command=match windows::command(ptr,len,args,env,mode){Ok(cmd)=>cmd,Err(_)=>return -22};

@@ -128,9 +128,10 @@ pub fn vulkan_init_error_create_device_result(init_error: text) -> i64:
     if not init_error.contains("vkCreateDevice("):
         return 0
     val open = init_error.last_index_of("(-")
-    if open < 0 or not init_error.ends_with(")"):
+    val end = init_error.byte_len() - 1
+    if open < 0 or not init_error.ends_with(")") or open + 2 >= end:
         return 0
-    val digits = init_error.slice(open + 2, init_error.byte_len() - 1)
+    val digits = init_error.slice(open + 2, end)
     val code = digits.to_int() ?? 0
     if code <= 0:
         return 0
@@ -143,14 +144,14 @@ pub fn vk_create_device_retry_delay_ms(vk_result: i64, attempt: i64, spent_ms: i
     Only VK_ERROR_INITIALIZATION_FAILED from vkCreateDevice is retried: 50,
     100, then 200 ms per attempt while `spent_ms` (backoff already slept,
     process-wide) plus the delay stays within the budget."""
-    if vk_result != _VK_ERROR_INITIALIZATION_FAILED or attempt < 1:
+    if vk_result != _VK_ERROR_INITIALIZATION_FAILED or attempt < 1 or spent_ms < 0:
         return -1
     var delay = 50
     var step = 1
     while step < attempt and delay < VK_CREATE_DEVICE_RETRY_MAX_DELAY_MS:
         delay = delay * 2
         step = step + 1
-    if spent_ms + delay > VK_CREATE_DEVICE_RETRY_BUDGET_MS:
+    if spent_ms > VK_CREATE_DEVICE_RETRY_BUDGET_MS or delay > VK_CREATE_DEVICE_RETRY_BUDGET_MS - spent_ms:
         return -1
     delay
 
@@ -159,9 +160,9 @@ pub fn vk_create_device_retry_delay_ms(vk_result: i64, attempt: i64, spent_ms: i
 pub fn vk_create_device_retry_within_limits(attempts: i64, elapsed_ms: i64, delay_ms: i64) -> bool:
     """Whether one named call may sleep `delay_ms` and try again after
     `attempts` inits and `elapsed_ms` since its first attempt."""
-    if delay_ms < 0 or attempts >= VK_CREATE_DEVICE_MAX_ATTEMPTS:
+    if delay_ms < 0 or attempts < 0 or elapsed_ms < 0 or attempts >= VK_CREATE_DEVICE_MAX_ATTEMPTS:
         return false
-    elapsed_ms + delay_ms <= VK_CREATE_DEVICE_RETRY_CEILING_MS
+    elapsed_ms <= VK_CREATE_DEVICE_RETRY_CEILING_MS and delay_ms <= VK_CREATE_DEVICE_RETRY_CEILING_MS - elapsed_ms
 
 # reason: reserves retry milliseconds from an atomic sleep budget
 # @allow(primitive_api)
@@ -618,6 +619,9 @@ class VulkanSession:
             self.pipe_rect_batch = vulkan_sffi_create_compute_pipeline(
                 self.shader_rect_batch, "main", _VS_PUSH_CONSTANT_SIZE)
             if self.pipe_rect_batch <= 0:
+                vulkan_sffi_destroy_shader(self.shader_rect_batch)
+                self.shader_rect_batch = 0
+                self.pipe_rect_batch = 0
                 self.rect_batch_error = "rect-batch-pipeline: {vulkan_sffi_last_error()}"
             else:
                 self.rect_batch_error = ""
@@ -817,6 +821,11 @@ class VulkanSession:
         )
 
     me _compile_optional_pipe(spirv_bytes: [u8], tag: text) -> [i64]:
+        val n = spirv_bytes.len().to_i64()
+        if (n < 20 or n > _VS_MAX_FONT_SPIRV_BYTES or (n % 4) != 0 or
+            spirv_bytes[0] != 0x03u8 or spirv_bytes[1] != 0x02u8 or
+            spirv_bytes[2] != 0x23u8 or spirv_bytes[3] != 0x07u8):
+            return [0, 0]
         val sh = vulkan_sffi_compile_spirv(spirv_bytes)
         if sh <= 0:
             return [0, 0]
@@ -1106,10 +1115,11 @@ fn vulkan_shared_session_park_image_source(shared_serial: i64, device: i64, sour
     shared session, fewer than `limit` buffers are parked, and the parked bytes
     stay within `VK_PARKED_IMAGE_SOURCE_BYTE_CAP`.
     """
-    if source <= 0 or capacity <= 0 or key == 0 or not _vulkan_shared_session_is(shared_serial, device):
+    if source <= 0 or capacity <= 0 or key == 0 or limit <= 0 or not _vulkan_shared_session_is(shared_serial, device):
         return false
     if (_VK_PARKED_IMAGE_SOURCES.len().to_i64() >= limit or
-        _VK_PARKED_IMAGE_SOURCE_BYTES + capacity > VK_PARKED_IMAGE_SOURCE_BYTE_CAP):
+        _VK_PARKED_IMAGE_SOURCE_BYTES > VK_PARKED_IMAGE_SOURCE_BYTE_CAP or
+        capacity > VK_PARKED_IMAGE_SOURCE_BYTE_CAP - _VK_PARKED_IMAGE_SOURCE_BYTES):
         return false
     _VK_PARKED_IMAGE_SOURCES.push(VulkanParkedImageSource(source: source, capacity: capacity, key: key))
     _VK_PARKED_IMAGE_SOURCE_BYTES = _VK_PARKED_IMAGE_SOURCE_BYTES + capacity

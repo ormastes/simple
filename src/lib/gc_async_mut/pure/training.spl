@@ -38,6 +38,9 @@ fn mse_loss(pred: PureTensor<f64>, target: PureTensor<f64>) -> f64:
 fn mae_loss(pred: PureTensor<f64>, target: PureTensor<f64>) -> f64:
     """Mean Absolute Error loss."""
     val diff = sub(pred, target)
+    val n = diff.numel()
+    if n <= 0 or diff.data.len() == 0:
+        return 0.0
     var abs_sum = 0.0
     var i = 0
     while i < diff.data.len():
@@ -46,7 +49,7 @@ fn mae_loss(pred: PureTensor<f64>, target: PureTensor<f64>) -> f64:
         val next = abs_sum + delta
         abs_sum = next
         i = i + 1
-    abs_sum / diff.numel()
+    abs_sum / n
 
 fn binary_cross_entropy_loss(pred: any, target: any) -> any:
     """Binary Cross-Entropy loss.
@@ -85,9 +88,13 @@ fn cross_entropy_loss(pred: any, target: any) -> any:
     """
     # Numerically stable softmax: subtract max first
     val pred_data = pred.value.data
+    val target_data = target.value.data
+    val n = if pred_data.len() < target_data.len(): pred_data.len() else: target_data.len()
+    if n <= 0:
+        return 0.0
     var max_val = pred_data[0]
     var i = 0
-    while i < pred_data.len():
+    while i < n:
         if pred_data[i] > max_val:
             max_val = pred_data[i]
         i = i + 1
@@ -96,9 +103,11 @@ fn cross_entropy_loss(pred: any, target: any) -> any:
     var exp_data: [f64] = []
     var exp_sum = 0.0
     i = 0
-    while i < pred_data.len():
-        # Taylor series exp (20 terms)
-        val x = pred_data[i] - max_val
+    while i < n:
+        # Clamp x to [-20, 0] to prevent Taylor overflow/oscillation
+        var x = pred_data[i] - max_val
+        if x < -20.0:
+            x = -20.0
         var exp_val = 1.0
         var term = 1.0
         var k = 1
@@ -106,14 +115,14 @@ fn cross_entropy_loss(pred: any, target: any) -> any:
             term = term * x / k
             exp_val = exp_val + term
             k = k + 1
+        if exp_val < 0.0:
+            exp_val = 0.0
         exp_data.push(exp_val)
         exp_sum = exp_sum + exp_val
         i = i + 1
 
     # log(softmax) = (x - max) - log(sum(exp(x - max)))
-    var log_sum = 0.0
-    # compute log(exp_sum) via Newton: ln(s) ~ series
-    val s = exp_sum
+    val s = if exp_sum > 0.0000001: exp_sum else: 0.0000001
     val z = (s - 1.0) / (s + 1.0)
     var log_s = 0.0
     var z_power = z
@@ -126,22 +135,24 @@ fn cross_entropy_loss(pred: any, target: any) -> any:
 
     # NLL: -sum(target * log_softmax) / N
     var loss_sum = 0.0
-    val target_data = target.value.data
     i = 0
-    while i < pred_data.len():
+    while i < n:
         val log_softmax_i = (pred_data[i] - max_val) - log_s
         loss_sum = loss_sum - target_data[i] * log_softmax_i
         i = i + 1
 
-    loss_sum / pred_data.len()
+    loss_sum / n
 
 fn huber_loss(pred: any, target: any, delta: f64) -> any:
     """Huber loss (smooth L1 with configurable delta)."""
     val pred_data = pred.value.data
     val target_data = target.value.data
+    val n = if pred_data.len() < target_data.len(): pred_data.len() else: target_data.len()
+    if n <= 0:
+        return 0.0
     var loss_sum = 0.0
     var i = 0
-    while i < pred_data.len():
+    while i < n:
         val diff = pred_data[i] - target_data[i]
         val abs_diff = if diff < 0.0: -diff else: diff
         if abs_diff < delta:
@@ -149,7 +160,7 @@ fn huber_loss(pred: any, target: any, delta: f64) -> any:
         else:
             loss_sum = loss_sum + delta * (abs_diff - 0.5 * delta)
         i = i + 1
-    loss_sum / pred_data.len()
+    loss_sum / n
 
 fn smooth_l1_loss(pred: any, target: any) -> any:
     """Smooth L1 loss (Huber with delta=1.0)."""
@@ -185,17 +196,20 @@ fn compute_gradients(model: LinearModel, x: PureTensor<f64>, y: PureTensor<f64>)
     Returns: (grad_w, grad_b)
     """
     val pred = model.forward(x)
+    val n = if x.data.len() < y.data.len(): x.data.len() else: y.data.len()
+    if n <= 0:
+        return (0.0, 0.0)
 
     var grad_w = 0.0
     var grad_b = 0.0
     var i = 0
-    while i < x.data.len():
+    while i < n:
         val error = pred.data[i] - y.data[i]
         grad_w = grad_w + 2.0 * error * x.data[i]
         grad_b = grad_b + 2.0 * error
         i = i + 1
 
-    (grad_w / x.data.len(), grad_b / x.data.len())
+    (grad_w / n, grad_b / n)
 
 # ============================================================================
 # Optimizers
@@ -446,6 +460,8 @@ class StepLR:
         StepLR(optimizer: optimizer, step_size: step_size, gamma: gamma, current_epoch: 0, base_lr: optimizer.lr)
 
     me step():
+        if self.step_size <= 0:
+            return
         self.current_epoch = self.current_epoch + 1
         if self.current_epoch % self.step_size == 0:
             self.optimizer.lr = self.optimizer.lr * self.gamma
@@ -488,8 +504,9 @@ class CosineAnnealingLR:
         CosineAnnealingLR(optimizer: optimizer, t_max: t_max, eta_min: eta_min, current_epoch: 0, base_lr: optimizer.lr)
 
     me step():
+        if self.t_max <= 0:
+            return
         self.current_epoch = self.current_epoch + 1
-        # cos(pi * epoch / t_max) via Taylor series
         val x = 3.14159265358979 * self.current_epoch / self.t_max
         # cos(x) = 1 - x^2/2 + x^4/24 - x^6/720 + x^8/40320 - x^10/3628800
         val x2 = x * x
@@ -521,18 +538,19 @@ fn accuracy(predictions: any, targets: any) -> f64:
         Accuracy as fraction (0.0 to 1.0)
     """
     var correct = 0.0
-    var total = 0.0
+    val n = if predictions.value.data.len() < targets.value.data.len(): predictions.value.data.len() else: targets.value.data.len()
+    if n <= 0:
+        return 0.0
 
     var i = 0
-    while i < predictions.value.data.len():
+    while i < n:
         val pred = predictions.value.data[i]
         val target = targets.value.data[i]
         if pred == target:
             correct = correct + 1.0
-        total = total + 1.0
         i = i + 1
 
-    correct / total
+    correct / n
 
 fn accuracy_from_logits(logits: any, targets: any) -> f64:
     """Compute accuracy from logits (apply threshold at 0.5).
@@ -544,21 +562,21 @@ fn accuracy_from_logits(logits: any, targets: any) -> f64:
     Returns:
         Accuracy as fraction
     """
-    # Convert logits to binary predictions (threshold 0.5)
     var correct = 0.0
-    var total = 0.0
+    val n = if logits.value.data.len() < targets.value.data.len(): logits.value.data.len() else: targets.value.data.len()
+    if n <= 0:
+        return 0.0
 
     var i = 0
-    while i < logits.value.data.len():
+    while i < n:
         val logit = logits.value.data[i]
         val pred = if logit > 0.5: 1.0 else: 0.0
         val target = targets.value.data[i]
         if pred == target:
             correct = correct + 1.0
-        total = total + 1.0
         i = i + 1
 
-    correct / total
+    correct / n
 
 # ============================================================================
 # Training History

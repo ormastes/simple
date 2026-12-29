@@ -491,9 +491,9 @@ static void test_process_output(void) {
 
 static void test_string_bytes(void) {
     /* round trip incl. UTF-8 and an embedded NUL (length-carried, no strlen) */
+    static const uint8_t valid_raw[] = { 'h', 0xC3, 0xA9, 0x00, 'x' };
+    /* from_byte_array uses strict UTF-8 validation: invalid trailing 0xFF -> "" (matching Rust). */
     static const uint8_t raw[] = { 'h', 0xC3, 0xA9, 0x00, 'x', 0xFF };
-    /* from_byte_array repairs the malformed trailing 0xFF to U+FFFD (Rust lossy contract). */
-    static const uint8_t repaired[] = { 'h', 0xC3, 0xA9, 0x00, 'x', 0xEF, 0xBF, 0xBD };
     int64_t txt = rt_string_new(raw, sizeof(raw));
     int64_t arr = rt_string_to_byte_array(txt);
     expect_i64("bytes.len", rt_array_len_safe(arr), (int64_t)sizeof(raw));
@@ -506,10 +506,14 @@ static void test_string_bytes(void) {
     expect_true("bytes.inline_int_tag", tags_ok, "element not <<3-tagged");
     expect_true("bytes.values", vals_ok, "byte value mismatch");
 
-    int64_t back = rt_string_from_byte_array(arr);
+    expect_i64("bytes.invalid_utf8_empty", rt_string_len(rt_string_from_byte_array(arr)), 0);
+
+    int64_t valid_txt = rt_string_new(valid_raw, sizeof(valid_raw));
+    int64_t valid_arr = rt_string_to_byte_array(valid_txt);
+    int64_t back = rt_string_from_byte_array(valid_arr);
     expect_true("bytes.round_trip",
-                rt_string_len(back) == (int64_t)sizeof(repaired) &&
-                memcmp(rt_string_data(back), repaired, sizeof(repaired)) == 0,
+                rt_string_len(back) == (int64_t)sizeof(valid_raw) &&
+                memcmp(rt_string_data(back), valid_raw, sizeof(valid_raw)) == 0,
                 "round trip mismatch");
 
     /* empty both ways */

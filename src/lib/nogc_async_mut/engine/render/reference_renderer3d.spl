@@ -117,9 +117,11 @@ class ReferenceRenderer3D:
 impl ReferenceRenderer3D:
     static fn create(width: i64, height: i64) -> ReferenceRenderer3D:
         """Black background and the 0.1 ambient of ForwardRenderer3D."""
+        val safe_w = if width <= 0 or height <= 0 or width > 8192 or height > 8192: 0 else: width
+        val safe_h = if safe_w == 0: 0 else: height
         var renderer = ReferenceRenderer3D(
-            width: width,
-            height: height,
+            width: safe_w,
+            height: safe_h,
             generation: TargetGeneration3D(value: 1),
             color: HdrImage3D.filled(0, 0, LinearRgb.black()),
             depth: [],
@@ -141,7 +143,8 @@ impl ReferenceRenderer3D:
         self.object_materials = []
         var depth: [f64] = []
         var slots: [i64] = []
-        for _i in 0..(self.width * self.height):
+        val count = if self.width <= 0 or self.height <= 0: 0 else: self.width * self.height
+        for _i in 0..count:
             depth.push(1.0)
             slots.push(-1)
         self.depth = depth
@@ -149,8 +152,10 @@ impl ReferenceRenderer3D:
 
     me resize(width: i64, height: i64):
         """Reallocate the targets and invalidate earlier generations."""
-        self.width = width
-        self.height = height
+        val safe_w = if width <= 0 or height <= 0 or width > 8192 or height > 8192: 0 else: width
+        val safe_h = if safe_w == 0: 0 else: height
+        self.width = safe_w
+        self.height = safe_h
         self.generation = TargetGeneration3D(value: self.generation.value + 1)
         self.clear()
 
@@ -166,7 +171,7 @@ impl ReferenceRenderer3D:
             return Err(PickError3D.OutsideTarget)
         val at = y * self.width + x
         val slot = self.object_slots[at]
-        if slot < 0:
+        if slot < 0 or slot >= self.objects.len():
             return Ok(None)
         Ok(Some(PickHit3D(node: self.objects[slot], depth: self.depth[at])))
 
@@ -204,10 +209,14 @@ impl ReferenceRenderer3D:
         for v in mesh.vertices:
             verts.push(_ref_vertex(v, model, draw.view.view_proj))
         var i = 0
+        val vlen = verts.len()
         while i + 2 < mesh.indices.len():
             val i0 = mesh.indices[i]
             val i1 = mesh.indices[i + 1]
             val i2 = mesh.indices[i + 2]
+            if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vlen or i1 >= vlen or i2 >= vlen:
+                i = i + 3
+                continue
             val a = verts[i0]
             val b = verts[i1]
             val c = verts[i2]
@@ -231,6 +240,8 @@ impl ReferenceRenderer3D:
             i = i + 3
 
     me _raster_triangle(a: _RefVertex, b: _RefVertex, c: _RefVertex, draw: _RefDraw, face: _RefFace):
+        if a.clip.w == 0.0 or b.clip.w == 0.0 or c.clip.w == 0.0:
+            return
         val w = self.width.to_f64()
         val h = self.height.to_f64()
         val ax = (a.clip.x / a.clip.w * 0.5 + 0.5) * w
@@ -240,7 +251,7 @@ impl ReferenceRenderer3D:
         val cx = (c.clip.x / c.clip.w * 0.5 + 0.5) * w
         val cy = (0.5 - c.clip.y / c.clip.w * 0.5) * h
         val area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-        if area == 0.0:
+        if area == 0.0 or area != area:
             return
         val x0 = math_max(math_min(ax, math_min(bx, cx)), 0.0).to_i64()
         val y0 = math_max(math_min(ay, math_min(by, cy)), 0.0).to_i64()
@@ -265,7 +276,8 @@ impl ReferenceRenderer3D:
                         val pb = wb / b.clip.w
                         val pc = wc / c.clip.w
                         val sum = pa + pb + pc
-                        self.color.texels[at] = self._shade(a, b, c, pa / sum, pb / sum, pc / sum, draw, face)
+                        if sum != 0.0 and sum == sum:
+                            self.color.texels[at] = self._shade(a, b, c, pa / sum, pb / sum, pc / sum, draw, face)
 
     fn _shade(a: _RefVertex, b: _RefVertex, c: _RefVertex, wa: f64, wb: f64, wc: f64, draw: _RefDraw, face: _RefFace) -> LinearRgb:
         val world = a.world.scale(wa).add(b.world.scale(wb)).add(c.world.scale(wc))
@@ -327,7 +339,7 @@ fn _collect_meshes(nodes: NodeStore3D, components: ComponentRegistry3D) -> [_Ref
     var keys = components.entries.keys()
     keys.sort()
     for key in keys:
-        if key < nodes.nodes.len():
+        if key >= 0 and key < nodes.nodes.len():
             if val Some(node) = nodes.nodes[key]:
                 val model = get_world_transform_3d(nodes, node.id).to_mat4()
                 for comp in components.entries[key]:
@@ -345,7 +357,8 @@ fn _sun_shadow_map(config: ShadowMapConfig, lights: [LightInstance], instances: 
             var points: [Vec3] = []
             for item in instances:
                 for index in item.mesh.indices:
-                    points.push(item.model.transform_point(item.mesh.vertices[index].position))
+                    if index >= 0 and index < item.mesh.vertices.len():
+                        points.push(item.model.transform_point(item.mesh.vertices[index].position))
             return Some(DirectionalShadowMap3D.build(config, light.world_direction, points))
     None
 

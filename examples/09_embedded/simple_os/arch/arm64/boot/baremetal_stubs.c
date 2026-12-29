@@ -253,8 +253,9 @@ static uint64_t g_heap_alloc_count;
 static uintptr_t g_array_ctor_caller_lr;
 static void _heap_alloc_profile(size_t sz, size_t used_after, uintptr_t lr)
 {
-    static size_t next_milestone = 64u * 1024u * 1024u;
     g_heap_alloc_count++;
+#ifdef SIMPLEOS_HEAP_PROFILE
+    static size_t next_milestone = 64u * 1024u * 1024u;
     if (sz >= 65536u || (g_heap_alloc_count & 0x1FFFu) == 0) {
         serial_puts("[heap] alloc bytes=");
         serial_put_dec((int64_t)sz);
@@ -274,6 +275,11 @@ static void _heap_alloc_profile(size_t sz, size_t used_after, uintptr_t lr)
         serial_puts(" MiB\r\n");
         next_milestone += 64u * 1024u * 1024u;
     }
+#else
+    (void)sz;
+    (void)used_after;
+    (void)lr;
+#endif
 }
 
 typedef struct LargeAllocHdr {
@@ -1279,16 +1285,16 @@ RuntimeValue rt_getpid(void) { return ENCODE_INT(1); }
  * RTC is wired on this baremetal target, so this is monotonic uptime-since-boot,
  * not a Unix epoch — the honest best available without an RTC. The split
  * quotient/remainder scaling avoids u64 overflow on (cntvct * 1e6). */
-RuntimeValue rt_time_now_unix_micros(void)
+int64_t rt_time_now_unix_micros(void)
 {
     uint64_t cntvct = 0;
     uint64_t cntfrq = 0;
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
-    if (cntfrq == 0) return ENCODE_INT(0);
+    if (cntfrq == 0) return 0;
     uint64_t micros = (cntvct / cntfrq) * 1000000ULL
                     + ((cntvct % cntfrq) * 1000000ULL) / cntfrq;
-    return ENCODE_INT((int64_t)(micros & 0x7FFFFFFFFFFFFFFFULL));
+    return (int64_t)(micros & 0x7FFFFFFFFFFFFFFFULL);
 }
 
 /* --- value-as-int (from x86_64 rt_extras.c) --- */
@@ -4178,6 +4184,21 @@ static inline uint32_t _arm64_blend_pixel(uint32_t sp, uint32_t dp)
     if (sa == 0u) return dp;
     uint32_t da = (dp >> 24) & 0xFFu;
     uint32_t inv = 255u - sa;
+    if (da == 255u) {
+        uint32_t sr = (sp >> 16) & 0xFFu;
+        uint32_t sg = (sp >> 8) & 0xFFu;
+        uint32_t sb = sp & 0xFFu;
+        uint32_t dr = (dp >> 16) & 0xFFu;
+        uint32_t dg = (dp >> 8) & 0xFFu;
+        uint32_t db = dp & 0xFFu;
+        uint32_t tr = sr * sa + dr * inv + 128u;
+        uint32_t tg = sg * sa + dg * inv + 128u;
+        uint32_t tb = sb * sa + db * inv + 128u;
+        uint32_t r = (tr + (tr >> 8)) >> 8;
+        uint32_t g = (tg + (tg >> 8)) >> 8;
+        uint32_t b = (tb + (tb >> 8)) >> 8;
+        return 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
     uint32_t dst_weight = (da * inv + 127u) / 255u;
     uint32_t out_a = sa + dst_weight;
     if (out_a == 0u) return 0u;
@@ -4210,7 +4231,7 @@ RuntimeValue rt_gui_blend_span8(RuntimeValue framebuffer_addr, RuntimeValue widt
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(src);
     if (!a || a->hdr.type != HEAP_ARRAY) return 0;
     if ((uint64_t)off > a->len || (uint64_t)n > a->len - (uint64_t)off) return 0;
-    volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)(fb_addr + (uint64_t)y * fb_pitch + (uint64_t)x * 4ULL);
+    uint32_t *dst = (uint32_t *)(uintptr_t)(fb_addr + (uint64_t)y * fb_pitch + (uint64_t)x * 4ULL);
     const RuntimeValue *items = a->items + off;
     for (int64_t i = 0; i < n; i++) {
         uint32_t sp = _arm64_unbox_pixel(items[i]);
@@ -4223,6 +4244,9 @@ RuntimeValue rt_gui_blend_span8(RuntimeValue framebuffer_addr, RuntimeValue widt
         uint32_t dp = dst[i];
         dst[i] = _arm64_blend_pixel(sp, dp);
     }
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
     return 1;
 }
 
@@ -10162,16 +10186,44 @@ int64_t rt_engine2d_simd_fill_span_u32(int64_t dst, int64_t offset, int64_t coun
     uint64_t avail = (uint64_t)da->len - (uint64_t)offset;
     uint64_t n = (uint64_t)count < avail ? (uint64_t)count : avail;
     RuntimeValue tv = ENCODE_INT((uint32_t)color);
-    for (uint64_t i = 0; i < n; i++) da->items[(uint64_t)offset + i] = tv;
+    RuntimeValue *p = da->items + (uint64_t)offset;
+    uint64_t i = 0;
+#if defined(__aarch64__)
+    if (n >= 2) {
+        uint64_t pairs = n >> 1;
+        __asm__ volatile(
+            "dup v0.2d, %[tv]\n"
+            "1:\n"
+            "st1 {v0.2d}, [%[p]], #16\n"
+            "subs %[cnt], %[cnt], #1\n"
+            "b.ne 1b\n"
+            : [p] "+r"(p), [cnt] "+r"(pairs)
+            : [tv] "r"(tv)
+            : "v0", "cc", "memory"
+        );
+        i = n & ~1ULL;
+    }
+#endif
+    for (; i < n; i++) {
+        *p++ = tv;
+    }
     g_arm64_neon_simd_hits++;
     return dst;
 }
 
 int64_t rt_engine2d_simd_fill_row_u32(int64_t count, int64_t color)
 {
-    if (count < 0) count = 0;
-    g_arm64_neon_simd_hits++;
-    return (int64_t)rt_array_repeat(ENCODE_INT((uint32_t)color), (RuntimeValue)count);
+    if (count <= 0) {
+        g_arm64_neon_simd_hits++;
+        return (int64_t)rt_array_new((RuntimeValue)1);
+    }
+    RuntimeArray *da = _arm64_array_alloc((size_t)count);
+    if (!da || !_arm64_arr_has_items(da) || (uint64_t)da->cap < (uint64_t)count) {
+        g_arm64_neon_simd_hits++;
+        return (int64_t)rt_array_repeat(ENCODE_INT((uint32_t)color), (RuntimeValue)count);
+    }
+    da->len = (uint64_t)count;
+    return rt_engine2d_simd_fill_span_u32((int64_t)ENCODE_PTR(da), 0, count, color);
 }
 
 int64_t rt_engine2d_simd_copy_row_u32(int64_t src)
@@ -10197,10 +10249,18 @@ int64_t rt_engine2d_simd_blend_span_u32(int64_t dst, int64_t dst_off, int64_t sr
     uint64_t avail_src = (uint64_t)sa->len - (uint64_t)src_off;
     if (n > avail_dst) n = avail_dst;
     if (n > avail_src) n = avail_src;
+    RuntimeValue *dp_ptr = da->items + (uint64_t)dst_off;
+    const RuntimeValue *sp_ptr = sa->items + (uint64_t)src_off;
     for (uint64_t i = 0; i < n; i++) {
-        uint32_t dp = _arm64_unbox_pixel(da->items[(uint64_t)dst_off + i]);
-        uint32_t sp = _arm64_unbox_pixel(sa->items[(uint64_t)src_off + i]);
-        da->items[(uint64_t)dst_off + i] = ENCODE_INT(_arm64_blend_argb_u32(dp, sp));
+        uint32_t sp = _arm64_unbox_pixel(sp_ptr[i]);
+        uint32_t sa_ch = sp >> 24;
+        if (sa_ch == 0u) continue;
+        if (sa_ch == 255u) {
+            dp_ptr[i] = ENCODE_INT(sp);
+            continue;
+        }
+        uint32_t dp = _arm64_unbox_pixel(dp_ptr[i]);
+        dp_ptr[i] = ENCODE_INT(_arm64_blend_argb_u32(dp, sp));
     }
     g_arm64_neon_simd_hits++;
     return dst;
@@ -10225,9 +10285,24 @@ int64_t rt_engine2d_simd_blend_const_span_u32(int64_t dst, int64_t offset, int64
     uint32_t a = (sp >> 24) & 0xFFu;
     if (a == 0u) return dst;
     if (a == 255u) return rt_engine2d_simd_fill_span_u32(dst, offset, (int64_t)n, const_color);
+    uint32_t inv = 255u - a;
+    uint32_t sr_a = ((sp >> 16) & 0xFFu) * a + 128u;
+    uint32_t sg_a = ((sp >> 8) & 0xFFu) * a + 128u;
+    uint32_t sb_a = (sp & 0xFFu) * a + 128u;
+    RuntimeValue *dp_ptr = da->items + (uint64_t)offset;
     for (uint64_t i = 0; i < n; i++) {
-        uint32_t dp = _arm64_unbox_pixel(da->items[(uint64_t)offset + i]);
-        da->items[(uint64_t)offset + i] = ENCODE_INT(_arm64_blend_argb_u32(dp, sp));
+        uint32_t dp = _arm64_unbox_pixel(dp_ptr[i]);
+        if ((dp >> 24) == 255u) {
+            uint32_t tr = sr_a + ((dp >> 16) & 0xFFu) * inv;
+            uint32_t tg = sg_a + ((dp >> 8) & 0xFFu) * inv;
+            uint32_t tb = sb_a + (dp & 0xFFu) * inv;
+            uint32_t r = (tr + (tr >> 8)) >> 8;
+            uint32_t g = (tg + (tg >> 8)) >> 8;
+            uint32_t b = (tb + (tb >> 8)) >> 8;
+            dp_ptr[i] = ENCODE_INT(0xFF000000u | (r << 16) | (g << 8) | b);
+        } else {
+            dp_ptr[i] = ENCODE_INT(_arm64_blend_argb_u32(dp, sp));
+        }
     }
     g_arm64_neon_simd_hits++;
     return dst;

@@ -25,7 +25,7 @@
 use std.gc_async_mut.slang.modality.video_frames.{video_ffmpeg_path, video_max_bytes, video_max_parts, video_reason_is_server_fault, video_frame_count, sample_frames}
 use std.common.base_encoding.base64.{base64_encode_bytes}
 use std.io_runtime.{file_exists}
-use std.gc_async_mut.slang.entrypoints.openai.protocol.{ApiResponse, ChatMessage, ChatPart, ChatRequest, chat_message_media_count, parse_chat_request, openai_error_response, openai_chat_completion_response, openai_chat_completion_response_finish, chat_messages_from_body, chat_messages_parse}
+use std.gc_async_mut.slang.entrypoints.openai.protocol.{ApiResponse, ChatMessage, ChatPart, ChatRequest, chat_message_media_count, parse_chat_request, openai_error_response, openai_chat_completion_response, openai_chat_completion_response_finish, chat_messages_from_body, chat_messages_parse, json_text_literal}
 use std.gc_async_mut.slang.entrypoints.openai.serving_models.{SlangModelEntry, discover_models, find_model}
 use std.gc_async_mut.slang.model_executor.model_loader.native_formats.{NativeModel, scan_model_root}
 use std.gc_async_mut.slang.engine.llm_engine.{engine_backend_available, engine_complete_chat_stops, engine_complete_chat_media, engine_media_caps_for, engine_lib_path}
@@ -60,7 +60,7 @@ fn _missing_phases_json() -> text:
     "[" + joined + "]"
 
 fn _not_runnable_detail(entry: SlangModelEntry) -> text:
-    "\"slang\":{\"stub\":true,\"engine\":\"slang\",\"implemented_phase\":\"" + slang_implemented_phase() + "\",\"missing_inference_phases\":" + _missing_phases_json() + ",\"pack_root\":\"" + entry.pack_root + "\",\"tensor_count\":" + entry.tensor_count.to_text() + ",\"chunk_count\":" + entry.chunk_count.to_text() + ",\"design_doc\":\"doc/05_design/ml/slang/slang_master_plan.md\"}"
+    "\"slang\":{\"stub\":true,\"engine\":\"slang\",\"implemented_phase\":\"" + slang_implemented_phase() + "\",\"missing_inference_phases\":" + _missing_phases_json() + ",\"pack_root\":" + json_text_literal(entry.pack_root) + ",\"tensor_count\":" + entry.tensor_count.to_text() + ",\"chunk_count\":" + entry.chunk_count.to_text() + ",\"design_doc\":\"doc/05_design/ml/slang/slang_master_plan.md\"}"
 
 fn model_not_runnable_response(entry: SlangModelEntry) -> ApiResponse:
     val message = "model '" + entry.id + "' is present on disk and its manifest parsed (" + entry.tensor_count.to_text() + " tensors, " + entry.chunk_count.to_text() + " chunks), but slang has no native executor for a slang pack: phases A3/A4/A5 (streaming loader, paged KV cache + paged attention, scheduler/worker/engine) are absent. This build will not fabricate a completion."
@@ -73,7 +73,7 @@ fn model_not_found_response(model: text) -> ApiResponse:
 # rather than being summarised: it already names the format, the missing
 # backend or the memory arithmetic, and rewording it here would only lose that.
 fn engine_refusal_response(model: text, reason: text) -> ApiResponse:
-    val detail = "\"slang\":{\"stub\":false,\"engine\":\"slang\",\"backend\":\"ggml\",\"backend_library\":\"" + engine_lib_path() + "\",\"backend_available\":" + (if engine_backend_available(): "true" else: "false") + ",\"implemented_phase\":\"" + slang_implemented_phase() + "\",\"missing_inference_phases\":" + _missing_phases_json() + "}"
+    val detail = "\"slang\":{\"stub\":false,\"engine\":\"slang\",\"backend\":\"ggml\",\"backend_library\":" + json_text_literal(engine_lib_path()) + ",\"backend_available\":" + (if engine_backend_available(): "true" else: "false") + ",\"implemented_phase\":\"" + slang_implemented_phase() + "\",\"missing_inference_phases\":" + _missing_phases_json() + "}"
     openai_error_response(503, "model '" + model + "' cannot be served: " + reason, "server_error", "model_not_runnable", detail)
 
 # The prompt is EVERY message, in order: a client that sends a system prompt
@@ -144,9 +144,14 @@ fn expand_video_parts(messages: [ChatMessage]) -> Result<[ChatMessage], ApiRespo
             if part.kind != "video":
                 parts.push(part)
             else:
+                val max_video = video_max_bytes()
+                val encoded_len = part.data.byte_len()
+                # Reject oversized base64 payloads before decoding into memory.
+                if encoded_len > ((max_video + 2) / 3) * 4 + 4:
+                    return Err(openai_error_response(413, "video payload exceeds " + max_video.to_text() + " bytes limit", "invalid_request_error", "request_too_large", ""))
                 val blob = base64_decode_bytes(part.data)
-                if blob.len() > video_max_bytes():
-                    return Err(openai_error_response(413, "video is " + blob.len().to_text() + " bytes; slang takes at most " + video_max_bytes().to_text() + " bytes of video per part", "invalid_request_error", "request_too_large", ""))
+                if blob.len() > max_video:
+                    return Err(openai_error_response(413, "video is " + blob.len().to_text() + " bytes; slang takes at most " + max_video.to_text() + " bytes of video per part", "invalid_request_error", "request_too_large", ""))
                 if not file_exists(video_ffmpeg_path()):
                     return Err(openai_error_response(503, "SLANG_FFMPEG is set to '" + video_ffmpeg_path() + "', which is not a file; video sampling is unavailable", "server_error", "video_decoder_unavailable", ""))
                 match sample_frames(blob, video_frame_count()):

@@ -1,0 +1,203 @@
+# @req REQ-SSPEC-UNIT
+# Hardening regression spec for src/lib/gc_async_mut/{package,cli,torch,simd,src,ui}.
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.package.installer.types.{InstallerPlatform, default_config}
+use std.gc_async_mut.package.installer.backend_dpkg.{build_with_dpkg}
+use std.gc_async_mut.package.installer.backend_fpm.{build_with_fpm}
+use std.gc_async_mut.package.installer.backend_nsis.{build_with_nsis}
+use std.gc_async_mut.package.installer.staging.{create_staging_dir}
+use std.gc_async_mut.package.installer.tool_detect.{detect_tool}
+use std.gc_async_mut.package.lockfile.{parse_lockfile_string, lockfile_to_string, validate_checksum, validate_lockfile}
+use std.gc_async_mut.package.types.{Version, LockedPackage, Lockfile}
+use std.gc_async_mut.package.semver.{parse_version}
+use std.gc_async_mut.package.semver_old as semver_old
+use std.gc_async_mut.package.manifest.{parse_manifest_string}
+use std.gc_async_mut.cli.package_utils.{generate_lockfile_content}
+use std.gc_async_mut.cli.cli_parser.{cli_spec, cli_spec_positional, parse_cli_args, validate_args}
+use std.gc_async_mut.torch.ops.{lr_warmup_linear, lr_warmup_cosine, rt_sqrt}
+use std.gc_async_mut.torch.optim.{pow_f64}
+use std.gc_async_mut.torch.mod.{Tensor}
+use std.gc_async_mut.simd.fixed.{
+    fixedvec_splat,
+    fixedvec_shr_logical_i8, fixedvec_shr_logical_i16, fixedvec_shr_logical_i64,
+    fixedvec_shl_i8, fixedvec_shl_i16, fixedvec_shl_i64
+}
+use std.gc_async_mut.simd.scalable.{scalablevec_splat_n}
+use std.gc_async_mut.simd.mask.{Mask}
+use std.gc_async_mut.simd.vector.{LaneIter}
+
+describe "gc_async_mut corelibs hardening":
+    describe "package installer guards":
+        it "rejects CRLF, shell metacharacters, and path traversal in dpkg config":
+            var bad_hdr = default_config()
+            bad_hdr.description = "ok\nPre-Depends: evil"
+            val r1 = build_with_dpkg(bad_hdr)
+            expect(r1.success).to_equal(false)
+
+            var bad_ver = default_config()
+            bad_ver.version = "1.0.0$(id)"
+            val r2 = build_with_dpkg(bad_ver)
+            expect(r2.success).to_equal(false)
+
+            var bad_name = default_config()
+            bad_name.package_name = "../escape"
+            val r3 = build_with_dpkg(bad_name)
+            expect(r3.success).to_equal(false)
+
+            var bad_flag = default_config()
+            bad_flag.architecture = "-amd64"
+            val r4 = build_with_dpkg(bad_flag)
+            expect(r4.success).to_equal(false)
+
+        it "rejects flag injection and traversal in fpm config":
+            var bad_name = default_config()
+            bad_name.package_name = "--evil"
+            val r1 = build_with_fpm(bad_name, InstallerPlatform.Rpm)
+            expect(r1.success).to_equal(false)
+
+            var bad_ver = default_config()
+            bad_ver.version = "1.0/../2.0"
+            val r2 = build_with_fpm(bad_ver, InstallerPlatform.Rpm)
+            expect(r2.success).to_equal(false)
+
+        it "rejects script injection and traversal in nsis config":
+            var bad_desc = default_config()
+            bad_desc.description = "bad \"$INSTDIR\"; Exec evil"
+            val r1 = build_with_nsis(bad_desc)
+            expect(r1.success).to_equal(false)
+
+            var bad_name = default_config()
+            bad_name.package_name = "..\\evil"
+            val r2 = build_with_nsis(bad_name)
+            expect(r2.success).to_equal(false)
+
+        it "rejects invalid tool names and staging paths":
+            val (f1, _) = detect_tool("-a")
+            expect(f1).to_equal(false)
+            val (f2, _) = detect_tool("../bin/sh")
+            expect(f2).to_equal(false)
+            val (f3, _) = detect_tool("")
+            expect(f3).to_equal(false)
+
+            var bad_stage = default_config()
+            bad_stage.output_dir = "bad\ndir"
+            val sres = create_staging_dir(bad_stage, InstallerPlatform.Deb)
+            expect(sres.is_err()).to_equal(true)
+
+    describe "package lockfile, semver, and manifest guards":
+        it "validates sha256 checksum length and hex digits":
+            val valid = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            expect(validate_checksum(valid)).to_equal(true)
+            expect(validate_checksum("sha256:0123")).to_equal(false)
+            expect(validate_checksum(valid + "aa")).to_equal(false)
+            val bad_hex = "sha256:zzzz456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            expect(validate_checksum(bad_hex)).to_equal(false)
+
+        it "rejects malformed lockfile_version and sanitizes serialized lockfile fields":
+            val bad = "lockfile_version: abc\npackages |name, version, source, checksum, deps|\n"
+            expect(parse_lockfile_string(bad).is_err()).to_equal(true)
+
+            val lf = Lockfile(
+                version: 1,
+                generated: "2026-01-01\ninjected: 1",
+                packages: [
+                    LockedPackage(
+                        name: "pkg\na",
+                        version: Version(major: 1, minor: 0, patch: 0, prerelease: None, build: None),
+                        source: "registry\r\nbad",
+                        checksum: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                        dependencies: []
+                    )
+                ]
+            )
+            val serialized = lockfile_to_string(lf)
+            expect(serialized).to_contain("generated: 2026-01-01injected: 1")
+            expect(serialized).to_contain("pkga, 1.0.0, registrybad")
+            expect(validate_lockfile(lf)).to_equal(true)
+
+        it "rejects overflowing semver components":
+            val (ok1, _, _) = parse_version("99999999999999999999.0.0")
+            expect(ok1).to_equal(false)
+            val (ok2, _, _) = parse_version("1.2.3")
+            expect(ok2).to_equal(true)
+            expect(semver_old.parse_version("99999999999999999999.0.0").is_err()).to_equal(true)
+            expect(semver_old.parse_version("1.2.3").is_ok()).to_equal(true)
+
+        it "rejects control characters in manifest dependency fields":
+            val m = "package:\n  name: demo\n  version: 1.0.0\ndependencies:\n  foo:\n    path: bad\rval\n"
+            expect(parse_manifest_string(m).is_err()).to_equal(true)
+
+    describe "cli guards":
+        it "sanitizes SDN delimiters in generate_lockfile_content":
+            val out = generate_lockfile_content([("a,b\n", "^1.0.0\r,x")])
+            expect(out).to_contain("  ab, 1.0.0x, registry,")
+
+        it "validates required positionals in order":
+            var spec = cli_spec()
+            spec = cli_spec_positional(spec, "input", "input file", true)
+            spec = cli_spec_positional(spec, "output", "output file", true)
+            val p1 = parse_cli_args(spec, ["only_one"])
+            val (v1, e1) = validate_args(spec, p1)
+            expect(v1).to_equal(false)
+            expect(e1).to_contain("output")
+
+            val p2 = parse_cli_args(spec, ["one", "two"])
+            val (v2, _) = validate_args(spec, p2)
+            expect(v2).to_equal(true)
+
+    describe "torch guards":
+        it "avoids div-by-zero and NaN in lr schedules":
+            expect(lr_warmup_linear(0, 0, 0, 0.5)).to_equal(0.5)
+            expect(lr_warmup_linear(-3, 5, 10, 1.0)).to_equal(0.0)
+            expect(lr_warmup_cosine(0, 0, 0, 1.0, 0.1)).to_equal(0.1)
+            expect(lr_warmup_cosine(5, 5, 5, 1.0, 0.2)).to_equal(0.2)
+            expect(lr_warmup_cosine(-1, 4, 10, 1.0, 0.1)).to_equal(0.0)
+
+        it "guards rt_sqrt and pow_f64 edge cases":
+            expect(rt_sqrt(0.0)).to_equal(0.0)
+            expect(rt_sqrt(-4.0)).to_equal(0.0)
+            expect(rt_sqrt(9.0)).to_be_greater_than(2.999)
+            expect(pow_f64(0.5, 0)).to_equal(1.0)
+            expect(pow_f64(0.5, -5)).to_equal(1.0)
+            expect(pow_f64(2.0, 10)).to_equal(1024.0)
+
+        it "does not claim ownership of zero or negative tensor handles":
+            val t0 = Tensor.from_handle(0)
+            val tn = Tensor.from_handle(-7)
+            val tp = Tensor.from_handle(42)
+            expect(t0.owns_handle).to_equal(false)
+            expect(tn.owns_handle).to_equal(false)
+            expect(tp.owns_handle).to_equal(true)
+
+    describe "simd guards":
+        it "returns zero on overshift for i8/i16/i64 helpers":
+            val v8 = fixedvec_splat(15 as i8, 4)
+            expect(fixedvec_shr_logical_i8(v8, 8).lane(0)).to_equal(0 as i8)
+            expect(fixedvec_shl_i8(v8, 8).lane(0)).to_equal(0 as i8)
+
+            val v16 = fixedvec_splat(255 as i16, 4)
+            expect(fixedvec_shr_logical_i16(v16, 16).lane(0)).to_equal(0 as i16)
+            expect(fixedvec_shl_i16(v16, 16).lane(0)).to_equal(0 as i16)
+
+            val v64 = fixedvec_splat(12345 as i64, 4)
+            expect(fixedvec_shr_logical_i64(v64, 64).lane(0)).to_equal(0)
+            expect(fixedvec_shl_i64(v64, 64).lane(0)).to_equal(0)
+
+        it "returns empty ScalableVec for non-positive splat count and formats cleanly":
+            val empty = scalablevec_splat_n(1, 0)
+            expect(empty.lanes()).to_equal(0)
+            val neg = scalablevec_splat_n(1, -5)
+            expect(neg.lanes()).to_equal(0)
+            val v = scalablevec_splat_n(7, 3)
+            expect(v.fmt()).to_equal("ScalableVec[7, 7, 7]")
+
+        it "supports Mask.all_zeros_n and LaneIter cleanly":
+            val m = Mask.all_zeros_n(4)
+            expect(m.none()).to_equal(true)
+            expect(m.lane_active(0)).to_equal(false)
+            val it = LaneIter.new([10, 20])
+            expect(it.has_next()).to_equal(true)
+            expect(it.next()).to_equal(10)
+            expect(it.next()).to_equal(20)
+            expect(it.has_next()).to_equal(false)

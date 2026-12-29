@@ -1,0 +1,300 @@
+# @cover src/lib/nogc_async_mut/gpu/shader_cache.spl
+# @cover src/lib/nogc_async_mut/gpu/vulkan_icd_virtio.spl
+# @cover src/lib/nogc_async_mut/gpu/vulkan_loader.spl
+# @cover src/lib/nogc_async_mut/gpu/memory.spl
+# @cover src/lib/nogc_async_mut/gpu/dxvk_d3d9.spl
+# @cover src/lib/nogc_async_mut/gpu/dxvk_d3d11.spl
+# @cover src/lib/nogc_async_mut/gpu/vkd3d_d3d12.spl
+# @cover src/lib/nogc_async_mut/gpu/engine2d/backend_lane.spl
+# @cover src/lib/nogc_async_mut/gpu/engine2d/host_gpu_event_queue.spl
+# @cover src/lib/nogc_async_mut/gpu/placement_backends/staged_backend.spl
+# @cover src/lib/nogc_async_mut/gpu/placement_backends/planner.spl
+# @cover src/lib/nogc_async_mut/gpu/object_vm/descriptor_table.spl
+# @cover src/lib/nogc_async_mut/gpu/object_vm/residency_model.spl
+# @cover src/lib/nogc_async_mut/gpu/store/cas_store.spl
+# @req REQ-LIB-GPU-HARDENING-001
+"""
+# GPU and async-src boundary validation and overflow regression checks
+
+Covers input validation, integer overflow guards, cross-device handle checks,
+and deterministic serialization in `src/lib/nogc_async_mut/gpu/**`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_async_mut.gpu.shader_cache.{
+    shader_cache_store,
+    shader_cache_store_for,
+    shader_cache_lookup,
+    shader_cache_lookup_for,
+    shader_cache_size,
+    shader_cache_set_directory,
+    shader_cache_invalidate
+}
+use std.nogc_async_mut.gpu.vulkan_icd_virtio.{
+    venus_icd_connect,
+    venus_icd_disconnect,
+    venus_icd_is_connected,
+    _parse_pci_hex_id,
+    _extract_icd_library_path
+}
+use std.nogc_async_mut.gpu.vulkan_loader.{vulkan_loader_init, vulkan_loader_destroy}
+use std.nogc_async_mut.gpu.memory.{gpu_alloc}
+use std.nogc_async_mut.gpu.device.{gpu_none}
+use std.nogc_async_mut.gpu.dxvk_d3d9.{
+    dxvk_d3d9_create_device,
+    dxvk_d3d9_create_texture,
+    dxvk_d3d9_draw_primitive
+}
+use std.nogc_async_mut.gpu.dxvk_d3d11.{
+    dxvk_d3d11_create_device,
+    dxvk_d3d11_create_swapchain,
+    dxvk_d3d11_create_render_target,
+    dxvk_d3d11_create_readback_target
+}
+use std.nogc_async_mut.gpu.vkd3d_d3d12.{
+    vkd3d_d3d12_create_device,
+    vkd3d_d3d12_create_command_list,
+    vkd3d_d3d12_execute_command_lists
+}
+use std.nogc_async_mut.gpu.engine2d.backend_lane.{
+    ENGINE2D_HOST_GPU_LANE_HOST,
+    ENGINE2D_HOST_GPU_LANE_GPU,
+    engine2d_host_gpu_lane_schedule
+}
+use std.nogc_async_mut.gpu.engine2d.host_gpu_event_queue.{
+    engine2d_host_gpu_event,
+    engine2d_host_gpu_event_handler_decision,
+    engine2d_host_gpu_pure_queue_state,
+    engine2d_host_gpu_pure_queue_emit_payload_text
+}
+use std.nogc_async_mut.gpu.placement_backends.staged_backend.{StagedPlacementBackend}
+use std.nogc_async_mut.gpu.placement_backends.planner.{make_deterministic_plan, request_signature}
+use std.nogc_async_mut.gpu.store.cas_store.{cas_store_digest}
+use std.nogc_async_mut.gpu.object_vm.descriptor_table.{
+    ObjectVmDescriptorTable,
+    object_vm_table_empty,
+    object_vm_define,
+    object_vm_pin,
+    object_vm_touch
+}
+use std.nogc_async_mut.gpu.object_vm.residency_model.{object_vm_plan_residency, object_vm_residency_request}
+use std.common.compute.placement_contracts.planner.{PlacementBudget, PlacementPlan, CostEstimate}
+use std.common.compute.placement_contracts.handles.{object_ref}
+use std.common.compute.placement_contracts.semantic.{Hash256}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_async_mut.io.file_ops.{file_write}
+use std.nogc_async_mut.io.dir_ops.{dir_create_all}
+
+describe "shader_cache path and delimiter guards":
+    it "rejects path traversal, separators, and delimiter characters":
+        step("Attempt store and lookup with invalid cache key components")
+        val tmp = get_temp_dir().replace("\\", "/") + "/simple_sc_hardening_test"
+        shader_cache_set_directory(tmp)
+        val before = shader_cache_size()
+        shader_cache_store("../escape", 128)
+        shader_cache_store("a/b", 128)
+        shader_cache_store("a\\b", 128)
+        shader_cache_store("a:b", 128)
+        shader_cache_store("..", 128)
+        shader_cache_store_for("vk/evil", "spv", "goodhash", 128)
+        shader_cache_store_for("vulkan", "spv:bad", "goodhash", 128)
+        expect(shader_cache_size()).to_equal(before)
+        expect(shader_cache_lookup("../escape").found).to_equal(false)
+        expect(shader_cache_lookup_for("vk/evil", "spv", "goodhash").found).to_equal(false)
+        expect(shader_cache_lookup_for("vulkan", "spv:bad", "goodhash").found).to_equal(false)
+
+    it "rejects corrupt cache files without SHADER header or positive size":
+        step("Write malformed cache files and confirm lookup fails closed")
+        val tmp = get_temp_dir().replace("\\", "/") + "/simple_sc_hardening_test"
+        dir_create_all(tmp)
+        shader_cache_set_directory(tmp)
+        file_write(tmp + "/corrupt_hdr.spv", "GARBAGE:vulkan:spv:corrupt_hdr:512")
+        file_write(tmp + "/corrupt_neg.spv", "SHADER:vulkan:spv:corrupt_neg:-42")
+        expect(shader_cache_lookup("corrupt_hdr").found).to_equal(false)
+        expect(shader_cache_lookup("corrupt_neg").found).to_equal(false)
+
+    it "keeps index coherent across store, invalidate, and reload":
+        step("Store, invalidate, reload from disk, and confirm lookup hits")
+        val tmp = get_temp_dir().replace("\\", "/") + "/simple_sc_hardening_test"
+        shader_cache_set_directory(tmp)
+        shader_cache_store("idx_roundtrip", 777)
+        shader_cache_invalidate("idx_roundtrip")
+        val reloaded = shader_cache_lookup("idx_roundtrip")
+        expect(reloaded.found).to_equal(true)
+        expect(reloaded.size).to_equal(777)
+
+describe "vulkan_icd_virtio and vulkan_loader bounds":
+    it "rejects NUL bytes in device_path":
+        step("Call venus_icd_connect with embedded NUL byte")
+        venus_icd_disconnect()
+        expect(venus_icd_connect("/dev/vgpu0\0bad", 64)).to_equal(false)
+        expect(venus_icd_is_connected()).to_equal(false)
+
+    it "rejects overflowing PCI hex ids and extracts escaped library_path":
+        step("Check PCI hex overflow guard and ICD JSON escape parsing")
+        expect(_parse_pci_hex_id("0x1af4")).to_equal(0x1af4)
+        expect(_parse_pci_hex_id("0xffffffffffffffffffffffff")).to_equal(0)
+        val manifest = '{"ICD":{"library_path":"/usr/lib/lib\"test\\.so"}}'
+        val expected_lib = '/usr/lib/lib"test\.so'
+        expect(_extract_icd_library_path(manifest)).to_equal(expected_lib)
+
+    it "does not clear loader init state when destroying handle 0":
+        step("Initialize loader and destroy handle 0")
+        val r1 = vulkan_loader_init()
+        expect(r1.is_ok).to_equal(false)
+        vulkan_loader_destroy(0)
+        val r2 = vulkan_loader_init()
+        expect(r2.is_ok).to_equal(false)
+
+describe "gpu memory, dxvk, and vkd3d bounds":
+    it "clamps negative gpu_alloc counts and reports 0 size_bytes":
+        step("Allocate negative count on None_ backend")
+        val arr = gpu_alloc<f32>(gpu_none(), -5)
+        expect(arr.count).to_equal(0)
+        expect(arr.size_bytes()).to_equal(0)
+        expect(arr.download().len()).to_equal(0)
+
+    it "rejects non-positive dimensions and vertex counts in dxvk":
+        step("Verify d3d9/d3d11 reject zero, negative, and overflowing dimensions")
+        val d9 = dxvk_d3d9_create_device()
+        expect(dxvk_d3d9_create_texture(d9.device_handle, 0, 16)).to_equal(0)
+        expect(dxvk_d3d9_create_texture(d9.device_handle, 16, -4)).to_equal(0)
+        expect(dxvk_d3d9_draw_primitive(d9.device_handle, 0).is_ok).to_equal(false)
+        expect(dxvk_d3d9_draw_primitive(d9.device_handle, -3).is_ok).to_equal(false)
+
+        val d11 = dxvk_d3d11_create_device()
+        expect(dxvk_d3d11_create_swapchain(d11.device_handle, 0, 600).is_ok).to_equal(false)
+        expect(dxvk_d3d11_create_render_target(d11.device_handle, 800, -1)).to_equal(0)
+        expect(dxvk_d3d11_create_readback_target(d11.device_handle, 4000000000, 4000000000)).to_equal(0)
+
+    it "rejects executing a command list on a different d3d12 device":
+        step("Create two d3d12 devices and verify cross-device execution is refused")
+        val dev_a = vkd3d_d3d12_create_device()
+        val dev_b = vkd3d_d3d12_create_device()
+        val cl_a = vkd3d_d3d12_create_command_list(dev_a.device_handle)
+        expect(vkd3d_d3d12_execute_command_lists(dev_a.device_handle, cl_a.list_handle)).to_equal(true)
+        expect(vkd3d_d3d12_execute_command_lists(dev_b.device_handle, cl_a.list_handle)).to_equal(false)
+
+describe "queue, object_vm, placement, and cas bounds":
+    it "rejects negative packet sizes in lane schedule and pure queue":
+        step("Verify negative packet_bytes fails closed")
+        val lane = engine2d_host_gpu_lane_schedule(
+            ENGINE2D_HOST_GPU_LANE_HOST, ENGINE2D_HOST_GPU_LANE_GPU,
+            "draw_ir_delta", -16, 4096, false, false, true, 1
+        )
+        expect(lane.ok).to_equal(false)
+        val ok_lane = engine2d_host_gpu_lane_schedule(
+            ENGINE2D_HOST_GPU_LANE_HOST, ENGINE2D_HOST_GPU_LANE_GPU,
+            "draw_ir_delta", 64, 4096, false, false, true, 1
+        )
+        val neg_event = engine2d_host_gpu_event(
+            "neg", ENGINE2D_HOST_GPU_LANE_GPU, "draw_ir_delta", -1, 4096, false, false, false, true
+        )
+        val decision = engine2d_host_gpu_event_handler_decision(neg_event, ok_lane)
+        val q0 = engine2d_host_gpu_pure_queue_state("vulkan", 1, 7, 4096)
+        val q1 = engine2d_host_gpu_pure_queue_emit_payload_text(q0, decision, ok_lane, 1, "x")
+        expect(q1.queued_count).to_equal(0)
+
+    it "rejects overflowing pin/touch deltas and huge residency bytes":
+        step("Verify i64 overflow guards in object_vm")
+        val def = object_vm_define(object_vm_table_empty(), 0, 1, 64, 1)
+        expect(def.ok).to_equal(true)
+        val p1 = object_vm_pin(def.table, def.slot, def.generation, 1)
+        expect(p1.resolve.ok).to_equal(true)
+        val p_ovf = object_vm_pin(p1.table, def.slot, def.generation, 9223372036854775807)
+        expect(p_ovf.resolve.ok).to_equal(false)
+        val t1 = object_vm_touch(def.table, def.slot, def.generation, 1)
+        expect(t1.resolve.ok).to_equal(true)
+        val t_ovf = object_vm_touch(t1.table, def.slot, def.generation, 9223372036854775807)
+        expect(t_ovf.resolve.ok).to_equal(false)
+
+        val d_ovf = object_vm_define(def.table, 0, 1, 9223372036854775807, 1)
+        expect(d_ovf.ok).to_equal(false)
+
+        val budget = PlacementBudget(
+            device_bytes: -10, host_pinned_bytes: -1, host_hot_bytes: -1,
+            staging_bytes: -1, driver_queue_bytes: -1, manifest_cache_bytes: -1,
+            runtime_base_bytes: -1
+        )
+        val plan = make_deterministic_plan([], budget)
+        expect(plan.estimated_cost.host_to_device_bytes).to_equal(0u64)
+        expect(request_signature([], budget).contains("reqs=0")).to_equal(true)
+
+    it "rejects residency address space overflow without evicting resident objects":
+        step("Verify exhausted simulated address space fails immediately without eviction")
+        val d0 = object_vm_define(object_vm_table_empty(), 0, 4, 64, 1)
+        expect(d0.ok).to_equal(true)
+        val d1 = object_vm_define(d0.table, 4, 4, 128, 5)
+        expect(d1.ok).to_equal(true)
+        val t = d1.table
+        val ok_budget = PlacementBudget(
+            device_bytes: 4096, host_pinned_bytes: 0, host_hot_bytes: 0,
+            staging_bytes: 0, driver_queue_bytes: 0, manifest_cache_bytes: 0,
+            runtime_base_bytes: 0
+        )
+        val reqs = [object_vm_residency_request(d1.slot, d1.generation, 5)]
+
+        val normal = object_vm_plan_residency(t, ok_budget, reqs)
+        expect(normal.ok).to_equal(true)
+        expect(normal.admit_count).to_equal(1)
+        expect(normal.evict_count).to_equal(0)
+        expect(normal.device_bytes_used).to_equal(192)
+        expect(normal.table.tier[d1.slot]).to_equal(0)
+
+        val exhausted = ObjectVmDescriptorTable(
+            live: t.live, generation: t.generation, tier: t.tier, home_tier: t.home_tier,
+            byte_len: t.byte_len, device_address: t.device_address, lease_epoch: t.lease_epoch,
+            lease_count: t.lease_count, pinned: t.pinned, in_flight: t.in_flight,
+            retain_score: t.retain_score, next_epoch: t.next_epoch,
+            next_address: 9223372036854775807 - 64
+        )
+        val ovf = object_vm_plan_residency(exhausted, ok_budget, reqs)
+        expect(ovf.ok).to_equal(false)
+        expect(ovf.evict_count).to_equal(0)
+        expect(ovf.admit_count).to_equal(0)
+        expect(ovf.reject_count).to_equal(1)
+        expect(ovf.device_bytes_used).to_equal(64)
+        expect(ovf.table.tier[d0.slot]).to_equal(0)
+        expect(ovf.table.tier[d1.slot]).to_equal(4)
+        expect(ovf.decisions.len()).to_equal(1)
+        expect(ovf.decisions[0].reason.contains("object_vm_address_space_overflow")).to_equal(true)
+
+        val neg_table = ObjectVmDescriptorTable(
+            live: t.live, generation: t.generation, tier: t.tier, home_tier: t.home_tier,
+            byte_len: [64, -1], device_address: t.device_address, lease_epoch: t.lease_epoch,
+            lease_count: t.lease_count, pinned: t.pinned, in_flight: t.in_flight,
+            retain_score: t.retain_score, next_epoch: t.next_epoch,
+            next_address: t.next_address
+        )
+        val neg = object_vm_plan_residency(neg_table, ok_budget, reqs)
+        expect(neg.ok).to_equal(false)
+        expect(neg.evict_count).to_equal(0)
+        expect(neg.reject_count).to_equal(1)
+        expect(neg.table.tier[d0.slot]).to_equal(0)
+        expect(neg.decisions[0].reason.contains("object_vm_invalid_byte_len")).to_equal(true)
+
+    it "prevents u64-to-i64 narrowing bypass in staged_backend acquire":
+        step("Verify host_to_device_bytes > i64::MAX is rejected")
+        val backend = StagedPlacementBackend.with_budget(256, 1024)
+        val huge_plan = PlacementPlan(
+            reservations: object_ref(object_slot: 0, generation: 1),
+            transfers: object_ref(object_slot: 1, generation: 1),
+            evictions: object_ref(object_slot: 2, generation: 1),
+            prefetches: object_ref(object_slot: 3, generation: 1),
+            leases: object_ref(object_slot: 4, generation: 1),
+            estimated_cost: CostEstimate(
+                cpu_work: 0, simd_work: 0, gpu_work: 0,
+                host_to_device_bytes: 9223372036854775808u64,
+                device_to_host_bytes: 0, ssd_read_bytes: 0, ssd_write_bytes: 0,
+                synchronization_points: 1, predicted_latency_us: 0, confidence_milli: 0
+            ),
+            receipt_seed: Hash256(value: "seed")
+        )
+        expect(backend.acquire(huge_plan).is_err()).to_equal(true)
+
+    it "computes stable cas_store_digest with join builder":
+        step("Verify cas_store_digest is deterministic and 64 hex chars")
+        val d1 = cas_store_digest([1, 2, 3, 4])
+        val d2 = cas_store_digest([1, 2, 3, 4])
+        expect(d1).to_equal(d2)
+        expect(d1.len()).to_equal(64)

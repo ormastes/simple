@@ -4,6 +4,7 @@
 # for reverse execution. Stores dirty pages + register state.
 
 use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.replay.binary_io.{replay_read_text}
 use std.nogc_sync_mut.replay.process.event_types.{ProcessReplayEvent}
 
 # ============================================================================
@@ -147,67 +148,89 @@ impl CheckpointManager:
 # via shell to read memory pages; Phase 2 will use direct ptrace SFFI.
 
 fn save_process_checkpoint(mgr: CheckpointManager, pid: i64, event_seq: i64) -> Result<PageCheckpoint, text>:
+    if pid <= 0:
+        return Err("invalid pid: {pid}")
+
     # Take a new checkpoint in the manager
     var cp = mgr.take_checkpoint(event_seq)
 
     # Read register state via /proc/<pid>/syscall (lightweight, no GDB needed)
     # Format: "syscall_nr arg0 arg1 arg2 arg3 arg4 arg5 sp pc"
-    val reg_res = shell("cat /proc/{pid}/syscall 2>/dev/null")
-    if reg_res.exit_code == 0 and reg_res.stdout.trim().len() > 0:
-        val parts = reg_res.stdout.trim().split(" ")
-        # Store available register values
-        if parts.len() >= 9:
-            cp.add_register("sp", parse_hex_or_dec(parts[7]))
-            cp.add_register("pc", parse_hex_or_dec(parts[8]))
-        if parts.len() >= 1:
-            cp.add_register("syscall_nr", parse_hex_or_dec(parts[0]))
+    match replay_read_text("/proc/{pid}/syscall"):
+        case Ok(reg_raw):
+            val reg_trimmed = reg_raw.trim()
+            if reg_trimmed.len() > 0:
+                val parts = reg_trimmed.split(" ")
+                if parts.len() >= 9:
+                    cp.add_register("sp", parse_hex_or_dec(parts[7]))
+                    cp.add_register("pc", parse_hex_or_dec(parts[8]))
+                if parts.len() >= 1:
+                    cp.add_register("syscall_nr", parse_hex_or_dec(parts[0]))
+        case Err(_):
+            pass_dn
 
-    # Read writable memory regions from /proc/<pid>/maps
-    val maps_res = shell("cat /proc/{pid}/maps 2>/dev/null | grep 'rw' | head -20")
-    if maps_res.exit_code == 0:
-        val lines = maps_res.stdout.split("\n")
-        for line in lines:
-            val trimmed = line.trim()
-            if trimmed.len() == 0:
-                continue
-            # Parse "start-end perms ..." from maps line
-            val range_end = trimmed.index_of(" ")
-            if range_end < 0:
-                continue
-            val range_str = trimmed.slice(0, range_end)
-            val dash_idx = range_str.index_of("-")
-            if dash_idx < 0:
-                continue
-            val start_hex = range_str.slice(0, dash_idx)
-            val end_hex = range_str.slice(dash_idx + 1, range_str.byte_len())
-            val start_addr = parse_hex_or_dec(start_hex)
-            val end_addr = parse_hex_or_dec(end_hex)
+    # Read writable memory regions from /proc/<pid>/maps (bounded to 20 regions)
+    match replay_read_text("/proc/{pid}/maps"):
+        case Ok(maps_raw):
+            var regions_read: i64 = 0
+            val lines = maps_raw.split("\n")
+            for line in lines:
+                if regions_read >= 20:
+                    break
+                val trimmed = line.trim()
+                if trimmed.len() == 0 or not trimmed.contains("rw"):
+                    continue
+                # Parse "start-end perms ..." from maps line
+                val range_end = trimmed.index_of(" ")
+                if range_end < 0:
+                    continue
+                val range_str = trimmed.slice(0, range_end)
+                val dash_idx = range_str.index_of("-")
+                if dash_idx < 0:
+                    continue
+                val start_hex = range_str.slice(0, dash_idx)
+                val end_hex = range_str.slice(dash_idx + 1, range_str.byte_len())
+                val start_addr = parse_hex_or_dec(start_hex)
+                val end_addr = parse_hex_or_dec(end_hex)
+                if start_addr < 0 or end_addr <= start_addr:
+                    continue
 
-            # Read page data via xxd (limited to first 4096 bytes per region)
-            val page_size: i64 = 4096
-            val read_size = _min_i64(end_addr - start_addr, page_size)
-            if read_size > 0:
-                val hex_data = shell("xxd -p -l {read_size} -s {start_addr} /proc/{pid}/mem 2>/dev/null | tr -d '\\n'")
-                if hex_data.exit_code == 0 and hex_data.stdout.trim().len() > 0:
-                    val page_bytes = hex_to_bytes(hex_data.stdout.trim())
-                    cp.add_dirty_page(start_addr, page_bytes)
+                # Read page data via xxd (limited to first 4096 bytes per region)
+                val page_size: i64 = 4096
+                val read_size = _min_i64(end_addr - start_addr, page_size)
+                if read_size > 0:
+                    val hex_data = shell("xxd -p -l {read_size} -s {start_addr} /proc/{pid}/mem 2>/dev/null | tr -d '\\n'")
+                    if hex_data.exit_code == 0 and hex_data.stdout.trim().len() > 0:
+                        val page_bytes = hex_to_bytes(hex_data.stdout.trim())
+                        if page_bytes.len() > 0:
+                            cp.add_dirty_page(start_addr, page_bytes)
+                            regions_read = regions_read + 1
+        case Err(_):
+            pass_dn
 
     print "[sreplay] Checkpoint#{cp.checkpoint_id} saved: {cp.register_state.len()} regs, {cp.dirty_pages.len()} pages"
     Ok(cp)
 
 fn restore_process_checkpoint(cp: PageCheckpoint, pid: i64) -> Result<Nil, text>:
+    if pid <= 0:
+        return Err("invalid pid: {pid}")
+
     # Restore dirty pages by writing back to /proc/<pid>/mem
     for page in cp.dirty_pages:
+        if page.addr < 0 or page.data.len() == 0 or page.data.len() > 1048576:
+            return Err("invalid dirty page bounds at 0x{page.addr}")
         # Convert page data to hex and write via xxd
         var hex_parts: [text] = []
         for b in page.data:
+            if b < 0 or b > 255:
+                return Err("invalid byte value in dirty page at 0x{page.addr}")
             val hi = b / 16
             val lo = b % 16
             hex_parts.push(hex_nibble(hi))
             hex_parts.push(hex_nibble(lo))
         val hex_str = hex_parts.join("")
         if hex_str.len() > 0:
-            val write_res = shell("echo -n '{hex_str}' | xxd -r -p | dd of=/proc/{pid}/mem bs=1 seek={page.addr} conv=notrunc 2>/dev/null")
+            val write_res = shell("printf '%s' '{hex_str}' | xxd -r -p | dd of=/proc/{pid}/mem bs=1 seek={page.addr} conv=notrunc 2>/dev/null")
             if write_res.exit_code != 0:
                 print "[sreplay] Warning: failed to restore page at 0x{page.addr}"
 
@@ -250,6 +273,8 @@ fn parse_hex(s: text) -> i64:
     for ch in s:
         val digit = hex_char_val(ch)
         if digit < 0:
+            break
+        if result > (9223372036854775807 - digit) / 16:
             break
         result = result * 16 + digit
     result
@@ -304,8 +329,10 @@ fn hex_to_bytes(hex_str: text) -> [i32]:
     var bytes: [i32] = []
     var i = 0
     while i + 1 < hex_str.len():
-        val hi = hex_char_val(hex_str.char_at(i)) as i32
-        val lo = hex_char_val(hex_str.char_at(i + 1)) as i32
-        bytes.push(hi * 16 + lo)
+        val hi = hex_char_val(hex_str.char_at(i))
+        val lo = hex_char_val(hex_str.char_at(i + 1))
+        if hi < 0 or lo < 0:
+            break
+        bytes.push((hi * 16 + lo) as i32)
         i = i + 2
     bytes

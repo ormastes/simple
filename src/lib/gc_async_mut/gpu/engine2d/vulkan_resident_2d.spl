@@ -454,6 +454,8 @@ impl Engine2dVulkanResidentArena:
                 return false
         if not self.ensure_scene_consumer(rows):
             return false
+        if rows.len() <= 0 or rows.len().to_i64() > 2147483647 / 2:
+            return false
         val cmd = vulkan_sffi_begin_compute()
         if cmd <= 0:
             return false
@@ -739,6 +741,7 @@ fn engine2d_vulkan_resident_frame(arena: Engine2dVulkanResidentArena, scene_rows
 
 fn engine2d_vulkan_resident_request(profile: text, arena_generation: u64, scene_generation: u64, row_count: i64) -> Engine2dGpuEpochRequest:
     """A resident-slice epoch request over a registered payload lease."""
+    val safe_rows = if row_count >= 0 and row_count <= ENGINE2D_VULKAN_MAX_SCENE_PAYLOAD_BYTES / 8: row_count else: 0
     Engine2dGpuEpochRequest(
         profile: profile,
         queue_handle: 1,
@@ -753,10 +756,10 @@ fn engine2d_vulkan_resident_request(profile: text, arena_generation: u64, scene_
             owner_id: 1u64,
             handle: 1u64,
             generation: RingGeneration(value: 1u64),
-            byte_length: (row_count * 8) as u64
+            byte_length: (safe_rows * 8) as u64
         ),
-        command_count: row_count,
-        packet_bytes: row_count * 8,
+        command_count: safe_rows,
+        packet_bytes: safe_rows * 8,
         content_hash: 0u64
     )
 
@@ -870,7 +873,18 @@ fn engine2d_vulkan_resident_slice_run(frames: i64, scene_rows: [u64], caps: u32)
     switch. When the session cannot initialise, every receipt stays
     routing-only and the report carries the session's own `init_error`.
     """
-    var arena = engine2d_vulkan_resident_arena(0x5245534944u64, 2u32, (scene_rows.len() as u32) + 1u32, 2u32)
+    val safe_frames = if frames < 0: 0 else: frames
+    val cap_rows = if scene_rows.len().to_i64() > 0 and scene_rows.len().to_i64() < ENGINE2D_VULKAN_MAX_SCENE_PAYLOAD_BYTES / 8:
+        (scene_rows.len() as u32) + 1u32
+    else:
+        1u32
+    var arena = engine2d_vulkan_resident_arena(0x5245534944u64, 2u32, cap_rows, 2u32)
+    if scene_rows.len().to_i64() > ENGINE2D_VULKAN_MAX_SCENE_PAYLOAD_BYTES / 8:
+        val blocked = _resident_refusal(
+            engine2d_vulkan_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, 0),
+            DRAW_IR_V3_REASON_CAPACITY_OVERFLOW, DRAW_IR_PACKED_REASON_OK,
+            "scene rows exceed maximum payload budget")
+        return _resident_report(safe_frames, arena, false, "scene rows exceed maximum payload budget", "", "", "", false, 0, engine2d_gpu_device_evidence_none(), blocked.receipt)
     val session = VulkanSession.create()
     val rc = session.init()
     if rc != 0 or not session.is_valid():
@@ -893,7 +907,7 @@ fn engine2d_vulkan_resident_slice_run(frames: i64, scene_rows: [u64], caps: u32)
     var transferred = 0
     var submit_failures = 0
     var frame_index = 0
-    while frame_index < frames:
+    while frame_index < safe_frames:
         if not arena.upload_scene_if_changed(scene_rows):
             submit_failures = submit_failures + 1
             frame_index = frame_index + 1

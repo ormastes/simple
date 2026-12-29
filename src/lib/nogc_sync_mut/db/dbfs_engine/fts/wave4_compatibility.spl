@@ -42,7 +42,38 @@ struct DbfsWave4Index:
     _documents: [DbfsWave4Document]
 
 fn _w4_quote(value: text) -> text:
-    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    var parts: [text] = ["\""]
+    val hex = "0123456789abcdef"
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 92:
+            parts.push("\\\\")
+        elif b == 34:
+            parts.push("\\\"")
+        elif b == 10:
+            parts.push("\\n")
+        elif b == 13:
+            parts.push("\\r")
+        elif b == 9:
+            parts.push("\\t")
+        elif b == 8:
+            parts.push("\\b")
+        elif b == 12:
+            parts.push("\\f")
+        elif b < 32:
+            parts.push("\\u00" + hex.substring(b / 16, b / 16 + 1) + hex.substring(b % 16, b % 16 + 1))
+        else:
+            var step: i64 = 1
+            if b >= 240 and i + 4 <= n: step = 4
+            elif b >= 224 and i + 3 <= n: step = 3
+            elif b >= 192 and i + 2 <= n: step = 2
+            parts.push(value.substring(i, i + step))
+            i = i + step - 1
+        i = i + 1
+    parts.push("\"")
+    parts.join("")
 
 fn _w4_tokens(value: text, identifier: bool) -> [text]:
     val analyzed = analyze_positioned(value, identifier)
@@ -72,7 +103,7 @@ fn _w4_count(values: [text], wanted: text) -> i64:
         if value == wanted: count = count + 1
     count
 
-fn _w4_unsigned_json(document: DbfsWave4Document, scope_digest: text) -> text:
+fn _w4_json_prefix(document: DbfsWave4Document, scope_digest: text) -> text:
     "{\"document_id\":" + _w4_quote(document.document_id) +
     ",\"facets\":[{\"name\":\"visibility\",\"value\":" + _w4_quote(document.visibility) + "}]" +
     ",\"fields\":[{\"name\":\"identifier\",\"value\":" + _w4_quote(document.identifier) + "}" +
@@ -81,13 +112,17 @@ fn _w4_unsigned_json(document: DbfsWave4Document, scope_digest: text) -> text:
     ",{\"name\":\"classification\",\"value\":" + _w4_quote(document.classification) + "}" +
     ",{\"name\":\"body\",\"value\":" + _w4_quote(document.body) + "}]" +
     ",\"revision\":" + _w4_quote(document.revision) +
-    ",\"scope_digest\":" + _w4_quote(scope_digest) +
+    ",\"scope_digest\":" + _w4_quote(scope_digest)
+
+fn _w4_unsigned_json(document: DbfsWave4Document, scope_digest: text) -> text:
+    _w4_json_prefix(document, scope_digest) +
     ",\"visibility_digest\":" + _w4_quote(DBFS_W4_VISIBILITY) + "}"
 
 fn _w4_document_json(document: DbfsWave4Document, scope_digest: text) -> text:
-    val unsigned = _w4_unsigned_json(document, scope_digest)
+    val prefix = _w4_json_prefix(document, scope_digest)
+    val unsigned = prefix + ",\"visibility_digest\":" + _w4_quote(DBFS_W4_VISIBILITY) + "}"
     val hash = "sha256:" + sha256_text(unsigned)
-    unsigned.replace(",\"visibility_digest\":", ",\"scoped_content_hash\":" + _w4_quote(hash) + ",\"visibility_digest\":")
+    prefix + ",\"scoped_content_hash\":" + _w4_quote(hash) + ",\"visibility_digest\":" + _w4_quote(DBFS_W4_VISIBILITY) + "}"
 
 impl DbfsWave4Document:
     static fn of(document_id: text, revision: text, identifier: text, title: text,

@@ -37,7 +37,7 @@ class Layer:
         # aliased count would reach the array constructor. An out-of-range
         # layer starts empty (fail closed) instead of panicking.
         val total64 = width.to_i64() * height.to_i64()
-        val valid_dims = total64 > 0 and total64 <= 2147483647
+        val valid_dims = width > 0 and height > 0 and total64 > 0 and total64 <= 2147483647
         val total = if valid_dims: total64.to_i32() else: 0
         Layer(
             pixels: [0u32; total],
@@ -52,12 +52,14 @@ class Layer:
 
     static fn from_pixels(x: i32, y: i32, width: i32, height: i32, pixels: [u32]) -> Layer:
         """Create a layer from existing pixel data."""
+        val total64 = width.to_i64() * height.to_i64()
+        val valid_dims = width > 0 and height > 0 and total64 > 0 and total64 <= 2147483647 and pixels.len().to_i64() >= total64
         Layer(
-            pixels: pixels,
+            pixels: if valid_dims: pixels else: [],
             x: x,
             y: y,
-            width: width,
-            height: height,
+            width: if valid_dims: width else: 0,
+            height: if valid_dims: height else: 0,
             z_order: 0,
             opacity: 1.0,
             visible: true
@@ -66,12 +68,16 @@ class Layer:
     me set_pixel(lx: i32, ly: i32, color: u32):
         """Set a pixel in layer-local coordinates."""
         if lx >= 0 and lx < self.width and ly >= 0 and ly < self.height:
-            self.pixels[ly * self.width + lx] = color
+            val idx = ly.to_i64() * self.width.to_i64() + lx.to_i64()
+            if idx >= 0 and idx < self.pixels.len().to_i64():
+                self.pixels[idx] = color
 
     fn get_pixel(lx: i32, ly: i32) -> u32:
         """Get a pixel in layer-local coordinates."""
         if lx >= 0 and lx < self.width and ly >= 0 and ly < self.height:
-            return self.pixels[ly * self.width + lx]
+            val idx = ly.to_i64() * self.width.to_i64() + lx.to_i64()
+            if idx >= 0 and idx < self.pixels.len().to_i64():
+                return self.pixels[idx]
         0u32
 
     me fill(color: u32):
@@ -138,31 +144,48 @@ class Compositor:
             dst_w: Destination width in pixels
             dst_h: Destination height in pixels
         """
+        if dst_w <= 0 or dst_h <= 0:
+            return
+        val dst_total64 = dst_w.to_i64() * dst_h.to_i64()
+        if dst_total64 <= 0 or dst.len().to_i64() < dst_total64:
+            return
         var li = 0
         val layer_count = self.layers.len()
         while li < layer_count:
             val layer = self.layers[li]
-            if not layer.visible:
+            if not layer.visible or layer.width <= 0 or layer.height <= 0:
+                li = li + 1
+                continue
+            val src_total64 = layer.width.to_i64() * layer.height.to_i64()
+            if src_total64 <= 0 or layer.pixels.len().to_i64() < src_total64:
+                li = li + 1
+                continue
+            if not (layer.opacity > 0.0):
                 li = li + 1
                 continue
 
             val layer_has_opacity = layer.opacity < 1.0
+            val dst_w64 = dst_w.to_i64()
+            val dst_h64 = dst_h.to_i64()
+            val src_w64 = layer.width.to_i64()
+            val layer_x64 = layer.x.to_i64()
+            val layer_y64 = layer.y.to_i64()
 
             var ly = 0
             while ly < layer.height:
-                val dst_y = layer.y + ly
-                if dst_y < 0 or dst_y >= dst_h:
+                val dst_y = layer_y64 + ly.to_i64()
+                if dst_y < 0 or dst_y >= dst_h64:
                     ly = ly + 1
                     continue
 
                 var lx = 0
                 while lx < layer.width:
-                    val dst_x = layer.x + lx
-                    if dst_x < 0 or dst_x >= dst_w:
+                    val dst_x = layer_x64 + lx.to_i64()
+                    if dst_x < 0 or dst_x >= dst_w64:
                         lx = lx + 1
                         continue
 
-                    val src_idx = ly * layer.width + lx
+                    val src_idx = ly.to_i64() * src_w64 + lx.to_i64()
                     var src_color = layer.pixels[src_idx]
 
                     # Skip fully transparent pixels
@@ -173,7 +196,11 @@ class Compositor:
 
                     # Apply layer opacity
                     if layer_has_opacity:
-                        val scaled_a = _f32_to_i32(_i32_to_f32(src_a) * layer.opacity)
+                        var scaled_a = _f32_to_i32(_i32_to_f32(src_a) * layer.opacity)
+                        if scaled_a < 0:
+                            scaled_a = 0
+                        elif scaled_a > 255:
+                            scaled_a = 255
                         src_color = rgba(
                             color_r(src_color),
                             color_g(src_color),
@@ -181,7 +208,7 @@ class Compositor:
                             scaled_a
                         )
 
-                    val dst_idx = dst_y * dst_w + dst_x
+                    val dst_idx = dst_y * dst_w64 + dst_x
                     val dst_color = dst[dst_idx]
                     dst[dst_idx] = blend(src_color, dst_color)
 

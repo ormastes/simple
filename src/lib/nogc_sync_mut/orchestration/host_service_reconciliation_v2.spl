@@ -41,6 +41,14 @@ fn host_service_writer_v2(owner: HostCapacityOwnerV1) -> Result<bool, text>:
 fn host_service_inventory_match_v2(owner: HostCapacityOwnerV1, scope: ContainerHostScopeV2,
         entries: [ContainerServiceInventoryEntryV2]) -> Result<bool, text>:
     val digest = container_service_inventory_digest_v2("windows-docker-process", scope, entries)?
+    var reservations_by_id: Dict<text, [HostReservationV1]> = {}
+    for row in owner.ledger.reservations:
+        var bucket: [HostReservationV1] = if reservations_by_id.contains_key(row.operation_id):
+            reservations_by_id[row.operation_id]
+        else:
+            []
+        bucket.push(row)
+        reservations_by_id[row.operation_id] = bucket
     # Every observed native object needs an existing retained charge. Duplicate
     # native IDs/operations are rejected by the common complete-inventory digest.
     for entry in entries:
@@ -68,8 +76,8 @@ fn host_service_inventory_match_v2(owner: HostCapacityOwnerV1, scope: ContainerH
                 plan.physical_host_id != entry.scope.physical_host_id or plan.service_scope_id != entry.scope.service_scope_id):
             return Err("host-service-inventory-retained-request-mismatch")
         var charged = false
-        for row in owner.ledger.reservations:
-            if row.operation_id == operation.id:
+        if reservations_by_id.contains_key(operation.id):
+            for row in reservations_by_id[operation.id]:
                 if (row.state == HostReservationStateV1.Released or row.cpu_millis < entry.cpu_millis or
                         row.memory_bytes < entry.memory_bytes): return Err("host-service-inventory-not-charged")
                 charged = true
@@ -177,6 +185,9 @@ pub fn host_service_reconcile_v2(owner: HostCapacityOwnerV1,
     if completion_batch.is_err(): return HostServiceReconciliationTurnV2(current, current_container, nil, "", completion_batch.unwrap_err())
     val completions = completion_batch.unwrap().entries
     val child_barriers = completion_batch.unwrap().child_barriers
+    var present_ids: Dict<text, bool> = {}
+    for entry in entries:
+        present_ids[entry.runtime.operation_id] = true
     var rows: [HostReservationV1] = []
     var classifications: [SdnValue] = []
     for original in owner.ledger.reservations:
@@ -195,9 +206,7 @@ pub fn host_service_reconcile_v2(owner: HostCapacityOwnerV1,
         val abort = if operation.operation == "host_helper_reservation_v1": host_helper_reservation_abort_outcome_v1(intent, operation)
             else: host_reservation_abort_outcome_v1(intent, operation)
         if abort.is_err(): return HostServiceReconciliationTurnV2(current, current_container, nil, "", abort.unwrap_err())
-        var present = false
-        for entry in entries:
-            if entry.runtime.operation_id == operation.id: present = true
+        val present = present_ids.contains_key(operation.id)
         val no_effect = (not present and not child_barriers.contains_key(operation.id) and
             (state.state == "admitted" or (state.state == "cancelled" and state.outcome_digest == sha256_text(abort.unwrap()))))
         var completed_release = false

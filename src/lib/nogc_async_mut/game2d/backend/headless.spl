@@ -19,6 +19,7 @@ use std.common.engine.color.{EngineColor}
 use std.common.engine.ids.{TextureId}
 use std.common.engine.rect.{Rect2}
 use std.common.engine.math2d.{Vec2}
+use std.common.layout.text_metrics.{text_cell_width}
 use std.common.math.math.{math_cos, math_sin}
 use std.nogc_async_mut.engine.render.command.{RenderCommand, RenderCommandBuffer, FontId}
 use std.nogc_async_mut.game2d.backend.trait.{GameBackend, WindowConfig, Window, Event}
@@ -46,6 +47,9 @@ fn _abs(x: i64) -> i64:
     if x < 0: -x else: x
 
 
+val MAX_HEADLESS_PIXELS: i64 = 16_777_216
+val MAX_HEADLESS_RADIUS: i64 = 16_384
+
 class HeadlessBackend:
     fb: [i64]
     width: i64
@@ -58,6 +62,13 @@ class HeadlessBackend:
         # `common/image/ppm_decode.spl::encode_ppm_p6`) and made an 800x600
         # HeadlessBackend.create hang for minutes. See
         # doc/08_tracking/bug/jit_game2d_backend_method_dispatch_sigsegv_2026-07-02.md.
+        if width <= 0 or height <= 0 or width > MAX_HEADLESS_PIXELS / height:
+            return HeadlessBackend(
+                fb: [],
+                width: 0,
+                height: 0,
+                last_input: InputSnapshot.create()
+            )
         val n = width * height
         val fb: [i64] = [0; n]
         HeadlessBackend(
@@ -119,18 +130,26 @@ class HeadlessBackend:
             y = y + 1
 
     me _draw_rect_outlined(self, r: Rect2, c: EngineColor):
+        if r.width <= 0.0 or r.height <= 0.0 or self.width <= 0 or self.height <= 0:
+            return
         val packed = _pack_rgba(c)
         val x0 = r.x as i64
         val y0 = r.y as i64
         val x1 = (r.x + r.width) as i64 - 1
         val y1 = (r.y + r.height) as i64 - 1
-        var x = x0
-        while x <= x1:
+        if x1 < 0 or y1 < 0 or x0 >= self.width or y0 >= self.height:
+            return
+        val cx0 = if x0 < 0: 0 else: x0
+        val cy0 = if y0 < 0: 0 else: y0
+        val cx1 = if x1 >= self.width: self.width - 1 else: x1
+        val cy1 = if y1 >= self.height: self.height - 1 else: y1
+        var x = cx0
+        while x <= cx1:
             self._put_pixel(x, y0, packed)
             self._put_pixel(x, y1, packed)
             x = x + 1
-        var y = y0
-        while y <= y1:
+        var y = cy0
+        while y <= cy1:
             self._put_pixel(x0, y, packed)
             self._put_pixel(x1, y, packed)
             y = y + 1
@@ -159,6 +178,8 @@ class HeadlessBackend:
             guard = guard + 1
 
     me _draw_circle_outlined(self, cx: i64, cy: i64, r: i64, c: EngineColor):
+        if r < 0 or r > MAX_HEADLESS_RADIUS:
+            return
         val packed = _pack_rgba(c)
         var x = r
         var y: i64 = 0
@@ -179,12 +200,24 @@ class HeadlessBackend:
                 err = err + 1 - 2 * x
 
     me _draw_circle_filled(self, cx: i64, cy: i64, r: i64, c: EngineColor):
+        if r < 0 or r > MAX_HEADLESS_RADIUS or self.width <= 0 or self.height <= 0:
+            return
         val packed = _pack_rgba(c)
-        var dy = -r
-        while dy <= r:
-            var dx = -r
-            while dx <= r:
-                if dx * dx + dy * dy <= r * r:
+        val r2 = r * r
+        var dy_min = -r
+        var dy_max = r
+        if cy + dy_min < 0: dy_min = -cy
+        if cy + dy_max >= self.height: dy_max = (self.height - 1) - cy
+        var dx_min = -r
+        var dx_max = r
+        if cx + dx_min < 0: dx_min = -cx
+        if cx + dx_max >= self.width: dx_max = (self.width - 1) - cx
+        var dy = dy_min
+        while dy <= dy_max:
+            val dy2 = dy * dy
+            var dx = dx_min
+            while dx <= dx_max:
+                if dx * dx + dy2 <= r2:
                     self._put_pixel(cx + dx, cy + dy, packed)
                 dx = dx + 1
             dy = dy + 1
@@ -288,7 +321,7 @@ impl GameBackend for HeadlessBackend:
                 case DrawSpriteRotated(tid, _, dst, rot_rad, tint, _, _):
                     self._draw_sprite_sampled(tid, dst, rot_rad, tint)
                 case DrawText(_, content, pos, color, _):
-                    val w = content.len() * 8
+                    val w = text_cell_width(content) * 8
                     val r = Rect2(x: pos.x, y: pos.y, width: w * 1.0, height: 8.0)
                     self._draw_rect_filled(r, color)
                 case _:

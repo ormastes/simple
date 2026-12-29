@@ -442,8 +442,196 @@ impl MirLowering:
         """`value` as stored into an element of the array or dict `container`."""
         if self.place_is_list_v1(container):
             return self.literal_in_list_slot_v1(value, Some(HirType(kind: HirTypeKind.Any, span: value.span)))
-        if val container_type = self.enum_match_expr_type(container):
-            match container_type.kind:
+        var has_container_type = false
+        var container_type: HirType = HirType(kind: HirTypeKind.Error, span: container.span)
+        if val direct_type = self.enum_match_expr_type(container):
+            has_container_type = true
+            container_type = direct_type
+        if not has_container_type:
+            # Unwind Field / Index / TupleIndex / Unwrap / Try chains when
+            # `enum_match_expr_type` drops non-Named/Result container fields
+            # (or untyped field/index/unwrap chains) to None.
+            var step_kinds: [i64] = []
+            var step_fields: [text] = []
+            var step_indices: [HirExpr] = []
+            var step_slots: [i64] = []
+            var cursor: HirExpr = container
+            var walking = true
+            while walking:
+                match cursor.kind:
+                    case HirExprKind.Field(owner, field_name, _):
+                        val next_owner: HirExpr = owner
+                        step_kinds.push(1)
+                        step_fields.push(field_name)
+                        step_indices.push(container)
+                        step_slots.push(-1)
+                        cursor = next_owner
+                    case HirExprKind.Index(inner, idx_expr):
+                        val next_inner: HirExpr = inner
+                        val next_idx: HirExpr = idx_expr
+                        step_kinds.push(2)
+                        step_fields.push("")
+                        step_indices.push(next_idx)
+                        step_slots.push(-1)
+                        cursor = next_inner
+                    case HirExprKind.Unwrap(inner):
+                        val next_unwrap: HirExpr = inner
+                        step_kinds.push(3)
+                        step_fields.push("")
+                        step_indices.push(container)
+                        step_slots.push(-1)
+                        cursor = next_unwrap
+                    case HirExprKind.Try(inner):
+                        val next_try: HirExpr = inner
+                        step_kinds.push(3)
+                        step_fields.push("")
+                        step_indices.push(container)
+                        step_slots.push(-1)
+                        cursor = next_try
+                    case HirExprKind.TupleIndex(inner, slot_idx):
+                        val next_tup: HirExpr = inner
+                        step_kinds.push(4)
+                        step_fields.push("")
+                        step_indices.push(container)
+                        step_slots.push(slot_idx)
+                        cursor = next_tup
+                    case _:
+                        walking = false
+            if step_kinds.len() > 0:
+                var has_cur = false
+                var cur_type: HirType = HirType(kind: HirTypeKind.Error, span: container.span)
+                if val root_type = self.enum_match_expr_type(cursor):
+                    has_cur = true
+                    cur_type = root_type
+                elif val root_decl = self.receiver_declared_type(cursor):
+                    has_cur = true
+                    cur_type = root_decl
+                elif val root_mc = self.method_call_receiver_declared_type_v1(cursor):
+                    has_cur = true
+                    cur_type = root_mc
+                var si = step_kinds.len()
+                while si > 0 and has_cur:
+                    si = si - 1
+                    val step_kind = step_kinds[si]
+                    if step_kind == 1:
+                        val fname = step_fields[si]
+                        var field_owner_type: HirType = cur_type
+                        var unwrapping_owner = true
+                        while unwrapping_owner:
+                            match field_owner_type.kind:
+                                case HirTypeKind.Optional(narrowed_inner):
+                                    val inner_opt: HirType = narrowed_inner
+                                    field_owner_type = inner_opt
+                                case HirTypeKind.Ref(borrowed_inner, _):
+                                    val inner_ref: HirType = borrowed_inner
+                                    field_owner_type = inner_ref
+                                case _: unwrapping_owner = false
+                        match field_owner_type.kind:
+                            case HirTypeKind.Result(ok_ty, err_ty):
+                                if fname == "ok":
+                                    val next_ok: HirType = ok_ty
+                                    cur_type = next_ok
+                                elif fname == "err":
+                                    val next_err: HirType = err_ty
+                                    cur_type = next_err
+                                else:
+                                    has_cur = false
+                            case _:
+                                if val next_field_type = self.declared_field_hir_type_of_owner(field_owner_type, fname):
+                                    cur_type = next_field_type
+                                else:
+                                    has_cur = false
+                    elif step_kind == 2:
+                        var index_owner_type: HirType = cur_type
+                        var unwrapping_idx = true
+                        while unwrapping_idx:
+                            match index_owner_type.kind:
+                                case HirTypeKind.Optional(narrowed_inner):
+                                    val inner_opt: HirType = narrowed_inner
+                                    index_owner_type = inner_opt
+                                case HirTypeKind.Ref(borrowed_inner, _):
+                                    val inner_ref: HirType = borrowed_inner
+                                    index_owner_type = inner_ref
+                                case _: unwrapping_idx = false
+                        val idx_expr: HirExpr = step_indices[si]
+                        val is_range = match idx_expr.kind:
+                            case HirExprKind.Range(_, _, _, _): true
+                            case _: false
+                        match index_owner_type.kind:
+                            case HirTypeKind.Array(elem_ty, _):
+                                val next_elem: HirType = elem_ty
+                                cur_type = if is_range: HirType(kind: HirTypeKind.Array(next_elem, None), span: container.span) else: next_elem
+                            case HirTypeKind.Slice(elem_ty):
+                                val next_slice_elem: HirType = elem_ty
+                                cur_type = if is_range: HirType(kind: HirTypeKind.Array(next_slice_elem, None), span: container.span) else: next_slice_elem
+                            case HirTypeKind.Dict(_, val_ty):
+                                if is_range:
+                                    has_cur = false
+                                else:
+                                    val next_val: HirType = val_ty
+                                    cur_type = next_val
+                            case HirTypeKind.Tuple(tuple_elems):
+                                val tuple_slot = self.tuple_index_literal(idx_expr)
+                                if tuple_slot >= 0 and tuple_slot < tuple_elems.len():
+                                    val next_tup_elem: HirType = tuple_elems[tuple_slot]
+                                    cur_type = next_tup_elem
+                                else:
+                                    has_cur = false
+                            case _:
+                                has_cur = false
+                    elif step_kind == 3:
+                        var unwrap_owner_type: HirType = cur_type
+                        var unwrapping_ref = true
+                        while unwrapping_ref:
+                            match unwrap_owner_type.kind:
+                                case HirTypeKind.Ref(borrowed_inner, _):
+                                    val inner_ref: HirType = borrowed_inner
+                                    unwrap_owner_type = inner_ref
+                                case _: unwrapping_ref = false
+                        match unwrap_owner_type.kind:
+                            case HirTypeKind.Optional(inner_ty):
+                                val next_opt: HirType = inner_ty
+                                cur_type = next_opt
+                            case HirTypeKind.Result(ok_ty, _):
+                                val next_res: HirType = ok_ty
+                                cur_type = next_res
+                            case _:
+                                has_cur = false
+                    elif step_kind == 4:
+                        var tuple_owner_type: HirType = cur_type
+                        var unwrapping_tup = true
+                        while unwrapping_tup:
+                            match tuple_owner_type.kind:
+                                case HirTypeKind.Optional(narrowed_inner):
+                                    val inner_opt: HirType = narrowed_inner
+                                    tuple_owner_type = inner_opt
+                                case HirTypeKind.Ref(borrowed_inner, _):
+                                    val inner_ref: HirType = borrowed_inner
+                                    tuple_owner_type = inner_ref
+                                case _: unwrapping_tup = false
+                        val slot_idx = step_slots[si]
+                        match tuple_owner_type.kind:
+                            case HirTypeKind.Tuple(tuple_elems):
+                                if slot_idx >= 0 and slot_idx < tuple_elems.len():
+                                    val next_ti_elem: HirType = tuple_elems[slot_idx]
+                                    cur_type = next_ti_elem
+                                else:
+                                    has_cur = false
+                            case _:
+                                has_cur = false
+                if has_cur:
+                    has_container_type = true
+                    container_type = cur_type
+        if has_container_type:
+            var final_container_type: HirType = container_type
+            var unwrapping_final = true
+            while unwrapping_final:
+                match final_container_type.kind:
+                    case HirTypeKind.Ref(borrowed_inner, _):
+                        val inner_ref: HirType = borrowed_inner
+                        final_container_type = inner_ref
+                    case _: unwrapping_final = false
+            match final_container_type.kind:
                 case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element):
                     if element.kind == HirTypeKind.Any:
                         return self.literal_in_list_slot_v1(value, Some(HirType(kind: HirTypeKind.Any, span: value.span)))

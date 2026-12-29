@@ -1,0 +1,211 @@
+use std.spec.*
+use std.gc_async_mut.http.common.{format_headers, hex_to_int, index_of}
+use std.gc_async_mut.http.cookie.{parse_cookie_header, build_cookie, parse_set_cookie}
+use std.gc_async_mut.http.headers.{
+    is_chunked, get_content_length, encode_chunked, decode_chunked,
+    to_hex_text, header_is_hex_digits, header_find_char, parse_hex_text,
+    parse_range_header, parse_multipart, build_multipart,
+    deduplicate_headers_last_wins, validate_no_duplicate_singletons
+}
+use std.gc_async_mut.http.request.{parse_request, build_request}
+use std.gc_async_mut.http.response.{parse_response, create_redirect_response}
+use std.gc_async_mut.http.types.{is_error, parse_content_type}
+use std.gc_async_mut.http.url.{percent_encode_char}
+use std.gc_async_mut.http.utilities.{
+    build_basic_auth, build_bearer_auth, base64_encode_simple, base64_decode_simple, trim
+}
+use std.gc_async_mut.http.accept_encoding.{parse_accept_encoding}
+use std.gc_async_mut.http.auth.basic.{http_basic_encode, http_basic_parse}
+use std.gc_async_mut.http.auth.digest.{http_digest_make_challenge, http_digest_make_response, http_digest_verify}
+use std.crypto.types.{crypto_text_to_bytes, crypto_bytes_to_text}
+use std.gc_async_mut.http.h2.h2_parser.{h2_parse_frame_header, h2_parse_frame}
+use std.gc_async_mut.http.ws.ws_frame.{WsFrame, WsTextFrame}
+use std.gc_async_mut.http.ws.ws_parser.{ws_parse_frame_header, ws_parse_frame, ws_frame_wire_size}
+use std.gc_async_mut.http.ws.ws_writer.{ws_write_frame}
+
+describe "gc_async_mut/http common and cookie hardening":
+    it "drops CRLF, NUL, and malformed names in format_headers":
+        val formatted = format_headers([
+            ("Content-Type", "text/plain"),
+            ("X-Bad", "ok\r\nX-Injected: 1"),
+            ("X-Nul", "ok\0bad"),
+            ("Bad:Name", "v"),
+            ("Bad Name", "v"),
+            ("", "v")
+        ])
+        expect(formatted).to_equal("Content-Type: text/plain\r\n")
+        expect(format_headers([("X-Bad", "a\nb")])).to_equal("")
+
+    it "rejects multi-char and empty inputs in hex_to_int and handles index_of edges":
+        expect(hex_to_int("")).to_equal(0)
+        expect(hex_to_int("12")).to_equal(0)
+        expect(hex_to_int("ab")).to_equal(0)
+        expect(hex_to_int("f")).to_equal(15)
+        expect(hex_to_int("A")).to_equal(10)
+        expect(index_of("abc", "d", 10)).to_equal(-1)
+        expect(index_of("abc", "", 1)).to_equal(1)
+        expect(index_of("abc", "", 99)).to_equal(-1)
+
+    it "handles empty cookies and rejects CRLF/semicolon injection in build_cookie":
+        expect(parse_cookie_header("").length()).to_equal(0)
+        expect(parse_cookie_header("  ").length()).to_equal(0)
+        val pairs = parse_cookie_header("a=1;b=2; c=3")
+        expect(pairs.length()).to_equal(3)
+        expect(pairs[1][0]).to_equal("b")
+        expect(build_cookie("bad;name", "v", (None, None, None, false, false, None))).to_equal("")
+        expect(build_cookie("bad\r\nname", "v", (None, None, None, false, false, None))).to_equal("")
+        expect(build_cookie("k", "v; Secure", (None, None, None, false, false, None))).to_equal("")
+        expect(build_cookie("k", "v\r\nX: 1", (None, None, None, false, false, None))).to_equal("")
+        val built = build_cookie("sid", "abc", (60, "/;evil", "ex.com\r\nX: 1", true, false, "Lax"))
+        expect(built).to_equal("sid=abc; Max-Age=60; Secure; SameSite=Lax")
+        val sc = parse_set_cookie("sid=xyz;Max-Age=30;HttpOnly")
+        expect(sc[0]).to_equal("sid")
+        expect(sc[1]).to_equal("xyz")
+        expect(sc[2][0]).to_equal(30)
+        expect(sc[2][4]).to_equal(true)
+
+describe "gc_async_mut/http headers hardening":
+    it "checks exact final Transfer-Encoding token in is_chunked":
+        expect(is_chunked([("Transfer-Encoding", "chunked")])).to_equal(true)
+        expect(is_chunked([("Transfer-Encoding", "gzip, chunked")])).to_equal(true)
+        expect(is_chunked([("Transfer-Encoding", "xchunked")])).to_equal(false)
+        expect(is_chunked([("Transfer-Encoding", "chunked, identity")])).to_equal(false)
+        expect(is_chunked([("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "gzip")])).to_equal(false)
+
+    it "rejects conflicting or invalid Content-Length headers":
+        expect(get_content_length([])).to_equal(0)
+        expect(get_content_length([("Content-Length", "42")])).to_equal(42)
+        expect(get_content_length([("Content-Length", "42"), ("content-length", "42")])).to_equal(42)
+        expect(get_content_length([("Content-Length", "42"), ("Content-Length", "7")])).to_equal(-1)
+        expect(get_content_length([("Content-Length", "abc")])).to_equal(-1)
+
+    it "encodes and decodes UTF-8 chunked payloads by byte length":
+        val payload = "café"
+        val wire = encode_chunked(payload)
+        expect(wire).to_start_with("5\r\n")
+        expect(to_hex_text(-5)).to_equal("0")
+        match decode_chunked(wire):
+            Ok(decoded):
+                expect(decoded).to_equal(payload)
+            Err(msg):
+                fail("decode_chunked failed on UTF-8 payload: {msg}")
+        expect(decode_chunked("10000000000000000\r\nX\r\n\r\n").is_err()).to_equal(true)
+        expect(decode_chunked("5;ext=1\r\nhello\r\n0\r\n\r\n").unwrap()).to_equal("hello")
+
+    it "validates hex digits and parse_hex_text overflow safely":
+        expect(header_is_hex_digits("")).to_equal(false)
+        expect(header_is_hex_digits("09afAF")).to_equal(true)
+        expect(header_is_hex_digits("12g")).to_equal(false)
+        expect(header_is_hex_digits("é")).to_equal(false)
+        expect(header_find_char("é;x", ";")).to_equal(2)
+        expect(parse_hex_text("ff")).to_equal(255)
+        expect(parse_hex_text("8000000000000000")).to_equal(-1)
+        expect(parse_hex_text("12z")).to_equal(-1)
+
+    it "validates Range headers and rejects empty/CRLF multipart boundaries":
+        expect(parse_range_header("bytes=0-10").is_some()).to_equal(true)
+        expect(parse_range_header("bytes=0-").is_some()).to_equal(true)
+        expect(parse_range_header("bytes=-50").is_some()).to_equal(true)
+        expect(parse_range_header("bytes=-").is_none()).to_equal(true)
+        expect(parse_range_header("bytes=abc-def").is_none()).to_equal(true)
+        expect(parse_range_header("bytes=10-5").is_none()).to_equal(true)
+        expect(parse_multipart("a--b", "").length()).to_equal(0)
+        expect(parse_multipart("a--b", "bad\r\nbound").length()).to_equal(0)
+        expect(build_multipart([], "").byte_len()).to_equal(0)
+        expect(build_multipart([], "bad\nbound").byte_len()).to_equal(0)
+
+    it "deduplicates and validates duplicate singleton headers with Dict":
+        val dups = [("Host", "a.example"), ("X-A", "1"), ("host", "b.example"), ("X-A", "2")]
+        val deduped = deduplicate_headers_last_wins(dups)
+        expect(deduped.length()).to_equal(3)
+        expect(deduped[1][1]).to_equal("b.example")
+        expect(validate_no_duplicate_singletons(dups).is_err()).to_equal(true)
+        expect(validate_no_duplicate_singletons([("Host", "a.example"), ("X-A", "1")]).is_ok()).to_equal(true)
+
+describe "gc_async_mut/http request, response, types, url, utilities, accept_encoding":
+    it "parses header-only requests/responses and blocks CRLF injection in builders":
+        val req = parse_request("GET /a HTTP/1.1\r\nHost: example.com")
+        expect(req[3].length()).to_equal(1)
+        expect(req[4]).to_equal("")
+        expect(build_request("GET\r\nX: 1", "/", [], "")).to_equal("")
+        expect(build_request("GET", "/a HTTP/1.1\r\nX: 1", [], "")).to_equal("")
+        expect(build_request("", "/", [], "")).to_equal("")
+        val resp = parse_response("HTTP/1.1 200 OK\r\nX-Test: ok")
+        expect(resp[3].length()).to_equal(1)
+        expect(resp[4]).to_equal("")
+        expect(create_redirect_response("/ok\r\nSet-Cookie: evil=1")).to_equal("")
+        expect(create_redirect_response("/ok")).to_contain("Location: /ok\r\n")
+
+    it "bounds is_error to 4xx-5xx and parses case-insensitive charset":
+        expect(is_error(399)).to_equal(false)
+        expect(is_error(404)).to_equal(true)
+        expect(is_error(503)).to_equal(true)
+        expect(is_error(600)).to_equal(false)
+        val ct = parse_content_type("text/html; CHARSET=utf-8")
+        expect(ct[0]).to_equal("text/html")
+        expect(ct[1]).to_equal("utf-8")
+
+    it "encodes UTF-8 base64, rejects bad padding/CRLF auth, and trims byte-safely":
+        expect(percent_encode_char("é")).to_equal("%C3%A9")
+        expect(base64_encode_simple("café")).to_equal("Y2Fmw6k=")
+        expect(base64_decode_simple("===")).to_equal("")
+        expect(base64_decode_simple("AA=A")).to_equal("")
+        expect(base64_decode_simple("AA==AAAA")).to_equal("")
+        expect(base64_decode_simple("YWJj")).to_equal("abc")
+        expect(build_basic_auth("a:b", "pw")).to_equal("")
+        expect(build_basic_auth("a", "p\r\nw")).to_equal("")
+        expect(build_bearer_auth("tok\r\nX: 1")).to_equal("")
+        expect(build_bearer_auth("tok with space")).to_equal("")
+        expect(build_bearer_auth("good-token")).to_equal("Bearer good-token")
+        expect(trim("  café \t\r\n")).to_equal("café")
+
+    it "clamps huge Accept-Encoding q values without integer overflow":
+        val entries = parse_accept_encoding("gzip;q=99999999999999999999999999999")
+        expect(entries.len()).to_equal(1)
+        expect(entries[0].q).to_equal(1000)
+
+describe "gc_async_mut/http auth, h2, and ws hardening":
+    it "rejects invalid and mid-stream base64 padding in Basic auth":
+        expect(http_basic_parse(crypto_text_to_bytes("Basic AA=A")).is_none()).to_equal(true)
+        expect(http_basic_parse(crypto_text_to_bytes("Basic AA==AAAA")).is_none()).to_equal(true)
+        val encoded = http_basic_encode(crypto_text_to_bytes("alice"), crypto_text_to_bytes("pw"))
+        val parsed = http_basic_parse(encoded)
+        expect(parsed.is_some()).to_equal(true)
+        expect(crypto_bytes_to_text(parsed.0)).to_equal("alice")
+
+    it "rejects CRLF, quotes, colons, and unsupported algorithms/qop in Digest auth":
+        expect(http_digest_make_challenge("r\"x", "n", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r", "n\r\nX: 1", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r", "n", "SHA-1", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r", "n", "SHA-256", "auth-int")).to_equal("")
+        val bad_params = ("u:1", "r", "p", "SHA-256", "GET", "/", "n", "00000001", "c", "auth")
+        expect(http_digest_make_response(bad_params)).to_equal("")
+        val bad_verify = ("u:1", "r", "", "SHA-256", "GET", "/", "n", "00000001", "c", "auth", "deadbeef")
+        expect(http_digest_verify(bad_verify, "p")).to_equal(false)
+        val ok_challenge = http_digest_make_challenge("r:1", "n:2", "SHA-256", "auth")
+        expect(ok_challenge).to_contain("realm=\"r:1\"")
+
+    it "rejects zero promised stream ID, zero WINDOW_UPDATE increment, and huge offset in h2_parser":
+        # PUSH_PROMISE: length=4, type=5, flags=0, stream_id=1, promised_stream_id=0
+        val pp_zero: [u8] = [0, 0, 4, 5, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+        expect(h2_parse_frame(pp_zero, 0).is_none()).to_equal(true)
+        # WINDOW_UPDATE: length=4, type=8, flags=0, stream_id=0, increment=0
+        val wu_zero: [u8] = [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        expect(h2_parse_frame(wu_zero, 0).is_none()).to_equal(true)
+        # Huge offset must not overflow
+        expect(h2_parse_frame_header(wu_zero, 9223372036854775800).is_none()).to_equal(true)
+
+    it "guards WebSocket parser/writer overflow and short mask keys":
+        val msb_set_64: [u8] = [0x82, 127, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+        expect(ws_parse_frame(msb_set_64, 0).is_none()).to_equal(true)
+        expect(ws_parse_frame_header(msb_set_64, 9223372036854775807).is_none()).to_equal(true)
+        expect(ws_frame_wire_size(-1, false)).to_equal(-1)
+        expect(ws_frame_wire_size(9223372036854775807, true)).to_equal(-1)
+
+        val frame = WsFrame.Text(WsTextFrame(
+            fin: true, rsv1: false, rsv2: false, rsv3: false, payload: [65u8, 66u8, 67u8, 68u8, 69u8]
+        ))
+        val wire_short = ws_write_frame(frame, true, [0x01u8, 0x02u8])
+        expect(ws_parse_frame(wire_short, 0).is_some()).to_equal(true)
+        val wire_empty = ws_write_frame(frame, true, [])
+        expect(ws_parse_frame(wire_empty, 0).is_some()).to_equal(true)

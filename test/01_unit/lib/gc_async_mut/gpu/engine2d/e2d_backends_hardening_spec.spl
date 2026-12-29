@@ -1,0 +1,261 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/ffi_dispatch.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_software.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_webgpu.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_intel.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_intel_kernels.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_opengl.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_cuda.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_cuda_launch_args.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_opencl.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_rocm_runtime_ops.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_webgpu_proof.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_webgpu_proof_runtime_ops.spl 60%
+# @tag: unit, engine2d, hardening
+
+use std.spec.{describe, it, expect, step}
+use std.gc_async_mut.gpu.engine2d.ffi_dispatch.{select_backend_from_probes, select_backend_strict}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendProbeResult, BackendStatus}
+use std.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gc_async_mut.gpu.engine2d.backend_webgpu.{WebGpuBackend}
+use std.gpu.engine2d.backend_intel.{IntelBackend}
+use std.gpu.engine2d.backend_intel_kernels.{_align_up}
+use std.gpu.engine2d.backend_opengl.{OpenGLBackend}
+use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_backend_alloc, cuda_backend_free}
+use std.gpu.engine2d.backend_cuda_launch_args.{
+    cuda_launch_args_read_i32, cuda_launch_args_write_u8, cuda_launch_args_write_i64,
+    cuda_write_u32s_to_host, _read_u32_pixels_from_host, _write_u32_pixels_to_host,
+    _write_clear_launch_args, _write_rect_launch_args
+}
+use std.gpu.engine2d.backend_opencl.{
+    OpenClBackend, opencl_host_alloc, opencl_host_free,
+    opencl_host_read_i32, opencl_host_write_u8, opencl_host_write_i64
+}
+use std.gpu.engine2d.backend_rocm_runtime_ops.{
+    rocm_backend_device_name, rocm_backend_device_memory, rocm_backend_compile_hsaco,
+    rocm_backend_unload_module, rocm_backend_malloc, rocm_backend_free,
+    rocm_backend_memset, rocm_backend_get_function, rocm_backend_launch_kernel
+}
+use std.gpu.engine2d.backend_webgpu_proof_runtime_ops.{
+    backend_webgpu_proof_adapter_name, backend_webgpu_proof_adapter_backend,
+    backend_webgpu_proof_is_stub, backend_webgpu_proof_submit,
+    backend_webgpu_proof_present, backend_webgpu_proof_cleanup
+}
+use std.gpu.engine2d.backend_webgpu_proof.{WebGpuProofBackend}
+use std.gpu.engine2d.backend_qualcomm.{QualcommBackend}
+use std.gpu.engine2d.backend_rocm.{RocmBackend}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+
+describe "ffi_dispatch hardening":
+    it "returns a typed Failed result for empty probe list":
+        step("call select_backend_from_probes with empty list")
+        val empty: [BackendProbeResult] = []
+        val res = select_backend_from_probes(empty)
+        expect(res.status).to_equal(BackendStatus.Failed)
+        expect(res.available).to_equal(false)
+        expect(res.feature_gate).to_equal("probe_list_empty")
+
+    it "rejects empty or NUL-containing backend names in strict selection":
+        step("call select_backend_strict with empty and NUL-byte names")
+        val empty: [BackendProbeResult] = []
+        val r_empty = select_backend_strict(empty, "")
+        expect(r_empty.status).to_equal(BackendStatus.Failed)
+        expect(r_empty.feature_gate).to_equal("invalid_backend_name")
+        val r_nul = select_backend_strict(empty, "cuda\0evil")
+        expect(r_nul.status).to_equal(BackendStatus.Failed)
+        expect(r_nul.feature_gate).to_equal("invalid_backend_name")
+
+describe "SoftwareBackend hardening":
+    it "rejects zero, negative, and oversized framebuffer dimensions":
+        step("call init with invalid and oversized dimensions")
+        var sw = SoftwareBackend.create()
+        expect(sw.init(0, 16)).to_equal(false)
+        expect(sw.init(16, 0)).to_equal(false)
+        expect(sw.init(-4, 16)).to_equal(false)
+        expect(sw.init(16, -4)).to_equal(false)
+        expect(sw.init(40000, 16)).to_equal(false)
+        expect(sw.init(16, 40000)).to_equal(false)
+        expect(sw.init(20000, 20000)).to_equal(false)
+        expect(sw.initialized).to_equal(false)
+
+    it "initializes valid dimensions and guards negative mask coordinates":
+        step("init 8x8 surface, attach 4x4 mask, and draw outside mask bounds")
+        var sw = SoftwareBackend.create()
+        expect(sw.init(8, 8)).to_equal(true)
+        var mask: [u8] = [1u8; 16]
+        mask[0] = 0u8
+        sw.set_mask(mask, 4, 4)
+        sw.sw_set_pixel(0, 0, 0xFFFF0000u32)
+        sw.sw_set_pixel(5, 0, 0xFF00FF00u32)
+        val px = sw.read_pixels()
+        expect(px[0]).to_equal(0xFF000000u32)
+        expect(px[5]).to_equal(0xFF00FF00u32)
+        sw.shutdown()
+
+describe "WebGpuBackend hardening":
+    it "rejects invalid and oversized dimensions and resets state":
+        step("verify invalid init fails closed")
+        var b = WebGpuBackend.create()
+        expect(b.init(0, 8)).to_equal(false)
+        expect(b.init(-1, 8)).to_equal(false)
+        expect(b.init(40000, 8)).to_equal(false)
+        expect(b.init(20000, 20000)).to_equal(false)
+        expect(b.w).to_equal(0)
+        expect(b.h).to_equal(0)
+        expect(b.initialized).to_equal(false)
+
+    it "clamps clip region to framebuffer bounds to prevent OOB writes":
+        step("set negative/oversized clip and verify in_clip rejects out-of-bounds")
+        var b = WebGpuBackend.create()
+        b.init(8, 8)
+        b.set_clip(-5, -5, 40, 40)
+        expect(b.in_clip(-1, 0)).to_equal(false)
+        expect(b.in_clip(0, -1)).to_equal(false)
+        expect(b.in_clip(8, 0)).to_equal(false)
+        expect(b.in_clip(0, 8)).to_equal(false)
+        expect(b.in_clip(3, 3)).to_equal(true)
+        b.draw_rounded_rect(0, 0, 6, 6, -10, 0xFFFF0000u32)
+        b.draw_image(0, 0, 4, 4, [0xFF00FF00u32])
+        b.shutdown()
+        expect(b.w).to_equal(0)
+        expect(b.h).to_equal(0)
+
+describe "IntelBackend & kernel helper hardening":
+    it "guards _align_up against zero, negative, and overflow":
+        step("verify _align_up boundary inputs")
+        expect(_align_up(0, 256)).to_equal(0)
+        expect(_align_up(-10, 256)).to_equal(0)
+        expect(_align_up(100, 0)).to_equal(0)
+        expect(_align_up(100, -16)).to_equal(0)
+        expect(_align_up(9223372036854775800, 256)).to_equal(0)
+        expect(_align_up(256, 256)).to_equal(256)
+        expect(_align_up(257, 256)).to_equal(512)
+
+    it "rejects invalid dimensions and keeps uninitialized calls as safe no-ops":
+        step("verify IntelBackend init and uninitialized guards")
+        var b = IntelBackend.create()
+        expect(b.init(0, 16)).to_equal(false)
+        expect(b.init(40000, 16)).to_equal(false)
+        expect(b.init(20000, 20000)).to_equal(false)
+        b.clear(0xFFFFFFFFu32)
+        b.draw_rect(0, 0, 4, 4, 0xFFFFFFFFu32)
+        b.draw_rect_filled(0, 0, 4, 4, 0xFFFFFFFFu32)
+        b.draw_circle(2, 2, -3, 0xFFFFFFFFu32)
+        b.draw_image(0, 0, 2, 2, [0u32; 4])
+        b.present()
+        val rb = b.read_pixels_with_source()
+        expect(rb.pixels.len()).to_equal(0)
+        expect(rb.source).to_equal("not_initialized")
+
+describe "OpenGLBackend hardening":
+    it "rejects invalid dimensions and keeps uninitialized calls as safe no-ops":
+        step("verify OpenGLBackend init and uninitialized guards")
+        var b = OpenGLBackend.create()
+        expect(b.init(0, 16)).to_equal(false)
+        expect(b.init(-2, 16)).to_equal(false)
+        expect(b.init(40000, 16)).to_equal(false)
+        expect(b.init(20000, 20000)).to_equal(false)
+        b.clear(0xFFFFFFFFu32)
+        b.draw_rect(0, 0, 4, 4, 0xFFFFFFFFu32)
+        b.draw_image(0, 0, 4, 4, [0u32])
+        b.present()
+        val rb = b.read_pixels_with_source()
+        expect(rb.pixels.len()).to_equal(0)
+        expect(rb.source).to_equal("not_initialized")
+
+describe "CUDA & OpenCL host helper hardening":
+    it "guards cuda_backend_alloc/free and launch arg helpers on invalid inputs":
+        step("verify null, negative, and oversized args fail safely")
+        expect(cuda_backend_alloc(0)).to_equal(0)
+        expect(cuda_backend_alloc(-16)).to_equal(0)
+        expect(cuda_backend_alloc(500000000)).to_equal(0)
+        cuda_backend_free(0, 16)
+        cuda_backend_free(-1, 16)
+        expect(cuda_launch_args_read_i32(0, 0)).to_equal(0)
+        expect(cuda_launch_args_read_i32(100, -4)).to_equal(0)
+        cuda_launch_args_write_u8(0, 0, 1)
+        cuda_launch_args_write_i64(0, 0, 1)
+        expect(cuda_write_u32s_to_host(0, [1u32])).to_equal(false)
+        expect(_read_u32_pixels_from_host(0, 10).len()).to_equal(0)
+        expect(_read_u32_pixels_from_host(128, -5).len()).to_equal(0)
+        expect(_read_u32_pixels_from_host(128, 200000000).len()).to_equal(0)
+        _write_u32_pixels_to_host(0, [1u32], 1)
+        _write_clear_launch_args(0, 0, 0, 0u32, 4, 4)
+        _write_rect_launch_args(0, 0, 0, 0, 0, 4, 4, 0u32, 4, 4)
+
+    it "rejects oversized dimensions in CudaBackend.init_with_session":
+        step("call init_with_session with oversized dimensions")
+        var b = CudaBackend.create()
+        val sess = CudaSession.create()
+        expect(b.init_with_session(40000, 16, sess)).to_equal(false)
+        expect(b.init_with_session(20000, 20000, sess)).to_equal(false)
+        expect(b.init_with_session_borrowed_fb(4, 4, sess, -1)).to_equal(false)
+
+    it "guards opencl_host_alloc/free and read/write helpers on invalid inputs":
+        step("verify opencl host helpers reject invalid sizes and null pointers")
+        expect(opencl_host_alloc(0)).to_equal(0)
+        expect(opencl_host_alloc(-8)).to_equal(0)
+        expect(opencl_host_alloc(500000000)).to_equal(0)
+        opencl_host_free(0, 8)
+        opencl_host_free(-1, 8)
+        expect(opencl_host_read_i32(0, 0)).to_equal(0)
+        expect(opencl_host_read_i32(64, -4)).to_equal(0)
+        opencl_host_write_u8(0, 0, 1)
+        opencl_host_write_i64(0, 0, 1)
+
+describe "ROCm runtime ops hardening":
+    it "rejects negative device indices, invalid alloc sizes, NUL strings, and bad launch dims":
+        step("exercise all rocm_backend_* guards")
+        expect(rocm_backend_device_name(-1)).to_equal("")
+        expect(rocm_backend_device_memory(-1)).to_equal(0)
+        expect(rocm_backend_compile_hsaco("")).to_equal(0)
+        expect(rocm_backend_compile_hsaco("bad\0src")).to_equal(0)
+        rocm_backend_unload_module(0)
+        rocm_backend_unload_module(-1)
+        expect(rocm_backend_malloc(0)).to_equal(0)
+        expect(rocm_backend_malloc(-4)).to_equal(0)
+        expect(rocm_backend_malloc(500000000)).to_equal(0)
+        rocm_backend_free(0)
+        rocm_backend_free(-1)
+        expect(rocm_backend_memset(0, 0, 16)).to_equal(false)
+        expect(rocm_backend_memset(16, 0, -1)).to_equal(false)
+        expect(rocm_backend_memset(16, 0, 0)).to_equal(true)
+        expect(rocm_backend_get_function(0, "k")).to_equal(0)
+        expect(rocm_backend_get_function(1, "")).to_equal(0)
+        expect(rocm_backend_get_function(1, "k\0bad")).to_equal(0)
+        val no_args: [i64] = []
+        expect(rocm_backend_launch_kernel(0, 1, 1, 1, 1, 1, 1, 0, no_args)).to_equal(false)
+        expect(rocm_backend_launch_kernel(1, 0, 1, 1, 1, 1, 1, 0, no_args)).to_equal(false)
+        expect(rocm_backend_launch_kernel(1, 1, 1, 1, 64, 64, 1, 0, no_args)).to_equal(false)
+        expect(rocm_backend_launch_kernel(1, 1, 1, 1, 1, 1, 1, -1, no_args)).to_equal(false)
+
+describe "WebGPU proof & Qualcomm/ROCm backend hardening":
+    it "rejects zero and negative handles in webgpu proof runtime ops":
+        step("verify handle <= 0 and cmd_count < 0 guards")
+        expect(backend_webgpu_proof_adapter_name(-1)).to_equal("none")
+        expect(backend_webgpu_proof_adapter_backend(-1)).to_equal("null")
+        expect(backend_webgpu_proof_is_stub(-1)).to_equal(true)
+        expect(backend_webgpu_proof_submit(-1, 1)).to_equal("error: no device")
+        expect(backend_webgpu_proof_submit(1, -5)).to_equal("error: invalid command count")
+        expect(backend_webgpu_proof_present(-1)).to_equal("error: no device")
+        expect(backend_webgpu_proof_cleanup(-1)).to_equal(0)
+
+    it "guards WebGpuProofBackend surface dimensions and command counts":
+        step("check uninitialized and invalid parameter rejections")
+        var wp = WebGpuProofBackend.create()
+        expect(wp.create_surface(0, 10)).to_equal("error: not initialized")
+        wp.initialized = true
+        expect(wp.create_surface(0, 10)).to_equal("error: invalid surface dimensions")
+        expect(wp.create_surface(40000, 10)).to_equal("error: invalid surface dimensions")
+        expect(wp.create_surface(20000, 20000)).to_equal("error: surface exceeds pixel cap")
+        expect(wp.submit_commands(-1)).to_equal("error: invalid command count")
+        wp.initialized = false
+
+    it "keeps uninitialized QualcommBackend and RocmBackend draws safe":
+        step("verify uninitialized draw methods are safe no-ops")
+        var qb = QualcommBackend.create()
+        qb.clear(0xFFFFFFFFu32)
+        qb.draw_rect_filled(0, 0, 4, 4, 0xFFFFFFFFu32)
+        var rb = RocmBackend.create()
+        rb.draw_rect(0, 0, 0, 4, 0xFFFFFFFFu32)
+        rb.draw_circle(0, 0, -2, 0xFFFFFFFFu32)
+        expect(rb.initialized).to_equal(false)

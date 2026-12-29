@@ -265,18 +265,20 @@ fn _simple_web_node_target_key(
     if node_index < 0 or node_index >= nodes.len():
         return ""
     var body = node_index
-    while body >= 0 and nodes[body].tag != "body":  # cpu-lane-loop-ok: ancestor walk from a node up to <body>; bound is tree depth, not an element count - flagged by the gate's any-loop-header approximation of the design's bound-based rule
+    var body_steps = 0
+    while body >= 0 and body < nodes.len() and body_steps <= nodes.len() and nodes[body].tag != "body":  # cpu-lane-loop-ok: ancestor walk from a node up to <body>; bound is tree depth, not an element count - flagged by the gate's any-loop-header approximation of the design's bound-based rule
+        body_steps = body_steps + 1
         body = nodes[body].parent.to_i32()
-    if body < 0:
+    if body < 0 or body >= nodes.len() or nodes[body].tag != "body":
         return ""
     if node_index == body:
         return "path:"
     var reversed: [i32] = [0; nodes.len()]
     var depth = 0
     var current = node_index
-    while current != body and current >= 0:  # cpu-lane-loop-ok: ancestor walk emitting one path ordinal per level; bound is tree depth - flagged by the gate's any-loop-header approximation of the design's bound-based rule
+    while current != body and current >= 0 and current < nodes.len() and depth < nodes.len():  # cpu-lane-loop-ok: ancestor walk emitting one path ordinal per level; bound is tree depth - flagged by the gate's any-loop-header approximation of the design's bound-based rule
         val parent = nodes[current].parent.to_i32()
-        if parent < 0:
+        if parent < 0 or parent >= child_index.first_child.len():
             return ""
         val ordinal = _simple_web_element_child_ordinal(
             nodes, child_index, parent, current
@@ -286,6 +288,8 @@ fn _simple_web_node_target_key(
         reversed[depth] = ordinal
         depth = depth + 1
         current = parent
+    if current != body:
+        return ""
     var path = "path:"
     var part = depth - 1
     while part >= 0:  # cpu-lane-loop-ok: reverses the depth-many path ordinals collected above into the target-key text; bound is tree depth, not an element count
@@ -320,7 +324,9 @@ class _SimpleWebAnimationFrameIndex:
     # Whether the node has a box: no display:none on it or above it.
     fn rendered(index: i32, styles: [Style]) -> bool:
         var at = index
-        while at >= 0:  # cpu-lane-loop-ok: the ancestors of one animated node
+        var steps = 0
+        while at >= 0 and at < styles.len() and at < self.nodes.len() and steps <= styles.len():  # cpu-lane-loop-ok: the ancestors of one animated node
+            steps = steps + 1
             if styles[at].display == "none":
                 return false
             at = self.nodes[at].parent as i32
@@ -423,8 +429,16 @@ pub fn _simple_web_hit_target_node(
                 i = i + 1
                 continue
             val at = simple_web_transform_point(inv, x.to_f64() + 0.5, y.to_f64() + 0.5)
-            hit_x = at[0].floor() as i64
-            hit_y = at[1].floor() as i64
+            if at[0] != at[0] or at[1] != at[1]:
+                i = i + 1
+                continue
+            val ax = at[0].floor()
+            val ay = at[1].floor()
+            if ax > 2147483647.0 or ax < -2147483648.0 or ay > 2147483647.0 or ay < -2147483648.0:
+                i = i + 1
+                continue
+            hit_x = ax as i64
+            hit_y = ay as i64
         val box_x = boxes.bx[i].to_i64()
         val box_y = boxes.by[i].to_i64()
         val inside = (

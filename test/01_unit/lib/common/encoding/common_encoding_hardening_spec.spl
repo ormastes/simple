@@ -1,0 +1,193 @@
+# Focused hardening regression spec for src/lib/common/encoding/**.
+
+use std.spec.{describe, it, expect}
+use std.common.encoding.cbor.{cbor_encode_text, cbor_decode_text}
+use std.common.encoding.bson.{BsonValue, bson_encode, bson_decode}
+use std.common.encoding.protobuf.{pb_decode_zigzag, pb_encode_zigzag}
+use std.common.encoding.protobuf_wire.{pb_bytes_to_text}
+use std.common.encoding.reed_solomon.{rs_decode}
+use std.common.encoding.bencode.{bencode_encode_dict}
+use std.common.encoding.codec.{decode, Encoding}
+use std.common.encoding.ini.{ini_parse, ini_encode}
+use std.common.encoding.toml.{toml_parse, toml_get, toml_get_array, toml_encode}
+use std.common.encoding.yaml.{yaml_encode_scalar, yaml_encode_mapping, yaml_parse}
+use std.common.encoding.char_mode.{set_char_mode, char_mode, CharMode}
+use std.common.encoding.text_ops.{text_slice_mode, text_char_at_mode}
+use std.common.encoding.font_registry.{register_selected_font_fixture_with_env, clear_registered_selected_font_fixtures}
+use std.common.encoding.font_cldr_rank.{cldr_scan_language_population, cldr_scan_likely_scripts}
+use std.common.encoding.sfnt.{parse_ttc_offset_table, sfnt_ttc_extract_face}
+use std.common.encoding.sfnt_gpos_kern.{sfnt_gpos_kern_subtables, sfnt_gpos_pair_value_groups}
+use std.common.encoding.sfnt_instance.{sfnt_weight_axis_range, sfnt_weight_coordinates}
+use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_coverage}
+use std.common.encoding.sfnt_af_latin.{af_latin_scaled_metrics, af_style_hint_prepared, AF_STYLE_LATN}
+
+val I64_MAX_VAL: i64 = 9223372036854775807
+val I64_MIN_VAL: i64 = -9223372036854775807 - 1
+
+describe "CBOR UTF-8 hardening":
+    it "round-trips multi-byte UTF-8 text without byte truncation or mojibake":
+        for sample in ["café", "€", "日本語", "a—b"]:
+            val enc = cbor_encode_text(sample)
+            val dec = cbor_decode_text(enc, 0)
+            expect(dec[0]).to_equal(sample)
+            expect(dec[1]).to_equal(enc.len())
+
+describe "BSON hardening":
+    it "round-trips multi-byte UTF-8 strings and keys":
+        val doc = BsonValue.Doc([("café", BsonValue.Str("日本語"))])
+        val enc = bson_encode(doc)
+        expect(enc.is_ok()).to_equal(true)
+        val dec = bson_decode(enc.unwrap())
+        expect(dec.is_ok()).to_equal(true)
+        match dec.unwrap():
+            case BsonValue.Doc(pairs):
+                expect(pairs.len()).to_equal(1)
+                expect(pairs[0].0).to_equal("café")
+                match pairs[0].1:
+                    case BsonValue.Str(s):
+                        expect(s).to_equal("日本語")
+                    case _:
+                        expect(false).to_equal(true)
+            case _:
+                expect(false).to_equal(true)
+
+    it "rejects embedded NUL in keys and regexes":
+        val bad_key = BsonValue.Doc([("a\x00b", BsonValue.Int32(1))])
+        expect(bson_encode(bad_key).is_err()).to_equal(true)
+        val bad_re = BsonValue.Doc([("r", BsonValue.Regex("a\x00b", "i"))])
+        expect(bson_encode(bad_re).is_err()).to_equal(true)
+
+    it "rejects wrong ObjectId and Decimal128 lengths":
+        val bad_oid = BsonValue.Doc([("id", BsonValue.ObjectId([1u8, 2u8]))])
+        expect(bson_encode(bad_oid).is_err()).to_equal(true)
+        val bad_dec = BsonValue.Doc([("d", BsonValue.Decimal128([1u8]))])
+        expect(bson_encode(bad_dec).is_err()).to_equal(true)
+
+describe "Protobuf and Reed-Solomon hardening":
+    it "decodes zigzag sign bit correctly for i64 min and max":
+        expect(pb_decode_zigzag(pb_encode_zigzag(I64_MIN_VAL))).to_equal(I64_MIN_VAL)
+        expect(pb_decode_zigzag(pb_encode_zigzag(I64_MAX_VAL))).to_equal(I64_MAX_VAL)
+        expect(pb_decode_zigzag(-1)).to_equal(I64_MIN_VAL)
+        expect(pb_decode_zigzag(-2)).to_equal(I64_MAX_VAL)
+
+    it "decodes valid UTF-8 bytes in pb_bytes_to_text without mojibake":
+        expect(pb_bytes_to_text([99, 97, 102, 0xC3, 0xA9], 0, 5)).to_equal("café")
+
+    it "rejects negative i64::MIN parity_count in rs_decode without overflow":
+        val buf: [u8] = [1u8, 2u8, 3u8, 4u8]
+        expect(rs_decode(buf, I64_MIN_VAL, []).is_err()).to_equal(true)
+
+describe "Bencode and Codec hardening":
+    it "sorts bencode dict keys by raw content and guards parallel lengths":
+        val enc = bencode_encode_dict(["10:zzzzzzzzzz", "2:aa"], ["i1e", "i2e"])
+        expect(enc).to_equal("d2:aai2e10:zzzzzzzzzzi1ee")
+        val safe = bencode_encode_dict(["1:a", "1:b"], ["i1e"])
+        expect(safe).to_equal("d1:ai1ee")
+
+    it "preserves valid ASCII control bytes in decode_ascii":
+        val decoded = decode([0x07, 0x08, 0x1B, 0x7F], Encoding.Ascii)
+        expect(decoded.byte_len()).to_equal(4)
+        expect(decoded.byte_at(0)).to_equal(0x07)
+        expect(decoded.byte_at(1)).to_equal(0x08)
+        expect(decoded.byte_at(2)).to_equal(0x1B)
+        expect(decoded.byte_at(3)).to_equal(0x7F)
+
+describe "INI, TOML, and YAML injection hardening":
+    it "prevents CRLF/delimiter injection in INI parsing and encoding":
+        val parsed = ini_parse("[a]b]\nk = 1\n[ok]\nv = 2\n")
+        expect(parsed.len()).to_equal(2)
+        val encoded = ini_encode([
+            ["user]\n[admin", "role", "root"],
+            ["app", "bad", "ok\n[admin]\nrole = root"],
+            ["app", "good", "hello"]
+        ])
+        expect(encoded.contains("[admin]")).to_equal(false)
+        expect(encoded.contains("good = hello")).to_equal(true)
+
+    it "rejects bad escapes and malformed commas in TOML and blocks encoder injection":
+        expect(toml_get(toml_parse("a = \"bad\\q\"\n"), "a")).to_equal("")
+        expect(toml_get(toml_parse("a = \"ok\\r\\n\"\n"), "a")).to_equal("ok\r\n")
+        expect(toml_get_array(toml_parse("a = [1,,2]\n"), "a").len()).to_equal(0)
+        expect(toml_get_array(toml_parse("a = [,1]\n"), "a").len()).to_equal(0)
+        expect(toml_get_array(toml_parse("a = [1 2]\n"), "a").len()).to_equal(0)
+        val encoded = toml_encode([
+            ["bad=key", "string", "1"],
+            ["s", "string", "a\r[admin]\rrole = \"root\""],
+            ["arr", "array", "1]\nrole = \"root"],
+            ["flag", "bool", "true\nrole = \"root"],
+            ["num", "int", "42\nrole = \"root"],
+            ["ok", "int", "7"]
+        ])
+        expect(encoded.contains("\\r")).to_equal(true)
+        expect(encoded.contains("\r")).to_equal(false)
+        expect(encoded.contains("bad=key")).to_equal(false)
+        expect(encoded.contains("arr =")).to_equal(false)
+        expect(encoded.contains("flag =")).to_equal(false)
+        expect(encoded.contains("num =")).to_equal(false)
+        expect(encoded.contains("ok = 7")).to_equal(true)
+
+    it "quotes indicator keys, YAML 1.1 keywords, and control chars":
+        expect(yaml_encode_scalar("True")).to_equal("\"True\"")
+        expect(yaml_encode_scalar("Yes")).to_equal("\"Yes\"")
+        expect(yaml_encode_scalar("on")).to_equal("\"on\"")
+        expect(yaml_encode_scalar("&anchor")).to_equal("\"&anchor\"")
+        expect(yaml_encode_scalar("*alias")).to_equal("\"*alias\"")
+        expect(yaml_encode_scalar("a\x00b")).to_equal("\"a\\x00b\"")
+        val mapped = yaml_encode_mapping([("a: 1\nadmin", "true")])
+        expect(mapped.contains("\nadmin:")).to_equal(false)
+        expect(mapped.starts_with("\"a: 1\\nadmin\":")).to_equal(true)
+
+describe "Text ops, font registry, and CLDR hardening":
+    it "clamps negative start in FullUnicode text_slice_mode and handles UTF-8 boundaries":
+        val prev = char_mode()
+        set_char_mode(CharMode.FullUnicode)
+        expect(text_slice_mode("hello", -1, 3)).to_equal("hel")
+        expect(text_slice_mode("café", -1, 3)).to_equal("caf")
+        expect(text_char_at_mode("café", 3)).to_equal("é")
+        set_char_mode(prev)
+
+    it "rejects path traversal and NUL in font fixture registration":
+        clear_registered_selected_font_fixtures()
+        val blob: [u8] = [0u8, 1u8, 0u8, 0u8]
+        expect(register_selected_font_fixture_with_env("assets/../evil.ttf", "Bad", blob, ".", "test").valid).to_equal(false)
+        expect(register_selected_font_fixture_with_env("/abs/evil.ttf", "Bad", blob, ".", "test").valid).to_equal(false)
+        expect(register_selected_font_fixture_with_env("assets/a\x00b.ttf", "Bad", blob, ".", "test").valid).to_equal(false)
+
+    it "prevents attribute/CDATA tag smuggling and self-closing territory leak in CLDR":
+        val smuggled = "<other attr=\"<territory type='XX' population='999' literacyPercent='100'>\"/>"
+        expect(cldr_scan_language_population(smuggled).is_err()).to_equal(true)
+        val cdata = "<![CDATA[<likelySubtag from=\"en\" to=\"en_Arab\"/>]]>"
+        val likely = cldr_scan_likely_scripts(cdata)
+        expect(likely.is_err()).to_equal(true)
+        val self_close = "<territory type=\"US\" population=\"100\" literacyPercent=\"90\"/><languagePopulation type=\"en\" populationPercent=\"100\"/>"
+        expect(cldr_scan_language_population(self_close).is_err()).to_equal(true)
+        val garbage = "<territory type=\"US\" population=\"100\" / garbage=\"x\"><languagePopulation type=\"en\" populationPercent=\"100\"/></territory>"
+        expect(cldr_scan_language_population(garbage).is_err()).to_equal(true)
+
+describe "SFNT bounds hardening":
+    it "rejects overlapping tables inside a TTC face":
+        var ttc: [u8] = [0u8; 64]
+        ttc[0] = 0x74u8; ttc[1] = 0x74u8; ttc[2] = 0x63u8; ttc[3] = 0x66u8
+        ttc[11] = 1u8
+        ttc[15] = 16u8
+        ttc[16] = 0u8; ttc[17] = 1u8; ttc[18] = 0u8; ttc[19] = 0u8
+        ttc[21] = 2u8
+        # Table 0: tag 'head', offset 60, len 4
+        ttc[28] = 0x68u8; ttc[29] = 0x65u8; ttc[30] = 0x61u8; ttc[31] = 0x64u8
+        ttc[39] = 60u8; ttc[43] = 4u8
+        # Table 1: tag 'cmap', offset 60, len 4 (overlaps Table 0)
+        ttc[44] = 0x63u8; ttc[45] = 0x6Du8; ttc[46] = 0x61u8; ttc[47] = 0x70u8
+        ttc[55] = 60u8; ttc[59] = 4u8
+        expect(parse_ttc_offset_table(ttc, 0).is_none()).to_equal(true)
+        expect(sfnt_ttc_extract_face(ttc, 0).len()).to_equal(0)
+
+    it "handles empty/truncated blobs safely in GPOS, instance, glyf, and af_latin":
+        val empty: [u8] = []
+        expect(sfnt_gpos_kern_subtables(empty)).to_equal([0])
+        expect(sfnt_gpos_pair_value_groups(empty, 0).len()).to_equal(0)
+        expect(sfnt_weight_axis_range(empty).len()).to_equal(0)
+        expect(sfnt_weight_coordinates(empty, 400).len()).to_equal(0)
+        expect(sfnt_aaa_fill_path_coverage([], [], [], -5, 10).len()).to_equal(0)
+        expect(sfnt_aaa_fill_path_coverage([], [], [], 5000, 5000).len()).to_equal(0)
+        expect(af_latin_scaled_metrics([], 1024).len()).to_equal(0)
+        expect(af_style_hint_prepared(AF_STYLE_LATN, [[1, 1000, 0, 0], [], [], [], [0], [], [], []], [0; 40], [0; 20], true).len()).to_equal(0)

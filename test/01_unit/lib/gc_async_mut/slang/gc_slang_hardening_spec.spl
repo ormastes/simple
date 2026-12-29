@@ -1,0 +1,200 @@
+# @cover src/lib/gc_async_mut/slang/ 10%
+"""
+## Purpose and audience
+Focused security, robustness, overflow, and bounds regression specs for
+`std.gc_async_mut.slang`. Audience: engineers maintaining slang loaders,
+serving handlers, runners, and pure tensor execution.
+
+## Compatibility and limitations
+Exercises pure validation paths and temporary fixture directories under
+`build/test/gc_slang_hardening/`; requires no native shim or GPU.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write}
+use std.common.base_encoding.{base_encoding_facade_text_to_bytes as text_to_bytes}
+use std.common.json.parser.{json_parse_with_error}
+
+use std.gc_async_mut.slang.host.slang_host.{parse_int_text, parse_meminfo_bytes, parse_vm_stat_available_pages, darwin_available_bytes, host_read_bytes_at}
+use std.gc_async_mut.slang.model_executor.model_loader.weight_utils.{Dtype, tensor_byte_len}
+use std.gc_async_mut.slang.model_executor.model_loader.manifest.{parse_manifest, serialize_manifest}
+use std.gc_async_mut.slang.model_executor.model_loader.tensor_pack.{TensorPack, TensorInfo, ChunkInfo, plan_chunks}
+use std.gc_async_mut.slang.model_executor.model_loader.safetensors.{parse_safetensors_header}
+use std.gc_async_mut.slang.model_executor.model_loader.memory_budget.{check_fit_with_available, estimate_runtime_overhead_bytes}
+use std.gc_async_mut.slang.model_executor.model_loader.streamer.{plan_stream}
+use std.gc_async_mut.slang.model_executor.model_loader.streaming_readiness.{SlangStreamingReadiness, slang_streaming_readiness_jsonl_event}
+use std.gc_async_mut.slang.modality.video_frames.{video_frame_filter, video_seconds_text, video_temp_path}
+use std.gc_async_mut.slang.modality.kind_registry.{resolve_kind}
+use std.gc_async_mut.slang.model_executor.runners.tts_runner.{tts_vocoder_path}
+use std.gc_async_mut.slang.model_executor.runners.sd_runner.{sd_parse_size}
+use std.gc_async_mut.slang.model_executor.runners.istft.{IstftParams, hann_window, embd_to_audio}
+use std.gc_async_mut.slang.entrypoints.openai.protocol.{json_int_field, json_stop_sequences, openai_error_response, openai_chat_completion_response_finish, openai_chat_chunk_sse}
+use std.gc_async_mut.slang.entrypoints.openai.serving_models.{SlangModelEntry}
+use std.gc_async_mut.slang.entrypoints.openai.serving_chat.{model_not_runnable_response, engine_refusal_response}
+use std.gc_async_mut.slang.entrypoints.openai.serving.serving_transcriptions.{transcription_response}
+use std.gc_async_mut.slang.engine.llm_engine.{engine_set_lib_path}
+
+fn _push_ascii(buf: [u8], s: text) -> [u8]:
+    var out = buf
+    for b in text_to_bytes(s):
+        out.push(b)
+    out
+
+fn _push_u64_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    var rem = v
+    var i = 0
+    while i < 8:
+        out.push((rem % 256) as u8)
+        rem = rem / 256
+        i = i + 1
+    out
+
+fn _build_safetensors(header_json: text, payload_len: i64) -> [u8]:
+    var buf: [u8] = []
+    buf = _push_u64_le(buf, header_json.len() as i64)
+    buf = _push_ascii(buf, header_json)
+    var i = 0
+    while i < payload_len:
+        buf.push(0 as u8)
+        i = i + 1
+    buf
+
+fn _fixture_dir(name: text) -> text:
+    val dir = "build/test/gc_slang_hardening/" + name
+    dir_remove_all(dir)
+    dir_create_all(dir)
+    dir
+
+describe "slang path traversal and NUL rejection":
+    it "rejects traversal and absolute chunk paths in parse_manifest":
+        val trav = "{\"schema_version\":0,\"model_id\":\"m\",\"revision\":\"v0\",\"preferred_chunk_bytes\":4096,\"digest_algo\":\"sha256\",\"chunks\":[{\"id\":0,\"relative_path\":\"../../etc/passwd\",\"byte_len\":0,\"digest_hex\":\"\"}],\"tensors\":[]}"
+        val abs_p = "{\"schema_version\":0,\"model_id\":\"m\",\"revision\":\"v0\",\"preferred_chunk_bytes\":4096,\"digest_algo\":\"sha256\",\"chunks\":[{\"id\":0,\"relative_path\":\"/etc/passwd\",\"byte_len\":0,\"digest_hex\":\"\"}],\"tensors\":[]}"
+        val bslash = "{\"schema_version\":0,\"model_id\":\"m\",\"revision\":\"v0\",\"preferred_chunk_bytes\":4096,\"digest_algo\":\"sha256\",\"chunks\":[{\"id\":0,\"relative_path\":\"sub\\\\data.bin\",\"byte_len\":0,\"digest_hex\":\"\"}],\"tensors\":[]}"
+        val dot = "{\"schema_version\":0,\"model_id\":\"m\",\"revision\":\"v0\",\"preferred_chunk_bytes\":4096,\"digest_algo\":\"sha256\",\"chunks\":[{\"id\":0,\"relative_path\":\"./data.bin\",\"byte_len\":0,\"digest_hex\":\"\"}],\"tensors\":[]}"
+        val ok_m = "{\"schema_version\":0,\"model_id\":\"m\",\"revision\":\"v0\",\"preferred_chunk_bytes\":4096,\"digest_algo\":\"sha256\",\"chunks\":[{\"id\":0,\"relative_path\":\"data-000.bin\",\"byte_len\":0,\"digest_hex\":\"\"}],\"tensors\":[]}"
+        expect(parse_manifest(trav).is_err()).to_equal(true)
+        expect(parse_manifest(abs_p).is_err()).to_equal(true)
+        expect(parse_manifest(bslash).is_err()).to_equal(true)
+        expect(parse_manifest(dot).is_err()).to_equal(true)
+        expect(parse_manifest(ok_m).is_ok()).to_equal(true)
+
+    it "rejects traversal vocoder paths in kind_registry and tts_runner":
+        val dir = _fixture_dir("vocoder_traversal")
+        file_write(dir + "/slang_kind.sdn", "kind: tts\nvocoder: ../../../../etc/passwd\n")
+        val prof = resolve_kind(dir)
+        expect(prof.reason.contains("missing")).to_equal(true)
+        val voc = tts_vocoder_path(dir)
+        expect(voc.is_err()).to_equal(true)
+        expect(voc.unwrap_err().contains("invalid vocoder path")).to_equal(true)
+
+        val dir_abs = _fixture_dir("vocoder_abs")
+        file_write(dir_abs + "/slang_kind.sdn", "kind: tts\nvocoder: /etc/passwd\n")
+        expect(tts_vocoder_path(dir_abs).is_err()).to_equal(true)
+
+    it "rejects negative offset or size in host_read_bytes_at":
+        expect(host_read_bytes_at("README.md", -1, 4).is_err()).to_equal(true)
+        expect(host_read_bytes_at("README.md", 0, -4).is_err()).to_equal(true)
+
+describe "slang integer overflow and bounds guards":
+    it "returns 0 on overflowing tensor_byte_len shape":
+        val huge: [i64] = [3000000000, 3000000000, 4]
+        expect(tensor_byte_len(huge, Dtype.F32)).to_equal(0)
+        val zero_dim: [i64] = [0, 9999999999999]
+        expect(tensor_byte_len(zero_dim, Dtype.F64)).to_equal(0)
+
+    it "rejects overflowing data_offsets in safetensors header":
+        val hdr = "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,99999999999999999999999]}}"
+        expect(parse_safetensors_header(_build_safetensors(hdr, 8)).is_err()).to_equal(true)
+
+    it "rejects overflowing integer fields in manifest":
+        val m = "{\"schema_version\":0,\"model_id\":\"m\",\"revision\":\"v0\",\"preferred_chunk_bytes\":99999999999999999999999,\"digest_algo\":\"sha256\",\"chunks\":[],\"tensors\":[]}"
+        expect(parse_manifest(m).is_err()).to_equal(true)
+
+    it "refuses overflowing and negative memory_budget inputs":
+        val max_i64: i64 = 9223372036854775807
+        expect(check_fit_with_available(max_i64 - 10, 100, 100, max_i64).fits).to_equal(false)
+        expect(check_fit_with_available(100, -1, 100, 10000).fits).to_equal(false)
+        expect(check_fit_with_available(100, 100, -1, 10000).fits).to_equal(false)
+        val oh = estimate_runtime_overhead_bytes(1024 * 1024 * 1024, max_i64)
+        expect(oh).to_equal(max_i64)
+
+    it "guards slang_host parsers against overflow":
+        expect(parse_int_text("99999999999999999999999")).to_equal(-1)
+        expect(parse_meminfo_bytes("MemTotal: 99999999999999999 kB\n", "MemTotal")).to_equal(-1)
+        expect(parse_vm_stat_available_pages("Pages free: 9223372036854775800.\nPages inactive: 100.\n")).to_equal(-1)
+        expect(darwin_available_bytes(1000, 16, 9223372036854775800)).to_equal(1000)
+
+    it "guards streamer and tensor_pack against negative/huge chunk sizes":
+        val pack = TensorPack(
+            pack_root: "r",
+            model_id: "m",
+            revision: "v0",
+            tensors: [],
+            chunks: [ChunkInfo(id: 0, relative_path: "data-000.bin", byte_len: -5, digest_hex: "")],
+            preferred_chunk_bytes: 4096
+        )
+        expect(plan_stream(pack, 64).op_count).to_equal(0)
+        val planned = plan_chunks([TensorInfo(name: "t", shape: [1], dtype: Dtype.F32, chunk_id: 0, offset_in_chunk: 0, byte_len: -10)], 4096, 4096)
+        expect(planned.tensors.len()).to_equal(1)
+
+    it "guards sd_parse_size against trailing garbage and extra dimensions":
+        expect(sd_parse_size("512x512x512").is_err()).to_equal(true)
+        expect(sd_parse_size("512x512abc").is_err()).to_equal(true)
+        expect(sd_parse_size("abcx512").is_err()).to_equal(true)
+        expect(sd_parse_size("512x512").is_ok()).to_equal(true)
+
+    it "guards istft against degenerate and overflowing parameters":
+        expect(hann_window(0, true).len()).to_equal(0)
+        val h1 = hann_window(1, false)
+        expect(h1.len()).to_equal(1)
+        expect(h1[0]).to_equal(1.0)
+        val p = IstftParams(n_fft: 4, hop: 2)
+        expect(embd_to_audio([0.0], 9223372036854775807, 6, p).is_err()).to_equal(true)
+        expect(embd_to_audio([0.0], 1, 2, IstftParams(n_fft: 0, hop: 1)).is_err()).to_equal(true)
+
+    it "guards video_frames helpers against zero frames and extreme durations":
+        val f = video_frame_filter(0, 10.0, 25.0)
+        expect(f.contains("selected_n*1.000000")).to_equal(true)
+        expect(video_seconds_text(9999999999999.0)).to_equal("0.000000")
+        expect(video_temp_path("/tmp/").contains("//")).to_equal(false)
+
+describe "slang JSON escaping and protocol bounds":
+    it "escapes control characters and finish_reason into valid JSON":
+        val err_resp = openai_error_response(400, "bad\tmsg\nline", "invalid_request_error", "code\r1", "")
+        expect(json_parse_with_error(err_resp.body).1).to_equal("")
+        val ok_resp = openai_chat_completion_response_finish("m", "hi", 1, 2, "stop\"inject")
+        expect(json_parse_with_error(ok_resp.body).1).to_equal("")
+        val sse = openai_chat_chunk_sse("m", "\"content\":\"ok\"", "stop\"x")
+        expect(sse.contains("stop\\\"x")).to_equal(true)
+        val tr = transcription_response("a\tb\nc\rd")
+        expect(json_parse_with_error(tr.body).1).to_equal("")
+
+    it "escapes pack_root and backend_library in serving_chat responses":
+        val entry = SlangModelEntry(id: "m", pack_root: "/tmp/a\"b\\c", revision: "v0", tensor_count: 1, chunk_count: 1)
+        val r1 = model_not_runnable_response(entry)
+        expect(json_parse_with_error(r1.body).1).to_equal("")
+        engine_set_lib_path("C:\\slang\\a\"b.dll")
+        val r2 = engine_refusal_response("m", "no backend")
+        engine_set_lib_path("")
+        expect(json_parse_with_error(r2.body).1).to_equal("")
+
+    it "sanitizes streaming_readiness JSONL event fields":
+        val ev = slang_streaming_readiness_jsonl_event(SlangStreamingReadiness(
+            status: "blocked", reason: "a\tb\"c\nd", plan_status: "ok",
+            execution_status: "x", read_range_status: "unsupported",
+            pinned_buffer_status: "unsupported", device_staging_status: "unsupported",
+            local_read_bytes_status: "unchecked", segment_count: 0, total_byte_len: 0,
+            evidence_jsonl: ""
+        ))
+        expect(ev.contains("\t")).to_equal(false)
+
+    it "returns missing on overflowing json_int_field and caps stop sequences":
+        expect(json_int_field("{\"max_tokens\":99999999999999999999999}", "max_tokens", -1)).to_equal(-1)
+        var items: [text] = []
+        var i = 0
+        while i < 80:
+            items.push("\"s" + i.to_text() + "\"")
+            i = i + 1
+        val body = "{\"stop\":[" + items.join(",") + "]}"
+        expect(json_stop_sequences(body).len()).to_equal(64)

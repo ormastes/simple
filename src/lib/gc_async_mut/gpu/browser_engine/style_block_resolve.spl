@@ -23,6 +23,10 @@ use std.gc_async_mut.gpu.browser_engine.style_block.{
     sb_find_matching_paren, sb_complex_parts,
     sb_is_combinator, sb_compound_tokens}
 
+val SB_MAX_SELECTOR_DEPTH: i32 = 64
+val SB_MAX_HAS_DOM_DEPTH: i32 = 64
+val SB_MAX_CHAIN_MATCH_STEPS: i32 = 4096
+
 # =========================================================================
 # Selector matching
 # =========================================================================
@@ -48,6 +52,11 @@ pub fn selector_matches(selector: text, node: BeDomNode, parent: BeDomNode?, nth
     selector_matches_in_chain(sb_compile_selector(selector), chain, chain_nth, chain_count, chain_kids)
 
 pub fn simple_selector_matches(selector: text, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+    _simple_selector_matches_depth(selector, node, nth, sibling_count, 0)
+
+fn _simple_selector_matches_depth(selector: text, node: BeDomNode, nth: i32, sibling_count: i32, depth: i32) -> bool:
+    if depth > SB_MAX_SELECTOR_DEPTH:
+        return false
     val sel = selector.trim()
     if sel.len() == 0:
         return false
@@ -56,19 +65,24 @@ pub fn simple_selector_matches(selector: text, node: BeDomNode, nth: i32, siblin
     # looks inside `(...)` or `[...]`, so a `.` or `#` in a functional
     # pseudo-class argument stays part of that pseudo-class. `*` adds no
     # condition beyond being an element.
-    sb_compound_tokens_match(sb_compound_tokens(sel), node, nth, sibling_count)
+    _sb_compound_tokens_match_depth(sb_compound_tokens(sel), node, nth, sibling_count, depth)
 
 fn sb_compound_tokens_match(tokens: [text], node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
-    if tokens.len() == 0:
+    _sb_compound_tokens_match_depth(tokens, node, nth, sibling_count, 0)
+
+fn _sb_compound_tokens_match_depth(tokens: [text], node: BeDomNode, nth: i32, sibling_count: i32, depth: i32) -> bool:
+    if tokens.len() == 0 or depth > SB_MAX_SELECTOR_DEPTH:
         return false
     for tok in tokens:
-        if not sb_simple_token_matches(tok, node, nth, sibling_count):
+        if not _sb_simple_token_matches_depth(tok, node, nth, sibling_count, depth):
             return false
     true
 
 # One simple selector: `*`, a type, `#id`, `.class`, `[attr]`, or one
 # pseudo-class (functional pseudo-classes take a selector-list argument).
-fn sb_simple_token_matches(sel: text, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+fn _sb_simple_token_matches_depth(sel: text, node: BeDomNode, nth: i32, sibling_count: i32, depth: i32) -> bool:
+    if depth > SB_MAX_SELECTOR_DEPTH:
+        return false
     if sel == "*":
         return node.is_element()
     if sel == ":root":
@@ -79,11 +93,11 @@ fn sb_simple_token_matches(sel: text, node: BeDomNode, nth: i32, sibling_count: 
     # Modern forgiving selector-list pseudos. :is() and :where() match alike;
     # they differ only in specificity (sb_selector_specificity).
     if sel.starts_with(":is(") or sel.starts_with(":where("):
-        return functional_selector_list_matches(sel, node, nth, sibling_count)
+        return _functional_selector_list_matches_depth(sel, node, nth, sibling_count, depth + 1)
     if sel.starts_with(":not("):
-        return not_selector_list_matches(sel, node, nth, sibling_count)
+        return _not_selector_list_matches_depth(sel, node, nth, sibling_count, depth + 1)
     if sel.starts_with(":has("):
-        return has_descendant_selector_list_match(sel, node)
+        return _has_descendant_selector_list_match_depth(sel, node, depth + 1)
     if sel == ":first-child":
         return node.is_element() and nth == 1
     if sel == ":last-child":
@@ -235,7 +249,9 @@ fn sb_unquote_attr_value(value: text) -> text:
             return value.slice(1, value.byte_len() - 1)
     value
 
-fn functional_selector_list_matches(selector: text, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+fn _functional_selector_list_matches_depth(selector: text, node: BeDomNode, nth: i32, sibling_count: i32, depth: i32) -> bool:
+    if depth > SB_MAX_SELECTOR_DEPTH:
+        return false
     val open = sb_find(selector, "(", 0)
     if open >= 999999999:
         return false
@@ -247,12 +263,14 @@ fn functional_selector_list_matches(selector: text, node: BeDomNode, nth: i32, s
     var idx = 0
     while idx < options.len():
         val option = options[idx].trim()
-        if option.len() > 0 and simple_selector_matches(option, node, nth, sibling_count):
+        if option.len() > 0 and _simple_selector_matches_depth(option, node, nth, sibling_count, depth):
             return true
         idx = idx + 1
     false
 
-fn not_selector_list_matches(selector: text, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+fn _not_selector_list_matches_depth(selector: text, node: BeDomNode, nth: i32, sibling_count: i32, depth: i32) -> bool:
+    if depth > SB_MAX_SELECTOR_DEPTH:
+        return false
     val open = sb_find(selector, "(", 0)
     if open >= 999999999:
         return false
@@ -267,12 +285,14 @@ fn not_selector_list_matches(selector: text, node: BeDomNode, nth: i32, sibling_
         val option = options[idx].trim()
         if option.len() > 0:
             saw_option = true
-            if simple_selector_matches(option, node, nth, sibling_count):
+            if _simple_selector_matches_depth(option, node, nth, sibling_count, depth):
                 return false
         idx = idx + 1
     saw_option
 
-fn has_descendant_selector_list_match(selector: text, node: BeDomNode) -> bool:
+fn _has_descendant_selector_list_match_depth(selector: text, node: BeDomNode, depth: i32) -> bool:
+    if depth > SB_MAX_SELECTOR_DEPTH:
+        return false
     val open = sb_find(selector, "(", 0)
     if open >= 999999999:
         return false
@@ -284,21 +304,21 @@ fn has_descendant_selector_list_match(selector: text, node: BeDomNode) -> bool:
     var idx = 0
     while idx < options.len():
         val option = options[idx].trim()
-        if option.len() > 0 and node_has_relative_has_option_matching(node, option):
+        if option.len() > 0 and _node_has_relative_has_option_matching_depth(node, option, depth):
             return true
         idx = idx + 1
     false
 
-fn node_has_relative_has_option_matching(node: BeDomNode, selector: text) -> bool:
+fn _node_has_relative_has_option_matching_depth(node: BeDomNode, selector: text, depth: i32) -> bool:
     val trimmed = selector.trim()
     if trimmed.starts_with(">"):
         val child_selector = trimmed.slice(1, trimmed.byte_len()).trim()
         if child_selector.len() == 0:
             return false
-        return node_has_direct_child_matching(node, child_selector)
-    node_has_descendant_matching(node, trimmed)
+        return _node_has_direct_child_matching_depth(node, child_selector, depth)
+    _node_has_descendant_matching_depth(node, trimmed, depth, 0)
 
-fn node_has_direct_child_matching(node: BeDomNode, selector: text) -> bool:
+fn _node_has_direct_child_matching_depth(node: BeDomNode, selector: text, depth: i32) -> bool:
     val children = be_dom_get_children(node)
     var sibling_count = 0
     var count_idx = 0
@@ -311,13 +331,15 @@ fn node_has_direct_child_matching(node: BeDomNode, selector: text) -> bool:
     while idx < children.len():
         val child = children[idx]
         if not be_dom_get_is_text(child):
-            if simple_selector_matches(selector, child, nth, sibling_count):
+            if _simple_selector_matches_depth(selector, child, nth, sibling_count, depth):
                 return true
             nth = nth + 1
         idx = idx + 1
     false
 
-fn node_has_descendant_matching(node: BeDomNode, selector: text) -> bool:
+fn _node_has_descendant_matching_depth(node: BeDomNode, selector: text, depth: i32, dom_depth: i32) -> bool:
+    if depth > SB_MAX_SELECTOR_DEPTH or dom_depth > SB_MAX_HAS_DOM_DEPTH:
+        return false
     val children = be_dom_get_children(node)
     var sibling_count = 0
     var count_idx = 0
@@ -330,9 +352,9 @@ fn node_has_descendant_matching(node: BeDomNode, selector: text) -> bool:
     while idx < children.len():
         val child = children[idx]
         if not be_dom_get_is_text(child):
-            if simple_selector_matches(selector, child, nth, sibling_count):
+            if _simple_selector_matches_depth(selector, child, nth, sibling_count, depth):
                 return true
-            if node_has_descendant_matching(child, selector):
+            if _node_has_descendant_matching_depth(child, selector, depth, dom_depth + 1):
                 return true
             nth = nth + 1
         idx = idx + 1
@@ -356,25 +378,32 @@ fn sb_has_class(node: BeDomNode, name: text) -> bool:
 # most specific argument; `:where()` adds 0; `:nth-child(An+B of S)` adds
 # one pseudo-class plus the most specific selector in S.
 pub fn sb_selector_specificity(selector: text) -> i64:
-    sb_compiled_specificity(sb_compile_selector(selector))
+    _sb_compiled_specificity_depth(sb_compile_selector(selector), 0)
 
 pub fn sb_compiled_specificity(cs: SbCompiledSelector) -> i64:
+    _sb_compiled_specificity_depth(cs, 0)
+
+fn _sb_compiled_specificity_depth(cs: SbCompiledSelector, depth: i32) -> i64:
+    if depth > SB_MAX_SELECTOR_DEPTH:
+        return 0
     var total = 0
     for toks in cs.tokens:
         for tok in toks:
-            total = total + sb_simple_selector_specificity(tok)
+            total = total + _sb_simple_selector_specificity_depth(tok, depth)
     total
 
-fn sb_selector_list_max_specificity(list: text) -> i64:
+fn _sb_selector_list_max_specificity_depth(list: text, depth: i32) -> i64:
+    if depth > SB_MAX_SELECTOR_DEPTH:
+        return 0
     var best = 0
     for option in sb_split_selector_list(list):
-        val spec = sb_selector_specificity(option)
+        val spec = _sb_compiled_specificity_depth(sb_compile_selector(option), depth)
         if spec > best:
             best = spec
     best
 
-fn sb_simple_selector_specificity(tok: text) -> i64:
-    if tok.len() == 0 or tok == "*":
+fn _sb_simple_selector_specificity_depth(tok: text, depth: i32) -> i64:
+    if depth > SB_MAX_SELECTOR_DEPTH or tok.len() == 0 or tok == "*":
         return 0
     if tok.starts_with("#"):
         return 1000000
@@ -399,11 +428,11 @@ fn sb_simple_selector_specificity(tok: text) -> i64:
         if name == "where":
             return 0
         if name == "is" or name == "not" or name == "has":
-            return sb_selector_list_max_specificity(inner)
+            return _sb_selector_list_max_specificity_depth(inner, depth + 1)
         if name == "nth-child" or name == "nth-last-child":
             val of_pos = sb_find(inner, " of ", 0)
             if of_pos < 999999999:
-                return 1000 + sb_selector_list_max_specificity(inner.slice(of_pos + 4, inner.byte_len()))
+                return 1000 + _sb_selector_list_max_specificity_depth(inner.slice(of_pos + 4, inner.byte_len()), depth + 1)
         return 1000
     1
 
@@ -451,9 +480,13 @@ pub fn selector_matches_in_chain(selector: SbCompiledSelector, chain: [BeDomNode
     # Fast path: a single compound needs no ancestor or sibling context.
     if selector.parts.len() == 1:
         return sb_compound_tokens_match(selector.tokens[0], chain[d], chain_nth[d], chain_count[d])
-    sb_parts_match_at(selector, selector.parts.len() - 1, chain, chain_nth, chain_count, chain_kids, d, chain[d], chain_nth[d], chain_count[d])
+    var budget: [i32] = [SB_MAX_CHAIN_MATCH_STEPS]
+    sb_parts_match_at(selector, selector.parts.len() - 1, chain, chain_nth, chain_count, chain_kids, d, chain[d], chain_nth[d], chain_count[d], 0, budget)
 
-fn sb_parts_match_at(cs: SbCompiledSelector, k: i64, chain: [BeDomNode], chain_nth: [i32], chain_count: [i32], chain_kids: [[BeDomNode]], d: i64, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+fn sb_parts_match_at(cs: SbCompiledSelector, k: i64, chain: [BeDomNode], chain_nth: [i32], chain_count: [i32], chain_kids: [[BeDomNode]], d: i64, node: BeDomNode, nth: i32, sibling_count: i32, depth: i32, mut budget: [i32]) -> bool:
+    if depth > SB_MAX_SELECTOR_DEPTH or budget[0] <= 0:
+        return false
+    budget[0] = budget[0] - 1
     if not sb_compound_tokens_match(cs.tokens[k], node, nth, sibling_count):
         return false
     if k == 0:
@@ -465,11 +498,11 @@ fn sb_parts_match_at(cs: SbCompiledSelector, k: i64, chain: [BeDomNode], chain_n
     if comb == ">":
         if d == 0:
             return false
-        return sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, d - 1, chain[d - 1], chain_nth[d - 1], chain_count[d - 1])
+        return sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, d - 1, chain[d - 1], chain_nth[d - 1], chain_count[d - 1], depth + 1, budget)
     if comb == " ":
         var e = d - 1
         while e >= 0:
-            if sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, e, chain[e], chain_nth[e], chain_count[e]):
+            if sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, e, chain[e], chain_nth[e], chain_count[e], depth + 1, budget):
                 return true
             e = e - 1
         return false
@@ -481,12 +514,12 @@ fn sb_parts_match_at(cs: SbCompiledSelector, k: i64, chain: [BeDomNode], chain_n
     if comb == "+":
         if nth - 2 >= siblings.len():
             return false
-        return sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, d, siblings[nth - 2], nth - 1, sibling_count)
+        return sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, d, siblings[nth - 2], nth - 1, sibling_count, depth + 1, budget)
     if comb == "~":
         var j = nth - 1
         while j >= 1:
             if j - 1 < siblings.len():
-                if sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, d, siblings[j - 1], j, sibling_count):
+                if sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, d, siblings[j - 1], j, sibling_count, depth + 1, budget):
                     return true
             j = j - 1
         return false

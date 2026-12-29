@@ -10,6 +10,9 @@
 # which colour. Leaf module, no libm.
 use std.gc_async_mut.gpu.engine2d.helpers.rrect_coverage.{engine2d_rrect_corner_coverage}
 
+val _ROUND_CLIP_MAX_CLIPS: i64 = 64
+val _ROUND_CLIP_MAX_PIXELS: i64 = 67108864
+
 fn _rcl_max(a: i32, b: i32) -> i32:
     if a > b: a else: b
 
@@ -21,7 +24,10 @@ fn _rcl_min(a: i32, b: i32) -> i32:
 # @allow(primitive_api): device-px geometry
 pub fn engine2d_round_clip_parse(value: text, dx: i32, dy: i32) -> [i32]:
     var out: [i32] = []
+    var parsed_clips: i64 = 0
     for part in value.split(";"):
+        if parsed_clips >= _ROUND_CLIP_MAX_CLIPS:
+            break
         val words = part.split(",")
         if words.len() == 9:
             var n: [i32] = []
@@ -50,6 +56,7 @@ pub fn engine2d_round_clip_parse(value: text, dx: i32, dy: i32) -> [i32]:
                 while k < 4:
                     out.push((raw[k] as i64 * pnum / pden) as i32)
                     k = k + 1
+                parsed_clips = parsed_clips + 1
     out
 
 # The corner blocks of all clips cut to the area [x0, y0, x1, y1]: 4 numbers
@@ -57,6 +64,8 @@ pub fn engine2d_round_clip_parse(value: text, dx: i32, dy: i32) -> [i32]:
 # @allow(primitive_api): device-px geometry
 pub fn engine2d_round_clip_blocks(clips: [i32], area: [i32]) -> [i32]:
     var out: [i32] = []
+    if area.len() < 4:
+        return out
     var c = 0
     while c + 7 < clips.len():
         var i = 0
@@ -94,11 +103,16 @@ pub fn engine2d_round_clip_tables(clips: [i32]) -> [i32]:
 # as Skia does. A pixel an earlier block holds gives 255, so it is cut once.
 # @allow(primitive_api): raw coverage table
 pub fn engine2d_round_clip_coverage(clips: [i32], tables: [i32], blocks: [i32], b: i32) -> [i32]:
+    if b < 0 or (b as i64) * 4 + 3 >= blocks.len():
+        return []
     val bx = blocks[b * 4]
     val by = blocks[b * 4 + 1]
     val bw = blocks[b * 4 + 2]
     val bh = blocks[b * 4 + 3]
-    var out: [i32] = [255; bw * bh]
+    val area64 = (bw as i64) * (bh as i64)
+    if bw <= 0 or bh <= 0 or area64 <= 0 or area64 > _ROUND_CLIP_MAX_PIXELS:
+        return []
+    var out: [i32] = [255; area64 as i32]
     var c = 0
     var at = 0
     while c + 7 < clips.len():
@@ -106,6 +120,9 @@ pub fn engine2d_round_clip_coverage(clips: [i32], tables: [i32], blocks: [i32], 
         while i < 4:
             val r = clips[c + 4 + i]
             if r > 0:
+                val r2 = (r as i64) * (r as i64)
+                if (at as i64) + r2 > tables.len():
+                    return out
                 val cx = if i == 1 or i == 2: clips[c + 2] - r else: clips[c]
                 val cy = if i >= 2: clips[c + 3] - r else: clips[c + 1]
                 val x0 = _rcl_max(bx, cx)
@@ -190,6 +207,8 @@ pub fn engine2d_round_clip_fill(before: [u32], color: u32, cover: [i32]) -> [u32
 # bytes of the full frame.
 # @allow(primitive_api): packed ARGB pixels
 pub fn engine2d_round_clip_apply(before: [u32], after: [u32], color: u32, cover: [i32]) -> [u32]:
+    if before.len() != after.len() or cover.len() != before.len():
+        return before
     val solid = engine2d_round_clip_fill(before, color, [])
     val filled = engine2d_round_clip_fill(before, color, cover)
     var out = after + []

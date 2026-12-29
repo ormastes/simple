@@ -503,7 +503,7 @@ pub class WebGLContext:
     me line_width(width: f64) -> bool:
         if not self.ensure_context_available():
             return false
-        if width <= 0.0:
+        if width != width or width <= 0.0:
             self.last_error = WEBGL_INVALID_VALUE
             return false
         self.line_width_value = width
@@ -1492,8 +1492,14 @@ pub fn webgl_context_version_for_name(name: text) -> i32:
 pub fn webgl_validate_shader_source(shader_type: i32, source: text) -> text:
     webgl_validate_shader_source_for_version(shader_type, source, 2)
 
+val WEBGL_MAX_SHADER_SOURCE_BYTES: i64 = 1048576
+
 # @tag(shader_type=shader_type, version=version)
 pub fn webgl_validate_shader_source_for_version(shader_type: i32, source: text, version: i32) -> text:
+    if source.byte_len() > WEBGL_MAX_SHADER_SOURCE_BYTES:
+        return "shader source exceeds maximum length"
+    if source.contains("\0"):
+        return "shader source must not contain NUL byte"
     val trimmed = source.trim()
     if trimmed == "":
         return "shader source is empty"
@@ -1949,13 +1955,12 @@ pub fn webgl_clear_renderbuffer_attachment(framebuffer: WebGLFramebufferHandle, 
     result
 
 pub fn webgl_texture_size_class(value: i32) -> WebGLTextureSize:
-    var candidate = 1
-    while candidate < value:
-        candidate = candidate * 2
-    if value > 0 and candidate == value: WebGLTextureSize.PowerOfTwo else: WebGLTextureSize.NonPowerOfTwo
+    if value > 0 and (value & (value - 1)) == 0: WebGLTextureSize.PowerOfTwo else: WebGLTextureSize.NonPowerOfTwo
 
 # @tag(value=stored_value, low=range_start, high=range_end)
 pub fn webgl_clamp_f64(value: f64, low: f64, high: f64) -> f64:
+    if value != value:
+        return low
     if value < low:
         return low
     if value > high:
@@ -1993,11 +1998,18 @@ pub(package) fn webgl_supported_compressed_texture_format(format: i32) -> bool:
 
 # @tag(width=pixel_width, bytes_per_pixel=bytes_per_pixel, alignment=alignment)
 pub fn webgl_aligned_row_stride(width: i32, bytes_per_pixel: i32, alignment: i32) -> i32:
+    if width < 0 or bytes_per_pixel <= 0 or alignment <= 0:
+        return -1
+    if width > WEBGL_MAX_TEXTURE_UPLOAD_BYTES / bytes_per_pixel:
+        return -1
     val row_bytes = width * bytes_per_pixel
     val remainder = row_bytes % alignment
     if remainder == 0:
         return row_bytes
-    row_bytes + alignment - remainder
+    val padding = alignment - remainder
+    if row_bytes > WEBGL_MAX_TEXTURE_UPLOAD_BYTES - padding:
+        return -1
+    row_bytes + padding
 
 # @tag(width=pixel_width, height=pixel_height, bytes_per_pixel=bytes_per_pixel, alignment=alignment)
 pub fn webgl_required_texture_bytes(width: i32, height: i32, bytes_per_pixel: i32, alignment: i32) -> i32:
@@ -2068,14 +2080,27 @@ pub fn webgl_i32_to_bool_list(source: [i32]) -> [bool]:
 # @tag(texture_width=pixel_width, bytes_per_pixel=bytes_per_pixel, xoffset=xoffset, yoffset=yoffset, width=pixel_width, height=pixel_height, unpack_alignment=unpack_alignment)
 pub fn webgl_replace_texture_region(existing: [u8], texture_width: i32, bytes_per_pixel: i32, xoffset: i32, yoffset: i32, width: i32, height: i32, unpack_alignment: i32, pixels: [u8]) -> [u8]:
     var result = existing
-    val destination_stride = texture_width * bytes_per_pixel
+    if texture_width <= 0 or bytes_per_pixel <= 0 or xoffset < 0 or yoffset < 0 or width <= 0 or height <= 0 or unpack_alignment <= 0:
+        return result
+    if xoffset.to_i64() + width.to_i64() > texture_width.to_i64():
+        return result
+    val destination_stride = webgl_aligned_row_stride(texture_width, bytes_per_pixel, 1)
     val source_stride = webgl_aligned_row_stride(width, bytes_per_pixel, unpack_alignment)
+    if destination_stride <= 0 or source_stride <= 0:
+        return result
+    val row_bytes = width.to_i64() * bytes_per_pixel.to_i64()
+    val existing_len = result.len().to_i64()
+    val pixels_len = pixels.len().to_i64()
     var row = 0
     while row < height:
-        var col_byte = 0
-        while col_byte < width * bytes_per_pixel:
-            val destination_index = (yoffset + row) * destination_stride + xoffset * bytes_per_pixel + col_byte
-            val source_index = row * source_stride + col_byte
+        var col_byte: i64 = 0
+        val dst_row = (yoffset.to_i64() + row.to_i64()) * destination_stride.to_i64() + xoffset.to_i64() * bytes_per_pixel.to_i64()
+        val src_row = row.to_i64() * source_stride.to_i64()
+        if dst_row + row_bytes > existing_len or src_row + row_bytes > pixels_len:
+            return result
+        while col_byte < row_bytes:
+            val destination_index = (dst_row + col_byte).to_i32()
+            val source_index = (src_row + col_byte).to_i32()
             result[destination_index] = pixels[source_index]
             col_byte = col_byte + 1
         row = row + 1

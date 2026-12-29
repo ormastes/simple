@@ -45,6 +45,8 @@ fn _string_list(body: text, key: text) -> Result<[text], text>:
         return Err("field '" + key + "' must be a string or an array of strings")
     var out: [text] = []
     val count = json_array_length(value)
+    if count > 4096:
+        return Err("field '" + key + "' exceeds the maximum of 4096 items")
     var i = 0
     while i < count:
         val found = json_array_get(value, i)
@@ -74,7 +76,7 @@ fn _normalized(values: [f64]) -> [f64]:
     for v in values:
         sum = sum + v * v
     val norm = math_sqrt(sum)
-    if norm <= 0.0:
+    if not (norm > 0.0):
         return values
     var out: [f64] = []
     for v in values:
@@ -108,7 +110,7 @@ fn serve_embeddings(model_root: text, body: text) -> ApiResponse:
     match _run(model_root, body, ModelKind.Embedding, "/v1/embeddings", parts, 0):
         Err(refusal): refusal
         Ok(done):
-            var data = ""
+            var data_items: [text] = []
             var i = 0
             while i < done.1.parts.len():
                 val vector = _normalized(f32_le_to_floats(done.1.parts[i].bytes))
@@ -120,16 +122,16 @@ fn serve_embeddings(model_root: text, body: text) -> ApiResponse:
                     for v in vector:
                         nums.push(v.to_text())
                     embedding = "[" + nums.join(",") + "]"
-                if i > 0:
-                    data = data + ","
-                data = data + "{\"object\":\"embedding\",\"index\":" + i.to_text() + ",\"embedding\":" + embedding + "}"
+                data_items.push("{\"object\":\"embedding\",\"index\":" + i.to_text() + ",\"embedding\":" + embedding + "}")
                 i = i + 1
-            ApiResponse(status: 200, body: "{\"object\":\"list\",\"data\":[" + data + "],\"model\":" + json_text_literal(done.0) + ",\"usage\":" + _usage(done.1.prompt_tokens) + "}")
+            ApiResponse(status: 200, body: "{\"object\":\"list\",\"data\":[" + data_items.join(",") + "],\"model\":" + json_text_literal(done.0) + ",\"usage\":" + _usage(done.1.prompt_tokens) + "}")
 
 # Named uniquely: a helper called `_sigmoid` returned ~1e-19 for every logit
 # here under the release seed (cause not isolated; bug record filed),
 # while the same expression inline was correct.
 fn rerank_relevance_from_logit(logit: f64) -> f64:
+    if logit != logit:
+        return 0.0
     val e = math_exp(0.0 - logit)
     1.0 / (1.0 + e)
 
@@ -142,7 +144,7 @@ fn _top_n(body: text) -> Result<i64, text>:
     if not json_object_get(parsed.0, "top_n").?:
         return Ok(0)
     val value = json_object_get(parsed.0, "top_n")!
-    if value.0 != "number" or value.1 < 1.0 or ((value.1 as i64) as f64) != value.1:
+    if value.0 != "number" or value.1 < 1.0 or value.1 > 9007199254740992.0 or ((value.1 as i64) as f64) != value.1:
         return Err("top_n must be a positive integer")
     Ok(value.1 as i64)
 
@@ -183,11 +185,9 @@ fn serve_rerank(model_root: text, body: text) -> ApiResponse:
                     j = j + 1
                 used[best] = true
                 order.push(best)
-            var results = ""
+            var result_items: [text] = []
             for idx in order:
-                if results != "":
-                    results = results + ","
-                results = results + "{\"index\":" + idx.to_text() + ",\"relevance_score\":" + rerank_relevance_from_logit(scores[idx]).to_text() + "}"
-            ApiResponse(status: 200, body: "{\"object\":\"list\",\"model\":" + json_text_literal(done.0) + ",\"results\":[" + results + "],\"usage\":" + _usage(done.1.prompt_tokens) + "}")
+                result_items.push("{\"index\":" + idx.to_text() + ",\"relevance_score\":" + rerank_relevance_from_logit(scores[idx]).to_text() + "}")
+            ApiResponse(status: 200, body: "{\"object\":\"list\",\"model\":" + json_text_literal(done.0) + ",\"results\":[" + result_items.join(",") + "],\"usage\":" + _usage(done.1.prompt_tokens) + "}")
 
 export serve_embeddings, serve_rerank
