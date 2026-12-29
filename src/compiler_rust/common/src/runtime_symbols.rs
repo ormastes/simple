@@ -452,6 +452,9 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_rc_retain",
     "rt_rc_release",
     "rt_rc_count",
+    "rt_num_box_rc_share_fresh",
+    "rt_num_box_rc_retain",
+    "rt_num_box_rc_release",
     "rt_heap_graph_bytes",
     // Unconditionally defined in value/heap.rs and emitted by codegen; absent
     // from this list until 2026-08-01, so any module tagging heap ownership
