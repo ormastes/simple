@@ -1,0 +1,52 @@
+# Times native Ed25519 sign and verify, one sample for each call, and prints p50/p95/max in microseconds.
+# Build it native; interpreter numbers say nothing about a signing service.
+# Every signature is checked, so a fast wrong answer cannot produce a timing row.
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.nogc_sync_mut.sffi.time.{time_monotonic_ns}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+
+val SAMPLES: i64 = 200
+
+fn report(name: text, samples: [i64]):
+    var s = samples
+    # ponytail: insertion sort, fine for 200 samples
+    for i in 1..s.len():
+        val x = s[i]
+        var j = i - 1
+        while j >= 0 and s[j] > x:
+            s[j + 1] = s[j]
+            j = j - 1
+        s[j + 1] = x
+    val n = s.len()
+    print "{name} n={n} min_us={s[0] / 1000} p50_us={s[n / 2] / 1000} p95_us={s[n * 95 / 100] / 1000} max_us={s[n - 1] / 1000}"
+
+fn main() -> i64:
+    var seed = [0u8; 32]
+    for i in 0..32:
+        seed[i] = (i * 7 + 3).to_u8()
+    # 32 bytes: the size of a SHA-256 digest, which is what the CI signer signs.
+    var message = [0u8; 32]
+    val public_key = ed25519_pubkey(seed)
+    var sign_ns: [i64] = []
+    var verify_ns: [i64] = []
+    for n in 0..SAMPLES:
+        message[0] = (n % 256).to_u8()
+        val scoped = transient_scope_begin()
+        val t0 = time_monotonic_ns()
+        val signature = pure_ed25519_sign(seed, public_key, message)
+        val t1 = time_monotonic_ns()
+        val good = pure_ed25519_verify(public_key, message, signature)
+        val t2 = time_monotonic_ns()
+        message[1] = 1u8
+        val altered = pure_ed25519_verify(public_key, message, signature)
+        message[1] = 0u8
+        if scoped:
+            transient_scope_end()
+        if not good or altered:
+            print "FAIL sample={n} good={good} altered_accepted={altered}"
+            return 1
+        sign_ns.push(t1 - t0)
+        verify_ns.push(t2 - t1)
+    report("ed25519_sign", sign_ns)
+    report("ed25519_verify", verify_ns)
+    0
