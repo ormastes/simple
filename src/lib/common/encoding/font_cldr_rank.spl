@@ -57,6 +57,31 @@ fn _cldr_tag_name(tag: text) -> text:
         i = i + 1
     tag.slice(start, i)
 
+fn _cldr_skip_cdata(xml: text, start: i64, n: i64) -> i64:
+    if start + 8 < n and xml.slice(start, start + 9) == "<![CDATA[":
+        var p = start + 9
+        while p + 2 < n:
+            if xml.byte_at(p) == 93 and xml.byte_at(p + 1) == 93 and xml.byte_at(p + 2) == 62:
+                return p + 3
+            p = p + 1
+        return -1
+    start
+
+fn _cldr_find_tag_end(xml: text, tag_start: i64, n: i64) -> i64:
+    var p = tag_start
+    var quote: i64 = 0
+    while p < n:
+        val b = xml.byte_at(p)
+        if quote != 0:
+            if b == quote:
+                quote = 0
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 62:
+            return p
+        p = p + 1
+    -1
+
 fn _cldr_attribute(tag: text, wanted: text) -> _CldrAttribute:
     var i: i64 = 0
     val n = tag.byte_len()
@@ -71,7 +96,14 @@ fn _cldr_attribute(tag: text, wanted: text) -> _CldrAttribute:
     while i < n:
         while i < n and _cldr_is_space(tag.byte_at(i)):
             i = i + 1
-        if i >= n or tag.byte_at(i) == 47:
+        if i >= n:
+            break
+        if tag.byte_at(i) == 47:
+            i = i + 1
+            while i < n and _cldr_is_space(tag.byte_at(i)):
+                i = i + 1
+            if i < n:
+                return _CldrAttribute(found: false, value: "", error: "CLDR: trailing garbage after '/'")
             break
         val name_start = i
         while i < n and _cldr_is_name_char(tag.byte_at(i)):
@@ -272,16 +304,21 @@ fn cldr_scan_language_population(xml: text) -> Result<[CldrLanguagePopulationRow
                     return Err("CLDR: unterminated comment")
                 i = comment_end + 3
                 continue
+            val cdata_next = _cldr_skip_cdata(xml, i, n)
+            if cdata_next < 0:
+                return Err("CLDR: unterminated CDATA")
+            if cdata_next > i:
+                i = cdata_next
+                continue
             val tag_start = i + 1
-            var tag_end = tag_start
-            while tag_end < n and xml.byte_at(tag_end) != 62:
-                tag_end = tag_end + 1
-            if tag_end >= n:
+            val tag_end = _cldr_find_tag_end(xml, tag_start, n)
+            if tag_end < 0:
                 return Err("CLDR: unterminated tag")
             val raw_tag = xml.slice(tag_start, tag_end)
             val tag = raw_tag.trim()
             val name = _cldr_tag_name(tag)
             val closing = tag.starts_with("/")
+            val self_closing = tag.ends_with("/")
             if name == "territory" and closing:
                 if not territory_open:
                     return Err("CLDR: unmatched territory close")
@@ -292,6 +329,9 @@ fn cldr_scan_language_population(xml: text) -> Result<[CldrLanguagePopulationRow
             elif name == "territory":
                 if territory_open:
                     return Err("CLDR: nested territory")
+                if self_closing:
+                    i = tag_end + 1
+                    continue
                 territory = _cldr_required_attribute(tag, "type")?
                 territory_population = _cldr_parse_positive_i64(
                     _cldr_required_attribute(tag, "population")?, "territory population")?
@@ -347,11 +387,15 @@ fn cldr_scan_language_aliases(xml: text) -> Result<[CldrLanguageAlias], text>:
                     return Err("CLDR: unterminated metadata comment")
                 i = comment_end + 3
                 continue
+            val cdata_next = _cldr_skip_cdata(xml, i, n)
+            if cdata_next < 0:
+                return Err("CLDR: unterminated metadata CDATA")
+            if cdata_next > i:
+                i = cdata_next
+                continue
             val tag_start = i + 1
-            var tag_end = tag_start
-            while tag_end < n and xml.byte_at(tag_end) != 62:
-                tag_end = tag_end + 1
-            if tag_end >= n:
+            val tag_end = _cldr_find_tag_end(xml, tag_start, n)
+            if tag_end < 0:
                 return Err("CLDR: unterminated metadata tag")
             val raw_tag = xml.slice(tag_start, tag_end)
             val tag = raw_tag.trim()
@@ -394,11 +438,15 @@ fn cldr_scan_likely_scripts(xml: text) -> Result<[CldrLikelyScript], text>:
                     return Err("CLDR: unterminated likely-subtag comment")
                 i = comment_end + 3
                 continue
+            val cdata_next = _cldr_skip_cdata(xml, i, n)
+            if cdata_next < 0:
+                return Err("CLDR: unterminated likely-subtag CDATA")
+            if cdata_next > i:
+                i = cdata_next
+                continue
             val tag_start = i + 1
-            var tag_end = tag_start
-            while tag_end < n and xml.byte_at(tag_end) != 62:
-                tag_end = tag_end + 1
-            if tag_end >= n:
+            val tag_end = _cldr_find_tag_end(xml, tag_start, n)
+            if tag_end < 0:
                 return Err("CLDR: unterminated likely-subtag tag")
             val raw_tag = xml.slice(tag_start, tag_end)
             val tag = raw_tag.trim()
