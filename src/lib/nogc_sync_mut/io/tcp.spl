@@ -276,7 +276,13 @@ class TcpStream with Read, Write, Close:
         peer never trips it. 0 clears the deadline; the socket then keeps the
         last armed per-read timeout, so set that again if it matters.
         """
-        self.read_deadline_us = if ms > 0: sosix_time_now_unix_micros() + ms * 1000 else: 0
+        if ms > 0:
+            val now_us = sosix_time_now_unix_micros()
+            val max_ms = (9223372036854775807 - now_us) / 1000
+            val clamped_ms = if ms > max_ms: max_ms else: ms
+            self.read_deadline_us = now_us + clamped_ms * 1000
+        else:
+            self.read_deadline_us = 0
 
     me limit_client_time():
         """For a server, before the first read of a connection:
@@ -307,6 +313,8 @@ class TcpStream with Read, Write, Close:
         """
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
+        if size < 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "read size must be non-negative", source: None))
         if not self.read_deadline_armed():
             return Err(IoError(kind: IoErrorKind.TimedOut, message: "read deadline exceeded", source: None))
         val data = unsafe(capabilities: [ffi]):
@@ -326,6 +334,8 @@ class TcpStream with Read, Write, Close:
         """
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
+        if size < 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "read_exact size must be non-negative", source: None))
         var buf: [u8] = []
         var remaining = size
         while remaining > 0:
@@ -337,6 +347,8 @@ class TcpStream with Read, Write, Close:
                 return Err(IoError(kind: IoErrorKind.ConnectionReset, message: "read_exact failed", source: None))
             if chunk!.len() == 0:
                 return Err(IoError(kind: IoErrorKind.UnexpectedEof, message: "read_exact: got {buf.len()} of {size} bytes", source: None))
+            if chunk!.len() > remaining:
+                return Err(IoError(kind: IoErrorKind.Other, message: "read_exact: provider exceeded requested byte count", source: None))
             for b in chunk!:
                 buf.push(b)
             remaining = remaining - chunk!.len()
@@ -420,6 +432,8 @@ class TcpStream with Read, Write, Close:
         """
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
+        if max_bytes < 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "read_line_bounded max_bytes must be non-negative", source: None))
         var buf: [u8] = []
         while true:
             val chunk = unsafe(capabilities: [ffi]):
@@ -456,6 +470,8 @@ class TcpStream with Read, Write, Close:
         """
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
+        if max_bytes < 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "read_line_until max_bytes must be non-negative", source: None))
         var buf: [u8] = []
         while true:
             val remaining_ms = (deadline_us - sosix_time_now_unix_micros()) / 1000

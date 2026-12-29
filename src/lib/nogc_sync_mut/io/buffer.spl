@@ -111,10 +111,11 @@ class BufferedReader with Read, Close:
         Returns:
             BufferedReader
         """
+        val safe_cap = if cap > 0: cap else: DEFAULT_BUF_SIZE
         BufferedReader(
             inner: inner,
             buf: [],
-            buf_size: cap,
+            buf_size: safe_cap,
             pos: 0,
             filled: 0
         )
@@ -145,6 +146,8 @@ class BufferedReader with Read, Close:
         Returns:
             Result with bytes
         """
+        if size <= 0:
+            return Ok([])
         self.fill_buf()?
         if self.buffered_bytes() == 0:
             return self.inner.read(size)
@@ -163,6 +166,8 @@ class BufferedReader with Read, Close:
         Returns:
             Result with bytes, or error if insufficient
         """
+        if size < 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "buffered read_exact size must be non-negative", source: None))
         var result: [u8] = []
         var remaining = size
         while remaining > 0:
@@ -170,6 +175,8 @@ class BufferedReader with Read, Close:
             val chunk_len = chunk.len()
             if chunk_len == 0:
                 return Err(IoError(kind: IoErrorKind.UnexpectedEof, message: "buffered read_exact: got {result.len()} of {size} bytes", source: None))
+            if chunk_len > remaining:
+                return Err(IoError(kind: IoErrorKind.Other, message: "buffered read_exact: provider exceeded requested byte count", source: None))
             var ci = 0
             while ci < chunk_len:
                 result.push(chunk[ci])
@@ -304,10 +311,11 @@ class BufferedWriter with Write, Close:
         Returns:
             BufferedWriter
         """
+        val safe_cap = if cap > 0: cap else: DEFAULT_BUF_SIZE
         BufferedWriter(
             inner: inner,
             buf: [],
-            buf_size: cap,
+            buf_size: safe_cap,
             pos: 0
         )
 
@@ -357,7 +365,16 @@ class BufferedWriter with Write, Close:
         Returns:
             Result or error
         """
-        self.write(data)?
+        val total = data.len()
+        if total == 0:
+            return Ok(())
+        var offset: i64 = 0
+        while offset < total:
+            val chunk = if offset == 0: data else: data.slice(offset, total)
+            val written = self.write(chunk)?
+            if written <= 0 or written > total - offset:
+                return Err(IoError(kind: IoErrorKind.Other, message: "buffered write_all: short write stalled", source: None))
+            offset = offset + written
         Ok(())
 
     fn write_text(s: text) -> Result<(), IoError>:
