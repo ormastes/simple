@@ -2210,6 +2210,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_path_relative", file_io::rt_path_relative);
     insert_simple!("rt_path_separator", file_io::rt_path_separator);
     insert_simple!("rt_path_stem", file_io::rt_path_stem);
+    insert_simple!("rt_package_host_evidence", system::rt_package_host_evidence);
     insert_simple!("rt_platform_name", system::rt_platform_name);
     insert_simple!("rt_process_execute", system::rt_process_execute);
     insert_simple!("rt_process_exists", file_io::rt_process_exists);
