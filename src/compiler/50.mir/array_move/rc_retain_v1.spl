@@ -391,7 +391,7 @@ fn rcs_word_local(l: MirLocal) -> bool:
 val RCS_FREE_FNS: [text] = ["rt_string_free", "rt_string_release_fresh", "rt_array_free", "rt_array_free_deep", "rt_array_free_deep_numbers", "rt_free", "rt_free_deep", "rt_dict_free_deep"]
 # Runtime calls that only read a text argument's bytes (or return the same
 # pointer, rt_interp_cstr, which is an alias tracked by the chain rules).
-val RCS_BORROWING_FNS: [text] = ["rt_raw_i64_to_string", "rt_raw_u64_to_string", "rt_i64_to_hex", "rt_array_new", "rt_byte_array_new", "rt_char_from_code", "rt_strcat_tagged", "rt_strcat", "rt_interp_cstr", "rt_string_len", "rt_string_char_count", "rt_text_eq_any", "rt_strlen", "rt_strcmp", "rt_string_new", "rt_println", "rt_print", "rt_eprintln", "rt_eprint", "rt_print_raw", "rt_eprint_raw", "rt_term_write", "rt_string_unscoped", "rt_rc_count", "rt_rc_retain_value", "rt_rc_release_value", "rt_rc_share_fresh_value", "rt_num_box_rc_share_fresh", "rt_num_box_rc_retain", "rt_num_box_rc_release", "rt_string_bytes", "rt_string_chars", "rt_string_split", "rt_string_starts_with", "rt_string_ends_with", "rt_string_contains", "rt_string_find", "rt_string_index_of", "rt_text_find", "rt_string_count", "rt_string_byte_at", "rt_string_char_code_at", "rt_string_index_char", "rt_string_trim", "rt_string_trim_start", "rt_string_trim_end", "rt_string_to_lower", "rt_string_to_upper", "rt_text_to_lower_ascii", "rt_text_to_upper_ascii"]
+val RCS_BORROWING_FNS: [text] = ["rt_raw_i64_to_string", "rt_raw_u64_to_string", "rt_i64_to_hex", "rt_array_new", "rt_byte_array_new", "rt_char_from_code", "rt_strcat_tagged", "rt_strcat", "rt_interp_cstr", "rt_string_len", "rt_string_char_count", "rt_text_eq_any", "rt_string_eq", "rt_value_is_unit", "rt_strlen", "rt_strcmp", "rt_string_new", "rt_println", "rt_print", "rt_eprintln", "rt_eprint", "rt_print_raw", "rt_eprint_raw", "rt_term_write", "rt_string_unscoped", "rt_rc_count", "rt_rc_retain_value", "rt_rc_release_value", "rt_rc_share_fresh_value", "rt_num_box_rc_share_fresh", "rt_num_box_rc_retain", "rt_num_box_rc_release", "rt_string_bytes", "rt_string_chars", "rt_string_split", "rt_string_starts_with", "rt_string_ends_with", "rt_string_contains", "rt_string_find", "rt_string_index_of", "rt_text_find", "rt_string_count", "rt_string_byte_at", "rt_string_char_code_at", "rt_string_index_char", "rt_string_trim", "rt_string_trim_start", "rt_string_trim_end", "rt_string_to_lower", "rt_string_to_upper", "rt_text_to_lower_ascii", "rt_text_to_upper_ascii"]
 
 fn rcs_call_inst(name: text, target: i64, span: Span?) -> MirInst:
     val callee = MirOperand(kind: MirOperandKind.Const(
@@ -1213,7 +1213,7 @@ val RCS_FRESH_STRING_FNS_V3: [text] = ["rt_strcat_tagged", "rt_string_new", "rt_
 # rt_string_to_lower, rt_string_to_upper, rt_string_unscoped).
 val RCS_FRESH_ONLY_READ_BORROW_FNS_V3: [text] = [
     "rt_strcat_tagged", "rt_strcat", "rt_string_len", "rt_string_char_count",
-    "rt_text_eq_any", "rt_strlen", "rt_strcmp", "rt_string_new",
+    "rt_text_eq_any", "rt_string_eq", "rt_value_is_unit", "rt_strlen", "rt_strcmp", "rt_string_new",
     "rt_println", "rt_print", "rt_eprintln", "rt_eprint",
     "rt_print_raw", "rt_eprint_raw", "rt_term_write",
     "rt_string_bytes", "rt_string_chars", "rt_string_split",
@@ -1229,6 +1229,10 @@ fn rcs_fresh_only_reads_safe(inst: MirInst) -> bool:
         case Move(_, _): true
         case Cast(_, _, _): true
         case Bitcast(_, _, _): true
+        case BinOp(_, op, _, _):
+            match op:
+                case MirBinOp.Eq | MirBinOp.Ne | MirBinOp.BitAnd: true
+                case _: false
         case Call(_, func_op, args):
             val name = rcr_callee_name(func_op)
             if name == "rt_interp_cstr" and args.len() == 1:
@@ -1318,11 +1322,48 @@ fn rcs_fresh_only_ret_strings(
 fn rcs_pair_key(a: i64, b: i64) -> text:
     if a < b: "{a}:{b}" else: "{b}:{a}"
 
-fn rcs_alias_def_of(inst: MirInst) -> RcrAlias:
+fn rcs_select_mask_locals(func: MirFunction) -> Dict<i64, bool>:
+    var def_count: Dict<i64, i64> = {}
+    var const_zero_cand: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            val did = rcs_inst_shape(inst).def_id
+            if did >= 0:
+                def_count[did] = (def_count.get(did) ?? 0) + 1
+            match inst.kind:
+                case Const(cdest, MirConstValue.Int(cv), _):
+                    if cv == 0:
+                        const_zero_cand[cdest.id] = true
+                case _: ()
+    var const_zero: Dict<i64, bool> = {}
+    for cid in const_zero_cand.keys():
+        if (def_count.get(cid) ?? 0) == 1:
+            const_zero[cid] = true
+    var select_mask: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case BinOp(sdest, MirBinOp.Sub, sl, _):
+                    val slid = rcr_operand_local(sl)
+                    if slid >= 0 and const_zero.contains(slid) and (def_count.get(sdest.id) ?? 0) == 1:
+                        select_mask[sdest.id] = true
+                case _: ()
+    select_mask
+
+fn rcs_alias_def_of(inst: MirInst, select_mask: Dict<i64, bool>) -> RcrAlias:
     val a = rcr_alias_of(inst)
     if a.dest >= 0 and a.src >= 0:
         return a
     match inst.kind:
+        case BinOp(dest, MirBinOp.BitAnd, bl, br):
+            val lid = rcr_operand_local(bl)
+            val rid = rcr_operand_local(br)
+            if lid >= 0 and rid >= 0:
+                if select_mask.contains(rid):
+                    return RcrAlias(dest: dest.id, src: lid)
+                if select_mask.contains(lid):
+                    return RcrAlias(dest: dest.id, src: rid)
+            RcrAlias(dest: -1, src: -1)
         case Call(dest, func_op, args):
             if rcr_callee_name(func_op) == "rt_interp_cstr" and args.len() == 1:
                 val d = rcs_opt_dest(dest)
@@ -1397,6 +1438,7 @@ fn rcs_may_be_freed_at_ret(
         in_alias.push({})
         exit_freed.push({})
         bi = bi + 1
+    val select_mask = rcs_select_mask_locals(func)
     var iters = 0
     var changed = true
     while changed:
@@ -1414,7 +1456,7 @@ fn rcs_may_be_freed_at_ret(
             for k in in_alias[bi].keys():
                 cur_alias[k] = true
             for inst in block.instructions:
-                val a_def = rcs_alias_def_of(inst)
+                val a_def = rcs_alias_def_of(inst, select_mask)
                 val d = rcs_inst_shape(inst).def_id
                 if a_def.dest >= 0 and a_def.src >= 0:
                     if a_def.dest != a_def.src:
@@ -2981,10 +3023,43 @@ fn rcs_accum_free_sites(func: MirFunction) -> Dict<text, bool>:
         var last: Dict<i64, i64> = {}
         var prev: [i64] = []
         var peer: [i64] = []
+        var af_def_count: Dict<i64, i64> = {}
+        var af_zero_cand: Dict<i64, bool> = {}
+        for block in func.blocks:
+            for inst in block.instructions:
+                val did = rcs_inst_shape(inst).def_id
+                if did >= 0:
+                    af_def_count[did] = (af_def_count.get(did) ?? 0) + 1
+                match inst.kind:
+                    case Const(cdest, MirConstValue.Int(cv), _):
+                        if cv == 0:
+                            af_zero_cand[cdest.id] = true
+                    case _: ()
+        var af_zero: Dict<i64, bool> = {}
+        for cid in af_zero_cand.keys():
+            if (af_def_count.get(cid) ?? 0) == 1:
+                af_zero[cid] = true
+        var af_sel_mask: Dict<i64, bool> = {}
+        for block in func.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case BinOp(sdest, MirBinOp.Sub, sl, _):
+                        val slid = rcr_operand_local(sl)
+                        if slid >= 0 and af_zero.contains(slid) and (af_def_count.get(sdest.id) ?? 0) == 1:
+                            af_sel_mask[sdest.id] = true
+                    case _: ()
         for block in func.blocks:
             for inst in block.instructions:
                 var a = rcr_alias_of(inst)
                 match inst.kind:
+                    case BinOp(bdest, MirBinOp.BitAnd, bl, br):
+                        val lid = rcr_operand_local(bl)
+                        val rid = rcr_operand_local(br)
+                        if lid >= 0 and rid >= 0:
+                            if af_sel_mask.contains(rid):
+                                a = RcrAlias(dest: bdest.id, src: lid)
+                            elif af_sel_mask.contains(lid):
+                                a = RcrAlias(dest: bdest.id, src: rid)
                     case Call(dest, func_op, args):
                         if rcr_callee_name(func_op) == "rt_interp_cstr" and args.len() == 1:
                             a = RcrAlias(dest: rcs_opt_dest(dest), src: rcr_operand_local(args[0]))
@@ -3293,6 +3368,7 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
     var alias_edges: [RcrAlias] = []
     var def_count: Dict<i64, i64> = {}
     var const_m8_cand: Dict<i64, bool> = {}
+    var const_zero_cand: Dict<i64, bool> = {}
     for block in func.blocks:
         for inst in block.instructions:
             val did = rcs_inst_shape(inst).def_id
@@ -3302,11 +3378,26 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                 case Const(cdest, MirConstValue.Int(cv), _):
                     if cv == -8:
                         const_m8_cand[cdest.id] = true
+                    elif cv == 0:
+                        const_zero_cand[cdest.id] = true
                 case _: ()
     var const_m8: Dict<i64, bool> = {}
     for cid in const_m8_cand.keys():
         if (def_count.get(cid) ?? 0) == 1:
             const_m8[cid] = true
+    var const_zero: Dict<i64, bool> = {}
+    for cid in const_zero_cand.keys():
+        if (def_count.get(cid) ?? 0) == 1:
+            const_zero[cid] = true
+    var select_mask: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case BinOp(sdest, MirBinOp.Sub, sl, _):
+                    val slid = rcr_operand_local(sl)
+                    if slid >= 0 and const_zero.contains(slid) and (def_count.get(sdest.id) ?? 0) == 1:
+                        select_mask[sdest.id] = true
+                case _: ()
     var untag_alias_edges: [RcrAlias] = []
     var enum_payload_src: Dict<i64, i64> = {}
     var enum_box_freed: Dict<i64, bool> = {}
@@ -3339,6 +3430,10 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                             untag_alias_edges.push(RcrAlias(dest: bdest.id, src: lid))
                         elif const_m8.contains(lid):
                             untag_alias_edges.push(RcrAlias(dest: bdest.id, src: rid))
+                        elif select_mask.contains(rid):
+                            alias_edges.push(RcrAlias(dest: bdest.id, src: lid))
+                        elif select_mask.contains(lid):
+                            alias_edges.push(RcrAlias(dest: bdest.id, src: rid))
                 case Call(dest, func_op, args):
                     val name = rcr_callee_name(func_op)
                     if name == "rt_interp_cstr" and args.len() == 1:
