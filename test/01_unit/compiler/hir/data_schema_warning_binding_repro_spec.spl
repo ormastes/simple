@@ -1,0 +1,147 @@
+# Reproducer and regression spec for Bug: schema_type_binding_fails_on_any_warning_2026-12-24
+# Verifies that coded HIR lowering warnings (W-HIR-UNDECL-IMPORT-001,
+# W-HIR-PRIVATE-IMPORT-001, W-ANY-COMPILE-001) are recorded in HirLowering.warnings
+# rather than HirLowering.errors, so schema preparation and concrete schema type
+# binding succeed when a module carries warnings while genuine lowering errors
+# and invalid schema types still fail closed.
+
+use std.spec.*
+use compiler.common.data.data_semantic_type_identity_v1.{
+    DataSemanticTypeIdentityV1,
+    data_semantic_type_identity_equal_v1,
+    data_semantic_type_identity_valid_v1
+}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.data_semantic_type_identity_v1.*
+use compiler.hir.data_type_binding_v1.*
+
+fn make_lowering_for_rows(rows: [(text, text, text)], selected: i64) -> (HirLowering, ParserModule):
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for row in rows:
+        val parsed = parse_and_build_module_checked_reference_v1(row.2, row.1).unwrap()
+        modules[row.0] = parsed
+        sources = sources.push(SourceFile(path: row.1, content: row.2, module_name: row.0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    val target_path = rows[selected].1
+    val target_mod = rows[selected].0
+    var lowering = hirlowering_for_module(target_path, surfaces)
+    lowering.begin_module(target_path)
+    (lowering, modules[target_mod])
+
+fn has_warning_code(lowering: HirLowering, code: text) -> bool:
+    for w in lowering.warnings:
+        if w.message.contains(code):
+            return true
+    false
+
+describe "Schema type binding tolerates coded HIR warnings while failing closed on real errors":
+    it "prepares and binds concrete schema types when imports emit W-HIR-UNDECL-IMPORT-001":
+        step("Build a schema module whose import triggers W-HIR-UNDECL-IMPORT-001")
+        val rows = [
+            ("sch.owner", "sch/owner.spl", "pub fn present() -> i64:\n    1\n"),
+            ("sch.schema", "sch/schema.spl", "use sch.owner.\{missing\}\nstruct Row:\n    n: i64\n")
+        ]
+        val (init_lowering, schema_mod) = make_lowering_for_rows(rows, 1)
+        var lowering = init_lowering
+
+        val prepared = lowering.data_prepare_module_type_bindings_v1(schema_mod)
+        expect(prepared.is_ok()).to_equal(true)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.warnings.len() > 0).to_equal(true)
+        expect(has_warning_code(lowering, "[W-HIR-UNDECL-IMPORT-001]")).to_equal(true)
+
+        step("Verify concrete schema type binding and field identity succeed despite warnings")
+        val row_id = lowering.data_bind_type_text_identity_v1("Row", "sch/schema.spl")
+        expect(row_id.is_ok()).to_equal(true)
+        expect(data_semantic_type_identity_valid_v1(row_id.unwrap())).to_equal(true)
+
+        val field_type = schema_mod.structs["Row"].fields[0].type_
+        val field_id = lowering.data_bind_type_identity_v1(field_type)
+        val i64_id = lowering.data_bind_type_text_identity_v1("i64", "sch/schema.spl")
+        expect(field_id.is_ok()).to_equal(true)
+        expect(i64_id.is_ok()).to_equal(true)
+        expect(data_semantic_type_identity_equal_v1(field_id.unwrap(), i64_id.unwrap())).to_equal(true)
+
+        val canonical = lowering.generic_type_canonical_v2(HirType(kind: HirTypeKind.Int(64, true), span: Span.empty()), [])
+        expect(canonical.is_ok()).to_equal(true)
+
+    it "prepares and binds concrete schema types when cross-directory imports emit W-HIR-PRIVATE-IMPORT-001":
+        step("Build a schema module in another directory importing a non-pub fn to emit W-HIR-PRIVATE-IMPORT-001")
+        val rows = [
+            ("pkg_a.owner", "pkg_a/owner.spl", "fn secret(value: i64) -> i64:\n    value\n"),
+            ("pkg_b.schema", "pkg_b/schema.spl", "use pkg_a.owner.\{secret\}\nstruct Row:\n    n: i64\n")
+        ]
+        val (init_lowering, schema_mod) = make_lowering_for_rows(rows, 1)
+        var lowering = init_lowering
+
+        val prepared = lowering.data_prepare_module_type_bindings_v1(schema_mod)
+        expect(prepared.is_ok()).to_equal(true)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.warnings.len() > 0).to_equal(true)
+        expect(has_warning_code(lowering, "[W-HIR-PRIVATE-IMPORT-001]")).to_equal(true)
+
+        step("Verify concrete schema binding succeeds with the private-import warning recorded")
+        val row_id = lowering.data_bind_type_text_identity_v1("Row", "pkg_b/schema.spl")
+        expect(row_id.is_ok()).to_equal(true)
+        expect(data_semantic_type_identity_valid_v1(row_id.unwrap())).to_equal(true)
+
+    it "prepares and binds concrete schema types when an unrelated type alias emits W-ANY-COMPILE-001":
+        step("Build a module with a non-schema alias using any alongside a concrete schema struct")
+        val rows = [
+            ("sch.any_warn", "sch/any_warn.spl", "type LegacyBlob = any\nstruct Row:\n    n: i64\n")
+        ]
+        val (init_lowering, schema_mod) = make_lowering_for_rows(rows, 0)
+        var lowering = init_lowering
+
+        val prepared = lowering.data_prepare_module_type_bindings_v1(schema_mod)
+        expect(prepared.is_ok()).to_equal(true)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.warnings.len() > 0).to_equal(true)
+        expect(has_warning_code(lowering, "[W-ANY-COMPILE-001]")).to_equal(true)
+
+        step("Verify concrete schema struct Row binds while LegacyBlob and explicit any are still refused")
+        val row_id = lowering.data_bind_type_text_identity_v1("Row", "sch/any_warn.spl")
+        expect(row_id.is_ok()).to_equal(true)
+        expect(data_semantic_type_identity_valid_v1(row_id.unwrap())).to_equal(true)
+        expect(lowering.data_bind_type_text_identity_v1("LegacyBlob", "sch/any_warn.spl").is_err()).to_equal(true)
+        expect(lowering.data_bind_type_text_identity_v1("any", "sch/any_warn.spl").is_err()).to_equal(true)
+
+        step("Verify strict forbid_written_any turns W-ANY-COMPILE-001 into E-ANY-COMPILE-001 and fails closed")
+        val (init_strict, strict_mod) = make_lowering_for_rows(rows, 0)
+        var strict_lowering = init_strict
+        strict_lowering.forbid_written_any = true
+        val strict_prepared = strict_lowering.data_prepare_module_type_bindings_v1(strict_mod)
+        expect(strict_prepared.is_err()).to_equal(true)
+        expect(strict_lowering.errors.len() > 0).to_equal(true)
+        expect(strict_lowering.errors[0].message.contains("[E-ANY-COMPILE-001]")).to_equal(true)
+
+    it "still fails closed on genuine lowering errors and unresolved schema types":
+        step("Negative control 1: importing from a missing module surface produces a real error and fails preparation")
+        val bad_rows = [
+            ("sch.broken", "sch/broken.spl", "use sch.absent.\{missing\}\nstruct Row:\n    n: i64\n")
+        ]
+        val (init_bad, bad_mod) = make_lowering_for_rows(bad_rows, 0)
+        var bad_lowering = init_bad
+
+        val bad_prepared = bad_lowering.data_prepare_module_type_bindings_v1(bad_mod)
+        expect(bad_prepared.is_err()).to_equal(true)
+        expect(bad_lowering.errors.len() > 0).to_equal(true)
+        expect(bad_lowering.data_bind_type_text_identity_v1("i64", "sch/broken.spl").is_err()).to_equal(true)
+
+        step("Negative control 2: unresolved type names in schema text still fail closed even in a warning-bearing module")
+        val warn_rows = [
+            ("sch.owner", "sch/owner.spl", "pub fn present() -> i64:\n    1\n"),
+            ("sch.schema", "sch/schema.spl", "use sch.owner.\{missing\}\nstruct Row:\n    n: i64\n")
+        ]
+        val (init_warn, warn_mod) = make_lowering_for_rows(warn_rows, 1)
+        var warn_lowering = init_warn
+        expect(warn_lowering.data_prepare_module_type_bindings_v1(warn_mod).is_ok()).to_equal(true)
+        expect(warn_lowering.warnings.len() > 0).to_equal(true)
+        expect(warn_lowering.data_bind_type_text_identity_v1("MissingSchemaType", "sch/schema.spl").is_err()).to_equal(true)
