@@ -70,7 +70,11 @@ impl AudioManager:
     @unsafe(reason: "creates and caches an untyped copyable foreign sound handle", capabilities: [ffi, raw_ptr])
     me load_clip(path: text) -> AudioClip:
         val source_handle = rt_audio_load_sound(path)
-        val clip = AudioClip(source_handle: source_handle, path: path, is_loaded: source_handle != 0)
+        if self.clip_cache.contains_key(path):
+            val prev = self.clip_cache[path]
+            if prev.is_loaded and prev.source_handle > 0 and prev.source_handle != source_handle:
+                rt_audio_unload_sound(prev.source_handle)
+        val clip = AudioClip(source_handle: source_handle, path: path, is_loaded: source_handle > 0)
         self.clip_cache[path] = clip
         clip
 
@@ -84,7 +88,11 @@ impl AudioManager:
 
     @unsafe(reason: "creates and retains an untyped copyable foreign playback handle", capabilities: [ffi, raw_ptr])
     me play(clip: AudioClip, bus_name: text) -> SoundHandle:
+        if not clip.is_loaded or clip.source_handle <= 0:
+            return SoundHandle(playback_handle: 0, clip_path: clip.path, bus_name: bus_name, is_spatial: false)
         val playback_handle = rt_audio_play(clip.source_handle)
+        if playback_handle <= 0:
+            return SoundHandle(playback_handle: 0, clip_path: clip.path, bus_name: bus_name, is_spatial: false)
         self._apply_bus_volume(playback_handle, bus_name)
         val handle = self._make_sound_handle(playback_handle, clip.path, bus_name, false)
         self.active_sounds.push(handle)
@@ -92,7 +100,11 @@ impl AudioManager:
 
     @unsafe(reason: "creates and mutates an untyped copyable foreign playback handle", capabilities: [ffi, raw_ptr])
     me play_with_volume(clip: AudioClip, bus_name: text, volume: Volume) -> SoundHandle:
+        if not clip.is_loaded or clip.source_handle <= 0:
+            return SoundHandle(playback_handle: 0, clip_path: clip.path, bus_name: bus_name, is_spatial: false)
         val playback_handle = rt_audio_play(clip.source_handle)
+        if playback_handle <= 0:
+            return SoundHandle(playback_handle: 0, clip_path: clip.path, bus_name: bus_name, is_spatial: false)
         rt_audio_set_volume(playback_handle, volume.value)
         val handle = self._make_sound_handle(playback_handle, clip.path, bus_name, false)
         self.active_sounds.push(handle)
@@ -100,7 +112,11 @@ impl AudioManager:
 
     @unsafe(reason: "creates and retains an untyped copyable foreign playback handle", capabilities: [ffi, raw_ptr])
     me play_looped(clip: AudioClip, bus_name: text) -> SoundHandle:
+        if not clip.is_loaded or clip.source_handle <= 0:
+            return SoundHandle(playback_handle: 0, clip_path: clip.path, bus_name: bus_name, is_spatial: false)
         val playback_handle = rt_audio_play_looped(clip.source_handle)
+        if playback_handle <= 0:
+            return SoundHandle(playback_handle: 0, clip_path: clip.path, bus_name: bus_name, is_spatial: false)
         self._apply_bus_volume(playback_handle, bus_name)
         val handle = self._make_sound_handle(playback_handle, clip.path, bus_name, false)
         self.active_sounds.push(handle)
@@ -118,7 +134,11 @@ impl AudioManager:
 
     @unsafe(reason: "creates and spatially mutates an untyped copyable foreign playback handle", capabilities: [ffi, raw_ptr])
     me play_at(clip: AudioClip, bus_name: text, pos: Vec2) -> SoundHandle:
+        if not clip.is_loaded or clip.source_handle <= 0:
+            return SoundHandle(playback_handle: 0, clip_path: clip.path, bus_name: bus_name, is_spatial: true)
         val playback_handle = rt_audio_play(clip.source_handle)
+        if playback_handle <= 0:
+            return SoundHandle(playback_handle: 0, clip_path: clip.path, bus_name: bus_name, is_spatial: true)
         self._apply_bus_volume(playback_handle, bus_name)
         # Enable spatialization and set 2D position (z=0)
         rt_audio_set_spatialization_enabled(playback_handle, 1)
@@ -132,7 +152,11 @@ impl AudioManager:
     @unsafe(reason: "creates and spatially mutates an untyped copyable foreign playback handle", capabilities: [ffi, raw_ptr])
     me play_at_3d(clip: AudioClip, bus_name: text, pos: Vec3) -> SoundHandle:
         """Play a sound at a 3D position with spatialization enabled."""
+        if not clip.is_loaded or clip.source_handle <= 0:
+            return SoundHandle(playback_handle: 0, clip_path: clip.path, bus_name: bus_name, is_spatial: true)
         val playback_handle = rt_audio_play(clip.source_handle)
+        if playback_handle <= 0:
+            return SoundHandle(playback_handle: 0, clip_path: clip.path, bus_name: bus_name, is_spatial: true)
         self._apply_bus_volume(playback_handle, bus_name)
         rt_audio_set_spatialization_enabled(playback_handle, 1)
         rt_audio_set_sound_position(playback_handle, pos.x, pos.y, pos.z)
@@ -231,6 +255,7 @@ impl AudioManager:
             return bus.volume
         Volume(value: 0.0)
 
+    @unsafe(reason: "mutates all untyped foreign playback handles tracked by a bus", capabilities: [ffi, raw_ptr])
     me mute_bus(bus_name: text) -> bool:
         if self.buses.contains_key(bus_name):
             val bus = self.buses[bus_name]
@@ -240,9 +265,16 @@ impl AudioManager:
                 volume: bus.volume,
                 muted: true
             )
+            var i = 0
+            while i < self.active_sounds.len():
+                val snd = self.active_sounds[i]
+                if snd.bus_name == bus_name and snd.is_valid():
+                    rt_audio_set_volume(snd.playback_handle, 0.0)
+                i = i + 1
             return true
         false
 
+    @unsafe(reason: "mutates all untyped foreign playback handles tracked by a bus", capabilities: [ffi, raw_ptr])
     me unmute_bus(bus_name: text) -> bool:
         if self.buses.contains_key(bus_name):
             val bus = self.buses[bus_name]
@@ -252,6 +284,12 @@ impl AudioManager:
                 volume: bus.volume,
                 muted: false
             )
+            var i = 0
+            while i < self.active_sounds.len():
+                val snd = self.active_sounds[i]
+                if snd.bus_name == bus_name and snd.is_valid():
+                    rt_audio_set_volume(snd.playback_handle, bus.volume.value)
+                i = i + 1
             return true
         false
 
