@@ -48,11 +48,12 @@ pub fn msan_is_enabled() -> bool:
 # =========================================================================
 
 pub fn msan_find_index(var_id: text) -> i64:
-    var i = 0
-    while i < g_msan_var_ids.len():
+    # Newest record wins: a region name may be allocated again after it was freed.
+    var i = g_msan_var_ids.len() - 1
+    while i >= 0:
         if g_msan_var_ids[i] == var_id:
             return i
-        i = i + 1
+        i = i - 1
     -1
 
 # =========================================================================
@@ -128,13 +129,19 @@ pub fn msan_check_not_freed(var_id: text) -> bool:
 pub fn msan_check_overlap(src_id: text, src_off: i64, dst_id: text, dst_off: i64, size: i64) -> bool:
     if g_msan_enabled == false:
         return true
-    if src_id != dst_id:
+    if src_off < 0 or dst_off < 0 or size < 0:
+        g_msan_events.push(san_event("msan", "error", "invalid negative offset or size in overlap check: src_off={src_off} dst_off={dst_off} size={size}", "msan_check_overlap"))
+        return false
+    if size == 0 or src_id != dst_id:
         return true
-    # Same region — check if [src_off, src_off+size) overlaps [dst_off, dst_off+size)
-    if src_off < dst_off + size:
-        if dst_off < src_off + size:
-            g_msan_events.push(san_event("msan", "error", "overlapping copy in region '{src_id}': src_off={src_off} dst_off={dst_off} size={size}", "msan_check_overlap"))
-            return false
+    # Overflow-safe interval overlap check: never form off + size.
+    val overlaps = if src_off <= dst_off:
+        dst_off - src_off < size
+    else:
+        src_off - dst_off < size
+    if overlaps:
+        g_msan_events.push(san_event("msan", "error", "overlapping copy in region '{src_id}': src_off={src_off} dst_off={dst_off} size={size}", "msan_check_overlap"))
+        return false
     true
 
 # =========================================================================
