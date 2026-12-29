@@ -12,6 +12,11 @@ pub val DOWNLOADS_INDEX_SCHEMA_V1 = "simple-downloads-index-v1"
 pub val DOWNLOADS_MANIFEST_ASSET_V1 = "simple-downloads-v1.sdn"
 pub val DOWNLOADS_INDEX_ASSET_V1 = "simple-downloads-index-v1.sdn"
 
+val DOWNLOADS_MANIFEST_MAX_BYTES = 4194304
+val DOWNLOADS_MAX_ROWS = 4096
+val DOWNLOADS_MAX_RECEIPTS = 16384
+val DOWNLOADS_MAX_INDEX_ENTRIES = 4096
+
 @allow(primitive_api) # reason: Cut A simple-downloads-v1 manifest row contract carries byte_length: i64
 pub struct DownloadRowV1:
     id: text
@@ -228,10 +233,22 @@ fn _dm_empty_index_entry() -> DownloadsIndexEntryV1:
     )
 
 fn _dm_find_colon(line: text) -> i64:
-    val parts = line.split(":")
-    if parts.len() <= 1:
-        return -1
-    parts[0].byte_len()
+    var i: i64 = 0
+    val n = line.byte_len()
+    while i < n:
+        if line.byte_at(i) == 58:
+            return i
+        i = i + 1
+    -1
+
+fn _dm_find_slash(value: text) -> i64:
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        if value.byte_at(i) == 47:
+            return i
+        i = i + 1
+    -1
 
 fn _dm_unquote(raw: text) -> text:
     val clean = raw.trim()
@@ -258,7 +275,10 @@ fn _dm_parse_nonneg_int(raw: text, field_name: text) -> Result<i64, text>:
         val b = clean.byte_at(i) as i64
         if b < 48 or b > 57:
             return Err("Invalid integer '{raw}' for '{field_name}'")
-        acc = acc * 10 + (b - 48)
+        val digit = b - 48
+        if acc > (9223372036854775807 - digit) / 10:
+            return Err("Integer overflow for '{field_name}'")
+        acc = acc * 10 + digit
     Ok(acc)
 
 fn _dm_apply_row_field(row: DownloadRowV1, key: text, value: text) -> Result<DownloadRowV1, text>:
@@ -336,6 +356,8 @@ fn _dm_apply_index_entry_field(entry: DownloadsIndexEntryV1, key: text, value: t
     Ok(out)
 
 pub fn parse_downloads_manifest_v1(content: text) -> Result<DownloadsManifestV1, text>:
+    if content.byte_len() > DOWNLOADS_MANIFEST_MAX_BYTES:
+        return Err("simple-downloads-v1 manifest exceeds byte limit")
     if content.trim() == "":
         return Err("Empty simple-downloads-v1 manifest")
     var schema = ""
@@ -394,6 +416,8 @@ pub fn parse_downloads_manifest_v1(content: text) -> Result<DownloadsManifestV1,
             if trimmed.starts_with("- "):
                 if has_row:
                     rows.push(cur_row)
+                if rows.len() >= DOWNLOADS_MAX_ROWS:
+                    return Err("simple-downloads-v1 manifest exceeds row limit")
                 cur_row = _dm_empty_row()
                 has_row = true
                 val kv = _dm_parse_kv(trimmed.substring(2).trim())?
@@ -407,6 +431,8 @@ pub fn parse_downloads_manifest_v1(content: text) -> Result<DownloadsManifestV1,
             if trimmed.starts_with("- "):
                 if has_rec:
                     receipts.push(cur_rec)
+                if receipts.len() >= DOWNLOADS_MAX_RECEIPTS:
+                    return Err("simple-downloads-v1 manifest exceeds receipt limit")
                 cur_rec = _dm_empty_receipt()
                 has_rec = true
                 val kv = _dm_parse_kv(trimmed.substring(2).trim())?
@@ -443,6 +469,8 @@ pub fn parse_downloads_manifest_v1(content: text) -> Result<DownloadsManifestV1,
     ))
 
 pub fn parse_downloads_index_v1(content: text) -> Result<DownloadsIndexV1, text>:
+    if content.byte_len() > DOWNLOADS_MANIFEST_MAX_BYTES:
+        return Err("simple-downloads-index-v1 index exceeds byte limit")
     if content.trim() == "":
         return Err("Empty simple-downloads-index-v1 index")
     var schema = ""
@@ -494,6 +522,8 @@ pub fn parse_downloads_index_v1(content: text) -> Result<DownloadsIndexV1, text>
         if trimmed.starts_with("- "):
             if has_entry:
                 entries.push(cur_entry)
+            if entries.len() >= DOWNLOADS_MAX_INDEX_ENTRIES:
+                return Err("simple-downloads-index-v1 index exceeds entry limit")
             cur_entry = _dm_empty_index_entry()
             has_entry = true
             val kv = _dm_parse_kv(trimmed.substring(2).trim())?
@@ -537,7 +567,7 @@ fn _dm_is_valid_asset_name(name: text) -> bool:
         return false
     for i in 0..clean.byte_len():
         val b = clean.byte_at(i) as i64
-        if b < 33 or b == 127:
+        if b < 33 or b == 127 or b == 34 or b == 42 or b == 58 or b == 60 or b == 62 or b == 63 or b == 124:
             return false
     true
 
@@ -546,6 +576,13 @@ fn _dm_is_valid_asset_url(url: text) -> bool:
     if _dm_is_absent_val(clean):
         return false
     if not clean.starts_with("https://") or clean.byte_len() <= 8:
+        return false
+    if clean.contains("\\"):
+        return false
+    val rest = clean.substring(8)
+    val slash = _dm_find_slash(rest)
+    val host = if slash < 0: rest else: rest.substring(0, slash)
+    if host == "" or host.starts_with(".") or host.starts_with(":"):
         return false
     for i in 0..clean.byte_len():
         val b = clean.byte_at(i) as i64
@@ -706,17 +743,18 @@ pub fn plan_sdk_platform_downloads_v1(
             not_downloaded.push("{platform} (withdrawn: {reason})")
         else:
             not_downloaded.push("{platform} ({state})")
+    var planned_keys: Dict<text, bool> = {}
+    for chosen in rows:
+        val k = str_to_lower(chosen.platform.trim()) + "/" + str_to_lower(chosen.abi.trim())
+        planned_keys[k] = true
     for row in manifest.rows:
         if not _dm_is_sdk_row(row, q_variant) or str_to_lower(row.state.trim()) != "qualified":
             continue
         val row_platform = str_to_lower(row.platform.trim())
         val row_abi = str_to_lower(row.abi.trim())
-        var planned = false
-        for chosen in rows:
-            if str_to_lower(chosen.platform.trim()) == row_platform and str_to_lower(chosen.abi.trim()) == row_abi:
-                planned = true
-        if not planned:
-            not_downloaded.push("{row_platform}/{row_abi} (published, but unknown to this SPM version)")
+        val key = row_platform + "/" + row_abi
+        if not planned_keys.contains_key(key):
+            not_downloaded.push("{key} (published, but unknown to this SPM version)")
     Ok(SdkPlatformPlanV1(rows: rows, not_downloaded: not_downloaded))
 
 pub fn verify_downloads_index_entry_v1(

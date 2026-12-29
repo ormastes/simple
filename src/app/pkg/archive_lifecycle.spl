@@ -7,19 +7,21 @@
 
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.crypto.constant_time.{constant_time_compare}
+use std.common.crypto.purpose.{TaggedDigest, tagged_digest_valid}
 use std.common.path_pure.{path_basename}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
 use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
 use std.common.sdn.value.{SdnValue}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{
-    file_exists, file_delete, file_read_regular_no_follow_bounded_bytes,
-    directory_fsync
+    file_exists, file_delete, file_is_regular_no_follow,
+    file_read_regular_no_follow_bounded_bytes, directory_fsync
 }
 use std.nogc_sync_mut.spk.file_io.{spk_chmod_executable}
 use std.nogc_sync_mut.sffi.file_bytes.{file_atomic_write_bytes_tagged_native}
-use app.pkg.digest_contract.{package_bytes_sha512}
+use app.pkg.archive_paths.{PackageArchivePathSetV1, validate_archive_path}
+use app.pkg.digest_contract.{package_bytes_sha512, package_file_dual_digest_streaming}
 use app.pkg.registry_trust_v2.{RegistryTrustFloorV2}
 
 pub struct LifecycleOutcome:
@@ -43,16 +45,57 @@ fn _sdn_int_field(dict: Dict<text, SdnValue>, key: text) -> i64:
         case SdnValue.Int(v): v
         case _: -1
 
-fn _parse_sdn_dict(path: text, max_bytes: i64) -> Result<Dict<text, SdnValue>, text>:
-    val bytes = file_read_regular_no_follow_bounded_bytes(path, max_bytes)?
+fn _contains_control_byte(value: text) -> bool:
+    var i = 0
+    while i < value.byte_len():
+        val b = value.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _is_safe_path_component(value: text) -> bool:
+    if value == "" or value == "." or value == ".." or value.byte_len() > 255:
+        return false
+    if value.contains("/") or value.contains("\\") or value.contains(".."):
+        return false
+    not _contains_control_byte(value)
+
+fn _pkg_slug_safe(package_name: text) -> Result<text, text>:
+    if _contains_control_byte(package_name) or package_name.contains("\\"):
+        return Err("Unsafe package name: {package_name}")
+    val slug = package_name.replace("@", "").replace("/", "_")
+    if not _is_safe_path_component(slug):
+        return Err("Unsafe package slug: {package_name}")
+    Ok(slug)
+
+fn _sh_single_quote(value: text) -> text:
+    value.replace("'", "'\\''")
+
+fn _is_owned_entrypoint_path(bin_dir: text, link_p: text) -> bool:
+    if _contains_control_byte(link_p):
+        return false
+    val norm_bin = bin_dir.replace("\\", "/")
+    val norm_link = link_p.replace("\\", "/")
+    val prefix = if norm_bin.ends_with("/"): norm_bin else: norm_bin + "/"
+    if not norm_link.starts_with(prefix):
+        return false
+    val leaf = norm_link.substring(prefix.byte_len())
+    _is_safe_path_component(leaf)
+
+fn _parse_sdn_dict_bytes(bytes: [u8], label: text, max_bytes: i64) -> Result<Dict<text, SdnValue>, text>:
     val lim = SdnStrictLimitsV1(max_source_bytes: max_bytes, max_depth: 6, max_nodes: 4096,
         max_rows: 0, max_cells: 0, max_columns: 0)
     val doc = match sdn_parse_strict_bytes_v1(bytes, lim):
         case Ok(d): d.value
-        case Err(issue): return Err("Invalid SDN in {path}: {issue.message}")
+        case Err(issue): return Err("Invalid SDN in {label}: {issue.message}")
     match doc:
         case SdnValue.Dict(d): Ok(d)
-        case _: Err("Expected SDN dict in {path}")
+        case _: Err("Expected SDN dict in {label}")
+
+fn _parse_sdn_dict(path: text, max_bytes: i64) -> Result<Dict<text, SdnValue>, text>:
+    val bytes = file_read_regular_no_follow_bounded_bytes(path, max_bytes)?
+    _parse_sdn_dict_bytes(bytes, path, max_bytes)
 
 pub fn link_active_generation_entrypoints(
     prefix_dir: text,
@@ -60,23 +103,25 @@ pub fn link_active_generation_entrypoints(
     pkg_slug: text,
     entrypoints: [text]
 ) -> Result<[text], text>:
+    if _contains_control_byte(prefix_dir) or _contains_control_byte(payload_root) or not _is_safe_path_component(pkg_slug):
+        return Err("Unsafe entrypoint owner or directory path")
     val bin_dir = "{prefix_dir}/bin"
     dir_create_all(bin_dir)
     var linked: [text] = []
     for entry_rel in entrypoints:
-        if entry_rel == "" or entry_rel.starts_with("/") or entry_rel.contains(".."):
-            return Err("Unsafe entrypoint path: {entry_rel}")
+        validate_archive_path(entry_rel)?
         val cmd_name = path_basename(entry_rel)
-        if cmd_name == "":
+        if not _is_safe_path_component(cmd_name):
             return Err("Invalid entrypoint command name: {entry_rel}")
         val target_bin = "{payload_root}/{entry_rel}"
         val link_path = "{bin_dir}/{cmd_name}"
-        val wrapper_sh = "#!/bin/sh\n# simple-pkg-owner:{pkg_slug}\nexec \"{target_bin}\" \"$@\"\n"
+        val quoted_target = _sh_single_quote(target_bin)
+        val wrapper_sh = "#!/bin/sh\n# simple-pkg-owner:{pkg_slug}\nexec '{quoted_target}' \"$@\"\n"
         val wrapper_bytes = text_to_bytes_linear(wrapper_sh)
         if not file_atomic_write_bytes_tagged_native(link_path, wrapper_bytes):
             return Err("Failed linking entrypoint {link_path}")
         val _rc = spk_chmod_executable(link_path)
-        if file_exists(target_bin):
+        if file_is_regular_no_follow(target_bin):
             val _target_rc = spk_chmod_executable(target_bin)
         linked.push(link_path)
     Ok(linked)
@@ -87,17 +132,31 @@ pub fn rollback_package_generation(
     target_generation: text,
     floor: RegistryTrustFloorV2
 ) -> Result<LifecycleOutcome, text>:
-    val pkg_slug = package_name.replace("@", "").replace("/", "_")
+    if _contains_control_byte(prefix_dir):
+        return Err("Unsafe prefix directory")
+    val pkg_slug = _pkg_slug_safe(package_name)?
+    if not _is_safe_path_component(target_generation):
+        return Err("Unsafe target rollback generation: {target_generation}")
     val slot_dir = "{prefix_dir}/store/{pkg_slug}"
     val receipt_path = "{slot_dir}/{target_generation}.sdn"
     val active_path = "{slot_dir}/active.sdn"
+    if not dir_is_real_no_follow(slot_dir):
+        return Err("Package slot directory is missing or not real: {slot_dir}")
     if not file_exists(receipt_path):
         return Err("Target rollback generation receipt not found: {receipt_path}")
 
-    val receipt = _parse_sdn_dict(receipt_path, 1048576)?
+    # Single read avoids TOCTOU between validation and receipt hashing.
+    val receipt_raw = file_read_regular_no_follow_bounded_bytes(receipt_path, 1048576)?
+    val receipt = _parse_sdn_dict_bytes(receipt_raw, receipt_path, 1048576)?
     val schema = _sdn_str_field(receipt, "schema")
     if schema != "simple-package-generation/2" and floor.min_schema_version >= 2:
         return Err("policy_rollback_refused: target generation {target_generation} predates v2 trust floor")
+    val rec_pkg = _sdn_str_field(receipt, "package")
+    if rec_pkg != "" and rec_pkg != package_name:
+        return Err("Rollback receipt belongs to a different package: {rec_pkg}")
+    val rec_gen = _sdn_str_field(receipt, "generation")
+    if rec_gen != "" and rec_gen != target_generation:
+        return Err("Rollback receipt generation mismatch: {rec_gen}")
 
     val snap_gen = _sdn_int_field(receipt, "snapshot_generation")
     val ep = _sdn_int_field(receipt, "rollback_epoch")
@@ -105,27 +164,33 @@ pub fn rollback_package_generation(
         return Err("policy_rollback_refused: generation {target_generation} violates current trust floor")
 
     val payload_root = "{slot_dir}/{target_generation}"
+    if not dir_is_real_no_follow(payload_root):
+        return Err("Target rollback payload directory is missing or not real: {payload_root}")
     # Verify every member recorded in the target generation receipt is still intact on disk
     if not receipt.contains_key("members"):
         return Err("Corrupt generation receipt missing members list")
+    var paths = PackageArchivePathSetV1.create()
     match receipt["members"]:
         case SdnValue.Array(items):
+            if items.len() == 0 or items.len() > 8194:
+                return Err("Invalid rollback member count in receipt")
             for item in items:
                 match item:
                     case SdnValue.Dict(md):
                         val m_path = _sdn_str_field(md, "path")
+                        paths.accept(m_path)?
                         val expected_512 = _sdn_str_field(md, "sha512")
+                        if not tagged_digest_valid(TaggedDigest(algo: "sha512", hex: expected_512)):
+                            return Err("Invalid rollback member digest for: {m_path}")
                         val full_path = "{payload_root}/{m_path}"
-                        if not file_exists(full_path):
-                            return Err("Rollback member missing on disk: {m_path}")
-                        val data = file_read_regular_no_follow_bounded_bytes(full_path, 268435456)?
-                        val actual_512 = package_bytes_sha512(data)?
-                        if not constant_time_compare(actual_512, expected_512):
+                        if not file_is_regular_no_follow(full_path):
+                            return Err("Rollback member missing or not a regular file: {m_path}")
+                        val dual = package_file_dual_digest_streaming(full_path, 268435456)?
+                        if not constant_time_compare(dual.sha512_hex, expected_512):
                             return Err("Rollback member integrity mismatch: {m_path}")
                     case _: return Err("Invalid member entry in receipt")
         case _: return Err("Invalid members field in receipt")
 
-    val receipt_raw = file_read_regular_no_follow_bounded_bytes(receipt_path, 1048576)?
     val receipt_sha512 = package_bytes_sha512(receipt_raw)?
     val active_sdn = sdn_encode_canonical(SdnValue.Dict({
         "schema": SdnValue.String("simple-package-active/2"),
@@ -159,12 +224,15 @@ pub fn uninstall_package_generation(
     shared_dependencies: [text],
     other_active_roots_deps: [text]
 ) -> Result<LifecycleOutcome, text>:
-    val pkg_slug = package_name.replace("@", "").replace("/", "_")
+    if _contains_control_byte(prefix_dir):
+        return Err("Unsafe prefix directory")
+    val pkg_slug = _pkg_slug_safe(package_name)?
     val slot_dir = "{prefix_dir}/store/{pkg_slug}"
     val active_path = "{slot_dir}/active.sdn"
     if not file_exists(active_path):
         return Err("Package {package_name} is not active under {prefix_dir}")
 
+    val bin_dir = "{prefix_dir}/bin"
     val active = _parse_sdn_dict(active_path, 16384)?
     val gen_id = _sdn_str_field(active, "generation")
     var removed_bins: [text] = []
@@ -174,7 +242,7 @@ pub fn uninstall_package_generation(
                 for item in items:
                     match item:
                         case SdnValue.String(link_p):
-                            if file_exists(link_p):
+                            if _is_owned_entrypoint_path(bin_dir, link_p) and file_is_regular_no_follow(link_p):
                                 if file_delete(link_p):
                                     removed_bins.push(link_p)
                         case _: ()
@@ -189,7 +257,7 @@ pub fn uninstall_package_generation(
         if other_active_roots_deps.contains(dep):
             preserved.push(dep)
         else:
-            val dep_slug = dep.replace("@", "").replace("/", "_")
+            val dep_slug = _pkg_slug_safe(dep)?
             val dep_active = "{prefix_dir}/store/{dep_slug}/active.sdn"
             if file_exists(dep_active):
                 val _del_dep = file_delete(dep_active)

@@ -24,9 +24,11 @@ use compiler.loader.settlement.ssmf_wire.{
     default_ssmf_header_v1, encode_ssmf_header_v1
 }
 use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_paths.{PackageArchivePathSetV1, validate_archive_path}
 use app.pkg.digest_contract.{
     DualPackageDigestV2, dual_archive_hasher_v2_new
 }
+use std.common.string_core.{str_to_lower}
 
 pub struct SpkPackRequest:
     format: text                  # "executable" | "library" | "installer"
@@ -57,6 +59,15 @@ fn _dual_hash_bytes(bytes: [u8]) -> Result<DualPackageDigestV2, text>:
     var hasher = dual_archive_hasher_v2_new()
     hasher.update(bytes)?
     hasher.finalize()
+
+fn _find_equals_byte(spec: text) -> i64:
+    var i: i64 = 0
+    val n = spec.byte_len()
+    while i < n:
+        if spec.byte_at(i) == 61:
+            return i
+        i = i + 1
+    -1
 
 fn _default_settlement_bytes(executable: bool) -> Result<[u8], text>:
     val flags = if executable: SSMF_FLAG_EXECUTABLE else: SSMF_FLAG_RELOADABLE
@@ -103,6 +114,8 @@ pub fn pack_spk_container(req: SpkPackRequest) -> Result<PackedSpkArtifact, text
     )
 
     var resources: [SpkResourceInput] = []
+    var resource_paths = PackageArchivePathSetV1.create()
+    var remaining_expanded = limits.max_resources_expanded_bytes
     var inner_sha512 = ""
     var inner_sha256 = ""
     var compress = req.compress_resources
@@ -110,28 +123,47 @@ pub fn pack_spk_container(req: SpkPackRequest) -> Result<PackedSpkArtifact, text
     if req.format == "installer":
         if req.archive_path == "":
             return Err("Format 'installer' requires --archive=FILE")
-        val archive_bytes = file_read_regular_no_follow_bounded_bytes(req.archive_path, limits.max_resources_compressed_bytes)?
+        val archive_limit = if remaining_expanded < limits.max_resources_compressed_bytes: remaining_expanded else: limits.max_resources_compressed_bytes
+        val archive_bytes = file_read_regular_no_follow_bounded_bytes(req.archive_path, archive_limit)?
         val inner_dual = _dual_hash_bytes(archive_bytes)?
         inner_sha512 = inner_dual.sha512_hex
         inner_sha256 = inner_dual.sha256_hex
         # WP1: embed exact canonical .spk uncompressed inside installer wrapper
         compress = false
-        resources.push(SpkResourceInput(path: "installer/package.spk", data: archive_bytes))
+        val pkg_res_path = "installer/package.spk"
+        resource_paths.accept(pkg_res_path)?
+        remaining_expanded = remaining_expanded - (archive_bytes.len() as i64)
+        resources.push(SpkResourceInput(path: pkg_res_path, data: archive_bytes))
         for dep_path in req.closure_specs:
-            val dep_bytes = file_read_regular_no_follow_bounded_bytes(dep_path, limits.max_resources_compressed_bytes)?
+            if (resources.len() as i64) >= limits.max_resource_count:
+                return Err("Resource count exceeds SPK limit")
+            val dep_limit = if remaining_expanded < limits.max_resources_compressed_bytes: remaining_expanded else: limits.max_resources_compressed_bytes
+            val dep_bytes = file_read_regular_no_follow_bounded_bytes(dep_path, dep_limit)?
             val dep_dual = _dual_hash_bytes(dep_bytes)?
+            val dep_res_path = "installer/closure/{dep_dual.sha512_hex}.spk"
+            resource_paths.accept(dep_res_path)?
+            remaining_expanded = remaining_expanded - (dep_bytes.len() as i64)
             resources.push(SpkResourceInput(
-                path: "installer/closure/{dep_dual.sha512_hex}.spk",
+                path: dep_res_path,
                 data: dep_bytes
             ))
 
     for spec in req.resource_specs:
-        val eq = spec.index_of("=")
-        if eq < 1 or eq + 1 >= (spec.byte_len() as i64):
+        if (resources.len() as i64) >= limits.max_resource_count:
+            return Err("Resource count exceeds SPK limit")
+        val eq = _find_equals_byte(spec)
+        if eq < 1 or eq + 1 >= spec.byte_len():
             return Err("Resource mapping requires --resource=archive/path=host/file: {spec}")
         val res_path = spec.substring(0, eq)
         val host_file = spec.substring(eq + 1)
-        val res_bytes = file_read_regular_no_follow_bounded_bytes(host_file, limits.max_resources_expanded_bytes)?
+        validate_archive_path(res_path)?
+        if req.format == "installer":
+            val folded = str_to_lower(res_path)
+            if folded == "installer" or folded.starts_with("installer/"):
+                return Err("User resource cannot use reserved installer/ prefix: {res_path}")
+        resource_paths.accept(res_path)?
+        val res_bytes = file_read_regular_no_follow_bounded_bytes(host_file, remaining_expanded)?
+        remaining_expanded = remaining_expanded - (res_bytes.len() as i64)
         resources.push(SpkResourceInput(path: res_path, data: res_bytes))
 
     val options = SpkBuildOptions(
