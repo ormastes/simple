@@ -1,6 +1,6 @@
 # Seed, LLVM backend: `<` and `>` on `u64` values compare signed
 
-**Status:** open. **Severity:** P2 (a wrong branch without a message). **Date:** 2026-12-24
+**Status:** closed (fixed in commit `224caf065e38b3dde48c8a7846b7609c74d8b7c9`, verified 2026-12-29 Wave 5H-4). **Severity:** P2 (a wrong branch without a message). **Date:** 2026-12-24
 
 By reading, not run (no seed with the `llvm` feature was built): the integer orderings in
 `codegen/llvm/instructions.rs` use `SLT`, `SLE`, `SGT` and `SGE` only. Cranelift chooses signed or unsigned by the operand

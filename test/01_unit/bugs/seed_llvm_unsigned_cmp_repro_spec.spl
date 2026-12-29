@@ -1,0 +1,93 @@
+# @tag: unit, compiler, llvm
+# @cover src/compiler_rust/compiler/src/codegen/llvm/instructions.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: Rust seed LLVM backend compares unsigned integers (>= 2^63) unsigned
+
+Bug: doc/08_tracking/bug/db/seed_llvm_compares_unsigned_integers_signed_2026-12-24.sdn
+
+Compiles and executes a real Simple program exercising high-bit `u64` (`>= 2^63`
+and `0u64 - 1u64`), `u32`, `u16`, `u8`, `while i < bound`, and mixed signed vs
+unsigned comparisons through the Rust seed's native Cranelift and LLVM backends.
+"""
+
+use std.spec.{describe, it, expect, step, skip}
+use std.io_runtime.{process_run, dir_create_all, file_write, env_get, env_set}
+
+val NL: text = "\n"
+
+val PROBE_SOURCE: text =
+    r"fn while_steps(start: u64, bound: u64) -> i64:" + NL +
+    r"    var i = start" + NL +
+    r"    var steps = 0" + NL +
+    r"    while i < bound:" + NL +
+    r"        steps = steps + 1" + NL +
+    r"        i = i + 1u64" + NL +
+    r"        if steps > 4:" + NL +
+    r"            return steps" + NL +
+    r"    steps" + NL + NL +
+    r"fn main():" + NL +
+    r"    val zero: u64 = 0u64" + NL +
+    r"    val hi: u64 = 1u64 << 63" + NL +
+    r"    val top: u64 = zero - 1u64" + NL +
+    "    print \"u64 " + r"{top < zero} {top <= zero} {top > zero} {top >= zero} {hi < zero} {hi > 10u64} {while_steps(top, 3u64)}" + "\"" + NL +
+    r"    val hi32: u32 = 4294967295u32" + NL +
+    r"    val hi16: u16 = 65535u16" + NL +
+    r"    val hi8: u8 = 255u8" + NL +
+    "    print \"narrow " + r"{hi32 < 0u32} {hi32 > 10u32} {hi16 < 0u16} {hi16 > 10u16} {hi8 < 0u8} {hi8 > 10u8}" + "\"" + NL +
+    r"    val neg: i64 = 0 - 1" + NL +
+    "    print \"mixed " + r"{neg < top} {neg <= top} {neg > top} {neg >= top} {top > neg} {top < neg} {neg == top} {neg != top}" + "\"" + NL
+
+val EXPECTED_OUTPUT: text = "u64 false false true true false true 0\n" +
+    "narrow false true false true false true\n" +
+    "mixed true true false false true false false true\n"
+
+fn seed_compiler() -> text:
+    val b = env_get("SIMPLE_BINARY") ?? ""
+    if b != "":
+        return b
+    val s = env_get("SIMPLE_BIN") ?? ""
+    if s != "":
+        return s
+    "bin/simple"
+
+fn run_native_probe(backend: text) -> text:
+    val base = env_get("TMPDIR") ?? ""
+    val root = if base == "": "/tmp" else: base
+    val dir = "{root}/simple-spec-unsigned-cmp-repro-{backend}"
+    val src_dir = "{dir}/src"
+    dir_create_all(src_dir)
+    val entry = "{src_dir}/main.spl"
+    file_write(entry, PROBE_SOURCE)
+    env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    val exe = "{dir}/main.bin"
+    val compiler = seed_compiler()
+    val built = process_run(compiler, [
+        "native-build", "--backend", backend,
+        "--source", src_dir,
+        "--entry", entry,
+        "--entry-closure", "--clean",
+        "--cache-dir", "{dir}/cache",
+        "-o", exe
+    ])
+    if built[2] != 0:
+        return "build failed: {built[0]}{built[1]}"
+    val ran = process_run(exe, [])
+    if ran[2] != 0: "exit {ran[2]}: {ran[0]}{ran[1]}" else: ran[0]
+
+fn is_llvm_feature_absent(output: text) -> bool:
+    output.contains("without the 'llvm' cargo feature") or output.contains("is not available in this build")
+
+describe "seed LLVM unsigned integer comparison reproducer":
+    it "compares u64 >= 2^63, narrow unsigned types, and mixed signed/unsigned accurately with Cranelift":
+        step("compile and run high-bit unsigned ordering probe with Cranelift")
+        expect(run_native_probe("cranelift")).to_equal(EXPECTED_OUTPUT)
+
+    it "compares u64 >= 2^63, narrow unsigned types, and mixed signed/unsigned accurately with LLVM":
+        step("compile and run high-bit unsigned ordering probe with LLVM")
+        val output = run_native_probe("llvm")
+        if is_llvm_feature_absent(output):
+            skip("seed llvm unsigned cmp reproducer", "seed binary built without the llvm cargo feature")
+            return
+        expect(output).to_equal(EXPECTED_OUTPUT)

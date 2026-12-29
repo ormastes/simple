@@ -1,0 +1,86 @@
+# @tag: unit, compiler, llvm
+# @cover src/compiler_rust/compiler/src/codegen/llvm/instructions.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: Rust seed LLVM backend matches interpreter and Cranelift on all unsigned/signed orderings
+
+Bug: doc/08_tracking/bug/db/seed_llvm_compares_unsigned_integers_signed_2026-12-24.sdn
+
+Prevents regression of signed-predicate miscompilation in the Rust seed LLVM
+backend by verifying byte-for-byte parity across interpreter, Cranelift, and
+LLVM on `test/fixtures/compiler/unsigned_operations/main.spl` (u64, u32, u16,
+u8, usize, i64, i32, mixed signed/unsigned, range/while loops, min/max, sort).
+"""
+
+use std.spec.{describe, it, expect, step, skip}
+use std.io_runtime.{process_run, file_read, dir_create_all, env_get, env_set}
+
+val UNSIGNED = "test/fixtures/compiler/unsigned_operations"
+
+fn seed_compiler() -> text:
+    val b = env_get("SIMPLE_BINARY") ?? ""
+    if b != "":
+        return b
+    val s = env_get("SIMPLE_BIN") ?? ""
+    if s != "":
+        return s
+    "bin/simple"
+
+fn run_interpreted(fixture: text) -> text:
+    val compiler = seed_compiler()
+    val ran = process_run("env", [
+        "SIMPLE_EXECUTION_MODE=interpreter",
+        "SIMPLE_RUST_SEED_WARNING=0",
+        compiler, "run", "{fixture}/main.spl"
+    ])
+    if ran[2] != 0:
+        return "interp exit {ran[2]}: {ran[0]}{ran[1]}"
+    ran[0]
+
+fn run_native(fixture: text, backend: text) -> text:
+    val base = env_get("TMPDIR") ?? ""
+    val root = if base == "": "/tmp" else: base
+    val dir = "{root}/simple-spec-unsigned-cmp-prev-{backend}"
+    dir_create_all(dir)
+    env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    val exe = "{dir}/main.bin"
+    val compiler = seed_compiler()
+    val built = process_run(compiler, [
+        "native-build", "--backend", backend,
+        "--source", fixture,
+        "--entry", "{fixture}/main.spl",
+        "--entry-closure", "--clean",
+        "--cache-dir", "{dir}/cache",
+        "-o", exe
+    ])
+    if built[2] != 0:
+        return "build failed: {built[0]}{built[1]}"
+    val ran = process_run(exe, [])
+    if ran[2] != 0: "exit {ran[2]}: {ran[0]}{ran[1]}" else: ran[0]
+
+fn is_llvm_feature_absent(output: text) -> bool:
+    output.contains("without the 'llvm' cargo feature") or output.contains("is not available in this build")
+
+describe "seed LLVM unsigned integer comparison prevention":
+    it "matches interpreter and Cranelift byte-for-byte on unsigned_operations":
+        step("run unsigned_operations in interpreter and Cranelift native-build")
+        val expected = file_read("{UNSIGNED}/main.txt")
+        val interp_out = run_interpreted(UNSIGNED)
+        expect(interp_out).to_equal(expected)
+
+        val clif_out = run_native(UNSIGNED, "cranelift")
+        expect(clif_out).to_equal(expected)
+        expect(clif_out).to_equal(interp_out)
+
+    it "matches interpreter and Cranelift byte-for-byte on unsigned_operations under LLVM":
+        step("compile and run unsigned_operations with LLVM native-build")
+        val expected = file_read("{UNSIGNED}/main.txt")
+        val llvm_out = run_native(UNSIGNED, "llvm")
+        if is_llvm_feature_absent(llvm_out):
+            skip("seed llvm unsigned cmp prevention", "seed binary built without the llvm cargo feature")
+            return
+        expect(llvm_out).to_equal(expected)
+        expect(llvm_out).to_contain("u64 false false true true true true false false false true false true")
+        expect(llvm_out).to_contain("mixed top true true false false true false false true")
+        expect(llvm_out).to_contain("while 3 2 0")
