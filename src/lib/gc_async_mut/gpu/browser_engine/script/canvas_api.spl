@@ -717,6 +717,8 @@ pub class CanvasContext2D:
     # array is repeated so the stored pattern always has even length.
     me set_line_dash(segs: [f64]):
         var out: [f64] = []
+        if segs.len() > 256:
+            return
         for v in segs:
             if v < 0.0 or v != v or v > 1.0e300:
                 return
@@ -769,6 +771,8 @@ pub class CanvasContext2D:
         self.font = font_desc
 
     me save():
+        if self._save_stack.len() >= 256 * 13:
+            return
         self._save_stack.push(self.text_baseline)
         self._save_stack.push("{self.line_dash_offset}")
         var ds = ""
@@ -809,7 +813,8 @@ pub class CanvasContext2D:
         self.line_dash = dash
         self.line_dash_offset = self._save_stack[n - 12].to_f64()
         self.text_baseline = self._save_stack[n - 13]
-        self._m = [mp[0].to_f64(), mp[1].to_f64(), mp[2].to_f64(), mp[3].to_f64(), mp[4].to_f64(), mp[5].to_f64()]
+        if mp.len() >= 6:
+            self._m = [mp[0].to_f64(), mp[1].to_f64(), mp[2].to_f64(), mp[3].to_f64(), mp[4].to_f64(), mp[5].to_f64()]
         if self._clip_stack.len() > 0:
             self._clip = self._clip_stack[self._clip_stack.len() - 1]
             self._clip_stack.pop()
@@ -850,6 +855,8 @@ pub class CanvasContext2D:
         self._commands.push("drawImageRegion {src} {_canvas_num(sx)} {_canvas_num(sy)} {_canvas_num(sw)} {_canvas_num(sh)} {_canvas_num(dx)} {_canvas_num(dy)} {_canvas_num(dw)} {_canvas_num(dh)}")
 
     me get_image_data(sx: i32, sy: i32, sw: i32, sh: i32) -> CanvasImageData:
+        if sw <= 0 or sh <= 0 or sw.to_i64() > 4096 or sh.to_i64() > 4096 or sw.to_i64() * sh.to_i64() > 16777216:
+            return CanvasImageData(width: 0, height: 0, data: [])
         var out: [u8] = []
         var y = 0
         while y < sh:
@@ -884,6 +891,8 @@ pub class CanvasContext2D:
     # sparse store; get_image_data's per-pixel find_pixel is O(stored) per px.
     # Used by the page <canvas> image channel (page_canvas_bridge.spl).
     fn to_argb_pixels() -> [u32]:
+        if self.width <= 0 or self.height <= 0 or self.width.to_i64() * self.height.to_i64() > 16777216:
+            return []
         var out: [u32] = [0u32; self.width * self.height]
         var i = 0
         while i < self._pixel_xs.len():
@@ -896,6 +905,8 @@ pub class CanvasContext2D:
         out
 
     me put_image_data(image: CanvasImageData, dx: i32, dy: i32):
+        if image.width <= 0 or image.height <= 0:
+            return
         var y = 0
         while y < image.height:
             var x = 0
@@ -903,8 +914,9 @@ pub class CanvasContext2D:
                 val dest_x = dx + x
                 val dest_y = dy + y
                 if dest_x >= 0 and dest_x < self.width and dest_y >= 0 and dest_y < self.height:
-                    val src_idx = ((y * image.width) + x) * 4
-                    if src_idx + 3 < image.data.len():
+                    val src_idx64 = ((y.to_i64() * image.width.to_i64()) + x.to_i64()) * 4
+                    if src_idx64 >= 0 and src_idx64 + 3 < image.data.len().to_i64():
+                        val src_idx = src_idx64.to_i32()
                         self.set_pixel(dest_x, dest_y, image.data[src_idx], image.data[src_idx + 1], image.data[src_idx + 2], image.data[src_idx + 3])
                 x = x + 1
             y = y + 1
@@ -1146,6 +1158,8 @@ pub class CanvasContext2D:
     # Gradient colour at device pixel (x, y): the pixel centre is mapped back through
     # the current transform into gradient space, t is clamped, stops are interpolated.
     me _grad_rgba(id: i32, x: i32, y: i32) -> [u8]:
+        if id < 0 or id >= self._grads.len():
+            return [0u8, 0u8, 0u8, 0u8]
         val g = self._grads[id]
         if g.offsets.len() == 0:
             return [0u8, 0u8, 0u8, 0u8]
@@ -1221,8 +1235,14 @@ pub class CanvasContext2D:
     me _paint_rgba(color_css: text) -> [u8]:
         self._active_grad = -1
         if color_css.len() > 5 and color_css.split(":")[0] == "grad":
-            self._active_grad = color_css.split(":")[1].to_i64() as i32
-            return [0u8, 0u8, 0u8, ((255.0 * self.global_alpha) + 0.5) as i32 as u8]
+            val parts = color_css.split(":")
+            if parts.len() >= 2:
+                val gid_opt = parts[1].trim().parse_i64()
+                if val Some(gid64) = gid_opt:
+                    if gid64 >= 0 and gid64 < self._grads.len().to_i64():
+                        self._active_grad = gid64.to_i32()
+                        return [0u8, 0u8, 0u8, ((255.0 * self.global_alpha) + 0.5) as i32 as u8]
+            return [0u8, 0u8, 0u8, 0u8]
         val c = _canvas_parse_color(color_css)
         if self.global_alpha >= 1.0:
             return c
@@ -1348,12 +1368,20 @@ pub class CanvasContext2D:
         for v in self.line_dash:
             pat.push(v * scale)
         val pn = pat.len()
+        if pn == 0:
+            self._stroke_collect(pieces, px, py, false, hw)
+            return
         val total = self._dash_total(scale)
+        if total <= 0.0 or total != total:
+            self._stroke_collect(pieces, px, py, false, hw)
+            return
         var phase = self.line_dash_offset * scale
         phase = phase - total * (phase / total).floor()
         var idx = 0
         var rem = pat[0]
-        while phase > 0.0:
+        var phase_guard = 0
+        while phase > 0.0 and phase_guard < 65536:
+            phase_guard = phase_guard + 1
             if phase >= rem:
                 phase = phase - rem
                 idx = (idx + 1) % pn
@@ -1367,7 +1395,8 @@ pub class CanvasContext2D:
             run_x.push(px[0])
             run_y.push(py[0])
         var si = 0
-        while si < np - 1:
+        var dash_steps = 0
+        while si < np - 1 and dash_steps < 65536:
             val dx = px[si + 1] - px[si]
             val dy = py[si + 1] - py[si]
             val seg = _canvas_sqrt(dx * dx + dy * dy)
@@ -1375,7 +1404,8 @@ pub class CanvasContext2D:
                 val ux = dx / seg
                 val uy = dy / seg
                 var pos = 0.0
-                while seg - pos > rem:
+                while seg - pos > rem and dash_steps < 65536:
+                    dash_steps = dash_steps + 1
                     pos = pos + rem
                     val qx = px[si] + ux * pos
                     val qy = py[si] + uy * pos
@@ -1550,6 +1580,10 @@ pub class CanvasContext2D:
             if ys[k] > max_y:
                 max_y = ys[k]
             k = k + 1
+        if min_x != min_x or max_x != max_x or min_y != min_y or max_y != max_y:
+            return CanvasCov(x0: 0, y0: 0, bw: 0, bh: 0, cov: [])
+        if min_x - min_x != 0.0 or max_x - max_x != 0.0 or min_y - min_y != 0.0 or max_y - max_y != 0.0:
+            return CanvasCov(x0: 0, y0: 0, bw: 0, bh: 0, cov: [])
         val x0 = _canvas_clamp_i32(min_x.floor() as i32, 0, self.width)
         val y0 = _canvas_clamp_i32(min_y.floor() as i32, 0, self.height)
         val x1 = _canvas_clamp_i32(max_x.ceil() as i32, 0, self.width)
@@ -1624,6 +1658,8 @@ pub class CanvasContext2D:
     me _clip_apply(evenodd: bool):
         val w = self.width
         val h = self.height
+        if w <= 0 or h <= 0 or w.to_i64() * h.to_i64() > 16777216:
+            return
         var mask: [u8] = [0u8; w * h]
         val cb = self._contour_coverage(self._path_xs, self._path_ys, self._path_starts, evenodd)
         if cb.bw > 0:
@@ -1659,6 +1695,8 @@ pub class CanvasContext2D:
     me _raster_fill_circle_aaa(rgba: [u8]) -> bool:
         val c = self._path_circle
         if c.len() != 4 or self._path_starts.len() != 1 or (self._path_xs.len() as f64) != c[3]:
+            return false
+        if c[0] != c[0] or c[1] != c[1] or c[2] != c[2] or c[2] <= 0.0:
             return false
         val d = c[2] * 2.0
         if d > ((self.width + self.height) as f64) + 4.0:
@@ -2348,10 +2386,14 @@ pub val CANVAS_WEBGL_UNSIGNED_SHORT_5_5_5_1: i32 = WEBGL_UNSIGNED_SHORT_5_5_5_1
 pub val CANVAS_WEBGL_UNSIGNED_SHORT_5_6_5: i32 = WEBGL_UNSIGNED_SHORT_5_6_5
 
 pub fn canvas_create(w: i32, h: i32) -> CanvasContext2D:
-    """Create a new 2D canvas context with the given dimensions."""
+    """Create a new 2D canvas context with the given dimensions (clamped to safe bounds)."""
+    val cw = if w < 0: 0 elif w > 4096: 4096 else: w
+    var ch = if h < 0: 0 elif h > 4096: 4096 else: h
+    if cw > 0 and ch.to_i64() > 16777216 / cw.to_i64():
+        ch = (16777216 / cw.to_i64()).to_i32()
     CanvasContext2D(
-        width: w,
-        height: h,
+        width: cw,
+        height: ch,
         fill_color: "#000000",
         stroke_color: "#000000",
         line_width: 1.0,

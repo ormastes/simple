@@ -269,30 +269,43 @@ fn _ss_style_get(style_text: text, prop: text) -> text:
             found = decl.value
     found
 
-fn _ss_max_node_id(node: BeDomNode) -> i64:
+val _SS_VM_MAX_TREE_DEPTH: i32 = 512
+val _SS_VM_MAX_LISTENERS: i64 = 4096
+val _SS_VM_MAX_STAGED_NODES: i64 = 8192
+val _SS_VM_MAX_LOGS: i64 = 2048
+val _SS_VM_MAX_DATA_TRANSFER: i64 = 256
+val _SS_VM_MAX_SCROLL_NODES: i64 = 1024
+
+fn _ss_max_node_id(node: BeDomNode, depth: i32 = 0) -> i64:
+    if depth > _SS_VM_MAX_TREE_DEPTH:
+        return node.node_id
     var m = node.node_id
     for child in node.children:
-        val cm = _ss_max_node_id(child)
+        val cm = _ss_max_node_id(child, depth + 1)
         if cm > m:
             m = cm
     m
 
-fn _ss_assign_ids(node: BeDomNode, parent_id: i64, first_id: i64) -> (BeDomNode, i64):
+fn _ss_assign_ids(node: BeDomNode, parent_id: i64, first_id: i64, depth: i32 = 0) -> (BeDomNode, i64):
     var next_id = first_id
     var cur = node
     if cur.node_id <= 0:
         cur.node_id = next_id
         next_id = next_id + 1
     cur.parent_id = parent_id
+    if depth > _SS_VM_MAX_TREE_DEPTH:
+        return (cur, next_id)
     var new_children: [BeDomNode] = []
     for child in cur.children:
-        val res = _ss_assign_ids(child, cur.node_id, next_id)
+        val res = _ss_assign_ids(child, cur.node_id, next_id, depth + 1)
         new_children.push(res.0)
         next_id = res.1
     cur.children = new_children
     (cur, next_id)
 
-fn _ss_replace_node_by_id_inner(node: BeDomNode, replacement: BeDomNode, ancestors: [BeDomNode]) -> (BeDomNode, bool):
+fn _ss_replace_node_by_id_inner(node: BeDomNode, replacement: BeDomNode, ancestors: [BeDomNode], depth: i32 = 0) -> (BeDomNode, bool):
+    if depth > _SS_VM_MAX_TREE_DEPTH:
+        return (node, false)
     if node.node_id == replacement.node_id:
         return (replacement, true)
     val child_count = node.children.len()
@@ -300,7 +313,7 @@ fn _ss_replace_node_by_id_inner(node: BeDomNode, replacement: BeDomNode, ancesto
         return (node, false)
     var i: i64 = 0
     while i < child_count:
-        val cr = _ss_replace_node_by_id_inner(node.children[i], replacement, ancestors)
+        val cr = _ss_replace_node_by_id_inner(node.children[i], replacement, ancestors, depth + 1)
         if cr.1:
             var new_children: [BeDomNode] = []
             var j: i64 = 0
@@ -322,11 +335,13 @@ fn _ss_replace_node_by_id(root: BeDomNode, replacement: BeDomNode) -> (BeDomNode
     var ancestors: [BeDomNode] = []
     _ss_replace_node_by_id_inner(root, replacement, ancestors)
 
-fn _ss_find_parent_id(root: BeDomNode, target_id: i64) -> i64:
+fn _ss_find_parent_id(root: BeDomNode, target_id: i64, depth: i32 = 0) -> i64:
+    if depth > _SS_VM_MAX_TREE_DEPTH:
+        return -1
     for child in root.children:
         if child.node_id == target_id:
             return root.node_id
-        val nested = _ss_find_parent_id(child, target_id)
+        val nested = _ss_find_parent_id(child, target_id, depth + 1)
         if nested >= 0:
             return nested
     -1
@@ -344,13 +359,15 @@ fn _ss_select_index(node: BeDomNode) -> i64:
     fallback
 
 # Option descendants of a select in document order (through optgroups).
-fn _ss_select_options(node: BeDomNode) -> [BeDomNode]:
+fn _ss_select_options(node: BeDomNode, depth: i32 = 0) -> [BeDomNode]:
     var out: [BeDomNode] = []
+    if depth > _SS_VM_MAX_TREE_DEPTH:
+        return out
     for child in node.children:
         if child.tag_name == "option":
             out.push(child)
         else:
-            for o in _ss_select_options(child):
+            for o in _ss_select_options(child, depth + 1):
                 out.push(o)
     out
 
@@ -573,7 +590,8 @@ impl SimpleScriptDomVm:
         self.store.clear_doc()
 
     me _log(msg: text):
-        self.logs.push(msg)
+        if self.logs.len().to_i64() < _SS_VM_MAX_LOGS:
+            self.logs.push(msg)
         self.console.append("log", msg, 0)
 
     # Stops the script at the first limit or unsupported construct; afterwards
@@ -673,6 +691,8 @@ impl SimpleScriptDomVm:
                 self.dom_dirty = true
                 return
             i = i + 1
+        if self.scroll_node_ids.len().to_i64() >= _SS_VM_MAX_SCROLL_NODES:
+            return
         self.scroll_node_ids.push(node_id)
         self.scroll_tops.push(clamped)
         self.scroll_lefts.push(0)
@@ -690,6 +710,8 @@ impl SimpleScriptDomVm:
                 self.dom_dirty = true
                 return
             i = i + 1
+        if self.scroll_node_ids.len().to_i64() >= _SS_VM_MAX_SCROLL_NODES:
+            return
         self.scroll_node_ids.push(node_id)
         self.scroll_tops.push(0)
         self.scroll_lefts.push(clamped)
@@ -1704,6 +1726,9 @@ impl SimpleScriptDomVm:
                     out.push(SimpleScriptVal.dom(item.node_id))
                 return SimpleScriptVal.from_list(out)
             if method == "createElement" and args.len() >= 1:
+                if self.staged_nodes.len().to_i64() >= _SS_VM_MAX_STAGED_NODES:
+                    self._halt("SimpleScript: staged DOM node limit exceeded")
+                    return SimpleScriptVal.none()
                 val nid = self._alloc_id()
                 val created = BeDomNode.element_with_id(nid, args[0].as_text().lower())
                 self.staged_nodes.push(created)
@@ -1713,6 +1738,9 @@ impl SimpleScriptDomVm:
                     self.child_ord_by_nid[nid] = -1
                 return SimpleScriptVal.dom(nid)
             if method == "createTextNode" and args.len() >= 1:
+                if self.staged_nodes.len().to_i64() >= _SS_VM_MAX_STAGED_NODES:
+                    self._halt("SimpleScript: staged DOM node limit exceeded")
+                    return SimpleScriptVal.none()
                 val nid = self._alloc_id()
                 val created = BeDomNode.text_node(nid, args[0].as_text())
                 self.staged_nodes.push(created)
@@ -1722,6 +1750,9 @@ impl SimpleScriptDomVm:
                     self.child_ord_by_nid[nid] = -1
                 return SimpleScriptVal.dom(nid)
             if method == "addEventListener" and args.len() >= 2:
+                if self.listeners.len().to_i64() >= _SS_VM_MAX_LISTENERS:
+                    self._halt("SimpleScript: event listener limit exceeded")
+                    return SimpleScriptVal.none()
                 val ev_type = args[0].as_text().trim()
                 val cb_idx = if args[1].kind == "fn": args[1].int_val else: -1
                 val hint = if arg_names.len() >= 2: arg_names[1] else: ""
@@ -1742,6 +1773,9 @@ impl SimpleScriptDomVm:
 
         if recv.kind == "global_window":
             if method == "addEventListener" and args.len() >= 2:
+                if self.listeners.len().to_i64() >= _SS_VM_MAX_LISTENERS:
+                    self._halt("SimpleScript: event listener limit exceeded")
+                    return SimpleScriptVal.none()
                 val ev_type = args[0].as_text().trim()
                 val cb_idx = if args[1].kind == "fn": args[1].int_val else: -1
                 val hint = if arg_names.len() >= 2: arg_names[1] else: ""
@@ -1898,6 +1932,9 @@ impl SimpleScriptDomVm:
                     return SimpleScriptVal.from_list(out)
                 return SimpleScriptVal.from_list([])
             if method == "addEventListener" and args.len() >= 2:
+                if self.listeners.len().to_i64() >= _SS_VM_MAX_LISTENERS:
+                    self._halt("SimpleScript: event listener limit exceeded")
+                    return SimpleScriptVal.none()
                 val ev_type = args[0].as_text().trim()
                 val cb_idx = if args[1].kind == "fn": args[1].int_val else: -1
                 val hint = if arg_names.len() >= 2: arg_names[1] else: ""
@@ -2113,7 +2150,7 @@ impl SimpleScriptDomVm:
                         self.data_transfer_vals[i] = val_txt
                         updated = true
                     i = i + 1
-                if not updated:
+                if not updated and self.data_transfer_keys.len().to_i64() < _SS_VM_MAX_DATA_TRANSFER:
                     self.data_transfer_keys.push(key)
                     self.data_transfer_vals.push(val_txt)
             elif method == "getData" and args.len() >= 1:
@@ -2591,13 +2628,16 @@ impl SimpleScriptDomVm:
                 phases_nodes.push(-2)
                 phases_capture.push(false)
 
+        # Snapshot listener count so listeners registered during dispatch
+        # cannot extend the active dispatch pass (prevents infinite loops).
+        val listener_count = self.listeners.len()
         var pi: i64 = 0
         while pi < phases_nodes.len() and not self.event_stop_prop:
             val cur_id = phases_nodes[pi]
             val cap = phases_capture[pi]
             self.current_current_target_id = cur_id
             var li: i64 = 0
-            while li < self.listeners.len() and not self.event_stop_imm_prop:
+            while li < listener_count and li < self.listeners.len() and not self.event_stop_imm_prop:
                 val listener = self.listeners[li]
                 if listener.node_id == cur_id and listener.event_type == norm and (listener.capture == cap or cur_id == target_node_id):
                     val ev_val = SimpleScriptVal.obj("event", -1)

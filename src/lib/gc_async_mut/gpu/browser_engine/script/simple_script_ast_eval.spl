@@ -280,10 +280,16 @@ pub fn ss_parse_number_literal(raw: text) -> SimpleScriptVal?:
     if val Some(iv) = t.parse_i64(): return Some(SimpleScriptVal.from_int(iv))
     None
 
+val _SS_I64_MIN: i64 = -9223372036854775807 - 1
+val _SS_I64_MAX: i64 = 9223372036854775807
+val _SS_MAX_STRING_BYTES: i64 = 1048576
+val _SS_MAX_ARRAY_REPEAT: i64 = 65536
+
 pub fn ss_eval_fmod(x: f64, d_in: f64) -> f64:
     if x - x != 0.0: return x - x
     if d_in != d_in: return d_in
     val d = if d_in < 0.0: 0.0 - d_in else: d_in
+    if d <= 0.0: return 0.0 / 0.0
     if d - d != 0.0: return x
     var r = if x < 0.0: 0.0 - x else: x
     if r >= d:
@@ -299,9 +305,10 @@ pub fn ss_eval_mod(a: SimpleScriptVal, b: SimpleScriptVal) -> SimpleScriptVal:
         val bf = b.as_float()
         if bf == 0.0: return SimpleScriptVal.from_int(0)
         return SimpleScriptVal.from_float(ss_eval_fmod(a.as_float(), bf))
+    val ai = a.as_int()
     val bi = b.as_int()
-    if bi == 0: return SimpleScriptVal.from_int(0)
-    SimpleScriptVal.from_int(a.as_int() % bi)
+    if bi == 0 or (ai == _SS_I64_MIN and bi == -1): return SimpleScriptVal.from_int(0)
+    SimpleScriptVal.from_int(ai % bi)
 
 fn ss_values_equal(lv: SimpleScriptVal, rv: SimpleScriptVal) -> bool:
     if lv.kind == "none" or rv.kind == "none": return lv.kind == rv.kind
@@ -336,7 +343,12 @@ fn ss_eval_binop(op: BinOp, lv: SimpleScriptVal, rv: SimpleScriptVal) -> SimpleS
     match op:
         case BinOp.Add:
             if lv.kind == "int" and rv.kind == "int": return SimpleScriptVal.from_int(lv.int_val + rv.int_val)
-            if lv.kind == "text" or rv.kind == "text": return SimpleScriptVal.from_text(lv.as_text() + rv.as_text())
+            if lv.kind == "text" or rv.kind == "text":
+                val lt = lv.as_text()
+                val rt = rv.as_text()
+                if lt.byte_len() > _SS_MAX_STRING_BYTES or rt.byte_len() > _SS_MAX_STRING_BYTES - lt.byte_len():
+                    return SimpleScriptVal.from_text("")
+                return SimpleScriptVal.from_text(lt + rt)
             if lv.kind == "float" or rv.kind == "float": return SimpleScriptVal.from_float(lv.as_float() + rv.as_float())
             return SimpleScriptVal.from_int(lv.as_int() + rv.as_int())
         case BinOp.Sub:
@@ -350,16 +362,26 @@ fn ss_eval_binop(op: BinOp, lv: SimpleScriptVal, rv: SimpleScriptVal) -> SimpleS
         case BinOp.Div:
             val denom = rv.as_float()
             if denom == 0.0: return SimpleScriptVal.from_int(0)
-            if lv.kind == "int" and rv.kind == "int" and rv.int_val != 0: return SimpleScriptVal.from_int(lv.int_val / rv.int_val)
+            if lv.kind == "int" and rv.kind == "int":
+                if rv.int_val == 0:
+                    return SimpleScriptVal.from_int(0)
+                if lv.int_val == _SS_I64_MIN and rv.int_val == -1:
+                    return SimpleScriptVal.from_int(_SS_I64_MIN)
+                return SimpleScriptVal.from_int(lv.int_val / rv.int_val)
             return SimpleScriptVal.from_float(lv.as_float() / denom)
         case BinOp.Mod: return ss_eval_mod(lv, rv)
         case BinOp.Pow:
             if lv.kind == "int" and rv.kind == "int" and rv.int_val >= 0:
+                var base: i64 = lv.int_val
+                var exp: i64 = rv.int_val
                 var res: i64 = 1
-                var p: i64 = 0
-                while p < rv.int_val:
-                    res = res * lv.int_val
-                    p = p + 1
+                var steps: i64 = 0
+                while exp > 0 and steps < 64:
+                    if (exp & 1) == 1:
+                        res = res * base
+                    base = base * base
+                    exp = exp >> 1
+                    steps = steps + 1
                 return SimpleScriptVal.from_int(res)
             return SimpleScriptVal.from_float(lv.as_float() ** rv.as_float())
         case BinOp.Eq: return SimpleScriptVal.from_bool(ss_values_equal(lv, rv))
@@ -725,6 +747,9 @@ fn ss_ast_eval_expr(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstSto
             val cnt_v = ss_ast_eval_expr(host, store, cnt_e, frame, depth + 1)
             if store.depth_exceeded: return SimpleScriptVal.none()
             val cnt = cnt_v.as_int()
+            if cnt > _SS_MAX_ARRAY_REPEAT:
+                store.halt("SimpleScript: array repeat limit exceeded")
+                return SimpleScriptVal.none()
             var out: [SimpleScriptVal] = []
             var ri: i64 = 0
             while ri < cnt and not store.depth_exceeded:
@@ -835,6 +860,7 @@ fn ss_ast_eval_expr(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstSto
             while (if inclusive: cur <= end_v else: cur < end_v) and not store.depth_exceeded:
                 if not store.charge_step(): break
                 out.push(SimpleScriptVal.from_int(cur))
+                if cur == _SS_I64_MAX: break
                 cur = cur + 1
             return SimpleScriptVal.from_list(out)
         case ExprKind.Lambda(lparams, body):

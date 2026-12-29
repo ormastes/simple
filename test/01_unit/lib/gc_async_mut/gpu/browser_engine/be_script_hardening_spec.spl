@@ -1,0 +1,299 @@
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_attr}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.script_runner.{
+    run_page_scripts, run_page_scripts_with_dom
+}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{dom_subtree_contains}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.console_api.{console_time, console_time_end}
+use std.gc_async_mut.gpu.browser_engine.script.clipboard_api.{
+    BrowserClipboard, clipboard_write_text, clipboard_read_text
+}
+use std.gc_async_mut.gpu.browser_engine.script.storage_api.{
+    BrowserStorage, storage_set_item, storage_key, storage_length
+}
+use std.gc_async_mut.gpu.browser_engine.script.worker_api.{
+    worker_create, worker_post_message, worker_global_scope_create,
+    worker_global_post_message
+}
+use std.gc_async_mut.gpu.browser_engine.script.location_api.{
+    BrowserHistory, history_push_state, history_go
+}
+use std.gc_async_mut.gpu.browser_engine.script.network_api.{
+    fetch_create_request, fetch_set_header,
+    websocket_connect, websocket_connect_with_protocols,
+    websocket_send, websocket_queue_received, websocket_close_with_code,
+    WEBSOCKET_CLOSED, WEBSOCKET_CLOSE_NO_STATUS
+}
+use std.gc_async_mut.gpu.browser_engine.script.agent_script.{
+    dom_tree_move_selector, execute_agent_script
+}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script.{SimpleScriptExecutor}
+use std.gc_async_mut.gpu.browser_engine.script.event_loop.{ScriptEventLoop}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_replay.{
+    page_canvas_parse_number, page_canvas_parse_snapshot, page_canvas_resources
+}
+use std.gc_async_mut.gpu.browser_engine.script.canvas_api.{
+    canvas_create, canvas_set_fill_style, canvas_fill_rect,
+    canvas_set_line_width, canvas_stroke_rect
+}
+use std.gc_async_mut.gpu.browser_engine.script.js_compat.{
+    js_array_slice, js_math_pow, js_parse_float, js_is_nan
+}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_ast_eval.{
+    SimpleScriptVal, ss_eval_fmod, ss_eval_mod, ss_eval_binop
+}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+use std.gc_async_mut.gpu.browser_engine.script.layout_readback.{layout_format_f64_clean}
+use std.gc_async_mut.gpu.browser_engine.script.dom_api.{
+    node_append_child, node_insert_before
+}
+use std.gc_async_mut.gpu.browser_simple_parser_host.{BinOp}
+
+fn _repeat_text(ch: text, count: i32) -> text:
+    var out = ""
+    var i = 0
+    while i < count:
+        out = out + ch
+        i = i + 1
+    out
+
+describe "Browser engine script hardening":
+    describe "script_runner JS DOM bridge":
+        it "blocks prototype-polluting attribute and style keys":
+            val r = run_page_scripts([
+                "var d = document.createElement('div'); d.setAttribute('__proto__', 'p'); d.setAttribute('constructor', 'c'); d.setAttribute('prototype', 'pr'); d.style.setProperty('__proto__', 'p'); d.style.setProperty('constructor', 'c'); d.setAttribute('data-ok', 'yes'); String(d.getAttribute('__proto__')) + '|' + String(d.hasAttribute('constructor')) + '|' + d.style.getPropertyValue('__proto__') + '|' + d.getAttribute('data-ok') + '|' + String(({}).polluted)"
+            ])
+            expect(r[0]).to_equal("null|false||yes|undefined")
+
+        it "rejects self-append and ancestor-into-descendant cycles":
+            val r = run_page_scripts([
+                "var p = document.createElement('div'); var c = document.createElement('span'); p.appendChild(c); p.appendChild(p); c.appendChild(p); String(p.children.length) + '|' + String(c.children.length)"
+            ])
+            expect(r[0]).to_equal("1|0")
+
+        it "preserves quoted attribute selector matching":
+            val dom = html_tree_builder_build("<html><body><div id='a' data-k='hello'>ok</div></body></html>")
+            val r = run_page_scripts_with_dom(dom, [
+                "document.querySelector('[data-k=\"hello\"]').id + '|' + document.querySelector(\"[data-k='hello']\").id"
+            ])
+            expect(r[0]).to_equal("a|a")
+
+        it "skips unsafe attribute and style keys during host projection":
+            var dom = html_tree_builder_build("<html><body><div id='x' style='__proto__: bad; color: green'>hi</div></body></html>")
+            var node = be_dom_find_by_id(dom, "x").unwrap()
+            node.set_attr("__proto__", "evil")
+            val r = run_page_scripts_with_dom(dom, [
+                "var el = document.getElementById('x'); String(el.getAttribute('__proto__')) + '|' + el.style.getPropertyValue('__proto__') + '|' + el.style.getPropertyValue('color')"
+            ])
+            expect(r[0]).to_equal("null||green")
+
+    describe "dom_capability":
+        it "performs iterative subtree containment checks":
+            val dom = html_tree_builder_build("<html><body><div id='p'><span id='c'></span></div></body></html>")
+            val p = be_dom_find_by_id(dom, "p").unwrap()
+            val c = be_dom_find_by_id(dom, "c").unwrap()
+            expect(dom_subtree_contains(p, c.node_id)).to_equal(true)
+            expect(dom_subtree_contains(c, p.node_id)).to_equal(false)
+
+    describe "console_buffer and console_api":
+        it "truncates oversized UTF-8 messages cleanly at boundary":
+            var buf = ConsoleBuffer.new()
+            val big = _repeat_text("a", 5000)
+            buf.append("log", big, 0)
+            val entries = buf.entries()
+            expect(entries.len()).to_equal(1)
+            expect(entries[0].message.byte_len()).to_equal(4096)
+
+        it "caps active console timers":
+            var buf = ConsoleBuffer.new()
+            var i = 0
+            while i < 520:
+                buf = console_time(buf, "t{i}")
+                i = i + 1
+            val entries = buf.entries()
+            expect(entries.len() > 0).to_equal(true)
+            expect(entries[entries.len() - 1].message).to_equal("Timer limit reached")
+            var j = 0
+            while j < 512:
+                buf = console_time_end(buf, "t{j}")
+                j = j + 1
+
+    describe "clipboard_api and storage_api":
+        it "ignores oversized clipboard writes without clearing existing value":
+            var clip = BrowserClipboard.new()
+            clipboard_write_text(clip, "safe")
+            clipboard_write_text(clip, _repeat_text("x", 1048577))
+            expect(clipboard_read_text(clip)).to_equal("safe")
+
+        it "avoids i32 overflow on storage_key":
+            var store = BrowserStorage.new()
+            store = storage_set_item(store, "a", "1")
+            expect(storage_length(store)).to_equal(1)
+            expect(storage_key(store, 1073741824).is_none()).to_equal(true)
+            expect(storage_key(store, -1).is_none()).to_equal(true)
+
+    describe "worker_api":
+        it "caps inbox and global outbox queue lengths":
+            var w = worker_create("w.spl")
+            var i = 0
+            while i < 1100:
+                worker_post_message(w, "m")
+                i = i + 1
+            expect(w.inbox.len()).to_equal(1024)
+            var scope = worker_global_scope_create(w)
+            var j = 0
+            while j < 1100:
+                scope = worker_global_post_message(scope, "o")
+                j = j + 1
+            expect(scope.outbox.len()).to_equal(1024)
+
+    describe "location_api":
+        it "caps history entries and avoids i32 overflow in history_go":
+            var hist = BrowserHistory.new("https://example.test/0")
+            var i = 1
+            while i <= 1100:
+                history_push_state(hist, "https://example.test/{i}", "")
+                i = i + 1
+            expect(hist.entries.len()).to_equal(1024)
+            expect(hist.current_index).to_equal(1023)
+            history_go(hist, 2147483647)
+            expect(hist.current_index).to_equal(1023)
+            history_go(hist, -2147483648)
+            expect(hist.current_index).to_equal(1023)
+
+    describe "network_api":
+        it "rejects NUL headers and caps header count":
+            var req = fetch_create_request("https://example.test/", "GET")
+            req = fetch_set_header(req, "X-Bad", "a\u0000b")
+            req = fetch_set_header(req, "X-\u0000Bad", "val")
+            expect(req.headers.len()).to_equal(0)
+            var i = 0
+            while i < 140:
+                req = fetch_set_header(req, "X-H-{i}", "v")
+                i = i + 1
+            expect(req.headers.len()).to_equal(256)
+
+        it "rejects unsafe WebSocket URLs, protocols, and close reasons":
+            val bad_url = websocket_connect("wss://example.test/\r\nX: y")
+            expect(bad_url.ready_state).to_equal(WEBSOCKET_CLOSED)
+            val space_url = websocket_connect("ws://example.test/a b")
+            expect(space_url.ready_state).to_equal(WEBSOCKET_CLOSED)
+            val ws_proto = websocket_connect_with_protocols("wss://example.test/s", ["a,b", "c\r\nd", "ok.proto"])
+            expect(ws_proto.protocol).to_equal("ok.proto")
+            val ws_close = websocket_close_with_code(ws_proto, 1000, _repeat_text("r", 124))
+            expect(ws_close.close_code).to_equal(WEBSOCKET_CLOSE_NO_STATUS)
+            expect(ws_close.close_was_clean).to_equal(false)
+
+        it "caps WebSocket send and receive queues":
+            var ws = websocket_connect("wss://example.test/s")
+            var i = 0
+            while i < 1100:
+                ws = websocket_send(ws, "x")
+                ws = websocket_queue_received(ws, "y")
+                i = i + 1
+            expect(ws.messages.len()).to_equal(1024)
+            expect(ws.received_messages.len()).to_equal(1024)
+
+    describe "agent_script":
+        it "refuses dragging an ancestor into its descendant without losing the subtree":
+            val dom = html_tree_builder_build("<html><body><div id='outer'><div id='inner'>keep</div></div></body></html>")
+            val res = dom_tree_move_selector(dom, "#outer", "#inner")
+            expect(res.1).to_equal(false)
+            expect(be_dom_find_by_id(res.0, "outer").is_some()).to_equal(true)
+            expect(be_dom_find_by_id(res.0, "inner").is_some()).to_equal(true)
+
+        it "caps script execution steps":
+            val dom = html_tree_builder_build("<html><body><div id='x'></div></body></html>")
+            val line = "log hi\n"
+            var src = ""
+            var i = 0
+            while i < 4200:
+                src = src + line
+                i = i + 1
+            val res = execute_agent_script(dom, src)
+            expect(res.receipt.steps_run).to_equal(4096)
+            expect(res.receipt.ok).to_equal(false)
+
+    describe "simple_script timer overflow guards":
+        it "rejects negative clock and overflowing timer delays":
+            var exec = SimpleScriptExecutor.new(ScriptEventLoop.new(), ConsoleBuffer.new())
+            expect(exec.schedule_timeout(1, -1, 10)).to_equal(-1)
+            expect(exec.schedule_timeout(1, 1000, 9223372036854775)).to_equal(-1)
+            expect(exec.schedule_interval(1, 1000, 9223372036854775)).to_equal(-1)
+
+    describe "page_canvas_replay":
+        it "handles extreme exponents without hanging":
+            expect(page_canvas_parse_number("1e-99999999")).to_equal(0.0)
+            val huge = page_canvas_parse_number("1e99999999")
+            expect(huge > 1.0e300).to_equal(true)
+
+        it "caps parsed snapshot canvas count and ignores oversized dimensions":
+            var snap = ""
+            var i = 0
+            while i < 80:
+                snap = snap + "#canvas|10|10\nfillRect|0|0|1|1\n"
+                i = i + 1
+            val parsed = page_canvas_parse_snapshot(snap)
+            expect(parsed.len()).to_equal(64)
+            val bad = page_canvas_parse_snapshot("#canvas|50000|50000\nfillRect|0|0|1|1\n")
+            expect(page_canvas_resources(bad, 4).len()).to_equal(0)
+
+    describe "canvas_api":
+        it "clamps negative and oversized dimensions and guards grad lookup":
+            val neg = canvas_create(-10, -20)
+            expect(neg.width).to_equal(0)
+            expect(neg.height).to_equal(0)
+            val big = canvas_create(100000, 100000)
+            expect(big.width).to_equal(4096)
+            expect(big.width.to_i64() * big.height.to_i64() <= 16777216).to_equal(true)
+            var ctx = canvas_create(16, 16)
+            canvas_set_fill_style(ctx, "grad:9999")
+            canvas_fill_rect(ctx, 0.0, 0.0, 4.0, 4.0)
+            expect(ctx.get_image_data(0, 0, -5, 4).data.len()).to_equal(0)
+            expect(ctx.get_image_data(0, 0, 50000, 50000).data.len()).to_equal(0)
+
+        it "handles zero-length dash patterns without division by zero":
+            var ctx = canvas_create(16, 16)
+            ctx.set_line_dash([0.0, 0.0])
+            canvas_set_line_width(ctx, 2.0)
+            canvas_stroke_rect(ctx, 2.0, 2.0, 8.0, 8.0)
+            var i = 0
+            while i < 300:
+                ctx.save()
+                i = i + 1
+            expect(ctx._save_stack.len()).to_equal(256 * 13)
+
+    describe "js_compat":
+        it "guards negative slice indices, NaN pow, and huge exponents":
+            expect(js_array_slice(["a", "b", "c"], -5, 2)).to_equal(["a", "b"])
+            expect(js_math_pow(2.0, 0.0 / 0.0)).to_equal(0.0)
+            expect(js_parse_float("1e9999999999999999999") > 0.0 or js_parse_float("1e9999999999999999999") == 0.0).to_equal(true)
+
+    describe "simple_script_ast_eval and simple_script_vm":
+        it "guards fmod(0), i64 MIN div/mod -1, and huge integer pow":
+            expect(js_is_nan(ss_eval_fmod(10.0, 0.0))).to_equal(true)
+            val i64_min = -9223372036854775807 - 1
+            expect(ss_eval_mod(SimpleScriptVal.from_int(i64_min), SimpleScriptVal.from_int(-1)).as_int()).to_equal(0)
+            expect(ss_eval_binop(BinOp.Div, SimpleScriptVal.from_int(i64_min), SimpleScriptVal.from_int(-1)).as_int()).to_equal(i64_min)
+            val p = ss_eval_binop(BinOp.Pow, SimpleScriptVal.from_int(1), SimpleScriptVal.from_int(9223372036854775807))
+            expect(p.as_int()).to_equal(1)
+
+        it "snapshots listener count during dispatch_event":
+            var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+            vm.install_document(html_tree_builder_build("<html><body><div id='btn'></div></body></html>"), true)
+            val ok = vm.execute("var count = 0\nfn on_click(ev):\n    count = count + 1\n    if count < 5:\n        document.getElementById('btn').addEventListener('click', on_click)\ndocument.getElementById('btn').addEventListener('click', on_click)\n")
+            expect(ok).to_equal(true)
+            val btn = be_dom_find_by_id(vm.dom, "btn").unwrap()
+            val _ = vm.dispatch_event("click", btn.node_id, [btn.node_id], true, 0, 0, 0, 0, "", "", "", false, false)
+            expect(vm.listeners.len()).to_equal(2)
+
+    describe "layout_readback and dom_api":
+        it "guards infinite floats in layout_format_f64_clean and self-append in dom_api":
+            expect(layout_format_f64_clean(1.0e308 * 10.0)).to_equal("0")
+            expect(layout_format_f64_clean(1.0e20)).to_equal("0")
+            val n = BeDomNode.element_with_id(42, "div")
+            expect(node_append_child(n, n).children.len()).to_equal(0)
+            expect(node_insert_before(n, n, 0).children.len()).to_equal(0)
