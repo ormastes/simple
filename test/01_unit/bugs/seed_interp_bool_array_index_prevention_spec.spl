@@ -1,0 +1,52 @@
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @cover src/compiler_rust/compiler/src/interpreter/place.rs
+# @cover src/compiler_rust/compiler/src/interpreter_helpers/args.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: array stores reject bool/float indices across compound, field, and nested paths
+# and never wrap u64 underflow to the last element, while accepting integer indices
+
+Bug: seed_interpreter_takes_bool_as_array_index_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, dir_create_all, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_delete}
+
+fn run_snippet_stops_interp(tag: text, code: text, expect_sub: text) -> bool:
+    val dir = "build/test_tmp/bool_idx_prev_{getpid()}_{time_now_unix_micros()}"
+    val _ok = dir_create_all(dir)
+    val path = dir + "/{tag}.spl"
+    val _w = file_write(path, code)
+    val (out, err, rc) = process_run("env", ["SIMPLE_EXECUTION_MODE=interpret", simple_binary(), path])
+    val _rm = file_delete(path)
+    val combined = "{out}\n{err}"
+    rc != 0 and (not out.contains("passed")) and combined.contains(expect_sub)
+
+describe "seed interpreter bool array index prevention":
+    it "accepts signed and unsigned integer indices on array stores":
+        var xs = [10, 20, 30]
+        val u: u64 = 1u64
+        val b: u8 = 2u8
+        xs[0] = 1
+        xs[u] = 2
+        xs[b] = 3
+        xs[-1] = 4
+        expect(xs[0]).to_equal(1)
+        expect(xs[1]).to_equal(2)
+        expect(xs[2]).to_equal(4)
+
+    it "refuses bool and float indices on compound, field, and nested array stores":
+        val cases = [
+            ("float_store", "fn main():\n    var xs = [1, 2]\n    xs[1.5] = 9\n    print \"passed\"\n"),
+            ("field_store", "class Box:\n    xs: [i64]\n    me put():\n        self.xs[true] = 9\nfn main():\n    var b = Box(xs: [1, 2])\n    b.put()\n    print \"passed\"\n"),
+            ("nested_store", "fn main():\n    var g = [[1, 2], [3, 4]]\n    g[true][0] = 9\n    print \"passed\"\n")
+        ]
+        for (tag, src) in cases:
+            expect(run_snippet_stops_interp(tag, src, "must be an integer")).to_equal(true)
+        val compound_src = "fn main():\n    var xs = [1, 2]\n    xs[true] += 5\n    print \"passed\"\n"
+        expect(run_snippet_stops_interp("compound_store", compound_src, "cannot index array with type")).to_equal(true)
+
+    it "stops on u64 underflow index instead of counting from the end":
+        val src = "fn main():\n    var xs = [1, 2]\n    val i: u64 = 0u64\n    xs[i - 1u64] = 9\n    print \"passed\"\n"
+        expect(run_snippet_stops_interp("u64_oob", src, "out of bounds")).to_equal(true)

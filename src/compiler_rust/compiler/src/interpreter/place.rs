@@ -286,18 +286,87 @@ pub(crate) fn unbind_call_root(env: &mut Env, binding: CallRootBinding) {
     }
 }
 
-/// Normalize a possibly-negative index against a container length.
+/// Normalize a possibly-negative signed index or non-negative unsigned index
+/// against a container length. Unsigned values never count from the end.
 fn normalize_index(len: usize, index: &Value) -> Option<usize> {
-    let raw = match index {
-        Value::Int(i) => *i,
-        Value::UInt { value, .. } => *value as i64,
-        _ => return None,
-    };
-    let resolved = if raw < 0 { len as i64 + raw } else { raw };
-    if resolved < 0 || resolved as usize >= len {
-        return None;
+    match index {
+        Value::Int(raw) => {
+            let resolved = if *raw < 0 { len as i64 + *raw } else { *raw };
+            if resolved < 0 || resolved as usize >= len {
+                None
+            } else {
+                Some(resolved as usize)
+            }
+        }
+        Value::UInt { value, .. } => usize::try_from(*value).ok().filter(|&idx| idx < len),
+        _ => None,
     }
-    Some(resolved as usize)
+}
+
+/// Reject any non-integer index targeting an array, byte array, fixed-size
+/// array, or tuple along `place` before `write_place` runs, so deep and
+/// compound stores (`grid[true][0] = 9`, `a.b.c[1.5] = 9`, `xs[true] += 1`)
+/// report the same `"must be an integer"` diagnostic as single-level stores.
+pub(crate) fn validate_place_index_types(env: &Env, place: &Place) -> Result<(), CompileError> {
+    let mut current = match &place.root_instance {
+        Some(instance) => Value::ClassInstance(Arc::clone(instance)),
+        None => match env.get(&place.root) {
+            Some(v) => v.clone(),
+            None => return Ok(()),
+        },
+    };
+    for projection in &place.projections {
+        if let Projection::Index(idx) = projection {
+            let container = match &current {
+                Value::Array(_)
+                | Value::ByteArray(_)
+                | Value::FrozenArray(_)
+                | Value::FrozenByteArray(_)
+                | Value::FixedSizeArray { .. } => Some("array"),
+                Value::Tuple(_) => Some("tuple"),
+                _ => None,
+            };
+            if let Some(container) = container {
+                if !matches!(idx, Value::Int(_) | Value::UInt { .. }) {
+                    let article = if container.starts_with('a') { "an" } else { "a" };
+                    return Err(CompileError::semantic_with_context(
+                        format!(
+                            "the index of {article} {container} store must be an integer, got {}",
+                            idx.type_name()
+                        ),
+                        ErrorContext::new()
+                            .with_code(codes::INVALID_INDEX_TYPE)
+                            .with_help(format!("{container} indices must be integers")),
+                    ));
+                }
+            }
+        }
+        current = match (&current, projection) {
+            (Value::ClassInstance(instance), Projection::Field(name)) => match instance.field(name) {
+                Some(v) => v,
+                None => return Ok(()),
+            },
+            (Value::Array(items), Projection::Index(index)) => match normalize_index(items.len(), index) {
+                Some(i) => match items.get_value(i) {
+                    Some(v) => v,
+                    None => return Ok(()),
+                },
+                None => return Ok(()),
+            },
+            (Value::ByteArray(bytes), Projection::Index(index)) => match normalize_index(bytes.len(), index) {
+                Some(i) => Value::UInt {
+                    value: u64::from(bytes[i]),
+                    width: 8,
+                },
+                None => return Ok(()),
+            },
+            _ => match step_ref(&current, projection) {
+                Some(next) => next.clone(),
+                None => return Ok(()),
+            },
+        };
+    }
+    Ok(())
 }
 
 fn value_as_u8(value: &Value) -> Option<u8> {

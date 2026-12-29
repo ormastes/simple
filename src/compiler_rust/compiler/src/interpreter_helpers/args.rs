@@ -114,6 +114,65 @@ pub(crate) fn write_index(raw: i64, len: usize) -> Result<usize, CompileError> {
     }
 }
 
+/// Resolve an evaluated index value for an array/byte-array store (`xs[i] = v`).
+///
+/// Rejects non-integers (`bool`, `f64`, `f32`, `text`, structs, enums, `nil`)
+/// with the same `"must be an integer"` contract as the compiled MIR lane,
+/// never lets an unsigned `Value::UInt` wrap to a negative count-from-end, and
+/// bounds-checks against `len`.
+///
+/// Bug: doc/08_tracking/bug/seed_interpreter_takes_bool_as_array_index_2026-12-24.md
+pub(crate) fn write_index_value(index: &Value, len: usize) -> Result<usize, CompileError> {
+    match index {
+        Value::Int(raw) => write_index(*raw, len),
+        Value::UInt { value: u, .. } => {
+            if (*u as u128) < (len as u128) {
+                Ok(*u as usize)
+            } else {
+                Err(CompileError::semantic_with_context(
+                    format!("array index out of bounds: index is {u} but length is {len}"),
+                    ErrorContext::new()
+                        .with_code(codes::INDEX_OUT_OF_BOUNDS)
+                        .with_help("use push(..) to add an element"),
+                ))
+            }
+        }
+        _ => Err(CompileError::semantic_with_context(
+            format!(
+                "the index of an array store must be an integer, got {}",
+                index.type_name()
+            ),
+            ErrorContext::new()
+                .with_code(codes::INVALID_INDEX_TYPE)
+                .with_help("array indices must be integers"),
+        )),
+    }
+}
+
+/// Resolve an evaluated index value for a fixed-size array, tuple, or
+/// `arr[i].field = v` store: rejects non-integers with `"must be an integer"`
+/// and keeps unsigned `Value::UInt` indices non-negative (never counting from
+/// the end). Returns `usize::MAX` for an overflowing unsigned index so the
+/// caller's `idx >= len` bounds check triggers cleanly.
+pub(crate) fn counted_store_index(index: &Value, len: usize, container: &str) -> Result<usize, CompileError> {
+    match index {
+        Value::Int(raw) => Ok(counted_from_end(*raw, len)),
+        Value::UInt { value: u, .. } => Ok(usize::try_from(*u).unwrap_or(usize::MAX)),
+        _ => {
+            let article = if container.starts_with('a') { "an" } else { "a" };
+            Err(CompileError::semantic_with_context(
+                format!(
+                    "the index of {article} {container} store must be an integer, got {}",
+                    index.type_name()
+                ),
+                ErrorContext::new()
+                    .with_code(codes::INVALID_INDEX_TYPE)
+                    .with_help(format!("{container} indices must be integers")),
+            ))
+        }
+    }
+}
+
 /// Apply a lambda or named function to each item in an array, returning Vec of results.
 pub(crate) fn apply_lambda_to_vec(
     arr: &[Value],

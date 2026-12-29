@@ -995,4 +995,82 @@ mod tests {
             dispatch("free", &[Value::Int(p)]).unwrap();
         }
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mkdirat_and_directory_storage_externs_run_through_interpreter() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir_path = temp.path().to_str().unwrap();
+        let src = format!(
+            "\
+extern fn malloc(size: u64) -> i64
+extern fn free(ptr: i64)
+extern fn open(path: i64, flags: i32, mode: u32) -> i32
+extern fn openat(dirfd: i32, path: i64, flags: i32, mode: u32) -> i32
+extern fn close(fd: i32) -> i32
+extern fn mkdirat(parent: i32, name: i64, mode: u32) -> i32
+extern fn fchmod(fd: i32, mode: u32) -> i32
+extern fn linkat(sp: i32, s: i64, tp: i32, t: i64, flags: i32) -> i32
+extern fn renameat(sp: i32, s: i64, tp: i32, t: i64) -> i32
+extern fn unlinkat(parent: i32, name: i64, flags: i32) -> i32
+extern fn flock(fd: i32, op: i32) -> i32
+extern fn __errno_location() -> i64
+extern fn rt_volatile_write_u8(addr: i64, byte: i64)
+extern fn rt_volatile_read_u32(addr: i64) -> i64
+
+fn cstr(s: text) -> i64:
+    val n = s.len()
+    val p = malloc((n + 1) as u64)
+    var i = 0
+    while i < n:
+        rt_volatile_write_u8(p + i, s.byte_at(i))
+        i = i + 1
+    rt_volatile_write_u8(p + n, 0)
+    p
+
+fn probe() -> i64:
+    val dir = cstr(\"{dir_path}\")
+    val dfd = open(dir, {o_rdonly_dir}, 0u32)
+    free(dir)
+    if dfd < 0:
+        return 1
+    val sub = cstr(\"sub\")
+    val r1 = mkdirat(dfd, sub, 448u32)
+    val r2 = mkdirat(dfd, sub, 448u32)
+    val e2 = rt_volatile_read_u32(__errno_location())
+    val orig = cstr(\"orig\")
+    val ffd = openat(dfd, orig, {o_creat_rdwr}, 384u32)
+    val r3 = fchmod(ffd, 416u32)
+    val r4 = flock(ffd, {lock_ex_nb})
+    val r5 = flock(ffd, {lock_un})
+    val _c1 = close(ffd)
+    val lnk = cstr(\"lnk\")
+    val r6 = linkat(dfd, orig, dfd, lnk, 0)
+    val ren = cstr(\"ren\")
+    val r7 = renameat(dfd, lnk, dfd, ren)
+    val r8 = unlinkat(dfd, orig, 0)
+    val r9 = unlinkat(dfd, ren, 0)
+    val r10 = unlinkat(dfd, sub, {at_removedir})
+    val _c2 = close(dfd)
+    free(sub)
+    free(orig)
+    free(lnk)
+    free(ren)
+    if r1 == 0 and r2 == -1 and e2 == {eexist} and r3 == 0 and r4 == 0 and r5 == 0 and r6 == 0 and r7 == 0 and r8 == 0 and r9 == 0 and r10 == 0:
+        return 42
+    99
+
+main = probe()
+",
+            o_rdonly_dir = libc::O_RDONLY | libc::O_DIRECTORY,
+            o_creat_rdwr = libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+            lock_ex_nb = libc::LOCK_EX | libc::LOCK_NB,
+            lock_un = libc::LOCK_UN,
+            at_removedir = libc::AT_REMOVEDIR,
+            eexist = libc::EEXIST,
+        );
+        let module = simple_parser::Parser::new(&src).parse().expect("parse");
+        let code = crate::interpreter::evaluate_module(&module.items).expect("evaluate");
+        assert_eq!(code, 42);
+    }
 }

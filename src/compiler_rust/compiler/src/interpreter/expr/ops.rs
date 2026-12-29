@@ -33,40 +33,36 @@ fn uint_wrap_width(left: &Value, right: &Value) -> Option<u8> {
     }
 }
 
-thread_local! {
-    /// True when the last unsigned `<<` widened a u8 or u16. The wide result is
-    /// an i64 in HIR and in the JIT, but `Value::UInt { width: 64 }` here, the
-    /// same value a u64 has.
-    static LAST_SHIFT_WIDENED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// True when `value` is the wide result of `operand`, a u8 or u16 `<<`.
-/// Valid directly after the evaluation of `operand`.
-/// ponytail: sees a direct `~(b << n)` only; `~((b << 8) | c)`, `-(b << 8)`
-/// and `(b << 8) - n` stay unsigned until the value carries its i64 type
-/// (seed_interp_widened_u8_shift_is_unsigned_2026-12-23).
-fn is_widened_shift(operand: &Expr, value: &Value) -> bool {
-    matches!(value, Value::UInt { width: 64, .. })
-        && matches!(operand, Expr::Binary { op: BinOp::ShiftLeft, .. })
-        && LAST_SHIFT_WIDENED.with(|widened| widened.get())
-}
-
-/// Width selection for `+ - *`. Like `uint_wrap_width`, but a plain `Int`
-/// operand that cannot be represented in the unsigned operand's width
-/// cannot have been a same-typed literal/value, so it is a wider signed
-/// operand (`u8 * i64`); the operation then stays in i64 instead of
-/// narrowing both sides to the u8 width (`18u8 * 65536` must not become 0).
-fn uint_arith_wrap_width(left: &Value, right: &Value) -> Option<u8> {
-    fn fits(width: u8, v: &Value) -> bool {
-        match (width, v) {
-            (64, _) => true,
-            (w, Value::Int(n)) if w < 64 => *n >= 0 && (*n as u64) < (1u64 << w),
+/// Width selection for binary arithmetic, division, modulo, power, and bitwise
+/// ops involving `Value::UInt`.
+///
+/// A plain `Value::Int` adopts a narrow (`u8`/`u16`/`u32`) unsigned peer's
+/// width only when the `Int` comes from an untyped integer literal whose value
+/// fits in that narrow unsigned range (`200u8 + 100`, `0 + b`, `x * 2`). Any
+/// computed or variable `Value::Int` — including widened `u8 << n` / `u16 << n`
+/// results and `i64` bindings — stays signed `i64` without narrowing to the
+/// narrow unsigned peer (`(b << 1) + 255u8 == 257`, `~((b << 1) | c) == -4`,
+/// `18u8 * 65536 == 1179653`, `200u8 / -3 == -66`). `u64` peers keep 64-bit
+/// unsigned arithmetic.
+///
+/// See doc/08_tracking/bug/seed_interp_widened_u8_shift_is_unsigned_2026-12-23.sdn.
+fn uint_arith_wrap_width(left_expr: &Expr, left: &Value, right_expr: &Expr, right: &Value) -> Option<u8> {
+    fn fits_narrow_literal(width: u8, expr: &Expr, v: &Value) -> bool {
+        match (width, expr, v) {
+            (64, _, _) => true,
+            (w, Expr::Integer(_), Value::Int(n)) if w < 64 => *n >= 0 && (*n as u64) < (1u64 << w),
+            (w, _, Value::Int(_)) if w < 64 => false,
             _ => true,
         }
     }
     match (left, right) {
-        (Value::UInt { width, .. }, other @ Value::Int(_)) | (other @ Value::Int(_), Value::UInt { width, .. })
-            if !fits(*width, other) =>
+        (Value::UInt { width, .. }, other @ Value::Int(_))
+            if !fits_narrow_literal(*width, right_expr, other) =>
+        {
+            None
+        }
+        (other @ Value::Int(_), Value::UInt { width, .. })
+            if !fits_narrow_literal(*width, left_expr, other) =>
         {
             None
         }
@@ -1430,13 +1426,13 @@ pub(super) fn eval_op_expr(
                             impl_methods,
                         ) {
                             result
-                        } else if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                        } else if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                             // Unsigned wrap: u32/u16/u8/u64 + ... applies modulo-2^width.
                             let lhs = left_val.as_int()? as u64;
                             let rhs = right_val.as_int()? as u64;
                             Ok(wrap_uint(lhs.wrapping_add(rhs), width))
                         } else {
-                            Ok(Value::Int(left_val.as_int()? + right_val.as_int()?))
+                            Ok(Value::Int(left_val.as_int()?.wrapping_add(right_val.as_int()?)))
                         }
                     }
                 },
@@ -1467,13 +1463,13 @@ pub(super) fn eval_op_expr(
                         impl_methods,
                     ) {
                         result
-                    } else if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                    } else if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                         // Unsigned wrap: 0u32 - 1u32 yields 0xFFFFFFFF, not -1.
                         let lhs = left_val.as_int()? as u64;
                         let rhs = right_val.as_int()? as u64;
                         Ok(wrap_uint(lhs.wrapping_sub(rhs), width))
                     } else {
-                        Ok(Value::Int(left_val.as_int()? - right_val.as_int()?))
+                        Ok(Value::Int(left_val.as_int()?.wrapping_sub(right_val.as_int()?)))
                     }
                 }
                 BinOp::Mul => {
@@ -1518,12 +1514,12 @@ pub(super) fn eval_op_expr(
                                 impl_methods,
                             ) {
                                 result
-                            } else if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                            } else if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                                 let lhs = left_val.as_int()? as u64;
                                 let rhs = right_val.as_int()? as u64;
                                 Ok(wrap_uint(lhs.wrapping_mul(rhs), width))
                             } else {
-                                Ok(Value::Int(left_val.as_int()? * right_val.as_int()?))
+                                Ok(Value::Int(left_val.as_int()?.wrapping_mul(right_val.as_int()?)))
                             }
                         }
                     }
@@ -1572,9 +1568,9 @@ pub(super) fn eval_op_expr(
                             Err(CompileError::semantic_with_context("division by zero".to_string(), ctx))
                         } else {
                             // Unsigned operands divide as u64: `u64::MAX / 2` must not be `-1 / 2 == 0`.
-                            Ok(match uint_wrap_width(&left_val, &right_val) {
+                            Ok(match uint_arith_wrap_width(left, &left_val, right, &right_val) {
                                 Some(width) => wrap_uint((left_val.as_int()? as u64) / (r as u64), width),
-                                None => Value::Int(left_val.as_int()? / r),
+                                None => Value::Int(left_val.as_int()?.wrapping_div(r)),
                             })
                         }
                     }
@@ -1611,9 +1607,9 @@ pub(super) fn eval_op_expr(
                                 .with_note("check that the divisor is not zero before modulo operation");
                             Err(CompileError::semantic_with_context("modulo by zero".to_string(), ctx))
                         } else {
-                            Ok(match uint_wrap_width(&left_val, &right_val) {
+                            Ok(match uint_arith_wrap_width(left, &left_val, right, &right_val) {
                                 Some(width) => wrap_uint((left_val.as_int()? as u64) % (r as u64), width),
-                                None => Value::Int(left_val.as_int()? % r),
+                                None => Value::Int(left_val.as_int()?.wrapping_rem(r)),
                             })
                         }
                     }
@@ -1897,7 +1893,7 @@ pub(super) fn eval_op_expr(
                                 "invalid operation: negative exponent not supported for integers",
                                 ctx,
                             ))
-                        } else if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                        } else if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                             Ok(wrap_uint(crate::semantics::wrapping_int_pow(base, exp as u64) as u64, width))
                         } else {
                             Ok(Value::Int(crate::semantics::wrapping_int_pow(base, exp as u64)))
@@ -1905,7 +1901,7 @@ pub(super) fn eval_op_expr(
                     }
                 }
                 BinOp::BitAnd => {
-                    if let Some(width) = uint_wrap_width(&left_val, &right_val) {
+                    if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                         let lhs = left_val.as_int()? as u64;
                         let rhs = right_val.as_int()? as u64;
                         Ok(wrap_uint(lhs & rhs, width))
@@ -1914,7 +1910,7 @@ pub(super) fn eval_op_expr(
                     }
                 }
                 BinOp::BitOr => {
-                    if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                    if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                         let lhs = left_val.as_int()? as u64;
                         let rhs = right_val.as_int()? as u64;
                         Ok(wrap_uint(lhs | rhs, width))
@@ -1923,7 +1919,7 @@ pub(super) fn eval_op_expr(
                     }
                 }
                 BinOp::BitXor => {
-                    if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                    if let Some(width) = uint_arith_wrap_width(left, &left_val, right, &right_val) {
                         let lhs = left_val.as_int()? as u64;
                         let rhs = right_val.as_int()? as u64;
                         Ok(wrap_uint(lhs ^ rhs, width))
@@ -1933,15 +1929,20 @@ pub(super) fn eval_op_expr(
                 }
                 BinOp::ShiftLeft => {
                     // Shift width is always derived from LHS (the value being shifted).
-                    // u8/u16 promote to u64 width (C-style) so `b0 << 8` keeps its high bits and a
-                    // following `| b1` (mixed-width bitor adopts the wider width) does not re-narrow it.
+                    // u8/u16 widen to signed `i64` (matching HIR, the seed JIT, and
+                    // the self-hosted compiler) so `-(b << 8)`, `(b << 8) - 40000`,
+                    // `(b << 1) / 2 - 200`, and `~((b << 8) | c)` stay signed i64,
+                    // while `uint_arith_wrap_width` prevents `(b << 1) + 255u8` from
+                    // re-narrowing to u8.
                     if let Value::UInt { value: lv, width } = &left_val {
                         let rhs = right_val.as_int()? as u64;
-                        let out_width = if *width < 32 { 64 } else { *width };
-                        LAST_SHIFT_WIDENED.with(|widened| widened.set(*width < 32));
-                        Ok(wrap_uint(lv.wrapping_shl(rhs as u32), out_width))
+                        if *width < 32 {
+                            Ok(Value::Int(lv.wrapping_shl(rhs as u32) as i64))
+                        } else {
+                            Ok(wrap_uint(lv.wrapping_shl(rhs as u32), *width))
+                        }
                     } else {
-                        Ok(Value::Int(left_val.as_int()? << right_val.as_int()?))
+                        Ok(Value::Int(left_val.as_int()?.wrapping_shl(right_val.as_int()? as u32)))
                     }
                 }
                 BinOp::ShiftRight => {
@@ -2348,7 +2349,6 @@ pub(super) fn eval_op_expr(
                 }
                 UnaryOp::Not => Value::Bool(!is_condition_present(operand, &val)),
                 UnaryOp::BitNot => match &val {
-                    Value::UInt { value, .. } if is_widened_shift(operand, &val) => Value::Int(!(*value as i64)),
                     Value::UInt { value, width } => Value::UInt {
                         value: match *width {
                             8 => (!(*value as u8)) as u64,
@@ -3144,5 +3144,51 @@ fn probe() -> i64:
 main = probe()
 ";
         assert_eq!(run_main(src), 127);
+    }
+
+    #[test]
+    fn widened_u8_and_u16_shifts_produce_signed_i64_and_do_not_renarrow() {
+        let src = "\
+fn probe() -> i64:
+    var r = 0
+    val b: u8 = 129
+    val c: u8 = 1
+    if (b << 8) - 40000 == -6976 and \"{((b << 8) - 40000)}\" == \"-6976\":
+        r = r + 1
+    if -(b << 8) == -33024 and \"{-(b << 8)}\" == \"-33024\":
+        r = r + 2
+    if (b << 1) / 2 - 200 == -71 and \"{(b << 1) / 2 - 200}\" == \"-71\":
+        r = r + 4
+    if ~(b << 8) == -33025 and \"{~(b << 8)}\" == \"-33025\":
+        r = r + 8
+    if ~((b << 8) | c) == -33026 and \"{~((b << 8) | c)}\" == \"-33026\":
+        r = r + 16
+    val small: u8 = 1
+    if (small << 1) + 255u8 == 257:
+        r = r + 32
+    val saved = small << 1
+    if saved + 255u8 == 257:
+        r = r + 64
+    if ~((small << 1) | c) == -4 and \"{~((small << 1) | c)}\" == \"-4\":
+        r = r + 128
+    val w: u16 = 300
+    if (w << 8) - 100000 == -23200 and -(w << 8) == -76800:
+        r = r + 256
+    val w1: u16 = 1
+    if (w1 << 1) + 65535u16 == 65537:
+        r = r + 512
+    # Regression guard: fitting literals with narrow unsigned still wrap.
+    val x: u8 = 200u8
+    val thirty: u8 = 30u8
+    if x + 100 == 44 and x * 2 == 144 and (0 + thirty) * 10 == 44 and (thirty + 0) * 10 == 44:
+        r = r + 1024
+    # Regression guard: u32 << n stays unsigned 32-bit.
+    val u: u32 = 1u32
+    if \"{-(u << 31)}\" == \"2147483648\":
+        r = r + 2048
+    r
+main = probe()
+";
+        assert_eq!(run_main(src), 4095);
     }
 }
