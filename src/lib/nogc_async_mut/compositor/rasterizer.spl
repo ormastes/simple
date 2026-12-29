@@ -32,6 +32,11 @@ class ClipRect:
 # ClipStack — manages nested clip rectangles.
 # ---------------------------------------------------------------------------
 
+val MAX_CLIP_STACK_DEPTH: i64 = 256
+val MAX_OPACITY_STACK_DEPTH: i64 = 256
+val MAX_LINE_STEPS: i64 = 16384
+val MAX_TEXT_HEIGHT: i64 = 256
+
 class ClipStack:
     clips: List<ClipRect>
 
@@ -40,6 +45,8 @@ class ClipStack:
 
     # Push a new clip rectangle onto the stack.
     me push_clip(x: i64, y: i64, w: i64, h: i64):
+        if self.clips.len() >= MAX_CLIP_STACK_DEPTH:
+            return
         val clip = ClipRect(x: x, y: y, w: w, h: h)
         self.clips.push(clip)
 
@@ -146,7 +153,10 @@ class Rasterizer:
 
     # Push an opacity value onto the stack.
     me push_opacity(alpha: f64):
-        self.opacity_stack.push(alpha)
+        if self.opacity_stack.len() >= MAX_OPACITY_STACK_DEPTH:
+            return
+        val safe_alpha = if alpha != alpha or alpha < 0.0: 0.0 elif alpha > 1.0: 1.0 else: alpha
+        self.opacity_stack.push(safe_alpha)
 
     # Pop the topmost opacity value.
     me pop_opacity():
@@ -186,9 +196,11 @@ class Rasterizer:
         val packed = _raster_pack_rgba(tinted)
         # Simple block-based text rendering (8px wide per char, font_size height)
         val char_width = 8
-        val char_height: i64 = font_size
+        var char_height: i64 = font_size
         if char_height <= 0:
             return
+        if char_height > MAX_TEXT_HEIGHT:
+            char_height = MAX_TEXT_HEIGHT
         val chars = text_content.chars()
         var cursor_x = x
         var ci = 0
@@ -216,16 +228,20 @@ class Rasterizer:
         val alpha = self._current_opacity()
         val tinted = EngineColor(r: color.r, g: color.g, b: color.b, a: color.a * alpha)
         val packed = _raster_pack_rgba(tinted)
-        # DDA line drawing
-        var dx = x2 - x1
-        var dy = y2 - y1
+        # DDA line drawing (bounded step count to prevent stalls)
+        if target.width <= 0 or target.height <= 0:
+            return
+        var dx = if x2 >= x1: x2 - x1 else: x1 - x2
+        var dy = if y2 >= y1: y2 - y1 else: y1 - y2
         if dx < 0:
-            dx = -dx
+            dx = MAX_LINE_STEPS
         if dy < 0:
-            dy = -dy
+            dy = MAX_LINE_STEPS
         var steps = dx
         if dy > steps:
             steps = dy
+        if steps > MAX_LINE_STEPS:
+            steps = MAX_LINE_STEPS
         if steps == 0:
             target.set_pixel(x1, y1, packed)
             return

@@ -66,13 +66,23 @@ use compiler.mir._MirLoweringStmts.arm_joins_v1.*
 use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
 
 fn array_literal_for_slot_v1(value: HirExpr, declared: HirType) -> HirExpr:
-    """An array literal in a slot declared `[T]` stores its elements as `T`."""
+    """An array literal in a slot declared `[T]` stores its elements as `T`,
+    and a dict literal in a `Dict<K, Result<T, E>>` slot forwards its Result value slot."""
     match declared.kind:
         case HirTypeKind.Array(slot, _):
             match value.kind:
                 case HirExprKind.ArrayLit(elements, _):
                     if elements.len() > 0:
                         return HirExpr(kind: HirExprKind.ArrayLit(elements, Some(slot)), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case _: ()
+        case HirTypeKind.Dict(_, val_slot):
+            match val_slot.kind:
+                case HirTypeKind.Result(_, _):
+                    match value.kind:
+                        case HirExprKind.DictLit(entries, existing_key, existing_val):
+                            if entries.len() > 0 and existing_val.is_none():
+                                return HirExpr(kind: HirExprKind.DictLit(entries, existing_key, Some(val_slot)), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                        case _: ()
                 case _: ()
         case _: ()
     value
@@ -1824,9 +1834,12 @@ impl MirLowering:
                     if thread_match_slot:
                         return self.lower_match_case(scrutinee, arms, Some(declared))
                 case HirExprKind.Block(block):
-                    # `match` on a bool or tuple; without the slot type an arm 3
-                    # was read as nil.
-                    if hir_type_is_scalar_option_v1(declared):
+                    # `match` on a bool, text, or tuple; without the slot type an arm 3
+                    # was read as nil and a Result<T, Trait/any> branch lost its expected slot.
+                    val is_result_slot = match declared.kind:
+                        case HirTypeKind.Result(_, _): true
+                        case _: false
+                    if hir_type_is_scalar_option_v1(declared) or is_result_slot:
                         self.vm_check_desugared_match_block(value, block)
                         return self.lower_block_expected(block, Some(declared)) ?? LocalId(id: 0)
                 case _: ()

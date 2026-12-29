@@ -11,19 +11,73 @@
 #   Other = QEMU error
 
 use std.io.{file_exists}
-use std.nogc_sync_mut.io.process_ops.{shell, shell_bool}
-use std.io_runtime.{get_args, exit, shell_output}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_run_timeout}
+use std.io_runtime.{get_args, exit}
+
+val MAX_QEMU_TIMEOUT_SECS: i64 = 3600
+val MAX_BINARY_PATH_LEN: i64 = 4096
+
+fn parse_timeout_arg(arg: text) -> i64:
+    """Parse --timeout=<secs> without invoking a shell; returns -1 on invalid input."""
+    if not arg.starts_with("--timeout="):
+        return -1
+    val raw = arg.substring(10).trim()
+    if raw == "":
+        return -1
+    var value: i64 = 0
+    for ch in raw:
+        val code = ch.ord()
+        if code < 48 or code > 57:
+            return -1
+        val digit = (code - 48).to_i64()
+        if value > (MAX_QEMU_TIMEOUT_SECS - digit) / 10:
+            return -1
+        value = value * 10 + digit
+    if value <= 0 or value > MAX_QEMU_TIMEOUT_SECS:
+        return -1
+    value
+
+fn is_safe_binary_path(path: text) -> bool:
+    """Reject empty, option-like, overly long, or control-byte binary paths."""
+    if path == "" or path.len() > MAX_BINARY_PATH_LEN:
+        return false
+    if path.starts_with("-"):
+        return false
+    for ch in path:
+        val code = ch.ord()
+        if code < 32 or code == 127:
+            return false
+    true
+
+fn select_qemu_binary(file_info: text) -> text:
+    """Select QEMU system emulator from `file` output."""
+    if file_info.contains("x86-64"):
+        return "qemu-system-x86_64"
+    if file_info.contains("i386"):
+        return "qemu-system-i386"
+    if file_info.contains("ARM"):
+        return "qemu-system-arm"
+    if file_info.contains("RISC-V"):
+        return "qemu-system-riscv32"
+    "qemu-system-i386"
+
+fn is_command_available(cmd: text) -> bool:
+    val (_out, _err, code) = process_run("/bin/sh", ["-c", "command -v \"$1\" >/dev/null 2>&1", "_", cmd])
+    code == 0
 
 fn main():
-    var timeout_secs = 30
+    var timeout_secs: i64 = 30
     var binary = ""
 
     val args = get_args()
     for i in 0..args.len():
         val arg = args[i]
         if arg.starts_with("--timeout="):
-            val timeout_str = shell_output("echo '" + arg + "' | cut -d= -f2")
-            timeout_secs = int(timeout_str.trim())
+            val parsed = parse_timeout_arg(arg)
+            if parsed <= 0:
+                print "Error: Invalid timeout value (expected 1..{MAX_QEMU_TIMEOUT_SECS}): " + arg
+                exit(1)
+            timeout_secs = parsed
         else:
             if binary == "":
                 binary = arg
@@ -32,13 +86,17 @@ fn main():
         print "Usage: bin/simple run src/baremetal/qemu_runner.spl <binary.elf> [--timeout=N]"
         exit(1)
 
+    if not is_safe_binary_path(binary):
+        print "Error: Invalid binary path"
+        exit(1)
+
     if file_exists(binary) == false:
         print "Error: Binary not found: " + binary
         exit(1)
 
-    # Detect architecture from binary
-    val file_info = shell_output("file '" + binary + "' 2>/dev/null")
-    var arch = ""
+    # Detect architecture from binary (argv-based, no shell interpolation)
+    val (file_info, _file_err, _file_code) = process_run("file", ["--", binary])
+    var arch = "unknown"
     if file_info.contains("x86-64"):
         arch = "x86-64"
     elif file_info.contains("i386"):
@@ -48,21 +106,10 @@ fn main():
     elif file_info.contains("RISC-V"):
         arch = "RISC-V"
 
-    var qemu = ""
-    if arch == "x86-64":
-        qemu = "qemu-system-x86_64"
-    elif arch == "i386":
-        qemu = "qemu-system-i386"
-    elif arch == "ARM":
-        qemu = "qemu-system-arm"
-    elif arch == "RISC-V":
-        qemu = "qemu-system-riscv32"
-    else:
-        # Default to i386
-        qemu = "qemu-system-i386"
+    val qemu = select_qemu_binary(file_info)
 
     # Check if QEMU is available
-    if shell_bool("command -v " + qemu) == false:
+    if not is_command_available(qemu):
         print "Error: " + qemu + " not found"
         exit(1)
 
@@ -72,16 +119,26 @@ fn main():
     print "[QEMU] Command: " + qemu + " -kernel " + binary + " -serial stdio -display none -device isa-debug-exit,iobase=0xF4,iosize=0x04"
     print "----------------------------------------"
 
-    # Run QEMU with timeout
+    # Run QEMU with timeout (argv-based, no shell interpolation)
     # Exit code mapping:
     #   - QEMU exit code when using isa-debug-exit = (value << 1) | 1
     #   - So value 0 (success) = exit code 1
     #   - Value 1 (failure) = exit code 3
-    val qemu_cmd = "timeout " + timeout_secs.to_text() + " " + qemu + " -kernel '" + binary + "' -serial stdio -display none -device isa-debug-exit,iobase=0xF4,iosize=0x04 -no-reboot 2>&1"
-    val result = shell(qemu_cmd)
-    val qemu_exit = result.exit_code
+    val qemu_args: [text] = [
+        "-kernel", binary,
+        "-serial", "stdio",
+        "-display", "none",
+        "-device", "isa-debug-exit,iobase=0xF4,iosize=0x04",
+        "-no-reboot"
+    ]
+    val (stdout, stderr, raw_exit) = process_run_timeout(qemu, qemu_args, timeout_secs * 1000)
+    val timed_out = stderr.contains("[TIMEOUT:")
+    val qemu_exit = if timed_out: 124 else: raw_exit.to_i64()
 
-    print result.stdout
+    if stdout != "":
+        print stdout
+    if stderr != "":
+        print stderr
 
     print ""
     print "----------------------------------------"
@@ -104,6 +161,6 @@ fn main():
         exit(124)
     else:
         print "[QEMU] QEMU exited with code: " + qemu_exit.to_text()
-        exit(qemu_exit)
+        exit(qemu_exit.to_i32())
 
 main()

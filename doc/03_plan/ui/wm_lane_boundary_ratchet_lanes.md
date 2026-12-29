@@ -6,8 +6,10 @@ Status: plan (dispatch document). Gate infrastructure already landed
 `src/app/check/wm_lane_boundary_check.spl`, wrapper
 `scripts/check/check-wm-lane-boundary.shs` (fail-closed: PASS/FAIL/ERROR as
 the LAST stdout line; exit 2 = nothing checked), baseline
-`doc/08_tracking/wm_lane_boundary_baseline.txt` (219 entries + 3 header
-lines; may only SHRINK). Scope dirs: `wm_lane_scope_dirs()` at
+`doc/08_tracking/wm_lane_boundary_baseline.txt` (224 entries on 2026-12-29 + 3
+header lines; may only SHRINK). An entry is `path:code:symbol:occurrence`; before
+2026-12-29 it was `path:line:code`, so an edit above an old violation read as a
+new one (see `doc/08_tracking/bug/wm_lane_boundary_baseline_stale_drift_2026-08-05.md`). Scope dirs: `wm_lane_scope_dirs()` at
 `wm_lane_boundary_lints.spl:51` (13 dirs). Ground rules §1–§7 of
 `doc/03_plan/runtime/native_binding/dlopen_conversion_lanes.md` apply to every
 lane here (exclusive owns, verdict-line discipline, sabotage, engines stated,
@@ -17,7 +19,7 @@ commit-per-lane).
 
 - **Entry count**, not line count, is the ratchet number:
   `/usr/bin/grep -c ":WML" doc/08_tracking/wm_lane_boundary_baseline.txt`
-  (219 today). Each tranche states its exact expected post-count.
+  (224 on 2026-12-29). Each tranche states its exact expected post-count.
 - **Behavior preservation oracle:** BEFORE editing, run the specs under
   `test/` that mirror every owned file (mirror rule,
   `.claude/rules/structure.md`) and record their
@@ -37,8 +39,7 @@ commit-per-lane).
    (exit 2 means nothing was checked, not "clean").
 2. Regenerate: `sh scripts/check/check-wm-lane-boundary.shs --write-baseline`.
 3. Verify the shrink: `git diff doc/08_tracking/wm_lane_boundary_baseline.txt`
-   must show ONLY removed entry lines (line-number drift within an unchanged
-   file is acceptable only for files the tranche edited); entry count equals
+   must show ONLY removed entry lines; entry count equals
    the tranche's stated expected number exactly.
 4. Commit the baseline IN THE SAME COMMIT as the code change (a baseline-only
    commit invites a parallel lane to regenerate against different code).

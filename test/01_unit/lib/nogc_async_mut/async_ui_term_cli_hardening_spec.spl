@@ -1,0 +1,306 @@
+"""Unit tests for async UI, terminal, CLI, compositor, editor, play, and WM hardening."""
+
+use std.spec.*
+use std.nogc_async_mut.cli.formatting.{
+    trim, truncate, pad_right, pad_left, align_center, wrap_text,
+    horizontal_line, create_table, add_row, format_table,
+    create_progress_bar, update_progress, CLI_MAX_FORMAT_WIDTH
+}
+use std.nogc_async_mut.cli.utilities.{
+    replace_all, count_occurrences, repeat_string, parse_int_or_zero, CLI_MAX_REPEAT_COUNT
+}
+use std.nogc_async_mut.editor.html_templates.{
+    render_hierarchy_html, render_inspector_html,
+    render_asset_browser_html, render_audio_mixer_html
+}
+use std.nogc_async_mut.editor.panels.hierarchy.{HierarchyEntry}
+use std.nogc_async_mut.editor.panels.inspector.{ComponentSection, PropertyField, PropertyType}
+use std.nogc_async_mut.editor.panels.asset_browser.{AssetEntry, AssetType}
+use std.nogc_async_mut.editor.panels.audio_mixer.{MixerChannel}
+use std.nogc_async_mut.editor.selection.{NodeId}
+use std.nogc_async_mut.editor.engine_bridge.{EngineBridge, default_engine_config_2d, MAX_FIXED_STEPS_PER_TICK}
+use std.nogc_async_mut.editor.gizmo.{Gizmo, GizmoMode, GizmoAxis, GizmoConfig}
+use std.nogc_async_mut.editor.typed_event_bus.{EventQueue, EditorEvent, MAX_EDITOR_EVENTS}
+use std.nogc_async_mut.editor.viewport.{ViewportCamera}
+use std.nogc_async_mut.editor.panel.{PanelLayout, PanelKind}
+use std.nogc_async_mut.tui.terminal.{terminal_frame_writer_new}
+use std.nogc_async_mut.wm.host.{wm_host_2d_frame, wm_host_2d_reference, wm_host_2d_unavailable}
+use std.nogc_async_mut.wm.compositor.{
+    wm_compositor_new, wm_compositor_window_create, wm_compositor_window_destroy,
+    wm_compositor_window_present, wm_compositor_push_input, wm_compositor_window_count,
+    WmInputEvent, WM_COMP_MAX_INPUT_QUEUE
+}
+use std.nogc_async_mut.wm.input.{wm_input_queue_new, wm_input_push_key, wm_input_queue_len, WmKeyEvent, WM_INPUT_MAX_QUEUE}
+use std.nogc_async_mut.wm.wm_optimization.{present_batcher_create, present_batcher_should_present, dirty_rect_create, dirty_rect_area, dirty_rect_intersects}
+use std.nogc_async_mut.wm.sosix_wm_session.{
+    sosix_wm_session_create, sosix_wm_session_step, sosix_wm_session_register_buffer,
+    SosixCapacity, SosixByteLen, SosixTransferMode, SOSIX_MAX_INFLIGHT, SOSIX_MAX_INPUT_CAPACITY
+}
+use std.nogc_async_mut.wm.service.{wm_port_open, wm_window_create, wm_port_close}
+use std.common.window_protocol.geometry.{Size}
+use std.nogc_async_mut.compositor.gpu_surface.{
+    GpuSurface, SurfacePool, SurfaceFormat, surface_fits_budget
+}
+use std.nogc_async_mut.compositor.frame.{FrameScheduler, MAX_PENDING_CALLBACKS}
+use std.nogc_async_mut.compositor.tile.{TileManager}
+use std.nogc_async_mut.compositor.layer.{CompositeLayer, LayerTree}
+use std.nogc_async_mut.compositor.stacking.{StackingContext, StackingOrderBuilder, compare_z_index, MAX_STACKING_DEPTH}
+use std.nogc_async_mut.compositor.damage.{DamageTracker, MAX_DAMAGE_REGIONS}
+use std.nogc_async_mut.compositor.rasterizer.{ClipStack, Rasterizer, MAX_CLIP_STACK_DEPTH, MAX_OPACITY_STACK_DEPTH}
+
+describe "CLI formatting and utilities hardening":
+    it "trims leading and trailing spaces without dropping content":
+        expect(trim("   hello world   ")).to_equal("hello world")
+        expect(trim("abc")).to_equal("abc")
+        expect(trim("    ")).to_equal("")
+        expect(trim("")).to_equal("")
+
+    it "bounds widths and handles zero/negative width safely":
+        expect(truncate("hello world", 0)).to_equal("")
+        expect(truncate("hello world", -5)).to_equal("")
+        expect(truncate("hello world", 5)).to_equal("he...")
+        expect(horizontal_line(-3)).to_equal("")
+        expect(horizontal_line(CLI_MAX_FORMAT_WIDTH + 500).len()).to_equal(CLI_MAX_FORMAT_WIDTH)
+        expect(pad_right("hi", 5)).to_equal("hi   ")
+        expect(pad_left("hi", 5)).to_equal("   hi")
+        expect(align_center("hi", 6)).to_equal("  hi  ")
+        expect(wrap_text("one two three", 0)).to_equal("one two three")
+        expect(wrap_text("one two three", 7)).to_equal("one two\nthree")
+
+    it "formats tables with ragged rows without out-of-bounds":
+        val t0 = create_table(["A", "B"])
+        val t1 = add_row(t0, ["1", "2", "extra"])
+        val out = format_table(t1)
+        expect(out).to_contain("| 1 | 2 |")
+
+    it "handles zero total in progress bar without division by zero":
+        val bar = create_progress_bar(0)
+        update_progress(bar, 5)
+        expect(bar[0]).to_equal(0)
+
+    it "guards replace_all and count_occurrences against empty search string":
+        expect(replace_all("abc", "", "X")).to_equal("abc")
+        expect(replace_all("a-b-c", "-", "_")).to_equal("a_b_c")
+        expect(count_occurrences("abc", "")).to_equal(0)
+        expect(count_occurrences("ababa", "aba")).to_equal(2)
+
+    it "caps repeat_string and rejects negative counts":
+        expect(repeat_string("x", -10)).to_equal("")
+        expect(repeat_string("x", 0)).to_equal("")
+        expect(repeat_string("", 50)).to_equal("")
+        expect(repeat_string("a", 4)).to_equal("aaaa")
+
+    it "prevents i64 overflow in parse_int_or_zero":
+        expect(parse_int_or_zero("12345")).to_equal(12345)
+        expect(parse_int_or_zero("999999999999999999999999999999")).to_equal(9223372036854775807)
+
+describe "Editor hardening":
+    it "escapes HTML in all template renderers and clamps audio percentages":
+        val h_entries = [HierarchyEntry(node_id: NodeId(id: 1), name: "<script>alert(1)</script>", depth: -3, has_children: false, expanded: false, selected: true)]
+        val h_html = render_hierarchy_html(h_entries)
+        expect(h_html).to_contain("&lt;script&gt;alert(1)&lt;/script&gt;")
+        expect(h_html).to_contain("padding-left:0px")
+
+        val fields = [PropertyField(component_name: "Transform", property_name: "x", display_name: "<b>name</b>", prop_type: PropertyType.TextProp, value_text: "\" onclick=\"evil", editable: true)]
+        val sections = [ComponentSection(name: "<sec>", fields: fields, expanded: true)]
+        val i_html = render_inspector_html(sections, "<node>")
+        expect(i_html).to_contain("&lt;node&gt;")
+        expect(i_html).to_contain("&lt;sec&gt;")
+        expect(i_html).to_contain("&lt;b&gt;name&lt;/b&gt;")
+        expect(i_html).to_contain("&quot; onclick=&quot;evil")
+
+        val assets = [AssetEntry(name: "a\"b", path: "dir/<x>", asset_type: AssetType.TextureAsset, is_directory: false)]
+        val a_html = render_asset_browser_html(assets, "root<y>")
+        expect(a_html).to_contain("root&lt;y&gt;")
+        expect(a_html).to_contain("dir/&lt;x&gt;")
+        expect(a_html).to_contain("a&quot;b")
+
+        val nan = 0.0 / 0.0
+        val channels = [MixerChannel(group_name: "c1", display_name: "<ch>", volume: nan, muted: false, solo: false, level_left: -1.0, level_right: 2.5, depth: 0)]
+        val m_html = render_audio_mixer_html(channels, nan)
+        expect(m_html).to_contain("&lt;ch&gt;")
+        expect(m_html).to_contain("height:0.0%")
+        expect(m_html).to_contain("height:100.0%")
+
+    it "caps EngineBridge fixed steps and ignores negative deltas":
+        var bridge = EngineBridge.new(default_engine_config_2d(800, 600))
+        expect(bridge.tick(-1000000)).to_equal(0)
+        val steps = bridge.tick(1000000000000)
+        expect(steps).to_equal(MAX_FIXED_STEPS_PER_TICK)
+        bridge.fixed_step_ns = 0
+        expect(bridge.tick(16666666)).to_equal(0)
+
+    it "guards Gizmo snap division by zero":
+        var g = Gizmo.new()
+        g.config = GizmoConfig(handle_size: 8.0, axis_length: 60.0, snap_translate: 0.0, snap_rotate: 0.0, snap_scale: 0.0, snapping: true)
+        g.set_mode(GizmoMode.Translate)
+        g.begin_drag(0.0, 0.0)
+        g.update_drag(10.0, 20.0)
+        val td = g.end_drag()
+        expect(td.dx).to_equal(10.0)
+        g.set_mode(GizmoMode.Scale)
+        g.begin_drag(0.0, 0.0)
+        g.update_drag(100.0, 0.0)
+        val sd = g.end_drag()
+        expect(sd.d_scale_x).to_equal(1.0)
+
+    it "bounds EventQueue size, guards ViewportCamera zoom, and clamps PanelLayout":
+        var q = EventQueue.new()
+        var i = 0
+        while i < MAX_EDITOR_EVENTS + 10:
+            q.push(EditorEvent.ToolChanged(tool_name: "move"))
+            i = i + 1
+        expect(q.count()).to_equal(MAX_EDITOR_EVENTS)
+
+        var cam = ViewportCamera.new_2d()
+        cam.zoom_by(-2.0)
+        expect(cam.zoom).to_equal(1.0)
+        cam.zoom = 0.0
+        val pt = cam.screen_to_world(10.0, 20.0)
+        expect(pt.x).to_equal(10.0)
+
+        val layout = PanelLayout.default_layout(100.0, -50.0)
+        if val vp = layout.get_panel(PanelKind.Viewport):
+            expect(vp.rect.width()).to_equal(0.0)
+
+describe "TUI terminal frame writer hardening":
+    it "clamps negative cursor coordinates and skips non-positive draw_line width":
+        val fw = terminal_frame_writer_new()
+        fw.move_cursor(-5, -10)
+        expect(fw.build_frame()).to_equal("\x1b[1;1H")
+        fw.reset()
+        fw.draw_line(0, 0, "hello", 0)
+        fw.draw_line(0, 0, "hello", -4)
+        expect(fw.build_frame()).to_equal("")
+
+describe "Compositor hardening":
+    it "rejects oversized/invalid surfaces, prevents swapchain leaks, and guards budget overflow":
+        var pool = SurfacePool.new(1)
+        val huge = pool.create_surface(100000, 100000, SurfaceFormat.BGRA8)
+        expect(huge).to_be_nil()
+        val sc = pool.create_swapchain(16, 16)
+        expect(sc).to_be_nil()
+        expect(pool.surfaces.len()).to_equal(0)
+        val bad = GpuSurface.create(1, -4, 4, SurfaceFormat.BGRA8)
+        expect(bad.is_valid).to_equal(false)
+        expect(surface_fits_budget(1000000000, 1000000000, SurfaceFormat.BGRA8, 1024)).to_equal(false)
+        expect(surface_fits_budget(16, 16, SurfaceFormat.BGRA8, 1024)).to_equal(true)
+        expect(surface_fits_budget(16, 16, SurfaceFormat.BGRA8, -1)).to_equal(false)
+
+    it "guards FrameScheduler and TileManager against zero/negative inputs and caps queues":
+        var sched = FrameScheduler.new(0)
+        expect(sched.target_fps).to_equal(60)
+        expect(sched.frame_budget_ms).to_be_greater_than(0.0)
+        var i = 0
+        while i < MAX_PENDING_CALLBACKS + 5:
+            sched.request_animation_frame(i)
+            i = i + 1
+        expect(sched.pending_callbacks.len()).to_equal(MAX_PENDING_CALLBACKS)
+
+        var tm = TileManager.new(0)
+        expect(tm.tile_size).to_be_greater_than(0)
+        val layer = CompositeLayer.create(0, 0, 0.0, 0.0, 10000.0, 10000.0)
+        expect(tm.create_tiles_for_layer(layer, 0).len()).to_equal(0)
+        expect(tm.create_tiles_for_layer(layer, 1).len()).to_equal(0)
+
+    it "prevents stacking overflow/cycles and bounds damage and rasterizer stacks":
+        val a = StackingContext.create(1, -9000000000000000000, 1.0)
+        val b = StackingContext.create(2, 9000000000000000000, 1.0)
+        expect(compare_z_index(a, b)).to_equal(-1)
+        expect(compare_z_index(b, a)).to_equal(1)
+
+        var builder = StackingOrderBuilder.new()
+        var d = 0
+        while d < MAX_STACKING_DEPTH:
+            expect(builder.push_context(0, 1.0)).to_equal(0)
+            d = d + 1
+        expect(builder.push_context(0, 1.0)).to_equal(-1)
+
+        var tree = LayerTree.new()
+        val root = tree.create_layer(1, 0.0, 0.0, 10.0, 10.0)
+        tree.add_child(root, root)
+        if val l = tree.get_layer(root):
+            expect(l.children.len()).to_equal(0)
+
+        var dt = DamageTracker.new()
+        var r = 0
+        while r < MAX_DAMAGE_REGIONS + 5:
+            dt.add_damage(0.0, 0.0, 10.0, 10.0)
+            r = r + 1
+        expect(dt.regions.len()).to_equal(MAX_DAMAGE_REGIONS)
+
+        var cs = ClipStack.empty()
+        var c = 0
+        while c < MAX_CLIP_STACK_DEPTH + 5:
+            cs.push_clip(0, 0, 10, 10)
+            c = c + 1
+        expect(cs.clips.len()).to_equal(MAX_CLIP_STACK_DEPTH)
+
+        var rast = Rasterizer.new()
+        var o = 0
+        while o < MAX_OPACITY_STACK_DEPTH + 5:
+            rast.push_opacity(2.0)
+            o = o + 1
+        expect(rast.opacity_stack.len()).to_equal(MAX_OPACITY_STACK_DEPTH)
+        expect(rast.opacity_stack.get(0)).to_equal(1.0)
+
+describe "WM hardening":
+    it "rejects oversized frames on host seam and compositor":
+        val ref_host = wm_host_2d_reference(Size.wh(1920, 1080), [])
+        val report = wm_host_2d_frame(ref_host, Size.wh(100000u32, 100000u32))
+        expect(report.surface_ok).to_equal(false)
+        expect(report.surface_state).to_equal("frame-too-large")
+
+        val c0 = wm_compositor_new()
+        val r1 = wm_compositor_window_create(c0, 1, "app", "huge", 100000u32, 100000u32)
+        val rp = wm_compositor_window_present(r1.compositor, 1, 1, ref_host)
+        expect(rp.ok).to_equal(false)
+        expect(rp.state).to_equal("frame-too-large")
+
+    it "removes destroyed windows instead of leaking dead entries and caps queues":
+        val c0 = wm_compositor_new()
+        val r1 = wm_compositor_window_create(c0, 1, "app", "w", 100u32, 100u32)
+        val r2 = wm_compositor_window_destroy(r1.compositor, 1)
+        expect(r2.compositor.windows.len()).to_equal(0)
+        expect(wm_compositor_window_count(r2.compositor)).to_equal(0)
+
+        var c = c0
+        var i = 0
+        while i < WM_COMP_MAX_INPUT_QUEUE + 5:
+            c = wm_compositor_push_input(c, WmInputEvent(window_id: 1, kind: "key", key_code: 65, scan_code: 30, modifiers: 0, mouse_x: 0, mouse_y: 0, button: 0, pressed: true))
+            i = i + 1
+        expect(c.input_queue.len()).to_equal(WM_COMP_MAX_INPUT_QUEUE)
+
+        var q = wm_input_queue_new()
+        var j = 0
+        while j < WM_INPUT_MAX_QUEUE + 5:
+            q = wm_input_push_key(q, WmKeyEvent(window_id: 1, key_code: 65, scan_code: 30, modifiers: 0, pressed: true))
+            j = j + 1
+        expect(wm_input_queue_len(q)).to_equal(WM_INPUT_MAX_QUEUE)
+
+    it "guards wm_optimization batch_size and negative dirty rects":
+        val b = present_batcher_create(0)
+        expect(b.batch_size).to_equal(1)
+        expect(present_batcher_should_present(b)).to_equal(false)
+        val neg = dirty_rect_create(1, 0, 0, -10, 5)
+        val pos = dirty_rect_create(1, 0, 0, 10, 5)
+        expect(dirty_rect_area(neg)).to_equal(0)
+        expect(dirty_rect_intersects(neg, pos)).to_equal(false)
+
+    it "caps sosix_wm_session capacities and rejects oversized viewports":
+        val s = sosix_wm_session_create(Size.wh(100000u32, 100000u32), "liquid_light", SosixCapacity(value: 9999u32), SosixCapacity(value: 999999u32), SosixTransferMode.ZeroCopyGpu)
+        expect(s.display.max_inflight.value).to_equal(SOSIX_MAX_INFLIGHT)
+        expect(s.input.capacity.value).to_equal(SOSIX_MAX_INPUT_CAPACITY)
+        val step = sosix_wm_session_step(s, wm_host_2d_reference(Size.wh(800u32, 600u32), []))
+        expect(step.receipt.reason).to_equal("frame-too-large")
+        val reg0 = sosix_wm_session_register_buffer(s, SosixByteLen(value: 0u64))
+        expect(reg0.receipt.reason).to_equal("invalid-buffer-size")
+
+    it "opens and closes wm service ports cleanly":
+        val dead = wm_port_open(wm_host_2d_unavailable("test", "none"))
+        expect(dead).to_equal(0)
+        val p = wm_port_open(wm_host_2d_reference(Size.wh(800u32, 600u32), []))
+        expect(p).to_be_greater_than(0)
+        val w = wm_window_create(p, "win", 100, 100)
+        expect(w).to_be_greater_than(0)
+        expect(wm_port_close(p)).to_equal(true)

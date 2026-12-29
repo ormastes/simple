@@ -1909,4 +1909,104 @@ mod tests {
         assert!(!ir.contains("declare i64 @rt_native_neq"), "{ir}");
         backend.verify().unwrap();
     }
+
+    #[test]
+    fn unsigned_ordering_compares_use_unsigned_icmp() {
+        let target = Target::new(TargetArch::X86_64, TargetOS::Linux);
+        let backend = LlvmBackend::new(target).unwrap();
+        backend.create_module("unsigned_ordering_test").unwrap();
+
+        {
+            let module_ref = backend.module.borrow();
+            let module = module_ref.as_ref().unwrap();
+            let builder_ref = backend.builder.borrow();
+            let builder = builder_ref.as_ref().unwrap();
+            let rv_type = backend.runtime_int_type();
+            let fn_type = rv_type.fn_type(&[rv_type.into(), rv_type.into()], false);
+
+            for (ty_label, ty_id) in [
+                ("u8", crate::hir::TypeId::U8),
+                ("u16", crate::hir::TypeId::U16),
+                ("u32", crate::hir::TypeId::U32),
+                ("u64", crate::hir::TypeId::U64),
+            ] {
+                for (op_label, op) in [
+                    ("lt", crate::hir::BinOp::Lt),
+                    ("le", crate::hir::BinOp::LtEq),
+                    ("gt", crate::hir::BinOp::Gt),
+                    ("ge", crate::hir::BinOp::GtEq),
+                ] {
+                    let fn_name = format!("{op_label}_{ty_label}");
+                    let function = module.add_function(&fn_name, fn_type, None);
+                    let entry = backend.context_ref().append_basic_block(function, "entry");
+                    builder.position_at_end(entry);
+                    let left = function.get_nth_param(0).unwrap();
+                    let right = function.get_nth_param(1).unwrap();
+                    let result = backend
+                        .compile_binop(op, left, right, builder, module, None, Some(ty_id), Some(ty_id))
+                        .unwrap()
+                        .into_int_value();
+                    builder.build_return(Some(&result)).unwrap();
+                }
+            }
+        }
+
+        let ir = backend.get_ir().unwrap();
+        assert_eq!(ir.matches("icmp ult i64").count(), 4, "{ir}");
+        assert_eq!(ir.matches("icmp ule i64").count(), 4, "{ir}");
+        assert_eq!(ir.matches("icmp ugt i64").count(), 4, "{ir}");
+        assert_eq!(ir.matches("icmp uge i64").count(), 4, "{ir}");
+        assert!(!ir.contains("icmp slt"), "{ir}");
+        assert!(!ir.contains("icmp sle"), "{ir}");
+        assert!(!ir.contains("icmp sgt"), "{ir}");
+        assert!(!ir.contains("icmp sge"), "{ir}");
+        assert!(!ir.contains("rt_native_cmp"), "{ir}");
+        backend.verify().unwrap();
+    }
+
+    #[test]
+    fn mixed_sign_ordering_compares_guard_negative_signed() {
+        let target = Target::new(TargetArch::X86_64, TargetOS::Linux);
+        let backend = LlvmBackend::new(target).unwrap();
+        backend.create_module("mixed_sign_ordering_test").unwrap();
+
+        {
+            let module_ref = backend.module.borrow();
+            let module = module_ref.as_ref().unwrap();
+            let builder_ref = backend.builder.borrow();
+            let builder = builder_ref.as_ref().unwrap();
+            let rv_type = backend.runtime_int_type();
+            let fn_type = rv_type.fn_type(&[rv_type.into(), rv_type.into()], false);
+
+            for (name, op, lhs_ty, rhs_ty) in [
+                ("i64_lt_u64", crate::hir::BinOp::Lt, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+                ("i64_le_u64", crate::hir::BinOp::LtEq, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+                ("u64_gt_i64", crate::hir::BinOp::Gt, crate::hir::TypeId::U64, crate::hir::TypeId::I64),
+                ("u64_ge_i64", crate::hir::BinOp::GtEq, crate::hir::TypeId::U64, crate::hir::TypeId::I64),
+                ("i64_eq_u64", crate::hir::BinOp::Eq, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+                ("i64_ne_u64", crate::hir::BinOp::NotEq, crate::hir::TypeId::I64, crate::hir::TypeId::U64),
+            ] {
+                let function = module.add_function(name, fn_type, None);
+                let entry = backend.context_ref().append_basic_block(function, "entry");
+                builder.position_at_end(entry);
+                let left = function.get_nth_param(0).unwrap();
+                let right = function.get_nth_param(1).unwrap();
+                let result = backend
+                    .compile_binop(op, left, right, builder, module, None, Some(lhs_ty), Some(rhs_ty))
+                    .unwrap()
+                    .into_int_value();
+                builder.build_return(Some(&result)).unwrap();
+            }
+        }
+
+        let ir = backend.get_ir().unwrap();
+        assert!(ir.contains("icmp ult i64"), "{ir}");
+        assert!(ir.contains("icmp ule i64"), "{ir}");
+        assert!(ir.contains("icmp ugt i64"), "{ir}");
+        assert!(ir.contains("icmp uge i64"), "{ir}");
+        assert!(ir.contains("icmp slt i64 %0, 0"), "{ir}");
+        assert!(ir.contains("icmp slt i64 %1, 0"), "{ir}");
+        assert_eq!(ir.matches("select i1 %neg").count(), 6, "{ir}");
+        backend.verify().unwrap();
+    }
 }

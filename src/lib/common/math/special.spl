@@ -30,8 +30,31 @@
 
 val _PI: f64 = 3.141592653589793
 
+fn _is_finite(x: f64) -> bool:
+    x == x and x > -1.7976931348623157e+308 and x < 1.7976931348623157e+308
+
+fn _pos_inf() -> f64:
+    var big = 1.0e308
+    big * 10.0
+
+fn _floor_f64_local(x: f64) -> f64:
+    if not _is_finite(x):
+        return x
+    if x >= 4503599627370496.0 or x <= -4503599627370496.0:
+        return x
+    val t = x.to_i64().to_f64()
+    if t > x:
+        return t - 1.0
+    t
+
 fn _exp_f64(x: f64) -> f64:
     """e^x via argument halving + Taylor series, squared back up."""
+    if x != x:
+        return x
+    if x > 709.782712893384:
+        return _pos_inf()
+    if x < -745.1332191019412:
+        return 0.0
     var v = x
     var squarings = 0
     while v > 0.5 or v < -0.5:
@@ -51,6 +74,12 @@ fn _exp_f64(x: f64) -> f64:
 
 fn _ln_f64(x: f64) -> f64:
     """Natural log via binary normalization + atanh series. x must be > 0."""
+    if x != x or x < 0.0:
+        return _sqrt_nan()
+    if x == 0.0:
+        return 0.0 - _pos_inf()
+    if not _is_finite(x):
+        return _pos_inf()
     var m = x
     var e = 0
     while m >= 2.0:
@@ -177,12 +206,13 @@ fn _sqrt_f64(x: f64) -> f64:
 
 fn _sin_f64(x: f64) -> f64:
     """Sine via range reduction to [-pi, pi] + Taylor series."""
-    var v = x
+    if not _is_finite(x):
+        return _sqrt_nan()
     val two_pi = 2.0 * _PI
-    while v > _PI:
-        v = v - two_pi
-    while v < 0.0 - _PI:
-        v = v + two_pi
+    var v = x
+    if v > _PI or v < 0.0 - _PI:
+        val k = _floor_f64_local((v + _PI) / two_pi)
+        v = v - k * two_pi
     var term = v
     var sum = v
     var n = 1
@@ -276,11 +306,17 @@ pub fn gamma_fn(x: f64) -> f64:
     codebase's existing convention in `_powf`, which also returns 0.0 for
     an out-of-domain base). Callers needing an Excel-style `#NUM!` must
     range-check x themselves before calling."""
+    if not _is_finite(x):
+        if x != x:
+            return x
+        return 0.0
     if x > 0.0:
         return _exp_f64(gamma_ln(x))
-    if x == x.to_i64().to_f64():
+    if x <= -4503599627370496.0 or x == x.to_i64().to_f64():
         return 0.0
     val s = _sin_f64(_PI * x)
+    if s == 0.0:
+        return 0.0
     _PI / (s * _exp_f64(gamma_ln(1.0 - x)))
 
 pub fn beta_fn(a: f64, b: f64) -> f64:
@@ -544,20 +580,21 @@ pub fn factorial(n: i64) -> f64:
     """n! via iterative product 2..n. Same as formula.spl's `_fact_i64`.
 
     Domain: 0 <= n <= 170 (170! is close to f64's max magnitude; 171!
-    overflows). Behavior on invalid input: NOT guarded — for n < 0 the
-    accumulation loop's condition (i=2 <= n) is false immediately, so this
-    returns 1.0 (not a domain error, and not mathematically meaningful).
-    For n > 170 it silently overflows to +inf per normal f64 semantics.
-    Callers needing Excel's FACT() domain error must range-check first."""
+    overflows). Returns NaN for n < 0 and +Inf for n > 170."""
+    if n < 0:
+        return _sqrt_nan()
+    if n > 170:
+        return _pos_inf()
     _fact_i64(n)
 
 pub fn factorial2(n: i64) -> f64:
-    """Double factorial n!! = n*(n-2)*(n-4)*...  Same loop as formula.spl's
-    inlined `FACTDOUBLE` case.
+    """Double factorial n!! = n*(n-2)*(n-4)*...
 
-    Domain: n >= 0. Behavior on invalid input: NOT guarded — for n <= 1
-    (including negative n) the loop body never executes, so this returns
-    1.0 rather than a domain error."""
+    Domain: n >= 0. Returns NaN for n < 0 and +Inf for n > 300."""
+    if n < 0:
+        return _sqrt_nan()
+    if n > 300:
+        return _pos_inf()
     var dn = n
     var dacc = 1.0
     while dn > 1:
@@ -566,30 +603,34 @@ pub fn factorial2(n: i64) -> f64:
     dacc
 
 pub fn combin(n: i64, k: i64) -> f64:
-    """Combinations without repetition, C(n,k) = n! / (k! * (n-k)!). Same
-    formula as formula.spl's `COMBIN` dispatch case.
-
-    Domain: 0 <= k <= n <= 170 (formula.spl's dispatcher additionally
-    enforces this range before calling; this library function does not).
-    Behavior on invalid input: NOT guarded — because factorial() returns
-    1.0 for negative n (see above), calling combin() with k > n silently
-    produces a mathematically WRONG (not erroring) result rather than a
-    domain error. Callers must validate 0 <= k <= n <= 170 themselves."""
-    factorial(n) / (factorial(k) * factorial(n - k))
+    """Combinations without repetition, C(n,k). Domain: 0 <= k <= n."""
+    if n < 0 or k < 0 or k > n:
+        return _sqrt_nan()
+    var kk = k
+    if kk > n - kk:
+        kk = n - kk
+    if kk == 0:
+        return 1.0
+    var acc = 1.0
+    var i: i64 = 1
+    while i <= kk:
+        acc = acc * (n - kk + i).to_f64() / i.to_f64()
+        if not _is_finite(acc):
+            return _pos_inf()
+        i = i + 1
+    acc
 
 pub fn combina(n: i64, k: i64) -> f64:
-    """Combinations with repetition, C(n+k-1, k). Same formula and the same
-    k == 0 special case as formula.spl's `COMBINA` dispatch case (needed
-    because n + k - 1 can be -1 when n == 0 and k == 0).
-
-    Domain: n >= 0, k >= 0 (and n > 0 or k == 0), n + k - 1 <= 170.
-    Behavior on invalid input: NOT guarded beyond the k == 0 special case;
-    other out-of-domain combinations inherit factorial()'s and combin()'s
-    quirks above (silently wrong rather than erroring)."""
+    """Combinations with repetition, C(n+k-1, k)."""
+    if n < 0 or k < 0:
+        return _sqrt_nan()
     if k == 0:
         return 1.0
-    val m = n + k - 1
-    factorial(m) / (factorial(k) * factorial(m - k))
+    if n == 0:
+        return _sqrt_nan()
+    if n > 9223372036854775807 - k:
+        return _pos_inf()
+    combin(n + k - 1, k)
 
 # --- Trigonometric functions ---
 
@@ -624,7 +665,11 @@ pub fn tan_f64(x: f64) -> f64:
     result diverges). Behavior on invalid input: NOT guarded — near asymptotes,
     the result may be very large or sign-flipped per normal floating-point
     division semantics."""
-    _sin_f64(x) / _cos_f64_internal(x)
+    val s = _sin_f64(x)
+    val c = _cos_f64_internal(x)
+    if c == 0.0:
+        return if s >= 0.0: _pos_inf() else: 0.0 - _pos_inf()
+    s / c
 
 pub fn atan_f64(x: f64) -> f64:
     """Arctangent via Euler series for |x|<=1, recursion identity
@@ -642,13 +687,5 @@ pub fn atan2_f64(y: f64, x: f64) -> f64:
     _atan2_f64(y, x)
 
 pub fn fact_i64(n: i64) -> f64:
-    """n! via iterative product 2..n. Same kernel as factorial(); provided
-    as an explicit i64 -> f64 conversion for callers expecting that signature.
-
-    Domain: 0 <= n <= 170 (170! is close to f64's max magnitude; 171!
-    overflows). Behavior on invalid input: NOT guarded — for n < 0 the
-    accumulation loop's condition (i=2 <= n) is false immediately, so this
-    returns 1.0 (not a domain error, and not mathematically meaningful).
-    For n > 170 it silently overflows to +inf per normal f64 semantics.
-    Callers needing Excel's FACT() domain error must range-check first."""
-    _fact_i64(n)
+    """n! via iterative product 2..n. Delegates to factorial()."""
+    factorial(n)

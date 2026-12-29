@@ -2,6 +2,8 @@
 #
 # Lightweight popup state for LSP completion candidates.
 
+val MAX_COMPLETION_ITEMS: i64 = 2000
+
 struct CompletionItem:
     label: text
     detail: text
@@ -48,7 +50,12 @@ class CompletionState:
     fn selected() -> CompletionItem:
         if me.items.len() == 0:
             return CompletionItem(label: "", detail: "", insert_text: "", kind: "")
-        me.items[me.selected_index]
+        var idx = me.selected_index
+        if idx < 0:
+            idx = 0
+        if idx >= me.items.len():
+            idx = me.items.len() - 1
+        me.items[idx]
 
 fn completion_handle_response(state: CompletionState, result_json: text, prefix: text):
     val items = _completion_parse_items(result_json)
@@ -116,9 +123,10 @@ fn _completion_find_items_array(json: text) -> i64:
     _completion_find_array_start(json)
 
 fn _completion_find_array_start(json: text) -> i64:
+    val n = json.byte_len()
     var i = 0
-    while i < json.len():
-        if json[i:i + 1] == "[":
+    while i < n:
+        if json.byte_at(i) == 91:
             return i
         i = i + 1
     -1
@@ -130,17 +138,17 @@ fn _completion_split_array_entries(json: text, arr_start: i64) -> [text]:
         return entries
     var i = arr_start + 1
     var in_str = false
-    while i < arr_end:
-        val ch = json[i:i + 1]
+    while i < arr_end and entries.len() < MAX_COMPLETION_ITEMS:
+        val b = json.byte_at(i)
         if in_str:
-            if ch == "\\":
+            if b == 92:
                 i = i + 1
-            elif ch == "\"":
+            elif b == 34:
                 in_str = false
         else:
-            if ch == "\"":
+            if b == 34:
                 in_str = true
-            elif ch == "{":
+            elif b == 123:
                 val entry_end = _completion_extract_balanced_end(json, i, "{")
                 if entry_end > i:
                     entries.push(json.slice(i, entry_end + 1))
@@ -149,23 +157,25 @@ fn _completion_split_array_entries(json: text, arr_start: i64) -> [text]:
     entries
 
 fn _completion_extract_balanced_end(json: text, start: i64, open_ch: text) -> i64:
-    val close_ch = if open_ch == "{" then "}" else "]"
+    val n = json.byte_len()
+    val open_b = if open_ch == "{" then 123 else 91
+    val close_b = if open_ch == "{" then 125 else 93
     var depth = 0
     var i = start
     var in_str = false
-    while i < json.len():
-        val ch = json[i:i + 1]
+    while i < n:
+        val b = json.byte_at(i)
         if in_str:
-            if ch == "\\":
+            if b == 92:
                 i = i + 1
-            elif ch == "\"":
+            elif b == 34:
                 in_str = false
         else:
-            if ch == "\"":
+            if b == 34:
                 in_str = true
-            elif ch == open_ch:
+            elif b == open_b:
                 depth = depth + 1
-            elif ch == close_ch:
+            elif b == close_b:
                 depth = depth - 1
                 if depth == 0:
                     return i

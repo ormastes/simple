@@ -20,9 +20,64 @@ pub struct ProviderCapabilityCellV1:
     qualified_on_host: bool
     limitation: text
 
+fn _json_hex_digit(v: i64) -> text:
+    match v:
+        case 0: "0"
+        case 1: "1"
+        case 2: "2"
+        case 3: "3"
+        case 4: "4"
+        case 5: "5"
+        case 6: "6"
+        case 7: "7"
+        case 8: "8"
+        case 9: "9"
+        case 10: "a"
+        case 11: "b"
+        case 12: "c"
+        case 13: "d"
+        case 14: "e"
+        case 15: "f"
+        case _: "0"
+
 fn _json_q(s: text) -> text:
-    val out = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "").replace("\t", " ")
-    "\"" + out + "\""
+    val n = s.byte_len()
+    var parts: [text] = ["\""]
+    var span_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        var repl = ""
+        if b == 92:
+            repl = "\\\\"
+        elif b == 34:
+            repl = "\\\""
+        elif b == 10:
+            repl = "\\n"
+        elif b == 13:
+            repl = "\\r"
+        elif b == 9:
+            repl = "\\t"
+        elif b == 8:
+            repl = "\\b"
+        elif b == 12:
+            repl = "\\f"
+        elif b < 32:
+            val hi = _json_hex_digit((b >> 4) & 15)
+            val lo = _json_hex_digit(b & 15)
+            repl = "\\u00" + hi + lo
+        if repl != "":
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            parts.push(repl)
+            i = i + 1
+            span_start = i
+        else:
+            i = i + 1
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
+    parts.push("\"")
+    parts.join("")
 
 fn _json_str_kv(key: text, value: text) -> text:
     _json_q(key) + ":" + _json_q(value)
@@ -68,6 +123,28 @@ fn _json_scan_atom_end(s: text, start: i64) -> i64:
         i = i + 1
     n
 
+fn _hex_val(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 97 + 10
+    if b >= 65 and b <= 70:
+        return b - 65 + 10
+    -1
+
+fn _parse_hex4(s: text, start: i64) -> i64:
+    if start + 4 > s.byte_len():
+        return -1
+    var acc: i64 = 0
+    var k = 0
+    while k < 4:
+        val d = _hex_val(s.byte_at(start + k))
+        if d < 0:
+            return -1
+        acc = (acc << 4) | d
+        k = k + 1
+    acc
+
 fn _json_unescape(raw: text) -> text:
     if not raw.contains("\\"):
         return raw
@@ -83,19 +160,42 @@ fn _json_unescape(raw: text) -> text:
             val esc = raw.byte_at(i + 1)
             if esc == 34:
                 parts.push("\"")
+                i = i + 2
             elif esc == 92:
                 parts.push("\\")
+                i = i + 2
             elif esc == 47:
                 parts.push("/")
+                i = i + 2
+            elif esc == 98:
+                parts.push("\u{0008}")
+                i = i + 2
+            elif esc == 102:
+                parts.push("\u{000c}")
+                i = i + 2
             elif esc == 110:
                 parts.push("\n")
+                i = i + 2
             elif esc == 114:
                 parts.push("\r")
+                i = i + 2
             elif esc == 116:
                 parts.push("\t")
+                i = i + 2
+            elif esc == 117:
+                val cp = _parse_hex4(raw, i + 2)
+                if cp >= 0 and cp <= 127:
+                    parts.push(cp.to_char())
+                    i = i + 6
+                elif cp >= 0:
+                    parts.push(raw.slice(i, i + 6))
+                    i = i + 6
+                else:
+                    parts.push(raw.slice(i + 1, i + 2))
+                    i = i + 2
             else:
                 parts.push(raw.slice(i + 1, i + 2))
-            i = i + 2
+                i = i + 2
             span_start = i
         else:
             i = i + 1
@@ -159,12 +259,17 @@ fn _parse_i64(s: text, default_val: i64) -> i64:
         i = 1
     if i >= n:
         return default_val
+    val max_div10: i64 = 922337203685477580
     var acc: i64 = 0
     var saw_digit = false
     while i < n:
         val b = clean.byte_at(i)
         if b >= 48 and b <= 57:
-            acc = acc * 10 + (b - 48)
+            val digit = b - 48
+            val max_last = if neg: 8 else: 7
+            if acc > max_div10 or (acc == max_div10 and digit > max_last):
+                return default_val
+            acc = acc * 10 + digit
             saw_digit = true
             i = i + 1
         else:
@@ -200,11 +305,10 @@ fn _detect_timeout_marker(event_name: text, raw_json: text) -> bool:
         val lv = to_val.to_lower()
         if lv == "true" or lv == "1":
             return true
-        if lv == "false" or lv == "0":
-            return false
     val (hto_kind, hto_val) = _json_find_field(raw_json, "hook_timed_out")
     if hto_kind == "atom" or hto_kind == "string":
-        if hto_val.to_lower() == "true":
+        val lhv = hto_val.to_lower()
+        if lhv == "true" or lhv == "1":
             return true
     val (t_kind, t_val) = _json_find_field(raw_json, "timeout")
     if t_kind == "atom":
@@ -216,7 +320,8 @@ fn _detect_timeout_marker(event_name: text, raw_json: text) -> bool:
         if t_val != "":
             return true
     elif t_kind == "string":
-        if t_val != "" and t_val.to_lower() != "false":
+        val lt = t_val.to_lower()
+        if lt != "" and lt != "false" and lt != "0":
             return true
     elif t_kind == "composite":
         return true
@@ -228,8 +333,6 @@ fn _detect_timeout_marker(event_name: text, raw_json: text) -> bool:
         return true
     val reason = _json_get_str(raw_json, "reason").to_lower()
     if reason.contains("timeout") or reason.contains("timed_out"):
-        return true
-    if raw_json.to_lower().contains("\"timeout\""):
         return true
     false
 
@@ -251,8 +354,10 @@ pub fn spipe_provider_parse_inbound(
     var file_path = _json_get_str(raw_json, "file_path")
     if file_path == "":
         file_path = _json_get_str(raw_json, "path")
-    val offset = _json_get_i64(raw_json, "offset", 0)
-    val limit = _json_get_i64(raw_json, "limit", 0)
+    val raw_offset = _json_get_i64(raw_json, "offset", 0)
+    val raw_limit = _json_get_i64(raw_json, "limit", 0)
+    val offset = if raw_offset < 0: 0 else: raw_offset
+    val limit = if raw_limit < 0: 0 else: raw_limit
     val alias_target = _json_get_str(raw_json, "alias_target")
     val conversation_id = _json_get_str(raw_json, "conversation_id")
     val cwd = _json_get_str(raw_json, "cwd")
@@ -321,7 +426,8 @@ fn _reason_with_replacement(d: HookDecisionV2) -> text:
 
 pub fn spipe_provider_render_outbound(provider: text, decision: HookDecisionV2) -> text:
     val norm = spipe_hook_normalize_provider(provider)
-    val is_block = decision.decision == "deny" or decision.decision == "block_conflict"
+    val is_allow_or_hint = decision.decision == "allow" or decision.decision == "hint"
+    val is_block = not is_allow_or_hint
     val full_reason = _reason_with_replacement(decision)
 
     if norm == "claude":

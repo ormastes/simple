@@ -78,9 +78,15 @@ val LSR_BREAK_INTERRUPT: u8 = 0x10
 val LSR_THR_EMPTY: u8 = 0x20
 val LSR_TRANSMITTER_EMPTY: u8 = 0x40
 
+val UART_LSR_POLL_LIMIT: u32 = 1000000u32
+
 # reason: positional baremetal syscall API
 fn uart_init(base_addr: u32, baudrate: u32):
-    val divisor: u32 = 115200 / baudrate
+    if baudrate == 0u32:
+        return
+    var divisor: u32 = 115200 / baudrate
+    if divisor == 0u32:
+        divisor = 1u32
 
     val lcr_val = mem_read_u8(base_addr + UART_LCR)
     mem_write_u8(base_addr + UART_LCR, lcr_val | 0x80)
@@ -96,10 +102,12 @@ fn uart_init(base_addr: u32, baudrate: u32):
     mem_write_u8(base_addr + UART_FCR, 0x07)
 
 fn uart_wait_lsr(base_addr: u32, mask: u8):
-    while true:
+    var polls: u32 = 0u32
+    while polls < UART_LSR_POLL_LIMIT:
         val lsr = mem_read_u8(base_addr + UART_LSR)
         if (lsr & mask) != 0:
             break
+        polls = polls + 1u32
 
 fn uart_write_byte(base_addr: u32, byte: u8):
     uart_wait_lsr(base_addr, LSR_THR_EMPTY)
@@ -137,7 +145,10 @@ val TIMER_CR1: u32 = 0x00
 
 # reason: positional baremetal syscall API
 fn timer_init(base_addr: u32, frequency: u32):
-    val prescaler: u32 = (1000000 / frequency) - 1
+    if frequency == 0u32:
+        return
+    val ratio: u32 = 1000000u32 / frequency
+    val prescaler: u32 = if ratio > 0u32: ratio - 1u32 else: 0u32
     mem_write_u32(base_addr + TIMER_PSC, prescaler)
 
     mem_write_u32(base_addr + TIMER_ARR, 0xFFFFFFFF)
@@ -150,13 +161,11 @@ fn timer_read(base_addr: u32) -> u32:
 
 # reason: positional baremetal syscall API
 fn timer_delay_ms(base_addr: u32, milliseconds: u32):
-    val start = mem_read_u32(base_addr + TIMER_CNT)
-    val target_ticks: u32 = milliseconds * 1000
-    while true:
-        val current = mem_read_u32(base_addr + TIMER_CNT)
-        val elapsed = current - start
-        if elapsed >= target_ticks:
-            break
+    var remaining: u32 = milliseconds
+    while remaining > 0u32:
+        val chunk: u32 = if remaining > 4000000u32: 4000000u32 else: remaining
+        timer_delay_us(base_addr, chunk * 1000u32)
+        remaining = remaining - chunk
 
 # reason: positional baremetal syscall API
 fn timer_delay_us(base_addr: u32, microseconds: u32):
@@ -176,6 +185,8 @@ fn debug_puts(message: text):
     semi_write_string(message)
 
 fn debug_printf_u32_to_base(value: u32, base: u32, digits: text) -> text:
+    if base < 2u32 or base.to_i64() > digits.len():
+        return "0"
     if value == 0:
         return "0"
     var result = ""
@@ -253,16 +264,22 @@ fn mem_modify_bits(addr: u32, clear_mask: u32, set_mask: u32):
     mem_write_u32(addr, modified)
 
 fn mem_set_bit(addr: u32, bit: u8):
+    if bit >= 32u8:
+        return
     val mask: u32 = 1 << bit
     val value = mem_read_u32(addr)
     mem_write_u32(addr, value | mask)
 
 fn mem_clear_bit(addr: u32, bit: u8):
+    if bit >= 32u8:
+        return
     val mask: u32 = 1 << bit
     val value = mem_read_u32(addr)
     mem_write_u32(addr, value & ~mask)
 
 fn mem_test_bit(addr: u32, bit: u8) -> bool:
+    if bit >= 32u8:
+        return false
     val mask: u32 = 1 << bit
     val value = mem_read_u32(addr)
     (value & mask) != 0

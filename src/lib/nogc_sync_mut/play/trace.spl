@@ -13,15 +13,46 @@ use std.play.types.{PlaySession}
 
 use std.io_runtime.{mkdir_p}
 use std.io_runtime.{file_write}
-use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_read_regular_no_follow_bounded}
 use std.io_runtime.{file_append_text}
 use std.io_runtime.{file_exists}
 use std.io_runtime.{time_now_unix_micros}
 
 val TRACE_ROOT = "doc/08_tracking/test/play"
 val TRACE_INDEX = "doc/08_tracking/test/play_index.sdn"
+val TRACE_MAX_READ_BYTES: i64 = 4194304
+
+fn _valid_session_id(session_id: text) -> bool:
+    if session_id.byte_len() == 0 or session_id.byte_len() > 128:
+        return false
+    if session_id == "." or session_id == "..":
+        return false
+    var i: i64 = 0
+    while i < session_id.byte_len():
+        val b = session_id.byte_at(i)
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _sdn_escape_field(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", " ").replace("\n", " ").replace("\0", "")
+
+fn _index_sanitize_token(s: text) -> text:
+    val clean = s.replace("\r", "_").replace("\n", "_").replace("\t", "_").replace(" ", "_").replace("\0", "")
+    if clean == "": "-" else: clean
+
+fn _read_trace_bounded(path: text) -> text:
+    if not file_exists(path) or not file_is_regular_no_follow(path):
+        return ""
+    match file_read_regular_no_follow_bounded(path, TRACE_MAX_READ_BYTES):
+        case Ok(s): s
+        case Err(_): ""
 
 fn trace_init(session_id: text) -> text:
+    if not _valid_session_id(session_id):
+        return ""
     val dir = "{TRACE_ROOT}/{session_id}"
     mkdir_p(dir)
     file_write("{dir}/cdp.log", "")
@@ -29,32 +60,38 @@ fn trace_init(session_id: text) -> text:
     dir
 
 fn trace_append_cdp(session_id: text, direction: text, message: text) -> bool:
+    if not _valid_session_id(session_id):
+        return false
     val path = "{TRACE_ROOT}/{session_id}/cdp.log"
     val ts = time_now_unix_micros()
-    file_append_text(path, "{ts} {direction} {message}\n")
+    val safe_dir = _index_sanitize_token(direction)
+    file_append_text(path, "{ts} {safe_dir} {message}\n")
 
 fn trace_append_console(session_id: text, level: text, message: text) -> bool:
+    if not _valid_session_id(session_id):
+        return false
     val path = "{TRACE_ROOT}/{session_id}/console.log"
     val ts = time_now_unix_micros()
-    file_append_text(path, "{ts} {level}: {message}\n")
+    val safe_level = _index_sanitize_token(level)
+    file_append_text(path, "{ts} {safe_level}: {message}\n")
 
 fn trace_write_summary(session: PlaySession, passed: i64, failed: i64, duration_ms: i64) -> bool:
     val path = "{session.artifacts_dir}/summary.sdn"
     val now = time_now_unix_micros()
     val body =
         "# Play session summary (SDN format)\n" +
-        "session_id: \"{session.id}\"\n" +
-        "backend: \"{session.backend}\"\n" +
-        "state: \"{session.state}\"\n" +
+        "session_id: \"" + _sdn_escape_field(session.id) + "\"\n" +
+        "backend: \"" + _sdn_escape_field(session.backend) + "\"\n" +
+        "state: \"" + _sdn_escape_field(session.state) + "\"\n" +
         "pid: {session.pid}\n" +
-        "executable: \"{session.executable_path}\"\n" +
-        "ws_url: \"{session.ws_url}\"\n" +
-        "artifacts_dir: \"{session.artifacts_dir}\"\n" +
-        "stdout_path: \"{session.stdout_path}\"\n" +
-        "stderr_path: \"{session.stderr_path}\"\n" +
-        "cdp_trace_path: \"{session.cdp_trace_path}\"\n" +
-        "console_log_path: \"{session.console_log_path}\"\n" +
-        "first_window_id: \"{session.first_window_id}\"\n" +
+        "executable: \"" + _sdn_escape_field(session.executable_path) + "\"\n" +
+        "ws_url: \"" + _sdn_escape_field(session.ws_url) + "\"\n" +
+        "artifacts_dir: \"" + _sdn_escape_field(session.artifacts_dir) + "\"\n" +
+        "stdout_path: \"" + _sdn_escape_field(session.stdout_path) + "\"\n" +
+        "stderr_path: \"" + _sdn_escape_field(session.stderr_path) + "\"\n" +
+        "cdp_trace_path: \"" + _sdn_escape_field(session.cdp_trace_path) + "\"\n" +
+        "console_log_path: \"" + _sdn_escape_field(session.console_log_path) + "\"\n" +
+        "first_window_id: \"" + _sdn_escape_field(session.first_window_id) + "\"\n" +
         "window_count: {session.windows.length()}\n" +
         "passed: {passed}\n" +
         "failed: {failed}\n" +
@@ -68,22 +105,23 @@ fn trace_append_index(session: PlaySession, passed: i64, failed: i64) -> bool:
         file_write(TRACE_INDEX,
             "# play sessions index (append-only)\n" +
             "# fields: session_id backend state passed failed pid artifacts_dir\n")
-    val row = "{session.id} {session.backend} {session.state} {passed} {failed} {session.pid} {session.artifacts_dir}\n"
+    val row = _index_sanitize_token(session.id) + " " +
+        _index_sanitize_token(session.backend) + " " +
+        _index_sanitize_token(session.state) + " " +
+        "{passed} {failed} {session.pid} " +
+        _index_sanitize_token(session.artifacts_dir) + "\n"
     file_append_text(TRACE_INDEX, row)
 
 fn trace_read_cdp(session_id: text) -> text:
-    val path = "{TRACE_ROOT}/{session_id}/cdp.log"
-    if not file_exists(path): return ""
-    file_read_text(path)
+    if not _valid_session_id(session_id):
+        return ""
+    _read_trace_bounded("{TRACE_ROOT}/{session_id}/cdp.log")
 
 fn trace_read_stdout(session: PlaySession) -> text:
-    if not file_exists(session.stdout_path): return ""
-    file_read_text(session.stdout_path)
+    _read_trace_bounded(session.stdout_path)
 
 fn trace_read_stderr(session: PlaySession) -> text:
-    if not file_exists(session.stderr_path): return ""
-    file_read_text(session.stderr_path)
+    _read_trace_bounded(session.stderr_path)
 
 fn trace_read_console(session: PlaySession) -> text:
-    if not file_exists(session.console_log_path): return ""
-    file_read_text(session.console_log_path)
+    _read_trace_bounded(session.console_log_path)

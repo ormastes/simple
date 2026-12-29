@@ -36,6 +36,8 @@ use std.web_framework.form_parser.{parse_request_body}
 # Controller actions are registered as `fn(ControllerContext) -> HttpResponseData`
 # The action_map maps "controller_name#action_name" to the function.
 
+const MAX_DISPATCH_BODY_BYTES: i64 = 1048576
+
 class AppDispatcher:
     """Dispatches HTTP requests to controller actions via the WebRouter.
 
@@ -90,30 +92,32 @@ impl AppDispatcher:
         """
         # Match route
         val matched = self.router.match_route(request.method, request.path)
-        if matched == nil:
-            return build_error(404, "No route matches {request.method} {request.path}")
+        val route_match = match matched:
+            Some(rm): rm
+            None: return build_error(404, "No route matches {request.method} {request.path}")
 
-        val route_match = matched ?? RouteMatch(
-            route: self.router.routes[0],
-            params: {}
-        )
+        val body_bytes = request.body.byte_len()
+        if body_bytes > MAX_DISPATCH_BODY_BYTES:
+            return build_error(413, "Request body exceeds maximum allowed size")
 
-        # Parse query params
-        var params = route_match.params
-        val query_params = parse_query_params(request.query)
-        for key in query_params.keys():
-            params[key] = query_params.get(key) ?? ""
+        # Merge params with route params taking highest precedence so
+        # query/body/request params cannot override matched path segments.
+        var params: Dict<text, text> = {}
+        for key in request.params.keys():
+            params[key] = request.params.get(key) ?? ""
 
-        # Parse body params (URL-encoded or multipart)
-        if request.body.len() > 0:
+        if body_bytes > 0:
             val content_type = get_request_header(request, "content-type")
             val body_params = parse_request_body(request.body, content_type)
             for key in body_params.keys():
                 params[key] = body_params.get(key) ?? ""
 
-        # Also merge any params from the request object itself
-        for key in request.params.keys():
-            params[key] = request.params.get(key) ?? ""
+        val query_params = parse_query_params(request.query)
+        for key in query_params.keys():
+            params[key] = query_params.get(key) ?? ""
+
+        for key in route_match.params.keys():
+            params[key] = route_match.params.get(key) ?? ""
 
         # Get flash messages from session
         val flash_messages = flash_get(self.session_data)
@@ -124,7 +128,7 @@ impl AppDispatcher:
             self.session_data,
             flash_messages,
             params,
-            nil
+            None
         )
 
         # Look up action

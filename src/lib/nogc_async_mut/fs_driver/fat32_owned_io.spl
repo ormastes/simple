@@ -57,6 +57,8 @@ fn fat32_prepare_overwrite(mut core: Fat32Core, idx: i32, chain: [u32], offset: 
 fn fat32_set_size(mut core: Fat32Core, idx: i32, size: i64) -> Result<(), text>:
     """Truncate, or grow with zeros. A cut or an error leaves the old or the new
     size, and never a cluster in this file that is free."""
+    if size < 0 or size > _FAT32_MAX_FILE_BYTES:
+        return Err("file size out of FAT32 range")
     var of = fat32_own_open_file(core.open_files[idx])
     if size > of.size:
         val position = of.position
@@ -67,7 +69,9 @@ fn fat32_set_size(mut core: Fat32Core, idx: i32, size: i64) -> Result<(), text>:
         core._save_open_file(idx, grown)
         return Ok(())
     core._allow_changes()?
-    val cluster_bytes = (core.bytes_per_sector * core.sectors_per_cluster).to_i64()
+    val cluster_bytes = core.bytes_per_sector.to_i64() * core.sectors_per_cluster.to_i64()
+    if cluster_bytes <= 0:
+        return Err("invalid FAT32 geometry")
     var chain: [u32] = []
     if of.start_cluster >= 2:
         chain = core.follow_chain(of.start_cluster)?
@@ -107,7 +111,7 @@ fn fat32_write(mut core: Fat32Core, handle: FileHandle, buf: [u8], len: i64) -> 
         return Err("is a directory")
     if len <= 0:
         return Ok(0)
-    if of.position + len > _FAT32_MAX_FILE_BYTES:
+    if len > _FAT32_MAX_FILE_BYTES or of.position < 0 or of.position > _FAT32_MAX_FILE_BYTES - len:
         return Err("file size out of FAT32 range")
     if of.position > of.size:
         fat32_set_size(core, idx, of.position)?
@@ -119,10 +123,12 @@ fn _fat32_write_from(mut core: Fat32Core, idx: i32, open_file: OpenFile, buf: [u
     content and size, or the new one; bytes that are overwritten in place can be
     old or new."""
     var of = fat32_own_open_file(open_file)
-    if of.position + len > _FAT32_MAX_FILE_BYTES:
+    if len > _FAT32_MAX_FILE_BYTES or of.position < 0 or of.position > _FAT32_MAX_FILE_BYTES - len:
         return Err("file size out of FAT32 range")
     core._allow_changes()?
-    val cluster_bytes = (core.bytes_per_sector * core.sectors_per_cluster).to_i64()
+    val cluster_bytes = core.bytes_per_sector.to_i64() * core.sectors_per_cluster.to_i64()
+    if cluster_bytes <= 0:
+        return Err("invalid FAT32 geometry")
     val end = of.position + len
     val was_empty = of.start_cluster < 2u32
     var chain: [u32] = []
@@ -246,7 +252,7 @@ fn fat32_write_4k_overwrite(mut core: Fat32Core, handle: FileHandle, buf: [u8]) 
     val cluster_bytes = (core.bytes_per_sector * core.sectors_per_cluster).to_i64()
     if cluster_bytes != 4096:
         return Err("cluster is not 4k")
-    val cluster_index = (of.position / 4096).to_i32()
+    val cluster_index_i64 = of.position / 4096
     val chain_rc = core.follow_chain(of.start_cluster)
     if chain_rc.is_err():
         return match chain_rc:
@@ -255,8 +261,9 @@ fn fat32_write_4k_overwrite(mut core: Fat32Core, handle: FileHandle, buf: [u8]) 
     val chain = match chain_rc:
         Ok(value): value
         Err(err): return Err(err)
-    if cluster_index < 0 or cluster_index >= chain.len():
+    if of.position < 0 or cluster_index_i64 >= chain.len().to_i64():
         return Err("overwrite beyond allocated file")
+    val cluster_index = cluster_index_i64.to_i32()
     # Clearing the gap uses the position of the handle, so take it before.
     val end = of.position + 4096
     fat32_prepare_overwrite(core, idx, chain, end - 4096)?

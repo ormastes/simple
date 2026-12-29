@@ -15,6 +15,7 @@ use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 # order, so by-name binding could silently swap the arguments.
 export use std.nogc_sync_mut.glob.{glob_match}
 use std.nogc_sync_mut.file_system.dir_ops.{dir_create, dir_create_all, dir_exists, dir_list, dir_size, dir_walk_files}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.file_system.path_ops.{path_dirname, path_extension, path_has_extension, path_join2}
 use std.nogc_sync_mut.file_system.metadata.{file_is_directory, file_is_file, file_size}
 
@@ -34,15 +35,29 @@ fn temp_file_create() -> TempFile?:
     val temp = TempFile(path: path, cleanup_on_drop: true)
     Some(temp)
 
+fn _temp_name_safe(name: text) -> bool:
+    if name == "" or name == "." or name == "..":
+        return false
+    val nlen = name.byte_len()
+    var i = 0
+    while i < nlen:
+        val b = name.byte_at(i)
+        if b < 32 or b == 127 or b == 47 or b == 92:
+            return false
+        i = i + 1
+    true
+
 fn temp_file_create_with_name(name: text) -> TempFile?:
     """Create a temporary file with specific name.
 
     Args:
-        name: File name
+        name: File name (single path segment, no separators or control bytes)
 
     Returns:
-        Some(TempFile) or nil on error
+        Some(TempFile) or None on error
     """
+    if not _temp_name_safe(name):
+        return None
     val path = "/tmp/" + name
     if not file_create(path):
         return None
@@ -127,6 +142,21 @@ fn glob_filter(paths: [text], pattern: text) -> [text]:
 # Directory Tree Operations
 # ============================================================================
 
+fn _rel_path_safe(rel_path: text) -> bool:
+    if rel_path == "" or rel_path.starts_with("/") or rel_path.starts_with("\\") or rel_path.contains(":"):
+        return false
+    val rlen = rel_path.byte_len()
+    var i = 0
+    while i < rlen:
+        val b = rel_path.byte_at(i)
+        if b < 32 or b == 127 or b == 92:
+            return false
+        i = i + 1
+    for seg in rel_path.split("/"):
+        if seg == "..":
+            return false
+    true
+
 fn tree_create(root: text, structure: [text]) -> bool:
     """Create directory tree from path list.
 
@@ -137,11 +167,15 @@ fn tree_create(root: text, structure: [text]) -> bool:
     Returns:
         true on success, false on error
     """
+    if root == "":
+        return false
     if not dir_create_all(root):
         return false
 
     for rel_path in structure:
-        val full_path = path_join2(base: root, child: rel_path)
+        if not _rel_path_safe(rel_path):
+            return false
+        val full_path = path_join2(root, rel_path)
         if rel_path.ends_with("/"):
             if not dir_create_all(full_path):
                 return false
@@ -163,12 +197,13 @@ fn tree_print(root: text) -> text:
     Returns:
         Tree visualization
     """
-    var output = root + "\n"
-    tree_print_recursive(path: root, indent: "", output: output)
-    output
+    var parts: [text] = [root + "\n"]
+    parts = tree_print_recursive(root, "", parts)
+    parts.join("")
 
-fn tree_print_recursive(path: text, indent: text, output):
-    """Helper for tree printing."""
+fn tree_print_recursive(path: text, indent: text, parts: [text]) -> [text]:
+    """Helper for tree printing (skips symlinks to avoid cycles)."""
+    var out = parts
     val entries = dir_list(path)
     for i in 0..entries.len():
         val entry = entries[i]
@@ -178,15 +213,16 @@ fn tree_print_recursive(path: text, indent: text, output):
         else:
             "├── "
 
-        output.push(indent + branch + entry + "\n")
+        out.push(indent + branch + entry + "\n")
 
-        val full_path = path_join2(base: path, child: entry)
-        if dir_exists(full_path):
+        val full_path = path_join2(path, entry)
+        if dir_is_real_no_follow(full_path):
             val new_indent = if is_last:
                 indent + "    "
             else:
                 indent + "│   "
-            tree_print_recursive(path: full_path, indent: new_indent, output: output)
+            out = tree_print_recursive(full_path, new_indent, out)
+    out
 
 # ============================================================================
 # Symbolic Links
@@ -204,9 +240,9 @@ fn symlink_read(link: text) -> text?:
     """Read symbolic link target.
 
     The runtime exposes no readlink(2) primitive, so this always fails closed
-    with nil. Use `symlink_resolve` for the final canonical target.
+    with None. Use `symlink_resolve` for the final canonical target.
     """
-    nil
+    None
 
 fn symlink_resolve(path: text) -> text?:
     """Resolve every symbolic link in `path` (realpath(3)); nil on error."""
@@ -364,7 +400,7 @@ fn files_filter_by_extension(paths: [text], ext: text) -> [text]:
     """
     var result = []
     for p in paths:
-        if path_has_extension(path: p, ext: ext):
+        if path_has_extension(p, ext):
             result.push(p)
     result
 
@@ -377,25 +413,20 @@ fn files_group_by_extension(paths: [text]) -> [(text, [text])]:
     Returns:
         Array of (extension, paths) tuples
     """
-    var groups = []
-    var extensions = []
-
-    # Collect unique extensions
+    var order: [text] = []
+    var by_ext: Dict<text, [text]> = {}
     for p in paths:
         val ext = path_extension(p)
-        var found = false
-        for e in extensions:
-            if e == ext:
-                found = true
-                break
-        if not found:
-            extensions.push(ext)
-
-    # Group by extension
-    for ext in extensions:
-        val filtered = files_filter_by_extension(paths: paths, ext: ext)
-        groups.push((ext, filtered))
-
+        if by_ext.contains_key(ext):
+            var bucket = by_ext[ext]
+            bucket.push(p)
+            by_ext[ext] = bucket
+        else:
+            order.push(ext)
+            by_ext[ext] = [p]
+    var groups: [(text, [text])] = []
+    for ext in order:
+        groups.push((ext, by_ext[ext]))
     groups
 
 fn file_line_count(path: text) -> i64?:
@@ -405,13 +436,13 @@ fn file_line_count(path: text) -> i64?:
         path: File path
 
     Returns:
-        Some(line count) or nil on error
+        Some(line count) or None on error
     """
     if not file_exists(path):
         return None
     match file_read_lines(path):
         Ok(lines): Some(lines.len())
-        Err(_): nil
+        Err(_): None
 
 fn file_word_count(path: text) -> i64?:
     """Count words in text file.
@@ -420,13 +451,26 @@ fn file_word_count(path: text) -> i64?:
         path: File path
 
     Returns:
-        Some(word count) or nil on error
+        Some(word count) or None on error
     """
     val content_opt = file_read_nullable(path)
     if not content_opt.?:
         return None
     val content = content_opt ?? ""
-    Some(content.split(" ").len())
+    var count: i64 = 0
+    var in_word = false
+    val clen = content.byte_len()
+    var i = 0
+    while i < clen:
+        val b = content.byte_at(i)
+        val is_ws = b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12
+        if is_ws:
+            in_word = false
+        elif not in_word:
+            in_word = true
+            count = count + 1
+        i = i + 1
+    Some(count)
 
 fn file_char_count(path: text) -> i64?:
     """Count characters in text file.

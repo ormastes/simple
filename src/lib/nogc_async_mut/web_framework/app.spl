@@ -67,6 +67,42 @@ class AppConfig:
     assets_path: text
     assets_fingerprint: bool
 
+const MAX_APP_WORKER_COUNT: i64 = 1024
+const MAX_APP_SESSION_TTL: i64 = 315360000
+
+fn _has_control_byte(s: text) -> bool:
+    var i: i64 = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn is_safe_config_path(path: text) -> bool:
+    if path.byte_len() == 0:
+        return false
+    if _has_control_byte(path):
+        return false
+    true
+
+fn is_valid_cookie_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0 or n > 128:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = name.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or
+                 (b >= 65 and b <= 90) or
+                 (b >= 48 and b <= 57) or
+                 b == 95 or b == 45
+        if not ok:
+            return false
+        i = i + 1
+    true
+
 fn default_app_config() -> AppConfig:
     """Create AppConfig with sensible defaults."""
     AppConfig(
@@ -130,6 +166,15 @@ impl WebApp:
         Returns:
             Ok(WebApp) ready for route mounting
         """
+        if config.worker_count <= 0 or config.worker_count > MAX_APP_WORKER_COUNT:
+            return Err("Invalid worker_count: {config.worker_count}")
+        if config.session_ttl <= 0 or config.session_ttl > MAX_APP_SESSION_TTL:
+            return Err("Invalid session_ttl: {config.session_ttl}")
+        if not is_valid_cookie_name(config.session_cookie_name):
+            return Err("Invalid session_cookie_name")
+        if _has_control_byte(config.listen_addr) or _has_control_byte(config.name):
+            return Err("Invalid control byte in app config")
+
         var router = WebRouter.new()
         var dispatcher = AppDispatcher.new(router)
         var registry = create_default_registry(config.assets_path)
@@ -314,9 +359,14 @@ fn load_app_config(path: text) -> Result<AppConfig, text>:
     Returns:
         Ok(AppConfig) or Err with message
     """
+    if not is_safe_config_path(path):
+        return Err("Invalid config path")
+
     val content = file_read_text(path)
     if content.len() == 0:
         return Err("Could not read config file: {path}")
+    if content.contains("\0"):
+        return Err("Invalid null byte in config file: {path}")
 
     var config = default_app_config()
 
@@ -332,7 +382,14 @@ fn load_app_config(path: text) -> Result<AppConfig, text>:
         elif trimmed.starts_with("listen_addr:"):
             config.listen_addr = extract_sdn_value(trimmed[12:])
         elif trimmed.starts_with("worker_count:"):
-            config.worker_count = trimmed[13:].trim().to_int() ?? 4
+            val parsed_workers = trimmed[13:].trim().to_int()
+            match parsed_workers:
+                Some(w):
+                    if w <= 0 or w > MAX_APP_WORKER_COUNT:
+                        return Err("Invalid worker_count: {w}")
+                    config.worker_count = w
+                None:
+                    return Err("Invalid worker_count value")
         elif trimmed.starts_with("backend_kind:"):
             config.backend_kind = extract_sdn_value(trimmed[13:])
         elif trimmed.starts_with("db_path:"):
@@ -342,9 +399,19 @@ fn load_app_config(path: text) -> Result<AppConfig, text>:
         elif trimmed.starts_with("session_store_type:"):
             config.session_store_type = extract_sdn_value(trimmed[19:])
         elif trimmed.starts_with("session_ttl:"):
-            config.session_ttl = trimmed[12:].trim().to_int() ?? 86400
+            val parsed_ttl = trimmed[12:].trim().to_int()
+            match parsed_ttl:
+                Some(t):
+                    if t <= 0 or t > MAX_APP_SESSION_TTL:
+                        return Err("Invalid session_ttl: {t}")
+                    config.session_ttl = t
+                None:
+                    return Err("Invalid session_ttl value")
         elif trimmed.starts_with("session_cookie_name:"):
-            config.session_cookie_name = extract_sdn_value(trimmed[20:])
+            val cname = extract_sdn_value(trimmed[20:])
+            if not is_valid_cookie_name(cname):
+                return Err("Invalid session_cookie_name")
+            config.session_cookie_name = cname
         elif trimmed.starts_with("assets_path:"):
             config.assets_path = extract_sdn_value(trimmed[12:])
         elif trimmed.starts_with("assets_fingerprint:"):
@@ -353,11 +420,12 @@ fn load_app_config(path: text) -> Result<AppConfig, text>:
     Ok(config)
 
 fn extract_sdn_value(raw: text) -> text:
-    """Extract a string value from an SDN line, removing quotes."""
+    """Extract a string value from an SDN line, removing surrounding quotes."""
     val trimmed = raw.trim()
-    if trimmed.len() >= 2:
+    val n = trimmed.byte_len()
+    if n >= 2:
         if trimmed.starts_with("\"") and trimmed.ends_with("\""):
-            return trimmed[1:trimmed.len() - 1]
+            return trimmed.slice(1, n - 1)
     trimmed
 
 use std.nogc_async_mut.io.file_ops.{file_read_text}

@@ -139,8 +139,10 @@ impl GcConfig:
     static fn with_heap_size(size: usize) -> GcConfig:
         """Create config with specific heap size."""
         var config = GcConfig.default()
-        config.young_size = size / 5     # 20% young
-        config.old_size = size * 4 / 5   # 80% old
+        val safe_size = if size < 0: 0 else: size
+        val young = safe_size / 5     # 20% young
+        config.young_size = young
+        config.old_size = safe_size - young  # 80% old (no multiplication overflow)
         config
 
 # ============================================================================
@@ -182,7 +184,7 @@ impl GcStats:
 
     fn survival_rate() -> f64:
         """Get object survival rate (0.0 - 1.0)."""
-        if self.objects_allocated == 0:
+        if self.objects_allocated == 0 or self.objects_freed >= self.objects_allocated:
             return 0.0
         val alive = self.objects_allocated - self.objects_freed
         (alive as f64) / (self.objects_allocated as f64)
@@ -261,8 +263,12 @@ class GcHeap:
         if self.young_alloc.capacity == 0:
             self.young_alloc = ArenaAllocator.new(capacity: self.config.young_size)
 
-        # Allocate with header
-        val total_size = size + header_size()
+        # Allocate with header (guard negative/overflowing size)
+        val hdr_size = header_size()
+        val max_i64: usize = 9223372036854775807
+        if size < 0 or hdr_size < 0 or size > max_i64 - hdr_size:
+            return None
+        val total_size = size + hdr_size
         val ptr = self.young_alloc.allocate(total_size, 8)?
 
         # Initialize header
@@ -532,7 +538,10 @@ class GcHeap:
         # Update stats
         self.stats.objects_freed = self.stats.objects_freed + freed_count
         self.stats.bytes_freed = self.stats.bytes_freed + freed_bytes
-        self.allocated = self.allocated - freed_bytes
+        if freed_bytes >= self.allocated:
+            self.allocated = 0
+        else:
+            self.allocated = self.allocated - freed_bytes
 
         # An arena cannot reclaim individual holes while live pointers remain.
         # Once the heap is empty, however, every pointer into the backing block

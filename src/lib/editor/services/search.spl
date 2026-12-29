@@ -5,6 +5,10 @@
 
 use std.io_runtime.{file_read, dir_list_or_empty, dir_exists}
 
+val MAX_SEARCH_MATCHES: i64 = 10000
+val MAX_GREP_RESULTS: i64 = 10000
+val MAX_GREP_DEPTH: i64 = 32
+
 struct SearchMatch:
     line: i64
     col: i64
@@ -26,22 +30,33 @@ struct GrepResult:
 fn search_new() -> SearchState:
     SearchState(query: "", matches: [], current_match: 0, active: false, wrap: true)
 
+fn _search_next_char_boundary(s: text, pos: i64, n: i64) -> i64:
+    var next = pos + 1
+    while next < n:
+        val b = s.byte_at(next)
+        if b < 128 or b >= 192:
+            return next
+        next = next + 1
+    n
+
 fn search_in_text(content: text, query: text) -> [SearchMatch]:
     var results: [SearchMatch] = []
     if query == "":
         return results
+    val q_byte_len = query.byte_len()
     val lines = content.split("\n")
     var line_idx = 0
-    while line_idx < lines.len():
+    while line_idx < lines.len() and results.len() < MAX_SEARCH_MATCHES:
         val line_text = lines[line_idx]
+        val line_bytes = line_text.byte_len()
         var search_start = 0
-        while search_start < line_text.len():
+        while search_start < line_bytes and results.len() < MAX_SEARCH_MATCHES:
             val pos = _search_index_of(line_text, query, search_start)
             if pos < 0:
                 break
-            val m = SearchMatch(line: line_idx, col: pos, length: query.len(), context: line_text)
+            val m = SearchMatch(line: line_idx, col: pos, length: q_byte_len, context: line_text)
             results.push(m)
-            search_start = pos + 1
+            search_start = _search_next_char_boundary(line_text, pos, line_bytes)
         line_idx = line_idx + 1
     results
 
@@ -84,12 +99,14 @@ fn search_current(state: SearchState) -> SearchMatch:
 
 fn grep_in_file(path: text, query: text) -> [GrepResult]:
     var results: [GrepResult] = []
+    if path == "" or query == "" or path.contains("\0"):
+        return results
     val raw = file_read(path) ?? ""
     if raw == "":
         return results
     val lines = raw.split("\n")
     var i = 0
-    while i < lines.len():
+    while i < lines.len() and results.len() < MAX_GREP_RESULTS:
         val line_text = lines[i]
         if line_text.contains(query):
             val gr = GrepResult(path: path, line: i, content: line_text)
@@ -97,28 +114,34 @@ fn grep_in_file(path: text, query: text) -> [GrepResult]:
         i = i + 1
     results
 
-fn grep_files(root: text, query: text, extensions: [text]) -> [GrepResult]:
+fn _grep_files_bounded(root: text, query: text, extensions: [text], depth: i64, remaining: i64) -> [GrepResult]:
     var results: [GrepResult] = []
+    if depth > MAX_GREP_DEPTH or remaining <= 0 or root == "" or query == "" or root.contains("\0"):
+        return results
     val entries = dir_list_or_empty(root) ?? []
     var i = 0
-    while i < entries.len():
+    while i < entries.len() and results.len() < remaining:
         val entry = entries[i]
         val full_path = root + "/" + entry
+        val budget = remaining - results.len()
         if dir_exists(full_path):
-            val sub = grep_files(full_path, query, extensions)
+            val sub = _grep_files_bounded(full_path, query, extensions, depth + 1, budget)
             var j = 0
-            while j < sub.len():
+            while j < sub.len() and results.len() < remaining:
                 results.push(sub[j])
                 j = j + 1
         else:
             if _search_ext_match(entry, extensions):
                 val file_results = grep_in_file(full_path, query)
                 var k = 0
-                while k < file_results.len():
+                while k < file_results.len() and results.len() < remaining:
                     results.push(file_results[k])
                     k = k + 1
         i = i + 1
     results
+
+fn grep_files(root: text, query: text, extensions: [text]) -> [GrepResult]:
+    _grep_files_bounded(root, query, extensions, 0, MAX_GREP_RESULTS)
 
 # --- internal helpers ---
 

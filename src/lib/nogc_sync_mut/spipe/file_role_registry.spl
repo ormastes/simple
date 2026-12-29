@@ -65,6 +65,13 @@ pub struct FileRoleRegistry:
     skill_rules: [FileRoleRule]
 
 pub fn spipe_normalize_workspace_path(path: text) -> Result<text, text>:
+    val raw_len = path.byte_len()
+    var ci = 0
+    while ci < raw_len:
+        val b = path.byte_at(ci)
+        if b < 32 or b == 127:
+            return Err("invalid_control_byte")
+        ci = ci + 1
     var clean = path.trim().replace("\\", "/")
     if clean == "":
         return Err("empty_path")
@@ -308,7 +315,7 @@ fn _match_store(norm_path: text, store: StoreRouteEntry) -> bool:
     false
 
 fn _probe_has_binary_bytes(probe: text) -> bool:
-    if probe.starts_with("SMF") or probe.starts_with("\x7fELF") or probe.starts_with("SQLite format 3"):
+    if probe.starts_with("SMF\0") or probe.starts_with("\x7fELF") or probe.starts_with("SQLite format 3"):
         return true
     var i = 0
     val n = if probe.byte_len() > 512: 512 else: probe.byte_len()
@@ -344,7 +351,14 @@ pub fn spipe_resolve_file_role(registry: FileRoleRegistry, path: text, header_pr
     if alias_target != "":
         match spipe_normalize_workspace_path(alias_target):
             case Ok(a): norm_alias = a
-            case Err(_): norm_alias = ""
+            case Err(reason):
+                return FileRoleDescriptor(
+                    path: path, normalized_path: norm_path, role: "invalid_path", kind: "invalid.path",
+                    dialect: "none", reader: "none", owner: "spipe", supported_ops: [],
+                    access_mode: "managed", skill: "", required_operation: "", replacement_command: "",
+                    protected_store: true, no_exec: true, policy_digest: registry.policy_digest,
+                    explain: "rejected unsafe alias target: " + reason
+                )
 
     # 1. Registered stores always win (even if renamed/aliased/short/windowed).
     for st in registry.stores:

@@ -64,6 +64,45 @@ fn is_integer_literal(value: HirExpr) -> bool:
         case HirExprKind.Unary(_, operand): is_integer_literal(operand)
         case _: false
 
+fn _arr_unsuffixed_int_lit_value_v1(expr: HirExpr) -> i64?:
+    match expr.kind:
+        case HirExprKind.IntLit(v, suffix):
+            if suffix.is_none(): Some(v) else: None
+        case HirExprKind.Unary(HirUnaryOp.Neg, operand):
+            match operand.kind:
+                case HirExprKind.IntLit(v, suffix):
+                    if suffix.is_none(): Some(0 - v) else: None
+                case _: None
+        case _: None
+
+fn _arr_is_unsuffixed_float_lit_v1(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.FloatLit(_, suffix): suffix.is_none()
+        case HirExprKind.FloatLexeme(_, suffix): suffix.is_none()
+        case HirExprKind.Unary(HirUnaryOp.Neg, operand): _arr_is_unsuffixed_float_lit_v1(operand)
+        case _: false
+
+fn _arr_unsuffixed_int_fits_v1(lit_val: i64, target: HirType) -> bool:
+    match target.kind:
+        case HirTypeKind.Int(bits, signed):
+            if signed:
+                if bits == 8: lit_val >= -128 and lit_val <= 127
+                elif bits == 16: lit_val >= -32768 and lit_val <= 32767
+                elif bits == 32: lit_val >= -2147483648 and lit_val <= 2147483647
+                else: true
+            else:
+                if lit_val < 0: false
+                elif bits == 8: lit_val <= 255
+                elif bits == 16: lit_val <= 65535
+                elif bits == 32: lit_val <= 4294967295
+                else: true
+        case _: false
+
+fn _arr_unsuffixed_float_fits_v1(target: HirType) -> bool:
+    match target.kind:
+        case HirTypeKind.Float(_): true
+        case _: false
+
 @allow(primitive_api)  # reason: a yes-or-no question about an expression
 pub fn hir_is_some_call_v1(value: HirExpr) -> bool:
     match value.kind:
@@ -150,9 +189,15 @@ impl MirLowering:
                     if bool_place.is_none():
                         val slot = self.find_local(symbol.id)
                         if slot.id >= 0:
-                            if val slot_mir = self.local_mir_type_of(slot):
-                                if slot_mir.kind == MirTypeKind.Bool:
-                                    bool_place = Some(HirType(kind: HirTypeKind.Bool, span: target.span))
+                            if val slot_hir = self.find_local_hir_type(slot.id):
+                                match slot_hir.kind:
+                                    case HirTypeKind.Result(_, _):
+                                        bool_place = Some(slot_hir)
+                                    case _: ()
+                            if bool_place.is_none():
+                                if val slot_mir = self.local_mir_type_of(slot):
+                                    if slot_mir.kind == MirTypeKind.Bool:
+                                        bool_place = Some(HirType(kind: HirTypeKind.Bool, span: target.span))
                 case _: ()
             if val declared_bool = bool_place:
                 if declared_bool.kind == HirTypeKind.Bool:
@@ -161,6 +206,11 @@ impl MirLowering:
                         case _: hir_join_has_exists_arm_v1(value)
                     if is_exists_val:
                         return self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(exists_in_bool_place_v1(value, declared_bool), declared_bool), declared_bool)
+                else:
+                    match declared_bool.kind:
+                        case HirTypeKind.Result(_, _):
+                            return self.lower_declared_value_v1(value, declared_bool)
+                        case _: ()
             match value.kind:
                 case HirExprKind.TupleLit(_):
                     val tuple_place: HirType? = match target.kind:
@@ -246,21 +296,82 @@ impl MirLowering:
                         case _: ""
                     if binder == "": return None
                     val params = self.resolved_call_hir_param_types(symbol)
-                    if params.len() != args.len(): return None
+                    var has_named = false
+                    for arg_probe in args:
+                        if arg_probe.has_name:
+                            has_named = true
+                            break
+                    var param_slots: [i64] = []
+                    if has_named:
+                        val direct_name = match callee.kind:
+                            case HirExprKind.NamedVar(_, n): n
+                            case HirExprKind.Var(s): self.symbols.symbol_name_scalar_raw(s.id)
+                            case _: ""
+                        val binding_name = self.provider_callable_symbol_name(symbol, direct_name)
+                        match self.named_call_slots_v1(binding_name, args, symbol):
+                            case Ok(slots): param_slots = slots
+                            case Err(_): return None
+                        if param_slots.len() != args.len(): return None
+                    elif params.len() != args.len():
+                        return None
                     var bound: HirType? = None
+                    var bound_is_unsuffixed_int = false
+                    var bound_int_min: i64 = 0
+                    var bound_int_max: i64 = 0
+                    var bound_is_unsuffixed_float = false
                     for i in 0..args.len():
+                        val slot = if has_named: param_slots[i] else: i
+                        if slot < 0 or slot >= params.len(): return None
                         val given: HirCallArg = args[i]
-                        if given.has_name: return None
+                        val arg_int_lit = _arr_unsuffixed_int_lit_value_v1(given.value)
+                        val arg_is_float_lit = _arr_is_unsuffixed_float_lit_v1(given.value)
                         val literal = match given.value.kind:
                             case HirExprKind.Unary(HirUnaryOp.Neg, operand): operand
                             case _: given.value
                         if val actual = self.generic_spec_static_type_v1(literal):
-                            val found = self.bind_struct_type_params(params[i], actual, [binder], {})
+                            val found = self.bind_struct_type_params(params[slot], actual, [binder], {})
                             if found.has(binder):
                                 val next: HirType = found[binder]
+                                val param_is_bare = match params[slot].kind:
+                                    case HirTypeKind.TypeParam(pname, _): pname == binder
+                                    case _: false
+                                val next_is_unsuffixed_int = param_is_bare and arg_int_lit.is_some() and match next.kind:
+                                    case HirTypeKind.Int(64, true): true
+                                    case _: false
+                                val next_is_unsuffixed_float = param_is_bare and arg_is_float_lit and match next.kind:
+                                    case HirTypeKind.Float(64): true
+                                    case _: false
                                 if val known = bound:
-                                    if not hir_types_equal(known, next): return None
-                                bound = Some(next)
+                                    if hir_types_equal(known, next):
+                                        if bound_is_unsuffixed_int:
+                                            if val lv = arg_int_lit:
+                                                if lv < bound_int_min: bound_int_min = lv
+                                                if lv > bound_int_max: bound_int_max = lv
+                                            else:
+                                                bound_is_unsuffixed_int = false
+                                        if bound_is_unsuffixed_float and not next_is_unsuffixed_float:
+                                            bound_is_unsuffixed_float = false
+                                    elif bound_is_unsuffixed_int and _arr_unsuffixed_int_fits_v1(bound_int_min, next) and _arr_unsuffixed_int_fits_v1(bound_int_max, next):
+                                        bound = Some(next)
+                                        bound_is_unsuffixed_int = false
+                                    elif next_is_unsuffixed_int and _arr_unsuffixed_int_fits_v1(arg_int_lit ?? 0, known):
+                                        ()
+                                    elif bound_is_unsuffixed_float and _arr_unsuffixed_float_fits_v1(next):
+                                        bound = Some(next)
+                                        bound_is_unsuffixed_float = false
+                                    elif next_is_unsuffixed_float and _arr_unsuffixed_float_fits_v1(known):
+                                        ()
+                                    else:
+                                        return None
+                                else:
+                                    bound = Some(next)
+                                    if next_is_unsuffixed_int:
+                                        val lv = arg_int_lit ?? 0
+                                        bound_is_unsuffixed_int = true
+                                        bound_int_min = lv
+                                        bound_int_max = lv
+                                    elif next_is_unsuffixed_float:
+                                        bound_is_unsuffixed_float = true
                     return bound
             case _: ()
         None

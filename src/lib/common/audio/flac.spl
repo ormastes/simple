@@ -305,7 +305,14 @@ fn _decode_subframe(br: FlacBitReader, block_size: i64, bps: i64) -> Result<[i64
         val res = res_r.unwrap()
         var i = order
         while i < block_size:
-            samples[i] = flac_fixed_predict(samples, i, order) + res[i - order]
+            val pred = flac_fixed_predict(samples, i, order)
+            val r = res[i - order]
+            if r < -2147483648 or r > 2147483647:
+                return Err("flac: fixed residual out of signed 32-bit range")
+            val s = pred + r
+            if s < -2147483648 or s > 2147483647:
+                return Err("flac: fixed sample out of signed 32-bit range")
+            samples[i] = s
             i = i + 1
     elif stype >= 32 and stype <= 63:
         val order = stype - 31
@@ -345,15 +352,28 @@ fn _decode_subframe(br: FlacBitReader, block_size: i64, bps: i64) -> Result<[i64
                 acc = acc + coeffs[j] * samples[i - 1 - j]
                 j = j + 1
             val pred = acc >> lpc_shift
-            samples[i] = pred + res[i - order]
+            val r = res[i - order]
+            if r < -2147483648 or r > 2147483647:
+                return Err("flac: LPC residual out of signed 32-bit range")
+            val s = pred + r
+            if s < -2147483648 or s > 2147483647:
+                return Err("flac: LPC sample out of signed 32-bit range")
+            samples[i] = s
             i = i + 1
     else:
         return Err("flac: reserved subframe type {stype}")
 
     if wasted_bits > 0:
+        if wasted_bits >= 32:
+            return Err("flac: invalid wasted_bits {wasted_bits}")
+        val min_pre = -(1 << (31 - wasted_bits))
+        val max_pre = (1 << (31 - wasted_bits)) - 1
         var i: i64 = 0
         while i < block_size:
-            samples[i] = samples[i] << wasted_bits
+            val sv = samples[i]
+            if sv < min_pre or sv > max_pre:
+                return Err("flac: sample overflows after wasted_bits shift")
+            samples[i] = sv << wasted_bits
             i = i + 1
 
     Ok(samples)
@@ -365,6 +385,8 @@ pub fn flac_signature_valid(bytes: [u8]) -> bool:
 
 pub fn decode_flac_bounded(data: [u8], max_samples: i64) -> Result<FlacAudio, text>:
     """Decode an RFC 9639 FLAC stream into interleaved signed integer PCM within `max_samples`."""
+    if max_samples < 0:
+        return Err("flac: negative max_samples budget {max_samples}")
     if not flac_signature_valid(data):
         return Err("flac: missing fLaC marker or truncated STREAMINFO")
 
@@ -406,7 +428,7 @@ pub fn decode_flac_bounded(data: [u8], max_samples: i64) -> Result<FlacAudio, te
             stream_ch = ch_r.unwrap() + 1
             stream_bps = bps_r.unwrap() + 1
             val declared_total = total_r.unwrap()
-            if declared_total > 0 and declared_total * stream_ch > max_samples:
+            if declared_total > max_samples / stream_ch:
                 return Err("flac: declared sample count exceeds budget {max_samples}")
             br.byte_pos = br.byte_pos + 16
             streaminfo_seen = true
@@ -472,7 +494,7 @@ pub fn decode_flac_bounded(data: [u8], max_samples: i64) -> Result<FlacAudio, te
         if frame_bps <= 0:
             return Err("flac: invalid sample size code {ss_code}")
 
-        if out_samples.len() + bs * frame_ch > max_samples:
+        if bs > (max_samples - out_samples.len()) / frame_ch:
             return Err("flac: decoded samples exceed budget {max_samples}")
 
         var subframes: [[i64]] = []
@@ -517,7 +539,10 @@ pub fn decode_flac_bounded(data: [u8], max_samples: i64) -> Result<FlacAudio, te
         while i < bs:
             c = 0
             while c < frame_ch:
-                out_samples.push(subframes[c][i] as i32)
+                val sv = subframes[c][i]
+                if sv < -2147483648 or sv > 2147483647:
+                    return Err("flac: reconstructed sample out of signed 32-bit range")
+                out_samples.push(sv as i32)
                 c = c + 1
             i = i + 1
 

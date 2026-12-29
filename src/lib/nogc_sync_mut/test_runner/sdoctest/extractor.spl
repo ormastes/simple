@@ -84,11 +84,13 @@ pub fn extract_blocks_from_content(content: text, file_path: text) -> [SdoctestB
                 i = i + 1
                 continue
 
-            if trimmed.starts_with( "<!--sdoctest:@") and trimmed.ends_with( "-->"):
-                val inner = trimmed[14 : trimmed.len() - 3]
-                pending_run_config = inner
-                i = i + 1
-                continue
+            if trimmed.starts_with( "<!--sdoctest:@"):
+                val end_marker = trimmed.index_of("-->")
+                if end_marker >= 14 and end_marker + 3 == trimmed.byte_len():
+                    val inner = trimmed.substring(14, end_marker)
+                    pending_run_config = inner
+                    i = i + 1
+                    continue
 
             # Check for opening fence
             if trimmed.starts_with( "```simple") or trimmed.starts_with( "```spl") or trimmed.starts_with( "```sdoctest"):
@@ -157,15 +159,16 @@ pub fn extract_blocks_from_content(content: text, file_path: text) -> [SdoctestB
 # =========================================================================
 
 fn fence_tick_count(trimmed: text) -> i64:
+    val blen = trimmed.byte_len()
     var n = 0
-    while n < trimmed.len() and trimmed[n:n + 1] == "`":
+    while n < blen and trimmed.byte_at(n) == 96:
         n = n + 1
     n
 
 # A closing fence is only backticks (no info string), at least as long as the opener.
 fn fence_closes(trimmed: text, open_len: i64) -> bool:
     val n = fence_tick_count(trimmed)
-    n >= open_len and n == trimmed.len()
+    n >= open_len and n == trimmed.byte_len()
 
 pub fn parse_fence_line(fence: text) -> (text, [SdoctestModifier]):
     # Input examples:
@@ -178,16 +181,15 @@ pub fn parse_fence_line(fence: text) -> (text, [SdoctestModifier]):
     var language = ""
     var modifiers: [SdoctestModifier] = []
 
-    # Strip leading backticks
-    var rest = fence
-    while rest.starts_with( "`"):
-        rest = rest[1:]
+    # Strip leading backticks in one slice
+    val ticks = fence_tick_count(fence)
+    val rest = fence.substring(ticks, fence.byte_len())
 
-    # Split on first ':'
+    # Split on first ':' using byte offsets
     val ci = rest.index_of(":")
     if ci >= 0:
-        language = rest[0:ci]
-        val mod_str = rest[ci + 1:]
+        language = rest.substring(0, ci).trim()
+        val mod_str = rest.substring(ci + 1, rest.byte_len())
         modifiers = parse_modifiers(mod_str)
     else:
         language = rest.trim()
@@ -524,7 +526,7 @@ pub fn build_accumulated_preambles(codes: [text]) -> [text]:
     # linearly (sdoctest_use_accumulation_exceeds_5s_block_timeout_2026-08-18).
     var preambles: [text] = []
     var acc_lines: [text] = []
-    var seen_imports: [text] = []
+    var seen_imports: Dict<text, bool> = {}
     for code in codes:
         preambles.push(acc_lines.join("\n"))
         val reusable = extract_reusable_lines(code)
@@ -534,8 +536,8 @@ pub fn build_accumulated_preambles(codes: [text]) -> [text]:
             val trimmed = line.trim()
             val is_import = line_indent_count(line) == 0 and (trimmed.starts_with("use ") or trimmed.starts_with("import "))
             if is_import:
-                if seen_imports.contains(trimmed):
+                if seen_imports.contains_key(trimmed):
                     continue
-                seen_imports.push(trimmed)
+                seen_imports[trimmed] = true
             acc_lines.push(line)
     preambles

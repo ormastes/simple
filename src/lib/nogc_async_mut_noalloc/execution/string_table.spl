@@ -39,14 +39,14 @@ impl StringTable:
         for entry in self.entries:
             if entry.id.value == id:
                 return Some(entry.text)
-        nil
+        None
 
     # Get entry by ID
     fn get_entry(id: i32) -> StringEntry?:
         for entry in self.entries:
             if entry.id.value == id:
                 return Some(entry)
-        nil
+        None
 
     # Count entries
     fn count() -> i32:
@@ -66,6 +66,8 @@ fn load_string_table(path: text) -> Result<StringTable, text>:
 
     Ok(table)
 
+val MAX_STRING_TABLE_ENTRIES: i32 = 65536
+
 # Simple JSON parser for .smt files
 fn parse_smt_json(json: text) -> Result<StringTable, text>:
     var table = StringTable.empty()
@@ -75,9 +77,13 @@ fn parse_smt_json(json: text) -> Result<StringTable, text>:
     if strings_start < 0:
         return Err("No 'strings' field in SMT file")
 
-    # Extract entries (simplified - looks for id/text pairs)
+    # Extract entries (bounded, advancing strictly past each closing quote)
     var pos = strings_start
+    var entries_read: i32 = 0
     while pos < json.len():
+        if entries_read >= MAX_STRING_TABLE_ENTRIES:
+            return Err("SMT file exceeds maximum entry count")
+
         # Find next "id": field
         val id_pos = json.index_of("\"id\":", pos)
         if id_pos < 0:
@@ -91,20 +97,24 @@ fn parse_smt_json(json: text) -> Result<StringTable, text>:
         if text_pos < 0:
             break
 
-        # Extract text value
-        val text_val = extract_string(json, text_pos + 7)?
+        # Extract text value and cursor past closing quote
+        val (text_val, next_pos) = extract_string_with_end(json, text_pos + 7)?
 
-        # Find "params": field
-        val params_pos = json.index_of("\"params\":", text_pos)
-        val params = if params_pos > 0:
+        # Bound "params": search to this entry (before next "id":)
+        val next_id_pos = json.index_of("\"id\":", next_pos)
+        val params_pos = json.index_of("\"params\":", next_pos)
+        val params = if params_pos >= 0 and (next_id_pos < 0 or params_pos < next_id_pos):
             extract_number(json, params_pos + 9)?
         else:
             0
 
         # Add entry
         table.add(StringEntry.create(id, text_val, params))
+        entries_read = entries_read + 1
 
-        pos = text_pos + text_val.len()
+        if next_pos <= pos:
+            break
+        pos = next_pos
 
     Ok(table)
 
@@ -134,6 +144,10 @@ fn extract_number(json: text, start: i32) -> Result<i32, text>:
 
 # Extract string from JSON (handles escaped characters)
 fn extract_string(json: text, start: i32) -> Result<text, text>:
+    val (result, _end) = extract_string_with_end(json, start)?
+    Ok(result)
+
+fn extract_string_with_end(json: text, start: i32) -> Result<(text, i32), text>:
     # Skip whitespace and find opening quote
     var pos = start
     while pos < json.len() and json[pos:pos+1] != "\"":
@@ -153,7 +167,7 @@ fn extract_string(json: text, start: i32) -> Result<text, text>:
             # Handle escape sequence
             pos = pos + 1
             if pos >= json.len():
-                break
+                return Err("Unterminated escape sequence in string")
 
             val escaped = json[pos:pos+1]
             if escaped == "n":
@@ -169,27 +183,29 @@ fn extract_string(json: text, start: i32) -> Result<text, text>:
             pos = pos + 1
         elif ch == "\"":
             # Found closing quote
-            break
+            val result = parts.join("")
+            return Ok((result, pos + 1))
         else:
             parts.push(ch)
             pos = pos + 1
 
-    val result = parts.join("")
-    Ok(result)
+    Err("Unterminated string literal")
 
-# Parse integer from string (simple version)
+# Parse integer from string (clamped against i32 overflow)
 fn parse_i32(s: text) -> i32:
-    var result: i32 = 0
+    var result: i64 = 0
     var i = 0
 
     while i < s.len():
         val ch = s[i:i+1]
         if ch >= "0" and ch <= "9":
-            val digit = char_to_digit(ch)
+            val digit = char_to_digit(ch) as i64
             result = result * 10 + digit
+            if result > 2147483647:
+                return 2147483647
         i = i + 1
 
-    result
+    result as i32
 
 fn char_to_digit(ch: text) -> i32:
     match ch:

@@ -47,6 +47,8 @@ fn write_daemon_request(req: DaemonRequest, request_dir: text) -> text:
 # Read Requests
 # ============================================================================
 
+val DAEMON_SPOOL_MAX_SCAN_ENTRIES: i64 = 1024
+
 fn read_daemon_requests(request_dir: text) -> [DaemonRequest]:
     var requests: [DaemonRequest] = []
 
@@ -55,7 +57,7 @@ fn read_daemon_requests(request_dir: text) -> [DaemonRequest]:
 
     val files = dir_list(request_dir)
     var i = 0
-    while i < files.len():
+    while i < files.len() and i < DAEMON_SPOOL_MAX_SCAN_ENTRIES:
         val file_path = "{request_dir}/{files[i]}"
         if file_path.ends_with(".req"):
             val req = parse_request_file(file_path)
@@ -227,19 +229,20 @@ fn acknowledge_processed_requests(request_dir: text, processed_ids: [text]) -> b
     acknowledged
 
 fn clear_old_responses(response_dir: text, max_age_ms: i64):
-    if not file_exists(response_dir):
+    if not file_exists(response_dir) or max_age_ms < 0:
         return
 
     val now = time_now_unix_micros()
-    val max_age_us = max_age_ms * 1000
+    val max_i64: i64 = 9223372036854775807
+    val max_age_us = if max_age_ms > max_i64 / 1000: max_i64 else: max_age_ms * 1000
     val files = dir_list(response_dir)
     var i = 0
-    while i < files.len():
+    while i < files.len() and i < DAEMON_SPOOL_MAX_SCAN_ENTRIES:
         val file_path = "{response_dir}/{files[i]}"
         if file_path.ends_with(".resp"):
             val resp = read_daemon_response_timestamp(file_path)
-            if resp > 0 and (now - resp) > max_age_us:
-                file_delete(file_path)
+            if resp > 0 and now >= resp and (now - resp) > max_age_us:
+                val _ = file_delete(file_path)
         i = i + 1
 
 fn read_daemon_response_timestamp(path: text) -> i64:
@@ -268,7 +271,7 @@ fn daemon_request_path_for(request_id: text, request_dir: text) -> text:
 # Legacy spool admission only. Parent directory ownership and atomic claiming
 # remain service responsibilities; this is not an authenticated remote codec.
 fn daemon_spool_id_valid(value: text) -> bool:
-    if value == "" or value.len() > 128 or value == "." or value == "..":
+    if value == "" or str_len(value) > 128 or value == "." or value == "..":
         return false
     for ch in value.chars():
         if not ((ch >= "a" and ch <= "z") or
@@ -288,9 +291,12 @@ fn daemon_spool_read(path: text) -> text:
 # is not a lossless multiline codec; that requires a versioned transport.
 fn daemon_spool_fields_safe(fields: {text: text}) -> bool:
     for key in fields.keys():
-        if key == "" or key.contains("\n") or key.contains("\r") or key.contains("="):
+        if key == "" or key.trim() == "" or key.contains("\n") or key.contains("\r") or key.contains("\0") or key.contains("="):
             return false
-        val lines = fields[key].split("\n")
+        val value = fields[key]
+        if value.contains("\r") or value.contains("\0"):
+            return false
+        val lines = value.split("\n")
         var index = 1
         while index < lines.len():
             val line = lines[index].trim()

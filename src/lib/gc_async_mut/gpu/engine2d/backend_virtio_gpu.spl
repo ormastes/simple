@@ -21,17 +21,19 @@
 #   backend.present()
 
 use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DExtended, Engine2DReadback, engine2d_readback, engine2d_readback_with_handle}
-use std.gpu.engine2d.color.{rgba, rgb, color_r, color_g, color_b, color_a, blend, lerp_color}
+use std.gpu.engine2d.color.{rgba, rgb, color_r, color_g, color_b, color_a, blend, blend_solid}
 use std.gpu.engine2d.glyph.{glyph_data, glyph_height, glyph_advance, render_text_to_buffer}
 use std.common.string_core.{char_from_code}
 use std.gpu.engine2d.virtio_gpu_surface.{VirtioGpu2DSurface}
 use std.gpu.engine2d.backend_emu.{
+    emu_draw_rect, emu_draw_line, emu_draw_circle, emu_draw_circle_filled,
+    emu_draw_triangle_filled, emu_draw_gradient_rect, emu_draw_rounded_rect,
     emu_draw_ellipse, emu_draw_ellipse_filled,
     emu_draw_arc, emu_draw_bezier,
     emu_draw_polygon_filled, emu_draw_polyline,
     emu_draw_rect_thick, emu_draw_circle_thick, emu_draw_rounded_rect_outline,
     emu_draw_gradient_rect_h, emu_draw_radial_gradient,
-    emu_draw_rect_blend, emu_draw_image_blend,
+    emu_draw_image_blend,
     emu_draw_image_scaled,
     emu_draw_triangle_outline,
     emu_draw_blur_rect, emu_draw_shadow_rect,
@@ -190,165 +192,40 @@ impl RenderBackend for VirtioGpuBackend:
                 i = i + 1
 
     me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
-        # Top edge
-        _vg_hline(self, x, y, w, color)
-        # Bottom edge
-        _vg_hline(self, x, y + h - 1, w, color)
-        # Left edge
-        _vg_vline(self, x, y, h, color)
-        # Right edge
-        _vg_vline(self, x + w - 1, y, h, color)
+        emu_draw_rect(self, x, y, w, h, color)
 
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
+        if color < 0xFF000000u32:
+            _vg_blend_rect(self, x, y, w, h, color)
+            return
         var row = y
         while row < y + h:
             _vg_hline(self, x, row, w, color)
             row = row + 1
 
     me draw_line(x1: i32, y1: i32, x2: i32, y2: i32, color: u32, thickness: i32):
-        if thickness <= 1:
+        if thickness <= 1 and color_a(color) == 255:
             _vg_bresenham(self, x1, y1, x2, y2, color)
         else:
-            val half = thickness / 2
-            var offset = -half
-            var adx = x2 - x1
-            if adx < 0:
-                adx = -adx
-            var ady = y2 - y1
-            if ady < 0:
-                ady = -ady
-            while offset <= half:
-                if adx >= ady:
-                    _vg_bresenham(self, x1, y1 + offset, x2, y2 + offset, color)
-                else:
-                    _vg_bresenham(self, x1 + offset, y1, x2 + offset, y2, color)
-                offset = offset + 1
+            emu_draw_line(self, x1, y1, x2, y2, color, thickness)
 
     me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
-        if r < 0:
-            return
-        var px = r
-        var py = 0
-        var d = 1 - r
-        while px >= py:
-            _vg_set_pixel(self, cx + px, cy + py, color)
-            _vg_set_pixel(self, cx - px, cy + py, color)
-            _vg_set_pixel(self, cx + px, cy - py, color)
-            _vg_set_pixel(self, cx - px, cy - py, color)
-            _vg_set_pixel(self, cx + py, cy + px, color)
-            _vg_set_pixel(self, cx - py, cy + px, color)
-            _vg_set_pixel(self, cx + py, cy - px, color)
-            _vg_set_pixel(self, cx - py, cy - px, color)
-            py = py + 1
-            if d <= 0:
-                d = d + 2 * py + 1
-            else:
-                px = px - 1
-                d = d + 2 * py - 2 * px + 1
+        if r > 0:
+            emu_draw_circle(self, cx, cy, r, color)
 
     me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
-        if r < 0:
-            return
-        var px = r
-        var py = 0
-        var d = 1 - r
-        while px >= py:
-            _vg_hline(self, cx - px, cy + py, 2 * px + 1, color)
-            _vg_hline(self, cx - px, cy - py, 2 * px + 1, color)
-            _vg_hline(self, cx - py, cy + px, 2 * py + 1, color)
-            _vg_hline(self, cx - py, cy - px, 2 * py + 1, color)
-            py = py + 1
-            if d <= 0:
-                d = d + 2 * py + 1
-            else:
-                px = px - 1
-                d = d + 2 * py - 2 * px + 1
+        if r > 0:
+            emu_draw_circle_filled(self, cx, cy, r, color)
 
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
-        if w <= 0 or h <= 0:
-            return
-        var r = radius
-        if r < 0:
-            r = 0
-        if r > w / 2:
-            r = w / 2
-        if r > h / 2:
-            r = h / 2
-        # Straight edges
-        _vg_hline(self, x + r, y, w - 2 * r, color)
-        _vg_hline(self, x + r, y + h - 1, w - 2 * r, color)
-        _vg_vline(self, x, y + r, h - 2 * r, color)
-        _vg_vline(self, x + w - 1, y + r, h - 2 * r, color)
-        # Corner arcs
-        _vg_corner_arc(self, x + r, y + r, r, color, -1, -1)
-        _vg_corner_arc(self, x + w - 1 - r, y + r, r, color, 1, -1)
-        _vg_corner_arc(self, x + r, y + h - 1 - r, r, color, -1, 1)
-        _vg_corner_arc(self, x + w - 1 - r, y + h - 1 - r, r, color, 1, 1)
+        """Draw a filled rounded rectangle, as every other backend does."""
+        emu_draw_rounded_rect(self, x, y, w, h, radius, color)
 
     me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32):
-        # Sort vertices by y
-        var vx1 = x1
-        var vy1 = y1
-        var vx2 = x2
-        var vy2 = y2
-        var vx3 = x3
-        var vy3 = y3
-        if vy1 > vy2:
-            var tx = vx1
-            var ty = vy1
-            vx1 = vx2
-            vy1 = vy2
-            vx2 = tx
-            vy2 = ty
-        if vy2 > vy3:
-            var tx = vx2
-            var ty = vy2
-            vx2 = vx3
-            vy2 = vy3
-            vx3 = tx
-            vy3 = ty
-        if vy1 > vy2:
-            var tx = vx1
-            var ty = vy1
-            vx1 = vx2
-            vy1 = vy2
-            vx2 = tx
-            vy2 = ty
-        # Upper half
-        var y = vy1
-        while y <= vy2:
-            val xa = _vg_edge_x(vx1, vy1, vx3, vy3, y)
-            val xb = _vg_edge_x(vx1, vy1, vx2, vy2, y)
-            var left = xa
-            var right = xb
-            if left > right:
-                left = xb
-                right = xa
-            _vg_hline(self, left, y, right - left + 1, color)
-            y = y + 1
-        # Lower half
-        y = vy2 + 1
-        while y <= vy3:
-            val xa = _vg_edge_x(vx1, vy1, vx3, vy3, y)
-            val xb = _vg_edge_x(vx2, vy2, vx3, vy3, y)
-            var left = xa
-            var right = xb
-            if left > right:
-                left = xb
-                right = xa
-            _vg_hline(self, left, y, right - left + 1, color)
-            y = y + 1
+        emu_draw_triangle_filled(self, x1, y1, x2, y2, x3, y3, color)
 
     me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
-        if w <= 0 or h <= 0:
-            return
-        val denom = if h > 1: h - 1 else: 1
-        var row = 0
-        while row < h:
-            val t = _vg_i32_to_f32(row) / _vg_i32_to_f32(denom)
-            val c = lerp_color(top_color, bottom_color, t)
-            _vg_hline(self, x, y + row, w, c)
-            row = row + 1
+        emu_draw_gradient_rect(self, x, y, w, h, top_color, bottom_color)
 
     me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
         if self.direct_fb:
@@ -492,7 +369,7 @@ impl RenderBackend for VirtioGpuBackend:
         emu_draw_radial_gradient(self, cx, cy, r, center_color, edge_color)
 
     me draw_rect_blend(x: i32, y: i32, w: i32, h: i32, color: u32):
-        emu_draw_rect_blend(self, x, y, w, h, color)
+        _vg_blend_rect(self, x, y, w, h, color)
 
     me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         emu_draw_image_blend(self, x, y, w, h, pixels)
@@ -618,18 +495,28 @@ fn total_pixels_to_bytes(width: i32, height: i32) -> u64:
 # Line Drawing
 # ============================================================================
 
+fn _vg_blend_rect(mut backend: VirtioGpuBackend, x: i32, y: i32, w: i32, h: i32, color: u32):
+    """Blend in place: a smooth corner is many fills of one pixel, and each would
+    copy the whole frame through the default region read."""
+    if w <= 0 or h <= 0 or color_a(color) == 0:
+        return
+    val x0 = if x > 0: x else: 0
+    val y0 = if y > 0: y else: 0
+    val x1 = if x.to_i64() + w.to_i64() < backend.w.to_i64(): x + w else: backend.w
+    val y1 = if y.to_i64() + h.to_i64() < backend.h.to_i64(): y + h else: backend.h
+    var py = y0
+    while py < y1:  # cpu-lane-loop-ok: this backend has no other way to its pixels
+        var px = x0
+        while px < x1:  # cpu-lane-loop-ok: as above
+            _vg_set_pixel(backend, px, py, blend_solid(color, _vg_get_pixel(backend, px, py)))
+            px = px + 1
+        py = py + 1
+
 fn _vg_hline(backend: VirtioGpuBackend, x: i32, y: i32, length: i32, color: u32):
     """Draw a horizontal line from (x, y) for `length` pixels."""
     var i = 0
     while i < length:
         _vg_set_pixel(backend, x + i, y, color)
-        i = i + 1
-
-fn _vg_vline(backend: VirtioGpuBackend, x: i32, y: i32, length: i32, color: u32):
-    """Draw a vertical line from (x, y) for `length` pixels."""
-    var i = 0
-    while i < length:
-        _vg_set_pixel(backend, x, y + i, color)
         i = i + 1
 
 fn _vg_bresenham(backend: VirtioGpuBackend, x1: i32, y1: i32, x2: i32, y2: i32, color: u32):
@@ -663,37 +550,12 @@ fn _vg_bresenham(backend: VirtioGpuBackend, x1: i32, y1: i32, x2: i32, y2: i32, 
 # Corner Arc (for rounded rectangles)
 # ============================================================================
 
-fn _vg_corner_arc(backend: VirtioGpuBackend, cx: i32, cy: i32, r: i32, color: u32, sx: i32, sy: i32):
-    """Draw a quarter-circle arc at corner (cx, cy) with direction (sx, sy)."""
-    var px = r
-    var py = 0
-    var d = 1 - r
-    while px >= py:
-        _vg_set_pixel(backend, cx + px * sx, cy + py * sy, color)
-        _vg_set_pixel(backend, cx + py * sx, cy + px * sy, color)
-        py = py + 1
-        if d <= 0:
-            d = d + 2 * py + 1
-        else:
-            px = px - 1
-            d = d + 2 * py - 2 * px + 1
-
 # ============================================================================
 # Triangle Edge Interpolation
 # ============================================================================
-
-fn _vg_edge_x(x1: i32, y1: i32, x2: i32, y2: i32, y: i32) -> i32:
-    """Compute x coordinate on edge from (x1,y1)-(x2,y2) at scanline y."""
-    val dy = y2 - y1
-    if dy == 0:
-        return x1
-    x1 + (x2 - x1) * (y - y1) / dy
 
 # Text rendering now uses shared glyph module (std.gpu.engine2d.glyph)
 
 # ============================================================================
 # Conversion Helper
 # ============================================================================
-
-fn _vg_i32_to_f32(v: i32) -> f32:
-    v as f32

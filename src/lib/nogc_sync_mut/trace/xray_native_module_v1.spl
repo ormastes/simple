@@ -153,9 +153,15 @@ fn xray_read_u32_v1(address: i64) -> i64:
     val bytes = xray_read_bytes_v1(address, 4)
     bytes_read_le_at(bytes, 0, 4) as i64
 
+val XRAY_MAX_IMAGE_BYTES_V1: i64 = 67108864
+val XRAY_MAX_MAPS_FILE_BYTES_V1: i64 = 4194304
+val XRAY_I64_MAX_V1: i64 = 9223372036854775807
+
 fn xray_mapping_containing_v1(mappings: [XrayProcMappingV1], address: i64, length: i64) -> XrayProcMappingV1?:
+    if length < 0:
+        return None
     for mapping in mappings:
-        if address >= mapping.start and address + length <= mapping.end:
+        if address >= mapping.start and address <= mapping.end and length <= mapping.end - address:
             return Some(mapping)
     None
 
@@ -177,9 +183,13 @@ fn xray_build_identity_v1(build_id: [u8]) -> text:
 # inconsistency is Err(InvalidMap) and nothing is admitted.
 pub fn xray_native_locate_module_v1(path: text, module_instance: u64, page_size: i64
         ) -> Result<XrayNativeLoadedModuleV1, TraceFailureV1>:
+    if path.trim() == "" or path.contains("\0") or path.contains("\r") or path.contains("\n"):
+        return Err(TraceFailureV1.InvalidArgument)
     if module_instance == 0 or page_size < 4096 or (page_size & (page_size - 1)) != 0:
         return Err(TraceFailureV1.InvalidArgument)
     val maps_text = file_read("/proc/self/maps")
+    if maps_text.byte_len() > XRAY_MAX_MAPS_FILE_BYTES_V1:
+        return Err(TraceFailureV1.ResourceExhausted)
     var mappings: [XrayProcMappingV1] = []
     for line in maps_text.split("\n"):
         match xray_proc_maps_line_v1(line):
@@ -229,11 +239,18 @@ pub fn xray_native_locate_module_v1(path: text, module_instance: u64, page_size:
         case None: return Err(TraceFailureV1.InvalidMap)
     if not code.executable or code.writable: return Err(TraceFailureV1.InvalidMap)
 
-    val low = if map_address < code.start: map_address else: code.start
+    val low_map = if map_address < map_mapping.start: map_address else: map_mapping.start
+    val low = if low_map < code.start: low_map else: code.start
     val image_base = low - (low % page_size)
+    if section_size > XRAY_MAX_IMAGE_BYTES_V1 or map_address > XRAY_I64_MAX_V1 - section_size:
+        return Err(TraceFailureV1.InvalidMap)
     val map_end = map_address + section_size
     val image_end = if map_end > code.end: map_end else: code.end
+    if image_end < image_base or image_end - image_base > XRAY_MAX_IMAGE_BYTES_V1:
+        return Err(TraceFailureV1.ResourceExhausted)
     val image_size = image_end - image_base
+    if code.end < code.start or code.end - code.start > XRAY_MAX_IMAGE_BYTES_V1:
+        return Err(TraceFailureV1.ResourceExhausted)
     var image: [u8] = []
     for index in 0..image_size: image.push(0u8)
     for index in 0..section_size: image[map_address - image_base + index] = map_bytes[index]
@@ -266,6 +283,8 @@ pub fn xray_native_locate_module_v1(path: text, module_instance: u64, page_size:
         val last_site = map.sites[(function.first_site as i64) + (function.site_count as i64) - 2]
         val start = text_address + (first_site.text_offset as i64)
         val end = text_address + (last_site.text_offset as i64) + isa.sled_bytes
+        if start < image_base or end < start:
+            return Err(TraceFailureV1.InvalidMap)
         functions.push(TraceNativeFunctionV1(function_id: function.local_fn_id,
             offset: (start - image_base) as u64, size: (end - start) as u64))
     val manifest = TraceNativeMapV1(schema: 1, module_instance: module_instance, manifest_incarnation: 1,
@@ -294,6 +313,8 @@ impl XrayNativeDlModuleV1:
     # RTLD_NOW. Err(InstrumentationAbsent) when the module carries no resident
     # runtime (it was not linked as an --xray native build).
     static fn open(path: text) -> Result<XrayNativeDlModuleV1, TraceFailureV1>:
+        if path.trim() == "" or path.contains("\0") or path.contains("\r") or path.contains("\n"):
+            return Err(TraceFailureV1.InvalidArgument)
         val handle = unsafe(capabilities: [ffi]): rt_host_dynlib_open(path, XRAY_DLOPEN_NOW_V1)
         if handle == 0: return Err(TraceFailureV1.InvalidArgument)
         val register_entry = unsafe(capabilities: [ffi]): rt_host_dynlib_symbol(handle, "simple_xray_native_register_module_v1")
@@ -302,6 +323,7 @@ impl XrayNativeDlModuleV1:
         Ok(XrayNativeDlModuleV1(handle: handle, register_entry: register_entry, install_entry: install_entry))
 
     fn symbol(name: text) -> i64:
+        if self.handle == 0: return 0
         unsafe(capabilities: [ffi]): rt_host_dynlib_symbol(self.handle, name)
 
     # Register an admitted module's map with the resident runtime (control

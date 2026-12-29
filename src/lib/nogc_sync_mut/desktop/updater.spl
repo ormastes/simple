@@ -11,6 +11,26 @@ use std.common.install.update_contract_v1.{
     semver_text_is_newer_v1, update_strip_terminal_controls_v1
 }
 use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.desktop.shell_open.{is_safe_open_url}
+
+val UPDATE_MAX_FEED_BYTES: i64 = 1048576
+val UPDATE_MAX_PATH_BYTES: i64 = 4096
+
+fn _is_safe_update_dest_path(path: text) -> bool:
+    val n = path.byte_len()
+    if n <= 0 or n > UPDATE_MAX_PATH_BYTES:
+        return false
+    if path.starts_with("-"):
+        return false
+    if path == ".." or path.starts_with("../") or path.contains("/../") or path.ends_with("/.."):
+        return false
+    var i = 0
+    while i < n:
+        val b = path.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
 
 struct UpdateInfo:
     version: text
@@ -24,6 +44,8 @@ struct UpdateConfig:
     auto_download: bool
 
 pub fn suggest_update_from_feed(body: text, current_version: text) -> Result<UpdateInfo, NotSupported>:
+    if body.byte_len() > UPDATE_MAX_FEED_BYTES:
+        return Err(NotSupported.new("update feed exceeds maximum allowed size"))
     var version = ""
     var url = ""
     var notes = ""
@@ -50,7 +72,9 @@ pub fn suggest_update_from_feed(body: text, current_version: text) -> Result<Upd
     Ok(UpdateInfo(version: version, url: url, release_notes: notes, mandatory: mandatory))
 
 fn check_for_update(config: UpdateConfig) -> Result<UpdateInfo, NotSupported>:
-    val result = process_run("curl", ["-s", "-f", config.feed_url])
+    if not is_safe_open_url(config.feed_url):
+        return Err(NotSupported.new("rejected unsafe update feed URL"))
+    val result = process_run("curl", ["-s", "-f", "--", config.feed_url])
     if result.2 != 0:
         return Err(NotSupported.new("failed to fetch update feed: " + result.1))
     suggest_update_from_feed(result.0, config.current_version)
@@ -58,7 +82,11 @@ fn check_for_update(config: UpdateConfig) -> Result<UpdateInfo, NotSupported>:
 fn download_update(info: UpdateInfo, dest_path: text) -> Result<bool, NotSupported>:
     if info.url == "":
         return Err(NotSupported.new("no download URL in update info"))
-    val result = process_run("curl", ["-s", "-f", "-o", dest_path, info.url])
+    if not is_safe_open_url(info.url):
+        return Err(NotSupported.new("rejected unsafe update download URL"))
+    if not _is_safe_update_dest_path(dest_path):
+        return Err(NotSupported.new("rejected unsafe update destination path"))
+    val result = process_run("curl", ["-s", "-f", "-o", dest_path, "--", info.url])
     if result.2 != 0:
         return Err(NotSupported.new("download failed: " + result.1))
     Ok(true)

@@ -29,6 +29,9 @@ fn _sqrt(x: f64) -> f64:
     """Square root of x."""
     unsafe(capabilities: [ffi]): rt_math_sqrt(x)
 
+fn _f64_finite(v: f64) -> bool:
+    v == v and v <= 1.7976931348623157e308 and v >= -1.7976931348623157e308
+
 fn _tan(x: f64) -> f64:
     val c = _cos(x)
     if c == 0.0:
@@ -93,8 +96,23 @@ impl Vec3:
         _sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
 
     fn normalized() -> Vec3:
-        val len = self.length()
-        if len > 0.0:
+        var len = self.length()
+        if not _f64_finite(len) and _f64_finite(self.x) and _f64_finite(self.y) and _f64_finite(self.z):
+            val ax = if self.x < 0.0: 0.0 - self.x else: self.x
+            val ay = if self.y < 0.0: 0.0 - self.y else: self.y
+            val az = if self.z < 0.0: 0.0 - self.z else: self.z
+            var max_c = if ax > ay: ax else: ay
+            if az > max_c:
+                max_c = az
+            if max_c > 0.0:
+                val sx = self.x / max_c
+                val sy = self.y / max_c
+                val sz = self.z / max_c
+                val slen = _sqrt(sx * sx + sy * sy + sz * sz)
+                if slen > 0.0 and _f64_finite(slen):
+                    return Vec3(x: sx / slen, y: sy / slen, z: sz / slen)
+            return Vec3.zero()
+        if len > 0.0 and _f64_finite(len):
             Vec3(x: self.x / len, y: self.y / len, z: self.z / len)
         else:
             Vec3.zero()
@@ -134,7 +152,12 @@ pub class Mat3:
 
 impl Mat3:
     fn get(row: i64, col: i64) -> f64:
-        self.data[row * 3 + col]
+        if row < 0 or row > 2 or col < 0 or col > 2:
+            return 0.0
+        val idx = row * 3 + col
+        if idx >= self.data.len():
+            return 0.0
+        self.data[idx]
 
     fn to_string() -> text:
         "Mat3([...])"
@@ -176,7 +199,13 @@ pub class Mat4:
         ])
 
     static fn perspective(fov: Angle, aspect: f64, near: f64, far: f64) -> Mat4:
-        val f = 1.0 / _tan(fov.radians / 2.0)
+        val pi = 3.141592653589793
+        if not (fov.radians > 0.0 and fov.radians < pi) or not _f64_finite(aspect) or aspect == 0.0 or not _f64_finite(near) or not _f64_finite(far) or near == far:
+            return Mat4.identity()
+        val half_tan = _tan(fov.radians / 2.0)
+        if not _f64_finite(half_tan) or half_tan == 0.0:
+            return Mat4.identity()
+        val f = 1.0 / half_tan
         val nf = 1.0 / (near - far)
         Mat4(data: [
             f / aspect, 0.0, 0.0,                  0.0,
@@ -186,6 +215,10 @@ pub class Mat4:
         ])
 
     static fn orthographic(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) -> Mat4:
+        if not _f64_finite(left) or not _f64_finite(right) or not _f64_finite(bottom) or not _f64_finite(top) or not _f64_finite(near) or not _f64_finite(far):
+            return Mat4.identity()
+        if right == left or top == bottom or far == near:
+            return Mat4.identity()
         Mat4(data: [
             2.0 / (right - left), 0.0,                  0.0,                 0.0 - (right + left) / (right - left),
             0.0,                  2.0 / (top - bottom), 0.0,                 0.0 - (top + bottom) / (top - bottom),
@@ -206,7 +239,12 @@ pub class Mat4:
 
 impl Mat4:
     fn get(row: i64, col: i64) -> f64:
-        self.data[row * 4 + col]
+        if row < 0 or row > 3 or col < 0 or col > 3:
+            return 0.0
+        val idx = row * 4 + col
+        if idx >= self.data.len():
+            return 0.0
+        self.data[idx]
 
     fn mul(other: Mat4) -> Mat4:
         var out: [f64] = []
@@ -296,7 +334,7 @@ impl Mat4:
         var abs_det = det
         if abs_det < 0.0:
             abs_det = 0.0 - abs_det
-        if abs_det < 0.000000000001:
+        if not (abs_det >= 0.000000000001) or not _f64_finite(det):
             return Mat4.identity()
         val d = 1.0 / det
 
@@ -351,6 +389,8 @@ pub class Quaternion:
         val m00 = m.get(0, 0)
         val m11 = m.get(1, 1)
         val m22 = m.get(2, 2)
+        if not _f64_finite(m00) or not _f64_finite(m11) or not _f64_finite(m22):
+            return Quaternion.identity()
         val tr = m00 + m11 + m22
         if tr >= m00 and tr >= m11 and tr >= m22:
             val s = _sqrt(tr + 1.0) * 2.0

@@ -54,35 +54,82 @@ pub fn dual_run_run_id() -> text:
     val id = env_get("DUAL_RUN_ID")
     if id != "": id else: "{time_now_unix_micros()}"
 
-fn _quote(s: text) -> text:
-    var out = ""
+fn _sanitize_line_token(s: text) -> text:
+    val n = s.byte_len()
     var i = 0
-    while i < s.byte_len():
-        val c = s.substring(i, i + 1)
-        if c == "\"" or c == "\\":
-            out = out + "\\"
-        if c == "\n":
-            out = out + " "
-        else:
-            out = out + c
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            break
         i = i + 1
-    "\"{out}\""
+    if i == n:
+        return s
+    var parts: [text] = []
+    if i > 0:
+        parts.push(s.slice(0, i))
+    var span_start = i
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            parts.push(" ")
+            span_start = i + 1
+        i = i + 1
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
+    parts.join("")
+
+fn _quote(s: text) -> text:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127 or b == 34 or b == 92:
+            break
+        i = i + 1
+    if i == n:
+        return "\"{s}\""
+    var parts: [text] = ["\""]
+    if i > 0:
+        parts.push(s.slice(0, i))
+    var span_start = i
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127 or b == 34 or b == 92:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            if b == 34:
+                parts.push("\\\"")
+            elif b == 92:
+                parts.push("\\\\")
+            else:
+                parts.push(" ")
+            span_start = i + 1
+        i = i + 1
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
+    parts.push("\"")
+    parts.join("")
 
 fn _unquote(s: text) -> text:
     val t = s.trim()
     val n = t.byte_len()
     if n >= 2 and t.starts_with("\"") and t.ends_with("\""):
-        var out = ""
+        var parts: [text] = []
         var i = 1
+        var span_start = 1
         while i < n - 1:
-            val c = t.substring(i, i + 1)
-            if c == "\\" and i + 1 < n - 1:
+            if t.byte_at(i) == 92 and i + 1 < n - 1:
+                if i > span_start:
+                    parts.push(t.slice(span_start, i))
                 i = i + 1
-                out = out + t.substring(i, i + 1)
-            else:
-                out = out + c
+                parts.push(t.slice(i, i + 1))
+                span_start = i + 1
             i = i + 1
-        return out
+        if span_start < n - 1:
+            parts.push(t.slice(span_start, n - 1))
+        return parts.join("")
     t
 
 fn _to_i64(s: text) -> i64:
@@ -102,7 +149,11 @@ fn _to_i64(s: text) -> i64:
     if neg: 0 - acc else: acc
 
 pub fn dual_ledger_row_text(row: LedgerRow) -> text:
-    "  - pair: {row.pair}\n    mode: {row.mode}\n    run_id: {row.run_id}\n    cases: {row.cases}\n    mismatches: {row.mismatches}\n    first_mismatch_repr: {_quote(row.first_mismatch_repr)}\n    binary_identity: {row.binary_identity}\n"
+    val pair = _sanitize_line_token(row.pair)
+    val mode = _sanitize_line_token(row.mode)
+    val run_id = _sanitize_line_token(row.run_id)
+    val binary_identity = _sanitize_line_token(row.binary_identity)
+    "  - pair: {pair}\n    mode: {mode}\n    run_id: {run_id}\n    cases: {row.cases}\n    mismatches: {row.mismatches}\n    first_mismatch_repr: {_quote(row.first_mismatch_repr)}\n    binary_identity: {binary_identity}\n"
 
 fn _dir_of(path: text) -> text:
     val idx = path.last_index_of("/")

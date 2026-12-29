@@ -3,8 +3,60 @@
 use common.ui.capability.{NotSupported}
 use std.nogc_sync_mut.sffi.system.{process_run, sffi_env_get}
 
-use std.io_runtime.{platform_name}
-use std.io_runtime.{getpid}
+use std.io_runtime.{platform_name, getpid, file_exists, file_read, file_write, file_delete}
+
+val LIFECYCLE_MAX_APP_ID_BYTES: i64 = 128
+val LIFECYCLE_MAX_PATH_BYTES: i64 = 4096
+
+fn sanitize_app_id(app_id: text) -> text:
+    val total = app_id.byte_len()
+    val limit = if total < LIFECYCLE_MAX_APP_ID_BYTES: total else: LIFECYCLE_MAX_APP_ID_BYTES
+    var parts: [text] = []
+    var i = 0
+    while i < limit:
+        val b = app_id.byte_at(i)
+        val is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        val is_digit = b >= 48 and b <= 57
+        val is_ok = is_alpha or is_digit or b == 45 or b == 95
+        if is_ok:
+            parts.push(app_id.slice(i, i + 1))
+        else:
+            parts.push("_")
+        i = i + 1
+    var out = parts.join("")
+    while out.starts_with("-") or out.starts_with("."):
+        out = out.slice(1, out.byte_len())
+    if out == "":
+        return "app"
+    out
+
+fn is_safe_lock_path(lp: text) -> bool:
+    val n = lp.byte_len()
+    if n <= 0 or n > LIFECYCLE_MAX_PATH_BYTES:
+        return false
+    if lp.starts_with("-"):
+        return false
+    if lp == ".." or lp.starts_with("../") or lp.contains("/../") or lp.ends_with("/.."):
+        return false
+    var i = 0
+    while i < n:
+        val b = lp.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
+fn is_valid_pid_text(s: text) -> bool:
+    val n = s.byte_len()
+    if n <= 0 or n > 12:
+        return false
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    (s.to_int() ?? 0) > 0
 
 enum LifecycleEvent:
     Ready
@@ -28,9 +80,10 @@ class AppLifecycle:
 
     static fn new(app_id: text) -> AppLifecycle:
         val runtime_dir = sffi_env_get("XDG_RUNTIME_DIR") ?? ""
-        var lock = "/tmp/simple-{app_id}.lock"
-        if runtime_dir != "":
-            lock = "{runtime_dir}/simple-{app_id}.lock"
+        val safe_id = sanitize_app_id(app_id)
+        var lock = "/tmp/simple-{safe_id}.lock"
+        if runtime_dir != "" and is_safe_lock_path(runtime_dir):
+            lock = "{runtime_dir}/simple-{safe_id}.lock"
         AppLifecycle(
             phase: AppPhase.Initializing,
             app_id: app_id,
@@ -39,11 +92,15 @@ class AppLifecycle:
         )
 
     fn on(self, ev: LifecycleEvent, handler_id: text) -> AppLifecycle:
+        var next_handlers: [(LifecycleEvent, text)] = []
+        for pair in self.handlers:
+            next_handlers.push(pair)
+        next_handlers.push((ev, handler_id))
         AppLifecycle(
             phase: self.phase,
             app_id: self.app_id,
             lock_path: self.lock_path,
-            handlers: self.handlers + [(ev, handler_id)]
+            handlers: next_handlers
         )
 
     fn get_handlers(self, ev: LifecycleEvent) -> [text]:
@@ -51,7 +108,7 @@ class AppLifecycle:
         val ev_name = lifecycle_event_name(ev)
         for pair in self.handlers:
             if lifecycle_event_name(pair.0) == ev_name:
-                result = result + [pair.1]
+                result.push(pair.1)
         result
 
     fn set_phase(self, new_phase: AppPhase) -> AppLifecycle:
@@ -73,27 +130,28 @@ fn lifecycle_event_name(ev: LifecycleEvent) -> text:
         LifecycleEvent.Resume: "Resume"
 
 fn acquire_single_instance_lock(lifecycle: AppLifecycle) -> Result<bool, NotSupported>:
-    val pid = getpid()
     val lp = lifecycle.lock_path
-    val cmd = "echo " + "{pid}" + " > " + lp
-    val result = process_run("/bin/sh", ["-c", cmd])
-    if result.2 == 0:
-        Ok(true)
-    else:
-        Ok(false)
+    if not is_safe_lock_path(lp):
+        return Err(NotSupported.new("invalid single-instance lock path"))
+    val pid = getpid()
+    Ok(file_write(lp, "{pid}\n"))
 
 fn release_single_instance_lock(lifecycle: AppLifecycle) -> Result<bool, NotSupported>:
     val lp = lifecycle.lock_path
-    val result = process_run("/bin/sh", ["-c", "rm -f " + lp])
-    Ok(result.2 == 0)
+    if not is_safe_lock_path(lp):
+        return Err(NotSupported.new("invalid single-instance lock path"))
+    if not file_exists(lp):
+        return Ok(true)
+    Ok(file_delete(lp))
 
 fn is_single_instance(lifecycle: AppLifecycle) -> bool:
     val lp = lifecycle.lock_path
-    val result = process_run("/bin/sh", ["-c", "test -f " + lp + " && cat " + lp])
-    if result.2 != 0:
+    if not is_safe_lock_path(lp):
+        return false
+    if not file_exists(lp):
         return true
-    val existing_pid = result.0
-    if existing_pid == "":
+    val existing_pid = file_read(lp).trim()
+    if existing_pid == "" or not is_valid_pid_text(existing_pid):
         return true
-    val check = process_run("/bin/sh", ["-c", "kill -0 " + existing_pid + " 2>/dev/null"])
+    val check = process_run("kill", ["-0", existing_pid])
     check.2 != 0

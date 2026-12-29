@@ -45,6 +45,8 @@ struct _SurfaceGenEntry:
     owner_id: text
     generation: u64
 
+val MAX_TOPIC_MAILBOXES: i64 = 256
+
 class UiEventBackpressureRouter:
     """Lane-aware UI event admission router with coalescing and mailbox backpressure."""
     ordered_cap: i32
@@ -101,6 +103,13 @@ impl UiEventBackpressureRouter:
         0u64
 
     me subscribe_topic(subscriber_id: text, topic: text, capacity: i32):
+        if subscriber_id == "" or topic == "":
+            return
+        for existing in self.mailboxes:
+            if existing.subscriber_id == subscriber_id and existing.topic == topic:
+                return
+        if self.mailboxes.len() >= MAX_TOPIC_MAILBOXES:
+            return
         var cap = capacity
         if cap < 1:
             cap = 8
@@ -115,6 +124,14 @@ impl UiEventBackpressureRouter:
         ))
 
     me admit(env: CompactEventEnvelope) -> EventAdmissionReceipt:
+        if env.action_depth < 0:
+            return EventAdmissionReceipt(
+                accepted: false,
+                coalesced: false,
+                receipt_id: 0u64,
+                reason: "invalid_action_depth",
+                needs_resync: false
+            )
         if env.action_depth > self.max_action_depth:
             return EventAdmissionReceipt(
                 accepted: false,
@@ -179,6 +196,14 @@ impl UiEventBackpressureRouter:
                             reason: "coalesced",
                             needs_resync: false
                         )
+                if self.continuous_queue.len() >= self.ordered_cap:
+                    return EventAdmissionReceipt(
+                        accepted: false,
+                        coalesced: false,
+                        receipt_id: 0u64,
+                        reason: "continuous_lane_full",
+                        needs_resync: true
+                    )
                 self.continuous_queue = self.continuous_queue.push(env)
                 return EventAdmissionReceipt(
                     accepted: true,
@@ -255,6 +280,14 @@ impl UiEventBackpressureRouter:
                 )
 
     me enqueue_followup(env: CompactEventEnvelope) -> EventAdmissionReceipt:
+        if env.action_depth < 0:
+            return EventAdmissionReceipt(
+                accepted: false,
+                coalesced: false,
+                receipt_id: 0u64,
+                reason: "invalid_action_depth",
+                needs_resync: false
+            )
         if env.action_depth > self.max_action_depth:
             return EventAdmissionReceipt(
                 accepted: false,
@@ -262,6 +295,14 @@ impl UiEventBackpressureRouter:
                 receipt_id: 0u64,
                 reason: "cycle_depth_exceeded",
                 needs_resync: false
+            )
+        if self.followup_queue.len() >= self.ordered_cap:
+            return EventAdmissionReceipt(
+                accepted: false,
+                coalesced: false,
+                receipt_id: 0u64,
+                reason: "followup_lane_full",
+                needs_resync: true
             )
         self.followup_queue = self.followup_queue.push(env)
         EventAdmissionReceipt(

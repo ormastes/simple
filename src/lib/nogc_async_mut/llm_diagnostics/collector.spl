@@ -21,6 +21,13 @@ use std.nogc_async_mut.llm_diagnostics.hook_handler.{
 }
 use std.nogc_async_mut.llm_diagnostics.token_estimator.{truncate_content}
 
+# --- Bounds ---
+
+const DIAG_MAX_EVENTS: i64 = 10000
+const DIAG_MAX_PENDING_TOOLS: i64 = 1024
+const DIAG_MAX_MCP_CALLS_PER_SERVER: i64 = 1000
+const DIAG_MAX_AGENTS: i64 = 1024
+
 # --- Module State ---
 
 var DIAG_INITIALIZED: bool = false
@@ -68,8 +75,9 @@ fn diag_push_event(event: DiagEvent):
     if not DIAG_CONFIG.capture_content:
         stored.data = ""
 
-    DIAG_EVENTS.push(stored)
-    DIAG_SESSION.events.push(stored)
+    if DIAG_EVENTS.len() < DIAG_MAX_EVENTS:
+        DIAG_EVENTS.push(stored)
+        DIAG_SESSION.events.push(stored)
 
     # Compare by `if`: in a `match`, both compilers bind the name of a text
     # constant, so its first arm took every event.
@@ -92,6 +100,8 @@ fn handle_session_start(event: DiagEvent):
     DIAG_SESSION.start_time = event.timestamp
 
 fn handle_tool_pre(event: DiagEvent):
+    if DIAG_PENDING_TOOLS.len() >= DIAG_MAX_PENDING_TOOLS:
+        return
     val tc = parse_tool_call_from_pre(event.data)
     DIAG_PENDING_TOOLS.push(tc.tool_use_id)
     DIAG_PENDING_CALLS.push(tc)
@@ -128,6 +138,8 @@ fn handle_tool_failure(event: DiagEvent):
     record_completed_tool(tc)
 
 fn handle_subagent_start(event: DiagEvent):
+    if DIAG_AGENTS.len() >= DIAG_MAX_AGENTS:
+        return
     val parsed = parse_subagent_start(event.data)
     val agent_id = parsed.0
     val agent_type = parsed.1
@@ -165,7 +177,8 @@ fn update_mcp_stats(tc: ToolCall):
             DIAG_MCP_STATS[i].total_latency_ms = DIAG_MCP_STATS[i].total_latency_ms + tool_call_latency(tc)
             DIAG_MCP_STATS[i].estimated_request_tokens = DIAG_MCP_STATS[i].estimated_request_tokens + tc.estimated_request_tokens
             DIAG_MCP_STATS[i].estimated_response_tokens = DIAG_MCP_STATS[i].estimated_response_tokens + tc.estimated_response_tokens
-            DIAG_MCP_STATS[i].calls.push(tc)
+            if DIAG_MCP_STATS[i].calls.len() < DIAG_MAX_MCP_CALLS_PER_SERVER:
+                DIAG_MCP_STATS[i].calls.push(tc)
             return
         i = i + 1
     # New server

@@ -223,14 +223,24 @@ class EditorSceneDocument:
         true
 
     me update_gizmo_drag(dx: f64, dy: f64):
-        if not self.dragging_active or self.drag_obj_idx < 0:
+        if not self.dragging_active or self.drag_obj_idx < 0 or self.drag_obj_idx >= self.objects.len():
+            self.dragging_active = false
+            self.drag_obj_idx = -1
             return
-        self.objects[self.drag_obj_idx].pos_x = self.objects[self.drag_obj_idx].pos_x + dx
-        self.objects[self.drag_obj_idx].pos_y = self.objects[self.drag_obj_idx].pos_y + dy
+        if not is_finite_number(dx) or not is_finite_number(dy):
+            return
+        val nx = self.objects[self.drag_obj_idx].pos_x + dx
+        val ny = self.objects[self.drag_obj_idx].pos_y + dy
+        if not is_finite_number(nx) or not is_finite_number(ny):
+            return
+        self.objects[self.drag_obj_idx].pos_x = nx
+        self.objects[self.drag_obj_idx].pos_y = ny
         self.dirty = true
 
     me end_gizmo_drag():
-        if not self.dragging_active or self.drag_obj_idx < 0:
+        if not self.dragging_active or self.drag_obj_idx < 0 or self.drag_obj_idx >= self.objects.len():
+            self.dragging_active = false
+            self.drag_obj_idx = -1
             return
         val obj = self.objects[self.drag_obj_idx]
         self.undo_stack.push(GizmoDragUndoEntry(
@@ -343,7 +353,8 @@ class EditorSceneDocument:
                 val n = _entity_id_suffix(sid.substring(head.byte_len(), sid.byte_len()))
                 if n > max_n:
                     max_n = n
-        "{head}{max_n + 1}"
+        val next_n = if max_n < 9223372036854775807: max_n + 1 else: max_n
+        "{head}{next_n}"
 
     # Appends a new entity as one undoable edit. Refused (scene untouched) for a
     # non-bare id (GAME-EDIT-006), a duplicate id (GAME-EDIT-003), a missing
@@ -364,6 +375,12 @@ class EditorSceneDocument:
         for coord in [obj.pos_x, obj.pos_y, obj.pos_z]:
             if val e = self.validate_field_number(id, "position", coord, false):
                 return Err(e)
+        if val e = self.validate_field_number(id, "rot_y_deg", obj.rot_y_deg, false):
+            return Err(e)
+        if obj.has_size:
+            for dim in [obj.size_x, obj.size_y, obj.size_z]:
+                if val e = self.validate_field_number(id, "size", dim, true):
+                    return Err(e)
         val edit = SceneEntityEdit(is_add: true, indices: [self.objects.len()], objects: [obj])
         self._entity_insert(edit)
         self.entity_undo.push(edit)
@@ -386,13 +403,17 @@ class EditorSceneDocument:
             return Err(GameError.create("GAME-EDIT-007", self.scene_path, id.as_text(), "id", "no object '{id.as_text()}'"))
         val idx = self._entity_subtree_indices(id.as_text())
         var removed_ids: [text] = []
+        var removed_set: {text: bool} = {}
         var objs: [AuthoringObjectState] = []
         for i in idx:
-            removed_ids.push(self.objects[i].object_id.as_text())
+            val rid = self.objects[i].object_id.as_text()
+            removed_ids.push(rid)
+            removed_set[rid] = true
             objs.push(self.objects[i])
         for o in self.objects:
-            if not removed_ids.contains(o.object_id.as_text()) and o.requires_checkpoint != "" and removed_ids.contains(o.requires_checkpoint):
-                return Err(GameError.create("GAME-EDIT-004", self.scene_path, o.object_id.as_text(), "requires_checkpoint", "'{o.object_id.as_text()}' still references '{o.requires_checkpoint}'"))
+            val oid = o.object_id.as_text()
+            if not removed_set.contains_key(oid) and o.requires_checkpoint != "" and removed_set.contains_key(o.requires_checkpoint):
+                return Err(GameError.create("GAME-EDIT-004", self.scene_path, oid, "requires_checkpoint", "'{oid}' still references '{o.requires_checkpoint}'"))
         val edit = SceneEntityEdit(is_add: false, indices: idx, objects: objs)
         self._entity_delete(edit)
         self.entity_undo.push(edit)
@@ -400,27 +421,42 @@ class EditorSceneDocument:
         self.dirty = self.content_hash() != self.saved_hash
         Ok(removed_ids)
 
-    # Ascending indices of `root_id` and every descendant via `parent`.
+    # Ascending indices of `root_id` and every descendant via `parent` (O(N) BFS).
     fn _entity_subtree_indices(root_id: text) -> [i64]:
-        var ids: [text] = [root_id]
-        var grew = true
-        while grew:
-            grew = false
-            for o in self.objects:
-                val oid = o.object_id.as_text()
-                if not ids.contains(oid) and o.parent != "" and ids.contains(o.parent):
-                    ids.push(oid)
-                    grew = true
-        var out: [i64] = []
+        var children_by_parent: {text: [i64]} = {}
         var i: i64 = 0
         while i < self.objects.len():
-            if ids.contains(self.objects[i].object_id.as_text()):
-                out.push(i)
+            val p = self.objects[i].parent
+            if p != "":
+                var list = if children_by_parent.contains_key(p): children_by_parent[p] else: []
+                list.push(i)
+                children_by_parent[p] = list
             i = i + 1
+        var visited: {text: bool} = {}
+        visited[root_id] = true
+        var queue: [text] = [root_id]
+        var head: i64 = 0
+        while head < queue.len():
+            val cur = queue[head]
+            head = head + 1
+            if children_by_parent.contains_key(cur):
+                for ci in children_by_parent[cur]:
+                    val cid = self.objects[ci].object_id.as_text()
+                    if not visited.contains_key(cid):
+                        visited[cid] = true
+                        queue.push(cid)
+        var out: [i64] = []
+        var j: i64 = 0
+        while j < self.objects.len():
+            if visited.contains_key(self.objects[j].object_id.as_text()):
+                out.push(j)
+            j = j + 1
         out
 
     # Merges edit.objects back so each lands at its recorded index.
     me _entity_insert(edit: SceneEntityEdit):
+        if edit.indices.len() != edit.objects.len():
+            return
         val total = self.objects.len() + edit.objects.len()
         var merged: [AuthoringObjectState] = []
         var k: i64 = 0
@@ -430,19 +466,22 @@ class EditorSceneDocument:
             if k < edit.indices.len() and edit.indices[k] == p:
                 merged.push(edit.objects[k])
                 k = k + 1
-            else:
+            elif j < self.objects.len():
                 merged.push(self.objects[j])
                 j = j + 1
+            elif k < edit.objects.len():
+                merged.push(edit.objects[k])
+                k = k + 1
             p = p + 1
         self.objects = merged
 
     me _entity_delete(edit: SceneEntityEdit):
-        var gone: [text] = []
+        var gone: {text: bool} = {}
         for o in edit.objects:
-            gone.push(o.object_id.as_text())
+            gone[o.object_id.as_text()] = true
         var kept: [AuthoringObjectState] = []
         for o in self.objects:
-            if not gone.contains(o.object_id.as_text()):
+            if not gone.contains_key(o.object_id.as_text()):
                 kept.push(o)
         self.objects = kept
 
@@ -457,6 +496,8 @@ class EditorSceneDocument:
         self.history.past.len()
 
     me set_label(id: ObjectId, label: text) -> bool:
+        if label.contains("\0") or label.contains("\r") or label.contains("\n"):
+            return false
         val target = id.as_text()
         var i: i64 = 0
         while i < self.objects.len():
@@ -470,6 +511,13 @@ class EditorSceneDocument:
         false
 
     me set_asset(id: ObjectId, asset_key: text) -> bool:
+        if asset_key.contains("\0") or asset_key.contains("\r") or asset_key.contains("\n"):
+            return false
+        if asset_key.contains(".."):
+            val norm = asset_key.replace("\\", "/")
+            for seg in norm.split("/"):
+                if seg == "..":
+                    return false
         val target = id.as_text()
         var i: i64 = 0
         while i < self.objects.len():
@@ -544,13 +592,16 @@ class EditorSceneDocument:
             sess.game_test.host.close()
             sess.active = false
 
-# Decimal value of an all-digit suffix; 0 when any char is not a digit.
+# Decimal value of an all-digit suffix; 0 when any char is not a digit or overflows i64.
 fn _entity_id_suffix(s: text) -> i64:
     var n: i64 = 0
     for c in s.chars():
         if c < '0' or c > '9':
             return 0
-        n = n * 10 + (c.ord() - '0'.ord())
+        val d = c.ord() - '0'.ord()
+        if n > (9223372036854775807 - d) / 10:
+            return 0
+        n = n * 10 + d
     n
 
 # Same alphabet as schema_sdn's scene_to_sdn id check: [A-Za-z0-9_]+.

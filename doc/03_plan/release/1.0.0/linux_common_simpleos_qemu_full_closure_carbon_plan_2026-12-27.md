@@ -193,3 +193,23 @@
    - **Wave 6 (In-tree SimpleOS + QEMU):** All `22` bugs + `40` TODOs fixed and QEMU-verified (once host QEMU+OVMF is provisioned).
    - **Waves 7–8 (Frozen standalone repos):** All `47` bugs + `2` TODOs fixed & verified in `ormastes/simple-os`, `ormastes/simple-caret-suite`, and `ormastes/simple-ide` and reconciled in `ormastes/simple`.
    - **Wave 9 (HW/External Lab):** `100%` v2-reviewed; all locally verifiable items closed, physically absent hardware items honestly documented under `blocked` with zero fabricated receipts.
+
+---
+
+## 4. Final Closure Scorecard & Honest Status Update (2026-12-29 at `e0b8367e96`)
+
+- **Wave 0 (`P3b -> P4a -> P4b -> P4b-selfhost -> 9/9 Stage 5 Essentials -> check-slim-core-acceptance.shs -> P4b:internal-linker-gate`):** **100% PASS** strictly in canonical **`--compile-mode=file` (`file -> obj`)** WITHOUT `SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL=0`.
+  - `P4a` `bin/simple-debug`: `114,781,744` B (`sha256=39d35631a6334059c68cd28314a25c418d5d27da346c01d123d975e3c702f561`) + `9/9` debug `.so` + `G-P4A-DYN-SPY-SANITY` PASS
+  - `P4b` `bin/simple`: `54,234,432` B (`sha256=0cab0412b8886e9ccb4e320bea38ee8e56e44a77e63d925c07504747406108b1`) + `9/9` release `.so` + `9/9` Stage 5 tools + `check-slim-core-acceptance.shs` PASS
+  - `P4b -> P4b` `bin/simple-ilg` (with PR `#22072`): `34,350,624` B (`sha256=84dcad547913e9c8e42a783c8cd4d34b6fae52234698abe77bc48d3416ab5444`)
+  - `P4b:internal-linker-gate` `internal-linker/simple` (`SIMPLE_LINKER=internal`, `[linker] engine=internal:elf`): `102,453,568` B (`sha256=ff1110befa9fffff5c466369d99cfdb69d26cb6f4df5ae7d23d916132a838969`), `--version` -> `Simple v1.0.0-rc.1`, default Hello (`26,280` B, `b10a79dd...` -> `hello`) and `SIMPLE_LINKER=internal` Hello (`65,456` B, `22caa946...` -> `hello`) both **PASS**.
+  - Full 34-artifact SHA-256 ledger recorded in companion plan `doc/03_plan/release/1.0.0/x86_64_linux_bootstrap_sdk_compiler_lib_carbon_plan_2026-12-25.md`.
+- **Final Repo-Wide Tracking Counts on `release/1.0.0` (`e0b8367e96`):**
+  - **Bugs (`4,648` total):** **`4,160` closed**, **`0` open P0**, **`0` open P1**, `488` non-closed across all platforms/HW/QEMU/frozen repos (`252` open: `124` P2, `127` P3, `1` P4; `230` `verification_pending`: `3` P0, `53` P1, `118` P2, `56` P3; `6` blocked).
+  - **TODOs (`1,332` total):** **`918` closed**, `414` non-closed across all platforms/HW/QEMU/frozen repos (`274` open, `131` `verification_pending`, `9` blocked).
+- **Key Closures Landed in This Final Carbon Campaign (`2026-12-28`..`2026-12-29`):**
+  - **Zero open P0/P1 bugs achieved:** Closed last open P1 `native_field_of_untyped_object_reads_slot_zero_2026-12-23` (`#22038`), 3 P1 SMF + 1 P1 SCV bugs (`#21962` Batch V40 via `check-smf-image-native.shs` 22/22 PASS), 4 P1 `vp` bugs (`#22050` Batch V41), 11+ P2 compiler/seed/SimpleOS bugs (`#21923`, `#21926`, `#22064` + `ormastes/simple-os#671`, `#22067`, `#22074`, `#22076`, `#22080`, `#22096`, `#22098`, `#22116`, `#22119`), and 5 P1 TODOs (`#448`, `#1269`, `#905`, `#913`, `#790` via `#21925`, `#21927`, `#21931`, `#21947`), plus unblocked `P4b:internal-linker-gate` (`#21990`, `#22072`, `#22195`) and fixed live `coff_link_spec.spl` 48/48 PASS (`#22041`).
+- **Remaining Honest Blockers (Unchanged Host/Policy Reality):**
+  - **Wave 6B (QEMU/OVMF Live Boot):** Host lacks `qemu-system-{x86_64,riscv64,aarch64}` and `/usr/share/OVMF`; requires host provisioning or QEMU-enabled Linux runner.
+  - **Waves 7–8 (Frozen Standalone Products):** Remaining `src/os`, `simple-caret-suite`, `simple-ide`, and `simple-browser` items require upstream fixes in their dedicated repositories per `config/check/frozen_migrated_sources.sdn` (`ormastes/simple-os#671` demonstrated and completed the upstream-first + backport-trailer flow for `python_style_format_specs_literal_on_self_hosted_2026-12-23`).
+  - **Wave 9 & Real Live Residuals:** Physical baremetal board, non-Linux OSes (Windows/macOS/FreeBSD/aarch64), Decision 44 (`native_mut_parameter_replacement_lost_2026-12-24`), FullCLI 7,005-module `MemoryMax=50G` & `THREADS=1` MIR section slope profiles, erased struct/tuple `any`-boxing residual in `spec.spl`, and `#1513` >6 GiB TUI spec RSS remain honestly open/`verification_pending`.

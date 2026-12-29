@@ -12,9 +12,33 @@ use std.play.mouse.{Mouse}
 use std.play.locator.{Locator}
 use std.play.types.*
 
+use std.json.builder.{JsonBuilder}
 extern fn rt_file_write_bytes_b64(path: text, b64: text) -> bool
+use std.nogc_sync_mut.sffi.system.{sleep_ms}
 use std.io_runtime.{mkdir_p}
 use std.io_runtime.{time_now_unix_micros}
+
+val _PAGE_MAX_WAIT_MS: i64 = 600000
+
+fn _page_clamp_wait_ms(ms: i64) -> i64:
+    if ms <= 0:
+        return 0
+    if ms > _PAGE_MAX_WAIT_MS:
+        return _PAGE_MAX_WAIT_MS
+    ms
+
+fn _page_escape_css(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", " ").replace("\n", " ").replace("\0", "")
+
+fn _page_valid_image_type(image_type: text) -> bool:
+    image_type == "png" or image_type == "jpeg" or image_type == "webp"
+
+fn _page_valid_output_path(path: text) -> bool:
+    if path.trim() == "":
+        return false
+    if path.contains("\0") or path.contains("\r") or path.contains("\n"):
+        return false
+    true
 
 class Page:
     session: CdpSession
@@ -78,13 +102,13 @@ class Page:
     me get_by_label(label: text) -> Locator:
         Locator(
             session: self.session,
-            spec: locator_css("[aria-label=\"" + label + "\"]")
+            spec: locator_css("[aria-label=\"" + _page_escape_css(label) + "\"]")
         )
 
     me get_by_placeholder(ph: text) -> Locator:
         Locator(
             session: self.session,
-            spec: locator_css("[placeholder=\"" + ph + "\"]")
+            spec: locator_css("[placeholder=\"" + _page_escape_css(ph) + "\"]")
         )
 
     # ------------------------------------------------------------------
@@ -126,16 +150,18 @@ class Page:
         self.session.wait_for_selector(selector, 30000)
 
     me wait_for_timeout(ms: i64):
-        val deadline = time_now_unix_micros() + (ms * 1000)
-        while time_now_unix_micros() < deadline:
-            pass_do_nothing
+        val bounded = _page_clamp_wait_ms(ms)
+        if bounded > 0:
+            sleep_ms(bounded)
 
     me wait_for_url(url: text, timeout_ms: i64) -> Result<(), PlayError>:
-        val deadline = time_now_unix_micros() + (timeout_ms * 1000)
+        val bounded = _page_clamp_wait_ms(timeout_ms)
+        val deadline = time_now_unix_micros() + (bounded * 1000)
         while time_now_unix_micros() < deadline:
             val cur = self.session.get_url()?
             if cur.contains(url):
                 return Ok(())
+            sleep_ms(50)
         Err(play_error(ERR_TIMEOUT, "wait_for_url: " + url))
 
     # ------------------------------------------------------------------
@@ -153,11 +179,16 @@ class Page:
             self.artifacts_dir + "/screenshot-{ts}.png"
         else:
             path
+        if not _page_valid_output_path(final_path):
+            return Err(play_error(ERR_INVALID_ARGUMENT, "invalid screenshot path"))
         mkdir_p(self.artifacts_dir)
-        rt_file_write_bytes_b64(final_path, b64)
+        if not rt_file_write_bytes_b64(final_path, b64):
+            return Err(play_error(ERR_CDP_TRANSPORT, "captureScreenshot: failed to write " + final_path))
         Ok(final_path)
 
     me screenshot_with(options: ScreenshotOptions) -> Result<text, PlayError>:
+        if not _page_valid_image_type(options.image_type):
+            return Err(play_error(ERR_INVALID_ARGUMENT, "unsupported screenshot image_type: " + options.image_type))
         val body = cdp_page_capture_screenshot(self.session.client, self.session.session_id, options.image_type, options.quality, options.full_page)?
         val b64 = _extract_data_field(body)
         if b64 == "":
@@ -167,8 +198,11 @@ class Page:
             self.artifacts_dir + "/screenshot-{ts}." + options.image_type
         else:
             options.path
+        if not _page_valid_output_path(final_path):
+            return Err(play_error(ERR_INVALID_ARGUMENT, "invalid screenshot path"))
         mkdir_p(self.artifacts_dir)
-        rt_file_write_bytes_b64(final_path, b64)
+        if not rt_file_write_bytes_b64(final_path, b64):
+            return Err(play_error(ERR_CDP_TRANSPORT, "captureScreenshot: failed to write " + final_path))
         Ok(final_path)
 
     # ------------------------------------------------------------------
@@ -179,8 +213,11 @@ class Page:
         self.session.evaluate(expression)
 
     me evaluate_handle(expression: text) -> Result<text, PlayError>:
-        self.session.client.send_on_session(self.session.session_id, "Runtime.evaluate",
-            "{\"expression\": \"" + expression + "\", \"returnByValue\": false}", 30000)
+        val params = JsonBuilder.object()
+            .field("expression", expression)
+            .field_bool("returnByValue", false)
+            .build()
+        self.session.client.send_on_session(self.session.session_id, "Runtime.evaluate", params, 30000)
 
 fn _extract_data_field(body: text) -> text:
     """Extract the base64 data from a CDP screenshot response using .split()."""

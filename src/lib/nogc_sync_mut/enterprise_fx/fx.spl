@@ -138,36 +138,61 @@ fn fx_latest_rate_micro(store: EnterpriseStore, tenant_id: text, from_ccy: text,
             rate = int(sqlite_row_get(row, "rate_micro"))
     rate
 
+val FX_I64_MAX: i64 = 9223372036854775807
+
 # fx_round_half_up divides numerator by denom rounding half UP. For the
 # non-negative operands this module produces, adding denom/2 before an integer
-# (floor) division yields exact round-half-up. See the module overflow bound.
+# (floor) division yields exact round-half-up without overflowing numerator + denom/2.
 fn fx_round_half_up(numerator: i64, denom: i64) -> i64:
-    (numerator + denom / 2) / denom
+    if denom <= 0 or numerator <= 0:
+        return 0
+    val half = denom / 2
+    val q = numerator / denom
+    val r = numerator % denom
+    if r >= denom - half:
+        return q + 1
+    q
+
+# fx_mul_round_ok reports whether amount_cents * rate + 500_000 fits in i64.
+fn fx_mul_round_ok(amount_cents: i64, rate: i64) -> bool:
+    if amount_cents < 0 or rate < 0:
+        return false
+    if amount_cents == 0 or rate == 0:
+        return true
+    amount_cents <= (FX_I64_MAX - fx_scale() / 2) / rate
 
 # fx_convert converts `amount` into `to_currency` using the latest rate for the
 # session's tenant. Identity for a same-currency conversion; SENTINEL
-# Money(amount_cents: -1, currency: to_currency) when no rate exists.
+# Money(amount_cents: -1, currency: to_currency) when no rate exists, the amount
+# is negative, or the integer multiply would overflow i64.
 fn fx_convert(store: EnterpriseStore, session: SessionContext, amount: Money, to_currency: text) -> Money:
     if amount.currency == to_currency:
         return amount
+    if amount.amount_cents < 0:
+        return Money(amount_cents: -1, currency: to_currency)
     val rate = fx_latest_rate_micro(store, session.tenant_id, amount.currency, to_currency)
-    if rate < 0:
+    if rate < 0 or not fx_mul_round_ok(amount.amount_cents, rate):
         return Money(amount_cents: -1, currency: to_currency)
     val converted = fx_round_half_up(amount.amount_cents * rate, fx_scale())
     Money(amount_cents: converted, currency: to_currency)
 
 # fx_convert_result is the checked wrapper returning a closed-set CommandResult:
 # invalid-session when the session is not authoritative, not-found when no rate
-# exists, otherwise accepted with detail "{converted_cents}:{to_currency}".
+# exists, invalid-record on negative amount or overflow, otherwise accepted with
+# detail "{converted_cents}:{to_currency}".
 # It uses the AUTHORITATIVE tenant (never a payload tenant).
 fn fx_convert_result(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, amount: Money, to_currency: text) -> CommandResult:
     if not session_valid(session, tenant, who):
         return denied("invalid-session", to_currency)
     if amount.currency == to_currency:
         return accepted("{amount.amount_cents}:" + to_currency)
+    if amount.amount_cents < 0:
+        return denied("invalid-record", amount.currency + "->" + to_currency)
     val rate = fx_latest_rate_micro(store, tenant.tenant_id, amount.currency, to_currency)
     if rate < 0:
         return denied("not-found", amount.currency + "->" + to_currency)
+    if not fx_mul_round_ok(amount.amount_cents, rate):
+        return denied("invalid-record", amount.currency + "->" + to_currency)
     val converted = fx_round_half_up(amount.amount_cents * rate, fx_scale())
     accepted("{converted}:" + to_currency)
 

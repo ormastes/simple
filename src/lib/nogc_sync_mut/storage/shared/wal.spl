@@ -4,7 +4,6 @@
 # increasing LSN. The only fsync point is flush_wal() which implements
 # DURABLE_GROUP_COMMIT (one flush per committed txn group).
 
-use std.io_runtime
 
 pub val WAL_RECORD_DATA: i64 = 1
 pub val WAL_RECORD_META: i64 = 2
@@ -37,9 +36,18 @@ struct RecoveryCursor:
         self.lsn
 
     me fn collect_committed() -> Result<[WalRecord], text>:
-        var result: [WalRecord] = []
+        var committed_txns: Dict<i64, bool> = {}
+        var aborted_txns: Dict<i64, bool> = {}
         for entry in self.entries:
             if entry.lsn.value >= self.lsn:
+                if entry.record.record_type == WAL_RECORD_COMMIT:
+                    committed_txns[entry.record.txn_id] = true
+                elif entry.record.record_type == WAL_RECORD_ABORT:
+                    aborted_txns[entry.record.txn_id] = true
+        var result: [WalRecord] = []
+        for entry in self.entries:
+            val tid = entry.record.txn_id
+            if entry.lsn.value >= self.lsn and committed_txns.contains_key(tid) and not aborted_txns.contains_key(tid):
                 result.push(entry.record)
         Ok(result)
 
@@ -62,6 +70,8 @@ struct SharedWal:
         )
 
     me fn append(rec: WalRecord) -> Result<Lsn, text>:
+        if self.next_lsn <= 0 or self.next_lsn == 9223372036854775807:
+            return Err("wal: lsn exhausted")
         val lsn = Lsn(value: self.next_lsn)
         self.next_lsn = self.next_lsn + 1
         self.entries.push(WalEntry(lsn: lsn, record: rec))

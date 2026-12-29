@@ -4,12 +4,41 @@ use types.{parse_url, HTTP_VERSION}
 import request
 import response
 
+fn _http_has_crlf_or_nul(s: text) -> bool:
+    for raw in s.bytes():
+        val b = raw as i64
+        if b == 0 or b == 10 or b == 13:
+            return true
+    false
+
+fn _http_header_name_valid(name: text) -> bool:
+    if name.byte_len() == 0:
+        return false
+    for raw in name.bytes():
+        val b = raw as i64
+        if b <= 32 or b >= 127 or b == 58:
+            return false
+    true
+
+fn _http_token_safe(s: text) -> bool:
+    if s.byte_len() == 0:
+        return false
+    for raw in s.bytes():
+        val b = raw as i64
+        if b <= 32 or b >= 127:
+            return false
+    true
+
 fn serialize_headers(headers: list) -> text:
     var parts: [text] = []
     var i = 0
     while i < headers.length():
         var header = headers[i]
-        parts.push(header.0 + ": " + header.1 + "\r\n")
+        val hname: text = "{header.0}"
+        val hval: text = "{header.1}"
+        if not _http_header_name_valid(hname) or _http_has_crlf_or_nul(hval):
+            return ""
+        parts.push(hname + ": " + hval + "\r\n")
         i = i + 1
     parts.join("")
 
@@ -18,6 +47,8 @@ fn serialize_request(request: (text, text, list, text)) -> text:
     var url = request.1
     var headers = request.2
     var body = request.3
+    if not _http_token_safe(method):
+        return ""
     val parsed = parse_url(url)
     if not parsed.?:
         # Fail closed: an unparseable URL yields no request at all rather
@@ -26,13 +57,17 @@ fn serialize_request(request: (text, text, list, text)) -> text:
     val u = parsed!
     var path = u.path
     var query = u.query
+    if _http_has_crlf_or_nul(path) or _http_has_crlf_or_nul(query) or path.contains(" "):
+        return ""
+    var header_text = serialize_headers(headers)
+    if headers.length() > 0 and header_text == "":
+        return ""
     var request_line = method + " " + path
-    if query.length() > 0:
+    if query.byte_len() > 0:
         request_line = request_line + "?" + query
     request_line = request_line + " " + HTTP_VERSION + "\r\n"
-    var header_text = serialize_headers(headers)
     var result = request_line + header_text + "\r\n"
-    if body.length() > 0:
+    if body.byte_len() > 0:
         result = result + body
     result
 
@@ -42,16 +77,17 @@ fn parse_response(response_text: text) -> (i64, text, list, text):
     var lines = response_text.split("\r\n")
     var status_line = lines[0]
     var parts = status_line.split(" ")
-    if parts.length() < 3:
+    if parts.length() < 3 or not parts[0].starts_with("HTTP/"):
         return (0, "", [], "")
     var status_code = parts[1].parse_int() ?? 0
     var status_text = parts[2]
     var headers = []
     var i = 1
     var header_end = i
-    while i < lines.length():
+    val max_headers = 1024
+    while i < lines.length() and i <= max_headers:
         var line = lines[i]
-        if line.length() == 0:
+        if line.byte_len() == 0:
             header_end = i
             break
         var colon = line.index_of(":")

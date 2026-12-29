@@ -10,6 +10,9 @@ use std.nogc_sync_mut.io.process_ops.{
 }
 use std.common.string_builder.{StringBuilder}
 
+val LSP_TRANSPORT_BUFFER_MAX: i64 = 1048576
+val LSP_MAX_CONTENT_LENGTH: i64 = 1048576
+
 fn _lsp_process_spawn(command: text, args: [text]) -> Result<i64, text>:
     if command == "": return Err("empty_process_command")
     val pid = process_spawn_piped(command, args)
@@ -98,9 +101,10 @@ pub fn lsp_parse_frame(buf: text) -> (text, i64):
     (json, total)
 
 fn _lsp_find_header_end(buf: text) -> i64:
+    val n = buf.byte_len()
     var i = 0
-    while i < buf.byte_len() - 3:
-        if buf.char_at(i) == "\r" and buf.char_at(i + 1) == "\n" and buf.char_at(i + 2) == "\r" and buf.char_at(i + 3) == "\n":
+    while i < n - 3:
+        if buf.byte_at(i) == 13 and buf.byte_at(i + 1) == 10 and buf.byte_at(i + 2) == 13 and buf.byte_at(i + 3) == 10:
             return i
         i = i + 1
     -1
@@ -118,66 +122,83 @@ fn _lsp_parse_content_length(header: text) -> i64:
     while i < header_len:
         if header.slice(i, header_len).starts_with("Content-Length:"):
             var j = i + 15
-            while j < header_len and header.char_at(j) == " ":
+            while j < header_len and header.byte_at(j) == 32:
                 j = j + 1
             var value = 0
             var digit_count = 0
             while j < header_len:
-                val digit = header.char_at(j)
-                if digit < "0" or digit > "9": break
-                value = value * 10 + (digit.to_int() ?? 0)
+                val b = header.byte_at(j)
+                if b < 48 or b > 57:
+                    break
+                val digit = b - 48
+                if value > (LSP_MAX_CONTENT_LENGTH - digit) / 10:
+                    return 0
+                value = value * 10 + digit
                 digit_count = digit_count + 1
                 j = j + 1
-            if digit_count == 0: return 0
+            if digit_count == 0:
+                return 0
             return value
         i = i + 1
     0
 
 pub fn lsp_build_initialize_params(root_uri: text, client_name: text) -> text:
-    "{{\"processId\": null, \"clientInfo\": {{\"name\": \"" + client_name + "\"}}, \"rootUri\": \"" + root_uri + "\", \"capabilities\": {{\"textDocument\": {{\"completion\": {{\"completionItem\": {{\"snippetSupport\": false}}}}, \"hover\": {{\"contentFormat\": [\"plaintext\"]}}, \"publishDiagnostics\": {{\"relatedInformation\": true}}}}}}}}"
+    val esc_root = _lsp_transport_escape(root_uri)
+    val esc_name = _lsp_transport_escape(client_name)
+    "{{\"processId\": null, \"clientInfo\": {{\"name\": \"" + esc_name + "\"}}, \"rootUri\": \"" + esc_root + "\", \"capabilities\": {{\"textDocument\": {{\"completion\": {{\"completionItem\": {{\"snippetSupport\": false}}}}, \"hover\": {{\"contentFormat\": [\"plaintext\"]}}, \"publishDiagnostics\": {{\"relatedInformation\": true}}}}}}}}"
 
 pub fn lsp_build_did_open_params(uri: text, language_id: text, version: i64, content: text) -> text:
+    val esc_uri = _lsp_transport_escape(uri)
+    val esc_lang = _lsp_transport_escape(language_id)
     val escaped = _lsp_transport_escape(content)
     val ver = str(version)
-    "{{\"textDocument\": {{\"uri\": \"" + uri + "\", \"languageId\": \"" + language_id + "\", \"version\": " + ver + ", \"text\": \"" + escaped + "\"}}}}"
+    "{{\"textDocument\": {{\"uri\": \"" + esc_uri + "\", \"languageId\": \"" + esc_lang + "\", \"version\": " + ver + ", \"text\": \"" + escaped + "\"}}}}"
 
 pub fn lsp_build_did_change_params(uri: text, version: i64, content: text) -> text:
+    val esc_uri = _lsp_transport_escape(uri)
     val escaped = _lsp_transport_escape(content)
     val ver = str(version)
-    "{{\"textDocument\": {{\"uri\": \"" + uri + "\", \"version\": " + ver + "}}, \"contentChanges\": [{{\"text\": \"" + escaped + "\"}}]}}"
+    "{{\"textDocument\": {{\"uri\": \"" + esc_uri + "\", \"version\": " + ver + "}}, \"contentChanges\": [{{\"text\": \"" + escaped + "\"}}]}}"
 
 fn lsp_build_did_change_watched_file_params(uri: text, change_type: i64) -> text:
-    "{{\"changes\": [{{\"uri\": \"" + uri + "\", \"type\": " + change_type.to_text() + "}}]}}"
+    val esc_uri = _lsp_transport_escape(uri)
+    "{{\"changes\": [{{\"uri\": \"" + esc_uri + "\", \"type\": " + change_type.to_text() + "}}]}}"
 
 fn lsp_build_workspace_folder_event_params(uri: text, name: text, added: bool) -> text:
-    val folder = "{{\"uri\": \"" + uri + "\", \"name\": \"" + _lsp_transport_escape(name) + "\"}}"
+    val esc_uri = _lsp_transport_escape(uri)
+    val folder = "{{\"uri\": \"" + esc_uri + "\", \"name\": \"" + _lsp_transport_escape(name) + "\"}}"
     if added:
         return "{{\"event\": {{\"added\": [" + folder + "], \"removed\": []}}}}"
     "{{\"event\": {{\"added\": [], \"removed\": [" + folder + "]}}}}"
 
 pub fn lsp_build_position_params(uri: text, line: i64, col: i64) -> text:
+    val esc_uri = _lsp_transport_escape(uri)
     val l = str(line)
     val c = str(col)
-    "{{\"textDocument\": {{\"uri\": \"" + uri + "\"}}, \"position\": {{\"line\": " + l + ", \"character\": " + c + "}}}}"
+    "{{\"textDocument\": {{\"uri\": \"" + esc_uri + "\"}}, \"position\": {{\"line\": " + l + ", \"character\": " + c + "}}}}"
 
 fn lsp_build_selection_range_params(uri: text, line: i64, col: i64) -> text:
+    val esc_uri = _lsp_transport_escape(uri)
     val l = str(line)
     val c = str(col)
-    "{{\"textDocument\": {{\"uri\": \"" + uri + "\"}}, \"positions\": [{{\"line\": " + l + ", \"character\": " + c + "}}]}}"
+    "{{\"textDocument\": {{\"uri\": \"" + esc_uri + "\"}}, \"positions\": [{{\"line\": " + l + ", \"character\": " + c + "}}]}}"
 
 fn lsp_build_document_params(uri: text) -> text:
-    "{{\"textDocument\": {{\"uri\": \"" + uri + "\"}}}}"
+    val esc_uri = _lsp_transport_escape(uri)
+    "{{\"textDocument\": {{\"uri\": \"" + esc_uri + "\"}}}}"
 
 fn lsp_build_workspace_symbol_params(query: text) -> text:
     "{{\"query\": \"" + _lsp_transport_escape(query) + "\"}}"
 
 fn lsp_build_full_range_params(uri: text) -> text:
-    "{{\"textDocument\": {{\"uri\": \"" + uri + "\"}}, \"range\": {{\"start\": {{\"line\": 0, \"character\": 0}}, \"end\": {{\"line\": 999999, \"character\": 999999}}}}}}"
+    val esc_uri = _lsp_transport_escape(uri)
+    "{{\"textDocument\": {{\"uri\": \"" + esc_uri + "\"}}, \"range\": {{\"start\": {{\"line\": 0, \"character\": 0}}, \"end\": {{\"line\": 999999, \"character\": 999999}}}}}}"
 
 fn lsp_build_code_action_params(uri: text, line: i64, col: i64) -> text:
+    val esc_uri = _lsp_transport_escape(uri)
     val l = str(line)
     val c = str(col)
-    "{{\"textDocument\": {{\"uri\": \"" + uri + "\"}}, \"range\": {{\"start\": {{\"line\": " + l + ", \"character\": " + c + "}}, \"end\": {{\"line\": " + l + ", \"character\": " + c + "}}}}, \"context\": {{\"diagnostics\": [], \"only\": [\"quickfix\"]}}}}"
+    "{{\"textDocument\": {{\"uri\": \"" + esc_uri + "\"}}, \"range\": {{\"start\": {{\"line\": " + l + ", \"character\": " + c + "}}, \"end\": {{\"line\": " + l + ", \"character\": " + c + "}}}}, \"context\": {{\"diagnostics\": [], \"only\": [\"quickfix\"]}}}}"
 
 fn lsp_build_references_params(uri: text, line: i64, col: i64) -> text:
     val base = lsp_build_position_params(uri, line, col)
@@ -188,14 +209,16 @@ fn lsp_build_rename_params(uri: text, line: i64, col: i64, new_name: text) -> te
     base.slice(0, base.byte_len() - 1) + ", \"newName\": \"" + _lsp_transport_escape(new_name) + "\"}}"
 
 fn lsp_build_formatting_params(uri: text) -> text:
-    "{{\"textDocument\": {{\"uri\": \"" + uri + "\"}}, \"options\": {{\"tabSize\": 4, \"insertSpaces\": true}}}}"
+    val esc_uri = _lsp_transport_escape(uri)
+    "{{\"textDocument\": {{\"uri\": \"" + esc_uri + "\"}}, \"options\": {{\"tabSize\": 4, \"insertSpaces\": true}}}}"
 
 fn lsp_build_range_formatting_params(uri: text, start_line: i64, start_col: i64, end_line: i64, end_col: i64) -> text:
+    val esc_uri = _lsp_transport_escape(uri)
     val sl = str(start_line)
     val sc = str(start_col)
     val el = str(end_line)
     val ec = str(end_col)
-    "{{\"textDocument\": {{\"uri\": \"" + uri + "\"}}, \"range\": {{\"start\": {{\"line\": " + sl + ", \"character\": " + sc + "}}, \"end\": {{\"line\": " + el + ", \"character\": " + ec + "}}}}, \"options\": {{\"tabSize\": 4, \"insertSpaces\": true}}}}"
+    "{{\"textDocument\": {{\"uri\": \"" + esc_uri + "\"}}, \"range\": {{\"start\": {{\"line\": " + sl + ", \"character\": " + sc + "}}, \"end\": {{\"line\": " + el + ", \"character\": " + ec + "}}}}, \"options\": {{\"tabSize\": 4, \"insertSpaces\": true}}}}"
 
 fn lsp_path_to_uri(path: text) -> text:
     "file://" + path
@@ -242,28 +265,40 @@ fn lsp_is_notification(json: text) -> bool:
     json.contains("\"method\"") and not json.contains("\"id\"")
 
 fn _lsp_find_response_value_start(json: text, field: text) -> i64:
+    val json_len = json.byte_len()
+    val field_len = field.byte_len()
     var i = 0
-    while i < json.byte_len():
-        if json.slice(i, json.byte_len()).starts_with(field):
-            var j = i + field.len()
-            while j < json.byte_len() and json.char_at(j) != ":":
+    while i < json_len:
+        if json.slice(i, json_len).starts_with(field):
+            var j = i + field_len
+            while j < json_len and json.byte_at(j) != 58:
                 j = j + 1
-            if j >= json.byte_len():
+            if j >= json_len:
                 return -1
             j = j + 1
-            while j < json.byte_len() and (json.char_at(j) == " " or json.char_at(j) == "\n" or json.char_at(j) == "\r" or json.char_at(j) == "\t"):
-                j = j + 1
+            while j < json_len:
+                val b = json.byte_at(j)
+                if b == 32 or b == 10 or b == 13 or b == 9:
+                    j = j + 1
+                else:
+                    break
             return j
         i = i + 1
     -1
 
 fn _lsp_find_field(json: text, field: text) -> i64:
+    val json_len = json.byte_len()
+    val field_len = field.byte_len()
     var i = 0
-    while i < json.byte_len():
-        if json.slice(i, json.byte_len()).starts_with(field):
-            var j = i + field.len()
-            while j < json.byte_len() and (json.char_at(j) == " " or json.char_at(j) == ":"):
-                j = j + 1
+    while i < json_len:
+        if json.slice(i, json_len).starts_with(field):
+            var j = i + field_len
+            while j < json_len:
+                val b = json.byte_at(j)
+                if b == 32 or b == 58:
+                    j = j + 1
+                else:
+                    break
             return j
         i = i + 1
     -1
@@ -274,77 +309,84 @@ fn _lsp_extract_number(json: text, start: i64) -> i64:
     var digit_count = 0
     var i = start
     while i < json_len:
-        val ch = json.char_at(i)
-        if ch == "0" or ch == "1" or ch == "2" or ch == "3" or ch == "4" or ch == "5" or ch == "6" or ch == "7" or ch == "8" or ch == "9":
-            value = value * 10 + (ch.to_int() ?? 0)
+        val b = json.byte_at(i)
+        if b >= 48 and b <= 57:
+            val digit = b - 48
+            if value <= (9223372036854775807 - digit) / 10:
+                value = value * 10 + digit
             digit_count = digit_count + 1
         else:
             break
         i = i + 1
-    if digit_count == 0: return -1
+    if digit_count == 0:
+        return -1
     value
 
 fn _lsp_extract_string(json: text, start: i64) -> text:
-    if start >= json.byte_len() or json.char_at(start) != "\"":
+    val json_len = json.byte_len()
+    if start < 0 or start >= json_len or json.byte_at(start) != 34:
         return ""
     val result = StringBuilder.new()
-    val json_len = json.byte_len()
     var i = start + 1
+    var run_start = i
     while i < json_len:
-        val ch = json.char_at(i)
-        if ch == "\"":
+        val b = json.byte_at(i)
+        if b == 34:
+            result.push(json.slice(run_start, i))
             return result.to_text()
-        if ch == "\\":
+        if b == 92:
+            result.push(json.slice(run_start, i))
             i = i + 1
             if i < json_len:
-                result.push(json.char_at(i))
-        else:
-            result.push(ch)
+                result.push(json.slice(i, i + 1))
+            run_start = i + 1
         i = i + 1
+    result.push(json.slice(run_start, json_len))
     result.to_text()
 
 fn _lsp_extract_value(json: text, start: i64) -> text:
-    if start >= json.byte_len():
-        return ""
-    val ch = json.char_at(start)
-    if ch == "{" or ch == "[":
-        return _lsp_extract_balanced(json, start, ch)
-    if ch == "\"":
-        return "\"" + _lsp_extract_string(json, start) + "\""
-    val result = StringBuilder.new()
     val json_len = json.byte_len()
+    if start < 0 or start >= json_len:
+        return ""
+    val b = json.byte_at(start)
+    if b == 123 or b == 91:
+        val open_ch = if b == 123 then "{" else: "["
+        return _lsp_extract_balanced(json, start, open_ch)
+    if b == 34:
+        return "\"" + _lsp_extract_string(json, start) + "\""
     var i = start
     while i < json_len:
-        val c = json.char_at(i)
-        if c == "," or c == "}" or c == "]":
-            return result.to_text().trim()
-        result.push(c)
+        val cb = json.byte_at(i)
+        if cb == 44 or cb == 125 or cb == 93:
+            return json.slice(start, i).trim()
         i = i + 1
-    result.to_text().trim()
+    json.slice(start, json_len).trim()
 
 fn _lsp_extract_balanced(json: text, start: i64, open_ch: text) -> text:
-    val close_ch = if open_ch == "{" then "}" else: "]"
+    val json_len = json.byte_len()
+    val open_b = if open_ch == "{" then 123 else: 91
+    val close_b = if open_ch == "{" then 125 else: 93
     var depth = 0
     var i = start
     var in_str = false
-    while i < json.byte_len():
-        val ch = json.char_at(i)
+    while i < json_len:
+        val b = json.byte_at(i)
         if in_str:
-            if ch == "\\":
+            if b == 92:
                 i = i + 1
-            elif ch == "\"":
+            elif b == 34:
                 in_str = false
         else:
-            if ch == "\"":
+            if b == 34:
                 in_str = true
-            elif ch == open_ch:
+            elif b == open_b:
                 depth = depth + 1
-            elif ch == close_ch:
+            elif b == close_b:
                 depth = depth - 1
                 if depth == 0:
                     return json.slice(start, i + 1)
         i = i + 1
-    json.slice(start, json.byte_len())
+    json.slice(start, json_len)
 
 class StdioProcessTransport:
     pid: i64
@@ -372,6 +414,9 @@ impl StdioProcessTransport:
         )
 
     me send(message: text) -> bool:
+        if me.pid <= 0:
+            me.last_error = "invalid_process_handle"
+            return false
         match process_is_piped_alive_result(me.pid):
             case Ok(true): pass_dn
             case Ok(false):
@@ -394,8 +439,16 @@ impl StdioProcessTransport:
                 false
 
     me receive_result() -> Result<Option<text>, text>:
+        if me.pid <= 0:
+            me.last_error = "invalid_process_handle"
+            return Err(me.last_error)
         match process_read_stdout_result(me.pid):
-            case Ok(Some(chunk)): me.buffer = me.buffer + chunk
+            case Ok(Some(chunk)):
+                if me.buffer.byte_len() > LSP_TRANSPORT_BUFFER_MAX or chunk.byte_len() > LSP_TRANSPORT_BUFFER_MAX - me.buffer.byte_len():
+                    me.buffer = ""
+                    me.last_error = "lsp_buffer_overflow"
+                    return Err(me.last_error)
+                me.buffer = me.buffer + chunk
             case Ok(nil): pass_dn
             case Err(error):
                 me.last_error = error
@@ -407,7 +460,10 @@ impl StdioProcessTransport:
         val json = result.0
         val consumed = result.1
         if json == "":
-            return Ok(nil)
+            return Ok(None)
+        if consumed > me.buffer.byte_len():
+            me.buffer = ""
+            return Err("invalid_lsp_frame_length")
         me.buffer = me.buffer.slice(consumed, me.buffer.byte_len())
         Ok(Some(json))
 
@@ -419,6 +475,8 @@ impl StdioProcessTransport:
             case _("fail closed if Result gains another variant"): ""
 
     me is_connected() -> bool:
+        if me.pid <= 0:
+            return false
         match process_is_piped_alive_result(me.pid):
             case Ok(alive): alive
             case Err(error):
@@ -429,28 +487,27 @@ impl StdioProcessTransport:
                 false
 
     me close():
+        if me.pid <= 0:
+            return
         match _lsp_process_close(me.pid):
             case Ok(()): me.pid = 0
             case Err(error): me.last_error = error
             case _("fail closed if Result gains another variant"):
                 me.last_error = "unknown_process_close_result"
 
+fn _lsp_hex_nibble(n: i64) -> text:
+    val digits = "0123456789abcdef"
+    digits.slice(n, n + 1)
+
 fn _lsp_transport_escape(s: text) -> text:
-    # INDEX SPACE: BYTE-indexed throughout. `s.len()` and `s.slice(a, b)` count
-    # BYTES while `char_at` counts CHARACTERS, so the previous loop ran a
-    # byte-length bound over a character accessor. On any non-ASCII input the
-    # tail iterations index past the last character, `char_at` returns NIL, and
-    # `result + nil` collapses to nil -- destroying the ENTIRE accumulated
-    # payload, not merely mangling one character. Every JSON escape below is
-    # ASCII and UTF-8 is self-synchronizing (continuation bytes are always
-    # >= 0x80), so a byte scan matches the escapees exactly.
-    var result = ""
+    # INDEX SPACE: BYTE-indexed throughout. Every JSON escape is ASCII and
+    # UTF-8 is self-synchronizing (continuation bytes are >= 0x80), so a byte
+    # scan matches escapees exactly and uses StringBuilder to stay O(n).
+    val out = StringBuilder.new()
     var i = 0
     val n = s.byte_len()
     while i < n:
         val cb = s.byte_at(i)
-        # Advance by the whole UTF-8 sequence so a character is never split.
-        # A stray continuation byte (0x80..0xBF) advances by 1 to resync.
         var e = i + 1
         if cb >= 240:
             e = i + 4
@@ -461,16 +518,24 @@ fn _lsp_transport_escape(s: text) -> text:
         if e > n:
             e = n
         if cb == 34:
-            result = result + "\\\""
+            out.push("\\\"")
         elif cb == 92:
-            result = result + "\\\\"
+            out.push("\\\\")
+        elif cb == 8:
+            out.push("\\b")
+        elif cb == 12:
+            out.push("\\f")
         elif cb == 10:
-            result = result + "\\n"
+            out.push("\\n")
         elif cb == 13:
-            result = result + "\\r"
+            out.push("\\r")
         elif cb == 9:
-            result = result + "\\t"
+            out.push("\\t")
+        elif cb >= 0 and cb < 32:
+            val hi = cb / 16
+            val lo = cb % 16
+            out.push("\\u00" + _lsp_hex_nibble(hi) + _lsp_hex_nibble(lo))
         else:
-            result = result + s.slice(i, e)
+            out.push(s.slice(i, e))
         i = e
-    result
+    out.to_text()

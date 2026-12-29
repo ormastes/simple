@@ -13,6 +13,8 @@ use std.editor.unified.edit_operation.{EditOperation, OperationKind, OperationHi
 use std.editor.unified.syntax_facade.{SyntaxTreeFacade, SyntaxNode}
 use std.editor.unified.project_navigator.{ProjectNavigator}
 
+val MAX_BACKEND_CONFIG_KEYS: i64 = 256
+
 class UnifiedEditorBackend:
     """Shared editor backend for TUI, GUI, and VSCode shells."""
     session: EditSession
@@ -80,20 +82,26 @@ class UnifiedEditorBackend:
         editor_ok("Inserted " + content.len().to_text() + " chars")
 
     me delete_range(line: i64, col: i64, count: i64) -> EditorResult:
+        if line < 0 or col < 0 or count <= 0:
+            return editor_err("Invalid delete range")
         val buf = me.session.active_buffer()
-        val deleted = buf.line_at(line).slice(col, col + count)
+        val line_text = buf.line_at(line)
+        val line_bytes = line_text.byte_len()
+        if col >= line_bytes:
+            return editor_err("Delete offset out of range")
+        val end = if count > line_bytes - col: line_bytes else: col + count
+        val deleted = line_text.slice(col, end)
         val op = op_delete(line, col, deleted, buf.cursor_row, buf.cursor_col)
-        buf.table.delete(line, col, count)
+        buf.table.delete(line, col, end - col)
         buf.dirty = true
         me.history.record(op)
         me._refresh_syntax()
-        editor_ok("Deleted " + count.to_text() + " chars")
+        editor_ok("Deleted " + (end - col).to_text() + " chars")
 
     me move_cursor(line: i64, col: i64) -> EditorResult:
-        val buf = me.session.active_buffer()
-        buf.cursor_row = line
-        buf.cursor_col = col
-        editor_ok("Cursor at " + line.to_text() + ":" + col.to_text())
+        var buf = me.session.active_buffer()
+        buf.move_cursor(line, col)
+        editor_ok("Cursor at " + buf.cursor_row.to_text() + ":" + buf.cursor_col.to_text())
 
     me undo() -> EditorResult:
         val maybe_op = me.history.undo()
@@ -123,6 +131,8 @@ class UnifiedEditorBackend:
         me.open_file(path)
 
     me search_text(query: text) -> EditorResult:
+        if query == "":
+            return editor_err("Empty query")
         val buf = me.session.active_buffer()
         val content = buf.full_text()
         val idx = content.index_of(query)
@@ -165,6 +175,8 @@ class UnifiedEditorBackend:
                 me.config_values[i] = value
                 return editor_ok("Config set: " + key)
             i = i + 1
+        if me.config_entries.len() >= MAX_BACKEND_CONFIG_KEYS:
+            return editor_err("Config key limit exceeded")
         me.config_entries.push(key)
         me.config_values.push(value)
         editor_ok("Config set: " + key)

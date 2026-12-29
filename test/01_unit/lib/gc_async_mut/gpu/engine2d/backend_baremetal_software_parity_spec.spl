@@ -1,0 +1,105 @@
+"""The backends of SimpleOS and the one of the host paint the same pixels."""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.backend_baremetal.{BaremetalBackend}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend}
+use std.gc_async_mut.gpu.engine2d.backend_virtio_gpu.{VirtioGpuBackend}
+use std.gpu.engine2d.virtio_gpu_surface.{VirtioGpu2DSurface}
+use os.drivers.framebuffer.fb_driver.{FramebufferDriver}
+use std.gpu.engine2d.color.{rgb, rgba}
+
+val W: i32 = 40
+val H: i32 = 32
+
+var _scanout: [u32] = [0u32; 1280]
+var _scanout_reads: i64 = 0
+
+class ScanoutInMemory:
+    id: u32
+
+impl VirtioGpu2DSurface for ScanoutInMemory:
+    fn virtio_gpu_initialized() -> bool: true
+    fn virtio_gpu_width() -> i32: W
+    fn virtio_gpu_height() -> i32: H
+    fn virtio_gpu_resource_id() -> u32: 1u32
+    fn virtio_gpu_fb_virt() -> u64: 0u64
+    fn virtio_gpu_fb_size() -> u64: 5120u64
+    fn virtio_gpu_read_fb_argb(pixel_index: u64) -> u32:
+        _scanout_reads = _scanout_reads + 1
+        _scanout[pixel_index.to_i64()]
+    me virtio_gpu_write_fb_argb(pixel_index: u64, color: u32):
+        _scanout[pixel_index.to_i64()] = color
+    me virtio_gpu_flush():
+        pass
+
+fn paint(mut b: RenderBackend, what: text, color: u32):
+    if what == "rect": b.draw_rect(3, 4, 20, 11, color)
+    elif what == "rect_filled": b.draw_rect_filled(-3, 4, 20, 40, color)
+    elif what == "line": b.draw_line(2, 3, 35, 22, color, 1)
+    elif what == "thick line": b.draw_line(5, 6, 30, 22, color, 3)
+    elif what == "circle": b.draw_circle(20, 15, 9, color)
+    elif what == "circle_filled": b.draw_circle_filled(20, 15, 9, color)
+    elif what == "rounded_rect": b.draw_rounded_rect(4, 3, 30, 22, 7, color)
+    elif what == "rounded_rect over the edge": b.draw_rounded_rect(-6, 12, 30, 30, 9, color)
+    elif what == "triangle_filled": b.draw_triangle_filled(3, 2, 34, 9, 12, 29, color)
+    elif what == "gradient_rect": b.draw_gradient_rect(4, 3, 30, 22, color, rgb(1, 2, 3))
+    else: b.draw_text(2, 3, "Ab1", color, 16)
+
+fn different(what: text, color: u32, limited: bool = false) -> i64:
+    var bare = BaremetalBackend.create(FramebufferDriver.from_buffer(W as u32, H as u32))
+    val n = different_on(bare, what, color, limited)
+    if n != 0: return n
+    # The VirtIO backend has its own way to place text, not looked at here.
+    if what == "text": return 0
+    var virtio = VirtioGpuBackend.create(ScanoutInMemory(id: 1u32))
+    if not virtio.init(W, H): return -2
+    different_on(virtio, what, color, limited)
+
+fn different_on(mut os: RenderBackend, what: text, color: u32, limited: bool) -> i64:
+    var host = SoftwareBackend.create()
+    host.init(W, H)
+    os.clear(rgb(240, 200, 90))
+    host.clear(rgb(240, 200, 90))
+    if limited:
+        var mask = [1u8; 1280]
+        for i in 0..1280:
+            if i % 7 == 0: mask[i] = 0u8
+        os.set_clip(6, 5, 25, 18)
+        host.set_clip(6, 5, 25, 18)
+        os.set_mask(mask, W, H)
+        host.set_mask(mask, W, H)
+    paint(os, what, color)
+    paint(host, what, color)
+    val a = os.read_pixels()
+    val b = host.read_pixels()
+    if a.len() != b.len(): return -1
+    var n: i64 = 0
+    for i in 0..a.len():
+        if a[i] != b[i]: n = n + 1
+    n
+
+val SHAPES: [text] = ["rect", "rect_filled", "line", "thick line", "circle", "circle_filled", "rounded_rect", "rounded_rect over the edge", "triangle_filled", "gradient_rect", "text"]
+
+fn all_different(color: u32, limited: bool = false) -> text:
+    var out = ""
+    for what in SHAPES:
+        val n = different(what, color, limited)
+        if n != 0: out = out + "{what}: {n}; "
+    out
+
+describe "SimpleOS and host backend":
+    it "paint the same opaque shapes":
+        expect(all_different(rgb(20, 60, 200))).to_equal("")
+    it "blend the same translucent shapes":
+        expect(all_different(rgba(20, 60, 200, 128))).to_equal("")
+    it "leave the same pixels out with a clip and a mask":
+        expect(all_different(rgb(20, 60, 200), true)).to_equal("")
+        expect(all_different(rgba(20, 60, 200, 128), true)).to_equal("")
+    it "blend a smooth corner without a copy of the VirtIO frame for each pixel":
+        # Directly on the scanout: only there a read of a pixel is counted.
+        var virtio = VirtioGpuBackend.create_direct_fb(ScanoutInMemory(id: 1u32), W, H)
+        _scanout_reads = 0
+        virtio.draw_rounded_rect(4, 3, 30, 22, 7, rgb(20, 60, 200))
+        expect(_scanout_reads).to_be_greater_than(0)
+        expect(_scanout_reads).to_be_less_than(1280)

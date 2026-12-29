@@ -182,42 +182,62 @@ fn to_f64(n: i64) -> f64:
     """Convert integer to float (simple coercion)."""
     n * 1.0
 
+fn _is_finite_c(x: f64) -> bool:
+    x == x and x > -1.7976931348623157e+308 and x < 1.7976931348623157e+308
+
+fn _nan_c() -> f64:
+    var big = 1.0e308
+    val inf = big * 10.0
+    inf - inf
+
+fn _pos_inf_c() -> f64:
+    var big = 1.0e308
+    big * 10.0
+
+fn _floor_c(x: f64) -> f64:
+    if not _is_finite_c(x) or x >= 4503599627370496.0 or x <= -4503599627370496.0:
+        return x
+    val t = x.to_i64().to_f64()
+    if t > x:
+        return t - 1.0
+    t
+
 fn sqrt_approx(x: f64) -> f64:
-    """Newton's method square root approximation."""
-    if x < 0.0:
-        return 0.0
-
-    if x < EPSILON:
-        return 0.0
-
-    var guess = x / 2.0
+    """Range-reduced Newton's method square root approximation."""
+    if x != x or x < 0.0:
+        return _nan_c()
+    if x == 0.0 or not _is_finite_c(x):
+        return x
+    var m = x
+    var e = 0
+    while m >= 4.0:
+        m = m / 4.0
+        e = e + 1
+    while m < 0.25:
+        m = m * 4.0
+        e = e - 1
+    var guess = 0.5 * (m + 1.0)
     var i = 0
-
-    while i < 20:
-        val next_guess = (guess + x / guess) / 2.0
-        val diff = guess - next_guess
-
-        var abs_diff = diff
-        if abs_diff < 0.0:
-            abs_diff = -abs_diff
-
-        if abs_diff < EPSILON:
-            return next_guess
-
-        guess = next_guess
+    while i < 12:
+        guess = 0.5 * (guess + m / guess)
         i = i + 1
-
+    while e > 0:
+        guess = guess * 2.0
+        e = e - 1
+    while e < 0:
+        guess = guess / 2.0
+        e = e + 1
     guess
 
 fn sin_approx(x: f64) -> f64:
-    """Sine using Taylor series (accurate for small angles)."""
+    """Sine via modular range reduction to [-pi, pi] + Taylor series."""
+    if not _is_finite_c(x):
+        return _nan_c()
+    val two_pi = 2.0 * PI
     var normalized = x
-
-    while normalized > PI:
-        normalized = normalized - 2.0 * PI
-
-    while normalized < -PI:
-        normalized = normalized + 2.0 * PI
+    if normalized > PI or normalized < -PI:
+        val k = _floor_c((normalized + PI) / two_pi)
+        normalized = normalized - k * two_pi
 
     var term = normalized
     var result = term
@@ -231,14 +251,14 @@ fn sin_approx(x: f64) -> f64:
     result
 
 fn cos_approx(x: f64) -> f64:
-    """Cosine using Taylor series."""
+    """Cosine via modular range reduction to [-pi, pi] + Taylor series."""
+    if not _is_finite_c(x):
+        return _nan_c()
+    val two_pi = 2.0 * PI
     var normalized = x
-
-    while normalized > PI:
-        normalized = normalized - 2.0 * PI
-
-    while normalized < -PI:
-        normalized = normalized + 2.0 * PI
+    if normalized > PI or normalized < -PI:
+        val k = _floor_c((normalized + PI) / two_pi)
+        normalized = normalized - k * two_pi
 
     var term = 1.0
     var result = term
@@ -252,45 +272,58 @@ fn cos_approx(x: f64) -> f64:
     result
 
 fn exp_approx(x: f64) -> f64:
-    """Exponential using Taylor series."""
+    """Exponential via argument halving + Taylor series."""
+    if x != x:
+        return x
+    if x > 709.782712893384:
+        return _pos_inf_c()
+    if x < -745.1332191019412:
+        return 0.0
+    var v = x
+    var squarings = 0
+    while v > 0.5 or v < -0.5:
+        v = v / 2.0
+        squarings = squarings + 1
     var term = 1.0
     var result = term
     var i = 1
 
     while i < 20:
-        term = term * x / to_f64(i)
+        term = term * v / to_f64(i)
         result = result + term
         i = i + 1
+    while squarings > 0:
+        result = result * result
+        squarings = squarings - 1
 
     result
 
 fn log_approx(x: f64) -> f64:
-    """Natural logarithm using Newton's method (ln(x))."""
-    if x <= 0.0:
-        return -999999999999.0
-
-    if abs_f64(x - 1.0) < EPSILON:
-        return 0.0
-
-    var guess = if x > 1.0 then (x - 1.0) / x else -(1.0 - x) / x
-
-    var i = 0
-    while i < 20:
-        val exp_guess = exp_approx(guess)
-        val next_guess = guess + (x - exp_guess) / exp_guess
-
-        val diff = guess - next_guess
-        var abs_diff = diff
-        if abs_diff < 0.0:
-            abs_diff = -abs_diff
-
-        if abs_diff < EPSILON:
-            return next_guess
-
-        guess = next_guess
-        i = i + 1
-
-    guess
+    """Natural logarithm via binary normalization + atanh series."""
+    if x != x or x < 0.0:
+        return _nan_c()
+    if x == 0.0:
+        return 0.0 - _pos_inf_c()
+    if not _is_finite_c(x):
+        return _pos_inf_c()
+    var m = x
+    var e = 0
+    while m >= 2.0:
+        m = m / 2.0
+        e = e + 1
+    while m < 1.0:
+        m = m * 2.0
+        e = e - 1
+    val z = (m - 1.0) / (m + 1.0)
+    val z2 = z * z
+    var term = z
+    var sum = 0.0
+    var k = 1
+    while k <= 30:
+        sum = sum + term / to_f64(k)
+        term = term * z2
+        k = k + 2
+    2.0 * sum + to_f64(e) * 0.6931471805599453
 
 fn pow_approx(base: f64, exp: f64) -> f64:
     """Power function: base^exp = e^(exp * ln(base))."""

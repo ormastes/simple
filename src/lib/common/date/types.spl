@@ -125,40 +125,26 @@ fn epoch() -> Date:
 fn today_mock() -> Date:
     return (2025, 1, 15)
 
-# Create a date from days since epoch
+# Create a date from days since epoch (January 1, 0001 = day 1)
+# Uses Howard Hinnant's civil-from-days formula (O(1), bounded).
 fn from_days(days: i64) -> Date?:
-    if days < 1:
+    if days < 1 or days > 3652059999999:
         return None
-
-    # Start from epoch
-    var year = 1
-    var month = 1
-    var day = days
-
-    # Advance through years
-    var done = false
-    while not done:
-        var year_days = 365
-        if is_leap_year(year):
-            year_days = 366
-
-        if day > year_days:
-            day = day - year_days
-            year = year + 1
-        else:
-            done = true
-
-    # Advance through months
-    done = false
-    while not done:
-        var month_days = days_in_month(year, month)
-
-        if day > month_days:
-            day = day - month_days
-            month = month + 1
-        else:
-            done = true
-
+    # Shift epoch from 0001-01-01 (day 1) to 0000-03-01 (z = 0).
+    # 0001-01-01 is 306 days after 0000-03-01 in proleptic Gregorian.
+    val z = days + 305
+    val era = z / 146097
+    val doe = z - era * 146097
+    val yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var year = yoe + era * 400
+    val doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    val mp = (5 * doy + 2) / 153
+    val day = doy - (153 * mp + 2) / 5 + 1
+    var month = mp + 3
+    if mp >= 10:
+        month = mp - 9
+    if month <= 2:
+        year = year + 1
     return (year, month, day)
 
 # ============================================================================
@@ -209,6 +195,8 @@ fn days_in_month(year: i64, month: i64) -> i64:
 
 # Check if a date is valid
 fn is_valid_date(year: i64, month: i64, day: i64) -> bool:
+    if year < 1:
+        return false
     if month < 1:
         return false
     if month > 12:
@@ -245,9 +233,9 @@ fn day_of_week(date: Date) -> i64:
     var k = y % 100
     var j = y / 100
 
-    # Zeller's formula
+    # Zeller's formula (normalize negative remainder before ISO conversion)
     var h = q + ((13 * (m + 1)) / 5) + k + (k / 4) + (j / 4) - (2 * j)
-    h = h % 7
+    h = ((h % 7) + 7) % 7
 
     # Convert to ISO (Monday=1, Sunday=7)
     # Zeller gives Saturday=0, Sunday=1, ..., Friday=6
@@ -291,19 +279,18 @@ fn week_of_year(date: Date) -> i64:
 
     # Handle edge cases
     if week == 0:
-        # This date belongs to the last week of previous year
+        # Belongs to the last ISO week (52 or 53) of previous year.
+        val prev_year = year - 1
+        val prev_jan1_dow = day_of_week((prev_year, 1, 1))
+        if prev_jan1_dow == 4 or (is_leap_year(prev_year) and prev_jan1_dow == 3):
+            return 53
         return 52
 
     if week > 52:
-        # Check if it's week 53 or week 1 of next year
-        var is_leap = is_leap_year(year)
-        if is_leap:
-            if doy > 366:
-                return 1
-        else:
-            if doy > 365:
-                return 1
-        return 53
+        # A year has 53 ISO weeks iff Jan 1 is Thu, or leap year with Jan 1 Wed.
+        if jan1_dow == 4 or (is_leap_year(year) and jan1_dow == 3):
+            return 53
+        return 1
 
     return week
 

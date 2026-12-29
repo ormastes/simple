@@ -25,7 +25,7 @@ pub val STORAGE_PUBLISH_STAGED_FILE: text = "artifact"
 
 fn _parent(path: text) -> text?:
     val index = path.rfind("/")
-    if index <= 0: nil else: Some(path.substring(0, index))
+    if index <= 0: None else: Some(path.substring(0, index))
 
 fn _hex_digit(value: u64) -> text:
     "0123456789abcdef".substring(value.to_i64(), value.to_i64() + 1)
@@ -41,35 +41,34 @@ fn _hex_word(value: u64) -> text:
 fn _digest_text(digest: Digest256) -> text:
     _hex_word(digest.w0) + _hex_word(digest.w1) + _hex_word(digest.w2) + _hex_word(digest.w3)
 
-fn _hex_value(character: text) -> u64:
-    val index = "0123456789abcdef".find(character.lower())
-    if index < 0: 0u64 else: index.to_u64()
-
-fn _parse_hex_word(value: text, start: i64) -> u64:
+fn _parse_hex_word(value: text, start: i64) -> Result<u64, PublishError>:
     var word = 0u64
     var offset = 0
     while offset < 16:
-        word = (word << 4u64) | _hex_value(value.substring(start + offset, start + offset + 1))
+        val ch = value.substring(start + offset, start + offset + 1).lower()
+        val index = "0123456789abcdef".find(ch)
+        if index < 0:
+            return Err(PublishError.EvidenceMismatch)
+        word = (word << 4u64) | index.to_u64()
         offset = offset + 1
-    word
+    Ok(word)
 
 pub fn artifact_evidence_for_storage_file(path: CanonicalPath) -> Result<ArtifactEvidence, PublishError>:
     val size = unsafe(capabilities: [ffi]):
         rt_file_size(path.value)
     val digest_opt = unsafe(capabilities: [ffi]):
         rt_file_hash_sha256(path.value)
-    if digest_opt == nil:
+    if digest_opt == None:
         return Err(PublishError.EvidenceMismatch)
     val digest = digest_opt.unwrap()
-    if size < 0 or digest.len() != 64:
+    if size < 0 or digest.byte_len() != 64:
         return Err(PublishError.EvidenceMismatch)
+    val w0 = _parse_hex_word(digest, 0)?
+    val w1 = _parse_hex_word(digest, 16)?
+    val w2 = _parse_hex_word(digest, 32)?
+    val w3 = _parse_hex_word(digest, 48)?
     Ok(ArtifactEvidence(
-        digest: Digest256(
-            w0: _parse_hex_word(digest, 0),
-            w1: _parse_hex_word(digest, 16),
-            w2: _parse_hex_word(digest, 32),
-            w3: _parse_hex_word(digest, 48),
-        ),
+        digest: Digest256(w0: w0, w1: w1, w2: w2, w3: w3),
         byte_count: size.to_u64(),
         item_count: 1u64,
     ))
@@ -84,7 +83,7 @@ fn _evidence_matches(path: text, evidence: ArtifactEvidence) -> bool:
     val digest_opt = unsafe(capabilities: [ffi]):
         rt_file_hash_sha256(path)
     if val digest = digest_opt:
-        return digest == _digest_text(evidence.digest)
+        return digest.lower() == _digest_text(evidence.digest)
     false
 
 fn _root(roots: StorageRoots, kind: StorageRootKind) -> CanonicalPath:
@@ -101,6 +100,22 @@ fn _cleanup_stage(lease: StagingLease):
     unsafe(capabilities: [ffi]):
         rt_dir_remove(lease.staging_root.value, false)
 
+fn _validate_stage_lease(roots: StorageRoots, lease: StagingLease) -> Result<(CanonicalPath, CanonicalPath), PublishError>:
+    val kind = storage_root_for_path(roots, lease.destination)
+    if kind.is_err():
+        return Err(PublishError.InvalidDestination)
+    val root = _root(roots, kind.unwrap())
+    if validate_storage_containment(root, lease.staging_root).is_err():
+        return Err(PublishError.InvalidDestination)
+    val parent = _parent(lease.destination.value)
+    val stage_parent = _parent(lease.staging_root.value)
+    if parent == None or stage_parent == None or parent! != stage_parent!:
+        return Err(PublishError.CrossFilesystemPublish)
+    val stage_name = lease.staging_root.value.substring(stage_parent!.byte_len() + 1)
+    if not stage_name.starts_with(".simple-stage-"):
+        return Err(PublishError.InvalidDestination)
+    Ok((root, CanonicalPath(value: parent!)))
+
 pub fn begin_storage_publish(roots: StorageRoots, destination: CanonicalPath, operation: OperationId, epoch: u64) -> Result<StagingLease, PublishError>:
     val kind = storage_root_for_path(roots, destination)
     if kind.is_err():
@@ -108,7 +123,7 @@ pub fn begin_storage_publish(roots: StorageRoots, destination: CanonicalPath, op
     if validate_storage_segment(operation.value).is_err():
         return Err(PublishError.InvalidDestination)
     val parent = _parent(destination.value)
-    if parent == nil:
+    if parent == None:
         return Err(PublishError.InvalidDestination)
     val root = _root(roots, kind.unwrap())
     if validate_storage_containment(root, CanonicalPath(value: parent!)).is_err():
@@ -129,8 +144,9 @@ pub fn begin_storage_publish(roots: StorageRoots, destination: CanonicalPath, op
     Ok(StagingLease(destination: destination, staging_root: stage, operation: operation, epoch: epoch))
 
 pub fn stage_storage_publish_source(roots: StorageRoots, lease: StagingLease, source: CanonicalPath, evidence: ArtifactEvidence) -> Result<(), PublishError>:
-    if storage_root_for_path(roots, source).is_err() or storage_root_for_path(roots, lease.destination).is_err():
+    if storage_root_for_path(roots, source).is_err():
         return Err(PublishError.InvalidDestination)
+    val _ = _validate_stage_lease(roots, lease)?
     val staged = lease.staging_root.value + "/" + STORAGE_PUBLISH_STAGED_FILE
     val copied = unsafe(capabilities: [ffi]):
         rt_file_copy_create_excl_no_follow(source.value, staged)
@@ -142,16 +158,8 @@ pub fn stage_storage_publish_source(roots: StorageRoots, lease: StagingLease, so
     Ok(())
 
 pub fn commit_storage_publish(roots: StorageRoots, lease: StagingLease, evidence: ArtifactEvidence) -> Result<PublishReceipt, PublishError>:
-    val kind = storage_root_for_path(roots, lease.destination)
-    if kind.is_err():
-        return Err(PublishError.InvalidDestination)
-    val root = _root(roots, kind.unwrap())
-    if validate_storage_containment(root, lease.staging_root).is_err():
-        return Err(PublishError.InvalidDestination)
-    val parent = _parent(lease.destination.value)
-    val stage_parent = _parent(lease.staging_root.value)
-    if parent == nil or stage_parent == nil or parent! != stage_parent!:
-        return Err(PublishError.CrossFilesystemPublish)
+    val validated = _validate_stage_lease(roots, lease)?
+    val parent = validated[1].value
     val staged = lease.staging_root.value + "/" + STORAGE_PUBLISH_STAGED_FILE
     if not _evidence_matches(staged, evidence):
         return Err(PublishError.EvidenceMismatch)
@@ -167,7 +175,7 @@ pub fn commit_storage_publish(roots: StorageRoots, lease: StagingLease, evidence
     if not renamed:
         return Err(PublishError.CrossFilesystemPublish)
     val directory_synced = unsafe(capabilities: [ffi]):
-        rt_file_fsync(parent!)
+        rt_file_fsync(parent)
     if not directory_synced:
         return Err(PublishError.CapacityExceeded)
     unsafe(capabilities: [ffi]):
@@ -175,7 +183,6 @@ pub fn commit_storage_publish(roots: StorageRoots, lease: StagingLease, evidence
     Ok(PublishReceipt(destination: lease.destination, evidence: evidence, operation: lease.operation))
 
 pub fn abort_storage_publish(roots: StorageRoots, lease: StagingLease) -> Result<(), PublishError>:
-    if storage_root_for_path(roots, lease.destination).is_err():
-        return Err(PublishError.InvalidDestination)
+    val _ = _validate_stage_lease(roots, lease)?
     _cleanup_stage(lease)
     Ok(())

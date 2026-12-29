@@ -190,3 +190,52 @@ describe "a stretched picture with its own clip":
 
     it "keeps the clip in the batch's own coordinates":
         expect(_wrong(_pixels(40000, 1))).to_equal(0)
+
+fn _unscaled_damaged(backend: text, x: i32, y: i32) -> [u32]:
+    """A 7 x 5 opaque picture at x, y, painted only inside 5, 3, 4 x 3."""
+    var engine = Engine2D.create_with_backend(12, 9, backend)
+    engine.clear(BG)
+    var pixels: [u32] = []
+    for color in _source():
+        pixels.push(color | 0xff000000u32)
+    val image = engine2d_resolved_draw_ir_image("image://window", 7, 5, pixels)
+    val picture = draw_ir_image_command("window", x, y, 7, 5, "image://window", [])
+    val after = draw_ir_rect("after", 0, 0, 12, 9, RED)
+    val batch = draw_ir_batch("w", DRAW_IR_BACKEND_CPU,
+        draw_ir_embedding_config("surface", "window", 0, 0, 12, 9, 0, 1000, false), [picture])
+    val damage = [5i64, 3i64, 4i64, 3i64]
+    val outcome = engine2d_draw_ir_render_composition_damaged_deferred_cpu_with_images(
+        engine, draw_ir_composition("damage", "w", DRAW_IR_BACKEND_CPU, [batch]), [image], damage)
+    engine = outcome.engine
+    # The picture's clip must not stay behind: this box fills the whole surface.
+    val shown = engine.read_pixels()
+    val fill = draw_ir_batch("f", DRAW_IR_BACKEND_CPU,
+        draw_ir_embedding_config("surface", "window", 0, 0, 12, 9, 0, 1000, false), [after])
+    val _all = engine2d_draw_ir_adv_batch_with_images(engine, fill, false, [])
+    val filled = engine.read_pixels()
+    var red: i64 = 0
+    for color in filled:
+        if color == RED: red = red + 1
+    engine.shutdown()
+    expect(red).to_equal(108)
+    shown
+
+describe "an unscaled picture that is only partly in the damage":
+    it "shows exactly the damaged part, from the right source pixels, on every CPU target":
+        for backend in ["software", "cpu", "cpu_simd"]:
+            for x in [3i32, -2i32, 7i32]:
+                val got = _unscaled_damaged(backend, x, 2)
+                val source = _source()
+                var wrong: i64 = 0
+                var i: i64 = 0
+                while i < 108:
+                    val px = (i % 12) as i32
+                    val py = (i / 12) as i32
+                    val damaged = px >= 5 and px < 9 and py >= 3 and py < 6
+                    val covered = px >= x and px < x + 7 and py >= 2 and py < 7
+                    var want = BG
+                    if damaged and covered:
+                        want = source[(py - 2) * 7 + (px - x)] | 0xff000000u32
+                    if got[i] != want: wrong = wrong + 1
+                    i = i + 1
+                expect(wrong).to_equal(0)

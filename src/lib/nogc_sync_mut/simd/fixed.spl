@@ -29,7 +29,7 @@ fn simd_check_lanes(n: i32):
     if (n == 2 or n == 4 or n == 8 or n == 16 or n == 32 or n == 64):
         pass_dn
     else:
-        panic("E_SIMD_BAD_LANES: lanes={n} is not in {2,4,8,16,32,64}")
+        panic("E_SIMD_BAD_LANES: lanes=" + n.to_text() + " is not in {2,4,8,16,32,64}")
 
 # ============================================================================
 # FixedVec<T> — class body contains only instance methods (fn self)
@@ -61,11 +61,11 @@ class FixedVec<T: SimdElementType> with Vector:
     # — Vector trait: lane access — (C2 §1.1)
 
     fn lane(self, i: usize) -> T:
-        val idx = if i >= self.lanes: self.lanes - 1 else: i
+        val idx = if i < 0: 0 elif i >= self.lanes: self.lanes - 1 else: i
         self.elements[idx]
 
     fn set_lane(self, i: usize, v: T) -> Self:
-        if i >= self.lanes:
+        if i < 0 or i >= self.lanes:
             return self
         var new_elems: [T] = []
         var j = 0
@@ -178,7 +178,7 @@ class FixedVec<T: SimdElementType> with Vector:
         var i = 0
         while i < n:
             val v = self.elements[i]
-            val zero = v - v
+            val zero = 0 as T
             if v < zero:
                 out.push(-v)
             else:
@@ -256,7 +256,10 @@ class FixedVec<T: SimdElementType> with Vector:
         var out: [T] = []
         var i = 0
         while i < n:
-            out.push(self.elements[i] << count)
+            if count >= 64:
+                out.push(0 as T)
+            else:
+                out.push(self.elements[i] << count)
             i = i + 1
         FixedVec(elements: out, lanes: n)
 
@@ -271,6 +274,8 @@ class FixedVec<T: SimdElementType> with Vector:
             # logical.  count==0 skips all shifts (identity).
             if count == 0:
                 out.push(self.elements[i])
+            elif count >= 32:
+                out.push(0 as T)
             else:
                 val shifted1 = self.elements[i] >> 1
                 val masked = shifted1 & 0x7FFFFFFF
@@ -283,7 +288,11 @@ class FixedVec<T: SimdElementType> with Vector:
         var out: [T] = []
         var i = 0
         while i < n:
-            out.push(self.elements[i] >> count)
+            if count >= 64:
+                val sign = if self.elements[i] < (0 as T): -1 as T else: 0 as T
+                out.push(sign)
+            else:
+                out.push(self.elements[i] >> count)
             i = i + 1
         FixedVec(elements: out, lanes: n)
 
@@ -476,7 +485,9 @@ class FixedVec<T: SimdElementType> with Vector:
     # — Vector trait: Conversion — (C2 §1.1)
 
     static fn from_array(arr: [T]) -> Self:
-        # no-self factory; delegates to module-level fixedvec_from_array
+        # Check length before narrowing to i32 so huge lengths cannot wrap into valid lanes
+        if arr.len() > 64:
+            panic("E_SIMD_BAD_LANES: lanes=" + arr.len().to_text() + " is not in {2,4,8,16,32,64}")
         val n = arr.len() as i32
         simd_check_lanes(n)
         FixedVec(elements: arr, lanes: n)
@@ -560,6 +571,8 @@ fn fixedvec_zero<T: SimdElementType>(n: i32) -> FixedVec<T>:
 
 fn fixedvec_from_array<T: SimdElementType>(arr: [T]) -> FixedVec<T>:
     """Create a FixedVec from an array. arr.len() must be in {2,4,8,16,32,64}."""
+    if arr.len() > 64:
+        panic("E_SIMD_BAD_LANES: lanes=" + arr.len().to_text() + " is not in {2,4,8,16,32,64}")
     val n = arr.len() as i32
     simd_check_lanes(n)
     FixedVec(elements: arr, lanes: n)
@@ -599,6 +612,8 @@ fn fixedvec_shr_logical_i8(v: FixedVec<i8>, count: u32) -> FixedVec<i8>:
     while i < n:
         if count == 0:
             out.push(v.elements[i])
+        elif count >= 8:
+            out.push(0 as i8)
         else:
             val shifted1 = v.elements[i] >> 1
             val masked = shifted1 & 0x7F
@@ -614,6 +629,8 @@ fn fixedvec_shr_logical_i16(v: FixedVec<i16>, count: u32) -> FixedVec<i16>:
     while i < n:
         if count == 0:
             out.push(v.elements[i])
+        elif count >= 16:
+            out.push(0 as i16)
         else:
             val shifted1 = v.elements[i] >> 1
             val masked = shifted1 & 0x7FFF
@@ -629,6 +646,8 @@ fn fixedvec_shr_logical_i64(v: FixedVec<i64>, count: u32) -> FixedVec<i64>:
     while i < n:
         if count == 0:
             out.push(v.elements[i])
+        elif count >= 64:
+            out.push(0 as i64)
         else:
             val shifted1 = v.elements[i] >> 1
             val masked = shifted1 & 0x7FFFFFFFFFFFFFFF
@@ -650,7 +669,10 @@ fn fixedvec_shl_i8(v: FixedVec<i8>, count: u32) -> FixedVec<i8>:
     var out: [i8] = []
     var i = 0
     while i < n:
-        out.push(v.elements[i] << count)
+        if count >= 8:
+            out.push(0 as i8)
+        else:
+            out.push(v.elements[i] << count)
         i = i + 1
     FixedVec(elements: out, lanes: n)
 
@@ -660,7 +682,10 @@ fn fixedvec_shl_i16(v: FixedVec<i16>, count: u32) -> FixedVec<i16>:
     var out: [i16] = []
     var i = 0
     while i < n:
-        out.push(v.elements[i] << count)
+        if count >= 16:
+            out.push(0 as i16)
+        else:
+            out.push(v.elements[i] << count)
         i = i + 1
     FixedVec(elements: out, lanes: n)
 
@@ -670,6 +695,9 @@ fn fixedvec_shl_i64(v: FixedVec<i64>, count: u32) -> FixedVec<i64>:
     var out: [i64] = []
     var i = 0
     while i < n:
-        out.push(v.elements[i] << count)
+        if count >= 64:
+            out.push(0 as i64)
+        else:
+            out.push(v.elements[i] << count)
         i = i + 1
     FixedVec(elements: out, lanes: n)

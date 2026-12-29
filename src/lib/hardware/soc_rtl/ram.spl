@@ -26,13 +26,21 @@ struct RamState:
 # Create — initialize all zeros
 # ============================================================================
 
+val RAM_MAX_WORDS: u32 = 134217728  # 512 MiB safety ceiling (128M u32 words)
+
 fn ram_create(size_words: u32) -> RamState:
     """Create a RAM with the given number of 32-bit words, all initialized to zero."""
+    if size_words > RAM_MAX_WORDS:
+        return RamState(data: [], size_words: 0)
     var data: [u32] = []
-    var i: u32 = 0
-    while i < size_words:
-        data = data + [0]
-        i = i + 1
+    var block: [u32] = [0]
+    var remaining: u32 = size_words
+    while remaining > 0:
+        if (remaining & 1) == 1:
+            data = data + block
+        remaining = remaining >> 1
+        if remaining > 0:
+            block = block + block
     RamState(data: data, size_words: size_words)
 
 # ============================================================================
@@ -102,12 +110,15 @@ fn ram_load_elf(state: RamState, base_addr: u32, load_data: [u32]) -> RamState:
 
     Words that fall outside RAM bounds are silently dropped."""
     var out = state
-    var start_word = base_addr >> 2
+    val start_word = base_addr >> 2
+    if start_word >= out.size_words:
+        return out
+    val max_words = out.size_words - start_word
+    val load_len = load_data.len() as u32
+    val count = if load_len < max_words: load_len else: max_words
     var i: u32 = 0
-    while i < load_data.len():
-        val word_idx = start_word + i
-        if word_idx < out.size_words:
-            out.data[word_idx] = load_data[i]
+    while i < count:
+        out.data[start_word + i] = load_data[i]
         i = i + 1
     out
 
@@ -116,19 +127,21 @@ fn ram_load_bytes(state: RamState, base_addr: u32, data: [u8]) -> RamState:
     (RISC-V native). Used for loading DTB blobs into simulated RAM."""
     var out = state
     val start_word = base_addr >> 2
-    val data_len = data.len() as u32
-    val num_words = (data_len + 3) >> 2
+    if start_word >= out.size_words:
+        return out
+    val max_words = out.size_words - start_word
+    val data_len = data.len() as i64
+    val num_words_i64 = (data_len >> 2) + (if (data_len & 3) != 0: 1 else: 0)
+    val count = if num_words_i64 < (max_words as i64): num_words_i64 as u32 else: max_words
     var w: u32 = 0
-    while w < num_words:
+    while w < count:
         var word: u32 = 0
         var b: u32 = 0
         while b < 4:
-            val byte_idx = w * 4 + b
+            val byte_idx = (w as i64) * 4 + (b as i64)
             if byte_idx < data_len:
                 word = word | ((data[byte_idx] as u32) << (b * 8))
             b = b + 1
-        val word_idx = start_word + w
-        if word_idx < out.size_words:
-            out.data[word_idx] = word
+        out.data[start_word + w] = word
         w = w + 1
     out

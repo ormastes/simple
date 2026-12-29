@@ -143,18 +143,16 @@ fn _check_clip(c: Clip) -> Result<bool, TimelineError>:
     Ok(true)
 
 fn _sorted(clips: [Clip]) -> [Clip]:
-    var out: [Clip] = []
-    for c in clips:
-        var placed: [Clip] = []
-        var done = false
-        for o in out:
-            if not done and c.start < o.start:
-                placed.push(c)
-                done = true
-            placed.push(o)
-        if not done:
-            placed.push(c)
-        out = placed
+    var out = clips
+    var i: i64 = 1
+    while i < out.len():
+        val key = out[i]
+        var j = i - 1
+        while j >= 0 and out[j].start > key.start:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = key
+        i = i + 1
     out
 
 fn _check_track_overlap(t: Track) -> Result<bool, TimelineError>:
@@ -217,12 +215,17 @@ fn _apply_op(tl: Timeline, op: TimelineOp) -> Result<Timeline, TimelineError>:
             return Err(TimelineError.UnknownClip("'{op.clip.id}' on track '{t.name}'"))
         return Ok(_with_track(tl, op.track, Track(name: t.name, clips: clips)))
     if op.kind == "shift":
+        if op.delta < -_MAX_FRAME or op.delta > _MAX_FRAME:
+            return Err(TimelineError.InvalidClip("shift delta {op.delta} out of range"))
+        if op.from_frame < 0 or op.from_frame > _MAX_FRAME:
+            return Err(TimelineError.InvalidClip("shift from_frame {op.from_frame} out of range"))
         var clips: [Clip] = []
         for c in t.clips:
             if c.start >= op.from_frame:
-                val moved = Clip(id: c.id, source: c.source, start: c.start + op.delta, source_in: c.source_in, source_out: c.source_out, source_duration: c.source_duration)
-                if moved.start < 0 or moved.start > _MAX_FRAME:
-                    return Err(TimelineError.InvalidClip("shift moves '{c.id}' to frame {moved.start}"))
+                val new_start = c.start + op.delta
+                if new_start < 0 or new_start > _MAX_FRAME:
+                    return Err(TimelineError.InvalidClip("shift moves '{c.id}' to frame {new_start}"))
+                val moved = Clip(id: c.id, source: c.source, start: new_start, source_in: c.source_in, source_out: c.source_out, source_duration: c.source_duration)
                 clips.push(moved)
             else:
                 # A shift is only exact-reversible if no unshifted clip starts
@@ -304,7 +307,10 @@ pub fn edit_trim_in(tl: Timeline, id: text, new_source_in: i64) -> Result<Timeli
     """Move the in point; the clip's timeline end frame stays fixed."""
     val found = _find(tl, id)?
     val c = found.1
-    val next = Clip(id: c.id, source: c.source, start: c.start + new_source_in - c.source_in, source_in: new_source_in, source_out: c.source_out, source_duration: c.source_duration)
+    if new_source_in < 0 or new_source_in > _MAX_FRAME:
+        return Err(TimelineError.InvalidClip("trim in frame {new_source_in} out of range"))
+    val new_start = c.start + (new_source_in - c.source_in)
+    val next = Clip(id: c.id, source: c.source, start: new_start, source_in: new_source_in, source_out: c.source_out, source_duration: c.source_duration)
     Ok(TimelineEdit(name: "trim in {id}", ops: [_remove(found.0, c), _add(found.0, next)]))
 
 # reason: integer source frame, same contract as Clip.source_out
@@ -434,13 +440,23 @@ fn _rebuild(fps_num: i64, fps_den: i64, tracks: [Track]) -> Result<Timeline, Tim
     var names: [text] = []
     for t in tracks:
         names.push(t.name)
-    var tl = timeline_new(fps_num, fps_den, names)?
+    val base = timeline_new(fps_num, fps_den, names)?
+    var seen_ids: Dict<text, bool> = {}
+    var built_tracks: [Track] = []
     var ti = 0
     while ti < tracks.len():
+        var clips: [Clip] = []
         for c in tracks[ti].clips:
-            tl = _apply_op(tl, _add(ti, c))?
+            _check_clip(c)?
+            if seen_ids.contains_key(c.id):
+                return Err(TimelineError.DuplicateClip("clip id '{c.id}' already exists"))
+            seen_ids[c.id] = true
+            clips.push(c)
+        val built = Track(name: tracks[ti].name, clips: _sorted(clips))
+        _check_track_overlap(built)?
+        built_tracks.push(built)
         ti = ti + 1
-    Ok(tl)
+    Ok(Timeline(fps_num: base.fps_num, fps_den: base.fps_den, tracks: built_tracks))
 
 fn _field(d: Dict<text, SdnValue>, key: text) -> Result<SdnValue, TimelineError>:
     if not d.contains_key(key):

@@ -65,9 +65,14 @@ fn semihost_set_uart_base(addr: i32):
     semihost_uart_base = addr
     semihost_uart_initialized = false
 
+val MAX_SEMIHOST_BUF_CAPACITY: i32 = 65536
+val SEMIHOST_UART_POLL_LIMIT: i32 = 1000000
+
 fn next_power_of_2(n: i32) -> i32:
     if n <= 1:
         return 1
+    if n > 0x40000000:
+        return 0x40000000
     var v = n - 1
     v = v | (v >> 1)
     v = v | (v >> 2)
@@ -77,7 +82,8 @@ fn next_power_of_2(n: i32) -> i32:
     v + 1
 
 fn semihost_buffer_init(capacity: i32):
-    val actual_cap = next_power_of_2(capacity)
+    val bounded = if capacity < 1: 1 else: (if capacity > MAX_SEMIHOST_BUF_CAPACITY: MAX_SEMIHOST_BUF_CAPACITY else: capacity)
+    val actual_cap = next_power_of_2(bounded)
     semihost_buf_data = []
     var i = 0
     while i < actual_cap:
@@ -91,6 +97,8 @@ fn semihost_buffer_init(capacity: i32):
     semihost_buf_initialized = true
 
 fn semihost_buffer_enqueue(byte_val: i32):
+    if not semihost_buf_initialized or semihost_buf_capacity <= 0 or semihost_buf_data.len() == 0:
+        return
     if semihost_buf_count >= semihost_buf_capacity:
         # Buffer full — force flush before enqueue
         semihost_buffer_flush()
@@ -138,10 +146,12 @@ fn semihost_uart_read_reg(offset: i32) -> i32:
 fn semihost_uart_write_byte(byte_val: i32):
     if not semihost_uart_initialized:
         semihost_uart_init()
-    # Poll LSR until THR empty
+    # Poll LSR until THR empty (bounded to avoid spinning indefinitely on faulted UART)
+    var polls: i32 = 0
     var lsr = semihost_uart_read_reg(UART_LSR)
-    while (lsr & LSR_THR_EMPTY) == 0:
+    while (lsr & LSR_THR_EMPTY) == 0 and polls < SEMIHOST_UART_POLL_LIMIT:
         lsr = semihost_uart_read_reg(UART_LSR)
+        polls = polls + 1
     # Write byte to transmit register
     semihost_uart_write_reg(UART_THR, byte_val)
 
@@ -156,6 +166,8 @@ fn semihost_send_string(str_addr: i32):
     semi_host_call(OP_WRITE0, str_addr, 0)
 
 fn semihost_writec_range(data_addr: i32, len: i32) -> i32:
+    if len <= 0:
+        return 0
     var offset = 0
     while offset < len:
         semi_host_call(OP_WRITEC, data_addr + offset, 0)
@@ -164,6 +176,8 @@ fn semihost_writec_range(data_addr: i32, len: i32) -> i32:
 
 # reason: positional baremetal semihost_transport API
 fn semihost_send_bytes(data_addr: i32, len: i32) -> i32:
+    if len <= 0:
+        return 0
     if current_transport == TRANSPORT_WRITEC:
         return semihost_writec_range(data_addr, len)
 

@@ -45,6 +45,8 @@ class StackingContext:
 # StackingOrderBuilder — builds the stacking context tree generically.
 # ---------------------------------------------------------------------------
 
+val MAX_STACKING_DEPTH: i64 = 256
+
 class StackingOrderBuilder:
     root: StackingContext
     # Stack of indices into root.children for tracking the current parent.
@@ -60,11 +62,15 @@ class StackingOrderBuilder:
         )
 
     # Push a new child stacking context under the current parent.
-    # Returns the index of the new context within the parent's children list.
+    # Returns the index of the new context within the parent's children list,
+    # or -1 if nesting depth exceeds MAX_STACKING_DEPTH.
     me push_context(z_index: i64, opacity: f64) -> i64:
+        if self.parent_stack.len() >= MAX_STACKING_DEPTH:
+            return -1
         val nid = self.next_node_id
         self.next_node_id = self.next_node_id + 1
-        val ctx = StackingContext.create(nid, z_index, opacity)
+        val safe_opacity = if opacity != opacity or opacity < 0.0: 0.0 elif opacity > 1.0: 1.0 else: opacity
+        val ctx = StackingContext.create(nid, z_index, safe_opacity)
         val parent = self._current_parent()
         val idx = parent.children.len()
         parent.children.push(ctx)
@@ -333,12 +339,15 @@ fn sort_stacking_contexts(contexts: List<StackingContext>) -> List<StackingConte
 # 5. Inline-level descendants (including text)
 # 6. z-index: 0 and positioned descendants (in tree order)
 # 7. Positive z-index children (sorted)
-fn flatten_to_paint_order(root_ctx: StackingContext) -> List<DisplayEntry>:
+fn _flatten_to_paint_order_bounded(root_ctx: StackingContext, depth: i64) -> List<DisplayEntry>:
     var result = List<DisplayEntry>.new()
 
     # Step 1: Own display items (background + borders)
     for item in root_ctx.display_items:
         result.push(item)
+
+    if depth >= MAX_STACKING_DEPTH:
+        return result
 
     # Partition children by z-index
     var negative = List<StackingContext>.new()
@@ -356,7 +365,7 @@ fn flatten_to_paint_order(root_ctx: StackingContext) -> List<DisplayEntry>:
     # Step 2: Negative z-index children
     val sorted_neg = sort_stacking_contexts(negative)
     for ctx in sorted_neg:
-        val child_items = flatten_to_paint_order(ctx)
+        val child_items = _flatten_to_paint_order_bounded(ctx, depth + 1)
         for item in child_items:
             result.push(item)
 
@@ -365,20 +374,27 @@ fn flatten_to_paint_order(root_ctx: StackingContext) -> List<DisplayEntry>:
 
     # Step 6: z-index: 0 and positioned descendants
     for ctx in zero:
-        val child_items = flatten_to_paint_order(ctx)
+        val child_items = _flatten_to_paint_order_bounded(ctx, depth + 1)
         for item in child_items:
             result.push(item)
 
     # Step 7: Positive z-index children
     val sorted_pos = sort_stacking_contexts(positive)
     for ctx in sorted_pos:
-        val child_items = flatten_to_paint_order(ctx)
+        val child_items = _flatten_to_paint_order_bounded(ctx, depth + 1)
         for item in child_items:
             result.push(item)
 
     result
 
-# Compare two stacking contexts by z-index.
-# Returns negative if a < b, 0 if equal, positive if a > b.
+fn flatten_to_paint_order(root_ctx: StackingContext) -> List<DisplayEntry>:
+    _flatten_to_paint_order_bounded(root_ctx, 0)
+
+# Compare two stacking contexts by z-index (overflow-safe).
+# Returns -1 if a < b, 0 if equal, 1 if a > b.
 fn compare_z_index(a: StackingContext, b: StackingContext) -> i64:
-    a.z_index - b.z_index
+    if a.z_index < b.z_index:
+        return -1
+    if a.z_index > b.z_index:
+        return 1
+    0

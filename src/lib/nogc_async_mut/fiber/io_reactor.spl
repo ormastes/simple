@@ -33,7 +33,8 @@ fn fiber_io_backend(r: FiberIoReactorV1) -> text:
     native_driver_backend_name(r.handle)
 
 fn fiber_io_close(r: FiberIoReactorV1):
-    native_driver_destroy(r.handle)
+    if r.handle >= 0:
+        native_driver_destroy(r.handle)
 
 struct FiberIoSubmitV1:
     reactor: FiberIoReactorV1
@@ -48,13 +49,16 @@ fn _fio_submitted(r: FiberIoReactorV1, op: i64) -> FiberIoSubmitV1:
 
 fn fiber_io_submit_open(r: FiberIoReactorV1, path: text) -> FiberIoSubmitV1:
     """Open `path` read-only; the completion result is the fd (< 0 = -errno)."""
+    if r.handle < 0: return FiberIoSubmitV1(reactor: r, op: -1)
     _fio_submitted(r, native_driver_submit_open(r.handle, path, 0, 0))
 
 fn fiber_io_submit_read(r: FiberIoReactorV1, fd: i64, length: i64, offset: i64) -> FiberIoSubmitV1:
     """Positioned read; the completion result is the byte count, data via `fiber_io_take_data`."""
+    if r.handle < 0 or length < 0 or offset < 0: return FiberIoSubmitV1(reactor: r, op: -1)
     _fio_submitted(r, native_driver_submit_read(r.handle, fd, length, offset))
 
 fn fiber_io_submit_close(r: FiberIoReactorV1, fd: i64) -> FiberIoSubmitV1:
+    if r.handle < 0: return FiberIoSubmitV1(reactor: r, op: -1)
     _fio_submitted(r, native_driver_submit_close(r.handle, fd))
 
 fn fiber_io_open_write_flags() -> i64:
@@ -68,10 +72,12 @@ fn fiber_io_open_write_flags() -> i64:
 
 fn fiber_io_submit_open_write(r: FiberIoReactorV1, path: text) -> FiberIoSubmitV1:
     """Open `path` for writing (create + truncate); the completion result is the fd (< 0 = -errno)."""
+    if r.handle < 0: return FiberIoSubmitV1(reactor: r, op: -1)
     _fio_submitted(r, native_driver_submit_open(r.handle, path, fiber_io_open_write_flags(), 0x1A4))
 
 fn fiber_io_submit_write(r: FiberIoReactorV1, fd: i64, data: text, offset: i64) -> FiberIoSubmitV1:
     """Positioned write; the completion result is the byte count written (< 0 = -errno)."""
+    if r.handle < 0 or offset < 0: return FiberIoSubmitV1(reactor: r, op: -1)
     _fio_submitted(r, native_driver_submit_write(r.handle, fd, data, offset))
 
 fn fiber_io_submit_child_exit(r: FiberIoReactorV1, pid: i64) -> FiberIoSubmitV1:
@@ -80,6 +86,7 @@ fn fiber_io_submit_child_exit(r: FiberIoReactorV1, pid: i64) -> FiberIoSubmitV1:
     observes; the coordinator's process_wait stays the single reaper. `op <= 0`
     means the backend has no child-exit arm (or the extern is unbacked) and the
     caller must fall back to polling; `in_flight` is NOT incremented then."""
+    if r.handle < 0 or pid <= 0: return FiberIoSubmitV1(reactor: r, op: -1)
     _fio_submitted(r, native_driver_submit_child_exit(r.handle, pid))
 
 fn _fio_index(r: FiberIoReactorV1, op: i64) -> i64:
@@ -128,7 +135,9 @@ fn fiber_io_pump(r: FiberIoReactorV1, s: FiberSchedV1, timeout_ms: i64) -> Fiber
     var t = r
     var sched = s
     var n = 0
-    var wait = timeout_ms
+    if t.handle < 0:
+        return FiberIoPumpV1(reactor: t, sched: sched, completed: 0)
+    var wait = if timeout_ms < 0: 0 else: timeout_ms
     while t.in_flight > 0:
         if native_driver_poll(t.handle, wait) <= 0: break
         val op = native_driver_poll_id(t.handle)

@@ -76,6 +76,9 @@ fn write_be32(mut buf: [u8], offset: u64, value: u64) -> u64:
     copy is NOT mutated.  For building blobs use be32_bytes() + concat.
     This function exists for API compatibility; prefer be32_bytes().
     """
+    val buf_len = buf.len().to_u64()
+    if buf_len < 4u64 or offset > buf_len - 4u64:
+        return offset
     buf[offset] = ((value >> 24) & 0xFF) as u8
     buf[offset + 1] = ((value >> 16) & 0xFF) as u8
     buf[offset + 2] = ((value >> 8) & 0xFF) as u8
@@ -90,6 +93,9 @@ fn write_be64(buf: [u8], offset: u64, value: u64) -> u64:
 
 fn read_be32(buf: [u8], offset: u64) -> u64:
     """Read a 32-bit big-endian value from buf at offset."""
+    val buf_len = buf.len().to_u64()
+    if buf_len < 4u64 or offset > buf_len - 4u64:
+        return 0u64
     val b0 = buf[offset] as u64
     val b1 = buf[offset + 1] as u64
     val b2 = buf[offset + 2] as u64
@@ -248,12 +254,15 @@ fn fdt_finish(bld: FdtBuilder) -> [u8]:
 # Pre-Built DTB Templates for Common Configurations
 # ============================================================================
 
+val MAX_DTB_CPUS: u64 = 1024u64
+
 fn build_riscv_virt_dtb(num_cpus: u64, ram_base: u64, ram_size: u64) -> [u8]:
     """Build a minimal DTB for a RISC-V QEMU virt-like machine.
 
     Includes root node, /cpus with hart nodes, /memory, and /chosen.
     Suitable for OpenSBI -> U-Boot -> Linux handoff.
     """
+    val bounded_cpus = if num_cpus > MAX_DTB_CPUS: MAX_DTB_CPUS else: num_cpus
     var b = FdtBuilder.new()
 
     # Root node
@@ -271,7 +280,7 @@ fn build_riscv_virt_dtb(num_cpus: u64, ram_base: u64, ram_size: u64) -> [u8]:
 
     # Per-CPU nodes
     var cpu_idx: u64 = 0
-    while cpu_idx < num_cpus:
+    while cpu_idx < bounded_cpus:
         var cpu_name = "cpu@"
         cpu_name = cpu_name + str(cpu_idx)
         b = fdt_begin_node(b, cpu_name)
@@ -377,7 +386,7 @@ fn riscv_soc_linux_dtb_generate(cfg: RiscvSocDtbConfig) -> [u8]:
     b = fdt_prop_raw(b, "reg", mem_reg)
     b = fdt_end_node(b)
 
-    val dtb_is_in_ram = cfg.dtb_addr >= cfg.dram_base and cfg.dtb_addr - cfg.dram_base + cfg.dtb_reserved_size <= cfg.dram_size
+    val dtb_is_in_ram = cfg.dtb_addr >= cfg.dram_base and (cfg.dtb_addr - cfg.dram_base) <= cfg.dram_size and cfg.dtb_reserved_size <= cfg.dram_size - (cfg.dtb_addr - cfg.dram_base)
     if dtb_is_in_ram:
         b = fdt_begin_node(b, "reserved-memory")
         b = fdt_prop_u32(b, "#address-cells", 2)
@@ -394,7 +403,7 @@ fn riscv_soc_linux_dtb_generate(cfg: RiscvSocDtbConfig) -> [u8]:
     b = fdt_prop_string(b, "bootargs", "earlycon=uart8250,mmio,0x10000000 console=ttyS0,115200")
     b = fdt_prop_string(b, "stdout-path", "/soc/uart@10000000")
     val initrd_is_in_ram = cfg.initrd_start >= cfg.dram_base and cfg.initrd_end > cfg.initrd_start and cfg.initrd_end - cfg.dram_base <= cfg.dram_size
-    val initrd_avoids_dtb = cfg.initrd_end <= cfg.dtb_addr or cfg.initrd_start >= cfg.dtb_addr + cfg.dtb_reserved_size
+    val initrd_avoids_dtb = cfg.initrd_end <= cfg.dtb_addr or (cfg.dtb_reserved_size <= 0xFFFFFFFFFFFFFFFFu64 - cfg.dtb_addr and cfg.initrd_start >= cfg.dtb_addr + cfg.dtb_reserved_size)
     if initrd_is_in_ram and initrd_avoids_dtb:
         b = fdt_prop_u64(b, "linux,initrd-start", cfg.initrd_start)
         b = fdt_prop_u64(b, "linux,initrd-end", cfg.initrd_end)

@@ -1,0 +1,258 @@
+use std.spec.*
+use std.hardware.rv32i_rtl.c_extension.{rv32c_expand}
+use std.hardware.rv32i_rtl.alu.{u32_sra}
+use std.hardware.rv32i_rtl.a_extension.{rv32a_lr_set, rv32a_store_conflicts}
+use std.hardware.rv32i_rtl.m_extension.{Rv32MState, rv32m_tick}
+use std.hardware.rv32i_rtl.core.{core_reset, core_combinational, core_update}
+use std.hardware.rv32i_rtl.regfile.{regfile_create, regfile_write}
+use std.hardware.rv32i_rtl.mmu_sv32_ram_adapter.{mmu_legacy_check_perms}
+use std.hardware.nand_emu.nand_types.{NeProfile, NeChipState, NeOobPolicy, NeFaultKind, NeOpKind, ne_default_cell_params}
+use std.hardware.nand_emu.geometry.{ne_make_geometry, ne_col_effective, ne_profile_geometry}
+use std.hardware.nand_emu.vt_array.{ne_vt_ram_bytes, ne_vt_array_new}
+use std.hardware.nand_emu.physics.{ne_log10_milli, ne_retention_delta, ne_disturb_delta, ne_gauss}
+use std.hardware.nand_emu.badblock.{ne_factory_bad_map, ne_is_factory_bad}
+use std.hardware.nand_emu.fault.{ne_fault_spo, ne_fault_time_advance, ne_fault_aborts_pulse}
+use std.hardware.nand_emu.cmd_fsm.{ne_fsm_ctx_new, ne_fsm_decide, ne_check_nop}
+use std.hardware.nand_emu.chip.{ne_chip_new}
+use std.hardware.soc_rtl.ram.{ram_create, ram_read, ram_write, ram_load_elf, ram_load_bytes}
+use std.hardware.soc_rtl.ram64.{ram64_init, ram64_read, ram64_write, ram64_logical_shr, ram64_load_binary, ram64_load_bytes}
+use std.hardware.soc_rtl.ram_sparse.{sparse_create, sparse_read, sparse_write, sparse_pages_allocated}
+use std.hardware.soc_rtl.plic.{plic_create, plic_mmio_write, plic_mmio_read, plic_set_pending, plic_claim, plic_complete}
+use std.hardware.soc_rtl.clint.{clint_create, clint_mmio_write, CLINT_OFF_MTIME_LO, CLINT_OFF_MTIME_HI}
+use std.hardware.soc_rtl.wb64_interconnect.{WbRegion64, Wb64Interconnect, wb64_init, wb64_request}
+use std.hardware.soc_rtl.wb_interconnect.{wb_route_write, WB_SLAVE_RAM, WB_SLAVE_UNMAPPED}
+use std.hardware.soc_rtl.eth_dma_bridge.{eth_dma_create, eth_dma_submit_tx, eth_dma_complete_rx}
+use std.hardware.soc_rtl.dtb_asset.{soc_dtb_word}
+use std.hardware.soc_rtl.soc_top_64.{soc_top_64_init}
+use std.hardware.fpga_k26.jtag_console.{ConsoleConfig, CONSOLE_JTAG, console_capacity, console_parse_obs_log}
+use std.hardware.fpga_k26.k26_xdc.{K26XdcConfig, k26_render_xdc}
+use std.hardware.fpga_linux.xdc_gen.{PinAssignment, ClockConstraint}
+use std.hardware.fpga_linux.fpga_linux_manifest.{sidecar_json}
+use std.hardware.fpga_linux.synthesis_wrapper.{create_synthesis_flow}
+use std.hardware.fpga_linux._SocVhdlGen.peripherals.{generate_wb_interconnect_vhdl_rv64}
+use std.hardware.fpga_linux._SocVhdlGen.top_testbench.{generate_testbench_vhdl}
+use std.hardware.link_mux.frame.{frame_decode_stream}
+use std.hardware.link_mux.mux.{TransportProfile, mux_create, mux_push, mux_pump_frame, demux_create, demux_peek, demux_drain}
+use std.hardware.link_mux.jtag_route.{tap_next}
+use std.hardware.link_mux.dtm_route.{mask_w, cmds_dr_write, cmds_dr_read, decode_bits}
+use std.hardware.link_mux.dm_model.{hart_create, hart_gpr, hart_set_gpr}
+use std.hardware.debug_hooks.hart_debug.{hart_dbg_trace_enable}
+
+describe "S96b hardware hardening":
+    describe "rv32i_rtl":
+        it "expands C.LW and C.LWSP to LW opcode 0x03 instead of SLTI":
+            # C.LW x8, 0(x8): funct3=010, rd'=0 (x8), rs2'=0 (x8), q=0 -> 0x4000
+            val clw = rv32c_expand(0x4000)
+            expect(clw.illegal).to_be(false)
+            expect(clw.instruction & 0x7F).to_equal(0x03)
+            expect((clw.instruction >> 12) & 7).to_equal(2)
+
+            # C.LWSP x1, 0(x2): funct3=010, rd=1, q=2 -> 0x4082
+            val clwsp = rv32c_expand(0x4082)
+            expect(clwsp.illegal).to_be(false)
+            expect(clwsp.instruction & 0x7F).to_equal(0x03)
+            expect((clwsp.instruction >> 12) & 7).to_equal(2)
+            expect((clwsp.instruction >> 15) & 0x1F).to_equal(2)
+
+        it "clears bit 0 on standalone core JALR target":
+            val rf = regfile_write(regfile_create(), 1, 0x1005, true)
+            val st = core_reset(0x100)
+            # JALR x0, x1, 0 -> 0x00008067
+            val comb = core_combinational(st, 0x00008067, 0, rf)
+            expect(comb.pc_next).to_equal(0x1004)
+
+        it "invalidates standalone reservation on overlapping subword store":
+            var st = core_reset(0x100)
+            st.res_valid = true
+            st.res_addr = 0x2000
+            val rf = regfile_write(regfile_create(), 1, 0x2001, true)
+            # SB x0, 0(x1) -> 0x00008023
+            val comb = core_combinational(st, 0x00008023, 0, rf)
+            val after = core_update(st, 0x00008023, comb, 0, 0)
+            expect(after.res_valid).to_be(false)
+
+        it "masks shift amount in u32_sra and fails closed in legacy MMU perms":
+            expect(u32_sra(0x80000000, 32)).to_equal(0x80000000)
+            expect(mmu_legacy_check_perms(0x0F, 99, 1)).to_be(false)
+
+        it "reports conflict on wrapping store range in rv32a_store_conflicts":
+            val res = rv32a_lr_set(0x3FFFFFFFC)
+            expect(rv32a_store_conflicts(res, 0x3FFFFFFFC, 8)).to_be(true)
+
+        it "exits cleanly on corrupted rv32m_tick state":
+            val bad = Rv32MState(busy: true, result_valid: false, result: 0, operation: 99,
+                lhs: 0, rhs: 0, step: 40, accumulator_low: 0, accumulator_high: 0,
+                multiplicand_low: 0, multiplicand_high: 0, multiplier: 0,
+                dividend: 0, divisor: 0, quotient: 0, remainder: 0)
+            val out = rv32m_tick(bad)
+            expect(out.busy).to_be(false)
+
+    describe "nand_emu":
+        it "prevents overflow and infinite loop in ne_log10_milli and negative physics":
+            expect(ne_log10_milli(1000000000000000000)).to_equal(18000)
+            expect(ne_log10_milli(9223372036854775807)).to_equal(18000)
+            val p = ne_default_cell_params()
+            expect(ne_retention_delta(-10.0, -5000, 200, p)).to_equal(0)
+            expect(ne_disturb_delta(-100, -50, p)).to_equal(0)
+            expect(ne_gauss(5, 9223372036854775807)).to_be_greater_than(-100)
+
+        it "guards geometry, col fold, vt sizing, badblock bounds, and fault inputs":
+            val g = ne_make_geometry(0, -1, 0, -2)
+            expect(g.page_bytes).to_equal(1)
+            expect(g.pages_per_block).to_equal(1)
+            expect(ne_col_effective(-1, ne_profile_geometry(NeProfile.S1))).to_equal(527)
+            val huge = ne_make_geometry(1000000, 1, 1000, 1000)
+            expect(ne_vt_ram_bytes(huge)).to_equal(0)
+            expect(ne_vt_array_new(huge).len()).to_equal(0)
+            val bmap = ne_factory_bad_map(ne_profile_geometry(NeProfile.S1), 2, 9223372036854775800)
+            expect(ne_is_factory_bad(bmap, -1)).to_be(false)
+            expect(ne_is_factory_bad(bmap, 999)).to_be(false)
+            val spo_neg = ne_fault_spo(NeOpKind.Program, -1, 0)
+            expect(ne_fault_aborts_pulse(spo_neg, NeOpKind.Program, 0)).to_be(false)
+            expect(ne_fault_time_advance(-123).arg_ns).to_equal(0)
+
+        it "keeps Undefined trapped on status commands and rejects negative nop":
+            val ctx = ne_fsm_ctx_new(false)
+            val dec = ne_fsm_decide(NeChipState.Undefined, 0x70, ctx)
+            expect(dec.state).to_equal(NeChipState.Undefined)
+            expect(ne_check_nop(-1)).to_be(false)
+            expect(ne_check_nop(3)).to_be(true)
+            expect(ne_check_nop(4)).to_be(false)
+
+        it "handles OOB row and negative time safely in NeChip":
+            var chip = ne_chip_new(NeProfile.S1)
+            chip.oob_policy = NeOobPolicy.Trap
+            chip.cur_row = -1
+            expect(chip.vt_histogram(-1).len()).to_equal(256)
+            val t0 = chip.now_ns
+            chip = chip.advance_time_s(-5.0)
+            expect(chip.now_ns).to_equal(t0)
+            val armed = chip.inject(ne_fault_spo(NeOpKind.Program, 2, 1))
+            val after_ta = armed.inject(ne_fault_time_advance(1000))
+            expect(after_ta.last_fault.kind).to_equal(NeFaultKind.SuddenPowerOff)
+
+    describe "soc_rtl":
+        it "rejects negative offsets, bad widths, and oversized init in ram64":
+            val r = ram64_init(64)
+            expect(ram64_read(r, -8, 8)).to_equal(0)
+            val r2 = ram64_write(r, -8, 8, 42)
+            expect(ram64_read(r2, 0, 8)).to_equal(0)
+            val r3 = ram64_write(r, 0, 3, 42)
+            expect(ram64_read(r3, 0, 8)).to_equal(0)
+            expect(ram64_logical_shr(-1, 64)).to_equal(0)
+            expect(ram64_init(-16).size).to_equal(0)
+            expect(ram64_init(9999999999).size).to_equal(0)
+            val r4 = ram64_load_binary(r, -1, [0xAA])
+            expect(ram64_read(r4, 0, 1)).to_equal(0)
+            val r5 = ram64_load_bytes(r, -8, [0xBB])
+            expect(ram64_read(r5, 0, 1)).to_equal(0)
+
+        it "allocates ram_create cleanly and guards wraparound in ram loaders":
+            val r = ram_create(16)
+            expect(r.size_words).to_equal(16)
+            val r2 = ram_load_elf(r, 0xFFFFFFFC, [0x11223344, 0x55667788])
+            expect(ram_read(r2, 0)).to_equal(0)
+            val r3 = ram_load_bytes(r, 0xFFFFFFFC, [1, 2, 3, 4, 5, 6, 7, 8])
+            expect(ram_read(r3, 0)).to_equal(0)
+            expect(ram_create(999999999).size_words).to_equal(0)
+
+        it "enforces sparse_ram size_bytes bound and valid width":
+            var sr = sparse_create(4096)
+            sr = sparse_write(sr, 8192, 0xDEADBEEF, 2)
+            expect(sparse_pages_allocated(sr)).to_equal(0)
+            expect(sparse_read(sr, 8192)).to_equal(0)
+            sr = sparse_write(sr, 0, 0x12, 9)
+            expect(sparse_pages_allocated(sr)).to_equal(0)
+
+        it "hardwires PLIC source 0 and ignores mismatched complete":
+            var p = plic_create()
+            p = plic_mmio_write(p, 0, 7)
+            expect(plic_mmio_read(p, 0)).to_equal(0)
+            p = plic_mmio_write(p, 4, 5)
+            p = plic_mmio_write(p, 0x2000, 0x03)
+            expect(plic_mmio_read(p, 0x2000) & 1).to_equal(0)
+            p = plic_set_pending(p, 1, true)
+            val claimed = plic_claim(p)
+            expect(claimed.source_id).to_equal(1)
+            val wrong = plic_complete(claimed.state, 2)
+            expect(wrong.claim_complete).to_equal(1)
+            val right = plic_complete(wrong, 1)
+            expect(right.claim_complete).to_equal(0)
+
+        it "syncs CLINT mtime on lo/hi MMIO writes":
+            var c = clint_create()
+            c = clint_mmio_write(c, CLINT_OFF_MTIME_LO, 0x12345678)
+            c = clint_mmio_write(c, CLINT_OFF_MTIME_HI, 0x1)
+            expect(c.mtime).to_equal(0x112345678)
+
+        it "bounds wb64_request, wb_route_write, eth_dma rings, and soc_dtb_word":
+            val ic = wb64_init([WbRegion64(base_addr: 0x1000, size: 0x100, peripheral_id: 0)])
+            val bad_ic = Wb64Interconnect(regions: ic.regions, region_count: 99)
+            expect(wb64_request(bad_ic, 0x9000, 0, false, 0xFF).err).to_be(true)
+            expect(wb_route_write(WB_SLAVE_RAM, 0, 1).slave_idx).to_equal(WB_SLAVE_UNMAPPED)
+            var dma = eth_dma_create()
+            var k = 0
+            while k < 20:
+                dma = eth_dma_submit_tx(dma, k as u32)
+                dma = eth_dma_complete_rx(dma, k as u32, 64)
+                k = k + 1
+            expect(dma.tx_tail).to_equal(15)
+            expect(dma.rx_tail).to_equal(15)
+            expect(soc_dtb_word([0xAA, 0xBB], 1)).to_equal(0xBB)
+            expect(soc_dtb_word([0xAA, 0xBB], 0xFFFFFFFFFFFFFFFE)).to_equal(0)
+
+    describe "fpga_k26, fpga_linux, link_mux, debug_hooks":
+        it "caps console_capacity and console_parse_obs_log against overflow":
+            val neg = ConsoleConfig(mode: CONSOLE_JTAG, buf_words: -5, user_chain: 4, baud: 115200, tck_hz: 10000000)
+            expect(console_capacity(neg)).to_equal(0)
+            val huge = ConsoleConfig(mode: CONSOLE_JTAG, buf_words: 0x7FFFFFFFFFFFFFFF, user_chain: 4, baud: 115200, tck_hz: 10000000)
+            expect(console_capacity(huge)).to_be_greater_than(0)
+            val parsed = console_parse_obs_log("OBS0 CMD=00000001 DATA=FFFFFFFFFFFFFFFFFFFF\n", neg)
+            expect(parsed.words.len()).to_equal(0)
+
+        it "sanitizes XDC/TCL/JSON interpolation and guards empty clock period":
+            val pin = PinAssignment.with_comment("sig\n;evil", "R4$x", "LVCMOS33", "c1\nc2")
+            val xdc = pin.to_xdc()
+            expect(xdc).to_contain("R4x")
+            expect(xdc).to_contain("# c1 c2")
+            val clk = ClockConstraint.from_hz("c", 0, "E3")
+            expect(clk.period_ns).to_be_greater_than(0)
+            val sj = sidecar_json("/tmp/a\"b", "rv32", "prod", "prof\n", 100, 200, 50, 60)
+            expect(sj).to_contain("/tmp/a\\\"b")
+            expect(sj).to_contain("prof\\n")
+            val kcfg = K26XdcConfig(clock_freq: 0, uart_tx_pin: "A1;rm", uart_rx_pin: "B1", reset_pin: "C1", led_pins: ["D1"], io_standard: "LVCMOS33")
+            expect(k26_render_xdc(kcfg)).to_contain("PACKAGE_PIN A1rm")
+            val bad_dir = create_synthesis_flow("mlk_s02_100t", "/tmp/bad;dir")
+            match bad_dir:
+                Ok(_): expect(true).to_equal(false)
+                Err(msg): expect(msg).to_contain("invalid output directory")
+
+        it "guards RV64 interconnect upper address bits and empty TB program":
+            val ic = generate_wb_interconnect_vhdl_rv64()
+            expect(ic).to_contain("lo_4g")
+            val tb = generate_testbench_vhdl([])
+            expect(tb).to_contain("array(0 to 0)")
+            expect(tb).to_contain("col_len < 256")
+
+        it "guards link_mux, jtag_route, dtm_route, dm_model, and hart_debug bounds":
+            val bad_prof = TransportProfile(name: "bad", jtag_mode: 0, baud: 115200, max_frame: 0, num_channels: 0, crc: true)
+            var m = mux_create(bad_prof)
+            m = mux_push(m, 99, [1, 2])
+            expect(mux_pump_frame(m).frame.len()).to_equal(0)
+            val d = demux_create(bad_prof)
+            expect(demux_peek(d, -1).len()).to_equal(0)
+            expect(demux_drain(d, 5).bytes.len()).to_equal(0)
+            expect(frame_decode_stream([1, 2, 0]).len()).to_equal(1)
+            expect(tap_next(-1, 0)).to_equal(0)
+            expect(tap_next(99, 1)).to_equal(0)
+            expect(mask_w(-1)).to_equal(0)
+            expect(mask_w(64)).to_equal(0x7FFFFFFFFFFFFFFF)
+            expect(cmds_dr_write(0, -5).len()).to_be_greater_than(0)
+            expect(cmds_dr_read(-5).len()).to_be_greater_than(0)
+            expect(decode_bits([0x31], -1)).to_equal(0)
+            val h = hart_create(soc_top_64_init(64))
+            expect(hart_gpr(h, -1)).to_equal(0)
+            expect(hart_gpr(h, 99)).to_equal(0)
+            val h2 = hart_set_gpr(h, 99, 42)
+            expect(hart_gpr(h2, 99)).to_equal(0)
+            hart_dbg_trace_enable(-10)

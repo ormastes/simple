@@ -1,0 +1,103 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @cover src/compiler_rust/compiler/src/interpreter/block_exec.rs
+# @req REQ-SSPEC-UNIT
+"""Prevention suite for `seed_question_mark_in_defer_block_overflows_stack_2026-12-24`.
+
+Pins LIFO execution of stacked defers when a later defer exits via `?` or
+`return`, override of an earlier body `Err` by a defer's `Err`, nested `defer`
+inside a defer body, and preservation of outer defers after conditional early
+return.
+"""
+use std.spec.{describe, it, expect}
+
+var LOG = ""
+
+fn note(s: text) -> i64:
+    LOG = LOG + s
+    1
+
+fn bad(i: i64) -> Result<i64, text>:
+    note("g")
+    if i == 1:
+        return Err("e1")
+    if i == 2:
+        return Err("e2")
+    Ok(i)
+
+fn stacked_in_defer(i: i64) -> Result<i64, text>:
+    defer note("a")
+    defer:
+        note("b")
+        val z = bad(i)?
+        note("c")
+    Ok(5)
+
+fn defer_overrides_body_err() -> Result<i64, text>:
+    defer note("a")
+    defer:
+        note("b")
+        val z = bad(2)?
+        note("c")
+    val k = bad(1)?
+    Ok(k)
+
+fn nested_defer_in_defer(i: i64) -> Result<i64, text>:
+    defer note("a")
+    defer:
+        defer note("n")
+        note("b")
+        val z = bad(i)?
+        note("c")
+    Ok(7)
+
+fn conditional_early_return(flag: bool) -> i64:
+    defer note("a")
+    defer note("b")
+    if flag:
+        return 10
+    note("f")
+    20
+
+describe "seed `?` and early exits inside stacked defer blocks (prevention)":
+    it "runs stacked defers once in LIFO order on Ok and Err paths":
+        LOG = ""
+        val r0 = stacked_in_defer(0)
+        expect(r0.is_ok()).to_equal(true)
+        expect(LOG).to_equal("bgca")
+
+        LOG = ""
+        val r1 = stacked_in_defer(1)
+        expect(r1.is_ok()).to_equal(false)
+        expect(LOG).to_equal("bga")
+        match r1:
+            case Err(msg): expect(msg).to_equal("e1")
+            case Ok(v): expect(v).to_equal(-1)
+
+    it "lets a failing defer override an earlier body Err while running earlier defers once":
+        LOG = ""
+        val r = defer_overrides_body_err()
+        expect(r.is_ok()).to_equal(false)
+        expect(LOG).to_equal("gbga")
+        match r:
+            case Err(msg): expect(msg).to_equal("e2")
+            case Ok(v): expect(v).to_equal(-1)
+
+    it "runs a nested defer inside a defer before earlier outer defers":
+        LOG = ""
+        val r0 = nested_defer_in_defer(0)
+        expect(r0.is_ok()).to_equal(true)
+        expect(LOG).to_equal("bgcna")
+
+        LOG = ""
+        val r1 = nested_defer_in_defer(1)
+        expect(r1.is_ok()).to_equal(false)
+        expect(LOG).to_equal("bgna")
+
+    it "preserves outer defers on fallthrough after a conditional early return":
+        LOG = ""
+        expect(conditional_early_return(true)).to_equal(10)
+        expect(LOG).to_equal("ba")
+
+        LOG = ""
+        expect(conditional_early_return(false)).to_equal(20)
+        expect(LOG).to_equal("fba")

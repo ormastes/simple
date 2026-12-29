@@ -23,6 +23,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{bidi_cp_is_neutral
 use std.nogc_sync_mut.text_layout.text_bidi.{text_bidi_cp_is_rtl}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{CHROME_FRAME_FIELD, CHROME_FRAME_BUTTON, CHROME_FRAME_FIELD_DISABLED, CHROME_FRAME_BUTTON_DISABLED}
 use std.common.render_scene.executor.{set_effect_engine_override, effect_engine_override}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gradients_text.{background_gradient_layers_paintable}
 
 # Local bitmap glyph scale matching `web_glyph_scale` in `paint_primitives`
 # (cannot import `paint_primitives` here because it imports `core.*`).
@@ -999,6 +1000,9 @@ fn has_list_container_ancestor(nodes: [HNode], i: i32) -> bool:
 # TODO(browser_engine_wikipedia_render_perf_2026-07-11): real pages (248KB Wikipedia)
 # take ~176s interpreted, dominated by this O(nodes x rules) cascade; needs compiled
 # renderer path and smaller per-node candidate sets so the default 10s budget suffices.
+# Pass every argument from another module: the native compiler does not fill in
+# one that is left out, and the callee reads whatever the register held.
+# bug=native_cross_module_default_argument_unfilled_2026-12-29
 fn compute_styles(nodes: [HNode], rules: Rules, child_index: HtmlChildIndex, trace_stages: bool = false, vector_fonts: bool = true, viewport_w: i32 = -1, viewport_h: i32 = -1, state_bits: [i32] = []) -> [Style]:
     var material_entries_unused: [text] = ["", ""]
     var material_counts_unused: [i64] = [0, 0]
@@ -1187,8 +1191,8 @@ fn _wm_cpu_surface_fault(st: Style) -> text:
         return "it is animated"
     if alpha == 0u32 or alpha == 255u32:
         return "its colour is not translucent"
-    if st.bg_layers_raw != "":
-        return "it has a gradient list"
+    if st.bg_layers_raw != "" and not background_gradient_layers_paintable(st):
+        return "its gradient list cannot be painted"
     if (st.background_gradient_from == 0u32) != (st.background_gradient_to == 0u32):
         return "its gradient has one colour"
     if not simple_web_backdrop_admission(st.backdrop_filter_raw).admitted:
@@ -2372,7 +2376,7 @@ fn compute_styles_with_buckets(nodes: [HNode], rules: Rules, child_index: HtmlCh
                 static_material and
                 wm_mode_is_cpu and
                 wm_fallback_is_solid and declared_opaque and
-                translucent_surface and mat_layers == "" and
+                translucent_surface and (mat_layers == "" or background_gradient_layers_paintable(st)) and
                 typed_stops_valid and backdrop.admitted)
             if cpu_admitted:
                 val realized = "blur({backdrop.realized_blur_px}px) saturate({backdrop.realized_saturation_milli / 10}%)"
@@ -2385,7 +2389,7 @@ fn compute_styles_with_buckets(nodes: [HNode], rules: Rules, child_index: HtmlCh
                     "|backdrop={mat_backdrop}|realized={realized}" +
                     "|blur={backdrop.realized_blur_px}" +
                     "|saturation={backdrop.realized_saturation_milli}" +
-                    "|stops={mat_gf},{mat_gt}")
+                    "|stops={mat_gf},{mat_gt}|layers={mat_layers}")
                 cpu_material_entry_count = cpu_material_entry_count + 1
                 cpu_material_nodes.push(i)
             val solid_admitted = (
@@ -3182,7 +3186,7 @@ pub fn simple_web_layout_debug_style_by_id(html: text, id: text, field: text) ->
     val nodes = parse_html(html)
     val rules = extract_css(html)
     val child_index = build_child_index(nodes)
-    val styles = compute_styles(nodes, rules, child_index)
+    val styles = compute_styles(nodes, rules, child_index, false, true, -1, -1, [])
     var i = 0
     val node_count = nodes.len()
     while i < node_count:  # cpu-lane-loop-ok: debug-only entry point (simple_web_layout_debug_style_by_id): linear search of the node arena for one id; not reachable from any render path
@@ -3639,12 +3643,22 @@ fn _find_rule_close_or_nested(css: text, start: i64) -> i64:
         i = i + 1
     -1
 
-fn _prune_style_block_unmatched_vars(css: text, present_classes: Dict<text, bool>, present_ids: Dict<text, bool>) -> text:
+# The body of one rule with a `--` in it, by byte offsets into its style sheet. It is
+# masked for a page that has no element for `selector`.
+# reason: a selector as text and two byte offsets
+# @allow(primitive_api)
+pub class CssMaskSite:
+    selector: text
+    body_start: i64
+    body_end: i64
+
+# reason: style sheet text in, places in it out
+# @allow(primitive_api)
+pub fn css_mask_sites(css: text) -> [CssMaskSite]:
+    var sites: [CssMaskSite] = []
     if find_from(css, "--", 0) < 0:
-        return css
+        return sites
     val n = css.byte_len()
-    var out: [text] = []
-    var copied: i64 = 0
     var scan: i64 = 0
     var stmt_start: i64 = 0
     var guard: i64 = 0
@@ -3678,15 +3692,41 @@ fn _prune_style_block_unmatched_vars(css: text, present_classes: Dict<text, bool
         if close < 0:
             break
         val body = css.substring(open + 1, close)
-        if find_from(body, "--", 0) >= 0 and not _css_selector_list_can_match_dom(sel_clean, present_classes, present_ids):
-            out.push(css.substring(copied, open + 1))
-            out.push(_mask_double_hyphens(body))
-            copied = close
+        if find_from(body, "--", 0) >= 0:
+            sites.push(CssMaskSite(selector: sel_clean, body_start: open + 1, body_end: close))
         scan = close + 1
         stmt_start = close + 1
+    sites
+
+# For every site whether a page with these classes and ids needs it masked.
+# reason: the names of the page as they stand in it
+# @allow(primitive_api)
+pub fn css_sites_to_mask(sites: [CssMaskSite], present_classes: Dict<text, bool>, present_ids: Dict<text, bool>) -> [bool]:
+    var masked: [bool] = []
+    for site in sites:  # cpu-lane-loop-ok: once over the rules of one style sheet
+        masked.push(not _css_selector_list_can_match_dom(site.selector, present_classes, present_ids))
+    masked
+
+# The sheet with the bodies of the `masked` sites masked. With `mark`, each of them
+# starts with `_-site:<its number>;`.
+# reason: style sheet text in and out
+# @allow(primitive_api)
+pub fn css_mask(css: text, sites: [CssMaskSite], masked: [bool], mark: bool) -> text:
+    var out: [text] = []
+    var copied: i64 = 0
+    var i = 0
+    while i < sites.len():  # cpu-lane-loop-ok: once over the rules of one style sheet
+        if masked[i]:
+            val site = sites[i]
+            out.push(css.substring(copied, site.body_start))
+            if mark:
+                out.push("_-site:{i};")
+            out.push(_mask_double_hyphens(css.substring(site.body_start, site.body_end)))
+            copied = site.body_end
+        i = i + 1
     if copied == 0:
         return css
-    out.push(css.substring(copied, n))
+    out.push(css.substring(copied, css.byte_len()))
     out.join("")
 
 fn _prune_ascii_lower_byte(b: i64) -> i64:
@@ -3712,15 +3752,18 @@ fn _find_html_tag_ci(s: text, lower_tag: text, start: i64) -> i64:
         scan = lt + 1
     -1
 
-pub fn simple_web_prune_unmatched_rule_css_vars(html: text, nodes: [HNode]) -> text:
-    """Mask `--*` declarations inside stylesheet rules whose selectors cannot match
-    any DOM element (`nodes`), preventing inactive theme blocks like `.gb_K` dark
-    mode rules from polluting global CSS custom properties."""
-    if find_from(html, "--", 0) < 0:
-        return html
-    var sp = _find_html_tag_ci(html, "<style", 0)
-    if sp < 0:
-        return html
+fn _prune_style_block_unmatched_vars(css: text, present_classes: Dict<text, bool>, present_ids: Dict<text, bool>) -> text:
+    val sites = css_mask_sites(css)
+    css_mask(css, sites, css_sites_to_mask(sites, present_classes, present_ids), false)
+
+# The classes and ids of a page, as css_sites_to_mask takes them.
+# reason: tables of names
+# @allow(primitive_api)
+pub class CssPageNames:
+    classes: Dict<text, bool>
+    ids: Dict<text, bool>
+
+pub fn css_page_names(nodes: [HNode]) -> CssPageNames:
     var present_classes: Dict<text, bool> = {}
     var present_ids: Dict<text, bool> = {}
     var ni = 0
@@ -3735,6 +3778,18 @@ pub fn simple_web_prune_unmatched_rule_css_vars(html: text, nodes: [HNode]) -> t
                 if c_clean != "":
                     present_classes[c_clean] = true
         ni = ni + 1
+    CssPageNames(classes: present_classes, ids: present_ids)
+
+pub fn simple_web_prune_unmatched_rule_css_vars(html: text, nodes: [HNode]) -> text:
+    """Mask `--*` declarations inside stylesheet rules whose selectors cannot match
+    any DOM element (`nodes`), preventing inactive theme blocks like `.gb_K` dark
+    mode rules from polluting global CSS custom properties."""
+    if find_from(html, "--", 0) < 0:
+        return html
+    var sp = _find_html_tag_ci(html, "<style", 0)
+    if sp < 0:
+        return html
+    val names = css_page_names(nodes)
     var out: [text] = []
     var any_changed = false
     var copied: i64 = 0
@@ -3751,7 +3806,7 @@ pub fn simple_web_prune_unmatched_rule_css_vars(html: text, nodes: [HNode]) -> t
         if close < 0:
             break
         val raw_css = html.substring(body_start, close)
-        val pruned = _prune_style_block_unmatched_vars(raw_css, present_classes, present_ids)
+        val pruned = _prune_style_block_unmatched_vars(raw_css, names.classes, names.ids)
         if pruned != raw_css:
             out.push(html.substring(copied, body_start))
             out.push(pruned)

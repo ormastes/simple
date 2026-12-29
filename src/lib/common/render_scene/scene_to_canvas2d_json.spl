@@ -3,30 +3,47 @@ use std.common.render_scene.paint_types.{DisplayList, PaintOp}
 use std.common.color.types.{Color}
 use std.common.text_bytes.{utf8_bytes_valid}
 
-# Preserve the historical result for invalid raw text handles only.
+fn _json_ctrl_escape(b: u8) -> text:
+    if b == 92u8:
+        return "\\\\"
+    if b == 34u8:
+        return "\\\""
+    if b == 8u8:
+        return "\\b"
+    if b == 12u8:
+        return "\\f"
+    if b == 10u8:
+        return "\\n"
+    if b == 13u8:
+        return "\\r"
+    if b == 9u8:
+        return "\\t"
+    if b < 32u8:
+        val hex = "0123456789abcdef"
+        val hi = ((b >> 4) & 0x0Fu8).to_i64()
+        val lo = (b & 0x0Fu8).to_i64()
+        return "\\u00" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1)
+    ""
+
+# Preserve a safe escaped result for invalid raw text handles.
 # Ordinary valid text uses the byte-run path below.
 fn _json_escape_legacy(s: text) -> text:
-    var out = ""
-    var i = 0
-    while i < s.len():
-        val ch = s.slice(i, i + 1)
-        if ch == "\\":
-            out = out + "\\\\"
-        elif ch == "\"":
-            out = out + "\\\""
-        elif ch == "\n":
-            out = out + "\\n"
-        elif ch == "\r":
-            out = out + "\\r"
-        elif ch == "\t":
-            out = out + "\\t"
+    val n = s.byte_len()
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        val esc = _json_ctrl_escape(b)
+        if esc != "":
+            parts.push(esc)
         else:
-            out = out + ch
+            parts.push(s.slice(i, i + 1))
         i = i + 1
-    out
+    parts.join("")
 
-# text.len() is a scalar count; slice offsets are bytes. Escape only
-# ASCII delimiters and copy full valid UTF-8 runs, joined once.
+# text.len() is a scalar count; slice offsets are bytes. Escape
+# ASCII delimiters and RFC 8259 control bytes (0x00..0x1F) and copy full
+# valid UTF-8 runs, joined once.
 fn _json_escape(s: text) -> text:
     val bytes: [u8] = s.bytes()
     if not utf8_bytes_valid(bytes):
@@ -36,18 +53,7 @@ fn _json_escape(s: text) -> text:
     var run_start = 0
     var i = 0
     while i < n:
-        val b = bytes[i]
-        var esc = ""
-        if b == 92u8:
-            esc = "\\\\"
-        elif b == 34u8:
-            esc = "\\\""
-        elif b == 10u8:
-            esc = "\\n"
-        elif b == 13u8:
-            esc = "\\r"
-        elif b == 9u8:
-            esc = "\\t"
+        val esc = _json_ctrl_escape(bytes[i])
         if esc != "":
             if i > run_start:
                 parts.push(s.slice(run_start, i))
@@ -60,6 +66,11 @@ fn _json_escape(s: text) -> text:
         parts.push(s.slice(run_start, n))
     parts.join("")
 
+fn _json_f64(v: f64) -> text:
+    if v != v or v > 1.7976931348623157e308 or v < -1.7976931348623157e308:
+        return "0"
+    v.to_text()
+
 fn _color_json(color: u32) -> text:
     "\"color\":" + color.to_text()
 
@@ -67,30 +78,34 @@ fn _css_color(color: Color) -> text:
     "\"rgba(" + color.r.to_text() + "," + color.g.to_text() + "," + color.b.to_text() + "," + color.a.to_text() + ")\""
 
 fn _command_to_json(cmd: SceneCommand, offset_x: i32, offset_y: i32, scale: i32) -> text:
-    val x = (cmd.x + offset_x) * scale
-    val y = (cmd.y + offset_y) * scale
-    val w = cmd.width * scale
-    val h = cmd.height * scale
+    val sc = scale.to_i64()
+    val x = (cmd.x.to_i64() + offset_x.to_i64()) * sc
+    val y = (cmd.y.to_i64() + offset_y.to_i64()) * sc
+    val w = cmd.width.to_i64() * sc
+    val h = cmd.height.to_i64() * sc
     if cmd.kind == "fill_rect":
         return "{\"op\":\"fillRect\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"w\":" + w.to_text() + ",\"h\":" + h.to_text() + "," + _color_json(cmd.color) + "}"
     if cmd.kind == "stroke_rect":
-        val sw = cmd.stroke_width * scale
+        val sw = cmd.stroke_width.to_i64() * sc
         return "{\"op\":\"strokeRect\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"w\":" + w.to_text() + ",\"h\":" + h.to_text() + ",\"strokeWidth\":" + sw.to_text() + "," + _color_json(cmd.color) + "}"
     if cmd.kind == "text":
-        val fs = cmd.font_size * scale
+        val fs = cmd.font_size.to_i64() * sc
         return "{\"op\":\"fillText\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"fontSize\":" + fs.to_text() + ",\"text\":\"" + _json_escape(cmd.text_val) + "\"," + _color_json(cmd.color) + "}"
     if cmd.kind == "line":
-        val x2 = (cmd.width + offset_x) * scale
-        val y2 = (cmd.height + offset_y) * scale
-        val sw2 = cmd.stroke_width * scale
+        val x2 = (cmd.width.to_i64() + offset_x.to_i64()) * sc
+        val y2 = (cmd.height.to_i64() + offset_y.to_i64()) * sc
+        val sw2 = cmd.stroke_width.to_i64() * sc
         return "{\"op\":\"line\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"x2\":" + x2.to_text() + ",\"y2\":" + y2.to_text() + ",\"strokeWidth\":" + sw2.to_text() + "," + _color_json(cmd.color) + "}"
     if cmd.kind == "circle" or cmd.kind == "circle_filled":
         return "{\"op\":\"circle\",\"filled\":" + (if cmd.kind == "circle_filled": "true" else: "false") + ",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"r\":" + w.to_text() + "," + _color_json(cmd.color) + "}"
     if cmd.kind == "rounded_rect":
-        val radius = cmd.border_radius * scale
+        val radius = cmd.border_radius.to_i64() * sc
         return "{\"op\":\"roundRect\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"w\":" + w.to_text() + ",\"h\":" + h.to_text() + ",\"radius\":" + radius.to_text() + "," + _color_json(cmd.color) + "}"
     if cmd.kind == "gradient_rect":
         return "{\"op\":\"linearGradientRect\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"w\":" + w.to_text() + ",\"h\":" + h.to_text() + ",\"color1\":" + cmd.color.to_text() + ",\"color2\":" + cmd.color2.to_text() + "}"
+    if cmd.kind == "blur_rect":
+        val br = cmd.font_size.to_i64() * sc
+        return "{\"op\":\"blurRect\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"w\":" + w.to_text() + ",\"h\":" + h.to_text() + ",\"radius\":" + br.to_text() + "}"
     if cmd.kind == "image":
         return "{\"op\":\"drawImage\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"w\":" + w.to_text() + ",\"h\":" + h.to_text() + ",\"pixelWidth\":" + cmd.pixel_width.to_text() + ",\"pixelHeight\":" + cmd.pixel_height.to_text() + "}"
     if cmd.kind == "clip_push":
@@ -101,14 +116,19 @@ fn _command_to_json(cmd: SceneCommand, offset_x: i32, offset_y: i32, scale: i32)
 
 fn render_scene_to_canvas2d_ops_with_offset_and_scale(scene: RenderScene, offset_x: i32, offset_y: i32, scale: i32) -> text:
     val safe_scale = if scale > 0: scale else: 1
-    var json = "{\"width\":" + (scene.viewport_w * safe_scale).to_text() + ",\"height\":" + (scene.viewport_h * safe_scale).to_text() + ",\"devicePixelRatio\":" + safe_scale.to_text() + ",\"ops\":["
+    val sc = safe_scale.to_i64()
+    val vw = if scene.viewport_w > 0: scene.viewport_w.to_i64() * sc else: 0
+    val vh = if scene.viewport_h > 0: scene.viewport_h.to_i64() * sc else: 0
+    var parts: [text] = []
+    parts.push("{\"width\":" + vw.to_text() + ",\"height\":" + vh.to_text() + ",\"devicePixelRatio\":" + safe_scale.to_text() + ",\"ops\":[")
     var i = 0
     while i < scene.commands.len():
         if i > 0:
-            json = json + ","
-        json = json + _command_to_json(scene.commands[i], offset_x, offset_y, safe_scale)
+            parts.push(",")
+        parts.push(_command_to_json(scene.commands[i], offset_x, offset_y, safe_scale))
         i = i + 1
-    json + "]}"
+    parts.push("]}")
+    parts.join("")
 
 fn render_scene_to_canvas2d_ops_with_offset(scene: RenderScene, offset_x: i32, offset_y: i32) -> text:
     render_scene_to_canvas2d_ops_with_offset_and_scale(scene, offset_x, offset_y, 1)
@@ -119,26 +139,27 @@ fn render_scene_to_canvas2d_ops(scene: RenderScene) -> text:
 fn _paint_op_to_json(op: PaintOp) -> text:
     match op:
         PaintOp.FillRect(x, y, w, h, color):
-            return "{\"op\":\"fillRect\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"w\":" + w.to_text() + ",\"h\":" + h.to_text() + ",\"color\":" + _css_color(color) + "}"
+            return "{\"op\":\"fillRect\",\"x\":" + _json_f64(x) + ",\"y\":" + _json_f64(y) + ",\"w\":" + _json_f64(w) + ",\"h\":" + _json_f64(h) + ",\"color\":" + _css_color(color) + "}"
         PaintOp.DrawText(x, y, text_content, font_size, color):
-            return "{\"op\":\"fillText\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"fontSize\":" + font_size.to_text() + ",\"text\":\"" + _json_escape(text_content) + "\",\"color\":" + _css_color(color) + "}"
+            return "{\"op\":\"fillText\",\"x\":" + _json_f64(x) + ",\"y\":" + _json_f64(y) + ",\"fontSize\":" + _json_f64(font_size) + ",\"text\":\"" + _json_escape(text_content) + "\",\"color\":" + _css_color(color) + "}"
         PaintOp.DrawBorder(x, y, w, h, widths, colors):
             val color = if colors.len() > 0: colors[0] else: Color(r: 0, g: 0, b: 0, a: 255)
             val stroke_width = if widths.len() > 0: widths[0] else: 1.0
-            return "{\"op\":\"strokeRect\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"w\":" + w.to_text() + ",\"h\":" + h.to_text() + ",\"strokeWidth\":" + stroke_width.to_text() + ",\"color\":" + _css_color(color) + "}"
+            return "{\"op\":\"strokeRect\",\"x\":" + _json_f64(x) + ",\"y\":" + _json_f64(y) + ",\"w\":" + _json_f64(w) + ",\"h\":" + _json_f64(h) + ",\"strokeWidth\":" + _json_f64(stroke_width) + ",\"color\":" + _css_color(color) + "}"
         PaintOp.DrawImage(x, y, w, h, image_id, src_url):
-            return "{\"op\":\"drawImage\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"w\":" + w.to_text() + ",\"h\":" + h.to_text() + ",\"imageId\":" + image_id.to_text() + ",\"src\":\"" + _json_escape(src_url) + "\"}"
+            return "{\"op\":\"drawImage\",\"x\":" + _json_f64(x) + ",\"y\":" + _json_f64(y) + ",\"w\":" + _json_f64(w) + ",\"h\":" + _json_f64(h) + ",\"imageId\":" + image_id.to_text() + ",\"src\":\"" + _json_escape(src_url) + "\"}"
         PaintOp.Clip(x, y, w, h):
-            return "{\"op\":\"pushClip\",\"x\":" + x.to_text() + ",\"y\":" + y.to_text() + ",\"w\":" + w.to_text() + ",\"h\":" + h.to_text() + "}"
+            return "{\"op\":\"pushClip\",\"x\":" + _json_f64(x) + ",\"y\":" + _json_f64(y) + ",\"w\":" + _json_f64(w) + ",\"h\":" + _json_f64(h) + "}"
         PaintOp.PopClip:
             return "{\"op\":\"popClip\"}"
 
 fn display_list_to_canvas2d_ops(list: DisplayList) -> text:
-    var json = "["
+    var parts: [text] = ["["]
     var i = 0
     while i < list.ops.len():
         if i > 0:
-            json = json + ","
-        json = json + _paint_op_to_json(list.ops[i])
+            parts.push(",")
+        parts.push(_paint_op_to_json(list.ops[i]))
         i = i + 1
-    json + "]"
+    parts.push("]")
+    parts.join("")

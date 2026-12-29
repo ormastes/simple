@@ -181,7 +181,7 @@ fn core_combinational(state: CoreState, imem_data: u32, dmem_rdata: u32, rf: Reg
     # Next PC mux
     var pc_next: u32 = pc_plus4
     if dec.opcode == OP_JALR:
-        pc_next = alu_res.result
+        pc_next = alu_res.result & 0xFFFFFFFE
     else if branch_taken or dec.jump:
         pc_next = branch_target
 
@@ -208,29 +208,35 @@ fn core_combinational(state: CoreState, imem_data: u32, dmem_rdata: u32, rf: Reg
     # the rv64 core shape).
     if dec.is_amo:
         val amo_funct5 = dec.funct7 >> 2
-        if amo_funct5 == AMO_LR:
-            # LR.W: plain load + reservation set (reservation is sequential
-            # state — core_update marks it).
-            dmem_re = true
-            rd_data = lsu_load(dmem_rdata, dec.funct3)
-        else if amo_funct5 == AMO_SC:
-            # SC.W: store rs2 iff the reservation is valid and matches this
-            # address; rd = 0 on success, 1 on failure.
-            val sc_ok = state.res_valid and state.res_addr == dmem_addr
-            dmem_we = sc_ok and (state.semi_suppress == false)
-            if sc_ok:
-                rd_data = 0
+        val amo_valid_funct5 = (amo_funct5 == 0x00 or amo_funct5 == 0x01 or amo_funct5 == 0x02 or
+            amo_funct5 == 0x03 or amo_funct5 == 0x04 or amo_funct5 == 0x08 or
+            amo_funct5 == 0x0C or amo_funct5 == 0x10 or amo_funct5 == 0x14 or
+            amo_funct5 == 0x18 or amo_funct5 == 0x1C)
+        if dec.funct3 == 2 and amo_valid_funct5:
+            if amo_funct5 == AMO_LR:
+                if dec.rs2 == 0 and (dmem_addr & 3) == 0:
+                    # LR.W: plain load + reservation set (reservation is sequential
+                    # state — core_update marks it).
+                    dmem_re = true
+                    rd_data = lsu_load(dmem_rdata, dec.funct3)
+            else if amo_funct5 == AMO_SC:
+                # SC.W: store rs2 iff the reservation is valid and matches this
+                # address; rd = 0 on success, 1 on failure.
+                val sc_ok = state.res_valid and state.res_addr == dmem_addr and (dmem_addr & 3) == 0
+                dmem_we = sc_ok and (state.semi_suppress == false)
+                if sc_ok:
+                    rd_data = 0
+                else:
+                    rd_data = 1
             else:
-                rd_data = 1
-        else:
-            # AMOSWAP/ADD/XOR/AND/OR/MIN/MAX/MINU/MAXU: rd gets the old
-            # value, memory gets the computed new value.
-            dmem_re = true
-            dmem_we = state.semi_suppress == false
-            val amo_old = lsu_load(dmem_rdata, dec.funct3)
-            val amo = amo32_compute(amo_funct5, amo_old, rs2_data)
-            dmem_wdata = amo.new_value
-            rd_data = amo_old
+                # AMOSWAP/ADD/XOR/AND/OR/MIN/MAX/MINU/MAXU: rd gets the old
+                # value, memory gets the computed new value.
+                dmem_re = true
+                dmem_we = state.semi_suppress == false
+                val amo_old = lsu_load(dmem_rdata, dec.funct3)
+                val amo = amo32_compute(amo_funct5, amo_old, rs2_data)
+                dmem_wdata = amo.new_value
+                rd_data = amo_old
 
     CoreCombResult(
         dec: dec,
@@ -317,8 +323,9 @@ fn core_update(state: CoreState, imem_data: u32, comb: CoreCombResult, a0_val: u
             if comb.dec.is_amo:
                 val amo_funct5 = comb.dec.funct7 >> 2
                 if amo_funct5 == AMO_LR:
-                    new_res_valid = true
-                    new_res_addr = comb.dmem_addr
+                    if comb.dec.funct3 == 2 and comb.dec.rs2 == 0 and (comb.dmem_addr & 3) == 0:
+                        new_res_valid = true
+                        new_res_addr = comb.dmem_addr
                 else if amo_funct5 == AMO_SC:
                     new_res_valid = false
                     new_res_addr = 0
@@ -326,8 +333,13 @@ fn core_update(state: CoreState, imem_data: u32, comb: CoreCombResult, a0_val: u
                     if new_res_valid and new_res_addr == comb.dmem_addr:
                         new_res_valid = false
             else if comb.dec.mem_write:
-                if new_res_valid and new_res_addr == comb.dmem_addr:
-                    new_res_valid = false
+                if new_res_valid:
+                    val store_size: u32 = if comb.dmem_width == 0: 1 else if comb.dmem_width == 1: 2 else: 4
+                    val store_end = (comb.dmem_addr as i64) + (store_size as i64) - 1
+                    val res_start = new_res_addr as i64
+                    val res_end = res_start + 3
+                    if (comb.dmem_addr as i64) <= res_end and res_start <= store_end:
+                        new_res_valid = false
 
     CoreState(
         pc: new_pc,

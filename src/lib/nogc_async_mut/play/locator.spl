@@ -7,6 +7,44 @@
 use std.play.cdp.session.{CdpSession}
 use std.play.types.{PlayError, LocatorSpec, locator_css, ClickOptions, FillOptions, TypeOptions, PressOptions}
 
+fn _escape_css_double(value: text) -> text:
+    var parts: [text] = []
+    for ch in value.chars():
+        if ch == "\\":
+            parts.push("\\\\")
+        elif ch == "\"":
+            parts.push("\\\"")
+        elif ch == "\n":
+            parts.push(" ")
+        elif ch == "\r":
+            parts.push(" ")
+        else:
+            parts.push(ch)
+    parts.join("")
+
+fn _escape_js_single(value: text) -> text:
+    var parts: [text] = []
+    for ch in value.chars():
+        if ch == "\\":
+            parts.push("\\\\")
+        elif ch == "'":
+            parts.push("\\'")
+        elif ch == "\n":
+            parts.push("\\n")
+        elif ch == "\r":
+            parts.push("\\r")
+        else:
+            parts.push(ch)
+    parts.join("")
+
+fn _is_nonneg_int_text(value: text) -> bool:
+    if value.len() == 0:
+        return false
+    for ch in value.chars():
+        if not "0123456789".contains(ch):
+            return false
+    true
+
 class Locator:
     session: CdpSession
     spec: LocatorSpec
@@ -15,11 +53,11 @@ class Locator:
         if self.spec.strategy == "css":
             return self.spec.selector
         if self.spec.strategy == "test-id":
-            return "[data-testid=\"" + self.spec.selector + "\"]"
+            return "[data-testid=\"" + _escape_css_double(self.spec.selector) + "\"]"
         if self.spec.strategy == "text":
-            return ":has-text(\"" + self.spec.selector + "\")"
+            return ":has-text(\"" + _escape_css_double(self.spec.selector) + "\")"
         if self.spec.strategy == "role":
-            return "[role=\"" + self.spec.selector + "\"]"
+            return "[role=\"" + _escape_css_double(self.spec.selector) + "\"]"
         self.spec.selector
 
     me click() -> Result<(), PlayError>:
@@ -56,21 +94,24 @@ class Locator:
         self.session.wait_for_selector(self._css_selector(), 30000)
 
     me wait_for_with(timeout_ms: i64) -> Result<(), PlayError>:
-        self.session.wait_for_selector(self._css_selector(), timeout_ms)
+        val safe_timeout = if timeout_ms < 0: 0 else: timeout_ms
+        self.session.wait_for_selector(self._css_selector(), safe_timeout)
 
     me count() -> Result<i64, PlayError>:
-        val js = "document.querySelectorAll('" + self._css_selector() + "').length"
+        val escaped = _escape_js_single(self._css_selector())
+        val js = "document.querySelectorAll('" + escaped + "').length"
         val body = self.session.evaluate(js)?
         if not body.contains("\"value\":"): return Ok(0)
         val parts = body.split("\"value\":")
         if parts.length() < 2: return Ok(0)
         val rest = parts[1].trim()
         val num_str = rest.split(",")[0].split("}")[0].split("]")[0].trim()
-        if num_str == "": return Ok(0)
+        if not _is_nonneg_int_text(num_str): return Ok(0)
         Ok(int(num_str))
 
     me is_visible() -> Result<bool, PlayError>:
-        val js = "(() => { const el = document.querySelector('" + self._css_selector() + "'); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()"
+        val escaped = _escape_js_single(self._css_selector())
+        val js = "(() => { const el = document.querySelector('" + escaped + "'); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()"
         val body = self.session.evaluate(js)?
         Ok(body.contains("\"value\":true"))
 

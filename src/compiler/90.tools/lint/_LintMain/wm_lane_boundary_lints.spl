@@ -40,6 +40,8 @@ use compiler.semantics.lint.lint_text.{lint_is_vendor_path}
 class WmLaneWarning:
     code: String
     line: Int
+    # What was reached: the normalized module (WML001) or extern name (WML002).
+    symbol: String
     message: String
     hint: String
 
@@ -144,11 +146,14 @@ fn _wml_render_sublanes() -> [text]:
 # Top-level module roots that ARE the host/OS by definition. `cli` and `time`
 # are here on purpose: the audit's sharpened test demotes tooling-CLI and
 # timers to violations, because the WM must run without a terminal or a clock.
+# `sosix` too: it is how hosted code reaches files, processes, the environment
+# and clocks. That makes it the right route for the host adapter outside this
+# lane (os/hosted), but for the lane it is the same precondition as `io`.
 fn _wml_host_roots() -> [text]:
     ["io", "io_runtime", "fs", "file_system", "net", "http", "process", "env",
      "database", "db", "ffi", "sffi", "socket", "tcp", "udp", "websocket",
      "tls", "kernel", "driver", "drivers", "baremetal", "qemu", "cli", "time",
-     "nogc_async_mut_noalloc"]
+     "nogc_async_mut_noalloc", "sosix"]
 
 # `extern fn` symbols that exist in the freestanding runtime core and are
 # therefore present on SimpleOS. Declaring these does NOT add a precondition.
@@ -317,6 +322,22 @@ fn _wml_is_core_intrinsic(name: String) -> Bool:
 pub fn lint_wm_lane_boundary(path: String, content: String) -> [WmLaneWarning]:
     lint_wm_lane_boundary_lines(path, content.split("\n"))
 
+# Ratchet-baseline key of each warning of ONE file, in order:
+# `path:code:symbol:occurrence`. No line number: an unrelated edit above an old
+# violation must not turn it into a new one. The occurrence count keeps a second
+# declaration of the same symbol visible.
+pub fn wm_lane_baseline_keys(path: text, warnings: [WmLaneWarning]) -> [text]:
+    var keys: [text] = []
+    var seen: Dict<text, i64> = {}
+    for w in warnings:
+        val base = "{path}:{w.code}:{w.symbol}"
+        var n: i64 = 1
+        if seen.contains_key(base):
+            n = seen[base] + 1
+        seen[base] = n
+        keys.push("{base}:{n}")
+    keys
+
 fn lint_wm_lane_boundary_lines(
     path: String, lines: [String]
 ) -> [WmLaneWarning]:
@@ -334,6 +355,7 @@ fn lint_wm_lane_boundary_lines(
                     warnings.push(WmLaneWarning(
                         code: "WML001",
                         line: line_num,
+                        symbol: _wml_normalize(module),
                         message: reason,
                         hint: "Move the host access behind the single WM host interface (`{wm_host_interface_summary()}`), or drop the dependency; suppress a reviewed exception with @allow(wm_lane_boundary)"
                     ))
@@ -343,6 +365,7 @@ fn lint_wm_lane_boundary_lines(
                     warnings.push(WmLaneWarning(
                         code: "WML002",
                         line: line_num,
+                        symbol: sym,
                         message: "portable 2D/WM lane declares raw platform extern `{sym}` — a non-core intrinsic binds a host symbol directly and would stop the WM booting on SimpleOS",
                         hint: "Call it through the single WM host interface (`{wm_host_interface_summary()}`) or a std wrapper; freestanding-core intrinsics (rt_math_*, rt_alloc, rt_mem*, rt_ptr_*, ...) are already exempt"
                     ))

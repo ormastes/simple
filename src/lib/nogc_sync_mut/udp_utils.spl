@@ -84,13 +84,15 @@ fn create_udp_socket() -> UdpSocket:
 
 fn create_udp_socket_with_buffer_sizes(recv_size: i64, send_size: i64) -> UdpSocket:
     # Create a new UDP socket with custom buffer sizes
+    val safe_recv = if recv_size < 0: 0 else: recv_size
+    val safe_send = if send_size < 0: 0 else: send_size
     val socket = UdpSocket(
         address: "",
         port: 0,
         state: socket_state_unbound(),
         broadcast_enabled: 0,
-        recv_buffer_size: recv_size,
-        send_buffer_size: send_size,
+        recv_buffer_size: safe_recv,
+        send_buffer_size: safe_send,
         multicast_ttl: default_multicast_ttl(),
         multicast_groups: ""
     )
@@ -194,6 +196,9 @@ fn get_datagram_payload(datagram: Datagram) -> text:
 fn get_datagram_size(datagram: Datagram) -> i64:
     # Calculate datagram size (payload length + 8 byte UDP header)
     val payload_size = datagram.payload.len()
+    val max_i64: i64 = 9223372036854775807
+    if payload_size > max_i64 - 8:
+        return max_i64
     val total_size = payload_size + 8
     total_size
 
@@ -391,12 +396,13 @@ fn is_broadcast_enabled(socket: UdpSocket) -> i64:
 
 fn set_recv_buffer_size(socket: UdpSocket, size: i64) -> UdpSocket:
     # Set receive buffer size
+    val safe_size = if size < 0: 0 else: size
     val new_socket = UdpSocket(
         address: socket.address,
         port: socket.port,
         state: socket.state,
         broadcast_enabled: socket.broadcast_enabled,
-        recv_buffer_size: size,
+        recv_buffer_size: safe_size,
         send_buffer_size: socket.send_buffer_size,
         multicast_ttl: socket.multicast_ttl,
         multicast_groups: socket.multicast_groups
@@ -405,13 +411,14 @@ fn set_recv_buffer_size(socket: UdpSocket, size: i64) -> UdpSocket:
 
 fn set_send_buffer_size(socket: UdpSocket, size: i64) -> UdpSocket:
     # Set send buffer size
+    val safe_size = if size < 0: 0 else: size
     val new_socket = UdpSocket(
         address: socket.address,
         port: socket.port,
         state: socket.state,
         broadcast_enabled: socket.broadcast_enabled,
         recv_buffer_size: socket.recv_buffer_size,
-        send_buffer_size: size,
+        send_buffer_size: safe_size,
         multicast_ttl: socket.multicast_ttl,
         multicast_groups: socket.multicast_groups
     )
@@ -430,7 +437,8 @@ fn get_send_buffer_size(socket: UdpSocket) -> i64:
 # ============================================================================
 
 fn set_multicast_ttl(socket: UdpSocket, ttl: i64) -> UdpSocket:
-    # Set multicast TTL
+    # Set multicast TTL (clamped to valid IPv4 TTL range 0..255)
+    val safe_ttl = if ttl < 0: 0 elif ttl > 255: 255 else: ttl
     val new_socket = UdpSocket(
         address: socket.address,
         port: socket.port,
@@ -438,7 +446,7 @@ fn set_multicast_ttl(socket: UdpSocket, ttl: i64) -> UdpSocket:
         broadcast_enabled: socket.broadcast_enabled,
         recv_buffer_size: socket.recv_buffer_size,
         send_buffer_size: socket.send_buffer_size,
-        multicast_ttl: ttl,
+        multicast_ttl: safe_ttl,
         multicast_groups: socket.multicast_groups
     )
     new_socket
@@ -448,7 +456,11 @@ fn get_multicast_ttl(socket: UdpSocket) -> i64:
     socket.multicast_ttl
 
 fn join_multicast_group(socket: UdpSocket, group_addr: text) -> UdpSocket:
-    # Join a multicast group
+    # Join a multicast group (ignore empty/delimiter-containing or duplicate entries)
+    if group_addr == "" or group_addr.contains(","):
+        return socket
+    if is_in_multicast_group(socket, group_addr) == 1:
+        return socket
     val current_groups = socket.multicast_groups
     val new_groups = current_groups + group_addr + ","
     val new_socket = UdpSocket(
@@ -464,10 +476,15 @@ fn join_multicast_group(socket: UdpSocket, group_addr: text) -> UdpSocket:
     new_socket
 
 fn leave_multicast_group(socket: UdpSocket, group_addr: text) -> UdpSocket:
-    # Leave a multicast group
-    val current_groups = socket.multicast_groups
-    val search_pattern = group_addr + ","
-    val new_groups = current_groups.replace(search_pattern, "")
+    # Leave a multicast group using exact comma-delimited token matching
+    if group_addr == "" or group_addr.contains(","):
+        return socket
+    val parts = socket.multicast_groups.split(",")
+    var kept: [text] = []
+    for p in parts:
+        if p != "" and p != group_addr:
+            kept.push(p)
+    val new_groups = if kept.len() == 0: "" else: kept.join(",") + ","
     val new_socket = UdpSocket(
         address: socket.address,
         port: socket.port,
@@ -481,10 +498,12 @@ fn leave_multicast_group(socket: UdpSocket, group_addr: text) -> UdpSocket:
     new_socket
 
 fn is_in_multicast_group(socket: UdpSocket, group_addr: text) -> i64:
-    # Check if socket is in multicast group
-    val groups = socket.multicast_groups
-    val search_pattern = group_addr + ","
-    val is_member = groups.contains(search_pattern)
+    # Check if socket is in multicast group using exact token boundaries
+    if group_addr == "" or group_addr.contains(","):
+        return 0
+    val wrapped = "," + socket.multicast_groups
+    val search_pattern = "," + group_addr + ","
+    val is_member = wrapped.contains(search_pattern)
     if is_member:
         1
     else:
@@ -524,14 +543,13 @@ fn calculate_fragment_count(payload: text, fragment_size: i64) -> i64:
         count
 
 fn create_fragment(payload: text, offset: i64, length: i64) -> text:
-    # Create a fragment from payload
-    if offset < 0 or length < 0 or offset > payload.byte_len():
+    # Create a fragment from payload (overflow-safe range clamp)
+    val payload_len = payload.byte_len()
+    if offset < 0 or length < 0 or offset > payload_len:
         return ""
-    val end = offset + length
-    val safe_end = if end > payload.byte_len():
-        payload.byte_len()
-    else:
-        end
+    val remaining = payload_len - offset
+    val safe_len = if length > remaining: remaining else: length
+    val safe_end = offset + safe_len
     val fragment = payload.substring(offset, safe_end)
     fragment
 
@@ -568,12 +586,15 @@ fn format_datagram_info(datagram: Datagram) -> text:
 fn parse_address_port(address_port: text) -> text:
     # Parse address:port string and return address part
     val parts = address_port.split(":")
-    val addr = parts.get(0)
-    addr
+    if parts.len() == 0:
+        return ""
+    parts.get(0)
 
 fn parse_port_from_address(address_port: text) -> i64:
     # Parse address:port string and return port part
     val parts = address_port.split(":")
+    if parts.len() < 2:
+        return 0
     val port_text = parts.get(1)
     val port = port_text.to_int() ?? 0
     port

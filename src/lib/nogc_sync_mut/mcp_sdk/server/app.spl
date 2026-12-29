@@ -11,7 +11,7 @@
 # Interpreter note: match Some(x): assignment to outer var silently fails;
 # use dedicated unwrap helpers (direct return) or == nil guards instead.
 
-use std.mcp_sdk.core.json.{LB, RB, jp, js, jo3, escape_json}
+use std.mcp_sdk.core.json.{LB, RB, jp, js, jo3, escape_json, extract_top_level_field_raw, is_valid_json_id, unescape_json_string}
 use std.mcp_sdk.core.jsonrpc.{jsonrpc_result, jsonrpc_error, error_code_method_not_found}
 use std.mcp_sdk.core.types.{make_tool_result, make_tool_error}
 use std.mcp_sdk.server.registry.{registry_register, registry_list_json, registry_call, registry_reset}
@@ -39,7 +39,7 @@ fn app_protocol_version() -> text:
 fn app_unwrap_text(opt: text?) -> text:
     match opt:
         Some(v): return v
-        nil: return ""
+        None: return ""
 
 # --- Low-level JSON field extraction (no index_of match binding) ---
 
@@ -104,27 +104,17 @@ fn app_extract_str(msg: text, key: text) -> text:
             escaped = true
             end = end + 1
         elif b == 34:
-            return after.substring(0, end)
+            return unescape_json_string(after.substring(0, end))
         else:
             end = end + 1
-    after
+    ""
 
-# Extract the raw JSON-RPC id (number or quoted string) for use in responses.
+# Extract the raw JSON-RPC id (string, number, or "null") from the top-level object.
 fn app_extract_id(msg: text) -> text:
-    val after = app_extract_after(msg, "\"id\":")
-    if after == "":
-        return "null"
-    val trimmed = after.trim()
-    if trimmed == "":
-        return "null"
-    val tlen = trimmed.byte_len()
-    var end = 0
-    while end < tlen:
-        val b = trimmed.byte_at(end)
-        if b == 44 or b == 125 or b == 93:
-            return trimmed.substring(0, end).trim()
-        end = end + 1
-    trimmed.trim()
+    val raw = extract_top_level_field_raw(msg, "id")
+    if is_valid_json_id(raw):
+        return raw
+    "null"
 
 # Extract a JSON object value for a key: "key":{...} → the {...} text.
 fn app_extract_obj(msg: text, key: text) -> text:
@@ -187,14 +177,17 @@ fn mcp_server_tool_result(
     schema_builder: fn() -> text,
     handler: fn(text) -> Result<text, text>
 ):
-    var names: [text] = []
-    for prior in APP_RESULT_NAMES: names.push(prior)
-    names.push(name)
-    APP_RESULT_NAMES = names
-    var handlers: [fn(text) -> Result<text, text>] = []
-    for prior in APP_RESULT_HANDLERS: handlers.push(prior)
-    handlers.push(handler)
-    APP_RESULT_HANDLERS = handlers
+    var idx = 0
+    var updated = false
+    while idx < APP_RESULT_NAMES.len():
+        if APP_RESULT_NAMES[idx] == name:
+            APP_RESULT_HANDLERS[idx] = handler
+            updated = true
+            break
+        idx = idx + 1
+    if not updated:
+        APP_RESULT_NAMES.push(name)
+        APP_RESULT_HANDLERS.push(handler)
     registry_register(name, description, schema_builder,
         fn(args: text) -> text: _app_result_text(handler(args)))
 
@@ -227,17 +220,19 @@ fn app_build_init_result() -> text:
 
 # Dispatch one JSON-RPC message. Returns nil for notifications (no response).
 fn _app_strip_leading_bom_ws(s: text) -> text:
-    var cur = s
-    while cur.byte_len() > 0:
-        if cur.starts_with("\u{feff}"):
-            cur = cur.substring("\u{feff}".byte_len())
+    val slen = s.byte_len()
+    var start = 0
+    while start < slen:
+        val b = s.byte_at(start)
+        if b == 32 or b == 9 or b == 13 or b == 10:
+            start = start + 1
+        elif b == 239 and start + 2 < slen and s.byte_at(start + 1) == 187 and s.byte_at(start + 2) == 191:
+            start = start + 3
         else:
-            val b = cur.byte_at(0)
-            if b == 32 or b == 9 or b == 13 or b == 10:
-                cur = cur.substring(1)
-            else:
-                break
-    cur
+            break
+    if start == 0:
+        return s
+    s.substring(start)
 
 fn mcp_server_handle(raw_msg: text) -> text?:
     val msg = _app_strip_leading_bom_ws(raw_msg)
@@ -283,27 +278,30 @@ fn mcp_server_handle(raw_msg: text) -> text?:
         val handler_result = registry_call(tool_name, args_raw)
         return Some(make_tool_result(id, handler_result))
 
-    # Swallow all other notifications silently
-    if msg.contains("\"method\":\"notifications/"):
-        return None
+    # Swallow all other notifications silently (top-level method only)
+    val raw_method = extract_top_level_field_raw(msg, "method")
+    if raw_method.byte_len() >= 2 and raw_method.starts_with("\"") and raw_method.ends_with("\""):
+        val method_name = unescape_json_string(raw_method.substring(1, raw_method.byte_len() - 1))
+        if method_name.starts_with("notifications/"):
+            return None
 
     # Unknown method → JSON-RPC error -32601
     Some(jsonrpc_error(id, error_code_method_not_found(), "Method not found"))
 
 # --- Serve loop ---
 
-# Read messages from t until EOF (read_message returns nil), dispatch each,
-# write non-nil responses back. No timeouts (design rule D3).
+# Read messages from t until EOF (read_message returns None), dispatch each,
+# write non-None responses back. No timeouts (design rule D3).
 fn mcp_serve(t: Transport):
     var running = true
     while running:
         val msg_opt = t.read_message()
-        if msg_opt == nil:
+        if msg_opt == None:
             running = false
         else:
             val msg = app_unwrap_text(msg_opt)
             val resp_opt = mcp_server_handle(msg)
-            if resp_opt != nil:
+            if resp_opt != None:
                 val resp = app_unwrap_text(resp_opt)
                 t.write_message(resp)
 

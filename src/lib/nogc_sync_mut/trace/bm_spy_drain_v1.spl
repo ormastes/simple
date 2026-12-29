@@ -30,25 +30,31 @@ pub class BmSpyDrainV1:
     context_id: u64
     next_sequence: u64
 
+val _BM_SPY_MAX_DRAIN_V1: i64 = 65536
+
 impl BmSpyDrainV1:
     # Pop every buffered record (plus a trailing pending Loss) into events.
     me drain() -> Result<[TraceEventV1], TraceFailureV1>:
         var events: [TraceEventV1] = []
         var code = bm_spy_pop()
-        while code != 0:
+        while code != 0 and events.len() < _BM_SPY_MAX_DRAIN_V1:
             val kind = trace_event_kind_from_code_v1(code as u64)?
             var id: u32 = 0
             var lost: u64 = 0
             if kind == TraceEventKindV1.Loss:
                 lost = bm_spy_last_lost() as u64
             else:
-                id = bm_spy_last_function_id() as u32
+                val raw_id = bm_spy_last_function_id()
+                if raw_id < 0 or raw_id > 4294967295:
+                    return Err(TraceFailureV1.InvalidArgument)
+                id = raw_id as u32
             events.push(TraceEventV1(kind: kind, flags: 0, generation: self.generation,
                 module_instance: self.module_instance, function_id: id, site_id: id,
                 context_id: self.context_id, sequence: self.next_sequence,
                 timestamp: bm_spy_last_timestamp() as u64, span_token: 0,
                 payload0: lost, payload1: 0, payload2: 0))
-            self.next_sequence = self.next_sequence + 1u64
+            if self.next_sequence < 18446744073709551615u64:
+                self.next_sequence = self.next_sequence + 1u64
             code = bm_spy_pop()
         Ok(events)
 

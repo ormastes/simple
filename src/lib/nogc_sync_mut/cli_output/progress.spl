@@ -16,18 +16,73 @@ var _last_update_ms: i64 = 0
 var _total: i64 = 0
 var _is_tty: bool = true
 
+fn _sanitize_terminal_text(s: text) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var span_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 27:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            if i + 1 < n and s.byte_at(i + 1) == 91:
+                var j = i + 2
+                while j < n:
+                    val c = s.byte_at(j)
+                    j = j + 1
+                    if c >= 64 and c <= 126:
+                        break
+                i = j
+                span_start = i
+                continue
+            elif i + 1 < n and s.byte_at(i + 1) == 93:
+                var j = i + 2
+                while j < n:
+                    val c = s.byte_at(j)
+                    if c == 7:
+                        j = j + 1
+                        break
+                    if c == 27 and j + 1 < n and s.byte_at(j + 1) == 92:
+                        j = j + 2
+                        break
+                    j = j + 1
+                i = j
+                span_start = i
+                continue
+            i = if i + 1 < n: i + 2 else: i + 1
+            span_start = i
+            continue
+        if b < 32 or b == 127:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            i = i + 1
+            span_start = i
+            continue
+        if b == 194 and i + 1 < n and s.byte_at(i + 1) >= 128 and s.byte_at(i + 1) <= 159:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            i = i + 2
+            span_start = i
+            continue
+        i = i + 1
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
+    parts.join("")
+
 fn _check_tty():
     val term = env_get("TERM")
-    if term == nil or term == "" or term == "dumb":
+    if term == "" or term == "dumb":
         _is_tty = false
     else:
         _is_tty = true
 
 fn progress_start(total: i64, label: text):
-    _total = total
+    _total = if total < 0: 0 else: total
     _last_update_ms = 0
     _check_tty()
-    val msg = "[0/{_total}] {label}"
+    val safe_label = _sanitize_terminal_text(label)
+    val msg = "[0/{_total}] {safe_label}"
     if _is_tty:
         var stderr = Stderr()
         stderr.write_text("\r{msg}")
@@ -38,11 +93,13 @@ fn progress_start(total: i64, label: text):
 fn progress_update(current: i64, item: text):
     val now = current_time_ms()
     val elapsed = now - _last_update_ms
-    # Only update display if >=1000ms elapsed or this is the last item
-    if elapsed < 1000 and current != _total:
+    # Only update display if >=1000ms elapsed, clock moved backwards, or this is the last item
+    if elapsed >= 0 and elapsed < 1000 and current != _total:
         return
     _last_update_ms = now
-    val msg = "[{current}/{_total}] {item}"
+    val safe_current = if current < 0: 0 else: current
+    val safe_item = _sanitize_terminal_text(item)
+    val msg = "[{safe_current}/{_total}] {safe_item}"
     if _is_tty:
         var stderr = Stderr()
         stderr.write_text("\r{ERASE_LINE}{msg}")
@@ -57,7 +114,8 @@ fn progress_finish(summary: text):
         stderr.write_text("\r{ERASE_LINE}")
     # Print final summary to stdout
     var stdout = Stdout()
-    stdout.write_text("{summary}\n")
+    val safe_summary = _sanitize_terminal_text(summary)
+    stdout.write_text("{safe_summary}\n")
 
 fn progress_erase():
     if _is_tty:

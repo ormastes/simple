@@ -1,0 +1,270 @@
+# Unit tests for nogc_async_mut sanitizer, security, web_framework, privilege, and js/conformance hardening.
+
+use std.spec.*
+use std.nogc_async_mut.web_framework.app.{
+    AppConfig, default_app_config, WebApp, load_app_config, extract_sdn_value,
+    is_safe_config_path, is_valid_cookie_name
+}
+use std.nogc_async_mut.web_framework.router.{WebRouter, parse_query_params}
+use std.nogc_async_mut.web_framework.dispatcher.{AppDispatcher}
+use std.nogc_async_mut.web_framework.live_reload.{
+    LiveReloadServer, is_valid_live_reload_port, live_reload_script, live_reload_script_conditional
+}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig}
+use std.http_server.response.{build_html}
+use std.nogc_async_mut.privilege.store_fs.{save_sdn, load_sdn}
+use lib.common.privilege.store.{PrivilegeStore}
+use std.nogc_async_mut.security.auth.credential_store.{CredentialHandle, CredentialStore, credential_exists}
+use std.nogc_async_mut.security.auth.env_config.{SecureEnvConfig}
+use std.nogc_async_mut.security.auth.rotation.{SecretRotation}
+use std.nogc_async_mut.sanitizer.msan.mod.{
+    msan_reset, msan_enable, msan_alloc_uninit, msan_alloc_init,
+    msan_free_region, msan_check_init, msan_check_overlap, msan_error_count
+}
+use std.nogc_async_mut.sanitizer.msan_two_plane_v1.{
+    MsanBitStateV1, msan_engine_new_v1, msan_mark_range_v1,
+    msan_check_range_defined_v1, msan_memmove_bytes_v1, msan_get_byte_state_v1
+}
+use std.nogc_async_mut.sanitizer.tsan_fasttrack_v1.{tsan_ft_new_v1, tsan_ft_check_access_v1}
+use std.nogc_async_mut.sanitizer.lsan.mod.{lsan_reset, lsan_suppress_tag, lsan_is_suppressed}
+use std.nogc_async_mut.sanitizer.tsan.mod.{tsan_reset, tsan_tick}
+use std.nogc_async_mut.sanitizer.core_engine_v1.{
+    core_object_directory_new_v1, core_finding_store_new_v1,
+    core_dir_alloc_slot_v1, core_dir_free_v1
+}
+use std.common.rt_base.semantic_origin_v1.{SemanticBuildIdV1, SemanticOriginV1, MirCheckOpKindV1}
+use std.common.rt_base.checked_ops_v1.{CheckedOpErrorKindV1}
+use std.nogc_async_mut.js.conformance.runner.{ConformanceRunner}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use std.nogc_async_mut.io.file_ops.{file_write, file_delete}
+
+val HARDENING_I64_MAX: i64 = 9223372036854775807
+val HARDENING_U64_MAX: u64 = 18446744073709551615
+
+fn _make_origin() -> SemanticOriginV1:
+    SemanticOriginV1(
+        build_id: SemanticBuildIdV1(digest: "sha256:s94b1"),
+        module_name: "tests.s94b1",
+        canonical_fn: "exercise",
+        source_file: "async_sec_web_hardening_spec.spl",
+        line: 1,
+        column: 1,
+        inline_parent_sites: [],
+        op_kind: MirCheckOpKindV1.BufferLoad,
+        discriminator: 1,
+        synthetic: false
+    )
+
+describe "async security/web/sanitizer/privilege hardening":
+
+    it "validates web_framework AppConfig bounds, cookie names, and control bytes":
+        expect(is_safe_config_path("config/app.sdn")).to_equal(true)
+        expect(is_safe_config_path("")).to_equal(false)
+        expect(is_safe_config_path("config/app\0.sdn")).to_equal(false)
+        expect(is_safe_config_path("config/app\n.sdn")).to_equal(false)
+
+        expect(is_valid_cookie_name("sid")).to_equal(true)
+        expect(is_valid_cookie_name("app_session-1")).to_equal(true)
+        expect(is_valid_cookie_name("")).to_equal(false)
+        expect(is_valid_cookie_name("sid; Path=/")).to_equal(false)
+        expect(is_valid_cookie_name("sid=bad")).to_equal(false)
+
+        var bad_workers = default_app_config()
+        bad_workers.db_path = ""
+        bad_workers.session_store_type = "none"
+        bad_workers.worker_count = 0
+        expect(WebApp.from_config(bad_workers).is_err()).to_equal(true)
+
+        var bad_ttl = default_app_config()
+        bad_ttl.db_path = ""
+        bad_ttl.session_store_type = "none"
+        bad_ttl.session_ttl = -5
+        expect(WebApp.from_config(bad_ttl).is_err()).to_equal(true)
+
+        var bad_cookie = default_app_config()
+        bad_cookie.db_path = ""
+        bad_cookie.session_store_type = "none"
+        bad_cookie.session_cookie_name = "bad;cookie"
+        expect(WebApp.from_config(bad_cookie).is_err()).to_equal(true)
+
+        expect(extract_sdn_value("\"")).to_equal("\"")
+        expect(extract_sdn_value("\"hello\"")).to_equal("hello")
+        expect(load_app_config("bad\0path.sdn").is_err()).to_equal(true)
+
+    it "hardens WebRouter SDN parsing, deduplication, and query parsing":
+        val bad_routes_path = "/tmp/s94b1_bad_routes.sdn"
+        file_write(bad_routes_path, "routes:\n  - method: GTE\n    pattern: \"/oops\"\n    controller: home\n    action: index\n")
+        val bad_res = WebRouter.from_sdn(bad_routes_path)
+        file_delete(bad_routes_path)
+        expect(bad_res.is_err()).to_equal(true)
+        match bad_res:
+            Err(msg): expect(msg).to_contain("Invalid HTTP method")
+            Ok(_): fail("expected invalid HTTP method error")
+
+        val good_routes_path = "/tmp/s94b1_good_routes.sdn"
+        file_write(good_routes_path, "routes:\n  - method: GET\n    pattern: \"/items\"\n    controller: items\n    action: index\n  - method: POST\n    pattern: \"/items\"\n    controller: items\n    action: create\n")
+        val good_res = WebRouter.from_sdn(good_routes_path)
+        file_delete(good_routes_path)
+        expect(good_res.is_ok()).to_equal(true)
+        val r = good_res.unwrap()
+        expect(r.route_count()).to_equal(2)
+        val locs = r.to_location_configs()
+        # Unique pattern "/items" + catch-all "/"
+        expect(locs.len()).to_equal(2)
+        expect(r.match_route("GET", "/nope").is_none()).to_equal(true)
+
+        val qp = parse_query_params("=ignored&a=1&bad\0key=2&flag")
+        expect(qp.contains_key("")).to_equal(false)
+        expect(qp.contains_key("bad\0key")).to_equal(false)
+        expect(qp.get("a") ?? "").to_equal("1")
+        expect(qp.contains_key("flag")).to_equal(true)
+
+    it "prevents query/body parameter pollution over matched route params":
+        var router = WebRouter.new()
+        router = router.get("/users/:id", "users", "show")
+        var dispatcher = AppDispatcher.new(router)
+        dispatcher = dispatcher.register_action("users", "show", fn(ctx):
+            build_html(ctx.params.get("id") ?? "")
+        )
+        val req = HttpRequestData(
+            method: "GET",
+            path: "/users/42",
+            query: "id=999",
+            version: "HTTP/1.1",
+            headers: [],
+            body: "",
+            body_bytes: [],
+            params: {"id": "admin"}
+        )
+        val loc = LocationConfig(
+            pattern: "/",
+            match_type: "prefix",
+            handler_type: "app",
+            root: "",
+            proxy_pass: "",
+            middlewares: []
+        )
+        val resp = dispatcher.dispatch(req, loc)
+        expect(resp.status).to_equal(200)
+        expect(resp.body).to_equal("42")
+
+        val miss_req = HttpRequestData(
+            method: "GET",
+            path: "/missing",
+            query: "",
+            version: "HTTP/1.1",
+            headers: [],
+            body: "",
+            body_bytes: [],
+            params: {}
+        )
+        expect(dispatcher.dispatch(miss_req, loc).status).to_equal(404)
+
+    it "validates live reload port range and watch directories":
+        expect(is_valid_live_reload_port(0)).to_equal(false)
+        expect(is_valid_live_reload_port(-1)).to_equal(false)
+        expect(is_valid_live_reload_port(65536)).to_equal(false)
+        expect(is_valid_live_reload_port(35729)).to_equal(true)
+        expect(live_reload_script(0)).to_equal("")
+        expect(live_reload_script(70000)).to_equal("")
+        expect(live_reload_script_conditional(35729, "development").contains("35729")).to_equal(true)
+        expect(live_reload_script_conditional(35729, "production")).to_equal("")
+
+        var bad_lr = LiveReloadServer.new(["public"], 0)
+        expect(bad_lr.start().is_err()).to_equal(true)
+        var ctrl_lr = LiveReloadServer.new(["pub\0lic"], 35729)
+        expect(ctrl_lr.start().is_err()).to_equal(true)
+
+    it "rejects unsafe privilege store paths":
+        val store = PrivilegeStore.new()
+        expect(save_sdn(store, "").ok).to_equal(false)
+        expect(save_sdn(store, "../escape.sdn").ok).to_equal(false)
+        expect(save_sdn(store, "dir/bad\0.sdn").ok).to_equal(false)
+        expect(load_sdn("").ok).to_equal(false)
+        expect(load_sdn("../escape.sdn").ok).to_equal(false)
+        expect(load_sdn("dir/bad\n.sdn").ok).to_equal(false)
+
+    it "hardens CredentialStore negative handles and invalid names":
+        val forged = CredentialHandle(_id: -2)
+        expect(forged.is_valid()).to_equal(false)
+        var store = CredentialStore.new()
+        store.apply(forged, fn(_v): expect("forged handle must not invoke callback").to_equal(""))
+        expect(store.resolve("").is_none()).to_equal(true)
+        expect(store.resolve("BAD=NAME").is_none()).to_equal(true)
+        expect(store.resolve("BAD\0NAME").is_none()).to_equal(true)
+        expect(credential_exists("BAD NAME")).to_equal(false)
+
+    it "hardens SecureEnvConfig and SecretRotation":
+        expect(SecureEnvConfig.from_example("").is_err()).to_equal(true)
+        expect(SecureEnvConfig.from_example("bad\0.env").is_err()).to_equal(true)
+
+        val env_path = "/tmp/s94b1_env.example"
+        file_write(env_path, "=missing_name\nGOOD_VAR=default_val\n")
+        val env_res = SecureEnvConfig.from_example(env_path)
+        file_delete(env_path)
+        expect(env_res.is_ok()).to_equal(true)
+        val cfg = env_res.unwrap()
+        expect(cfg.required.len()).to_equal(0)
+        expect(cfg.optional.len()).to_equal(1)
+        expect(cfg.get("GOOD_VAR") ?? "").to_equal("default_val")
+        expect(cfg.get("BAD=VAR").is_none()).to_equal(true)
+
+        val future = current_time_ms() + 60000
+        var rot = SecretRotation.new()
+        rot.add_key("", "secret", future)
+        rot.add_key("v0", "", future)
+        expect(rot.current_version()).to_equal("")
+        rot.add_key("v1", "key-one", future)
+        rot.add_key("v2", "key-two", future)
+        expect(rot.current_version()).to_equal("v2")
+        expect(rot.verify_with_any("payload", "")).to_equal(false)
+
+    it "guards MSan reuse and overflow-safe overlap checks":
+        msan_reset()
+        msan_enable()
+        msan_alloc_uninit("buf", 32)
+        msan_free_region("buf")
+        msan_alloc_init("buf", 32)
+        expect(msan_check_init("buf")).to_equal(true)
+        expect(msan_check_overlap("buf", HARDENING_I64_MAX, "buf", 0, 8)).to_equal(true)
+        expect(msan_check_overlap("buf", 10, "buf", 14, 8)).to_equal(false)
+        expect(msan_check_overlap("buf", -1, "buf", 0, 4)).to_equal(false)
+        expect(msan_check_overlap("buf", 0, "buf", 0, -2)).to_equal(false)
+        expect(msan_check_overlap("buf", 0, "buf", 0, 0)).to_equal(true)
+        expect(msan_error_count()).to_equal(3)
+
+    it "guards two-plane MSan, FastTrack TSan, LSan dedup, and core directory rollover":
+        val meng = msan_engine_new_v1(4096)
+        msan_mark_range_v1(meng, 1, HARDENING_I64_MAX, 8, MsanBitStateV1.Defined)
+        expect(msan_check_range_defined_v1(meng, 1, HARDENING_I64_MAX, 8) == MsanBitStateV1.UnknownHistory).to_equal(true)
+        msan_memmove_bytes_v1(meng, 1, HARDENING_I64_MAX, 1, 0, 8)
+        expect(msan_get_byte_state_v1(meng, 1, 0) == MsanBitStateV1.UnknownHistory).to_equal(true)
+
+        val teng = tsan_ft_new_v1(false, false)
+        val rep = tsan_ft_check_access_v1(teng, 1, 1, HARDENING_I64_MAX, 8, true)
+        expect(rep.race_detected).to_equal(false)
+        expect(rep.reason).to_equal("range_overflow")
+
+        lsan_reset()
+        lsan_suppress_tag("cache")
+        lsan_suppress_tag("cache")
+        expect(lsan_is_suppressed("cache")).to_equal(true)
+
+        tsan_reset()
+        expect(tsan_tick()).to_equal(1)
+
+        val dir = core_object_directory_new_v1(512, false)
+        val store = core_finding_store_new_v1("s94b1", Some(1), 16)
+        val h1 = core_dir_alloc_slot_v1(dir, store, 0, 1, 1, 1000, 16, "a", _make_origin(), HARDENING_U64_MAX).unwrap()
+        val freed = core_dir_free_v1(dir, store, h1, _make_origin())
+        expect(freed == CheckedOpErrorKindV1.None_).to_equal(true)
+
+        val ov_slot = core_dir_alloc_slot_v1(dir, store, 0, 1, HARDENING_U64_MAX, 2000, 16, "max", _make_origin(), 1)
+        expect(ov_slot.is_ok()).to_equal(true)
+        val next_after_max = core_dir_alloc_slot_v1(dir, store, 0, 1, 0, 3000, 16, "after", _make_origin(), 1)
+        expect(next_after_max.is_err()).to_equal(true)
+
+    it "normalizes float display without O(N^2) concat in JS conformance runner":
+        var runner = ConformanceRunner.new()
+        expect(runner.check("int", "1 + 2", "3", "math")).to_equal(true)
+        expect(runner.pass_rate()).to_equal("100")

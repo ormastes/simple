@@ -1,0 +1,285 @@
+# Hardening regression spec for nogc_sync_mut web/net modules.
+# Covers DNS, WebSocket, IMAP, SMTP, TCP, HTTP client, web_db_offload, and web_framework.
+
+use std.spec.*
+
+use std.nogc_sync_mut.dns.wire.{
+    wire_decode_name, wire_decode_questions, wire_decode_rr, wire_decode_rr_section,
+    wire_encode_name_to_bytes, wire_encode_rr_a, wire_read_u16, wire_read_u32
+}
+use std.nogc_sync_mut.dns.build.{dns_serialize_message}
+use std.nogc_sync_mut.dns.types.{dns_create_header, dns_create_question, dns_create_message, DNS_TYPE_A, DNS_CLASS_IN}
+
+use std.nogc_sync_mut.websocket.types.{
+    is_valid_control_frame, is_valid_control_payload_length, validate_frame_structure, OPCODE_PING
+}
+use std.nogc_sync_mut.websocket.frame.{extract_payload, has_complete_frame, required_bytes_for_frame}
+use std.nogc_sync_mut.websocket.handshake.{
+    build_upgrade_request, build_upgrade_response, compute_websocket_accept,
+    parse_upgrade_response, validate_websocket_accept, extract_websocket_key, ws_bytes_to_text
+}
+use std.nogc_sync_mut.websocket.connection.{create_close_frame}
+
+use std.nogc_sync_mut.imap.parse.{imap_literal_size, imap_parse_fetch_response, imap_parse_header_fields, imap_header_value}
+use std.nogc_sync_mut.imap.build.{imap_build_command}
+use std.nogc_sync_mut.imap.types.{imap_command, ImapTag, IMAP_CMD_NOOP}
+
+use std.nogc_sync_mut.smtp.send.{
+    email_validate, email_parse_address, email_sanitize_body,
+    message_build_forward, message_extract_header, message_has_header, message_id_generate
+}
+use std.nogc_sync_mut.smtp.utilities.{base64_encode_with_line_breaks, qp_encode}
+
+use std.nogc_sync_mut.tcp.types.{TCP_STATE_ESTABLISHED, TCP_MAX_BUFFER_SIZE, tcp_connection_create, tcp_connection_set_state}
+use std.nogc_sync_mut.tcp.receive.{tcp_receive, tcp_buffer_receive}
+use std.nogc_sync_mut.tcp.send.{tcp_send}
+use std.nogc_sync_mut.tcp.socket.{tcp_ipv4_is_valid, tcp_ipv4_is_private, tcp_ipv6_is_valid}
+use std.nogc_sync_mut.tcp.listen.{tcp_port_find_free}
+use std.nogc_sync_mut.tcp.connect.{tcp_pool_create, tcp_pool_remove}
+
+use std.nogc_sync_mut.http_client.connection.{serialize_headers, serialize_request, parse_response}
+use std.nogc_sync_mut.http_client.transport.{send_request}
+
+use std.nogc_sync_mut.web_db_offload.contract.{GpuWdbWorkKind, gpu_wdb_default_budget}
+use std.nogc_sync_mut.web_db_offload.queue.{gpu_wdb_transfer_amortization, gpu_wdb_db_batch_bytes}
+use std.nogc_sync_mut.web_db_offload.scheduler.{gpu_wdb_batch_accumulator, gpu_wdb_batch_accumulator_add, gpu_wdb_schedule_request, GpuWdbScheduleClass}
+use std.nogc_sync_mut.web_db_offload.contract.{GpuWdbRuntimeSnapshot}
+use std.nogc_sync_mut.web_db_offload.web_route.{web_gpu_route_estimated_payload_bytes}
+
+use std.nogc_sync_mut.web_framework.asset_pipeline.{AssetPipeline}
+use std.nogc_sync_mut.web_framework.auth_middleware.{parse_cookies, extract_bearer_token_from_header}
+use std.nogc_sync_mut.web_framework.controller.{render_redirect}
+use std.nogc_sync_mut.web_framework.csrf_integration.{csrf_hidden_field, csrf_meta_tag}
+use std.nogc_sync_mut.web_framework.flash.{flash_add, flash_get}
+use std.nogc_sync_mut.web_framework.form_parser.{extract_boundary, extract_header_param}
+use std.nogc_sync_mut.web_framework.form_validation.{is_valid_email, is_numeric}
+use std.nogc_sync_mut.web_framework.pagination.{Paginator, paginator_to_html}
+use std.nogc_sync_mut.web_framework.route_types.{match_pattern}
+use std.nogc_sync_mut.web_framework.tracing.{TraceContext, TraceSpan, TraceExporter}
+use std.nogc_sync_mut.web_framework.web_push.{build_vapid_jwt_unsigned_header_and_claims}
+
+describe "DNS hardening":
+    it "rejects reserved label types and bounds malformed RR decoding":
+        val reserved = wire_decode_name([0x40, 1, 97, 0], 0)
+        expect(reserved.0).to_equal("")
+        expect(wire_read_u16([0x1FF, 0x101], 0)).to_equal(0xFF01)
+        expect(wire_read_u32([0x100, 0, 0, 0x102], 0)).to_equal(2)
+
+        # Truncated A record (claims rdlen=4 but only 2 bytes present)
+        val trunc_rr: [i64] = [0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2]
+        val rr_res = wire_decode_rr(trunc_rr, 0)
+        expect(rr_res.0).to_equal("")
+
+        # Mismatched A record rdlen=2
+        val short_a: [i64] = [0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 2, 1, 2]
+        val short_a_res = wire_decode_rr(short_a, 0)
+        expect(short_a_res.0).to_contain(":1:1:60:")
+        expect(short_a_res.0.ends_with(":")).to_equal(true)
+
+        # TXT record with txt_len > rdlen - 1
+        val bad_txt: [i64] = [0, 0, 16, 0, 1, 0, 0, 0, 60, 0, 2, 99, 65]
+        val bad_txt_res = wire_decode_rr(bad_txt, 0)
+        expect(bad_txt_res.0.ends_with(":")).to_equal(true)
+
+        # Malicious huge question/RR count terminates immediately on short buffer
+        val qs = wire_decode_questions([0], 0, 65535)
+        expect(qs.0.len()).to_equal(0)
+        val rrs = wire_decode_rr_section([0], 0, 65535)
+        expect(rrs.0.len()).to_equal(0)
+
+    it "validates IPv4 octets in wire_encode_rr_a and blocks serializer delimiters":
+        val empty: [i64] = []
+        expect(wire_encode_rr_a(empty, "a.com", 60, "1.2.3").len()).to_equal(0)
+        expect(wire_encode_rr_a(empty, "a.com", 60, "1.2.3.999").len()).to_equal(0)
+        expect(wire_encode_rr_a(empty, "a.com", 60, "1.02.3.4").len()).to_equal(0)
+        expect(wire_encode_rr_a(empty, "a.com", 60, "1.2.3.4").len() > 0).to_equal(true)
+
+        val hdr = dns_create_header(1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0)
+        val bad_q = dns_create_question("a.com;ID=99", DNS_TYPE_A, DNS_CLASS_IN)
+        val msg = dns_create_message(hdr, [bad_q], [], [], [])
+        expect(dns_serialize_message(msg)).to_equal("")
+
+    it "stops wire_encode_name when label exceeds 63 bytes":
+        var long_label = ""
+        var i = 0
+        while i < 70:
+            long_label = long_label + "a"
+            i = i + 1
+        expect(wire_encode_name_to_bytes(long_label)).to_equal([0])
+
+describe "WebSocket hardening":
+    it "rejects negative payload lengths and truncated extraction":
+        expect(is_valid_control_frame(OPCODE_PING, -1)).to_equal(0)
+        expect(is_valid_control_payload_length(-5)).to_equal(0)
+        expect(validate_frame_structure(1, 1, -1)).to_equal(0)
+        expect(extract_payload([0x81, 0x05, 65, 66], 2, 5, []).len()).to_equal(0)
+        expect(has_complete_frame([0x81, 0x05, 65, 66])).to_equal(0)
+        expect(required_bytes_for_frame([0x81, 0x05, 65, 66])).to_equal(3)
+
+    it "blocks CRLF injection and spoofed substring matching in handshake":
+        expect(build_upgrade_request("example.com\r\nX-Inj: 1", "/", "dGhlIHNhbXBsZSBub25jZQ==")).to_equal("")
+        expect(build_upgrade_request("example.com", "no-slash", "dGhlIHNhbXBsZSBub25jZQ==")).to_equal("")
+        expect(build_upgrade_response("bad\r\nkey")).to_equal("")
+
+        val key = "dGhlIHNhbXBsZSBub25jZQ=="
+        val valid_resp = build_upgrade_response(key)
+        expect(parse_upgrade_response(valid_resp)).to_equal(1)
+        expect(validate_websocket_accept(valid_resp, key)).to_equal(1)
+
+        val spoofed = "HTTP/1.1 200 OK\r\nX-Note: 101 Upgrade: websocket Connection: Upgrade\r\n\r\nSec-WebSocket-Accept: " + compute_websocket_accept(key)
+        expect(parse_upgrade_response(spoofed)).to_equal(0)
+        expect(validate_websocket_accept(spoofed, key)).to_equal(0)
+
+        val req = "GET /ws HTTP/1.1\r\nsec-websocket-key:  " + key + " \r\n\r\nSec-WebSocket-Key: body-spoof"
+        expect(extract_websocket_key(req)).to_equal(key)
+        expect(ws_bytes_to_text([65, 66, 67])).to_equal("ABC")
+
+    it "rejects out-of-range close status and oversized close reasons":
+        expect(create_close_frame(-1, "", 0).is_err()).to_equal(true)
+        var long_reason = ""
+        var i = 0
+        while i < 124:
+            long_reason = long_reason + "x"
+            i = i + 1
+        expect(create_close_frame(1000, long_reason, 0).is_err()).to_equal(true)
+
+describe "IMAP hardening":
+    it "caps oversized literal sizes and rejects malformed FETCH lines without '('":
+        expect(imap_literal_size("* 1 FETCH (BODY[] " + "{" + "99999999999999999999" + "}")).to_equal(-1)
+        expect(imap_literal_size("* 1 FETCH (BODY[] " + "{" + "2147483648" + "}")).to_equal(-1)
+        val bad = imap_parse_fetch_response("* 1 FETCH invalid\r\nA1 OK done\r\n", "A1")
+        expect(bad.error).to_contain("missing '('")
+        val fields = imap_parse_header_fields("Subject: one\r\n two\r\n three\r\n\r\n")
+        expect(imap_header_value(fields, "Subject")).to_equal("one two three")
+        expect(imap_build_command(imap_command(ImapTag(seq: 1), IMAP_CMD_NOOP, ["a", "b"]))).to_equal("A1 NOOP a b\r\n")
+
+describe "SMTP hardening":
+    it "rejects control/delimiter chars in email_validate and handles multibyte":
+        expect(email_validate("caf\u{e9}@example.com")).to_equal(true)
+        expect(email_validate("a\r\nBcc:evil@x.com")).to_equal(false)
+        expect(email_validate("a b@example.com")).to_equal(false)
+        expect(email_validate("a@.example.com")).to_equal(false)
+        expect(email_validate("a@example..com")).to_equal(false)
+        expect(email_parse_address(">oops<")).to_equal(">oops<")
+
+    it "prevents header injection in forward/message-id and scopes header extraction":
+        val fwd = message_build_forward("evil@x.com\r\nBcc: victim@x.com", "a@x.com", "b@x.com", "hi", "body", "note")
+        expect(fwd.contains("\r\nBcc:")).to_equal(false)
+        val mid = message_id_generate("example.com\r\nX-Inj: 1")
+        expect(mid.contains("\r")).to_equal(false)
+        expect(mid.contains("\n")).to_equal(false)
+
+        val msg = "Reply-To: reply@x.com\r\nFrom: from@x.com\r\n\r\nTo: body@x.com\r\n"
+        expect(message_has_header(msg, "To")).to_equal(false)
+        expect(message_extract_header(msg, "To")).to_equal("")
+        expect(message_extract_header(msg, "From")).to_equal("from@x.com")
+
+        expect(email_sanitize_body(".\r\nhello").starts_with("..\r\n")).to_equal(true)
+        expect(base64_encode_with_line_breaks("abc", 0)).to_equal("YWJj")
+        expect(qp_encode("hello", 0)).to_equal("hello")
+
+describe "TCP hardening":
+    it "validates IPv4 digits/range, RFC1918 private range, and IPv6 hex":
+        expect(tcp_ipv4_is_valid("192.168.1.1")).to_equal(true)
+        expect(tcp_ipv4_is_valid("a.b.c.d")).to_equal(false)
+        expect(tcp_ipv4_is_valid("256.0.0.1")).to_equal(false)
+        expect(tcp_ipv4_is_valid("01.2.3.4")).to_equal(false)
+        expect(tcp_ipv4_is_private("172.16.0.1")).to_equal(true)
+        expect(tcp_ipv4_is_private("172.32.0.1")).to_equal(false)
+        expect(tcp_ipv6_is_valid("2001:db8::1")).to_equal(true)
+        expect(tcp_ipv6_is_valid("foo:bar\r\n")).to_equal(false)
+
+    it "guards receive/send bounds, pool indices, and iterative port scan":
+        val conn = tcp_connection_set_state(tcp_connection_create("127.0.0.1", 8080), TCP_STATE_ESTABLISHED)
+        val c1 = tcp_buffer_receive(conn, "hello")
+        val r0 = tcp_receive(c1, -5)
+        expect(r0.0).to_equal("")
+        expect(r0.1.3).to_equal("hello")
+        val c_full = tcp_connection_set_state(tcp_connection_create("127.0.0.1", 8080), TCP_STATE_ESTABLISHED)
+        expect(tcp_send(c_full, "ok").4).to_equal("ok")
+
+        val p_neg = tcp_pool_create(-10)
+        expect(p_neg.0).to_equal(0)
+        expect(tcp_pool_remove(p_neg, -1).0).to_equal(0)
+        expect(tcp_port_find_free(49152, [49152, 49153])).to_equal(49154)
+
+describe "HTTP client hardening":
+    it "rejects CRLF/NUL/colon injection in serialize_headers, serialize_request, and send_request":
+        expect(serialize_headers([("X-Bad\r\nInjected", "v")])).to_equal("")
+        expect(serialize_headers([("X-Ok", "v1\r\nX-Inj: 2")])).to_equal("")
+        expect(serialize_request(("GET\r\nX:1", "http://example.com/", [], ""))).to_equal("")
+        expect(serialize_request(("GET", "http://example.com/", [("X-Ok", "a\r\nb")], ""))).to_equal("")
+        val resp = send_request(("GET", "http://host.invalid/", [("X-Ok", "a\nb")], ""))
+        expect(resp.0).to_equal(-1)
+        expect(resp.1).to_equal("invalid header")
+        expect(parse_response("NOTHTTP 200 OK\r\n\r\n").0).to_equal(0)
+
+describe "web_db_offload overflow guards":
+    it "fails closed on i64 overflow in batch accounting":
+        val budget = gpu_wdb_default_budget()
+        val big: i64 = 1000000000000
+        val amort = gpu_wdb_transfer_amortization(big, big, 8, 16, budget)
+        expect(amort.accepted).to_equal(false)
+        expect(amort.reason).to_equal("transfer-shape-overflow")
+        expect(gpu_wdb_db_batch_bytes(GpuWdbWorkKind.DbScanFilterProject, big, 0, 0, big)).to_equal(0)
+        expect(web_gpu_route_estimated_payload_bytes(big, big)).to_equal(0)
+
+        var acc = gpu_wdb_batch_accumulator(GpuWdbWorkKind.WebRank)
+        acc.total_batch_bytes = 9223372036854775800
+        val snap = GpuWdbRuntimeSnapshot(queue_depth: 0, gpu_available: true, generation_current: true, cpu_fallback_available: true)
+        val req = gpu_wdb_schedule_request(GpuWdbWorkKind.WebRank, 100, 1, GpuWdbScheduleClass.Batch, false, snap)
+        val res = gpu_wdb_batch_accumulator_add(acc, req, budget)
+        expect(res.accepted).to_equal(false)
+        expect(res.reason).to_equal("batch-accumulator-overflow")
+
+describe "web_framework hardening":
+    it "HTML-escapes asset tags, CSRF tags, and pagination base URLs":
+        var ap = AssetPipeline.new("public", false)
+        expect(ap.asset_tag_img("/a.png", "x\" onclick=\"alert(1)").contains("onclick=\"")).to_equal(false)
+        expect(csrf_hidden_field("a\" onmouseover=\"x").contains("\" onmouseover=")).to_equal(false)
+        expect(csrf_meta_tag("a\" b=\"c").contains("\" b=")).to_equal(false)
+        val p = Paginator.new(1, 10, 50)
+        expect(paginator_to_html(p, "/p?x=\" onclick=\"y&p=").contains("\" onclick=")).to_equal(false)
+        val huge_p = Paginator.new(9223372036854775800, 100, 1000)
+        expect(huge_p.offset() >= 0).to_equal(true)
+
+    it "rejects CRLF redirects, parses compact cookies, and rejects unsafe bearer tokens":
+        expect(render_redirect("/ok\r\nSet-Cookie: a=1").status).to_equal(400)
+        val cookies = parse_cookies("a=1;sid=xyz")
+        expect(cookies["sid"]).to_equal("xyz")
+        expect(extract_bearer_token_from_header("Bearer tok\r\nX:1").is_err()).to_equal(true)
+
+    it "encodes flash delimiters, honors quoted header params, validates emails/numeric, and ignores bare ':' route":
+        var sess: Dict<text, text> = {}
+        flash_add(sess, "info", "ok||error|forged")
+        val msgs = flash_get(sess)
+        expect(msgs.len()).to_equal(1)
+        expect(msgs[0].message).to_equal("ok||error|forged")
+
+        expect(extract_boundary("multipart/form-data; boundary=\"abc\r\ndef\"").is_none()).to_equal(true)
+        expect(extract_header_param("form-data; filename=\"a\\\"; name=evil\"; name=\"real\"", "name")).to_equal("real")
+
+        expect(is_valid_email("a@b@c.com")).to_equal(false)
+        expect(is_valid_email("a\r\n@example.com")).to_equal(false)
+        expect(is_valid_email("a@example..com")).to_equal(false)
+        expect(is_numeric("-")).to_equal(false)
+        expect(is_numeric("-42")).to_equal(true)
+
+        val mp = match_pattern("/items/:", "/items/x")
+        expect(mp.is_none()).to_equal(true)
+
+    it "escapes JSON strings in tracing and VAPID, and handles zero max_buffer":
+        val ctx = TraceContext.new()
+        var span = TraceSpan.new(ctx, "op\"\\\n\u{07}")
+        span.set_attribute("k\"1", "v\r\n2")
+        val j = span.to_json()
+        expect(j.contains("op\\\"\\\\\\n\\u0007")).to_equal(true)
+        expect(j.contains("k\\\"1")).to_equal(true)
+        expect(j.contains("v\\r\\n2")).to_equal(true)
+
+        var exp = TraceExporter.new(0)
+        exp.add_span(span)
+        expect(exp.spans.len()).to_equal(0)
+
+        val vapid = build_vapid_jwt_unsigned_header_and_claims("sub\u{01}", "https://fcm.googleapis.com", 1000)
+        expect(vapid.contains(".")).to_equal(true)

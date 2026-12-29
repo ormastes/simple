@@ -111,8 +111,17 @@ fn render_created(json: text) -> HttpResponseData:
                                    ("Content-Length", "{json.byte_len()}")]
     response_with(201, "Created", headers, json)
 
+fn _has_header_ctl(s: text) -> bool:
+    for raw in s.bytes():
+        val b = raw as i64
+        if b < 32 or b == 127:
+            return true
+    false
+
 fn render_redirect(location: text) -> HttpResponseData:
     """302 redirect response."""
+    if _has_header_ctl(location):
+        return render_error(400, "Invalid redirect location")
     val headers: [(text, text)] = [("Location", location), ("Content-Length", "0")]
     response_with(302, "Found", headers, "")
 
@@ -158,13 +167,13 @@ fn read_template(path: text, data: Dict<text, text>) -> text:
     # Simple key substitution; a full template engine is in the app layer.
     var content = ""
     if file_exists(path):
-        content = file_read_text_nilable(path) ?? "<html><body><p>Template unreadable: {path}</p></body></html>"
+        content = file_read_text_nilable(path) ?? "<html><body><p>Template unreadable: {html_escape_core(path)}</p></body></html>"
     else:
-        content = "<html><body><p>Template not found: {path}</p></body></html>"
+        content = "<html><body><p>Template not found: {html_escape_core(path)}</p></body></html>"
     # One pass over the template: an inserted value is never searched for
     # placeholders. In a literal "{{{{" is two braces.
     val parts = content.split("{{{{")
-    var result = parts[0]
+    var out: [text] = [parts[0]]
     for part in parts[1:]:
         val raw = part.starts_with("{{")
         val body = if raw: part.substring(1) else: part
@@ -173,10 +182,12 @@ fn read_template(path: text, data: Dict<text, text>) -> text:
         val key = pieces[0]
         if pieces.len() > 1 and data.contains_key(key):
             val value = data.get(key) ?? ""
-            result = result + (if raw: value else: html_escape_core(value)) + body.substring(key.byte_len() + close.byte_len())
+            out.push(if raw: value else: html_escape_core(value))
+            out.push(body.substring(key.byte_len() + close.byte_len()))
         else:
-            result = result + "{{{{" + part
-    result
+            out.push(r"{{")
+            out.push(part)
+    out.join("")
 
 use std.io_runtime.{file_exists}
 use std.sffi.io.{file_read_text_nilable}

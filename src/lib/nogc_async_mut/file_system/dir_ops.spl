@@ -26,6 +26,30 @@ use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
 use std.nogc_async_mut.sffi.fs.{file_canonicalize}
 
+fn _dir_path_safe(path: text) -> bool:
+    if path == "":
+        return false
+    val plen = path.byte_len()
+    var i = 0
+    while i < plen:
+        val b = path.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
+fn _dir_entry_name_safe(name: text) -> bool:
+    if name == "" or name == "." or name == "..":
+        return false
+    val nlen = name.byte_len()
+    var i = 0
+    while i < nlen:
+        val b = name.byte_at(i)
+        if b < 32 or b == 127 or b == 47 or b == 92:
+            return false
+        i = i + 1
+    true
+
 fn dir_list_detailed(path: text) -> [DirEntry]?:
     """List directory with detailed entry information.
 
@@ -33,7 +57,7 @@ fn dir_list_detailed(path: text) -> [DirEntry]?:
         path: Directory path
 
     Returns:
-        Some(entries) or nil on error
+        Some(entries) or None on error
     """
     val names_opt = dir_list_optional(path)
     if not names_opt.?:
@@ -42,14 +66,17 @@ fn dir_list_detailed(path: text) -> [DirEntry]?:
     var entries = []
     for name in names:
         val full_path = join2(path, name)
-        val is_dir = dir_exists(full_path)
+        val is_dir = dir_is_real_no_follow(full_path)
+        val is_reg = if is_dir: false else: file_is_regular_no_follow(full_path)
         var entry_size = 0
-        if not is_dir:
-            entry_size = file_size(full_path)
+        if is_reg:
+            val probed = file_size(full_path)
+            if probed > 0:
+                entry_size = probed
         val entry = DirEntry(
             name: name,
             path: full_path,
-            is_file: not is_dir,
+            is_file: is_reg,
             is_directory: is_dir,
             size: entry_size
         )
@@ -67,7 +94,7 @@ fn dir_delete_all(path: text) -> bool:
     """
     # lstat(2) the root: a symlink to a directory must not have its TARGET
     # emptied. Refuse anything that is not a real directory.
-    if path == "" or not dir_is_real_no_follow(path):
+    if not _dir_path_safe(path) or not dir_is_real_no_follow(path):
         return false
     dir_remove_all(path)
 
@@ -137,6 +164,8 @@ fn dir_walk_dirs(root: text) -> [text]:
         val current = queue[next_index]
         next_index = next_index + 1
         for name in dir_list(current):
+            if not _dir_entry_name_safe(name):
+                continue
             val full_path = join2(current, name)
             # lstat(2): never descend through a symlink (a link cycle would
             # otherwise loop forever).
@@ -156,10 +185,17 @@ fn dir_copy(src: text, dest: text) -> bool:
     Returns:
         true on success, false on error
     """
-    if src == "" or dest == "":
+    if not _dir_path_safe(src) or not _dir_path_safe(dest):
         return false
-    if not dir_exists(src):
+    if not dir_is_real_no_follow(src):
         return false
+    val src_canon_opt = file_canonicalize(src)
+    val dest_canon_opt = _dir_canonical_target(dest)
+    if src_canon_opt.? and dest_canon_opt.?:
+        val src_key = _dir_compare_key(src_canon_opt ?? "")
+        val dest_key = _dir_compare_key(dest_canon_opt ?? "")
+        if dest_key == src_key or dest_key.starts_with(src_key + "/"):
+            return false
 
     # Create destination
     if not dir_create_all(dest):
@@ -171,6 +207,8 @@ fn dir_copy(src: text, dest: text) -> bool:
         return false
     val entries = entries_opt ?? []
     for entry in entries:
+        if not _dir_entry_name_safe(entry):
+            continue
         val src_path = join2(src, entry)
         val dest_path = join2(dest, entry)
         # lstat(2) each entry. Real directories recurse, regular files are
@@ -214,7 +252,7 @@ fn _dir_compare_key(canonical: text) -> text:
     val os = host_os()
     if os == "macos" or os == "windows":
         key = key.lower()
-    while key.len() > 1 and key.ends_with("/"):
+    while key.byte_len() > 1 and key.ends_with("/"):
         key = key.substring(0, key.byte_len() - 1)
     key
 
@@ -231,7 +269,7 @@ fn dir_move(src: text, dest: text) -> bool:
     directory, when `dest` already exists, or when `dest` is `src` or lies
     inside it (canonical paths, "/" separators, case folded on macOS/Windows).
     """
-    if src == "" or dest == "":
+    if not _dir_path_safe(src) or not _dir_path_safe(dest):
         return false
     if not dir_is_real_no_follow(src):
         return false
@@ -259,11 +297,17 @@ fn dir_size(path: text) -> i64:
     if not dir_exists(path):
         return 0
 
-    var total_size = 0
+    var total_size: i64 = 0
+    val max_i64: i64 = 9223372036854775807
     val entries = dir_walk(path)
     for entry in entries:
         if file_is_file(entry):
-            total_size = total_size + file_size(entry)
+            val sz = file_size(entry)
+            if sz > 0:
+                if sz > max_i64 - total_size:
+                    total_size = max_i64
+                else:
+                    total_size = total_size + sz
 
     total_size
 

@@ -4,6 +4,7 @@
 # FIXED: Replaced Result<T, E> generic types with simple tuples (bool, value, error)
 # to avoid interpreter hang issues with generics.
 
+use std.common.convert.{try_parse_int}
 use std.nogc_async_mut.package.types.{Version, VersionConstraint}
 
 # ============================================================================
@@ -23,19 +24,21 @@ pub fn parse_version(s: text) -> (bool, Version?, text):
     Returns: (true, Version(...), "") on success
              (false, nil, "error message") on failure
     """
-    # Split by + to separate build metadata
-    val parts = s.split("+")
-    val version_part = parts[0]
-    var build = nil
-    if parts.len() > 1:
-        build = Some(parts[1])
+    # Split on first '+' to preserve full build metadata
+    val plus_idx = s.find("+")
+    var version_part = s
+    var build: text? = None
+    if plus_idx >= 0:
+        version_part = s.substring(0, plus_idx)
+        build = Some(s.substring(plus_idx + 1))
 
-    # Split by - to separate prerelease
-    val pre_parts = version_part.split("-")
-    val core_version = pre_parts[0]
-    var prerelease = nil
-    if pre_parts.len() > 1:
-        prerelease = Some(pre_parts[1])
+    # Split on first '-' to preserve full prerelease identifiers
+    val dash_idx = version_part.find("-")
+    var core_version = version_part
+    var prerelease: text? = None
+    if dash_idx >= 0:
+        core_version = version_part.substring(0, dash_idx)
+        prerelease = Some(version_part.substring(dash_idx + 1))
 
     # Parse core version (MAJOR.MINOR.PATCH)
     val components = core_version.split(".")
@@ -87,14 +90,15 @@ fn parse_int_component(s: text) -> (bool, i64, text):
             return (false, 0, "Version component must be numeric")
         i = i + 1
 
-    # Try to parse as integer
-    val num = s.to_int() ?? 0
+    # Try to parse as integer (fail closed on overflow)
+    val num = try_parse_int(s)
     if num == nil:
         return (false, 0, "Version component must be numeric")
-    if num < 0:
+    val parsed_num = num ?? -1
+    if parsed_num < 0:
         return (false, 0, "Version component must be non-negative")
 
-    (true, num, "")
+    (true, parsed_num, "")
 
 # ============================================================================
 # Version Comparison
@@ -293,5 +297,3 @@ fn satisfies(version: Version, constraint: VersionConstraint) -> bool:
             version_greater_equal(version, v) and
             version.major == v.major and
             version.minor == v.minor
-        VersionConstraint.Range(min, max):
-            version_greater_equal(version, min) and version_less(version, max)

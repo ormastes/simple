@@ -81,6 +81,19 @@ pub fn make_box_widget_with_content(title: text, border_style: Style, content: [
 # Border Rendering
 # ============================================================================
 
+val _BOX_MAX_DIM: i64 = 10000
+
+fn _box_repeat(ch: text, count: i64) -> text:
+    if count <= 0:
+        return ""
+    val capped = if count > _BOX_MAX_DIM: _BOX_MAX_DIM else: count
+    var parts: [text] = []
+    var i = 0
+    while i < capped:
+        parts.push(ch)
+        i = i + 1
+    parts.join("")
+
 fn make_top_border(title: text, width: i64, style: Style) -> StyledLine:
     """Render the top border line with optional title.
 
@@ -96,28 +109,22 @@ fn make_top_border(title: text, width: i64, style: Style) -> StyledLine:
     """
     if width < 2:
         return make_styled_line("", style)
+    val safe_w = if width > _BOX_MAX_DIM: _BOX_MAX_DIM else: width
 
-    var line = BORDER_TOP_LEFT
+    var parts: [text] = [BORDER_TOP_LEFT]
 
     if title != "":
         val title_display = " {title} "
-        val max_title_len = width - 2
+        val max_title_len = safe_w - 2
         val actual_title = truncate_to_cells(title_display, max_title_len)
-        line = "{line}{actual_title}"
-        val remaining = width - 2 - text_cell_width(actual_title)
-        var i = 0
-        while i < remaining:
-            line = "{line}{BORDER_HORIZONTAL}"
-            i = i + 1
+        parts.push(actual_title)
+        val remaining = safe_w - 2 - text_cell_width(actual_title)
+        parts.push(_box_repeat(BORDER_HORIZONTAL, remaining))
     else:
-        val inner_width = width - 2
-        var i = 0
-        while i < inner_width:
-            line = "{line}{BORDER_HORIZONTAL}"
-            i = i + 1
+        parts.push(_box_repeat(BORDER_HORIZONTAL, safe_w - 2))
 
-    line = "{line}{BORDER_TOP_RIGHT}"
-    make_styled_line(line, style)
+    parts.push(BORDER_TOP_RIGHT)
+    make_styled_line(parts.join(""), style)
 
 fn make_bottom_border(width: i64, style: Style) -> StyledLine:
     """Render the bottom border line.
@@ -131,15 +138,8 @@ fn make_bottom_border(width: i64, style: Style) -> StyledLine:
     """
     if width < 2:
         return make_styled_line("", style)
-
-    var line = BORDER_BOTTOM_LEFT
-    val inner_width = width - 2
-    var i = 0
-    while i < inner_width:
-        line = "{line}{BORDER_HORIZONTAL}"
-        i = i + 1
-    line = "{line}{BORDER_BOTTOM_RIGHT}"
-    make_styled_line(line, style)
+    val safe_w = if width > _BOX_MAX_DIM: _BOX_MAX_DIM else: width
+    make_styled_line(BORDER_BOTTOM_LEFT + _box_repeat(BORDER_HORIZONTAL, safe_w - 2) + BORDER_BOTTOM_RIGHT, style)
 
 fn make_content_row(content_line: StyledLine, inner_width: i64, border_style: Style) -> StyledLine:
     """Wrap a content line with left and right border characters.
@@ -152,8 +152,7 @@ fn make_content_row(content_line: StyledLine, inner_width: i64, border_style: St
     Returns:
         StyledLine with borders on both sides
     """
-    var segments: [StyledSegment] = []
-    segments = segments + [make_segment(BORDER_VERTICAL, border_style)]
+    var segments: [StyledSegment] = [make_segment(BORDER_VERTICAL, border_style)]
 
     # Add content segments, truncated to inner_width, then pad the remainder so
     # the right border always lands at the same column and overwrites stale cells.
@@ -163,16 +162,16 @@ fn make_content_row(content_line: StyledLine, inner_width: i64, border_style: St
         val seg = content_line.segments[i]
         val seg_cells = text_cell_width(seg.content)
         if seg_cells <= remaining:
-            segments = segments + [seg]
+            segments.push(seg)
             remaining = remaining - seg_cells
         else:
-            segments = segments + [make_segment(pad_or_truncate(seg.content, remaining), seg.style)]
+            segments.push(make_segment(pad_or_truncate(seg.content, remaining), seg.style))
             remaining = 0
         i = i + 1
     if remaining > 0:
-        segments = segments + [make_segment(pad_or_truncate("", remaining), tui_default_style())]
+        segments.push(make_segment(pad_or_truncate("", remaining), tui_default_style()))
 
-    segments = segments + [make_segment(BORDER_VERTICAL, border_style)]
+    segments.push(make_segment(BORDER_VERTICAL, border_style))
     make_line(segments)
 
 fn make_empty_content_row(inner_width: i64, border_style: Style) -> StyledLine:
@@ -186,10 +185,11 @@ fn make_empty_content_row(inner_width: i64, border_style: Style) -> StyledLine:
         StyledLine with borders and spaces
     """
     val spaces = pad_or_truncate("", inner_width)
-    var segments: [StyledSegment] = []
-    segments = segments + [make_segment(BORDER_VERTICAL, border_style)]
-    segments = segments + [make_segment(spaces, tui_default_style())]
-    segments = segments + [make_segment(BORDER_VERTICAL, border_style)]
+    val segments: [StyledSegment] = [
+        make_segment(BORDER_VERTICAL, border_style),
+        make_segment(spaces, tui_default_style()),
+        make_segment(BORDER_VERTICAL, border_style)
+    ]
     make_line(segments)
 
 # ============================================================================
@@ -211,29 +211,30 @@ fn box_render(widget: BoxWidget, area: Rect) -> [StyledLine]:
     Returns:
         List of StyledLine, one per row
     """
-    if area.height < 2:
-        return []
-    if area.width < 2:
+    if area.height < 2 or area.width < 2:
         return []
 
+    val safe_w = if area.width > _BOX_MAX_DIM: _BOX_MAX_DIM else: area.width
+    val safe_h = if area.height > _BOX_MAX_DIM: _BOX_MAX_DIM else: area.height
     var result: [StyledLine] = []
-    val inner_width = area.width - 2
-    val inner_height = area.height - 2
+    val inner_width = safe_w - 2
+    val inner_height = safe_h - 2
+    val empty_row = make_empty_content_row(inner_width, widget.border_style)
 
     # Top border
-    result = result + [make_top_border(widget.title, area.width, widget.border_style)]
+    result.push(make_top_border(widget.title, safe_w, widget.border_style))
 
     # Content rows
     var i = 0
     while i < inner_height:
         if i < len(widget.content_lines):
-            result = result + [make_content_row(widget.content_lines[i], inner_width, widget.border_style)]
+            result.push(make_content_row(widget.content_lines[i], inner_width, widget.border_style))
         else:
-            result = result + [make_empty_content_row(inner_width, widget.border_style)]
+            result.push(empty_row)
         i = i + 1
 
     # Bottom border
-    result = result + [make_bottom_border(area.width, widget.border_style)]
+    result.push(make_bottom_border(safe_w, widget.border_style))
 
     result
 

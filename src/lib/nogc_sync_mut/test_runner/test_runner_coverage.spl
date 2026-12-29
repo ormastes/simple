@@ -57,7 +57,7 @@ struct CriticalBranchOutcomeCheck:
 # In-Memory Aggregation (cross-process)
 # =========================================================================
 
-var coverage_parts: [text] = []
+var has_coverage_parts: bool = false
 var compiler_coverage_manifests: i64 = 0
 
 var decision_keys: [text] = []
@@ -69,7 +69,7 @@ var condition_true: Dict<text, i64> = {}
 var condition_false: Dict<text, i64> = {}
 
 fn reset_coverage_state():
-    coverage_parts = []
+    has_coverage_parts = false
     compiler_coverage_manifests = 0
     decision_keys = []
     decision_true = {}
@@ -107,6 +107,17 @@ fn coverage_key_fields(key: text) -> [text]:
         i = i + 1
     fields
 
+val _COV_I64_MAX: i64 = 9223372036854775807
+
+fn _cov_sat_add(a: i64, b: i64) -> i64:
+    if a < 0:
+        return if b > 0: b else: 0
+    if b <= 0:
+        return a
+    if b > _COV_I64_MAX - a:
+        return _COV_I64_MAX
+    a + b
+
 fn merge_counts(keys: [text], tmap: Dict<text, i64>, fmap: Dict<text, i64>, key: text, t: i64, f: i64):
     if not tmap.contains_key(key) and not fmap.contains_key(key):
         keys.push(key)
@@ -114,10 +125,10 @@ fn merge_counts(keys: [text], tmap: Dict<text, i64>, fmap: Dict<text, i64>, key:
         fmap[key] = 0
     if t > 0:
         val prev_t = if tmap.contains_key(key): tmap[key] else: 0
-        tmap[key] = prev_t + t
+        tmap[key] = _cov_sat_add(prev_t, t)
     if f > 0:
         val prev_f = if fmap.contains_key(key): fmap[key] else: 0
-        fmap[key] = prev_f + f
+        fmap[key] = _cov_sat_add(prev_f, f)
 
 fn merge_decision_count(key: text, t: i64, f: i64):
     if not decision_true.contains_key(key) and not decision_false.contains_key(key):
@@ -126,10 +137,10 @@ fn merge_decision_count(key: text, t: i64, f: i64):
         decision_false[key] = 0
     if t > 0:
         val prev_t = if decision_true.contains_key(key): decision_true[key] else: 0
-        decision_true[key] = prev_t + t
+        decision_true[key] = _cov_sat_add(prev_t, t)
     if f > 0:
         val prev_f = if decision_false.contains_key(key): decision_false[key] else: 0
-        decision_false[key] = prev_f + f
+        decision_false[key] = _cov_sat_add(prev_f, f)
 
 fn merge_condition_count(key: text, t: i64, f: i64):
     if not condition_true.contains_key(key) and not condition_false.contains_key(key):
@@ -138,10 +149,10 @@ fn merge_condition_count(key: text, t: i64, f: i64):
         condition_false[key] = 0
     if t > 0:
         val prev_t = if condition_true.contains_key(key): condition_true[key] else: 0
-        condition_true[key] = prev_t + t
+        condition_true[key] = _cov_sat_add(prev_t, t)
     if f > 0:
         val prev_f = if condition_false.contains_key(key): condition_false[key] else: 0
-        condition_false[key] = prev_f + f
+        condition_false[key] = _cov_sat_add(prev_f, f)
 
 fn _coverage_decimal_digit(ch: text) -> i64:
     if ch == "0": return 0
@@ -209,7 +220,7 @@ fn setup_coverage() -> bool:
 # =========================================================================
 
 fn collect_coverage() -> CoverageData:
-    if coverage_parts.len() > 0:
+    if has_coverage_parts:
         val merged_sdn = render_coverage_state_sdn()
         build_coverage_data_from_state(merged_sdn)
     else:
@@ -228,7 +239,7 @@ fn parse_coverage_state_sdn(sdn: text) -> CoverageData:
 fn record_coverage_sdn(sdn: text):
     if sdn == "":
         return
-    coverage_parts.push(sdn)
+    has_coverage_parts = true
     accumulate_coverage_sdn(sdn)
 
 # A compiler manifest declares sites; it does not prove a test reached one.
@@ -355,7 +366,7 @@ fn record_compiler_decision_manifest_sdn(sdn: text) -> bool:
             (decision_rows == 0 and condition_rows > 0):
         return false
     compiler_coverage_manifests = compiler_coverage_manifests + 1
-    coverage_parts.push(sdn)
+    has_coverage_parts = true
     accumulate_coverage_sdn(sdn)
     true
 
@@ -392,9 +403,10 @@ fn accumulate_coverage_sdn(sdn: text):
                     fpath = file_loc.substring(0, colon_idx)
                     line_str = file_loc.substring(colon_idx + 1, file_loc.byte_len())
                 val key = decision_key(file: fpath, line: line_str, col: "0", decision_id: decision_id)
-                val t = if taken_str == "true": 1 else: 0
-                val f = if taken_str == "true": 0 else: 1
-                merge_decision_count(key, t: t, f: f)
+                if taken_str == "true":
+                    merge_decision_count(key, t: 1, f: 0)
+                elif taken_str == "false":
+                    merge_decision_count(key, t: 0, f: 1)
             continue
 
         # Event-format lines: "condition file:line id result"
@@ -411,9 +423,10 @@ fn accumulate_coverage_sdn(sdn: text):
                     fpath = file_loc.substring(0, colon_idx)
                     line_str = file_loc.substring(colon_idx + 1, file_loc.byte_len())
                 val key = condition_key(file: fpath, line: line_str, col: "0", decision_id: "0", condition_id: cond_id)
-                val t = if result_str == "true": 1 else: 0
-                val f = if result_str == "true": 0 else: 1
-                merge_condition_count(key, t: t, f: f)
+                if result_str == "true":
+                    merge_condition_count(key, t: 1, f: 0)
+                elif result_str == "false":
+                    merge_condition_count(key, t: 0, f: 1)
             continue
 
         # SDN table format parsing
@@ -636,7 +649,21 @@ fn print_coverage_summary(data: CoverageData):
 # Reports: Generate coverage files
 # =========================================================================
 
+fn _cov_escape_md_cell(s: text) -> text:
+    s.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+
+fn _cov_safe_output_dir(output_dir: text) -> bool:
+    if output_dir == "" or output_dir.contains("\0") or output_dir.contains("\r") or output_dir.contains("\n"):
+        return false
+    for part in output_dir.replace("\\", "/").split("/"):
+        if part == "..":
+            return false
+    true
+
 fn generate_coverage_reports(data: CoverageData, output_dir: text = "build/coverage") -> bool:
+    if not _cov_safe_output_dir(output_dir):
+        print "[Coverage] ERROR: invalid report directory {output_dir}"
+        return false
     if not dir_create_all(output_dir):
         print "[Coverage] ERROR: cannot create report directory {output_dir}"
         return false
@@ -660,7 +687,7 @@ fn generate_coverage_reports(data: CoverageData, output_dir: text = "build/cover
     # Sort files by decision coverage (ascending - worst first)
     val sorted = sort_files_by_coverage(data.files)
     for fc in sorted:
-        summary_parts.push("| {fc.path} | {fc.decisions_covered} | {fc.decisions_total} | {fc.decision_pct}% | {fc.conditions_covered} | {fc.conditions_total} | {fc.condition_pct}% |")
+        summary_parts.push("| {_cov_escape_md_cell(fc.path)} | {fc.decisions_covered} | {fc.decisions_total} | {fc.decision_pct}% | {fc.conditions_covered} | {fc.conditions_total} | {fc.condition_pct}% |")
 
     if not file_atomic_write("{output_dir}/summary.md", summary_parts.join("\n") + "\n"):
         print "[Coverage] ERROR: cannot publish {output_dir}/summary.md"
@@ -677,7 +704,7 @@ fn generate_coverage_reports(data: CoverageData, output_dir: text = "build/cover
     for fc in sorted:
         if fc.decision_pct < 100 and fc.decisions_total > 0:
             val gap = fc.decisions_total - fc.decisions_covered
-            uncov_parts.push("| {fc.path} | {fc.decision_pct}% | {gap} | {gap}/{fc.decisions_total} |")
+            uncov_parts.push("| {_cov_escape_md_cell(fc.path)} | {fc.decision_pct}% | {gap} | {gap}/{fc.decisions_total} |")
             uncov_count = uncov_count + 1
 
     if uncov_count == 0:

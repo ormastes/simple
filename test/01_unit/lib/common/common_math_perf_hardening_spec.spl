@@ -1,0 +1,310 @@
+# Purpose and audience: executable specification for common math/perf/encoding hardening.
+# Covers:
+#   - src/lib/common/base_encoding/{base64,base32,utilities}.spl
+#   - src/lib/common/bytes/{span,bits}.spl
+#   - src/lib/common/hash/{adler32,gxhash}.spl
+#   - src/lib/common/unicode/codepoint.spl
+#   - src/lib/common/regex_engine/char_utils.spl
+#   - src/lib/common/date/{types,calculate,format}.spl
+#   - src/lib/common/perf/{perf_stats,crosslang_timing_normalization,crosslang_result_shape,execution_metrics,execution_metrics_sdn,crosslang_statistics_gate,render_perf_receipt_v2}.spl
+#   - src/lib/common/units/{model/world_units,generators/world_units_importers}.spl
+#   - src/lib/common/math/{special,distributions,statistics,financial,field/fe_p256,bignum/bignat,bigint,noise}.spl
+#   - src/lib/common/complex/{utilities,arithmetic}.spl
+#   - src/lib/common/science_math/{statistics,numerical,ndarray,blas,lapack,linalg,math_block,ml_linear,ml_metrics}.spl
+
+use std.spec.{describe, it, expect}
+use std.common.base_encoding.base64.{base64url_encode, base64url_decode_strict}
+use std.common.base_encoding.base32.{base32_encode, base32_decode, base32_decode_hex}
+use std.common.bytes.span.{ByteSpan}
+use std.common.bytes.bits.{BitReader}
+use std.common.hash.adler32.{adler32, fletcher32}
+use std.common.hash.gxhash.{_gx_round}
+use std.common.unicode.codepoint.{is_unicode_lower, unicode_to_upper, unicode_to_lower}
+use std.common.regex_engine.char_utils.{escape_regex, unescape_regex}
+use std.common.date.types.{is_valid_date, day_of_week, week_of_year, from_days}
+use std.common.date.calculate.{to_days, add_days, subtract_days, add_months, date_range, weekdays_between, weekends_between, count_day_of_week, nth_day_of_month, next_day_of_week, prev_day_of_week}
+use std.common.date.format.{text_from_i64}
+use std.common.perf.perf_stats.{perf_stats_percentile, perf_stats_pct_win}
+use std.common.perf.crosslang_timing_normalization.{NormalizationPolicy, RawSeries, crosslang_normalize}
+use std.common.perf.crosslang_result_shape.{AdapterField, crosslang_map_adapter_result, CanonicalResult, crosslang_results_sdn}
+use std.common.perf.execution_metrics.{estimate_doubling_exponent, suspicious_apparent_speedup, compare_approved_baseline, ApprovedBaseline, BaselineState, AnomalyPolicy, DecisionStatus}
+use std.common.perf.execution_metrics_sdn.{serialize_execution_subjects, ExecutionSubjectRecord}
+use std.common.units.model.world_units.{exact_ratio, exact_ratio_mul, exact_ratio_div, abs_i64, gcd_i64}
+use std.common.units.generators.world_units_importers.{ImportedUnitRow, imported_rows_to_sdn}
+use std.common.math.special.{factorial, factorial2, combin, combina, sin_f64, tan_f64, exp_f64, ln_f64, gamma_fn}
+use std.common.math.distributions.{t_inv, f_inv, f_cdf, chisq_inv, negbinom_pmf}
+use std.common.math.statistics.{percentrank_inc, steyx, harmean, fisher_inv}
+use std.common.math.financial.{coup_prev, coup_next, npv_at, xnpv_at, tbill_eq}
+use std.common.math.field.fe_p256.{fe_zero, fe_one, fe_cond_select, fe_eq}
+use std.common.complex.utilities.{sin_approx, cos_approx, sqrt_approx, log_approx, exp_approx}
+use std.common.complex.arithmetic.{divide, magnitude, power}
+use std.common.science_math.statistics.{stat_min, stat_max, stat_range}
+use std.common.science_math.numerical.{finite_diff, newton_step, bisect_root}
+use std.common.science_math.ndarray.{Index, Shape, Stride, Slice, try_resolve_offset, unravel_index, slice_len, broadcast_shapes, make_broadcast_plan}
+use std.common.science_math.blas.{MockCpuBlasProvider}
+use std.common.science_math.lapack.{MockLapackProvider, Workspace}
+use std.common.science_math.linalg.{dot, mat_from, mat_mul}
+use std.common.science_math.math_block.{MbMatrix, mb_dispatch_solve}
+use std.common.science_math.ml_linear.{LinearRegression, ml_mse}
+use std.common.science_math.ml_metrics.{ml_r2}
+
+fn _make_nan() -> f64:
+    var big = 1.0e308
+    (big * 10.0) - (big * 10.0)
+
+fn _make_inf() -> f64:
+    var big = 1.0e308
+    big * 10.0
+
+describe "base_encoding hardening":
+    it "rejects non-canonical trailing bits in base64url_decode_strict":
+        expect(base64url_decode_strict("AA").is_ok()).to_equal(true)
+        expect(base64url_decode_strict("AB").is_ok()).to_equal(false)
+        expect(base64url_decode_strict("AAA").is_ok()).to_equal(true)
+        expect(base64url_decode_strict("AAB").is_ok()).to_equal(false)
+
+    it "round-trips base64url_encode directly via ASCII bytes":
+        val enc = base64url_encode("hello world")
+        expect(enc).to_equal("aGVsbG8gd29ybGQ")
+        expect(base64url_decode_strict(enc).unwrap()).to_equal("hello world")
+
+    it "enforces canonical base32 padding bits and exact pad count":
+        expect(base32_encode([102u8, 111u8, 111u8])).to_equal("MZXW6===")
+        expect(base32_decode("MY======").len()).to_equal(1)
+        expect(base32_decode("MZ======").len()).to_equal(0)
+        expect(base32_decode("MY=").len()).to_equal(0)
+        expect(base32_decode("MY=======").len()).to_equal(0)
+        expect(base32_decode_hex("CP======").len()).to_equal(0)
+
+describe "bytes, hash, unicode, regex_engine hardening":
+    it "clamps very negative ByteSpan.slice_from without i64 overflow":
+        val s = ByteSpan.new([1u8, 2u8, 3u8])
+        val min_i64 = -9223372036854775807 - 1
+        expect(s.slice_from(min_i64).len()).to_equal(3)
+
+    it "does not advance BitReader past EOF":
+        var br = BitReader.lsb([0xABu8])
+        val _a = br.read_bits(8)
+        val _b = br.read_bits(8)
+        expect(br.eof()).to_equal(true)
+        expect(br.bits_remaining()).to_equal(0)
+
+    it "computes adler32 and fletcher32 and guards short _gx_round":
+        expect(adler32([97u8, 98u8, 99u8])).to_equal(0x024D0127)
+        expect(fletcher32([97u8, 98u8, 99u8, 100u8]) > 0).to_equal(true)
+        expect(_gx_round([1u8], [2u8], false, [0]).len()).to_equal(16)
+
+    it "handles Greek tonos case mappings and U+0390":
+        expect(is_unicode_lower(0x390)).to_equal(true)
+        expect(unicode_to_upper(0x3AC)).to_equal(0x386)
+        expect(unicode_to_lower(0x386)).to_equal(0x3AC)
+        expect(unicode_to_upper(0x3CE)).to_equal(0x38F)
+        expect(unicode_to_lower(0x38F)).to_equal(0x3CE)
+
+    it "escapes and unescapes UTF-8 regex strings without splitting codepoints":
+        val orig = "café.a+b"
+        val esc = escape_regex(orig)
+        expect(esc).to_equal("café\\.a\\+b")
+        expect(unescape_regex(esc)).to_equal(orig)
+
+describe "date hardening":
+    it "fixes negative remainder in day_of_week for century years":
+        expect(day_of_week((2100, 8, 1))).to_equal(7)
+        expect(day_of_week((1700, 8, 1))).to_equal(7)
+        expect(day_of_week((2500, 8, 1))).to_equal(7)
+
+    it "computes ISO week_of_year accurately at year boundaries":
+        expect(week_of_year((2021, 1, 1))).to_equal(53)
+        expect(week_of_year((2024, 12, 30))).to_equal(1)
+        expect(week_of_year((2025, 12, 31))).to_equal(1)
+
+    it "rejects year < 1 and bounds from_days":
+        expect(is_valid_date(0, 1, 1)).to_equal(false)
+        expect(is_valid_date(-5, 1, 1)).to_equal(false)
+        val round = from_days(to_days((2025, 7, 19)))
+        expect(round.is_some()).to_equal(true)
+        expect(from_days(9223372036854775807).is_none()).to_equal(true)
+
+    it "handles overflow, i64::MIN, reversed ranges, and invalid dow":
+        val min_i64 = -9223372036854775807 - 1
+        expect(add_days((2025, 1, 1), 9223372036854775807).is_none()).to_equal(true)
+        expect(subtract_days((2025, 1, 1), min_i64).is_none()).to_equal(true)
+        val m = add_months((2025, 1, 31), 1)
+        expect(m[0]).to_equal(2025)
+        expect(m[1]).to_equal(2)
+        expect(m[2]).to_equal(28)
+        expect(date_range((2025, 1, 10), (2025, 1, 1)).len()).to_equal(0)
+        expect(weekdays_between((2025, 1, 10), (2025, 1, 1))).to_equal(0)
+        expect(weekends_between((2025, 1, 10), (2025, 1, 1))).to_equal(0)
+        expect(count_day_of_week((2025, 1, 10), (2025, 1, 1), 1)).to_equal(0)
+        expect(nth_day_of_month((2025, 1, 1), 1, 9).is_none()).to_equal(true)
+        expect(next_day_of_week((2025, 1, 1), 0).is_none()).to_equal(true)
+        expect(prev_day_of_week((2025, 1, 1), 8).is_none()).to_equal(true)
+        expect(text_from_i64(min_i64)).to_equal("-9223372036854775808")
+
+describe "perf and units hardening":
+    it "guards perf_stats percentile and pct_win against overflow":
+        val vals = [10, 20, 30, 40, 50]
+        expect(perf_stats_percentile(vals, -5)).to_equal(10)
+        expect(perf_stats_percentile(vals, 500)).to_equal(50)
+        expect(perf_stats_pct_win(1000000000000000000, 500000000000000000)).to_equal(50)
+
+    it "rejects invalid normalization policy bounds":
+        val bad = NormalizationPolicy(policy_id: "p", warmup_discard: -1, timed_count: 5, clock_source: "m", unit: "us")
+        val raw = RawSeries(adapter_id: "a", clock_source: "m", unit: "us", values: [1, 2, 3, 4, 5, 6])
+        expect(crosslang_normalize(bad, raw).rejected).to_equal(true)
+
+    it "rejects overflowing integer strings in crosslang_map_adapter_result and escapes SDN":
+        val fields = [
+            AdapterField(key: "fixture_id", value: "f"),
+            AdapterField(key: "adapter_id", value: "a"),
+            AdapterField(key: "unit", value: "us"),
+            AdapterField(key: "p50", value: "99999999999999999999999999"),
+            AdapterField(key: "p95", value: "1"),
+            AdapterField(key: "sample_count", value: "1"),
+            AdapterField(key: "output_checksum", value: "ok"),
+            AdapterField(key: "item_count", value: "1"),
+        ]
+        val mapped = crosslang_map_adapter_result(fields)
+        expect(mapped.ok).to_equal(false)
+        expect(mapped.deviation_kind).to_equal("integer_overflow")
+        val r = CanonicalResult(fixture_id: "a\tb\nc\rd", adapter_id: "x", unit: "us", p50: 1, p95: 2, sample_count: 1, output_checksum: "c", item_count: 1)
+        val sdn = crosslang_results_sdn([r])
+        expect(sdn.contains("\\n")).to_equal(true)
+        expect(sdn.contains("\\r")).to_equal(true)
+        expect(sdn.contains("\\t")).to_equal(true)
+        val subj = ExecutionSubjectRecord(subject_id: "s\r\t", subject_kind: "k", policy_id: "p", required_phase_set_id: "q")
+        expect(serialize_execution_subjects([subj]).contains("\\r\\t")).to_equal(true)
+
+    it "guards execution_metrics against Inf/NaN and work-counter overflow":
+        val inf = _make_inf()
+        val nan = _make_nan()
+        expect(estimate_doubling_exponent([1.0, inf])).to_equal(0.0)
+        expect(suspicious_apparent_speedup(100.0, 10.0, 100000000000000000, 10000000000000000, 50)).to_equal(true)
+        val base = ApprovedBaseline(cohort_id: "c", state: BaselineState.Approved, samples: [10.0], generation: 1)
+        val pol = AnomalyPolicy(absolute_floor: 1.0, warning_relative_percent: 5, failure_relative_percent: 10, warning_mad_multiplier: 1.0, failure_mad_multiplier: 2.0)
+        val dec = compare_approved_baseline(base, [nan], "c", true, pol)
+        expect(dec.status == DecisionStatus.Incomplete).to_equal(true)
+
+    it "hardens exact_ratio and escapes world_units_importers SDN":
+        val min_i64 = -9223372036854775807 - 1
+        expect(abs_i64(min_i64) > 0).to_equal(true)
+        expect(gcd_i64(-12, -8)).to_equal(4)
+        val d = exact_ratio_div(exact_ratio(1, 2), exact_ratio(0, 1))
+        expect(d.denominator).to_equal(0)
+        val big = exact_ratio_mul(exact_ratio(1000000000000, 1), exact_ratio(1, 1000000000000))
+        expect(big.numerator).to_equal(1)
+        expect(big.denominator).to_equal(1)
+        val row = ImportedUnitRow(id: "u1", symbol: "m\n", kind_id: "len", source: "s\"x", code: "c\t")
+        val sdn = imported_rows_to_sdn([row])
+        expect(sdn.contains("\\n")).to_equal(true)
+        expect(sdn.contains("\\\"")).to_equal(true)
+        expect(sdn.contains("\\t")).to_equal(true)
+
+describe "math and complex hardening":
+    it "terminates on Inf/NaN/domain errors in special functions":
+        val inf = _make_inf()
+        val nan = _make_nan()
+        expect(exp_f64(inf) == inf).to_equal(true)
+        expect(exp_f64(0.0 - inf)).to_equal(0.0)
+        expect(ln_f64(0.0) == (0.0 - inf)).to_equal(true)
+        expect(ln_f64(-1.0) != ln_f64(-1.0)).to_equal(true)
+        expect(sin_f64(inf) != sin_f64(inf)).to_equal(true)
+        expect(gamma_fn(0.0 - inf)).to_equal(0.0)
+        expect(factorial(-1) != factorial(-1)).to_equal(true)
+        expect(factorial(171) == inf).to_equal(true)
+        expect(factorial2(301) == inf).to_equal(true)
+        expect(combin(5, 10) != combin(5, 10)).to_equal(true)
+        expect(combina(0, 2) != combina(0, 2)).to_equal(true)
+
+    it "rejects NaN in distributions inverse CDFs and guards overflow":
+        val nan = _make_nan()
+        val inf = _make_inf()
+        expect(t_inv(nan, 5.0) != t_inv(nan, 5.0)).to_equal(true)
+        expect(chisq_inv(nan, 5.0) != chisq_inv(nan, 5.0)).to_equal(true)
+        expect(f_inv(nan, 2.0, 2.0) != f_inv(nan, 2.0, 2.0)).to_equal(true)
+        expect(f_cdf(inf, 2.0, 2.0)).to_equal(1.0)
+        expect(negbinom_pmf(9223372036854775807, 2, 0.5) != negbinom_pmf(9223372036854775807, 2, 0.5)).to_equal(true)
+
+    it "guards statistics edge cases":
+        val nan = _make_nan()
+        expect(percentrank_inc([5.0], 5.0)).to_equal(0.0)
+        expect(percentrank_inc([1.0, 2.0, 3.0], nan)).to_equal(0.0)
+        expect(steyx([1.0, 2.0], [1.0, 2.0])).to_equal(0.0)
+        expect(harmean([1.0, -1.0])).to_equal(0.0)
+        expect(fisher_inv(1000.0)).to_equal(1.0)
+        expect(fisher_inv(-1000.0)).to_equal(-1.0)
+
+    it "guards financial domain errors":
+        expect(coup_prev(100.0, 200.0, 0) != coup_prev(100.0, 200.0, 0)).to_equal(true)
+        expect(coup_next(100.0, 200.0, 24) != coup_next(100.0, 200.0, 24)).to_equal(true)
+        expect(npv_at(-1.0, [100.0, 200.0]) != npv_at(-1.0, [100.0, 200.0])).to_equal(true)
+        expect(xnpv_at(0.1, [1.0, 2.0], [0.0])).to_equal(0.0)
+        expect(tbill_eq(0.0, 182.5, 0.05)).to_equal(0.0)
+
+    it "masks fe_cond_select selector bit":
+        val a = fe_zero()
+        val b = fe_one()
+        expect(fe_eq(fe_cond_select(a, b, 2u64), a)).to_equal(true)
+        expect(fe_eq(fe_cond_select(a, b, 3u64), b)).to_equal(true)
+
+    it "hardens complex utilities and arithmetic":
+        val inf = _make_inf()
+        val min_i64 = -9223372036854775807 - 1
+        expect(sin_approx(inf) != sin_approx(inf)).to_equal(true)
+        expect(cos_approx(inf) != cos_approx(inf)).to_equal(true)
+        expect(sqrt_approx(-1.0) != sqrt_approx(-1.0)).to_equal(true)
+        expect(sqrt_approx(0.000000000001) > 0.0).to_equal(true)
+        expect(log_approx(100.0) > 4.0).to_equal(true)
+        expect(exp_approx(inf) == inf).to_equal(true)
+        val q = divide((1.0e-6, 0.0), (1.0e-6, 0.0))
+        expect(q.0 > 0.99 and q.0 < 1.01).to_equal(true)
+        expect(magnitude((3.0e200, 4.0e200)) > 4.9e200).to_equal(true)
+        val p = power((1.0, 0.0), min_i64)
+        expect(p.0 > 0.99 and p.0 < 1.01).to_equal(true)
+
+describe "science_math hardening":
+    it "handles empty arrays and invalid steps safely":
+        val nan = _make_nan()
+        expect(stat_min([])).to_equal(0.0)
+        expect(stat_max([])).to_equal(0.0)
+        expect(stat_range([])).to_equal(0.0)
+        expect(finite_diff(3.0, 0.0)).to_equal(0.0)
+        expect(newton_step(2.0, 1.0, nan)).to_equal(2.0)
+        expect(bisect_root(5.0, 1.0, 4.0, 10)).to_equal(5.0)
+
+    it "hardens ndarray validation without mutating caller indices":
+        val shape = Shape.new([Index.new(2), Index.new(3)])
+        val strides = Stride.new([Index.new(3), Index.new(1)])
+        var idx = [Index.new(-1), Index.new(-1)]
+        val r = try_resolve_offset(shape, strides, Index.new(0), idx)
+        expect(r.is_ok()).to_equal(true)
+        expect(r.unwrap().value).to_equal(5)
+        expect(idx[0].value).to_equal(-1)
+        val zshape = Shape.new([Index.new(2), Index.new(0)])
+        expect(unravel_index(0, zshape).len()).to_equal(2)
+        expect(slice_len(Slice.new(Index.new(0), Index.new(2), Index.new(1)), -1).is_err()).to_equal(true)
+        expect(broadcast_shapes(Shape.new([Index.new(-2)]), Shape.new([Index.new(1)])).is_err()).to_equal(true)
+        expect(make_broadcast_plan(shape, Stride.new([Index.new(1)]), shape, strides).is_err()).to_equal(true)
+
+    it "validates dimensions and NaN pivots in blas, lapack, linalg, math_block, ml":
+        val nan = _make_nan()
+        val blas = MockCpuBlasProvider()
+        expect(blas.blas_gemm(1.0, [], -1, 0, [], -1, 0.0, []).is_err()).to_equal(true)
+        val lap = MockLapackProvider()
+        expect(lap.gesv(-1, [], []).is_err()).to_equal(true)
+        expect(lap.gesv(2, [nan, 0.0, 0.0, 1.0], [1.0, 1.0]).is_err()).to_equal(true)
+        expect(lap.det(2, [nan, 0.0, 0.0, 0.0]).is_err()).to_equal(true)
+        expect(Workspace.alloc(-5).size()).to_equal(0)
+        expect(dot([1.0, 2.0], [1.0])).to_equal(0.0)
+        expect(mat_mul(mat_from(2, 2, [1.0, 0.0, 0.0, 1.0]), mat_from(3, 1, [1.0, 2.0, 3.0])).rows).to_equal(0)
+        val s1 = mb_dispatch_solve(MbMatrix.new(1, 1, [2.0]), [6.0])
+        expect(s1.is_ok()).to_equal(true)
+        expect(s1.unwrap().matrix.get(0, 0)).to_equal(3.0)
+        val s3 = mb_dispatch_solve(MbMatrix.new(3, 3, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), [1.0, 2.0, 3.0])
+        expect(s3.is_err()).to_equal(true)
+        var lr = LinearRegression.new()
+        lr.set_coef([2.0], 1.0)
+        expect(lr.predict_batch([[1.0], [2.0]]).len()).to_equal(2)
+        expect(ml_mse([1.0, 2.0], [1.0])).to_equal(0.0)
+        expect(ml_r2([1.0, 1.0], [1.0, nan]) != ml_r2([1.0, 1.0], [1.0, nan])).to_equal(true)
