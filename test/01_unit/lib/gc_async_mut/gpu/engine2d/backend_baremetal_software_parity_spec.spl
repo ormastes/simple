@@ -1,0 +1,66 @@
+"""The backend of SimpleOS and the one of the host paint the same pixels."""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.backend_baremetal.{BaremetalBackend}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend}
+use os.drivers.framebuffer.fb_driver.{FramebufferDriver}
+use std.gpu.engine2d.color.{rgb, rgba}
+
+val W: i32 = 40
+val H: i32 = 32
+
+fn paint(mut b: RenderBackend, what: text, color: u32):
+    if what == "rect": b.draw_rect(3, 4, 20, 11, color)
+    elif what == "rect_filled": b.draw_rect_filled(-3, 4, 20, 40, color)
+    elif what == "line": b.draw_line(2, 3, 35, 22, color, 1)
+    elif what == "thick line": b.draw_line(5, 6, 30, 22, color, 3)
+    elif what == "circle": b.draw_circle(20, 15, 9, color)
+    elif what == "circle_filled": b.draw_circle_filled(20, 15, 9, color)
+    elif what == "rounded_rect": b.draw_rounded_rect(4, 3, 30, 22, 7, color)
+    elif what == "rounded_rect over the edge": b.draw_rounded_rect(-6, 12, 30, 30, 9, color)
+    elif what == "triangle_filled": b.draw_triangle_filled(3, 2, 34, 9, 12, 29, color)
+    elif what == "gradient_rect": b.draw_gradient_rect(4, 3, 30, 22, color, rgb(1, 2, 3))
+    else: b.draw_text(2, 3, "Ab1", color, 16)
+
+fn different(what: text, color: u32, limited: bool = false) -> i64:
+    var os = BaremetalBackend.create(FramebufferDriver.from_buffer(W as u32, H as u32))
+    var host = SoftwareBackend.create()
+    host.init(W, H)
+    os.clear(rgb(240, 200, 90))
+    host.clear(rgb(240, 200, 90))
+    if limited:
+        var mask = [1u8; 1280]
+        for i in 0..1280:
+            if i % 7 == 0: mask[i] = 0u8
+        os.set_clip(6, 5, 25, 18)
+        host.set_clip(6, 5, 25, 18)
+        os.set_mask(mask, W, H)
+        host.set_mask(mask, W, H)
+    paint(os, what, color)
+    paint(host, what, color)
+    val a = os.read_pixels()
+    val b = host.read_pixels()
+    if a.len() != b.len(): return -1
+    var n: i64 = 0
+    for i in 0..a.len():
+        if a[i] != b[i]: n = n + 1
+    n
+
+val SHAPES: [text] = ["rect", "rect_filled", "line", "thick line", "circle", "circle_filled", "rounded_rect", "rounded_rect over the edge", "triangle_filled", "gradient_rect", "text"]
+
+fn all_different(color: u32, limited: bool = false) -> text:
+    var out = ""
+    for what in SHAPES:
+        val n = different(what, color, limited)
+        if n != 0: out = out + "{what}: {n}; "
+    out
+
+describe "SimpleOS and host backend":
+    it "paint the same opaque shapes":
+        expect(all_different(rgb(20, 60, 200))).to_equal("")
+    it "blend the same translucent shapes":
+        expect(all_different(rgba(20, 60, 200, 128))).to_equal("")
+    it "leave the same pixels out with a clip and a mask":
+        expect(all_different(rgb(20, 60, 200), true)).to_equal("")
+        expect(all_different(rgba(20, 60, 200, 128), true)).to_equal("")
