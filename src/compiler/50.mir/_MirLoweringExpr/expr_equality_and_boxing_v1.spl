@@ -1205,21 +1205,11 @@ impl MirLowering:
                 case _: ()
         ""
 
-    me dict_key_some_payload_v1(local: LocalId, name: text) -> LocalId:
-        """The record inside an Optional struct key; None panics (a dict key
-        must be Some -- keying by nil has no field word). rt_is_some is exact
-        on both Option lanes, rt_unwrap_or_self reads the payload on both."""
+    me emit_absent_dict_key_panic_v1():
+        """Emit unconditional runtime panic + abort for an absent dictionary
+        key with the unified Decision 32 text."""
+        val msg = "dictionary key is absent"
         var b = self.builder
-        val is_some_op = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_is_some"),
-            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
-        ), call_origin: MirCallOrigin.Runtime)
-        val is_some = b.emit_call(is_some_op, [mir_operand_copy(local)], MirType.bool()) ?? LocalId(id: 0)
-        val some_block = b.new_block(Some("struct_key_some"))
-        val none_block = b.new_block(Some("struct_key_none"))
-        b.terminate_if(mir_operand_copy(is_some), some_block, none_block)
-        b.switch_to_block(none_block)
-        val msg = "dict key of type '{name}?' is None; an Optional struct key must be Some"
         val msg_local = b.new_temp(self.bootstrap_text_type())
         b.emit_const(msg_local, MirConstValue.Str(msg), self.bootstrap_text_type())
         val panic_op = MirOperand(kind: MirOperandKind.Const(
@@ -1228,8 +1218,282 @@ impl MirLowering:
         ), call_origin: MirCallOrigin.Runtime)
         b.emit_call(panic_op, [mir_operand_copy(msg_local)], MirType.unit())
         b.terminate_abort(msg)
-        b.switch_to_block(some_block)
         self.builder = b
+
+    me emit_dict_key_runtime_not_none_guard_v1(local: LocalId):
+        """Emit `rt_is_none(local)` -> panic 'dictionary key is absent',
+        continuing in a fresh block on present. Caller must only pass a tagged
+        RuntimeValue or Option/nil word (NEVER a raw untagged scalar where
+        integer 3 equals RT_NIL)."""
+        var b = self.builder
+        val is_none_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_none"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val is_none = b.emit_call_value(is_none_op, [mir_operand_copy(local)], MirType.bool())
+        val none_block = b.new_block(Some("dict_key_none"))
+        val present_block = b.new_block(Some("dict_key_present"))
+        b.terminate_if(mir_operand_copy(is_none), none_block, present_block)
+        b.switch_to_block(none_block)
+        self.builder = b
+        self.emit_absent_dict_key_panic_v1()
+        var b_ok = self.builder
+        b_ok.switch_to_block(present_block)
+        self.builder = b_ok
+
+    me dict_key_needs_runtime_absence_check_v1(key_expr: HirExpr, local: LocalId) -> bool:
+        """Step 2b (Decision 32): true when `local` is a tagged RuntimeValue
+        whose static type does not prove it non-optional (`any`, tagged generic
+        `T`, erased `dict`/`list` value). Never true for raw untagged scalars."""
+        if not self.is_runtime_value_local(local.id):
+            return false
+        if self.static_scalar_locals.contains(local.id):
+            return false
+        var known_hir = self.find_local_hir_type(local.id)
+        if known_hir.is_none():
+            known_hir = self.enum_match_expr_type(key_expr)
+        if val h = known_hir:
+            match h.kind:
+                case HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Optional(_):
+                    return true
+                case _:
+                    return false
+        if self.runtime_array_locals.contains(local.id) or self.runtime_dict_locals.contains(local.id):
+            return false
+        if self.is_tagged_text_local(local.id) and not self.is_decoded_text_option_local(local.id):
+            return false
+        if val mt = self.local_mir_type_of(local):
+            match mt.kind:
+                case MirTypeKind.I64:
+                    return not self.box_runtime_value_local_is_record(local) and not self.box_runtime_value_local_is_native_enum(local)
+                case _:
+                    return false
+        true
+
+    me guard_dict_key_present_v1(key_expr: HirExpr, local: LocalId, expected_key: HirType? = None) -> LocalId:
+        """Decision 32 Steps 2a & 2b: stop with 'dictionary key is absent' on
+        any absent dict key (`None`/`nil`, presence-bit optionals, static `K?`,
+        and tagged `any`/`T`/erased locals), and unwrap present `K?` payloads
+        cleanly without double-boxing or false-positive panics on raw `3`."""
+        # 1. Fresh literal `nil` or `None`: unconditionally absent.
+        if key_expr.kind == HirExprKind.NilLit or self.option_none_locals.contains(local.id):
+            self.emit_absent_dict_key_panic_v1()
+            var b_dead = self.builder
+            val dead_block = b_dead.new_block(Some("after_absent_dict_key"))
+            b_dead.switch_to_block(dead_block)
+            self.builder = b_dead
+            return local
+        # 2. Presence-bit optional (e.g. `d1[d2.get(k)]` on integer/value dicts):
+        #    branch on `!bit` -> panic; on present, copy payload word into a
+        #    clean local without presence-bit / runtime-value markers so
+        #    `box_dict_key_v1` boxes a raw scalar once and never wraps an Option.
+        val pres_bit = self.presence_word_bit(local.id)
+        if pres_bit >= 0 and not self.is_decoded_text_option_local(local.id):
+            var b_pres = self.builder
+            val pres_some = b_pres.new_block(Some("dict_key_pres_some"))
+            val pres_none = b_pres.new_block(Some("dict_key_pres_none"))
+            b_pres.terminate_if(mir_operand_copy(LocalId(id: pres_bit)), pres_some, pres_none)
+            b_pres.switch_to_block(pres_none)
+            self.builder = b_pres
+            self.emit_absent_dict_key_panic_v1()
+            var b_ok = self.builder
+            b_ok.switch_to_block(pres_some)
+            var clean_ty = MirType.i64()
+            if val existing_ty = self.local_mir_type_of(local):
+                clean_ty = existing_ty
+            val clean = b_ok.new_temp(clean_ty)
+            b_ok.emit_copy(clean, local)
+            self.builder = b_ok
+            var pres_inner: HirType? = None
+            if val local_hir = self.find_local_hir_type(local.id):
+                match local_hir.kind:
+                    case HirTypeKind.Optional(pi): pres_inner = Some(pi)
+                    case _: pres_inner = Some(local_hir)
+            if self.struct_value_syms.contains(local.id):
+                self.struct_value_syms[clean.id] = self.struct_value_syms[local.id]
+            if self.runtime_array_locals.contains(local.id):
+                self.runtime_array_locals[clean.id] = true
+                self.mark_runtime_value_local(clean.id)
+            if self.runtime_dict_locals.contains(local.id):
+                self.runtime_dict_locals[clean.id] = true
+                self.mark_runtime_value_local(clean.id)
+            if val pi = pres_inner:
+                self.remember_local_hir_type(clean.id, pi, 0, 0)
+                if hir_type_is_plain_scalar(pi):
+                    self.static_scalar_locals[clean.id] = true
+                match pi.kind:
+                    case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                        val pi_is_tagged = match pi.kind:
+                            case HirTypeKind.Any: true
+                            case _: not self.current_fn_is_class_erased_container_method_v1()
+                        if pi_is_tagged and self.is_runtime_value_local(local.id):
+                            self.mark_runtime_value_local(clean.id)
+                            self.emit_dict_key_runtime_not_none_guard_v1(clean)
+                    case _: ()
+            return clean
+        # 3. Static `Optional(inner)` (and decoded-text options / untyped option locals).
+        var opt_inner = self.option_inner_hir_type_for_local(key_expr, local)
+        if opt_inner.is_none():
+            if val scalar_opt = self.scalar_option_handle_type_v1(local):
+                match scalar_opt.kind:
+                    case HirTypeKind.Optional(s_inner): opt_inner = Some(s_inner)
+                    case _: ()
+        # A tagged `any`/`T` variable that was conditionally assigned `None` in
+        # an earlier branch still carries `option_value_locals` while holding a
+        # tagged RuntimeValue at runtime; check `rt_is_none` directly and keep
+        # its `runtime_value_local` mark so tagged ints are never double-boxed.
+        if opt_inner.is_none() and self.dict_key_needs_runtime_absence_check_v1(key_expr, local):
+            self.emit_dict_key_runtime_not_none_guard_v1(local)
+            return local
+        val is_static_opt = opt_inner.is_some() or self.local_declared_hir_type_is_optional(local.id) or self.option_value_locals.contains(local.id) or self.is_decoded_text_option_local(local.id)
+        if is_static_opt:
+            if val inner = opt_inner:
+                if self.hir_type_is_plain_scalar_or_unit_v1(inner):
+                    if self.find_local_hir_type(local.id).is_none():
+                        self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Optional(inner), span: key_expr.span), 0, 0)
+                    val absent = self.scalar_optional_is_none_v1(local)
+                    var b_sc = self.builder
+                    val sc_none = b_sc.new_block(Some("dict_key_scalar_none"))
+                    val sc_some = b_sc.new_block(Some("dict_key_scalar_some"))
+                    b_sc.terminate_if(mir_operand_copy(absent), sc_none, sc_some)
+                    b_sc.switch_to_block(sc_none)
+                    self.builder = b_sc
+                    self.emit_absent_dict_key_panic_v1()
+                    var b_sc_ok = self.builder
+                    b_sc_ok.switch_to_block(sc_some)
+                    self.builder = b_sc_ok
+                    return self.option_scalar_payload_of(local)
+                val inner_is_str = match inner.kind:
+                    case HirTypeKind.Str: true
+                    case HirTypeKind.Named(_, _): self.unwrap_unit_hir_type_v1(inner).kind == HirTypeKind.Str
+                    case _: false
+                if inner_is_str:
+                    val payload_word = self.dict_key_some_payload_v1(local, "text")
+                    var b_str = self.builder
+                    val str_key_local = b_str.emit_bitcast(mir_operand_copy(payload_word), self.bootstrap_text_type())
+                    self.builder = b_str
+                    self.remember_local_hir_type(str_key_local.id, inner, 0, 0)
+                    val u_layout = self.unit_layout_of_type_v1(inner)
+                    if u_layout != "" and self.layout_is_unit_v1(u_layout):
+                        self.struct_value_syms[str_key_local.id] = u_layout
+                    return str_key_local
+                match inner.kind:
+                    case HirTypeKind.Tuple(members):
+                        if members.len() > 0:
+                            val tup_payload = self.dict_key_some_payload_v1(local, "tuple")
+                            return self.recover_optional_tuple_payload(tup_payload, inner)
+                    case HirTypeKind.Named(owner, _):
+                        val named_label = self.mir_struct_symbol_name(owner)
+                        val payload = self.dict_key_some_payload_v1(local, named_label)
+                        self.remember_local_hir_type(payload.id, inner, 0, 0)
+                        if self.bitfield_map.has(owner.id):
+                            self.bitfield_value_syms[payload.id] = owner.id
+                        elif self.struct_value_syms.contains(local.id):
+                            self.struct_value_syms[payload.id] = self.struct_value_syms[local.id]
+                        elif val record_owner = self.symbols.get_symbol_raw(owner.id):
+                            if record_owner.kind == SymbolKind.Struct or record_owner.kind == SymbolKind.Class:
+                                var owner_key = self.declared_struct_layout_key(self.composite_layout_key(record_owner))
+                                if record_owner.kind == SymbolKind.Class:
+                                    val class_key = mir_class_identity_raw(self.symbols, owner.id)
+                                    if class_key != "" and self.struct_field_order.has(class_key):
+                                        owner_key = class_key
+                                if self.struct_field_order.has(owner_key):
+                                    self.struct_value_syms[payload.id] = owner_key
+                                elif named_label != "" and self.struct_field_order.has(named_label):
+                                    self.struct_value_syms[payload.id] = named_label
+                        return payload
+                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                        val arr_payload = self.dict_key_some_payload_v1(local, "array")
+                        self.remember_local_hir_type(arr_payload.id, inner, 0, 0)
+                        self.runtime_array_locals[arr_payload.id] = true
+                        self.mark_runtime_value_local(arr_payload.id)
+                        return arr_payload
+                    case HirTypeKind.Dict(_, _):
+                        val dict_payload = self.dict_key_some_payload_v1(local, "dict")
+                        self.remember_local_hir_type(dict_payload.id, inner, 0, 0)
+                        self.runtime_dict_locals[dict_payload.id] = true
+                        self.mark_runtime_value_local(dict_payload.id)
+                        return dict_payload
+                    case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                        val any_payload = self.dict_key_some_payload_v1(local, "any")
+                        self.remember_local_hir_type(any_payload.id, inner, 0, 0)
+                        val inner_is_tagged = match inner.kind:
+                            case HirTypeKind.Any: true
+                            case _: not self.current_fn_is_class_erased_container_method_v1()
+                        if inner_is_tagged:
+                            self.mark_runtime_value_local(any_payload.id)
+                            self.emit_dict_key_runtime_not_none_guard_v1(any_payload)
+                        return any_payload
+                    case HirTypeKind.Optional(_):
+                        val nested_payload = self.dict_key_some_payload_v1(local, "option")
+                        self.remember_local_hir_type(nested_payload.id, inner, 0, 0)
+                        if nested_payload.id != local.id:
+                            val inner_expr = HirExpr(kind: HirExprKind.UnitLit, type_: inner, has_type_: true, span: key_expr.span)
+                            return self.guard_dict_key_present_v1(inner_expr, nested_payload, expected_key)
+                        return nested_payload
+                    case _:
+                        val gen_payload = self.dict_key_some_payload_v1(local, "option")
+                        self.remember_local_hir_type(gen_payload.id, inner, 0, 0)
+                        return gen_payload
+            if self.is_decoded_text_option_local(local.id):
+                val payload_word = self.dict_key_some_payload_v1(local, "text")
+                var b_str2 = self.builder
+                val str_key_local = b_str2.emit_bitcast(mir_operand_copy(payload_word), self.bootstrap_text_type())
+                self.builder = b_str2
+                self.remember_local_hir_type(str_key_local.id, HirType(kind: HirTypeKind.Str, span: key_expr.span), 0, 0)
+                return str_key_local
+            if val ek = expected_key:
+                if self.hir_type_is_plain_scalar_or_unit_v1(ek):
+                    self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Optional(ek), span: key_expr.span), 0, 0)
+                    val absent = self.scalar_optional_is_none_v1(local)
+                    var b_ek = self.builder
+                    val ek_none = b_ek.new_block(Some("dict_key_scalar_none"))
+                    val ek_some = b_ek.new_block(Some("dict_key_scalar_some"))
+                    b_ek.terminate_if(mir_operand_copy(absent), ek_none, ek_some)
+                    b_ek.switch_to_block(ek_none)
+                    self.builder = b_ek
+                    self.emit_absent_dict_key_panic_v1()
+                    var b_ek_ok = self.builder
+                    b_ek_ok.switch_to_block(ek_some)
+                    self.builder = b_ek_ok
+                    return self.option_scalar_payload_of(local)
+                if ek.kind == HirTypeKind.Str:
+                    val payload_word = self.dict_key_some_payload_v1(local, "text")
+                    var b_ek_str = self.builder
+                    val str_key_local = b_ek_str.emit_bitcast(mir_operand_copy(payload_word), self.bootstrap_text_type())
+                    self.builder = b_ek_str
+                    self.remember_local_hir_type(str_key_local.id, ek, 0, 0)
+                    return str_key_local
+            return self.dict_key_some_payload_v1(local, "option")
+        # 4. Untyped `val k = nil` binding without Optional HIR type.
+        if self.nil_locals.contains(local.id):
+            self.emit_dict_key_runtime_not_none_guard_v1(local)
+            return local
+        # 5. Step 2b: tagged `any`, free/dict-erased `T`, or untyped erased local.
+        if self.dict_key_needs_runtime_absence_check_v1(key_expr, local):
+            self.emit_dict_key_runtime_not_none_guard_v1(local)
+            return local
+        local
+
+    me dict_key_some_payload_v1(local: LocalId, name: text) -> LocalId:
+        """The payload inside an Optional dict key; None panics with
+        'dictionary key is absent' (Decision 32). rt_is_some is exact on both
+        Option lanes, rt_unwrap_or_self reads the payload on both."""
+        var b = self.builder
+        val is_some_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_some"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val is_some = b.emit_call_value(is_some_op, [mir_operand_copy(local)], MirType.bool())
+        val some_block = b.new_block(Some("struct_key_some"))
+        val none_block = b.new_block(Some("struct_key_none"))
+        b.terminate_if(mir_operand_copy(is_some), some_block, none_block)
+        b.switch_to_block(none_block)
+        self.builder = b
+        self.emit_absent_dict_key_panic_v1()
+        var b_some = self.builder
+        b_some.switch_to_block(some_block)
+        self.builder = b_some
         self.option_payload_or_self(local)
 
     me dict_key_struct_is_word_v1(name: text) -> bool:
@@ -1469,6 +1733,7 @@ impl MirLowering:
         match type_.kind:
             case HirTypeKind.Named(owner_sym, type_args):
                 var struct_arg = ""
+                var has_opt_arg = false
                 for type_arg in type_args:
                     match type_arg.kind:
                         case HirTypeKind.Named(arg_owner, _):
@@ -1477,16 +1742,34 @@ impl MirLowering:
                                 struct_arg = arg_name
                         case HirTypeKind.Tuple(items):
                             if struct_arg == "" and items.len() > 0: struct_arg = TUPLE_KEY_NAME_V1
+                        case HirTypeKind.Optional(_):
+                            has_opt_arg = true
                         case _: ()
                     self.refuse_struct_instantiated_dict_generic_v1(type_arg, site)
-                if struct_arg != "":
+                if struct_arg != "" or has_opt_arg:
                     var params: [text] = []
+                    var found_fields = false
+                    var owner_param_names: [text] = []
+                    var found_param_names = false
                     for owner_key in [mir_class_identity_raw(self.symbols, owner_sym.id), self.mir_struct_symbol_name(owner_sym)]:
-                        if params.len() == 0 and self.struct_field_hir_type.has(owner_key):
+                        if not found_fields and owner_key != "" and self.struct_field_hir_type.has(owner_key):
+                            found_fields = true
                             for field_type in self.struct_field_hir_type[owner_key]:
                                 params = self.dict_key_type_params_v1(field_type, params)
-                    if params.len() > 0:
+                        if not found_param_names and owner_key != "" and self.struct_type_param_names.has(owner_key):
+                            found_param_names = true
+                            owner_param_names = self.struct_type_param_names[owner_key]
+                    if struct_arg != "" and params.len() > 0:
                         self.error_fatal("E-MIR-STRUCT-DICT-KEY: struct type '{struct_arg}' instantiates a generic class with a field keyed by a type parameter ({site}); its erased methods key that dict by the raw word while concrete code keys '{struct_arg}' by its field (key the dict by that field instead; module: {self.current_module_id})", None)
+                    if has_opt_arg and params.len() > 0 and owner_param_names.len() > 0:
+                        var opt_idx = 0
+                        while opt_idx < type_args.len() and opt_idx < owner_param_names.len():
+                            if params.contains(owner_param_names[opt_idx]):
+                                match type_args[opt_idx].kind:
+                                    case HirTypeKind.Optional(_):
+                                        self.error_fatal("E-MIR-OPTIONAL-DICT-KEY: optional type instantiates a generic class with a field keyed by type parameter '{owner_param_names[opt_idx]}' ({site}); a dictionary key cannot be optional (module: {self.current_module_id})", None)
+                                    case _: ()
+                            opt_idx = opt_idx + 1
             case HirTypeKind.Array(inner, _): self.refuse_struct_instantiated_dict_generic_v1(inner, site)
             case HirTypeKind.Slice(inner): self.refuse_struct_instantiated_dict_generic_v1(inner, site)
             case HirTypeKind.Optional(inner): self.refuse_struct_instantiated_dict_generic_v1(inner, site)
