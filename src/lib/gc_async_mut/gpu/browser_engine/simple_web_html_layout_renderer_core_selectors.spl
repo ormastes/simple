@@ -29,32 +29,32 @@ fn unquote_css_attr_value(raw: text) -> text:
 # @allow(primitive_api)
 pub fn _first_top_level_colon(sel: text) -> i32:
     val n = sel.byte_len()
-    var quote = ""
+    var quote: i64 = 0
     var bracket = 0
     var paren = 0
     var i = 0
     while i < n:  # cpu-lane-loop-ok: single byte scan of ONE compound selector for top-level pseudo colon
-        val ch = sel.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = sel.byte_at(i) as i64
+        if quote != 0:
+            if ch == 92:
                 i = i + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             i = i + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-        elif ch == "[":
+        elif ch == 91:
             bracket = bracket + 1
-        elif ch == "]":
+        elif ch == 93:
             if bracket > 0:
                 bracket = bracket - 1
-        elif ch == "(":
+        elif ch == 40:
             paren = paren + 1
-        elif ch == ")":
+        elif ch == 41:
             if paren > 0:
                 paren = paren - 1
-        elif ch == ":" and bracket == 0 and paren == 0:
+        elif ch == 58 and bracket == 0 and paren == 0:
             return i
         i = i + 1
     0 - 1
@@ -95,20 +95,21 @@ fn _has_top_level_double_colon(sel: text) -> bool:
 # @allow(primitive_api)
 pub fn _find_unquoted_char(s: text, target: text, start_at: i32) -> i32:
     val n = s.byte_len()
-    var quote = ""
+    val wanted = target.byte_at(0) as i64
+    var quote: i64 = 0
     var i = start_at
     while i < n:  # cpu-lane-loop-ok: quote/escape-aware byte scan of ONE selector fragment
-        val ch = s.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = s.byte_at(i) as i64
+        if quote != 0:
+            if ch == 92:
                 i = i + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             i = i + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-        elif ch == target:
+        elif ch == wanted:
             return i
         i = i + 1
     0 - 1
@@ -125,35 +126,39 @@ pub fn _find_paren_close(s: text, open_at: i32) -> i32:
     if open_at < 0 or open_at >= n or s.substring(open_at, open_at + 1) != "(":
         return 0 - 1
     var depth = 1
-    var quote = ""
+    var quote: i64 = 0
     var bracket = 0
     var i = open_at + 1
     while i < n and depth > 0:  # cpu-lane-loop-ok: quote/bracket/escape-aware paren scan of ONE functional pseudo argument
-        val ch = s.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = s.byte_at(i) as i64
+        if quote != 0:
+            if ch == 92:
                 i = i + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             i = i + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-        elif ch == "[":
+        elif ch == 91:
             bracket = bracket + 1
-        elif ch == "]":
+        elif ch == 93:
             if bracket > 0:
                 bracket = bracket - 1
-        elif bracket == 0 and ch == "(":
+        elif bracket == 0 and ch == 40:
             depth = depth + 1
             if depth > 32:
                 return 0 - 1
-        elif bracket == 0 and ch == ")":
+        elif bracket == 0 and ch == 41:
             depth = depth - 1
         i = i + 1
     if depth != 0:
         return 0 - 1
     i
+
+# `[lang=""]` needs the attribute: the value of one that is absent also reads as "".
+fn _attr_is_there(attrs: text, name: text, want: text) -> bool:
+    want.byte_len() > 0 or attr_name_present(attrs, name)
 
 fn attr_selector_matches(attrs: text, expr: text) -> bool:
     var raw = expr.trim()
@@ -218,6 +223,8 @@ fn attr_selector_matches(attrs: text, expr: text) -> bool:
         if prev == "|":
             val name = raw.substring(0, eq_pos - 1).trim()
             val actual = attr_value(attrs, name)
+            if not _attr_is_there(attrs, name, want):
+                return false
             if case_insensitive:
                 val a = actual.lower()
                 val w = want.lower()
@@ -225,8 +232,8 @@ fn attr_selector_matches(attrs: text, expr: text) -> bool:
             return actual == want or actual.starts_with(want + "-")
         val name = raw.substring(0, eq_pos).trim()
         if case_insensitive:
-            return attr_value(attrs, name).lower() == want.lower()
-        return attr_value(attrs, name) == want
+            return attr_value(attrs, name).lower() == want.lower() and _attr_is_there(attrs, name, want)
+        return attr_value(attrs, name) == want and _attr_is_there(attrs, name, want)
     # Bare [name]: CSS presence semantics. A valueless boolean attribute
     # (`<div data-tone>`) and an empty-valued one (`data-tone=""`) both
     # match; attr_value alone cannot see either, so check for the name
@@ -1467,11 +1474,15 @@ fn parsed_attr_matches(attrs: text, t: ParsedAttr) -> bool:
         return false
     if t.op == ATTR_OP_DASH:
         val actual = attr_value(attrs, t.name)
+        if not _attr_is_there(attrs, t.name, t.want):
+            return false
         if t.ci:
             val a = actual.lower()
             return a == t.want_lower or a.starts_with(t.want_lower + "-")
         return actual == t.want or actual.starts_with(t.want + "-")
     if t.op == ATTR_OP_EXACT:
+        if not _attr_is_there(attrs, t.name, t.want):
+            return false
         if t.ci:
             return attr_value(attrs, t.name).lower() == t.want_lower
         return attr_value(attrs, t.name) == t.want
@@ -2215,62 +2226,62 @@ fn split_selector_groups(sel: text) -> [text]:
     var depth = 0
     var i = 0
     val sel_len = sel.byte_len()
-    var quote = ""
+    var quote: i64 = 0
     var group_count = 0
     var group_start = 0
     while i < sel_len:  # cpu-lane-loop-ok: counting pass over ONE selector's characters to size the comma-group array; bound is that selector's length
-        val ch = sel.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = sel.byte_at(i) as i64
+        if quote != 0:
+            if ch == 92:
                 i = i + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             i = i + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             depth = depth + 1
             if depth > 32:
                 return []
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             depth = depth - 1
             if depth < 0:
                 return []
-        elif ch == "," and depth == 0:
+        elif ch == 44 and depth == 0:
             if sel.substring(group_start, i).trim().byte_len() == 0:
                 return []
             group_count = group_count + 1
             group_start = i + 1
         i = i + 1
-    if depth != 0 or quote != "":
+    if depth != 0 or quote != 0:
         return []
     if sel.substring(group_start, sel_len).trim().byte_len() == 0:
         return []
     group_count = group_count + 1
     var groups: [text] = [""; group_count]
     depth = 0
-    quote = ""
+    quote = 0
     i = 0
     var group_i = 0
     group_start = 0
     while i < sel_len and group_i < group_count:  # cpu-lane-loop-ok: emit pass over the same selector, filling the group array
-        val ch = sel.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = sel.byte_at(i) as i64
+        if quote != 0:
+            if ch == 92:
                 i = i + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             i = i + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             depth = depth + 1
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             if depth > 0:
                 depth = depth - 1
-        elif ch == "," and depth == 0:
+        elif ch == 44 and depth == 0:
             groups[group_i] = sel.substring(group_start, i).trim()
             group_i = group_i + 1
             group_start = i + 1
@@ -2287,27 +2298,28 @@ fn split_selector_groups(sel: text) -> [text]:
 fn normalize_child_combinators(group: text) -> text:
     var i = 0
     val group_len = group.byte_len()
+    # Bytes, not texts of one letter: a kernel makes a text for each of those.
     var depth = 0
-    var quote = ""
+    var quote: i64 = 0
     var combinator_count = 0
     while i < group_len and combinator_count <= CSS_SELECTOR_PART_CAP:  # cpu-lane-loop-ok: counting pass over ONE selector group's characters; bound is that group's length
-        val ch = group.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = group.byte_at(i) as i64
+        if quote != 0:
+            if ch == 92:
                 i = i + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             # A backslash escapes the next character (`.a\+b` is one class).
             i = i + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             depth = depth + 1
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             if depth > 0:
                 depth = depth - 1
-        elif (ch == ">" or ch == "+" or ch == "~") and depth == 0:
+        elif (ch == 62 or ch == 43 or ch == 126) and depth == 0:
             combinator_count = combinator_count + 1
         i = i + 1
     if combinator_count > CSS_SELECTOR_PART_CAP:
@@ -2320,27 +2332,27 @@ fn normalize_child_combinators(group: text) -> text:
     var start = 0
     i = 0
     depth = 0
-    quote = ""
+    quote = 0
     while i < group_len:  # cpu-lane-loop-ok: emit pass over the same group, splitting it around each top-level combinator
-        val ch = group.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = group.byte_at(i) as i64
+        if quote != 0:
+            if ch == 92:
                 i = i + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             i = i + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             depth = depth + 1
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             if depth > 0:
                 depth = depth - 1
-        elif (ch == ">" or ch == "+" or ch == "~") and depth == 0:
+        elif (ch == 62 or ch == 43 or ch == 126) and depth == 0:
             chunks[chunk_i] = group.substring(start, i)
             chunk_i = chunk_i + 1
-            chunks[chunk_i] = " " + ch + " "
+            chunks[chunk_i] = " " + group.substring(i, i + 1) + " "
             chunk_i = chunk_i + 1
             start = i + 1
         i = i + 1
@@ -2355,41 +2367,41 @@ fn selector_group_parts(group: text) -> [text]:
     # First pass: count tokens
     var token_count = 0
     var depth = 0
-    var quote = ""
+    var quote: i64 = 0
     var in_token = false
     var pi = 0
     while pi < norm_len and token_count <= CSS_SELECTOR_PART_CAP:  # cpu-lane-loop-ok: token-counting pass over ONE normalized selector group; bound is that group's length, capped at CSS_SELECTOR_PART_CAP tokens
-        val ch = normalized.substring(pi, pi + 1)
-        if quote != "":
-            if ch == "\\":
+        val ch = normalized.byte_at(pi) as i64
+        if quote != 0:
+            if ch == 92:
                 pi = pi + 1
             elif ch == quote:
-                quote = ""
+                quote = 0
             if not in_token:
                 token_count = token_count + 1
                 in_token = true
-        elif ch == "\\":
+        elif ch == 92:
             if not in_token:
                 token_count = token_count + 1
                 in_token = true
             pi = pi + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
             if not in_token:
                 token_count = token_count + 1
                 in_token = true
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             depth = depth + 1
             if not in_token:
                 token_count = token_count + 1
                 in_token = true
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             if depth > 0:
                 depth = depth - 1
             if not in_token:
                 token_count = token_count + 1
                 in_token = true
-        elif ch == " " and depth == 0:
+        elif ch == 32 and depth == 0:
             in_token = false
         else:
             if not in_token:
@@ -2403,42 +2415,42 @@ fn selector_group_parts(group: text) -> [text]:
     var parts: [text] = [""; token_count]
     var part_i = 0
     depth = 0
-    quote = ""
+    quote = 0
     in_token = false
     var token_start = -1
     pi = 0
     while pi < norm_len:  # cpu-lane-loop-ok: token-emit pass over the same normalized group, slicing each depth-0 whitespace-separated part
-        val ch = normalized.substring(pi, pi + 1)
-        if quote != "":
+        val ch = normalized.byte_at(pi) as i64
+        if quote != 0:
             if not in_token:
                 token_start = pi
                 in_token = true
-            if ch == "\\":
+            if ch == 92:
                 pi = pi + 1
             elif ch == quote:
-                quote = ""
-        elif ch == "\\":
+                quote = 0
+        elif ch == 92:
             if not in_token:
                 token_start = pi
                 in_token = true
             pi = pi + 1
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             if not in_token:
                 token_start = pi
                 in_token = true
             quote = ch
-        elif ch == "(" or ch == "[":
+        elif ch == 40 or ch == 91:
             if not in_token:
                 token_start = pi
             depth = depth + 1
             in_token = true
-        elif ch == ")" or ch == "]":
+        elif ch == 41 or ch == 93:
             if not in_token:
                 token_start = pi
             if depth > 0:
                 depth = depth - 1
             in_token = true
-        elif ch == " " and depth == 0:
+        elif ch == 32 and depth == 0:
             if in_token:
                 if part_i < token_count:
                     parts[part_i] = normalized.substring(token_start, pi).trim()

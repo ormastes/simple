@@ -1523,7 +1523,12 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
         _engine2d_draw_ir_render_glass_material(
             eng, command, x, y, w, h, radius, fb_w, fb_h)
     eng = glass.engine
-    if glass.composited:
+    # A gradient layer list on a rounded box carries its rounded clip
+    # (`background-gradient-layer-clip-radii`, the background-clip box's
+    # radii) and paints through the layer branch below on any corners.
+    val layer_clip_radii = _engine2d_draw_ir_style_value(style, "background-gradient-layer-clip-radii")
+    val layered = _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry") != "" and (layer_clip_radii != "" or (radius <= 0 and not typed_nonuniform))
+    if glass.composited and not layered:
         if shadow_admitted:
             eng = engine2d_draw_ir_render_typed_inset_shadows(
                 eng, typed_shadows.layers, x, y, w, h, effective_corners, style)
@@ -1533,11 +1538,6 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
         return Engine2dDrawIrBoxOutcome(
             engine: eng, glass_execution: glass.execution)
     val bg_image = _engine2d_draw_ir_style_value(style, "background-image")
-    # A gradient layer list on a rounded box carries its rounded clip
-    # (`background-gradient-layer-clip-radii`, the background-clip box's
-    # radii) and paints through the layer branch below on any corners.
-    val layer_clip_radii = _engine2d_draw_ir_style_value(style, "background-gradient-layer-clip-radii")
-    val layered = _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry") != "" and (layer_clip_radii != "" or (radius <= 0 and not typed_nonuniform))
     if not paint_background or bg.w <= 0 or bg.h <= 0:
         pass_do_nothing
     elif (off_grid and not layered and _engine2d_draw_ir_gradient_stop_count(style) < 2 and
@@ -1553,6 +1553,8 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
         # command's origin and device-scaled with it. The box colour paints
         # first, then the layers bottom-up (the first listed is on top), each
         # through the shared Engine2D evaluators and `draw_image_blend`.
+        # Glass is painted already and has the box colour in it.
+        val under_layers = if glass.composited: 0u32 else: command.color
         val layer_geom = _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry")
         val layer_stop_text = _engine2d_draw_ir_style_value(style, "background-gradient-layer-stops")
         val lox = (x as i64) * 1024
@@ -1581,12 +1583,12 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
         val layer_repeat_text = _engine2d_draw_ir_style_value(style, "background-gradient-layer-repeat")
         if shape.len() == 8:
             if rw > 0 and rh > 0:
-                val base_color = if _engine2d_draw_ir_has_visible_alpha(command.color): command.color else: 0u32
+                val base_color = if _engine2d_draw_ir_has_visible_alpha(under_layers): under_layers else: 0u32
                 eng.draw_image_blend(rx, ry, rw, rh, gradient_layer_list_round_image(
                     x, y, rx, ry, rw, rh, base_color, shape, layer_geom, layer_stop_text, layer_tiles, layer_repeat_text))
         else:
-            if _engine2d_draw_ir_has_visible_alpha(command.color):
-                eng.draw_rect_filled(bg.x, bg.y, bg.w, bg.h, command.color)
+            if _engine2d_draw_ir_has_visible_alpha(under_layers):
+                eng.draw_rect_filled(bg.x, bg.y, bg.w, bg.h, under_layers)
             val layer_stops = layer_stop_text.split(";")
             val layer_repeat = layer_repeat_text.split(",")
             var li: i32 = layer_stops.len() as i32 - 1
@@ -1752,7 +1754,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
         eng = _engine2d_draw_ir_render_outline(eng, style, x, y, w, h)
     Engine2dDrawIrBoxOutcome(
         engine: eng,
-        glass_execution: engine2d_glass_execution_unavailable(
+        glass_execution: if glass.composited: glass.execution else: engine2d_glass_execution_unavailable(
             "glass-material-fallback-painted")
     )
 fn engine2d_resolved_draw_ir_image(image_uri: text, width: i32, height: i32, mut pixels: [u32]) -> Engine2dResolvedDrawIrImage:

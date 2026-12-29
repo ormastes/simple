@@ -378,6 +378,8 @@ impl MirLowering:
                 else:
                     if val first_type = self.find_local_hir_type(arm_locals[first_typed].id):
                         if not hir_types_equal(first_type, arm_type):
+                            if allow_untyped_ctor_join:
+                                self.check_result_slot_payload_records(arm_local, first_type, "Result branch", arm_type.span)
                             return
             elif not self.untyped_result_ctor_locals.contains(arm_local.id):
                 return
@@ -386,25 +388,75 @@ impl MirLowering:
             if allow_untyped_ctor_join:
                 self.remember_all_untyped_result_ctor_join(dest, arm_locals)
             return
+        if allow_untyped_ctor_join:
+            if val agreed_type = self.find_local_hir_type(arm_locals[first_typed].id):
+                for arm_local in arm_locals:
+                    if self.untyped_result_ctor_locals.contains(arm_local.id):
+                        var arm_span = agreed_type.span
+                        if self.untyped_err_ctor_payload_types.contains(arm_local.id):
+                            arm_span = self.untyped_err_ctor_payload_types[arm_local.id].span
+                        elif self.untyped_ok_ctor_payload_types.contains(arm_local.id):
+                            arm_span = self.untyped_ok_ctor_payload_types[arm_local.id].span
+                        self.check_result_slot_payload_records(arm_local, agreed_type, "Result branch", arm_span)
         self.copy_local_hir_type_metadata(arm_locals[first_typed].id, dest.id)
 
     me check_result_var_payload_records(value: LocalId, symbol_id: i64, span: Span):
-        """`r = Err(B(..))` where `r` is declared with another record as its error:
-        a match reads the payload with the declared layout, so refuse it here. The type
-        is the one of the symbol (annotation or initializer). The type of the slot
+        """`r = Err(B(..))` where `r` is declared or previously assigned with another record as its error:
+        a match reads the payload with the first layout, so refuse it here. The type
+        is the one of the symbol (annotation or initializer) when settled, or the local's
+        untyped Result constructor payload when unannotated. The type of the slot
         follows each assignment and may name one of several classes behind a trait.
         native_result_var_reads_an_err_of_another_record_2026-12-25"""
+        var has_settled_declared = false
         if val declared = self.symbols.get_symbol_type_raw(symbol_id):
-            self.check_result_slot_payload_records(value, declared, "Result variable", span)
+            match declared.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case _:
+                    has_settled_declared = true
+                    self.check_result_slot_payload_records(value, declared, "Result variable", span)
+        if not has_settled_declared:
+            val dest = self.find_local(symbol_id)
+            if dest.id >= 0:
+                if val dest_hir = self.find_local_hir_type(dest.id):
+                    match dest_hir.kind:
+                        case HirTypeKind.Result(_, _):
+                            self.check_result_slot_payload_records(value, dest_hir, "Result variable", span)
+                            return
+                        case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                            return
+                        case _: ()
+                var actual_ok: HirType? = self.untyped_ok_ctor_payload_types.get(value.id)
+                var actual_err: HirType? = self.untyped_err_ctor_payload_types.get(value.id)
+                if actual_ok == None or actual_err == None:
+                    if val value_hir = self.find_local_hir_type(value.id):
+                        match value_hir.kind:
+                            case HirTypeKind.Result(val_ok, val_err):
+                                if actual_ok == None: actual_ok = Some(val_ok)
+                                if actual_err == None: actual_err = Some(val_err)
+                            case _: ()
+                if val prev_ok = self.untyped_ok_ctor_payload_types.get(dest.id):
+                    self.check_result_payload_record_in("Ok", prev_ok, actual_ok, "Result variable", span)
+                if val prev_err = self.untyped_err_ctor_payload_types.get(dest.id):
+                    self.check_result_payload_record_in("Err", prev_err, actual_err, "Result variable", span)
 
     me check_result_slot_payload_records(value: LocalId, declared: HirType, slot_kind: text, span: Span):
         """Refuse assigning `Ok(B(..))` / `Err(B(..))` into a field, array element,
-        dict value, or variable declared with a different record on that side of `Result`.
+        dict value, call argument, return, branch, or variable declared with a
+        different record on that side of `Result`.
         native_result_of_another_record_through_field_list_arg_return_2026-12-25"""
         match declared.kind:
             case HirTypeKind.Result(ok_type, err_type):
-                self.check_result_payload_record_in("Ok", ok_type, self.untyped_ok_ctor_payload_types.get(value.id), slot_kind, span)
-                self.check_result_payload_record_in("Err", err_type, self.untyped_err_ctor_payload_types.get(value.id), slot_kind, span)
+                var actual_ok: HirType? = self.untyped_ok_ctor_payload_types.get(value.id)
+                var actual_err: HirType? = self.untyped_err_ctor_payload_types.get(value.id)
+                if actual_ok == None or actual_err == None:
+                    if val value_hir = self.find_local_hir_type(value.id):
+                        match value_hir.kind:
+                            case HirTypeKind.Result(val_ok, val_err):
+                                if actual_ok == None: actual_ok = Some(val_ok)
+                                if actual_err == None: actual_err = Some(val_err)
+                            case _: ()
+                self.check_result_payload_record_in("Ok", ok_type, actual_ok, slot_kind, span)
+                self.check_result_payload_record_in("Err", err_type, actual_err, slot_kind, span)
             case _: ()
 
     me check_result_payload_record_in(side: text, expected: HirType, actual: HirType?, slot_kind: text, span: Span):
@@ -447,8 +499,9 @@ impl MirLowering:
         Own `Result<ok, err>` from the constructors' witnessed payload types
         when at least one `Ok` and one `Err` arm carry one and each side
         agrees (`hir_types_equal`). A side with no witness, or disagreeing
-        witnesses, leaves the slot unknown rather than guessed; arms that are all
-        `Ok` (or all `Err`) pass their one payload type on
+        witnesses, leaves the slot unknown rather than guessed (and fails
+        closed when two concrete records disagree on the same side); arms that
+        are all `Ok` (or all `Err`) pass their one payload type on
         (stage2_if_expr_result_join_untyped_match_payload_2026-11-07)."""
         var ok_local = -1
         var err_local = -1
@@ -459,11 +512,13 @@ impl MirLowering:
                 if ok_local < 0:
                     ok_local = arm_local.id
                 elif not hir_types_equal(self.untyped_ok_ctor_payload_types[ok_local], self.untyped_ok_ctor_payload_types[arm_local.id]):
+                    self.check_result_payload_record_in("Ok", self.untyped_ok_ctor_payload_types[ok_local], Some(self.untyped_ok_ctor_payload_types[arm_local.id]), "Result branch", self.untyped_ok_ctor_payload_types[arm_local.id].span)
                     return
             elif self.untyped_err_ctor_payload_types.contains(arm_local.id):
                 if err_local < 0:
                     err_local = arm_local.id
                 elif not hir_types_equal(self.untyped_err_ctor_payload_types[err_local], self.untyped_err_ctor_payload_types[arm_local.id]):
+                    self.check_result_payload_record_in("Err", self.untyped_err_ctor_payload_types[err_local], Some(self.untyped_err_ctor_payload_types[arm_local.id]), "Result branch", self.untyped_err_ctor_payload_types[arm_local.id].span)
                     return
             else:
                 return

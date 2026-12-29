@@ -3,6 +3,14 @@
 use std.io_runtime.{file_read, file_write}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write_status}
 
+val MAX_WAL_ENTRIES: i64 = 100000
+
+fn _wal_has_field_hazard(value: text) -> bool:
+    value.contains("|") or value.contains("\n") or value.contains("\r") or value.contains("\0")
+
+fn _wal_has_line_hazard(value: text) -> bool:
+    value.contains("\n") or value.contains("\r") or value.contains("\0")
+
 struct WalEntry:
     sequence: i64
     table: text
@@ -21,13 +29,15 @@ class WalWriter:
         WalWriter(wal_path: wal_path, db_path: db_path, checkpoint_threshold: 100, entry_count: 0, next_sequence: 1)
 
     me append(table: text, operation: text, key: text, data_sdn: text) -> bool:
+        if _wal_has_field_hazard(table) or _wal_has_field_hazard(operation) or _wal_has_field_hazard(key) or _wal_has_line_hazard(data_sdn):
+            return false
         val entry = WalEntry(sequence: me.next_sequence, table: table, operation: operation, key: key, data_sdn: data_sdn)
         val existing = file_read(me.wal_path) ?? ""
         val ok = file_write(me.wal_path, existing + wal_format_entry(entry) + "\n")
         if ok:
             me.next_sequence = me.next_sequence + 1
             me.entry_count = me.entry_count + 1
-            if me.entry_count >= me.checkpoint_threshold:
+            if me.checkpoint_threshold > 0 and me.entry_count >= me.checkpoint_threshold:
                 me.checkpoint()
         ok
 
@@ -68,14 +78,21 @@ fn wal_format_entry(entry: WalEntry) -> text:
 fn wal_parse_entries(content: text) -> [WalEntry]:
     var entries: [WalEntry] = []
     for line in content.split("\n"):
+        if entries.len() >= MAX_WAL_ENTRIES:
+            break
         if line.starts_with("WAL|"):
             val parts = line.split("|")
             if parts.len() >= 6:
-                entries.push(WalEntry(sequence: parts[1].to_int() ?? 0, table: parts[2], operation: parts[3], key: parts[4], data_sdn: parts[5]))
+                val parsed_seq = parts[1].to_int() ?? 0
+                val seq = if parsed_seq < 0: 0 else: parsed_seq
+                val data = if parts.len() == 6 then parts[5] else: parts.slice(5, parts.len()).join("|")
+                entries.push(WalEntry(sequence: seq, table: parts[2], operation: parts[3], key: parts[4], data_sdn: data))
     entries
 
 fn _wal_apply_entries(db_content: text, entries: [WalEntry]) -> text:
-    var out = db_content
+    if entries.len() == 0:
+        return db_content
+    var lines: [text] = []
     for entry in entries:
-        out = out + wal_format_entry(entry) + "\n"
-    out
+        lines.push(wal_format_entry(entry))
+    db_content + lines.join("\n") + "\n"

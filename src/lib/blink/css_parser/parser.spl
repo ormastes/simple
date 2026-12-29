@@ -128,6 +128,11 @@ fn _token_source_text(t: CssToken) -> String:
 # selector) — they used to collapse to the same string. Leading/trailing
 # whitespace in the range is trimmed (it is insignificant at the range
 # boundary — callers use ranges like "between `{` and `}`").
+val CSS_MAX_RULES: i64 = 8192
+val CSS_MAX_DECLS_PER_RULE: i64 = 512
+val CSS_MAX_AT_RULES: i64 = 1024
+val CSS_MAX_KEYFRAMES: i64 = 1024
+
 fn _join_tokens(tokens: [CssToken], start: i64, end: i64) -> String:
     var lo = start
     while lo < end and _peek_token(tokens, lo).kind == CssTokenKind.Whitespace:
@@ -136,16 +141,16 @@ fn _join_tokens(tokens: [CssToken], start: i64, end: i64) -> String:
     while hi > lo and _peek_token(tokens, hi - 1).kind == CssTokenKind.Whitespace:
         hi = hi - 1
 
-    var result: String = ""
+    var parts: [String] = []
     var i = lo
     while i < hi:
         val t = _peek_token(tokens, i)
         if t.kind == CssTokenKind.Whitespace:
-            result = result + " "
+            parts.push(" ")
         else:
-            result = result + _token_source_text(t)
+            parts.push(_token_source_text(t))
         i = i + 1
-    result
+    parts.join("")
 
 # _collect_selector_text — the selector source for tokens[start..end).
 fn _collect_selector_text(tokens: [CssToken], start: i64, end: i64) -> String:
@@ -248,8 +253,11 @@ fn parse_css(tokens: [CssToken]) -> CssStyleSheet:
                 if _is_delim(_peek_token(tokens, pos), ";"):
                     pos = pos + 1
                 var no_rules: [CssStyleRule] = []
-                at_rules.push(CssAtRule(name: at_name, prelude: prelude,
-                    rules: no_rules, insert_at: rules.len()))
+                if at_rules.len() < CSS_MAX_AT_RULES:
+                    at_rules.push(CssAtRule(name: at_name, prelude: prelude,
+                        rules: no_rules, insert_at: rules.len()))
+                else:
+                    errors.push("CSS at-rule limit exceeded")
                 continue
 
             # advance past `{`
@@ -262,7 +270,10 @@ fn parse_css(tokens: [CssToken]) -> CssStyleSheet:
                 pos = kf.end_pos
                 for ke in kf.errors:
                     errors.push(ke)
-                keyframes.push(CssKeyframesRule(name: prelude, keyframes: kf.keyframes))
+                if keyframes.len() < CSS_MAX_KEYFRAMES:
+                    keyframes.push(CssKeyframesRule(name: prelude, keyframes: kf.keyframes))
+                else:
+                    errors.push("CSS keyframes limit exceeded")
                 continue
 
             val conditional = (at_name == "media" or at_name == "supports"
@@ -272,8 +283,11 @@ fn parse_css(tokens: [CssToken]) -> CssStyleSheet:
                 pos = nested.end_pos
                 for ne in nested.errors:
                     errors.push(ne)
-                at_rules.push(CssAtRule(name: at_name, prelude: prelude,
-                    rules: nested.rules, insert_at: rules.len()))
+                if at_rules.len() < CSS_MAX_AT_RULES:
+                    at_rules.push(CssAtRule(name: at_name, prelude: prelude,
+                        rules: nested.rules, insert_at: rules.len()))
+                else:
+                    errors.push("CSS at-rule limit exceeded")
                 continue
 
             # An at-rule with a block that we do not model (`@font-face`,
@@ -320,7 +334,11 @@ fn parse_css(tokens: [CssToken]) -> CssStyleSheet:
         pos = block.end_pos
         for be in block.errors:
             errors.push(be)
-        rules.push(CssStyleRule(selector: sel_text, declarations: block.declarations))
+        if rules.len() < CSS_MAX_RULES:
+            rules.push(CssStyleRule(selector: sel_text, declarations: block.declarations))
+        else:
+            errors.push("CSS rule limit exceeded")
+            break
 
     CssStyleSheet(rules: rules, errors: errors, at_rules: at_rules, keyframes: keyframes)
 
@@ -419,7 +437,10 @@ fn _parse_nested_rules(tokens: [CssToken], start: i64, context: String) -> CssNe
         pos = block.end_pos
         for be in block.errors:
             errors.push(be)
-        rules.push(CssStyleRule(selector: sel_text, declarations: block.declarations))
+        if rules.len() < CSS_MAX_RULES:
+            rules.push(CssStyleRule(selector: sel_text, declarations: block.declarations))
+        else:
+            errors.push("CSS rule limit exceeded inside " + context)
 
     CssNestedRules(rules: rules, errors: errors, end_pos: pos)
 
@@ -479,7 +500,11 @@ fn _parse_keyframe_block(tokens: [CssToken], start: i64, at_name: String) -> Css
         for one in sel_text.split(","):
             val trimmed: String = one.trim()
             if trimmed.len() > 0:
-                frames.push(CssKeyframe(selector: trimmed, declarations: block.declarations))
+                if frames.len() < CSS_MAX_KEYFRAMES:
+                    frames.push(CssKeyframe(selector: trimmed, declarations: block.declarations))
+                else:
+                    errors.push("CSS keyframe limit exceeded inside @" + at_name)
+                    break
 
     CssKeyframeBlock(keyframes: frames, errors: errors, end_pos: pos)
 
@@ -580,8 +605,10 @@ fn _parse_declaration_block(tokens: [CssToken], start: i64, context: String) -> 
         # legitimate value and would silently blank the property.
         if val_text.trim() == "":
             errors.push("Empty value for property '" + prop_text + "' in " + context)
-        else:
+        elif declarations.len() < CSS_MAX_DECLS_PER_RULE:
             declarations.push(CssDeclaration(property: prop_text, value: val_text, important: imp))
+        else:
+            errors.push("CSS declaration limit exceeded in " + context)
 
         # consume `;` if present (leave `}` for outer loop)
         val after_val = _peek_token(tokens, pos)

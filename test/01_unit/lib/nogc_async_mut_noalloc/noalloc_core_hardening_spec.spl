@@ -1,0 +1,228 @@
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut_noalloc.execution.semihost_capture.{SemihostExecutor}
+use std.nogc_async_mut_noalloc.execution.mod.{parse_target}
+use std.nogc_async_mut_noalloc.execution.cli_integration.{ExecutionArgs}
+use std.nogc_async_mut_noalloc.execution.string_table.{parse_smt_json}
+use std.nogc_async_mut_noalloc.qemu.mod.{QemuArch, QemuConfig, QemuInstance, build_rv32_binary}
+use std.nogc_async_mut_noalloc.qemu.debug_boot_runner.{parse_hex_value_u64}
+use std.nogc_async_mut_noalloc.memory.refc_binary.{SharedHeap, SharedHeapConfig}
+use std.nogc_async_mut_noalloc.async.async_trace_ring.{AsyncTraceRing, AsyncTraceFullPolicy, AsyncTraceRingError}
+use std.nogc_async_mut_noalloc.async.timer.{timer_after, timer_delay_ticks}
+use std.nogc_async_mut_noalloc.collections.fixed_array.{FixedArray}
+use std.nogc_async_mut_noalloc.collections.fixed_map.{FixedMap}
+use std.nogc_async_mut_noalloc.collections.fixed_set.{FixedSet}
+use std.nogc_async_mut_noalloc.collections.fixed_stack.{FixedStack}
+use std.nogc_async_mut_noalloc.collections.linked_list.{PoolLinkedList}
+use std.nogc_async_mut_noalloc.collections.ring_buffer.{next_power_of_2}
+use std.nogc_async_mut_noalloc.math.mod.{bm_isqrt}
+use std.nogc_async_mut_noalloc.hash.mod.{fnv1a_hash_bytes, FNV1A_OFFSET_BASIS}
+use std.nogc_async_mut_noalloc.sort.mod.{bm_insertion_sort, bm_heapsort, bm_binary_search}
+use std.nogc_async_mut_noalloc.kernel_plugin.fixed_runtime.{KpfFixedRuntime, KpfFixedRuntimeConfig, KpfNoallocStatus}
+use common.kernel_plugin.contracts.{KpfMemoryContractV1, KPF_FLAG_FALSE, KPF_MEMORY_STATIC_NOALLOC}
+
+describe "noalloc core hardening":
+    describe "semihost_capture path validation and exit code":
+        it "rejects empty and control-byte paths in constructors":
+            expect(SemihostExecutor.riscv32("", "/tmp/out").is_err()).to_equal(true)
+            expect(SemihostExecutor.riscv64("/tmp/a\nb", "/tmp/out").is_err()).to_equal(true)
+            expect(SemihostExecutor.x86_64("/tmp/ok.elf", "/tmp/o\r").is_err()).to_equal(true)
+            expect(SemihostExecutor.arm("/tmp/ok.elf", "").is_err()).to_equal(true)
+
+        it "accepts valid paths and fails closed on missing exit file":
+            val res = SemihostExecutor.riscv32("/tmp/valid.elf", "/tmp/nonexistent_noalloc_s97b_out")
+            expect(res.is_ok()).to_equal(true)
+            val exec = res.unwrap()
+            expect(exec.read_exit_code()).to_equal(-1)
+
+    describe "execution target and CLI parsing":
+        it "validates custom target host, port range, and control bytes":
+            expect(parse_target("riscv64-qemu:127.0.0.1:4444", "app.elf").is_ok()).to_equal(true)
+            expect(parse_target("riscv64-qemu::4444", "app.elf").is_err()).to_equal(true)
+            expect(parse_target("riscv64-qemu:localhost:0", "app.elf").is_err()).to_equal(true)
+            expect(parse_target("riscv64-qemu:localhost:70000", "app.elf").is_err()).to_equal(true)
+            expect(parse_target("riscv64-qemu:localhost:abc", "app.elf").is_err()).to_equal(true)
+            expect(parse_target("local", "bad\npath").is_err()).to_equal(true)
+
+        it "validates --gdb-port and --timeout strictly":
+            val ok_args = ExecutionArgs.parse(["--gdb-port", "5555", "--timeout", "10000", "t.spl"])
+            expect(ok_args.is_ok()).to_equal(true)
+            expect(ExecutionArgs.parse(["--gdb-port", "0", "t.spl"]).is_err()).to_equal(true)
+            expect(ExecutionArgs.parse(["--gdb-port", "70000", "t.spl"]).is_err()).to_equal(true)
+            expect(ExecutionArgs.parse(["--gdb-port", "abc", "t.spl"]).is_err()).to_equal(true)
+            expect(ExecutionArgs.parse(["--timeout", "-1", "t.spl"]).is_err()).to_equal(true)
+            expect(ExecutionArgs.parse(["--timeout", "0", "t.spl"]).is_err()).to_equal(true)
+            expect(ExecutionArgs.parse(["--timeout", "999999999", "t.spl"]).is_err()).to_equal(true)
+
+    describe "string_table SMT JSON parser":
+        it "parses entries cleanly without re-parsing embedded id tokens":
+            val lb = r"{"
+            val rb = r"}"
+            val doc = lb + "\"strings\":[" + lb + "\"id\":1,\"text\":\"hello \\\"id\\\": 99\",\"params\":2" + rb + "," + lb + "\"id\":2,\"text\":\"world\"" + rb + "]" + rb
+            val table_res = parse_smt_json(doc)
+            expect(table_res.is_ok()).to_equal(true)
+            val table = table_res.unwrap()
+            expect(table.count()).to_equal(2)
+            expect(table.get(1)).to_equal(Some("hello \"id\": 99"))
+            expect(table.get(2)).to_equal(Some("world"))
+            val e2 = table.get_entry(2).unwrap()
+            expect(e2.param_count).to_equal(0)
+
+    describe "qemu validation and hex parsing":
+        it "rejects invalid binary path, port, replay mode, and control bytes":
+            val bad_bin = QemuConfig.for_remote_debug(QemuArch.RiscV32, "", 1234)
+            expect(QemuInstance.start(bad_bin).is_err()).to_equal(true)
+
+            val bad_port = QemuConfig.for_remote_debug(QemuArch.RiscV32, "/tmp/test.elf", 0)
+            expect(QemuInstance.start(bad_port).is_err()).to_equal(true)
+
+            var bad_replay = QemuConfig.for_test_runner(QemuArch.RiscV32, "/tmp/test.elf")
+            bad_replay.replay_mode = "bogus"
+            expect(QemuInstance.start(bad_replay).is_err()).to_equal(true)
+
+            expect(build_rv32_binary("", "/tmp/out.elf").is_err()).to_equal(true)
+            expect(build_rv32_binary("/tmp/a.s", "/tmp/o\n.elf").is_err()).to_equal(true)
+
+        it "caps parse_hex_value_u64 at 16 hex digits without overflow":
+            expect(parse_hex_value_u64("0x1a2B")).to_equal(0x1a2Bu64)
+            expect(parse_hex_value_u64("0xffffffffffffffff")).to_equal(0xffffffffffffffffu64)
+            expect(parse_hex_value_u64("0xffffffffffffffff1")).to_equal(0xffffffffffffffffu64)
+
+    describe "SharedHeap overflow and pin accounting":
+        it "rejects overflowing sub-binary offset + length":
+            var heap = SharedHeap.new(SharedHeapConfig.small())
+            val parent = heap.allocate(1, 20)
+            expect(parent.is_success()).to_equal(true)
+            val pid = parent.unwrap().id.value
+            val max_i64: i64 = 9223372036854775807
+            val sub = heap.allocate_sub_binary(pid, max_i64, 10)
+            expect(sub.is_success()).to_equal(false)
+            expect(sub.tag).to_equal("InvalidRange")
+
+        it "keeps pinned_count accurate on repeated pin/unpin":
+            var heap = SharedHeap.new(SharedHeapConfig.small())
+            val r = heap.allocate(1, 16)
+            val id = r.unwrap().id.value
+            expect(heap.pin(id)).to_equal(true)
+            expect(heap.pin(id)).to_equal(true)
+            expect(heap.get_stats().pinned_count.value).to_equal(1)
+            expect(heap.unpin(id)).to_equal(true)
+            expect(heap.unpin(id)).to_equal(true)
+            expect(heap.get_stats().pinned_count.value).to_equal(0)
+
+    describe "async trace ring and timer bounds":
+        it "rejects oversized trace ring capacity":
+            expect(AsyncTraceRing.create(1u64, 65537, AsyncTraceFullPolicy.RejectNewest)).to_equal(
+                Err(AsyncTraceRingError.InvalidCapacity)
+            )
+            expect(AsyncTraceRing.create(1u64, 16, AsyncTraceFullPolicy.RejectNewest).is_ok()).to_equal(true)
+
+        it "handles non-positive delay and overflowing timer_after safely":
+            timer_delay_ticks(0)
+            timer_delay_ticks(-5)
+            val max_i64: i64 = 9223372036854775807
+            val fut = timer_after(max_i64)
+            expect(fut.deadline).to_equal(max_i64)
+
+    describe "kernel_plugin fixed runtime caps":
+        it "rejects excessive session or request capacities":
+            val big_mem = KpfMemoryContractV1(
+                memory_class: KPF_MEMORY_STATIC_NOALLOC,
+                initialization_bytes: 0u64,
+                persistent_bytes_per_instance: 8u64,
+                bytes_per_session: 16u64,
+                bytes_per_inflight_request: 4u64,
+                input_alignment: 8u32,
+                output_alignment: 8u32,
+                maximum_sessions: 70000u32,
+                maximum_inflight_per_session: 1u32,
+                maximum_batch_items: 8u32,
+                may_allocate_after_activation: KPF_FLAG_FALSE,
+                reserved0: 0u32,
+            )
+            expect(KpfFixedRuntime.create(KpfFixedRuntimeConfig(
+                memory: big_mem, arena_capacity_bytes: 64u64, request_capacity: 1
+            ))).to_equal(Err(KpfNoallocStatus.InvalidConfiguration))
+
+            val ok_mem = KpfMemoryContractV1(
+                memory_class: KPF_MEMORY_STATIC_NOALLOC,
+                initialization_bytes: 0u64,
+                persistent_bytes_per_instance: 8u64,
+                bytes_per_session: 16u64,
+                bytes_per_inflight_request: 4u64,
+                input_alignment: 8u32,
+                output_alignment: 8u32,
+                maximum_sessions: 1u32,
+                maximum_inflight_per_session: 1u32,
+                maximum_batch_items: 8u32,
+                may_allocate_after_activation: KPF_FLAG_FALSE,
+                reserved0: 0u32,
+            )
+            expect(KpfFixedRuntime.create(KpfFixedRuntimeConfig(
+                memory: ok_mem, arena_capacity_bytes: 64u64, request_capacity: 70000
+            ))).to_equal(Err(KpfNoallocStatus.InvalidConfiguration))
+
+    describe "collections boundary hardening":
+        it "guards FixedArray against negative capacity and out-of-bounds ops":
+            var arr = FixedArray.new(-5)
+            expect(arr.push(1)).to_equal(false)
+            expect(arr.pop()).to_equal(0)
+            expect(arr.last()).to_equal(0)
+            expect(arr.get(0)).to_equal(0)
+            expect(arr.remove(0)).to_equal(0)
+            expect(arr.size()).to_equal(0)
+
+        it "guards FixedMap and FixedSet against zero/negative capacity":
+            var m = FixedMap.new(0)
+            expect(m.put(1, 2)).to_equal(false)
+            expect(m.get(1)).to_equal(0)
+            expect(m.contains(1)).to_equal(false)
+            expect(m.remove(1)).to_equal(false)
+            var m2 = FixedMap.new(8)
+            val min_i64: i64 = -9223372036854775807 - 1
+            expect(m2.put(min_i64, 42)).to_equal(true)
+            expect(m2.get(min_i64)).to_equal(42)
+
+            var s = FixedSet.new(-3)
+            expect(s.add(1)).to_equal(false)
+            expect(s.contains(1)).to_equal(false)
+            expect(s.remove(1)).to_equal(false)
+
+        it "guards FixedStack and PoolLinkedList against zero/negative capacity":
+            var st = FixedStack.new(-2)
+            expect(st.push(1)).to_equal(false)
+            expect(st.pop()).to_equal(-1)
+
+            var list = PoolLinkedList.new(0)
+            expect(list.is_full()).to_equal(true)
+            expect(list.push_back(1)).to_equal(false)
+            expect(list.push_front(1)).to_equal(false)
+            list.remove_at(-1)
+            list.remove_at(0)
+            expect(list.size()).to_equal(0)
+
+        it "clamps next_power_of_2 without signed i32 overflow":
+            expect(next_power_of_2(0)).to_equal(1)
+            expect(next_power_of_2(17)).to_equal(32)
+            expect(next_power_of_2(1073741825)).to_equal(1073741824)
+            expect(next_power_of_2(2147483647)).to_equal(1073741824)
+
+    describe "math, hash, and sort bounds":
+        it "computes bm_isqrt safely for large values":
+            expect(bm_isqrt(0)).to_equal(0)
+            expect(bm_isqrt(16)).to_equal(4)
+            expect(bm_isqrt(9223372036854775807)).to_equal(3037000499)
+
+        it "bounds fnv1a_hash_bytes length to array length":
+            val data: [i64] = [0x48, 0x69]
+            expect(fnv1a_hash_bytes(data, -1)).to_equal(FNV1A_OFFSET_BASIS)
+            expect(fnv1a_hash_bytes(data, 100)).to_equal(fnv1a_hash_bytes(data, 2))
+
+        it "bounds sort and binary search lengths to array length":
+            var a: [i64] = [3, 1, 2]
+            bm_insertion_sort(a, 100)
+            expect(a).to_equal([1, 2, 3])
+            var b: [i64] = [9, 4, 7]
+            bm_heapsort(b, 100)
+            expect(b).to_equal([4, 7, 9])
+            expect(bm_binary_search(b, -5, 7)).to_equal(-1)
+            expect(bm_binary_search(b, 100, 7)).to_equal(1)

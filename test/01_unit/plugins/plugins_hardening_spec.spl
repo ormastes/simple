@@ -1,0 +1,221 @@
+# Focused hardening unit tests for src/plugins/**
+#
+# Covers:
+# - LaunchConfig 1D/2D/3D overflow/zero/negative guards and validate() bounds
+# - WasmMemoryManager UTF-8 byte_length and escape_wat_string control escaping
+# - WasmCompileResult.write_to_files invalid path rejection and WatBuilder indent clamping
+# - JsGlueGenerator binding identifier validation
+# - VHDL testbench runner/sim_runner entity path traversal rejection
+# - VHDL JSON escaping for \r, \t, \0, quotes, and backslashes
+# - VHDL BitExtension width guards and VhdlBuilder indent clamping
+# - CIRBuilder indent clamping and include injection rejection
+# - Lua MirToLua.lua_quoted escaping of \0, \t, \r, \n, quotes, and backslashes
+# - TLA build_tlc_argv worker clamping, parse_tlc_tool_frames bounds, and preflight validation
+# - Native bridge invalid path and negative timeout rejection
+
+use std.spec.*
+use plugins.backend_cuda.cuda.cuda_launcher.{LaunchConfig}
+use plugins.backend_cuda.cuda.ptx_builder.{PtxBuilder}
+use plugins.backend_wasm.wasm_backend.{
+    WasmCompileResult, WatBuilder, JsGlueGenerator, BrowserBinding, WasmType
+}
+use plugins.backend_wasm.wasm.wasm_memory.{WasmMemoryManager, escape_wat_string}
+use plugins.backend_vhdl.vhdl.vhdl_testbench_render.{
+    run_vhdl_testbench_with_ghdl, run_vhdl_testbench_artifact_with_ghdl
+}
+use plugins.backend_vhdl.vhdl.vhdl_sim_runner.{VhdlSimRunner}
+use plugins.backend_vhdl.vhdl.vhdl_testbench.{
+    VhdlTestbenchPort, VhdlTestbenchAssignment, VhdlTestbenchAssertion,
+    VhdlTestbenchCase, render_vhdl_testbench
+}
+use plugins.backend_vhdl.vhdl.vhdl_bit_semantics.{BitExtension}
+use plugins.backend_vhdl.vhdl.vhdl_builder.{VhdlBuilder}
+use plugins.backend_c.c_ir_builder.{CIRBuilder}
+use plugins.backend_lua.lua_backend.{MirToLua}
+use plugins.backend_tla.manifest.{TlaJobRequest, tla_manifest_v174_pinned, tla_preflight_job}
+use plugins.backend_tla.tlc_adapter.{build_tlc_argv, parse_tlc_tool_frames}
+use plugins.backend_native.native_bridge.{compile_to_native, compile_to_native_with_opt, execute_native}
+
+fn _sample_tla_req(model_name: text, budget_ms: i64) -> TlaJobRequest:
+    TlaJobRequest(
+        model_name: model_name,
+        input_format: "tla.cfg",
+        tla_source: "---- MODULE M ----",
+        cfg_source: "SPECIFICATION Spec",
+        selected_properties: ["TypeOK"],
+        has_temporal_liveness: false,
+        use_symmetry: false,
+        require_json_trace: false,
+        require_unbounded_proof: false,
+        model_digest: "m1",
+        config_digest: "c1",
+        assumptions_digest: "a1",
+        fairness_digest: "f1",
+        imports_digest: "i1",
+        budget_ms: budget_ms
+    )
+
+describe "Plugins hardening":
+    it "guards CUDA LaunchConfig against zero, negative, and oversized dimensions":
+        val c1 = LaunchConfig.for_1d(257, 256)
+        expect(c1.grid_x).to_equal(2)
+        expect(c1.validate().is_none()).to_equal(true)
+
+        val c1_zero = LaunchConfig.for_1d(0, 256)
+        expect(c1_zero.grid_x).to_equal(0)
+        expect(c1_zero.validate().is_some()).to_equal(true)
+
+        val c1_bad_block = LaunchConfig.for_1d(100, 0)
+        expect(c1_bad_block.grid_x).to_equal(0)
+        expect(c1_bad_block.validate().is_some()).to_equal(true)
+
+        val c2 = LaunchConfig.for_2d(33, 0, 16, 16)
+        expect(c2.grid_x).to_equal(3)
+        expect(c2.grid_y).to_equal(0)
+
+        val c3_bad = LaunchConfig.for_3d(10, 10, 10, 0, -1, 4)
+        expect(c3_bad.grid_x).to_equal(0)
+        expect(c3_bad.grid_y).to_equal(0)
+        expect(c3_bad.grid_z).to_equal(3)
+        expect(c3_bad.validate().is_some()).to_equal(true)
+
+        val c_neg_shmem = LaunchConfig.for_1d(64, 64).with_shared_mem(-1)
+        expect(c_neg_shmem.validate().is_some()).to_equal(true)
+
+        val c_huge_block = LaunchConfig(
+            grid_x: 1, grid_y: 1, grid_z: 1,
+            block_x: 1000000, block_y: 1000000, block_z: 1000000,
+            shared_mem_bytes: 0
+        )
+        expect(c_huge_block.validate().is_some()).to_equal(true)
+
+    it "tracks UTF-8 byte length and escapes NUL and control bytes in WASM memory":
+        var mem = WasmMemoryManager.create()
+        val off1 = mem.add_string("é")
+        expect(off1).to_equal(1024)
+        # UTF-8 "é" is 2 bytes + 1 null terminator = 3 bytes, aligned to 4 -> next offset 1028
+        expect(mem.strings[0].byte_length).to_equal(3)
+        expect(mem.next_data_offset).to_equal(1028)
+        expect(escape_wat_string("a\0b\nc\rd\te\\f\"")).to_equal("a\\00b\\0ac\\0dd\\09e\\\\f\\\"")
+
+    it "rejects empty/NUL output paths and clamps WatBuilder indentation":
+        val res = WasmCompileResult(
+            module_name: "demo",
+            wat: "(module)",
+            wasm: None,
+            js_glue: None,
+            compile_time_ms: 0
+        )
+        expect(res.write_to_files("").is_err()).to_equal(true)
+        expect(res.write_to_files("bad\0path").is_err()).to_equal(true)
+
+        var b = WatBuilder.create()
+        b.end_module()
+        expect(b.indent_level).to_equal(0)
+        b.indent_level = 999
+        b.emit("nop")
+        expect(b.build().len()).to_be_less_than(200)
+
+    it "skips unsafe JavaScript identifiers in JsGlueGenerator":
+        var gen = JsGlueGenerator.create()
+        gen.add_binding(BrowserBinding.console_log())
+        gen.add_binding(BrowserBinding(
+            simple_name: "evil",
+            js_module: "console",
+            js_function: "log;alert(1)//",
+            params: [WasmType.I32],
+            result: None
+        ))
+        val js = gen.generate()
+        expect(js).to_contain("console.log(readString(arg0, arg1));")
+        expect(js.contains("alert(1)")).to_equal(false)
+
+    it "rejects path traversal and invalid entity names in VHDL runners":
+        val r1 = run_vhdl_testbench_with_ghdl("/nonexistent/file.vhd", "../escape")
+        expect(r1.is_failure()).to_equal(true)
+        expect(r1.stderr_capture).to_contain("invalid VHDL entity name")
+
+        val r2 = run_vhdl_testbench_artifact_with_ghdl("sub/escape", "-- vhdl", "build/tmp")
+        expect(r2.is_failure()).to_equal(true)
+        expect(r2.stderr_capture).to_contain("invalid VHDL artifact entity name")
+
+        val r3 = run_vhdl_testbench_artifact_with_ghdl("-flag", "-- vhdl", "build/tmp")
+        expect(r3.is_failure()).to_equal(true)
+
+        val sim = VhdlSimRunner.with_ghdl()
+        val s1 = sim.simulate_vhdl_source("-- vhdl", "../escape")
+        expect(s1.success).to_equal(false)
+        expect(s1.errors[0]).to_contain("Invalid VHDL entity name")
+
+        val s2 = sim.analyze_only("-- vhdl", "bad\\name")
+        expect(s2.success).to_equal(false)
+
+        val s3 = sim.simulate_vhdl_file("bad\0.vhd", "ok_entity")
+        expect(s3.success).to_equal(false)
+
+    it "escapes control characters in VHDL testbench JSON source maps":
+        val tb = VhdlTestbenchCase(
+            testbench_name: "esc_tb",
+            dut_entity: "esc_dut",
+            test_name: "a\tb\rc\nd\"e\\f",
+            test_source_line: 1,
+            ports: [VhdlTestbenchPort(name: "y", direction: "out", type_name: "std_logic", source_line: 1)],
+            stimuli: [],
+            assertions: [VhdlTestbenchAssertion(actual: "y", expected: "'1'", test_name: "t\t1", expectation_index: 0, source_line: 2)],
+            clock_name: "",
+            reset_name: "",
+            reset_asserted: ""
+        )
+        val artifact = render_vhdl_testbench(tb)
+        expect(artifact.source_map_json).to_contain("a\\tb\\rc\\nd\\\"e\\\\f")
+        expect(artifact.source_map_json).to_contain("t\\t1")
+
+    it "clamps builder indents and guards BitExtension and CIRBuilder includes":
+        val ext = BitExtension.zero_extend("sig", 8, 2048)
+        expect(ext.vhdl_expr()).to_contain("downto 0 => '0'")
+        val ext_noop = BitExtension.zero_extend("sig", 8, 4)
+        expect(ext_noop.vhdl_expr()).to_equal("sig(3 downto 0)")
+
+        var vb = VhdlBuilder.create("hardening_mod")
+        vb.indent_level = -5
+        vb.emit_line("ok")
+        expect(vb.build()).to_equal("ok")
+
+        var pb = PtxBuilder.create((8, 6))
+        pb.emit_kernel_end()
+        expect(pb.indent_level).to_equal(0)
+
+        var cb = CIRBuilder.create("mod")
+        cb.indent_level = 500
+        cb.emit("x;")
+        expect(cb.build().len()).to_be_less_than(300)
+        cb.emit_dependency_include("foo\"\n#include \"evil")
+        cb.emit_dependency_include("a..b")
+        expect(cb.build_header().contains("evil")).to_equal(false)
+
+    it "escapes NUL and tab in Lua quoted string literals":
+        val t = MirToLua.create("m")
+        expect(t.lua_quoted("a\0b\tc\rd\ne\"f\\g")).to_equal("\"a\\0b\\tc\\rd\\ne\\\"f\\\\g\"")
+
+    it "clamps TLA workers, handles empty frame codes, and validates preflight":
+        val argv_low = build_tlc_argv("tla.jar", "meta", "m.cfg", "m.tla", 0)
+        expect(argv_low[6]).to_equal("1")
+        val argv_high = build_tlc_argv("tla.jar", "meta", "m.cfg", "m.tla", 9999)
+        expect(argv_high[6]).to_equal("256")
+
+        val frames = parse_tlc_tool_frames("@!@!@STARTMSG :\nhello\n@!@!@ENDMSG\n")
+        expect(frames.len()).to_equal(1)
+        expect(frames[0].code).to_equal(-1)
+
+        val man = tla_manifest_v174_pinned()
+        expect(tla_preflight_job(man, _sample_tla_req("", 1000)).is_err()).to_equal(true)
+        expect(tla_preflight_job(man, _sample_tla_req("OkModel", -1)).is_err()).to_equal(true)
+        expect(tla_preflight_job(man, _sample_tla_req("OkModel", 1000)).is_ok()).to_equal(true)
+
+    it "rejects empty/NUL paths and negative timeouts in native_bridge":
+        expect(compile_to_native("", "out").success).to_equal(false)
+        expect(compile_to_native("in.spl", "bad\0out").success).to_equal(false)
+        expect(compile_to_native_with_opt("", "out", "basic").success).to_equal(false)
+        val exec_res = execute_native("some_bin", [], -5)
+        expect(exec_res.exit_code).to_equal(-1)
+        expect(exec_res.stderr).to_contain("timeout_ms")

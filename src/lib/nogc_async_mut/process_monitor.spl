@@ -25,6 +25,8 @@ struct ProcessMetrics:
 
 fn read_proc_stat_linux(pid: i64) -> text:
     """Read /proc/{pid}/stat file"""
+    if pid <= 0:
+        return ""
     val stat_file = "/proc/{pid}/stat"
     if not file_exists(stat_file):
         return ""
@@ -42,7 +44,7 @@ fn parse_proc_stat_fields(stat_content: text) -> [text]:
     # Find last ')' to skip comm field
     # last_index_of returns a plain i64 with -1 for not-found, not an Option.
     val last_paren_idx = stat_content.last_index_of(")")
-    if last_paren_idx < 0:
+    if last_paren_idx < 0 or last_paren_idx + 1 >= stat_content.len():
         return []
 
     val last_paren = last_paren_idx
@@ -60,13 +62,20 @@ fn extract_cpu_time_linux(stat_fields: [text]) -> i64:
     val utime_str = stat_fields[11]
     val stime_str = stat_fields[12]
 
-    val utime = to_int(utime_str)
-    val stime = to_int(stime_str)
-
+    var utime = to_int(utime_str)
+    var stime = to_int(stime_str)
+    if utime < 0:
+        utime = 0
+    if stime < 0:
+        stime = 0
+    if utime > 9223372036854775807 - stime:
+        return 9223372036854775807
     utime + stime
 
 fn count_file_descriptors_linux(pid: i64) -> i64:
     """Count open file descriptors in /proc/{pid}/fd"""
+    if pid <= 0:
+        return 0
     val fd_dir = "/proc/{pid}/fd"
     if not file_exists(fd_dir):
         return 0
@@ -77,6 +86,8 @@ fn count_file_descriptors_linux(pid: i64) -> i64:
 
 fn count_threads_linux(pid: i64) -> i64:
     """Count threads in /proc/{pid}/task"""
+    if pid <= 0:
+        return 1
     val task_dir = "/proc/{pid}/task"
     if not file_exists(task_dir):
         return 1  # At least main thread
@@ -94,6 +105,8 @@ fn read_proc_status_rss_linux(pid: i64) -> i64:
     Read RSS (resident set size) from /proc/{pid}/status in KB.
     Returns memory in KB.
     """
+    if pid <= 0:
+        return 0
     val status_file = "/proc/{pid}/status"
     if not file_exists(status_file):
         return 0
@@ -122,13 +135,22 @@ fn read_proc_status_rss_linux(pid: i64) -> i64:
 
 fn sample_process_macos(pid: i64) -> ProcessMetrics:
     """Use ps command on macOS for metrics"""
+    if pid <= 0:
+        return ProcessMetrics(
+            pid: pid,
+            cpu_percent: 0.0,
+            memory_mb: 0,
+            open_fds: 0,
+            thread_count: 0,
+            timestamp_ms: 0
+        )
     # ps -p PID -o %cpu,rss
     val cpu_str = shell_output_trimmed("ps -p {pid} -o %cpu= 2>/dev/null", "0.0")
     val rss_str = shell_output_trimmed("ps -p {pid} -o rss= 2>/dev/null", "0")
 
     val cpu = to_float(cpu_str)
     val rss_kb = to_int(rss_str)
-    val memory_mb = rss_kb / 1024
+    val memory_mb = if rss_kb > 0: rss_kb / 1024 else: 0
 
     # FD count via lsof (may fail without permissions)
     val fd_count = shell_int("lsof -p {pid} 2>/dev/null | wc -l", 0)
@@ -183,6 +205,15 @@ fn sample_process(pid: i64, timestamp_ms: i64) -> ProcessMetrics:
         - macOS: Limited support via ps/lsof
         - Windows: Stub (returns zeros)
     """
+    if pid <= 0:
+        return ProcessMetrics(
+            pid: pid,
+            cpu_percent: 0.0,
+            memory_mb: 0,
+            open_fds: 0,
+            thread_count: 0,
+            timestamp_ms: timestamp_ms
+        )
     if is_linux():
         # Linux implementation
         val stat_content = read_proc_stat_linux(pid)
@@ -288,7 +319,7 @@ fn exceeds_limits(metrics: ProcessMetrics, cpu_limit_percent: f64, memory_limit_
 
 fn to_int(s: text) -> i64:
     """Convert string to integer, return 0 on failure"""
-    if s == "" or s == nil:
+    if s == "":
         return 0
     # Use built-in int() conversion
     val result = int(s)
@@ -296,36 +327,43 @@ fn to_int(s: text) -> i64:
 
 fn to_float(s: text) -> f64:
     """Convert string to float, return 0.0 on failure"""
-    if s == "" or s == nil:
+    if s == "":
         return 0.0
-    # Simple conversion - parse numeric prefix
-    var num_chars: [text] = []
-    var has_dot = false
-    for i in s.len():
-        val ch = s[i:i + 1]
+    val trimmed = s.trim()
+    if trimmed == "":
+        return 0.0
+    var negative = false
+    var start = 0
+    if trimmed[0:1] == "-":
+        negative = true
+        start = 1
+    elif trimmed[0:1] == "+":
+        start = 1
+    var int_part: f64 = 0.0
+    var frac_part: f64 = 0.0
+    var frac_divisor: f64 = 1.0
+    var seen_dot = false
+    var seen_digit = false
+    var i = start
+    while i < trimmed.len():
+        val ch = trimmed[i:i + 1]
         if ch >= "0" and ch <= "9":
-            num_chars.push(ch)
-        elif ch == "." and not has_dot:
-            num_chars.push(ch)
-            has_dot = true
-        elif ch == "-" and i == 0:
-            num_chars.push(ch)
+            val digit: f64 = (ch.to_i64() - "0".to_i64()) as f64
+            seen_digit = true
+            if seen_dot:
+                frac_divisor = frac_divisor * 10.0
+                frac_part = frac_part + digit / frac_divisor
+            else:
+                int_part = int_part * 10.0 + digit
+        elif ch == "." and not seen_dot:
+            seen_dot = true
         else:
             break
-    val num_str = num_chars.join("")
-
-    if num_str == "" or num_str == "-" or num_str == ".":
+        i = i + 1
+    if not seen_digit:
         return 0.0
-
-    # Convert using int for integer part
-    if has_dot:
-        val parts = num_str.split(".")
-        if parts.len() == 2:
-            val int_part = to_int(parts[0])
-            val frac_part = to_int(parts[1])
-            val frac_divisor = 10.0  # Simplified
-            int_part + (frac_part / frac_divisor)
-        else:
-            to_int(num_str)
+    val total = int_part + frac_part
+    if negative:
+        0.0 - total
     else:
-        to_int(num_str)
+        total

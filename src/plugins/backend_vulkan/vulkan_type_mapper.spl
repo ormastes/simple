@@ -303,6 +303,11 @@ impl TypeMapper for VulkanTypeMapper:
         """
         Get size in bytes of a type (Vulkan std430 layout rules).
         """
+        self.size_of_bounded(ty, 64)
+
+    fn size_of_bounded(ty: MirType, remaining: i64) -> i64:
+        if remaining <= 0:
+            panic("Vulkan type size recursion limit exceeded for {ty}")
         match ty.kind:
             case I64 | U64 | F64: 8
             case I32 | U32 | F32: 4
@@ -318,23 +323,27 @@ impl TypeMapper for VulkanTypeMapper:
                         case MirTypeDefKind.Struct(fields):
                             var offset = 0
                             for f in fields:
-                                val align = self.align_of(f.type_)
+                                val raw_align = self.align_of_bounded(f.type_, remaining - 1)
+                                val align = if raw_align > 0: raw_align else: 1
                                 offset = ((offset + align - 1) / align) * align
-                                offset = offset + self.size_of(f.type_)
+                                offset = offset + self.size_of_bounded(f.type_, remaining - 1)
                             offset
                         case _: 8
                 else:
                     # symbol absent from the table: legacy pointer-passed slot
                     8
             case Array(elem, size):
-                val elem_size = self.size_of(elem)
-                val elem_align = self.align_of(elem)
+                if size < 0:
+                    panic("Vulkan array type has negative size: {size}")
+                val elem_size = self.size_of_bounded(elem, remaining - 1)
+                val raw_align = self.align_of_bounded(elem, remaining - 1)
+                val elem_align = if raw_align > 0: raw_align else: 1
                 val stride = ((elem_size + elem_align - 1) / elem_align) * elem_align
                 stride * size
             case Tuple(elements):
                 var elements_size: i64 = 0
                 for element in elements:
-                    elements_size = elements_size + self.size_of(element)
+                    elements_size = elements_size + self.size_of_bounded(element, remaining - 1)
                 elements_size
             case _:
                 panic("Cannot compute size of {ty}")
@@ -343,6 +352,11 @@ impl TypeMapper for VulkanTypeMapper:
         """
         Get alignment in bytes of a type (Vulkan std430 layout rules).
         """
+        self.align_of_bounded(ty, 64)
+
+    fn align_of_bounded(ty: MirType, remaining: i64) -> i64:
+        if remaining <= 0:
+            panic("Vulkan type alignment recursion limit exceeded for {ty}")
         match ty.kind:
             case I64 | U64 | F64 | Ptr(_, _): 8
             case I32 | U32 | F32: 4
@@ -356,7 +370,7 @@ impl TypeMapper for VulkanTypeMapper:
                         case MirTypeDefKind.Struct(fields):
                             var max_align = 1
                             for field in fields:
-                                val alignment = self.align_of(field.type_)
+                                val alignment = self.align_of_bounded(field.type_, remaining - 1)
                                 if alignment > max_align:
                                     max_align = alignment
                             max_align
@@ -366,11 +380,11 @@ impl TypeMapper for VulkanTypeMapper:
                     8
             case Array(elem, _):
                 # Array alignment is element alignment (std430)
-                self.align_of(elem)
+                self.align_of_bounded(elem, remaining - 1)
             case Tuple(elements):
                 var max_align = 1
                 for element in elements:
-                    val alignment = self.align_of(element)
+                    val alignment = self.align_of_bounded(element, remaining - 1)
                     if alignment > max_align:
                         max_align = alignment
                 max_align

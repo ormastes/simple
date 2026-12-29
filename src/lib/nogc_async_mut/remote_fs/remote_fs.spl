@@ -50,6 +50,7 @@ val _MODE_DIR: u32 = 0o040000
 val _MODE_FILE: u32 = 0o100000
 # Largest time that fits FileStat nanoseconds; a later one is not believed.
 val _MAX_MTIME_US: i64 = 9223372036854775
+val _MAX_PATH_PARTS: i64 = 4096
 
 pub fn remote_stat(is_dir: bool, size: i64, mtime_us: i64, permissions: i64) -> FileStat:
     """FileStat from what a remote server tells. Unknown (negative) values
@@ -58,9 +59,10 @@ pub fn remote_stat(is_dir: bool, size: i64, mtime_us: i64, permissions: i64) -> 
     val fallback = if is_dir: 0o755 else: 0o644
     val bits = if permissions >= 0: permissions & 0o7777 else: fallback
     val bytes = if size > 0: size else: 0
+    val blocks = if bytes == 0: 0 else: ((bytes - 1) / 512) + 1
     val mtime_ns = if mtime_us > 0 and mtime_us <= _MAX_MTIME_US: mtime_us * 1000 else: 0
     FileStat(
-        inode: 0, size: bytes.to_u64(), blocks: ((bytes + 511) / 512).to_u64(), block_size: 512,
+        inode: 0, size: bytes.to_u64(), blocks: blocks.to_u64(), block_size: 512,
         mode: kind | bits.to_u32(), uid: 0, gid: 0, nlinks: 1,
         atime_ns: 0, mtime_ns: mtime_ns.to_u64(), ctime_ns: 0, birth_time_ns: 0
     )
@@ -85,8 +87,10 @@ fn _resolved(path: text) -> Result<text, FsError>:
         if part == "..":
             if parts.len() == 0:
                 return Err(FsError.PathTraversal)
-            parts = parts[0:parts.len() - 1]
+            parts.pop()
         elif part != "" and part != ".":
+            if parts.len() >= _MAX_PATH_PARTS:
+                return Err(FsError.InvalidArg)
             parts.push(part)
     val joined = parts.join("/")
     Ok("/{joined}")

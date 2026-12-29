@@ -22,6 +22,9 @@ use std.nogc_sync_mut.http.url.{url_encode}
 # treat a cached token as still valid.
 val OAUTH2_EXPIRY_SAFETY_MARGIN: i64 = 60
 
+# Maximum representable signed 64-bit integer for saturating decimal parses.
+val OAUTH2_I64_MAX: i64 = 9223372036854775807
+
 # File mode for the token cache file (owner read/write only).
 val OAUTH2_CACHE_FILE_MODE: i64 = 0o600
 
@@ -31,7 +34,8 @@ val OAUTH2_CACHE_FILE_MODE: i64 = 0o600
 # ============================================================================
 
 fn oauth2_client_credentials_request(tenant_id: text, client_id: text, client_secret: text, scope: text) -> (text, text, text, text):
-    val url = "https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
+    val encoded_tenant = _url_form_encode(tenant_id)
+    val url = "https://login.microsoftonline.com/{encoded_tenant}/oauth2/v2.0/token"
     val body = "grant_type=client_credentials&client_id={_url_form_encode(client_id)}&client_secret={_url_form_encode(client_secret)}&scope={_url_form_encode(scope)}"
     ("POST", url, "Content-Type: application/x-www-form-urlencoded\nAccept: application/json", body)
 
@@ -69,7 +73,12 @@ fn oauth2_client_credentials_token(tenant_id: text, client_id: text, client_secr
         return (false, "", 0)
 
     val expires_in = _json_int_field(parsed, "expires_in")
-    val expires_at = if expires_in > 0: now + expires_in else: now + 3600
+    val expires_at = if expires_in > 0 and expires_in <= OAUTH2_I64_MAX - now:
+        now + expires_in
+    elif expires_in > 0:
+        OAUTH2_I64_MAX
+    else:
+        now + 3600
 
     (true, tok, expires_at)
 
@@ -142,7 +151,7 @@ fn oauth2_get_token(tenant_id: text, client_id: text, secret_env_var: text, scop
 
     Returns: (success, access_token).
     """
-    if secret_env_var == "":
+    if secret_env_var == "" or secret_env_var.contains("\0") or secret_env_var.contains("\n") or secret_env_var.contains("\r") or secret_env_var.contains(" "):
         return (false, "")
 
     val secret = env_get(secret_env_var)
@@ -162,18 +171,9 @@ fn oauth2_parse_retry_after(value: text) -> i64:
     Graph emits seconds-form (RFC 7231 §7.1.3); HTTP-date form is rare
     here and treated as 0. Returns 0 on parse failure or empty input.
     """
-    if value == "" or value == nil:
+    if value == "":
         return 0
-    val trimmed = value.trim()
-    var n: i64 = 0
-    var seen_digit = false
-    for ch in trimmed:
-        if ch >= "0" and ch <= "9":
-            n = n * 10 + (ch.to_i64() - "0".to_i64())
-            seen_digit = true
-        else:
-            return if seen_digit: n else: 0
-    n
+    _parse_i64_prefix(value)
 
 
 # ============================================================================
@@ -194,17 +194,44 @@ fn _strip_sdn_value(raw: text) -> text:
 
 
 fn _escape_sdn_value(s: text) -> text:
-    """Escape backslash and double-quote for SDN double-quoted strings."""
-    s.replace("\\", "\\\\").replace("\"", "\\\"")
+    """Escape backslash, double-quote, and newlines for SDN double-quoted strings."""
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
+
+
+fn _parse_i64_prefix(s: text) -> i64:
+    val trimmed = s.trim()
+    var n: i64 = 0
+    var seen_digit = false
+    var saturated = false
+    for ch in trimmed:
+        if ch >= "0" and ch <= "9":
+            val digit: i64 = ch.to_i64() - "0".to_i64()
+            if not saturated:
+                if n > (OAUTH2_I64_MAX - digit) / 10:
+                    n = OAUTH2_I64_MAX
+                    saturated = true
+                else:
+                    n = n * 10 + digit
+            seen_digit = true
+        else:
+            return if seen_digit: n else: 0
+    if seen_digit: n else: 0
 
 
 fn _parse_i64(s: text) -> i64:
     val trimmed = s.trim()
     var n: i64 = 0
     var seen_digit = false
+    var saturated = false
     for ch in trimmed:
         if ch >= "0" and ch <= "9":
-            n = n * 10 + (ch.to_i64() - "0".to_i64())
+            val digit: i64 = ch.to_i64() - "0".to_i64()
+            if not saturated:
+                if n > (OAUTH2_I64_MAX - digit) / 10:
+                    n = OAUTH2_I64_MAX
+                    saturated = true
+                else:
+                    n = n * 10 + digit
             seen_digit = true
         else if seen_digit:
             return n

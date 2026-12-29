@@ -133,7 +133,22 @@ fn _rv32_sby_text() -> text:
         "examples/09_embedded/fpga_riscv/rtl/rv32i_core.vhd\n" +
         "rv32i_core_external_formal.vhd\n"
 
+fn _is_safe_bundle_path(path: text) -> bool:
+    if path.byte_len() == 0:
+        return false
+    if path.starts_with("-"):
+        return false
+    var i = 0
+    while i < path.byte_len():
+        val b = (path.byte_at(i) as i64) & 0xff
+        if b == 0 or b == 10 or b == 13 or b == 34:
+            return false
+        i = i + 1
+    true
+
 fn generate_rv32_external_formal_bundle(root_dir: text) -> Result<RiscvExternalFormalBundle, text>:
+    if not _is_safe_bundle_path(root_dir):
+        return Err("invalid bundle dir: {root_dir}")
     if not rt_dir_create(root_dir, true):
         return Err("failed to create bundle dir: {root_dir}")
 
@@ -160,26 +175,36 @@ fn read_generated_bundle_file(path: text) -> text:
     rt_file_read_text(path) ?? ""
 
 fn run_rv32_external_formal(bundle: RiscvExternalFormalBundle) -> Result<text, text>:
+    if not _is_safe_bundle_path(bundle.root_dir) or not _is_safe_bundle_path(bundle.sby_path):
+        return Err("invalid external formal bundle path")
     val report = probe_riscv_external_formal()
     if not report.is_runnable():
         return Err(report.detail)
 
     val (stdout, stderr, code) = rt_process_run("/bin/sh", [
         "-c",
-        "cd " + bundle.root_dir + " && sby -f " + bundle.sby_path
+        "cd -- \"$1\" && exec sby -f \"$2\"",
+        "sh",
+        bundle.root_dir,
+        bundle.sby_path
     ])
     if code != 0:
         return Err("external formal failed: {stderr}{stdout}")
     Ok(stdout + stderr)
 
 fn run_rv32_external_formal_packet(bundle: RiscvExternalFormalBundle) -> ResultPacket:
+    if not _is_safe_bundle_path(bundle.root_dir) or not _is_safe_bundle_path(bundle.sby_path):
+        return ResultPacket.failure("riscv_external_formal", "invalid external formal bundle path")
     val report = probe_riscv_external_formal()
     if not report.is_runnable():
         return ResultPacket.skipped("riscv_external_formal", "exit_code", report.detail, 0)
 
     val (stdout, stderr, code) = rt_process_run("/bin/sh", [
         "-c",
-        "cd " + bundle.root_dir + " && sby -f " + bundle.sby_path
+        "cd -- \"$1\" && exec sby -f \"$2\"",
+        "sh",
+        bundle.root_dir,
+        bundle.sby_path
     ])
     val output = stdout + stderr
     ResultPacket.from_exit_code("riscv_external_formal", code, output, 0)

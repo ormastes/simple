@@ -6,6 +6,7 @@ use std.execution.mod.{ExecutionConfig, TestExecutor, ExecutionResult}
 use std.qemu.mod.{QemuArch, QemuConfig, QemuInstance}
 use std.qemu.semihosting.{SemihostConfig}
 use std.io.{file_read, file_exists, file_delete, file_write}
+use std.nogc_sync_mut.io.process_ops.{process_run_direct}
 
 # Result from semihosting execution
 class SemihostResult:
@@ -35,6 +36,8 @@ class SemihostExecutor:
 impl SemihostExecutor:
     # Create executor for RISC-V 32
     static fn riscv32(binary: text, output_file: text) -> Result<SemihostExecutor, text>:
+        _validate_safe_path(binary, "binary")?
+        _validate_safe_path(output_file, "output_file")?
         Ok(SemihostExecutor(
             arch: QemuArch.RiscV32,
             binary: binary,
@@ -44,6 +47,8 @@ impl SemihostExecutor:
 
     # Create executor for RISC-V 64
     static fn riscv64(binary: text, output_file: text) -> Result<SemihostExecutor, text>:
+        _validate_safe_path(binary, "binary")?
+        _validate_safe_path(output_file, "output_file")?
         Ok(SemihostExecutor(
             arch: QemuArch.RiscV64,
             binary: binary,
@@ -53,6 +58,8 @@ impl SemihostExecutor:
 
     # Create executor for x86_64
     static fn x86_64(binary: text, output_file: text) -> Result<SemihostExecutor, text>:
+        _validate_safe_path(binary, "binary")?
+        _validate_safe_path(output_file, "output_file")?
         Ok(SemihostExecutor(
             arch: QemuArch.X86_64,
             binary: binary,
@@ -62,6 +69,8 @@ impl SemihostExecutor:
 
     # Create executor for ARM
     static fn arm(binary: text, output_file: text) -> Result<SemihostExecutor, text>:
+        _validate_safe_path(binary, "binary")?
+        _validate_safe_path(output_file, "output_file")?
         Ok(SemihostExecutor(
             arch: QemuArch.ARM32,
             binary: binary,
@@ -71,7 +80,10 @@ impl SemihostExecutor:
 
     # Execute and capture output
     me execute_and_capture() -> Result<SemihostResult, text>:
-        # Build QEMU command with output redirection
+        _validate_safe_path(self.binary, "binary")?
+        _validate_safe_path(self.output_file, "output_file")?
+
+        # Build QEMU command without shell interpolation
         val qemu_cmd = match self.arch:
             QemuArch.RiscV32: "qemu-system-riscv32"
             QemuArch.RiscV64: "qemu-system-riscv64"
@@ -86,25 +98,31 @@ impl SemihostExecutor:
             QemuArch.ARM32: "virt"
             _: "virt"
 
-        # Build command with stdout/stderr redirected to output file
-        val cmd = "timeout 5 {qemu_cmd} -M {machine} -bios none -kernel {self.binary} -nographic -semihosting-config enable=on,target=native > {self.output_file} 2>&1; echo $? > {self.output_file}.exit"
-
-        # Execute
         val start_time = semihost_timestamp_now()
-        val exec_result = semihost_shell(cmd)
+        val (stdout, stderr, exit_code_i64) = process_run_direct("timeout", [
+            "5",
+            qemu_cmd,
+            "-M", machine,
+            "-bios", "none",
+            "-kernel", self.binary,
+            "-nographic",
+            "-semihosting-config", "enable=on,target=native"
+        ])
         val duration_ms = semihost_timestamp_now() - start_time
 
-        # Read exit code
-        val exit_code = self.read_exit_code()
+        val combined = if stderr.len() > 0:
+            if stdout.len() > 0: stdout + stderr else: stderr
+        else:
+            stdout
+        file_write(self.output_file, combined)
+        file_write("{self.output_file}.exit", "{exit_code_i64}")
 
-        # Read captured output
-        val stdout = self.read_output_file()?
+        val exit_code = exit_code_i64 as i32
 
-        # Create result
         Ok(SemihostResult(
             exit_code: exit_code,
             stdout: stdout,
-            stderr: "",
+            stderr: stderr,
             duration_ms: duration_ms,
             success: exit_code == 0
         ))
@@ -127,9 +145,11 @@ impl SemihostExecutor:
     fn read_exit_code() -> i32:
         val exit_file = "{self.output_file}.exit"
         if not file_exists(exit_file):
-            return 0
+            return -1
 
         val content = file_read(exit_file).trim()
+        if content.len() == 0:
+            return -1
         parse_i32(content)
 
     # Cleanup resources
@@ -138,8 +158,8 @@ impl SemihostExecutor:
         match self.qemu_instance:
             Some(instance):
                 instance.stop()
-                self.qemu_instance = nil
-            nil:
+                self.qemu_instance = None
+            None:
                 pass_do_nothing("no QEMU instance to stop")
 
         # Delete output files
@@ -152,12 +172,22 @@ impl SemihostExecutor:
 
 # Helper functions
 
+fn _validate_safe_path(path: text, label: text) -> Result<text, text>:
+    if path.len() == 0:
+        return Err("{label} path must not be empty")
+    var i = 0
+    while i < path.byte_len():
+        val b = path.byte_at(i)
+        if b < 32 or b == 127:
+            return Err("{label} path contains control byte")
+        i = i + 1
+    Ok(path)
+
 # Get current timestamp in milliseconds via semihosting
 fn semihost_timestamp_now() -> i64:
-    # Use polyfill from runtime bugs workaround
-    val result = semihost_shell("date +%s%3N")
-    if result.exit_code == 0:
-        parse_i64(result.stdout.trim())
+    val (stdout, _stderr, exit_code) = process_run_direct("date", ["+%s%3N"])
+    if exit_code == 0:
+        parse_i64(stdout.trim())
     else:
         0
 
@@ -170,7 +200,7 @@ pub fn sleep_ms(ms: i64):
     # seconds so any ms > 0 actually sleeps.
     if ms > 0:
         val secs = (ms as f64) / 1000.0
-        semihost_shell("sleep {secs}")
+        process_run_direct("sleep", ["{secs}"])
 
 # Parse integer from string
 fn parse_i64(s: text) -> i64:
@@ -182,12 +212,19 @@ fn parse_i64(s: text) -> i64:
         negative = true
         start_idx = 1
 
+    val limit_div: i64 = 922337203685477580
     var i = start_idx
     while i < s.len():
         val c = s[i:i+1]
         val digit = char_to_digit(c)
         if digit >= 0:
+            if result > limit_div or (result == limit_div and digit > 7):
+                if negative:
+                    return -9223372036854775807 - 1
+                return 9223372036854775807
             result = result * 10 + digit
+        else:
+            break
         i = i + 1
 
     if negative:
@@ -196,19 +233,12 @@ fn parse_i64(s: text) -> i64:
     result
 
 fn parse_i32(s: text) -> i32:
-    parse_i64(s) as i32
-
-# Shell command helper
-class ProcessResult:
-    stdout: text
-    stderr: text
-    exit_code: i64
-
-extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
-
-fn semihost_shell(cmd: text) -> ProcessResult:
-    val (stdout, stderr, exit_code) = rt_process_run("/bin/sh", ["-c", cmd])
-    ProcessResult(stdout: stdout, stderr: stderr, exit_code: exit_code)
+    val v = parse_i64(s)
+    if v > 2147483647:
+        return 2147483647
+    if v < -2147483648:
+        return -2147483648
+    v as i32
 
 fn char_to_digit(c: text) -> i64:
     match c:
