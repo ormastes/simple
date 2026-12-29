@@ -746,6 +746,16 @@ impl HmInferContext:
                 (kind == "struct" or kind == "class" or kind == "enum") and name != "Option" and name != "Result"
             case _: false
 
+    fn is_result_type_v1(ty: HirType) -> bool:
+        match ty.kind:
+            case HirTypeKind.Result(_, _): true
+            case HirTypeKind.Named(sym, args):
+                (args.len() == 0 or args.len() == 2) and self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Result"
+            case _: false
+
+    me report_optional_chain_on_result_v1(at: Span):
+        self.report_array_elem_message("error[E1003] [E-RESULT-OPTIONAL-CHAIN] `?.` on a Result in function '{self.current_fn_name}' drops the error value; write `val v = expr?` then `v.member`, or `expr.ok?.member`", at)
+
     me result_coalesce_type(ok_type: HirType, default_type: HirType, at: Span) -> HirType:
         """`result ?? d` takes d for an Err and for an Ok without a value, so it
         opens the Result and an optional payload (decision 25). The form hides
@@ -2511,6 +2521,15 @@ impl HmInferContext:
             # when present, nil when absent — so its type stays optional and
             # a non-optional return position can reject it. See
             # doc/08_tracking/bug/dot_question_returns_optional_but_25_sites_return_it_as_bool_2026-08-09.md
+            case OptionalChain(oc_base, _):
+                match self.synthesize_expr(oc_base):
+                    case Ok(base_ty):
+                        val resolved_base = self.resolve(base_ty)
+                        if self.is_result_type_v1(resolved_base):
+                            self.report_optional_chain_on_result_v1(span)
+                        Ok(HirType(kind: HirTypeKind.Optional(self.fresh_var(span)), span: span))
+                    case Err(e): Err(e)
+
             case ExistsCheck(base):
                 match self.synthesize_expr(base):
                     case Ok(base_ty):

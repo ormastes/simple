@@ -44,7 +44,10 @@ pub fn argb_u32_to_xrgb_i64(pixels: [u32]) -> [i64]:
 # reason: native GUI PNG writer takes explicit width/height/ARGB pixels
 @allow(primitive_api)
 pub fn save_argb_png(path: text, pixels: [u32], width: i32, height: i32) -> bool:
-    if path == "" or pixels.len() == 0 or width <= 0 or height <= 0:
+    if path == "" or path.contains("\0") or pixels.len() == 0 or width <= 0 or height <= 0:
+        return false
+    val total = width.to_i64() * height.to_i64()
+    if total > pixels.len().to_i64():
         return false
     val bytes = encode_argb_to_png(pixels, width, height)
     file_write_bytes(path, bytes)
@@ -64,19 +67,30 @@ pub fn native_http_read_request(fd: i64) -> NativeHttpRequest:
         return NativeHttpRequest(method: "", path: "", body: "")
     val method = tokens[0]
     val path = tokens[1]
-    var content_length: i64 = 0
+    var content_length: i64 = -1
     var hdr_count: i64 = 0
     while hdr_count < 128:
         val hdr = tcp_fd_read_line_bounded_or_empty(fd, 8192)
         if hdr == "" or hdr.trim() == "":
             break
         val lower = hdr.to_lower()
+        if lower.starts_with("transfer-encoding:"):
+            return NativeHttpRequest(method: "", path: "", body: "")
         if lower.starts_with("content-length:"):
-            val len_str = hdr.slice(15, hdr.byte_len()).trim()
-            content_length = len_str.to_i64()
+            val digits = hdr.slice(15, hdr.byte_len()).trim().bytes()
+            if content_length >= 0 or digits.len() == 0 or digits.len() > 8:
+                return NativeHttpRequest(method: "", path: "", body: "")
+            var parsed_len: i64 = 0
+            for digit in digits:
+                if digit < 48 or digit > 57:
+                    return NativeHttpRequest(method: "", path: "", body: "")
+                parsed_len = parsed_len * 10 + digit.to_i64() - 48
+            if parsed_len > 16777216:
+                return NativeHttpRequest(method: "", path: "", body: "")
+            content_length = parsed_len
         hdr_count = hdr_count + 1
     var body = ""
-    if content_length > 0 and content_length <= 16777216:
+    if content_length > 0:
         body = tcp_fd_read_text_or_empty(fd, content_length.to_i32())
     NativeHttpRequest(method: method, path: path, body: body)
 
@@ -302,6 +316,14 @@ pub class NativeWindowRequestReader:
 
     me feed(chunk: [u8]) -> NativeWindowRequest:
         val max_header = _native_http_window_header_bytes()
+        val max_total = max_header + _native_http_window_body_bytes()
+        if chunk.len() > max_total or self.bytes.len() > max_total - chunk.len():
+            return NativeWindowRequest.Refused
+        if self.head.is_some():
+            val head_check = self.head.unwrap()
+            val expected_end = self.body_start + head_check.body_bytes
+            if self.bytes.len() + chunk.len() > expected_end:
+                return NativeWindowRequest.Refused
         for byte in chunk:
             self.bytes.push(byte)
         if self.head.is_none():

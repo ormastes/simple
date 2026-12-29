@@ -46,7 +46,7 @@ pub struct EvidenceShowcaseResolvedRow:
     resume_command: text
 
 fn _showcase_safe_path(path: text) -> bool:
-    if path == "" or path.starts_with("/") or path.starts_with("\\"):
+    if path == "" or path.starts_with("/") or path.starts_with("\\") or path.contains("\0"):
         return false
     if path.contains("://") or path.contains("?") or path.contains("#") or
        path.contains("(") or path.contains(")") or path.contains("[") or
@@ -101,26 +101,6 @@ fn _showcase_array(value: SdnValue, field: text) -> Result<[SdnValue], text>:
                 return Err("inventory field must be array or table: " + field)
     Err("missing inventory field: " + field)
 
-fn _showcase_duplicate_hub(hubs: [EvidenceShowcaseHub], id: text) -> bool:
-    for hub in hubs:
-        if hub.id == id:
-            return true
-    false
-
-fn _showcase_duplicate_row(rows: [EvidenceShowcaseRow], id: text) -> bool:
-    for row in rows:
-        if row.id == id:
-            return true
-    false
-
-fn _showcase_known_hub(hubs: [EvidenceShowcaseHub], id: text) -> bool:
-    if id == "root":
-        return true
-    for hub in hubs:
-        if hub.id == id:
-            return true
-    false
-
 fn _parse_showcase_hub(value: SdnValue) -> Result<EvidenceShowcaseHub, text>:
     val hub = EvidenceShowcaseHub(
         id: _showcase_text(value, "id")?,
@@ -158,6 +138,8 @@ fn _parse_showcase_row(value: SdnValue) -> Result<EvidenceShowcaseRow, text>:
 pub fn parse_evidence_showcase_inventory(
     source: text
 ) -> Result<EvidenceShowcaseInventory, text>:
+    if source.contains("\0"):
+        return Err("evidence showcase inventory contains NUL byte")
     val root = parse(source)?
     var section = SdnValue.null()
     if val Some(value) = root.get("evidence_showcase"):
@@ -168,29 +150,33 @@ pub fn parse_evidence_showcase_inventory(
     if version != 1:
         return Err("unsupported evidence showcase inventory version: " + version.to_text())
     var hubs: [EvidenceShowcaseHub] = []
+    var hub_ids: Dict<text, bool> = {}
     var previous_hub_order = -1
     for value in _showcase_array(section, "hubs")?:
         val hub = _parse_showcase_hub(value)?
-        if _showcase_duplicate_hub(hubs, hub.id):
+        if hub_ids.contains_key(hub.id):
             return Err("duplicate showcase hub id: " + hub.id)
         if hub.order <= previous_hub_order:
             return Err("showcase hub order must be strictly increasing")
+        hub_ids[hub.id] = true
         hubs.push(hub)
         previous_hub_order = hub.order
     var rows: [EvidenceShowcaseRow] = []
+    var row_ids: Dict<text, bool> = {}
     var previous_row_order = -1
     for value in _showcase_array(section, "rows")?:
         val row = _parse_showcase_row(value)?
-        if _showcase_duplicate_row(rows, row.id):
+        if row_ids.contains_key(row.id):
             return Err("duplicate showcase row id: " + row.id)
         if row.order <= previous_row_order:
             return Err("showcase row order must be strictly increasing")
         if not row.critical:
             return Err("showcase row must be critical: " + row.id)
+        row_ids[row.id] = true
         rows.push(row)
         previous_row_order = row.order
     for row in rows:
-        if not _showcase_known_hub(hubs, row.hub):
+        if row.hub != "root" and not hub_ids.contains_key(row.hub):
             return Err("unknown showcase hub for row " + row.id + ": " + row.hub)
     Ok(EvidenceShowcaseInventory(version: version, hubs: hubs, rows: rows))
 

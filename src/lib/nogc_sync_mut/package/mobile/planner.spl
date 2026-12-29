@@ -190,27 +190,36 @@ pub fn resolve_dependency_closure(
     val entry_exists = file_exists(entry_path)
 
     var visited: [text] = []
+    var visited_map: Dict<text, bool> = {}
     var unresolved: [text] = []
+    var unresolved_map: Dict<text, bool> = {}
     var declarative_extra_assets: [text] = []
     var queue: [text] = []
+    var queued_map: Dict<text, bool> = {}
 
     if entry_module.trim().ends_with(".ui.sdn"):
         declarative_extra_assets.push(entry_module.trim())
         queue.push("src/lib/common/ui/parse/sdn_tree.spl")
+        queued_map["src/lib/common/ui/parse/sdn_tree.spl"] = true
         queue.push("src/lib/nogc_sync_mut/ui/session.spl")
+        queued_map["src/lib/nogc_sync_mut/ui/session.spl"] = true
     else:
         queue.push(entry_module)
+        queued_map[entry_module] = true
 
-    while not queue.is_empty():
-        val current = queue[0]
-        queue = queue[1:]
-        if _list_contains(visited, current):
+    var q_idx = 0
+    while q_idx < queue.len():
+        val current = queue[q_idx]
+        q_idx = q_idx + 1
+        if visited_map.contains_key(current):
             continue
+        visited_map[current] = true
         visited.push(current)
 
         val current_disk = _join_path(clean_root, current)
         if not file_exists(current_disk):
-            if current != entry_module:
+            if current != entry_module and not unresolved_map.contains_key(current):
+                unresolved_map[current] = true
                 unresolved.push(current)
             continue
 
@@ -225,10 +234,12 @@ pub fn resolve_dependency_closure(
                     case MobilePlatformTarget.Desktop: "desktop"
                     case MobilePlatformTarget.SimpleOs: "simpleos"
                 val diag = "{current} [target={target_label}] -> missing:{mod_name}"
-                if not _list_contains(unresolved, diag):
+                if not unresolved_map.contains_key(diag):
+                    unresolved_map[diag] = true
                     unresolved.push(diag)
                 continue
-            if not _list_contains(visited, resolved) and not _list_contains(queue, resolved):
+            if not visited_map.contains_key(resolved) and not queued_map.contains_key(resolved):
+                queued_map[resolved] = true
                 queue.push(resolved)
 
     val backend_mods = _selected_backend_modules(platform, gui_backend)
@@ -428,6 +439,8 @@ fn _extract_local_imports(content: text) -> [text]:
     out
 
 fn _resolve_module_path(project_root: text, mod_name: text) -> text:
+    if mod_name == "" or mod_name.contains("/") or mod_name.contains("\\") or mod_name.contains("\0") or mod_name.contains(".."):
+        return ""
     val rel = mod_name.replace(".", "/")
     val candidates = [
         "src/{rel}.spl",
@@ -540,6 +553,7 @@ pub fn validate_tui_only_dependency_closure(files: [text]) -> [text]:
     must not pull in any GPU, Engine2D, Vulkan, Metal, WebView, Winit, or Tauri
     modules or shader artifacts. Returns an empty list when clean."""
     var violations: [text] = []
+    var seen: Dict<text, bool> = {}
     for raw_file in files:
         val norm = raw_file.trim().to_lower().replace("\\", "/")
         if norm == "":
@@ -547,6 +561,7 @@ pub fn validate_tui_only_dependency_closure(files: [text]) -> [text]:
         val category = _classify_tui_forbidden_dependency(norm)
         if category != "":
             val diag = "tui-forbidden-dependency[{category}]: {raw_file.trim()}"
-            if not _list_contains(violations, diag):
+            if not seen.contains_key(diag):
+                seen[diag] = true
                 violations.push(diag)
     violations

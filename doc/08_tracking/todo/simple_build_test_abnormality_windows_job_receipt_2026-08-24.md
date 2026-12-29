@@ -1,6 +1,6 @@
 # Windows Job Object Resource Receipt
 
-Status: blocked pending a prepared Windows qualification host.
+Status: CLOSED (reconciled 2026-12-29 with `todo_db.sdn` id=332; prior header: Status: blocked pending a prepared Windows qualification host.)
 
 2026-09-16 triage: reviewed on a Windows host; the unblock work below is a
 multi-day runtime-contract change (versioned owned-process ABI extension,

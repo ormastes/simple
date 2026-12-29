@@ -57,7 +57,26 @@ fn _json_escape(s: text) -> text:
 fn response_json(resp: CommandResponse) -> text:
     "{\"exit_code\":{resp.exit_code},\"stdout\":\"{_json_escape(resp.stdout)}\",\"stderr\":\"{_json_escape(resp.stderr)}\",\"classification\":\"{_json_escape(resp.classification)}\",\"lease_kind\":{resp.lease_kind}}"
 
+fn _has_nul_byte(s: text) -> bool:
+    s.contains("\0")
+
+fn _argv_has_nul(argv: [text]) -> bool:
+    var i = 0i64
+    while i < argv.len():
+        if _has_nul_byte(argv[i]):
+            return true
+        i = i + 1i64
+    false
+
 fn handle_cli_args(handler: SjRequestHandler, argv: [text], pid: i64) -> CommandResponse:
+    if _has_nul_byte(handler.repo_path) or _argv_has_nul(argv):
+        return CommandResponse(
+            exit_code: 2i64,
+            stdout: "",
+            stderr: "ERROR[INVALID]: NUL byte is not allowed in repository path or command arguments",
+            classification: "invalid",
+            lease_kind: LEASE_EXCLUSIVE
+        )
     val policy = check_forbidden(argv)
     if not policy.allowed:
         return CommandResponse(
@@ -141,6 +160,7 @@ fn handle_cli_args(handler: SjRequestHandler, argv: [text], pid: i64) -> Command
                 exec_errors.push(res.stderr.trim_end())
             if not res.ok:
                 exec_code = res.exit_code
+                break
         else:
             outputs.push(cmd)
         i = i + 1i64
@@ -169,6 +189,14 @@ fn handle_cli_args(handler: SjRequestHandler, argv: [text], pid: i64) -> Command
 
 impl RequestHandler for SjRequestHandler:
     fn handle(self, req: text) -> text:
+        if req.byte_len() > 1048576:
+            return response_json(CommandResponse(
+                exit_code: 2i64,
+                stdout: "",
+                stderr: "ERROR[INVALID]: request exceeds maximum size",
+                classification: "invalid",
+                lease_kind: LEASE_EXCLUSIVE
+            ))
         response_json(handle_cli_args(self, _split_words(req), rt_getpid()))
 
 export CommandResponse, SjRequestHandler, sj_request_handler_new, response_json, handle_cli_args

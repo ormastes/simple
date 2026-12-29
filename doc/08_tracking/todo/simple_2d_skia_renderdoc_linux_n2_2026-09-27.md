@@ -1,7 +1,7 @@
 # TODO: [2D][N2] Qualify the selected C path on physical Linux Vulkan
 
 Date: 2026-09-27  
-Status: BLOCKED — physical Linux host (NVIDIA GB10) and pinned Skia provider build now exist (2026-11-18); no native pure-Simple qualification executable, so no worker readbacks.
+Status: OPEN (reconciled 2026-12-29 with `todo_db.sdn` id=417; prior header: Status: BLOCKED — physical Linux host (NVIDIA GB10) and pinned Skia provider build now exist (2026-11-18); no native pure-Simple qualification executable, so no worker readbacks.)
 Scope: REQ-2D-003, REQ-2D-005, REQ-2D-006, NFR-2D-002.
 
 Use a physical Linux host with an identified discrete or integrated Vulkan GPU.

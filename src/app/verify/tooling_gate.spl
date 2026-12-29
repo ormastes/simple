@@ -141,17 +141,23 @@ fn push_unique(paths: [text], value: text) -> [text]:
     result.push(value)
     result
 
+fn _git_hardened(args: [text]) -> (text, text, i64):
+    process_run("git", ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false"] + args)
+
 fn parse_name_only_output(stdout: text) -> [text]:
     var paths: [text] = []
+    var seen: {text: bool} = {}
     val lines = stdout.split("\n")
     for line in lines:
         val trimmed = line.trim()
-        if trimmed != "":
-            paths = push_unique(paths, trimmed)
+        if trimmed != "" and not seen.has(trimmed):
+            seen[trimmed] = true
+            paths.push(trimmed)
     paths
 
 fn parse_git_status_output(stdout: text) -> [text]:
     var paths: [text] = []
+    var seen: {text: bool} = {}
     val lines = stdout.split("\n")
     for line in lines:
         if line.byte_len() < 4:
@@ -164,31 +170,40 @@ fn parse_git_status_output(stdout: text) -> [text]:
             val rename_parts = path.split(" -> ")
             if rename_parts.len() > 1:
                 path = rename_parts[1].trim()
-        paths = push_unique(paths, path)
+        if path != "" and not seen.has(path):
+            seen[path] = true
+            paths.push(path)
     paths
 
 fn list_changed_files() -> [text]:
     var paths: [text] = []
+    var seen: {text: bool} = {}
 
     val (jj_out, _jj_err, jj_exit) = process_run("jj", ["--no-pager", "diff", "--name-only"])
     if jj_exit == 0:
         for path in parse_name_only_output(jj_out):
-            paths = push_unique(paths, path)
+            if not seen.has(path):
+                seen[path] = true
+                paths.push(path)
 
-    val (git_diff_out, _git_diff_err, git_diff_exit) = process_run("git", ["diff", "--name-only", "HEAD"])
+    val (git_diff_out, _git_diff_err, git_diff_exit) = _git_hardened(["diff", "--name-only", "HEAD"])
     if git_diff_exit == 0:
         for path in parse_name_only_output(git_diff_out):
-            paths = push_unique(paths, path)
+            if not seen.has(path):
+                seen[path] = true
+                paths.push(path)
 
-    val (git_status_out, _git_status_err, git_status_exit) = process_run("git", ["status", "--short"])
+    val (git_status_out, _git_status_err, git_status_exit) = _git_hardened(["status", "--short"])
     if git_status_exit == 0:
         for path in parse_git_status_output(git_status_out):
-            paths = push_unique(paths, path)
+            if not seen.has(path):
+                seen[path] = true
+                paths.push(path)
 
     paths
 
 fn list_tracked_files() -> [text]:
-    val (stdout, _stderr, exit_code) = process_run("git", ["ls-files"])
+    val (stdout, _stderr, exit_code) = _git_hardened(["ls-files"])
     if exit_code != 0:
         return []
     parse_name_only_output(stdout)
@@ -235,9 +250,11 @@ fn is_tooling_sensitive_path(path: text) -> bool:
 
 fn collect_tooling_sensitive_paths(paths: [text]) -> [text]:
     var tooling_paths: [text] = []
+    var seen: {text: bool} = {}
     for path in paths:
-        if is_tooling_sensitive_path(path):
-            tooling_paths = push_unique(tooling_paths, path)
+        if is_tooling_sensitive_path(path) and not seen.has(path):
+            seen[path] = true
+            tooling_paths.push(path)
     tooling_paths
 
 fn env_or_default(key: text, fallback: text) -> text:

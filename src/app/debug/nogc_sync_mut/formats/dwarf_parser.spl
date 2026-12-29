@@ -59,47 +59,63 @@ struct DwarfAttrValue:
 # Internal: read .debug_str string
 # ============================================================================
 
+val DWARF_MAX_STR_BYTES: i64 = 4096
+val DWARF_MAX_UNITS: i64 = 4096
+val DWARF_MAX_FUNCTIONS: i64 = 131072
+val DWARF_MAX_INDIRECT_DEPTH: i64 = 8
+val DWARF_MAX_SECTION_BYTES: i64 = 67108864
+
 fn _read_debug_str(debug_str: [u8], offset: i64) -> text:
     if offset < 0 or offset >= debug_str.len():
         return ""
-    var result = ""
+    var parts: [text] = []
     var pos = offset
-    while pos < debug_str.len():
+    while pos < debug_str.len() and parts.len() < DWARF_MAX_STR_BYTES:
         val b = debug_str[pos]
         if b == 0:
             break
-        result = result + text.from_char_code(b)
+        parts.push(text.from_char_code(b))
         pos = pos + 1
-    result
+    parts.join("")
 
 fn _read_inline_string(data: [u8], offset: i64) -> (text, i64):
-    if offset < 0:
-        return ("", 0)
-    var result = ""
+    if offset < 0 or offset >= data.len():
+        return ("", data.len())
+    var parts: [text] = []
     var pos = offset
     while pos < data.len():
         val b = data[pos]
         pos = pos + 1
         if b == 0:
             break
-        result = result + text.from_char_code(b)
-    (result, pos)
+        if parts.len() < DWARF_MAX_STR_BYTES:
+            parts.push(text.from_char_code(b))
+    (parts.join(""), pos)
 
 # ============================================================================
 # Form Size / Skip
 # ============================================================================
 
 fn _read_attr_value(data: [u8], pos: i64, form: i64, addr_size: i64, debug_str: [u8], implicit_value: i64) -> (DwarfAttrValue, i64):
+    _read_attr_value_depth(data, pos, form, addr_size, debug_str, implicit_value, 0)
+
+fn _read_attr_value_depth(data: [u8], pos: i64, form: i64, addr_size: i64, debug_str: [u8], implicit_value: i64, depth: i64) -> (DwarfAttrValue, i64):
     val order = ByteOrder.LittleEndian
+    if pos < 0 or pos >= data.len():
+        return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
     var cur = pos
 
     if form == DW_FORM_addr:
         if addr_size == 8:
+            if cur + 8 > data.len():
+                return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
             var r = BinaryReader.new(data)
             r.skip(cur)
             val v = r.read_u64(order) ?? 0
             return (DwarfAttrValue(as_u64: v, as_string: "", as_bytes: [], form: form), cur + 8)
         else:
+            if cur + 4 > data.len():
+                return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
             var r = BinaryReader.new(data)
             r.skip(cur)
             val v = r.read_u32(order) ?? 0
@@ -110,18 +126,24 @@ fn _read_attr_value(data: [u8], pos: i64, form: i64, addr_size: i64, debug_str: 
         return (DwarfAttrValue(as_u64: v, as_string: "", as_bytes: [], form: form), cur + 1)
 
     if form == DW_FORM_data2 or form == DW_FORM_ref2:
+        if cur + 2 > data.len():
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         var r = BinaryReader.new(data)
         r.skip(cur)
         val v = r.read_u16(order) ?? 0
         return (DwarfAttrValue(as_u64: v, as_string: "", as_bytes: [], form: form), cur + 2)
 
     if form == DW_FORM_data4 or form == DW_FORM_ref4 or form == DW_FORM_sec_offset:
+        if cur + 4 > data.len():
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         var r = BinaryReader.new(data)
         r.skip(cur)
         val v = r.read_u32(order) ?? 0
         return (DwarfAttrValue(as_u64: v, as_string: "", as_bytes: [], form: form), cur + 4)
 
     if form == DW_FORM_data8 or form == DW_FORM_ref8 or form == DW_FORM_ref_addr:
+        if cur + 8 > data.len():
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         var r = BinaryReader.new(data)
         r.skip(cur)
         val v = r.read_u64(order) ?? 0
@@ -132,6 +154,8 @@ fn _read_attr_value(data: [u8], pos: i64, form: i64, addr_size: i64, debug_str: 
         return (DwarfAttrValue(as_u64: 0, as_string: sr.0, as_bytes: [], form: form), sr.1)
 
     if form == DW_FORM_strp or form == DW_FORM_line_strp:
+        if cur + 4 > data.len():
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         var r = BinaryReader.new(data)
         r.skip(cur)
         val str_offset = r.read_u32(order) ?? 0
@@ -155,44 +179,62 @@ fn _read_attr_value(data: [u8], pos: i64, form: i64, addr_size: i64, debug_str: 
     if form == DW_FORM_block1:
         val blen = data[cur] as i64
         cur = cur + 1
+        if blen < 0 or blen > data.len() - cur:
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         var bytes: [u8] = []
         var bi = 0
-        while bi < blen and cur + bi < data.len():
+        while bi < blen:
             bytes = bytes.push(data[cur + bi])
             bi = bi + 1
         return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: bytes, form: form), cur + blen)
 
     if form == DW_FORM_block2:
+        if cur + 2 > data.len():
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         var r = BinaryReader.new(data)
         r.skip(cur)
         val blen = r.read_u16(order) ?? 0
         cur = cur + 2
+        if blen < 0 or blen > data.len() - cur:
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), cur + blen)
 
     if form == DW_FORM_block4:
+        if cur + 4 > data.len():
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         var r = BinaryReader.new(data)
         r.skip(cur)
         val blen = r.read_u32(order) ?? 0
         cur = cur + 4
+        if blen < 0 or blen > data.len() - cur:
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), cur + blen)
 
     if form == DW_FORM_block or form == DW_FORM_exprloc:
         val blen_r = read_uleb128(data, cur)
         val blen = blen_r.0
         cur = blen_r.1
+        if blen < 0 or cur > data.len() or blen > data.len() - cur:
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         var bytes: [u8] = []
         var bi = 0
-        while bi < blen and cur + bi < data.len():
+        while bi < blen:
             bytes = bytes.push(data[cur + bi])
             bi = bi + 1
         return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: bytes, form: form), cur + blen)
 
     if form == DW_FORM_data16:
+        if cur + 16 > data.len():
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), cur + 16)
 
     if form == DW_FORM_indirect:
+        if depth >= DWARF_MAX_INDIRECT_DEPTH:
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
         val form_r = read_uleb128(data, cur)
-        return _read_attr_value(data, form_r.1, form_r.0, addr_size, debug_str, 0)
+        if form_r.1 <= cur:
+            return (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), data.len())
+        return _read_attr_value_depth(data, form_r.1, form_r.0, addr_size, debug_str, 0, depth + 1)
 
     (DwarfAttrValue(as_u64: 0, as_string: "", as_bytes: [], form: form), cur + 1)
 
@@ -206,14 +248,14 @@ fn _parse_compilation_units(sections: DwarfSections) -> [DebugCompilationUnit]:
     var units: [DebugCompilationUnit] = []
     var offset = 0
 
-    while offset < data.len():
+    while offset < data.len() and units.len() < DWARF_MAX_UNITS:
         if offset + 11 > data.len():
             break
 
         var reader = BinaryReader.new(data)
         reader.skip(offset)
         val unit_length = reader.read_u32(order) ?? 0
-        if unit_length == 0:
+        if unit_length < 7 or unit_length > data.len() - (offset + 4):
             break
         val unit_end = offset + 4 + unit_length
 
@@ -298,10 +340,13 @@ fn _parse_functions(data: [u8], start: i64, end_offset: i64, abbrev_table: Dwarf
     var pos = start
     var depth = 0
 
-    while pos < end_offset and pos < data.len():
+    while pos < end_offset and pos < data.len() and functions.len() < DWARF_MAX_FUNCTIONS:
+        val start_pos = pos
         val code_result = read_uleb128(data, pos)
         val code = code_result.0
         pos = code_result.1
+        if pos <= start_pos:
+            break
 
         if code == 0:
             if depth > 0:
@@ -371,9 +416,12 @@ fn _elf_section_by_name(data: [u8], name: text) -> [u8]:
     e_shstrndx_r.skip(62)
     val e_shstrndx = e_shstrndx_r.read_u16(order) ?? 0
 
-    if e_shoff == 0 or e_shnum == 0:
+    if e_shoff <= 0 or e_shnum <= 0 or e_shoff > data.len():
         return []
-
+    if e_shstrndx < 0 or e_shstrndx >= e_shnum:
+        return []
+    if e_shstrndx * 64 > data.len() - e_shoff:
+        return []
     val shstr_hdr_off = e_shoff + (e_shstrndx * 64)
     if shstr_hdr_off + 64 > data.len():
         return []
@@ -384,9 +432,14 @@ fn _elf_section_by_name(data: [u8], name: text) -> [u8]:
     val shstr_size_r = BinaryReader.new(data)
     shstr_size_r.skip(shstr_hdr_off + 32)
     val shstr_size = shstr_size_r.read_u64(order) ?? 0
+    if shstr_offset < 0 or shstr_size < 0 or shstr_offset > data.len() or shstr_size > data.len() - shstr_offset:
+        return []
+    val shstr_end = shstr_offset + shstr_size
 
     var i = 0
     while i < e_shnum:
+        if i * 64 > data.len() - e_shoff:
+            break
         val hdr_off = e_shoff + (i * 64)
         if hdr_off + 64 > data.len():
             break
@@ -395,15 +448,19 @@ fn _elf_section_by_name(data: [u8], name: text) -> [u8]:
         name_idx_r.skip(hdr_off)
         val sh_name_idx = name_idx_r.read_u32(order) ?? 0
 
+        if sh_name_idx < 0 or sh_name_idx >= shstr_size:
+            i = i + 1
+            continue
         val str_start = shstr_offset + sh_name_idx
-        var sec_name = ""
+        var name_parts: [text] = []
         var sp = str_start
-        while sp < data.len() and sp < shstr_offset + shstr_size:
+        while sp < data.len() and sp < shstr_end and name_parts.len() < DWARF_MAX_STR_BYTES:
             val b = data[sp]
             if b == 0:
                 break
-            sec_name = sec_name + text.from_char_code(b)
+            name_parts.push(text.from_char_code(b))
             sp = sp + 1
+        val sec_name = name_parts.join("")
 
         if sec_name == name:
             val off_r = BinaryReader.new(data)
@@ -413,7 +470,7 @@ fn _elf_section_by_name(data: [u8], name: text) -> [u8]:
             size_r.skip(hdr_off + 32)
             val sh_size = size_r.read_u64(order) ?? 0
 
-            if sh_offset + sh_size > data.len():
+            if sh_offset < 0 or sh_size < 0 or sh_size > DWARF_MAX_SECTION_BYTES or sh_offset > data.len() or sh_size > data.len() - sh_offset:
                 return []
 
             var result: [u8] = []
@@ -455,20 +512,23 @@ fn _macho_section_by_name(data: [u8], sectname: text) -> [u8]:
 
     var pos = 32
     var cmd_i = 0
-    while cmd_i < ncmds and pos < data.len():
+    while cmd_i < ncmds and pos + 8 <= data.len():
         var cmd_r = BinaryReader.new(data)
         cmd_r.skip(pos)
         val cmd = cmd_r.read_u32(order) ?? 0
         val cmdsize = cmd_r.read_u32(order) ?? 0
+        if cmdsize < 8 or cmdsize > data.len() - pos:
+            break
 
-        if cmd == 0x19:
-            var seg_name = ""
+        if cmd == 0x19 and cmdsize >= 72:
+            var seg_parts: [text] = []
             var sn_i = 0
             while sn_i < 16 and pos + 8 + sn_i < data.len():
                 val b = data[pos + 8 + sn_i]
                 if b == 0: break
-                seg_name = seg_name + text.from_char_code(b)
+                seg_parts.push(text.from_char_code(b))
                 sn_i = sn_i + 1
+            val seg_name = seg_parts.join("")
 
             if seg_name == "__DWARF":
                 var nsects_r = BinaryReader.new(data)
@@ -477,14 +537,17 @@ fn _macho_section_by_name(data: [u8], sectname: text) -> [u8]:
 
                 var s = 0
                 while s < nsects:
+                    if 72 + (s * 80) + 80 > cmdsize:
+                        break
                     val sec_base = pos + 72 + (s * 80)
-                    var sn = ""
+                    var sn_parts: [text] = []
                     var k = 0
                     while k < 16 and sec_base + k < data.len():
                         val b = data[sec_base + k]
                         if b == 0: break
-                        sn = sn + text.from_char_code(b)
+                        sn_parts.push(text.from_char_code(b))
                         k = k + 1
+                    val sn = sn_parts.join("")
 
                     if sn == sectname:
                         var off_r = BinaryReader.new(data)
@@ -494,7 +557,7 @@ fn _macho_section_by_name(data: [u8], sectname: text) -> [u8]:
                         sz_r.skip(sec_base + 40)
                         val sec_size = sz_r.read_u64(order) ?? 0
 
-                        if sec_offset + sec_size > data.len():
+                        if sec_offset < 0 or sec_size < 0 or sec_size > DWARF_MAX_SECTION_BYTES or sec_offset > data.len() or sec_size > data.len() - sec_offset:
                             return []
 
                         var result: [u8] = []

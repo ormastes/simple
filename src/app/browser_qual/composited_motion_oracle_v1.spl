@@ -118,15 +118,13 @@ pub fn analyze_loop_autocorr_v1(samples_px: [i64], sample_dt_ms: i64) -> LoopAut
             period_ambiguous: false
         )
     # Count distinct sample values as ordered intermediate states observed.
-    var distinct_vals: [i64] = []
+    var seen_vals: Dict<text, bool> = {}
+    var distinct_count: i64 = 0
     for v in samples_px:
-        var seen = false
-        for d in distinct_vals:
-            if d == v:
-                seen = true
-                break
-        if not seen:
-            distinct_vals.push(v)
+        val key = "{v}"
+        if not (seen_vals.get(key) ?? false):
+            seen_vals[key] = true
+            distinct_count = distinct_count + 1
 
     val max_lag = n / 3
     if max_lag < 4:
@@ -135,12 +133,13 @@ pub fn analyze_loop_autocorr_v1(samples_px: [i64], sample_dt_ms: i64) -> LoopAut
             detected_period_samples: 0,
             detected_period_ms: 0,
             observed_periods: 0,
-            ordered_intermediate_states: distinct_vals.len(),
+            ordered_intermediate_states: distinct_count,
             period_ambiguous: false
         )
     var best_lag: i64 = -1
-    var best_err: i64 = 9000000000000
-    var second_err: i64 = 9000000000000
+    var best_err: i64 = 0
+    var second_err: i64 = 0
+    var has_second = false
     var lag: i64 = 4
     while lag <= max_lag:
         var err_sum: i64 = 0
@@ -149,19 +148,21 @@ pub fn analyze_loop_autocorr_v1(samples_px: [i64], sample_dt_ms: i64) -> LoopAut
             val d = samples_px[i] - samples_px[i + lag]
             err_sum = err_sum + (if d < 0: -d else: d)
             i = i + 1
-        if err_sum < best_err:
+        if best_lag < 0 or err_sum < best_err:
             if best_lag >= 0 and (lag % best_lag) != 0:
                 second_err = best_err
+                has_second = true
             best_err = err_sum
             best_lag = lag
-        elif best_lag >= 0 and (lag % best_lag) != 0 and err_sum < second_err:
+        elif best_lag >= 0 and (lag % best_lag) != 0 and (not has_second or err_sum < second_err):
             second_err = err_sum
+            has_second = true
         lag = lag + 1
 
     val periods = if best_lag > 0: n / best_lag else: 0
     val range_span = max_v - min_v
-    val ambiguous = (best_lag < 0) or (best_err > range_span * periods) or (second_err == best_err and best_err == 0 and best_lag < max_lag and (max_lag % 2 == 0))
-    val status = if periods < 3 or distinct_vals.len() < 3:
+    val ambiguous = (best_lag < 0) or (best_err > range_span * periods) or (has_second and second_err == best_err and best_err == 0 and best_lag < max_lag and (max_lag % 2 == 0))
+    val status = if periods < 3 or distinct_count < 3:
         "INCONCLUSIVE_UNDERSAMPLED"
     elif ambiguous:
         "INCONCLUSIVE_AMBIGUOUS_PERIOD"
@@ -172,7 +173,7 @@ pub fn analyze_loop_autocorr_v1(samples_px: [i64], sample_dt_ms: i64) -> LoopAut
         detected_period_samples: if best_lag > 0: best_lag else: 0,
         detected_period_ms: if best_lag > 0: best_lag * sample_dt_ms else: 0,
         observed_periods: periods,
-        ordered_intermediate_states: distinct_vals.len(),
+        ordered_intermediate_states: distinct_count,
         period_ambiguous: ambiguous
     )
 

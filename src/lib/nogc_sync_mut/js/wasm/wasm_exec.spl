@@ -127,7 +127,7 @@ class WasmInstance:
         var limit = WASM_MAX_PAGES
         if self.mem_max >= 0 and self.mem_max < limit:
             limit = self.mem_max
-        if old + delta > limit:
+        if delta > limit - old:
             return -1
         if delta == 0:
             return old
@@ -322,7 +322,13 @@ pub fn wasm_instance_initialize(mut inst: WasmInstance) -> text:
 # Call function `func_index` with `args` (already in slot encoding).
 pub fn wasm_invoke(mut inst: WasmInstance, func_index: i64, args: [i64]) -> i64:
     val m = inst.module
+    if m.error != "":
+        inst.trap = m.error
+        return WASM_STATUS_TRAP
     if func_index < 0 or func_index >= m.func_type_indices.len():
+        inst.trap = "unknown function"
+        return WASM_STATUS_TRAP
+    if func_index >= m.func_import_count and func_index - m.func_import_count >= m.funcs.len():
         inst.trap = "unknown function"
         return WASM_STATUS_TRAP
     # nested call while a host call is outstanding: stack above it
@@ -363,7 +369,7 @@ pub fn wasm_invoke(mut inst: WasmInstance, func_index: i64, args: [i64]) -> i64:
     if not inst.ensure_stack(base + f.local_count + f.max_height + 16):
         inst.trap = "call stack exhausted"
         return _finish(inst, WASM_STATUS_TRAP)
-    var li = f.param_count
+    var li = args.len()
     while li < f.local_count:
         inst.stack[base + li] = 0
         li = li + 1
@@ -1170,15 +1176,21 @@ fn _wasm_exec_ext(mut inst: WasmInstance, op: i64, code: [i64], pc: i64, sp: i64
         val src = inst.tables[st]
         if s + n > src.len() or d + n > dst.len():
             return _oob(trap_out, "out of bounds table access")
-        var tmp: [i64] = []
-        var k = 0
-        while k < n:
-            tmp.push(src[s + k])
-            k = k + 1
-        k = 0
-        while k < n:
-            dst[d + k] = tmp[k]
-            k = k + 1
+        if dt == st and d > s:
+            var k = n - 1
+            while k >= 0:
+                dst[d + k] = dst[s + k]
+                k = k - 1
+        elif dt == st:
+            var k = 0
+            while k < n:
+                dst[d + k] = dst[s + k]
+                k = k + 1
+        else:
+            var k = 0
+            while k < n:
+                dst[d + k] = src[s + k]
+                k = k + 1
         inst.tables[dt] = dst
         return sp - 3
     if op == 0x10F:
@@ -1222,7 +1234,7 @@ pub fn wasm_table_grow(mut inst: WasmInstance, t: i64, n: i64, init: i64) -> i64
     val mx = inst.table_max[t]
     if mx >= 0 and mx < limit:
         limit = mx
-    if old + n > limit:
+    if n > limit - old:
         return -1
     var k = 0
     while k < n:

@@ -766,11 +766,13 @@ impl JsInterpreter:
     # Own property names: enumerable and hidden, minus engine-internal slots.
     me _own_property_names(obj_id: i64) -> [text]:
         var names: [text] = []
+        var seen: {text: bool} = {}
         for s in self.object_store.object_slots(obj_id):
             val k = self.object_store.prop_keys[s]
             if k == "__proto__" or k.starts_with("__simple_"):
                 continue
-            if not names.contains(k):
+            if not seen.contains(k):
+                seen[k] = true
                 names.push(k)
         names
 
@@ -819,6 +821,21 @@ impl JsInterpreter:
         if method == "setPrototypeOf":
             val oid = self._js_prop_id_w(a0)
             val pid = _get_obj_id(a1)
+            if oid >= 0 and self._is_object_frozen(oid):
+                self._native_throw_error("TypeError", "Cannot set prototype of frozen object")
+                return Some(Ok(JsValue.Undefined))
+            if oid >= 0 and pid >= 0:
+                var cur = pid
+                var depth = 0
+                while cur >= 0 and depth < 256:
+                    if cur == oid:
+                        self._native_throw_error("TypeError", "Cyclic __proto__ value")
+                        return Some(Ok(JsValue.Undefined))
+                    val next_p = _get_obj_id(self.get_object_property(cur, "__proto__"))
+                    if next_p == cur:
+                        break
+                    cur = next_p
+                    depth = depth + 1
             if oid >= 0 and strict_equals(a1, JsValue.Null):
                 self._set_hidden_property(oid, "__proto__", JsValue.Null)
                 self.object_store.set_obj_proto_id_from_val(oid, JsValue.Null)

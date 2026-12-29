@@ -197,7 +197,7 @@ fn row_bitmap_vector_session_open_owned_v1(
         reason: session.reason)
 
 fn _row_bitmap_word_count_v1(row_count: i64) -> i64:
-    if row_count <= 0: 0 else: (row_count + 31) / 32
+    if row_count <= 0: 0 else: ((row_count - 1) / 32) + 1
 
 fn _row_bitmap_scalar_words_v1(lhs: [u32], rhs: [u32], limit: i64,
         opcode: u32) -> [u32]:
@@ -256,6 +256,8 @@ fn _row_bitmap_free_staging_v1(session: RowBitmapVectorSessionV1) -> RowBitmapVe
 
 fn _row_bitmap_ensure_staging_v1(session: RowBitmapVectorSessionV1,
         byte_count: i64) -> RowBitmapVectorSessionV1:
+    if byte_count <= 0 or byte_count > ROW_BITMAP_VECTOR_MAX_STAGING_BYTES_V1 as i64:
+        return session
     if session.stage_capacity_bytes >= byte_count and
             session.stage_left_ptr > 0 and
             session.stage_right_ptr > 0 and
@@ -301,12 +303,29 @@ fn _row_bitmap_provider_raw_span_owned_v1(session: RowBitmapVectorSessionV1,
         return RowBitmapVectorRawCallOwnedResultV1(
             row_count: row_count, word_count: limit, provider_used: false,
             status: check.0, reason: check.1, session: session)
-    if left_ptr <= 0 or right_ptr <= 0 or output_ptr <= 0:
+    if left_ptr <= 0 or right_ptr <= 0 or output_ptr <= 0 or
+            (left_ptr & 3) != 0 or (right_ptr & 3) != 0 or (output_ptr & 3) != 0:
         return RowBitmapVectorRawCallOwnedResultV1(
             row_count: row_count, word_count: limit, provider_used: false,
             status: ROW_BITMAP_VECTOR_STAGE_FAILED_V1,
             reason: "bitmap-provider-raw-pointer-invalid", session: session)
     val byte_count = limit * 4
+    val lu = left_ptr as u64
+    val ru = right_ptr as u64
+    val ou = output_ptr as u64
+    val bu = byte_count as u64
+    if lu > 0xFFFFFFFFFFFFFFFFu64 - bu or ru > 0xFFFFFFFFFFFFFFFFu64 - bu or ou > 0xFFFFFFFFFFFFFFFFu64 - bu:
+        return RowBitmapVectorRawCallOwnedResultV1(
+            row_count: row_count, word_count: limit, provider_used: false,
+            status: ROW_BITMAP_VECTOR_STAGE_FAILED_V1,
+            reason: "bitmap-provider-raw-pointer-invalid", session: session)
+    val partial_left = ou != lu and ou < lu + bu and lu < ou + bu
+    val partial_right = ou != ru and ou < ru + bu and ru < ou + bu
+    if partial_left or partial_right:
+        return RowBitmapVectorRawCallOwnedResultV1(
+            row_count: row_count, word_count: limit, provider_used: false,
+            status: ROW_BITMAP_VECTOR_STAGE_FAILED_V1,
+            reason: "bitmap-provider-raw-pointer-overlap", session: session)
     val request = SimpleVectorKernelRequestV1(
         opcode: opcode, left_address: left_ptr as u64, left_bytes: byte_count as u64,
         right_address: right_ptr as u64, right_bytes: byte_count as u64,

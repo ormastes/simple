@@ -3,7 +3,10 @@
 # Uses the compiler CLI + clang++, keeping the optimize app decoupled from
 # in-process compiler driver internals.
 
-use std.io_runtime.{shell, shell_output, file_delete, file_size}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_size, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 
 # ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -22,68 +25,78 @@ struct CompareReport:
 
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
-fn _make_temp_path(label: text, ext: text) -> text:
-    val pid = shell_output("echo $$").trim()
-    "/tmp/simple_cmp_{label}_{pid}.{ext}"
-
 fn _aot_c_with_opt_level(source_file: text, cpp_out: text, opt_level: i64) -> bool:
-    val cmd = "bin/simple compile '{source_file}' --backend=c --output '{cpp_out}' --opt-level={opt_level} 2>&1"
-    val out = shell(cmd).stdout.trim()
-    if out.contains("error:") or out.contains("Error:"):
+    val (stdout, stderr, code) = process_run(
+        "bin/simple",
+        ["compile", source_file, "--backend=c", "--output", cpp_out, "--opt-level={opt_level}"]
+    )
+    if code != 0:
+        return false
+    val combined = stdout + "\n" + stderr
+    if combined.contains("error:") or combined.contains("Error:"):
         return false
     file_size(cpp_out) > 0
 
 fn _compile_cpp_to_binary(cpp_path: text, bin_path: text) -> bool:
     val rt_src = "src/runtime/runtime.cpp"
-    val cmd = "clang++ -std=c++20 -O2 -I src/runtime/ '{cpp_path}' '{rt_src}' -o '{bin_path}' -lpthread -ldl -lm 2>&1"
-    val out = shell(cmd).stdout.trim()
-    if out.contains("error:"):
-        error("optimize.compare", "clang++ error: {out}")
+    val (stdout, stderr, code) = process_run(
+        "clang++",
+        ["-std=c++20", "-O2", "-I", "src/runtime/", cpp_path, rt_src, "-o", bin_path, "-lpthread", "-ldl", "-lm"]
+    )
+    val combined = (stdout + "\n" + stderr).trim()
+    if code != 0 or combined.contains("error:"):
+        error("optimize.compare", "clang++ error: {combined}")
         return false
     true
 
 fn _time_binary_ms(bin_path: text, runs: i64) -> i64:
-    # Run `runs` times, parse "real" lines from bash time builtin, return minimum
-    val cmd = "for i in $(seq {runs}); do {{ time '{bin_path}' > /dev/null 2>&1; }} 2>&1; done 2>&1"
-    val out = shell(cmd).stdout.trim()
-    val lines = out.split("\n")
-    var best: i64 = 999999
-    var i = 0
-    while i < lines.len():
-        val ln = lines[i].trim()
-        if ln.starts_with("real"):
-            val parts = ln.split("m")
-            if parts.len() >= 2:
-                val sec_str = parts[1].replace("s", "").trim()
-                val sec_f = sec_str.to_f64()
-                val mins_str = parts[0].replace("real", "").trim()
-                val mins = mins_str.to_i64()
-                val ms = (mins * 60000) + (sec_f * 1000.0).to_i64()
-                if ms < best:
-                    best = ms
+    if bin_path == "" or runs <= 0:
+        return 0
+    var best: i64 = -1
+    var i: i64 = 0
+    while i < runs:
+        val start = time_now_unix_micros()
+        val (_out, _err, code) = process_run(bin_path, [])
+        val elapsed_us = time_now_unix_micros() - start
+        if code == 0 and elapsed_us >= 0:
+            val ms = elapsed_us / 1000
+            if best < 0 or ms < best:
+                best = ms
         i = i + 1
-    if best == 999999: 0 else: best
+    if best < 0: 0 else: best
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
 fn optimize_compare(file_path: text) -> i64:
+    if file_path == "" or file_path.contains("\0"):
+        print "Comparison unavailable: invalid source file path."
+        return 1
+
     print "=== Optimizer Comparison: {file_path} ==="
     print ""
 
-    val check_out = shell("bin/simple check '{file_path}' 2>&1").stdout.trim()
-    if not check_out.contains("All checks passed"):
+    val (chk_out, chk_err, chk_code) = process_run("bin/simple", ["check", file_path])
+    val check_out = (chk_out + "\n" + chk_err).trim()
+    if chk_code != 0 or not check_out.contains("All checks passed"):
         print "Comparison unavailable: source file does not compile cleanly."
         return 0
 
-    val unopt_cpp = _make_temp_path("unopt", "cpp")
-    val opt_cpp   = _make_temp_path("opt",   "cpp")
-    val unopt_bin = _make_temp_path("unopt", "bin")
-    val opt_bin   = _make_temp_path("opt",   "bin")
+    val tmp_res = secure_temp_dir("/tmp", "simple-cmp-")
+    if tmp_res.is_err():
+        print "Comparison unavailable: could not create private temp directory."
+        return 1
+    val tmp_dir = tmp_res.unwrap()
+
+    val unopt_cpp = tmp_dir + "/unopt.cpp"
+    val opt_cpp   = tmp_dir + "/opt.cpp"
+    val unopt_bin = tmp_dir + "/unopt.bin"
+    val opt_bin   = tmp_dir + "/opt.bin"
 
     # Step 1: C codegen with no MIR passes (opt_level = 0)
     print "[1/4] C codegen — no MIR passes..."
     if not _aot_c_with_opt_level(file_path, unopt_cpp, 0):
         print "Comparison unavailable: C codegen failed for {file_path}"
+        val _ = dir_remove_all(tmp_dir)
         return 0
 
     # Step 2: C codegen with MIR O2 passes (opt_level = 2)
@@ -95,9 +108,11 @@ fn optimize_compare(file_path: text) -> i64:
     print "[3/4] Compiling to native binaries via clang++..."
     if not _compile_cpp_to_binary(unopt_cpp, unopt_bin):
         print "Comparison unavailable: clang++ failed for unoptimized binary."
+        val _ = dir_remove_all(tmp_dir)
         return 0
     if not _compile_cpp_to_binary(actual_opt_cpp, opt_bin):
         print "Comparison unavailable: clang++ failed for optimized binary."
+        val _ = dir_remove_all(tmp_dir)
         return 0
 
     # Step 4: benchmark
@@ -122,7 +137,11 @@ fn optimize_compare(file_path: text) -> i64:
 
     val regression   = opt_ms > (unopt_ms + unopt_ms / 20)
     val speedup_pct  = if unopt_ms > 0:
-        (unopt_ms - opt_ms) * 100 / unopt_ms
+        val delta = unopt_ms - opt_ms
+        if delta > 92233720368547758 or delta < -92233720368547758:
+            (delta / unopt_ms) * 100
+        else:
+            (delta * 100) / unopt_ms
     else:
         0
 
@@ -136,9 +155,8 @@ fn optimize_compare(file_path: text) -> i64:
 
     _print_compare_report(report)
 
-    # Clean up temp files
-    file_delete(unopt_cpp)
-    file_delete(opt_cpp)
+    # Clean up private temp directory (sources and binaries)
+    val _ = dir_remove_all(tmp_dir)
 
     if regression: 1 else: 0
 

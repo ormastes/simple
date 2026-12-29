@@ -65,8 +65,10 @@ pub fn msf_parse_header(data: [u8]) -> Result<MsfHeader, text>:
     val directory_size = reader.read_u32(order) ?? 0
     reader.skip(4)
 
-    if page_size == 0:
-        return Err("MSF page_size is zero")
+    if page_size <= 0 or page_size > 16777216:
+        return Err("MSF page_size out of range")
+    if directory_size < 0 or directory_size > data.len():
+        return Err("MSF directory_size exceeds file size")
 
     Ok(MsfHeader(
         page_size: page_size,
@@ -80,14 +82,21 @@ pub fn msf_parse_header(data: [u8]) -> Result<MsfHeader, text>:
 # Page Reading
 # ============================================================================
 
+val MSF_MAX_STREAMS: i64 = 65536
+val MSF_MAX_DIR_PAGES: i64 = 65536
+
 fn _pages_needed(size: i64, page_size: i64) -> i64:
-    if size == 0:
+    if size <= 0 or page_size <= 0:
         return 0
-    (size + page_size - 1) / page_size
+    ((size - 1) / page_size) + 1
 
 fn _read_page(data: [u8], page_num: i64, page_size: i64) -> [u8]:
+    if page_num < 0 or page_size <= 0:
+        return []
+    if page_num > data.len() / page_size:
+        return []
     val offset = page_num * page_size
-    if offset + page_size > data.len():
+    if page_size > data.len() - offset:
         return []
     var result: [u8] = []
     var i = 0
@@ -97,11 +106,13 @@ fn _read_page(data: [u8], page_num: i64, page_size: i64) -> [u8]:
     result
 
 fn _read_stream_data(data: [u8], stream: MsfStream, page_size: i64) -> [u8]:
-    if stream.size == 0:
+    if stream.size <= 0 or stream.size > data.len() or page_size <= 0:
         return []
     var result: [u8] = []
     var remaining = stream.size
     for page_num in stream.pages:
+        if remaining <= 0:
+            break
         val page_bytes = _read_page(data, page_num, page_size)
         val to_copy = if remaining < page_size: remaining else: page_size
         var i = 0
@@ -127,28 +138,35 @@ fn _read_u32_le_at(data: [u8], offset: i64) -> i64:
     b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 
 fn _parse_stream_directory(dir_data: [u8], page_size: i64) -> [MsfStream]:
-    if dir_data.len() < 4:
+    if dir_data.len() < 4 or page_size <= 0:
         return []
 
     val num_streams = _read_u32_le_at(dir_data, 0)
+    val max_possible = (dir_data.len() - 4) / 4
+    if num_streams < 0 or num_streams > MSF_MAX_STREAMS or num_streams > max_possible:
+        return []
     var pos = 4
 
     var stream_sizes: [i64] = []
     var i = 0
-    while i < num_streams:
-        val size = _read_u32_le_at(dir_data, pos)
+    while i < num_streams and pos + 4 <= dir_data.len():
+        val raw_size = _read_u32_le_at(dir_data, pos)
+        val size = if raw_size == 0xffffffff: 0 else: raw_size
         pos = pos + 4
         stream_sizes = stream_sizes.push(size)
         i = i + 1
 
     var streams: [MsfStream] = []
     var s = 0
-    while s < num_streams:
+    while s < stream_sizes.len():
         val size = stream_sizes[s]
         val n_pages = _pages_needed(size, page_size)
+        val rem_pages = (dir_data.len() - pos) / 4
+        if n_pages < 0 or n_pages > rem_pages:
+            break
         var pages: [i64] = []
         var p = 0
-        while p < n_pages:
+        while p < n_pages and pos + 4 <= dir_data.len():
             val page_num = _read_u32_le_at(dir_data, pos)
             pos = pos + 4
             pages = pages.push(page_num)
@@ -173,8 +191,12 @@ pub fn msf_parse(data: [u8]) -> Result<MsfFile, text>:
     val page_size = header.page_size
 
     val dir_map_pages = _pages_needed(header.directory_size, page_size)
+    if dir_map_pages > MSF_MAX_DIR_PAGES:
+        return Err("MSF directory exceeds page limit")
     val dir_map_size = dir_map_pages * 4
     val dir_map_pages_needed = _pages_needed(dir_map_size, page_size)
+    if dir_map_pages_needed > MSF_MAX_DIR_PAGES:
+        return Err("MSF directory page map exceeds page limit")
 
     var dir_map_page_nums: [i64] = []
     var dm = 0

@@ -32,8 +32,40 @@ pub fn parse_basic_auth(header: text) -> (text, text)?:
 
     return (username, password)
 
+fn _has_auth_ctl(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = (s.byte_at(i) as i64) & 0xff
+        if b == 0 or b == 10 or b == 13:
+            return true
+        i = i + 1
+    false
+
+fn _has_colon_or_ctl(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = (s.byte_at(i) as i64) & 0xff
+        if b == 0 or b == 10 or b == 13 or b == 58:
+            return true
+        i = i + 1
+    false
+
+fn _has_ws_or_ctl(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = (s.byte_at(i) as i64) & 0xff
+        if b == 0 or b == 9 or b == 10 or b == 13 or b == 32:
+            return true
+        i = i + 1
+    false
+
 # Build Basic Authentication header value
 pub fn build_basic_auth(username: text, password: text) -> text:
+    if _has_colon_or_ctl(username) or _has_auth_ctl(password):
+        return ""
     var credentials = username
     credentials = credentials + ":"
     credentials = credentials + password
@@ -54,6 +86,8 @@ pub fn parse_bearer_token(header: text) -> text?:
 
 # Build Bearer Authorization header value
 pub fn build_bearer_auth(token: text) -> text:
+    if token.byte_len() == 0 or _has_ws_or_ctl(token):
+        return ""
     var result = "Bearer "
     result = result + token
     return result
@@ -62,25 +96,26 @@ pub fn build_bearer_auth(token: text) -> text:
 # Base64 Encoding/Decoding
 # ============================================================================
 
-# Base64 encoding (RFC 4648 standard)
+# Base64 encoding (RFC 4648 standard, UTF-8 byte-safe)
 pub fn base64_encode_simple(input: text) -> text:
     var alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     var parts: [text] = []
+    val raw = input.bytes()
+    val input_len = raw.len()
     var i = 0
-    var input_len = input.length()
 
     while i < input_len:
-        var b0 = input.char_code_at(i)
+        var b0 = (raw[i] as i64) & 0xff
         var b1 = 0
         var b2 = 0
         var has_b1 = false
         var has_b2 = false
 
         if i + 1 < input_len:
-            b1 = input.char_code_at(i + 1)
+            b1 = (raw[i + 1] as i64) & 0xff
             has_b1 = true
         if i + 2 < input_len:
-            b2 = input.char_code_at(i + 2)
+            b2 = (raw[i + 2] as i64) & 0xff
             has_b2 = true
 
         # First 6 bits of b0
@@ -109,85 +144,95 @@ pub fn base64_encode_simple(input: text) -> text:
 
     return parts.join("")
 
-# Base64 decoding (RFC 4648 standard)
+# Base64 decoding (RFC 4648 standard; rejects invalid input and bad padding)
 pub fn base64_decode_simple(encoded: text) -> text:
+    val raw = encoded.bytes()
+    val enc_len = raw.len()
+    if enc_len == 0:
+        return ""
+    if enc_len % 4 != 0:
+        return ""
     var parts: [text] = []
     var i = 0
-    var enc_len = encoded.length()
 
     while i < enc_len:
-        var c0 = _b64_char_val(encoded, i)
-        var c1 = _b64_char_val(encoded, i + 1)
-        var c2 = _b64_char_val(encoded, i + 2)
-        var c3 = _b64_char_val(encoded, i + 3)
+        val b0 = (raw[i] as i64) & 0xff
+        val b1 = (raw[i + 1] as i64) & 0xff
+        val b2 = (raw[i + 2] as i64) & 0xff
+        val b3 = (raw[i + 3] as i64) & 0xff
+
+        val c0 = _b64_byte_val(b0)
+        val c1 = _b64_byte_val(b1)
+        if c0 < 0 or c1 < 0:
+            return ""
+
+        # Padding '=' (61) is only valid in the final quantum, and c2=='=' requires c3=='='
+        val is_pad2 = b2 == 61
+        val is_pad3 = b3 == 61
+        if (is_pad2 or is_pad3) and i + 4 < enc_len:
+            return ""
+        if is_pad2 and not is_pad3:
+            return ""
 
         # First byte: 6 bits from c0 + top 2 bits from c1
         var byte0 = ((c0 << 2) | (c1 >> 4)) & 255
         parts.push(byte0.chr())
 
-        # Second byte (if not padding)
-        if c2 >= 0:
+        if not is_pad2:
+            val c2 = _b64_byte_val(b2)
+            if c2 < 0:
+                return ""
             var byte1 = ((c1 << 4) | (c2 >> 2)) & 255
             parts.push(byte1.chr())
 
-        # Third byte (if not padding)
-        if c3 >= 0:
-            var byte2 = ((c2 << 6) | c3) & 255
-            parts.push(byte2.chr())
+            if not is_pad3:
+                val c3 = _b64_byte_val(b3)
+                if c3 < 0:
+                    return ""
+                var byte2 = ((c2 << 6) | c3) & 255
+                parts.push(byte2.chr())
 
         i = i + 4
 
     return parts.join("")
 
-# Helper: get Base64 value for character at position
-fn _b64_char_val(s: text, pos: i64) -> i64:
-    if pos >= s.length():
-        return -1
-    var code = s.char_code_at(pos)
+fn _b64_byte_val(code: i64) -> i64:
     # A-Z: 65-90 -> 0-25
-    if code >= 65:
-        if code <= 90:
-            return code - 65
+    if code >= 65 and code <= 90:
+        return code - 65
     # a-z: 97-122 -> 26-51
-    if code >= 97:
-        if code <= 122:
-            return code - 71
+    if code >= 97 and code <= 122:
+        return code - 71
     # 0-9: 48-57 -> 52-61
-    if code >= 48:
-        if code <= 57:
-            return code + 4
+    if code >= 48 and code <= 57:
+        return code + 4
     # '+' = 43 -> 62
     if code == 43:
         return 62
     # '/' = 47 -> 63
     if code == 47:
         return 63
-    # '=' padding
     -1
+
+# Helper: get Base64 value for character at position
+fn _b64_char_val(s: text, pos: i64) -> i64:
+    if pos >= s.byte_len():
+        return -1
+    _b64_byte_val((s.byte_at(pos) as i64) & 0xff)
 
 # ============================================================================
 # General Utility Functions
 # ============================================================================
 
-# Trim whitespace from text
+# Trim ASCII whitespace from text (byte-safe for UTF-8)
 pub fn trim(text: text) -> text:
     var start = 0
-    var end_val = text.length()
+    var end_val = text.byte_len()
 
     # Trim from start
     while start < end_val:
-        val ch = text[start]
-        var is_space = false
-        if ch == " ":
-            is_space = true
-        if ch == "\t":
-            is_space = true
-        if ch == "\r":
-            is_space = true
-        if ch == "\n":
-            is_space = true
-
-        if is_space:
+        val b = (text.byte_at(start) as i64) & 0xff
+        if b == 32 or b == 9 or b == 13 or b == 10:
             start = start + 1
         else:
             break
@@ -195,18 +240,8 @@ pub fn trim(text: text) -> text:
     # Trim from end
     while end_val > start:
         val pos = end_val - 1
-        val ch = text[pos]
-        var is_space = false
-        if ch == " ":
-            is_space = true
-        if ch == "\t":
-            is_space = true
-        if ch == "\r":
-            is_space = true
-        if ch == "\n":
-            is_space = true
-
-        if is_space:
+        val b = (text.byte_at(pos) as i64) & 0xff
+        if b == 32 or b == 9 or b == 13 or b == 10:
             end_val = end_val - 1
         else:
             break

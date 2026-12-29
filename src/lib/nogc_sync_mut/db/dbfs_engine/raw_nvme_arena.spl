@@ -258,11 +258,13 @@ impl Arena for RawNvmeArena:
             return null_result
 
         val sz = _sector_size_of(idx)
+        if sz <= 0:
+            return null_result
         val n = data.len() as i64
 
         # Check capacity: data region is (block_count - 1) sectors.
         val max_data_bytes = (meta.block_count - 1) * sz
-        if meta.total_bytes + n > max_data_bytes:
+        if n > max_data_bytes - meta.total_bytes:
             return null_result
 
         # Write data sector by sector (may need read-modify-write for partial last sector).
@@ -297,17 +299,18 @@ impl Arena for RawNvmeArena:
             val ok = _write_sector_bytes(idx, lba, sec_buf)
             if not ok:
                 # Partial write — return what we have committed so far.
+                val committed_bytes = written - (pos - intra)
                 val partial = _NvmeArenaMeta(
                     base_block:  meta.base_block,
                     block_count: meta.block_count,
                     class_tag:   meta.class_tag,
                     sealed:      meta.sealed,
                     discarded:   meta.discarded,
-                    total_bytes: meta.total_bytes + (written - (pos - intra)),
+                    total_bytes: meta.total_bytes + committed_bytes,
                     generation:  meta.generation,
                 )
                 _nvm_set_meta(idx, partial)
-                return ArenaAppendResult(bytes_written: written, generation: meta.generation)
+                return ArenaAppendResult(bytes_written: committed_bytes, generation: meta.generation)
 
         val updated = _NvmeArenaMeta(
             base_block:  meta.base_block,
@@ -335,7 +338,11 @@ impl Arena for RawNvmeArena:
         if meta.discarded:
             return 0
 
+        if off < 0:
+            return 0
         val sz = _sector_size_of(idx)
+        if sz <= 0:
+            return 0
         val want = buf.len() as i64
         val avail = meta.total_bytes - off
         if avail <= 0:
@@ -350,7 +357,7 @@ impl Arena for RawNvmeArena:
             val intra = (off + dst_idx) - sector_off * sz
             val lba = _data_lba(self.base_block, sector_off * sz, sz)
             val sec_buf = _read_sector_bytes(idx, lba)
-            if sec_buf.len() == 0:
+            if sec_buf.len() < sz:
                 return read_count
 
             var pos = intra
@@ -459,7 +466,7 @@ impl Arena for RawNvmeArena:
             return false
         if dst_meta.sealed:
             return false
-        if src_off < 0 or src_off + len > src_meta.total_bytes:
+        if src_off < 0 or len < 0 or src_off > src_meta.total_bytes or len > src_meta.total_bytes - src_off:
             return false
 
         # Read src bytes.

@@ -1,13 +1,8 @@
 # Bootstrap-safe process and file owner for the local ad-hoc compiler capsule.
 # Keeps direct runtime access inside the canonical app.io layer.
 
+use app.io.minimal_runtime_ops.{process_run_bounded}
 extern fn sys_get_args() -> [text]
-extern fn rt_process_run_bounded(
-    command: text,
-    args: [text],
-    timeout_ms: i64,
-    max_output_bytes: i64
-) -> (text, text, i64)
 extern fn rt_file_exists(path: text) -> bool
 extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_file_delete(path: text) -> bool
@@ -63,7 +58,7 @@ pub fn bootstrap_adhoc_process_run(
     timeout_ms: i64,
     max_output_bytes: i64
 ) -> BootstrapAdhocProcessResult:
-    val (stdout, stderr, exit_code) = rt_process_run_bounded(
+    val (stdout, stderr, exit_code) = process_run_bounded(
         command, args, timeout_ms, max_output_bytes
     )
     BootstrapAdhocProcessResult(
@@ -79,9 +74,23 @@ pub fn bootstrap_adhoc_process_run_limited(
     memory_bytes: i64,
     max_output_bytes: i64
 ) -> BootstrapAdhocProcessResult:
+    if timeout_ms <= 0 or memory_bytes < 0 or max_output_bytes < 0:
+        return BootstrapAdhocProcessResult(
+            stdout: "",
+            stderr: "invalid process resource bounds",
+            exit_code: -22
+        )
+    # Round positive sub-second budgets up to 1s so prlimit --cpu=0 does not
+    # accidentally disable the CPU bound or kill the child immediately.
+    val cpu_secs = if timeout_ms < 1000:
+        1
+    elif timeout_ms > 9223372036854774808:
+        timeout_ms / 1000
+    else:
+        (timeout_ms + 999) / 1000
     var limited_args = [
         "--as={memory_bytes}",
-        "--cpu={timeout_ms / 1000}",
+        "--cpu={cpu_secs}",
         "--nofile=4096",
         "--nproc=256",
         "--",

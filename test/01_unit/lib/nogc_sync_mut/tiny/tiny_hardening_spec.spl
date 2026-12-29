@@ -1,0 +1,119 @@
+"""Unit regression coverage for nogc_sync_mut/tiny bounds, parsing, and overflow checks."""
+
+use std.spec.{describe, it, expect}
+use std.tiny.common.status.{TinyStatus, TINY_OK, TINY_ERR_CAPACITY, TINY_ERR_INVALID, TINY_ERR_MALFORMED}
+use std.tiny.common.types.{TinyHandle, TinyPoint, TinyRect}
+use std.tiny.common.event.{TinyEvent, TINY_EVENT_TEXT}
+use std.tiny.tui.cell.{TinyCellBuffer}
+use std.tiny.tui.render.{tiny_tui_render}
+use std.tiny.gui.component.{TINY_COMPONENT_PROGRESS, TINY_COMPONENT_TEXT_INPUT}
+use std.tiny.gui.state.{TinyGuiNode, TinyGuiState}
+use std.tiny.gui.event_dispatch.{tiny_gui_dispatch}
+use std.tiny.pane.model.{TinyPane}
+use std.tiny.pane.store.{TinyPaneStore}
+use std.tiny.pane.resolve.{tiny_resolve_panes}
+use std.tiny.web.scroll.{TinyScrollState, tiny_scroll_by}
+use std.tiny.web.navigation.{tiny_navigation_request}
+use std.tiny.web.resource.{tiny_resource_request, TINY_RESOURCE_BUILTIN}
+use std.tiny.web.css.{tiny_css_parse}
+use std.tiny.web.token.{tiny_html_tokenize, tiny_html_attribute}
+use std.tiny.web.parser.{tiny_web_parse}
+use std.tiny.web.layout.{tiny_web_layout_with_css}
+use std.tiny.web.model.{TinyWebReceipt}
+
+describe "tiny hardening regressions":
+    it "guards TinyCellBuffer against width*height integer overflow and joins row_text":
+        val ov = TinyCellBuffer.create(65536, 65536)
+        expect(ov.width).to_equal(0)
+        expect(ov.height).to_equal(0)
+        expect(ov.cells.len()).to_equal(0)
+        var reusable = TinyCellBuffer.with_capacity(8)
+        val status = reusable.reset(46341, 46341)
+        expect(status.code).to_equal(TINY_ERR_CAPACITY)
+        var buf = TinyCellBuffer.create(4, 1)
+        buf.put(0, 0, "A", 7, 0, 0)
+        buf.put(1, 0, "B", 7, 0, 0)
+        buf.put(2, 0, "C", 7, 0, 0)
+        buf.put(3, 0, "D", 7, 0, 0)
+        expect(buf.row_text(0)).to_equal("ABCD")
+
+    it "saturates tiny_scroll_by instead of wrapping on extreme deltas":
+        val state = TinyScrollState(offset_y: 100, viewport_height: 50, content_height: 300)
+        val receipt = tiny_scroll_by(state, 2147483647)
+        expect(receipt.status.is_ok()).to_equal(true)
+        expect(receipt.state.offset_y).to_equal(250)
+
+    it "rejects unsafe navigation and resource paths":
+        expect(tiny_navigation_request("/index.html").status.code).to_equal(TINY_OK)
+        expect(tiny_navigation_request("#section").status.code).to_equal(TINY_OK)
+        expect(tiny_navigation_request("//evil.example/x").status.code != TINY_OK).to_equal(true)
+        expect(tiny_navigation_request("/\\foo").status.code != TINY_OK).to_equal(true)
+        expect(tiny_navigation_request("/%2e%2e/secret").status.code != TINY_OK).to_equal(true)
+        expect(tiny_navigation_request("/a\0b").status.code != TINY_OK).to_equal(true)
+        expect(tiny_navigation_request("/a\r\nb").status.code != TINY_OK).to_equal(true)
+        expect(tiny_resource_request(TINY_RESOURCE_BUILTIN, "/ok.html", 4, 16).status.code).to_equal(TINY_OK)
+        expect(tiny_resource_request(TINY_RESOURCE_BUILTIN, "//evil/x", 4, 16).status.code != TINY_OK).to_equal(true)
+        expect(tiny_resource_request(TINY_RESOURCE_BUILTIN, "/%2E%2E/x", 4, 16).status.code != TINY_OK).to_equal(true)
+        expect(tiny_resource_request(TINY_RESOURCE_BUILTIN, "/a\0b", 4, 16).status.code != TINY_OK).to_equal(true)
+        expect(tiny_resource_request(TINY_RESOURCE_BUILTIN, "/ok.html", 0, -1).status.code).to_equal(TINY_ERR_CAPACITY)
+
+    it "rejects unclosed CSS rules, bounds empty segments, and handles tab/CRLF whitespace":
+        val unclosed = tiny_css_parse("div { color: red", 8, 16)
+        expect(unclosed.status.code).to_equal(TINY_ERR_MALFORMED)
+        val flooded = tiny_css_parse("div { ;;;;;;;;;;;;;;;;;;;;; }", 4, 2)
+        expect(flooded.status.code).to_equal(TINY_ERR_CAPACITY)
+        val neg_cap = tiny_css_parse("div { color: red }", -1, 4)
+        expect(neg_cap.status.code).to_equal(TINY_ERR_CAPACITY)
+        val valid = tiny_css_parse("div {\tcolor: red;\r\n width: 44px }", 4, 8)
+        expect(valid.status.code).to_equal(TINY_OK)
+        expect(valid.declarations.len()).to_equal(2)
+
+    it "handles HTML comments with inner '>' and rejects negative tokenizer caps":
+        expect(tiny_html_tokenize("abc", -1, 10).status.code).to_equal(TINY_ERR_CAPACITY)
+        expect(tiny_html_tokenize("abc", 10, -1).status.code).to_equal(TINY_ERR_CAPACITY)
+        val commented = tiny_html_tokenize("<!-- a > b --><p>hi</p>", 10, 32)
+        expect(commented.status.code).to_equal(TINY_OK)
+        expect(commented.tokens.len()).to_equal(3)
+        val unclosed = tiny_html_tokenize("<!-- never closed", 10, 32)
+        expect(unclosed.status.code).to_equal(TINY_ERR_MALFORMED)
+        expect(tiny_html_attribute("input\r\nvalue=\"ok\"", "value")).to_equal("ok")
+
+    it "rejects invalid parser caps and refuses malformed DOM even with unsupported_count > 0":
+        expect(tiny_web_parse("<p>x</p>", 0, 4, 32).status.code).to_equal(TINY_ERR_CAPACITY)
+        expect(tiny_web_parse("<p>x</p>", -1, 4, 32).status.code).to_equal(TINY_ERR_CAPACITY)
+        val bad_dom = tiny_web_parse("<widget>x</widget><div>unclosed", 16, 8, 64)
+        expect(bad_dom.status.code).to_equal(TINY_ERR_MALFORMED)
+        expect(bad_dom.unsupported_count).to_be_greater_than(0)
+        val css = tiny_css_parse("", 4, 4)
+        val layout = tiny_web_layout_with_css(bad_dom, css, TinyRect(x: 0, y: 0, width: 100, height: 100), 12, 16)
+        expect(layout.status.code).to_equal(TINY_ERR_MALFORMED)
+
+    it "guards tiny_gui_dispatch text length and resolves huge progress width without overflow":
+        var state = TinyGuiState.bounded(4)
+        expect(state.add(TinyHandle.invalid(), TINY_COMPONENT_TEXT_INPUT, TinyRect(x: 0, y: 0, width: 20, height: 3), "ok").is_ok()).to_equal(true)
+        var long_text = ""
+        var i = 0
+        while i < 4096:
+            long_text = long_text + "a"
+            i = i + 1
+        var node = state.nodes[0]
+        node.text_value = long_text
+        state.nodes[0] = node
+        state.focused_index = 0
+        val receipt = tiny_gui_dispatch(state, TinyEvent(kind: TINY_EVENT_TEXT, code: 65, value: 0, point: TinyPoint(x: 0, y: 0)))
+        expect(receipt.status.code).to_equal(TINY_ERR_INVALID)
+        var pstate = TinyGuiState.bounded(2)
+        expect(pstate.add(TinyHandle.invalid(), TINY_COMPONENT_PROGRESS, TinyRect(x: 0, y: 0, width: 100000, height: 1), "").is_ok()).to_equal(true)
+        var pnode = pstate.nodes[0]
+        pnode.value = 50
+        pstate.nodes[0] = pnode
+        val rendered = tiny_tui_render(pstate, 10, 1)
+        expect(rendered.glyph_at(0, 0)).to_equal("#")
+
+    it "stops early in tiny_resolve_panes when an orphan cycle makes no progress":
+        var store = TinyPaneStore.with_capacity(4)
+        val a = store.insert(TinyPane(id: TinyHandle.invalid(), parent: TinyHandle.invalid(), local: TinyRect(x: 0, y: 0, width: 10, height: 10), clip_local: TinyRect.empty(), scroll_x: 0, scroll_y: 0, z: 0, flags: 1, content_id: 1)).handle
+        val b = store.insert(TinyPane(id: TinyHandle.invalid(), parent: a, local: TinyRect(x: 0, y: 0, width: 10, height: 10), clip_local: TinyRect.empty(), scroll_x: 0, scroll_y: 0, z: 0, flags: 1, content_id: 2)).handle
+        store.panes[a.index].parent = b
+        val resolved = tiny_resolve_panes(store, TinyRect(x: 0, y: 0, width: 20, height: 20), 4)
+        expect(resolved.status.code).to_equal(TINY_ERR_INVALID)

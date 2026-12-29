@@ -1,0 +1,47 @@
+# Hardening checks for app.sj (JSON escaping, policy quoting, manifest/policy dedup, review IDs).
+
+use std.spec.*
+use app.sj.client.{format_busy_json}
+use app.sj.policy.{classify_submodule}
+use app.sj.gate_manifest.{parse_gate_manifest, plan_protected_gate_manifest}
+use app.sj.review_main.{sj_review_exec}
+
+describe "sj hardening":
+    it "escapes special and control characters in format_busy_json":
+        val json = format_busy_json("id\"\\\n\t1", 42i64, "2026\r\nend")
+        expect(json).to_contain("id\\\"\\\\\\n\\t1")
+        expect(json).to_contain("2026\\r\\nend")
+        expect(json.contains("\n")).to_equal(false)
+
+    it "escapes single quotes and handles 4-arg submodule add in sj.policy":
+        val p1 = classify_submodule(["git", "submodule", "add", "vendor's/repo"])
+        expect(p1.auto_pin_cmd).to_contain("vendor'\\''s/repo")
+        val p2 = classify_submodule(["git", "submodule", "add", "url", "sub\n'x"])
+        expect(p2.auto_pin_cmd).to_contain("sub '\\''x")
+        expect(p2.auto_pin_cmd.contains("\n")).to_equal(false)
+
+    it "parses quoted CSV manifest rows and rejects duplicate push-blocking gates":
+        val payload = (
+            "g1, push, true, range, \"sh a.sh\", \"desc, \"\"quoted\"\"\"\n" +
+            "g1, push, true, range, \"sh b.sh\", \"dup\"\n"
+        )
+        val entries = parse_gate_manifest(payload)
+        expect(entries.len()).to_equal(2)
+        expect(entries[0].description).to_equal("desc, \"quoted\"")
+        val plan = plan_protected_gate_manifest(entries, "aaa", "bbb")
+        expect(plan.valid).to_equal(false)
+        expect(plan.error).to_contain("duplicate push-blocking gate identity")
+
+    it "rejects path-unsafe IDs in sj_review_exec":
+        val (out1, code1) = sj_review_exec(".", ["open", "--change", "c1", "--base", "a", "--head", "b", "--review", "../escape"])
+        expect(code1).to_equal(2i64)
+        expect(out1).to_contain("REVIEW_INVALID_ID")
+        val (out2, code2) = sj_review_exec(".", ["approve", "--review", "a/b", "--rev", "r1", "--reviewer", "alice"])
+        expect(code2).to_equal(2i64)
+        expect(out2).to_contain("REVIEW_INVALID_ID")
+        val (out3, code3) = sj_review_exec(".", ["revalidate", "--approval", "bad\0id", "--rev", "r2"])
+        expect(code3).to_equal(2i64)
+        expect(out3).to_contain("APPROVAL_INVALID_ID")
+        val (out4, code4) = sj_review_exec(".", ["audit", "--id", ".."])
+        expect(code4).to_equal(2i64)
+        expect(out4).to_contain("AUDIT_INVALID_ID")

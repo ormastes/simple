@@ -1,0 +1,127 @@
+"""
+Regression specs for bounds, overflow, handle-sentinel, and escaping guards
+in std.nogc_sync_mut.gpu.
+"""
+use std.spec
+use std.nogc_sync_mut.gpu.chrome_render_module_sffi.{
+    ChromeRenderLoadRequest, chrome_render_symbol_names,
+    chrome_render_request_valid, chrome_render_key_event_json
+}
+use std.nogc_sync_mut.gpu.chromium_reference_oracle_sffi.{
+    ChromiumOracleAbi, ChromiumOracleLoadRequest, ChromiumOracleResolvedSymbols,
+    ChromiumOracleLibraryProbe, chromium_oracle_validate_library_probe
+}
+use std.nogc_sync_mut.gpu.pipe.{GpuPipe}
+use std.nogc_sync_mut.gpu.queue.{LaunchShape, launch_shape, GpuTaskGraph, GpuAccessGraph}
+use std.nogc_sync_mut.gpu.metal_ios.layer_abi.{metal_read_u32_le, metal_read_u64_le}
+use std.nogc_sync_mut.gpu.vulkan_android.wsi_abi.{vk_read_u32_le, vk_read_u64_le}
+use std.nogc_sync_mut.gpu.engine3d.sffi_directx3d.{dx3d_pad_cbuffer_bytes, dx3d_sffi_readback_texture}
+use std.nogc_sync_mut.gpu.engine2d.webgpu_surface.{webgpu_surface_present, webgpu_surface_compute_draw}
+use std.nogc_sync_mut.gpu.engine2d.webgpu_sffi.{webgpu_sffi_destroy_surface, webgpu_sffi_present, webgpu_sffi_compute_draw}
+use std.nogc_sync_mut.gpu.engine2d.simd_kernels.{simd_scroll_region, _scalar_scroll_region}
+use std.nogc_sync_mut.gpu.engine2d.simd_isa_provider.{simd_isa_fill_const}
+use std.nogc_sync_mut.gpu.engine2d.simd_span_routes.{span_route_box_blur_rect}
+use std.nogc_sync_mut.gpu.engine2d.directx_session.{DirectXComputeSession}
+
+describe "GPU boundary hardening":
+    it "escapes special characters in chrome render key event JSON":
+        val json = chrome_render_key_event_json("a\"b\\c\nd")
+        expect(json).to_contain("\\\"")
+        expect(json).to_contain("\\\\")
+        expect(json).to_contain("\\n")
+
+    it "rejects NUL bytes in chrome render and oracle library paths":
+        val req = ChromeRenderLoadRequest(
+            library_path: "/tmp/lib\0evil.so",
+            manifest_sha256: "abc123",
+            expected_abi_version: 1,
+            required_symbols: chrome_render_symbol_names(),
+            max_request_bytes: 1024,
+            max_response_bytes: 1024
+        )
+        expect(chrome_render_request_valid(req)).to_equal(false)
+
+        val oreq = ChromiumOracleLoadRequest(
+            library_path: "/tmp/lib\0evil.so",
+            manifest_sha256: "abc123",
+            expected_abi_version: 1,
+            required_symbols: [
+                "simple_chromium_oracle_abi_version",
+                "simple_chromium_oracle_create",
+                "simple_chromium_oracle_run_json_into",
+                "simple_chromium_oracle_last_error_into",
+                "simple_chromium_oracle_destroy"
+            ],
+            max_request_bytes: 1024,
+            max_response_bytes: 1024,
+            test_only: true
+        )
+        val oprobe = ChromiumOracleLibraryProbe(
+            library_handle: 1,
+            manifest_sha256: "abc123",
+            abi: ChromiumOracleAbi(version: 1, bridge_id: "libsimple_chromium_primitive_oracle", chromium_revision: "r1"),
+            symbols: ChromiumOracleResolvedSymbols(abi_version: 1, create: 2, run_json_into: 3, last_error_into: 4, destroy: 5)
+        )
+        expect(chromium_oracle_validate_library_probe(oreq, oprobe).ok).to_equal(false)
+
+    it "caps GpuPipe capacity and avoids launch_shape overflow":
+        val pipe = GpuPipe.create(999999999)
+        expect(pipe.valid).to_equal(false)
+
+        val max_i64: i64 = 9223372036854775807
+        val shape = launch_shape(max_i64, 256)
+        expect(shape.grid_dim).to_be_greater_than(0)
+        expect(shape.covers(max_i64)).to_equal(true)
+
+    it "ignores out-of-range task graph edges and access graph buffer ids":
+        var tg = GpuTaskGraph.create()
+        val n0 = tg.record("a")
+        tg.depends(-1, n0)
+        tg.depends(n0, 99)
+        expect(tg.schedule().len()).to_equal(1)
+
+        var ag = GpuAccessGraph.create()
+        ag._ensure_buf(-5)
+        ag._ensure_buf(99999999)
+        expect(ag.buf_last_writer.len()).to_equal(0)
+
+    it "guards LE integer readers against offset addition overflow":
+        val buf: [u8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        val huge: i64 = 9223372036854775806
+        expect(metal_read_u32_le(buf, huge)).to_equal(-1)
+        expect(metal_read_u64_le(buf, huge)).to_equal(-1)
+        expect(vk_read_u32_le(buf, huge)).to_equal(-1)
+        expect(vk_read_u64_le(buf, huge)).to_equal(-1)
+
+    it "guards D3D11/3D padding and readback sizes against overflow":
+        expect(dx3d_pad_cbuffer_bytes(9223372036854775807)).to_equal(0)
+        expect(dx3d_pad_cbuffer_bytes(17)).to_equal(32)
+        expect(dx3d_sffi_readback_texture(1, 1, 268435457).len()).to_equal(0)
+
+    it "rejects negative WebGPU sentinel handles":
+        expect(webgpu_surface_compute_draw(true, -1, 0, 0, 0, 1, 1, 0u32)).to_equal(false)
+        expect(webgpu_surface_present(true, -1, [0u32], 1, 1)).to_equal(false)
+        expect(webgpu_sffi_destroy_surface(-1)).to_equal(false)
+        expect(webgpu_sffi_present(-1)).to_equal(false)
+        expect(webgpu_sffi_compute_draw(-1, 0, 0, 0, 1, 1, 0u32)).to_equal(false)
+
+    it "handles extreme scroll deltas and out-of-range fill_const spans safely":
+        var buf: [u32] = [1u32, 2u32, 3u32, 4u32]
+        val min_i64: i64 = -9223372036854775807 - 1
+        simd_scroll_region(buf, 2, 0, 0, 2, 2, min_i64)
+        _scalar_scroll_region(buf, 2, 0, 0, 2, 2, min_i64)
+        expect(buf[0]).to_equal(1u32)
+
+        simd_isa_fill_const(buf, -2, 10, 99)
+        simd_isa_fill_const(buf, 10, 5, 99)
+        expect(buf[0]).to_equal(1u32)
+        expect(span_route_box_blur_rect(buf, 0, 0, 0, 2, 2, 1).len()).to_equal(0)
+        expect(span_route_box_blur_rect(buf, 2, -1, 0, 2, 2, 1).len()).to_equal(0)
+
+    it "rejects overflowing fill/copy ranges in DirectXComputeSession":
+        val session = DirectXComputeSession.create("compute", 0)
+        var dst: [u32] = [0u32, 0u32, 0u32, 0u32]
+        val src: [u32] = [1u32, 2u32, 3u32, 4u32]
+        val huge: i64 = 9223372036854775807
+        expect(session.fill(dst, 2, huge, 1u32).is_some()).to_equal(true)
+        expect(session.copy(dst, 2, src, 0, huge).is_some()).to_equal(true)

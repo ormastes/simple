@@ -38,6 +38,13 @@ fn _tiny_cell_store(count: i32) -> [TinyCell]:
     _tiny_cell_buffer_alloc_count = _tiny_cell_buffer_alloc_count + 1
     [TinyCell.blank(); count]
 
+fn _tiny_cell_count(width: i32, height: i32) -> i32:
+    if width <= 0 or height <= 0:
+        return 0
+    if width > 2147483647 / height:
+        return -1
+    width * height
+
 class TinyCellBuffer:
     width: i32
     height: i32
@@ -47,7 +54,10 @@ class TinyCellBuffer:
         """An exact-fit buffer: capacity is the width/height product."""
         val safe_width = if width > 0: width else: 0
         val safe_height = if height > 0: height else: 0
-        TinyCellBuffer(width: safe_width, height: safe_height, cells: _tiny_cell_store(safe_width * safe_height))
+        val count = _tiny_cell_count(safe_width, safe_height)
+        if count < 0:
+            return TinyCellBuffer(width: 0, height: 0, cells: [])
+        TinyCellBuffer(width: safe_width, height: safe_height, cells: _tiny_cell_store(count))
 
     static fn with_capacity(capacity: i32) -> TinyCellBuffer:
         """A reusable buffer: fixed capacity, zero logical extent until reset."""
@@ -67,7 +77,9 @@ class TinyCellBuffer:
         """
         val safe_width = if width > 0: width else: 0
         val safe_height = if height > 0: height else: 0
-        val needed = safe_width * safe_height
+        val needed = _tiny_cell_count(safe_width, safe_height)
+        if needed < 0:
+            return TinyStatus.error(TINY_ERR_CAPACITY, 2147483647)
         if needed > self.cells.len():
             return TinyStatus.error(TINY_ERR_CAPACITY, needed)
         self.width = safe_width
@@ -80,7 +92,8 @@ class TinyCellBuffer:
         TinyStatus.ok()
 
     me clear():
-        val count = self.width * self.height
+        val count = _tiny_cell_count(self.width, self.height)
+        if count <= 0 or count > self.cells.len(): return
         val blank = TinyCell.blank()
         var index = 0
         while index < count:
@@ -89,17 +102,21 @@ class TinyCellBuffer:
 
     me put(x: i32, y: i32, glyph: text, foreground: i32, background: i32, attributes: i32):
         if x < 0 or y < 0 or x >= self.width or y >= self.height: return
-        self.cells[y * self.width + x] = TinyCell(glyph: glyph, foreground: foreground, background: background, attributes: attributes)
+        val idx = (y as i64) * (self.width as i64) + (x as i64)
+        if idx < 0 or idx >= (self.cells.len() as i64): return
+        self.cells[idx as i32] = TinyCell(glyph: glyph, foreground: foreground, background: background, attributes: attributes)
 
     fn glyph_at(x: i32, y: i32) -> text:
         if x < 0 or y < 0 or x >= self.width or y >= self.height: return ""
-        self.cells[y * self.width + x].glyph
+        val idx = (y as i64) * (self.width as i64) + (x as i64)
+        if idx < 0 or idx >= (self.cells.len() as i64): return ""
+        self.cells[idx as i32].glyph
 
     fn row_text(y: i32) -> text:
         if y < 0 or y >= self.height: return ""
-        var result = ""
+        var parts: [text] = []
         var x = 0
         while x < self.width:
-            result = result + self.glyph_at(x, y)
+            parts.push(self.glyph_at(x, y))
             x = x + 1
-        result
+        parts.join("")

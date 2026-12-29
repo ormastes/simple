@@ -118,6 +118,14 @@ impl NumericKind {
     ) -> Result<Value, crate::error::CompileError> {
         use crate::error::{codes, CompileError, ErrorContext};
         if matches!(self, Self::F32 | Self::F64) {
+            let value = match value {
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(inner),
+                } if enum_name == "Option" && variant == "Some" => *inner,
+                other => other,
+            };
             let allowed = match &value {
                 Value::Float(_) | Value::Float32(_) => true,
                 Value::Int(_) | Value::UInt { .. } => allow_int_widen,
@@ -133,6 +141,7 @@ impl NumericKind {
                     ErrorContext::new().with_code(codes::TYPE_MISMATCH),
                 ));
             }
+            return Ok(self.store(value));
         }
         Ok(self.store(value))
     }

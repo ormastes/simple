@@ -16,6 +16,7 @@ export use std.nogc_async_mut.game2d.audio.sound_asset_sdn.{
 }
 
 val AUDIO_SAMPLE_RATE_HZ: i64 = 48000
+val MAX_AUDIO_OUTPUT_SAMPLES: i64 = 48000 * 120
 var _next_voice_id: i64 = 1
 var _captured_pcm: [f64] = []
 
@@ -37,7 +38,7 @@ fn _cue_freq_hz(cue_name: text) -> f64:
     440.0
 
 fn play(s: Sound) -> Result<i64, AudioError>:
-    if s.is_null():
+    if s.is_null() or s.clip_path.contains("\0"):
         return Err(AudioError.missing_file(s.clip_path))
     var gain = s.volume
     if gain < 0.0:
@@ -63,21 +64,29 @@ fn play(s: Sound) -> Result<i64, AudioError>:
         case Err(reason):
             return Err(AudioError.corrupt_file(s.clip_path, reason))
         case Ok(wav):
-            if wav.samples.len() == 0:
+            val n_samples = wav.samples.len() as i64
+            if n_samples == 0:
                 return Err(AudioError.corrupt_file(s.clip_path, "wav contains zero samples"))
             val src_rate = if wav.sample_rate > 0: wav.sample_rate else: AUDIO_SAMPLE_RATE_HZ
             if src_rate == AUDIO_SAMPLE_RATE_HZ:
+                if n_samples > MAX_AUDIO_OUTPUT_SAMPLES:
+                    return Err(AudioError.corrupt_file(s.clip_path, "wav exceeds max sample count"))
                 var i: i64 = 0
-                while i < wav.samples.len():
+                while i < n_samples:
                     _captured_pcm.push((wav.samples[i] as f64) * gain)
                     i = i + 1
             else:
-                val out_count = (wav.samples.len() * AUDIO_SAMPLE_RATE_HZ) / src_rate
+                val max_i64: i64 = 9223372036854775807
+                if n_samples > max_i64 / AUDIO_SAMPLE_RATE_HZ:
+                    return Err(AudioError.corrupt_file(s.clip_path, "wav resample size overflow"))
+                val out_count = (n_samples * AUDIO_SAMPLE_RATE_HZ) / src_rate
+                if out_count <= 0 or out_count > MAX_AUDIO_OUTPUT_SAMPLES:
+                    return Err(AudioError.corrupt_file(s.clip_path, "wav resample output out of bounds"))
                 var j: i64 = 0
                 while j < out_count:
                     var src_idx = (j * src_rate) / AUDIO_SAMPLE_RATE_HZ
-                    if src_idx >= wav.samples.len():
-                        src_idx = wav.samples.len() - 1
+                    if src_idx >= n_samples:
+                        src_idx = n_samples - 1
                     _captured_pcm.push((wav.samples[src_idx] as f64) * gain)
                     j = j + 1
             val vid = _next_voice_id

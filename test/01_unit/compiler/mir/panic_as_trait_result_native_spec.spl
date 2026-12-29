@@ -1,0 +1,178 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/native_trait_conversion.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_optional_coalesce_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Regression spec for `native_panic_as_trait_result_missing_implementation_2026-12-24`.
+
+Verifies that diverging calls (`panic(...)` and `exit(...)`) in functions and
+expressions returning a trait object compile natively and execute both the
+normal value path and the diverging abort/exit path across all control-flow
+forms:
+  1. `match` expression returning `blk` / `panic("missing")`
+  2. `match` arm with explicit `return blk` / `panic("missing")`
+  3. `if val Some(b) = find(n): return b` followed by tail `panic("missing")`
+  4. null-coalesce `find(n) ?? panic("missing")`
+  5. typed let `val d: Def = panic("missing")`
+  6. explicit `return panic("missing")`
+  7. `match` arm with `exit(42)`
+  8. reassigning a trait `var` (`if cond: x = panic("assign-boom")`) without erasing `x`'s trait type on the live branch
+  9. reassigning a trait struct field (`if cond: h.d = panic("field-assign-boom")`) without clobbering the live branch
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+val PANIC_TRAIT_PROG: text = r"""extern fn native_program_case() -> i64
+
+trait Def:
+    fn weight() -> i64
+
+struct Heavy:
+    w: i64
+
+impl Def for Heavy:
+    fn weight() -> i64:
+        self.w
+
+struct Holder:
+    d: Def
+
+struct Pair:
+    a: i64
+    b: i64
+
+fn find(n: i64) -> Def?:
+    if n > 0:
+        return Some(Heavy(w: n))
+    None
+
+fn get_match_expr(n: i64) -> Def:
+    match find(n):
+        case Some(blk): blk
+        case None: panic("missing match_expr")
+
+fn get_match_return(n: i64) -> Def:
+    match find(n):
+        case Some(blk): return blk
+        case None: panic("missing match_return")
+
+fn get_if_val_panic(n: i64) -> Def:
+    if val Some(b) = find(n):
+        return b
+    panic("missing if_val")
+
+fn get_coalesce_panic(n: i64) -> Def:
+    find(n) ?? panic("missing coalesce")
+
+fn get_let_panic(n: i64) -> Def:
+    if val Some(b) = find(n):
+        return b
+    val d: Def = panic("missing let_decl")
+    d
+
+fn get_return_panic(n: i64) -> Def:
+    if val Some(b) = find(n):
+        return b
+    return panic("missing return_panic")
+
+fn get_match_exit(n: i64) -> Def:
+    match find(n):
+        case Some(blk): blk
+        case None: exit(42)
+
+fn assign_trait_var_or_panic(cond: bool) -> i64:
+    var x: Def = Heavy(w: 9)
+    if cond:
+        x = panic("assign-boom")
+    x.weight()
+
+fn assign_inferred_trait_var_or_panic(cond: bool) -> i64:
+    var x = get_match_expr(9)
+    if cond:
+        x = panic("assign-inferred-boom")
+    x.weight()
+
+fn assign_struct_array_or_panic(cond: bool) -> i64:
+    var xs = [Pair(a: 1, b: 9)]
+    if cond:
+        xs = panic("assign-arr-boom")
+    xs[0].b
+
+fn assign_struct_var_or_panic(cond: bool) -> i64:
+    var p = Pair(a: 1, b: 9)
+    if cond:
+        p = panic("assign-struct-boom")
+    p.b
+
+fn assign_trait_field_or_panic(cond: bool) -> i64:
+    var h = Holder(d: Heavy(w: 9))
+    if cond:
+        h.d = panic("field-assign-boom")
+    h.d.weight()
+
+fn main() -> i64:
+    val c = native_program_case()
+    if c == 0:
+        val w1 = get_match_expr(9).weight()
+        val w2 = get_match_return(9).weight()
+        val w3 = get_if_val_panic(9).weight()
+        val w4 = get_coalesce_panic(9).weight()
+        val w5 = get_let_panic(9).weight()
+        val w6 = get_return_panic(9).weight()
+        val w7 = get_match_exit(9).weight()
+        val w8 = assign_trait_var_or_panic(false)
+        val w9 = assign_trait_field_or_panic(false)
+        val w10 = assign_inferred_trait_var_or_panic(false)
+        val w11 = assign_struct_array_or_panic(false)
+        val w12 = assign_struct_var_or_panic(false)
+        print "{w1} {w2} {w3} {w4} {w5} {w6} {w7} {w8} {w9} {w10} {w11} {w12}"
+        return 0
+    if c == 1: print "{get_match_expr(0).weight()}"
+    if c == 2: print "{get_match_return(0).weight()}"
+    if c == 3: print "{get_if_val_panic(0).weight()}"
+    if c == 4: print "{get_coalesce_panic(0).weight()}"
+    if c == 5: print "{get_let_panic(0).weight()}"
+    if c == 6: print "{get_return_panic(0).weight()}"
+    if c == 7: print "{get_match_exit(0).weight()}"
+    if c == 8: print "{assign_trait_var_or_panic(true)}"
+    if c == 9: print "{assign_trait_field_or_panic(true)}"
+    if c == 10: print "{assign_inferred_trait_var_or_panic(true)}"
+    if c == 11: print "{assign_struct_array_or_panic(true)}"
+    if c == 12: print "{assign_struct_var_or_panic(true)}"
+    0
+"""
+
+describe "Native panic() and exit() as trait-returning expressions":
+    if host_os() != "linux":
+        skip("builds and runs trait-returning functions with panic() and exit()", "the link line uses Linux linker flags")
+    else:
+        it "builds natively and returns the trait weight on Some across all forms":
+            expect(native_program_build(PANIC_TRAIT_PROG, "panic_as_trait_result_native")).to_equal("")
+            expect(native_program_run_case("panic_as_trait_result_native", 0)).to_equal("9 9 9 9 9 9 9 9 9 9 9 9\n")
+
+        it "aborts with non-zero exit and message on None across every panic form":
+            val cases = [
+                (1, "missing match_expr"),
+                (2, "missing match_return"),
+                (3, "missing if_val"),
+                (4, "missing coalesce"),
+                (5, "missing let_decl"),
+                (6, "missing return_panic"),
+                (8, "assign-boom"),
+                (9, "field-assign-boom"),
+                (10, "assign-inferred-boom"),
+                (11, "assign-arr-boom"),
+                (12, "assign-struct-boom")]
+            for (c, msg) in cases:
+                val out = native_program_run_case("panic_as_trait_result_native", c)
+                expect(out).to_start_with("exit ")
+                expect(out).to_contain(msg)
+
+        it "exits with the requested status code on None for exit() in a trait arm":
+            val out = native_program_run_case("panic_as_trait_result_native", 7)
+            expect(out).to_start_with("exit 42 ")

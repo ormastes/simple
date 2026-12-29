@@ -1,0 +1,168 @@
+use std.spec.*
+use std.nogc_sync_mut.replay.codec.{encode_entry, encode_entries, decode_entry, decode_entries}
+use std.nogc_sync_mut.replay.event_kinds.{ReplayEntry}
+use std.nogc_sync_mut.replay.vm.qemu_bridge.{qmp_monitor_command_json, QemuBridge}
+use std.nogc_sync_mut.replay.adapters.qemu_replay_adapter.{QemuReplayAdapter}
+use std.nogc_sync_mut.replay.adapters.execution_replay.{ExecutionReplayHook}
+use std.nogc_sync_mut.replay.adapters.test_runner_replay.{TestRunnerReplayAdapter, TestReplayMode}
+use std.nogc_sync_mut.replay.container.checkpoint_format.{
+    ContainerCheckpoint, decode_checkpoint, decode_text
+}
+use std.nogc_sync_mut.replay.process.checkpoint.{
+    CheckpointManager, PageCheckpoint, save_process_checkpoint, restore_process_checkpoint,
+    parse_hex, hex_to_bytes
+}
+use std.nogc_sync_mut.replay.process.recorder.{extract_retval, extract_pid, extract_exit_code}
+use std.nogc_sync_mut.replay.trace_format.{TraceManifest, TracePackage}
+use std.nogc_sync_mut.replay.binary_io.{replay_ensure_dir, replay_write_text, replay_read_text, replay_write_bytes_i32}
+use std.nogc_sync_mut.replay.vm.vmem.{VirtualMemory}
+use std.nogc_sync_mut.replay.vm.devices.block.{VirtualBlock}
+use std.nogc_sync_mut.replay.semantic.scenario_correlator.{ScenarioCorrelator}
+
+describe "Replay hardening":
+    it "round-trips ReplayEntry batch encoding linearly":
+        val e1 = ReplayEntry(
+            event_id: 1, logical_time: 10, thread_id: 2, process_id: 3,
+            cpu_id: 0, kind: 4, flags: 5,
+            payload_a: 11, payload_b: 22, payload_c: 33, payload_d: 44, crc32: 99
+        )
+        val e2 = ReplayEntry(
+            event_id: 2, logical_time: 20, thread_id: 2, process_id: 3,
+            cpu_id: 1, kind: 4, flags: 0,
+            payload_a: 55, payload_b: 66, payload_c: 77, payload_d: 88, crc32: 100
+        )
+        val encoded = encode_entries([e1, e2])
+        expect(encoded.len()).to_equal(160)
+        val decoded = decode_entries(encoded)
+        expect(decoded.len()).to_equal(2)
+        expect(decoded[0].event_id).to_equal(1)
+        expect(decoded[0].payload_d).to_equal(44)
+        expect(decoded[0].crc32).to_equal(99)
+        expect(decoded[1].event_id).to_equal(2)
+        expect(decoded[1].payload_a).to_equal(55)
+        expect(decoded[1].crc32).to_equal(100)
+
+    it "escapes special characters in QMP monitor JSON commands":
+        val json = qmp_monitor_command_json("savevm a\"b\\c\nd")
+        expect(json).to_contain("a\\\"b\\\\c\\nd")
+        expect(json.contains("\n")).to_equal(false)
+
+    it "rejects unsafe QMP sockets and snapshot names":
+        val bridge = QemuBridge.create("/tmp/qmp;id.sock", 1234)
+        match bridge.connect():
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("invalid QMP socket")
+
+        var ok_bridge = QemuBridge.create("/tmp/valid.sock", 1234)
+        ok_bridge.connected = true
+        match ok_bridge.save_vm_snapshot("bad;name"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("invalid snapshot name")
+
+    it "rejects out-of-range gdb_port in QemuReplayAdapter":
+        var adapter = QemuReplayAdapter.create_from_backend("/tmp/valid.sock", 0)
+        match adapter.reverse_step():
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("invalid gdb_port")
+        var adapter2 = QemuReplayAdapter.create_from_backend("/tmp/valid.sock", 70000)
+        match adapter2.reverse_continue():
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("invalid gdb_port")
+
+    it "rejects malformed counts and negative lengths in checkpoint decoder":
+        # Magic "SCC\0", version 1, id 1, ts lo/hi, overlay 0, proc_count = -5
+        val neg_proc = [0x53434300, 1, 1, 0, 0, 0, -5]
+        match decode_checkpoint(neg_proc):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("invalid process count")
+
+        # proc_count = 999999 exceeds data length
+        val huge_proc = [0x53434300, 1, 1, 0, 0, 0, 999999]
+        match decode_checkpoint(huge_proc):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("invalid process count")
+
+        expect(decode_text([5, 65, 66], 0)).to_equal("")
+        expect(decode_text([2, 65, 66], 0)).to_equal("AB")
+
+    it "guards replay binary_io paths against empty and NUL bytes":
+        expect(replay_ensure_dir("")).to_equal(false)
+        expect(replay_ensure_dir("/tmp/a\0b")).to_equal(false)
+        expect(replay_write_text("", "x")).to_equal(false)
+        expect(replay_write_text("/tmp/a\0b", "x")).to_equal(false)
+        expect(replay_write_bytes_i32("", [1])).to_equal(false)
+        match replay_read_text("/tmp/a\0b"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("invalid")
+
+    it "guards process checkpoint pid, page bounds, hex overflow, and invalid hex":
+        val mgr = CheckpointManager.create()
+        match save_process_checkpoint(mgr, 0, 0):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("invalid pid")
+
+        var cp = PageCheckpoint.create(1, 0)
+        cp.add_dirty_page(4096, [300])
+        match restore_process_checkpoint(cp, 1):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("invalid byte value")
+
+        expect(hex_to_bytes("41zz").len()).to_equal(1)
+        expect(hex_to_bytes("41zz")[0]).to_equal(0x41)
+        val huge_hex = parse_hex("FFFFFFFFFFFFFFFFFFFF")
+        expect(huge_hex).to_be_greater_than(0)
+
+    it "parses strace pid, exit code, and retval cleanly":
+        expect(extract_pid("12345 12:00:00 write(1) = 5")).to_equal(12345)
+        expect(extract_exit_code("12345 +++ exited with 42 +++")).to_equal(42)
+        expect(extract_retval("12345 open() = -2")).to_equal(-2)
+        expect(extract_retval("12345 open() = 12-34")).to_equal(12)
+
+    it "escapes SDN fields and clamps negative counts in TraceManifest":
+        var m = TraceManifest.create("x86_64", "proc\"ess\ninjected: 1")
+        m.event_count = -3
+        val sdn = m.to_sdn()
+        expect(sdn).to_contain("proc\\\"ess\\ninjected: 1")
+        match TraceManifest.from_sdn(sdn):
+            case Ok(parsed):
+                expect(parsed.event_count).to_equal(0)
+            case Err(_):
+                expect(false).to_equal(true)
+
+        var pkg = TracePackage.create("/tmp/s64_pkg_test", "qemu", "x86_64")
+        match pkg.add_checkpoint(-1, [1]):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(msg): expect(msg).to_contain("invalid checkpoint id")
+
+    it "guards VirtualMemory and VirtualBlock invalid sizes and widths":
+        var vm_bad = VirtualMemory.create(1024, 0)
+        expect(vm_bad.size).to_equal(0)
+        var vm = VirtualMemory.create(64, 16)
+        expect(vm.read(0, 9)).to_equal(0)
+        expect(vm.read(0, 0)).to_equal(0)
+        vm.write(0, 42, 4)
+        expect(vm.read(0, 4)).to_equal(42)
+        vm.load_binary(-1, [1, 2, 3])
+        expect(vm.read_byte(0)).to_equal(42)
+
+        val blk = VirtualBlock.create("d0", 1, -5)
+        expect(blk.sectors.len()).to_equal(0)
+
+    it "formats ScenarioCorrelator summary cleanly":
+        var corr = ScenarioCorrelator.from_scenario("demo")
+        corr.add_step("open", 1, 2)
+        corr.add_step("close", 3, 4)
+        val s = corr.summary()
+        expect(s).to_contain("Scenario: demo")
+        expect(s).to_contain("Steps: 2")
+        expect(s).to_contain("[0] open")
+        expect(s).to_contain("[1] close")
+
+    it "rejects traversal paths in ExecutionReplayHook and TestRunnerReplayAdapter":
+        var hook = ExecutionReplayHook.create("../escape")
+        hook.start_recording()
+        hook.record_execution_start("echo", "hi", "sync")
+        hook.save_trace()
+        var tr = TestRunnerReplayAdapter.create(TestReplayMode.Replay, "/tmp")
+        tr.replay_test("../escape")
+        expect(tr.list_recorded_traces().len()).to_equal(0)

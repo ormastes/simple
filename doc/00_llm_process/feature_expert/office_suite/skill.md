@@ -169,6 +169,10 @@ there. `src/app/office/` here is a frozen copy.
   while the compiled app worked (`zip_write_roundtrip_spec.spl`).
 - Tauri plugins keep the first Android activity; after a font-size change its
   back event is lost, so `MainActivity.kt` handles back itself.
+- Native desktop builds: formulas must import `std.linalg.dense`, not
+  `std.linalg`. The latter pulls in `rt_torch_*`, and the link fails after the
+  whole compile (`formula.spl`, simple-ide #46). The build also needs
+  `src/runtime/` in the checkout or an ancestor folder.
 
 ## Affected layers
 

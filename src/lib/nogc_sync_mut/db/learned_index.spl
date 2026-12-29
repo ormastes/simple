@@ -56,8 +56,9 @@ fn learned_segment_build(keys: [i64], row_ids: [i64], opt_in: bool) -> LearnedSe
 fn learned_segment_lookup_exact(idx: LearnedSegmentIndex, key: i64) -> [i64]:
     val probe = learned_segment_probe(idx, key)
     var result: [i64] = []
-    var i = probe.start
-    while i < probe.end:
+    val limit = if probe.end < idx.row_ids.len(): probe.end else: idx.row_ids.len()
+    var i = if probe.start >= 0: probe.start else: 0
+    while i < limit and i < idx.keys.len():
         if idx.keys[i as i32] == key:
             result.push(idx.row_ids[i as i32])
         i = i + 1
@@ -81,8 +82,9 @@ fn learned_segment_probe(idx: LearnedSegmentIndex, key: i64) -> LearnedSegmentPr
 
 fn learned_segment_lookup_exact_fallback(idx: LearnedSegmentIndex, key: i64) -> [i64]:
     var result: [i64] = []
+    val limit = if idx.keys.len() < idx.row_ids.len(): idx.keys.len() else: idx.row_ids.len()
     var i = 0
-    while i < idx.keys.len():
+    while i < limit:
         if idx.keys[i as i32] == key:
             result.push(idx.row_ids[i as i32])
         i = i + 1
@@ -99,11 +101,21 @@ fn learned_segment_keys_sorted(keys: [i64]) -> bool:
     true
 
 fn learned_segment_predict_position_raw(key: i64, min_key: i64, max_key: i64, count: i64) -> i64:
-    if count <= 1 or max_key == min_key:
+    if count <= 1 or max_key <= min_key:
         return 0
-    val numerator = (key - min_key) * (count - 1)
-    val denominator = max_key - min_key
-    var predicted = numerator / denominator
+    if key <= min_key:
+        return 0
+    if key >= max_key:
+        return count - 1
+    val span = (max_key as u64) - (min_key as u64)
+    val delta = (key as u64) - (min_key as u64)
+    val scale = (count - 1) as u64
+    var predicted: i64 = 0
+    if scale > 0u64 and delta <= 0xFFFFFFFFFFFFFFFFu64 / scale:
+        predicted = ((delta * scale) / span) as i64
+    else:
+        val ratio = (delta as f64) / (span as f64)
+        predicted = (ratio * ((count - 1) as f64)) as i64
     if predicted < 0:
         predicted = 0
     if predicted >= count:
@@ -112,6 +124,8 @@ fn learned_segment_predict_position_raw(key: i64, min_key: i64, max_key: i64, co
 
 fn learned_abs_i64(value: i64) -> i64:
     if value < 0:
+        if value == -9223372036854775807 - 1:
+            return 9223372036854775807
         return 0 - value
     value
 

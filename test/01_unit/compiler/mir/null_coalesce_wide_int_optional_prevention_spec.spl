@@ -1,0 +1,111 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_payload_int_widening_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_optional_coalesce_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Exhaustive optional integer widening/narrowing coalesce prevention
+
+Prevention spec for `native_null_coalesce_wide_int_default_wraps_into_narrow_optional_2026-12-26`:
+Exhaustively verifies all 64 pairs of `(i8, i16, i32, i64, u8, u16, u32, u64)`
+for lossless fitting, E1003 narrowing diagnostics, float join widening, and
+non-integer passthrough (no spurious E1003).
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.mir._MirLoweringExpr.enum_payload_int_widening_v1.{
+    enum_payload_int_fits_v1,
+    enum_payload_int_type_name_v1,
+    null_coalesce_optional_int_narrowing_message_v1,
+    null_coalesce_optional_scalar_join_v1
+}
+
+fn int_ty(bits: i64, signed: bool) -> HirType:
+    HirType(kind: HirTypeKind.Int(bits, signed), span: Span.empty())
+
+fn float_ty(bits: i64) -> HirType:
+    HirType(kind: HirTypeKind.Float(bits), span: Span.empty())
+
+fn expected_fits(lb: i64, ls: bool, rb: i64, rs: bool) -> bool:
+    if ls and rs: return lb >= rb
+    if not ls and not rs: return lb >= rb
+    if ls and not rs: return lb > rb
+    false
+
+describe "optional integer coalesce widening/narrowing prevention":
+    it "enforces exact lossless fitting across the entire 8x8 signed/unsigned matrix":
+        val widths = [8, 16, 32, 64]
+        val signs = [true, false]
+        var checked = 0
+        var allowed = 0
+        var rejected = 0
+        for ls in signs:
+            for lb in widths:
+                val left = int_ty(lb, ls)
+                val left_name = enum_payload_int_type_name_v1(left)
+                for rs in signs:
+                    for rb in widths:
+                        val right = int_ty(rb, rs)
+                        val right_name = enum_payload_int_type_name_v1(right)
+                        val want = expected_fits(lb, ls, rb, rs)
+                        expect(enum_payload_int_fits_v1(left, right)).to_equal(want)
+                        val msg = null_coalesce_optional_int_narrowing_message_v1(left, right)
+                        val joined = null_coalesce_optional_scalar_join_v1(left, right)
+                        if want:
+                            expect(msg).to_be_nil()
+                            expect(joined != None).to_equal(true)
+                            allowed = allowed + 1
+                        else:
+                            expect(msg != None).to_equal(true)
+                            val err_text = msg ?? ""
+                            expect(err_text).to_contain("E1003")
+                            expect(err_text).to_contain(left_name + "?")
+                            expect(err_text).to_contain(right_name + "?")
+                            expect(joined).to_be_nil()
+                            rejected = rejected + 1
+                        checked = checked + 1
+        expect(checked).to_equal(64)
+        expect(allowed).to_equal(26)
+        expect(rejected).to_equal(38)
+
+    it "rejects every signed-into-unsigned and same-width unsigned-into-signed pair":
+        # Signed into unsigned (negative values cannot fit):
+        expect(enum_payload_int_fits_v1(int_ty(8, false), int_ty(8, true))).to_equal(false)
+        expect(enum_payload_int_fits_v1(int_ty(16, false), int_ty(8, true))).to_equal(false)
+        expect(enum_payload_int_fits_v1(int_ty(64, false), int_ty(8, true))).to_equal(false)
+        expect(enum_payload_int_fits_v1(int_ty(64, false), int_ty(64, true))).to_equal(false)
+
+        # Same-width unsigned into signed (top bit overflows signed range):
+        expect(enum_payload_int_fits_v1(int_ty(8, true), int_ty(8, false))).to_equal(false)
+        expect(enum_payload_int_fits_v1(int_ty(16, true), int_ty(16, false))).to_equal(false)
+        expect(enum_payload_int_fits_v1(int_ty(32, true), int_ty(32, false))).to_equal(false)
+        expect(enum_payload_int_fits_v1(int_ty(64, true), int_ty(64, false))).to_equal(false)
+
+    it "widens mixed float optional joins to f64 and emits no E1003 on non-int pairs":
+        val f32_t = float_ty(32)
+        val f64_t = float_ty(64)
+        val str_t = HirType(kind: HirTypeKind.Str, span: Span.empty())
+        val any_t = HirType(kind: HirTypeKind.Any, span: Span.empty())
+        val u8_t = int_ty(8, false)
+
+        val j1 = null_coalesce_optional_scalar_join_v1(f32_t, f64_t)
+        expect(j1 != None).to_equal(true)
+        var j1_is_f64 = false
+        if val Some(t1) = j1:
+            match t1.kind:
+                case HirTypeKind.Float(64): j1_is_f64 = true
+                case _: ()
+        expect(j1_is_f64).to_equal(true)
+
+        val j2 = null_coalesce_optional_scalar_join_v1(f64_t, f32_t)
+        var j2_is_f64 = false
+        if val Some(t2) = j2:
+            match t2.kind:
+                case HirTypeKind.Float(64): j2_is_f64 = true
+                case _: ()
+        expect(j2_is_f64).to_equal(true)
+
+        expect(null_coalesce_optional_int_narrowing_message_v1(any_t, str_t)).to_be_nil()
+        expect(null_coalesce_optional_int_narrowing_message_v1(u8_t, str_t)).to_be_nil()
+        expect(null_coalesce_optional_int_narrowing_message_v1(f32_t, f64_t)).to_be_nil()

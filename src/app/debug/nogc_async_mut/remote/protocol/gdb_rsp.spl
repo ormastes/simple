@@ -5,6 +5,11 @@
 use std.nogc_async_mut.net.tcp.TcpStream
 use std.common.string_core.{char_from_code}
 
+val GDB_RSP_MAX_MEMORY_READ: i32 = 16777216
+
+fn _rsp_has_ctrl(value: text) -> bool:
+    value.contains("\0") or value.contains("\r") or value.contains("\n")
+
 class GdbRspClient:
     host: text
     port: i32
@@ -14,6 +19,10 @@ class GdbRspClient:
 
 impl GdbRspClient:
     static fn connect(host: text, port: i32) -> Result<GdbRspClient, text>:
+        if host.trim() == "" or _rsp_has_ctrl(host) or host.contains(" ") or host.contains("\t"):
+            return Err("invalid RSP host")
+        if port <= 0 or port > 65535:
+            return Err("invalid RSP port: {port}")
         val addr = "{host}:{port}"
         val stream = TcpStream.connect(addr)
         match stream:
@@ -63,7 +72,7 @@ impl GdbRspClient:
         val hi = sum / 16
         val lo = sum % 16
         val hex_digits = "0123456789abcdef"
-        "{hex_digits.slice(hi, hi + 1)}{hex_digits.slice(lo, lo + 1)}"
+        "{hex_digits.substring(hi, hi + 1)}{hex_digits.substring(lo, lo + 1)}"
 
     static fn encode_packet(data: text) -> text:
         val cs = GdbRspClient.compute_checksum(data)
@@ -103,24 +112,26 @@ impl GdbRspClient:
                 Err("RSP: not connected")
 
     static fn parse_response(raw: text) -> text:
+        val n = raw.byte_len()
         var start = 0
-        while start < raw.len() and raw.slice(start, start + 1) != "$":
+        while start < n and raw.byte_at(start) != 36:
             start = start + 1
-        if start >= raw.len():
+        if start >= n:
             return raw
         start = start + 1
         var end = start
-        while end < raw.len() and raw.slice(end, end + 1) != "#":
+        while end < n and raw.byte_at(end) != 35:
             end = end + 1
-        raw.slice(start, end)
+        raw.substring(start, end)
 
     fn read_registers() -> Result<Dict<text, i64>, text>:
         val resp = self.send_packet("g")?
         var regs: Dict<text, i64> = {}
         var offset = 0
         var reg_idx = 0
-        while offset + 16 <= resp.len():
-            val hex_val = resp.slice(offset, offset + 16)
+        val n = resp.byte_len()
+        while offset + 16 <= n:
+            val hex_val = resp.substring(offset, offset + 16)
             val le_val = GdbRspClient._hex_le_to_i64(hex_val)
             regs["r{reg_idx}"] = le_val
             offset = offset + 16
@@ -132,14 +143,19 @@ impl GdbRspClient:
         self.send_packet("P{index}={hex_val}")
 
     fn read_memory(addr: i64, size: i32) -> Result<[i32], text>:
+        if size < 0 or size > GDB_RSP_MAX_MEMORY_READ:
+            return Err("invalid RSP memory read size: {size}")
+        if size == 0:
+            return Ok([])
         val hex_addr = GdbRspClient._i64_to_hex(addr)
         val resp = self.send_packet("m{hex_addr},{size}")?
         if resp.starts_with("E"):
             return Err("RSP memory read error: {resp}")
         var result: [i32] = []
         var i = 0
-        while i + 2 <= resp.len():
-            val byte_hex = resp.slice(i, i + 2)
+        val n = resp.byte_len()
+        while i + 2 <= n:
+            val byte_hex = resp.substring(i, i + 2)
             val byte_val = GdbRspClient._hex_to_i32(byte_hex)
             result.push(byte_val)
             i = i + 2
@@ -147,9 +163,10 @@ impl GdbRspClient:
 
     fn write_memory(addr: i64, data: [i32]) -> Result<text, text>:
         val hex_addr = GdbRspClient._i64_to_hex(addr)
-        var hex_data = ""
+        var hex_parts: [text] = []
         for byte in data:
-            hex_data = hex_data + GdbRspClient._i32_to_hex_byte(byte)
+            hex_parts.push(GdbRspClient._i32_to_hex_byte(byte))
+        val hex_data = hex_parts.join("")
         self.send_packet("M{hex_addr},{data.len()}:{hex_data}")
 
     fn continue_exec() -> Result<text, text>:
@@ -207,20 +224,20 @@ impl GdbRspClient:
 
     # Hex conversion utilities
     static fn _bytes_to_text(bytes: [u8]) -> text:
-        var result = ""
+        var parts: [text] = []
         var i = 0
         while i < bytes.len():
             val b = bytes[i] as i64
             if b == 10:
-                result = result + "\n"
+                parts.push("\n")
             elif b == 13:
-                result = result + "\r"
+                parts.push("\r")
             elif b == 9:
-                result = result + "\t"
+                parts.push("\t")
             else:
-                result = result + char_from_code(b)
+                parts.push(char_from_code(b))
             i = i + 1
-        result
+        parts.join("")
 
     static fn _hex_byte_val(b: i32) -> i32:
         if b >= 48 and b <= 57:    # '0'-'9'
@@ -244,38 +261,40 @@ impl GdbRspClient:
         if num == 0:
             return "0"
         val hex_digits = "0123456789abcdef"
-        var result = ""
+        var parts: [text] = []
         var v = num
         while v > 0:
             val digit = v % 16
-            result = "{hex_digits.slice(digit, digit + 1)}{result}"
+            parts.push(hex_digits.substring(digit, digit + 1))
             v = v / 16
-        result
+        parts.reverse()
+        parts.join("")
 
     static fn _i32_to_hex_byte(num: i32) -> text:
         val hex_digits = "0123456789abcdef"
         val hi = (num / 16) % 16
         val lo = num % 16
-        "{hex_digits.slice(hi, hi + 1)}{hex_digits.slice(lo, lo + 1)}"
+        "{hex_digits.substring(hi, hi + 1)}{hex_digits.substring(lo, lo + 1)}"
 
     static fn _hex_le_to_i64(hex: text) -> i64:
         var result: i64 = 0
         var byte_idx = 0
         var i = 0
-        while i + 2 <= hex.len():
-            val byte_val = GdbRspClient._hex_to_i32(hex.slice(i, i + 2))
+        val n = hex.byte_len()
+        while i + 2 <= n and byte_idx < 8:
+            val byte_val = GdbRspClient._hex_to_i32(hex.substring(i, i + 2))
             result = result + (byte_val * (1 << (byte_idx * 8)))
             byte_idx = byte_idx + 1
             i = i + 2
         result
 
     static fn _i64_to_hex_le(num: i64) -> text:
-        var result = ""
+        var parts: [text] = []
         var v = num
         var i = 0
         while i < 8:
             val byte_val = v % 256
-            result = result + GdbRspClient._i32_to_hex_byte(byte_val)
+            parts.push(GdbRspClient._i32_to_hex_byte(byte_val))
             v = v / 256
             i = i + 1
-        result
+        parts.join("")

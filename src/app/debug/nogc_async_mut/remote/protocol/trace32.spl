@@ -2,9 +2,28 @@
 # Communicates with Lauterbach Trace32 via t32rem CLI.
 # Returns parsed data structs (VarInfo, FrameInfo, etc.) matching GdbMiClient.
 
-use app.io.{shell, ProcessResult}
+use std.io.{thread_sleep_ms}
+use std.nogc_async_mut.io.env_ops.{env_get}
+use std.nogc_async_mut.io.process_ops.{process_run}
 use app.debug.coordinator.{VarInfo, FrameInfo, LocationInfo}
 use std.nogc_sync_mut.debug.remote.types.{DebugConfig, DebugError}
+
+val T32_MAX_SLEEP_MS: i64 = 600000
+
+fn _t32_has_ctrl(value: text) -> bool:
+    value.contains("\0") or value.contains("\r") or value.contains("\n")
+
+fn _t32_is_executable(path: text) -> bool:
+    if path == "" or _t32_has_ctrl(path):
+        return false
+    val (_, _, exit_code) = process_run("test", ["-x", path])
+    exit_code == 0
+
+fn _t32_which(binary: text) -> text:
+    val (stdout, _, exit_code) = process_run("which", [binary])
+    if exit_code == 0:
+        return stdout.trim()
+    ""
 
 # Trace32 client controlling a Trace32 PowerView session via t32rem
 class Trace32Client:
@@ -45,43 +64,47 @@ impl Trace32Client:
     # Find t32rem binary
     static fn find_t32rem() -> text:
         val repo_wrapper = "scripts/t32_remote_cmd.shs"
-        val wrapper_check = shell("test -x '{repo_wrapper}' && echo yes")
-        if wrapper_check.stdout.trim() == "yes":
+        if _t32_is_executable(repo_wrapper):
             return repo_wrapper
 
         # Check T32_PATH env var first
-        val env_check = shell("echo $T32_PATH")
-        val t32_path = env_check.stdout.trim()
-        if t32_path.len() > 0:
+        val t32_path = (env_get("T32_PATH") ?? "").trim()
+        if t32_path.len() > 0 and not _t32_has_ctrl(t32_path):
             val candidate = "{t32_path}/bin/pc_linux64/t32rem"
-            val exists = shell("test -x {candidate} && echo yes")
-            if exists.stdout.trim() == "yes":
+            if _t32_is_executable(candidate):
                 return candidate
 
         # Try system PATH
-        val which = shell("which t32rem 2>/dev/null")
-        if which.exit_code == 0:
-            return which.stdout.trim()
+        val found = _t32_which("t32rem")
+        if found.len() > 0:
+            return found
 
         val bundled = "/opt/t32/bin/pc_linux64/t32rem"
-        val bundled_check = shell("test -x '{bundled}' && echo yes")
-        if bundled_check.stdout.trim() == "yes":
+        if _t32_is_executable(bundled):
             return bundled
 
         ""
 
-    # Execute a t32rem command and return raw output
+    # Execute a t32rem command directly via argv (no shell)
     fn run_command(cmd: text) -> Result<text, text>:
-        val full_cmd = "{self.t32rem_path} {self.host} port={self.port} {cmd}"
-        val result = shell(full_cmd)
-        if result.exit_code != 0:
-            return Err("t32rem error: {result.stderr}")
-        val stdout_trimmed = result.stdout.trim()
-        val stderr_trimmed = result.stderr.trim()
+        if _t32_has_ctrl(self.t32rem_path) or _t32_has_ctrl(self.host) or _t32_has_ctrl(cmd):
+            return Err("t32rem argument contains control characters")
+        if self.host.trim() == "":
+            return Err("t32rem host must not be empty")
+        if self.port <= 0 or self.port > 65535:
+            return Err("t32rem port out of range: {self.port}")
+        val (stdout, stderr, exit_code) = process_run(
+            self.t32rem_path,
+            [self.host, "port={self.port}", cmd]
+        )
+        if exit_code != 0:
+            return Err("t32rem error: {stderr}")
+        val stdout_trimmed = stdout.trim()
+        val stderr_trimmed = stderr.trim()
         val error_text = if stderr_trimmed != "": stderr_trimmed else: stdout_trimmed
         if Trace32Parser.looks_like_error(error_text):
             return Err(error_text)
-        Ok(result.stdout.trim())
+        Ok(stdout_trimmed)
 
     # --- Execution Control ---
 
@@ -199,7 +222,13 @@ impl Trace32Client:
         self.run_command("Trace.Size 8192.")?
         self.run_command("Trace.Arm")?
         self.run_command("Go")?
-        shell("sleep 0.{duration_ms}")
+        var sleep_ms = duration_ms as i64
+        if sleep_ms < 0:
+            sleep_ms = 0
+        if sleep_ms > T32_MAX_SLEEP_MS:
+            sleep_ms = T32_MAX_SLEEP_MS
+        if sleep_ms > 0:
+            thread_sleep_ms(sleep_ms)
         self.run_command("Break")?
         self.run_command("Trace.List")
 
@@ -208,7 +237,7 @@ impl Trace32Client:
         self.run_command("COVerage.Reset")?
         self.run_command("COVerage.Add {module}")?
         self.run_command("Go")?
-        shell("sleep 1")
+        thread_sleep_ms(1000)
         self.run_command("Break")?
         self.run_command("COVerage.ListFunc")
 
@@ -293,16 +322,16 @@ impl Trace32Client:
 class Trace32Parser:
 
     static fn to_lower_ascii(s: text) -> text:
-        var result = ""
+        var parts: [text] = []
         var i = 0
         while i < s.len():
             val ch = s[i:i + 1]
             if ch >= "A" and ch <= "Z":
-                result = result + ch.lower()
+                parts.push(ch.lower())
             else:
-                result = result + ch
+                parts.push(ch)
             i = i + 1
-        result
+        parts.join("")
 
     static fn text_contains(hay: text, needle: text) -> bool:
         if needle.len() > hay.len():
@@ -430,14 +459,16 @@ class Trace32Parser:
             val trimmed = line.trim()
             if trimmed.len() == 0:
                 continue
-            # Skip address prefix (before colon)
-            # index_of returns a plain i64 with -1 for not-found, not an Option.
-            val colon_idx = trimmed.index_of(":")
+            # Skip address prefix (before first colon)
+            val colon_parts = trimmed.split(":")
             var data_part = trimmed
-            if colon_idx >= 0:
-                val after = colon_idx + 1
-                if after < trimmed.len():
-                    data_part = trimmed.slice(after, trimmed.byte_len())
+            if colon_parts.len() >= 2:
+                var rest_parts: [text] = []
+                var pi = 1
+                while pi < colon_parts.len():
+                    rest_parts.push(colon_parts[pi])
+                    pi = pi + 1
+                data_part = rest_parts.join(":")
 
             val parts = Trace32Parser.split_whitespace(data_part.trim())
             for part in parts:
@@ -452,7 +483,9 @@ class Trace32Parser:
     static fn parse_register_value(raw: text) -> Result<i64, text>:
         val trimmed = raw.trim()
         if trimmed.starts_with("0x") or trimmed.starts_with("0X"):
-            val hex_str = trimmed.slice(2, trimmed.byte_len())
+            val hex_str = trimmed[2:]
+            if hex_str.len() == 0:
+                return Err("cannot parse register value: {trimmed}")
             var value: i64 = 0
             for ch in hex_str:
                 val digit = Trace32Parser.hex_char_to_int(ch)

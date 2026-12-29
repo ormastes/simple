@@ -1,0 +1,78 @@
+"""Unit regression coverage for nogc_sync_mut/sosix input, bound, and overflow checks."""
+
+use std.spec.{describe, it, expect}
+use std.common.contracts.sosix.containment_v1.{SosixContainFlagV1, SosixContainMillisV1}
+use std.nogc_sync_mut.sosix.app_container_types_v1.{SosixAppSandboxRequestV1}
+use std.nogc_sync_mut.sosix.memory_executable_v1.{sosix_memory_digest_matches_v1}
+use std.nogc_sync_mut.sosix.readonly_share_v1.{sosix_fs_link_readonly_v1, sosix_fs_copy_readonly_v1}
+use std.nogc_sync_mut.sosix.host_process_launch.{sosix_launch_background_script_for_host}
+use std.nogc_sync_mut.sosix.freebsd.x86_64.containment_abi_v1.{
+    freebsd_parse_stat_dev_ino_v1, freebsd_parse_stat_mode_flags_v1, freebsd_parse_rctl_metrics_v1}
+use std.nogc_sync_mut.sosix.freebsd_contain_helpers_v1.{freebsd_app_sandbox_request_reason_v1}
+use std.nogc_sync_mut.sosix.mux.config_v1.{mux_sosix_error_v1}
+use std.common.contracts.mux.core_v1.{MuxErrorKindV1, MuxCommitStateV1}
+use std.nogc_sync_mut.sosix.windows.credman_abi_v1.{
+    windows_credman_store_generic_v1, windows_credman_load_generic_v1, windows_credman_delete_generic_v1}
+
+describe "sosix hardening regressions":
+    it "rejects invalid or wrong-byte-length digests in sosix_memory_digest_matches_v1":
+        var zeros: [u8] = []
+        var i = 0
+        while i < 32:
+            zeros.push(0u8)
+            i = i + 1
+        var hex64 = ""
+        var j = 0
+        while j < 64:
+            hex64 = hex64 + "0"
+            j = j + 1
+        expect(sosix_memory_digest_matches_v1(zeros, hex64)).to_equal(true)
+        expect(sosix_memory_digest_matches_v1(zeros, "0000")).to_equal(false)
+        # 64 characters with a multi-byte UTF-8 rune has byte_len() > 64.
+        var non_ascii = "é"
+        var k = 1
+        while k < 64:
+            non_ascii = non_ascii + "0"
+            k = k + 1
+        expect(sosix_memory_digest_matches_v1(zeros, non_ascii)).to_equal(false)
+
+    it "rejects NUL bytes, identical paths, and trailing slashes in readonly share helpers":
+        expect(sosix_fs_link_readonly_v1("/tmp/a\0b", "/tmp/c", SosixContainFlagV1(false)).reason).to_equal("share-path-empty")
+        expect(sosix_fs_link_readonly_v1("/tmp/a", "/tmp/c\0d", SosixContainFlagV1(false)).reason).to_equal("share-path-empty")
+        expect(sosix_fs_copy_readonly_v1("/tmp/a\0b", "/tmp/c").reason).to_equal("share-path-empty")
+        expect(sosix_fs_copy_readonly_v1("/tmp/same", "/tmp/same").reason).to_equal("share-path-same")
+        expect(sosix_fs_copy_readonly_v1("/tmp/src", "/tmp/dir/").reason).to_equal("share-destination-parent-missing")
+
+    it "rejects empty, NUL, and unsupported hosts in background script launch":
+        expect(sosix_launch_background_script_for_host("linux", "")).to_equal("")
+        expect(sosix_launch_background_script_for_host("linux", "/tmp/a\0.sh")).to_equal("")
+        expect(sosix_launch_background_script_for_host("plan9", "/tmp/a.sh")).to_equal("unsupported")
+
+    it "rejects overflowing decimal, octal, and hex fields in FreeBSD stat/rctl parsers":
+        expect(freebsd_parse_stat_dev_ino_v1("99999999999999999999999:1").is_err()).to_equal(true)
+        expect(freebsd_parse_stat_dev_ino_v1("1:99999999999999999999999").is_err()).to_equal(true)
+        expect(freebsd_parse_stat_mode_flags_v1("77777777777777777777777:0:").is_err()).to_equal(true)
+        expect(freebsd_parse_stat_mode_flags_v1("0644:0xfffffffffffffffff:").is_err()).to_equal(true)
+        val metrics = freebsd_parse_rctl_metrics_v1("memoryuse=99999999999999999999999\nmaxproc=7\n")
+        expect(metrics.memoryuse_bytes).to_equal(0)
+        expect(metrics.maxproc).to_equal(7)
+
+    it "deduplicates granted dirs via Dict in FreeBSD app sandbox validator":
+        val dup_req = SosixAppSandboxRequestV1(scope: "s1", program: "/bin/true", args: [],
+            directory: "/tmp/w", readonly_dirs: ["/tmp/w"], writable_dirs: ["/tmp/w"],
+            stdout_path: "/tmp/o", stderr_path: "/tmp/e", wall: SosixContainMillisV1(1000))
+        expect(freebsd_app_sandbox_request_reason_v1(dup_req, false)).to_equal("app-sandbox-request-invalid")
+        val ok_req = SosixAppSandboxRequestV1(scope: "s1", program: "/bin/true", args: [],
+            directory: "/tmp/w", readonly_dirs: ["/tmp/r"], writable_dirs: ["/tmp/w"],
+            stdout_path: "/tmp/o", stderr_path: "/tmp/e", wall: SosixContainMillisV1(1000))
+        expect(freebsd_app_sandbox_request_reason_v1(ok_req, false)).to_equal("")
+
+    it "uses None for missing observed_revision in mux_sosix_error_v1":
+        val err = mux_sosix_error_v1(MuxErrorKindV1.InvalidRequest, "bad", 1u64, MuxCommitStateV1.NotApplied, false)
+        expect(err.observed_revision.is_none()).to_equal(true)
+
+    it "rejects NUL bytes in Windows CredMan target and username inputs":
+        expect(windows_credman_store_generic_v1("bad\0target", "user", "secret")).to_equal(false)
+        expect(windows_credman_store_generic_v1("target", "bad\0user", "secret")).to_equal(false)
+        expect(windows_credman_load_generic_v1("bad\0target").is_err()).to_equal(true)
+        expect(windows_credman_delete_generic_v1("bad\0target")).to_equal(false)

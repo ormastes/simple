@@ -67,26 +67,28 @@ struct RowBitmap:
     words: [u32]
 
     static fn empty(row_count: i64) -> RowBitmap:
-        val word_count = row_bitmap_word_count(row_count)
-        RowBitmap(row_count: row_count, words: [0u32; word_count])
+        val safe_rows = if row_count > 0: row_count else: 0
+        val word_count = row_bitmap_word_count(safe_rows)
+        RowBitmap(row_count: safe_rows, words: [0u32; word_count])
 
     static fn full(row_count: i64) -> RowBitmap:
-        val word_count = row_bitmap_word_count(row_count)
+        val safe_rows = if row_count > 0: row_count else: 0
+        val word_count = row_bitmap_word_count(safe_rows)
         if word_count == 0:
-            return RowBitmap(row_count: row_count, words: [])
+            return RowBitmap(row_count: safe_rows, words: [])
         var words: [u32] = [0u32; word_count]
-        val full_words = row_count / 32
+        val full_words = safe_rows / 32
         var idx = 0
         while idx < full_words:
             words[idx as i32] = 0xFFFFFFFFu32
             idx = idx + 1
-        val tail_bits = row_count % 32
+        val tail_bits = safe_rows % 32
         if tail_bits > 0:
             var bit = 0
             while bit < tail_bits:
                 words[full_words as i32] = words[full_words as i32] | (1u32 << (bit as u32))
                 bit = bit + 1
-        RowBitmap(row_count: row_count, words: words)
+        RowBitmap(row_count: safe_rows, words: words)
 
     me fn set(idx: i64):
         if idx < 0 or idx >= self.row_count:
@@ -113,12 +115,13 @@ struct RowBitmap:
 
     fn count() -> i64:
         var total = 0
-        val word_limit = row_bitmap_word_count(self.row_count)
+        val expected_words = row_bitmap_word_count(self.row_count)
+        val word_limit = row_bitmap_min_words(expected_words, self.words.len())
         val tail_bits = self.row_count % 32
         var word_idx = 0
         while word_idx < word_limit:
             var word = self.words[word_idx as i32]
-            if tail_bits > 0 and word_idx == word_limit - 1:
+            if tail_bits > 0 and word_idx == expected_words - 1:
                 word = word & row_bitmap_tail_mask(tail_bits)
             total = total + popcount_u32(word)
             word_idx = word_idx + 1
@@ -197,9 +200,12 @@ fn row_bitmap_and_words(lhs: [u32], rhs: [u32], limit: i64) -> [u32]:
     _scalar_row_bitmap_and_words(lhs, rhs, limit)
 
 fn _scalar_row_bitmap_and_words(lhs: [u32], rhs: [u32], limit: i64) -> [u32]:
+    if limit <= 0:
+        return [0u32; 0]
     var words: [u32] = [0u32; limit]
+    val safe_limit = row_bitmap_min_words(limit, row_bitmap_min_words(lhs.len(), rhs.len()))
     var idx = 0
-    while idx < limit:
+    while idx < safe_limit:
         words[idx as i32] = lhs[idx as i32] & rhs[idx as i32]
         idx = idx + 1
     words
@@ -217,11 +223,15 @@ fn row_bitmap_or_words(lhs: [u32], rhs: [u32], limit: i64, lhs_words: i64, rhs_w
     _scalar_row_bitmap_or_words(lhs, rhs, limit, lhs_words, rhs_words)
 
 fn _scalar_row_bitmap_or_words(lhs: [u32], rhs: [u32], limit: i64, lhs_words: i64, rhs_words: i64) -> [u32]:
+    if limit <= 0:
+        return [0u32; 0]
     var words: [u32] = [0u32; limit]
+    val safe_lhs = row_bitmap_min_words(lhs_words, lhs.len())
+    val safe_rhs = row_bitmap_min_words(rhs_words, rhs.len())
     var idx = 0
     while idx < limit:
-        val lhs_word = if idx < lhs_words: lhs[idx as i32] else: 0u32
-        val rhs_word = if idx < rhs_words: rhs[idx as i32] else: 0u32
+        val lhs_word = if idx < safe_lhs: lhs[idx as i32] else: 0u32
+        val rhs_word = if idx < safe_rhs: rhs[idx as i32] else: 0u32
         words[idx as i32] = lhs_word | rhs_word
         idx = idx + 1
     words
@@ -239,10 +249,14 @@ fn row_bitmap_andnot_words(lhs: [u32], rhs: [u32], limit: i64, rhs_words: i64) -
     _scalar_row_bitmap_andnot_words(lhs, rhs, limit, rhs_words)
 
 fn _scalar_row_bitmap_andnot_words(lhs: [u32], rhs: [u32], limit: i64, rhs_words: i64) -> [u32]:
+    if limit <= 0:
+        return [0u32; 0]
     var words: [u32] = [0u32; limit]
+    val safe_lhs = row_bitmap_min_words(limit, lhs.len())
+    val safe_rhs = row_bitmap_min_words(rhs_words, rhs.len())
     var idx = 0
-    while idx < limit:
-        val rhs_word = if idx < rhs_words: rhs[idx as i32] else: 0u32
+    while idx < safe_lhs:
+        val rhs_word = if idx < safe_rhs: rhs[idx as i32] else: 0u32
         words[idx as i32] = lhs[idx as i32] & (0xFFFFFFFFu32 ^ rhs_word)
         idx = idx + 1
     words
@@ -261,7 +275,7 @@ fn row_bitmap_word_count(row_count: i64) -> i64:
     if row_count <= 0:
         0
     else:
-        (row_count + 31) / 32
+        ((row_count - 1) / 32) + 1
 
 fn row_bitmap_min(lhs: i64, rhs: i64) -> i64:
     if lhs < rhs: lhs else: rhs
@@ -276,7 +290,7 @@ fn row_bitmap_max_words(lhs: i64, rhs: i64) -> i64:
     if lhs > rhs: lhs else: rhs
 
 fn row_bitmap_tail_mask(tail_bits: i64) -> u32:
-    if tail_bits <= 0:
+    if tail_bits <= 0 or tail_bits >= 32:
         return 0xFFFFFFFFu32
     var mask = 0u32
     var bit = 0
@@ -287,7 +301,7 @@ fn row_bitmap_tail_mask(tail_bits: i64) -> u32:
 
 fn row_bitmap_indices(bitmap: RowBitmap) -> [i64]:
     var result: [i64] = []
-    val word_limit = row_bitmap_word_count(bitmap.row_count)
+    val word_limit = row_bitmap_min_words(row_bitmap_word_count(bitmap.row_count), bitmap.words.len())
     var word_idx = 0
     while word_idx < word_limit:
         var word = bitmap.words[word_idx as i32]
@@ -390,23 +404,37 @@ fn make_vector_batch<T>(values: [T], start: i64, len: i64) -> VectorBatch<T>:
     VectorBatch<T>(values: values, start: start, len: len)
 
 fn span_text(span: AccelTextSpan) -> text:
-    var result = ""
+    if span.start < 0 or span.len <= 0:
+        return ""
+    val value_len = span.value.len()
+    if span.start >= value_len:
+        return ""
+    val avail = value_len - span.start
+    val limit = if span.len < avail: span.len else: avail
+    var parts: [text] = []
     var idx = 0
-    while idx < span.len and (span.start + idx) < span.value.len():
-        result = result + span.value.char_at(span.start + idx)
+    while idx < limit:
+        parts.push(span.value.char_at(span.start + idx))
         idx = idx + 1
-    result
+    parts.join("")
+
+fn _byte_span_valid(span: ByteSpan) -> bool:
+    span.start >= 0 and span.len >= 0 and span.start <= span.bytes.len() and span.len <= span.bytes.len() - span.start
 
 fn text_to_byte_span(value: text) -> ByteSpan:
     val bytes = text_to_bytes(value)
     ByteSpan(bytes: bytes, start: 0, len: bytes.len())
 
 fn byte_span_equals(lhs: ByteSpan, rhs: ByteSpan) -> bool:
+    if not _byte_span_valid(lhs) or not _byte_span_valid(rhs):
+        return false
     if lhs.len != rhs.len:
         return false
     simd_bytes_equal(lhs.bytes, lhs.start, rhs.bytes, rhs.start, lhs.len)
 
 fn byte_span_prefix_len(lhs: ByteSpan, rhs: ByteSpan) -> i64:
+    if not _byte_span_valid(lhs) or not _byte_span_valid(rhs):
+        return 0
     val limit = row_bitmap_min(lhs.len, rhs.len)
     var idx = 0
     while idx < limit:
@@ -422,6 +450,8 @@ fn is_delimiter_byte(byte: u8) -> bool:
     code == 34 or code == 39
 
 fn byte_span_find_delimiter(span: ByteSpan) -> i64:
+    if not _byte_span_valid(span):
+        return -1
     var idx = 0
     while idx < span.len:
         if is_delimiter_byte(span.bytes[span.start + idx]):
@@ -430,32 +460,14 @@ fn byte_span_find_delimiter(span: ByteSpan) -> i64:
     -1
 
 fn text_find_delimiter(value: text) -> i64:
-    var best = -1
-    val found_space = value.find(" ")
-    if found_space >= 0 and (best < 0 or found_space < best):
-        best = found_space
-    val found_tab = value.find("\t")
-    if found_tab >= 0 and (best < 0 or found_tab < best):
-        best = found_tab
-    val found_newline = value.find("\n")
-    if found_newline >= 0 and (best < 0 or found_newline < best):
-        best = found_newline
-    val found_cr = value.find("\r")
-    if found_cr >= 0 and (best < 0 or found_cr < best):
-        best = found_cr
-    val found_comma = value.find(",")
-    if found_comma >= 0 and (best < 0 or found_comma < best):
-        best = found_comma
-    val found_pipe = value.find("|")
-    if found_pipe >= 0 and (best < 0 or found_pipe < best):
-        best = found_pipe
-    val found_dquote = value.find("\"")
-    if found_dquote >= 0 and (best < 0 or found_dquote < best):
-        best = found_dquote
-    val found_squote = value.find("'")
-    if found_squote >= 0 and (best < 0 or found_squote < best):
-        best = found_squote
-    best
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val code = value.byte_at(i)
+        if code == 32 or code == 9 or code == 10 or code == 13 or code == 44 or code == 124 or code == 34 or code == 39:
+            return i
+        i = i + 1
+    -1
 
 fn text_equals_span(lhs: text, rhs: text) -> bool:
     lhs == rhs
@@ -480,6 +492,10 @@ fn is_delimiter_text_char(ch: text) -> bool:
     ch == "|" or ch == "\"" or ch == "'"
 
 fn byte_span_matches_at(haystack: ByteSpan, start: i64, needle: ByteSpan) -> bool:
+    if start < 0 or not _byte_span_valid(haystack) or not _byte_span_valid(needle):
+        return false
+    if start > haystack.len or needle.len > haystack.len - start:
+        return false
     var idx = 0
     while idx < needle.len:
         if haystack.bytes[haystack.start + start + idx] != needle.bytes[needle.start + idx]:
@@ -507,20 +523,26 @@ fn text_matches_at(value: text, start: i64, token: text) -> bool:
 fn text_contains_token(value: text, token: text) -> bool:
     if token == "":
         return false
-    val token_len = token.len()
+    val hay = text_to_bytes(value)
+    val needle = text_to_bytes(token)
+    val hay_len = hay.len()
+    val needle_len = needle.len()
+    if needle_len == 0 or needle_len > hay_len:
+        return false
     var start = 0
-    while start <= value.len() - token_len:
-        val suffix = value.slice(start, value.byte_len())
-        if suffix.starts_with(token):
-            val left_ok = if start == 0:
-                true
-            else:
-                text_has_token_boundary_suffix(value.slice(0, start))
-            val right_idx = start + token_len
-            val right_ok = if right_idx >= value.len():
-                true
-            else:
-                text_has_token_boundary_prefix(value.slice(right_idx, value.byte_len()))
+    val last = hay_len - needle_len
+    while start <= last:
+        var matched = true
+        var j = 0
+        while j < needle_len:
+            if hay[start + j] != needle[j]:
+                matched = false
+                break
+            j = j + 1
+        if matched:
+            val left_ok = if start == 0: true else: is_token_boundary_byte(hay[start - 1])
+            val right_idx = start + needle_len
+            val right_ok = if right_idx >= hay_len: true else: is_token_boundary_byte(hay[right_idx])
             if left_ok and right_ok:
                 return true
         start = start + 1
@@ -557,18 +579,15 @@ fn trigram_extract(value: text) -> [text]:
 fn trigram_overlap_count(lhs: text, rhs: text) -> i64:
     val left = trigram_extract(lhs)
     val right = trigram_extract(rhs)
+    var right_set: Dict<text, bool> = {}
+    var ri = 0
+    while ri < right.len():
+        right_set[right[ri]] = true
+        ri = ri + 1
     var total = 0
     var li = 0
     while li < left.len():
-        var ri = 0
-        var matched = false
-        while ri < right.len():
-            if left[li] == right[ri]:
-                matched = true
-                ri = right.len()
-            else:
-                ri = ri + 1
-        if matched:
+        if right_set.contains_key(left[li]):
             total = total + 1
         li = li + 1
     total

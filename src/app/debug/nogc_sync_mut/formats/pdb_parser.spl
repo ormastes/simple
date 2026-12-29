@@ -76,18 +76,22 @@ pub fn _read_i32_at(data: [u8], offset: i64) -> i64:
         return u - 0x100000000
     u
 
+val PDB_MAX_STR_BYTES: i64 = 4096
+val PDB_MAX_MODULES: i64 = 65536
+
 fn _read_cstr_at(data: [u8], offset: i64) -> (text, i64):
-    if offset < 0:
-        return ("", 0)
-    var result = ""
+    if offset < 0 or offset >= data.len():
+        return ("", data.len())
+    var parts: [text] = []
     var pos = offset
     while pos < data.len():
         val b = data[pos]
         pos = pos + 1
         if b == 0:
             break
-        result = result + text.from_char_code(b)
-    (result, pos)
+        if parts.len() < PDB_MAX_STR_BYTES:
+            parts.push(text.from_char_code(b))
+    (parts.join(""), pos)
 
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
 pub fn _parse_dbi_header(dbi_data: [u8]) -> Result<DbiHeader, text>:
@@ -112,11 +116,15 @@ pub fn _parse_dbi_header(dbi_data: [u8]) -> Result<DbiHeader, text>:
 
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
 pub fn _parse_module_infos(dbi_data: [u8], mod_info_size: i64) -> [DbiModuleInfo]:
+    if mod_info_size <= 0 or DBI_HEADER_SIZE > dbi_data.len():
+        return []
     var modules: [DbiModuleInfo] = []
     var pos = DBI_HEADER_SIZE
-    val end_pos = DBI_HEADER_SIZE + mod_info_size
+    val max_end = dbi_data.len()
+    val end_pos = if mod_info_size > max_end - DBI_HEADER_SIZE: max_end else: DBI_HEADER_SIZE + mod_info_size
 
-    while pos + 64 <= end_pos and pos + 64 <= dbi_data.len():
+    while pos + 64 <= end_pos and modules.len() < PDB_MAX_MODULES:
+        val start_pos = pos
         val sym_stream = _read_u16_at(dbi_data, pos + 34)
         val sym_byte_size = _read_u32_at(dbi_data, pos + 36)
         val c11_byte_size = _read_u32_at(dbi_data, pos + 40)
@@ -132,6 +140,8 @@ pub fn _parse_module_infos(dbi_data: [u8], mod_info_size: i64) -> [DbiModuleInfo
 
         if pos % 4 != 0:
             pos = pos + (4 - (pos % 4))
+        if pos <= start_pos:
+            break
 
         modules = modules.push(DbiModuleInfo(
             module_name: mod_name,
@@ -191,11 +201,12 @@ class PdbParser:
                 continue
 
             val sig = _read_u32_at(mod_data, 0)
-            val sym_end = 4 + mod_info.sym_byte_size - 4
+            val sym_len = if mod_info.sym_byte_size >= 4: mod_info.sym_byte_size - 4 else: 0
+            val sym_end = if sym_len > mod_data.len() - 4: mod_data.len() else: 4 + sym_len
 
             var sym_data: [u8] = []
             var sd_i = 4
-            while sd_i < sym_end and sd_i < mod_data.len():
+            while sd_i < sym_end:
                 sym_data = sym_data.push(mod_data[sd_i])
                 sd_i = sd_i + 1
 
@@ -218,12 +229,14 @@ class PdbParser:
                         comp_unit_index: mod_idx,
                     ))
 
-            val c13_start = 4 + mod_info.sym_byte_size - 4 + mod_info.c11_byte_size
-            val c13_end = c13_start + mod_info.c13_byte_size
-            if c13_end <= mod_data.len() and mod_info.c13_byte_size > 0:
+            val c13_base_ok = mod_info.c11_byte_size >= 0 and mod_info.c11_byte_size <= mod_data.len() - sym_end
+            val c13_start = if c13_base_ok: sym_end + mod_info.c11_byte_size else: mod_data.len()
+            val c13_ok = c13_base_ok and mod_info.c13_byte_size > 0 and mod_info.c13_byte_size <= mod_data.len() - c13_start
+            if c13_ok:
+                val c13_end = c13_start + mod_info.c13_byte_size
                 var c13_data: [u8] = []
                 var ci = c13_start
-                while ci < c13_end and ci < mod_data.len():
+                while ci < c13_end:
                     c13_data = c13_data.push(mod_data[ci])
                     ci = ci + 1
 
@@ -235,7 +248,7 @@ class PdbParser:
                 for block in line_blocks:
                     var file_name = ""
                     val file_idx = block.file_index / 8
-                    if file_idx < checksums.len():
+                    if file_idx >= 0 and file_idx < checksums.len():
                         val cs = checksums[file_idx]
                         file_name = cv_string_table_get(string_table, cs.name_offset)
 

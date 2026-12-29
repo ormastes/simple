@@ -1,0 +1,150 @@
+# @cover src/lib/common/image/bmp.spl 80%
+# @cover src/lib/common/image/pnm.spl 80%
+# @cover src/lib/common/image/ppm_decode.spl 80%
+# @cover src/lib/common/image/png_encode.spl 75%
+# @cover src/lib/common/image/tiff_ifd.spl 80%
+# @cover src/lib/common/image/image_info.spl 70%
+# @cover src/lib/common/image/image_request.spl 80%
+# @cover src/lib/common/image/jxl_decode.spl 70%
+# @cover src/lib/common/image/webp_decode.spl 70%
+# @cover src/lib/common/image/webp_vp8_decode.spl 70%
+# @cover src/lib/common/image/photo/adjust.spl 80%
+# @cover src/lib/common/imaging/capture_align.spl 85%
+# @cover src/app/enterprise/filesystem_probe.spl 80%
+# @tag: image, imaging, enterprise, hardening
+
+use std.spec.{describe, it, expect}
+use std.common.image.bmp.{encode_bmp_24, encode_bmp_32, decode_bmp_to_argb_bounded}
+use std.common.image.pnm.{decode_pnm_to_argb_bounded}
+use std.common.image.ppm_decode.{decode_ppm_to_argb}
+use std.common.image.png_encode.{encode_argb_to_png, encode_rgba16_to_png}
+use std.common.image.tiff_ifd.{tiff_read_ifd}
+use std.common.image.image_info.{jpeg_xl_image_info, jpeg_xl_color_profile_info}
+use std.common.image.image_request.{
+    DecodedImage, ImageExecutionMode, ImagePlaybackPolicy, ImageAlphaAssociation,
+    ImageDecodeRequest, ImageLeaseCache
+}
+use std.common.image.jxl_decode.{extract_jxl_codestream_bounded}
+use std.common.image.webp_decode.{decode_vp8l_bounded}
+use std.common.image.webp_vp8_decode.{decode_vp8_bounded}
+use std.common.image.photo.adjust.{PhotoEdit, PHOTO_EDIT_EXPOSURE, photo_document_new, photo_document_with_edit, photo_document_render}
+use std.common.imaging.capture_align.{align_buffers}
+use app.enterprise.filesystem_probe.{filesystem_probe_run}
+
+fn _push_u32_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push(((v >> 24) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _push_u64_be(buf: [u8], v: i64) -> [u8]:
+    var out = _push_u32_be(buf, (v >> 32) & 0xFFFFFFFF)
+    _push_u32_be(out, v & 0xFFFFFFFF)
+
+describe "common image and enterprise hardening":
+    it "rejects BMP oversized dimensions and huge max_pixels truncation without overflow":
+        expect(encode_bmp_24([], 0x20000i32, 0x20000i32).is_err()).to_equal(true)
+        expect(encode_bmp_32([], 0x20000i32, 0x20000i32).is_err()).to_equal(true)
+        # Valid 2x2 24-bit BMP header claiming width=0x7FFF0000, height=1 with truncated payload
+        var bad_bmp: [u8] = [0u8; 54]
+        bad_bmp[0] = 66u8
+        bad_bmp[1] = 77u8
+        bad_bmp[10] = 54u8
+        bad_bmp[14] = 40u8
+        bad_bmp[18] = 0x00u8
+        bad_bmp[19] = 0x00u8
+        bad_bmp[20] = 0xFFu8
+        bad_bmp[21] = 0x7Fu8
+        bad_bmp[22] = 1u8
+        bad_bmp[26] = 1u8
+        bad_bmp[28] = 24u8
+        expect(decode_bmp_to_argb_bounded(bad_bmp, 9223372036854775807).is_err()).to_equal(true)
+
+    it "rejects overflowing PNM/PPM integers and out-of-range P2/P3 samples":
+        val overflow_pnm = "P6\n99999999999999999999999999 1\n255\n".bytes()
+        expect(decode_pnm_to_argb_bounded(overflow_pnm, 16).is_err()).to_equal(true)
+        val overflow_ppm = "P6\n99999999999999999999999999 1\n255\n\x00\x00\x00".bytes()
+        expect(decode_ppm_to_argb(overflow_ppm).is_err()).to_equal(true)
+        val bad_p2 = "P2\n1 1\n10\n20\n".bytes()
+        expect(decode_pnm_to_argb_bounded(bad_p2, 16).is_err()).to_equal(true)
+        val bad_p3 = "P3\n1 1\n10\n5 11 5\n".bytes()
+        expect(decode_pnm_to_argb_bounded(bad_p3, 16).is_err()).to_equal(true)
+
+    it "guards png_encode negative and oversized dimensions":
+        val neg8 = encode_argb_to_png([], -4i32, -2i32)
+        expect(neg8.len() >= 24).to_equal(true)
+        expect(neg8[16]).to_equal(0u8)
+        expect(neg8[19]).to_equal(0u8)
+        expect(neg8[20]).to_equal(0u8)
+        expect(neg8[23]).to_equal(0u8)
+        val neg16 = encode_rgba16_to_png([], -3i32, 0i32)
+        expect(neg16.len() >= 24).to_equal(true)
+        expect(neg16[16]).to_equal(0u8)
+        expect(neg16[19]).to_equal(0u8)
+        expect(encode_argb_to_png([], 30000i32, 30000i32).len()).to_equal(0)
+        expect(encode_rgba16_to_png([], 30000i32, 30000i32).len()).to_equal(0)
+
+    it "guards tiff_read_ifd against huge wrapping offsets":
+        val tiny: [u8] = [73u8, 73u8, 42u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        expect(tiff_read_ifd(tiny, true, 9223372036854775807).is_err()).to_equal(true)
+
+    it "rejects huge wrapping 64-bit box sizes in JXL container extractors":
+        var box: [u8] = [0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x4Au8, 0x58u8, 0x4Cu8, 0x20u8, 0x0Du8, 0x0Au8, 0x87u8, 0x0Au8]
+        box = _push_u32_be(box, 1)
+        box.push(106u8)
+        box.push(120u8)
+        box.push(108u8)
+        box.push(99u8)
+        box = _push_u64_be(box, 9223372036854775807)
+        expect(extract_jxl_codestream_bounded(box, 1024).is_err()).to_equal(true)
+        var text_sig = "\x00\x00\x00\x0cJXL \r\n\x87\n\x00\x00\x00\x01jxlc\x7f\xff\xff\xff\xff\xff\xff\xff"
+        val info = jpeg_xl_image_info(text_sig)
+        expect(info.supported).to_equal(false)
+        val cprof = jpeg_xl_color_profile_info(text_sig)
+        expect(cprof.has_profile).to_equal(false)
+
+    it "guards WebP direct sub-decoders against invalid start/length bounds":
+        val tiny: [u8] = [0u8; 8]
+        expect(decode_vp8l_bounded(tiny, -1, 5, 16).is_err()).to_equal(true)
+        expect(decode_vp8l_bounded(tiny, 6, 5, 16).is_err()).to_equal(true)
+        expect(decode_vp8_bounded(tiny, -1, 10, 16).is_err()).to_equal(true)
+        expect(decode_vp8_bounded(tiny, 0, 10, 16).is_err()).to_equal(true)
+
+    it "guards ImageLeaseCache against huge max_pixels addition overflow":
+        var cache = ImageLeaseCache.new(4, 9223372036854775807)
+        val req = ImageDecodeRequest.make(
+            [1u8, 2u8, 3u8], "png", 1i32, 1i32, 0i32,
+            ImageExecutionMode.PureSimpleScalar,
+            ImagePlaybackPolicy.StaticPoster,
+            ImageAlphaAssociation.Straight,
+            1, 16, 1
+        )
+        val img = DecodedImage(pixels: [0xFF000000u32], width: 1i32, height: 1i32)
+        expect(cache.put(req, img, 0i32).is_ok()).to_equal(true)
+        expect(cache.len()).to_equal(1)
+
+    it "rejects exposure overflow producing non-finite multiplier in photo_document_render":
+        val doc = photo_document_new([0xFF000000u32], 1i32, 1i32)
+        val huge_ev = PhotoEdit(kind: PHOTO_EDIT_EXPOSURE, ev: 2000.0, gain_r: 1.0, gain_g: 1.0, gain_b: 1.0)
+        val edited = photo_document_with_edit(doc, huge_ev)
+        expect(photo_document_render(edited).is_err()).to_equal(true)
+
+    it "clamps capture_align max_shift and rejects wrapping i32 dimensions":
+        val a: [u32] = [0xFF112233u32, 0xFF445566u32, 0xFF778899u32, 0xFFAABBCCu32]
+        val r = align_buffers(a, a, 2i32, 2i32, 1000000i32)
+        expect(r.dx).to_equal(0i32)
+        expect(r.dy).to_equal(0i32)
+        expect(r.score).to_equal(4i32)
+        val bad = align_buffers(a, a, 0x10000i32, 0x10000i32, 1i32)
+        expect(bad.overlap).to_equal(0i32)
+
+    it "rejects NUL bytes in filesystem_probe path and enforces byte length limit":
+        expect(filesystem_probe_run("verify", "bad\0path", "ok") != "").to_equal(true)
+        var long_utf8 = ""
+        var i = 0
+        while i < 2050:
+            long_utf8 = long_utf8 + "é"
+            i = i + 1
+        expect(filesystem_probe_run("verify", "/nonexistent", long_utf8)).to_equal("expected a path and a payload of 1 to 4096 bytes")

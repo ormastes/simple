@@ -1,0 +1,212 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_capture_v1.spl
+"""
+# Dict value-copy semantics on native MIR lowering
+
+Bug dict_var_copy_interp_copies_native_aliases_2026-12-24:
+`var b = a`, `val b = a` (from a mutable `var a`), and `b = a` for a Dict
+copied on the interpreter but aliased the underlying handle in native code, so
+mutating one binding mutated the other. Read-only `val b = a` from an immutable
+`val a` must remain an alias without copying, and M6 ownership must classify
+the copied dict as shallow-drop (`rt_dict_clear` + `rt_dict_free_deep`) so
+borrowed keys/values still owned by the source dict are never double-freed.
+"""
+
+# @tag: unit, compiler, mir, dict
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.array_element_program.{ae_run, ae_native_ir}
+use test.helpers.native_program_run.{native_program_options, native_program_output}
+
+fn ir_for_fn(ir: text, fn_name: text) -> text:
+    val needle = "@ae." + fn_name + "("
+    val start = ir.index_of(needle) ?? -1
+    if start < 0:
+        return ""
+    val rest = ir.substring(start, ir.len())
+    val end = rest.index_of("\n}\n") ?? rest.len()
+    rest.substring(0, end)
+
+describe "Dict value-copy lowering in native MIR":
+    it "emits a dict copy loop for var bindings, mutable-source val bindings, and reassignments, but not read-only val aliases":
+        val ir = ae_native_ir(r"""fn copy_var() -> i64:
+    var a: Dict<text, i64> = {"k": 1}
+    var b = a
+    b["k"] = 99
+    a["k"] + b["k"]
+
+fn copy_val_from_var() -> i64:
+    var a: Dict<text, i64> = {"k": 1}
+    val b = a
+    a["k"] = 99
+    a["k"] + b["k"]
+
+fn copy_reassign() -> i64:
+    val a: Dict<text, i64> = {"k": 1}
+    var b: Dict<text, i64> = {}
+    b = a
+    b["k"] = 99
+    a["k"] + b["k"]
+
+fn alias_readonly_val() -> i64:
+    val a: Dict<text, i64> = {"k": 1}
+    val b = a
+    b["k"]
+
+fn main():
+    print "{copy_var()} {copy_val_from_var()} {copy_reassign()} {alias_readonly_val()}"
+""")
+        val var_ir = ir_for_fn(ir, "copy_var")
+        expect(var_ir).to_contain("@rt_dict_len(")
+        expect(var_ir).to_contain("@rt_dict_new(")
+        expect(var_ir).to_contain("@rt_dict_keys(")
+        expect(var_ir).to_contain("@rt_dict_get(")
+        expect(var_ir).to_contain("@rt_dict_set(")
+        expect(var_ir).to_contain("@rt_array_free(")
+
+        val val_from_var_ir = ir_for_fn(ir, "copy_val_from_var")
+        expect(val_from_var_ir).to_contain("@rt_dict_keys(")
+        expect(val_from_var_ir).to_contain("@rt_array_free(")
+
+        val reassign_ir = ir_for_fn(ir, "copy_reassign")
+        expect(reassign_ir).to_contain("@rt_dict_keys(")
+        expect(reassign_ir).to_contain("@rt_array_free(")
+
+        val readonly_ir = ir_for_fn(ir, "alias_readonly_val")
+        expect(readonly_ir).to_contain("@rt_dict_new(")
+        expect(readonly_ir.contains("@rt_dict_keys(")).to_equal(false)
+
+    it "classifies copied dict under M6 ownership as shallow-drop (rt_dict_clear before rt_dict_free_deep)":
+        val src = r"""fn copy_text_dict(suffix: text) -> text:
+    var a: Dict<text, text> = {"k": "hello" + suffix}
+    var b = a
+    b["k"] = "world"
+    a["k"] + ":" + b["k"]
+"""
+        val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hl = hirlowering_for_module("app.main", surfaces)
+        val hir = hl.lower_module(ast)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.main"] = hir
+        var ml = MirLowering.new(hir.symbols)
+        ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+        ml.prescan_module_struct_names(providers, "app.main")
+        val mir = ml.lower_module(hir)
+        var saw_dict_clear = false
+        var saw_dict_free_deep = false
+        var saw_keys_free = false
+        for f in mir.functions.values():
+            if f.name == "copy_text_dict" or f.name.ends_with(".copy_text_dict") or f.name.ends_with("::copy_text_dict"):
+                for blk in f.blocks:
+                    for inst in blk.instructions:
+                        match inst.kind:
+                            case Call(_, callee, _):
+                                match callee.kind:
+                                    case Const(MirConstValue.Str(cname), _):
+                                        if cname == "rt_dict_clear":
+                                            saw_dict_clear = true
+                                        elif cname == "rt_dict_free_deep":
+                                            saw_dict_free_deep = true
+                                        elif cname == "rt_array_free":
+                                            saw_keys_free = true
+                                    case _: ()
+                            case _: ()
+        expect(saw_keys_free).to_equal(true)
+        # If M6 drops the copied dict, it MUST emit rt_dict_clear (shallow drop),
+        # never bare rt_dict_free_deep that would double-free strings owned by `a`.
+        if saw_dict_free_deep:
+            expect(saw_dict_clear).to_equal(true)
+
+    it "keeps source and copy independent in compiled native execution":
+        if host_os() != "linux":
+            return
+        val out = ae_run(r"""fn test_var_copy() -> text:
+    var a: Dict<text, i64> = {"k": 1, "m": 2}
+    var b = a
+    b["k"] = 99
+    b["n"] = 3
+    val ak = a["k"]
+    val al = a.len()
+    val bk = b["k"]
+    val bl = b.len()
+    "{ak},{al},{bk},{bl}"
+
+fn test_val_from_var() -> text:
+    var a: Dict<text, i64> = {"k": 10}
+    val b = a
+    a["k"] = 20
+    val ak = a["k"]
+    val bk = b["k"]
+    "{ak},{bk}"
+
+fn test_reassign() -> text:
+    val a: Dict<text, i64> = {"k": 5}
+    var b: Dict<text, i64> = {"x": 7}
+    b = a
+    b["k"] = 55
+    val ak = a["k"]
+    val bk = b["k"]
+    val bl = b.len()
+    "{ak},{bk},{bl}"
+
+fn test_empty_and_text(s: text) -> text:
+    var e1: Dict<text, text> = {}
+    var e2 = e1
+    e2["a"] = "hi_" + s
+    var t1: Dict<text, text> = {"k": "orig_" + s}
+    var t2 = t1
+    t2["k"] = "edit_" + s
+    val l1 = e1.len()
+    val l2 = e2.len()
+    val tk1 = t1["k"]
+    val tk2 = t2["k"]
+    "{l1},{l2},{tk1},{tk2}"
+
+fn main():
+    val r1 = test_var_copy()
+    val r2 = test_val_from_var()
+    val r3 = test_reassign()
+    val r4 = test_empty_and_text("ok")
+    print "{r1}|{r2}|{r3}|{r4}"
+""", "dict_var_copy_native")
+        expect(out).to_equal("1,2,99,3|20,10|5,55,1|0,1,orig_ok,edit_ok\n")
+
+    it "runs safely under M6 release drops with dynamically allocated string values":
+        if host_os() != "linux":
+            return
+        val src = r"""fn run_one(tag: text) -> text:
+    var a: Dict<text, text> = {"k": "hello_" + tag, "keep": "stay_" + tag}
+    var b = a
+    b["k"] = "mutated_" + tag
+    b["extra"] = "added_" + tag
+    a["k"] + "|" + a["keep"] + "|" + b["k"] + "|" + b["keep"] + "|" + b["extra"]
+
+fn main() -> i64:
+    var i = 0
+    var last = ""
+    while i < 20:
+        last = run_one("v{i}")
+        i = i + 1
+    print last
+    0
+"""
+        val out = native_program_output(src, "dict_var_copy_m6_safe")
+        expect(out).to_equal("hello_v19|stay_v19|mutated_v19|stay_v19|added_v19\n")

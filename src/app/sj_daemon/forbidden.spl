@@ -38,6 +38,12 @@ fn _is_protected_ref(value: text) -> bool:
             return true
     false
 
+fn _has_dot_segment(name: text) -> bool:
+    for part in name.split("/"):
+        if part == "." or part == "..":
+            return true
+    false
+
 fn _is_work_destination(value: text) -> bool:
     var name = value
     if name.starts_with("+"):
@@ -47,7 +53,7 @@ fn _is_work_destination(value: text) -> bool:
         name = sides[sides.len() - 1i64]
     if name.starts_with("refs/heads/"):
         name = name[11:]
-    if not name.starts_with("work/") or name.len() > 96i64 or name.ends_with("/") or name.contains("..") or name.contains("//"):
+    if not name.starts_with("work/") or name.len() > 96i64 or name.ends_with("/") or name.contains("..") or name.contains("//") or _has_dot_segment(name):
         return false
     for ch in name.chars():
         if not ((ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9") or ch == "/" or ch == "-" or ch == "_" or ch == "."):
@@ -62,26 +68,60 @@ fn _protected_arg_present(argv: [text], start: i64) -> bool:
         i = i + 1i64
     false
 
-fn _work_push_is_explicit(argv: [text]) -> bool:
-    if _has_arg(argv, "--delete") or _has_arg(argv, "-d") or _has_arg(argv, "--mirror") or _has_arg(argv, "--all") or _has_arg(argv, "--tags"):
-        return false
-    if _has_arg(argv, "--force") or _has_arg(argv, "-f") or _has_arg(argv, "--force-with-lease") or _has_arg(argv, "--force-if-includes"):
-        return false
-    var found = false
-    var i = 2i64
+fn _git_global_opt_takes_value(arg: text) -> bool:
+    arg == "-c" or arg == "-C" or arg == "--git-dir" or arg == "--work-tree" or
+        arg == "--namespace" or arg == "--super-prefix" or arg == "--exec-path" or
+        arg == "--config-env"
+
+fn _effective_verb_index(argv: [text], start: i64) -> i64:
+    var i = start
     while i < argv.len():
         val arg = argv[i]
+        if arg == "--":
+            return i + 1i64
+        if _git_global_opt_takes_value(arg):
+            i = i + 2i64
+        elif arg.starts_with("-"):
+            i = i + 1i64
+        else:
+            return i
+    argv.len()
+
+fn _push_flag_is_forbidden(arg: text) -> bool:
+    arg == "--delete" or arg.starts_with("--delete=") or arg == "-d" or
+        arg == "--mirror" or arg == "--all" or arg == "--tags" or
+        arg == "--force" or arg.starts_with("--force=") or arg == "-f" or
+        arg == "--force-with-lease" or arg.starts_with("--force-with-lease=") or
+        arg == "--force-if-includes" or arg.starts_with("--force-if-includes=") or
+        arg == "--prune" or arg == "--repo" or arg.starts_with("--repo=")
+
+fn _work_push_is_explicit(argv: [text], verb_idx: i64) -> bool:
+    var found = false
+    var seen_remote = false
+    var i = verb_idx + 1i64
+    while i < argv.len():
+        val arg = argv[i]
+        if _push_flag_is_forbidden(arg):
+            return false
         if arg == "--bookmark":
             if i + 1i64 >= argv.len() or not _is_work_destination(argv[i + 1i64]):
                 return false
             found = true
             i = i + 2i64
+        elif arg.starts_with("--bookmark="):
+            val bm = arg[11:]
+            if not _is_work_destination(bm):
+                return false
+            found = true
+            i = i + 1i64
         elif arg == "--set-upstream" or arg == "-u":
             i = i + 1i64
         elif arg.starts_with("-"):
-            i = i + 1i64
-        elif i == 2i64:
+            # Deny unknown options that could smuggle push flags or refspecs.
+            return false
+        elif not seen_remote:
             # The first positional argument is the remote. A ref is mandatory.
+            seen_remote = true
             i = i + 1i64
         else:
             if not _is_work_destination(arg):
@@ -90,23 +130,48 @@ fn _work_push_is_explicit(argv: [text]) -> bool:
             i = i + 1i64
     found
 
+fn _jj_global_opt_takes_value(arg: text) -> bool:
+    arg == "--config" or arg == "--config-file" or arg == "--repository" or
+        arg == "-R" or arg == "--at-operation" or arg == "--at-op" or
+        arg == "--color" or arg == "--when"
+
+fn _effective_jj_verb_index(argv: [text], start: i64) -> i64:
+    var i = start
+    while i < argv.len():
+        val arg = argv[i]
+        if arg == "--":
+            return i + 1i64
+        if _jj_global_opt_takes_value(arg):
+            i = i + 2i64
+        elif arg.starts_with("-"):
+            i = i + 1i64
+        else:
+            return i
+    argv.len()
+
 fn _raw_mutation(argv: [text]) -> bool:
     if argv.len() < 3i64 or argv[0i64] != "raw":
         return false
     if argv[1i64] == "git":
-        val verb = argv[2i64]
+        val vidx = _effective_verb_index(argv, 2i64)
+        if vidx >= argv.len():
+            return false
+        val verb = argv[vidx]
         return verb == "push" or verb == "tag" or verb == "update-ref" or verb == "branch"
     if argv[1i64] == "jj":
-        val verb = argv[2i64]
+        val vidx = _effective_jj_verb_index(argv, 2i64)
+        if vidx >= argv.len():
+            return false
+        val verb = argv[vidx]
         if verb == "bookmark" or verb == "tag":
             return true
-        return verb == "git" and argv.len() > 3i64 and argv[3i64] == "push"
+        return verb == "git" and vidx + 1i64 < argv.len() and argv[vidx + 1i64] == "push"
     false
 
-fn _git_tag_is_read_only(argv: [text]) -> bool:
-    if argv.len() == 2i64:
+fn _git_tag_is_read_only(argv: [text], verb_idx: i64) -> bool:
+    if argv.len() == verb_idx + 1i64:
         return true
-    var i = 2i64
+    var i = verb_idx + 1i64
     while i < argv.len():
         val arg = argv[i]
         if not (arg == "-l" or arg == "--list" or arg == "--contains" or
@@ -115,10 +180,10 @@ fn _git_tag_is_read_only(argv: [text]) -> bool:
         i = i + 1i64
     true
 
-fn _git_branch_is_read_only(argv: [text]) -> bool:
-    if argv.len() == 2i64:
+fn _git_branch_is_read_only(argv: [text], verb_idx: i64) -> bool:
+    if argv.len() == verb_idx + 1i64:
         return true
-    var i = 2i64
+    var i = verb_idx + 1i64
     while i < argv.len():
         val arg = argv[i]
         if not (arg == "-a" or arg == "--all" or arg == "-r" or arg == "--remotes" or
@@ -140,15 +205,18 @@ fn check_forbidden(argv: [text]) -> PolicyResult:
     if argv[0i64] != "git":
         return policy_allow()
 
-    val verb = argv[1i64]
+    val verb_idx = _effective_verb_index(argv, 1i64)
+    if verb_idx >= argv.len():
+        return policy_allow()
+    val verb = argv[verb_idx]
     if verb == "rebase" and _has_arg(argv, "-i"):
         return policy_forbid("ERROR[FORBIDDEN]: git rebase -i is not supported here. Use sj split, sj squash --into, or sj rebase --onto instead.")
-    if verb == "push" and not _work_push_is_explicit(argv):
+    if verb == "push" and not _work_push_is_explicit(argv, verb_idx):
         return policy_forbid("ERROR[FORBIDDEN]: push requires one explicit owned work/* destination. Protected refs, deletion, bulk push, via-worktree, and force variants require authority and are denied here.")
-    if (verb == "update-ref" or (verb == "tag" and not _git_tag_is_read_only(argv)) or
-        (verb == "branch" and not _git_branch_is_read_only(argv))):
+    if (verb == "update-ref" or (verb == "tag" and not _git_tag_is_read_only(argv, verb_idx)) or
+        (verb == "branch" and not _git_branch_is_read_only(argv, verb_idx))):
         return policy_forbid("ERROR[FORBIDDEN]: raw ref mutation is denied. Use typed work/* bookmark operations or the integration/release authority.")
-    if verb == "checkout" and argv.len() == 2i64:
+    if verb == "checkout" and argv.len() == verb_idx + 1i64:
         return policy_forbid("ERROR[FORBIDDEN]: bare 'git checkout' with no arguments is not meaningful in a jj-managed repo. Use sj git checkout <rev> or sj git checkout -b <branch> [base]")
     if verb == "filter-branch":
         return policy_forbid("ERROR[FORBIDDEN]: git filter-branch rewrites history outside jj's operation log. Use sj raw git filter-branch only if you accept the risk.")

@@ -1,0 +1,79 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_payload_int_widening_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_optional_coalesce_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Null-coalesce wide integer optional default into narrow optional reproducer
+
+Reproducer for `native_null_coalesce_wide_int_default_wraps_into_narrow_optional_2026-12-26`:
+`a ?? some_i64_wide()` with `a: u8?` and `some_i64_wide() -> i64?` (and the
+parenthesised form `u8? ?? (i64? ?? None)`) previously accepted `i64` into `u8?`
+via `enum_payload_types_compatible`, silently truncating `Some(300)` to
+`Some(44)`. Narrowing optional integer defaults now fail with `E1003`, while
+widening integer defaults (`i64? ?? u8?`, `i64? ?? i32?`) and float joins
+(`f64? ?? f32?`, `f32? ?? f64?`) remain valid.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.mir._MirLoweringExpr.enum_payload_int_widening_v1.{
+    enum_payload_int_fits_v1,
+    null_coalesce_optional_int_narrowing_message_v1,
+    null_coalesce_optional_scalar_join_v1
+}
+
+fn int_ty(bits: i64, signed: bool) -> HirType:
+    HirType(kind: HirTypeKind.Int(bits, signed), span: Span.empty())
+
+fn float_ty(bits: i64) -> HirType:
+    HirType(kind: HirTypeKind.Float(bits), span: Span.empty())
+
+fn none_i64() -> i64?: None
+fn some_u8() -> u8?: Some(200)
+fn some_i32_neg() -> i32?: Some(-7)
+fn none_f64() -> f64?: None
+fn some_f32() -> f32?: Some(1.5)
+fn none_f32() -> f32?: None
+fn some_f64() -> f64?: Some(2.25)
+
+describe "native_null_coalesce_wide_int_default_wraps_into_narrow_optional_2026-12-26 repro":
+    it "rejects u8? ?? i64? (and parenthesised u8? ?? (i64? ?? None)) with E1003":
+        val u8_t = int_ty(8, false)
+        val i64_t = int_ty(64, true)
+        expect(enum_payload_int_fits_v1(u8_t, i64_t)).to_equal(false)
+        expect(null_coalesce_optional_scalar_join_v1(u8_t, i64_t)).to_be_nil()
+        val msg = null_coalesce_optional_int_narrowing_message_v1(u8_t, i64_t)
+        expect(msg != None).to_equal(true)
+        val text_msg = msg ?? ""
+        expect(text_msg).to_contain("E1003")
+        expect(text_msg).to_contain("i64?")
+        expect(text_msg).to_contain("u8?")
+
+    it "keeps valid widening integer and float optional coalesce forms working":
+        val u8_t = int_ty(8, false)
+        val i32_t = int_ty(32, true)
+        val i64_t = int_ty(64, true)
+        val f32_t = float_ty(32)
+        val f64_t = float_ty(64)
+
+        expect(enum_payload_int_fits_v1(i64_t, u8_t)).to_equal(true)
+        expect(null_coalesce_optional_int_narrowing_message_v1(i64_t, u8_t)).to_be_nil()
+        expect(null_coalesce_optional_scalar_join_v1(i64_t, u8_t) != None).to_equal(true)
+
+        expect(enum_payload_int_fits_v1(i64_t, i32_t)).to_equal(true)
+        expect(null_coalesce_optional_int_narrowing_message_v1(i64_t, i32_t)).to_be_nil()
+        expect(null_coalesce_optional_scalar_join_v1(i64_t, i32_t) != None).to_equal(true)
+
+        expect(null_coalesce_optional_int_narrowing_message_v1(f64_t, f32_t)).to_be_nil()
+        expect(null_coalesce_optional_int_narrowing_message_v1(f32_t, f64_t)).to_be_nil()
+
+        # Runtime controls from the bug report:
+        val r_u8 = none_i64() ?? some_u8()
+        expect(r_u8 ?? -1).to_equal(200)
+        val r_i32 = none_i64() ?? some_i32_neg()
+        expect(r_i32 ?? 0).to_equal(-7)
+        val r_f64 = none_f64() ?? some_f32()
+        expect(r_f64 ?? 0.0).to_equal(1.5)
+        val r_f32 = none_f32() ?? some_f64()
+        expect(r_f32 ?? 0.0).to_equal(2.25)

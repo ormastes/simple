@@ -64,28 +64,34 @@ use app.notebook.nogc_sync_mut.gpu_mode_resolver.{GpuBackendProbe, resolve_gpu_m
 # P9 must not do (P3 achieved a purely additive diff; this matches it).
 # ============================================================================
 
+fn _has_nul_byte(s: text) -> bool:
+    for ch in s.chars():
+        if ch.char_code_at(0) == 0:
+            return true
+    false
+
 fn json_escape(s: text) -> text:
-    var out = ""
+    var parts: [text] = []
     # Walk code points: a `s.len()` bound with a `slice(i, i + 1)` index mixes
     # units and corrupts the tail after a multi-byte character.
     for ch in s.chars():
         if ch == "\"":
-            out = out + "\\\""
+            parts.push("\\\"")
         elif ch == "\\":
-            out = out + "\\\\"
+            parts.push("\\\\")
         elif ch == "\n":
-            out = out + "\\n"
+            parts.push("\\n")
         elif ch == "\r":
-            out = out + "\\r"
+            parts.push("\\r")
         elif ch == "\t":
-            out = out + "\\t"
+            parts.push("\\t")
         else:
-            out = out + ch
-    out
+            parts.push(ch)
+    parts.join("")
 
 fn find_from(haystack: text, needle: text, start: i64) -> i64:
     """Byte index of `needle` at or after `start`, or -1."""
-    if needle.byte_len() == 0:
+    if start < 0 or needle.byte_len() == 0:
         return -1
     var i = start
     while i + needle.byte_len() <= haystack.byte_len():
@@ -94,84 +100,109 @@ fn find_from(haystack: text, needle: text, start: i64) -> i64:
         i = i + 1
     -1
 
+fn _after_key_colon(json: text, key: text) -> text:
+    """Substring immediately after `"key" <ws> : <ws>`, or "" if absent/malformed."""
+    val marker = "\"" + key + "\""
+    val at = find_from(json, marker, 0)
+    if at < 0:
+        return ""
+    val tail = json.slice(at + marker.byte_len(), json.byte_len())
+    var saw_colon = false
+    var offset: i64 = 0
+    for ch in tail.chars():
+        if ch == " " or ch == "\t" or ch == "\r" or ch == "\n":
+            offset = offset + ch.byte_len()
+        elif not saw_colon and ch == ":":
+            saw_colon = true
+            offset = offset + ch.byte_len()
+        else:
+            if not saw_colon:
+                return ""
+            return tail.slice(offset, tail.byte_len())
+    ""
+
 fn json_string_field(json: text, key: text) -> text:
     """Value of a top-level-ish `"key":"value"` pair, "" when absent.
     Unescapes only the escapes `json_escape` produces, which is every escape
     a DAP client sends for these fields in practice."""
-    val marker = "\"" + key + "\""
-    val at = find_from(json, marker, 0)
-    if at < 0:
+    val rest = _after_key_colon(json, key)
+    if not rest.starts_with("\""):
         return ""
-    var i = at + marker.len()
-    # skip whitespace and the colon
-    while i < json.len() and (json.slice(i, i + 1) == " " or json.slice(i, i + 1) == ":"):
-        i = i + 1
-    if i >= json.len() or json.slice(i, i + 1) != "\"":
-        return ""
-    i = i + 1
-    var out = ""
-    while i < json.len():
-        val ch = json.slice(i, i + 1)
-        if ch == "\\" and i + 1 < json.len():
-            val nxt = json.slice(i + 1, i + 2)
-            if nxt == "n":
-                out = out + "\n"
-            elif nxt == "t":
-                out = out + "\t"
-            elif nxt == "r":
-                out = out + "\r"
+    var parts: [text] = []
+    var escaped = false
+    var first = true
+    for ch in rest.chars():
+        if first:
+            first = false
+            continue
+        if escaped:
+            if ch == "n":
+                parts.push("\n")
+            elif ch == "t":
+                parts.push("\t")
+            elif ch == "r":
+                parts.push("\r")
             else:
-                out = out + nxt
-            i = i + 2
+                parts.push(ch)
+            escaped = false
+        elif ch == "\\":
+            escaped = true
         elif ch == "\"":
-            return out
+            return parts.join("")
         else:
-            out = out + ch
-            i = i + 1
-    out
+            parts.push(ch)
+    parts.join("")
+
+fn _is_json_delim(ch: text) -> bool:
+    ch == "," or ch == "}" or ch == "]" or ch == " " or ch == "\t" or ch == "\r" or ch == "\n"
 
 fn json_bool_field(json: text, key: text) -> bool:
-    """True only for a literal `true`; a missing key, `false`, or anything
+    """True only for a literal `true` token; a missing key, `false`, or anything
     else is false. Fail-CLOSED: an unparseable `gpu` value must never route a
     session onto a GPU the user did not ask for."""
-    val marker = "\"" + key + "\""
-    val at = find_from(json, marker, 0)
-    if at < 0:
+    val rest = _after_key_colon(json, key)
+    if not rest.starts_with("true"):
         return false
-    var i = at + marker.len()
-    while i < json.len() and (json.slice(i, i + 1) == " " or json.slice(i, i + 1) == ":"):
-        i = i + 1
-    if i + 4 > json.len():
-        return false
-    json.slice(i, i + 4) == "true"
+    if rest.byte_len() == 4:
+        return true
+    val tail = rest.slice(4, rest.byte_len())
+    for ch in tail.chars():
+        return _is_json_delim(ch)
+    true
 
-fn json_int_field(json: text, key: text) -> i64:
-    """Value of `"key":<int>`, or -1 when absent/unparseable."""
-    val marker = "\"" + key + "\""
-    val at = find_from(json, marker, 0)
-    if at < 0:
-        return -1
-    var i = at + marker.len()
-    while i < json.len() and (json.slice(i, i + 1) == " " or json.slice(i, i + 1) == ":"):
-        i = i + 1
-    var negative = false
-    if i < json.len() and json.slice(i, i + 1) == "-":
-        negative = true
-        i = i + 1
-    var digits = ""
-    while i < json.len():
-        val ch = json.slice(i, i + 1)
-        if ch >= "0" and ch <= "9":
-            digits = digits + ch
-            i = i + 1
-        else:
-            break
+fn _parse_bounded_i64(digits: text, negative: bool) -> i64:
     if digits == "":
         return -1
-    val value = digits.to_i64()
+    var acc: i64 = 0
+    val max_pos: i64 = 9223372036854775807
+    for ch in digits.chars():
+        val d = (ch.char_code_at(0) - "0".char_code_at(0)) as i64
+        if acc > (max_pos - d) / 10:
+            return -1
+        acc = acc * 10 + d
     if negative:
-        return 0 - value
-    value
+        return 0 - acc
+    acc
+
+fn json_int_field(json: text, key: text) -> i64:
+    """Value of `"key":<int>`, or -1 when absent/unparseable/overflowing."""
+    val rest = _after_key_colon(json, key)
+    if rest == "":
+        return -1
+    var negative = false
+    var first = true
+    var digits: [text] = []
+    for ch in rest.chars():
+        if first and ch == "-":
+            negative = true
+            first = false
+            continue
+        first = false
+        if ch >= "0" and ch <= "9":
+            digits.push(ch)
+        else:
+            break
+    _parse_bounded_i64(digits.join(""), negative)
 
 fn json_all_int_fields(json: text, key: text) -> [i64]:
     """Every `"key":<int>` occurrence, in document order. Used for the
@@ -181,31 +212,37 @@ fn json_all_int_fields(json: text, key: text) -> [i64]:
     var out: [i64] = []
     var at = find_from(json, marker, 0)
     while at >= 0:
-        var i = at + marker.len()
-        while i < json.len() and (json.slice(i, i + 1) == " " or json.slice(i, i + 1) == ":"):
-            i = i + 1
-        var digits = ""
-        while i < json.len():
-            val ch = json.slice(i, i + 1)
+        val tail = json.slice(at + marker.byte_len(), json.byte_len())
+        var saw_colon = false
+        var started = false
+        var digits: [text] = []
+        for ch in tail.chars():
+            if not started:
+                if ch == " " or ch == "\t" or ch == "\r" or ch == "\n":
+                    continue
+                if not saw_colon and ch == ":":
+                    saw_colon = true
+                    continue
+                if not saw_colon:
+                    break
+                started = true
             if ch >= "0" and ch <= "9":
-                digits = digits + ch
-                i = i + 1
+                digits.push(ch)
             else:
                 break
-        if digits != "":
-            out = out.push(digits.to_i64())
-        at = find_from(json, marker, at + marker.len())
+        val dstr = digits.join("")
+        if dstr != "":
+            val parsed = _parse_bounded_i64(dstr, false)
+            if parsed >= 0:
+                out.push(parsed)
+        at = find_from(json, marker, at + marker.byte_len())
     out
 
 fn int_array_json(values: [i64]) -> text:
-    var out = "["
-    var i = 0
-    while i < values.len():
-        if i > 0:
-            out = out + ","
-        out = out + "{values[i]}"
-        i = i + 1
-    out + "]"
+    var parts: [text] = []
+    for v in values:
+        parts.push("{v}")
+    "[" + parts.join(",") + "]"
 
 # ============================================================================
 # ProfileReport -> DAP response body
@@ -315,6 +352,10 @@ impl TargetDapSession:
             self.error = "launch: no 'program' in the launch configuration"
             self.launched = false
             return
+        if _has_nul_byte(self.program) or _has_nul_byte(self.build_id):
+            self.error = "launch: invalid NUL byte in launch configuration"
+            self.launched = false
+            return
         # Preserve compatibility with older DAP launch configurations while
         # making the absence of an exact build identity explicit on receipts.
         if self.build_id == "":
@@ -393,6 +434,10 @@ impl TargetDapSession:
             self.error = "launch: no 'program' in the launch configuration"
             self.launched = false
             return
+        if _has_nul_byte(self.program) or _has_nul_byte(self.build_id):
+            self.error = "launch: invalid NUL byte in launch configuration"
+            self.launched = false
+            return
         val lowered = lower_svmg_program(main_body, helpers, opts.step_budget)
         self._attach_lowered_svmg(lowered, opts, policy)
 
@@ -412,6 +457,10 @@ impl TargetDapSession:
             return
         if self.program == "":
             self.error = "launch: no 'program' in the launch configuration"
+            self.launched = false
+            return
+        if _has_nul_byte(self.program) or _has_nul_byte(self.build_id):
+            self.error = "launch: invalid NUL byte in launch configuration"
             self.launched = false
             return
         val lowered = lower_svmg_hir_module(module, entry_name, opts.step_budget)
@@ -535,16 +584,11 @@ impl TargetDapSession:
             else:
                 self.target.clear_breakpoint(existing[i])
             i = i + 1
-        var body = "{\"breakpoints\":["
-        var j = 0
-        while j < requested.len():
-            if j > 0:
-                body = body + ","
-            val line = requested[j]
+        var bp_entries: [text] = []
+        for line in requested:
             val added = if self.is_svmg: self.svmg_target.set_breakpoint(line) else: self.target.set_breakpoint(line)
-            body = body + "{\"verified\":" + (if added: "true" else: "false") + ",\"line\":{line}}"
-            j = j + 1
-        body + "]}"
+            bp_entries.push("{\"verified\":" + (if added: "true" else: "false") + ",\"line\":{line}}")
+        "{\"breakpoints\":[" + bp_entries.join(",") + "]}"
 
     # --- profiling --------------------------------------------------------
 

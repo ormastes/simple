@@ -825,11 +825,27 @@ pub fn simd_blend_row(mut dst: [u32], src: [u32], offset: i64, count: i64):
         # `blend_span` takes a src offset, so `src` is read in place -- one less
         # allocation and one less write_span here, zero mallocs and no scratch
         # round trip in C.
-        val n = count.to_i32()
+        if offset < 0 or count <= 0 or count > 2147483647:
+            return
+        val dst_len = dst.len().to_i64()
+        val src_len = src.len().to_i64()
+        if offset >= dst_len or offset >= src_len:
+            return
+        var safe_count = count
+        if safe_count > dst_len - offset:
+            safe_count = dst_len - offset
+        if safe_count > src_len - offset:
+            safe_count = src_len - offset
+        if safe_count <= 0:
+            return
+        val n = safe_count.to_i32()
         var dst_row: [u32] = [0; n]
-        _write_span_bulk(dst_row, dst, 0, offset, count)
-        val blended_i = rt_engine2d_simd_blend_span_u32(dst_row, 0, src, offset, count)
-        _write_span_bulk(dst, blended_i, offset, 0, count)
+        _write_span_bulk(dst_row, dst, 0, offset, safe_count)
+        val blended_i = rt_engine2d_simd_blend_span_u32(dst_row, 0, src, offset, safe_count)
+        if blended_i.len().to_i64() >= safe_count:
+            _write_span_bulk(dst, blended_i, offset, 0, safe_count)
+            return
+        _scalar_blend_row(dst, src, offset, safe_count)
         return
     _scalar_blend_row(dst, src, offset, count)
 
@@ -1006,6 +1022,8 @@ pub fn simd_scroll_region(mut buf: [u32], stride: i64, x: i64, y: i64, w: i64, h
     """Scroll a rect within buf by delta_y rows. Increments scroll_hits."""
     if w <= 0 or h <= 0 or delta_y == 0:
         return
+    if delta_y <= -h or delta_y >= h:
+        return
     record_simd_scroll_hit()
 
     val abs_dy = if delta_y < 0: -delta_y else: delta_y
@@ -1045,6 +1063,8 @@ fn scroll_region(mut buf: [u32], stride: i64, x: i64, y: i64, w: i64, h: i64, de
 fn _scalar_scroll_region(mut buf: [u32], stride: i64, x: i64, y: i64, w: i64, h: i64, delta_y: i64):
     """Scalar reference path for parity testing."""
     if w <= 0 or h <= 0 or delta_y == 0:
+        return
+    if delta_y <= -h or delta_y >= h:
         return
 
     val abs_dy = if delta_y < 0: -delta_y else: delta_y

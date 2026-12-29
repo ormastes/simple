@@ -71,9 +71,29 @@ fn _serve_plan_jsonl_event(status: text, reason: text, binary: text, backend: te
     "," + jp("dynamic_lora", js(dynamic_lora_status)) +
     RB() + "\n"
 
+fn _has_ctl_or_nul(value: text) -> bool:
+    for b in value.bytes():
+        val c = b as i64
+        if c < 32 or c == 127:
+            return true
+    false
+
+fn _has_disallowed_url_char(value: text) -> bool:
+    for b in value.bytes():
+        val c = b as i64
+        if c <= 32 or c == 127:
+            return true
+    false
+
 fn _required_status(manifest: LlmRuntimeManifest) -> text:
-    if manifest.base_model.trim() == "":
+    val model = manifest.base_model.trim()
+    if model == "":
         return "missing_base_model"
+    if model.starts_with("-") or _has_ctl_or_nul(model):
+        return "invalid_base_model"
+    val mem_frac = manifest.memory_fraction_static.trim()
+    if mem_frac != "" and (mem_frac.starts_with("-") or _has_ctl_or_nul(mem_frac)):
+        return "invalid_memory_fraction"
     if manifest.endpoint.trim() == "":
         return "missing_endpoint"
     if _endpoint_status(manifest.endpoint) == "invalid":
@@ -86,18 +106,32 @@ fn _endpoint_status(endpoint: text) -> text:
     val value = endpoint.trim()
     if value == "":
         return "missing"
-    if value.starts_with("http://") or value.starts_with("https://"):
-        if value.contains(" "):
+    if _has_disallowed_url_char(value):
+        return "invalid"
+    if value.starts_with("http://"):
+        val rest = value.slice(7, value.byte_len())
+        if rest == "" or rest.starts_with("/"):
+            return "invalid"
+        return "configured"
+    if value.starts_with("https://"):
+        val rest = value.slice(8, value.byte_len())
+        if rest == "" or rest.starts_with("/"):
             return "invalid"
         return "configured"
     "invalid"
 
 fn _adapter_status(adapters: [LlmRuntimeAdapter]) -> text:
     for adapter in adapters:
-        if adapter.name.trim() == "":
+        val name = adapter.name.trim()
+        val path = adapter.path.trim()
+        if name == "":
             return "missing_adapter_name"
-        if adapter.path.trim() == "":
+        if path == "":
             return "missing_adapter_path"
+        if _has_ctl_or_nul(name) or name.contains(",") or name.contains("="):
+            return "invalid_adapter_entry"
+        if _has_ctl_or_nul(path) or path.contains(",") or path.contains("="):
+            return "invalid_adapter_entry"
         if not file_exists(adapter.path):
             return "missing_adapter_path"
     "ok"

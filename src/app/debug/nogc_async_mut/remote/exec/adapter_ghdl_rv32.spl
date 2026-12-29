@@ -5,7 +5,8 @@
 #
 # Feature ID: #RJE-009
 
-use std.io_runtime.{shell}
+use std.io.{thread_sleep_ms}
+use std.nogc_async_mut.io.process_ops.{process_run}
 use std.nogc_async_mut.debug.remote.exec.types.{
     MemoryMap, Architecture, rv32_reg_name
 }
@@ -15,6 +16,18 @@ use std.nogc_sync_mut.debug.remote.types.{DebugConfig, Architecture}
 use app.debug.nogc_async_mut.remote.exec.capability_report.{CapabilityReport, probe_ghdl, probe_ghdl_mailbox}
 use std.hardware.riscv_common.core.riscv_formal.{verify_rv32_default_vhdl_constraints, verify_rv32_ghdl_return_zero_contract}
 use app.debug.nogc_async_mut.remote.replay.hardware_replay_controller.{HardwareReplayController}
+
+val GHDL_MAX_SLEEP_MS: i64 = 600000
+val GHDL_MAX_TIMEOUT_S: i64 = 600
+
+fn _ghdl_valid_path(path: text) -> bool:
+    val trimmed = path.trim()
+    if trimmed == "" or trimmed.starts_with("-"):
+        return false
+    for bad in ["\0", "\r", "\n"]:
+        if path.contains(bad):
+            return false
+    true
 
 fn default_ghdl_gdb_port() -> i32:
     3333
@@ -71,8 +84,8 @@ pub class GhdlRv32Adapter:
     me disconnect():
         match self.gdb:
             Some(g): g.disconnect()
-            nil: pass_dn
-        self.gdb = nil
+            None: pass_dn
+        self.gdb = None
         self.connected = false
 
     fn write_code(addr: i64, bytes: [i32]) -> Result<text, text>:
@@ -107,10 +120,10 @@ pub class GhdlRv32Adapter:
     fn wait_halt(timeout_ms: i64) -> Result<text, text>:
         match self.gdb:
             Some(g):
-                val secs = if timeout_ms <= 0: 1 else:
-                    val whole = timeout_ms / 1000
-                    if whole < 1: 1 else: whole
-                shell("sleep {secs}")
+                var sleep_ms = if timeout_ms <= 0: 1000 else: timeout_ms
+                if sleep_ms > GHDL_MAX_SLEEP_MS:
+                    sleep_ms = GHDL_MAX_SLEEP_MS
+                thread_sleep_ms(sleep_ms)
                 g.halt()
             nil: Err("not connected")
 
@@ -174,18 +187,23 @@ pub class GhdlRv32MailboxAdapter:
     me execute() -> Result<text, text>:
         if self.elf_path == "":
             return Err("no ELF path set — call set_elf() first")
+        if not _ghdl_valid_path(self.runner_path) or not _ghdl_valid_path(self.elf_path):
+            return Err("invalid runner or ELF path")
         if not self.is_available():
             val report = probe_ghdl_mailbox()
             return Err("GHDL mailbox prerequisites missing: {report.detail}")
 
-        val result = shell("bash {self.runner_path} {self.elf_path} {self.timeout_s}")
-        self.last_exit_code = result.exit_code
-        self.last_output = result.stdout
+        var timeout_s = if self.timeout_s <= 0: 30 else: self.timeout_s
+        if timeout_s > GHDL_MAX_TIMEOUT_S:
+            timeout_s = GHDL_MAX_TIMEOUT_S
+        val (stdout, stderr, exit_code) = process_run("bash", [self.runner_path, self.elf_path, "{timeout_s}"])
+        self.last_exit_code = exit_code
+        self.last_output = stdout
 
-        if result.exit_code == 0:
-            Ok(result.stdout)
+        if exit_code == 0:
+            Ok(stdout)
         else:
-            Err("mailbox runner failed (exit {result.exit_code}): {result.stderr}")
+            Err("mailbox runner failed (exit {exit_code}): {stderr}")
 
     fn get_exit_code() -> i64:
         self.last_exit_code

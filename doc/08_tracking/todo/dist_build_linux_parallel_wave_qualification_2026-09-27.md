@@ -1,6 +1,6 @@
 # Integrate and qualify parallel graph wave dispatch on two Linux workers
 
-Status: BLOCKED. Priority: P1. Owner: distributed-build Linux integration.
+Status: OPEN (reconciled 2026-12-29 with `todo_db.sdn` id=366; prior header: Status: BLOCKED. Priority: P1. Owner: distributed-build Linux integration.)
 
 The pure `parent_graph_wave_plan_v1.spl` proposes independent worker slots against a copied ledger. The remote attempt has separate source-level prepare, transport and commit phases with an approved-node and request envelope check. A bounded pure process handoff/observation codec, exact result-inventory planner and conditional parent retained-byte verifier now exist, but no qualified child launcher or production runner consumes them. The production graph runner still executes one remote attempt at a time. The focused wave, phase-boundary, codec, inventory and retention specs are source only under the current Mac session's exhausted self-hosted verification cap. The Mac native beneath-root file-view selfcheck passed on 2026-09-27; this does not qualify the Simple integration. No Linux two-worker execution or speedup has been proved.
 

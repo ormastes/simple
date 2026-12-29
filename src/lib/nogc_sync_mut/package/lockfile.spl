@@ -296,26 +296,28 @@ pub fn validate_lockfile_detailed(lockfile: Lockfile) -> Result<(), text>:
     for pkg in lockfile.packages:
         color[pkg.name] = 0
 
+    var trail: [text] = []
     for pkg in lockfile.packages:
         if color[pkg.name] == 0:
-            _dfs_check_cycle(pkg.name, by_name, color, [pkg.name])?
+            trail.push(pkg.name)
+            _dfs_check_cycle(pkg.name, by_name, color, trail)?
+            val _popped = trail.pop()
 
     Ok(())
 
-fn _dfs_check_cycle(node: text, by_name: Dict<text, LockedPackage>, color: Dict<text, i64>, trail: [text]) -> Result<(), text>:
+fn _dfs_check_cycle(node: text, by_name: Dict<text, LockedPackage>, color: Dict<text, i64>, mut trail: [text]) -> Result<(), text>:
     color[node] = 1
     val pkg = by_name[node]
     for dep_ref in pkg.dependencies:
         val dep_name = extract_package_name_from_ref(dep_ref)
         val state = color[dep_name]
         if state == 1:
-            var cycle_trail = trail
-            cycle_trail.push(dep_name)
-            return Err("Circular dependency detected in lockfile: " + cycle_trail.join(" -> "))
+            trail.push(dep_name)
+            return Err("Circular dependency detected in lockfile: " + trail.join(" -> "))
         if state == 0:
-            var next_trail = trail
-            next_trail.push(dep_name)
-            _dfs_check_cycle(dep_name, by_name, color, next_trail)?
+            trail.push(dep_name)
+            _dfs_check_cycle(dep_name, by_name, color, trail)?
+            val _popped = trail.pop()
     color[node] = 2
     Ok(())
 
@@ -402,21 +404,23 @@ pub fn compare_lockfiles(old: Lockfile, new: Lockfile) -> LockfileChanges:
     var removed: [text] = []
     var updated: [(text, Version, Version)] = []
 
+    var old_map: Dict<text, LockedPackage> = {}
+    for pkg in old.packages:
+        old_map[pkg.name] = pkg
+
+    var new_names: Dict<text, bool> = {}
     for pkg in new.packages:
-        if not old.has_package(pkg.name):
+        new_names[pkg.name] = true
+        if old_map.contains_key(pkg.name):
+            val old_pkg = old_map[pkg.name]
+            if not version_equal(pkg.version, old_pkg.version):
+                updated.push((pkg.name, old_pkg.version, pkg.version))
+        else:
             added.push(pkg.name)
 
     for pkg in old.packages:
-        if not new.has_package(pkg.name):
+        if not new_names.contains_key(pkg.name):
             removed.push(pkg.name)
-
-    for new_pkg in new.packages:
-        match old.find_package(new_pkg.name):
-            Some(old_pkg):
-                if not version_equal(new_pkg.version, old_pkg.version):
-                    updated.push((new_pkg.name, old_pkg.version, new_pkg.version))
-            nil:
-                pass_do_nothing("already in added list")
 
     LockfileChanges(
         added: added,

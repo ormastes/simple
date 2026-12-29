@@ -58,6 +58,30 @@ use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
 
+fn mir_map_fn_type_resolved_v1(type_: HirType) -> bool:
+    """Private recursive ABI-resolution gate mirroring lambda_abi_type_resolved
+    without altering module imports or impl MirLowering signatures."""
+    if type_ == None: return false
+    match type_.kind:
+        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Projection(_, _): return false
+        case HirTypeKind.TypeParam(_, _): return true
+        case HirTypeKind.Tuple(items) | HirTypeKind.Union(items) | HirTypeKind.Named(_, items):
+            for item in items:
+                if not mir_map_fn_type_resolved_v1(item): return false
+        case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner) | HirTypeKind.Ref(inner, _) | HirTypeKind.Ptr(inner, _) | HirTypeKind.Optional(inner) | HirTypeKind.Isolated(inner):
+            return mir_map_fn_type_resolved_v1(inner)
+        case HirTypeKind.Unique(inner) | HirTypeKind.Shared(inner) | HirTypeKind.Weak(inner):
+            return mir_map_fn_type_resolved_v1(inner)
+        case HirTypeKind.Dict(left, right) | HirTypeKind.Result(left, right):
+            return mir_map_fn_type_resolved_v1(left) and mir_map_fn_type_resolved_v1(right)
+        case HirTypeKind.Function(params, ret, _):
+            for parameter in params:
+                if not mir_map_fn_type_resolved_v1(parameter): return false
+            return mir_map_fn_type_resolved_v1(ret)
+        case HirTypeKind.Tensor(element, _, _): return mir_map_fn_type_resolved_v1(element)
+        case _: ()
+    true
+
 fn mask_class_erased_raw_param_types_v1(param_types: [HirType], raw_flags: [bool]) -> [HirType]:
     """Mask class-generic TypeParam slots to Error before lower_method_call_arg
     so generic-class methods/statics pass scalar payloads raw (matching concrete
@@ -1937,7 +1961,129 @@ impl MirLowering:
                             case Lambda(map_params, map_body, _):
                                 if map_params.len() == 1:
                                     return self.lower_array_map(unresolved_receiver_local, self.hof_elem_type_v1(receiver, unresolved_receiver_local), map_params, map_body)
-                            case _: ()
+                            case _:
+                                if val map_fn_sig = self.resolve_callable_arg_actual_hir_type_v1(args[0].value):
+                                    match map_fn_sig.kind:
+                                        case HirTypeKind.Function(map_fn_params, map_fn_ret, _):
+                                            if map_fn_params.len() == 1 and mir_map_fn_type_resolved_v1(map_fn_sig):
+                                                val map_param_hir: HirType = map_fn_params[0]
+                                                if map_fn_ret.kind == HirTypeKind.Unit:
+                                                    return self.builtin_extra_fail_closed("unsupported in stage2: array.map(f) with a Unit-returning callable; use a for loop", Some(args[0].value.span))
+                                                var recv_elem_hir: HirType? = None
+                                                if val recv_arr_hir = self.find_local_hir_type(unresolved_receiver_local.id):
+                                                    var unwrapped_recv = recv_arr_hir
+                                                    match unwrapped_recv.kind:
+                                                        case HirTypeKind.Ref(inner_r, _): unwrapped_recv = inner_r
+                                                        case _: ()
+                                                    match unwrapped_recv.kind:
+                                                        case HirTypeKind.Array(elem_r, _) | HirTypeKind.Slice(elem_r):
+                                                            match elem_r.kind:
+                                                                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                                                                case _: recv_elem_hir = Some(elem_r)
+                                                        case _: ()
+                                                if recv_elem_hir.is_none():
+                                                    recv_elem_hir = self.builtin_array_elem_hir_type(receiver, unresolved_receiver_local)
+                                                val map_param_is_any = map_param_hir.kind == HirTypeKind.Any
+                                                val map_param_is_tp = self.hir_type_is_bare_type_param(map_param_hir)
+                                                val map_param_is_erased = map_param_is_any or map_param_is_tp
+                                                if val re = recv_elem_hir:
+                                                    val recv_is_any = re.kind == HirTypeKind.Any
+                                                    val recv_is_tp = self.hir_type_is_bare_type_param(re)
+                                                    if recv_is_tp:
+                                                        if not map_param_is_erased:
+                                                            return self.builtin_extra_fail_closed("unsupported in stage2: array.map(f) parameter type is incompatible with generic element type", Some(args[0].value.span))
+                                                    elif not recv_is_any and not map_param_is_erased:
+                                                        if not enum_payload_types_alias_equal(re, map_param_hir, self.symbols):
+                                                            return self.builtin_extra_fail_closed("unsupported in stage2: array.map(f) callable parameter type does not match array element type", Some(args[0].value.span))
+                                                elif not map_param_is_any:
+                                                    return self.builtin_extra_fail_closed("unsupported in stage2: array.map(f) requires a statically known compatible element type", Some(args[0].value.span))
+
+                                                val map_callable_raw = self.lower_expr(args[0].value)
+                                                val map_callable_ty = self.lookup_local_type(map_callable_raw)
+                                                val map_len_op = self.rt_array_len_operand()
+                                                val map_word_arr_ty = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
+                                                var b_map_freeze = self.builder
+                                                val map_callable = b_map_freeze.new_temp(map_callable_ty)
+                                                b_map_freeze.emit_copy(map_callable, map_callable_raw)
+                                                val map_len_call = b_map_freeze.emit_call(map_len_op, [mir_operand_copy(unresolved_receiver_local)], MirType.i64())
+                                                val map_len_local = map_len_call ?? b_map_freeze.new_temp(MirType.i64())
+                                                val map_new_call = b_map_freeze.emit_call(MirOperand(kind: MirOperandKind.Const(
+                                                    MirConstValue.Str("rt_array_new"),
+                                                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: map_word_arr_ty, is_variadic: false)))
+                                                ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(map_len_local)], map_word_arr_ty)
+                                                val map_res_arr = map_new_call ?? b_map_freeze.new_temp(map_word_arr_ty)
+                                                self.builder = b_map_freeze
+                                                self.runtime_array_locals[map_res_arr.id] = true
+                                                self.mark_runtime_value_local(map_res_arr.id)
+
+                                                var b_map_loop = self.builder
+                                                val map_counter = b_map_loop.new_local(None, MirType.i64(), LocalKind.Var)
+                                                val map_zero = b_map_loop.emit_const_int(0)
+                                                b_map_loop.emit_copy(map_counter, map_zero)
+                                                val map_one = b_map_loop.emit_const_int(1)
+                                                val map_cond_blk = b_map_loop.new_block(Some("map_fn_cond"))
+                                                val map_body_blk = b_map_loop.new_block(Some("map_fn_body"))
+                                                val map_exit_blk = b_map_loop.new_block(Some("map_fn_exit"))
+                                                b_map_loop.terminate_goto(map_cond_blk)
+                                                b_map_loop.switch_to_block(map_cond_blk)
+                                                val map_in_range = b_map_loop.emit_binop(MirBinOp.Lt, mir_operand_copy(map_counter), mir_operand_copy(map_len_local), MirType.bool())
+                                                b_map_loop.terminate_if(mir_operand_copy(map_in_range), map_body_blk, map_exit_blk)
+                                                b_map_loop.switch_to_block(map_body_blk)
+                                                self.builder = b_map_loop
+
+                                                val map_src_elem_ty = self.hof_elem_type_v1(receiver, unresolved_receiver_local)
+                                                val map_elem_raw = self.hof_inline_element_v1(unresolved_receiver_local, map_counter, map_src_elem_ty)
+                                                val map_elem_is_erased = self.local_is_unbound_type_param_word(map_elem_raw)
+                                                var map_call_arg = map_elem_raw
+                                                if map_elem_is_erased and not map_param_is_erased:
+                                                    match map_param_hir.kind:
+                                                        case HirTypeKind.Optional(_):
+                                                            map_call_arg = self.optional_slot_value_v1(map_elem_raw, map_param_hir)
+                                                        case HirTypeKind.Str:
+                                                            map_call_arg = self.decode_erased_word_v1(map_elem_raw, self.bootstrap_text_type(), true)
+                                                        case _:
+                                                            val param_unit_layout = self.unit_layout_of_type_v1(map_param_hir)
+                                                            var raw_elem_word = map_elem_raw
+                                                            if self.layout_is_unit_v1(param_unit_layout):
+                                                                raw_elem_word = self.unwrap_unit_runtime_word_v1(map_elem_raw)
+                                                                self.remember_local_hir_type(raw_elem_word.id, HirType(kind: HirTypeKind.Any, span: map_param_hir.span), 0, 0)
+                                                            map_call_arg = self.decode_erased_word_v1(raw_elem_word, self.lower_type(map_param_hir), true)
+                                                elif map_param_is_erased and not map_elem_is_erased:
+                                                    if map_param_is_any:
+                                                        map_call_arg = self.scalar_option_word_v1(map_call_arg, false)
+                                                        map_call_arg = self.box_unit_for_any_v1(map_call_arg)
+                                                    elif self.scalar_option_handle_type_v1(map_call_arg).is_some():
+                                                        map_call_arg = self.scalar_option_word_v1(map_call_arg, false)
+                                                    else:
+                                                        map_call_arg = self.box_unit_for_any_v1(map_call_arg)
+                                                    map_call_arg = self.box_runtime_value(map_call_arg)
+                                                val map_called = self.emit_typed_function_value_call(map_callable, [mir_operand_copy(map_call_arg)], Some(map_fn_sig), args[0].value.span, Some(map_fn_ret), [map_param_hir], 1)
+                                                val map_tagged = self.box_runtime_value(map_called)
+                                                val map_push_op = self.rt_array_push_operand()
+                                                val map_out_elem_ty = match map_fn_ret.kind:
+                                                    case HirTypeKind.Str: self.bootstrap_text_type()
+                                                    case _: self.local_mir_type_of(map_called) ?? self.lower_type(map_fn_ret)
+
+                                                var b_map_push = self.builder
+                                                b_map_push.emit_call(map_push_op, [mir_operand_copy(map_res_arr), mir_operand_copy(map_tagged)], MirType(kind: MirTypeKind.I8))
+                                                val map_next = b_map_push.emit_binop(MirBinOp.Add, mir_operand_copy(map_counter), mir_operand_copy(map_one), MirType.i64())
+                                                b_map_push.emit_copy(map_counter, map_next)
+                                                b_map_push.terminate_goto(map_cond_blk)
+                                                b_map_push.switch_to_block(map_exit_blk)
+                                                val map_typed_res = b_map_push.new_temp(MirType(kind: MirTypeKind.Array(map_out_elem_ty, 0)))
+                                                b_map_push.emit_copy(map_typed_res, map_res_arr)
+                                                self.builder = b_map_push
+                                                self.runtime_array_locals[map_typed_res.id] = true
+                                                self.mark_runtime_value_local(map_typed_res.id)
+                                                if self.struct_value_syms.contains(map_called.id):
+                                                    val map_ret_owner = self.struct_value_syms[map_called.id]
+                                                    if map_ret_owner != "" and not self.array_element_owner_is_enum_v1(map_ret_owner) and not self.mir_layout_or_runtime_key_is_enum(map_ret_owner):
+                                                        self.array_element_struct_syms[map_typed_res.id] = map_ret_owner
+                                                self.remember_local_hir_type(map_typed_res.id, HirType(kind: HirTypeKind.Array(map_fn_ret, None), span: args[0].value.span), 0, 0)
+                                                if not self.array_element_struct_syms.has(map_typed_res.id):
+                                                    self.note_enum_array_element_metadata_v1(map_typed_res.id, map_fn_ret)
+                                                return map_typed_res
+                                        case _: ()
                     if method == "filter" and args.len() == 1:
                         self.note_array_hof_receiver_hir_v1(receiver, unresolved_receiver_local)
                         if val typed_filter = self.try_lower_array_f64_filter_v1(unresolved_receiver_local, args[0].value):

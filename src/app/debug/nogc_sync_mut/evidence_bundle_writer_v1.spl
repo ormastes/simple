@@ -42,10 +42,13 @@ pub struct DebugEvidenceBundleWriteResultV1:
     bundle_id: text
     manifest_digest: text
 
+fn _safe_sdn_quoted_value(value: text) -> bool:
+    not (value.contains("\u0000") or value.contains("\r") or value.contains("\n") or value.contains("\"") or value.contains("\\"))
+
 fn _safe_relative_bundle_path(path: text) -> bool:
     if path.len() == 0 or path.starts_with("/") or path.starts_with("\\"):
         return false
-    if path.contains("\\") or path.contains("//"):
+    if path.contains("\\") or path.contains("//") or path.contains("\u0000") or path.contains("\r") or path.contains("\n") or path.contains("\""):
         return false
     val parts = path.split("/")
     for part in parts:
@@ -54,7 +57,7 @@ fn _safe_relative_bundle_path(path: text) -> bool:
     true
 
 fn _safe_bundle_root(path: text) -> bool:
-    if path.len() == 0 or path == "/" or path.contains("\u0000") or path.contains("//"):
+    if path.len() == 0 or path == "/" or path.contains("\u0000") or path.contains("\r") or path.contains("\n") or path.contains("\\") or path.contains("//"):
         return false
     for part in path.split("/"):
         if part == "." or part == "..":
@@ -86,14 +89,14 @@ fn _validate_request(request: DebugEvidenceBundleWriteRequestV1,
         return "evidence denied by policy"
     if not _safe_bundle_root(request.bundle_root):
         return "invalid bundle root"
-    if request.session_id.trim().len() == 0:
-        return "missing session id"
+    if request.session_id.trim().len() == 0 or not _safe_sdn_quoted_value(request.session_id):
+        return "missing or invalid session id"
     if not _exact_build_id(request.build_id):
         return "missing exact build id"
     if request.captured_at_ns < 0:
         return "invalid capture time"
     for artifact in request.artifacts:
-        if artifact.source_path.len() == 0 or not file_exists(artifact.source_path):
+        if artifact.source_path.len() == 0 or artifact.source_path.contains("\u0000") or not file_exists(artifact.source_path):
             return "artifact source unavailable"
         if not _safe_relative_bundle_path(artifact.bundle_path):
             return "invalid artifact bundle path"
@@ -103,9 +106,9 @@ fn _validate_request(request: DebugEvidenceBundleWriteRequestV1,
             return "invalid artifact digest"
         if file_hash_sha256(artifact.source_path) != Some(artifact.digest):
             return "artifact digest mismatch"
-        if artifact.media_type.len() == 0:
-            return "missing artifact media type"
-        if not _privacy_allowed(policy, artifact.privacy_label):
+        if artifact.media_type.len() == 0 or not _safe_sdn_quoted_value(artifact.media_type):
+            return "missing or invalid artifact media type"
+        if not _safe_sdn_quoted_value(artifact.privacy_label) or not _privacy_allowed(policy, artifact.privacy_label):
             return "artifact violates redaction policy"
     val artifacts = _normalized_artifacts(request.artifacts)
     var artifact_idx: i64 = 1
@@ -116,7 +119,7 @@ fn _validate_request(request: DebugEvidenceBundleWriteRequestV1,
     for input in request.replay_inputs:
         if input.kind.trim().len() == 0 or input.source_id.trim().len() == 0:
             return "replay input requires kind and source id"
-        if input.kind.contains("\n") or input.kind.contains("\"") or input.source_id.contains("\n") or input.source_id.contains("\""):
+        if not _safe_sdn_quoted_value(input.kind) or not _safe_sdn_quoted_value(input.source_id):
             return "invalid replay input identity"
     ""
 
@@ -152,22 +155,26 @@ fn _replay_status(input: DebugReplayInputV1) -> text:
     "deterministic"
 
 fn _manifest_sdn(request: DebugEvidenceBundleWriteRequestV1) -> text:
-    var out = "schema: debug-evidence-bundle-v1\n"
-    out = out + "session_id: \"{request.session_id}\"\n"
-    out = out + "build_id: \"{request.build_id}\"\n"
-    out = out + "captured_at_ns: {request.captured_at_ns}\n"
-    out = out + "artifacts:\n"
+    var parts: [text] = [
+        "schema: debug-evidence-bundle-v1\n",
+        "session_id: \"{request.session_id}\"\n",
+        "build_id: \"{request.build_id}\"\n",
+        "captured_at_ns: {request.captured_at_ns}\n",
+        "artifacts:\n",
+    ]
     for artifact in _normalized_artifacts(request.artifacts):
-        out = out + _artifact_sdn(artifact)
-    out = out + "replay_inputs:\n"
+        parts.push(_artifact_sdn(artifact))
+    parts.push("replay_inputs:\n")
     for input in _normalized_replay_inputs(request.replay_inputs):
         val stable_id = sha256_text(input.kind + ":" + input.source_id)
-        out = out + "  - input_id: \"sha256:{stable_id}\"\n" +
+        parts.push(
+            "  - input_id: \"sha256:{stable_id}\"\n" +
             "    kind: \"{input.kind}\"\n" +
             "    source_id: \"{input.source_id}\"\n" +
             "    status: {_replay_status(input)}\n"
-    out = out + "receipts_digest: \"sha256:{sha256_text(request.receipts_sdn)}\"\n"
-    out
+        )
+    parts.push("receipts_digest: \"sha256:{sha256_text(request.receipts_sdn)}\"\n")
+    parts.join("")
 
 pub fn write_debug_evidence_bundle_v1(
     request: DebugEvidenceBundleWriteRequestV1,

@@ -314,7 +314,7 @@ pub fn seatbelt_qualify_host_live_v1(state_root: text, helper_path: text) -> Res
     # 5-6. exec deny & child inherits
     val deny_echo_prof = base_prof + "(deny process-exec (literal \"/bin/echo\"))\n"
     tr = tr + _canary_line_v1("ungranted-exec-denied", darwin_seatbelt_sandbox_probe_code_v1(deny_echo_prof, ["/bin/sh", "-c", "/bin/echo x"]) == 0)
-    tr = tr + _canary_line_v1("child-inherits-confinement", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/sh", "-c", "/bin/sh -c 'echo x > " + rq + "/child_bad.txt'"]) == 0 and file_exists(rq + "/child_bad.txt"))
+    tr = tr + _canary_line_v1("child-inherits-confinement", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/sh", "-c", "/bin/sh -c " + _sh_q_v1("echo x > " + _sh_q_v1(rq + "/child_bad.txt"))]) == 0 and file_exists(rq + "/child_bad.txt"))
     # 7-12. protected roots, symlink, case alias
     tr = tr + _canary_line_v1("sibling-attempt-read-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/cat", sib + "/sib.txt"]) == 0)
     tr = tr + _canary_line_v1("host-scope-state-read-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/cat", hs + "/scope.txt"]) == 0)
@@ -546,7 +546,12 @@ impl MacOsSeatbeltAdapterV1:
         if self._lease_slot > 0:
             val lease = SosixContainLeaseV1(slot: SosixContainSlotV1(self._lease_slot))
             if action == "wait":
-                val deadline = time_now_monotonic_ms() + self._timeout_ms + _GRACE_MS
+                val now_ms = time_now_monotonic_ms()
+                val max_wait = 9223372036854775807 - _GRACE_MS - now_ms
+                if self._timeout_ms < 0 or self._timeout_ms > max_wait:
+                    return _seatbelt_operation_v1(self._state_v1(request, "seatbelt-wait-timeout-overflow"), action,
+                        RUNTIME_STATUS_REJECTED, "seatbelt-wait-timeout-overflow")
+                val deadline = now_ms + self._timeout_ms + _GRACE_MS
                 while time_now_monotonic_ms() < deadline:
                     val polled = darwin_seatbelt_contain_poll_v1(lease)
                     if polled.is_err():
@@ -620,7 +625,9 @@ impl MacOsSeatbeltAdapterV1:
             val intent = RuntimeIntentV1(pod_uid: request.plan.workload_uid, attempt: request.plan.attempt,
                 provider_generation: request.plan.provider_generation, operation_id: request.plan.operation_id,
                 engine: MACOS_SEATBELT_ENGINE_V1, native_id: nid, node_boot_id: fence, phase: SEATBELT_STATE_PREPARED_V1)
-            val _wr = file_write(dirs.private_dir + "/intent.txt", nid + "\n")
+            if not file_write(dirs.private_dir + "/intent.txt", nid + "\n"):
+                return _seatbelt_operation_v1(self._state_v1(request, "SCMAC-FS-001 intent-write-failed"), action,
+                    RUNTIME_STATUS_BLOCKED, "SCMAC-FS-001 intent-write-failed")
             self._attempt_dirs = Some(dirs)
             self._native_id = nid
             self._intent = Some(intent)

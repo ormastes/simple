@@ -1474,7 +1474,7 @@ impl JsInterpreter:
         JsValue.Object(id: result_id)
 
     me _native_node_process_denial_reason(command: text) -> text:
-        if command == "" or command.contains(" ") or command.contains("/") or command.contains("\\"):
+        if command == "" or command.contains("\0") or command.contains(" ") or command.contains("/") or command.contains("\\") or command.contains("\r") or command.contains("\n") or command.contains("\t") or command.contains(";") or command.contains("|") or command.contains("&") or command.contains("`") or command.contains("$"):
             return "invalid-command"
         if val Some(marker) = self.lookup_global_value(self._native_node_process_marker_key(command)):
             match marker:
@@ -1683,7 +1683,7 @@ impl JsInterpreter:
                     self.set_object_property(write_module_id, "__simple_node_files", JsValue.Object(id: files_id))
                 else:
                     self._native_node_set_file_data(path, content)
-                self.set_object_property(result_id, "bytesWritten", JsValue.Number(v: content.len().to_f64()))
+                self.set_object_property(result_id, "bytesWritten", JsValue.Number(v: content.byte_len().to_f64()))
         else:
             self.set_object_property(result_id, "status", JsValue.String(v: "denied"))
             self.set_object_property(result_id, "error", JsValue.String(v: "file-denied"))
@@ -1692,8 +1692,16 @@ impl JsInterpreter:
         self.set_object_property(result_id, "path", JsValue.String(v: path))
         JsValue.Object(id: result_id)
 
+    me _native_node_path_safe(path: text) -> bool:
+        if path == "" or not path.starts_with("/") or path.contains("\0") or path.contains("\\"):
+            return false
+        for seg in path.split("/"):
+            if seg == "..":
+                return false
+        true
+
     me _native_node_file_denial_reason(path: text) -> text:
-        if path == "" or not path.starts_with("/"):
+        if not self._native_node_path_safe(path):
             return "invalid-path"
         if self._native_node_file_marker_allowed(path):
             return ""
@@ -1723,7 +1731,7 @@ impl JsInterpreter:
         "file-grant-denied"
 
     me _native_node_file_denial_reason_for_module(this_val: JsValue, path: text) -> text:
-        if path == "" or not path.starts_with("/"):
+        if not self._native_node_path_safe(path):
             return "invalid-path"
         val module_id = _get_obj_id(this_val)
         var allowed = false
@@ -2083,6 +2091,24 @@ impl JsInterpreter:
                     return parsed_endpoint
         scheme + "://"
 
+    me _native_node_http_host_safe(host: text) -> bool:
+        if host == "" or host.contains("\0") or host.contains("\r") or host.contains("\n") or host.contains(" ") or host.contains("\t") or host.contains("@") or host.contains("/") or host.contains("\\") or host.contains("?") or host.contains("#"):
+            return false
+        true
+
+    me _native_node_http_port_safe(port: text) -> bool:
+        if port == "" or port.byte_len() > 5:
+            return false
+        var pi = 0
+        var num = 0
+        while pi < port.byte_len():
+            val b = port.byte_at(pi)
+            if b < 48 or b > 57:
+                return false
+            num = num * 10 + (b - 48)
+            pi = pi + 1
+        num >= 1 and num <= 65535
+
     me _native_node_http_endpoint_from_options(scheme: text, obj_id: i64) -> text:
         var host = ""
         match self.get_object_property(obj_id, "hostname"):
@@ -2102,37 +2128,54 @@ impl JsInterpreter:
                 pass_dn
         if port == "":
             port = if scheme == "https": "443" else: "80"
-        if host == "":
+        if not self._native_node_http_host_safe(host) or not self._native_node_http_port_safe(port):
             return ""
         scheme + "://" + host + ":" + port
 
     me _native_node_http_endpoint_from_url(scheme: text, url: text) -> text:
+        if url.contains("\0") or url.contains("\r") or url.contains("\n"):
+            return ""
         val prefix = scheme + "://"
         if not url.starts_with(prefix):
             return ""
         var rest = url.substring(prefix.byte_len(), url.byte_len())
-        var slash_idx = rest.len()
+        var end_idx = rest.byte_len()
         var i = 0
-        while i < rest.len():
-            if rest.substring(i, i + 1) == "/":
-                slash_idx = i
-                i = rest.len()
-            else:
-                i = i + 1
-        rest = rest.substring(0, slash_idx)
-        if rest == "":
+        while i < rest.byte_len():
+            val b = rest.byte_at(i)
+            if b == 47 or b == 63 or b == 35 or b == 92:
+                end_idx = i
+                break
+            i = i + 1
+        rest = rest.substring(0, end_idx)
+        if rest == "" or rest.contains("@"):
             return ""
         var host = rest
         var port = if scheme == "https": "443" else: "80"
-        i = 0
-        while i < rest.len():
-            if rest.substring(i, i + 1) == ":":
-                host = rest.substring(0, i)
-                port = rest.substring(i + 1, rest.byte_len())
-                i = rest.len()
-            else:
+        if rest.starts_with("["):
+            var close_idx = -1
+            i = 1
+            while i < rest.byte_len():
+                if rest.byte_at(i) == 93:
+                    close_idx = i
+                    break
                 i = i + 1
-        if host == "" or port == "":
+            if close_idx <= 1:
+                return ""
+            host = rest.substring(0, close_idx + 1)
+            if close_idx + 1 < rest.byte_len():
+                if rest.byte_at(close_idx + 1) != 58:
+                    return ""
+                port = rest.substring(close_idx + 2, rest.byte_len())
+        else:
+            i = 0
+            while i < rest.byte_len():
+                if rest.byte_at(i) == 58:
+                    host = rest.substring(0, i)
+                    port = rest.substring(i + 1, rest.byte_len())
+                    break
+                i = i + 1
+        if not self._native_node_http_host_safe(host) or not self._native_node_http_port_safe(port):
             return ""
         scheme + "://" + host + ":" + port
 
@@ -2690,6 +2733,11 @@ impl JsInterpreter:
         val trimmed = name.trim()
         if request_id < 0 or trimmed == "":
             return
+        if trimmed.contains("\r") or trimmed.contains("\n") or trimmed.contains("\0") or trimmed.contains(","):
+            return
+        val value_str = js_to_string(value)
+        if value_str.contains("\r") or value_str.contains("\n") or value_str.contains("\0"):
+            return
         val key = "__simple_http_header_" + trimmed.lower()
         var is_new = true
         match self.get_object_property(request_id, key):
@@ -2697,7 +2745,7 @@ impl JsInterpreter:
                 pass_dn
             _:
                 is_new = false
-        self.set_object_property(request_id, key, JsValue.String(v: js_to_string(value)))
+        self.set_object_property(request_id, key, JsValue.String(v: value_str))
         if is_new:
             var count = 0
             match self.get_object_property(request_id, "headerCount"):
@@ -2715,17 +2763,13 @@ impl JsInterpreter:
                 match self.get_object_property(opts_id, "headers"):
                     JsValue.Object(headers_id):
                         val headers_obj = self.object_store.get_object(headers_id)
-                        var seen: [text] = []
+                        var seen: {text: bool} = {}
                         for prop in headers_obj.properties:
                             val header_name = prop.key.trim()
                             if header_name != "" and not header_name.starts_with("__"):
                                 val lower = header_name.lower()
-                                var already_seen = false
-                                for existing in seen:
-                                    if existing == lower:
-                                        already_seen = true
-                                if not already_seen:
-                                    seen.push(lower)
+                                if not seen.contains(lower):
+                                    seen[lower] = true
                                     self._native_node_http_request_store_header(request_id, header_name, self.get_object_property(headers_id, prop.key))
                     _:
                         pass_dn
@@ -4321,9 +4365,15 @@ impl JsInterpreter:
     me _native_array_buffer(arg_vals: [JsValue]) -> JsValue:
         var length = 0
         if arg_vals.len() > 0:
-            length = f64_to_i64(to_number(arg_vals[0]))
+            val raw_len = to_number(arg_vals[0])
+            if raw_len == js_infinity() or raw_len == js_neg_infinity() or is_nan(raw_len):
+                length = 0
+            else:
+                length = f64_to_i64(raw_len)
         if length < 0:
             length = 0
+        if length > 16777216:
+            return self._native_throw_error("RangeError", "Array buffer allocation failed")
         self.has_buffer_views = true
         val proto_id = _get_obj_id(self._native_array_buffer_prototype())
         val obj_id = self.create_object()
@@ -4400,9 +4450,14 @@ impl JsInterpreter:
         if arg_vals.len() > 0:
             match arg_vals[0]:
                 JsValue.Number(v):
-                    length = f64_to_i64(v)
+                    if v == js_infinity() or v == js_neg_infinity() or is_nan(v):
+                        length = 0
+                    else:
+                        length = f64_to_i64(v)
                     if length < 0:
                         length = 0
+                    if length > 16777216:
+                        return self._native_throw_error("RangeError", "Invalid typed array length")
                     val buffer = self._native_array_buffer([JsValue.Number(v: length.to_f64())])
                     self.set_object_property(obj_id, "buffer", buffer)
                     self.set_object_property(obj_id, "__simple_typed_array_buffer", JsValue.Number(v: _get_obj_id(buffer).to_f64()))
@@ -4432,9 +4487,12 @@ impl JsInterpreter:
                                     if byte_offset > length:
                                         byte_offset = length
                                 if arg_vals.len() > 2:
+                                    val buf_rem = length - byte_offset
                                     length = f64_to_i64(to_number(arg_vals[2]))
                                     if length < 0:
                                         length = 0
+                                    if length > buf_rem:
+                                        length = buf_rem
                                 else:
                                     length = length - byte_offset
                                 self.set_object_property(obj_id, "__simple_typed_array_buffer", JsValue.Number(v: src_obj_id.to_f64()))
@@ -4879,25 +4937,20 @@ impl JsInterpreter:
         if obj_id < 0 or not to_boolean(self.get_object_property(obj_id, "__simple_typed_array")):
             return self._native_uint8_array_from_bytes([])
         val length = self._native_uint8_array_length(obj_id)
-        var bytes: [i64] = []
+        var counts: [i64] = [0; 256]
         var read_i = 0
         while read_i < length:
-            bytes.push(self._native_uint8_array_normalized_byte(self._native_uint8_array_byte_at(obj_id, read_i)))
+            val b = self._native_uint8_array_normalized_byte(self._native_uint8_array_byte_at(obj_id, read_i))
+            counts[b] = counts[b] + 1
             read_i = read_i + 1
-        var outer = 1
-        while outer < bytes.len():
-            val current = bytes[outer]
-            var inner = outer - 1
-            while inner >= 0 and bytes[inner] > current:
-                bytes[inner + 1] = bytes[inner]
-                inner = inner - 1
-            bytes[inner + 1] = current
-            outer = outer + 1
         var sorted_bytes: [u8] = []
-        var write_i = 0
-        while write_i < bytes.len():
-            sorted_bytes.push(self._native_uint8_array_normalized_byte(JsValue.Number(v: bytes[write_i].to_f64())))
-            write_i = write_i + 1
+        var bv = 0
+        while bv < 256:
+            var c = counts[bv]
+            while c > 0:
+                sorted_bytes.push(bv as u8)
+                c = c - 1
+            bv = bv + 1
         self._native_uint8_array_from_bytes(sorted_bytes)
 
     me _native_uint8_array_with(this_val: JsValue, arg_vals: [JsValue]) -> JsValue:
@@ -4924,24 +4977,23 @@ impl JsInterpreter:
         if obj_id < 0 or not to_boolean(self.get_object_property(obj_id, "__simple_typed_array")):
             return this_val
         val length = self._native_uint8_array_length(obj_id)
-        var bytes: [i64] = []
+        var counts: [i64] = [0; 256]
         var read_i = 0
         while read_i < length:
-            bytes.push(self._native_uint8_array_normalized_byte(self._native_uint8_array_byte_at(obj_id, read_i)))
+            val b = self._native_uint8_array_normalized_byte(self._native_uint8_array_byte_at(obj_id, read_i))
+            counts[b] = counts[b] + 1
             read_i = read_i + 1
-        var outer = 1
-        while outer < bytes.len():
-            val current = bytes[outer]
-            var inner = outer - 1
-            while inner >= 0 and bytes[inner] > current:
-                bytes[inner + 1] = bytes[inner]
-                inner = inner - 1
-            bytes[inner + 1] = current
-            outer = outer + 1
         var write_i = 0
-        while write_i < bytes.len():
-            self.set_object_property(obj_id, write_i.to_text(), JsValue.Number(v: bytes[write_i].to_f64()))
-            write_i = write_i + 1
+        var bv = 0
+        while bv < 256:
+            var c = counts[bv]
+            if c > 0:
+                val bval = JsValue.Number(v: bv.to_f64())
+                while c > 0:
+                    self.set_object_property(obj_id, write_i.to_text(), bval)
+                    write_i = write_i + 1
+                    c = c - 1
+            bv = bv + 1
         this_val
 
     me _native_uint8_array_iterator(this_val: JsValue, kind: text) -> JsValue:
@@ -5021,9 +5073,12 @@ impl JsInterpreter:
                 if byte_offset > byte_length:
                     byte_offset = byte_length
             if arg_vals.len() > 2:
+                val buf_rem = byte_length - byte_offset
                 byte_length = f64_to_i64(to_number(arg_vals[2]))
                 if byte_length < 0:
                     byte_length = 0
+                if byte_length > buf_rem:
+                    byte_length = buf_rem
             else:
                 byte_length = byte_length - byte_offset
         self.set_object_property(obj_id, "buffer", if buffer_id >= 0: JsValue.Object(id: buffer_id) else: JsValue.Undefined)
@@ -5083,30 +5138,36 @@ impl JsInterpreter:
 
     me _native_data_view_byte(view_id: i64, offset: i64) -> i64:
         val buffer_id = self._native_data_view_buffer_id(view_id)
-        if buffer_id < 0:
+        if buffer_id < 0 or offset < 0:
             return 0
+        match self.get_object_property(view_id, "byteLength"):
+            JsValue.Number(v):
+                if offset >= f64_to_i64(v):
+                    return 0
+            _: pass_dn
         val index = self._native_data_view_base_offset(view_id) + offset
         if index < 0:
             return 0
-        var byte = f64_to_i64(to_number(self.get_object_property(buffer_id, index.to_text())))
-        while byte < 0:
+        var byte = f64_to_i64(to_number(self.get_object_property(buffer_id, index.to_text()))) % 256
+        if byte < 0:
             byte = byte + 256
-        while byte > 255:
-            byte = byte - 256
         byte
 
     me _native_data_view_write_byte(view_id: i64, offset: i64, byte_in: i64):
         val buffer_id = self._native_data_view_buffer_id(view_id)
-        if buffer_id < 0:
+        if buffer_id < 0 or offset < 0:
             return
+        match self.get_object_property(view_id, "byteLength"):
+            JsValue.Number(v):
+                if offset >= f64_to_i64(v):
+                    return
+            _: pass_dn
         val index = self._native_data_view_base_offset(view_id) + offset
         if index < 0:
             return
-        var byte = byte_in
-        while byte < 0:
+        var byte = byte_in % 256
+        if byte < 0:
             byte = byte + 256
-        while byte > 255:
-            byte = byte - 256
         self.set_object_property(buffer_id, index.to_text(), JsValue.Number(v: byte.to_f64()))
 
     me _native_data_view_get(this_val: JsValue, arg_vals: [JsValue], byte_count: i64, signed_result: bool) -> JsValue:
@@ -5136,7 +5197,8 @@ impl JsInterpreter:
         val offset = f64_to_i64(to_number(arg_vals[0]))
         var value = f64_to_i64(to_number(arg_vals[1]))
         val little = arg_vals.len() > 2 and to_boolean(arg_vals[2])
-        while value < 0:
+        value = value % 4294967296
+        if value < 0:
             value = value + 4294967296
         var bytes: [i64] = []
         var i = 0
@@ -5518,7 +5580,7 @@ impl JsInterpreter:
     # When `stream` is true, an incomplete trailing multi-byte sequence is
     # returned in `pending` instead of emitting U+FFFD.
     me _native_utf8_decode_stream(bytes: [i64], start: i64, stream: bool) -> (text, bool, [i64]):
-        var out = ""
+        var parts: [text] = []
         var error = false
         var pending: [i64] = []
         var i = start
@@ -5526,7 +5588,7 @@ impl JsInterpreter:
         while i < n:
             val b0 = bytes[i]
             if b0 < 128:
-                out = out + b0.chr()
+                parts.push(b0.chr())
                 i = i + 1
                 continue
             var need = 0
@@ -5551,7 +5613,7 @@ impl JsInterpreter:
                 if b0 == 244:
                     hi = 143
             else:
-                out = out + 65533.chr()
+                parts.push(65533.chr())
                 error = true
                 i = i + 1
                 continue
@@ -5571,7 +5633,7 @@ impl JsInterpreter:
                 hi = 191
                 j = j + 1
             if ok:
-                out = out + cp.chr()
+                parts.push(cp.chr())
                 i = i + need + 1
             elif truncated and stream:
                 var pk = i
@@ -5580,10 +5642,10 @@ impl JsInterpreter:
                     pk = pk + 1
                 break
             else:
-                out = out + 65533.chr()
+                parts.push(65533.chr())
                 error = true
                 i = i + j
-        (out, error, pending)
+        (parts.join(""), error, pending)
 
     me _native_utf8_decode_from(bytes: [i64], start: i64) -> (text, bool):
         val res = self._native_utf8_decode_stream(bytes, start, false)
@@ -5614,13 +5676,11 @@ impl JsInterpreter:
             val source_value = if src_is_typed_array: self._native_uint8_array_byte_at(src_id, i) else: self.get_object_property(src_id, "{i}")
             match source_value:
                 JsValue.Number(v):
-                    byte = f64_to_i64(v)
+                    byte = f64_to_i64(v) % 256
                 _:
                     byte = 0
-            while byte < 0:
+            if byte < 0:
                 byte = byte + 256
-            while byte > 255:
-                byte = byte - 256
             val byte_value = JsValue.Number(v: byte.to_f64())
             self.set_object_property(dst_id, i.to_text(), byte_value)
             if dst_buffer_id >= 0:
@@ -6683,9 +6743,12 @@ impl JsInterpreter:
                 maximum = f64_to_i64(v)
             _:
                 pass_dn
-        val new_length = length + delta
-        if maximum >= 0 and new_length > maximum:
+        var max_table_len: i64 = 1048576
+        if maximum >= 0 and maximum < max_table_len:
+            max_table_len = maximum
+        if length < 0 or delta > max_table_len - length:
             return JsValue.Number(v: -1.0)
+        val new_length = length + delta
         val fill_value = if arg_vals.len() > 1: arg_vals[1] else: JsValue.Null
         var index = length
         while index < new_length:
@@ -6765,6 +6828,8 @@ impl JsInterpreter:
         var pages = initial
         if pages < 0:
             pages = 0
+        if pages > 65536:
+            pages = 65536
         self.has_buffer_views = true
         val ab_proto_id = _get_obj_id(self._native_array_buffer_prototype())
         val memory_id = self.create_object()
@@ -6818,9 +6883,12 @@ impl JsInterpreter:
         match self.get_object_property(memory_id, "maximum"):
             JsValue.Number(v): maximum = f64_to_i64(v)
             _: pass_dn
-        val new_pages = pages + delta
-        if maximum >= 0 and new_pages > maximum:
+        var max_pages: i64 = 65536
+        if maximum >= 0 and maximum < max_pages:
+            max_pages = maximum
+        if pages < 0 or delta > max_pages - pages:
             return JsValue.Number(v: -1.0)
+        val new_pages = pages + delta
         val byte_length = new_pages * 65536
         self.set_object_property(memory_id, "pages", JsValue.Number(v: new_pages.to_f64()))
         self.set_object_property(memory_id, "byteLength", JsValue.Number(v: byte_length.to_f64()))
@@ -10776,6 +10844,8 @@ impl JsInterpreter:
                     _: pass_dn
         if size < 0:
             size = 0
+        if size > 16777216:
+            return self._native_throw_error("RangeError", "WebGPU buffer size exceeds limit")
         val buffer_id = self.create_object()
         self.set_object_property(buffer_id, "__simple_webgpu_buffer_host", JsValue.Boolean(v: true))
         self.set_object_property(buffer_id, "size", JsValue.Number(v: size.to_f64()))
@@ -10839,7 +10909,9 @@ impl JsInterpreter:
                             val requested = f64_to_i64(to_number(arg_vals[4]))
                             if requested >= 0 and requested < byte_length:
                                 byte_length = requested
-                        if buffer_offset + byte_length > buffer_size:
+                        if buffer_offset >= buffer_size:
+                            byte_length = 0
+                        elif byte_length > buffer_size - buffer_offset:
                             byte_length = buffer_size - buffer_offset
                         if byte_length < 0:
                             byte_length = 0
@@ -10863,7 +10935,9 @@ impl JsInterpreter:
                                     val requested = f64_to_i64(to_number(arg_vals[4]))
                                     if requested >= 0 and requested < byte_length:
                                         byte_length = requested
-                                if buffer_offset + byte_length > buffer_size:
+                                if buffer_offset >= buffer_size:
+                                    byte_length = 0
+                                elif byte_length > buffer_size - buffer_offset:
                                     byte_length = buffer_size - buffer_offset
                                 if byte_length < 0:
                                     byte_length = 0
@@ -11215,8 +11289,12 @@ impl JsInterpreter:
         if arg_vals.len() == 1:
             match arg_vals[0]:
                 JsValue.Number(n):
+                    if n == js_infinity() or n == js_neg_infinity() or is_nan(n):
+                        self.thrown_value = JsValue.String(v: "RangeError: Invalid array length")
+                        self.control_thrown = true
+                        return JsValue.Undefined
                     val count = f64_to_i64(n)
-                    if count.to_f64() != n or count < 0:
+                    if count.to_f64() != n or count < 0 or count > 16777216:
                         self.thrown_value = JsValue.String(v: "RangeError: Invalid array length")
                         self.control_thrown = true
                         return JsValue.Undefined

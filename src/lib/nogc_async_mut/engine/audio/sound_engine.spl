@@ -58,6 +58,8 @@ impl SoundEngineConfig:
     static fn sdl2(host: text) -> SoundEngineConfig:
         SoundEngineConfig(platform: "sdl2", host: host, prefer_no_audio: false)
 
+val MAX_SOUND_COMMAND_LOG: i64 = 4096
+
 class SoundEngine:
     capability: SoundBackendCapability
     command_log: [SoundCommand]
@@ -140,9 +142,14 @@ impl SoundEngine:
             )
         0
 
+    me _record_command(cmd: SoundCommand):
+        if self.command_log.len() >= MAX_SOUND_COMMAND_LOG:
+            self.command_log.remove(0)
+        self.command_log = self.command_log.push(cmd)
+
     me play_2d(entity_id: text, clip_id: text, x_milli: i64, listener_x_milli: i64) -> SoundCommand:
         val cmd = sound_command_2d(entity_id, clip_id, x_milli, listener_x_milli)
-        self.command_log = self.command_log.push(cmd)
+        self._record_command(cmd)
         if self.device_started and self.capability.backend == "miniaudio":
             self._play_file_spatial(
                 clip_id,
@@ -155,7 +162,7 @@ impl SoundEngine:
 
     me play_3d(entity_id: text, clip_id: text, distance_milli: i64, doppler_milli: i64, occlusion_milli: i64) -> SoundCommand:
         val cmd = sound_command_3d(entity_id, clip_id, distance_milli, doppler_milli, occlusion_milli)
-        self.command_log = self.command_log.push(cmd)
+        self._record_command(cmd)
         if self.device_started and self.capability.backend == "miniaudio":
             self._play_file_spatial(
                 clip_id,
@@ -184,11 +191,14 @@ impl SoundEngine:
         occlusion: f64
     ) -> bool:
         val distance = ((x - listener_x).abs() + (y - listener_y).abs() + (z - listener_z).abs())
-        val distance_milli = (distance * 1000.0).to_i64()
-        val doppler_milli = (doppler * 1000.0).to_i64()
-        val occlusion_milli = (occlusion * 1000.0).to_i64()
+        val safe_distance = if distance != distance or distance < 0.0: 0.0 elif distance > 1.0e9: 1.0e9 else: distance
+        val safe_doppler = if doppler != doppler: 1.0 elif doppler < 0.0: 0.0 elif doppler > 10.0: 10.0 else: doppler
+        val safe_occlusion = if occlusion != occlusion: 0.0 elif occlusion < 0.0: 0.0 elif occlusion > 1.0: 1.0 else: occlusion
+        val distance_milli = (safe_distance * 1000.0).to_i64()
+        val doppler_milli = (safe_doppler * 1000.0).to_i64()
+        val occlusion_milli = (safe_occlusion * 1000.0).to_i64()
         val cmd = sound_command_3d(entity_id, clip_id, distance_milli, doppler_milli, occlusion_milli)
-        self.command_log = self.command_log.push(cmd)
+        self._record_command(cmd)
         if not self.device_started or self.capability.backend != "miniaudio":
             return false
         self._play_file_spatial(

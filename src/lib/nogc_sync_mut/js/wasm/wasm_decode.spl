@@ -146,19 +146,52 @@ class WasmReader:
         if self.failed or len < 0 or self.pos + len > self.end:
             self.fail("name out of bounds")
             return ""
-        var out = ""
+        var parts: [text] = []
         val stop = self.pos + len
         while self.pos < stop:
             val b0 = self.byte()
-            var cp = b0
-            if b0 >= 0xF0 and self.pos + 3 <= stop:
-                cp = ((b0 & 0x07) << 18) | ((self.byte() & 0x3F) << 12) | ((self.byte() & 0x3F) << 6) | (self.byte() & 0x3F)
-            elif b0 >= 0xE0 and self.pos + 2 <= stop:
-                cp = ((b0 & 0x0F) << 12) | ((self.byte() & 0x3F) << 6) | (self.byte() & 0x3F)
-            elif b0 >= 0xC0 and self.pos + 1 <= stop:
-                cp = ((b0 & 0x1F) << 6) | (self.byte() & 0x3F)
-            out = out + cp.chr()
-        out
+            if b0 < 0x80:
+                parts.push(b0.chr())
+                continue
+            var need = 0
+            var lo = 0x80
+            var hi = 0xBF
+            var cp = 0
+            if b0 >= 0xC2 and b0 <= 0xDF:
+                need = 1
+                cp = b0 & 0x1F
+            elif b0 >= 0xE0 and b0 <= 0xEF:
+                need = 2
+                cp = b0 & 0x0F
+                if b0 == 0xE0:
+                    lo = 0xA0
+                elif b0 == 0xED:
+                    hi = 0x9F
+            elif b0 >= 0xF0 and b0 <= 0xF4:
+                need = 3
+                cp = b0 & 0x07
+                if b0 == 0xF0:
+                    lo = 0x90
+                elif b0 == 0xF4:
+                    hi = 0x8F
+            else:
+                self.fail("malformed UTF-8 encoding")
+                return ""
+            if self.pos + need > stop:
+                self.fail("malformed UTF-8 encoding")
+                return ""
+            var j = 0
+            while j < need:
+                val bc = self.byte()
+                if bc < lo or bc > hi:
+                    self.fail("malformed UTF-8 encoding")
+                    return ""
+                cp = (cp << 6) | (bc & 0x3F)
+                lo = 0x80
+                hi = 0xBF
+                j = j + 1
+            parts.push(cp.chr())
+        parts.join("")
 
     me limits(mut out: [i64]):
         val flag = self.byte()
@@ -850,7 +883,7 @@ fn _compile_body(mut r: WasmReader, mut m: WasmModule, nlocals: i64, nresults: i
                 if r.failed or mem != 0 or not m.has_memory:
                     r.fail("unknown memory")
                     return
-                if m.has_data_count and seg >= m.data_count:
+                if not m.has_data_count or seg >= m.data_count:
                     r.fail("unknown data segment")
                     return
                 if seg > m.max_data_seg_ref:
@@ -862,7 +895,7 @@ fn _compile_body(mut r: WasmReader, mut m: WasmModule, nlocals: i64, nresults: i
                 val seg = r.uleb32()
                 if r.failed:
                     return
-                if m.has_data_count and seg >= m.data_count:
+                if not m.has_data_count or seg >= m.data_count:
                     r.fail("unknown data segment")
                     return
                 if seg > m.max_data_seg_ref:

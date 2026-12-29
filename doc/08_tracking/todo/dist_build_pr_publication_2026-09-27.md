@@ -1,6 +1,6 @@
 # Publish an isolated distributed-build review PR
 
-Status: BLOCKED. Priority: P1. Owner: distributed-build merge owner.
+Status: OPEN (reconciled 2026-12-29 with `todo_db.sdn` id=372; prior header: Status: BLOCKED. Priority: P1. Owner: distributed-build merge owner.)
 
 The current checkout is detached and contains a large mixed staged worktree.
 Do not commit or push that combined state as the distributed-build PR. Prepare

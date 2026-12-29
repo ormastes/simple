@@ -1084,10 +1084,26 @@ impl MirLowering:
                     # A presence-bit int word is captured as the Option handle
                     # its bit describes: the lifted body has no bit to read.
                     var capture_value = self.presence_optional_value_handle(capture_source_locals[set_i])
-                    # A `var` record: `r.s = x` after this must not show in the closure.
+                    # A `var` record, array, or dict: later mutations must not show in the closure.
                     if capture_inline_owners[set_i] < 0 and self.symbol_is_reassignable(capture_syms[set_i]) and self.struct_value_syms.contains(capture_value.id):
                         if val own_record = self.maybe_copy_struct_value(capture_value, Some(self.struct_value_syms[capture_value.id]), true):
                             capture_value = own_record
+                    elif capture_inline_owners[set_i] < 0 and self.symbol_is_reassignable(capture_syms[set_i]) and self.local_is_runtime_array(capture_value):
+                        val cap_arr_ty = self.lookup_local_type(capture_value)
+                        if val own_array = self.maybe_copy_array_value(capture_value, cap_arr_ty, true):
+                            if self.m6_value_ownership_enabled_v1():
+                                self.m6_copied_array_locals[own_array.id] = true
+                            capture_value = own_array
+                    elif capture_inline_owners[set_i] < 0 and self.symbol_is_reassignable(capture_syms[set_i]) and self.local_is_runtime_dict(capture_value) and not self.option_value_locals.contains(capture_value.id) and not self.nil_locals.contains(capture_value.id):
+                        val cap_dict_ty = self.lookup_local_type(capture_value)
+                        val (b_dc, own_dict) = mir_copy_dict_value_v1(self.builder, capture_value, cap_dict_ty)
+                        self.builder = b_dc
+                        self.runtime_dict_locals[own_dict.id] = true
+                        self.mark_runtime_value_local(own_dict.id)
+                        if self.runtime_elem_value_type.contains(capture_value.id):
+                            self.runtime_elem_value_type[own_dict.id] = self.runtime_elem_value_type[capture_value.id]
+                        self.copy_local_hir_type_metadata(capture_value.id, own_dict.id)
+                        capture_value = own_dict
                     if boxes_f64 and self.lookup_local_type(capture_value).kind == MirTypeKind.F64:
                         capture_value = self.box_runtime_value(capture_value)
                     var set_b = self.builder

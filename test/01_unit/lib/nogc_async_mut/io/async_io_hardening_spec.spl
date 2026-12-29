@@ -1,0 +1,253 @@
+use std.spec.*
+use std.nogc_async_mut.io.packet_ring.{
+    PacketRingBuffer, RingSlot, BatchDrainResult,
+    ring_buffer_new, ring_buffer_len, ring_buffer_is_empty, ring_buffer_is_full,
+    ring_buffer_push, ring_buffer_pop, ring_buffer_drain, ring_slot_empty
+}
+use std.nogc_async_mut.io.connection_pool.{
+    pool_config_new, connection_pool_new, pooled_connection_new,
+    pool_release, pool_acquire, pool_evict_expired, pool_stats
+}
+use std.nogc_async_mut.io.scatter_gather.{
+    iovec_new, sg_list_empty, sg_list_single, sg_list_append, sg_list_len, sg_split
+}
+use std.nogc_async_mut.io.tcp_connection_behavior.{
+    tcp_send_buffer, tcp_send_buffer_can_queue, tcp_send_buffer_after_queue, tcp_send_buffer_after_ack
+}
+use std.nogc_async_mut.io.file.{errno_to_io_error}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.wait_rows.{WaitRows}
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_seal_record, tls12_gcm_open_record}
+use std.nogc_async_mut.io.tls_handshake.{
+    parse_client_hello_payload, build_alpn_extension_block, parse_alpn_extension
+}
+use std.nogc_async_mut.io.quic.quic_crypto.{
+    QuicPacketKeys, quic_hkdf_expand_label, quic_aead_encrypt, quic_aead_decrypt,
+    extract_handshake_messages
+}
+use std.nogc_async_mut.io.quic.quic_packet.{
+    QuicPacketType, protect_quic_long_packet, protect_quic_short_packet, unprotect_quic_packet
+}
+use std.nogc_async_mut.io.quic.quic_stream.{QuicStream}
+use std.nogc_async_mut.io.quic.h3_stream.{QpackCodec}
+use std.nogc_async_mut.io.quic.quic_server.{QuicServer, default_quic_server_config}
+use std.nogc_async_mut.io.udp_server.{AsyncUdpServer, default_udp_server_config}
+use std.nogc_async_mut.io.quic.quic_tls13.{
+    QuicTls13Config, quic_tls13_client_start, quic_tls13_server_new
+}
+use std.nogc_async_mut.io.quic.quic_cert_verify.{QuicUnixTime}
+use std.nogc_async_mut.io.regex_simple.{parse_named_groups}
+
+fn _make_long_text(n: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < n:
+        parts.push("a")
+        i = i + 1
+    parts.join("")
+
+describe "nogc_async_mut/io hardening":
+    it "handles zero-capacity packet ring without divide-by-zero":
+        val ring = ring_buffer_new(0u32)
+        expect(ring_buffer_len(ring)).to_equal(0u32)
+        expect(ring_buffer_is_empty(ring)).to_equal(true)
+        expect(ring_buffer_is_full(ring)).to_equal(true)
+        val (r2, pushed) = ring_buffer_push(ring, ring_slot_empty())
+        expect(pushed).to_equal(false)
+        val (_, popped) = ring_buffer_pop(r2)
+        expect(popped.valid).to_equal(false)
+        val (_, drained) = ring_buffer_drain(r2, 4u32)
+        expect(drained.drained).to_equal(0u32)
+        expect(drained.remaining).to_equal(0u32)
+        expect(drained.truncated).to_equal(false)
+
+    it "wraps packet ring push/pop/drain cleanly":
+        var ring = ring_buffer_new(4u32)
+        val slot = RingSlot(ring_id: 1u64, buffer_id: 2u64, len: 64u64, direction: "rx", valid: true)
+        val (r1, ok1) = ring_buffer_push(ring, slot)
+        val (r2, ok2) = ring_buffer_push(r1, slot)
+        val (r3, ok3) = ring_buffer_push(r2, slot)
+        val (_, ok4) = ring_buffer_push(r3, slot)
+        expect(ok1).to_equal(true)
+        expect(ok2).to_equal(true)
+        expect(ok3).to_equal(true)
+        expect(ok4).to_equal(false)
+        val (r4, dr) = ring_buffer_drain(r3, 2u32)
+        expect(dr.drained).to_equal(2u32)
+        expect(dr.remaining).to_equal(1u32)
+        expect(ring_buffer_len(r4)).to_equal(1u32)
+
+    it "handles large connection pool iteratively without recursion":
+        var pool = connection_pool_new(pool_config_new(512u32, 1000u64, 1000u64))
+        var i: i64 = 0
+        while i < 250:
+            val c = pooled_connection_new(i + 1, "h.example", 443u16, (i as u64) * 10u64)
+            pool = pool_release(pool, c, (i as u64) * 10u64)
+            i = i + 1
+        expect(pool_stats(pool).idle_count).to_equal(250u64)
+        val (pool2, evicted) = pool_evict_expired(pool, 2000u64)
+        expect(evicted).to_be_greater_than(0u64)
+        val (_, acq) = pool_acquire(pool2, "h.example", 443u16, 2000u64)
+        expect(acq.found).to_equal(true)
+
+    it "guards scatter-gather list append and split against u64 overflow":
+        val max_u64: u64 = 0xffffffffffffffffu64
+        var sg = sg_list_single(1u64, 0u64, max_u64 - 5u64)
+        sg = sg_list_append(sg, iovec_new(2u64, 0u64, 100u64))
+        expect(sg_list_len(sg)).to_equal(max_u64)
+        val split = sg_split(sg, 10u64)
+        expect(sg_list_len(split.head)).to_equal(10u64)
+
+    it "guards tcp send buffer against negative values and overflow":
+        val b0 = tcp_send_buffer(-5, -10)
+        expect(b0.capacity).to_equal(0)
+        expect(b0.window).to_equal(0)
+        val b = tcp_send_buffer(100, 100)
+        expect(tcp_send_buffer_can_queue(b, -1)).to_equal(false)
+        expect(tcp_send_buffer_can_queue(b, 9223372036854775807)).to_equal(false)
+        val b2 = tcp_send_buffer_after_queue(b, 9223372036854775807)
+        expect(b2.queued).to_equal(9223372036854775807)
+        val b3 = tcp_send_buffer_after_ack(b, 500)
+        expect(b3.queued).to_equal(0)
+        val b4 = tcp_send_buffer_after_ack(tcp_send_buffer_after_queue(b, 20), -5)
+        expect(b4.queued).to_equal(20)
+
+    it "guards errno_to_io_error against non-negative and i64::MIN":
+        val e0 = errno_to_io_error(0)
+        expect(e0.message).to_equal("the operation failed")
+        val e_pos = errno_to_io_error(13)
+        expect(e_pos.message).to_equal("the operation failed")
+        val e_min = errno_to_io_error(-9223372036854775807 - 1)
+        expect(e_min.message).to_equal("the operation failed")
+
+    it "bounds-checks IoDriver poll accessors and WaitRows":
+        var driver = IoDriver.new()
+        expect(driver.poll_id(-1)).to_equal(0)
+        expect(driver.poll_result(-1)).to_equal(0)
+        expect(driver.poll_flags(-1)).to_equal(0)
+        expect(driver.poll_data(-1)).to_equal("")
+        expect(driver.poll_fd(-1)).to_equal(-1)
+        expect(driver.poll_data_len(-1)).to_equal(0)
+        expect(driver.poll_recv_bytes(-1).len()).to_equal(0)
+        val t1 = driver.submit_timeout(9223372036854775807)
+        val t2 = driver.submit_timeout(-100)
+        expect(driver.cancel(t1)).to_equal(true)
+        expect(driver.cancel(t2)).to_equal(true)
+        driver.close()
+        var rows = WaitRows.new()
+        rows.remove(-1)
+        rows.remove(99)
+        rows.set_registered_mode(2000000000, 1)
+        expect(rows.registered_mode(2000000000)).to_equal(-1)
+
+    it "rejects negative seq in tls12 gcm record helpers":
+        val key16 = "0123456789abcdef"
+        val iv4 = "abcd"
+        expect(tls12_gcm_seal_record([1u8, 2u8], key16, iv4, -1).len()).to_equal(0)
+        val opened = tls12_gcm_open_record([23u8, 3u8, 3u8, 0u8, 24u8], key16, iv4, -1)
+        expect(opened.is_none()).to_equal(true)
+
+    it "validates ClientHello cipher suite length and ALPN length":
+        var ch: [i64] = []
+        ch.push(3)
+        ch.push(3)
+        var i: i64 = 0
+        while i < 32:
+            ch.push(0)
+            i = i + 1
+        ch.push(0) # session id len
+        ch.push(0)
+        ch.push(3) # odd cipher suites len
+        ch.push(0)
+        ch.push(156)
+        ch.push(1)
+        expect(parse_client_hello_payload(ch).is_none()).to_equal(true)
+        expect(build_alpn_extension_block(_make_long_text(256))).to_equal("")
+        expect(parse_alpn_extension([0, 3, 2, 104, 50])).to_equal("h2")
+
+    it "validates quic crypto bounds and fails closed on bad keys":
+        val secret: [u8] = [1u8, 2u8, 3u8, 4u8]
+        expect(quic_hkdf_expand_label(secret, "quic key", [], 0).len()).to_equal(0)
+        expect(quic_hkdf_expand_label(secret, "quic key", [], 65536).len()).to_equal(0)
+        expect(quic_hkdf_expand_label(secret, _make_long_text(252), [], 16).len()).to_equal(0)
+        expect(quic_hkdf_expand_label(secret, "quic key", [], 16).len()).to_equal(16)
+        val bad_keys = QuicPacketKeys(aead_key: [1u8], iv: [2u8], hp_key: [3u8])
+        expect(quic_aead_encrypt(bad_keys, 0, [], [1u8])).to_equal("")
+        expect(quic_aead_decrypt(bad_keys, 0, [], [1u8])).to_equal("")
+        val (evs, pos) = extract_handshake_messages([1u8, 0u8, 0u8, 0u8], -5)
+        expect(evs.len()).to_equal(0)
+        expect(pos).to_equal(-5)
+
+    it "fails closed in quic packet protect/unprotect when hp key is invalid":
+        val key16: [u8] = [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+        val iv12: [u8] = [2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8]
+        val bad_hp = QuicPacketKeys(aead_key: key16, iv: iv12, hp_key: [3u8, 4u8])
+        val cid: [u8] = [1u8, 2u8, 3u8, 4u8]
+        expect(protect_quic_long_packet(QuicPacketType.Initial, cid, cid, [], 0, [0u8, 1u8], bad_hp, 0).len()).to_equal(0)
+        expect(protect_quic_short_packet(cid, 0, [0u8, 1u8], bad_hp).len()).to_equal(0)
+        var short_pkt: [u8] = [0x40u8, 1u8, 2u8, 3u8, 4u8]
+        var k: i64 = 0
+        while k < 24:
+            short_pkt.push(0u8)
+            k = k + 1
+        var rejected = false
+        match unprotect_quic_packet(short_pkt, 0, 4, bad_hp, -1):
+            case Err(_): rejected = true
+            case Ok(_): rejected = false
+        expect(rejected).to_equal(true)
+
+    it "guards QuicStream negative offset and non-positive drain":
+        var st = QuicStream.create(0, 1024)
+        expect(st.receive_data([1u8, 2u8], -1).len()).to_equal(0)
+        st.enqueue_send([10u8, 20u8, 30u8])
+        expect(st.drain_send(0).len()).to_equal(0)
+        expect(st.drain_send(-5).len()).to_equal(0)
+        expect(st.send_offset).to_equal(0)
+
+    it "roundtrips QPACK headers whose static name index is >= 16":
+        val codec = QpackCodec.create()
+        val encoded = codec.encode_headers([(":method", "TRACE"), (":status", "418"), ("accept", "text/plain")])
+        match codec.decode_headers(encoded):
+            case Err(e): expect(e).to_equal("")
+            case Ok(decoded):
+                expect(decoded.len()).to_equal(3)
+                expect(decoded[0].0).to_equal(":method")
+                expect(decoded[0].1).to_equal("TRACE")
+                expect(decoded[1].0).to_equal(":status")
+                expect(decoded[1].1).to_equal("418")
+                expect(decoded[2].0).to_equal("accept")
+                expect(decoded[2].1).to_equal("text/plain")
+
+    it "rejects out-of-range ports on udp_server and quic_server":
+        var usrv = AsyncUdpServer.create(default_udp_server_config())
+        expect(usrv.start(-1)).to_equal(false)
+        expect(usrv.start(65536)).to_equal(false)
+        var qsrv = QuicServer.create(default_quic_server_config())
+        expect(qsrv.start(-1)).to_equal(false)
+        expect(qsrv.start(70000)).to_equal(false)
+
+    it "rejects oversize ALPN in quic tls13 config":
+        val cfg = QuicTls13Config(
+            is_server: false,
+            server_name: "example.com",
+            alpn: _make_long_text(256),
+            cert_chain: [],
+            private_key_der_or_seed: [],
+            trust_anchors: [[1u8]],
+            now: QuicUnixTime(seconds: 1700000000),
+            local_cid: [],
+            expected_peer_cid: [],
+            max_idle_timeout_ms: 1000,
+            initial_max_data: 1024,
+            initial_max_stream_data: 1024,
+            initial_max_streams_bidi: 4,
+            initial_max_streams_uni: 4,
+            require_client_cert: false
+        )
+        val (_, step) = quic_tls13_client_start(cfg)
+        expect(step.error.len()).to_be_greater_than(0)
+        expect(quic_tls13_server_new(cfg).is_err()).to_equal(true)
+
+    it "skips escaped parens, char classes, and non-capturing groups in parse_named_groups":
+        val groups = parse_named_groups(r"\((?:abc)[(](?P<id>[0-9]+)")
+        expect(groups["id"]).to_equal(1)

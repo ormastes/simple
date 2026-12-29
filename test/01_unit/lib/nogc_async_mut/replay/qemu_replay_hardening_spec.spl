@@ -1,0 +1,96 @@
+# @platform: linux
+use std.spec.*
+use std.nogc_async_mut.replay.qemu_replay.{QemuReplayBackend}
+use std.nogc_sync_mut.replay.types.{ReplayConfig, ReplaySessionInfo, ReplayMode, Arch}
+use std.nogc_sync_mut.qemu.{QmpClient}
+use std.nogc_sync_mut.service.extern.{rt_unix_socket_listen, rt_unix_socket_accept, rt_unix_socket_connect}
+use std.nogc_sync_mut.sffi.fs.{fd_write, sffi_fd_close}
+use std.nogc_async_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_async_mut.io.process_ops.{process_run}
+
+describe "QemuReplayBackend hardening":
+    it "rejects unsafe checkpoint names on save and restore":
+        var backend = QemuReplayBackend.create()
+        val bad_names = [
+            "",
+            "a\"b",
+            "a;rm -rf /",
+            "a\nb",
+            "a\0b",
+            "a b",
+            "a/b",
+            "a\\b",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+        for bad in bad_names:
+            expect(backend.save_checkpoint(bad).is_err()).to_equal(true)
+            expect(backend.restore_checkpoint(bad).is_err()).to_equal(true)
+
+    it "rejects checkpoint counter overflow":
+        var backend = QemuReplayBackend.create()
+        backend.checkpoint_counter = 2147483647
+        val r = backend.save_checkpoint("ok_name")
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err()).to_contain("overflow")
+
+    it "rejects NUL bytes and control characters in ReplayConfig":
+        var backend = QemuReplayBackend.create()
+        var cfg = ReplayConfig(
+            mode: ReplayMode.Record,
+            arch: Arch.X86_64,
+            kernel_path: "ok\0bad",
+            trace_path: "trace",
+            qmp_socket: "",
+            gdb_port: 1234,
+            machine: "",
+            memory: ""
+        )
+        expect(backend.start_recording(cfg).is_err()).to_equal(true)
+        expect(backend.start_replay(cfg).is_err()).to_equal(true)
+
+        cfg.kernel_path = "kernel"
+        cfg.machine = "q35\n-bad"
+        expect(backend.start_recording(cfg).is_err()).to_equal(true)
+
+        cfg.machine = "q35"
+        cfg.memory = "128M\rbad"
+        expect(backend.start_replay(cfg).is_err()).to_equal(true)
+
+        cfg.memory = "128M"
+        cfg.qmp_socket = "/tmp/bad\0.sock"
+        expect(backend.start_recording(cfg).is_err()).to_equal(true)
+
+    it "lists checkpoints via QMP HMP without shell invocation":
+        val dir_res = secure_temp_dir("/tmp", "qmp_list_test")
+        expect(dir_res.is_ok()).to_equal(true)
+        val folder = dir_res.unwrap()
+        val sock_path = "{folder}/qmp.sock"
+        val listener = rt_unix_socket_listen(sock_path, 1)
+        val client = rt_unix_socket_connect(sock_path)
+        val server = rt_unix_socket_accept(listener)
+        expect(listener).to_be_greater_than(0)
+        expect(client).to_be_greater_than(0)
+        expect(server).to_be_greater_than(0)
+
+        var backend = QemuReplayBackend.create()
+        backend.qmp = Some(QmpClient(socket_path: sock_path, fd: client))
+
+        val lb = "{"
+        val rb = "}"
+        val reply = lb + "\"return\": \"List of snapshots present on all disks:\\r\\n1  ckpt_alpha  100\\r\\n2  ckpt_beta  200\\r\\n\"" + rb + "\n"
+        val _ = fd_write(server, reply, reply.byte_len())
+        val listed = backend.list_checkpoints()
+        expect(listed.is_ok()).to_equal(true)
+        val names = listed.unwrap()
+        expect(names.len()).to_equal(2)
+        expect(names[0]).to_contain("ckpt_alpha")
+        expect(names[1]).to_contain("ckpt_beta")
+
+        val err_reply = lb + "\"error\": " + lb + "\"class\": \"GenericError\", \"desc\": \"boom\"" + rb + rb + "\n"
+        val _ = fd_write(server, err_reply, err_reply.byte_len())
+        expect(backend.list_checkpoints().is_err()).to_equal(true)
+
+        for fd in [client, server, listener]:
+            val _ = sffi_fd_close(fd)
+        val _ = process_run("rm", ["-f", sock_path])
+        val _ = process_run("rmdir", [folder])

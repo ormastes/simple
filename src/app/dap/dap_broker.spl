@@ -44,14 +44,31 @@ pub struct DapIssuedV1:
 pub fn dap_client_new_v1(daemon: text, sid: text, incarnation: i64) -> DapBrokerClientV1:
     DapBrokerClientV1(daemon: daemon, sid: sid, incarnation: incarnation, epoch: 1, issued: 0, stop_gen: 0)
 
+fn _dap_broker_bad_field(s: text) -> bool:
+    if s == "":
+        return true
+    for ch in s.chars():
+        if ch == "\n" or ch == "\r" or ch.char_code_at(0) == 0:
+            return true
+    false
+
+fn _dap_broker_has_nul(s: text) -> bool:
+    for ch in s.chars():
+        if ch.char_code_at(0) == 0:
+            return true
+    false
+
 # Issue the next handle of the current epoch (epoch * 1_000_000 + 1-based index; 0 is never valid).
+# Refuses to overflow into the next epoch's handle space (returns invalid handle 0).
 pub fn dap_handles_issue_v1(c: DapBrokerClientV1) -> DapIssuedV1:
+    if c.epoch < 1 or c.issued < 0 or c.issued >= HANDLES_PER_EPOCH - 1:
+        return DapIssuedV1(client: c, handle: 0)
     val n = c.issued + 1
     val next = DapBrokerClientV1(daemon: c.daemon, sid: c.sid, incarnation: c.incarnation, epoch: c.epoch, issued: n, stop_gen: c.stop_gen)
     DapIssuedV1(client: next, handle: c.epoch * HANDLES_PER_EPOCH + n)
 
 pub fn dap_handle_valid_v1(c: DapBrokerClientV1, handle: i64) -> bool:
-    if handle <= 0:
+    if handle <= 0 or c.epoch < 1 or c.issued < 0 or c.issued >= HANDLES_PER_EPOCH:
         return false
     val n = handle % HANDLES_PER_EPOCH
     handle / HANDLES_PER_EPOCH == c.epoch and n >= 1 and n <= c.issued
@@ -61,10 +78,14 @@ pub fn dap_client_on_resume_v1(c: DapBrokerClientV1) -> DapBrokerClientV1:
     DapBrokerClientV1(daemon: c.daemon, sid: c.sid, incarnation: c.incarnation, epoch: c.epoch + 1, issued: 0, stop_gen: c.stop_gen)
 
 pub fn dap_client_save_v1(path: text, c: DapBrokerClientV1) -> bool:
+    if _dap_broker_has_nul(path) or _dap_broker_bad_field(c.daemon) or _dap_broker_bad_field(c.sid):
+        return false
+    if c.incarnation < 0 or c.epoch < 1 or c.issued < 0 or c.issued >= HANDLES_PER_EPOCH or c.stop_gen < 0:
+        return false
     file_atomic_write(path, "daemon={c.daemon}\nsid={c.sid}\nincarnation={c.incarnation}\nepoch={c.epoch}\nissued={c.issued}\nstop_gen={c.stop_gen}\n")
 
 pub fn dap_client_load_v1(path: text) -> Option<DapBrokerClientV1>:
-    if not file_exists(path):
+    if _dap_broker_has_nul(path) or not file_exists(path):
         return None
     var f: {text: text} = {}
     for line in read_file_text(path).split("\n"):
@@ -77,9 +98,17 @@ pub fn dap_client_load_v1(path: text) -> Option<DapBrokerClientV1>:
     val epoch = (f["epoch"] ?? "").to_int()
     val issued = (f["issued"] ?? "").to_int()
     val stop_gen = (f["stop_gen"] ?? "0").to_int()
-    if daemon == "" or sid == "" or incarnation.is_none() or epoch.is_none() or issued.is_none() or stop_gen.is_none():
+    if _dap_broker_bad_field(daemon) or _dap_broker_bad_field(sid):
         return None
-    Some(DapBrokerClientV1(daemon: daemon, sid: sid, incarnation: incarnation ?? 0, epoch: epoch ?? 1, issued: issued ?? 0, stop_gen: stop_gen ?? 0))
+    if incarnation.is_none() or epoch.is_none() or issued.is_none() or stop_gen.is_none():
+        return None
+    val inc_v = incarnation ?? -1
+    val ep_v = epoch ?? 0
+    val iss_v = issued ?? -1
+    val sg_v = stop_gen ?? -1
+    if inc_v < 0 or ep_v < 1 or iss_v < 0 or iss_v >= HANDLES_PER_EPOCH or sg_v < 0:
+        return None
+    Some(DapBrokerClientV1(daemon: daemon, sid: sid, incarnation: inc_v, epoch: ep_v, issued: iss_v, stop_gen: sg_v))
 
 # The launch reply names the live session: store its qualified sid, owner incarnation and stop gen.
 pub fn dap_client_from_launch_reply_v1(reply: BrokerReplyV1) -> Result<DapBrokerClientV1, text>:
@@ -239,6 +268,8 @@ fn dap_launch_live(argv: [text]) -> Result<DapBrokerClientV1, text>:
 pub fn dap_broker_cli_v1(args: [text], root: text) -> DapCliOutV1:
     if args.len() == 0:
         return dap_out(2, ["usage: simple dap broker <launch <program> [args]|capabilities|frames|variables <handle>|continue|next>"])
+    if root == "" or _dap_broker_has_nul(root):
+        return dap_out(1, ["error: invalid broker root path"])
     val cmd = args[0]
     val rec = dap_record_path_v1(root, registry_selection_key())
     if cmd == "launch":
@@ -307,6 +338,8 @@ pub fn dap_broker_cli_v1(args: [text], root: text) -> DapCliOutV1:
         return dap_out(1, ["error: {cmd}: {refusal}"])
     if cmd == "frames":
         val issued = dap_handles_issue_v1(c)
+        if issued.handle <= 0:
+            return dap_out(1, ["error: handle capacity exhausted for epoch {c.epoch}"])
         if not dap_client_save_v1(rec, issued.client):
             return dap_out(1, ["error: cannot save client record {rec}"])
         return dap_out(0, dap_frames_lines_v1(issued.handle, live))

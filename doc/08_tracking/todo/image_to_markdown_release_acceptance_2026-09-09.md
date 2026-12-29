@@ -1,6 +1,6 @@
 # Image-to-Markdown release acceptance
 
-**Status:** Blocked. Source, design, deterministic fixtures, and executable
+**Status:** OPEN (reconciled 2026-12-29 with `todo_db.sdn` id=326; prior header: **Status:** Blocked. Source, design, deterministic fixtures, and executable)
 acceptance scenarios are present, but this feature is not release-admitted.
 
 Remaining acceptance work:

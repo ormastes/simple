@@ -6,6 +6,7 @@ use std.tiny.wm_contract.ports.{TinyWebHostPortV1, TinyWebHostPortV2}
 const TINY_RESOURCE_BUILTIN: i32 = 1
 const TINY_RESOURCE_ROM: i32 = 2
 const TINY_RESOURCE_VFS: i32 = 3
+const TINY_RESOURCE_MAX_PATH_BYTES: i64 = 4096
 
 class TinyResourceReceipt:
     status: TinyStatus
@@ -42,9 +43,11 @@ class TinyWebMemoryHost:
     sealed: bool
 
     static fn bounded(viewport_width: i32, viewport_height: i32, max_resources: i32, max_resource_bytes: i32) -> TinyWebMemoryHost:
+        val safe_resources = if max_resources > 0: max_resources else: 0
+        val safe_bytes = if max_resource_bytes > 0: max_resource_bytes else: 0
         TinyWebMemoryHost(
             viewport_width_value: viewport_width, viewport_height_value: viewport_height,
-            max_resources: max_resources, max_resource_bytes: max_resource_bytes, entries: [], sealed: false,
+            max_resources: safe_resources, max_resource_bytes: safe_bytes, entries: [], sealed: false,
         )
 
     me register(resource_id: i32, provider_kind: i32, path: text, bytes: [u8]) -> TinyStatus:
@@ -71,7 +74,7 @@ class TinyWebMemoryHost:
                 if entry.bytes.len() > max_bytes:
                     return TinyWebResourceLoad(status: TinyStatus.error(TINY_ERR_CAPACITY, entry.bytes.len()), resource_id: entry.resource_id, provider_kind: provider_kind, path: path, bytes: [])
                 return TinyWebResourceLoad(status: TinyStatus.ok(), resource_id: entry.resource_id, provider_kind: provider_kind, path: path, bytes: entry.bytes)
-        TinyWebResourceLoad(status: TinyStatus.error(TINY_ERR_INVALID, path.len()), resource_id: -1, provider_kind: provider_kind, path: path, bytes: [])
+        TinyWebResourceLoad(status: TinyStatus.error(TINY_ERR_INVALID, path.byte_len() as i32), resource_id: -1, provider_kind: provider_kind, path: path, bytes: [])
 
 impl TinyWebHostPortV1 for TinyWebMemoryHost:
     fn viewport_width() -> i32:
@@ -126,11 +129,26 @@ fn tiny_web_host_read_v2(host: TinyWebHostPortV2, resource_id: i32, max_bytes: i
         return TinyWebHostReadReceipt(status: TinyStatus.error(TINY_ERR_CAPACITY, bytes.len()), viewport_width: width, viewport_height: height, resource_id: resource_id, bytes: [])
     TinyWebHostReadReceipt(status: TinyStatus.ok(), viewport_width: width, viewport_height: height, resource_id: resource_id, bytes: bytes)
 
+fn _tiny_resource_path_safe(path: text) -> bool:
+    val n = path.byte_len()
+    if n == 0 or n > TINY_RESOURCE_MAX_PATH_BYTES:
+        return false
+    if not path.starts_with("/") or path.starts_with("//") or path.contains(".."):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = path.byte_at(i)
+        if b <= 0x1F or b == 0x7F or b == 0x5C:
+            return false
+        i = i + 1
+    val lower = path.lower()
+    not lower.contains("%2e") and not lower.contains("%2f") and not lower.contains("%5c") and not lower.contains("%00")
+
 fn tiny_resource_request(provider_kind: i32, path: text, available_bytes: i32, max_bytes: i32) -> TinyResourceReceipt:
     if provider_kind != TINY_RESOURCE_BUILTIN and provider_kind != TINY_RESOURCE_ROM and provider_kind != TINY_RESOURCE_VFS:
         return TinyResourceReceipt(status: TinyStatus.error(TINY_ERR_UNSUPPORTED, provider_kind), provider_kind: provider_kind, path: path, bytes_read: 0)
-    if path.len() == 0 or not path.starts_with("/") or path.contains(".."):
-        return TinyResourceReceipt(status: TinyStatus.error(TINY_ERR_INVALID, path.len()), provider_kind: provider_kind, path: path, bytes_read: 0)
-    if available_bytes < 0 or available_bytes > max_bytes:
+    if not _tiny_resource_path_safe(path):
+        return TinyResourceReceipt(status: TinyStatus.error(TINY_ERR_INVALID, path.byte_len() as i32), provider_kind: provider_kind, path: path, bytes_read: 0)
+    if max_bytes < 0 or available_bytes < 0 or available_bytes > max_bytes:
         return TinyResourceReceipt(status: TinyStatus.error(TINY_ERR_CAPACITY, available_bytes), provider_kind: provider_kind, path: path, bytes_read: 0)
     TinyResourceReceipt(status: TinyStatus.ok(), provider_kind: provider_kind, path: path, bytes_read: available_bytes)

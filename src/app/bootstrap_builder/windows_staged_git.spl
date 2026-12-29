@@ -4,7 +4,7 @@ use app.io.env_ops.{env_get, env_vars}
 use app.io.file_ops.{file_exists, file_atomic_write, file_read_regular_no_follow_bounded}
 use app.io.time_ops.{sleep_ms}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
-use app.bootstrap_builder.contracts.{BuildTaskV1, builder_task_identity_v1, builder_identifier_valid_v1}
+use app.bootstrap_builder.contracts.{BuildTaskV1, builder_task_identity_v1, builder_identifier_valid_v1, builder_digest_valid_v1}
 use std.nogc_sync_mut.io.windows_process_owner.{WindowsProcessInputV1, WindowsProcessRequestV1, WindowsProcessAdmissionV1, windows_process_admit_v1, windows_process_poll_v1, windows_process_cancel_v1, windows_process_collect_v1, windows_process_file_digest_v1, windows_process_path_valid_v1}
 
 pub struct BuilderStagedGitErrorV1:
@@ -65,6 +65,17 @@ pub fn builder_staged_git_command_v1(task: BuildTaskV1, root: text, program: tex
         sleep_ms(10)
     Err(BuilderStagedGitErrorV1("unreachable staged Git state", false))
 
+fn _staged_git_commit_hex_valid_v1(value: text) -> bool:
+    val n = value.byte_len()
+    if n != 40 and n != 64: return false
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)):
+            return false
+        i = i + 1
+    true
+
 pub fn builder_windows_staged_git_v1(task: BuildTaskV1, root: text, host: text = "") -> Result<text, BuilderStagedGitErrorV1>:
     if (env_get("SIMPLE_BUILD_STAGED_GIT") ?? "") != "1": return Ok("")
     if (env_get("SIMPLE_BUILD_STAGED_GIT_POLICY") ?? "") != "raw-v1-20000101":
@@ -73,13 +84,13 @@ pub fn builder_windows_staged_git_v1(task: BuildTaskV1, root: text, host: text =
         return Err(BuilderStagedGitErrorV1("staged Git policy requires a compiler native-build task", true))
     val program = env_get("SIMPLE_BUILD_GIT_PROGRAM") ?? ""
     val digest = env_get("SIMPLE_BUILD_GIT_SHA256") ?? ""
-    if not windows_process_path_valid_v1(program) or digest.len() != 64 or windows_process_file_digest_v1(program) != digest:
+    if not windows_process_path_valid_v1(program) or not builder_digest_valid_v1(digest) or windows_process_file_digest_v1(program) != digest:
         return Err(BuilderStagedGitErrorV1("staged Git executable pin differs", true))
     if file_exists(root + "/work/.git"):
         return Err(BuilderStagedGitErrorV1("staged Git metadata already exists", true))
     var paths: [text] = []
     for input in task.inputs:
-        if input.path.to_lower().starts_with(".git/") or input.path.to_lower() == ".git" or input.path.contains("\n") or input.path.contains("\r") or input.path.contains("\t"):
+        if input.path.to_lower().starts_with(".git/") or input.path.to_lower() == ".git" or input.path.contains("\0") or input.path.contains("\n") or input.path.contains("\r") or input.path.contains("\t"):
             return Err(BuilderStagedGitErrorV1("invalid staged Git input path", true))
         if input.path.to_lower() == ".gitattributes" or input.path.to_lower().ends_with("/.gitattributes"):
             return Err(BuilderStagedGitErrorV1("raw staged Git policy does not support declared attributes files", true))
@@ -104,7 +115,8 @@ pub fn builder_windows_staged_git_v1(task: BuildTaskV1, root: text, host: text =
     environment.push("GIT_COMMITTER_EMAIL=staged-build@localhost")
     environment.push("GIT_AUTHOR_DATE=946684800 +0000")
     environment.push("GIT_COMMITTER_DATE=946684800 +0000")
-    val config = ["-c", "user.name=Simple staged build", "-c", "user.email=staged-build@localhost",
+    val config = ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+        "-c", "user.name=Simple staged build", "-c", "user.email=staged-build@localhost",
         "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "core.autocrlf=false",
         "-c", "core.attributesFile=NUL", "-c", "core.hooksPath=" + root + "/git-empty-hooks"]
     val _init = builder_staged_git_command_v1(task, root, program, digest, environment,
@@ -132,7 +144,7 @@ pub fn builder_windows_staged_git_v1(task: BuildTaskV1, root: text, host: text =
     val head = builder_staged_git_command_v1(task, root, program, digest, environment,
         config + ["rev-parse", "HEAD"], 3, host)?
     val commit = head.trim()
-    if commit.len() != 40 and commit.len() != 64: return Err(BuilderStagedGitErrorV1("staged Git commit identity invalid", true))
+    if not _staged_git_commit_hex_valid_v1(commit): return Err(BuilderStagedGitErrorV1("staged Git commit identity invalid", true))
     if not file_atomic_write(root + "/staged-git.txt", "task=" + builder_task_identity_v1(task) + "\nsource=" + task.source_digest + "\ngit=" + digest + "\ncommit=" + commit + "\n"):
         return Err(BuilderStagedGitErrorV1("staged Git actual commit record unavailable", true))
     Ok(commit)

@@ -10,8 +10,10 @@
 
 use std.io_runtime.{
     env_get, file_exists, file_write, file_read_bytes, file_write_bytes,
-    process_run_bounded, remove_file_if_exists, mkdir_p
+    process_run_bounded, mkdir_p
 }
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.common.types.{Length}
 use std.common.image.png_decode.{decode_png_to_argb, PngImage}
 use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixel_array}
@@ -39,8 +41,8 @@ pub val PHYSICAL_VULKAN_CHROME_QUAL_SCHEMA: text = "simple.browser-physical-vulk
 
 val QUAL_VIEWPORT_W: i32 = 320
 val QUAL_VIEWPORT_H: i32 = 200
-val QUAL_TMP_HTML: text = "/tmp/simple_vk_chrome_qual_fixture.html"
-val QUAL_TMP_PNG: text = "/tmp/simple_vk_chrome_qual_out.png"
+val QUAL_TMP_HTML_NAME: text = "fixture.html"
+val QUAL_TMP_PNG_NAME: text = "out.png"
 val QUAL_VULKANINFO_TIMEOUT_MS: i64 = 8000
 val QUAL_CHROME_TIMEOUT_MS: i64 = 45000
 val QUAL_OUTPUT_LIMIT: i64 = 65536
@@ -151,16 +153,18 @@ fn _ensure_parent_dir(path: text):
         if dir != "":
             val _ = mkdir_p(dir)
 
-fn _cleanup_tmp_files():
-    val _r1 = remove_file_if_exists(QUAL_TMP_HTML)
-    val _r2 = remove_file_if_exists(QUAL_TMP_PNG)
-
 fn _run_chrome_qual_capture(chrome_bin: text, html: text) -> (bool, text, [u32]):
     if chrome_bin == "" or not file_exists(chrome_bin):
         return (false, "chrome executable missing: " + chrome_bin, [])
-    if not file_write(QUAL_TMP_HTML, html):
-        return (false, "failed to write temp HTML fixture: " + QUAL_TMP_HTML, [])
-    val _rm = remove_file_if_exists(QUAL_TMP_PNG)
+    val tmp_dir = match secure_temp_dir("/tmp", "simple-vk-qual-"):
+        Ok(d): d
+        Err(reason):
+            return (false, "failed to create secure temp dir: " + reason, [])
+    val tmp_html = tmp_dir + "/" + QUAL_TMP_HTML_NAME
+    val tmp_png = tmp_dir + "/" + QUAL_TMP_PNG_NAME
+    if not file_write(tmp_html, html):
+        val _ = dir_remove(tmp_dir, true)
+        return (false, "failed to write temp HTML fixture: " + tmp_html, [])
     val win_arg = "--window-size=" + QUAL_VIEWPORT_W.to_text() + "," + QUAL_VIEWPORT_H.to_text()
     val (_out, _err, rc) = process_run_bounded(chrome_bin, [
         "--headless=new", "--no-sandbox", "--disable-gpu",
@@ -168,18 +172,18 @@ fn _run_chrome_qual_capture(chrome_bin: text, html: text) -> (bool, text, [u32])
         "--no-default-browser-check", "--hide-scrollbars",
         win_arg, "--force-device-scale-factor=1",
         "--run-all-compositor-stages-before-draw", "--virtual-time-budget=1000",
-        "--screenshot=" + QUAL_TMP_PNG,
-        "file://" + QUAL_TMP_HTML
+        "--screenshot=" + tmp_png,
+        "file://" + tmp_html
     ], QUAL_CHROME_TIMEOUT_MS, QUAL_OUTPUT_LIMIT)
     if rc != 0:
-        _cleanup_tmp_files()
+        val _ = dir_remove(tmp_dir, true)
         return (false, "chrome exited with code " + rc.to_text(), [])
-    if not file_exists(QUAL_TMP_PNG):
-        _cleanup_tmp_files()
-        return (false, "chrome did not produce screenshot: " + QUAL_TMP_PNG, [])
-    val bytes = file_read_bytes(QUAL_TMP_PNG)
+    if not file_exists(tmp_png):
+        val _ = dir_remove(tmp_dir, true)
+        return (false, "chrome did not produce screenshot: " + tmp_png, [])
+    val bytes = file_read_bytes(tmp_png)
     val decoded = decode_png_to_argb(bytes)
-    _cleanup_tmp_files()
+    val _ = dir_remove(tmp_dir, true)
     match decoded:
         Ok(img):
             if img.width != QUAL_VIEWPORT_W or img.height != QUAL_VIEWPORT_H:
@@ -349,7 +353,7 @@ pub fn run_live_physical_vulkan_and_chrome_qual(compare_png_out: text) -> Physic
     )
 
 fn _q(s: text) -> text:
-    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") + "\""
 
 pub fn format_physical_vulkan_chrome_qual_sdn(r: PhysicalVulkanChromeQualReport) -> text:
     """Format PhysicalVulkanChromeQualReport as canonical SDN."""

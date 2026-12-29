@@ -99,6 +99,84 @@ use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
 use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
 use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 
+pub(package) fn mir_copy_dict_value_v1(b_in: MirBuilder, src_local: LocalId, effective_type: MirType) -> (MirBuilder, LocalId):
+    """Materialize a shallow private copy of a runtime Dict handle using universal
+    runtime primitives (rt_dict_len, rt_dict_new, rt_dict_keys, rt_array_len,
+    rt_array_get, rt_dict_get, rt_dict_set, rt_array_free).
+
+    Binds the copied dict directly to an SSA local of `effective_type` (no
+    entry alloca/store) so M6 drop analysis tracks it cleanly and downgrades
+    to M6_DROP_DICT_SHALLOW (never double-freeing borrowed keys/values).
+    Null/nil handles safely yield a fresh empty dict (matching maybe_copy_array_value).
+    """
+    var b = b_in
+    val dlen_op = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_dict_len"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    val dnew_op = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_dict_new"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: effective_type, is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    val dkeys_op = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_dict_keys"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    val alen_op = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_array_len"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    val aget_op = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_array_get"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    val dget_op = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_dict_get"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    val dset_op = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_dict_set"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    val afree_op = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_array_free"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+    ), call_origin: MirCallOrigin.Runtime)
+
+    val dlen = b.emit_call(dlen_op, [mir_operand_copy(src_local)], MirType.i64()) ?? b.new_temp(MirType.i64())
+    val new_d = b.emit_call(dnew_op, [mir_operand_copy(dlen)], effective_type) ?? b.new_temp(effective_type)
+    val keys = b.emit_call(dkeys_op, [mir_operand_copy(src_local)], MirType.i64()) ?? b.new_temp(MirType.i64())
+    val klen = b.emit_call(alen_op, [mir_operand_copy(keys)], MirType.i64()) ?? b.new_temp(MirType.i64())
+
+    val loop_ty = MirType.i64()
+    val counter = b.new_local(None, loop_ty, LocalKind.Var)
+    val zero = b.new_temp(loop_ty)
+    b.emit_const(zero, MirConstValue.Int(0), loop_ty)
+    b.emit_copy(counter, zero)
+    val one = b.new_temp(loop_ty)
+    b.emit_const(one, MirConstValue.Int(1), loop_ty)
+
+    val cond_block = b.new_block(Some("dictcopy_cond"))
+    val body_block = b.new_block(Some("dictcopy_body"))
+    val exit_block = b.new_block(Some("dictcopy_exit"))
+
+    b.terminate_goto(cond_block)
+    b.switch_to_block(cond_block)
+    val has_more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(klen), MirType.bool())
+    b.terminate_if(mir_operand_copy(has_more), body_block, exit_block)
+
+    b.switch_to_block(body_block)
+    val key_w = b.emit_call(aget_op, [mir_operand_copy(keys), mir_operand_copy(counter)], MirType.i64()) ?? zero
+    val val_w = b.emit_call(dget_op, [mir_operand_copy(src_local), mir_operand_copy(key_w)], MirType.i64()) ?? zero
+    _ = b.emit_call(dset_op, [mir_operand_copy(new_d), mir_operand_copy(key_w), mir_operand_copy(val_w)], MirType(kind: MirTypeKind.I8))
+    val next_i = b.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), loop_ty)
+    b.emit_copy(counter, next_i)
+    b.terminate_goto(cond_block)
+
+    b.switch_to_block(exit_block)
+    _ = b.emit_call(afree_op, [mir_operand_copy(keys)], MirType.unit())
+    (b, new_d)
+
 impl MirLowering:
     me lookup_local_type(local: LocalId) -> MirType:
         """Find `local`'s declared MirType through the builder's canonical
@@ -394,11 +472,22 @@ impl MirLowering:
                         if self.symbol_is_reassignable(fsid) and self.struct_value_syms.contains(live_local.id):
                             if val own_record = self.maybe_copy_struct_value(live_local, Some(self.struct_value_syms[live_local.id]), true):
                                 live_local = own_record
-                        elif self.m6_value_ownership_enabled_v1() and self.symbol_is_reassignable(fsid) and self.local_is_runtime_array(live_local):
+                        elif self.symbol_is_reassignable(fsid) and self.local_is_runtime_array(live_local):
                             val live_arr_ty = self.lookup_local_type(live_local)
                             if val own_array = self.maybe_copy_array_value(live_local, live_arr_ty, true):
-                                self.m6_copied_array_locals[own_array.id] = true
+                                if self.m6_value_ownership_enabled_v1():
+                                    self.m6_copied_array_locals[own_array.id] = true
                                 live_local = own_array
+                        elif self.symbol_is_reassignable(fsid) and self.local_is_runtime_dict(live_local) and not self.option_value_locals.contains(live_local.id) and not self.nil_locals.contains(live_local.id):
+                            val live_dict_ty = self.lookup_local_type(live_local)
+                            val (b_dc, own_dict) = mir_copy_dict_value_v1(self.builder, live_local, live_dict_ty)
+                            self.builder = b_dc
+                            self.runtime_dict_locals[own_dict.id] = true
+                            self.mark_runtime_value_local(own_dict.id)
+                            if self.runtime_elem_value_type.contains(live_local.id):
+                                self.runtime_elem_value_type[own_dict.id] = self.runtime_elem_value_type[live_local.id]
+                            self.copy_local_hir_type_metadata(live_local.id, own_dict.id)
+                            live_local = own_dict
                         val ty = self.lookup_local_type(live_local)
                         var b = self.builder
                         val frozen = b.new_temp(ty)
@@ -407,6 +496,10 @@ impl MirLowering:
                         self.copy_local_hir_type_metadata(live_local.id, frozen.id)
                         if self.runtime_array_locals.contains(live_local.id):
                             self.runtime_array_locals[frozen.id] = true
+                        if self.runtime_dict_locals.contains(live_local.id):
+                            self.runtime_dict_locals[frozen.id] = true
+                        if self.runtime_elem_value_type.contains(live_local.id):
+                            self.runtime_elem_value_type[frozen.id] = self.runtime_elem_value_type[live_local.id]
                         if self.array_element_struct_syms.contains(live_local.id):
                             self.array_element_struct_syms[frozen.id] = self.array_element_struct_syms[live_local.id]
                         # The copy of a record is a record: `r.s` finds its field.

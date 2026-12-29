@@ -11,12 +11,13 @@
 
 fn _substr(s: text, start: i64, end_idx: i64) -> text:
     """Subscript-based substring that works in interpreter mode."""
-    var result = ""
-    var i = start
-    while i < end_idx and i < s.len():
-        result = result + s[i]
+    var parts: [text] = []
+    var i = if start < 0: 0 else: start
+    val slen = s.len()
+    while i < end_idx and i < slen:
+        parts.push(s[i])
         i = i + 1
-    result
+    parts.join("")
 
 # ── RegExp types ───────────────────────────────────────────────────────
 
@@ -93,7 +94,7 @@ fn string_replace(input: text, pattern: text, replacement: text, flags: text) ->
     """String.prototype.replace with regex pattern (literal replacement text)."""
     val re = RegExpObj.create(pattern, flags)
     val prog = rx_compile(re.source, re.ignore_case, re.multiline)
-    var result = ""
+    var parts: [text] = []
     var last = 0
     var pos = 0
     val n = input.len()
@@ -101,12 +102,14 @@ fn string_replace(input: text, pattern: text, replacement: text, flags: text) ->
         val m = rx_search(prog, input, pos)
         if not m.matched:
             break
-        result = result + _substr(input, last, m.index) + replacement
+        parts.push(_substr(input, last, m.index))
+        parts.push(replacement)
         last = m.index + m.value.len()
         if not re.global:
             break
         pos = if m.value.len() == 0: last + 1 else: last
-    result + _substr(input, last, n)
+    parts.push(_substr(input, last, n))
+    parts.join("")
 
 fn string_split_regex(input: text, pattern: text) -> [text]:
     """String.prototype.split with regex pattern."""
@@ -180,6 +183,7 @@ class RxParser:
     nodes: [RxNode]
     seqs: [[i64]]
     ncap: i64
+    depth: i64
 
     me peek() -> text:
         if self.pos < self.pattern.len():
@@ -199,6 +203,9 @@ class RxParser:
 
     # alternatives := sequence ('|' sequence)*   — stops at ')' or end
     me parse_alternatives() -> [i64]:
+        if self.depth > 64:
+            self.pos = self.pattern.len()
+            return [self.add_seq([])]
         var alts: [i64] = []
         alts.push(self.parse_sequence())
         while self.peek() == "|":
@@ -220,13 +227,18 @@ class RxParser:
         val c = self.peek()
         self.pos = self.pos + 1
         if c == "(":
+            if self.depth >= 64:
+                self.pos = self.pattern.len()
+                return self.simple_node(RX_CHAR, "")
             var cap = -1
             if self.peek() == "?" and self.pos + 1 < self.pattern.len() and _substr(self.pattern, self.pos + 1, self.pos + 2) == ":":
                 self.pos = self.pos + 2
             else:
                 cap = self.ncap
                 self.ncap = self.ncap + 1
+            self.depth = self.depth + 1
             val alts = self.parse_alternatives()
+            self.depth = self.depth - 1
             if self.peek() == ")":
                 self.pos = self.pos + 1
             return RxNode(kind: RX_GROUP, ch: "", cls: "", negate: false, alts: alts, cap: cap, min: 1, max: 1, greedy: true)
@@ -349,12 +361,15 @@ fn _parse_int(s: text) -> i64:
     var n = 0
     for ch in s:
         if _is_digit(ch):
-            n = n * 10 + _digit_value(ch)
+            val d = _digit_value(ch)
+            if n > (RX_MANY - d) / 10:
+                return RX_MANY
+            n = n * 10 + d
     n
 
 fn rx_compile(source: text, ignore_case: bool, multiline: bool) -> RxProgram:
     """Compile a pattern into a node arena; `(?:)` and malformed input compile to a permissive program."""
-    var parser = RxParser(pattern: source, pos: 0, nodes: [], seqs: [], ncap: 0)
+    var parser = RxParser(pattern: source, pos: 0, nodes: [], seqs: [], ncap: 0, depth: 0)
     val alts = parser.parse_alternatives()
     var root = parser.simple_node(RX_GROUP, "")
     root.alts = alts
@@ -365,7 +380,7 @@ fn rx_compile(source: text, ignore_case: bool, multiline: bool) -> RxProgram:
 
 fn rx_search(prog: RxProgram, input: text, start: i64) -> MatchResult:
     """Leftmost match at or after `start`."""
-    var i = start
+    var i = if start < 0: 0 else: start
     val n = input.len()
     while i <= n:
         val outcome = rx_match_at(prog, input, i)
@@ -420,6 +435,8 @@ fn _rx_pop(cont: [RxFrame]) -> [RxFrame]:
 
 # Resume the continuation stack at `pos`.
 fn _rx_cont(prog: RxProgram, input: text, pos: i64, caps: [i64], cont: [RxFrame]) -> RxOutcome:
+    if cont.len() > 256:
+        return _rx_fail()
     if cont.len() == 0:
         return RxOutcome(ok: true, end_pos: pos, caps: caps)
     val frame = cont[cont.len() - 1]

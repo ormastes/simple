@@ -172,9 +172,14 @@ fn _parse_nonneg_i64(raw: text) -> i64:
         elif ch == "9": digit = 9
         if digit < 0:
             return -1
+        if acc > (9223372036854775807 - digit) / 10:
+            return -1
         acc = acc * 10 + digit
         i = i + 1
     acc
+
+fn _has_handoff_delimiter(value: text) -> bool:
+    value.contains(".") or value.contains("|") or value.contains("\r") or value.contains("\n") or value.contains("\0")
 
 @allow(primitive_api)  # reason: mints an HMAC-SHA256 authenticated local session handoff token
 pub fn mint_handoff_session_token(
@@ -191,7 +196,7 @@ pub fn mint_handoff_session_token(
     val target = target_backend.trim()
     if sid == "" or owner == "" or target == "" or secret == "" or generation <= 0:
         return ""
-    if sid.contains(".") or owner.contains(".") or target.contains("."):
+    if _has_handoff_delimiter(sid) or _has_handoff_delimiter(owner) or _has_handoff_delimiter(target):
         return ""
     val payload = _handoff_token_payload(sid, owner, generation, target)
     val sig = bytes_to_hex(hmac_sha256_bytes(text_to_bytes(secret), text_to_bytes(payload)))
@@ -221,6 +226,8 @@ pub fn verify_handoff_session_token(
     if gen_val < min_generation:
         return false
     if sid != expected_session_id or owner != expected_command_owner_id or target != expected_target_backend:
+        return false
+    if _has_handoff_delimiter(sid) or _has_handoff_delimiter(owner) or _has_handoff_delimiter(target):
         return false
     val payload = _handoff_token_payload(sid, owner, gen_val, target)
     val expected_sig = bytes_to_hex(hmac_sha256_bytes(text_to_bytes(secret), text_to_bytes(payload)))
@@ -322,7 +329,7 @@ pub fn run_ui_backend_handoff(desc: HandoffDescriptor, secret: text) -> Result<i
     """Validate single-command-owner authentication on `desc`, then launch the target backend."""
     if not authorize_handoff_command_owner(desc, desc.command_owner_id, secret):
         return Err("UnauthorizedHandoffDescriptor")
-    if desc.file_path == "" or not file_exists(desc.file_path):
+    if desc.file_path == "" or desc.file_path.contains("\0") or desc.access_db_path.contains("\0") or not file_exists(desc.file_path):
         return Err("MissingUiFile")
     val simple_bin = _simple_binary()
     val args = build_handoff_child_args(desc)
