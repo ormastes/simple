@@ -493,10 +493,17 @@ fn _isqrt_i64(v: i64) -> i64:
     if v <= 0:
         return 0
     var guess = v
-    var next = (guess + 1) / 2
-    while next < guess:  # cpu-lane-loop-ok: Newton iteration, converges in O(log v) steps
+    var next = guess / 2 + (guess & 1)
+    var iter = 0
+    while next < guess and iter < 64:  # cpu-lane-loop-ok: Newton iteration, converges in O(log v) steps, capped at 64
         guess = next
-        next = (guess + v / guess) / 2
+        val q = v / guess
+        next = guess / 2 + q / 2 + ((guess & 1) + (q & 1)) / 2
+        iter = iter + 1
+    while guess > 0 and guess > v / guess:
+        guess = guess - 1
+    while guess < 3037000499 and (guess + 1) <= v / (guess + 1):
+        guess = guess + 1
     guess
 
 # Pixel coverage (0..256) of a rounded corner whose arc has radius `r`, for a
@@ -1458,7 +1465,7 @@ fn background_gradient_layers(raw: text, ax: i32, ay: i32, aw: i32, ah: i32, em_
         # positioning area fails the whole list closed (box colour only).
         val nx = if rep[0] == 1: aw_q / tw + 2 else: 1
         val ny = if rep[1] == 1: ah_q / th + 2 else: 1
-        if nx * ny > BACKGROUND_GRADIENT_TILE_CAP:
+        if nx <= 0 or ny <= 0 or nx > BACKGROUND_GRADIENT_TILE_CAP or ny > BACKGROUND_GRADIENT_TILE_CAP or nx > BACKGROUND_GRADIENT_TILE_CAP / ny:
             return []
         val tx = (ax as i64) * 1024 + (aw_q - tw) * pos[0] / 102400 + pos[1]
         val ty = (ay as i64) * 1024 + (ah_q - th) * pos[2] / 102400 + pos[3]
@@ -1899,7 +1906,7 @@ pub fn border_rounded_dash_spans(w: i32, h: i32, t: i32, radii: [i32], dotted: b
                     hit = sd[1] <= c
                 elif dotted:
                     hit = _rounded_dot_hit(x, y, sd[0], pitch, total, g, seg)
-                else:
+                elif pitch > 0.0:
                     val k = ((sd[0] / pitch) as i64) as f64
                     hit = sd[1] <= c and sd[0] - k * pitch < dash
                 if hit:
@@ -1998,6 +2005,8 @@ fn _abs_f64(v: f64) -> f64:
 # Whether (x, y) lies in a dot of diameter 2c centred on the centre line at a
 # multiple of `pitch` (the nearest dots by arc length, wrapping the loop).
 fn _rounded_dot_hit(x: f64, y: f64, s: f64, pitch: f64, total: f64, g: [f64], seg: [f64]) -> bool:
+    if pitch <= 0.0 or total <= 0.0:
+        return false
     val c = g[2]
     val k = (s / pitch) as i64
     var kk = k - 1
@@ -2026,21 +2035,25 @@ fn _rounded_dash_point(s: f64, g: [f64], seg: [f64]) -> [f64]:
     if s < seg[0]:
         return [tl + s, c]
     if s < seg[1]:
-        val f = (s - seg[0]) / g[8] - 1.5707963267948966
+        val r_tr = if g[8] > 0.0: g[8] else: 1.0
+        val f = (s - seg[0]) / r_tr - 1.5707963267948966
         return [w - tr + g[8] * cos_f64(f), tr + g[8] * sin_f64(f)]
     if s < seg[2]:
         return [w - c, tr + (s - seg[1])]
     if s < seg[3]:
-        val f = (s - seg[2]) / g[9]
+        val r_br = if g[9] > 0.0: g[9] else: 1.0
+        val f = (s - seg[2]) / r_br
         return [w - br + g[9] * cos_f64(f), h - br + g[9] * sin_f64(f)]
     if s < seg[4]:
         return [w - br - (s - seg[3]), h - c]
     if s < seg[5]:
-        val f = (s - seg[4]) / g[10] + 1.5707963267948966
+        val r_bl = if g[10] > 0.0: g[10] else: 1.0
+        val f = (s - seg[4]) / r_bl + 1.5707963267948966
         return [bl + g[10] * cos_f64(f), h - bl + g[10] * sin_f64(f)]
     if s < seg[6]:
         return [c, h - bl - (s - seg[5])]
-    val f = (s - seg[6]) / g[7] + 3.141592653589793
+    val r_tl = if g[7] > 0.0: g[7] else: 1.0
+    val f = (s - seg[6]) / r_tl + 3.141592653589793
     [tl + g[7] * cos_f64(f), tl + g[7] * sin_f64(f)]
 
 # All dash runs of one side in ONE call, stored pixel by pixel into `out`.
