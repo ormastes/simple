@@ -494,25 +494,37 @@ fn lay_finish_result(height: i32, trailing_margin_b: i32, leading_margin_t: i32,
         nowrap_collapsed_lead_px: nowrap_collapsed_lead_table_px()
     )
 
+val _LAY_SUBTREE_MAX_DEPTH: i32 = 256
+
 fn _offset_layout_subtree_ip(child_index: HtmlChildIndex, node_index: i32, dx: i32, dy: i32):
+    _offset_layout_subtree_ip_depth(child_index, node_index, dx, dy, 0)
+
+fn _offset_layout_subtree_ip_depth(child_index: HtmlChildIndex, node_index: i32, dx: i32, dy: i32, depth: i32):
+    if depth >= _LAY_SUBTREE_MAX_DEPTH or node_index < 0:
+        return
     g_lay_bx[node_index] = g_lay_bx[node_index] + dx
     g_lay_by[node_index] = g_lay_by[node_index] + dy
     var child = child_index.first_child[node_index]
     while child >= 0:
-        _offset_layout_subtree_ip(child_index, child, dx, dy)
+        _offset_layout_subtree_ip_depth(child_index, child, dx, dy, depth + 1)
         child = child_index.next_sibling[child]
 
 fn offset_layout_subtree(child_index: HtmlChildIndex, node_index: i32, dx: i32, dy: i32, bx: [i32], by: [i32]) -> PositionOffsetResult:
+    _offset_layout_subtree_depth(child_index, node_index, dx, dy, bx, by, 0)
+
+fn _offset_layout_subtree_depth(child_index: HtmlChildIndex, node_index: i32, dx: i32, dy: i32, bx: [i32], by: [i32], depth: i32) -> PositionOffsetResult:
     if g_lay_in_place:
-        _offset_layout_subtree_ip(child_index, node_index, dx, dy)
+        _offset_layout_subtree_ip_depth(child_index, node_index, dx, dy, depth)
         return PositionOffsetResult(bx: [], by: [])
+    if depth >= _LAY_SUBTREE_MAX_DEPTH or node_index < 0:
+        return PositionOffsetResult(bx: bx, by: by)
     var out_bx = bx
     var out_by = by
     out_bx[node_index] = out_bx[node_index] + dx
     out_by[node_index] = out_by[node_index] + dy
     var child = child_index.first_child[node_index]
     while child >= 0:
-        val shifted = offset_layout_subtree(child_index, child, dx, dy, out_bx, out_by)
+        val shifted = _offset_layout_subtree_depth(child_index, child, dx, dy, out_bx, out_by, depth + 1)
         out_bx = shifted.bx
         out_by = shifted.by
         child = child_index.next_sibling[child]
@@ -693,12 +705,17 @@ pub fn inline_element_union_text_line_h(child_index: HtmlChildIndex, html_nodes:
 # including the sub/super boxes nested in it: those are laid out inside the
 # element but still have to fit in the line box that holds it.
 fn inline_box_shifted_ascent(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], node_index: i32) -> i32:
+    _inline_box_shifted_ascent_depth(child_index, html_nodes, styles, node_index, 0)
+
+fn _inline_box_shifted_ascent_depth(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], node_index: i32, depth: i32) -> i32:
     val st = styles[node_index]
     var ascent = inline_line_strut_baseline_offset(st)
+    if depth >= _LAY_SUBTREE_MAX_DEPTH:
+        return ascent
     var child = child_index.first_child[node_index]
     while child >= 0:
         if inline_box_is_plain_element(html_nodes[child], styles[child]):
-            val child_ascent = inline_box_shifted_ascent(child_index, html_nodes, styles, child) - vertical_align_baseline_shift(styles[child], st.font_size)
+            val child_ascent = _inline_box_shifted_ascent_depth(child_index, html_nodes, styles, child, depth + 1) - vertical_align_baseline_shift(styles[child], st.font_size)
             if child_ascent > ascent:
                 ascent = child_ascent
         elif styles[child].used_face_units.len() > 0 and html_nodes[child].tag == "#text" and style_used_face_line(styles[child], 1).len() == 2:
@@ -713,12 +730,17 @@ fn inline_box_shifted_ascent(child_index: HtmlChildIndex, html_nodes: [HNode], s
 
 # The same extent BELOW the baseline.
 fn inline_box_shifted_descent(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], node_index: i32) -> i32:
+    _inline_box_shifted_descent_depth(child_index, html_nodes, styles, node_index, 0)
+
+fn _inline_box_shifted_descent_depth(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], node_index: i32, depth: i32) -> i32:
     val st = styles[node_index]
     var descent = inline_line_baseline_descent(st)
+    if depth >= _LAY_SUBTREE_MAX_DEPTH:
+        return descent
     var child = child_index.first_child[node_index]
     while child >= 0:
         if inline_box_is_plain_element(html_nodes[child], styles[child]):
-            val child_descent = inline_box_shifted_descent(child_index, html_nodes, styles, child) + vertical_align_baseline_shift(styles[child], st.font_size)
+            val child_descent = _inline_box_shifted_descent_depth(child_index, html_nodes, styles, child, depth + 1) + vertical_align_baseline_shift(styles[child], st.font_size)
             if child_descent > descent:
                 descent = child_descent
         elif styles[child].used_face_units.len() > 0 and html_nodes[child].tag == "#text" and style_used_face_line(styles[child], 1).len() == 2:
@@ -1495,11 +1517,16 @@ pub fn input_button_label_width_milli_px(st: Style, label: text) -> i32:
 fn form_control_widest_option_label_px(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, select_i: i32) -> i32:
     """Widest `<option>` label of a `<select>`, including options nested in an
     `<optgroup>`, each measured at the real control font size."""
+    _form_control_widest_option_label_px_depth(nodes, styles, child_index, select_i, 0)
+
+fn _form_control_widest_option_label_px_depth(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, select_i: i32, depth: i32) -> i32:
+    if depth >= _LAY_SUBTREE_MAX_DEPTH:
+        return 0
     var widest = 0
     var c = child_index.first_child[select_i]
     while c >= 0:  # cpu-lane-loop-ok: one pass over a select's own option children during its intrinsic sizing; bound is that child list
         if nodes[c].tag == "optgroup":
-            val nested = form_control_widest_option_label_px(nodes, styles, child_index, c)
+            val nested = _form_control_widest_option_label_px_depth(nodes, styles, child_index, c, depth + 1)
             if nested > widest:
                 widest = nested
         elif nodes[c].tag == "option":
@@ -1678,6 +1705,11 @@ fn form_control_baseline_from_top(node: HNode, st: Style, h: i32) -> i32:
 # reason: a node index in, a whole-px offset out, the units layout shares.
 # @allow(primitive_api)
 fn box_content_baseline(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], n: i32, last: bool) -> i32:
+    _box_content_baseline_depth(child_index, html_nodes, styles, n, last, 0)
+
+fn _box_content_baseline_depth(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], n: i32, last: bool, depth: i32) -> i32:
+    if depth >= _LAY_SUBTREE_MAX_DEPTH:
+        return -1
     val st = styles[n]
     val h = g_lay_bh[n]
     if html_nodes[n].tag == "#text":
@@ -1698,7 +1730,7 @@ fn box_content_baseline(child_index: HtmlChildIndex, html_nodes: [HNode], styles
         val cst = styles[c]
         val blank = html_nodes[c].tag == "#text" and html_nodes[c].text_trimmed.len() == 0
         if not blank and cst.display != "none" and cst.display != "marker" and not cst.position_absolute and not cst.position_fixed and cst.float_mode == 0:
-            var own = box_content_baseline(child_index, html_nodes, styles, c, last or cst.display == "inline-block")
+            var own = _box_content_baseline_depth(child_index, html_nodes, styles, c, last or cst.display == "inline-block", depth + 1)
             if own < 0 and container:
                 own = g_lay_bh[c]
             elif own < 0 and display_is_atomic_inline(cst.display):
@@ -1992,6 +2024,11 @@ fn style_with_width(st: Style, width_px: i32) -> Style:
 # svg; with `max-width:24px` the svg is 24x24 and the span 41.8). A floated
 # or absolutely positioned svg is out of flow and adds nothing.
 fn inline_box_ratio_only_svg_fill_w(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, available_w: i32) -> i32:
+    _inline_box_ratio_only_svg_fill_w_depth(nodes, styles, child_index, i, available_w, 0)
+
+fn _inline_box_ratio_only_svg_fill_w_depth(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, available_w: i32, depth: i32) -> i32:
+    if depth >= _LAY_SUBTREE_MAX_DEPTH:
+        return 0
     var extra = 0
     var c = child_index.first_child[i]
     while c >= 0:
@@ -2011,7 +2048,7 @@ fn inline_box_ratio_only_svg_fill_w(nodes: [HNode], styles: [Style], child_index
                         nodes[c], cst, replaced_auto_box_w(nodes[c], cst, 0)
                     )
             elif child_index.first_child[c] >= 0:
-                extra = extra + inline_box_ratio_only_svg_fill_w(nodes, styles, child_index, c, available_w)
+                extra = extra + _inline_box_ratio_only_svg_fill_w_depth(nodes, styles, child_index, c, available_w, depth + 1)
         c = child_index.next_sibling[c]
     extra
 
@@ -2959,13 +2996,16 @@ pub fn box_device_top_inherited_milli(nodes: [HNode], i: i32) -> i32:
 # reason: node index and milli residual delta are layout-array scalars.
 # @allow(primitive_api)
 pub fn box_device_top_shift(child_index: HtmlChildIndex, node_index: i32, delta_milli: i32):
-    if delta_milli == 0 or node_index < 0 or node_index >= g_box_device_top.len():
+    _box_device_top_shift_depth(child_index, node_index, delta_milli, 0)
+
+fn _box_device_top_shift_depth(child_index: HtmlChildIndex, node_index: i32, delta_milli: i32, depth: i32):
+    if depth >= _LAY_SUBTREE_MAX_DEPTH or delta_milli == 0 or node_index < 0 or node_index >= g_box_device_top.len():
         return
     if g_box_device_top[node_index] != DEVICE_TOP_UNSET and not box_device_top_is_inline_dy(g_box_device_top[node_index]):
         g_box_device_top[node_index] = g_box_device_top[node_index] + delta_milli * g_layout_device_scale
     var child = child_index.first_child[node_index]
     while child >= 0:
-        box_device_top_shift(child_index, child, delta_milli)
+        _box_device_top_shift_depth(child_index, child, delta_milli, depth + 1)
         child = child_index.next_sibling[child]
 
 # Child `i` of `anchor` moved down by `delta_milli` (milli CSS px, k > 1 only):
@@ -3130,12 +3170,17 @@ pub fn text_device_content_area(st: Style, k: i32) -> [i32]:
 
 # Device mirror of `inline_box_shifted_ascent`.
 fn inline_box_shifted_ascent_device(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], node_index: i32, k: i32) -> i32:
+    _inline_box_shifted_ascent_device_depth(child_index, html_nodes, styles, node_index, k, 0)
+
+fn _inline_box_shifted_ascent_device_depth(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], node_index: i32, k: i32, depth: i32) -> i32:
     val st = styles[node_index]
     var ascent = inline_line_strut_baseline_offset_device(st, k)
+    if depth >= _LAY_SUBTREE_MAX_DEPTH:
+        return ascent
     var child = child_index.first_child[node_index]
     while child >= 0:
         if inline_box_is_plain_element(html_nodes[child], styles[child]):
-            val child_ascent = inline_box_shifted_ascent_device(child_index, html_nodes, styles, child, k) - vertical_align_baseline_shift_device(styles[child], st, k)
+            val child_ascent = _inline_box_shifted_ascent_device_depth(child_index, html_nodes, styles, child, k, depth + 1) - vertical_align_baseline_shift_device(styles[child], st, k)
             if child_ascent > ascent:
                 ascent = child_ascent
         elif styles[child].used_face_units.len() > 0 and html_nodes[child].tag == "#text" and style_used_face_line(styles[child], 1).len() == 2:
@@ -3153,6 +3198,11 @@ fn inline_box_shifted_ascent_device(child_index: HtmlChildIndex, html_nodes: [HN
 # painter term. Lines 2..n of a wrapped run hold only that run on the line
 # style's strut, so they take the delta of those two struts.
 fn _text_device_dy_record_subtree(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], node_index: i32, line_style: Style, parent_style: Style, k: i32, line_delta: i32, shift_delta: i32):
+    _text_device_dy_record_subtree_depth(child_index, html_nodes, styles, node_index, line_style, parent_style, k, line_delta, shift_delta, 0)
+
+fn _text_device_dy_record_subtree_depth(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], node_index: i32, line_style: Style, parent_style: Style, k: i32, line_delta: i32, shift_delta: i32, depth: i32):
+    if depth >= _LAY_SUBTREE_MAX_DEPTH:
+        return
     val st = styles[node_index]
     if html_nodes[node_index].tag == "#text":
         var css_rest = inline_line_strut_baseline_offset(line_style)
@@ -3173,17 +3223,22 @@ fn _text_device_dy_record_subtree(child_index: HtmlChildIndex, html_nodes: [HNod
     val own_shift = shift_delta + vertical_align_baseline_shift_device(st, parent_style, k) - k * vertical_align_baseline_shift(st, parent_style.font_size)
     var child = child_index.first_child[node_index]
     while child >= 0:
-        _text_device_dy_record_subtree(child_index, html_nodes, styles, child, line_style, st, k, line_delta, own_shift)
+        _text_device_dy_record_subtree_depth(child_index, html_nodes, styles, child, line_style, st, k, line_delta, own_shift, depth + 1)
         child = child_index.next_sibling[child]
 
 # Device mirror of `inline_box_shifted_descent`.
 fn inline_box_shifted_descent_device(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], node_index: i32, k: i32) -> i32:
+    _inline_box_shifted_descent_device_depth(child_index, html_nodes, styles, node_index, k, 0)
+
+fn _inline_box_shifted_descent_device_depth(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], node_index: i32, k: i32, depth: i32) -> i32:
     val st = styles[node_index]
     var descent = style_device_line_h_milli(st, k) / 1000 - inline_line_strut_baseline_offset_device(st, k)
+    if depth >= _LAY_SUBTREE_MAX_DEPTH:
+        return descent
     var child = child_index.first_child[node_index]
     while child >= 0:
         if inline_box_is_plain_element(html_nodes[child], styles[child]):
-            val child_descent = inline_box_shifted_descent_device(child_index, html_nodes, styles, child, k) + vertical_align_baseline_shift_device(styles[child], st, k)
+            val child_descent = _inline_box_shifted_descent_device_depth(child_index, html_nodes, styles, child, k, depth + 1) + vertical_align_baseline_shift_device(styles[child], st, k)
             if child_descent > descent:
                 descent = child_descent
         elif styles[child].used_face_units.len() > 0 and html_nodes[child].tag == "#text" and style_used_face_line(styles[child], 1).len() == 2:
@@ -3380,12 +3435,17 @@ pub fn select_device_extra_w(nodes: [HNode], styles: [Style], child_index: HtmlC
     (widest_milli * k + 999) / 1000 - k * form_control_widest_option_label_px(nodes, styles, child_index, select_i)
 
 fn _form_control_widest_option_label_milli(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, select_i: i32) -> i32:
+    _form_control_widest_option_label_milli_depth(nodes, styles, child_index, select_i, 0)
+
+fn _form_control_widest_option_label_milli_depth(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, select_i: i32, depth: i32) -> i32:
+    if depth >= _LAY_SUBTREE_MAX_DEPTH:
+        return 0
     var widest = 0
     var c = child_index.first_child[select_i]
     while c >= 0:  # cpu-lane-loop-ok: one pass over one select's direct children; bound is that child list
         var label_w = 0
         if nodes[c].tag == "optgroup":
-            label_w = _form_control_widest_option_label_milli(nodes, styles, child_index, c)
+            label_w = _form_control_widest_option_label_milli_depth(nodes, styles, child_index, c, depth + 1)
         elif nodes[c].tag == "option":
             var t = child_index.first_child[c]
             while t >= 0:  # cpu-lane-loop-ok: one pass over one option's direct children; bound is that child list
@@ -4937,9 +4997,15 @@ fn _lay_grid_parse_min_px(tok: text) -> i32:
         return -1
     css_int(num)
 
+val _LAY_GRID_REPEAT_MAX_DEPTH: i32 = 4
+val _LAY_GRID_TRACK_MAX_TOKENS: i32 = 256
+
 fn _lay_grid_tokenize_tracks(raw: text) -> [text]:
+    _lay_grid_tokenize_tracks_depth(raw, 0, _LAY_GRID_TRACK_MAX_TOKENS)
+
+fn _lay_grid_tokenize_tracks_depth(raw: text, rec_depth: i32, max_tokens: i32) -> [text]:
     val trimmed = raw.trim()
-    if trimmed == "":
+    if trimmed == "" or max_tokens <= 0:
         return []
     var raw_tokens: [text] = []
     if find_from(trimmed, "(", 0) < 0:
@@ -4947,6 +5013,8 @@ fn _lay_grid_tokenize_tracks(raw: text) -> [text]:
             val tok = part.trim()
             if tok != "":
                 raw_tokens.push(tok)
+                if raw_tokens.len() >= max_tokens:
+                    break
     else:
         val bs = trimmed.bytes()
         val n = bs.len() as i32
@@ -4971,23 +5039,30 @@ fn _lay_grid_tokenize_tracks(raw: text) -> [text]:
                     val tok = trimmed.substring(start, i).trim()
                     if tok != "":
                         raw_tokens.push(tok)
+                        if raw_tokens.len() >= max_tokens:
+                            break
                 start = i + 1
             i = i + 1
     var out: [text] = []
     for tok in raw_tokens:
+        if out.len() >= max_tokens:
+            break
         val lower = tok.lower()
-        if lower.starts_with("repeat(") and lower.ends_with(")"):
+        if rec_depth < _LAY_GRID_REPEAT_MAX_DEPTH and lower.starts_with("repeat(") and lower.ends_with(")"):
             val comma = _lay_grid_top_level_comma(tok, 7, tok.byte_len() as i32 - 1)
             if comma > 7:
                 val count_str = tok.substring(7, comma).trim()
                 if _lay_grid_is_nonneg_decimal(count_str) and not count_str.contains("."):
                     val count = css_int(count_str)
                     if count > 0 and count <= 64:
-                        val body_tokens = _lay_grid_tokenize_tracks(tok.substring(comma + 1, tok.byte_len() as i32 - 1))
+                        val rem = max_tokens - (out.len() as i32)
+                        val body_tokens = _lay_grid_tokenize_tracks_depth(tok.substring(comma + 1, tok.byte_len() as i32 - 1), rec_depth + 1, rem)
                         if body_tokens.len() > 0:
                             var r = 0
-                            while r < count:  # cpu-lane-loop-ok: bounded by repeat() count (<= 64)
+                            while r < count and out.len() < max_tokens:  # cpu-lane-loop-ok: bounded by repeat() count (<= 64) and max_tokens
                                 for bt in body_tokens:
+                                    if out.len() >= max_tokens:
+                                        break
                                     out.push(bt)
                                 r = r + 1
                             continue
