@@ -4,9 +4,10 @@
 #
 # Prevention spec for smf_cached_run_always_falls_back_to_source_2026-12-25:
 # Verifies:
-# 1. CompileMode.SmfExec executes real single-module and multi-module (with
-#    relocation + module initializer) SMF object images via moduleloader_execute_smf
-#    without requiring a Cranelift JIT lane and returns main's exit code.
+# 1. CompileMode.SmfExec executes real single-module SMF object images via
+#    moduleloader_execute_smf without requiring a Cranelift JIT lane and
+#    returns main's exit code. (Multi-module relocation and module-init
+#    execution are covered separately by smf_image_exec_spec.spl.)
 # 2. Missing, malformed, and library-only (no main) SMF files fail closed with
 #    "SMF execution failed: ..." so smf_cached_result_falls_back_v1 triggers a
 #    clean pre-entry fallback to source interpretation.
@@ -70,6 +71,11 @@ fn _run_smf_exec(files: [text]) -> CompileResult:
     val driver = compiler_driver_create(opts)
     compiler_driver_run_compile(driver)
 
+fn _smf_image_exec_supported() -> bool:
+    val os = host_os()
+    val arch = host_arch()
+    (os == "linux" or os == "freebsd") and (arch == "x86_64" or arch == "aarch64")
+
 fn _describe_result(result: CompileResult) -> text:
     match result:
         case CompileResult.Success(Some(v)): "ok:" + v
@@ -80,18 +86,19 @@ fn _describe_result(result: CompileResult) -> text:
 
 describe "CompileMode.SmfExec cached SMF execution prevention":
     it "executes valid cached SMF images and returns their exact exit codes":
-        val p1 = get_temp_dir() + "/simple_smf_exec_prev_0_{getpid()}.smf"
-        val p2 = get_temp_dir() + "/simple_smf_exec_prev_73_{getpid()}.smf"
-        expect(file_write_bytes(p1, _build_smf_with_ret(0, "__simple_main"))).to_equal(true)
-        expect(file_write_bytes(p2, _build_smf_with_ret(73, "__simple_main"))).to_equal(true)
-        val r1 = _run_smf_exec([p1])
-        val r2 = _run_smf_exec([p2])
-        val _ = file_delete(p1)
-        val _ = file_delete(p2)
-        expect(smf_cached_result_falls_back_v1(r1)).to_equal(false)
-        expect(smf_cached_result_falls_back_v1(r2)).to_equal(false)
-        expect(_describe_result(r1)).to_equal("ok:0")
-        expect(_describe_result(r2)).to_equal("ok:73")
+        if _smf_image_exec_supported():
+            val p1 = get_temp_dir() + "/simple_smf_exec_prev_0_{getpid()}.smf"
+            val p2 = get_temp_dir() + "/simple_smf_exec_prev_73_{getpid()}.smf"
+            expect(file_write_bytes(p1, _build_smf_with_ret(0, "__simple_main"))).to_equal(true)
+            expect(file_write_bytes(p2, _build_smf_with_ret(73, "__simple_main"))).to_equal(true)
+            val r1 = _run_smf_exec([p1])
+            val r2 = _run_smf_exec([p2])
+            val _ = file_delete(p1)
+            val _ = file_delete(p2)
+            expect(smf_cached_result_falls_back_v1(r1)).to_equal(false)
+            expect(smf_cached_result_falls_back_v1(r2)).to_equal(false)
+            expect(_describe_result(r1)).to_equal("ok:0")
+            expect(_describe_result(r2)).to_equal("ok:73")
 
     it "falls back cleanly on missing SMF path or missing SMF file":
         val r_empty = _run_smf_exec([])
