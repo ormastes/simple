@@ -2,18 +2,21 @@
 # localize-windows-compiler-backfill.shs
 #
 # Produce a manifest-only COFF compiler backfill capsule archive
-# (`libsimple_compiler_backfill.a`) for Windows Stage 4 linking.
+# (`libsimple_compiler_backfill.a` for coff-mingw, `simple_compiler_backfill.lib`
+# for coff-msvc) for Windows Stage 4 linking.
 #
 # Because lld has no COFF `-r`, this producer uses GNU binutils `ld -r` with
-# explicit `-u <sym>` roots (omitting `--gc-sections`, which corrupts COFF
-# COMDAT/associative sections under GNU ld and causes `ld.lld` to fail with
-# "should not refer to special section 0") to merge the raw Cargo staticlib
-# (with `*.dll` import-library stubs stripped), then GNU `objcopy
-# --keep-global-symbols` to localize every non-manifest global symbol, then
-# repacks a deterministic single-object archive and fail-closes unless the
-# resulting symbol table and section headers satisfy the exact
-# `stage4_symbol_closure.spl` Option B contract. Final `ld.lld` performs
-# dead-stripping at Stage 4 link time.
+# explicit `-u <sym>` roots and `--unique=.rdata* --unique=.text* --unique=.data*`
+# (omitting `--gc-sections`, which corrupts COFF COMDAT/associative sections
+# under GNU ld and causes `ld.lld` to fail with "should not refer to special
+# section 0"; keeping `.rdata*`/`.text*`/`.data*` unique avoids GNU BFD 2.47
+# rejecting MSVC Rust `.rdata` COMDAT aux entries in `objcopy`/`objdump`) to
+# merge the raw Cargo staticlib (with `*.dll` import-library stubs stripped),
+# then GNU `objcopy --keep-global-symbols` to localize every non-manifest global
+# symbol, then repacks a deterministic single-object archive and fail-closes
+# unless the resulting symbol table and section headers satisfy the exact
+# `stage4_symbol_closure.spl` Option B contract. Final `ld.lld`/`lld-link`
+# performs dead-stripping at Stage 4 link time.
 #
 # Usage:
 #   sh scripts/bootstrap/localize-windows-compiler-backfill.shs <raw_archive> <output_archive>
@@ -212,7 +215,7 @@ cap_sections="$work_dir/capsule.sections"
 tr -d '\r' < "$raw_nm.raw" > "$raw_nm"
 
 # Match stage4_derive_compiler_backfill_manifest / stage4_provider_symbol in
-# src/compiler/70.backend/backend/stage4_symbol_closure.spl for coff-mingw.
+# src/compiler/70.backend/backend/stage4_symbol_closure.spl for coff-mingw/coff-msvc.
 derive_manifest() {
     _nm_file=$1
     _out_canon=$2
@@ -316,6 +319,7 @@ fi
 # running GNU ld -r so .idata$ sections are never merged into a relocatable .o.
 objects_only="$work_dir/objects_only.a"
 cp "$raw_archive" "$objects_only"
+chmod u+w "$objects_only"
 stripped_dll=0
 while IFS= read -r _member || [ -n "$_member" ]; do
     _member=$(printf '%s' "$_member" | tr -d '\r')
@@ -341,8 +345,11 @@ fi
 # --gc-sections because GNU binutils ld -r --gc-sections corrupts COFF
 # COMDAT/associative sections (emitting special section 0 refs rejected by
 # ld.lld); objcopy --keep-global-symbols enforces the exact manifest ABI and
-# final ld.lld dead-strips unused sections at Stage 4 link time.
-set -- -r
+# final ld.lld/lld-link dead-strips unused sections at Stage 4 link time.
+# Keep .rdata*/.text*/.data* unique so GNU ld -r does not merge MSVC Rust
+# COMDAT sections into forms GNU objcopy/objdump reject as "unexpected symbol
+# '.rdata' in COMDAT section".
+set -- -r --unique=.rdata* --unique=.text* --unique=.data*
 while IFS= read -r _sym || [ -n "$_sym" ]; do
     [ -n "$_sym" ] || continue
     set -- "$@" -u "$_sym"

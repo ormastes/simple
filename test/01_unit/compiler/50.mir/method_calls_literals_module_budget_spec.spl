@@ -1,0 +1,182 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_hofs_v1.spl
+"""
+# method_calls_literals split module budget and runtime parity
+
+`method_calls_literals.spl` grew to 13,734 lines / 240 decls in one module,
+causing Stage-2 MIR lowering (`file -> obj`) to exceed the 22.0 GiB RSS cap.
+
+Splitting it into 6 cohesive `_MirLoweringExpr/` modules keeps every module
+bounded (<= 3,000 lines and <= 120 functions/methods) while preserving full
+MIR lowering behavior across method calls, Option/Result methods, array ops,
+collection literals, array repeats, and array HOFs.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+use compiler.mir.mir_instructions.*
+
+val MCL_MAX_LINES_PER_MODULE: i64 = 3000
+val MCL_MAX_FNS_PER_MODULE: i64 = 120
+
+val MCL_SPLIT_FILES: [text] = [
+    "src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/method_calls_array_hofs_v1.spl"
+]
+
+fn mcl_budget_is_fn_header(line: text) -> bool:
+    if line.starts_with("fn ") or line.starts_with("pub fn ") or line.starts_with("me ") or line.starts_with("pub me ") or line.starts_with("static fn ") or line.starts_with("pub static fn "):
+        return true
+    if line.starts_with("    fn ") or line.starts_with("    pub fn ") or line.starts_with("    me ") or line.starts_with("    pub me ") or line.starts_with("    static fn ") or line.starts_with("    pub static fn "):
+        return true
+    false
+
+fn mcl_budget_measure_file(path: text) -> (i64, i64):
+    val src = file_read(path) ?? ""
+    if src == "":
+        return (0, 0)
+    val lines = src.split("\n")
+    var fn_count: i64 = 0
+    for line in lines:
+        if mcl_budget_is_fn_header(line):
+            fn_count = fn_count + 1
+    (lines.len(), fn_count)
+
+val MCL_RUNTIME_FIXTURE: text = [
+    "struct Counter:",
+    "    value: i64",
+    "",
+    "impl Counter:",
+    "    fn bumped(self, delta: i64) -> i64:",
+    "        self.value + delta",
+    "",
+    "fn exercise_method_calls(c: Counter, label: text, maybe: i64?) -> i64:",
+    "    val a = c.bumped(3)",
+    "    val b = maybe.unwrap_or(10)",
+    "    val ok = label.trim().starts_with(\"hi\")",
+    "    if ok:",
+    "        return a + b",
+    "    a",
+    "",
+    "fn exercise_array_lit_and_ops(n: i64) -> i64:",
+    "    var xs: [i64] = [1, 2, n]",
+    "    xs.push(n + 1)",
+    "    val ys = xs.concat([9])",
+    "    val mapped = ys.map(\\x: x + 1)",
+    "    val filtered = mapped.filter(\\x: x > 2)",
+    "    filtered.fold(0, \\acc, x: acc + x)",
+    "",
+    "fn exercise_dict_lit(k: text, v: i64) -> i64:",
+    "    val d: Dict<text, i64> = {k: v, \"base\": 7}",
+    "    val ks = d.keys()",
+    "    ks.len()",
+    "",
+    "fn exercise_array_repeat(n: i64) -> i64:",
+    "    val buf: [i64] = [n; 4]",
+    "    val pair = (buf.len(), n)",
+    "    pair.0 + pair.1",
+    ""
+].join("\n")
+
+fn mcl_budget_find_fn(mir: MirModule, suffix: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == suffix or f.name.ends_with(suffix):
+            return Some(f)
+    None
+
+fn mcl_budget_count_insts(f: MirFunction) -> i64:
+    var count: i64 = 0
+    for blk in f.blocks:
+        count = count + blk.instructions.len()
+    count
+
+describe "method_calls_literals split module budget and runtime parity":
+    it "keeps all 6 split modules within line and function budgets":
+        var total_fns: i64 = 0
+        for path in MCL_SPLIT_FILES:
+            val (line_count, fn_count) = mcl_budget_measure_file(path)
+            expect(line_count > 0).to_equal(true)
+            expect(line_count <= MCL_MAX_LINES_PER_MODULE).to_equal(true)
+            expect(fn_count > 0).to_equal(true)
+            expect(fn_count <= MCL_MAX_FNS_PER_MODULE).to_equal(true)
+            total_fns = total_fns + fn_count
+        expect(total_fns >= 230).to_equal(true)
+
+    it "preserves cohesive module ownership across all 6 split files":
+        val facade_src = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl") ?? ""
+        val opt_src = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl") ?? ""
+        val ops_src = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl") ?? ""
+        val res_src = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl") ?? ""
+        val lit_src = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl") ?? ""
+        val hof_src = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_array_hofs_v1.spl") ?? ""
+        expect(facade_src.contains("me lower_method_call(")).to_equal(true)
+        expect(facade_src.contains("me lower_gpu_intrinsic_call(")).to_equal(true)
+        expect(opt_src.contains("me try_lower_option_method(")).to_equal(true)
+        expect(opt_src.contains("me lower_result_unwrap_core(")).to_equal(true)
+        expect(ops_src.contains("me lower_unresolved_array_push(")).to_equal(true)
+        expect(ops_src.contains("me lower_unresolved_array_concat_v1(")).to_equal(true)
+        expect(res_src.contains("me lower_method_call_by_resolution_v1(")).to_equal(true)
+        expect(lit_src.contains("me lower_array_lit(")).to_equal(true)
+        expect(lit_src.contains("me lower_dict_lit(")).to_equal(true)
+        expect(lit_src.contains("me lower_array_repeat(")).to_equal(true)
+        expect(hof_src.contains("me lower_array_map(")).to_equal(true)
+        expect(hof_src.contains("me lower_array_fold(")).to_equal(true)
+
+    it "lowers method calls, array literals, dict literals, array repeats, and HOFs cleanly":
+        val ast = parse_full_frontend(MCL_RUNTIME_FIXTURE, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: MCL_RUNTIME_FIXTURE, module_name: "app.main")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hir_lowering = hirlowering_for_module("app.main", surfaces)
+        val hir = hir_lowering.lower_module(ast)
+
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+
+        expect(mir_lowering.errors.len()).to_equal(0)
+
+        val f_methods = mcl_budget_find_fn(mir, "exercise_method_calls")
+        val f_arrays = mcl_budget_find_fn(mir, "exercise_array_lit_and_ops")
+        val f_dict = mcl_budget_find_fn(mir, "exercise_dict_lit")
+        val f_repeat = mcl_budget_find_fn(mir, "exercise_array_repeat")
+        expect(f_methods != None).to_equal(true)
+        expect(f_arrays != None).to_equal(true)
+        expect(f_dict != None).to_equal(true)
+        expect(f_repeat != None).to_equal(true)
+        if val fm = f_methods:
+            expect(mcl_budget_count_insts(fm) > 0).to_equal(true)
+        if val fa = f_arrays:
+            expect(mcl_budget_count_insts(fa) > 0).to_equal(true)
+        if val fd = f_dict:
+            expect(mcl_budget_count_insts(fd) > 0).to_equal(true)
+        if val fr = f_repeat:
+            expect(mcl_budget_count_insts(fr) > 0).to_equal(true)

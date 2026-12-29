@@ -1,5 +1,6 @@
 import OwnershipFlow
 
+-- Core 28-root source-linked transfer model
 #print axioms OwnershipFlow.elem_overlap_refl
 #print axioms OwnershipFlow.path_overlap_refl
 #print axioms OwnershipFlow.conflicts_refl
@@ -28,3 +29,116 @@ import OwnershipFlow
 #print axioms OwnershipFlow.reachable_join_preserves_right
 #print axioms OwnershipFlow.terminal_predecessors_contribute_nothing
 #print axioms OwnershipFlow.reachable_join_read_rejects
+
+-- Plan 8 §9.1 obligations
+#print axioms OwnershipFlow.place_overlap_sound
+#print axioms OwnershipFlow.nll_retirement_sound
+#print axioms OwnershipFlow.move_and_revive_sound
+#print axioms OwnershipFlow.exactly_once_cleanup
+
+-- FV-OWN-01: Rooted unique ownership
+#print axioms OwnershipFlow.RootedUniqueOwnership.countObj_moveHoldings
+#print axioms OwnershipFlow.RootedUniqueOwnership.mem_moveHoldings_obj
+#print axioms OwnershipFlow.RootedUniqueOwnership.countObj_dropHoldings_le
+#print axioms OwnershipFlow.RootedUniqueOwnership.mem_dropHoldings_subset
+#print axioms OwnershipFlow.RootedUniqueOwnership.acquire_preserves_rooted_unique
+#print axioms OwnershipFlow.RootedUniqueOwnership.move_preserves_rooted_unique
+#print axioms OwnershipFlow.RootedUniqueOwnership.drop_preserves_rooted_unique
+#print axioms OwnershipFlow.RootedUniqueOwnership.step_preserves_rooted_unique
+#print axioms OwnershipFlow.RootedUniqueOwnership.rooted_owner_preserved_by_steps
+#print axioms OwnershipFlow.RootedUniqueOwnership.unique_owner_excludes_duplicate_holder
+
+-- FV-OWN-02: Moved / uninitialized / dropped refinement and indexed view refinement
+#print axioms OwnershipFlow.PlaceStateRefinement.use_requires_live
+#print axioms OwnershipFlow.PlaceStateRefinement.uninit_use_and_move_rejected
+#print axioms OwnershipFlow.PlaceStateRefinement.moved_use_and_move_rejected
+#print axioms OwnershipFlow.PlaceStateRefinement.dropped_use_and_move_rejected
+#print axioms OwnershipFlow.PlaceStateRefinement.drop_prevents_subsequent_use
+#print axioms OwnershipFlow.PlaceStateRefinement.init_restores_live
+#print axioms OwnershipFlow.PlaceStateRefinement.join_init_idem
+#print axioms OwnershipFlow.PlaceStateRefinement.join_init_comm
+#print axioms OwnershipFlow.PlaceStateRefinement.join_init_assoc
+#print axioms OwnershipFlow.PlaceStateRefinement.join_init_preserves_left_hazard
+#print axioms OwnershipFlow.PlaceStateRefinement.join_init_preserves_right_hazard
+#print axioms OwnershipFlow.PlaceStateRefinement.indexed_read_conflict_refines
+#print axioms OwnershipFlow.PlaceStateRefinement.indexed_write_conflict_refines
+#print axioms OwnershipFlow.PlaceStateRefinement.empty_bucket_revive_sound
+#print axioms OwnershipFlow.PlaceStateRefinement.exact_local_conflicts_iff_same_base
+
+-- FV-BOR-01: Short-scope borrow access
+#print axioms OwnershipFlow.BorrowScope.valid_borrow_implies_scope_and_live
+#print axioms OwnershipFlow.BorrowScope.exited_scope_rejects_borrow_access
+#print axioms OwnershipFlow.BorrowScope.dropped_owner_rejects_borrow_access
+#print axioms OwnershipFlow.BorrowScope.nested_scope_preserves_valid_borrow
+#print axioms OwnershipFlow.BorrowScope.pop_scope_retires_inner_loans
+#print axioms OwnershipFlow.BorrowScope.escape_to_outer_scope_rejected
+
+-- FV-BOR-02: Exclusive borrowing conflict prevention
+#print axioms OwnershipFlow.ExclusiveBorrow.shared_shared_compatible
+#print axioms OwnershipFlow.ExclusiveBorrow.exclusive_conflicts_with_any
+#print axioms OwnershipFlow.ExclusiveBorrow.kind_conflicts_symm
+#print axioms OwnershipFlow.ExclusiveBorrow.active_exclusive_rejects_conflicting_borrow
+#print axioms OwnershipFlow.ExclusiveBorrow.active_borrow_rejects_owner_move
+#print axioms OwnershipFlow.ExclusiveBorrow.active_borrow_blocks_mutation
+#print axioms OwnershipFlow.ExclusiveBorrow.reentrant_exclusive_borrow_rejected
+
+-- FV-DROP-01: Cleanup ordering and at-most-once drop
+#print axioms OwnershipFlow.DropOrder.drop_slot_preserves_at_most_once
+#print axioms OwnershipFlow.DropOrder.double_drop_rejected
+#print axioms OwnershipFlow.DropOrder.drop_uninit_noop
+#print axioms OwnershipFlow.DropOrder.drop_slot_disables_second_drop
+#print axioms OwnershipFlow.DropOrder.exit_cleanup_at_most_once
+#print axioms OwnershipFlow.DropOrder.exit_cleanup_clears_all_initialized
+#print axioms OwnershipFlow.DropOrder.exit_cleanup_preserves_length
+#print axioms OwnershipFlow.DropOrder.reverse_cleanup_child_before_parent
+
+-- FV-MOVE-01: Fallible ownership transfer
+#print axioms OwnershipFlow.FallibleTransfer.fallible_transfer_preserves_conservation
+#print axioms OwnershipFlow.FallibleTransfer.fallible_commit_transfers_to_dest
+#print axioms OwnershipFlow.FallibleTransfer.fallible_rollback_preserves_source
+#print axioms OwnershipFlow.FallibleTransfer.fallible_transfer_exclusive_outcome
+
+-- FV-REG-01: Region lifetime monotonicity
+#print axioms OwnershipFlow.RegionLifetime.outlives_refl
+#print axioms OwnershipFlow.RegionLifetime.outlives_trans
+#print axioms OwnershipFlow.RegionLifetime.outlives_antisymm
+#print axioms OwnershipFlow.RegionLifetime.active_ref_blocks_release
+#print axioms OwnershipFlow.RegionLifetime.release_preserves_surviving_refs
+#print axioms OwnershipFlow.RegionLifetime.child_release_preserves_parent
+
+-- FV-HANDLE-01: Finite-generation slot handles
+#print axioms OwnershipFlow.GenerationHandle.reuse_increments_generation
+#print axioms OwnershipFlow.GenerationHandle.reused_slot_rejects_stale_handle
+#print axioms OwnershipFlow.GenerationHandle.fresh_handle_valid_after_reuse
+#print axioms OwnershipFlow.GenerationHandle.handle_valid_implies_exact_generation
+#print axioms OwnershipFlow.GenerationHandle.saturated_slot_refuses_reuse
+
+-- FV-PIPE-01: Fused vs split schedule equivalence
+#print axioms OwnershipFlow.ScheduleEquivalence.fused_go_equals_split_go
+#print axioms OwnershipFlow.ScheduleEquivalence.fused_equals_split_outcome
+#print axioms OwnershipFlow.ScheduleEquivalence.fused_equals_split_result
+#print axioms OwnershipFlow.ScheduleEquivalence.fused_equals_split_cleanup_order
+#print axioms OwnershipFlow.ScheduleEquivalence.failing_stage_stops_and_cleans_prefix
+
+-- FV-CACHE-01: Exact cache identity invariance
+#print axioms OwnershipFlow.CacheIdentity.cache_hit_implies_exact_identity
+#print axioms OwnershipFlow.CacheIdentity.changed_source_digest_misses
+#print axioms OwnershipFlow.CacheIdentity.changed_compiler_digest_misses
+#print axioms OwnershipFlow.CacheIdentity.changed_dependency_misses
+#print axioms OwnershipFlow.CacheIdentity.changed_target_misses
+#print axioms OwnershipFlow.CacheIdentity.key_matches_refl
+
+-- FV-LEASE-01: Reader lease quiescence and producer epoch fencing
+#print axioms OwnershipFlow.LeaseQuiescence.active_reader_blocks_eviction
+#print axioms OwnershipFlow.LeaseQuiescence.eviction_implies_zero_readers
+#print axioms OwnershipFlow.LeaseQuiescence.expired_producer_cannot_publish
+#print axioms OwnershipFlow.LeaseQuiescence.evicted_entry_blocks_publish
+#print axioms OwnershipFlow.LeaseQuiescence.publish_requires_current_epoch
+
+-- FV-FAIL-01: Failure atomicity and reservation balance
+#print axioms OwnershipFlow.FailureReservation.abort_leaves_clean_state
+#print axioms OwnershipFlow.FailureReservation.fail_leaves_no_partial_or_leak
+#print axioms OwnershipFlow.FailureReservation.failed_commit_cannot_publish_partial
+#print axioms OwnershipFlow.FailureReservation.reserve_preserves_safe
+#print axioms OwnershipFlow.FailureReservation.commit_preserves_safe
+#print axioms OwnershipFlow.FailureReservation.stage_preserves_safe

@@ -615,3 +615,11 @@ int64_t rt_proc_start_time(int64_t pid) {
     return 0;
 #endif
 }
+
+/* Alias of rt_proc_start_time owned here (not runtime_process.c) so builds
+ * that link runtime_process_tree.c without runtime_process.c — including the
+ * Rust seed runtime crate (simple_native_all.lib on Windows) — resolve
+ * rt_process_start_identity directly instead of emitting a trap stub. */
+int64_t rt_process_start_identity(int64_t pid) {
+    return rt_proc_start_time(pid);
+}

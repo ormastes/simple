@@ -33,9 +33,10 @@ class ResponseCache:
     lru_tail: i64 = -1
 
     static fn create(max_entries: i64) -> ResponseCache:
+        val bounded_entries = if max_entries < 0: 0 else: max_entries
         return ResponseCache(
             entries: {},
-            max_entries: max_entries,
+            max_entries: bounded_entries,
             total_hits: 0,
             total_misses: 0,
             max_bytes: DEFAULT_RESPONSE_CACHE_MAX_BYTES,
@@ -144,13 +145,15 @@ class ResponseCache:
         val wire_len = response_bytes.byte_len()
         val entry_bytes = if content_length > wire_len: content_length else: wire_len
         if entry_bytes > self.max_bytes:
+            if self.entries.contains_key(path):
+                self.invalidate(path)
             return
         if self.entries.contains_key(path):
             val old_bytes = self.entries[path].content_length
             var next_bytes = self.current_bytes - old_bytes
             if next_bytes < 0:
                 next_bytes = 0
-            while next_bytes + entry_bytes > self.max_bytes:
+            while entry_bytes > self.max_bytes - next_bytes:
                 val evicted = self._evict_oldest_except(path)
                 if evicted <= 0:
                     break
@@ -171,7 +174,7 @@ class ResponseCache:
                 self._lru_insert(path, entry_bytes)
             self.current_bytes = next_bytes + entry_bytes
             return
-        while self.entries.len() >= self.max_entries or self.current_bytes + entry_bytes > self.max_bytes:
+        while self.entries.len() >= self.max_entries or entry_bytes > self.max_bytes - self.current_bytes:
             if self.entries.len() == 0:
                 return
             self.evict_oldest()

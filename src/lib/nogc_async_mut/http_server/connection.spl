@@ -40,6 +40,16 @@ fn _parse_error_action(err: HttpServerError) -> ConnectionAction:
     val status = error_status_code(err)
     ConnectionAction.Error(status, status_reason(status))
 
+fn _conn_has_crlf_or_nul(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b == 13 or b == 10 or b == 0:
+            return true
+        i = i + 1
+    false
+
 fn _conn_ascii_eq_ci(a: text, lower_b: text) -> bool:
     if a == lower_b:
         return true
@@ -255,22 +265,31 @@ class Connection:
             keepalive_timeout_s: Keep-alive timeout in seconds for header
         """
         val resp = self.response_for_request(raw_resp)
-        # Determine keepalive from request and bounded max_requests
-        self.keepalive = self.should_keepalive()
+        # Honor an explicit Connection: close from the response handler.
+        if _connection_has_token(resp.headers, "close"):
+            self.force_close = true
+            self.keepalive = false
+        else:
+            self.keepalive = self.should_keepalive()
 
         self.parts_scratch.clear()
         if resp.status == 200 and resp.reason == "OK":
             self.parts_scratch.push("HTTP/1.1 200 OK\r\n")
         else:
-            self.parts_scratch.push("HTTP/1.1 {resp.status} {resp.reason}\r\n")
+            val safe_reason = if _conn_has_crlf_or_nul(resp.reason): status_reason(resp.status) else: resp.reason
+            self.parts_scratch.push("HTTP/1.1 {resp.status} {safe_reason}\r\n")
 
         var has_content_length = false
         for header in resp.headers:
             val hname = header.0
             val hval = header.1
+            if _conn_has_crlf_or_nul(hname) or _conn_has_crlf_or_nul(hval):
+                continue
             if (_conn_ascii_eq_ci(hname, "connection") or
                 _conn_ascii_eq_ci(hname, "keep-alive") or
                 _conn_ascii_eq_ci(hname, "proxy-connection")):
+                continue
+            if not resp.chunked and _conn_ascii_eq_ci(hname, "transfer-encoding"):
                 continue
             if hname == "Content-Length" or _conn_ascii_eq_ci(hname, "content-length"):
                 has_content_length = true
