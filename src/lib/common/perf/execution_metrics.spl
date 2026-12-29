@@ -205,16 +205,19 @@ pub fn approved_baseline_mark_suspect(baseline: ApprovedBaseline) -> ApprovedBas
     )
 
 fn _relative_percent(delta: f64, baseline_value: f64) -> f64:
-    if baseline_value <= 0.0:
+    if not (baseline_value > 0.0) or delta != delta:
         return 0.0
     delta * 100.0 / baseline_value
 
 fn _exceeds_noise(delta: f64, mad_value: f64, multiplier: f64, absolute_floor: f64) -> bool:
-    if delta <= absolute_floor:
+    if delta != delta or not (delta > absolute_floor):
         return false
     if mad_value <= 0.0:
         return true
     delta > mad_value * multiplier
+
+fn _is_finite_f64(x: f64) -> bool:
+    x == x and x > -1.7976931348623157e+308 and x < 1.7976931348623157e+308
 
 pub fn compare_approved_baseline(baseline: ApprovedBaseline, candidate_samples: [f64], candidate_cohort_id: text, confirmed: bool, policy: AnomalyPolicy) -> AnomalyDecision:
     """Robust triple-floor comparison against a frozen approved baseline."""
@@ -227,6 +230,8 @@ pub fn compare_approved_baseline(baseline: ApprovedBaseline, candidate_samples: 
 
     val baseline_center = median(baseline.samples)
     val candidate_center = median(candidate_samples)
+    if not _is_finite_f64(baseline_center) or not _is_finite_f64(candidate_center):
+        return AnomalyDecision(status: DecisionStatus.Incomplete, reason: "non-finite sample median", baseline_median: 0.0, candidate_median: 0.0, delta: 0.0, relative_percent: 0.0, mad: 0.0)
     val delta = candidate_center - baseline_center
     val relative = _relative_percent(delta, baseline_center)
     val mad_value = median_absolute_deviation(baseline.samples)
@@ -263,11 +268,16 @@ pub fn suspicious_apparent_speedup(
     A missing/zero candidate counter is evidence of collapse, not a miraculous
     speedup. Invalid baseline evidence cannot prove a comparison.
     """
-    if (baseline_duration_ms <= 0.0 or candidate_duration_ms < 0.0 or
-            baseline_completed_work <= 0 or minimum_retained_work_percent < 0):
+    if (not _is_finite_f64(baseline_duration_ms) or not _is_finite_f64(candidate_duration_ms) or
+            baseline_duration_ms <= 0.0 or candidate_duration_ms < 0.0 or
+            baseline_completed_work <= 0 or candidate_completed_work < 0 or
+            minimum_retained_work_percent < 0):
         return false
     if candidate_duration_ms >= baseline_duration_ms:
         return false
+    val max_mul = 9223372036854775807 / 100
+    if candidate_completed_work > max_mul or (minimum_retained_work_percent > 0 and baseline_completed_work > 9223372036854775807 / minimum_retained_work_percent):
+        return candidate_completed_work.to_f64() * 100.0 < baseline_completed_work.to_f64() * minimum_retained_work_percent.to_f64()
     candidate_completed_work * 100 < baseline_completed_work * minimum_retained_work_percent
 
 fn _identity_part(value: text) -> text:
@@ -285,8 +295,10 @@ pub fn estimate_doubling_exponent(samples: [f64]) -> f64:
     while i < samples.len():
         val previous = samples[i - 1]
         val current = samples[i]
-        if previous > 0.0 and current > 0.0:
-            exponents.push(ln_f64(current / previous) / ln_f64(2.0))
+        if _is_finite_f64(previous) and _is_finite_f64(current) and previous > 0.0 and current > 0.0:
+            val ratio = current / previous
+            if _is_finite_f64(ratio) and ratio > 0.0:
+                exponents.push(ln_f64(ratio) / ln_f64(2.0))
         i = i + 1
     median(exponents)
 

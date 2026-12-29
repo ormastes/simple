@@ -9,21 +9,16 @@ use std.common.date.types.*
 # ============================================================================
 
 # Convert a date to days since epoch (January 1, 0001 = day 1)
+# Closed-form O(1) Gregorian calculation.
 fn to_days(date: Date) -> i64:
     var year = date[0]
     var month = date[1]
     var day = date[2]
 
     var days = day
-
-    # Add days for complete years
-    var y = 1
-    while y < year:
-        if is_leap_year(y):
-            days = days + 366
-        else:
-            days = days + 365
-        y = y + 1
+    if year > 1:
+        val y = year - 1
+        days = days + y * 365 + (y / 4) - (y / 100) + (y / 400)
 
     # Add days for complete months in current year
     var m = 1
@@ -40,6 +35,10 @@ fn to_days(date: Date) -> i64:
 # Add days to a date
 fn add_days(date: Date, days: i64) -> Date?:
     var current_days = to_days(date)
+    if days > 0 and current_days > 9223372036854775807 - days:
+        return None
+    if days < 0 and current_days < -9223372036854775807 - 1 - days:
+        return None
     var new_days = current_days + days
 
     if new_days < 1:
@@ -49,6 +48,8 @@ fn add_days(date: Date, days: i64) -> Date?:
 
 # Subtract days from a date
 fn subtract_days(date: Date, days: i64) -> Date?:
+    if days == -9223372036854775807 - 1:
+        return None
     return add_days(date, 0 - days)
 
 # Calculate difference in days between two dates (date1 - date2)
@@ -63,21 +64,21 @@ fn add_months(date: Date, months: i64) -> Date:
     var month = date[1]
     var day = date[2]
 
-    # Calculate new month and year
-    var total_months = month + months
-
-    # Handle negative months
-    while total_months < 1:
-        total_months = total_months + 12
-        year = year - 1
-
-    # Handle overflow
-    while total_months > 12:
-        total_months = total_months - 12
-        year = year + 1
+    # Calculate new month and year in O(1) without overflowing month + months.
+    val zero_based_month = month - 1
+    var year_delta = months / 12
+    var month_rem = months % 12
+    var new_zb = zero_based_month + month_rem
+    if new_zb < 0:
+        new_zb = new_zb + 12
+        year_delta = year_delta - 1
+    elif new_zb >= 12:
+        new_zb = new_zb - 12
+        year_delta = year_delta + 1
+    year = year + year_delta
 
     # Adjust day if it exceeds the new month's days
-    var new_month = total_months
+    var new_month = new_zb + 1
     var max_day = days_in_month(year, new_month)
     var new_day = day
     if new_day > max_day:
@@ -87,6 +88,8 @@ fn add_months(date: Date, months: i64) -> Date:
 
 # Subtract months from a date
 fn subtract_months(date: Date, months: i64) -> Date:
+    if months == -9223372036854775807 - 1:
+        return add_months(add_months(date, 9223372036854775807), 1)
     return add_months(date, 0 - months)
 
 # Add years to a date
@@ -107,6 +110,8 @@ fn add_years(date: Date, years: i64) -> Date:
 
 # Subtract years from a date
 fn subtract_years(date: Date, years: i64) -> Date:
+    if years == -9223372036854775807 - 1:
+        return add_years(add_years(date, 9223372036854775807), 1)
     return add_years(date, 0 - years)
 
 # ============================================================================
@@ -217,8 +222,10 @@ fn last_day_of_quarter(date: Date) -> Date:
     return (year, 12, 31)
 
 # Get the nth day of the month (e.g., nth=2, dow=1 = second Monday)
-# Returns nil if that day doesn't exist in the month
+# Returns None if that day doesn't exist in the month
 fn nth_day_of_month(date: Date, nth: i64, dow: i64) -> Date?:
+    if nth < 1 or nth > 5 or dow < 1 or dow > 7:
+        return None
     var year = date[0]
     var month = date[1]
 
@@ -245,6 +252,8 @@ fn nth_day_of_month(date: Date, nth: i64, dow: i64) -> Date?:
 
 # Get the last occurrence of a day of week in a month
 fn last_day_of_week_in_month(date: Date, dow: i64) -> Date?:
+    if dow < 1 or dow > 7:
+        return None
     var last = last_day_of_month(date)
     var last_dow = day_of_week(last)
 
@@ -257,6 +266,8 @@ fn last_day_of_week_in_month(date: Date, dow: i64) -> Date?:
 
 # Get the next occurrence of a day of week
 fn next_day_of_week(date: Date, dow: i64) -> Date?:
+    if dow < 1 or dow > 7:
+        return None
     var current_dow = day_of_week(date)
     var days_to_add = dow - current_dow
 
@@ -267,6 +278,8 @@ fn next_day_of_week(date: Date, dow: i64) -> Date?:
 
 # Get the previous occurrence of a day of week
 fn prev_day_of_week(date: Date, dow: i64) -> Date?:
+    if dow < 1 or dow > 7:
+        return None
     var current_dow = day_of_week(date)
     var days_to_sub = current_dow - dow
 
@@ -282,6 +295,8 @@ fn prev_day_of_week(date: Date, dow: i64) -> Date?:
 # Generate a list of dates between start and end (inclusive)
 fn date_range(start: Date, end: Date) -> [Date]:
     var result: [Date] = []
+    if after(start, end):
+        return result
     var current = start
 
     var done = false
@@ -308,54 +323,48 @@ fn days_between(start: Date, end: Date) -> i64:
 
 # Count weekdays between two dates (inclusive)
 fn weekdays_between(start: Date, end: Date) -> i64:
-    var count = 0
-    var current = start
-
-    var done = false
-    while not done:
-        if is_weekday(current):
+    if after(start, end):
+        return 0
+    val total = difference_in_days(end, start) + 1
+    val full_weeks = total / 7
+    val rem = total % 7
+    var count = full_weeks * 5
+    var dow = day_of_week(start)
+    var i = 0
+    while i < rem:
+        if dow >= 1 and dow <= 5:
             count = count + 1
-
-        if equal(current, end):
-            done = true
-        else:
-            match add_days(current, 1):
-                case Some(next): current = next
-                case None: done = true
-
-            # Safety check
-            if after(current, end):
-                done = true
-
+        dow = dow + 1
+        if dow > 7:
+            dow = 1
+        i = i + 1
     return count
 
 # Count weekends between two dates (inclusive)
 fn weekends_between(start: Date, end: Date) -> i64:
+    if after(start, end):
+        return 0
     var total = days_between(start, end)
     var weekdays = weekdays_between(start, end)
     return total - weekdays
 
 # Count occurrences of a specific day of week between two dates
 fn count_day_of_week(start: Date, end: Date, dow: i64) -> i64:
-    var count = 0
-    var current = start
-
-    var done = false
-    while not done:
-        if day_of_week(current) == dow:
+    if dow < 1 or dow > 7 or after(start, end):
+        return 0
+    val total = difference_in_days(end, start) + 1
+    val full_weeks = total / 7
+    val rem = total % 7
+    var count = full_weeks
+    var cur_dow = day_of_week(start)
+    var i = 0
+    while i < rem:
+        if cur_dow == dow:
             count = count + 1
-
-        if equal(current, end):
-            done = true
-        else:
-            match add_days(current, 1):
-                case Some(next): current = next
-                case None: done = true
-
-            # Safety check
-            if after(current, end):
-                done = true
-
+        cur_dow = cur_dow + 1
+        if cur_dow > 7:
+            cur_dow = 1
+        i = i + 1
     return count
 
 # ============================================================================
