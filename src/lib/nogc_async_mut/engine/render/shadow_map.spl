@@ -8,6 +8,12 @@
 #   var csm = CascadedShadowMap.new(4, config)
 #   var system = ShadowSystem.new(config)
 #   system.add_shadow_map(csm)
+#
+#   val map = DirectionalShadowMap3D.build(config, sun_direction, triangle_points)
+#   val lit = map.visibility(world_position, world_normal)
+
+use std.common.engine.math3d.{Vec3}
+use std.common.math.math.{math_abs, math_max, math_min}
 
 struct ShadowMapConfig:
     resolution: i32
@@ -155,3 +161,129 @@ fn _exp_simple(x: f64) -> f64:
     if neg:
         return 1.0 / result
     result
+
+# ============================================================================
+# DirectionalShadowMap3D — one CPU depth map for one directional light
+# ============================================================================
+
+# Depth of a texel no caster covers.
+val _NO_CASTER = 1.0e30
+
+class DirectionalShadowMap3D:
+    """Orthographic depth map fitted to its casters.
+
+    Both biases of the configuration are world units here: `bias` along the
+    light and `normal_bias` along the receiver normal. A slope needs about half
+    a texel of depth, plus one more texel with `soft_shadows`, which averages a
+    3x3 block of comparisons (PCF). There is one map and no cascade selection.
+    """
+    config: ShadowMapConfig
+    # Texels per side: the configured resolution, at least 1
+    size: i64
+    # Light space axes: across, across, and along the light's travel direction
+    axis_x: Vec3
+    axis_y: Vec3
+    axis_z: Vec3
+    min_x: f64
+    min_y: f64
+    texel_x: f64
+    texel_y: f64
+    depths: [f64]
+
+impl DirectionalShadowMap3D:
+    static fn build(config: ShadowMapConfig, light_direction: Vec3, triangles: [Vec3]) -> DirectionalShadowMap3D:
+        """Rasterize world-space caster triangles, given as three points each."""
+        val axis_z = light_direction.normalize()
+        # Any direction that is not parallel to the light works as the helper.
+        val helper = if math_abs(axis_z.y) > 0.9: Vec3(x: 0.0, y: 0.0, z: 1.0) else: Vec3.up()
+        val axis_x = helper.cross(axis_z).normalize()
+        val axis_y = axis_z.cross(axis_x)
+
+        var points: [Vec3] = []
+        var min_x = _NO_CASTER
+        var min_y = _NO_CASTER
+        var max_x = 0.0 - _NO_CASTER
+        var max_y = 0.0 - _NO_CASTER
+        for p in triangles:
+            val q = Vec3(x: p.dot(axis_x), y: p.dot(axis_y), z: p.dot(axis_z))
+            points.push(q)
+            min_x = math_min(min_x, q.x)
+            min_y = math_min(min_y, q.y)
+            max_x = math_max(max_x, q.x)
+            max_y = math_max(max_y, q.y)
+
+        val res: i64 = if config.resolution < 1: 1 else: config.resolution as i64
+        var depths: [f64] = []
+        for _i in 0..(res * res):
+            depths.push(_NO_CASTER)
+        var map = DirectionalShadowMap3D(
+            config: config,
+            size: res,
+            axis_x: axis_x,
+            axis_y: axis_y,
+            axis_z: axis_z,
+            min_x: min_x,
+            min_y: min_y,
+            # The floor keeps casters seen edge-on from dividing by zero.
+            texel_x: math_max(max_x - min_x, 0.000001) / res.to_f64(),
+            texel_y: math_max(max_y - min_y, 0.000001) / res.to_f64(),
+            depths: depths
+        )
+        var i = 0
+        while i + 2 < points.len():
+            map._raster(points[i], points[i + 1], points[i + 2])
+            i = i + 3
+        map
+
+    me _raster(a: Vec3, b: Vec3, c: Vec3):
+        val area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        if area == 0.0:
+            return
+        val res = self.size
+        val x0 = ((math_min(a.x, math_min(b.x, c.x)) - self.min_x) / self.texel_x).to_i64()
+        val y0 = ((math_min(a.y, math_min(b.y, c.y)) - self.min_y) / self.texel_y).to_i64()
+        val x1 = ((math_max(a.x, math_max(b.x, c.x)) - self.min_x) / self.texel_x).to_i64()
+        val y1 = ((math_max(a.y, math_max(b.y, c.y)) - self.min_y) / self.texel_y).to_i64()
+        for ty in y0..(y1 + 1):
+            for tx in x0..(x1 + 1):
+                if tx < res and ty < res:
+                    val x = self.min_x + (tx.to_f64() + 0.5) * self.texel_x
+                    val y = self.min_y + (ty.to_f64() + 0.5) * self.texel_y
+                    val wa = ((c.x - b.x) * (y - b.y) - (c.y - b.y) * (x - b.x)) / area
+                    val wb = ((a.x - c.x) * (y - c.y) - (a.y - c.y) * (x - c.x)) / area
+                    val wc = 1.0 - wa - wb
+                    if wa >= 0.0 and wb >= 0.0 and wc >= 0.0:
+                        val at = ty * res + tx
+                        self.depths[at] = math_min(self.depths[at], a.z * wa + b.z * wb + c.z * wc)
+
+    fn visibility(world_position: Vec3, world_normal: Vec3) -> f64:
+        """Share of the light that arrives: 0 in full shadow, 1 when lit.
+
+        Points outside the map are lit.
+        """
+        val p = world_position.add(world_normal.scale(self.config.normal_bias))
+        val x = (p.dot(self.axis_x) - self.min_x) / self.texel_x
+        val y = (p.dot(self.axis_y) - self.min_y) / self.texel_y
+        val depth = p.dot(self.axis_z) - self.config.bias
+        val size = self.size.to_f64()
+        # One texel of slack lets the filter fade out at the border.
+        if not (x >= -1.0 and y >= -1.0 and x < size + 1.0 and y < size + 1.0):
+            return 1.0
+        # Shifted by one so that truncation rounds down.
+        val tx = (x + 1.0).to_i64() - 1
+        val ty = (y + 1.0).to_i64() - 1
+        if not self.config.soft_shadows:
+            return self._lit(tx, ty, depth)
+        var lit = 0.0
+        for dy in -1..2:
+            for dx in -1..2:
+                lit = lit + self._lit(tx + dx, ty + dy, depth)
+        lit / 9.0
+
+    fn _lit(tx: i64, ty: i64, depth: f64) -> f64:
+        val res = self.size
+        if tx < 0 or ty < 0 or tx >= res or ty >= res:
+            return 1.0
+        if depth <= self.depths[ty * res + tx]: 1.0 else: 0.0
+
+export ShadowMapConfig, CascadeLevel, CascadedShadowMap, ShadowSystem, DirectionalShadowMap3D
