@@ -79,7 +79,12 @@ pub struct BinaryLayout:
 # ---------------------------------------------------------------------------
 
 fn fields_overlap(a: BinaryFieldSpec, b: BinaryFieldSpec) -> bool:
-    not (a.lsb + a.width <= b.lsb or b.lsb + b.width <= a.lsb)
+    if a.width <= 0 or b.width <= 0:
+        return false
+    if a.lsb <= b.lsb:
+        b.lsb - a.lsb < a.width
+    else:
+        a.lsb - b.lsb < b.width
 
 # Every rule here corresponds to a way a "decoded" table can describe bytes
 # that were never actually checked: an unspecified order is ambiguous, a
@@ -91,10 +96,12 @@ pub fn layout_errors(layout: BinaryLayout) -> [text]:
         errs.push("byte_order is unspecified")
     if layout.bit_order == BitOrder.unspecified:
         errs.push("bit_order is unspecified")
+    if layout.total_bits <= 0 or layout.total_bits > 64:
+        errs.push("total_bits must be between 1 and 64")
     for field in layout.fields:
         if field.width <= 0:
             errs.push("field " + field.name + " has non-positive width")
-        elif field.lsb < 0 or field.lsb + field.width > layout.total_bits:
+        elif field.lsb < 0 or field.lsb > layout.total_bits or field.width > layout.total_bits - field.lsb:
             errs.push("field " + field.name + " exceeds total_bits")
     var i = 0
     while i < layout.fields.len():
@@ -134,12 +141,23 @@ pub fn reserved_violations(value: i64, layout: BinaryLayout) -> [text]:
 # Bit-field read/write
 # ---------------------------------------------------------------------------
 
+fn field_mask(width: i64) -> i64:
+    if width <= 0:
+        return 0
+    if width >= 64:
+        return -1
+    (1 << width) - 1
+
 pub fn field_extract(value: i64, lsb: i64, width: i64) -> i64:
-    val mask = (1 << width) - 1
+    if lsb < 0 or lsb >= 64 or width <= 0:
+        return 0
+    val mask = field_mask(width)
     (value >> lsb) & mask
 
 pub fn field_insert(value: i64, lsb: i64, width: i64, field_value: i64) -> i64:
-    val mask = (1 << width) - 1
+    if lsb < 0 or lsb >= 64 or width <= 0:
+        return value
+    val mask = field_mask(width)
     (value & ~(mask << lsb)) | ((field_value & mask) << lsb)
 
 # ---------------------------------------------------------------------------
@@ -148,7 +166,8 @@ pub fn field_insert(value: i64, lsb: i64, width: i64, field_value: i64) -> i64:
 
 fn hex_digit(nibble: i64) -> text:
     val digits = "0123456789abcdef"
-    digits.slice(nibble, nibble + 1)
+    val idx = nibble & 0xF
+    digits.slice(idx, idx + 1)
 
 fn byte_to_hex(b: i64) -> text:
     hex_digit((b >> 4) & 0xF) + hex_digit(b & 0xF)
@@ -229,9 +248,11 @@ pub fn decode_u64(value: i64, layout: BinaryLayout) -> CanonicalEvidence:
 # hex digits while decoding correctly, so the generated table would disagree
 # with the very evidence it was generated from.
 fn field_value_hex(fv: i64, width: i64) -> text:
-    var nbytes = (width + 7) / 8
+    var nbytes = if width <= 0: 1 elif width >= 64: 8 else: (width + 7) / 8
     if nbytes < 1:
         nbytes = 1
+    if nbytes > 8:
+        nbytes = 8
     var out = ""
     var i = nbytes - 1
     while i >= 0:
@@ -341,7 +362,9 @@ pub fn compare_word(expected: i64, actual: i64, layout: BinaryLayout, policies: 
     var compare_mask: i64 = 0
     var effective_expected = expected
     for field in layout.fields:
-        val field_bits = ((1 << field.width) - 1) << field.lsb
+        if field.lsb < 0 or field.lsb >= 64 or field.width <= 0:
+            continue
+        val field_bits = field_mask(field.width) << field.lsb
         var pol = _policy_for(field.name, policies)
         if field.reserved:
             pol = "reserved_zero"
@@ -358,7 +381,9 @@ pub fn compare_word(expected: i64, actual: i64, layout: BinaryLayout, policies: 
     val delta = (actual ^ effective_expected) & compare_mask
     var failing: [text] = []
     for field in layout.fields:
-        val field_bits = ((1 << field.width) - 1) << field.lsb
+        if field.lsb < 0 or field.lsb >= 64 or field.width <= 0:
+            continue
+        val field_bits = field_mask(field.width) << field.lsb
         if (delta & field_bits) != 0:
             failing.push(field.name)
     val status = if compare_mask == 0: "ignored" else: (if delta == 0: "pass" else: "fail")
