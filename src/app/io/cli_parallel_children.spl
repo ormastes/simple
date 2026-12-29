@@ -12,7 +12,7 @@ use app.io.process_ops.{process_spawn_async, process_wait}
 use app.io.time_ops.{sleep_ms}
 use app.io.sysinfo_ops.{getpid, cpu_count}
 use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_mem_available_kb_from_field}
-use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists, file_size}
 use std.io_runtime.{file_delete}
 use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
 
@@ -88,7 +88,12 @@ pub fn cli_fanout_worthwhile(sizes: [i64]) -> bool:
     var total: i64 = 0
     var biggest: i64 = 0
     for size in sizes:
-        val est = CLI_FILE_FIXED_MS + size * 2
+        val safe_size = if size < 0: 0 else: size
+        if safe_size > 4611686018427386000:
+            return true
+        val est = CLI_FILE_FIXED_MS + safe_size * 2
+        if est > 9223372036854775807 - total:
+            return true
         total = total + est
         if est > biggest:
             biggest = est
@@ -97,7 +102,11 @@ pub fn cli_fanout_worthwhile(sizes: [i64]) -> bool:
 fn _cli_file_sizes(files: [text]) -> [i64]:
     var sizes: [i64] = []
     for path in files:
-        sizes.push(if file_exists(path): file_read(path).len() else: 0)
+        if file_exists(path):
+            val sz = file_size(path)
+            sizes.push(if sz < 0: 0 else: sz)
+        else:
+            sizes.push(0)
     sizes
 
 # Explicit `--jobs N` always fans out (N>1); `--jobs 1` never does. Automatic
@@ -144,12 +153,7 @@ fn _cli_tmp_dir() -> text:
         dir = env_get("TMP") ?? ""
     if dir == "":
         dir = "/tmp"
-    var norm = ""
-    var i = 0
-    while i < dir.len():
-        val ch = dir[i:i + 1]
-        norm = norm + (if ch == "\\": "/" else: ch)
-        i = i + 1
+    var norm = dir.replace("\\", "/")
     while norm.len() > 1 and norm.ends_with("/"):
         norm = norm[0:norm.len() - 1]
     norm
