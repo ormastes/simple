@@ -2,6 +2,8 @@
 use std.common.jwt.encode.{base64url_encode, jwt_segment_text, base64url_encode_bytes,
     base64url_decode_to_bytes, jwt_signing_input_bytes_v1}
 use std.common.jwt.decode.{split_token, jwt_require_header_alg}
+use std.common.base_encoding.base64.{base64url_decode_strict}
+use std.common.text.{escape_json}
 use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
 use std.common.crypto.signature_sffi.{ed25519_sign_seed_checked}
 use std.common.jwt.jwks.{JwkEntryV1, jwk_okp_ed25519_pubkey}
@@ -46,7 +48,7 @@ pub fn jwt_sign_eddsa_with_pubkey_v1(payload_json: text, seed_32: [u8], pubkey_3
     if pubkey_32.len() != 32u64:
         return Err("EdDSA public key must be 32 bytes")
     val header_json = if kid != "":
-        "{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":\"" + kid + "\"}"
+        "{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":\"" + escape_json(kid) + "\"}"
     else:
         "{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}"
     val header_b64 = base64url_encode(header_json)
@@ -68,6 +70,8 @@ pub fn jwt_sign_eddsa_v1(payload_json: text, seed_32: [u8], kid: text) -> Result
 pub fn jwt_verify_signature_eddsa_v1(compact: text, pubkey_32: [u8]) -> Result<text, text>:
     if pubkey_32.len() != 32u64:
         return Err("EdDSA public key must be 32 bytes")
+    if compact.byte_len() > 65536:
+        return Err("invalid JWT: token exceeds maximum size")
     # The compact framing owner returns typed text segments. Native .get
     # concatenation previously changed the signed input; retain exact bytes.
     val parts: [text] = split_token(compact)
@@ -77,6 +81,10 @@ pub fn jwt_verify_signature_eddsa_v1(compact: text, pubkey_32: [u8]) -> Result<t
     val payload_b64 = parts[1]
     val sig_b64 = parts[2]
     jwt_require_header_alg(header_b64, "EdDSA")?
+    if base64url_decode_strict(payload_b64).is_err():
+        return Err("malformed JWT: payload segment is not valid base64url")
+    if base64url_decode_strict(sig_b64).is_err():
+        return Err("malformed JWT: signature segment is not valid base64url")
     val signing_input = jwt_signing_input_bytes_v1(header_b64 + "." + payload_b64)
     val sig = base64url_decode_to_bytes(sig_b64)
     if sig.len() != 64u64:
