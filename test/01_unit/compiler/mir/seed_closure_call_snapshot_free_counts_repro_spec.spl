@@ -1,0 +1,81 @@
+# Reproducer spec for seed_test_closure_call_snapshot_free_counts_2026-12-23
+#
+# Verifies that local closures with concrete inferred signatures returning
+# non-scalar structs or reading immutable text fields from value-struct
+# arguments preserve exact semantics without UAF under strict Cranelift JIT
+# and interpreter parity.
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{shell, file_write, dir_create_all, dir_remove_all, env_get, getpid}
+use std.nogc_sync_mut.io.sysinfo_ops.{self_exe_path}
+
+val REPRO_LIVE_SRC = """struct Inner:
+    v: i64
+
+struct Memo:
+    content: text
+    length: i64
+    inner: Inner
+
+fn mk(n: i64) -> Memo:
+    Memo(content: "m", length: n, inner: Inner(v: n))
+
+fn pos_nonscalar_result() -> i64:
+    var b = mk(3)
+    val f = \x: Memo(content: "m", length: x.length, inner: Inner(v: 1))
+    val c = f(b)
+    c.length
+
+fn neg_nonscalar_reads_text() -> i64:
+    var b = mk(3)
+    val f = \x: Memo(content: x.content, length: 1, inner: Inner(v: 1))
+    val c = f(b)
+    c.length + c.content.len()
+
+fn reads_fresh_text_returned(tag: text) -> text:
+    var b = Memo(content: "hello-" + tag, length: 10, inner: Inner(v: 7))
+    val f = \x: x.content
+    f(b)
+
+fn neg_nonscalar_hands_out_inner() -> i64:
+    var b = mk(3)
+    val f = \x: Memo(content: "m", length: 1, inner: x.inner)
+    val c = f(b)
+    c.length + c.inner.v
+
+fn neg_inner_handed_out() -> i64:
+    var b = mk(5)
+    val f = \x: x.inner
+    val i = f(b)
+    i.v
+
+fn main() -> i64:
+    val p = pos_nonscalar_result()
+    val rt = neg_nonscalar_reads_text()
+    val s = reads_fresh_text_returned("ok")
+    val hi = neg_nonscalar_hands_out_inner()
+    val ih = neg_inner_handed_out()
+    print "P={p} RT={rt} S={s} HI={hi} IH={ih}"
+    0
+"""
+
+describe "Closure call snapshot free counts reproducer":
+    it "matches interpreter and strict JIT on non-scalar result and text-reading closure shapes":
+        step("Execute reproducer fixture on interpreter and strict Cranelift JIT")
+        val runner = self_exe_path() ?? ""
+        expect(runner).to_not_equal("")
+        val base = env_get("TMPDIR")
+        val root = if base != "": base else: "/tmp"
+        val dir = "{root}/closure_snap_repro_{getpid()}"
+        dir_create_all(dir)
+        file_write("{dir}/probe.spl", REPRO_LIVE_SRC)
+
+        val interp_res = shell("SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run " + dir + "/probe.spl --mode=interpreter 2>&1")
+        val jit_res = shell("SIMPLE_JIT_STRICT=1 SIMPLE_ENGINE_RECEIPT=1 SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run " + dir + "/probe.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(interp_res.exit_code).to_equal(0)
+        expect(interp_res.stdout).to_contain("P=3 RT=2 S=hello-ok HI=4 IH=5")
+        expect(jit_res.exit_code).to_equal(0)
+        expect(jit_res.stdout).to_contain("P=3 RT=2 S=hello-ok HI=4 IH=5")
+        expect(jit_res.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
