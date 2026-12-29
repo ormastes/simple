@@ -1202,18 +1202,21 @@ pub fn _resolve_posix_tool(cmd: text, args: [text]) -> (text, [text]):
         return (cmd, args)
     val sh_norm = sh.replace("\\", "/")
     var git_root = ""
-    if sh_norm.ends_with("/usr/bin/sh.exe") or sh_norm.ends_with("/usr/bin/bash.exe"):
+    if sh_norm.ends_with("/usr/bin/bash.exe"):
+        git_root = sh_norm.substring(0, sh_norm.byte_len() - 17)
+    elif sh_norm.ends_with("/usr/bin/sh.exe"):
         git_root = sh_norm.substring(0, sh_norm.byte_len() - 15)
-    elif sh_norm.ends_with("/bin/sh.exe") or sh_norm.ends_with("/bin/bash.exe"):
-        git_root = sh_norm.substring(0, sh_norm.byte_len() - 10)
+    elif sh_norm.ends_with("/bin/bash.exe"):
+        git_root = sh_norm.substring(0, sh_norm.byte_len() - 13)
+    elif sh_norm.ends_with("/bin/sh.exe"):
+        git_root = sh_norm.substring(0, sh_norm.byte_len() - 11)
     if git_root != "":
         val candidate = "{git_root}/usr/bin/{name}.exe"
         if file_exists(candidate):
             return (candidate, args)
         if name == "sh" or name == "bash":
             return (sh, args)
-    var sh_args: [text] = ["-c", "{name} \"$@\""]
-    sh_args = sh_args.push("_")
+    var sh_args: [text] = ["-c", "cmd=\"$1\"; shift; \"$cmd\" \"$@\"", "_", name]
     for a in args:
         sh_args = sh_args.push(a)
     (sh, sh_args)
@@ -2457,7 +2460,9 @@ pub fn process_run_bounded(cmd: text, args: [text], timeout_ms: i64, max_output_
         return ("", "command not found: " + cmd, -1)
     var remaining_ms = timeout_ms
     if timeout_ms > 0:
-        val deadline = started + timeout_ms * 1000
+        val max_timeout_ms = (9223372036854775807 - started) / 1000
+        val clamped_ms = if timeout_ms > max_timeout_ms: max_timeout_ms else: timeout_ms
+        val deadline = started + clamped_ms * 1000
         if not proc_slot_acquire_until(deadline):
             return ("", "NOT_RUN: process admission deadline expired; no child launched", -1)
         remaining_ms = (deadline - time_now_micros()) / 1000
@@ -2497,7 +2502,7 @@ pub fn process_run_bounded_environment_v1(command: text, args: [text], environme
     if environment.len() > 65536: return Err("child environment entry bound exceeded")
     for (key, value) in environment:
         if not process_environment_key_valid_v1(key) or value.contains("\u{0}"): return Err("child environment contains an invalid name/value")
-        total = total + key.len() + value.len()
+        total = total + key.byte_len() + value.byte_len()
         if total > 4194304: return Err("child environment byte bound exceeded")
         flattened = flattened.push(key + "=" + value)
     proc_slot_acquire()
@@ -2537,10 +2542,10 @@ fn process_admitted_capture_v1(command: text, args: [text], environment: [text],
     if not host_path_is_absolute(command) or command.contains("\u{0}") or args.len() > 32768 or
             timeout_ms <= 0 or max_output_bytes <= 0 or max_output_bytes > 16777216 or expires_at_unix_ms <= 0:
         return Err("launch-admission-invalid-input-before-effect")
-    var size = command.len()
+    var size = command.byte_len()
     for arg in args:
-        if arg.contains("\u{0}") or arg.len() > 16777216: return Err("launch-admission-invalid-argument-before-effect")
-        size = size + arg.len()
+        if arg.contains("\u{0}") or arg.byte_len() > 16777216: return Err("launch-admission-invalid-argument-before-effect")
+        size = size + arg.byte_len()
         if size > 4194304: return Err("launch-admission-argument-byte-limit-before-effect")
     proc_slot_acquire()
     val sampled_micros = time_sample_unix_micros_or_failure()
@@ -2583,10 +2588,10 @@ pub fn process_run_bounded_observed_v1(command: text, args: [text], timeout_ms: 
     if not host_path_is_absolute(command) or command.contains("\u{0}") or args.len() > 32768 or
             timeout_ms <= 0 or max_output_bytes <= 0 or max_output_bytes > 16777216:
         return Err("observed-capture-invalid-input-before-effect")
-    var size = command.len()
+    var size = command.byte_len()
     for arg in args:
-        if arg.contains("\u{0}") or arg.len() > 16777216: return Err("observed-capture-invalid-argument-before-effect")
-        size = size + arg.len()
+        if arg.contains("\u{0}") or arg.byte_len() > 16777216: return Err("observed-capture-invalid-argument-before-effect")
+        size = size + arg.byte_len()
         if size > 4194304: return Err("observed-capture-argument-byte-limit-before-effect")
     proc_slot_acquire()
     val outcome = process_capture_observed_native_v1(host_path_native(command), args, timeout_ms, max_output_bytes)
@@ -2612,7 +2617,7 @@ pub fn process_run_bounded_environment_admitted_v1(command: text, args: [text], 
     for (key, value) in environment:
         if not process_environment_key_valid_v1(key) or value.contains("\u{0}"):
             return Err("launch-admission-invalid-environment-before-effect")
-        size = size + key.len() + value.len()
+        size = size + key.byte_len() + value.byte_len()
         if size > 4194304: return Err("launch-admission-environment-byte-limit-before-effect")
         flattened.push(key + "=" + value)
     process_admitted_capture_v1(command, args, flattened, 1, timeout_ms, max_output_bytes, expires_at_unix_ms)
@@ -3199,17 +3204,12 @@ pub fn process_run_timeout_unix(cmd: text, args: [text], timeout_ms: i64) -> (te
     val stdout_file = "{temp_dir}/simple_out_{pid_str}_{time_str}.txt"
     val stderr_file = "{temp_dir}/simple_err_{pid_str}_{time_str}.txt"
 
-    var command_parts: [text] = []
-    val cmd_escaped = cmd.replace("'", "'\\''")
-    command_parts.push("'{cmd_escaped}'")
+    var shell_args: [text] = ["-c", "out=\"$1\"; err=\"$2\"; shift 2; exec -- \"$@\" > \"$out\" 2> \"$err\"", "_", stdout_file, stderr_file, cmd]
     for arg in args:
-        val arg_escaped = arg.replace("'", "'\\''")
-        command_parts.push("'{arg_escaped}'")
-    val command_line = command_parts.join(" ")
-    val redirected_cmd = "exec {command_line} > '{stdout_file}' 2> '{stderr_file}'"
+        shell_args.push(arg)
 
     proc_slot_acquire()
-    val pid = _process_spawn_async_raw("/bin/sh", ["-c", redirected_cmd])
+    val pid = _process_spawn_async_raw("/bin/sh", shell_args)
     val exit_code = if pid <= 0: -1 else: _process_wait_raw(pid, effective_timeout)
     val timed_out = pid > 0 and (exit_code == -2 or (exit_code == -1 and _process_is_running_raw(pid)))
     if timed_out:

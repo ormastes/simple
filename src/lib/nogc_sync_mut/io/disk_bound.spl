@@ -317,7 +317,8 @@ pub fn disk_bound_enforce(dir: text, cap: i64) -> i64:
         DISK_BOUND_STALE_TMP_AGE_SECS, DISK_BOUND_STALE_CANDIDATE_AGE_SECS)
     if total <= cap:
         return 0
-    _disk_bound_sweep_at(dir, cap * 3 / 4, now_secs, disk_bound_build_epoch_secs())
+    val target = if cap > 3074457345618258602: (cap / 4) * 3 else: cap * 3 / 4
+    _disk_bound_sweep_at(dir, target, now_secs, disk_bound_build_epoch_secs())
 
 # True when a keyed directory last used at `used` (unix seconds) is outside
 # the min_age_s protection window at `now` and may be removed. min_age_s <= 0
@@ -366,15 +367,17 @@ pub fn disk_bound_keep_newest_dirs(parent: text, current: text, prefix: text,
         name_len: i64, keep: i64, min_age_s: i64, hex_suffix: bool = false) -> i64:
     if keep <= 0 or not dir_exists(parent):
         return 0
-    if current != "" and (not hex_suffix or disk_bound_keyed_hex_name_v1(current, prefix, name_len)):
+    if (current != "" and current != "." and current != ".." and
+            not current.contains("/") and not current.contains("\\") and
+            (not hex_suffix or disk_bound_keyed_hex_name_v1(current, prefix, name_len))):
         val _marked = disk_bound_mark_dir_used(parent + "/" + current)
     val now = time_now_seconds()
     var rows: [text] = []
     for entry in dir_list_or_empty(parent):
-        if entry == "" or entry == "." or entry == "..":
+        if entry == "" or entry == "." or entry == ".." or entry.contains("/") or entry.contains("\\"):
             continue
         val name = _disk_bound_basename(entry)
-        if name == current or not name.starts_with(prefix) or name.len() != name_len:
+        if name == current or not name.starts_with(prefix) or name.byte_len() != name_len:
             continue
         if hex_suffix and not disk_bound_keyed_hex_name_v1(name, prefix, name_len):
             continue
@@ -400,11 +403,14 @@ pub fn disk_bound_keep_newest_dirs(parent: text, current: text, prefix: text,
     while excess > 0 and index < ordered.len():
         val parts = ordered[index].split("|")
         index = index + 1
-        val used = parts[0].to_int() ?? 0
         excess = excess - 1
+        if parts.len() < 2:
+            continue
+        val used = parts[0].to_int() ?? 0
         if not disk_bound_dir_is_idle(used, now, min_age_s):
             continue
-        if dir_remove(parent + "/" + parts[1], true):
+        val dir_name: text = parts[1:].join("|")
+        if dir_remove(parent + "/" + dir_name, true):
             removed = removed + 1
     removed
 
