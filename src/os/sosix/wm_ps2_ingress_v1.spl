@@ -1,0 +1,198 @@
+# Pure SOSIX PS/2 Byte-Ring, 8042 Port-Reader, and Compositor Diag-Log Hub (Wave U2).
+#
+# Mediates between unified Compositor (zero os.kernel.*, zero os.drivers.*,
+# zero ps2_byte_queue, zero extern fn / rt_alloc) and the thin SimpleOS
+# baremetal provider (os.sosix.simpleos_ps2_ingress_backend).
+# Freestanding default uses a static 256-slot Simple ring with zero allocation.
+
+use os.sosix.core.capability_ref.{
+    SosixCapabilityRef,
+    sosix_capability_ref_is_valid
+}
+
+pub val SOSIX_PS2_QUEUE_LEN_V1: i64 = 256
+pub val SOSIX_PS2_QUEUE_MOUSE_TAG_V1: i32 = 0x100
+pub val SOSIX_PS2_READS_AT_ONCE_V1: i64 = 64
+
+pub enum WmPs2InterruptMode:
+    Polled
+    ByInterrupt
+
+pub enum WmPs2DeviceOrigin:
+    Keyboard
+    Mouse
+
+pub struct WmPs2PortAddr:
+    value: i32
+
+pub struct WmPs2ByteVal:
+    value: i32
+
+pub struct WmPs2StatusByte:
+    value: i32
+
+pub struct WmPs2QueueCount:
+    value: i64
+
+var _sosix_ps2_slot_v1: u32 = 2u32
+var _sosix_ps2_gen_v1: u32 = 1u32
+
+var _default_ps2_ring_v1: [i32; 256] = [0; 256]
+var _default_ps2_written_v1: i64 = 0
+var _default_ps2_taken_v1: i64 = 0
+var _default_ps2_dropped_v1: i64 = 0
+var _default_ps2_by_irq_v1: bool = false
+
+fn _default_port_read_v1(_port: i32) -> i32:
+    0
+
+fn _default_diag_log_v1(_msg: text):
+    ()
+
+fn _default_by_interrupt_v1() -> bool:
+    _default_ps2_by_irq_v1
+
+fn _default_count_v1() -> i64:
+    _default_ps2_written_v1 - _default_ps2_taken_v1
+
+fn _default_dropped_v1() -> i64:
+    _default_ps2_dropped_v1
+
+fn _default_put_v1(status: i32, byte: i32):
+    if _default_ps2_written_v1 - _default_ps2_taken_v1 >= SOSIX_PS2_QUEUE_LEN_V1:
+        _default_ps2_dropped_v1 = _default_ps2_dropped_v1 + 1
+        return
+    val mouse = if (status & 0x20) != 0: SOSIX_PS2_QUEUE_MOUSE_TAG_V1 else: 0
+    val slot = _default_ps2_written_v1 % SOSIX_PS2_QUEUE_LEN_V1
+    _default_ps2_ring_v1[slot] = mouse | (byte & 0xFF)
+    _default_ps2_written_v1 = _default_ps2_written_v1 + 1
+
+fn _default_fill_v1(read: fn(i32) -> i32):
+    var status = read(0x64)
+    var reads: i64 = 0
+    # cpu-lane-loop-ok: bounded by SOSIX_PS2_READS_AT_ONCE_V1 (64)
+    while (status & 1) != 0 and reads < SOSIX_PS2_READS_AT_ONCE_V1:
+        _default_put_v1(status, read(0x60))
+        reads = reads + 1
+        status = read(0x64)
+
+fn _default_next_is_mouse_v1() -> bool:
+    if _default_count_v1() <= 0:
+        return false
+    val entry = _default_ps2_ring_v1[_default_ps2_taken_v1 % SOSIX_PS2_QUEUE_LEN_V1]
+    (entry & SOSIX_PS2_QUEUE_MOUSE_TAG_V1) != 0
+
+fn _default_take_v1() -> i32:
+    if _default_count_v1() <= 0:
+        return 0
+    val entry = _default_ps2_ring_v1[_default_ps2_taken_v1 % SOSIX_PS2_QUEUE_LEN_V1]
+    _default_ps2_taken_v1 = _default_ps2_taken_v1 + 1
+    entry & 0xFF
+
+var _cb_port_read_v1: fn(i32) -> i32 = _default_port_read_v1
+var _cb_diag_log_v1: fn(text) = _default_diag_log_v1
+var _cb_by_interrupt_v1: fn() -> bool = _default_by_interrupt_v1
+var _cb_count_v1: fn() -> i64 = _default_count_v1
+var _cb_dropped_v1: fn() -> i64 = _default_dropped_v1
+var _cb_put_v1: fn(i32, i32) = _default_put_v1
+var _cb_fill_v1: fn(fn(i32) -> i32) = _default_fill_v1
+var _cb_next_is_mouse_v1: fn() -> bool = _default_next_is_mouse_v1
+var _cb_take_v1: fn() -> i32 = _default_take_v1
+
+pub fn sosix_wm_ps2_ingress_service_cap_v1() -> SosixCapabilityRef:
+    SosixCapabilityRef(slot: _sosix_ps2_slot_v1, generation: _sosix_ps2_gen_v1)
+
+@allow(primitive_api)  # reason: low-level SOSIX PS/2 hardware callback registration
+pub fn sosix_wm_ps2_ingress_register_backend_v1(
+    service: SosixCapabilityRef,
+    port_read_fn: fn(i32) -> i32,
+    diag_log_fn: fn(text),
+    by_interrupt_fn: fn() -> bool,
+    count_fn: fn() -> i64,
+    dropped_fn: fn() -> i64,
+    put_fn: fn(i32, i32),
+    fill_fn: fn(fn(i32) -> i32),
+    next_is_mouse_fn: fn() -> bool,
+    take_fn: fn() -> i32
+):
+    if not sosix_capability_ref_is_valid(service):
+        return
+    _sosix_ps2_slot_v1 = service.slot
+    _sosix_ps2_gen_v1 = service.generation
+    _cb_port_read_v1 = port_read_fn
+    _cb_diag_log_v1 = diag_log_fn
+    _cb_by_interrupt_v1 = by_interrupt_fn
+    _cb_count_v1 = count_fn
+    _cb_dropped_v1 = dropped_fn
+    _cb_put_v1 = put_fn
+    _cb_fill_v1 = fill_fn
+    _cb_next_is_mouse_v1 = next_is_mouse_fn
+    _cb_take_v1 = take_fn
+
+@allow(primitive_api)  # reason: low-level 8042 port reader callback
+pub fn sosix_wm_ps2_register_port_reader_v1(port_read_fn: fn(i32) -> i32):
+    _cb_port_read_v1 = port_read_fn
+
+pub fn sosix_wm_ps2_register_diag_log_v1(diag_log_fn: fn(text)):
+    _cb_diag_log_v1 = diag_log_fn
+
+pub fn sosix_wm_ps2_reset_backend_v1():
+    _default_ps2_written_v1 = 0
+    _default_ps2_taken_v1 = 0
+    _default_ps2_dropped_v1 = 0
+    _default_ps2_by_irq_v1 = false
+    _sosix_ps2_gen_v1 = _sosix_ps2_gen_v1 + 1u32
+    _cb_port_read_v1 = _default_port_read_v1
+    _cb_diag_log_v1 = _default_diag_log_v1
+    _cb_by_interrupt_v1 = _default_by_interrupt_v1
+    _cb_count_v1 = _default_count_v1
+    _cb_dropped_v1 = _default_dropped_v1
+    _cb_put_v1 = _default_put_v1
+    _cb_fill_v1 = _default_fill_v1
+    _cb_next_is_mouse_v1 = _default_next_is_mouse_v1
+    _cb_take_v1 = _default_take_v1
+
+pub fn sosix_wm_ps2_port_read_v1(port: WmPs2PortAddr) -> WmPs2ByteVal:
+    WmPs2ByteVal(value: _cb_port_read_v1(port.value))
+
+pub fn sosix_wm_ps2_diag_log_v1(msg: text):
+    _cb_diag_log_v1(msg)
+
+pub fn sosix_wm_ps2_interrupt_mode_v1() -> WmPs2InterruptMode:
+    if _cb_by_interrupt_v1():
+        return WmPs2InterruptMode.ByInterrupt
+    WmPs2InterruptMode.Polled
+
+pub fn sosix_wm_ps2_queue_count_v1() -> WmPs2QueueCount:
+    WmPs2QueueCount(value: _cb_count_v1())
+
+pub fn sosix_wm_ps2_queue_dropped_v1() -> WmPs2QueueCount:
+    WmPs2QueueCount(value: _cb_dropped_v1())
+
+pub fn sosix_wm_ps2_queue_put_v1(status: WmPs2StatusByte, byte: WmPs2ByteVal):
+    _cb_put_v1(status.value, byte.value)
+
+@allow(primitive_api)  # reason: 8042 port-byte callback signature matches Compositor.drain_ps2_bytes
+pub fn sosix_wm_ps2_queue_fill_v1(read: fn(i32) -> i32):
+    _cb_fill_v1(read)
+
+pub fn sosix_wm_ps2_next_origin_v1() -> WmPs2DeviceOrigin:
+    if _cb_next_is_mouse_v1():
+        return WmPs2DeviceOrigin.Mouse
+    WmPs2DeviceOrigin.Keyboard
+
+pub fn sosix_wm_ps2_queue_take_v1() -> WmPs2ByteVal:
+    WmPs2ByteVal(value: _cb_take_v1())
+
+export SOSIX_PS2_QUEUE_LEN_V1, SOSIX_PS2_QUEUE_MOUSE_TAG_V1, SOSIX_PS2_READS_AT_ONCE_V1
+export WmPs2InterruptMode, WmPs2DeviceOrigin
+export WmPs2PortAddr, WmPs2ByteVal, WmPs2StatusByte, WmPs2QueueCount
+export sosix_wm_ps2_ingress_service_cap_v1
+export sosix_wm_ps2_ingress_register_backend_v1
+export sosix_wm_ps2_register_port_reader_v1, sosix_wm_ps2_register_diag_log_v1
+export sosix_wm_ps2_reset_backend_v1
+export sosix_wm_ps2_port_read_v1, sosix_wm_ps2_diag_log_v1
+export sosix_wm_ps2_interrupt_mode_v1
+export sosix_wm_ps2_queue_count_v1, sosix_wm_ps2_queue_dropped_v1
+export sosix_wm_ps2_queue_put_v1, sosix_wm_ps2_queue_fill_v1
+export sosix_wm_ps2_next_origin_v1, sosix_wm_ps2_queue_take_v1
