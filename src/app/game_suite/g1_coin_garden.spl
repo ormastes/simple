@@ -11,10 +11,19 @@ use std.game.{
     ObjectId, ActionFrame, DeviceKind,
     MovementFeelConfig, PlatformerFeelState,
     ProgressionGraph, GameWebShellBridge, GameUiCommand,
-    AudioBusKind, AudioBusMixer, ReplayTape
+    AudioBusKind, AudioBusMixer, ReplayTape,
+    Player, Pickup, Checkpoint
 }
 use std.game2d.{Game2D}
 use std.common.ui.viewport_slot.{ViewportRect}
+use app.game_suite.title_session.{TitleRun, TitleInput, TitleHost, title_menu_step, title_header}
+
+fn _collect_coin(mut player: Player, coin: Pickup):
+    if coin.claim(player):
+        player.score.add(1)
+
+fn _record_checkpoint(player: Player, mark: Checkpoint):
+    val _ = player.checkpoints.activate(mark)
 
 class IrrigationTerraceGame:
     host: Game2D
@@ -31,12 +40,17 @@ class IrrigationTerraceGame:
     jumps_triggered: i64
     upper_route_reached: bool
     completed: bool
+    finishes: i64
+    restarts: i64
+    prev_frame: ActionFrame
 
     static fn open(manifest_path: text, assist_mode: bool) -> Result<IrrigationTerraceGame, text>:
         match Game2D.open(manifest_path):
             case Err(e):
                 return Err(e.message)
             case Ok(host):
+                host.on_pickup(_collect_coin)
+                host.on_checkpoint(_record_checkpoint)
                 val cfg = if assist_mode: MovementFeelConfig.assist() else: MovementFeelConfig.standard()
                 var g = ProgressionGraph.new(1)
                 g.add_room("lower_canal", 0, 1, 1)
@@ -65,7 +79,10 @@ class IrrigationTerraceGame:
                     assist_mode: assist_mode,
                     jumps_triggered: 0,
                     upper_route_reached: false,
-                    completed: false
+                    completed: false,
+                    finishes: 0,
+                    restarts: 0,
+                    prev_frame: ActionFrame.neutral()
                 ))
 
     me activate_valve():
@@ -142,6 +159,39 @@ class IrrigationTerraceGame:
         self.cam_x = self.host.player_x
         self.completed = false
 
+    # Restart from the menu: a warm retry that also shuts the valve again.
+    me restart():
+        self.warm_retry()
+        self.valve_open = false
+        self.graph.flags = []
+        val _ = self.graph.set_gate_open("terrace_lift", false)
+        self.upper_route_reached = false
+        self.tape.truncate_from(0)
+        self.restarts = self.restarts + 1
+        val _ = self.shell.dispatch_command(GameUiCommand.StartGame("coin_garden_terrace"))
+
+    # One frame of a whole session: play, pause, results and the menus behind them.
+    me session_frame(frame: ActionFrame):
+        if self.shell.consumes_gameplay_input():
+            if title_menu_step(self.shell, frame, self.prev_frame):
+                self.restart()
+        elif frame.pause_pressed:
+            self.pause()
+        else:
+            val _ = self.step(frame)
+            if self.completed:
+                self.finishes = self.finishes + 1
+                self.shell.set_results("Exit gate reached")
+        self.prev_frame = frame
+
+    fn present(mut out: TitleHost):
+        match out.live:
+            case Some(live):
+                val hb = self.host.render_headless(160, 120)
+                val _ = live.present_game2d_frame(title_header(self.host.manifest.title, self.shell), hb.fb, 160, 120, self.host.score, self.host.tick, "")
+            case None:
+                pass_do_nothing
+
     fn state_hash() -> text:
         val ly = (self.lift_y * 100.0) as i64
         val vs = if self.valve_open: "1" else: "0"
@@ -157,4 +207,36 @@ class IrrigationTerraceGame:
     me close():
         self.host.close()
 
-export IrrigationTerraceGame
+# The game's entry point. src/main.spl passes TitleInput.Player, the specs pass
+# controller frames or a scripted window.
+fn run_terrace_sluice(manifest_path: text, input: TitleInput) -> Result<TitleRun, text>:
+    match IrrigationTerraceGame.open(manifest_path, false):
+        case Err(e):
+            Err(e)
+        case Ok(game):
+            val opened = TitleHost.open("win-g1", game.host.manifest, input)
+            if opened.is_err():
+                game.close()
+                return Err(opened.unwrap_err())
+            var out = opened.unwrap()
+            while not (out.is_done() or game.shell.view_model.quit_requested):
+                var due = out.ticks_due(game.host.fixed_dt_sec)
+                while due > 0 and not game.shell.view_model.quit_requested:
+                    game.session_frame(out.next_input())
+                    due = due - 1
+                game.present(out)
+                out.end_frame(game.host.fixed_dt_sec)
+            val run = TitleRun(
+                game_id: game.shell.view_model.game_id,
+                frames: out.frames,
+                finishes: game.finishes,
+                restarts: game.restarts,
+                quit: game.shell.view_model.quit_requested
+            )
+            val ended = out.close()
+            game.close()
+            match ended:
+                case Err(e): Err(e)
+                case Ok(_): Ok(run)
+
+export IrrigationTerraceGame, run_terrace_sluice

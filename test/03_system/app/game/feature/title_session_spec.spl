@@ -1,0 +1,100 @@
+# @manual_section: primary
+# @cover src/app/game_suite/title_session.spl 80%
+"""
+# How a run of the G1 and G4 titles starts and ends
+
+Without a frame limit a title needs a window and lasts until the window is
+closed or the player quits. A frame limit and `SIMPLE_GAME_HEADLESS` end it
+earlier, as in the table of `doc/07_guide/lib/game_framework/getting_started.md`.
+
+A scripted window stands in for the OS window. No case here opens a real one.
+"""
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, env_set}
+use std.nogc_sync_mut.ui.gui_renderer.{GuiWindowEvent, GUI_EVT_CLOSE, GUI_EVT_KEYBOARD}
+use std.nogc_async_mut.game2d.host.live_window_host.{GameScriptedWindow, GameWindowStep}
+use app.game_suite.g1_coin_garden.{run_terrace_sluice}
+use app.game_suite.g4_sky_steps.{run_gale_gantry}
+use app.game_suite.title_session.{TitleInput, TitleRun}
+
+val TICK_US: i64 = 16667
+val VK_ESCAPE: i64 = 27
+val VK_SPACE: i64 = 32
+val VK_DOWN: i64 = 40
+
+fn _g1(input: TitleInput) -> Result<TitleRun, text>:
+    run_terrace_sluice("examples/11_advanced/game2d/coin_garden/data/game_terrace.sdn", input)
+
+fn _g4(input: TitleInput) -> Result<TitleRun, text>:
+    run_gale_gantry("examples/11_advanced/game3d/sky_steps/data/game_scaffold.sdn", input)
+
+fn _event(kind: i64, keycode: i64, pressed: bool) -> GuiWindowEvent:
+    GuiWindowEvent(native_id: 0, kind: kind, scancode: 0, keycode: keycode, btn: 0, pressed: pressed, x: 0.0, y: 0.0)
+
+# Each key goes down in one frame and up in the next.
+fn _typed(keys: [i64]) -> GameScriptedWindow:
+    var steps: [GameWindowStep] = []
+    for key in keys:
+        steps.push(GameWindowStep.with_events(TICK_US, [_event(GUI_EVT_KEYBOARD, key, true)]))
+        steps.push(GameWindowStep.with_events(TICK_US, [_event(GUI_EVT_KEYBOARD, key, false)]))
+    # Frames after the last key; a run that did not quit loses its window here.
+    steps.push(GameWindowStep.idle(TICK_US))
+    steps.push(GameWindowStep.idle(TICK_US))
+    GameScriptedWindow.of(steps)
+
+fn _closing_after(frames: i64) -> GameScriptedWindow:
+    var steps: [GameWindowStep] = []
+    var i: i64 = 1
+    while i < frames:
+        steps.push(GameWindowStep.idle(TICK_US))
+        i = i + 1
+    steps.push(GameWindowStep.with_events(TICK_US, [_event(GUI_EVT_CLOSE, 0, false)]))
+    GameScriptedWindow.of(steps)
+
+fn _player_frames(headless: text, max_frames: text) -> (i64, i64):
+    val old_headless = env_get("SIMPLE_GAME_HEADLESS")
+    val old_max = env_get("SIMPLE_GAME_MAX_FRAMES")
+    env_set("SIMPLE_GAME_HEADLESS", headless)
+    env_set("SIMPLE_GAME_MAX_FRAMES", max_frames)
+    val g1 = _g1(TitleInput.Player)
+    val g4 = _g4(TitleInput.Player)
+    env_set("SIMPLE_GAME_HEADLESS", old_headless)
+    env_set("SIMPLE_GAME_MAX_FRAMES", old_max)
+    (g1.unwrap().frames, g4.unwrap().frames)
+
+describe "Title session":
+    it "lasts until the window is closed":
+        val g1 = _g1(TitleInput.Window(_closing_after(6))).unwrap()
+        expect(g1.frames).to_equal(6)
+        expect(g1.quit).to_equal(false)
+        val g4 = _g4(TitleInput.Window(_closing_after(6))).unwrap()
+        expect(g4.frames).to_equal(6)
+        expect(g4.quit).to_equal(false)
+
+    it "ends when the player quits through the menus with the keyboard":
+        # Pause, down to "back", library, down to "quit".
+        val keys = [
+            VK_ESCAPE, VK_DOWN, VK_DOWN, VK_DOWN, VK_SPACE,
+            VK_DOWN, VK_DOWN, VK_SPACE
+        ]
+        val g1 = _g1(TitleInput.Window(_typed(keys)))
+        expect(g1.unwrap().quit).to_equal(true)
+        val g4 = _g4(TitleInput.Window(_typed(keys)))
+        expect(g4.unwrap().quit).to_equal(true)
+
+    it "is an error when the window cannot open or disappears":
+        val refused = _g1(TitleInput.Window(GameScriptedWindow.refused()))
+        expect(refused.unwrap_err()).to_contain("GAME-WINDOW-001")
+        val refused4 = _g4(TitleInput.Window(GameScriptedWindow.refused()))
+        expect(refused4.unwrap_err()).to_contain("GAME-WINDOW-001")
+        val lost = _g1(TitleInput.Window(GameScriptedWindow.of([GameWindowStep.idle(TICK_US)])))
+        expect(lost.unwrap_err()).to_contain("GAME-WINDOW-002")
+
+    it "plays one frame headless, or the given number":
+        expect(_player_frames("1", "")).to_equal((1, 1))
+        expect(_player_frames("1", "4")).to_equal((4, 4))
+
+    it "ends at once for an empty list of frames":
+        expect(_g1(TitleInput.Frames([])).unwrap().frames).to_equal(0)

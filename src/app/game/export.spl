@@ -1,7 +1,8 @@
 # `simple game export --target desktop [--out <dir>] [--aot]`
 #
 # Resolves dependency closure of manifest, startup scene, entry script, and
-# referenced assets, packages only required providers, and emits export_manifest.sdn
+# referenced assets, data/*.sdn and the app modules the entry imports, packages
+# only required providers, and emits export_manifest.sdn
 # with SHA-256 content hashes plus a clean-host launcher script.
 
 use std.io_runtime.{file_exists, dir_exists, dir_list_or_empty, dir_remove_all, rename_path, file_hash_sha256_or_empty, host_arch, host_os, process_run, cwd}
@@ -94,18 +95,22 @@ fn _copy_project_file(src_rel: text, out_dir: text, hashes: [text]) -> Result<[t
 
 # Copies a project-relative binary file (asset) into the bundle and records its sha256.
 fn _copy_asset_file(src_rel: text, out_dir: text, hashes: [text]) -> Result<[text], text>:
+    _copy_bundle_file(src_rel, src_rel, out_dir, hashes)
+
+# Same, from any source path to the bundle path dst_rel.
+fn _copy_bundle_file(src: text, dst_rel: text, out_dir: text, hashes: [text]) -> Result<[text], text>:
     for r in hashes:
-        if r.starts_with("    {src_rel}, "):
+        if r.starts_with("    {dst_rel}, "):
             return Ok(hashes)
-    val dst = "{out_dir}/{src_rel}"
+    val dst = "{out_dir}/{dst_rel}"
     val parent = _game_export_parent_dir(dst)
     if parent != "":
         if not dir_create_all(parent):
             return Err("cannot create bundle directory '{parent}'")
-    if not file_copy(src_rel, dst):
-        return Err("failed to copy asset '{src_rel}' into bundle")
+    if not file_copy(src, dst):
+        return Err("failed to copy asset '{src}' into bundle")
     var next = hashes
-    next.push("    {src_rel}, {file_hash_sha256_or_empty(src_rel)}")
+    next.push("    {dst_rel}, {file_hash_sha256_or_empty(dst)}")
     Ok(next)
 
 # Recursively copies asset/** preserving relative paths (skips .gitkeep).
@@ -205,6 +210,56 @@ fn _declared_asset_paths(src: text) -> Result<[text], text>:
                 case _: pass_do_nothing
     Ok(out)
 
+# Module path of an `app.` import on this line, or "" when there is none.
+fn _app_import(line: text) -> text:
+    var t = line.trim()
+    for prefix in ["pub ", "export ", "use ", "import ", "lazy "]:
+        if t.starts_with(prefix):
+            t = t.substring(prefix.byte_len(), t.byte_len()).trim()
+    if t == line.trim() or not t.starts_with("app."):
+        return ""
+    t.split(".{")[0].split(".*")[0].split(" ")[0].split("#")[0]
+
+# File of an app module under root ("app/..."), or "" when it is not there.
+# The last segment of `use app.a.b` can also be a name inside app.a.
+fn _app_module_file(root: text, module: text) -> text:
+    val rel = module.replace(".", "/")
+    var cands: [text] = ["{rel}.spl", "{rel}/__init__.spl"]
+    val outer = _game_export_parent_dir(rel)
+    if outer.contains("/"):
+        cands.push("{outer}.spl")
+        cands.push("{outer}/__init__.spl")
+    for c in cands:
+        if file_exists("{root}/{c}"):
+            return c
+    ""
+
+# Files under src/ of every app module the entry reaches through `use app.…`.
+# They are read from the SDK, next to lib_dir. std modules are not followed.
+fn _reached_app_modules(entry_spl: text, sdk_src: text) -> Result<[text], text>:
+    var out: [text] = []
+    var at: i64 = -1
+    while at < out.len():
+        val here = if at < 0: entry_spl else: "{sdk_src}/{out[at]}"
+        var in_doc = false
+        for line in file_read_text(here).split("\n"):
+            val was_doc = in_doc
+            if line.split("\"\"\"").len() % 2 == 0:
+                in_doc = not in_doc
+            if was_doc or in_doc:
+                continue
+            if at >= 0 and line.trim().starts_with("use ."):
+                return Err("error[GAME-EXPORT-009]: '{here}' has a relative import; export follows only `use app.…`")
+            val module = _app_import(line)
+            if module != "":
+                val found = _app_module_file(sdk_src, module)
+                if found == "":
+                    return Err("error[GAME-EXPORT-009]: module '{module}' imported by '{here}' is not in the SDK at '{sdk_src}/app'")
+                if not out.contains(found):
+                    out.push(found)
+        at = at + 1
+    Ok(out)
+
 fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
     if target != "desktop":
         print "error: unsupported export target '{target}' (only --target desktop is supported)"
@@ -259,6 +314,17 @@ fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
             print "error[GAME-EXPORT-004]: no admitted self-hosted native-build compiler available on host (run bootstrap first or omit --aot for portable desktop bundle)"
             return 2
 
+    val sdk_src = "{lib_dir}/.."
+    val app_modules = match _reached_app_modules(entry_spl, sdk_src):
+        case Err(msg):
+            print "{msg} (exit 2)"
+            return 2
+        case Ok(found): found
+    # native-build is only given the project and the SDK library as sources.
+    if aot and app_modules.len() > 0:
+        print "error[GAME-EXPORT-010]: --aot cannot build '{entry_spl}' yet because it imports {app_modules[0]}; export without --aot (exit 2)"
+        return 2
+
     # Build into a private staging dir and rename it over the destination only
     # when complete, so a failed export never leaves a partial bundle behind.
     # Staging and backup are SIBLINGS of the destination (never inside it):
@@ -293,7 +359,7 @@ fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
     if not dir_create_all(dest):
         print "error: cannot create export directory '{dest}'"
         return 2
-    val rc = _export_build(dest, manifest, scene, entry_spl, declared_assets, runtime, lib_dir, aot, aot_builder)
+    val rc = _export_build(dest, manifest, scene, entry_spl, declared_assets, app_modules, runtime, lib_dir, aot, aot_builder)
     if rc != 0:
         val _ = dir_remove_all(dest)
         return rc
@@ -346,7 +412,7 @@ fn _extract_provenance_meta(path: text) -> (text, text):
                 case _:
                     return ("", "")
 
-fn _export_build(dest: text, manifest: GameManifestV1, scene: SceneDescV1, entry_spl: text, declared_assets: [text], runtime: text, lib_dir: text, aot: bool, aot_builder: text) -> i64:
+fn _export_build(dest: text, manifest: GameManifestV1, scene: SceneDescV1, entry_spl: text, declared_assets: [text], app_modules: [text], runtime: text, lib_dir: text, aot: bool, aot_builder: text) -> i64:
     var rows: [text] = []
     var proj_files: [text] = []
     if file_exists("simple.toml"):
@@ -366,6 +432,23 @@ fn _export_build(dest: text, manifest: GameManifestV1, scene: SceneDescV1, entry
         prov_license = prov_meta.1
     for pf in proj_files:
         match _copy_project_file(pf, dest, rows):
+            case Err(msg):
+                print "error: {msg} (exit 2)"
+                return 2
+            case Ok(r): rows = r
+    # Other scenes and manifests the game can open (no-follow, like assets).
+    for name in dir_list_or_empty("data"):
+        if name.ends_with(".sdn"):
+            if not file_is_regular_no_follow("data/{name}"):
+                print "error[GAME-EXPORT-007]: 'data/{name}' is a symlink or special file; export refuses to follow it (exit 2)"
+                return 2
+            match _copy_asset_file("data/{name}", dest, rows):
+                case Err(msg):
+                    print "error: {msg} (exit 2)"
+                    return 2
+                case Ok(r): rows = r
+    for module in app_modules:
+        match _copy_bundle_file("{lib_dir}/../{module}", "src/{module}", dest, rows):
             case Err(msg):
                 print "error: {msg} (exit 2)"
                 return 2
