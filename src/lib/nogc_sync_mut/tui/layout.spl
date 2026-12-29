@@ -39,6 +39,17 @@ pub val DIRECTION_HORIZONTAL: i64 = 1
 # Proportional Split
 # ============================================================================
 
+val _LAYOUT_I64_MAX: i64 = 9223372036854775807
+
+fn _layout_mul_div_safe(size: i64, ratio: i64, total: i64) -> i64:
+    if size <= 0 or ratio <= 0 or total <= 0:
+        return 0
+    if ratio <= _LAYOUT_I64_MAX / size:
+        return (size * ratio) / total
+    val q = ratio / total
+    val r = ratio % total
+    size * q + (size * r) / total
+
 fn split_vertical(area: Rect, ratios: [i64]) -> [Rect]:
     """Divide an area into vertically stacked sub-areas by ratio.
 
@@ -52,12 +63,14 @@ fn split_vertical(area: Rect, ratios: [i64]) -> [Rect]:
     Returns:
         List of Rects stacked top to bottom
     """
-    if len(ratios) == 0:
+    if len(ratios) == 0 or area.width < 0 or area.height <= 0:
         return []
 
     var total_ratio: i64 = 0
     var i = 0
     while i < len(ratios):
+        if ratios[i] < 0 or ratios[i] > _LAYOUT_I64_MAX - total_ratio:
+            return []
         total_ratio = total_ratio + ratios[i]
         i = i + 1
 
@@ -74,10 +87,12 @@ fn split_vertical(area: Rect, ratios: [i64]) -> [Rect]:
             # Last item gets all remaining height to avoid rounding gaps
             h = remaining_height
         else:
-            h = area.height * ratios[j] / total_ratio
+            h = _layout_mul_div_safe(area.height, ratios[j], total_ratio)
+            if h < 0:
+                h = 0
             if h > remaining_height:
                 h = remaining_height
-        results = results + [make_rect(area.x, current_y, area.width, h)]
+        results.push(make_rect(area.x, current_y, area.width, h))
         current_y = current_y + h
         remaining_height = remaining_height - h
         j = j + 1
@@ -96,12 +111,14 @@ fn split_horizontal(area: Rect, ratios: [i64]) -> [Rect]:
     Returns:
         List of Rects arranged left to right
     """
-    if len(ratios) == 0:
+    if len(ratios) == 0 or area.width <= 0 or area.height < 0:
         return []
 
     var total_ratio: i64 = 0
     var i = 0
     while i < len(ratios):
+        if ratios[i] < 0 or ratios[i] > _LAYOUT_I64_MAX - total_ratio:
+            return []
         total_ratio = total_ratio + ratios[i]
         i = i + 1
 
@@ -117,10 +134,12 @@ fn split_horizontal(area: Rect, ratios: [i64]) -> [Rect]:
         if j == len(ratios) - 1:
             w = remaining_width
         else:
-            w = area.width * ratios[j] / total_ratio
+            w = _layout_mul_div_safe(area.width, ratios[j], total_ratio)
+            if w < 0:
+                w = 0
             if w > remaining_width:
                 w = remaining_width
-        results = results + [make_rect(current_x, area.y, w, area.height)]
+        results.push(make_rect(current_x, area.y, w, area.height))
         current_x = current_x + w
         remaining_width = remaining_width - w
         j = j + 1
@@ -134,7 +153,8 @@ fn split_horizontal(area: Rect, ratios: [i64]) -> [Rect]:
 fn split_vertical_fixed(area: Rect, sizes: [i64]) -> [Rect]:
     """Divide an area vertically with fixed pixel heights.
 
-    A size of -1 means "take remaining space". Only one -1 is supported.
+    A size of -1 means "take remaining space". Multiple -1 entries split
+    remaining space evenly.
 
     Args:
         area: The area to divide
@@ -143,32 +163,43 @@ fn split_vertical_fixed(area: Rect, sizes: [i64]) -> [Rect]:
     Returns:
         List of Rects stacked top to bottom
     """
-    # Calculate total fixed and find flex index
+    val avail_h = if area.height < 0: 0 else: area.height
     var total_fixed: i64 = 0
-    var flex_idx: i64 = -1
+    var flex_count: i64 = 0
     var i = 0
     while i < len(sizes):
         if sizes[i] == -1:
-            flex_idx = i
-        else:
-            total_fixed = total_fixed + sizes[i]
+            flex_count = flex_count + 1
+        elif sizes[i] > 0:
+            if sizes[i] > _LAYOUT_I64_MAX - total_fixed:
+                total_fixed = _LAYOUT_I64_MAX
+            else:
+                total_fixed = total_fixed + sizes[i]
         i = i + 1
 
-    var flex_size: i64 = 0
-    if flex_idx >= 0:
-        flex_size = area.height - total_fixed
-        if flex_size < 0:
-            flex_size = 0
+    var flex_rem: i64 = if flex_count > 0 and avail_h > total_fixed: avail_h - total_fixed else: 0
+    var flex_each: i64 = if flex_count > 0: flex_rem / flex_count else: 0
+    var flex_seen: i64 = 0
 
     var results: [Rect] = []
     var current_y = area.y
+    var remaining = avail_h
     var j = 0
     while j < len(sizes):
-        var h = sizes[j]
-        if h == -1:
-            h = flex_size
-        results = results + [make_rect(area.x, current_y, area.width, h)]
+        var h: i64 = 0
+        if sizes[j] == -1:
+            flex_seen = flex_seen + 1
+            h = if flex_seen == flex_count: flex_rem else: flex_each
+            flex_rem = flex_rem - h
+        elif sizes[j] > 0:
+            h = sizes[j]
+        if h > remaining:
+            h = remaining
+        if h < 0:
+            h = 0
+        results.push(make_rect(area.x, current_y, area.width, h))
         current_y = current_y + h
+        remaining = remaining - h
         j = j + 1
 
     results
@@ -176,7 +207,8 @@ fn split_vertical_fixed(area: Rect, sizes: [i64]) -> [Rect]:
 fn split_horizontal_fixed(area: Rect, sizes: [i64]) -> [Rect]:
     """Divide an area horizontally with fixed pixel widths.
 
-    A size of -1 means "take remaining space". Only one -1 is supported.
+    A size of -1 means "take remaining space". Multiple -1 entries split
+    remaining space evenly.
 
     Args:
         area: The area to divide
@@ -185,31 +217,43 @@ fn split_horizontal_fixed(area: Rect, sizes: [i64]) -> [Rect]:
     Returns:
         List of Rects arranged left to right
     """
+    val avail_w = if area.width < 0: 0 else: area.width
     var total_fixed: i64 = 0
-    var flex_idx: i64 = -1
+    var flex_count: i64 = 0
     var i = 0
     while i < len(sizes):
         if sizes[i] == -1:
-            flex_idx = i
-        else:
-            total_fixed = total_fixed + sizes[i]
+            flex_count = flex_count + 1
+        elif sizes[i] > 0:
+            if sizes[i] > _LAYOUT_I64_MAX - total_fixed:
+                total_fixed = _LAYOUT_I64_MAX
+            else:
+                total_fixed = total_fixed + sizes[i]
         i = i + 1
 
-    var flex_size: i64 = 0
-    if flex_idx >= 0:
-        flex_size = area.width - total_fixed
-        if flex_size < 0:
-            flex_size = 0
+    var flex_rem: i64 = if flex_count > 0 and avail_w > total_fixed: avail_w - total_fixed else: 0
+    var flex_each: i64 = if flex_count > 0: flex_rem / flex_count else: 0
+    var flex_seen: i64 = 0
 
     var results: [Rect] = []
     var current_x = area.x
+    var remaining = avail_w
     var j = 0
     while j < len(sizes):
-        var w = sizes[j]
-        if w == -1:
-            w = flex_size
-        results = results + [make_rect(current_x, area.y, w, area.height)]
+        var w: i64 = 0
+        if sizes[j] == -1:
+            flex_seen = flex_seen + 1
+            w = if flex_seen == flex_count: flex_rem else: flex_each
+            flex_rem = flex_rem - w
+        elif sizes[j] > 0:
+            w = sizes[j]
+        if w > remaining:
+            w = remaining
+        if w < 0:
+            w = 0
+        results.push(make_rect(current_x, area.y, w, area.height))
         current_x = current_x + w
+        remaining = remaining - w
         j = j + 1
 
     results
@@ -250,13 +294,15 @@ fn apply_margin(area: Rect, m: Margin) -> Rect:
     Returns:
         Shrunk Rect, clamped to non-negative dimensions
     """
-    var w = area.width - m.left - m.right
-    var h = area.height - m.top - m.bottom
-    if w < 0:
-        w = 0
-    if h < 0:
-        h = 0
-    make_rect(area.x + m.left, area.y + m.top, w, h)
+    val left = if m.left < 0: 0 else: m.left
+    val right = if m.right < 0: 0 else: m.right
+    val top = if m.top < 0: 0 else: m.top
+    val bottom = if m.bottom < 0: 0 else: m.bottom
+    var w = if area.width < left or (area.width - left) < right: 0 else: area.width - left - right
+    var h = if area.height < top or (area.height - top) < bottom: 0 else: area.height - top - bottom
+    val x = if left > _LAYOUT_I64_MAX - area.x: _LAYOUT_I64_MAX else: area.x + left
+    val y = if top > _LAYOUT_I64_MAX - area.y: _LAYOUT_I64_MAX else: area.y + top
+    make_rect(x, y, w, h)
 
 # ============================================================================
 # Centering
@@ -273,12 +319,14 @@ fn center_rect(outer: Rect, inner_width: i64, inner_height: i64) -> Rect:
     Returns:
         Centered Rect clamped to outer bounds
     """
-    var w = inner_width
-    var h = inner_height
-    if w > outer.width:
-        w = outer.width
-    if h > outer.height:
-        h = outer.height
-    val x = outer.x + (outer.width - w) / 2
-    val y = outer.y + (outer.height - h) / 2
+    val outer_w = if outer.width < 0: 0 else: outer.width
+    val outer_h = if outer.height < 0: 0 else: outer.height
+    var w = if inner_width < 0: 0 else: inner_width
+    var h = if inner_height < 0: 0 else: inner_height
+    if w > outer_w:
+        w = outer_w
+    if h > outer_h:
+        h = outer_h
+    val x = outer.x + (outer_w - w) / 2
+    val y = outer.y + (outer_h - h) / 2
     make_rect(x, y, w, h)

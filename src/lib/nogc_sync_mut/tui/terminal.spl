@@ -103,7 +103,7 @@ fn terminal_get_size() -> TerminalSize:
         Falls back to 80x24 if detection fails.
     """
     val (cols, rows) = terminal_size_raw()
-    if cols <= 0:
+    if cols <= 0 or rows <= 0:
         return TerminalSize(cols: 80, rows: 24)
     TerminalSize(cols: cols, rows: rows)
 
@@ -164,6 +164,10 @@ fn terminal_clear_line_to_end():
 # Cursor Operations
 # ============================================================================
 
+val _TERMINAL_I64_MAX: i64 = 9223372036854775807
+val _TERMINAL_MAX_FILL_DIM: i64 = 10000
+val _TERMINAL_MAX_READ_BYTES: i64 = 1048576
+
 fn terminal_move_cursor(row: i64, col: i64):
     """Move cursor to absolute position (0-based).
 
@@ -171,8 +175,8 @@ fn terminal_move_cursor(row: i64, col: i64):
         row: Row position (0 = top)
         col: Column position (0 = left)
     """
-    val r = row + 1
-    val c = col + 1
+    val r = if row < 0: 1 elif row >= _TERMINAL_I64_MAX: _TERMINAL_I64_MAX else: row + 1
+    val c = if col < 0: 1 elif col >= _TERMINAL_I64_MAX: _TERMINAL_I64_MAX else: col + 1
     _terminal_stdout_write("\x1b[{r};{c}H")
 
 fn terminal_move_cursor_up(n: i64):
@@ -240,7 +244,11 @@ fn terminal_read_byte() -> i64:
 # Bounded stdin read: waits up to timeout_ms for input, then one partial read
 # of up to max_bytes. Empty on timeout, EOF or error (and always on Windows).
 fn terminal_read_stdin_timeout(max_bytes: i64, timeout_ms: i64) -> [u8]:
-    rt_stdin_read_timeout_v1(max_bytes, timeout_ms)
+    if max_bytes <= 0:
+        return []
+    val capped_bytes = if max_bytes > _TERMINAL_MAX_READ_BYTES: _TERMINAL_MAX_READ_BYTES else: max_bytes
+    val safe_timeout = if timeout_ms < 0: 0 else: timeout_ms
+    rt_stdin_read_timeout_v1(capped_bytes, safe_timeout)
 
 # ============================================================================
 # Key Constants
@@ -291,13 +299,19 @@ fn terminal_fill_rect(row: i64, col: i64, width: i64, height: i64, ch: text):
         height: Height of the rectangle
         ch: Character to fill with (single character)
     """
-    var line = ""
+    if width <= 0 or height <= 0:
+        return
+    val w = if width > _TERMINAL_MAX_FILL_DIM: _TERMINAL_MAX_FILL_DIM else: width
+    val h = if height > _TERMINAL_MAX_FILL_DIM: _TERMINAL_MAX_FILL_DIM else: height
+    val safe_ch = fit_to_cells(ch, 1)
+    var parts: [text] = []
     var j = 0
-    while j < width:
-        line = "{line}{ch}"
+    while j < w:
+        parts.push(safe_ch)
         j = j + 1
+    val line = parts.join("")
     var i = 0
-    while i < height:
+    while i < h:
         terminal_move_cursor(row + i, col)
         _terminal_stdout_write(line)
         i = i + 1
