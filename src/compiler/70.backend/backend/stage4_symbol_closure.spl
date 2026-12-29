@@ -1473,7 +1473,7 @@ pub fn stage4_select_requested_archive_indices(requested: [text], archive_labels
 
 pub fn stage4_projection_localization_symbols(nm_output: text, object_format: text, requested: [text]) -> Result<[text], text>:
     """Return raw globals to localize so a Stage4 capsule exports only its requested roots."""
-    if object_format != "elf" and object_format != "macho":
+    if object_format != "elf" and object_format != "macho" and object_format != "coff-mingw" and object_format != "coff-msvc":
         return Err("Unsupported Stage4 projection object format '" + object_format + "'")
     if requested.len() == 0:
         return Err("Stage4 projection requested symbol set is empty")
@@ -1490,17 +1490,34 @@ pub fn stage4_projection_localization_symbols(nm_output: text, object_format: te
         expected[symbol] = true
 
     var counts: Dict<text, i64> = {}
+    var raw_counts: Dict<text, i64> = {}
     var localize: [text] = []
     val raw_symbols = stage4_exact_nm_global_symbols(nm_output)
     val raw_definitions = raw_symbols.definitions
     val raw_undefined = raw_symbols.undefined
+    val is_coff = object_format == "coff-msvc" or object_format == "coff-mingw"
     for raw_symbol in raw_definitions:
+        if is_coff and raw_symbol == "@feat.00":
+            continue
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
-        counts = stage4_count_bump(counts, symbol)
-        if stage4_count_get(counts, symbol) != 1:
-            return Err("Stage4 projection closure repeats global definition '" + symbol + "'")
-        if not expected.has(symbol) and not stage4_is_unwind_personality_keep_global(symbol, object_format):
+        if expected.has(symbol):
+            counts = stage4_count_bump(counts, symbol)
+            if stage4_count_get(counts, symbol) != 1:
+                return Err("Stage4 projection closure repeats global definition '" + symbol + "'")
+        elif is_coff:
+            # On COFF, MSVC/Rust emits distinct `sym` and `__imp_sym` linker
+            # symbols for non-root data/pointers; check non-root uniqueness by
+            # raw symbol name while keeping strict canonical uniqueness above.
+            raw_counts = stage4_count_bump(raw_counts, raw_symbol)
+            if stage4_count_get(raw_counts, raw_symbol) != 1:
+                return Err("Stage4 projection closure repeats global definition '" + raw_symbol + "'")
             localize = localize.push(raw_symbol)
+        else:
+            counts = stage4_count_bump(counts, symbol)
+            if stage4_count_get(counts, symbol) != 1:
+                return Err("Stage4 projection closure repeats global definition '" + symbol + "'")
+            if not stage4_is_unwind_personality_keep_global(symbol, object_format):
+                localize = localize.push(raw_symbol)
     for symbol in expanded_requested:
         if stage4_count_get(counts, symbol) != 1:
             return Err("Stage4 projection root '" + symbol + "' must exist exactly once")
