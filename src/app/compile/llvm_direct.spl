@@ -24,7 +24,9 @@ use std.io_runtime.{read_file_text}
 use std.io_runtime.{file_exists}
 use std.io_runtime.{getpid}
 
-use std.io_runtime.{shell, shell_output, file_write, file_delete, file_size}
+use std.io_runtime.{file_write, file_delete, file_size, file_copy, cwd}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use std.nogc_sync_mut.io.process_ops.{process_run}
 use app.compile.native_profile_counter.{
     NativeProfileCounterBuildAudit,
     native_profile_counter_build_audit,
@@ -40,35 +42,69 @@ use compiler.backend.runtime_compiler.{_get_temp_dir}
 # LLVM Compilation Pipeline
 # ============================================================================
 
+fn _llvm_has_ctl(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n")
+
+fn _llvm_split_ws(raw: text) -> [text]:
+    var out: [text] = []
+    for part in raw.split(" "):
+        val trimmed = part.trim()
+        if trimmed != "":
+            out.push(trimmed)
+    out
+
+fn _llvm_valid_opt_level(level: text) -> bool:
+    level == "-O0" or level == "-O1" or level == "-O2" or level == "-O3" or level == "-Os" or level == "-Oz"
+
 fn find_mold_linker() -> text:
-    val current_dir = shell_output("pwd")
+    val current_dir = cwd()
     val local_mold = current_dir + "/bin/mold/mold"
     if rt_file_exists(local_mold):
         return local_mold
-    val which_result = shell_output("which mold 2>/dev/null")
-    if which_result.len() > 0:
+    val (stdout, _stderr, code) = process_run("which", ["mold"])
+    val which_result = stdout.trim()
+    if code == 0 and which_result.len() > 0:
         return which_result
     ""
 
-fn mold_flags() -> text:
+fn _mold_argv() -> [text]:
     val mold_path = find_mold_linker()
     if mold_path == "":
-        return ""
+        return []
     var mold_dir = "."
     val last_slash = mold_path.last_index_of("/") ?? -1
     if last_slash >= 0:
         mold_dir = mold_path.substring(0, last_slash)
-    "-fuse-ld=mold -B " + mold_dir + "/"
+    ["-fuse-ld=mold", "-B", mold_dir + "/"]
+
+fn mold_flags() -> text:
+    val argv = _mold_argv()
+    if argv.len() == 0:
+        return ""
+    argv.join(" ")
 
 # ============================================================================
 # PGO Profile Merging
 # ============================================================================
 
+fn _profraw_files_in_dir(input_dir: text) -> [text]:
+    val entries = dir_list(input_dir)
+    var out: [text] = []
+    for entry in entries:
+        if entry.starts_with("default_") and entry.ends_with(".profraw"):
+            out.push(input_dir + "/" + entry)
+    out
+
 fn merge_pgo_profiles(input_dir: text, output_path: text, verbose: bool) -> i64:
-    val glob = input_dir + "/default_*.profraw"
+    if input_dir == "" or output_path == "" or _llvm_has_ctl(input_dir) or _llvm_has_ctl(output_path):
+        error("compile", "invalid PGO merge path")
+        return 1
+    val profraw_files = _profraw_files_in_dir(input_dir)
+    if profraw_files.len() == 0:
+        error("compile", "no default_*.profraw files found in: " + input_dir)
+        return 1
     # Detect clang version and try matching llvm-profdata first
-    val clang_ver_out_r = shell("clang --version 2>&1 | head -1")
-    val clang_ver_out = clang_ver_out_r.stdout
+    val (clang_ver_out, _clang_ver_err, _clang_ver_code) = process_run("clang", ["--version"])
     var profdata_tool = "llvm-profdata"
     if clang_ver_out.contains("clang version 20"):
         profdata_tool = "llvm-profdata-20"
@@ -76,24 +112,19 @@ fn merge_pgo_profiles(input_dir: text, output_path: text, verbose: bool) -> i64:
         profdata_tool = "llvm-profdata-19"
     elif clang_ver_out.contains("clang version 18"):
         profdata_tool = "llvm-profdata-18"
-    val merge_cmd = profdata_tool + " merge -output=" + output_path + " " + glob + " 2>&1"
+    var merge_args: [text] = ["merge", "-output=" + output_path]
+    for f in profraw_files:
+        merge_args.push(f)
     if verbose:
-        debug("compile", "Merging PGO profiles: " + merge_cmd)
-    val merge_out_r = shell(merge_cmd)
-    val merge_out = merge_out_r.stdout
-    val merge_err = merge_out_r.stderr
-    val merge_exit = merge_out_r.exit_code
+        debug("compile", "Merging PGO profiles via " + profdata_tool + " -> " + output_path)
+    val (merge_out, merge_err, merge_exit) = process_run(profdata_tool, merge_args)
     if merge_exit != 0:
         # Fallback: try unversioned tool
-        val merge_cmd2 = "llvm-profdata merge -output=" + output_path + " " + glob + " 2>&1"
-        val out2_r = shell(merge_cmd2)
-        val out2 = out2_r.stdout
-        val err2 = out2_r.stderr
-        val exit2 = out2_r.exit_code
+        val (out2, err2, exit2) = process_run("llvm-profdata", merge_args)
         if exit2 != 0:
             error("compile", "llvm-profdata merge failed")
-            error("compile", merge_out)
-            error("compile", out2)
+            error("compile", merge_out + merge_err)
+            error("compile", out2 + err2)
             return 1
     info("compile", "PGO profiles merged to: " + output_path)
     0
@@ -140,34 +171,35 @@ fn llvm_direct_function_name_from_simple_line(line: text) -> text:
         return ""
     rest[0:paren].trim()
 
-pub fn llvm_direct_minimal_c_source_from_simple(source_file: text) -> text:
-    val source = read_file_text(source_file)
+pub fn llvm_direct_minimal_c_source(source: text) -> text:
     var functions: [text] = []
+    var seen: {text: bool} = {}
     val lines = source.split("\n")
     var i = 0
     while i < lines.len():
         val name = llvm_direct_function_name_from_simple_line(lines[i])
-        if name != "" and not functions.contains(name):
-            functions = functions.push(name)
+        if name != "" and name != "main" and not seen.contains(name):
+            seen[name] = true
+            functions.push(name)
         i = i + 1
-    if not functions.contains("main"):
-        functions = ["main"] + functions
 
-    var c = "#include <stdint.h>\n"
+    var fragments: [text] = ["#include <stdint.h>\n"]
     var fi = 0
     while fi < functions.len():
         val name = functions[fi]
-        if name != "main":
-            c = c + "static int " + name + "(void) {\n  return 0;\n}\n"
+        fragments.push("static int {name}(void) {\n  return 0;\n}\n")
         fi = fi + 1
-    c = c + "int main(void) {\n"
+    fragments.push("int main(void) {\n")
     var ci = 0
     while ci < functions.len():
         val name = functions[ci]
-        if name != "main":
-            c = c + "  (void)" + name + "();\n"
+        fragments.push("  (void){name}();\n")
         ci = ci + 1
-    c + "  return 0;\n}\n"
+    fragments.push("  return 0;\n}\n")
+    fragments.join("")
+
+pub fn llvm_direct_minimal_c_source_from_simple(source_file: text) -> text:
+    llvm_direct_minimal_c_source(read_file_text(source_file))
 
 fn llvm_direct_generated_c_is_textual(c_source: text) -> bool:
     c_source.contains("int main") or c_source.contains("void main") or c_source.contains("#include")
@@ -183,6 +215,14 @@ fn compile_llvm_direct(source_file: text, output_file: text, verbose: bool, emit
     compile_llvm_direct_opts(source_file, output_file, opts)
 
 fn compile_llvm_direct_opts(source_file: text, output_file: text, opts: CompileOpts) -> i64:
+    if (_llvm_has_ctl(source_file) or _llvm_has_ctl(output_file) or
+        _llvm_has_ctl(opts.pgo_use_path) or _llvm_has_ctl(opts.march_target) or
+        _llvm_has_ctl(opts.opt_level)):
+        error("compile", "invalid control character in compile option or path")
+        return 1
+    if not _llvm_valid_opt_level(opts.opt_level):
+        error("compile", "unsupported optimization level: " + opts.opt_level)
+        return 1
     if opts.verbose:
         info("compile", "Compiling " + source_file + " via LLVM...")
 
@@ -262,64 +302,71 @@ fn compile_llvm_direct_opts(source_file: text, output_file: text, opts: CompileO
     # Handle --emit-ir: generate LLVM IR from the C++ source
     if opts.emit_ir_only:
         val temp_ll = _get_temp_dir() + "/simple_llvm_" + str(pid) + ".ll"
-        val ir_cmd = "clang++ -std=c++20 -I src/runtime/ -S -emit-llvm -o " + temp_ll + " " + temp_cpp + " 2>&1"
+        val ir_args: [text] = ["-std=c++20", "-I", "src/runtime/", "-S", "-emit-llvm", "-o", temp_ll, temp_cpp]
         if opts.verbose:
             debug("compile", "Generating LLVM IR via clang++...")
-        val ir_out_r = shell(ir_cmd)
-        val ir_out = ir_out_r.stdout
-        val ir_err = ir_out_r.stderr
-        val ir_exit = ir_out_r.exit_code
+        val (ir_out, ir_err, ir_exit) = process_run("clang++", ir_args)
         file_delete(temp_cpp)
         if ir_exit != 0:
+            file_delete(temp_ll)
             error("compile", "clang++ IR generation failed")
-            print ir_out
+            print ir_out + ir_err
             return 1
         if output_file != "":
-            shell("cp " + temp_ll + " " + output_file)
+            if not file_copy(temp_ll, output_file):
+                file_delete(temp_ll)
+                error("compile", "failed to write IR output: " + output_file)
+                return 1
             info("compile", "IR written to: " + output_file)
         else:
-            val ir_content_r = shell("cat " + temp_ll)
-            val ir_content = ir_content_r.stdout
+            val ir_content = read_file_text(temp_ll)
             print ir_content
         file_delete(temp_ll)
         return 0
 
-    # Build clang++ flags
-    var extra_flags = ""
+    # Build clang++ argv directly without shell interpolation
+    var clang_args: [text] = ["-std=c++20", opts.opt_level]
     if opts.use_lto:
-        extra_flags = extra_flags + "-flto=thin "
+        clang_args.push("-flto=thin")
         if opts.verbose:
             debug("compile", "ThinLTO enabled")
     if opts.pgo_generate:
-        extra_flags = extra_flags + "-fprofile-generate "
+        clang_args.push("-fprofile-generate")
         if opts.verbose:
             debug("compile", "PGO instrumentation enabled")
     if opts.pgo_use_path != "":
-        extra_flags = extra_flags + "-fprofile-use=" + opts.pgo_use_path + " "
+        clang_args.push("-fprofile-use=" + opts.pgo_use_path)
         if opts.verbose:
             debug("compile", "PGO optimization using profile: " + opts.pgo_use_path)
     if opts.march_target != "":
-        extra_flags = extra_flags + "-march=" + opts.march_target + " "
+        clang_args.push("-march=" + opts.march_target)
         if opts.verbose:
             debug("compile", "Target architecture: " + opts.march_target)
 
-    val mold = mold_flags()
-    var clang_cmd = "clang++ -std=c++20 " + opts.opt_level + " " + extra_flags
-    if mold != "":
-        clang_cmd = clang_cmd + mold + " "
+    val mold_args = _mold_argv()
+    if mold_args.len() > 0:
+        for ma in mold_args:
+            clang_args.push(ma)
         if opts.verbose:
             debug("compile", "Using mold linker...")
-    clang_cmd = clang_cmd + "-I src/runtime/ " + temp_cpp + " " + rt_sources + " -o " + output_file + " -lpthread -ldl -lm 2>&1"
+    clang_args.push("-I")
+    clang_args.push("src/runtime/")
+    clang_args.push(temp_cpp)
+    if rt_sources != "":
+        for rs in _llvm_split_ws(rt_sources):
+            clang_args.push(rs)
+    clang_args.push("-o")
+    clang_args.push(output_file)
+    clang_args.push("-lpthread")
+    clang_args.push("-ldl")
+    clang_args.push("-lm")
     if opts.verbose:
-        debug("compile", "Command: clang++ -std=c++20 " + opts.opt_level + " " + extra_flags)
-    val clang_out_r = shell(clang_cmd)
-    val clang_out = clang_out_r.stdout
-    val clang_err = clang_out_r.stderr
-    val clang_exit = clang_out_r.exit_code
+        debug("compile", "Command: clang++ -std=c++20 " + opts.opt_level)
+    val (clang_out, clang_err, clang_exit) = process_run("clang++", clang_args)
 
     if clang_exit != 0:
         error("compile", "clang++ compilation failed")
-        print clang_out
+        print clang_out + clang_err
         file_delete(temp_cpp)
         return 1
 
@@ -442,30 +489,3 @@ fn main() -> i64:
             opts.use_lto = true
 
     compile_llvm_direct_opts(source_file, output_file, opts)
-
-pub fn llvm_direct_minimal_c_source(source: text) -> text:
-    var functions: [text] = []
-    var seen: {text: bool} = {}
-    val lines = source.split("\n")
-    var i = 0
-    while i < lines.len():
-        val name = llvm_direct_function_name_from_simple_line(lines[i])
-        if name != "" and name != "main" and not seen.contains(name):
-            seen[name] = true
-            functions.push(name)
-        i = i + 1
-
-    var fragments: [text] = ["#include <stdint.h>\n"]
-    var fi = 0
-    while fi < functions.len():
-        val name = functions[fi]
-        fragments.push("static int {name}(void) {\n  return 0;\n}\n")
-        fi = fi + 1
-    fragments.push("int main(void) {\n")
-    var ci = 0
-    while ci < functions.len():
-        val name = functions[ci]
-        fragments.push("  (void){name}();\n")
-        ci = ci + 1
-    fragments.push("  return 0;\n}\n")
-    fragments.join("")

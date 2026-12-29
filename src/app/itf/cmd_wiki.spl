@@ -156,6 +156,11 @@ fn _wiki_edit(args: [text]) -> i64:
         return 1
 
     val page_id = positionals[0]
+    if (page_id == "" or page_id.starts_with("-") or page_id.starts_with(".") or
+        page_id.contains("/") or page_id.contains("\\") or page_id.contains("..") or
+        page_id.contains("\0") or page_id.contains("\r") or page_id.contains("\n")):
+        print_error("invalid page ID: {page_id}")
+        return 1
     val message = _extract_flag(args, "--message", "")
 
     # Fetch current page
@@ -167,34 +172,45 @@ fn _wiki_edit(args: [text]) -> i64:
     val version = content.ref.version
     val title = content.ref.title
 
-    # Write to temp file
-    use std.nogc_sync_mut.file_system.file_ops.{file_write_text}
+    # Write to unique temp file
+    use std.nogc_sync_mut.file_system.file_ops.{file_write_text, file_delete}
     use std.nogc_sync_mut.io.process_ops.{process_run}
+    use std.nogc_sync_mut.env.{env_get}
+    use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+    use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
 
-    val tmp_path = "/tmp/itf_edit_{page_id}.html"
-    file_write_text(tmp_path, content.body_storage)
+    val td = env_get("TMPDIR").trim()
+    val tmp_dir = if td != "" and not td.contains("\0") and not td.contains("\r") and not td.contains("\n") then td else: "/tmp"
+    val tmp_path = "{tmp_dir}/itf_edit_{page_id}.{getpid()}.{time_now_nanos()}.html"
+    if not file_write_text(tmp_path, content.body_storage):
+        print_error("failed to write temporary edit file")
+        return 1
 
     # Open editor
     val editor = _resolve_editor(config)
     val (_, _, editor_code) = process_run(editor, [tmp_path])
     if editor_code != 0:
+        file_delete(tmp_path)
         print_error("editor exited with code {editor_code}")
         return 2
 
     # Read edited content
     val edited = file_read_nullable(tmp_path)
     if edited.is_none():
+        file_delete(tmp_path)
         print_error("could not read edited file")
         return 1
 
     # Check if changed
     if edited == Some(content.body_storage):
+        file_delete(tmp_path)
         print "No changes made."
         return 0
 
     # Upload
     val commit_msg = if message != "": message else: "Edited via itf CLI"
     val (update_ok, updated_ref, update_raw) = confluence_update_page(config, page_id, title, edited, version, commit_msg)
+    file_delete(tmp_path)
     if not update_ok:
         print_error("failed to update page: {update_raw}")
         return 1
