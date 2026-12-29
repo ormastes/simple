@@ -24,6 +24,7 @@ use std.common.code_mode.contracts.{
     cm_tool_result_ok, cm_tool_result_err, cm_error_class_name
 }
 use std.common.code_mode.catalog.{cm_catalog_find, cm_descriptor_is_authorized}
+use std.common.code_mode.mcp_adapter.{cm_json_str, cm_json_extract_str}
 
 pub struct CodeModeStepV1:
     bind_var: text
@@ -47,6 +48,9 @@ pub class CodeModeBroker:
     closed: bool
     call_count: i64
     receipts: [ToolCallReceiptV1]
+    single_use_grants: [text]
+    consumed_grants: [text]
+    unknown_outcome_tools: [text]
 
     static fn create(
         snapshot: ToolCatalogSnapshotV1,
@@ -57,8 +61,27 @@ pub class CodeModeBroker:
             dispatcher: dispatcher,
             closed: false,
             call_count: 0,
-            receipts: []
+            receipts: [],
+            single_use_grants: [],
+            consumed_grants: [],
+            unknown_outcome_tools: []
         )
+
+    me grant_single_use(tool_id: text):
+        if tool_id != "" and not self.single_use_grants.contains(tool_id):
+            self.single_use_grants.push(tool_id)
+
+    me _consume_single_use(desc: ToolDescriptorV1) -> bool:
+        var matched = ""
+        for g in self.single_use_grants:
+            if g == desc.operation_id or g == desc.tool_name or g == desc.simple_fn_name:
+                if not self.consumed_grants.contains(g):
+                    matched = g
+                    break
+        if matched == "":
+            return false
+        self.consumed_grants.push(matched)
+        true
 
     me close():
         self.closed = true
@@ -95,7 +118,26 @@ pub class CodeModeBroker:
                     "unknown tool in pinned catalog: " + req.tool_id
                 )
             case Some(desc):
-                if not cm_descriptor_is_authorized(desc, ctx.granted_scopes, ctx.allow_mutating):
+                if self.unknown_outcome_tools.contains(desc.operation_id):
+                    val reason = "replay blocked: prior write to '" + desc.operation_id + "' ended with unknown_completion; reconcile before retrying"
+                    self.receipts.push(ToolCallReceiptV1(
+                        run_id: ctx.correlation_id,
+                        call_index: self.call_count,
+                        tool_id: desc.operation_id,
+                        provider_instance_id: desc.provider_instance_id,
+                        catalog_revision: self.snapshot.revision,
+                        status: "denied",
+                        error_class: ToolResultErrorClass.UnknownCompletion,
+                        result_bytes: 0,
+                        truncated: false
+                    ))
+                    return cm_tool_result_err(ToolResultErrorClass.UnknownCompletion, reason)
+
+                var authorized = cm_descriptor_is_authorized(desc, ctx.granted_scopes, ctx.allow_mutating)
+                if not authorized and not cm_effect_is_read_only(desc.effect):
+                    if self._consume_single_use(desc):
+                        authorized = true
+                if not authorized:
                     val reason = if not ctx.allow_mutating and not cm_effect_is_read_only(desc.effect):
                         "policy denied: tool '" + desc.operation_id + "' has effect '" + cm_effect_name(desc.effect) + "' under read-only profile"
                     else:
@@ -141,18 +183,23 @@ pub class CodeModeBroker:
                         ))
                         return res
                     case Err(err_msg):
+                        val is_unknown = err_msg.starts_with("unknown_completion:") and not cm_effect_is_read_only(desc.effect)
+                        val err_cls = if is_unknown: ToolResultErrorClass.UnknownCompletion else: ToolResultErrorClass.ToolFailure
+                        val st_label = if is_unknown: "unknown_completion" else: "error"
+                        if is_unknown:
+                            self.unknown_outcome_tools.push(desc.operation_id)
                         self.receipts.push(ToolCallReceiptV1(
                             run_id: ctx.correlation_id,
                             call_index: call_idx,
                             tool_id: desc.operation_id,
                             provider_instance_id: desc.provider_instance_id,
                             catalog_revision: self.snapshot.revision,
-                            status: "error",
-                            error_class: ToolResultErrorClass.ToolFailure,
+                            status: st_label,
+                            error_class: err_cls,
                             result_bytes: err_msg.byte_len(),
                             truncated: false
                         ))
-                        return cm_tool_result_err(ToolResultErrorClass.ToolFailure, err_msg)
+                        return cm_tool_result_err(err_cls, err_msg)
 
 # --- Lightweight Code Mode Simple program validator & parser ---
 
@@ -343,6 +390,154 @@ fn _cm_resolve_var(names: [text], values: [text], key: text) -> text?:
         i = i - 1
     None
 
+fn _cm_extract_json_scalar(json: text, field: text) -> text:
+    val s = cm_json_extract_str(json, field)
+    if s != "":
+        return s
+    val needle = "\"" + field + "\""
+    if not json.contains(needle):
+        return ""
+    val after = json.split(needle)[1]
+    val colon = _cm_find_byte(after, 58)
+    if colon < 0:
+        return ""
+    val rest = after.substring(colon + 1).trim()
+    var end = 0
+    while end < rest.byte_len():
+        val b = rest.byte_at(end)
+        if b == 44 or b == 125 or b == 93 or b == 32 or b == 10 or b == 13 or b == 9:
+            break
+        end = end + 1
+    rest.substring(0, end)
+
+fn _cm_resolve_expr(names: [text], values: [text], expr: text) -> text?:
+    val t = expr.trim()
+    if t == "":
+        return None
+    if t.contains(".") and not t.starts_with("\""):
+        val parts = t.split(".")
+        if parts.len() == 2:
+            val base_name = parts[0].trim()
+            val field_name = parts[1].trim()
+            match _cm_resolve_var(names, values, base_name):
+                case Some(base_val):
+                    val extracted = _cm_extract_json_scalar(base_val, field_name)
+                    if extracted != "":
+                        return Some(extracted)
+                case None:
+                    pass_do_nothing
+    _cm_resolve_var(names, values, t)
+
+fn _cm_is_json_literal_value(raw: text) -> bool:
+    val t = raw.trim()
+    if t == "true" or t == "false" or t == "null":
+        return true
+    if (t.starts_with("\"") and t.ends_with("\"")) or t.starts_with("{") or t.starts_with("["):
+        return true
+    if t == "":
+        return false
+    var i = 0
+    if t.byte_at(0) == 45:
+        i = 1
+    if i >= t.byte_len():
+        return false
+    while i < t.byte_len():
+        val b = t.byte_at(i)
+        if not ((b >= 48 and b <= 57) or b == 46):
+            return false
+        i = i + 1
+    true
+
+fn _cm_split_top_level_commas(raw: text) -> [text]:
+    var out: [text] = []
+    var start = 0
+    var depth = 0
+    var in_str = false
+    var escaped = false
+    var i = 0
+    val n = raw.byte_len()
+    while i < n:
+        val b = raw.byte_at(i)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_str = false
+        else:
+            if b == 34:
+                in_str = true
+            elif b == 123 or b == 91 or b == 40:
+                depth = depth + 1
+            elif b == 125 or b == 93 or b == 41:
+                depth = depth - 1
+            elif b == 44 and depth == 0:
+                out.push(raw.substring(start, i).trim())
+                start = i + 1
+        i = i + 1
+    if start <= n:
+        val tail = raw.substring(start, n).trim()
+        if tail != "":
+            out.push(tail)
+    out
+
+fn _cm_normalize_call_args_json(
+    raw_expr: text,
+    tool_ref: text,
+    snapshot: ToolCatalogSnapshotV1,
+    var_names: [text],
+    var_values: [text]
+) -> text:
+    val trimmed = raw_expr.trim()
+    if trimmed == "" or trimmed == "{}":
+        return "{}"
+    if trimmed.starts_with("{"):
+        return trimmed
+    # Direct variable reference holding JSON
+    match _cm_resolve_expr(var_names, var_values, trimmed):
+        case Some(v):
+            if v.trim().starts_with("{"):
+                return v
+            return "{\"value\":" + cm_json_str(v) + "}"
+        case None:
+            pass_do_nothing
+    # Simple named or positional argument list, e.g. `list_checks("current_workspace")`
+    # or `simple_read(path: "README.md", limit: 20)`
+    val arg_parts = _cm_split_top_level_commas(trimmed)
+    var desc_params: [text] = []
+    match cm_catalog_find(snapshot, tool_ref):
+        case Some(desc):
+            for p in desc.params:
+                desc_params.push(p.name)
+        case None:
+            pass_do_nothing
+    var kv_parts: [text] = []
+    var pos_idx = 0
+    for part in arg_parts:
+        val colon = _cm_find_byte(part, 58)
+        val is_named = colon > 0 and not part.starts_with("\"")
+        var k = ""
+        var v_raw = ""
+        if is_named:
+            k = part.substring(0, colon).trim()
+            v_raw = part.substring(colon + 1).trim()
+        else:
+            k = if pos_idx < desc_params.len(): desc_params[pos_idx] elif pos_idx == 0: "value" else: "arg" + "{pos_idx}"
+            v_raw = part
+            pos_idx = pos_idx + 1
+        var v_json = ""
+        if _cm_is_json_literal_value(v_raw):
+            v_json = v_raw
+        else:
+            match _cm_resolve_expr(var_names, var_values, v_raw):
+                case Some(resolved_v):
+                    v_json = if _cm_is_json_literal_value(resolved_v): resolved_v else: cm_json_str(resolved_v)
+                case None:
+                    v_json = cm_json_str(v_raw)
+        kv_parts.push(cm_json_str(k) + ":" + v_json)
+    "{" + kv_parts.join(",") + "}"
+
 pub fn cm_broker_run_program(
     broker: CodeModeBroker,
     source: text,
@@ -409,13 +604,13 @@ pub fn cm_broker_run_program(
 
     var any_truncated = false
     for step in prog.steps:
-        var resolved_args = step.args_expr
-        if not resolved_args.starts_with("{"):
-            match _cm_resolve_var(var_names, var_values, resolved_args):
-                case Some(v):
-                    resolved_args = v
-                case None:
-                    resolved_args = "{}"
+        val resolved_args = _cm_normalize_call_args_json(
+            step.args_expr,
+            step.tool_ref,
+            broker.snapshot,
+            var_names,
+            var_values
+        )
         val req = ToolInvokeRequestV1(
             tool_id: step.tool_ref,
             arguments_json: resolved_args,
@@ -443,11 +638,11 @@ pub fn cm_broker_run_program(
         var_names.push(step.bind_var)
         var_values.push(res.text_content)
 
-    # Resolve final output expression
+    # Resolve final output expression (supports locals & `summary.field` JSON projection)
     var final_text = ""
     val ret_key = prog.return_expr.trim()
     if ret_key != "":
-        match _cm_resolve_var(var_names, var_values, ret_key):
+        match _cm_resolve_expr(var_names, var_values, ret_key):
             case Some(v):
                 final_text = v
             case None:
