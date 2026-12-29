@@ -1,0 +1,216 @@
+# Focused unit specification for top-level nogc_sync_mut hardening (S93a).
+# Verifies bounds checks, overflow/underflow guards, delimiter/escaping safety,
+# iterative glob backtracking, float parsing accuracy, and UTF-8 byte hashing.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.glob.{glob_match}
+use std.nogc_sync_mut.aws_sigv4.{sigv4_uri_encode, sigv4_presign_get_url, parse_s3_error}
+use std.nogc_sync_mut.oauth2.{oauth2_client_credentials_request, oauth2_parse_retry_after}
+use std.nogc_sync_mut.oauth_token_cache.{oauth_token_cache_read, oauth_token_cache_write}
+use std.nogc_sync_mut.host_limits.{host_limits_machine_text}
+use std.nogc_sync_mut.allocator.{ArenaAllocator, PoolAllocator, SlabAllocator, align_up, is_power_of_2, next_power_of_2}
+use std.nogc_sync_mut.gc.{GcConfig, GcStats}
+use std.nogc_sync_mut.mimalloc.{mimalloc_init, mi_heap_new, mi_malloc, mi_mallocn, mi_heap_area_count}
+use std.nogc_sync_mut.mimalloc_page.{_new_page, _page_free_to_local}
+use std.nogc_sync_mut.udp_utils.{
+    create_udp_socket, create_udp_socket_with_buffer_sizes, set_recv_buffer_size,
+    set_send_buffer_size, set_multicast_ttl, join_multicast_group, leave_multicast_group,
+    is_in_multicast_group, get_multicast_groups, create_fragment, parse_address_port,
+    parse_port_from_address
+}
+use std.nogc_sync_mut.config_parser.{parse_sdn_config, find_section}
+use std.nogc_sync_mut.conf.{conf_parse_kv_line, conf_empty, conf_get_int, conf_get_bool}
+use std.nogc_sync_mut.process_limits.{ResourceProfile, apply_limits}
+use std.nogc_sync_mut.process_monitor.{read_proc_stat_linux, to_float as pm_to_float}
+use std.nogc_sync_mut.resource_tracker.{to_float as rt_to_float, resource_db_query_worst_cpu, resource_db_query_worst_memory}
+use std.nogc_sync_mut.array.{array_chunk, array_rotate_left, array_rotate_right}
+use std.nogc_sync_mut.collection_helpers.{chunk as ch_chunk, each_cons}
+use std.nogc_sync_mut.timing.{benchmark}
+use std.nogc_sync_mut.runtime_wrappers.{hash as rw_hash}
+use std.nogc_sync_mut.fuzz.{rng_create, rng_next_range}
+use std.nogc_sync_mut.simd.{_mlkem_ntt_forward_avx2, _mlkem_ntt_inverse_avx2, _mlkem_ntt_forward_neon, _mlkem_ntt_inverse_neon}
+
+describe "nogc_sync_mut top-level hardening":
+    describe "glob_match iterative backtracking":
+        it "matches complex repeated wildcards quickly without stack overflow":
+            expect(glob_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "*a*a*a*a*a*a*a*b")).to_be(true)
+            expect(glob_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaac", "*a*a*a*a*a*a*a*b")).to_be(false)
+            expect(glob_match("abc", "****")).to_be(true)
+            expect(glob_match("", "***")).to_be(true)
+            expect(glob_match("abc", "a**c")).to_be(true)
+
+        it "preserves character class and unclosed bracket behavior":
+            expect(glob_match("foo", "[f]oo")).to_be(true)
+            expect(glob_match("foo", "[a-z]oo")).to_be(true)
+            expect(glob_match("foo", "[!0-9]oo")).to_be(true)
+            expect(glob_match("foo", "[abc")).to_be(false)
+
+    describe "aws_sigv4 bounds and xml parsing":
+        it "encodes bucket segment and handles short datetime safely":
+            val url = sigv4_presign_get_url(
+                "https://s3.example.com", "s3.example.com", "my bucket", "a b.txt",
+                "AKIA", "SECRET", "us-east-1", "s3", "2026", 60
+            )
+            expect(url).to_contain("/my%20bucket/a%20b.txt?")
+            expect(url).to_contain("X-Amz-Signature=")
+
+        it "finds closing xml tag only after opening tag":
+            val body = "</Code><Error><Code>AccessDenied</Code><Message>No</Message></Error>"
+            val info = parse_s3_error(body)
+            expect(info.code).to_equal("AccessDenied")
+            expect(info.message).to_equal("No")
+
+        it "percent-encodes UTF-8 bytes without trailing NUL":
+            expect(sigv4_uri_encode("café", true)).to_equal("caf%C3%A9")
+
+    describe "oauth2 and token cache guards":
+        it "percent-encodes tenant_id in token endpoint URL":
+            val req = oauth2_client_credentials_request("a/b?x=1", "cid", "sec", "scope")
+            expect(req.1).to_contain("a%2Fb%3Fx%3D1")
+
+        it "saturates retry-after parsing on huge integer strings":
+            val huge = "999999999999999999999999999999"
+            expect(oauth2_parse_retry_after(huge)).to_equal(9223372036854775807)
+            expect(oauth2_parse_retry_after("120")).to_equal(120)
+            expect(oauth2_parse_retry_after("abc")).to_equal(0)
+
+        it "rejects NUL-byte paths in oauth token cache helpers":
+            expect(oauth_token_cache_read("bad\0path")).to_equal("")
+            expect(oauth_token_cache_write("bad\0path", "secret")).to_be(false)
+
+    describe "host_limits hostname path validation":
+        it "rejects traversal and separator hostnames":
+            expect(host_limits_machine_text("")).to_equal("")
+            expect(host_limits_machine_text("..")).to_equal("")
+            expect(host_limits_machine_text("../secret")).to_equal("")
+            expect(host_limits_machine_text("a/b")).to_equal("")
+            expect(host_limits_machine_text("a\\b")).to_equal("")
+            expect(host_limits_machine_text("host\0bad")).to_equal("")
+
+    describe "allocator and gc arithmetic safety":
+        it "computes is_power_of_2 with bitwise mask and caps next_power_of_2":
+            expect(is_power_of_2(1)).to_be(true)
+            expect(is_power_of_2(8)).to_be(true)
+            expect(is_power_of_2(6)).to_be(false)
+            expect(is_power_of_2(0)).to_be(false)
+            expect(next_power_of_2(4611686018427387904)).to_equal(4611686018427387904)
+            expect(next_power_of_2(9223372036854775807)).to_equal(4611686018427387904)
+
+        it "rejects negative and overflowing arena/pool/slab requests":
+            var arena = ArenaAllocator.new(64)
+            expect(arena.allocate(-1, 8).is_none()).to_be(true)
+            expect(arena.allocate(9223372036854775807, 8).is_none()).to_be(true)
+            expect(align_up(9223372036854775807, 16)).to_equal(9223372036854775807)
+            val bad_pool = PoolAllocator.new(1024, 9223372036854775807)
+            expect(bad_pool.capacity).to_equal(0)
+            val slab = SlabAllocator.new()
+            expect(slab.find_size_class(-1)).to_equal(-1)
+
+        it "avoids overflow and underflow in GcConfig and GcStats":
+            val cfg = GcConfig.with_heap_size(9223372036854775807)
+            expect(cfg.young_size + cfg.old_size).to_equal(9223372036854775807)
+            val stats = GcStats(
+                collections: 1,
+                objects_allocated: 2,
+                objects_freed: 5,
+                bytes_allocated: 100,
+                bytes_freed: 200,
+                young_collections: 0,
+                full_collections: 1,
+                total_pause_time: 10,
+                last_pause_time: 10
+            )
+            expect(stats.survival_rate()).to_equal(0.0)
+
+    describe "mimalloc guards":
+        it "does not leak empty pages on oversized mi_malloc and guards page underflow":
+            mimalloc_init(mi_heap_new())
+            val h = mi_heap_new()
+            expect(mi_malloc(100000).is_none()).to_be(true)
+            expect(mi_malloc(100000).is_none()).to_be(true)
+            expect(mi_heap_area_count(h)).to_equal(0)
+            expect(mi_mallocn(-2, 8).is_none()).to_be(true)
+            val empty_page = _new_page(64, 1, 0)
+            val freed = _page_free_to_local(empty_page, [0u8; 64])
+            expect(freed.used).to_equal(0)
+
+    describe "udp_utils bounds and token matching":
+        it "clamps buffer sizes and multicast TTL":
+            val s = create_udp_socket_with_buffer_sizes(-10, -5)
+            expect(s.recv_buffer_size).to_equal(0)
+            expect(s.send_buffer_size).to_equal(0)
+            val s2 = set_recv_buffer_size(s, -1)
+            val s3 = set_send_buffer_size(s2, -1)
+            expect(s3.recv_buffer_size).to_equal(0)
+            expect(s3.send_buffer_size).to_equal(0)
+            expect(set_multicast_ttl(s, -5).multicast_ttl).to_equal(0)
+            expect(set_multicast_ttl(s, 999).multicast_ttl).to_equal(255)
+
+        it "matches multicast groups by exact comma-bounded tokens":
+            var s = create_udp_socket()
+            s = join_multicast_group(s, "224.0.0.1")
+            expect(is_in_multicast_group(s, "24.0.0.1")).to_equal(0)
+            expect(is_in_multicast_group(s, "224.0.0.1")).to_equal(1)
+            s = join_multicast_group(s, "224.0.0.1")
+            expect(get_multicast_groups(s)).to_equal("224.0.0.1,")
+            s = join_multicast_group(s, "bad,group")
+            expect(get_multicast_groups(s)).to_equal("224.0.0.1,")
+            s = leave_multicast_group(s, "24.0.0.1")
+            expect(is_in_multicast_group(s, "224.0.0.1")).to_equal(1)
+            s = leave_multicast_group(s, "224.0.0.1")
+            expect(is_in_multicast_group(s, "224.0.0.1")).to_equal(0)
+
+        it "handles create_fragment length overflow and missing port":
+            expect(create_fragment("abcdef", 2, 9223372036854775807)).to_equal("cdef")
+            expect(parse_address_port("localhost")).to_equal("localhost")
+            expect(parse_port_from_address("localhost")).to_equal(0)
+
+    describe "config, process, resource, array, timing, fuzz, simd, hash":
+        it "rejects empty section headers and empty keys":
+            val parsed = parse_sdn_config(":\n    : val\nvalid:\n    k: v\n")
+            expect(parsed.errors.len()).to_be_greater_than(0)
+            expect(find_section(parsed, "missing").is_none()).to_be(true)
+            expect(conf_parse_kv_line("= value").is_none()).to_be(true)
+            val empty_c = conf_empty()
+            expect(conf_get_int(empty_c, "x").is_none()).to_be(true)
+            expect(conf_get_bool(empty_c, "x").is_none()).to_be(true)
+
+        it "guards process limits overflow, invalid pid, and negative query limits":
+            val huge_prof = ResourceProfile(
+                name: "huge", cpu_ms: 1000, mem_mb: 9223372036854775807,
+                timeout_ms: 1000, max_fds: 10, max_procs: 1
+            )
+            val lim = apply_limits("cmd", [], huge_prof)
+            expect(lim.3).to_equal(9223372036854775807)
+            expect(read_proc_stat_linux(-1)).to_equal("")
+            expect(resource_db_query_worst_cpu(0).len()).to_equal(0)
+            expect(resource_db_query_worst_memory(-3).len()).to_equal(0)
+
+        it "parses fractional and negative floats accurately":
+            expect(pm_to_float("1.25")).to_equal(1.25)
+            expect(pm_to_float("-0.5")).to_equal(-0.5)
+            expect(rt_to_float("1.5")).to_equal(1.5)
+            expect(rt_to_float("-2.25")).to_equal(-2.25)
+
+        it "handles overflowing chunk size and negative rotation":
+            expect(array_chunk([1, 2, 3], 9223372036854775807)).to_equal([[1, 2, 3]])
+            expect(ch_chunk([1, 2, 3], 9223372036854775807)).to_equal([[1, 2, 3]])
+            expect(each_cons([1, 2, 3], 2)).to_equal([[1, 2], [2, 3]])
+            expect(array_rotate_left([1, 2, 3, 4], -1)).to_equal([4, 1, 2, 3])
+            expect(array_rotate_right([1, 2, 3, 4], -1)).to_equal([2, 3, 4, 1])
+
+        it "guards zero-iteration benchmark and extreme fuzz seeds/ranges":
+            val br = benchmark(0, fn(): ())
+            expect(br.iterations).to_equal(0)
+            val r0 = rng_create(-9223372036854775807 - 1)
+            val (_, v) = rng_next_range(r0, -9223372036854775807, 9223372036854775807)
+            expect(v).to_be_greater_than(-9223372036854775807 - 1)
+
+        it "hashes UTF-8 bytes without codepoint overrun and guards short NTT inputs":
+            val h1 = rw_hash("café")
+            val h2 = rw_hash("café")
+            expect(h1).to_equal(h2)
+            expect(_mlkem_ntt_forward_avx2([1, 2, 3]).len()).to_equal(0)
+            expect(_mlkem_ntt_inverse_avx2([1, 2, 3]).len()).to_equal(0)
+            expect(_mlkem_ntt_forward_neon([1, 2, 3]).len()).to_equal(0)
+            expect(_mlkem_ntt_inverse_neon([1, 2, 3]).len()).to_equal(0)

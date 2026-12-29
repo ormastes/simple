@@ -11,6 +11,7 @@ use memory.refc_binary.{
 use types.{RefId, Offset, Length, Count, ByteSize, MessageId, SenderId}
 
 val SMALL_BINARY_THRESHOLD = 64
+val MAX_VALUE_WRAPPER_DEPTH: i64 = 64
 
 # --- TransferStrategy enum ---
 
@@ -84,6 +85,11 @@ class ValueWrapper:
         self.tag == ValueTag.SharedRef
 
     fn estimated_size() -> i64:
+        self._estimated_size_depth(0)
+
+    fn _estimated_size_depth(depth: i64) -> i64:
+        if depth >= MAX_VALUE_WRAPPER_DEPTH:
+            return 0
         if self.tag == ValueTag.Nil: return 1
         if self.tag == ValueTag.Int: return 8
         if self.tag == ValueTag.Float: return 8
@@ -94,7 +100,7 @@ class ValueWrapper:
         if self.tag == ValueTag.SmallArray:
             var total = 0
             for item in self.items:
-                total = total + item.estimated_size()
+                total = total + item._estimated_size_depth(depth + 1)
             return total
         if self.tag == ValueTag.SharedRef:
             val rl = self.ref_length
@@ -102,11 +108,16 @@ class ValueWrapper:
         if self.tag == ValueTag.Composite:
             var total = 0
             for item in self.items:
-                total = total + item.estimated_size()
+                total = total + item._estimated_size_depth(depth + 1)
             return total
         0
 
     fn shared_refs():
+        self._shared_refs_depth(0)
+
+    fn _shared_refs_depth(depth: i64):
+        if depth >= MAX_VALUE_WRAPPER_DEPTH:
+            return []
         if self.tag == ValueTag.SharedRef:
             val rid = self.ref_id
             val roff = self.ref_offset
@@ -118,7 +129,7 @@ class ValueWrapper:
         if is_container:
             var refs = []
             for item in self.items:
-                val sub = item.shared_refs()
+                val sub = item._shared_refs_depth(depth + 1)
                 for r in sub:
                     refs.push(r)
             return refs
@@ -357,6 +368,8 @@ class MessageTransfer:
         TransferResult.success(fake_ref)
 
     me wrap_for_send(process_id: i64, size: i64, type_tag: ValueKind) -> TransferResult:
+        if size < 0:
+            return TransferResult.too_large()
         val should_share = self.should_share(size)
         if should_share:
             var st = self.stats
