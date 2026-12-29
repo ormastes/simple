@@ -1318,6 +1318,7 @@ run_stage3_hello() (
       "$SCRIPT_DIR/lib/run-timeout.shs" "$s3h_out" || return $?
   fi
   cmp "$s3h_dir/expected" "$s3h_dir/stdout" || return $?
+  cleanup_ephemeral_tmp_dir "$s3h_dir/tmp"
 )
 
 run_stage3_step() {
@@ -1847,8 +1848,20 @@ run_p4b_release() {
   sign_stage_outputs "$P4_DIR/bin" "$p4_rel_bin" || return $?
 
   run_stage4_backend_dynlibs "release" "$P4_DIR/dynlibs-release/cache" "$P4_DIR/bin/lib" || return $?
+  cleanup_ephemeral_tmp_dir "$P4_DIR/cli-release/tmp"
+  cleanup_ephemeral_tmp_dir "$P4_DIR/dynlibs-release/tmp"
 
   if [ "$P4_STAGE5_TOOLS" = "all" ]; then
+    # Pre-seed the shared Stage-5 tools frontend/HIR caches from P4b cli-release
+    # via CoW/reflink/hardlink so the 9 tool builds skip cold stdlib/compiler
+    # re-parsing and HIR lowering with near-zero extra disk blocks.
+    mkdir -p "$P4_DIR/tools-cache"
+    if [ -d "$P4_DIR/cli-release/cache/frontend" ] && [ ! -d "$P4_DIR/tools-cache/frontend" ]; then
+      copy_cache_tree_efficient "$P4_DIR/cli-release/cache/frontend" "$P4_DIR/tools-cache/frontend" || true
+    fi
+    if [ -d "$P4_DIR/cli-release/cache/hir" ] && [ ! -d "$P4_DIR/tools-cache/hir" ]; then
+      copy_cache_tree_efficient "$P4_DIR/cli-release/cache/hir" "$P4_DIR/tools-cache/hir" || true
+    fi
     for tool_spec in \
       "simple_test_runner:src/app/test_runner_new/main.spl" \
       "simple_build_runner:src/app/buildrunner/main.spl" \
@@ -1926,6 +1939,7 @@ run_p4b_release() {
         run_guarded_cmd "P4-$t_name" "$LOG_DIR/p4-${t_name}.log" "$P3B_BIN" native-build "$@"
       ) || return $?
       sign_stage_outputs "$P4_DIR/essentials" "$t_out" || return $?
+      cleanup_ephemeral_tmp_dir "$P4_DIR/$t_name/tmp"
     done
   fi
 
@@ -1975,6 +1989,14 @@ run_p4_internal_linker_gate() {
   ilg_dir="$P4_DIR/internal-linker"
   ilg_out="$ilg_dir/simple${EXE_EXT}"
   mkdir -p "$ilg_dir/tmp" "$ilg_dir/cache" "$LOG_DIR"
+  # Pre-seed frontend/HIR caches from P4a cli-debug (same --profile=dev) via
+  # CoW/reflink/hardlink so the internal-linker gate skips cold parse/HIR.
+  if [ -d "$P4_DIR/cli-debug/cache/frontend" ] && [ ! -d "$ilg_dir/cache/frontend" ]; then
+    copy_cache_tree_efficient "$P4_DIR/cli-debug/cache/frontend" "$ilg_dir/cache/frontend" || true
+  fi
+  if [ -d "$P4_DIR/cli-debug/cache/hir" ] && [ ! -d "$ilg_dir/cache/hir" ]; then
+    copy_cache_tree_efficient "$P4_DIR/cli-debug/cache/hir" "$ilg_dir/cache/hir" || true
+  fi
   rm -f "$ilg_out"
   echo "=== [P4b:internal-linker-gate] Linking core CLI with the pure-Simple linker (SIMPLE_LINKER=internal) ==="
   (
@@ -1985,6 +2007,10 @@ run_p4_internal_linker_gate() {
     export TMPDIR="$ilg_dir/tmp"
     export SIMPLE_LIB="$SOURCE_ROOT/src"
     export SIMPLE_CACHE_SCOPE="internal-linker-gate"
+    export SIMPLE_FRONTEND_CACHE="1"
+    export SIMPLE_FRONTEND_CACHE_DIR="$ilg_dir/cache/frontend"
+    export SIMPLE_HIR_CACHE="1"
+    export SIMPLE_HIR_CACHE_DIR="$ilg_dir/cache/hir"
     export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
     export SIMPLE_NATIVE_BUILD_THREADS="$THREADS"
     export SIMPLE_NATIVE_BUILD_CACHE_DIR="$ilg_dir/cache"
@@ -2008,6 +2034,7 @@ run_p4_internal_linker_gate() {
     return 1
   }
   run_stage3_hello "P4b-internal-linker" "$ilg_out" "$ilg_dir" || return $?
+  cleanup_ephemeral_tmp_dir "$ilg_dir/tmp"
   echo "=== [P4b:internal-linker-gate] PASS ($ilg_out) ==="
 }
 
