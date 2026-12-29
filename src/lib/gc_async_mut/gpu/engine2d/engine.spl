@@ -2455,7 +2455,7 @@ class Engine2D with DrawIrRenderTarget:
         # offscreen's software rasterizer and skip the two full-surface scratch
         # buffers draw_engine_opacity() would otherwise allocate per translucent
         # window (the residual first-frame heap pressure).
-        Engine2D(backend: sw, capability: capability, baremetal_backend: None, virtio_gpu_backend: None, cuda_backend: None, vulkan_backend: None, vulkan_font_state_unknown: false, last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None, opencl_backend: None, rocm_backend: None, software_backend: sw, font_owner: Engine2DFontOwner.new(), last_font_execution_attempts: [], last_font_execution_target: "", w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "software")
+        Engine2D(backend: sw, capability: capability, baremetal_backend: None, virtio_gpu_backend: None, cuda_backend: None, vulkan_backend: None, vulkan_font_state_unknown: false, last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None, opencl_backend: None, rocm_backend: None, software_backend: Some(sw), font_owner: Engine2DFontOwner.new(), last_font_execution_attempts: [], last_font_execution_target: "", w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "software")
 
     me create_shared_vulkan_offscreen(width: i32, height: i32) -> Result<Engine2D, text>:
         """Create one transparent child framebuffer on this engine's Vulkan session."""
@@ -2494,23 +2494,37 @@ class Engine2D with DrawIrRenderTarget:
         val pixel_count = width.to_i64() * height.to_i64()
         if width <= 0 or height <= 0 or pixel_count <= 0 or pixel_count > 2147483647:
             return Err("invalid-shared-vulkan-surface-size")
-        val active = self.vulkan_backend
-        if active.is_none():
+        # An explicit payload: `Some(parent)` below wraps an unproven one twice.
+        if self.vulkan_backend.is_none():
             return Err("shared-vulkan-parent-required")
-        # todo 907: `active` is is_none()-guarded above (narrowed val), so it
-        # binds as the proven payload without an unwrap.
-        var parent = active
+        var parent: VulkanBackend = self.vulkan_backend.unwrap()
         if not parent.owns_session or not parent.session.is_valid():
             return Err("shared-vulkan-session-required")
         val scratch_fb = parent.acquire_embed_scratch_fb(width, height)
         if scratch_fb <= 0:
             return self.create_shared_vulkan_offscreen(width, height)
+        var vulkan = VulkanBackend.create()
+        var parked_reused = false
+        if parent.embed_scratch_layer.len() == 1:
+            var parked = parent.embed_scratch_layer[0]
+            parent.embed_scratch_layer = []
+            if parked.w == width and parked.h == height:
+                # Parked flushed and without a framebuffer; the scratch buffer
+                # of this size is the one it drew into before.
+                parked.d_framebuffer = scratch_fb
+                parked.host_mirror_valid = false
+                parked.clear_clip()
+                parked.clear_mask()
+                vulkan = parked
+                parked_reused = true
+            else:
+                parked.shutdown()
         self.vulkan_backend = Some(parent)
         self.backend = parent
-        var vulkan = VulkanBackend.create()
-        if not vulkan.init_with_session_borrowed_fb(width, height, parent.session, scratch_fb):
-            return self.create_shared_vulkan_offscreen(width, height)
-        vulkan.enable_frame_batching()
+        if not parked_reused:
+            if not vulkan.init_with_session_borrowed_fb(width, height, parent.session, scratch_fb):
+                return self.create_shared_vulkan_offscreen(width, height)
+            vulkan.enable_frame_batching()
         val capability = vulkan.capability()
         var child = Engine2D(
             backend: vulkan, capability: capability,
@@ -2523,19 +2537,36 @@ class Engine2D with DrawIrRenderTarget:
             last_font_execution_target: "",
             w: width, h: height, pacing: make_frame_pacing_counters(),
             selected_backend_name: "vulkan")
+        # The layer draws with this engine's font renderer, as the CPU layers
+        # do. Its own would load the face and rasterize the glyphs into a new
+        # atlas for every layer of every frame.
+        self.ensure_font_renderer()
+        child.adopt_font_owner(self.font_owner)
         child.clear(0x00000000u32)
         Ok(child)
 
     me release_shared_vulkan_offscreen_pooled(layer: Engine2D):
         """Release a pooled offscreen wrapper without freeing the parent's scratch framebuffer."""
+        # Before `shutdown`, which unloads the face of the renderer it holds.
+        self.adopt_font_owner(layer.take_font_owner())
         if val Some(lvk) = layer.vulkan_backend:
             val parent_owns = if val Some(pvk) = self.vulkan_backend:
                 pvk.embed_scratch_fb > 0 and pvk.embed_scratch_fb == lvk.d_framebuffer
             else:
                 false
             if parent_owns:
-                val _flushed = lvk._flush_pending_compute_at("release-pooled-offscreen")
+                val flushed = lvk._flush_pending_compute_at("release-pooled-offscreen")
                 lvk.d_framebuffer = 0
+                # A layer that drew on the device throughout is kept for the
+                # next one, with its font atlas buffers.
+                if flushed == 1 and not lvk.completion_unknown and not lvk.cpu_fallback_used:
+                    if val Some(keeper) = self.vulkan_backend:
+                        for older in keeper.embed_scratch_layer:
+                            older.shutdown()
+                        keeper.embed_scratch_layer = [lvk]
+                        self.vulkan_backend = Some(keeper)
+                        self.backend = keeper
+                        return
         layer.shutdown()
 
     me create_shared_cuda_vulkan_offscreen(width: i32, height: i32) -> Result<Engine2D, text>:
