@@ -1,0 +1,46 @@
+# Hardening checks for app.sj_daemon (forbidden verbs, NUL guards, quoting).
+
+use std.spec.*
+use app.sj_daemon.forbidden.{check_forbidden}
+use app.sj_daemon.request_handler.{sj_request_handler_new, handle_cli_args}
+use app.sj_daemon.submodule_policy.{classify_submodule}
+
+describe "sj_daemon hardening":
+    describe "forbidden global option and flag handling":
+        it "rejects git global flags before push/tag/update-ref":
+            expect(check_forbidden(["git", "-c", "core.hooksPath=/tmp/x", "push", "origin", "main"]).allowed).to_equal(false)
+            expect(check_forbidden(["git", "--git-dir=/tmp/repo", "push", "origin", "main"]).allowed).to_equal(false)
+            expect(check_forbidden(["git", "-C", "/tmp/repo", "stash"]).allowed).to_equal(false)
+            expect(check_forbidden(["raw", "git", "-c", "a=b", "push", "origin", "main"]).allowed).to_equal(false)
+            expect(check_forbidden(["raw", "jj", "--config", "a=b", "bookmark", "set", "main"]).allowed).to_equal(false)
+
+        it "rejects equals-form and unknown push flags while allowing explicit work bookmark":
+            expect(check_forbidden(["git", "push", "--force=origin", "work/fix/a"]).allowed).to_equal(false)
+            expect(check_forbidden(["git", "push", "--force-with-lease=main:abc", "origin", "work/fix/a"]).allowed).to_equal(false)
+            expect(check_forbidden(["git", "push", "--delete=main", "origin"]).allowed).to_equal(false)
+            expect(check_forbidden(["git", "push", "--bookmark=main"]).allowed).to_equal(false)
+            expect(check_forbidden(["git", "push", "--push-option=x", "origin", "work/fix/a"]).allowed).to_equal(false)
+            expect(check_forbidden(["git", "push", "--bookmark=work/fix/a"]).allowed).to_equal(true)
+            expect(check_forbidden(["git", "push", "-u", "origin", "main"]).allowed).to_equal(false)
+            expect(check_forbidden(["git", "push", "-u", "origin", "work/fix/a"]).allowed).to_equal(true)
+
+        it "rejects dot segments in work destinations":
+            expect(check_forbidden(["git", "push", "origin", "work/."]).allowed).to_equal(false)
+            expect(check_forbidden(["git", "push", "origin", "work/a/./b"]).allowed).to_equal(false)
+
+    describe "request_handler NUL byte guard":
+        it "rejects NUL bytes in repo_path or argv":
+            val h_bad = sj_request_handler_new("repo\0evil", 5000i64)
+            val r1 = handle_cli_args(h_bad, ["status"], 1i64)
+            expect(r1.exit_code).to_equal(2i64)
+            val h_ok = sj_request_handler_new(".", 5000i64)
+            val r2 = handle_cli_args(h_ok, ["git", "status\0--short"], 1i64)
+            expect(r2.exit_code).to_equal(2i64)
+
+    describe "submodule_policy quoting":
+        it "escapes single quotes and strips control characters in auto_pin_cmd":
+            val plan = classify_submodule(["git", "submodule", "add", "https://example.com/r", "lib's\npath\0x"])
+            expect(plan.is_submodule).to_equal(true)
+            expect(plan.auto_pin_cmd).to_contain("lib'\\''s pathx")
+            expect(plan.auto_pin_cmd.contains("\n")).to_equal(false)
+            expect(plan.auto_pin_cmd.contains("\0")).to_equal(false)

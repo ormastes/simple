@@ -50,9 +50,18 @@ pub fn workaround_expires_valid(value: text) -> WorkaroundCheckV1:
         return WorkaroundCheckV1.Invalid
     for i in 0..10:
         if i != 4 and i != 7 and not "0123456789".contains(value.substring(i, i + 1)): return WorkaroundCheckV1.Invalid
+    val year = value.substring(0, 4).to_i64()
     val month = value.substring(5, 7).to_i64()
     val day = value.substring(8, 10).to_i64()
-    if month >= 1 and month <= 12 and day >= 1 and day <= 31: WorkaroundCheckV1.Valid else: WorkaroundCheckV1.Invalid
+    if month < 1 or month > 12 or day < 1:
+        return WorkaroundCheckV1.Invalid
+    val max_day = if month == 2:
+        if (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0): 29 else: 28
+    elif month == 4 or month == 6 or month == 9 or month == 11:
+        30
+    else:
+        31
+    if day <= max_day: WorkaroundCheckV1.Valid else: WorkaroundCheckV1.Invalid
 
 pub fn workaround_path_valid(path: text) -> WorkaroundCheckV1:
     if path == "" or path.starts_with("/") or path.contains("\\") or path.contains(":"):
@@ -178,9 +187,12 @@ pub fn parse_workaround_source(path: text, content: text) -> Result<[WorkaroundL
 
 pub fn replace_workaround_paths(index: WorkaroundIndex, paths: [text], replacements: [WorkaroundLink]) -> WorkaroundIndex:
     """Replace one complete source batch, removing deleted/reverted markers."""
+    var path_set: Dict<text, bool> = {}
+    for p in paths:
+        path_set[p] = true
     var links: [WorkaroundLink] = []
     for link in index.links:
-        if not paths.contains(link.path): links.push(link)
+        if not path_set.contains_key(link.path): links.push(link)
     for link in replacements:
         links.push(link)
     WorkaroundIndex(revision: index.revision, complete: index.complete, links: links)
@@ -191,29 +203,37 @@ pub fn workaround_sdn_quote(value: text) -> text:
 
 pub fn encode_workaround_index(index: WorkaroundIndex) -> text:
     """Serialize a versioned SDN table without copying mutable bug status."""
-    var out = "workaround_index |schema, revision, complete|\n    1, "
-    out = out + workaround_sdn_quote(index.revision)
-    val completeness = if index.complete == WorkaroundCompleteness.Complete: ", true\n" else: ", false\n"
-    out = out + completeness
+    var parts: [text] = [
+        "workaround_index |schema, revision, complete|\n    1, ",
+        workaround_sdn_quote(index.revision),
+        if index.complete == WorkaroundCompleteness.Complete: ", true\n" else: ", false\n"
+    ]
     # The expires column is written only when some link carries one, so
     # indexes without expiry stay byte-identical to the 5-column schema.
     var with_expires = false
     for link in index.links:
         if link.expires != "": with_expires = true
-    out = out + (if with_expires: "workarounds |bug_id, path, line, recover, reason, expires|\n" else: "workarounds |bug_id, path, line, recover, reason|\n")
+    parts.push(if with_expires: "workarounds |bug_id, path, line, recover, reason, expires|\n" else: "workarounds |bug_id, path, line, recover, reason|\n")
     for link in index.links:
-        out = out + "    " + workaround_sdn_quote(link.bug_id) + ", "
-        out = out + workaround_sdn_quote(link.path) + ", {link.line.value}, "
-        out = out + workaround_sdn_quote(link.recover) + ", " + workaround_sdn_quote(link.reason)
-        if with_expires: out = out + ", " + workaround_sdn_quote(link.expires)
-        out = out + "\n"
-    out
+        parts.push("    ")
+        parts.push(workaround_sdn_quote(link.bug_id))
+        parts.push(", ")
+        parts.push(workaround_sdn_quote(link.path))
+        parts.push(", {link.line.value}, ")
+        parts.push(workaround_sdn_quote(link.recover))
+        parts.push(", ")
+        parts.push(workaround_sdn_quote(link.reason))
+        if with_expires:
+            parts.push(", ")
+            parts.push(workaround_sdn_quote(link.expires))
+        parts.push("\n")
+    parts.join("")
 
 # Strict SDN subset: quoted strings with escapes and bare scalars. Reject
 # malformed persisted rows rather than silently truncating a damaged index.
 pub fn workaround_sdn_fields(row: text) -> Result<[text], text>:
     var fields: [text] = []
-    var current = ""
+    var current_parts: [text] = []
     var quoted = false
     var escaped = false
     var closed = false
@@ -221,11 +241,11 @@ pub fn workaround_sdn_fields(row: text) -> Result<[text], text>:
     for ch in row:
         if escaped:
             match ch:
-                "n": current = current + "\n"
-                "r": current = current + "\r"
-                "t": current = current + "\t"
-                "\\": current = current + "\\"
-                "\"": current = current + "\""
+                "n": current_parts.push("\n")
+                "r": current_parts.push("\r")
+                "t": current_parts.push("\t")
+                "\\": current_parts.push("\\")
+                "\"": current_parts.push("\"")
                 _: return Err("invalid SDN escape")
             escaped = false
         elif quoted:
@@ -233,23 +253,25 @@ pub fn workaround_sdn_fields(row: text) -> Result<[text], text>:
             elif ch == "\"":
                 quoted = false
                 closed = true
-            else: current = current + ch
+            else: current_parts.push(ch)
         elif ch == ",":
+            val current = current_parts.join("")
             fields.push(if closed: current else: current.trim())
-            current = ""
+            current_parts = []
             started = false
             closed = false
         elif ch == "\"":
             if started or closed: return Err("invalid SDN quote")
-            current = ""
+            current_parts = []
             started = true
             quoted = true
         elif closed:
             if ch != " " and ch != "\t": return Err("text after SDN quote")
         else:
-            current = current + ch
+            current_parts.push(ch)
             if ch != " " and ch != "\t": started = true
     if quoted or escaped: return Err("unterminated SDN string")
+    val current = current_parts.join("")
     fields.push(if closed: current else: current.trim())
     Ok(fields)
 
@@ -267,7 +289,7 @@ pub fn decode_workaround_index(content: text) -> Result<WorkaroundIndex, text>:
         return Err("invalid workaround table header")
     val width = if with_expires: 6 else: 5
     var links: [WorkaroundLink] = []
-    var locations: [text] = []
+    var locations: Dict<text, bool> = {}
     for i in 3..lines.len():
         val row = lines[i].trim()
         if row == "": continue
@@ -275,7 +297,7 @@ pub fn decode_workaround_index(content: text) -> Result<WorkaroundIndex, text>:
         if fields.len() != width: return Err("invalid workaround row width")
         if workaround_bug_id_valid(fields[0]) != WorkaroundCheckV1.Valid or workaround_path_valid(fields[1]) != WorkaroundCheckV1.Valid:
             return Err("invalid workaround bug or source path")
-        if fields[2] == "": return Err("missing workaround line")
+        if fields[2] == "" or fields[2].len() > 18: return Err("missing workaround line")
         for ch in fields[2]:
             if not "0123456789".contains(ch): return Err("invalid workaround line")
         val line = fields[2].to_i64()
@@ -286,8 +308,8 @@ pub fn decode_workaround_index(content: text) -> Result<WorkaroundIndex, text>:
         if expires != "" and workaround_expires_valid(expires) != WorkaroundCheckV1.Valid:
             return Err("invalid workaround expires date")
         val location = fields[1] + ":{line}"
-        if locations.contains(location): return Err("duplicate workaround location")
-        locations.push(location)
+        if locations.contains_key(location): return Err("duplicate workaround location")
+        locations[location] = true
         links.push(WorkaroundLink(bug_id: fields[0], path: fields[1], line: WorkaroundLineNumber(value: line),
             recover: fields[3], reason: fields[4], expires: expires))
     val completeness = if header[2] == "true": WorkaroundCompleteness.Complete else: WorkaroundCompleteness.Partial
@@ -306,16 +328,20 @@ pub struct WorkaroundFragment:
     links: [WorkaroundLink]
 
 pub fn encode_workaround_fragment(fragment: WorkaroundFragment) -> text:
-    var out = "workaround_fragment |schema, revision, base, complete|\n    1, "
-    out = out + workaround_sdn_quote(fragment.revision)
-    out = out + (if fragment.base == WorkaroundFragmentKind.Base: ", true" else: ", false")
-    out = out + (if fragment.complete == WorkaroundCompleteness.Complete: ", true\n" else: ", false\n")
-    out = out + "refreshed |path|\n"
+    var parts: [text] = [
+        "workaround_fragment |schema, revision, base, complete|\n    1, ",
+        workaround_sdn_quote(fragment.revision),
+        if fragment.base == WorkaroundFragmentKind.Base: ", true" else: ", false",
+        if fragment.complete == WorkaroundCompleteness.Complete: ", true\n" else: ", false\n",
+        "refreshed |path|\n"
+    ]
     for path in fragment.paths:
-        out = out + "    " + workaround_sdn_quote(path) + "\n"
-    out = out + encode_workaround_index(WorkaroundIndex(
-        revision: fragment.revision, complete: fragment.complete, links: fragment.links))
-    out
+        parts.push("    ")
+        parts.push(workaround_sdn_quote(path))
+        parts.push("\n")
+    parts.push(encode_workaround_index(WorkaroundIndex(
+        revision: fragment.revision, complete: fragment.complete, links: fragment.links)))
+    parts.join("")
 
 pub fn decode_workaround_fragment(content: text) -> Result<WorkaroundFragment, text>:
     val lines = content.split("\n")
@@ -329,6 +355,7 @@ pub fn decode_workaround_fragment(content: text) -> Result<WorkaroundFragment, t
     if lines[2].trim() != "refreshed |path|":
         return Err("invalid workaround fragment path table")
     var paths: [text] = []
+    var path_set: Dict<text, bool> = {}
     var i = 3
     while i < lines.len() and lines[i].trim() != "workaround_index |schema, revision, complete|":
         val row = lines[i].trim()
@@ -337,7 +364,9 @@ pub fn decode_workaround_fragment(content: text) -> Result<WorkaroundFragment, t
         val fields = workaround_sdn_fields(row)?
         if fields.len() != 1 or workaround_path_valid(fields[0]) != WorkaroundCheckV1.Valid:
             return Err("invalid workaround fragment path")
-        if not paths.contains(fields[0]): paths.push(fields[0])
+        if not path_set.contains_key(fields[0]):
+            path_set[fields[0]] = true
+            paths.push(fields[0])
     if i >= lines.len():
         return Err("missing workaround fragment index")
     var rest: [text] = []
@@ -348,7 +377,7 @@ pub fn decode_workaround_fragment(content: text) -> Result<WorkaroundFragment, t
     if index.revision != header[1]:
         return Err("workaround fragment revision mismatch")
     for link in index.links:
-        if not paths.contains(link.path):
+        if not path_set.contains_key(link.path):
             return Err("workaround fragment link outside its refreshed paths")
     val base_kind = if header[2] == "true": WorkaroundFragmentKind.Base else: WorkaroundFragmentKind.Delta
     val completeness = if header[3] == "true": WorkaroundCompleteness.Complete else: WorkaroundCompleteness.Partial
