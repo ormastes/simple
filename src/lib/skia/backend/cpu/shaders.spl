@@ -72,10 +72,12 @@ fn _color4f_from_sk_color(c: SkColor) -> SkColor4f:
 # ============================================================================
 
 fn interpolate_stops(colors: [SkColor], positions: [f64], t: f64) -> SkColor4f:
-    val n = colors.length()
-    if n == 0:
+    val cn = colors.length()
+    val pn = positions.length()
+    val n = if cn < pn: cn else: pn
+    if cn == 0:
         SkColor4f(r: 0.0, g: 0.0, b: 0.0, a: 0.0)
-    else if n == 1:
+    else if n <= 1:
         _color4f_from_sk_color(colors[0])
     else:
         # clamp t
@@ -99,7 +101,7 @@ fn interpolate_stops(colors: [SkColor], positions: [f64], t: f64) -> SkColor4f:
         val p0 = positions[lo]
         val p1 = positions[hi]
         val span = p1 - p0
-        val local_t = if span <= 0.0: 0.0 else: _clamp01((tc - p0) / span)
+        val local_t = if not (span > 0.0): 0.0 else: _clamp01((tc - p0) / span)
         val ca = _color4f_from_sk_color(colors[lo])
         val cb = _color4f_from_sk_color(colors[hi])
         SkColor4f(
@@ -113,26 +115,35 @@ fn interpolate_stops(colors: [SkColor], positions: [f64], t: f64) -> SkColor4f:
 # tile_coord
 # ============================================================================
 
+fn _sh_is_finite(v: f64) -> bool:
+    v == v and v > -1.0e15 and v < 1.0e15
+
+fn _sh_floor_f64(v: f64) -> f64:
+    val iv = v.to_i64()
+    val fv = iv.to_f64()
+    if fv > v: fv - 1.0 else: fv
+
 fn tile_coord(t: f64, mode: SkTileMode) -> f64:
     match mode:
         SkTileMode.Clamp:
-            _clamp01(t)
+            if not (t > 0.0): 0.0 elif t > 1.0: 1.0 else: t
         SkTileMode.Repeat:
-            val floored = t.to_i64().to_f64()
+            if not _sh_is_finite(t):
+                return 0.0
+            val floored = _sh_floor_f64(t)
             val frac = t - floored
             if frac < 0.0: frac + 1.0 else: frac
         SkTileMode.Mirror:
-            # tri-wave: fold into [0,2] then mirror second half
-            val floored = t.to_i64().to_f64()
-            val frac = t - floored
-            val pos_frac = if frac < 0.0: frac + 1.0 else: frac
-            # determine which half of the mirror cycle we're in
-            val t_abs = if t < 0.0: -t else: t
-            val cycle = t_abs.to_i64()
-            val even = (cycle % 2) == 0
-            if even: pos_frac else: 1.0 - pos_frac
+            if not _sh_is_finite(t):
+                return 0.0
+            val two_cycle = t - _sh_floor_f64(t / 2.0) * 2.0
+            if two_cycle <= 1.0:
+                if two_cycle < 0.0: 0.0 else: two_cycle
+            else:
+                val m = 2.0 - two_cycle
+                if m < 0.0: 0.0 else: m
         SkTileMode.Decal:
-            if t < 0.0 or t > 1.0: -1.0 else: t
+            if not (t >= 0.0) or not (t <= 1.0): -1.0 else: t
 
 # ============================================================================
 # eval_linear_gradient
@@ -146,7 +157,7 @@ fn eval_linear_gradient(shader: SkShader, x: f64, y: f64) -> SkColor4f:
     val len2 = dx * dx + dy * dy
     val px = x - start.x
     val py = y - start.y
-    val t_raw = if len2 == 0.0: 0.0 else: (px * dx + py * dy) / len2
+    val t_raw = if not (len2 > 0.0) or not _sh_is_finite(len2): 0.0 else: (px * dx + py * dy) / len2
     val t = tile_coord(t_raw, shader.tile_mode)
     interpolate_stops(shader.colors, shader.positions, t)
 
@@ -160,7 +171,7 @@ fn eval_radial_gradient(shader: SkShader, x: f64, y: f64) -> SkColor4f:
     val dx = x - cx
     val dy = y - cy
     val dist = _sqrt(dx * dx + dy * dy)
-    val t_raw = if shader.radius == 0.0: 0.0 else: dist / shader.radius
+    val t_raw = if not (shader.radius > 0.0) or not _sh_is_finite(shader.radius): 0.0 else: dist / shader.radius
     val t = tile_coord(t_raw, shader.tile_mode)
     interpolate_stops(shader.colors, shader.positions, t)
 
@@ -178,9 +189,11 @@ fn eval_conic_gradient(shader: SkShader, x: f64, y: f64) -> SkColor4f:
     val two_pi = 2.0 * MATH_PI
     val relative = angle - start_angle
     val frac = relative / two_pi
-    val floored = frac.to_i64().to_f64()
-    val t_raw = frac - floored
-    val t = if t_raw < 0.0: t_raw + 1.0 else: t_raw
+    val t = if not _sh_is_finite(frac):
+        0.0
+    else:
+        val t_raw = frac - _sh_floor_f64(frac)
+        if t_raw < 0.0: t_raw + 1.0 else: t_raw
     interpolate_stops(shader.colors, shader.positions, t)
 
 # ============================================================================
@@ -281,28 +294,34 @@ fn _fetch_shader_pixel(colors: [SkColor], w: i64, h: i64, px: i64, py: i64) -> S
             _color4f_from_sk_color(colors[idx])
 
 fn eval_image_shader(shader: SkShader, x: f64, y: f64) -> SkColor4f:
+    if not _sh_is_finite(shader.pt0.x) or not _sh_is_finite(shader.pt0.y) or not _sh_is_finite(x) or not _sh_is_finite(y):
+        return _transparent_black()
     val w = shader.pt0.x.to_i64()
     val h = shader.pt0.y.to_i64()
     val n = shader.colors.length()
     if w <= 0 or h <= 0 or n == 0:
         _transparent_black()
     else:
+        val wf = w.to_f64()
+        val hf = h.to_f64()
         # Compute normalised UV [0,1] then apply tiling
-        val u_norm = x / shader.pt0.x
-        val v_norm = y / shader.pt0.y
+        val u_norm = x / wf
+        val v_norm = y / hf
         val u_tiled = tile_coord(u_norm, shader.tile_mode)
         val v_tiled = tile_coord(v_norm, shader.tile_mode)
-        # Decal mode: out-of-range → transparent
-        if u_tiled < 0.0 or v_tiled < 0.0:
+        # Decal mode: out-of-range or NaN → transparent
+        if not (u_tiled >= 0.0) or not (v_tiled >= 0.0):
             _transparent_black()
         else:
-            # Bilinear sample in pixel space
-            val u_px = u_tiled * shader.pt0.x
-            val v_px = v_tiled * shader.pt0.y
-            val x0 = u_px.to_i64()
-            val y0 = v_px.to_i64()
-            val x1 = x0 + 1
-            val y1 = y0 + 1
+            # Bilinear sample in pixel space with edge clamping
+            val u_px = u_tiled * wf
+            val v_px = v_tiled * hf
+            val x0_raw = _sh_floor_f64(u_px).to_i64()
+            val y0_raw = _sh_floor_f64(v_px).to_i64()
+            val x0 = if x0_raw < 0: 0 elif x0_raw >= w: w - 1 else: x0_raw
+            val y0 = if y0_raw < 0: 0 elif y0_raw >= h: h - 1 else: y0_raw
+            val x1 = if x0 + 1 < w: x0 + 1 else: x0
+            val y1 = if y0 + 1 < h: y0 + 1 else: y0
             val tx = u_px - x0.to_f64()
             val ty = v_px - y0.to_f64()
             val c00 = _fetch_shader_pixel(shader.colors, w, h, x0, y0)
