@@ -9,21 +9,20 @@
 # solver applies linear + angular impulses on all three axes for both the
 # normal and both tangent directions.
 #
-# ponytail: SolverBodyStore3D only carries a diagonal inverse inertia
-# (inv_inertia_x/y/z, body-local axes never re-derived from rotation), so
-# angular_term_3d() uses that diagonal directly rather than a full 3x3
-# world-space inertia tensor. Matches the diagonal-tensor approach already
-# used by physics/contact3d.spl elsewhere in this tree. Upgrade to a
-# world-space tensor when OBB/general rotation lands (Phase 6).
+# Inverse inertia is stored as a diagonal in body axes and applied in world
+# space (R * D * transpose(R)) by SolverBodyStore3D.world_inv_inertia_mul.
+# Position correction is linear only and uses inverse mass alone.
 
 use std.common.engine.ids.{NodeId}
 use std.common.math.{math_sqrt, math_abs}
+use std.common.numeric_round.{is_nan_f64, is_inf_f64}
 use std.nogc_async_mut.engine.physics.config.{PhysicsConfig3D, Vec3}
 use std.nogc_async_mut.engine.physics.backend.{PhysicsBackend, select_backend}
 use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
 use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
 use std.nogc_async_mut.engine.physics.events3d.{ContactEvent3D, ContactPairTracker3D}
-use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{collide_sphere_sphere, collide_aabb_aabb_3d, collide_sphere_aabb_3d, NarrowContact3D}
+use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{collide_sphere_sphere, collide_obb_obb_3d, collide_sphere_obb_3d, rotation_matrix_3d, NarrowContact3D}
+use std.nogc_async_mut.engine.physics.broadphase.sweep3d.{SweepBroadphase3D}
 use std.nogc_async_mut.engine.physics.narrowphase.capsule3d.{collide_capsule_obb_3d}
 
 enum ShapeType3D:
@@ -50,6 +49,9 @@ struct Transform3D:
     rot_y: f64
     rot_z: f64
 
+fn _is_finite_positive(v: f64) -> bool:
+    not is_nan_f64(v) and not is_inf_f64(v) and v > 0.0
+
 # 3D cross product, returned as a 3-element array [x, y, z]. Not a tuple —
 # an ordinary value-typed array, matching get_all_dynamic_transforms()'s
 # array-return style elsewhere in this file.
@@ -62,6 +64,7 @@ class PhysicsWorld3D:
     bodies: SolverBodyStore3D
     colliders: [Collider3D]
     collider_count: i64
+    broadphase: SweepBroadphase3D
     constraints: ContactConstraint3DSoA
     pair_tracker: ContactPairTracker3D
     last_events: [ContactEvent3D]
@@ -78,6 +81,7 @@ impl PhysicsWorld3D:
             bodies: SolverBodyStore3D.create(),
             colliders: [],
             collider_count: 0,
+            broadphase: SweepBroadphase3D.create(),
             constraints: ContactConstraint3DSoA.create(),
             pair_tracker: ContactPairTracker3D.create(),
             last_events: [],
@@ -118,6 +122,7 @@ impl PhysicsWorld3D:
             radius: 0.0, half_x: hx, half_y: hy, half_z: hz
         )
         self.colliders.push(c)
+        self.bodies.set_box_inertia(body_idx, hx, hy, hz)
         val idx = self.collider_count
         self.collider_count = self.collider_count + 1
         idx
@@ -134,7 +139,12 @@ impl PhysicsWorld3D:
         self.collider_count = self.collider_count + 1
         idx
 
+    # Resizes the first box collider of the node and, for a dynamic body, its
+    # inertia; mass and velocities are kept. False, with nothing changed, when
+    # the node has no box collider or an extent is not finite and positive.
     me resize_box_collider(node_id: NodeId, hx: f64, hy: f64, hz: f64) -> bool:
+        if not _is_finite_positive(hx) or not _is_finite_positive(hy) or not _is_finite_positive(hz):
+            return false
         val target = node_id.to_index()
         var i: i64 = 0
         while i < self.collider_count:
@@ -149,6 +159,7 @@ impl PhysicsWorld3D:
                     half_y: hy,
                     half_z: hz
                 )
+                self.bodies.set_box_inertia(old.body_index, hx, hy, hz)
                 return true
             i = i + 1
         false
@@ -205,32 +216,65 @@ impl PhysicsWorld3D:
     me events() -> [ContactEvent3D]:
         self.last_events
 
+    # Contacts of all pairs whose bounds overlap, in collider order.
     me detect_contacts():
+        self.constraints.clear()
+        self.refresh_bounds()
+        for pair in self.broadphase.candidate_pairs():
+            self.add_contact(pair.0, pair.1)
+
+    # The oracle for detect_contacts: tests every pair.
+    me detect_contacts_bruteforce():
         self.constraints.clear()
         var i = 0
         while i < self.collider_count:
             var j = i + 1
             while j < self.collider_count:
-                val ca = self.colliders[i]
-                val cb = self.colliders[j]
-                val ai = ca.body_index
-                val bi = cb.body_index
-                if self.bodies.inv_mass[ai] == 0.0 and self.bodies.inv_mass[bi] == 0.0:
-                    j = j + 1
-                    continue
-                val contact = self.collide_3d(ca, cb)
-                if contact.has_contact:
-                    self.constraints.add(
-                        ai, bi,
-                        contact.normal_x, contact.normal_y, contact.normal_z,
-                        contact.point_x, contact.point_y, contact.point_z,
-                        contact.penetration,
-                        self.config.restitution,
-                        self.config.friction,
-                        contact.feature_id_a, contact.feature_id_b
-                    )
+                if self.is_movable(self.colliders[i]) or self.is_movable(self.colliders[j]):
+                    self.add_contact(i, j)
                 j = j + 1
             i = i + 1
+
+    # Pairs that the last detect_contacts passed to the narrow phase.
+    fn broadphase_candidate_count() -> i64:
+        self.broadphase.candidate_count
+
+    fn is_movable(c: Collider3D) -> bool:
+        self.bodies.inv_mass[c.body_index] != 0.0
+
+    # World bounds of every collider as the narrow phase sees it: boxes turn with
+    # their body, capsules always stand upright.
+    me refresh_bounds():
+        self.broadphase.clear_bounds()
+        for c in self.colliders:
+            val b = c.body_index
+            var ex = c.half_x
+            var ey = c.half_y
+            var ez = c.half_z
+            if c.shape_type == ShapeType3D.Capsule:
+                ey = c.half_y + c.radius
+            elif c.shape_type == ShapeType3D.Box:
+                val r = rotation_matrix_3d(self.bodies.rot_w[b], self.bodies.rot_x[b], self.bodies.rot_y[b], self.bodies.rot_z[b])
+                ex = math_abs(r[0]) * c.half_x + math_abs(r[1]) * c.half_y + math_abs(r[2]) * c.half_z
+                ey = math_abs(r[3]) * c.half_x + math_abs(r[4]) * c.half_y + math_abs(r[5]) * c.half_z
+                ez = math_abs(r[6]) * c.half_x + math_abs(r[7]) * c.half_y + math_abs(r[8]) * c.half_z
+            self.broadphase.push_bounds(self.is_movable(c), self.bodies.pos_x[b], self.bodies.pos_y[b], self.bodies.pos_z[b], ex, ey, ez)
+
+    # Runs the narrow phase on colliders i and j and stores a contact if they touch.
+    me add_contact(i: i64, j: i64):
+        val ca = self.colliders[i]
+        val cb = self.colliders[j]
+        val contact = self.collide_3d(ca, cb)
+        if contact.has_contact:
+            self.constraints.add(
+                ca.body_index, cb.body_index,
+                contact.normal_x, contact.normal_y, contact.normal_z,
+                contact.point_x, contact.point_y, contact.point_z,
+                contact.penetration,
+                self.config.restitution,
+                self.config.friction,
+                contact.feature_id_a, contact.feature_id_b
+            )
 
     me collide_3d(ca: Collider3D, cb: Collider3D) -> NarrowContact3D:
         val ax = self.bodies.pos_x[ca.body_index]
@@ -242,12 +286,27 @@ impl PhysicsWorld3D:
         if ca.shape_type == ShapeType3D.Sphere and cb.shape_type == ShapeType3D.Sphere:
             return collide_sphere_sphere(ax, ay, az, ca.radius, bx, by, bz, cb.radius)
         if ca.shape_type == ShapeType3D.Box and cb.shape_type == ShapeType3D.Box:
-            return collide_aabb_aabb_3d(ax, ay, az, ca.half_x, ca.half_y, ca.half_z, bx, by, bz, cb.half_x, cb.half_y, cb.half_z)
+            return collide_obb_obb_3d(
+                ax, ay, az, ca.half_x, ca.half_y, ca.half_z,
+                self.bodies.rot_w[ca.body_index], self.bodies.rot_x[ca.body_index],
+                self.bodies.rot_y[ca.body_index], self.bodies.rot_z[ca.body_index],
+                bx, by, bz, cb.half_x, cb.half_y, cb.half_z,
+                self.bodies.rot_w[cb.body_index], self.bodies.rot_x[cb.body_index],
+                self.bodies.rot_y[cb.body_index], self.bodies.rot_z[cb.body_index]
+            )
         if ca.shape_type == ShapeType3D.Box and cb.shape_type == ShapeType3D.Sphere:
             # Helper normal points box -> sphere == a -> b here.
-            return collide_sphere_aabb_3d(bx, by, bz, cb.radius, ax, ay, az, ca.half_x, ca.half_y, ca.half_z)
+            return collide_sphere_obb_3d(
+                bx, by, bz, cb.radius, ax, ay, az, ca.half_x, ca.half_y, ca.half_z,
+                self.bodies.rot_w[ca.body_index], self.bodies.rot_x[ca.body_index],
+                self.bodies.rot_y[ca.body_index], self.bodies.rot_z[ca.body_index]
+            )
         if ca.shape_type == ShapeType3D.Sphere and cb.shape_type == ShapeType3D.Box:
-            val c = collide_sphere_aabb_3d(ax, ay, az, ca.radius, bx, by, bz, cb.half_x, cb.half_y, cb.half_z)
+            val c = collide_sphere_obb_3d(
+                ax, ay, az, ca.radius, bx, by, bz, cb.half_x, cb.half_y, cb.half_z,
+                self.bodies.rot_w[cb.body_index], self.bodies.rot_x[cb.body_index],
+                self.bodies.rot_y[cb.body_index], self.bodies.rot_z[cb.body_index]
+            )
             if not c.has_contact:
                 return c
             # Flip: helper normal is box -> sphere, solver wants a -> b.
@@ -305,14 +364,20 @@ impl PhysicsWorld3D:
         [self.bodies.vel_x[idx] + c[0], self.bodies.vel_y[idx] + c[1], self.bodies.vel_z[idx] + c[2]]
 
     # Angular contribution to the effective mass along direction d for
-    # body `idx`: d . ((Iinv * (r x d)) x r), diagonal inertia tensor.
+    # body `idx`: d . ((Iinv * (r x d)) x r), with the
+    # world-space inverse inertia.
     me angular_term_3d(idx: i64, rx: f64, ry: f64, rz: f64, dx: f64, dy: f64, dz: f64) -> f64:
         val r_cross_d = vec3_cross(rx, ry, rz, dx, dy, dz)
-        val ix = self.bodies.inv_inertia_x[idx] * r_cross_d[0]
-        val iy = self.bodies.inv_inertia_y[idx] * r_cross_d[1]
-        val iz = self.bodies.inv_inertia_z[idx] * r_cross_d[2]
-        val ang = vec3_cross(ix, iy, iz, rx, ry, rz)
+        val spin = self.bodies.world_inv_inertia_mul(idx, r_cross_d[0], r_cross_d[1], r_cross_d[2])
+        val ang = vec3_cross(spin[0], spin[1], spin[2], rx, ry, rz)
         ang[0] * dx + ang[1] * dy + ang[2] * dz
+
+    # Applies an angular impulse to body `idx`.
+    me add_spin_3d(idx: i64, lx: f64, ly: f64, lz: f64):
+        val spin = self.bodies.world_inv_inertia_mul(idx, lx, ly, lz)
+        self.bodies.ang_vel_x[idx] = self.bodies.ang_vel_x[idx] + spin[0]
+        self.bodies.ang_vel_y[idx] = self.bodies.ang_vel_y[idx] + spin[1]
+        self.bodies.ang_vel_z[idx] = self.bodies.ang_vel_z[idx] + spin[2]
 
     me solve_velocity_inline_3d(iterations: i64):
         var iter = 0
@@ -367,14 +432,10 @@ impl PhysicsWorld3D:
                     self.bodies.vel_z[b] = self.bodies.vel_z[b] + jz * self.bodies.inv_mass[b]
 
                     val ra_cross_j = vec3_cross(ra_x, ra_y, ra_z, jx, jy, jz)
-                    self.bodies.ang_vel_x[a] = self.bodies.ang_vel_x[a] - ra_cross_j[0] * self.bodies.inv_inertia_x[a]
-                    self.bodies.ang_vel_y[a] = self.bodies.ang_vel_y[a] - ra_cross_j[1] * self.bodies.inv_inertia_y[a]
-                    self.bodies.ang_vel_z[a] = self.bodies.ang_vel_z[a] - ra_cross_j[2] * self.bodies.inv_inertia_z[a]
+                    self.add_spin_3d(a, -ra_cross_j[0], -ra_cross_j[1], -ra_cross_j[2])
 
                     val rb_cross_j = vec3_cross(rb_x, rb_y, rb_z, jx, jy, jz)
-                    self.bodies.ang_vel_x[b] = self.bodies.ang_vel_x[b] + rb_cross_j[0] * self.bodies.inv_inertia_x[b]
-                    self.bodies.ang_vel_y[b] = self.bodies.ang_vel_y[b] + rb_cross_j[1] * self.bodies.inv_inertia_y[b]
-                    self.bodies.ang_vel_z[b] = self.bodies.ang_vel_z[b] + rb_cross_j[2] * self.bodies.inv_inertia_z[b]
+                    self.add_spin_3d(b, rb_cross_j[0], rb_cross_j[1], rb_cross_j[2])
 
                     val max_friction = math_abs(new_lambda) * self.constraints.friction[ci]
 
@@ -437,14 +498,10 @@ impl PhysicsWorld3D:
         self.bodies.vel_z[b] = self.bodies.vel_z[b] + jz * self.bodies.inv_mass[b]
 
         val ra_cross_j = vec3_cross(ra_x, ra_y, ra_z, jx, jy, jz)
-        self.bodies.ang_vel_x[a] = self.bodies.ang_vel_x[a] - ra_cross_j[0] * self.bodies.inv_inertia_x[a]
-        self.bodies.ang_vel_y[a] = self.bodies.ang_vel_y[a] - ra_cross_j[1] * self.bodies.inv_inertia_y[a]
-        self.bodies.ang_vel_z[a] = self.bodies.ang_vel_z[a] - ra_cross_j[2] * self.bodies.inv_inertia_z[a]
+        self.add_spin_3d(a, -ra_cross_j[0], -ra_cross_j[1], -ra_cross_j[2])
 
         val rb_cross_j = vec3_cross(rb_x, rb_y, rb_z, jx, jy, jz)
-        self.bodies.ang_vel_x[b] = self.bodies.ang_vel_x[b] + rb_cross_j[0] * self.bodies.inv_inertia_x[b]
-        self.bodies.ang_vel_y[b] = self.bodies.ang_vel_y[b] + rb_cross_j[1] * self.bodies.inv_inertia_y[b]
-        self.bodies.ang_vel_z[b] = self.bodies.ang_vel_z[b] + rb_cross_j[2] * self.bodies.inv_inertia_z[b]
+        self.add_spin_3d(b, rb_cross_j[0], rb_cross_j[1], rb_cross_j[2])
 
     me solve_position_inline_3d(iterations: i64, baumgarte: f64, slop: f64):
         var iter = 0
