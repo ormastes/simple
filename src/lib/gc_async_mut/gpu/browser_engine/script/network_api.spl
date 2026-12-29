@@ -63,9 +63,20 @@ pub fn fetch_create_request(url: text, method: text) -> ScriptFetchRequest:
     """Create a new fetch request."""
     ScriptFetchRequest(url: url, method: method, headers: [], body: "")
 
+val _FETCH_MAX_HEADERS: i32 = 128
+val _FETCH_MAX_HEADER_BYTES: i64 = 8192
+val _WS_MAX_QUEUE_MESSAGES: i32 = 1024
+val _WS_MAX_MESSAGE_BYTES: i64 = 1048576
+val _WS_MAX_CLOSE_REASON_BYTES: i64 = 123
+val _WS_I32_MAX: i64 = 2147483647
+
 pub fn fetch_set_header(req: ScriptFetchRequest, name: text, value: text) -> ScriptFetchRequest:
     """Add a header to the fetch request."""
     if fetch_header_is_forbidden(name, value):
+        return req
+    if req.headers.len() / 2 >= _FETCH_MAX_HEADERS:
+        return req
+    if name.byte_len() > _FETCH_MAX_HEADER_BYTES or value.byte_len() > _FETCH_MAX_HEADER_BYTES:
         return req
     var next = req
     next.headers.push(name)
@@ -73,7 +84,8 @@ pub fn fetch_set_header(req: ScriptFetchRequest, name: text, value: text) -> Scr
     next
 
 fn fetch_header_is_forbidden(name: text, value: text) -> bool:
-    if name.contains("\r") or name.contains("\n") or value.contains("\r") or value.contains("\n"):
+    if (name.contains("\r") or name.contains("\n") or name.contains("\u0000") or
+        value.contains("\r") or value.contains("\n") or value.contains("\u0000")):
         return true
     val lower = name.trim().to_lower()
     if lower == "" or lower == "connection" or lower == "content-length" or
@@ -146,8 +158,10 @@ fn script_headers_from_text(headers_text: text) -> [text]:
     var out: [text] = []
     val lines = headers_text.split("\n")
     for line in lines:
+        if out.len() / 2 >= _FETCH_MAX_HEADERS:
+            break
         val trimmed = line.trim()
-        if trimmed == "":
+        if trimmed == "" or trimmed.contains("\u0000") or trimmed.contains("\r"):
             continue
         val sep = trimmed.index_of(":")
         if sep < 0:
@@ -225,11 +239,16 @@ pub fn websocket_connect_with_protocols(url: text, protocols: [text]) -> WebSock
     )
 
 fn websocket_url_is_valid(url: text) -> bool:
+    if url.contains("\r") or url.contains("\n") or url.contains("\u0000") or url.contains(" ") or url.contains("\t"):
+        return false
     (url.starts_with("ws://") or url.starts_with("wss://")) and not url.contains("#")
 
 fn websocket_select_protocol(protocols: [text]) -> text:
     for protocol in protocols:
-        if protocol != "" and protocol == protocol.trim() and not protocol.contains(" "):
+        if (protocol != "" and protocol == protocol.trim() and
+            not protocol.contains(" ") and not protocol.contains("\t") and
+            not protocol.contains(",") and not protocol.contains("\r") and
+            not protocol.contains("\n") and not protocol.contains("\u0000")):
             return protocol
     ""
 
@@ -241,8 +260,12 @@ pub fn websocket_send(ws: WebSocketConnection, msg: text) -> WebSocketConnection
     var next = ws
     if next.ready_state != WEBSOCKET_OPEN:
         return next
+    val msg_bytes = msg.byte_len()
+    if next.messages.len() >= _WS_MAX_QUEUE_MESSAGES or msg_bytes > _WS_MAX_MESSAGE_BYTES:
+        return next
     next.messages.push(msg)
-    next.buffered_amount = next.buffered_amount + msg.len()
+    val next_buffered = next.buffered_amount.to_i64() + msg_bytes
+    next.buffered_amount = if next_buffered > _WS_I32_MAX: _WS_I32_MAX.to_i32() else: next_buffered.to_i32()
     next
 
 pub fn websocket_close(ws: WebSocketConnection) -> WebSocketConnection:
@@ -253,7 +276,11 @@ pub fn websocket_close_with_code(ws: WebSocketConnection, code: i32, reason: tex
     var next = ws
     next.state = "closed"
     next.ready_state = WEBSOCKET_CLOSED
-    if code == 1000 or (code >= 3000 and code <= 4999):
+    val reason_safe = (
+        reason.byte_len() <= _WS_MAX_CLOSE_REASON_BYTES and
+        not reason.contains("\r") and not reason.contains("\n") and not reason.contains("\u0000")
+    )
+    if (code == 1000 or (code >= 3000 and code <= 4999)) and reason_safe:
         next.close_code = code
         next.close_reason = reason
         next.close_was_clean = true
@@ -266,6 +293,10 @@ pub fn websocket_close_with_code(ws: WebSocketConnection, code: i32, reason: tex
 pub fn websocket_queue_received(ws: WebSocketConnection, msg: text) -> WebSocketConnection:
     var next = ws
     if next.ready_state != WEBSOCKET_OPEN:
+        return next
+    if next.received_messages.len() >= _WS_MAX_QUEUE_MESSAGES:
+        return next
+    if msg.byte_len() > _WS_MAX_MESSAGE_BYTES:
         return next
     next.received_messages.push(msg)
     next
