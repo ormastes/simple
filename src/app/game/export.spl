@@ -218,11 +218,29 @@ fn _app_import(line: text) -> text:
             t = t.substring(prefix.byte_len(), t.byte_len()).trim()
     if t == line.trim() or not t.starts_with("app."):
         return ""
-    t.split(".{")[0].split(".*")[0].split(" ")[0].split("#")[0]
+    t.split(".{")[0].split(".*")[0].split(" ")[0].split("\t")[0].split("#")[0]
+
+# True when module is a safe dotted identifier under app (no traversal or path separators).
+fn _is_safe_app_module(module: text) -> bool:
+    if not module.starts_with("app."):
+        return false
+    for seg in module.split("."):
+        if seg == "":
+            return false
+        var i: i64 = 0
+        while i < seg.byte_len():
+            val ch = seg.substring(i, i + 1)
+            val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+            if not ok:
+                return false
+            i = i + 1
+    true
 
 # File of an app module under root ("app/..."), or "" when it is not there.
 # The last segment of `use app.a.b` can also be a name inside app.a.
 fn _app_module_file(root: text, module: text) -> text:
+    if root == "" or not _is_safe_app_module(module):
+        return ""
     val rel = module.replace(".", "/")
     var cands: [text] = ["{rel}.spl", "{rel}/__init__.spl"]
     val outer = _game_export_parent_dir(rel)
@@ -230,7 +248,7 @@ fn _app_module_file(root: text, module: text) -> text:
         cands.push("{outer}.spl")
         cands.push("{outer}/__init__.spl")
     for c in cands:
-        if file_exists("{root}/{c}"):
+        if file_is_regular_no_follow("{root}/{c}"):
             return c
     ""
 
@@ -252,6 +270,10 @@ fn _reached_app_modules(entry_spl: text, sdk_src: text) -> Result<[text], text>:
                 return Err("error[GAME-EXPORT-009]: '{here}' has a relative import; export follows only `use app.…`")
             val module = _app_import(line)
             if module != "":
+                if not _is_safe_app_module(module):
+                    return Err("error[GAME-EXPORT-009]: invalid app module path '{module}' imported by '{here}'")
+                if sdk_src == "":
+                    return Err("error[GAME-EXPORT-009]: cannot resolve SDK root for module '{module}' imported by '{here}'")
                 val found = _app_module_file(sdk_src, module)
                 if found == "":
                     return Err("error[GAME-EXPORT-009]: module '{module}' imported by '{here}' is not in the SDK at '{sdk_src}/app'")
@@ -314,7 +336,7 @@ fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
             print "error[GAME-EXPORT-004]: no admitted self-hosted native-build compiler available on host (run bootstrap first or omit --aot for portable desktop bundle)"
             return 2
 
-    val sdk_src = "{lib_dir}/.."
+    val sdk_src = if lib_dir == "": "" else: "{lib_dir}/.."
     val app_modules = match _reached_app_modules(entry_spl, sdk_src):
         case Err(msg):
             print "{msg} (exit 2)"
