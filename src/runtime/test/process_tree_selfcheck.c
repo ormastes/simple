@@ -144,6 +144,9 @@ int main(void) {
     /* 7. Birth identity and parent-death signal arms. */
     CHECK(rt_proc_start_time((int64_t)getpid()) > 0, "start time of self is non-zero");
     CHECK(rt_proc_start_time(0) == 0, "start time of pid 0 is 0");
+    CHECK(rt_process_start_identity((int64_t)getpid()) == rt_proc_start_time((int64_t)getpid()),
+          "rt_process_start_identity matches rt_proc_start_time for self");
+    CHECK(rt_process_start_identity(0) == 0, "rt_process_start_identity of pid 0 is 0");
     pid_t probe = fork();
     if (probe == 0) {
         int64_t arm = rt_child_set_pdeathsig(SIGKILL);
