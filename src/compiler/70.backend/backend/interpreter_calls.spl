@@ -2355,6 +2355,123 @@ impl InterpreterBackendImpl:
                 if interp_bindings_have_narrow(tp_bindings):
                     callee_ctx.env.has_generic_narrow_types = true
         self.record_untyped_arg_value_types_v1(fn_.params, hir_args, param_offset, caller_ctx, callee_ctx)
+        if caller_ctx.env.array_accessor != "":
+            val call_acc = caller_ctx.env.array_accessor
+            if call_acc.ends_with(":ok") or call_acc == "some":
+                caller_ctx.env.take_array_accessor()
+            elif hir_args.len() > 0:
+                var clear_call_acc = false
+                var has_named_args = false
+                for raw_chk in hir_args:
+                    val chk_a: HirCallArg = raw_chk
+                    if chk_a.has_name and chk_a.name != "":
+                        has_named_args = true
+                        break
+                val n_check = if has_named_args: 0 else: hir_args.len()
+                var ai = 0
+                while ai < n_check:
+                    val pi = param_offset + ai
+                    if pi < fn_.params.len() and pi < args.len():
+                        val av = args[pi]
+                        var av_is_absent_res = false
+                        match av:
+                            case Value.Result(aok, aerr):
+                                if val hov = aok:
+                                    if interp_absent(hov): av_is_absent_res = true
+                                if val hev = aerr:
+                                    if interp_absent(hev): av_is_absent_res = true
+                            case Value.Option(aopt):
+                                if val hinner = aopt:
+                                    match hinner:
+                                        case Value.Result(aok2, aerr2):
+                                            if val hov2 = aok2:
+                                                if interp_absent(hov2): av_is_absent_res = true
+                                            if val hev2 = aerr2:
+                                                if interp_absent(hev2): av_is_absent_res = true
+                                        case _: ()
+                                else:
+                                    if rt_heap_ref_wellformed(fn_.params[pi].type_) and interp_is_plain_slot(fn_.params[pi].type_, callee_ctx):
+                                        av_is_absent_res = true
+                            case Value.Nil:
+                                if rt_heap_ref_wellformed(fn_.params[pi].type_) and interp_is_plain_slot(fn_.params[pi].type_, callee_ctx):
+                                    av_is_absent_res = true
+                            case _: ()
+                        if av_is_absent_res:
+                            var cur_ae = hir_args[ai].value
+                            var ae_has_acc = interp_is_accessor_call(cur_ae)
+                            var ae_depth = 0
+                            while not ae_has_acc and ae_depth < 8:
+                                var next_ae: HirExpr? = None
+                                match cur_ae.kind:
+                                    case HirExprKind.Call(acal, aargs, _):
+                                        if aargs.len() == 1:
+                                            val aname = match acal.kind:
+                                                case HirExprKind.NamedVar(_, an): an
+                                                case HirExprKind.Var(as_): resolve_sym_name(as_, caller_ctx)
+                                                case _: ""
+                                            if aname == "Ok" or aname == "Err" or aname == "Some":
+                                                next_ae = Some(aargs[0].value)
+                                    case HirExprKind.MethodCall(_, amn, aargs, _):
+                                        if (amn == "Ok" or amn == "Err" or amn == "Some") and aargs.len() == 1:
+                                            next_ae = Some(aargs[0].value)
+                                    case HirExprKind.EnumLit(_, avar, apay):
+                                        if avar == "Ok" or avar == "Err" or avar == "Some":
+                                            if val ap = apay:
+                                                match ap:
+                                                    case HirEnumPayload.Tuple(aex):
+                                                        if aex.len() == 1:
+                                                            next_ae = Some(aex[0])
+                                                    case _: ()
+                                    case _: ()
+                                if val nae = next_ae:
+                                    cur_ae = nae
+                                    ae_has_acc = interp_is_accessor_call(cur_ae)
+                                    ae_depth = ae_depth + 1
+                                else:
+                                    break
+                            if not ae_has_acc:
+                                clear_call_acc = true
+                            break
+                    ai = ai + 1
+                if has_named_args:
+                    var ni = 0
+                    while ni < hir_args.len():
+                        val nh = hir_args[ni]
+                        var nh_e = nh.value
+                        var nh_acc = interp_is_accessor_call(nh_e)
+                        var nh_d = 0
+                        while not nh_acc and nh_d < 8:
+                            var next_nh: HirExpr? = None
+                            match nh_e.kind:
+                                case HirExprKind.Call(ncal, nargs, _):
+                                    if nargs.len() == 1:
+                                        val nname = match ncal.kind:
+                                            case HirExprKind.NamedVar(_, nn): nn
+                                            case HirExprKind.Var(ns): resolve_sym_name(ns, caller_ctx)
+                                            case _: ""
+                                        if nname == "Ok" or nname == "Err" or nname == "Some":
+                                            next_nh = Some(nargs[0].value)
+                                case HirExprKind.MethodCall(_, nmn, nargs, _):
+                                    if (nmn == "Ok" or nmn == "Err" or nmn == "Some") and nargs.len() == 1:
+                                        next_nh = Some(nargs[0].value)
+                                case _: ()
+                            if val nnh = next_nh:
+                                nh_e = nnh
+                                nh_acc = interp_is_accessor_call(nh_e)
+                                nh_d = nh_d + 1
+                            else:
+                                break
+                        if not nh_acc and (param_offset + ni) < args.len():
+                            match args[param_offset + ni]:
+                                case Value.Result(nok, nerr):
+                                    if val hnok = nok:
+                                        if interp_absent(hnok): clear_call_acc = true
+                                    if val hnerr = nerr:
+                                        if interp_absent(hnerr): clear_call_acc = true
+                                case _: ()
+                        ni = ni + 1
+                if clear_call_acc:
+                    caller_ctx.env.take_array_accessor()
         for raw_arg in hir_args:
             val arg: HirCallArg = raw_arg
             if arg.has_name and arg.name != "":
@@ -2584,6 +2701,50 @@ impl InterpreterBackendImpl:
                             return Err(BackendError.type_error("[E-NAMED-ARG-FUNCTION-VALUE] argument names are not allowed when calling a lambda or function value (`{harg.name}:`)", Some(harg.span)))
                     self.validate_param_args_contextual_integers(c_t.params, hir_args, 0, ctx)?
                     self.record_untyped_arg_value_types_v1(c_t.params, hir_args, 0, ctx, ctx)
+                    if ctx.env.array_accessor != "":
+                        val cl_acc = ctx.env.array_accessor
+                        if cl_acc.ends_with(":ok") or cl_acc == "some":
+                            ctx.env.take_array_accessor()
+                        elif hir_args.len() > 1:
+                            var ci = 0
+                            while ci < hir_args.len() and ci < args.len():
+                                var c_abs = false
+                                match args[ci]:
+                                    case Value.Result(cok, cerr):
+                                        if val hcok = cok:
+                                            if interp_absent(hcok): c_abs = true
+                                        if val hcerr = cerr:
+                                            if interp_absent(hcerr): c_abs = true
+                                    case _: ()
+                                if c_abs:
+                                    var ce = hir_args[ci].value
+                                    var ce_acc = interp_is_accessor_call(ce)
+                                    var cd = 0
+                                    while not ce_acc and cd < 8:
+                                        var next_ce: HirExpr? = None
+                                        match ce.kind:
+                                            case HirExprKind.Call(ccal, cargs, _):
+                                                if cargs.len() == 1:
+                                                    val cn = match ccal.kind:
+                                                        case HirExprKind.NamedVar(_, cnn): cnn
+                                                        case HirExprKind.Var(cs): resolve_sym_name(cs, ctx)
+                                                        case _: ""
+                                                    if cn == "Ok" or cn == "Err" or cn == "Some":
+                                                        next_ce = Some(cargs[0].value)
+                                            case HirExprKind.MethodCall(_, cmn, cargs, _):
+                                                if (cmn == "Ok" or cmn == "Err" or cmn == "Some") and cargs.len() == 1:
+                                                    next_ce = Some(cargs[0].value)
+                                            case _: ()
+                                        if val nce = next_ce:
+                                            ce = nce
+                                            ce_acc = interp_is_accessor_call(ce)
+                                            cd = cd + 1
+                                        else:
+                                            break
+                                    if not ce_acc:
+                                        ctx.env.take_array_accessor()
+                                    break
+                                ci = ci + 1
                 self.call_closure(c_t, args, ctx)
 
             case _:
@@ -2748,8 +2909,11 @@ impl InterpreterBackendImpl:
             val param_type_wellformed = rt_heap_ref_wellformed(param.type_)
             val eff_param_type: HirType = if has_active_tp and param_type_wellformed: interp_subst_hir_type(param.type_, active_tp_opt.unwrap()) else: param.type_
             var bound = value
-            if param_has_decl and param_type_wellformed and (interp_is_option(bound) or interp_absent(bound)):
-                val opened_param = interp_open_into(bound, param.type_, ctx, fn_.span)
+            val param_needs_open = match bound:
+                case Value.Option(_) | Value.Nil | Value.Result(_, _): true
+                case _: false
+            if param_has_decl and param_type_wellformed and param_needs_open:
+                val opened_param = interp_open_into(bound, eff_param_type, ctx, fn_.span)
                 if opened_param.is_err():
                     interp_vs_frame_pop(frame_depth)
                     ctx.env.spy_active_fn = prev_spy_fn
@@ -4247,7 +4411,10 @@ impl InterpreterBackendImpl:
             val param = closure.params[i]
             val tracked_param_ty: HirType? = if rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
             var bound = args[i]
-            if rt_heap_ref_wellformed(param.type_) and (interp_is_option(bound) or interp_absent(bound)):
+            val cparam_needs_open = match bound:
+                case Value.Option(_) | Value.Nil | Value.Result(_, _): true
+                case _: false
+            if rt_heap_ref_wellformed(param.type_) and cparam_needs_open:
                 val opened_cparam = interp_open_into(bound, param.type_, ctx, closure.body.span)
                 if opened_cparam.is_err():
                     ctx.env.leave_frame(frame_depth, caller_base)
@@ -4444,22 +4611,29 @@ impl InterpreterBackendImpl:
         ctx.env.last_body_early_return = returned
         if not has_return_type:
             return Ok(result)
+        val eff_ret_ty: HirType = if ctx.env.has_active_type_params(): interp_subst_env_type(fn_.return_type, ctx) else: fn_.return_type
         if not interp_is_option(result):
-            if interp_absent(result) and not env_is_float(fn_.return_type) and not interp_scalar_result_mismatch_v1(result, fn_.return_type):
-                return interp_open_into(result, fn_.return_type, ctx, fn_.span)
+            match result:
+                case Value.Result(_, _):
+                    return interp_open_into(result, eff_ret_ty, ctx, fn_.span)
+                case _: ()
+            if interp_absent(result) and not env_is_float(eff_ret_ty) and not interp_scalar_result_mismatch_v1(result, eff_ret_ty):
+                return interp_open_into(result, eff_ret_ty, ctx, fn_.span)
             return Ok(result)
         val accessor = ctx.env.take_array_accessor()
         if accessor != "":
             val tail = interp_block_tail_expr(fn_.body)
             val is_direct = returned or (tail.is_some() and interp_is_accessor_call(tail.unwrap()))
-            val opens = match fn_.return_type.kind:
+            val opens = match eff_ret_ty.kind:
                 case HirTypeKind.TypeParam(_, _): true
-                case _: interp_is_plain_slot(fn_.return_type, ctx)
+                case _: interp_is_plain_slot(eff_ret_ty, ctx)
             if is_direct and opens:
                 if interp_absent(result):
                     return Err(BackendError.runtime_error(interp_accessor_absent_message(accessor, "access"), Some(fn_.span)))
                 return Ok(interp_present_inner(result))
-        interp_open_into(result, fn_.return_type, ctx, fn_.span)
+            if not opens:
+                ctx.env.mark_array_accessor(accessor)
+        interp_open_into(result, eff_ret_ty, ctx, fn_.span)
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_call_builtin", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     fn try_call_builtin(name: text, args: [Value]) -> Result<Value, BackendError>?:
