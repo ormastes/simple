@@ -37,7 +37,7 @@ use compiler.backend.llvm_native_link_hosted_support.{compile_entry_point_c}
 use compiler.backend.simpleos_sysroot_receipt.{simpleos_sysroot_validate_sdk_v1, simpleos_sdk_canonical_arch_v1}
 use compiler.backend.linker.native_link_result.{NativeLinkSuccessV1, native_link_success_v1, native_link_output_v1}
 use compiler.backend.simpleos_native_symbols.{simpleos_user_link_arch, simpleos_user_sysroot, simpleos_user_entry_clang_target, simpleos_user_c_flags, simpleos_user_link_args_for_arch, simpleos_user_link_inputs_for_arch, simpleos_x86_64_sysroot,simpleos_x86_64_user_link_inputs, compile_simpleos_x86_64_c, simpleos_x86_64_c_flags, simpleos_x86_64_clang, compile_simpleos_arm64, simpleos_spl_start_symbol, simpleos_x86_64_entry_defsym_v1, simpleos_qualified_to_bare_defsyms, simpleos_x86_32_effective_linker_script_v1, simpleos_x86_32_boot_dir_v1, simpleos_x86_32_clang_flags}
-use compiler.backend.simpleos_native_guards.{simpleos_entry_key, simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, simpleos_module_init_symbols, simpleos_module_init_caller_source, simpleos_module_init_caller_source_for_symbol}
+use compiler.backend.simpleos_native_guards.{simpleos_entry_key, simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, simpleos_module_init_symbols, simpleos_order_module_init_symbols_v1, simpleos_module_init_caller_source, simpleos_module_init_caller_source_for_symbol}
 
 fn _simpleos_internal_requested() -> bool:
     simpleos_uses_internal_linker()
@@ -63,11 +63,11 @@ fn _simpleos_internal_link_with_engine_v1(objects: [text], archives: [text], out
 # sysroot built by scripts/os/simpleos-sysroot-{aarch64,riscv64}.shs
 # (crt0.o, libsimpleos_all.a, share/simpleos/simpleos.ld) with ld.lld.
 # @allow(primitive_api) Internal native-link orchestrator boundary uses the same raw verbosity/optimization inputs as the existing per-architecture linkers; retyping requires the shared native-link API migration.
-pub fn link_simpleos_user(arch: text, user_objects: [text], output: text, verbose: bool, opt_level: i64) -> Result<text, text>:
-    native_link_output_v1(link_simpleos_user_with_engine_v1(arch, user_objects, output, verbose, opt_level))
+pub fn link_simpleos_user(arch: text, user_objects: [text], output: text, verbose: bool, opt_level: i64, preferred_init_order: [text] = []) -> Result<text, text>:
+    native_link_output_v1(link_simpleos_user_with_engine_v1(arch, user_objects, output, verbose, opt_level, preferred_init_order))
 
 # @allow(primitive_api) Same existing native-link verbosity/optimization boundary; engine identity follows completed execution only.
-pub fn link_simpleos_user_with_engine_v1(arch: text, user_objects: [text], output: text, verbose: bool, opt_level: i64) -> Result<NativeLinkSuccessV1, text>:
+pub fn link_simpleos_user_with_engine_v1(arch: text, user_objects: [text], output: text, verbose: bool, opt_level: i64, preferred_init_order: [text] = []) -> Result<NativeLinkSuccessV1, text>:
     if arch != "aarch64" and arch != "riscv64" and arch != "i686" and arch != "arm32" and arch != "riscv32":
         return Err("SimpleOS user link: unsupported architecture '{arch}'")
     val sysroot = simpleos_user_sysroot(arch)
@@ -91,7 +91,7 @@ pub fn link_simpleos_user_with_engine_v1(arch: text, user_objects: [text], outpu
     val entry_object = match entry_result:
         case Ok(path): path
         case Err(e): return Err("SimpleOS {arch} entry compilation failed: {e}")
-    val module_init_names = simpleos_module_init_symbols(user_objects)
+    val module_init_names = simpleos_order_module_init_symbols_v1(simpleos_module_init_symbols(user_objects), preferred_init_order)
     var init_o = ""
     if module_init_names.len() > 0:
         if not dir_create_all("build/os"):
@@ -175,9 +175,9 @@ fn _simpleos_raw_start_symbol(user_objects: [text]) -> text:
                 return symbol.name
     ""
 
-fn link_simpleos_arm64(user_objects: [text], output: text, verbose: bool, opt_level: i64) -> Result<text, text>:
+fn link_simpleos_arm64(user_objects: [text], output: text, verbose: bool, opt_level: i64, preferred_init_order: [text] = []) -> Result<text, text>:
     if simpleos_user_link_arch(env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? "") == "aarch64":
-        return link_simpleos_user("aarch64", user_objects, output, verbose, opt_level)
+        return link_simpleos_user("aarch64", user_objects, output, verbose, opt_level, preferred_init_order)
     val pid = getpid()
     val configured_script = env_get("SIMPLE_NATIVE_BUILD_LINKER_SCRIPT") ?? ""
     val linker_script = if configured_script != "": configured_script else: "examples/09_embedded/simple_os/arch/arm64/linker.ld"
@@ -264,7 +264,7 @@ fn link_simpleos_arm64(user_objects: [text], output: text, verbose: bool, opt_le
     # Emit a concrete __simple_call_module_inits aggregator for ARM64
     # baremetal_stubs.c (weak reference) so --gc-sections retains every
     # discovered __module_init_* body and initializes module globals.
-    val module_init_names = simpleos_module_init_symbols(user_objects)
+    val module_init_names = simpleos_order_module_init_symbols_v1(simpleos_module_init_symbols(user_objects), preferred_init_order)
     file_write(init_c, simpleos_module_init_caller_source(module_init_names))
     match compile_simpleos_arm64(init_c, init_o, opt_level):
         case Err(e):
@@ -403,7 +403,7 @@ pub fn simpleos_x86_64_cached_user_module_init(source: text, opt_level: i64) -> 
     Ok(init_o)
 
 # @allow(primitive_api) Same existing x64 userspace link verbosity/optimization boundary; actual engine is supplied only after successful execution.
-pub fn link_simpleos_x86_64_user_with_engine_v1(user_objects: [text], output: text, verbose: bool, opt_level: i64) -> Result<NativeLinkSuccessV1, text>:
+pub fn link_simpleos_x86_64_user_with_engine_v1(user_objects: [text], output: text, verbose: bool, opt_level: i64, preferred_init_order: [text] = []) -> Result<NativeLinkSuccessV1, text>:
     val target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
     if simpleos_user_link_arch(target) != "x86_64":
         return Err("SimpleOS x86_64 user link requires a canonical userspace target")
@@ -439,7 +439,7 @@ pub fn link_simpleos_x86_64_user_with_engine_v1(user_objects: [text], output: te
     # no `__module_init_*` body was retained or called.  Discover the
     # emitted initializer symbols from the user's objects and compile the
     # same aggregator used by the legacy x86 and RV64 paths.
-    val module_init_names = simpleos_module_init_symbols(user_objects)
+    val module_init_names = simpleos_order_module_init_symbols_v1(simpleos_module_init_symbols(user_objects), preferred_init_order)
     var init_o = ""
     # Avoid a compiler subprocess and temporary object for the common
     # scalar-only case.  The CRT's weak reference is intentionally absent
@@ -520,10 +520,10 @@ fn simpleos_delete_objects(objects: [text]):
     for obj in objects:
         file_delete(obj)
 
-fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_level: i64) -> Result<text, text>:
+fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_level: i64, preferred_init_order: [text] = []) -> Result<text, text>:
     val target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
     if target == "simpleos" or target == "simpleos-x86_64" or target == "x86_64-simpleos" or target == "x86_64-unknown-simpleos" or target == "x86_64-unknown-simpleos-elf":
-        return native_link_output_v1(link_simpleos_x86_64_user_with_engine_v1(user_objects, output, verbose, opt_level))
+        return native_link_output_v1(link_simpleos_x86_64_user_with_engine_v1(user_objects, output, verbose, opt_level, preferred_init_order))
 
     # Legacy `*-unknown-none[-elf]` and filename-selected kernel builds keep
     # their boot CRT/stub path. The canonical `*-simpleos` target above is a
@@ -567,7 +567,7 @@ fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_l
     # simpleos_module_init_symbols / simpleos_module_init_caller_source
     # above) so the aggregation mechanism exists on the pure-Simple path the
     # same way it does on the Rust seed's generate_init_caller.
-    val module_init_names = simpleos_module_init_symbols(user_objects)
+    val module_init_names = simpleos_order_module_init_symbols_v1(simpleos_module_init_symbols(user_objects), preferred_init_order)
     file_write(init_c, simpleos_module_init_caller_source(module_init_names))
     match compile_simpleos_x86_64_c(init_c, init_o, opt_level):
         case Err(e):
@@ -624,12 +624,12 @@ fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_l
         print "[llvm-link] SimpleOS x86_64 freestanding executable: {output}"
     Ok(output)
 
-pub fn link_simpleos_x86_64_external(user_objects: [text], output: text) -> Result<text, text>:
-    link_simpleos_x86_64(user_objects, output, false, 2)
+pub fn link_simpleos_x86_64_external(user_objects: [text], output: text, preferred_init_order: [text] = []) -> Result<text, text>:
+    link_simpleos_x86_64(user_objects, output, false, 2, preferred_init_order)
 
-fn link_simpleos_riscv64(user_objects: [text], output: text, verbose: bool, opt_level: i64 = 2) -> Result<text, text>:
+fn link_simpleos_riscv64(user_objects: [text], output: text, verbose: bool, opt_level: i64 = 2, preferred_init_order: [text] = []) -> Result<text, text>:
     if simpleos_user_link_arch(env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? "") == "riscv64":
-        return link_simpleos_user("riscv64", user_objects, output, verbose, opt_level)
+        return link_simpleos_user("riscv64", user_objects, output, verbose, opt_level, preferred_init_order)
     var is_smoke_entry = false
     val is_display_smoke = output.contains("simpleos_riscv64_display_smoke")
     val uses_freestanding_runtime = is_display_smoke or output.contains("simpleos_riscv64_host_gpu_probe")
@@ -718,7 +718,7 @@ fn link_simpleos_riscv64(user_objects: [text], output: text, verbose: bool, opt_
     # materializes each callee's ADDRESS as a value (not just a PC-relative
     # call), which overflows medlow's +-2GB-from-zero window once this
     # freestanding kernel is linked high (0x80200000+, see linker_script).
-    val module_init_names = simpleos_module_init_symbols(user_objects)
+    val module_init_names = simpleos_order_module_init_symbols_v1(simpleos_module_init_symbols(user_objects), preferred_init_order)
     file_write(init_c, simpleos_module_init_caller_source(module_init_names))
     val (init_out, init_err, init_code) = process_run("clang", [
         "--target=riscv64-unknown-elf",
