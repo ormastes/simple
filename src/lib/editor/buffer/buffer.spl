@@ -10,6 +10,12 @@ use std.editor.buffer.piece_table.{PieceTable}
 use std.editor.common.types.{EditorViewport, EditorBufferId}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 
+val MAX_FOLD_RANGES: i64 = 4096
+val MAX_SEMANTIC_TOKENS: i64 = 50000
+val MAX_INLAY_HINTS: i64 = 10000
+val MAX_CODE_LENSES: i64 = 4096
+val MAX_SELECTION_RANGES: i64 = 1024
+
 # Stable identifier for a buffer (matches EditorBufferId in common/types).
 struct SemanticToken:
     row: i64
@@ -188,16 +194,16 @@ class EditorBuffer:
 
     fn line_with_inlay_hints(row: i64) -> text:
         val line = me.line_at(row)
-        var result = ""
+        var parts: [text] = []
         var col = 0
         while col <= line.len():
             for hint in me.inlay_hints:
                 if hint.row == row and hint.col == col and hint.label != "":
-                    result = result + hint.label
+                    parts.push(hint.label)
             if col < line.len():
-                result = result + line.char_at(col)
+                parts.push(line.char_at(col))
             col = col + 1
-        result
+        parts.join("")
 
     fn full_text() -> text:
         me.table.to_text()
@@ -215,6 +221,8 @@ class EditorBuffer:
         ok
 
     me save_as(path: text) -> bool:
+        if path == "" or path.contains("\0") or path.contains("\r") or path.contains("\n"):
+            return false
         me.path = path
         me.save()
 
@@ -240,14 +248,17 @@ class EditorBuffer:
 
     # --- viewport ---
     me ensure_cursor_visible():
+        val vh = if me.viewport.height <= 0: 1 else: me.viewport.height
         if me.cursor_row < me.viewport.top_row:
             me.viewport.top_row = me.cursor_row
-        elif me.cursor_row >= me.viewport.top_row + me.viewport.height:
-            me.viewport.top_row = me.cursor_row - me.viewport.height + 1
+        elif me.cursor_row >= me.viewport.top_row + vh:
+            me.viewport.top_row = me.cursor_row - vh + 1
         if me.viewport.top_row < 0:
             me.viewport.top_row = 0
 
     fn visible_line_at(screen_row: i64) -> i64:
+        if screen_row < 0:
+            return me.viewport.top_row
         var row = me.viewport.top_row
         var visible = 0
         while row < me.line_count():
@@ -267,6 +278,12 @@ class EditorBuffer:
         me.folded_ranges = []
 
     me fold_range(start_row: i64, end_row: i64):
+        if start_row < 0 or end_row < start_row:
+            return
+        if me.has_fold_range(start_row, end_row):
+            return
+        if me.fold_ranges.len() >= MAX_FOLD_RANGES:
+            return
         me.fold_ranges.push(FoldRangeDeco(start_row: start_row, end_row: end_row))
         me.folded_ranges = me.fold_ranges
 
@@ -356,6 +373,10 @@ class EditorBuffer:
         me.semantic_tokens = []
 
     me add_semantic_token(row: i64, col: i64, length: i64, token_type: i64):
+        if row < 0 or col < 0 or length <= 0:
+            return
+        if me.semantic_tokens.len() >= MAX_SEMANTIC_TOKENS:
+            return
         me.semantic_tokens.push(SemanticToken(row: row, col: col, length: length, token_type: token_type))
 
     fn semantic_token_type_at(row: i64, col: i64) -> i64:
@@ -369,6 +390,10 @@ class EditorBuffer:
         me.inlay_hints = []
 
     me add_inlay_hint(row: i64, col: i64, label: text):
+        if row < 0 or col < 0:
+            return
+        if me.inlay_hints.len() >= MAX_INLAY_HINTS:
+            return
         me.inlay_hints.push(InlayHintDeco(row: row, col: col, label: label))
 
     fn has_inlay_hints() -> bool:
@@ -379,14 +404,18 @@ class EditorBuffer:
         me.code_lenses = []
 
     me add_code_lens(row: i64, label: text, command_name: text, command_payload: text):
+        if row < 0:
+            return
+        if me.code_lenses.len() >= MAX_CODE_LENSES:
+            return
         me.code_lenses.push(CodeLensDeco(row: row, label: label, command_name: command_name, command_payload: command_payload))
 
     fn line_with_code_lenses(row: i64) -> text:
-        var line = me.line_at(row)
+        var parts: [text] = [me.line_at(row)]
         for lens in me.code_lenses:
             if lens.row == row and lens.label != "":
-                line = line + "  [" + lens.label + "]"
-        line
+                parts.push("  [" + lens.label + "]")
+        parts.join("")
 
     # --- selection ranges ---
     me clear_selection_range():
@@ -401,6 +430,8 @@ class EditorBuffer:
         me.set_primary_selection_range(start_row, start_col, end_row, end_col)
 
     me add_selection_range(start_row: i64, start_col: i64, end_row: i64, end_col: i64):
+        if me.selection_ranges.len() >= MAX_SELECTION_RANGES:
+            return
         if not me.selection_range.active:
             me.selection_range = SelectionRangeState(active: true, start_row: start_row, start_col: start_col, end_row: end_row, end_col: end_col)
         me.selection_ranges.push(SelectionRangeDeco(start_row: start_row, start_col: start_col, end_row: end_row, end_col: end_col))
@@ -439,17 +470,18 @@ class EditorBuffer:
             val sel = me.selection_ranges[i]
             if sel.start_row == sel.end_row and sel.start_row >= 0 and sel.start_row < lines.len():
                 val line = lines[sel.start_row]
+                val line_bytes = line.byte_len()
                 var start_col = sel.start_col
                 var end_col = sel.end_col
                 if start_col < 0:
                     start_col = 0
                 if end_col < start_col:
                     end_col = start_col
-                if start_col > line.len():
-                    start_col = line.len()
-                if end_col > line.len():
-                    end_col = line.len()
-                lines[sel.start_row] = line.slice(0, start_col) + replacement + line.slice(end_col, line.byte_len())
+                if start_col > line_bytes:
+                    start_col = line_bytes
+                if end_col > line_bytes:
+                    end_col = line_bytes
+                lines[sel.start_row] = line.slice(0, start_col) + replacement + line.slice(end_col, line_bytes)
                 first_row = sel.start_row
                 first_col = start_col
             i = i - 1
