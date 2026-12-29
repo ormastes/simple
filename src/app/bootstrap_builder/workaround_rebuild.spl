@@ -36,7 +36,7 @@ fn workaround_rebuild_outside_v1(parent: text, source: text) -> Result<bool, tex
     Ok(not path_identity_contains(outer, inner) and not path_identity_contains(inner, outer))
 
 fn workaround_rebuild_index_visible_v1(root: text) -> Result<bool, text>:
-    val rows = workaround_git(root, ["ls-files", "-v", "-z"])?
+    val rows = workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false", "ls-files", "-v", "-z"])?
     for row in rows.split("\0"):
         if row == "": continue
         # H is an ordinary cached entry. Lowercase marks assume-unchanged;
@@ -54,13 +54,16 @@ fn workaround_rebuild_producer_v1(root: text, fix: text, revision: text,
     if sha256_text(authority) != admitted.source_authority_digest:
         return Err("producer source authority changed")
     val records = phase2_source_authority_decode_v1(authority)?
-    val changed = workaround_git(root, ["diff-tree", "--no-commit-id", "--name-only", "-z",
+    val changed = workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+        "diff-tree", "--no-commit-id", "--name-only", "-z",
         "-r", fix + "^", fix, "--", "src/"])?
     var count = 0
     for path in changed.split("\0"):
         if path == "": continue
-        val fixed = workaround_git(root, ["show", fix + ":" + path])?
-        val actual_revision = workaround_git(root, ["show", revision + ":" + path])?
+        val fixed = workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+            "show", fix + ":" + path])?
+        val actual_revision = workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+            "show", revision + ":" + path])?
         if actual_revision != fixed:
             return Err("producer revision changed the linked root-fix source; requires reviewed new record")
         var found = false
@@ -77,16 +80,22 @@ fn workaround_rebuild_producer_v1(root: text, fix: text, revision: text,
 fn workaround_rebuild_lineage_v1(root: text, value: WorkaroundRetirementV1,
         revision: text, producer_source: text) -> Result<bool, text>:
     if workaround_commit_valid_v1(revision) != WorkaroundCheckV1.Valid or
-            workaround_commit_valid_v1(producer_source) != WorkaroundCheckV1.Valid:
+            workaround_commit_valid_v1(producer_source) != WorkaroundCheckV1.Valid or
+            workaround_commit_valid_v1(value.fix_commit) != WorkaroundCheckV1.Valid or
+            workaround_commit_valid_v1(value.workaround_commit) != WorkaroundCheckV1.Valid:
         return Err("invalid rebuild or producer source revision")
-    val head = workaround_git(root, ["rev-parse", "--verify", "HEAD"])?
+    val head = workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+        "rev-parse", "--verify", "HEAD"])?
     if head.trim() != revision:
         return Err("rebuild source revision changed")
     # Fetched objects and database status are deliberately insufficient.
-    if workaround_git(root, ["merge-base", "--is-ancestor", value.fix_commit, revision]).is_err():
+    if workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+            "merge-base", "--is-ancestor", value.fix_commit, revision]).is_err():
         return Err("blocked-retirement: fix_available is not fix_applied to this rebuild revision")
-    workaround_git(root, ["merge-base", "--is-ancestor", value.workaround_commit, revision])?
-    workaround_git(root, ["merge-base", "--is-ancestor", value.fix_commit, producer_source])?
+    workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+        "merge-base", "--is-ancestor", value.workaround_commit, revision])?
+    workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+        "merge-base", "--is-ancestor", value.fix_commit, producer_source])?
     Ok(true)
 
 fn workaround_rebuild_regular_v1(root: text, path: text) -> bool:
@@ -118,7 +127,8 @@ fn workaround_rebuild_prepare_v1(root: text, private_parent: text,
         return Err("blocked-retirement: candidate parent overlaps input or is not a real directory")
     workaround_rebuild_lineage_v1(root, record, revision, producer_source)?
     workaround_rebuild_index_visible_v1(root)?
-    if workaround_git(root, ["status", "--porcelain=v1", "--untracked-files=all"] )? != "":
+    if workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+            "status", "--porcelain=v1", "--untracked-files=all"])? != "":
         return Err("blocked-retirement: source must be a committed clean rebuild revision")
     val bugs = workaround_bug_snapshot(root)?
     if not bugs.get_bug(record.bug_id).?: return Err("unknown authoritative bug ID")
@@ -130,8 +140,10 @@ fn workaround_rebuild_prepare_v1(root: text, private_parent: text,
     # Verify the reviewed fragments against the actual linked commit, not a
     # caller-generated inverse of all files in a possibly mixed commit.
     for hunk in record.hunks:
-        val introduced = workaround_git(root, ["show", record.workaround_commit + ":" + hunk.path])?
-        val prior = workaround_git(root, ["show", record.workaround_commit + "^:" + hunk.path])?
+        val introduced = workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+            "show", record.workaround_commit + ":" + hunk.path])?
+        val prior = workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+            "show", record.workaround_commit + "^:" + hunk.path])?
         if not introduced.contains(hunk.workaround) or not prior.contains(hunk.original) or
                 prior.contains(hunk.workaround) or introduced.contains(hunk.original):
             return Err("blocked-retirement: hunk is not bound to the workaround commit")
@@ -139,7 +151,8 @@ fn workaround_rebuild_prepare_v1(root: text, private_parent: text,
     val candidate_root = transaction + "/source"
     # secure_temp_dir created an exclusive empty transaction root; no caller
     # may provide an existing destination, frozen checkout or active worktree.
-    workaround_git(root, ["-c", "core.hooksPath=" + transaction + "/no-hooks",
+    workaround_git(root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=" + transaction + "/no-hooks",
         "-c", "core.autocrlf=false", "-c", "core.eol=lf",
         "worktree", "add", "--detach", candidate_root, revision])?
     var contents: {text: text} = {}
@@ -150,7 +163,7 @@ fn workaround_rebuild_prepare_v1(root: text, private_parent: text,
             if not workaround_rebuild_regular_v1(candidate_root, hunk.path):
                 return Err("blocked-retirement: source path has a nonregular component")
             val source_content = workaround_host_read(candidate_root + "/" + hunk.path, 8388608)?
-            source_bytes = source_bytes + source_content.len()
+            source_bytes = source_bytes + source_content.byte_len()
             if source_bytes > 33554432: return Err("retirement changed-source batch exceeds bound")
             contents[hunk.path] = source_content
             paths.push(hunk.path)
@@ -162,7 +175,8 @@ fn workaround_rebuild_prepare_v1(root: text, private_parent: text,
         if not workaround_host_publish(candidate_root + "/" + path, content):
             return Err("blocked-retirement: candidate write failed; retain unpublished transaction")
     val patch = workaround_git(candidate_root,
-        ["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--"])?
+        ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+         "diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--"])?
     val source = workaround_retirement_source_v1(revision, patch)?
     val proof_payload = workaround_retirement_proof_encode_v1(root_fix_proofs)?
     val value = WorkaroundRebuildCandidateV1(transaction_root: transaction,
@@ -197,12 +211,14 @@ fn workaround_rebuild_admit_v1(value: WorkaroundRebuildCandidateV1,
             value.producer_digest, value.producer_receipt)? != value.producer_receipt_digest:
         return Err("producer admission changed after preparation")
     val patch = workaround_git(value.source_root,
-        ["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--"])?
+        ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+         "diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--"])?
     if sha256_text(patch) != value.patch_digest or
             workaround_retirement_source_v1(value.revision, patch)? != value.source_digest or
             workaround_host_read(value.transaction_root + "/inverse.patch", 16777216)? != patch:
         return Err("retirement candidate changed after original-form test identity freeze")
-    if workaround_git(value.source_root, ["ls-files", "--others"] )? != "":
+    if workaround_git(value.source_root, ["-c", "protocol.ext.allow=never", "-c", "core.fsmonitor=false",
+            "ls-files", "--others"])? != "":
         return Err("retirement candidate contains untracked source")
     workaround_retirement_proofs_v1(original_form_proofs, record.removal_test,
         record.backends, value.source_digest, value.producer_digest)?
