@@ -565,6 +565,14 @@ pub fn webgpu_compatibility_mode(ctx: WebGPUContext) -> bool:
     ctx.compatibility_mode
 
 pub fn webgpu_validate_required_limits(required: GPUDeviceLimits, supported: GPUDeviceLimits) -> text:
+    if (required.max_texture_dimension_1d < 0 or required.max_texture_dimension_2d < 0 or
+        required.max_texture_dimension_3d < 0 or required.max_texture_array_layers < 0 or
+        required.max_bind_groups < 0 or required.max_storage_buffers_per_shader_stage < 0 or
+        required.max_compute_workgroup_size_x < 0 or required.max_compute_workgroup_size_y < 0 or
+        required.max_compute_workgroup_size_z < 0 or required.max_compute_invocations_per_workgroup < 0 or
+        required.max_buffer_size < 0 or required.max_vertex_buffers < 0 or
+        required.max_vertex_attributes < 0):
+        return "required limit must be non-negative"
     if required.max_texture_dimension_1d > supported.max_texture_dimension_1d:
         return "required limit exceeds supported limit: max_texture_dimension_1d"
     if required.max_texture_dimension_2d > supported.max_texture_dimension_2d:
@@ -943,12 +951,8 @@ pub fn webgpu_create_render_pipeline_auto_layout(ctx: WebGPUContext, vertex: GPU
         ctx.resources = resources
         ctx.last_error = resources.last_error
         return GPUPipelineHandle(id: -1, kind: "render", valid: false, error: ctx.last_error)
-    var i = 0
-    while i < layouts.len():
-        resources.bind_group_layouts.push(layouts[i])
-        if resources.next_resource_id <= layouts[i].id:
-            resources.next_resource_id = layouts[i].id + 1
-        i = i + 1
+    # `resources.create_bind_group_layout` already registered each layout and
+    # advanced `next_resource_id`; re-pushing here duplicated every entry.
     ctx.resources = resources
     webgpu_create_render_pipeline_with_layouts(ctx, vertex, fragment, layouts)
 
@@ -968,6 +972,8 @@ pub fn webgpu_create_compute_pipeline(ctx: WebGPUContext, compute: GPUShaderModu
     GPUPipelineHandle(id: id, kind: "compute", valid: true, error: "")
 
 pub fn webgpu_validate_wgsl(source: text) -> text:
+    if source.contains("\0"):
+        return "WGSL source must not contain NUL byte"
     val trimmed = source.trim()
     if trimmed.len() == 0:
         return "WGSL source is empty"
@@ -1093,16 +1099,18 @@ pub fn webgpu_validate_wgsl_workgroup_size(source: text) -> text:
     webgpu_validate_wgsl_workgroup_limits(values)
 
 fn webgpu_parse_wgsl_positive_i32(value: text) -> i32:
-    var result = 0
+    var result: i64 = 0
     var i = 0
     val value_blen = value.byte_len()
     while i < value_blen:
         val ch = value.slice(i, i + 1)
         if ch < "0" or ch > "9":
             return -1
-        result = result * 10 + (ch.parse_i64() ?? 0).to_i32()
+        result = result * 10 + (ch.parse_i64() ?? 0)
+        if result > 2147483647:
+            return -1
         i = i + 1
-    result
+    result.to_i32()
 
 fn webgpu_parse_wgsl_attribute_i32(source: text, start: i32, marker: text) -> i32:
     val value_start = start + marker.byte_len()
@@ -1115,16 +1123,18 @@ fn webgpu_parse_wgsl_attribute_i32(source: text, start: i32, marker: text) -> i3
     val value = source.slice(value_start, value_end).trim()
     if value.len() == 0:
         return -1
-    var result = 0
+    var result: i64 = 0
     var i = 0
     val value_blen = value.byte_len()
     while i < value_blen:
         val ch = value.slice(i, i + 1)
         if ch < "0" or ch > "9":
             return -1
-        result = result * 10 + (ch.parse_i64() ?? 0).to_i32()
+        result = result * 10 + (ch.parse_i64() ?? 0)
+        if result > 2147483647:
+            return -1
         i = i + 1
-    result
+    result.to_i32()
 
 fn webgpu_find_source_line_end(source: text, start: i32) -> i32:
     var i = start
@@ -1157,8 +1167,8 @@ fn webgpu_validate_wgsl_workgroup_limits(values: [i32]) -> text:
         return "WGSL compute workgroup_size y exceeds device limit"
     if z > limits.max_compute_workgroup_size_z:
         return "WGSL compute workgroup_size z exceeds device limit"
-    val invocations = x * y * z
-    if invocations > limits.max_compute_invocations_per_workgroup:
+    val invocations: i64 = x.to_i64() * y.to_i64() * z.to_i64()
+    if invocations > limits.max_compute_invocations_per_workgroup.to_i64():
         return "WGSL compute workgroup_size invocations exceed device limit"
     ""
 
@@ -1191,5 +1201,7 @@ pub fn webgpu_brace_balance(source: text) -> i32:
             depth = depth + 1
         if ch == "}":
             depth = depth - 1
+            if depth < 0:
+                return -1
         i = i + 1
     depth

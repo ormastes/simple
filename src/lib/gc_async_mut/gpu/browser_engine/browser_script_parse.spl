@@ -19,13 +19,14 @@ impl BeScriptParseResult:
         BeScriptParseResult(scripts: scripts, script_types: script_types, src_paths: src_paths, src_types: src_types)
 
 fn _parse_index_of_from(haystack: text, marker: text, start: i64) -> i64:
+    val safe_start = if start < 0: 0 else: start
     if marker == "":
-        return start
+        return safe_start
     val haystack_len = haystack.byte_len()
     val marker_len = marker.byte_len()
-    if marker_len > haystack_len:
+    if marker_len > haystack_len or safe_start > haystack_len - marker_len:
         return -1
-    var offset = start
+    var offset = safe_start
     val last_start = haystack_len - marker_len
     while offset <= last_start:
         var marker_idx: i64 = 0
@@ -40,22 +41,62 @@ fn _parse_index_of_from(haystack: text, marker: text, start: i64) -> i64:
         offset = offset + 1
     -1
 
+fn _parse_is_attr_boundary(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13 or b == 47
+
+fn _parse_find_tag_close(html: text, start: i64) -> i64:
+    val n = html.byte_len()
+    var i = if start < 0: 0 else: start
+    var quote: i64 = 0
+    while i < n:
+        val b = html.byte_at(i) as i64
+        if quote != 0:
+            if b == quote:
+                quote = 0
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 62:
+            return i
+        i = i + 1
+    -1
+
 fn _parse_extract_attr(tag_text: text, attr: text) -> text:
-    val key_dq = attr + "=\""
-    val key_sq = attr + "='"
     val lo = tag_text.lower()
-    val idx_dq = _parse_index_of_from(lo, key_dq, 0)
-    if idx_dq >= 0:
-        val after = tag_text.substring(idx_dq + key_dq.byte_len(), tag_text.byte_len())
-        val close = _parse_index_of_from(after, "\"", 0)
-        if close >= 0:
-            return after.substring(0, close)
-    val idx_sq = _parse_index_of_from(lo, key_sq, 0)
-    if idx_sq >= 0:
-        val after = tag_text.substring(idx_sq + key_sq.byte_len(), tag_text.byte_len())
-        val close = _parse_index_of_from(after, "'", 0)
-        if close >= 0:
-            return after.substring(0, close)
+    val want = attr.lower()
+    val n = lo.byte_len()
+    val wlen = want.byte_len()
+    var pos: i64 = 0
+    while pos + wlen <= n:
+        val hit = _parse_index_of_from(lo, want, pos)
+        if hit < 0:
+            return ""
+        val left_ok = hit == 0 or _parse_is_attr_boundary(lo.byte_at(hit - 1) as i64)
+        var after = hit + wlen
+        if left_ok:
+            while after < n and _parse_is_attr_boundary(lo.byte_at(after) as i64):
+                after = after + 1
+            if after < n and (lo.byte_at(after) as i64) == 61:
+                after = after + 1
+                while after < n and (lo.byte_at(after) as i64) == 32:
+                    after = after + 1
+                if after < n:
+                    val qb = lo.byte_at(after) as i64
+                    if qb == 34 or qb == 39:
+                        val quote_ch = if qb == 34: "\"" else: "'"
+                        val after_s = tag_text.substring(after + 1, n)
+                        val close = _parse_index_of_from(after_s, quote_ch, 0)
+                        if close >= 0:
+                            return after_s.substring(0, close)
+                    else:
+                        var end_pos = after
+                        while end_pos < n:
+                            val eb = lo.byte_at(end_pos) as i64
+                            if eb == 32 or eb == 9 or eb == 10 or eb == 13 or eb == 62:
+                                break
+                            end_pos = end_pos + 1
+                        if end_pos > after:
+                            return tag_text.substring(after, end_pos)
+        pos = hit + 1
     ""
 
 pub fn browser_renderer_parse_html_with_scripts(html: text) -> BeScriptParseResult:
@@ -67,7 +108,13 @@ pub fn browser_renderer_parse_html_with_scripts(html: text) -> BeScriptParseResu
         val tag_open = _parse_index_of_from(lo, "<script", search_pos)
         if tag_open < 0:
             return result
-        val tag_close = _parse_index_of_from(html, ">", tag_open)
+        val after_name = tag_open + 7
+        if after_name < html_len:
+            val nb = lo.byte_at(after_name) as i64
+            if nb != 62 and nb != 32 and nb != 9 and nb != 10 and nb != 13 and nb != 47:
+                search_pos = after_name
+                continue
+        val tag_close = _parse_find_tag_close(html, tag_open + 7)
         if tag_close < 0:
             return result
         val close_idx = _parse_index_of_from(lo, "</script>", tag_close + 1)
