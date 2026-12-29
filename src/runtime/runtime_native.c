@@ -3933,6 +3933,7 @@ static int64_t core_num_rc_release_locked(int64_t value);
 int64_t rt_num_box_rc_share_fresh(int64_t value);
 int64_t rt_num_box_rc_retain(int64_t value);
 int64_t rt_num_box_rc_release(int64_t value);
+static void core_array_retain_num_boxes(const int64_t* slots, int64_t count);
 static int core_enum_has_shared_holder(const void* ptr);
 
 static int spl_closure_has_pin_holder(const void* ptr) {
@@ -8661,6 +8662,9 @@ int64_t rt_slice(int64_t value, int64_t start, int64_t end, int64_t step) {
                 }
                 out->len = k;
             }
+            if (out->len > 0 && !(out->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+                core_array_retain_num_boxes((const int64_t*)out->data, out->len);
+            }
         }
         return (int64_t)(uintptr_t)result;
     }
@@ -11030,7 +11034,13 @@ int64_t rt_take(int64_t receiver, int64_t n) {
         int64_t take = n < len ? n : len;
         SplArray* out = rt_array_new(take > 0 ? take : 0);
         if (!out) return rt_core_nil();
-        for (int64_t i = 0; i < take; i++) rt_array_push(out, spl_core_array_value_at(arr, i));
+        RtCoreArray* src_a = rt_core_array_ptr(arr);
+        int retain_num = src_a && !(src_a->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED));
+        for (int64_t i = 0; i < take; i++) {
+            int64_t elem = spl_core_array_value_at(arr, i);
+            if (retain_num) rt_num_box_rc_retain(elem);
+            rt_array_push(out, elem);
+        }
         return (int64_t)(uintptr_t)out;
     }
     RtCoreString* s = rt_core_as_string(receiver);
@@ -11052,7 +11062,13 @@ int64_t rt_drop(int64_t receiver, int64_t n) {
         int64_t start = n < len ? n : len;
         SplArray* out = rt_array_new(len - start > 0 ? len - start : 0);
         if (!out) return rt_core_nil();
-        for (int64_t i = start; i < len; i++) rt_array_push(out, spl_core_array_value_at(arr, i));
+        RtCoreArray* src_a = rt_core_array_ptr(arr);
+        int retain_num = src_a && !(src_a->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED));
+        for (int64_t i = start; i < len; i++) {
+            int64_t elem = spl_core_array_value_at(arr, i);
+            if (retain_num) rt_num_box_rc_retain(elem);
+            rt_array_push(out, elem);
+        }
         return (int64_t)(uintptr_t)out;
     }
     RtCoreString* s = rt_core_as_string(receiver);
@@ -14277,8 +14293,16 @@ int64_t rt_rc_release_value(int64_t value) {
             int64_t child_value;
             RtCoreRcNode child;
             uint32_t* krc;
-            if (!core_rc_child_at(&n, j, &child_value) ||
-                    !core_rc_find_root(child_value, &child, &krc)) continue;
+            if (!core_rc_child_at(&n, j, &child_value)) continue;
+            if (!core_rc_find_root(child_value, &child, &krc)) {
+                /* Only array/tuple and enum boxes own num-rc children released
+                 * here: dicts already call core_dict_release_num_boxes in
+                 * core_rc_free_node, and pinned closures defer teardown. */
+                if (n.kind == RT_VALUE_HEAP_ARRAY || n.kind == RT_VALUE_HEAP_ENUM) {
+                    core_num_rc_release_locked(child_value);
+                }
+                continue;
+            }
             if (--(*krc) == 0) {
                 core_rc_set_erase(&rt_core_rc_table, (uintptr_t)child.ptr);
                 ok = core_rc_walk_push(&dead, child);
@@ -14395,6 +14419,17 @@ int64_t rt_num_box_rc_retain(int64_t value) {
     }
     rt_core_heap_lifecycle_release();
     return ok;
+}
+
+static void core_array_retain_num_boxes(const int64_t* slots, int64_t count) {
+    if (!slots || count <= 0) return;
+    if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return;
+    for (int64_t i = 0; i < count; i++) {
+        int64_t v = slots[i];
+        if ((((uint64_t)v) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_HEAP) {
+            rt_num_box_rc_retain(v);
+        }
+    }
 }
 
 /* Lifecycle lock held. */
@@ -15847,6 +15882,9 @@ int64_t rt_array_write_span(SplArray* dst, SplArray* src, int64_t dst_off,
     if (((d->flags ^ s->flags) & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0) rt_typed_f64_store_type_trap();
     if (d_bytes == s_bytes && d_u64 == s_u64) {
         size_t esz = d_bytes ? sizeof(uint8_t) : sizeof(int64_t);
+        if (!d_bytes && !d_u64) {
+            core_array_retain_num_boxes((const int64_t*)s->data + src_off, count);
+        }
         memmove((uint8_t*)d->data + (size_t)dst_off * esz,
                 (uint8_t*)s->data + (size_t)src_off * esz,
                 (size_t)count * esz);
@@ -15963,6 +16001,9 @@ SplArray* rt_array_concat(SplArray* a, SplArray* b) {
         }
     }
     out->len = total;
+    if (total > 0 && !(out->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+        core_array_retain_num_boxes((const int64_t*)out->data, total);
+    }
     return result;
 }
 
@@ -16015,6 +16056,9 @@ SplArray* rt_array_copy(SplArray* a) {
         memcpy(out->data, src->data, (size_t)src->len * elem_size);
     }
     out->len = src->len;
+    if (out->len > 0 && !(out->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+        core_array_retain_num_boxes((const int64_t*)out->data, out->len);
+    }
     return result;
 }
 
@@ -16042,6 +16086,9 @@ SplArray* rt_array_repeat(int64_t value, int64_t count) {
         if (chunk > n - filled) chunk = n - filled;
         memcpy(data + filled, data, (size_t)chunk * sizeof(int64_t));
         filled += chunk;
+    }
+    if (n > 1) {
+        core_array_retain_num_boxes(data + 1, n - 1);
     }
     return a;
 }
@@ -17981,6 +18028,7 @@ int64_t rt_array_filter(SplArray* array, int64_t closure_value) {
         int64_t token;
         int64_t item = spl_core_callback_item_at(array, i, consumes_item, &token);
         if (rt_core_value_truthy(func(closure_value, item))) {
+            if (!token) rt_num_box_rc_retain(item);
             rt_array_push(result, item);
         } else if (token) {
             rt_float_release_fresh(token);
@@ -19925,6 +19973,7 @@ int64_t rt_dict_keys(int64_t dict) {
         int64_t* items = (int64_t*)out->data;
         for (int64_t i = 0; i < n; i++) items[i] = d->entries[slots[i]].key;
         out->len = n;
+        core_array_retain_num_boxes(items, n);
     }
     free(slots);
     return (int64_t)(uintptr_t)arr;
@@ -19942,6 +19991,7 @@ int64_t rt_dict_values(int64_t dict) {
         int64_t* items = (int64_t*)out->data;
         for (int64_t i = 0; i < n; i++) items[i] = d->entries[slots[i]].value;
         out->len = n;
+        core_array_retain_num_boxes(items, n);
     }
     free(slots);
     return (int64_t)(uintptr_t)arr;
@@ -19962,6 +20012,8 @@ int64_t rt_dict_entries(int64_t dict) {
             RtCoreDictEntry* e = &d->entries[slots[i]];
             int64_t pair = rt_tuple_new(2);
             if (pair != rt_core_nil()) {
+                rt_num_box_rc_retain(e->key);
+                rt_num_box_rc_retain(e->value);
                 rt_tuple_set(pair, 0, e->key);
                 rt_tuple_set(pair, 1, e->value);
             }
@@ -30505,11 +30557,15 @@ int64_t rt_array_enumerate(int64_t array) {
     n = rt_array_len(a);
     out = rt_array_new(n > 0 ? n : 1);
     if (out == NULL) return rt_core_nil();
+    RtCoreArray* src_a = rt_core_array_ptr(a);
+    int retain_num = src_a && !(src_a->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED));
     for (i = 0; i < n; i++) {
         int64_t pair = rt_tuple_new(2);
         if (pair == rt_core_nil()) return rt_core_nil();
+        int64_t elem = spl_core_array_value_at(a, i);
+        if (retain_num) rt_num_box_rc_retain(elem);
         rt_tuple_set(pair, 0, rt_value_int(i));
-        rt_tuple_set(pair, 1, spl_core_array_value_at(a, i));
+        rt_tuple_set(pair, 1, elem);
         rt_array_push(out, pair);
     }
     return (int64_t)(uintptr_t)out;
@@ -30603,6 +30659,9 @@ int64_t rt_array_take(int64_t array, int64_t n) {
     size_t elem_size = (ca->flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
     if (take > 0) memcpy(co->data, ca->data, (size_t)take * elem_size);
     co->len = take;
+    if (take > 0 && !(co->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+        core_array_retain_num_boxes((const int64_t*)co->data, take);
+    }
     return (int64_t)(uintptr_t)out;
 }
 
@@ -30821,7 +30880,12 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
         }
     }
     for (i = 0; i < n; i++) {
-        if (!rt_array_push(d, rt_array_get(s, i))) return 0;
+        int64_t v = rt_array_get(s, i);
+        rt_num_box_rc_retain(v);
+        if (!rt_array_push(d, v)) {
+            rt_num_box_rc_release(v);
+            return 0;
+        }
     }
     return 1;
 }
