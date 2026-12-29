@@ -8,9 +8,10 @@ use std.nogc_sync_mut.io.udp.UdpSocket
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded_bytes}
 use std.common.contracts.orchestration.netboot_tftp_v1.{
     TftpPacketV1, TftpOptionV1, TFTP_DEFAULT_BLKSIZE_V1,
+    TFTP_MIN_BLKSIZE_V1, TFTP_MAX_BLKSIZE_V1,
     TFTP_ERR_FILE_NOT_FOUND_V1, TFTP_ERR_ACCESS_VIOLATION_V1,
     TFTP_ERR_OPTION_NEGOTIATION_V1,
-    tftp_parse_packet_v1, tftp_encode_packet_v1,
+    tftp_validate_filename_v1, tftp_parse_packet_v1, tftp_encode_packet_v1,
     tftp_negotiate_options_v1, tftp_slice_data_block_v1
 }
 use std.common.contracts.orchestration.netboot_dhcp_pxe_v1.{
@@ -52,11 +53,32 @@ fn _send_tftp_error(sock: UdpSocket, peer: text, code: i64, msg: text):
     if val encoded = tftp_encode_packet_v1(pkt).ok():
         val _ = sock.send_to(encoded, peer)
 
+fn _parse_tftp_blksize_v1(raw: text) -> Result<i64, text>:
+    val bs = raw.bytes()
+    val total = bs.len() as i64
+    if total == 0 or total > 5:
+        return Err("invalid TFTP blksize option: {raw}")
+    var acc: i64 = 0
+    var k: i64 = 0
+    while k < total:
+        val d = (bs[k] as i64) - 48
+        if d < 0 or d > 9:
+            return Err("invalid TFTP blksize option: {raw}")
+        acc = acc * 10 + d
+        k = k + 1
+    if acc < TFTP_MIN_BLKSIZE_V1 or acc > TFTP_MAX_BLKSIZE_V1:
+        return Err("TFTP blksize out of bounds: {acc}")
+    Ok(acc)
+
 pub fn netboot_tftp_serve_once_v1(
     sock: UdpSocket,
     root_dir: text,
     max_read_bytes: i64
 ) -> Result<TftpServeEventV1, text>:
+    if root_dir == "" or root_dir.contains("\0"):
+        return Err("invalid TFTP root_dir")
+    if max_read_bytes <= 0:
+        return Err("max_read_bytes must be positive")
     val recv_res = sock.recv_from(2048)
     val datagram = match recv_res:
         Ok(d): d
@@ -74,6 +96,9 @@ pub fn netboot_tftp_serve_once_v1(
                     _send_tftp_error(sock, peer, TFTP_ERR_ACCESS_VIOLATION_V1, "WRQ disabled: read-only boot server")
                     Ok(TftpServeEventV1(kind: "wrq_rejected", filename: filename, peer_addr: peer, bytes_sent: 0, blksize: TFTP_DEFAULT_BLKSIZE_V1))
                 TftpPacketV1.Rrq(filename, mode, options):
+                    if tftp_validate_filename_v1(filename).is_err():
+                        _send_tftp_error(sock, peer, TFTP_ERR_ACCESS_VIOLATION_V1, "invalid filename")
+                        return Ok(TftpServeEventV1(kind: "rejected", filename: "", peer_addr: peer, bytes_sent: 0, blksize: TFTP_DEFAULT_BLKSIZE_V1))
                     val path = root_dir + "/netboot/boot/" + filename
                     if not file_exists(path):
                         _send_tftp_error(sock, peer, TFTP_ERR_FILE_NOT_FOUND_V1, "file not found")
@@ -101,11 +126,18 @@ pub fn netboot_tftp_serve_once_v1(
                                     _:
                                         return Err("expected ACK(0) after OACK")
                             Err(e): return Err("tftp ACK(0) timeout: {e.message}")
+                    if neg.blksize < TFTP_MIN_BLKSIZE_V1 or neg.blksize > TFTP_MAX_BLKSIZE_V1:
+                        return Err("invalid negotiated TFTP blksize: {neg.blksize}")
                     var block_num: i64 = 1
                     var total_sent: i64 = 0
                     var done = false
                     var max_blocks: i64 = (file_len / neg.blksize) + 2
+                    if max_blocks > 65535:
+                        _send_tftp_error(sock, peer, TFTP_ERR_ACCESS_VIOLATION_V1, "file exceeds TFTP 16-bit block limit")
+                        return Ok(TftpServeEventV1(kind: "rejected", filename: filename, peer_addr: peer, bytes_sent: 0, blksize: neg.blksize))
                     while not done and max_blocks > 0:
+                        if block_num > 65535:
+                            return Err("TFTP block number exceeded 16-bit limit")
                         val dpkt = tftp_slice_data_block_v1(data, block_num, neg.blksize)?
                         val payload_len = match dpkt:
                             TftpPacketV1.Data(b, pl): pl.len() as i64
@@ -140,6 +172,8 @@ pub fn netboot_tftp_serve_bounded_v1(
     max_requests: i64,
     timeout_ms: i64
 ) -> Result<[TftpServeEventV1], text>:
+    if root_dir == "" or root_dir.contains("\0"):
+        return Err("invalid TFTP root_dir")
     if max_requests <= 0 or timeout_ms <= 0:
         return Err("max_requests and timeout_ms must be positive")
     var sock = match UdpSocket.bind(bind_addr):
@@ -164,6 +198,10 @@ pub fn netboot_tftp_client_fetch_v1(
     req_blksize: i64,
     timeout_ms: i64
 ) -> Result<([u8], i64), text>:
+    if timeout_ms <= 0:
+        return Err("timeout_ms must be positive")
+    if req_blksize < 0 or (req_blksize > 0 and (req_blksize < TFTP_MIN_BLKSIZE_V1 or req_blksize > TFTP_MAX_BLKSIZE_V1)):
+        return Err("requested TFTP blksize out of bounds: {req_blksize}")
     var sock = match UdpSocket.bind("127.0.0.1:0"):
         Ok(s): s
         Err(e): return Err("client udp bind failed: {e.message}")
@@ -179,6 +217,8 @@ pub fn netboot_tftp_client_fetch_v1(
             val _ = sock.close()
             return Err("tftp RRQ send failed: {e.message}")
     var blksize: i64 = TFTP_DEFAULT_BLKSIZE_V1
+    var expected_block: i64 = 1
+    val max_response_bytes: i64 = 67108864
     var out: [u8] = []
     var done = false
     var steps: i64 = 0
@@ -197,24 +237,42 @@ pub fn netboot_tftp_client_fetch_v1(
             TftpPacketV1.Oack(ack_opts):
                 for opt in ack_opts:
                     if opt.name == "blksize":
-                        val bs = opt.value.bytes()
-                        var acc: i64 = 0
-                        var k: i64 = 0
-                        while k < (bs.len() as i64):
-                            acc = acc * 10 + ((bs[k] as i64) - 48)
-                            k = k + 1
-                        blksize = acc
+                        blksize = match _parse_tftp_blksize_v1(opt.value):
+                            Ok(v): v
+                            Err(e):
+                                val _ = sock.close()
+                                return Err(e)
                 val ack0 = tftp_encode_packet_v1(TftpPacketV1.Ack(block: 0))?
-                val _ = sock.send_to(ack0, pair.1)
+                match sock.send_to(ack0, pair.1):
+                    Ok(_): ()
+                    Err(e):
+                        val _ = sock.close()
+                        return Err("tftp ACK(0) send failed: {e.message}")
             TftpPacketV1.Data(block, payload):
+                if block != expected_block:
+                    val _ = sock.close()
+                    return Err("unexpected TFTP DATA block {block}, expected {expected_block}")
+                val plen = payload.len() as i64
+                if (out.len() as i64) > max_response_bytes - plen:
+                    val _ = sock.close()
+                    return Err("tftp response exceeded maximum size")
                 var j: i64 = 0
-                while j < (payload.len() as i64):
+                while j < plen:
                     out.push(payload[j])
                     j = j + 1
                 val ack = tftp_encode_packet_v1(TftpPacketV1.Ack(block: block))?
-                val _ = sock.send_to(ack, pair.1)
-                if (payload.len() as i64) < blksize:
+                match sock.send_to(ack, pair.1):
+                    Ok(_): ()
+                    Err(e):
+                        val _ = sock.close()
+                        return Err("tftp ACK send failed: {e.message}")
+                if plen < blksize:
                     done = true
+                else:
+                    if expected_block >= 65535:
+                        val _ = sock.close()
+                        return Err("tftp transfer exceeded 16-bit block limit")
+                    expected_block = expected_block + 1
             TftpPacketV1.Error(code, msg):
                 val _ = sock.close()
                 return Err("tftp server error {code}: {msg}")
@@ -223,6 +281,8 @@ pub fn netboot_tftp_client_fetch_v1(
                 return Err("unexpected TFTP response packet")
         steps = steps + 1
     val _ = sock.close()
+    if not done:
+        return Err("tftp transfer did not complete within block limit")
     Ok((out, blksize))
 
 pub fn netboot_dhcp_serve_once_v1(

@@ -10,7 +10,7 @@ use std.common.sdn.parser.parse
 use std.common.sdn.encode.sdn_encode_canonical
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list, is_dir}
 use std.nogc_sync_mut.io.file_ops.{
-    file_exists, file_read_text, file_atomic_write_text_durable,
+    file_exists, file_read_regular_no_follow_bounded, file_atomic_write_text_durable,
     file_atomic_write_bytes_durable, file_read_regular_no_follow_bounded_bytes,
     file_delete, file_size
 }
@@ -42,8 +42,18 @@ pub struct CacheInspectReportV1:
     total_bytes: i64
     quarantined_keys: [text]
 
+val NETBOOT_STORE_MAX_SDN_BYTES_V1: i64 = 1048576
+
+fn _require_root(root: text) -> Result<(), text>:
+    if root == "" or root.contains("\0"):
+        return Err("netboot store root is empty or contains NUL byte")
+    Ok(())
+
 fn _base_dir(root: text) -> text:
     root + "/netboot"
+
+fn _read_sdn_file(path: text) -> Result<text, text>:
+    file_read_regular_no_follow_bounded(path, NETBOOT_STORE_MAX_SDN_BYTES_V1)
 
 fn _write_sdn_file(path: text, content: text) -> Result<(), text>:
     match file_atomic_write_text_durable(path, content + "\n"):
@@ -77,8 +87,7 @@ fn _sdn_bool(d: Dict<text, SdnValue>, key: text) -> Result<bool, text>:
         _: Err("SDN field {key} must be bool")
 
 pub fn netboot_store_init_v1(root: text) -> Result<(), text>:
-    if root == "":
-        return Err("netboot store root cannot be empty")
+    _require_root(root)?
     val base = _base_dir(root)
     val subdirs: [text] = [
         base + "/profiles",
@@ -110,14 +119,16 @@ pub fn netboot_store_profile_put_v1(root: text, profile: BootProfileV1) -> Resul
     Ok(sha256_text(sdn))
 
 pub fn netboot_store_profile_get_v1(root: text, name: text) -> Result<BootProfileV1, text>:
+    _require_root(root)?
     if not netboot_identifier_valid_v1(name):
         return Err("invalid profile name: {name}")
     val path = _base_dir(root) + "/profiles/" + name + ".sdn"
     if not file_exists(path):
         return Err("profile not found: {name}")
-    netboot_profile_decode_sdn_v1(file_read_text(path))
+    netboot_profile_decode_sdn_v1(_read_sdn_file(path)?)
 
 pub fn netboot_store_profile_list_v1(root: text) -> Result<[BootProfileV1], text>:
+    _require_root(root)?
     val dir = _base_dir(root) + "/profiles"
     if not is_dir(dir):
         return Ok([])
@@ -125,7 +136,7 @@ pub fn netboot_store_profile_list_v1(root: text) -> Result<[BootProfileV1], text
     var out: [BootProfileV1] = []
     for entry in entries:
         if entry.ends_with(".sdn"):
-            val p = netboot_profile_decode_sdn_v1(file_read_text(dir + "/" + entry))?
+            val p = netboot_profile_decode_sdn_v1(_read_sdn_file(dir + "/" + entry)?)?
             out.push(p)
     Ok(out)
 
@@ -165,21 +176,23 @@ fn _decode_host_sdn(raw: text) -> Result<HostInventoryV1, text>:
     Ok(h)
 
 pub fn netboot_store_host_get_v1(root: text, host_id: text) -> Result<HostInventoryV1, text>:
+    _require_root(root)?
     if not netboot_identifier_valid_v1(host_id):
         return Err("invalid host_id: {host_id}")
     val path = _base_dir(root) + "/hosts/" + host_id + ".sdn"
     if not file_exists(path):
         return Err("host not found: {host_id}")
-    _decode_host_sdn(file_read_text(path))
+    _decode_host_sdn(_read_sdn_file(path)?)
 
 pub fn netboot_store_host_list_v1(root: text) -> Result<[HostInventoryV1], text>:
+    _require_root(root)?
     val dir = _base_dir(root) + "/hosts"
     if not is_dir(dir):
         return Ok([])
     var out: [HostInventoryV1] = []
     for entry in dir_list(dir):
         if entry.ends_with(".sdn"):
-            out.push(_decode_host_sdn(file_read_text(dir + "/" + entry))?)
+            out.push(_decode_host_sdn(_read_sdn_file(dir + "/" + entry)?)?)
     Ok(out)
 
 # ============================================================================
@@ -203,6 +216,8 @@ pub fn netboot_store_image_stage_v1(
     if not dir_create_all(chunk_dir):
         return Err("failed to create chunk directory: {chunk_dir}")
     for c in manifest.chunks:
+        if c.offset < 0 or c.length < 0 or c.offset > img.byte_length or c.length > img.byte_length - c.offset:
+            return Err("chunk slice out of image bounds at index {c.index}")
         var slice: [u8] = []
         var i: i64 = 0
         while i < c.length:
@@ -215,12 +230,13 @@ pub fn netboot_store_image_stage_v1(
     Ok(manifest)
 
 pub fn netboot_store_image_get_v1(root: text, image_id: text) -> Result<OsImageV1, text>:
+    _require_root(root)?
     if not netboot_identifier_valid_v1(image_id):
         return Err("invalid image_id: {image_id}")
     val path = _base_dir(root) + "/images/" + image_id + ".sdn"
     if not file_exists(path):
         return Err("image not found: {image_id}")
-    val doc = _sdn_dict(parse(file_read_text(path))?)?
+    val doc = _sdn_dict(parse(_read_sdn_file(path)?)?)?
     val spec = _sdn_dict(doc["spec"])?
     val img = OsImageV1(
         image_id: _sdn_str(spec, "image_id")?,
@@ -266,12 +282,13 @@ pub fn netboot_store_volume_put_v1(root: text, vol: HostVolumeV1) -> Result<(), 
     _write_sdn_file(_base_dir(root) + "/volumes/" + vol.volume_id + ".sdn", netboot_volume_canonical_sdn_v1(vol))
 
 pub fn netboot_store_volume_get_v1(root: text, volume_id: text) -> Result<HostVolumeV1, text>:
+    _require_root(root)?
     if not netboot_identifier_valid_v1(volume_id):
         return Err("invalid volume_id: {volume_id}")
     val path = _base_dir(root) + "/volumes/" + volume_id + ".sdn"
     if not file_exists(path):
         return Err("volume not found: {volume_id}")
-    val doc = _sdn_dict(parse(file_read_text(path))?)?
+    val doc = _sdn_dict(parse(_read_sdn_file(path)?)?)?
     val spec = _sdn_dict(doc["spec"])?
     val v = HostVolumeV1(
         volume_id: _sdn_str(spec, "volume_id")?,
@@ -321,6 +338,8 @@ pub fn netboot_store_volume_fence_v1(
     val existing = netboot_store_volume_get_v1(root, volume_id)?
     if existing.fencing_epoch != expected_epoch:
         return Err("fencing-epoch-mismatch: expected {expected_epoch}, observed {existing.fencing_epoch}")
+    if existing.fencing_epoch >= 9223372036854775807:
+        return Err("fencing-epoch-overflow")
     val fenced = HostVolumeV1(
         volume_id: existing.volume_id,
         host_id: existing.host_id,
@@ -412,6 +431,8 @@ pub fn netboot_store_cache_inspect_v1(root: text, cache_id: text) -> Result<Cach
                 entry_count = entry_count + 1
                 val sz = file_size(cdir + "/" + entry)
                 if sz > 0:
+                    if total_bytes > 9223372036854775807 - sz:
+                        return Err("cache total_bytes overflow")
                     total_bytes = total_bytes + sz
     val qdir = _base_dir(root) + "/cache_quarantine/" + cache_id
     var q_keys: [text] = []
@@ -437,12 +458,13 @@ pub fn netboot_store_job_put_v1(root: text, job: ProvisionJobV1) -> Result<(), t
     _write_sdn_file(_base_dir(root) + "/jobs/" + job.job_id + ".sdn", netboot_job_canonical_sdn_v1(job))
 
 pub fn netboot_store_job_get_v1(root: text, job_id: text) -> Result<ProvisionJobV1, text>:
+    _require_root(root)?
     if not netboot_identifier_valid_v1(job_id):
         return Err("invalid job_id: {job_id}")
     val path = _base_dir(root) + "/jobs/" + job_id + ".sdn"
     if not file_exists(path):
         return Err("job not found: {job_id}")
-    val doc = _sdn_dict(parse(file_read_text(path))?)?
+    val doc = _sdn_dict(parse(_read_sdn_file(path)?)?)?
     val spec = _sdn_dict(doc["spec"])?
     val j = ProvisionJobV1(
         job_id: _sdn_str(spec, "job_id")?,
@@ -499,6 +521,8 @@ pub fn netboot_store_job_record_receipt_v1(
     receipt_digest: text,
     next_state: ProvisionJobStateV1
 ) -> Result<ProvisionJobV1, text>:
+    if not netboot_identifier_valid_v1(effect_id):
+        return Err("invalid effect_id: {effect_id}")
     if not netboot_sha256_valid_v1(receipt_digest):
         return Err("invalid receipt_digest")
     val j = netboot_store_job_get_v1(root, job_id)?
@@ -552,6 +576,7 @@ pub fn netboot_store_write_receipt_v1(
     summary: text,
     digest: text
 ) -> Result<(), text>:
+    _require_root(root)?
     if not netboot_identifier_valid_v1(receipt_id):
         return Err("invalid receipt_id: {receipt_id}")
     val rec: Dict<text, SdnValue> = {
