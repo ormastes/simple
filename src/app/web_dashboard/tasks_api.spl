@@ -67,6 +67,8 @@ fn _tapi_http_status_text(status: i64) -> text:
 fn _tapi_json_http(status: i64, body: text) -> text:
     var response = "HTTP/1.1 " + str(status) + " " + _tapi_http_status_text(status) + "\r\n"
     response = response + "Content-Type: application/json\r\n"
+    response = response + "X-Content-Type-Options: nosniff\r\n"
+    response = response + "Cache-Control: no-store\r\n"
     response = response + "Content-Length: " + str(text_to_bytes(body).len()) + "\r\nConnection: close\r\n\r\n"
     response + body
 
@@ -76,6 +78,8 @@ fn _tapi_error(status: i64, message: text) -> text:
 fn _tapi_operator_allowed(operator_user: text) -> bool:
     val trimmed = operator_user.trim()
     if trimmed == "":
+        return false
+    if trimmed.contains("\0") or trimmed.contains("\r") or trimmed.contains("\n"):
         return false
     val allow_raw = (env_get("DASH_TASKS_ALLOWED_USERS") ?? "").trim()
     if allow_raw == "":
@@ -140,7 +144,7 @@ fn _tapi_field_int(obj: JsonValue, name: text, default: i64) -> Result<i64, text
             match value:
                 case JsonValue.Int(n): Ok(n)
                 case JsonValue.Str(s):
-                    if s.len() == 0 or s.len() > 9:
+                    if s.byte_len() == 0 or s.byte_len() > 9:
                         return Err("invalid " + name)
                     val parsed = try_parse_int(s)
                     if parsed.is_none():
@@ -149,14 +153,14 @@ fn _tapi_field_int(obj: JsonValue, name: text, default: i64) -> Result<i64, text
                 case _: Err("invalid " + name)
 
 fn _tapi_is_ascii_digits(s: text) -> bool:
-    if s.len() == 0 or s.len() > 4:
+    if s.byte_len() == 0 or s.byte_len() > 4:
         return false
     for b in text_to_bytes(s):
         if b < 48 or b > 57:
             return false
     true
 
-fn _tapi_cron_field_valid(field: text) -> bool:
+fn _tapi_cron_field_valid(field: text, min_val: i64, max_val: i64) -> bool:
     if field == "*":
         return true
     if field.starts_with("*/"):
@@ -164,10 +168,16 @@ fn _tapi_cron_field_valid(field: text) -> bool:
         if not _tapi_is_ascii_digits(step):
             return false
         val n = try_parse_int(step) ?? 0
-        return n >= 1 and n <= 60
+        return n >= 1 and n <= max_val
     if field.contains(","):
-        for part in field.split(","):
+        val parts = field.split(",")
+        if parts.len() == 0 or parts.len() > 60:
+            return false
+        for part in parts:
             if not _tapi_is_ascii_digits(part):
+                return false
+            val n = try_parse_int(part) ?? -1
+            if n < min_val or n > max_val:
                 return false
         return true
     val dash = field.find("-")
@@ -178,12 +188,15 @@ fn _tapi_cron_field_valid(field: text) -> bool:
             return false
         val lo = try_parse_int(lo_s) ?? -1
         val hi = try_parse_int(hi_s) ?? -1
-        return lo >= 0 and hi >= lo and hi <= 59
-    _tapi_is_ascii_digits(field)
+        return lo >= min_val and hi >= lo and hi <= max_val
+    if not _tapi_is_ascii_digits(field):
+        return false
+    val n = try_parse_int(field) ?? -1
+    n >= min_val and n <= max_val
 
 fn _tapi_cron_expr_valid(expr: text) -> bool:
     val trimmed = expr.trim()
-    if trimmed.len() == 0 or trimmed.len() > 64:
+    if trimmed.byte_len() == 0 or trimmed.byte_len() > 64:
         return false
     for b in text_to_bytes(trimmed):
         if b < 32 or b == 127:
@@ -191,10 +204,15 @@ fn _tapi_cron_expr_valid(expr: text) -> bool:
     val fields = trimmed.split(" ")
     if fields.len() != 5:
         return false
-    for f in fields:
-        if not _tapi_cron_field_valid(f):
-            return false
-    true
+    if not _tapi_cron_field_valid(fields[0], 0, 59):
+        return false
+    if not _tapi_cron_field_valid(fields[1], 0, 23):
+        return false
+    if not _tapi_cron_field_valid(fields[2], 1, 31):
+        return false
+    if not _tapi_cron_field_valid(fields[3], 1, 12):
+        return false
+    _tapi_cron_field_valid(fields[4], 0, 7)
 
 fn _tapi_task_id_valid(task_id: text) -> bool:
     val bytes = text_to_bytes(task_id)
@@ -251,7 +269,6 @@ fn _tapi_write_task_file(sched_dir: text, id: text, kind: text, prompt: text, in
     content = content + "agent_id=\n"
     content = content + "owner=" + owner + "\n"
     file_write(sched_dir + "/" + id + ".task", content)
-    true
 
 fn _tapi_cancel_task_file(sched_dir: text, task_id: text) -> Result<bool, text>:
     val path = sched_dir + "/" + task_id + ".task"
@@ -346,9 +363,13 @@ pub fn handle_tasks_api_http(method: text, path: text, body: text, operator_user
         _tapi_id_seq = _tapi_id_seq + 1
         val prefix = if req.kind == "schedule": "sched_" else: "loop_"
         val id = prefix + str(now_ms) + "_" + str(_tapi_id_seq)
-        val _ = _tapi_write_task_file(sched_dir, id, req.kind, req.prompt, req.interval_seconds, req.cron_expr, now_ms, operator_user.trim())
+        val written = _tapi_write_task_file(sched_dir, id, req.kind, req.prompt, req.interval_seconds, req.cron_expr, now_ms, operator_user.trim())
+        if not written:
+            return _tapi_error(503, "could not persist scheduled task")
         return _tapi_json_http(200, "{\"ok\":true,\"id\":\"" + escape_json(id) + "\"}")
     val cancel_res = _tapi_cancel_task_file(sched_dir, req.task_id)
     if cancel_res.is_err():
         return _tapi_error(503, cancel_res.unwrap_err())
+    if not cancel_res.unwrap():
+        return _tapi_error(404, "task not found")
     _tapi_json_http(200, "{\"ok\":true}")
