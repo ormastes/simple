@@ -1,6 +1,6 @@
 # QRB2210 DRM/KMS kernel owner
 
-Status: BLOCKED — the repository has the fail-closed
+Status: CLOSED (reconciled 2026-12-29 with `todo_db.sdn` id=327; prior header: Status: BLOCKED — the repository has the fail-closed)
 `Qrb2210DrmKmsDisplayProvider` adapter, but it does not contain the physical
 QRB2210 display-controller kernel owner that the adapter requires. Do not
 promote display readiness or construct receipts until this owner runs on an

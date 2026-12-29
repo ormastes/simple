@@ -1,4 +1,3 @@
-@allow(unnamed_duplicate_typed_args)
 # Leak Check - Growth Runner
 #
 # Runs a target in a subprocess and samples per-process RSS to detect
@@ -85,16 +84,22 @@ fn has_growth_event_kind(events: [GrowthEvent], kind: text) -> bool:
             return true
     false
 
-fn add_growth_event(events: [GrowthEvent], kind: text, baseline_rss_kb: i64, observed_rss_kb: i64, detail: text) -> [GrowthEvent]:
-    if has_growth_event_kind(events, kind):
+struct GrowthEventInput:
+    kind: text
+    baseline_rss_kb: i64
+    observed_rss_kb: i64
+    detail: text
+
+fn add_growth_event(events: [GrowthEvent], spec: GrowthEventInput) -> [GrowthEvent]:
+    if has_growth_event_kind(events, spec.kind):
         return events
     var updated = events
     updated.push(GrowthEvent(
-        kind: kind,
-        baseline_rss_kb: baseline_rss_kb,
-        observed_rss_kb: observed_rss_kb,
-        delta_kb: observed_rss_kb - baseline_rss_kb,
-        detail: detail
+        kind: spec.kind,
+        baseline_rss_kb: spec.baseline_rss_kb,
+        observed_rss_kb: spec.observed_rss_kb,
+        delta_kb: spec.observed_rss_kb - spec.baseline_rss_kb,
+        detail: spec.detail
     ))
     updated
 
@@ -136,26 +141,32 @@ fn run_growth_check(cfg: LeakCheckConfig) -> LeakCheckResult:
             if cfg.warn_threshold_kb > 0 and delta_kb >= cfg.warn_threshold_kb:
                 result.growth_events = add_growth_event(
                     result.growth_events,
-                    "threshold_warn",
-                    baseline_rss_kb,
-                    rss_kb,
-                    "RSS growth exceeded warning threshold while running {target_label}"
+                    GrowthEventInput(
+                        kind: "threshold_warn",
+                        baseline_rss_kb: baseline_rss_kb,
+                        observed_rss_kb: rss_kb,
+                        detail: "RSS growth exceeded warning threshold while running {target_label}"
+                    )
                 )
             if cfg.fail_threshold_kb > 0 and delta_kb >= cfg.fail_threshold_kb:
                 result.growth_events = add_growth_event(
                     result.growth_events,
-                    "threshold_fail",
-                    baseline_rss_kb,
-                    rss_kb,
-                    "RSS growth exceeded failure threshold while running {target_label}"
+                    GrowthEventInput(
+                        kind: "threshold_fail",
+                        baseline_rss_kb: baseline_rss_kb,
+                        observed_rss_kb: rss_kb,
+                        detail: "RSS growth exceeded failure threshold while running {target_label}"
+                    )
                 )
             if cfg.rss_budget_kb > 0 and rss_kb >= cfg.rss_budget_kb:
                 result.growth_events = add_growth_event(
                     result.growth_events,
-                    "rss_budget",
-                    baseline_rss_kb,
-                    rss_kb,
-                    "RSS exceeded configured budget while running {target_label}"
+                    GrowthEventInput(
+                        kind: "rss_budget",
+                        baseline_rss_kb: baseline_rss_kb,
+                        observed_rss_kb: rss_kb,
+                        detail: "RSS exceeded configured budget while running {target_label}"
+                    )
                 )
                 _ = rt_process_kill(pid)
                 break
@@ -171,20 +182,24 @@ fn run_growth_check(cfg: LeakCheckConfig) -> LeakCheckResult:
     if timed_out:
         result.growth_events = add_growth_event(
             result.growth_events,
-            "timeout",
-            baseline_rss_kb,
-            max_rss_kb,
-            "Growth target exceeded timeout of {cfg.timeout_seconds}s"
+            GrowthEventInput(
+                kind: "timeout",
+                baseline_rss_kb: baseline_rss_kb,
+                observed_rss_kb: max_rss_kb,
+                detail: "Growth target exceeded timeout of {cfg.timeout_seconds}s"
+            )
         )
         result.exit_code = 1
         result.verdict = "fail"
     elif exit_code != 0 and exit_code != -2:
         result.growth_events = add_growth_event(
             result.growth_events,
-            "process_error",
-            baseline_rss_kb,
-            max_rss_kb,
-            "Growth target exited with code {exit_code}"
+            GrowthEventInput(
+                kind: "process_error",
+                baseline_rss_kb: baseline_rss_kb,
+                observed_rss_kb: max_rss_kb,
+                detail: "Growth target exited with code {exit_code}"
+            )
         )
         result.exit_code = 1
         result.verdict = "fail"
