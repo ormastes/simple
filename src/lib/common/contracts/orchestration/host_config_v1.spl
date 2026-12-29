@@ -26,11 +26,21 @@ fn host_config_text_v1(value: SdnValue, path: text,
         spans: Dict<text, SdnSpan>) -> Result<text, RejectionV1>:
     match value:
         case SdnValue.String(raw):
-            if raw.len() == 0 or raw.len() > 4096 or raw.trim() != raw or
-                    raw.contains("\n") or raw.contains("\r") or raw.contains("\t") or raw.contains("\0"):
+            if raw.byte_len() == 0 or raw.byte_len() > 4096 or raw.trim() != raw:
                 return Err(reject("host_config_text", path, "expected bounded nonempty text without control characters", spans))
+            for idx in 0..raw.byte_len():
+                val byte = raw.byte_at(idx) as i64
+                if byte < 32 or byte == 127:
+                    return Err(reject("host_config_text", path, "expected bounded nonempty text without control characters", spans))
             Ok(raw)
         case _: Err(reject("type", path, "expected text", spans))
+
+fn host_config_path_safe_v1(value: text) -> bool:
+    if value.byte_len() == 0 or value.byte_len() > 4096: return false
+    if value.contains("\\") or value.contains("//"): return false
+    if value == ".." or value.starts_with("../") or value.ends_with("/..") or value.contains("/../"):
+        return false
+    true
 
 fn host_config_field_v1(fields: Dict<text, SdnValue>, key: text, path: text,
         spans: Dict<text, SdnSpan>) -> Result<text, RejectionV1>:
@@ -68,7 +78,12 @@ pub fn decode_host_config_value(value: SdnValue, spans: Dict<text, SdnSpan>,
     val credential = host_config_field_v1(fields, "enrollmentCredentialRef", path, spans)?
     val runtime = host_config_field_v1(fields, "runtimeClassRef", path, spans)?
     val journal = host_config_field_v1(fields, "journalRoot", path, spans)?
+    if not host_config_path_safe_v1(journal):
+        return Err(reject("host_config_path", path + ".journalRoot", "unsafe journalRoot path", spans))
     val roots = host_config_list_v1(require(fields, "workspaceRoots", path, spans)?, path + ".workspaceRoots", 1, 64, spans)?
+    for root in roots:
+        if not host_config_path_safe_v1(root):
+            return Err(reject("host_config_path", path + ".workspaceRoots", "unsafe workspaceRoots path", spans))
     val budget_path = path + ".budget"
     val budget = as_dict(require(fields, "budget", path, spans)?, budget_path, spans)?
     only_known(budget, ["cpu", "memory", "exclusiveDeviceIds"], budget_path, spans)?
