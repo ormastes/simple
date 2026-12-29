@@ -36,13 +36,13 @@ fn _contains_nul(values: [text]) -> bool:
 
 fn _dirs_reason(readonly_dirs: [text], writable_dirs: [text], directory: text) -> text:
     if readonly_dirs.len() + writable_dirs.len() == 0: return "app-sandbox-request-invalid"
-    var granted: [text] = []
+    var granted: Dict<text, bool> = {}
     for dir in readonly_dirs + writable_dirs:
         if not _path_valid(dir): return "app-sandbox-request-invalid"
         if not is_dir(dir) or not dir_is_real_no_follow(dir): return "app-sandbox-request-invalid"
-        if granted.contains(dir): return "app-sandbox-request-invalid"
-        granted = granted.push(dir)
-    if not granted.contains(directory): return "app-sandbox-directory-not-granted"
+        if granted.contains_key(dir): return "app-sandbox-request-invalid"
+        granted[dir] = true
+    if not granted.contains_key(directory): return "app-sandbox-directory-not-granted"
     ""
 
 fn _request_reason(request: SosixAppSandboxRequestV1) -> text:
@@ -80,8 +80,8 @@ fn _app_launcher_script() -> text:
         "    rw_dirs = sys.argv[idx+1:idx+1+n_rw]",
         "    prog_argv = sys.argv[idx+1+n_rw:]",
         "    if not prog_argv: os._exit(126)",
-        "    ofd = os.open(outp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
-        "    efd = os.open(errp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+        "    ofd = os.open(outp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)",
+        "    efd = os.open(errp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)",
         "    nfd = os.open('/dev/null', os.O_RDONLY)",
         "    os.chdir(cwd)",
         "    libc = ctypes.CDLL('libc.so.6', use_errno=True)",
@@ -100,7 +100,7 @@ fn _app_launcher_script() -> text:
         "    rfd = libc.syscall(444, ctypes.c_char_p(attr), len(attr), 0)",
         "    if rfd < 0: os._exit(126)",
         "    sys_ro = ['/usr', '/lib', '/lib64', '/bin', '/sbin', '/etc/ld.so.cache', '/etc/ld.so.conf', '/etc/ld.so.conf.d', '/proc/self']",
-        "    for p in sys_ro + ro_dirs:",
+        "    for p in sys_ro:",
         "        if not os.path.exists(p): continue",
         "        pfd = os.open(p, os.O_PATH | os.O_CLOEXEC)",
         "        allow = rm if os.path.isdir(p) else ((1<<0)|(1<<2))",
@@ -108,9 +108,18 @@ fn _app_launcher_script() -> text:
         "        rc = libc.syscall(445, rfd, 1, ctypes.c_char_p(rule), 0)",
         "        os.close(pfd)",
         "        if rc != 0: os._exit(126)",
+        "    for p in ro_dirs:",
+        "        pfd = os.open(p, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)",
+        "        allow = rm if os.path.isdir(p) else ((1<<0)|(1<<2))",
+        "        rule = struct.pack('<Qi', allow, pfd)",
+        "        rc = libc.syscall(445, rfd, 1, ctypes.c_char_p(rule), 0)",
+        "        os.close(pfd)",
+        "        if rc != 0: os._exit(126)",
         "    for p in rw_dirs + ['/dev/null']:",
-        "        if not os.path.exists(p): continue",
-        "        pfd = os.open(p, os.O_PATH | os.O_CLOEXEC)",
+        "        if p != '/dev/null':",
+        "            pfd = os.open(p, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)",
+        "        else:",
+        "            pfd = os.open(p, os.O_PATH | os.O_CLOEXEC)",
         "        allow = all_fs if os.path.isdir(p) else ((1<<1)|(1<<2)|((1<<14) if abi >= 3 else 0))",
         "        rule = struct.pack('<Qi', allow, pfd)",
         "        rc = libc.syscall(445, rfd, 1, ctypes.c_char_p(rule), 0)",
@@ -155,7 +164,8 @@ pub fn sosix_app_sandbox_run_v1(request: SosixAppSandboxRequestV1) -> SosixAppSa
     val pid = process_spawn_async(python_bin, argv)
     if pid <= 0:
         return _refusal("app-sandbox-spawn-failed")
-    val deadline = time_now_monotonic_ms() + request.wall.value
+    val now_ms = time_now_monotonic_ms()
+    val deadline = if request.wall.value > 0 and now_ms <= 9223372036854775807 - request.wall.value: now_ms + request.wall.value else: 9223372036854775807
     var finished = false
     var exit_code = _FAILED_EXIT
     while not finished and time_now_monotonic_ms() < deadline:

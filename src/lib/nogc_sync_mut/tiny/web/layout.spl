@@ -1,7 +1,7 @@
 # codex-impl
 
-use std.tiny.common.status.{TinyStatus, TINY_ERR_CAPACITY, TINY_ERR_INVALID}
-use std.tiny.common.types.{TinyHandle, TinyRect}
+use std.tiny.common.status.{TinyStatus, TINY_OK, TINY_ERR_CAPACITY, TINY_ERR_INVALID, TINY_ERR_UNSUPPORTED}
+use std.tiny.common.types.{TinyHandle, TinyRect, tiny_add_i32_saturating}
 use std.tiny.pane.model.{TinyResolvedPane}
 use std.tiny.web.css.{TinyCssReceipt, TinyWebComputedStyle, TINY_CSS_DISPLAY_INLINE, TINY_CSS_DISPLAY_NONE, tiny_css_apply, tiny_css_parse}
 use std.tiny.web.model.{TinyWebNode, TinyWebReceipt, tiny_web_resolved_pane, TINY_WEB_BUTTON, TINY_WEB_INPUT, TINY_WEB_SPAN, TINY_WEB_TEXT}
@@ -19,7 +19,7 @@ fn _tiny_web_layout_failure(status: TinyStatus, css_status: TinyStatus, nodes: [
     TinyWebLayoutResult(status: status, css_status: css_status, nodes: nodes, panes: [], styles: [], rendered: [], content_height: 0)
 
 fn tiny_web_layout_with_css(document: TinyWebReceipt, css: TinyCssReceipt, viewport: TinyRect, line_height: i32, max_layout_boxes: i32) -> TinyWebLayoutResult:
-    if not document.status.is_ok() and document.unsupported_count == 0:
+    if document.status.code != TINY_OK and document.status.code != TINY_ERR_UNSUPPORTED:
         return _tiny_web_layout_failure(document.status, css.status, document.nodes)
     if not css.status.is_ok():
         return _tiny_web_layout_failure(css.status, css.status, document.nodes)
@@ -61,37 +61,52 @@ fn tiny_web_layout_with_css(document: TinyWebReceipt, css: TinyCssReceipt, viewp
             continue
         val kind = nodes[i].kind
         val style = styles[i]
-        val indent = (nodes[i].depth - 1) * 4
-        var available_width = viewport.width - indent - style.margin * 2
-        if available_width < 0: available_width = 0
+        val safe_depth = if nodes[i].depth > 1: nodes[i].depth - 1 else: 0
+        val indent64 = (safe_depth as i64) * 4
+        val indent = if indent64 > 2147483647: 2147483647 else: indent64 as i32
+        val margin2 = tiny_add_i32_saturating(style.margin, style.margin)
+        val pad2 = tiny_add_i32_saturating(style.padding, style.padding)
+        val border2 = tiny_add_i32_saturating(style.border, style.border)
+        val chrome = tiny_add_i32_saturating(pad2, border2)
+        val available_width64 = (viewport.width as i64) - (indent as i64) - (margin2 as i64)
+        var available_width = if available_width64 < 0: 0 elif available_width64 > 2147483647: 2147483647 else: available_width64 as i32
         var width = if style.width >= 0 and style.width < available_width: style.width else: available_width
         if style.width >= 0 and available_width == 0: width = 0
         val resolved_line_height = if style.line_height > 0: style.line_height else: line_height
         if style.display == TINY_CSS_DISPLAY_INLINE or kind == TINY_WEB_SPAN or kind == TINY_WEB_TEXT:
-            val glyph_width = if style.font_size > 1: (style.font_size + 1) / 2 else: 1
-            val estimated = if nodes[i].text_value.len() > 0: nodes[i].text_value.len() * glyph_width else: glyph_width
-            val available = viewport.x + viewport.width - cursor_x
+            val glyph_width = if style.font_size > 1: tiny_add_i32_saturating(style.font_size, 1) / 2 else: 1
+            val text_len = nodes[i].text_value.len()
+            val est64 = if text_len > 0: (text_len as i64) * (glyph_width as i64) else: glyph_width as i64
+            val estimated = if est64 > 2147483647: 2147483647 else: est64 as i32
+            val available64 = (viewport.x as i64) + (viewport.width as i64) - (cursor_x as i64)
+            val available = if available64 < 0: 0 elif available64 > 2147483647: 2147483647 else: available64 as i32
             var used = if estimated < available: estimated else: available
             if style.width >= 0 and style.width < used: used = style.width
             if used < 0: used = 0
             var node = nodes[i]
-            node.bounds = TinyRect(x: cursor_x + style.margin, y: cursor_y + style.margin, width: used + style.padding * 2 + style.border * 2, height: resolved_line_height + style.padding * 2 + style.border * 2)
+            node.bounds = TinyRect(
+                x: tiny_add_i32_saturating(cursor_x, style.margin),
+                y: tiny_add_i32_saturating(cursor_y, style.margin),
+                width: tiny_add_i32_saturating(used, chrome),
+                height: tiny_add_i32_saturating(resolved_line_height, chrome),
+            )
             nodes[i] = node
-            cursor_x = cursor_x + node.bounds.width + style.margin * 2
+            cursor_x = tiny_add_i32_saturating(cursor_x, tiny_add_i32_saturating(node.bounds.width, margin2))
         else:
-            if cursor_x != viewport.x: cursor_y = cursor_y + line_height
+            if cursor_x != viewport.x: cursor_y = tiny_add_i32_saturating(cursor_y, line_height)
             cursor_x = viewport.x
-            var height = if kind == TINY_WEB_BUTTON or kind == TINY_WEB_INPUT: resolved_line_height + 8 else: resolved_line_height
+            var height = if kind == TINY_WEB_BUTTON or kind == TINY_WEB_INPUT: tiny_add_i32_saturating(resolved_line_height, 8) else: resolved_line_height
             if style.height >= 0: height = style.height
             var node = nodes[i]
             node.bounds = TinyRect(
-                x: viewport.x + indent + style.margin, y: cursor_y + style.margin,
-                width: width + style.padding * 2 + style.border * 2,
-                height: height + style.padding * 2 + style.border * 2,
+                x: tiny_add_i32_saturating(tiny_add_i32_saturating(viewport.x, indent), style.margin),
+                y: tiny_add_i32_saturating(cursor_y, style.margin),
+                width: tiny_add_i32_saturating(width, chrome),
+                height: tiny_add_i32_saturating(height, chrome),
             )
             nodes[i] = node
-            cursor_y = cursor_y + node.bounds.height + style.margin * 2
-    if cursor_x != viewport.x: cursor_y = cursor_y + line_height
+            cursor_y = tiny_add_i32_saturating(cursor_y, tiny_add_i32_saturating(node.bounds.height, margin2))
+    if cursor_x != viewport.x: cursor_y = tiny_add_i32_saturating(cursor_y, line_height)
     # Block records are laid out in document order above. Grow non-root parent
     # boxes around their descendants before projecting the shared pane tree so
     # hierarchical clipping never discards admitted child content.

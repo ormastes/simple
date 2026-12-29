@@ -35,7 +35,7 @@ use std.nogc_sync_mut.io.process_ops.{
     process_run_timeout, process_spawn_session, process_is_running,
     process_wait, process_kill_tree_result, process_kill_tree_support}
 use std.nogc_sync_mut.sosix.freebsd.x86_64.containment_abi_v1.{
-    freebsd_procctl_reap_acquire_self_v1, freebsd_path_safe_v1,
+    freebsd_procctl_reap_acquire_self_v1, freebsd_path_safe_v1, freebsd_jail_token_valid_v1,
     freebsd_jail_create_argv_v1, freebsd_jail_exec_argv_v1, freebsd_jail_remove_argv_v1,
     freebsd_rctl_rule_memory_v1, freebsd_rctl_rule_maxproc_v1, freebsd_rctl_rule_pcpu_v1,
     freebsd_rctl_add_argv_v1, freebsd_rctl_usage_argv_v1, freebsd_rctl_remove_argv_v1,
@@ -81,7 +81,7 @@ fn _find_slot_index(slot_id: i64) -> i64:
 fn _file_sha256_freebsd(path: text) -> Result<text, text>:
     if not freebsd_path_safe_v1(path) or not file_exists(path):
         return Err("containment-file-missing")
-    val hashed = process_run_timeout("/sbin/sha256", ["-q", path], _CMD_TIMEOUT_MS)
+    val hashed = process_run_timeout("/sbin/sha256", ["-q", "--", path], _CMD_TIMEOUT_MS)
     if hashed.2 == 0:
         val digest = hashed.0.trim().lower()
         if digest.byte_len() == 64:
@@ -108,6 +108,7 @@ fn _build_reaper_shell_cmd(request: SosixContainRequestV1) -> text:
     parts.push("-i")
     for entry in request.environment:
         parts.push(_sh_quote(entry))
+    parts.push("--")
     parts.push(_sh_quote(request.program))
     for arg in request.args:
         parts.push(_sh_quote(arg))
@@ -131,6 +132,7 @@ fn _build_jail_exec_shell_cmd(jail_name: text, request: SosixContainRequestV1, u
     inner.push("-i")
     for entry in request.environment:
         inner.push(_sh_quote(entry))
+    inner.push("--")
     inner.push(_sh_quote(request.program))
     for arg in request.args:
         inner.push(_sh_quote(arg))
@@ -218,7 +220,11 @@ pub fn sosix_contain_start_v1(request: SosixContainRequestV1) -> SosixContainAdm
         if not is_dir(jail_root) or not dir_is_real_no_follow(jail_root):
             return SosixContainAdmissionV1.RejectedBeforeStart("containment-root-invalid")
         val scope_tag = if request.scope != "": request.scope else: "slot"
-        val jail_name = "sosix-" + scope_tag + "-" + getpid().to_text() + "-" + slot_id.to_text()
+        val raw_jail_name = "sosix-" + scope_tag + "-" + getpid().to_text() + "-" + slot_id.to_text()
+        val jail_name = if raw_jail_name.byte_len() <= 64 and freebsd_jail_token_valid_v1(raw_jail_name):
+            raw_jail_name
+        else:
+            "sosix-" + sha256_text(raw_jail_name).substring(0, 24) + "-" + slot_id.to_text()
         val net_none = request.network == SOSIX_CONTAIN_NETWORK_NONE_V1
         val create_res = process_run_timeout("/usr/sbin/jail",
             freebsd_jail_create_argv_v1(jail_name, jail_root, net_none), _CMD_TIMEOUT_MS)
@@ -306,16 +312,17 @@ pub fn sosix_contain_cancel_v1(lease: SosixContainLeaseV1) -> Result<SosixContai
     if slot.collected:
         return Err("containment-lease-collected")
     slot.cancelled = true
+    var cleanup_ok = true
     if not slot.terminal:
         val _killed = process_kill_tree_result(slot.pid)
         if slot.mode == "jail" and slot.jail_name != "":
-            val _cleaned = _cleanup_jail(slot.jail_name, slot.rctl_applied)
+            cleanup_ok = _cleanup_jail(slot.jail_name, slot.rctl_applied)
         val code = process_wait(slot.pid, 5000)
         slot.exit_code = code
         slot.terminal = true
-        slot.tree_empty = not process_is_running(slot.pid)
+        slot.tree_empty = cleanup_ok and not process_is_running(slot.pid)
     _freebsd_slots[idx] = slot
-    Ok(SosixContainFlagV1(true))
+    Ok(SosixContainFlagV1(cleanup_ok and slot.tree_empty))
 
 pub fn sosix_contain_collect_v1(lease: SosixContainLeaseV1) -> Result<SosixContainPollV1, text>:
     if host_os() != "freebsd":
@@ -393,7 +400,7 @@ pub fn sosix_contain_qualify_v1(request: SosixContainQualifyRequestV1) -> SosixC
 pub fn sosix_contain_memory_cap_evidence_v1(probe: SosixContainMemoryProbeV1) -> SosixContainMemoryEvidenceV1:
     if host_os() != "freebsd":
         return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: _FREEBSD_MEMORY_OFF_HOST)
-    if probe.cap.value <= 0 or probe.wall.value <= 0 or not freebsd_path_safe_v1(probe.program):
+    if probe.cap.value <= 0 or probe.wall.value <= 0 or not freebsd_path_safe_v1(probe.program) or not freebsd_path_safe_v1(probe.work_dir):
         return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: "memory-probe-request-invalid")
     val actual = match _file_sha256_freebsd(probe.program):
         case Ok(d): d
