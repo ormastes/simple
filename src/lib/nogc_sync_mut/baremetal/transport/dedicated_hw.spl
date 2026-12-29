@@ -29,6 +29,10 @@ impl DedicatedHwTransport:
         self.connected
 
     me connect() -> Result<text, text>:
+        if not is_safe_uart_device_path(self.device):
+            return Err("invalid UART device path")
+        if self.baud_rate <= 0:
+            return Err("invalid UART baud rate: {self.baud_rate}")
         # Detect adapter type
         val adapter_type = detect_adapter(self.device)
         if adapter_type == "unknown":
@@ -94,8 +98,28 @@ impl DedicatedHwTransport:
             closed: false
         )
 
+val UART_MAX_DEVICE_PATH_BYTES: i64 = 4096
+
+fn is_safe_uart_device_path(device: text) -> bool:
+    val n = device.byte_len()
+    if n <= 0 or n > UART_MAX_DEVICE_PATH_BYTES:
+        return false
+    if device.starts_with("-"):
+        return false
+    if device == ".." or device.starts_with("../") or device.contains("/../") or device.ends_with("/.."):
+        return false
+    var i = 0
+    while i < n:
+        val b = device.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
 # Detect adapter type from device path
 fn detect_adapter(device: text) -> text:
+    if not is_safe_uart_device_path(device):
+        return "unknown"
     # Check USB device info
     val info_result = debug_process_output(
         "udevadm",
@@ -113,7 +137,7 @@ fn detect_adapter(device: text) -> text:
     if info.contains("PL2303"):
         return "PL2303"
     # If device exists but type unknown, still allow connection
-    val check_result = debug_process_output("test", ["-c", device])
+    val check_result = debug_process_output("test", ["-c", "--", device])
     match check_result:
         Ok(_): return "generic"
         Err(_): pass

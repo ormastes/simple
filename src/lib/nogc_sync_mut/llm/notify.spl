@@ -47,6 +47,18 @@ class NotifySink:
 # notify_user
 # ---------------------------------------------------------------------------
 
+fn _is_safe_notify_path(path: text) -> bool:
+    val n = path.byte_len()
+    if n <= 0 or n > 4096:
+        return false
+    var i = 0
+    while i < n:
+        val b = path.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
 fn notify_user(sink: NotifySink, reason: text, token: AuthorityToken) -> Result<(), text>:
     """Emit one audit row + append one SDN notification record.
 
@@ -55,6 +67,8 @@ fn notify_user(sink: NotifySink, reason: text, token: AuthorityToken) -> Result<
     carries the reason, the token's id_path, level, and trust source
     (everything SPM needs to decide how to surface the toast).
     """
+    if not _is_safe_notify_path(sink.audit_path) or not _is_safe_notify_path(sink.record_path):
+        return Err("invalid llm notification path")
     val audit_result = _emit_audit(sink, reason, token)
     if not audit_result.ok:
         return Err(audit_result.error)
@@ -100,17 +114,51 @@ fn _append_record(sink: NotifySink, reason: text, token: AuthorityToken) -> _IoO
         return _IoOutcome(ok: false, error: "failed to append llm notification SDN record")
     _IoOutcome(ok: true, error: "")
 
+fn sanitize_notify_field(value: text, max_bytes: i64) -> text:
+    """Replace control chars and record delimiters (`;`, `=`) and cap byte length."""
+    val total = value.byte_len()
+    val limit = if max_bytes <= 0: 0 elif total < max_bytes: total else: max_bytes
+    if limit == 0:
+        return ""
+    var i = 0
+    while i < limit:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127 or b == 59 or b == 61:
+            break
+        i = i + 1
+    if i == limit:
+        if limit == total:
+            return value
+        return value.slice(0, limit)
+    var parts: [text] = []
+    if i > 0:
+        parts.push(value.slice(0, i))
+    var span_start = i
+    while i < limit:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127 or b == 59 or b == 61:
+            if i > span_start:
+                parts.push(value.slice(span_start, i))
+            parts.push("_")
+            span_start = i + 1
+        i = i + 1
+    if span_start < limit:
+        parts.push(value.slice(span_start, limit))
+    parts.join("")
+
 fn _encode_record_line(reason: text, token: AuthorityToken) -> text:
     """One record per line:
        `notify reason=<r>;id=<id_path>;level=<lvl>;trust=<ts>;principal=<id>`
     """
-    val id_text  = id_path_to_text(token.id_path)
-    val lvl_text = authority_level_name(token.level)
-    val ts_text  = trust_source_name(token.trust_source)
-    "notify reason={reason};id={id_text};level={lvl_text};trust={ts_text};principal={token.principal.id}\n"
+    val safe_reason = sanitize_notify_field(reason, 512)
+    val id_text  = sanitize_notify_field(id_path_to_text(token.id_path), 256)
+    val lvl_text = sanitize_notify_field(authority_level_name(token.level), 64)
+    val ts_text  = sanitize_notify_field(trust_source_name(token.trust_source), 64)
+    val principal_text = sanitize_notify_field(token.principal.id, 256)
+    "notify reason={safe_reason};id={id_text};level={lvl_text};trust={ts_text};principal={principal_text}\n"
 
 fn _correlation_id_from(reason: text) -> text:
-    "llm-notify:" + reason
+    "llm-notify:" + sanitize_notify_field(reason, 128)
 
 fn _home_dir_or_default() -> text:
     """Best-effort home lookup — falls back to `.` when env is unavailable."""
