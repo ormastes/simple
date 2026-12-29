@@ -1,0 +1,101 @@
+# End-to-end Wave 3 spec:
+#   1. 3-adapter read-only workflow (source + CLI + dormant ExtensionHost plugin)
+#   2. Streamable HTTP `/mcp` wire protocol (modern 2026-07-28 + auth + Origin)
+#   3. LSP `lsp_dsl_completion_response_for_client_v1` & `lsp_dsl_hover_response_for_client_v1`
+
+use std.spec.{describe, it, expect}
+use app.cli.code_mode_entry.{code_mode_cli_build_catalog}
+use app.cli.code_mode_http.{code_mode_http_handle_raw_wire}
+use std.common.code_mode.{
+    CodeModeBroker, cm_default_context, cm_default_limits,
+    cm_broker_run_program, cm_json_str, cm_json_extract_str,
+    MCP_PROTOCOL_MODERN_2026_07_28
+}
+use app.lsp.nogc_sync_mut.lsp_document_sync.{lsp_document_open_for_client_v1}
+use app.lsp.nogc_sync_mut.lsp_dsl_service.{
+    lsp_dsl_set_code_mode_catalog_v1,
+    lsp_dsl_clear_code_mode_catalog_v1,
+    lsp_dsl_completion_response_for_client_v1,
+    lsp_dsl_hover_response_for_client_v1
+}
+
+describe "Code Mode 3-adapter vertical slice, Streamable HTTP, and LSP handler seam":
+    it "catalogs source, CLI, and dormant plugin adapters together and runs all 3 via HTTP /mcp":
+        val snap = code_mode_cli_build_catalog("ws:vertical")
+        var has_source = false
+        var has_cli = false
+        var has_plugin = false
+        for d in snap.descriptors:
+            if d.tool_name == "source_read_summary": has_source = true
+            if d.tool_name == "targets": has_cli = true
+            if d.simple_fn_name == "plugin_probe_ping": has_plugin = true
+        expect(has_source).to_equal(true)
+        expect(has_cli).to_equal(true)
+        expect(has_plugin).to_equal(true)
+
+        val dispatch_cb = fn(bref: text, ajson: text) -> Result<text, text>:
+            if bref == "source:read_summary":
+                return Ok("{\"path\":\"README.md\",\"lines\":50}")
+            if bref == "cli:targets":
+                return Ok("{\"targets\":[\"x86_64-unknown-linux-gnu\"]}")
+            if bref == "probe.ping":
+                return Ok("{\"plugin\":\"builtin.codemode_probe\",\"activated\":true}")
+            Err("unexpected: " + bref)
+
+        # Raw HTTP/1.1 Streamable HTTP request with modern 2026-07-28 server/discover
+        val disc_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}"
+        val disc_http = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nOrigin: https://trusted.local\r\nAuthorization: Bearer secret-123\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: " + "{disc_body.byte_len()}" + "\r\n\r\n" + disc_body
+        val disc_resp = code_mode_http_handle_raw_wire(
+            "simple-code-mode-http", "1.0.0", "secret-123", ["https://trusted.local"], "ws:vertical", snap, disc_http, dispatch_cb
+        )
+        expect(disc_resp).to_contain("HTTP/1.1 200 OK")
+        expect(disc_resp).to_contain("MCP-Protocol-Version: " + MCP_PROTOCOL_MODERN_2026_07_28)
+        expect(disc_resp).to_contain("\"name\":\"code_run\"")
+
+        # Raw HTTP/1.1 `code_run` composing all 3 adapters (source + CLI + dormant plugin)
+        val prog = "val a = source_read_summary(\"README.md\")?\nval b = cli_targets({})?\nval c = plugin_probe_ping({})?\nreturn c.activated"
+        val run_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"code_run\",\"arguments\":{\"workspace_handle\":\"ws:vertical\",\"source\":" + cm_json_str(prog) + "}" + "}" + "}"
+        val run_http = "POST /mcp HTTP/1.1\r\nOrigin: https://trusted.local\r\nAuthorization: Bearer secret-123\r\nMCP-Protocol-Version: 2026-07-28\r\n\r\n" + run_body
+        val run_resp = code_mode_http_handle_raw_wire(
+            "simple-code-mode-http", "1.0.0", "secret-123", ["https://trusted.local"], "ws:vertical", snap, run_http, dispatch_cb
+        )
+        expect(run_resp).to_contain("HTTP/1.1 200 OK")
+        expect(run_resp).to_contain("source:read_summary")
+        expect(run_resp).to_contain("cli:targets")
+        expect(run_resp).to_contain("probe.ping")
+        expect(run_resp).to_contain("\"output\":\"true\"")
+
+        # Wrong Bearer token -> 401 Unauthorized
+        val bad_auth = "POST /mcp HTTP/1.1\r\nOrigin: https://trusted.local\r\nAuthorization: Bearer wrong\r\n\r\n" + disc_body
+        val unauth_resp = code_mode_http_handle_raw_wire(
+            "simple-code-mode-http", "1.0.0", "secret-123", ["https://trusted.local"], "ws:vertical", snap, bad_auth, dispatch_cb
+        )
+        expect(unauth_resp).to_contain("HTTP/1.1 401 Unauthorized")
+
+        # Disallowed Origin -> 403 Forbidden
+        val bad_origin = "POST /mcp HTTP/1.1\r\nOrigin: https://evil.local\r\nAuthorization: Bearer secret-123\r\n\r\n" + disc_body
+        val forbid_resp = code_mode_http_handle_raw_wire(
+            "simple-code-mode-http", "1.0.0", "secret-123", ["https://trusted.local"], "ws:vertical", snap, bad_origin, dispatch_cb
+        )
+        expect(forbid_resp).to_contain("HTTP/1.1 403 Forbidden")
+
+    it "serves LSP 3.17 completion and hover in-process through lsp_dsl_service for unsaved Code Mode buffers":
+        val snap = code_mode_cli_build_catalog("ws:lsp-seam")
+        lsp_dsl_set_code_mode_catalog_v1(snap)
+
+        val uri = "file:///virtual/workflow.cm.spl"
+        val src = 'use tools.source.{source_read_summary}' + "\nval s = source_read_summary(\"README.md\")?\nuse tools."
+        lsp_document_open_for_client_v1("client-cm", uri, 1, src)
+
+        val (comp_handled, comp_json, comp_err) = lsp_dsl_completion_response_for_client_v1("client-cm", uri, "/virtual/workflow.cm.spl", 2, 10)
+        expect(comp_handled).to_equal(true)
+        expect(comp_err).to_equal(false)
+        expect(comp_json).to_contain("\"label\":\"source\"")
+        expect(comp_json).to_contain("\"label\":\"plugin\"")
+
+        val (hov_handled, hov_json, hov_err) = lsp_dsl_hover_response_for_client_v1("client-cm", uri, "/virtual/workflow.cm.spl", 1, 12)
+        expect(hov_handled).to_equal(true)
+        expect(hov_err).to_equal(false)
+        expect(hov_json).to_contain("fn source_read_summary(")
+
+        lsp_dsl_clear_code_mode_catalog_v1()

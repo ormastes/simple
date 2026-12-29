@@ -1,0 +1,115 @@
+# @req REQ-BUG-NATIVE-MUTUAL-MODULE-GLOBALS-INIT
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/global_initializer_guard.spl
+# @cover src/compiler/50.mir/_MirLowering/provider_globals.spl
+#
+# Prevention spec for native_modules_importing_each_other_values_panic_2026-12-24:
+# Per-value initialization guards must allow mutually importing modules to copy
+# each other's dynamic globals in either declaration order, across multi-hop
+# chains, and when an imported value depends on a same-module dynamic global,
+# while still panicking loudly on a true cross-module value cycle.
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_modules_run.{native_modules_output}
+
+describe "native mutual module global initialization prevention":
+    it "allows reversed declaration order where OTHER precedes LEFT and RIGHT":
+        val left_src = r"""
+use right.{RIGHT}
+pub val OTHER = RIGHT
+pub val LEFT = [2]
+"""
+        val right_src = r"""
+use left.{LEFT}
+pub val OTHER = LEFT
+pub val RIGHT = [1, 1]
+"""
+        val main_src = r"""
+use left
+use right
+
+fn main():
+    print "{left.OTHER.len()} {right.OTHER.len()}"
+"""
+        val got = native_modules_output(
+            ["left", "right", "main"],
+            [left_src, right_src, main_src],
+            "mutual_globals_prev_rev")
+        expect(got.trim()).to_equal("2 1")
+
+    it "allows re-entrant 3-hop acyclic cross-module chain left.A -> right.B -> left.C":
+        val left_src = r"""
+use right.{B}
+pub val A = B
+pub val C = [42, 43, 44]
+"""
+        val right_src = r"""
+use left.{C}
+pub val B = C
+"""
+        val main_src = r"""
+use left
+use right
+
+fn main():
+    print "{left.A.len()} {right.B.len()} {left.A[0]}"
+"""
+        val got = native_modules_output(
+            ["left", "right", "main"],
+            [left_src, right_src, main_src],
+            "mutual_globals_prev_3hop")
+        expect(got.trim()).to_equal("3 3 42")
+
+    it "initializes same-module prerequisite globals before an imported dynamic global":
+        val left_src = r"""
+use right.{RIGHT}
+pub val OTHER = RIGHT
+val BASE = [10, 20]
+fn make_left() -> [i64]:
+    BASE
+pub val LEFT = make_left()
+"""
+        val right_src = r"""
+use left.{LEFT}
+pub val OTHER = LEFT
+pub val RIGHT = [7, 8, 9]
+"""
+        val main_src = r"""
+use left
+use right
+
+fn main():
+    print "{left.OTHER.len()} {right.OTHER.len()} {right.OTHER[1]}"
+"""
+        val got = native_modules_output(
+            ["left", "right", "main"],
+            [left_src, right_src, main_src],
+            "mutual_globals_prev_prereq")
+        expect(got.trim()).to_equal("3 2 20")
+
+    it "still panics on a true cross-module value cycle":
+        val left_src = r"""
+use right.{B}
+fn read_b() -> [i64]:
+    B
+pub val A = read_b()
+"""
+        val right_src = r"""
+use left.{A}
+fn read_a() -> [i64]:
+    A
+pub val B = read_a()
+"""
+        val main_src = r"""
+use left
+use right
+
+fn main():
+    print "{left.A.len()} {right.B.len()}"
+"""
+        val got = native_modules_output(
+            ["left", "right", "main"],
+            [left_src, right_src, main_src],
+            "mutual_globals_prev_cycle")
+        val has_cycle_diag = got.contains("cyclic module-global initialization") or got.contains("need each other") or got.contains("needs itself")
+        expect(has_cycle_diag).to_equal(true)

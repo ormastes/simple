@@ -1,0 +1,205 @@
+#![allow(primitive_api)]
+# reason: Streamable HTTP/1.1 listener exposes TCP port, max_requests, status codes, and byte limits directly at the socket boundary.
+# Simple Code Mode Streamable HTTP `/mcp` Server (HTTP/1.1 over std.nogc_sync_mut.io.tcp)
+#
+# Serves the request-scoped Code Mode MCP contract (`server/discover` for
+# 2026-07-28 and `initialize`/`tools/list`/`tools/call` for 2025-11-25 &
+# 2025-06-18) over real TCP sockets with Origin allow-list, Bearer token auth,
+# bounded request bodies, and workspace isolation.
+
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.common.code_mode.contracts.{ToolCatalogSnapshotV1, CODE_MODE_DEFAULT_TIMEOUT_MS}
+use std.common.code_mode.request_dispatcher.{
+    MCP_PROTOCOL_MODERN_2026_07_28,
+    McpCodeModeRequestContextV1, McpCodeModeHttpRequestV1, McpCodeModeHttpResponseV1,
+    cm_handle_streamable_http_request
+}
+
+val CM_HTTP_MAX_HEADER_LINES: i64 = 64
+val CM_HTTP_MAX_BODY_BYTES: i64 = 1048576
+
+fn _http_status_reason(code: i64) -> text:
+    if code == 200: return "OK"
+    if code == 202: return "Accepted"
+    if code == 400: return "Bad Request"
+    if code == 401: return "Unauthorized"
+    if code == 403: return "Forbidden"
+    if code == 404: return "Not Found"
+    if code == 405: return "Method Not Allowed"
+    if code == 413: return "Payload Too Large"
+    "Internal Server Error"
+
+fn _http_parse_nonneg_i64(raw: text) -> i64:
+    val s = raw.trim()
+    if s == "":
+        return 0
+    var acc: i64 = 0
+    var i = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return 0
+        acc = (acc * 10) + (b - 48)
+        i = i + 1
+    acc
+
+pub fn code_mode_http_format_response(resp: McpCodeModeHttpResponseV1) -> text:
+    val reason = _http_status_reason(resp.status_code)
+    var out = "HTTP/1.1 " + "{resp.status_code}" + " " + reason + "\r\n"
+    out = out + "Content-Type: " + resp.content_type + "\r\n"
+    out = out + "Content-Length: " + "{resp.body.byte_len()}" + "\r\n"
+    if resp.protocol_version_header != "":
+        out = out + "MCP-Protocol-Version: " + resp.protocol_version_header + "\r\n"
+    if resp.cache_control != "":
+        out = out + "Cache-Control: " + resp.cache_control + "\r\n"
+    out = out + "Connection: close\r\n\r\n"
+    out = out + resp.body
+    out
+
+pub fn code_mode_http_parse_raw_request(raw_http: text) -> McpCodeModeHttpRequestV1:
+    var header_block = raw_http
+    var body = ""
+    if raw_http.contains("\r\n\r\n"):
+        val parts = raw_http.split("\r\n\r\n")
+        header_block = parts[0]
+        if parts.len() >= 2:
+            body = parts[1]
+    elif raw_http.contains("\n\n"):
+        val parts = raw_http.split("\n\n")
+        header_block = parts[0]
+        if parts.len() >= 2:
+            body = parts[1]
+    val lines = header_block.split("\n")
+    var method = "GET"
+    var path = "/"
+    if lines.len() > 0:
+        val req_parts = lines[0].trim().split(" ")
+        if req_parts.len() >= 2:
+            method = req_parts[0].trim()
+            path = req_parts[1].trim()
+    var origin = ""
+    var auth = ""
+    var proto = ""
+    var i = 1
+    while i < lines.len():
+        val line = lines[i].trim()
+        val low = line.to_lower()
+        if low.starts_with("origin:"):
+            origin = line.substring(7).trim()
+        elif low.starts_with("authorization:"):
+            auth = line.substring(14).trim()
+        elif low.starts_with("mcp-protocol-version:"):
+            proto = line.substring(21).trim()
+        i = i + 1
+    McpCodeModeHttpRequestV1(
+        method: method,
+        path: path,
+        origin: origin,
+        authorization: auth,
+        protocol_version_header: proto,
+        body: body
+    )
+
+pub fn code_mode_http_handle_raw_wire(
+    server_name: text,
+    server_version: text,
+    expected_token: text,
+    allowed_origins: [text],
+    workspace_handle: text,
+    snapshot: ToolCatalogSnapshotV1,
+    raw_http: text,
+    dispatch_fn: fn(text, text) -> Result<text, text>
+) -> text:
+    val req = code_mode_http_parse_raw_request(raw_http)
+    val expected_auth = if expected_token != "": "Bearer " + expected_token else: ""
+    val authed = if expected_auth != "":
+        req.authorization == expected_auth
+    else:
+        req.authorization.starts_with("Bearer ") and req.authorization.byte_len() > 7
+    val ctx = McpCodeModeRequestContextV1(
+        trace_id: "http-req-1",
+        principal_id: if authed: "bearer-principal" else: "anonymous",
+        workspace_handle: workspace_handle,
+        allowed_workspaces: [workspace_handle],
+        granted_scopes: ["workspace_read"],
+        protocol_version: if req.protocol_version_header != "": req.protocol_version_header else: MCP_PROTOCOL_MODERN_2026_07_28,
+        allow_mutating: false,
+        deadline_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+        cancelled: false,
+        authenticated: authed
+    )
+    val resp = cm_handle_streamable_http_request(
+        server_name,
+        server_version,
+        allowed_origins,
+        CM_HTTP_MAX_BODY_BYTES,
+        snapshot,
+        ctx,
+        req,
+        dispatch_fn
+    )
+    code_mode_http_format_response(resp)
+
+fn _read_http_from_stream(stream: TcpStream) -> text:
+    var header_lines: [text] = []
+    var content_len: i64 = 0
+    var count: i64 = 0
+    while count < CM_HTTP_MAX_HEADER_LINES:
+        val line = stream.read_line_or_empty()
+        if line == "":
+            break
+        val trimmed = line.trim()
+        if trimmed == "":
+            break
+        header_lines.push(trimmed)
+        if trimmed.to_lower().starts_with("content-length:"):
+            content_len = _http_parse_nonneg_i64(trimmed.substring(15))
+        count = count + 1
+    var body = ""
+    if content_len > 0 and content_len <= CM_HTTP_MAX_BODY_BYTES:
+        body = stream.read_bytes_or_empty(content_len as i32)
+    header_lines.join("\r\n") + "\r\n\r\n" + body
+
+pub fn code_mode_http_serve(
+    host: text,
+    port: i64,
+    expected_token: text,
+    allowed_origins: [text],
+    workspace_handle: text,
+    snapshot: ToolCatalogSnapshotV1,
+    dispatch_fn: fn(text, text) -> Result<text, text>,
+    max_requests: i64
+) -> i64:
+    val bind_addr = (if host != "": host else: "127.0.0.1") + ":" + "{port}"
+    val listener = match TcpListener.bind(bind_addr):
+        case Ok(l): l
+        case Err(e):
+            print "error: failed to bind " + bind_addr + ": " + e.message
+            return 1
+    var handled: i64 = 0
+    while max_requests <= 0 or handled < max_requests:
+        match listener.accept():
+            case Ok(stream):
+                val raw_req = _read_http_from_stream(stream)
+                val wire_resp = code_mode_http_handle_raw_wire(
+                    "simple-code-mode-http",
+                    "1.0.0",
+                    expected_token,
+                    allowed_origins,
+                    workspace_handle,
+                    snapshot,
+                    raw_req,
+                    dispatch_fn
+                )
+                val _w = stream.write_text(wire_resp)
+                val _c = stream.close()
+                handled = handled + 1
+            case Err(_):
+                break
+    val _lc = listener.close()
+    0
+
+export code_mode_http_format_response
+export code_mode_http_parse_raw_request
+export code_mode_http_handle_raw_wire
+export code_mode_http_serve
