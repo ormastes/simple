@@ -1,0 +1,110 @@
+# @cover src/compiler/20.hir/hir_lowering/lambda_variable_signature.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Untyped module and script var lambdas settle across functions and fail closed on conflicts
+
+Reproducer and prevention spec for `native_untyped_module_var_lambda_refused_2026-12-25`:
+1. Top-level script `var H = \\n: n + 1` read in `fn go()` and reassigned in the
+   script body previously aborted during per-function `settle_lambda_variables_v1(main)`
+   with `[E-HIR-LAMBDA-VARIABLE-001]` before `settle_module_lambda_variables_v1`
+   scanned `go()`.
+2. Unreassigned module `var UP = \\s: s + "v"` passed to a typed function parameter
+   previously stayed untyped because `unreassigned` targets were omitted from
+   `settle_passed_lambdas_v1` and `settle_filled_lambdas_v1`.
+3. Conflicting types, arity mismatches, uncalled reassigned script vars, and
+   conflicting uses of unreassigned module vars must still fail closed with
+   `[E-HIR-LAMBDA-VARIABLE-001]`.
+"""
+
+# @tag: unit, compiler, mir, lambda
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "untyped module and script var lambdas":
+    it "settles reassigned int and text script var lambdas read in another function":
+        if host_os() != "linux":
+            return
+        val int_script =
+            "fn ap(f: fn(i64) -> i64) -> i64: f(4)\n" +
+            "var H = \\n: n + 1\n" +
+            "fn go() -> i64: ap(H)\n" +
+            "print \"\{go()\}\"\n" +
+            "H = \\n: n * 5\n" +
+            "print \"\{go()\}\"\n"
+        expect(native_program_output(int_script, "modlam_script_reassigned_int")).to_equal("5\n20\n")
+
+        val text_script =
+            "fn at(f: fn(text) -> text) -> text: f(\"x\")\n" +
+            "var UP = \\s: s + \"a\"\n" +
+            "fn go() -> text: at(UP)\n" +
+            "print go()\n" +
+            "UP = \\s: s + \"b\"\n" +
+            "print go()\n"
+        expect(native_program_output(text_script, "modlam_script_reassigned_text")).to_equal("xa\nxb\n")
+
+        val f64_script =
+            "fn af(f: fn(f64) -> f64) -> f64: f(1.5)\n" +
+            "var F = \\x: x * 2.0\n" +
+            "fn go() -> f64: af(F)\n" +
+            "print \"\{go()\}\"\n" +
+            "F = \\x: x + 0.5\n" +
+            "print \"\{go()\}\"\n"
+        expect(native_program_output(f64_script, "modlam_script_reassigned_f64")).to_equal("3.0\n2.0\n")
+
+    it "settles unreassigned module var lambdas for text and f64 from typed call sites":
+        if host_os() != "linux":
+            return
+        val mod_text =
+            "fn at(f: fn(text) -> text) -> text: f(\"x\")\n" +
+            "var UP = \\s: s + \"v\"\n" +
+            "fn main() -> i64:\n" +
+            "    print at(UP)\n" +
+            "    0\n"
+        expect(native_program_output(mod_text, "modlam_unreassigned_text")).to_equal("xv\n")
+
+        val mod_f64 =
+            "fn af(f: fn(f64) -> f64) -> f64: f(1.5)\n" +
+            "var H = \\x: x * 2.0\n" +
+            "fn main() -> i64:\n" +
+            "    print \"\{af(H)\}\"\n" +
+            "    0\n"
+        expect(native_program_output(mod_f64, "modlam_unreassigned_f64")).to_equal("3.0\n")
+
+    it "fails closed with E-HIR-LAMBDA-VARIABLE-001 on conflicting types, arity mismatch, or uncalled reassigned script vars":
+        if host_os() != "linux":
+            return
+        val bad_conflict =
+            "fn ap(f: fn(i64) -> i64) -> i64: f(4)\n" +
+            "var H = \\n: n + 1\n" +
+            "fn go() -> i64: ap(H)\n" +
+            "print \"\{go()\}\"\n" +
+            "H = \\s: s + \"a\"\n" +
+            "print \"\{go()\}\"\n"
+        expect(native_program_output(bad_conflict, "modlam_script_bad_conflict")).to_contain("E-HIR-LAMBDA-VARIABLE-001")
+
+        val bad_arity =
+            "fn ap(f: fn(i64) -> i64) -> i64: f(4)\n" +
+            "var H = \\n: n + 1\n" +
+            "fn go() -> i64: ap(H)\n" +
+            "print \"\{go()\}\"\n" +
+            "H = \\a, b: a + b\n" +
+            "print \"\{go()\}\"\n"
+        expect(native_program_output(bad_arity, "modlam_script_bad_arity")).to_contain("E-HIR-LAMBDA-VARIABLE-001")
+
+        val bad_uncalled =
+            "var H = \\n: n + 1\n" +
+            "H = \\n: n * 5\n" +
+            "print \"ok\"\n"
+        expect(native_program_output(bad_uncalled, "modlam_script_bad_uncalled")).to_contain("E-HIR-LAMBDA-VARIABLE-001")
+
+        val bad_unreassigned_conflict =
+            "fn at(f: fn(text) -> text) -> text: f(\"x\")\n" +
+            "fn ap(f: fn(i64) -> i64) -> i64: f(4)\n" +
+            "var UP = \\s: s\n" +
+            "fn main() -> i64:\n" +
+            "    print at(UP)\n" +
+            "    print \"\{ap(UP)\}\"\n" +
+            "    0\n"
+        expect(native_program_output(bad_unreassigned_conflict, "modlam_unreassigned_bad_conflict")).to_contain("E-HIR-LAMBDA-VARIABLE-001")

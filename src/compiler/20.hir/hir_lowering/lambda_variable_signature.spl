@@ -323,7 +323,11 @@ impl HirLowering:
         self.settle_filled_lambdas_v1(scan, pending, result)
         for target in scan.joined:
             if not pending.contains(target) and not hir_const_type_settled(self.lambda_var_symbol_type_v1(target)):
-                val _ = self.settle_lambda_variable_v1(scan, target, true)
+                var defer_to_module = false
+                if self.module_const_spans.contains_key(target):
+                    if val mod_sym = self.symbols.get_symbol_raw(target):
+                        defer_to_module = mod_sym.is_mutable
+                val _ = self.settle_lambda_variable_v1(scan, target, not defer_to_module)
         self.settle_tuple_types_v1(scan)
         if pending.len() == 0:
             return
@@ -356,7 +360,8 @@ impl HirLowering:
                 else: open = open.push(target)
             pending = open
         for target in pending:
-            val _ = self.settle_lambda_variable_v1(scan, target, true)
+            if not self.module_const_spans.contains_key(target):
+                val _ = self.settle_lambda_variable_v1(scan, target, true)
 
     me settle_module_lambda_variables_v1(constants: [HirConst], functions: Dict<SymbolId, HirFunction>) -> [HirConst]:
         """Types every mutable module variable that starts with a lambda
@@ -408,8 +413,14 @@ impl HirLowering:
                     pending = pending.push(target)
             elif not hir_const_type_settled(self.lambda_var_symbol_type_v1(target)):
                 unreassigned = unreassigned.push(target)
-        self.settle_passed_lambdas_v1(scan, pending)
-        self.settle_filled_lambdas_v1(scan, pending, HirType(kind: HirTypeKind.Error, span: Span.empty()))
+        var want_targets: [i64] = []
+        for target in pending:
+            want_targets = want_targets.push(target)
+        for target in unreassigned:
+            if not want_targets.contains(target):
+                want_targets = want_targets.push(target)
+        self.settle_passed_lambdas_v1(scan, want_targets)
+        self.settle_filled_lambdas_v1(scan, want_targets, HirType(kind: HirTypeKind.Error, span: Span.empty()))
         if pending.len() > 0:
             self.type_kept_lambda_params_v1(scan, pending)
             var index = 0
@@ -431,7 +442,31 @@ impl HirLowering:
             for target in pending:
                 val _ = self.settle_lambda_variable_v1(scan, target, true)
         for target in unreassigned:
-            val _ = self.settle_lambda_variable_v1(scan, target, false)
+            if not self.settle_lambda_variable_v1(scan, target, false):
+                var arity = -1
+                var span = Span.empty()
+                for write in scan.writes:
+                    if write.target == target and write.first:
+                        match write.value.kind:
+                            case HirExprKind.Lambda(params, _, _): arity = params.len()
+                            case _: ()
+                        span = write.span
+                if arity >= 0:
+                    val unknown = HirType(kind: HirTypeKind.Error, span: Span.empty())
+                    var blank: [HirType] = []
+                    for _ in 0..arity:
+                        blank = blank.push(unknown)
+                    var check_sig = LambdaVarSignatureV1(params: blank, result: unknown, problem: "", written: false)
+                    for use_ in scan.wanted:
+                        if lambda_var_key_v1(use_.value) == target:
+                            self.note_function_type_v1(check_sig, use_.wanted)
+                    for call in scan.calls:
+                        if call.callee == target and call.args.len() == arity:
+                            for slot in 0..arity:
+                                check_sig.note(slot, self.lambda_var_expr_type_v1(scan, call.args[slot].value, 0))
+                    if check_sig.problem != "":
+                        val name = self.lambda_var_name_v1(target)
+                        self.error("[E-HIR-LAMBDA-VARIABLE-001] `{name}` is one function, but {check_sig.problem}; write a lambda for each", span)
         var updated: [HirConst] = []
         for raw_c in constants:
             var c: HirConst = raw_c
