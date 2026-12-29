@@ -405,9 +405,14 @@ fn _browser_renderer_header_end(buffer: text) -> i64:
     -1
 
 fn _browser_renderer_byte_slice(value: text, start: i64, end: i64) -> text:
+    val vlen = value.byte_len()
+    val safe_start = if start < 0: 0 else: start
+    val safe_end = if end > vlen: vlen else: end
+    if safe_start >= safe_end:
+        return ""
     var bytes: [u8] = []
-    var index = start
-    while index < end:
+    var index = safe_start
+    while index < safe_end:
         bytes.push(value.byte_at(index).to_u8())
         index = index + 1
     bytes_to_text(bytes)
@@ -1384,6 +1389,10 @@ pub fn browser_renderer_bookmark_snapshot_decode(
 ) -> BrowserRendererBookmarkSnapshotDecodeResult:
     if message.kind != "bookmark-snapshot":
         return _browser_renderer_bookmark_snapshot_reject("wrong-kind")
+    if message.payload.byte_len() > BROWSER_RENDERER_MAX_PAYLOAD_BYTES:
+        return _browser_renderer_bookmark_snapshot_reject(
+            "malformed-bookmark-snapshot"
+        )
     val lines = message.payload.split("\n")
     if lines.len() == 0:
         return _browser_renderer_bookmark_snapshot_reject(
@@ -1410,8 +1419,12 @@ pub fn browser_renderer_bookmark_snapshot_decode(
             return _browser_renderer_bookmark_snapshot_reject(
                 "malformed-bookmark-snapshot"
             )
-        val encoded_url = fields[0].slice(2, fields[0].byte_len())
-        val encoded_title = fields[1].slice(2, fields[1].byte_len())
+        val encoded_url = _browser_renderer_byte_slice(
+            fields[0], 2, fields[0].byte_len()
+        )
+        val encoded_title = _browser_renderer_byte_slice(
+            fields[1], 2, fields[1].byte_len()
+        )
         val url = base64_decode(encoded_url)
         val title = base64_decode(encoded_title)
         if (base64_encode(url) != encoded_url or
@@ -2123,12 +2136,14 @@ fn _browser_renderer_material_digest_valid(count: i64, digest: text) -> bool:
         return false
     if count == 0:
         return digest == ""
-    if digest.byte_len() != 64:
+    val dlen = digest.byte_len()
+    if dlen != 64:
         return false
-    val allowed = "0123456789abcdef"
     var index: i64 = 0
-    while index < digest.byte_len():
-        if not allowed.contains(digest.slice(index, index + 1)):
+    while index < dlen:
+        val byte = digest.byte_at(index)
+        if not ((byte >= 48 and byte <= 57) or
+                (byte >= 97 and byte <= 102)):
             return false
         index = index + 1
     true

@@ -3,18 +3,50 @@
 # JSON building, string escaping, parsing utilities.
 # Extracted from app.mcp.helpers to enable library reuse.
 
-use std.common.string_core.{char_from_code}
+use std.common.string_core.{char_from_code, bytes_to_text}
 use std.common.convert.{try_parse_int}
+use std.common.text.{escape_json as _mcp_std_escape_json}
 
 pub val NL = "\n"
 
 fn escape_json(s: text) -> text:
-    var r = s.replace("\\", "\\\\")
-    r = r.replace("\"", "\\\"")
-    r = r.replace("\n", "\\n")
-    r = r.replace("\r", "\\r")
-    r = r.replace("\t", "\\t")
-    r
+    _mcp_std_escape_json(s)
+
+fn _mcp_is_ws_byte(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13
+
+fn _mcp_find_bytes(hay: text, needle: text) -> i64:
+    val hlen = hay.byte_len()
+    val nlen = needle.byte_len()
+    if nlen == 0:
+        return 0
+    if nlen > hlen:
+        return -1
+    val last = hlen - nlen
+    val first = needle.byte_at(0).to_i64()
+    var i: i64 = 0
+    while i <= last:
+        if hay.byte_at(i).to_i64() == first:
+            var j: i64 = 1
+            while j < nlen and hay.byte_at(i + j).to_i64() == needle.byte_at(j).to_i64():
+                j = j + 1
+            if j == nlen:
+                return i
+        i = i + 1
+    -1
+
+fn _mcp_byte_slice(s: text, start: i64, end: i64) -> text:
+    val slen = s.byte_len()
+    val safe_start = if start < 0: 0 else: start
+    val safe_end = if end > slen: slen else: end
+    if safe_start >= safe_end:
+        return ""
+    var out: [u8] = []
+    var i = safe_start
+    while i < safe_end:
+        out.push(s.byte_at(i).to_u8())
+        i = i + 1
+    bytes_to_text(out)
 
 # --- Brace helpers (avoid f-string interpolation issues) ---
 fn LB() -> text:
@@ -68,7 +100,7 @@ fn has_flag(args: [text], flag: text) -> bool:
 
 # --- JSON Pair Building ---
 fn jp(key: text, value: text) -> text:
-    Q() + key + Q() + ":" + value
+    Q() + escape_json(key) + Q() + ":" + value
 
 fn js(value: text) -> text:
     Q() + escape_json(value) + Q()
@@ -90,37 +122,32 @@ fn jo5(p1: text, p2: text, p3: text, p4: text, p5: text) -> text:
 
 # --- JSON String Extraction (simple parser) ---
 fn extract_json_string_v2(json: text, key: text) -> text:
-    val pattern = Q() + key + Q() + ":"
-    val idx = json.index_of(pattern)
-    if idx == -1:
+    val pattern = Q() + escape_json(key) + Q() + ":"
+    val idx = _mcp_find_bytes(json, pattern)
+    if idx < 0:
         return ""
 
-    val after_colon = json.substring(idx + pattern.byte_len())
-    val alen = after_colon.byte_len()
-    var start = -1
-    var i = 0
+    val jlen = json.byte_len()
+    var i = idx + pattern.byte_len()
 
-    # Skip until opening quote
-    while i < alen:
-        if after_colon.byte_at(i) == 34:
-            start = i + 1
-            break
+    # Skip only JSON whitespace before opening quote
+    while i < jlen and _mcp_is_ws_byte(json.byte_at(i).to_i64()):
         i = i + 1
 
-    if start == -1:
+    if i >= jlen or json.byte_at(i).to_i64() != 34:
         return ""
 
-    # Find unescaped closing quote
+    val start = i + 1
     i = start
     var escaped = false
-    while i < alen:
-        val b = after_colon.byte_at(i)
+    while i < jlen:
+        val b = json.byte_at(i).to_i64()
         if escaped:
             escaped = false
         elif b == 92:
             escaped = true
         elif b == 34:
-            return after_colon.substring(start, i)
+            return _mcp_byte_slice(json, start, i)
         i = i + 1
 
     ""
@@ -128,78 +155,82 @@ fn extract_json_string_v2(json: text, key: text) -> text:
 fn extract_json_string(json: text, key: text) -> text:
     extract_json_string_v2(json: json, key: key)
 
-# Extract JSON value (numeric or string ID)
+# Extract JSON value (numeric, boolean, null, or string)
 fn extract_json_value(json: text, key: text) -> text:
-    val pattern = Q() + key + Q() + ":"
-    val idx = json.index_of(pattern)
-    if idx == -1:
+    val pattern = Q() + escape_json(key) + Q() + ":"
+    val idx = _mcp_find_bytes(json, pattern)
+    if idx < 0:
         return "null"
 
-    val after_colon = json.substring(idx + pattern.byte_len())
-    val alen = after_colon.byte_len()
-    var start = -1
-    var i = 0
+    val jlen = json.byte_len()
+    var i = idx + pattern.byte_len()
 
     # Skip whitespace
-    while i < alen:
-        val b = after_colon.byte_at(i)
-        if b != 32 and b != 9 and b != 10 and b != 13:
-            start = i
-            break
+    while i < jlen and _mcp_is_ws_byte(json.byte_at(i).to_i64()):
         i = i + 1
 
-    if start == -1:
+    if i >= jlen:
         return "null"
 
-    # Extract until comma or brace
-    i = start
-    while i < alen:
-        val b = after_colon.byte_at(i)
-        if b == 44 or b == 125 or b == 10:
+    val start = i
+    if json.byte_at(i).to_i64() == 34:
+        i = i + 1
+        var escaped = false
+        while i < jlen:
+            val b = json.byte_at(i).to_i64()
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                return _mcp_byte_slice(json, start, i + 1)
+            i = i + 1
+        return "null"
+
+    # Extract until delimiter
+    while i < jlen:
+        val b = json.byte_at(i).to_i64()
+        if b == 44 or b == 125 or b == 93 or b == 10 or b == 13:
             break
         i = i + 1
 
-    after_colon.substring(start, i).trim()
+    _mcp_byte_slice(json, start, i).trim()
 
 # Extract nested string: params.key
 fn extract_nested_string(json: text, parent: text, key: text) -> text:
-    val parent_pattern = Q() + parent + Q() + ":"
-    val idx = json.index_of(parent_pattern)
-    if idx == -1:
+    val parent_pattern = Q() + escape_json(parent) + Q() + ":"
+    val idx = _mcp_find_bytes(json, parent_pattern)
+    if idx < 0:
         return ""
 
-    val after_parent = json.substring(idx + parent_pattern.byte_len())
+    val after_parent = _mcp_byte_slice(json, idx + parent_pattern.byte_len(), json.byte_len())
     extract_json_string_v2(json: after_parent, key: key)
 
 # Extract arguments dict from tools/call
 fn extract_arguments_dict(json: text) -> text:
     val pattern = Q() + "arguments" + Q() + ":"
-    val idx = json.index_of(pattern)
-    if idx == -1:
+    val idx = _mcp_find_bytes(json, pattern)
+    if idx < 0:
         return "{}"
 
-    val after_colon = json.substring(idx + pattern.byte_len())
-    val alen = after_colon.byte_len()
-    var start = -1
-    var i = 0
+    val jlen = json.byte_len()
+    var i = idx + pattern.byte_len()
 
-    # Skip whitespace, find opening brace
-    while i < alen:
-        if after_colon.byte_at(i) == 123:
-            start = i
-            break
+    # Skip only JSON whitespace before opening brace
+    while i < jlen and _mcp_is_ws_byte(json.byte_at(i).to_i64()):
         i = i + 1
 
-    if start == -1:
+    if i >= jlen or json.byte_at(i).to_i64() != 123:
         return "{}"
 
+    val start = i
     # Find matching closing brace (string/escape-aware)
     var depth = 1
     var in_str = false
     var escaped = false
     i = start + 1
-    while i < alen:
-        val b = after_colon.byte_at(i)
+    while i < jlen:
+        val b = json.byte_at(i).to_i64()
         if in_str:
             if escaped:
                 escaped = false
@@ -215,7 +246,7 @@ fn extract_arguments_dict(json: text) -> text:
             elif b == 125:
                 depth = depth - 1
                 if depth == 0:
-                    return after_colon.substring(start, i + 1)
+                    return _mcp_byte_slice(json, start, i + 1)
         i = i + 1
 
     "{}"
@@ -223,19 +254,7 @@ fn extract_arguments_dict(json: text) -> text:
 # --- Argument Extraction ---
 fn extract_arg(body: text, key: text) -> text:
     # Extract string argument from MCP request body
-    val search = Q() + key + Q() + ":"
-    val idx = body.index_of(search)
-    if idx == -1:
-        return ""
-    val start = idx + search.byte_len()
-    val rest = body.substring(start).trim()
-    if not rest.starts_with(Q()):
-        return ""
-    val after_quote = rest.substring(1)
-    val end_idx = after_quote.index_of(Q())
-    if end_idx == -1:
-        return ""
-    after_quote.substring(0, end_idx)
+    extract_json_string_v2(json: body, key: key)
 
 # --- MCP Response Builders ---
 fn make_result_response(id: text, result: text) -> text:
