@@ -129,13 +129,26 @@ pub(crate) fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
     }
 }
 
+/// A `Result` stored in a slot declared `Result<T, E>?` is `Some(result)`, as a
+/// declared `-> Result<T, E>?` return already is, so `slot?.is_err()` navigates
+/// to the `Result` (JIT and self-hosted) instead of returning its `Err`.
+fn wrap_result_into_optional(value: Value, ty: Option<&Type>) -> Value {
+    if !ty.is_some_and(is_optional_result_type) {
+        return value;
+    }
+    match &value {
+        Value::Enum { enum_name, .. } if enum_name == "Result" => Value::some(value),
+        _ => value,
+    }
+}
+
 pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value {
     let resolved_ty = ty.map(super::resolve_declared_type_alias);
     let mut ty = resolved_ty.as_ref();
     while let Some(Type::Capability { inner, .. }) = ty {
         ty = Some(inner.as_ref());
     }
-    let value = open_present_option(value, ty);
+    let value = wrap_result_into_optional(open_present_option(value, ty), ty);
     match ty {
         // A `bool`-declared binding: absent (`Value::Nil`) is false and an
         // Option wrapper is its presence. Other payloads pass through (an
@@ -213,11 +226,16 @@ fn optional_type_inner(ty: &Type) -> Option<&Type> {
     }
 }
 
+fn is_optional_result_type(ty: &Type) -> bool {
+    matches!(optional_type_inner(ty), Some(Type::Generic { name, .. }) if name == "Result")
+}
+
 /// Inner type `T` of a single-layer optional element type `T?` / `Option<T>`
-/// (excluding nested `T??`, where `Some(None)` must remain distinct from `nil`).
+/// (excluding nested `T??`, where `Some(None)` must remain distinct from `nil`,
+/// and `Result<T, E>?`, where `?.` must see the optional and not the `Result`).
 pub(crate) fn flat_optional_inner(ty: &Type) -> Option<&Type> {
     let inner = optional_type_inner(ty)?;
-    if optional_type_inner(inner).is_some() {
+    if optional_type_inner(inner).is_some() || is_optional_result_type(ty) {
         return None;
     }
     Some(inner)
@@ -252,6 +270,7 @@ pub(crate) fn normalize_optional_array_element(value: Value, inner: &Type) -> Va
 pub(crate) fn has_coercible_slot_type(ty: &Type) -> bool {
     fn check(ty: &Type) -> bool {
         match ty {
+            ty if is_optional_result_type(ty) => true,
             Type::Capability { inner, .. } | Type::Optional(inner) => check(inner),
             Type::Array { element: inner, .. } => flat_optional_inner(inner).is_some() || check(inner),
             Type::Tuple(elems) => elems.iter().any(check),
@@ -289,6 +308,7 @@ fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {
         ty = inner.as_ref();
     }
     match ty {
+        ty if is_optional_result_type(ty) => matches!(value, Value::Enum { enum_name, .. } if enum_name == "Result"),
         Type::Simple(name) => match (name.as_str(), value) {
             ("bool", Value::Nil) => true,
             ("bool", Value::Enum { enum_name, .. }) if enum_name == "Option" => true,
@@ -871,7 +891,7 @@ fn coerce_field_value(value: Value, ty: &Type, init: Option<&Expr>) -> Value {
     while let Type::Capability { inner, .. } = ty {
         ty = inner.as_ref();
     }
-    let value = open_present_option(value, Some(ty));
+    let value = wrap_result_into_optional(open_present_option(value, Some(ty)), Some(ty));
     if init.is_some() {
         if matches!(init, Some(Expr::ExistsCheck(_))) {
             if let Some(b) = crate::interpreter::interpreter_call::present_value_as_bool_arg(&value, Some(ty)) {

@@ -2,7 +2,7 @@
 
 - **id:** `smf_aarch64_elf_relocations_dropped_2026-11-13`
 - **severity:** P1 (every compiled SMF on aarch64 ELF hosts is unrunnable)
-- **status:** fix-implemented-verification-pending (verified on aarch64 Linux; FreeBSD arm64 unrun)
+- **status:** closed (verified on linux_aarch64 and freebsd_aarch64)
 - **file:** `src/compiler_rust/compiler/src/linker/object_parser.rs` (`map_relocation_type`)
 - **reported by:** PR #8915 sibling lane, "Still open" section of
   `jit_module_namespace_member_access_unresolved_2026-11-13.md`
@@ -123,3 +123,11 @@ Neighbouring tests (unchanged crates): `simple-common` smf/reloc 2/2,
   - Seed compile + execute `.smf` on `linux_aarch64` (`bin/local/simple`, sha256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`): `print("hi")` (`smf_hi.smf`, `hi`, `RC=0`, sha256 `d3d9d82d733fd4c8442d7818498fd270b9063a1b86c3990e56b0dfe4f691b659`) and `fn add + for + sum` (`smf_sum.smf`, `sum=45\nsmf ok`, `RC=0`, sha256 `204eec1b5ce58f2492cc4105b9976d5a65fe20a64c7e42a0a9def9c13b093251`).
   - Seed interpreter specs (5/5 = 39/39 PASS): `smf_reloc_read_spec.spl` (11/11), `smf_reloc_write_spec.spl` (8/8), `smf_reloc_partition_spec.spl` (4/4), `smf_elf_rela_text_section_spec.spl` (7/7), `smf_elf_relocated_data_section_spec.spl` (9/9).
   - Remaining blockers: `cargo test -p simple-compiler --lib -- linker:: smf` barred in P1-A (sibling lane owns Cargo lock), FreeBSD arm64 execution unavailable here, and pure-Simple `stage2 compile --format=smf` fails with `cold-hir-module-source-mismatch`.
+
+## Verification Update (2026-12-29, Lane 3 L3-freebsd-smf-arm64, FreeBSD 14.4 ARM64)
+
+- Checked at `5a71a1847f1fe3b7fcbd0630b417725ff68811bf` (status moved `verification_pending` -> `closed`; evidence: `doc/08_tracking/evidence/rel100_q_l3_freebsd_smf_arm64_2026-12-29.md`):
+  - Provisioned FreeBSD 14.4-RELEASE arm64 QEMU guest on `thor` under `accel=tcg,thread=multi` (`yoon` not in `kvm` group, `sudo -n` requires password; admitted base qcow2 SHA-256 `33160f9c6a3047ce57d3f38ffd4e12bfd32866f89c230b2e22ba8eb95981831b`).
+  - Built Rust seed inside guest (`rustc 1.99.1`, `llvm23 23.1.7`, `BUILD_RC=0`, binary SHA-256 `b344afdf4fec671f881c4db08e6a000c148b1eafd997d4f9c03d6f4480ac8e98`).
+  - Ran `simple compile test/fixtures/repro/vpclean_ci/smf_sum.spl -o /tmp/smf_sum.smf` (`RC=0`, `11K`, SHA-256 `450be02cccd041a7436d2bb4bcaf82fea01cc1644f1a30db4516327807bb07d0`) and `simple run /tmp/smf_sum.smf` (`RC=0`, stdout `sum=45`, zero `SIGBUS`).
+  - Cleared `blk_freebsd_arm64_smf_exec` and closed bug with passing `smf_freebsd_arm64_exec` receipt.

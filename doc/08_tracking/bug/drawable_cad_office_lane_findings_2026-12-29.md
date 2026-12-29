@@ -1,6 +1,6 @@
 # Defects found by the drawable/CAD/Office lanes and not fixed there (2026-12-29)
 
-**Status:** items 1-9, 12 and 16 fixed; 10, 11, 13-15 and part of 17 open (after the second round,
+**Status:** items 1-10, 12 and 16 fixed; 11, 13-15 and part of 17 open (after the second round,
 2026-12-29). Found while implementing
 `doc/03_plan/app/drawable_cad_office/replan_2026-12-29.md`. Items 1-6 were
 confirmed by reading `release/1.0.0` at `26cd118c5cb`. The fixes brought
@@ -57,6 +57,12 @@ specs. Items 7-9 rested wholly or partly on lane reports. Items 10-11 were repro
     returns the `Err`. It looks like `?.` is taken as optional chaining, which is
     an inference. Reproduced on 2026-12-29 with the seed test runner at
     `26cd118c5cb`. Fix: propagate the `Err`, or reject `?.` on a `Result`.
+    **Fixed** by owner decision ("what Rust does"): on a `Result`, `f()?.m` is
+    `(f()?).m` in the seed interpreter, the seed JIT and the self-hosted HIR
+    lowering. On an optional it stays safe navigation. A receiver of unknown
+    type is decided by its value at run time, so an `Err` is not dropped. Spec:
+    `test/01_unit/language/result_member_chain_spec.spl`. A released binary
+    keeps the old meaning until it is rebuilt.
 11. **`substring` counts bytes while `len()` and `s[a..b]` count characters.**
     `"aößz".substring(1, 4)` returns `ö` and half a character;
     `"aößz"[1..4]` returns `ößz`. Reproduced in the same run. See also

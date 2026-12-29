@@ -2029,7 +2029,12 @@ mod interp_ast_guard {
                         _ => AstShape::Unknown,
                     }
                 }
-                Expr::OptionalMethodCall { .. } => AstShape::Optional(Box::new(AstShape::Unknown)),
+                // On a `Result` (or a receiver that may be one) `?.` gives the
+                // member itself, not an optional of it.
+                Expr::OptionalMethodCall { receiver, .. } => match self.infer_expr_shape(receiver) {
+                    AstShape::Result(_) | AstShape::Unknown => AstShape::Unknown,
+                    _ => AstShape::Optional(Box::new(AstShape::Unknown)),
+                },
                 Expr::FieldAccess { receiver, field } => {
                     if let Expr::Identifier(owner) = receiver.as_ref() {
                         if !self.env.contains_key(owner)
