@@ -1,0 +1,197 @@
+# Focused unit regression spec for Batch 74 S43 nogc_sync_mut debug hardening.
+# Exercises real production modules without spawning live GDB/Trace32/OpenOCD/QEMU.
+
+use std.spec.*
+use std.common.debug.contracts_v1.{debug_policy_development_v1}
+use app.debug.nogc_sync_mut.evidence_bundle_writer_v1.{
+    DebugBundleArtifactInputV1, DebugEvidenceBundleWriteRequestV1,
+    DebugReplayInputV1, write_debug_evidence_bundle_v1,
+}
+use app.debug.nogc_sync_mut.formats.dsym_resolver.{dsym_find_bundle, dsym_or_binary_load}
+use app.debug.nogc_sync_mut.formats.dwarf_abbrev.{dwarf_parse_abbrev_table}
+use app.debug.nogc_sync_mut.formats.dwarf_line_program.{dwarf_parse_line_header}
+use app.debug.nogc_sync_mut.formats.msf_parser.{msf_parse_header, msf_parse}
+use app.debug.nogc_sync_mut.formats.codeview_records.{
+    cv_parse_symbol_records, cv_parse_line_subsections,
+    cv_parse_file_checksums, cv_extract_string_table,
+}
+use app.debug.nogc_sync_mut.formats.pdb_parser.{_parse_module_infos}
+use app.debug.nogc_sync_mut.remote.protocol.gdb_mi_parser.{GdbMiParser}
+use app.debug.nogc_sync_mut.remote.protocol.gdb_rsp.{GdbRspClient}
+use app.debug.nogc_sync_mut.remote.protocol.openocd.{OpenocdProcess, rt_hex}
+use app.debug.nogc_sync_mut.remote.protocol.t32_dialog_manager.{dialog_parse_collected}
+use app.debug.nogc_sync_mut.remote.protocol.t32_practice_runner.{
+    t32_run_cmm, t32_run_cmm_with_args, t32_dialog_query_exist, t32_dialog_set,
+}
+use app.debug.nogc_sync_mut.remote.exec.adapter_ch32v307.{Ch32V307Adapter, strip_ansi_escape}
+use app.debug.nogc_sync_mut.remote.exec.adapter_ghdl_rv32.{GhdlRv32MailboxAdapter}
+use app.debug.nogc_sync_mut.remote.exec.adapter_uno_q.{UnoQAdapter}
+use app.debug.nogc_sync_mut.remote.exec.adapter_arduino_r4.{ArduinoR4Adapter}
+use app.debug.nogc_sync_mut.remote.exec.adapter_esp32.{Esp32Adapter}
+use app.debug.nogc_sync_mut.remote.exec.adapter_stm32h7.{Stm32H7Adapter}
+use app.debug.nogc_sync_mut.remote.exec.adapter_trace32.{Trace32Adapter}
+use std.nogc_sync_mut.debug.remote.protocol.trace32.{Trace32Client}
+
+fn _make_dummy_t32() -> Trace32Client:
+    Trace32Client(
+        host: "127.0.0.1",
+        port: 20000,
+        t32rem_path: "/bin/false",
+        backend: "remote_cmd",
+        connected: false,
+        program: "",
+        bp_counter: 0,
+    )
+
+describe "OpenOCD, T32, and execution adapter hardening":
+    it "rejects unsafe OpenOCD config paths, serials, ports, and control chars":
+        var p1 = OpenocdProcess.create("a;rm -rf /.cfg", "", 3333, 4444)
+        expect(p1.start().is_err()).to_equal(true)
+        var p2 = OpenocdProcess.create("board/stm32.cfg", "bad'serial", 3333, 4444)
+        expect(p2.start().is_err()).to_equal(true)
+        var p3 = OpenocdProcess.create("board/stm32.cfg", "", 0, 4444)
+        expect(p3.start().is_err()).to_equal(true)
+        var p4 = OpenocdProcess.create("board/stm32.cfg", "", 3333, 70000)
+        expect(p4.start().is_err()).to_equal(true)
+        var p5 = OpenocdProcess(cfg_path: "board/stm32.cfg", serial: "", gdb_port: 3333, telnet_port: 4444, pid: 0, running: true)
+        expect(p5.send_telnet_command("reset\nshutdown").is_err()).to_equal(true)
+        expect(p5.flash_elf("fw.elf verify").is_err()).to_equal(true)
+        expect(rt_hex(0)).to_equal("0")
+        expect(rt_hex(255)).to_equal("ff")
+        expect(rt_hex(-1)).to_equal("0")
+
+    it "rejects unsafe T32 PRACTICE script paths, args, labels, and dialog values":
+        val t32 = _make_dummy_t32()
+        expect(t32_run_cmm(t32, "a.cmm\nBreak").is_err()).to_equal(true)
+        expect(t32_run_cmm(t32, "a\"b.cmm").is_err()).to_equal(true)
+        expect(t32_run_cmm_with_args(t32, "ok.cmm", ["arg\nReset"]).is_err()).to_equal(true)
+        expect(t32_dialog_query_exist(t32, "LBL)").is_err()).to_equal(true)
+        expect(t32_dialog_set(t32, "LBL", "val\" ; Reset").is_err()).to_equal(true)
+        expect(t32_dialog_set(t32, "LBL", "val\nReset").is_err()).to_equal(true)
+        for bad in ["a;id", "a|id", "a&id", "$(id)", "`id`"]:
+            expect(t32_run_cmm(t32, bad + ".cmm").is_err()).to_equal(true)
+            expect(t32_run_cmm_with_args(t32, "ok.cmm", [bad]).is_err()).to_equal(true)
+            expect(t32_dialog_query_exist(t32, bad).is_err()).to_equal(true)
+            expect(t32_dialog_set(t32, "LBL", bad).is_err()).to_equal(true)
+
+    it "strips ANSI escapes and rejects control chars and invalid read sizes in adapters":
+        expect(strip_ansi_escape("\u001b[32mOK\u001b[0m")).to_equal("OK")
+        var ch32 = Ch32V307Adapter.new()
+        ch32.connected = true
+        expect(ch32.run_cmd("status\nid").is_err()).to_equal(true)
+        expect(ch32.read_code(0x20000000, -4).is_err()).to_equal(true)
+        expect(ch32.read_code(0x20000000, 16777217).is_err()).to_equal(true)
+
+        var ghdl = GhdlRv32MailboxAdapter.new()
+        ghdl.set_elf("a.elf\n;id")
+        expect(ghdl.execute().is_err()).to_equal(true)
+        ghdl.set_elf("-bad.elf")
+        expect(ghdl.execute().is_err()).to_equal(true)
+
+        var ar4 = ArduinoR4Adapter.with_ports(0, 25444)
+        expect(ar4.telnet_cmd("reset\nshutdown")).to_equal("")
+        ar4.connected = true
+        expect(ar4.read_code(0x20000000, 0).is_err()).to_equal(true)
+
+        var esp = Esp32Adapter.with_ports(26333, 26444)
+        expect(esp.telnet_cmd("reset\rshutdown")).to_equal("")
+        esp.connected = true
+        expect(esp.read_code(0x3FFB2000, 16777217).is_err()).to_equal(true)
+
+        var h7 = Stm32H7Adapter.with_ports(23333, 24444)
+        expect(h7.telnet_cmd("reset\0shutdown")).to_equal("")
+        h7.connected = true
+        expect(h7.read_code(0x24000000, -1).is_err()).to_equal(true)
+
+        var unoq = UnoQAdapter.with_probe("bad cfg;id")
+        expect(unoq.telnet_cmd("reset\nshutdown")).to_equal("")
+        unoq.connected = true
+        expect(unoq.read_code(0x20000000, -1).is_err()).to_equal(true)
+
+        var t32a = Trace32Adapter.new()
+        t32a.connected = true
+        expect(t32a.read_code(0x20000000, 0).is_err()).to_equal(true)
+
+describe "GDB MI, RSP, and dialog parser hardening":
+    it "handles malformed unbalanced MI tuples and kv pairs safely":
+        expect(GdbMiParser.parse_tuple_records("[{").len()).to_equal(0)
+        expect(GdbMiParser.parse_kv_pairs("a={").get("a") ?? "").to_equal("")
+        expect(GdbMiParser.parse_kv_pairs("a=[").get("a") ?? "").to_equal("")
+        val ok_kv = GdbMiParser.parse_kv_pairs("a=\"hello\",b={x=\"1\"}")
+        expect(ok_kv.get("a") ?? "").to_equal("hello")
+        expect(ok_kv.get("b") ?? "").to_equal("{x=\"1\"}")
+
+    it "validates RSP host/port/size and handles byte-indexed helpers":
+        expect(GdbRspClient.connect("", 1234).is_err()).to_equal(true)
+        expect(GdbRspClient.connect("127.0.0.1\n", 1234).is_err()).to_equal(true)
+        expect(GdbRspClient.connect("127.0.0.1", 0).is_err()).to_equal(true)
+        expect(GdbRspClient.connect("127.0.0.1", 70000).is_err()).to_equal(true)
+        expect(GdbRspClient.parse_response("+$OK#9a")).to_equal("OK")
+        expect(GdbRspClient.compute_checksum("OK")).to_equal("9a")
+        expect(GdbRspClient._i64_to_hex(0)).to_equal("0")
+        expect(GdbRspClient._i64_to_hex(-5)).to_equal("0")
+        expect(GdbRspClient._i64_to_hex(0x1a2b)).to_equal("1a2b")
+        expect(GdbRspClient._i32_to_hex_byte(-1)).to_equal("ff")
+        expect(GdbRspClient._i64_to_hex_le(0x0102)).to_equal("0201000000000000")
+
+    it "preserves equals signs in dialog_parse_collected":
+        val items = dialog_parse_collected(["KEY=a=b=c", "FLAG=TRUE()"])
+        expect(items.len()).to_equal(2)
+        expect(items[0].value).to_equal("a=b=c")
+        expect(items[1].kind).to_equal("checkbox")
+
+describe "Binary format parser and evidence writer hardening":
+    it "rejects negative offsets and invalid dSYM paths":
+        expect(dsym_find_bundle("bad\npath").is_none()).to_equal(true)
+        expect(dsym_or_binary_load("bad\0path").is_err()).to_equal(true)
+        expect(dwarf_parse_abbrev_table([], -1).entries.len()).to_equal(0)
+
+    it "rejects malformed DWARF line headers with zero line_range or truncated lengths":
+        # unit_length=12, version=4, header_length=2, min_inst=1, max_ops=1,
+        # default_stmt=1, line_base=0, line_range=0 (divide-by-zero!), opcode_base=1
+        val bad_line: [u8] = [
+            12, 0, 0, 0,
+            4, 0,
+            2, 0, 0, 0,
+            1, 1, 1, 0, 0, 1,
+        ]
+        expect(dwarf_parse_line_header(bad_line, 0, 8).is_err()).to_equal(true)
+        expect(dwarf_parse_line_header(bad_line, -1, 8).is_err()).to_equal(true)
+
+    it "rejects invalid MSF headers and truncated CodeView/PDB subsections":
+        val short_msf: [u8] = [0x4d, 0x69, 0x63]
+        expect(msf_parse_header(short_msf).is_err()).to_equal(true)
+        expect(msf_parse(short_msf).is_err()).to_equal(true)
+
+        # DEBUG_S_LINES (0xf2) with huge sub_size = 0x7fffffff
+        val bad_cv: [u8] = [0xf2, 0, 0, 0, 0xff, 0xff, 0xff, 0x7f]
+        expect(cv_parse_line_subsections(bad_cv).len()).to_equal(0)
+        expect(cv_parse_file_checksums(bad_cv).len()).to_equal(0)
+        expect(cv_extract_string_table(bad_cv).len()).to_equal(0)
+        # Symbol record with rec_len < 2
+        val bad_sym: [u8] = [1, 0, 0, 0]
+        expect(cv_parse_symbol_records(bad_sym).len()).to_equal(0)
+        expect(_parse_module_infos([], 100).len()).to_equal(0)
+
+    it "rejects SDN injection and traversal in write_debug_evidence_bundle_v1":
+        val bad_req = DebugEvidenceBundleWriteRequestV1(
+            bundle_root: "/tmp/bundle/../escape",
+            session_id: "s1",
+            build_id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            captured_at_ns: 0,
+            receipts_sdn: "",
+            artifacts: [],
+            replay_inputs: [],
+        )
+        expect(write_debug_evidence_bundle_v1(bad_req, debug_policy_development_v1()).is_err()).to_equal(true)
+
+        val bad_session = DebugEvidenceBundleWriteRequestV1(
+            bundle_root: "/tmp/ok_bundle",
+            session_id: "s1\"\ninjected: true",
+            build_id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            captured_at_ns: 0,
+            receipts_sdn: "",
+            artifacts: [],
+            replay_inputs: [],
+        )
+        expect(write_debug_evidence_bundle_v1(bad_session, debug_policy_development_v1()).is_err()).to_equal(true)

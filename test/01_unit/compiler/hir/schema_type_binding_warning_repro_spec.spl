@@ -1,0 +1,65 @@
+# Reproducer spec for schema_type_binding_fails_on_any_warning_2026-12-24
+# Verifies schema type binding succeeds when the module or its imports emit
+# lowering warnings (W-ANY-COMPILE-001, W-HIR-PRIVATE-IMPORT-001) instead of
+# failing closed on warnings stored alongside errors.
+# @cover src/compiler/20.hir/data_type_binding_v1.spl
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use compiler.common.data.data_semantic_type_identity_v1.{
+    data_semantic_type_identity_equal_v1, data_semantic_type_identity_valid_v1}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.data_semantic_type_identity_v1.*
+use compiler.hir.data_type_binding_v1.*
+
+describe "Reproducer: schema_type_binding_fails_on_any_warning_2026-12-24":
+    it "prepares and binds schema types across imported any, local alias W-ANY-COMPILE-001, and W-HIR-PRIVATE-IMPORT-001":
+        val owner_src = "pub fn helper(value: any) -> i64:\n    0\nfn priv_helper() -> i64:\n    1\n"
+        val any_import_src = "use sch.owner.\{helper\}\nstruct Row:\n    n: i64\n"
+        val alias_warn_src = "type UnusedAnyAlias = any\nstruct Row:\n    n: i64\n"
+        val priv_import_src = "use sch.owner.\{priv_helper\}\nstruct Row:\n    n: i64\n"
+
+        val rows = [
+            ("sch.owner", "sch/owner.spl", owner_src),
+            ("sch.consumer", "sch/consumer.spl", any_import_src),
+            ("sch.alias_warn", "sch/alias_warn.spl", alias_warn_src),
+            ("app.consumer", "app/consumer.spl", priv_import_src)
+        ]
+        var modules: Dict<text, ParserModule> = {}
+        var sources: [SourceFile] = []
+        for row in rows:
+            modules[row.0] = parse_and_build_module_checked_reference_v1(row.2, row.1).unwrap()
+            sources = sources.push(SourceFile(path: row.1, content: row.2, module_name: row.0))
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("sch/consumer.spl", surfaces)
+
+        # Case 1: imported helper with an `any` parameter (exact bug reproducer).
+        lowering.begin_module("sch/consumer.spl")
+        expect(lowering.data_prepare_module_type_bindings_v1(modules["sch.consumer"]).is_ok()).to_equal(true)
+        expect(lowering.errors.len()).to_equal(0)
+        val row_id = lowering.data_bind_type_text_identity_v1("Row", "schema.sdn").unwrap()
+        val field_id = lowering.data_bind_type_identity_v1(modules["sch.consumer"].structs["Row"].fields[0].type_).unwrap()
+        val i64_id = lowering.data_bind_type_text_identity_v1("i64", "schema.sdn").unwrap()
+        expect(data_semantic_type_identity_valid_v1(row_id)).to_equal(true)
+        expect(data_semantic_type_identity_equal_v1(field_id, i64_id)).to_equal(true)
+
+        # Case 2: sibling type alias emitting [W-ANY-COMPILE-001] during declaration registration.
+        lowering.begin_module("sch/alias_warn.spl")
+        expect(lowering.data_prepare_module_type_bindings_v1(modules["sch.alias_warn"]).is_ok()).to_equal(true)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.warnings.len() > 0).to_equal(true)
+        expect(lowering.warnings[0].message.contains("[W-ANY-COMPILE-001]")).to_equal(true)
+        expect(data_semantic_type_identity_valid_v1(lowering.data_bind_type_text_identity_v1("Row", "schema.sdn").unwrap())).to_equal(true)
+        expect(lowering.data_bind_type_text_identity_v1("UnusedAnyAlias", "schema.sdn").is_err()).to_equal(true)
+
+        # Case 3: cross-directory private import emitting [W-HIR-PRIVATE-IMPORT-001].
+        lowering.begin_module("app/consumer.spl")
+        expect(lowering.data_prepare_module_type_bindings_v1(modules["app.consumer"]).is_ok()).to_equal(true)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.warnings.len() > 0).to_equal(true)
+        expect(lowering.warnings[0].message.contains("[W-HIR-PRIVATE-IMPORT-001]")).to_equal(true)
+        expect(data_semantic_type_identity_valid_v1(lowering.data_bind_type_text_identity_v1("Row", "schema.sdn").unwrap())).to_equal(true)

@@ -50,22 +50,29 @@ struct DwarfLineState:
 # Line Header Parsing
 # ============================================================================
 
+val DWARF_LINE_MAX_STR_LEN: i64 = 65536
+val DWARF_LINE_MAX_FILES: i64 = 65536
+val DWARF_LINE_MAX_ENTRIES: i64 = 1000000
+
 fn _read_null_terminated_string(data: [u8], offset: i64) -> (text, i64):
-    if offset < 0:
-        return ("", 0)
-    var result = ""
+    if offset < 0 or offset >= data.len():
+        return ("", offset)
+    var parts: [text] = []
     var pos = offset
     while pos < data.len():
         val b = data[pos]
         pos = pos + 1
         if b == 0:
             break
-        result = result + text.from_char_code(b)
-    (result, pos)
+        if parts.len() < DWARF_LINE_MAX_STR_LEN:
+            parts.push(text.from_char_code(b))
+    (parts.join(""), pos)
 
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
 pub fn dwarf_parse_line_header(data: [u8], offset: i64, addr_size: i64) -> Result<DwarfLineHeader, text>:
     val order = ByteOrder.LittleEndian
+    if offset < 0:
+        return Err("line header: negative offset")
     var pos = offset
 
     if pos + 4 > data.len():
@@ -76,9 +83,9 @@ pub fn dwarf_parse_line_header(data: [u8], offset: i64, addr_size: i64) -> Resul
     val unit_length = reader.read_u32(order) ?? 0
     pos = pos + 4
 
-    val unit_end = pos + unit_length
-    if unit_end > data.len():
+    if unit_length < 0 or unit_length > data.len() - pos:
         return Err("line header: unit_length exceeds data")
+    val unit_end = pos + unit_length
 
     var reader2 = BinaryReader.new(data)
     reader2.skip(pos)
@@ -93,6 +100,8 @@ pub fn dwarf_parse_line_header(data: [u8], offset: i64, addr_size: i64) -> Resul
     val header_length = reader3.read_u32(order) ?? 0
     pos = pos + 4
 
+    if header_length < 0 or header_length > unit_end - pos:
+        return Err("line header: header_length exceeds unit")
     val program_offset = pos + header_length
 
     var reader4 = BinaryReader.new(data)
@@ -124,6 +133,8 @@ pub fn dwarf_parse_line_header(data: [u8], offset: i64, addr_size: i64) -> Resul
     reader8.skip(pos)
     val line_range = reader8.read_u8() ?? 1
     pos = pos + 1
+    if line_range == 0:
+        return Err("line header: line_range is zero")
 
     var reader9 = BinaryReader.new(data)
     reader9.skip(pos)
@@ -140,21 +151,25 @@ pub fn dwarf_parse_line_header(data: [u8], offset: i64, addr_size: i64) -> Resul
         op_i = op_i + 1
 
     var include_directories: [text] = []
-    while pos < data.len():
+    while pos < data.len() and pos < unit_end and include_directories.len() < DWARF_LINE_MAX_FILES:
         if data[pos] == 0:
             pos = pos + 1
             break
         val dir_result = _read_null_terminated_string(data, pos)
+        if dir_result.1 <= pos:
+            break
         include_directories = include_directories.push(dir_result.0)
         pos = dir_result.1
 
     var file_names: [text] = []
     var file_dir_indices: [i64] = []
-    while pos < data.len():
+    while pos < data.len() and pos < unit_end and file_names.len() < DWARF_LINE_MAX_FILES:
         if data[pos] == 0:
             pos = pos + 1
             break
         val fname_result = _read_null_terminated_string(data, pos)
+        if fname_result.1 <= pos:
+            break
         file_names = file_names.push(fname_result.0)
         pos = fname_result.1
 
@@ -230,21 +245,29 @@ fn _emit_row(state: DwarfLineState, header: DwarfLineHeader) -> DebugLineEntry:
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
 pub fn dwarf_decode_line_program(data: [u8], header: DwarfLineHeader, addr_size: i64) -> [DebugLineEntry]:
     var entries: [DebugLineEntry] = []
+    if header.line_range <= 0 or header.program_offset < 0 or header.program_end <= header.program_offset:
+        return entries
     var state = _initial_state(header)
     var pos = header.program_offset
     val order = ByteOrder.LittleEndian
+    val program_limit = if header.program_end < data.len(): header.program_end else: data.len()
 
-    while pos < header.program_end and pos < data.len():
+    while pos < program_limit and entries.len() < DWARF_LINE_MAX_ENTRIES:
+        val step_start = pos
         val opcode = data[pos] as i64
         pos = pos + 1
 
         if opcode == 0:
             val len_result = read_uleb128(data, pos)
             val ext_len = len_result.0
+            if len_result.1 <= pos:
+                break
             pos = len_result.1
+            if ext_len < 0 or ext_len > program_limit - pos:
+                break
             val ext_end = pos + ext_len
 
-            if pos >= data.len():
+            if pos >= ext_end or pos >= data.len():
                 break
             val ext_opcode = data[pos] as i64
             pos = pos + 1
@@ -420,11 +443,13 @@ pub fn dwarf_decode_line_program(data: [u8], header: DwarfLineHeader, addr_size:
 
             else:
                 val op_idx = opcode - 1
-                if op_idx < header.standard_opcode_lengths.len():
+                if op_idx >= 0 and op_idx < header.standard_opcode_lengths.len():
                     val arg_count = header.standard_opcode_lengths[op_idx]
                     var a = 0
-                    while a < arg_count:
+                    while a < arg_count and pos < program_limit:
                         val skip_result = read_uleb128(data, pos)
+                        if skip_result.1 <= pos:
+                            break
                         pos = skip_result.1
                         a = a + 1
 
@@ -441,5 +466,8 @@ pub fn dwarf_decode_line_program(data: [u8], header: DwarfLineHeader, addr_size:
                 end_sequence: false, prologue_end: false, epilogue_begin: false,
             )
             entries = entries.push(_emit_row(state, header))
+
+        if pos <= step_start:
+            break
 
     entries

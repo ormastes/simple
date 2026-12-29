@@ -85,15 +85,90 @@ fn generate_stats_v2_artifacts(args: [text], report_path: text) -> bool:
         print "Statistics artifacts: {report_path}, {tldr_path}, {slides_path}, {pptx_path}"
     ok
 
+fn _is_safe_stats_shell_arg(value: text) -> bool:
+    if value == "":
+        return false
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        # Allow ASCII path/glob/identifier characters only; reject shell metacharacters & controls.
+        val is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        val is_digit = b >= 48 and b <= 57
+        val is_sym = b == 47 or b == 46 or b == 95 or b == 45 or b == 42 or b == 91 or b == 93
+        if not (is_alpha or is_digit or is_sym):
+            return false
+        i = i + 1
+    true
+
+fn _is_safe_comment_prefix(value: text) -> bool:
+    if value == "":
+        return false
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b != 35 and b != 47 and b != 45 and b != 59:
+            return false
+        i = i + 1
+    true
+
+fn _extract_first_uint(text_val: text) -> i64:
+    val n = text_val.byte_len()
+    var i = 0
+    while i < n:
+        val b = text_val.byte_at(i)
+        if b >= 48 and b <= 57:
+            var acc: i64 = 0
+            while i < n:
+                val d = text_val.byte_at(i)
+                if d < 48 or d > 57:
+                    return acc
+                if acc > 922337203685477580:
+                    return 0
+                val digit = d - 48
+                if acc == 922337203685477580 and digit > 7:
+                    return 0
+                acc = acc * 10 + digit
+                i = i + 1
+            return acc
+        i = i + 1
+    0
+
+fn _owned_source_find_excludes() -> [text]:
+    [
+        "-not", "-path", "*/vendor/*",
+        "-not", "-path", "*/third_party/*",
+        "-not", "-path", "*/external/*",
+        "-not", "-path", "*/miniaudio.h",
+        "-not", "-path", "*/stb_image.h",
+        "-not", "-path", "*/stb_truetype.h"
+    ]
+
+fn _count_nonempty_lines(output: text) -> i64:
+    var count: i64 = 0
+    for line in output.split("\n"):
+        if line.trim() != "":
+            count = count + 1
+    count
+
+fn _count_find_matches(root: text, name_glob: text, extra_args: [text]) -> i64:
+    if not _is_safe_stats_shell_arg(root) or root.starts_with("-"):
+        return 0
+    var argv = [root, "-name", name_glob]
+    for arg in extra_args:
+        argv.push(arg)
+    val result = process_run("find", argv)
+    if result.2 != 0:
+        return 0
+    _count_nonempty_lines(result.0)
+
 fn owned_source_excludes() -> text:
     "-not -path '*/vendor/*' -not -path '*/third_party/*' -not -path '*/external/*' -not -path '*/miniaudio.h' -not -path '*/stb_image.h' -not -path '*/stb_truetype.h'"
 
 # Count files with find command
 fn count_files(pattern: text) -> i64:
-    val excludes = owned_source_excludes()
-    val cmd = "find {pattern} -name '*.spl' {excludes} 2>/dev/null | wc -l"
-    val output = run_cmd(cmd)
-    parse_count(output)
+    _count_find_matches(pattern, "*.spl", _owned_source_find_excludes())
 
 # Count compiler/tooling files = total src minus disjoint named categories
 fn count_compiler_files() -> i64:
@@ -108,6 +183,8 @@ fn count_compiler_files() -> i64:
 
 # Count total lines of code (excluding release/build dirs)
 fn count_lines(pattern: text) -> i64:
+    if not _is_safe_stats_shell_arg(pattern) or pattern.starts_with("-"):
+        return 0
     val excludes = owned_source_excludes()
     val cmd = "find {pattern} -name '*.spl' -not -path '*/release/*' -not -path '*/build/*' {excludes} -exec cat {{}} + 2>/dev/null | wc -l"
     val output = run_cmd(cmd)
@@ -115,23 +192,32 @@ fn count_lines(pattern: text) -> i64:
 
 # Count code lines (non-blank, non-comment lines)
 fn count_code_lines(pattern: text) -> i64:
+    if not _is_safe_stats_shell_arg(pattern) or pattern.starts_with("-"):
+        return 0
     val excludes = owned_source_excludes()
     val cmd = "find {pattern} -name '*.spl' -not -path '*/release/*' -not -path '*/build/*' {excludes} 2>/dev/null | xargs grep -v -E '^[[:space:]]*(#|$)' 2>/dev/null | wc -l"
     val output = run_cmd(cmd)
     parse_count(output)
 
 fn count_extension_files(pattern: text, extension: text) -> i64:
-    val excludes = owned_source_excludes()
-    val cmd = "find {pattern} -name '*.{extension}' -not -path '*/target/*' -not -path '*/build/*' {excludes} 2>/dev/null | wc -l"
-    parse_count(run_cmd(cmd))
+    if not _is_safe_stats_shell_arg(extension):
+        return 0
+    var extra = ["-not", "-path", "*/target/*", "-not", "-path", "*/build/*"]
+    for ex in _owned_source_find_excludes():
+        extra.push(ex)
+    _count_find_matches(pattern, "*.{extension}", extra)
 
 fn count_extension_code_lines(pattern: text, extension: text, comment_prefix: text) -> i64:
+    if not _is_safe_stats_shell_arg(pattern) or pattern.starts_with("-") or not _is_safe_stats_shell_arg(extension) or not _is_safe_comment_prefix(comment_prefix):
+        return 0
     val excludes = owned_source_excludes()
     val cmd = "find {pattern} -name '*.{extension}' -not -path '*/target/*' -not -path '*/build/*' {excludes} 2>/dev/null | xargs grep -v -E '^[[:space:]]*({comment_prefix}|$)' 2>/dev/null | wc -l"
     parse_count(run_cmd(cmd))
 
 # Count comment lines (lines starting with #)
 fn count_comment_lines(pattern: text) -> i64:
+    if not _is_safe_stats_shell_arg(pattern) or pattern.starts_with("-"):
+        return 0
     val excludes = owned_source_excludes()
     val cmd = "find {pattern} -name '*.spl' -not -path '*/release/*' -not -path '*/build/*' {excludes} 2>/dev/null | xargs grep -E '^[[:space:]]*#' 2>/dev/null | wc -l"
     val output = run_cmd(cmd)
@@ -139,6 +225,8 @@ fn count_comment_lines(pattern: text) -> i64:
 
 # Count blank lines
 fn count_blank_lines(pattern: text) -> i64:
+    if not _is_safe_stats_shell_arg(pattern) or pattern.starts_with("-"):
+        return 0
     val excludes = owned_source_excludes()
     val cmd = "find {pattern} -name '*.spl' -not -path '*/release/*' -not -path '*/build/*' {excludes} 2>/dev/null | xargs grep -c '^[[:space:]]*$' 2>/dev/null | awk -F: '{sum+=$2} END {print sum+0}'"
     val output = run_cmd(cmd)
@@ -185,27 +273,36 @@ fn count_rust_code_lines() -> i64:
 
 # Count pattern in file
 fn count_in_file(file: text, pattern: text) -> i64:
-    if not file_exists(file):
+    if not file_exists(file) or pattern == "":
         return 0
-    val cmd = "grep -c '{pattern}' {file} 2>/dev/null || echo 0"
-    val output = run_cmd(cmd)
-    parse_count(output)
+    val content = file_read(file)
+    var count: i64 = 0
+    for line in content.split("\n"):
+        if line.contains(pattern):
+            count = count + 1
+    count
 
 # Extract test count from test_result.md (format: | Total | 4125 |)
 fn get_test_count() -> i64:
     if not file_exists("doc/08_tracking/test/test_result.md"):
         return 0
-    val cmd = "grep -m1 -E '^\\*\\*Total Tests:\*\\*|^\\| Total \\|' doc/08_tracking/test/test_result.md | grep -oE '[0-9]+' | head -1"
-    val output = run_cmd(cmd)
-    parse_count(output)
+    val content = file_read("doc/08_tracking/test/test_result.md")
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with("**Total Tests:**") or line.starts_with("| Total |"):
+            return _extract_first_uint(line)
+    0
 
 # Extract pass count from test_result.md (format: | Passed | 21 |)
 fn get_pass_count() -> i64:
     if not file_exists("doc/08_tracking/test/test_result.md"):
         return 0
-    val cmd = "grep -m1 -E '^\\| .*Passed \\||^\\| Passed \\|' doc/08_tracking/test/test_result.md | grep -oE '[0-9]+' | head -1"
-    val output = run_cmd(cmd)
-    parse_count(output)
+    val content = file_read("doc/08_tracking/test/test_result.md")
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with("| ") and line.contains("Passed |"):
+            return _extract_first_uint(line)
+    0
 
 # Extract a `| <Metric> | <n> |` row from test_result.md. One reader for
 # every summary metric so a new category cannot be added to the report and
@@ -213,8 +310,14 @@ fn get_pass_count() -> i64:
 fn _test_result_metric(metric: text) -> i64:
     if not file_exists("doc/08_tracking/test/test_result.md"):
         return 0
-    val cmd = "grep -m1 -E '^\\| {metric} \\|' doc/08_tracking/test/test_result.md | grep -oE '[0-9]+' | head -1"
-    parse_count(run_cmd(cmd))
+    val label = metric.replace("\\(", "(").replace("\\)", ")")
+    val prefix = "| " + label + " |"
+    val content = file_read("doc/08_tracking/test/test_result.md")
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            return _extract_first_uint(line.substring(prefix.byte_len()))
+    0
 
 fn get_fail_count() -> i64:
     _test_result_metric("Failed")
@@ -256,8 +359,14 @@ fn get_feature_gated_count() -> i64:
 fn get_bug_total() -> i64:
     if not file_exists("doc/08_tracking/bug/bug_db.sdn"):
         return 0
-    val cmd = "grep -v '^#\\|^bugs\\|^$' doc/08_tracking/bug/bug_db.sdn | grep -v ', invalid,' | wc -l"
-    parse_count(run_cmd(cmd))
+    val content = file_read("doc/08_tracking/bug/bug_db.sdn")
+    var count: i64 = 0
+    for line in content.split("\n"):
+        if line == "" or line.starts_with("#") or line.starts_with("bugs"):
+            continue
+        if not line.contains(", invalid,"):
+            count = count + 1
+    count
 
 fn bug_row_count(mode: text) -> i64:
     var count = 0
@@ -315,11 +424,11 @@ fn has_explicit_report_flag(args: [text]) -> bool:
 
 # Count spec files in a directory
 fn count_spec_files(dir: text) -> i64:
-    val cmd = "find {dir} -name '*_spec.spl' 2>/dev/null | wc -l"
-    val output = run_cmd(cmd)
-    parse_count(output)
+    _count_find_matches(dir, "*_spec.spl", [])
 
 fn count_spec_code_lines(dir: text) -> i64:
+    if not _is_safe_stats_shell_arg(dir) or dir.starts_with("-"):
+        return 0
     val cmd = "find {dir} -name '*_spec.spl' 2>/dev/null | xargs grep -v -E '^[[:space:]]*(#|$)' 2>/dev/null | wc -l"
     parse_count(run_cmd(cmd))
 

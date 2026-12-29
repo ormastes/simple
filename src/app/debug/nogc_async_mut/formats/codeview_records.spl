@@ -81,20 +81,24 @@ fn _read_u32_at(data: [u8], offset: i64) -> i64:
         return 0
     (data[offset] as i64) | ((data[offset + 1] as i64) << 8) | ((data[offset + 2] as i64) << 16) | ((data[offset + 3] as i64) << 24)
 
+val CV_MAX_STR_LEN: i64 = 65536
+val CV_MAX_RECORDS: i64 = 262144
+
 fn _read_cstr(data: [u8], offset: i64) -> text:
     if offset < 0:
         return ""
     if offset >= data.len():
         return ""
-    var result = ""
+    var parts: [text] = []
     var pos = offset
     while pos < data.len():
         val b = data[pos]
         if b == 0:
             break
-        result = result + text.from_char_code(b)
+        if parts.len() < CV_MAX_STR_LEN:
+            parts.push(text.from_char_code(b))
         pos = pos + 1
-    result
+    parts.join("")
 
 # ============================================================================
 # Type Record Parsing
@@ -111,11 +115,11 @@ fn cv_parse_type_records(stream_data: [u8]) -> [CvTypeRecord]:
         pos = 56
 
     var records: [CvTypeRecord] = []
-    while pos + 4 <= stream_data.len():
+    while pos + 4 <= stream_data.len() and records.len() < CV_MAX_RECORDS:
         val rec_len = _read_u16_at(stream_data, pos)
         val rec_kind = _read_u16_at(stream_data, pos + 2)
 
-        if rec_len < 2:
+        if rec_len < 2 or rec_len > stream_data.len() - (pos + 2):
             break
 
         val data_start = pos + 4
@@ -147,11 +151,11 @@ pub fn cv_parse_symbol_records(stream_data: [u8]) -> [CvSymRecord]:
     var records: [CvSymRecord] = []
     var pos = 0
 
-    while pos + 4 <= stream_data.len():
+    while pos + 4 <= stream_data.len() and records.len() < CV_MAX_RECORDS:
         val rec_len = _read_u16_at(stream_data, pos)
         val rec_kind = _read_u16_at(stream_data, pos + 2)
 
-        if rec_len < 2:
+        if rec_len < 2 or rec_len > stream_data.len() - (pos + 2):
             break
 
         val data_start = pos + 4
@@ -235,10 +239,12 @@ pub fn cv_parse_line_subsections(subsection_data: [u8]) -> [CvLineBlock]:
     var blocks: [CvLineBlock] = []
     var pos = 0
 
-    while pos + 8 <= subsection_data.len():
+    while pos + 8 <= subsection_data.len() and blocks.len() < CV_MAX_RECORDS:
         val sub_type = _read_u32_at(subsection_data, pos)
         val sub_size = _read_u32_at(subsection_data, pos + 4)
         val sub_start = pos + 8
+        if sub_size < 0 or sub_size > subsection_data.len() - sub_start:
+            break
         val sub_end = sub_start + sub_size
 
         if sub_type == DEBUG_S_LINES:
@@ -253,7 +259,8 @@ pub fn cv_parse_line_subsections(subsection_data: [u8]) -> [CvLineBlock]:
     blocks
 
 fn _parse_lines_subsection(data: [u8], start: i64, end_pos: i64) -> [CvLineBlock]:
-    if start + 12 > data.len():
+    val limit = if end_pos < data.len(): end_pos else: data.len()
+    if start < 0 or start + 12 > limit:
         return []
 
     val off_con = _read_u32_at(data, start)
@@ -264,15 +271,19 @@ fn _parse_lines_subsection(data: [u8], start: i64, end_pos: i64) -> [CvLineBlock
 
     var blocks: [CvLineBlock] = []
 
-    while pos + 12 <= end_pos and pos + 12 <= data.len():
+    while pos + 12 <= limit and blocks.len() < CV_MAX_RECORDS:
         val file_id = _read_u32_at(data, pos)
         val n_lines = _read_u32_at(data, pos + 4)
         val block_size = _read_u32_at(data, pos + 8)
         pos = pos + 12
 
+        val max_lines = (limit - pos) / 8
+        if n_lines < 0 or n_lines > max_lines:
+            break
+
         var lines: [CvLinePair] = []
         var li = 0
-        while li < n_lines and pos + 8 <= data.len():
+        while li < n_lines and pos + 8 <= limit:
             val line_offset = _read_u32_at(data, pos)
             val line_info = _read_u32_at(data, pos + 4)
             val line_num = line_info & 0x00ffffff
@@ -284,6 +295,9 @@ fn _parse_lines_subsection(data: [u8], start: i64, end_pos: i64) -> [CvLineBlock
             li = li + 1
 
         if (flags & 1) != 0:
+            if n_lines > (limit - pos) / 4:
+                blocks = blocks.push(CvLineBlock(file_index: file_id, lines: lines))
+                break
             pos = pos + (n_lines * 4)
 
         blocks = blocks.push(CvLineBlock(file_index: file_id, lines: lines))
@@ -299,10 +313,12 @@ pub fn cv_parse_file_checksums(subsection_data: [u8]) -> [CvFileChecksum]:
     var checksums: [CvFileChecksum] = []
     var pos = 0
 
-    while pos + 8 <= subsection_data.len():
+    while pos + 8 <= subsection_data.len() and checksums.len() < CV_MAX_RECORDS:
         val sub_type = _read_u32_at(subsection_data, pos)
         val sub_size = _read_u32_at(subsection_data, pos + 4)
         val sub_start = pos + 8
+        if sub_size < 0 or sub_size > subsection_data.len() - sub_start:
+            break
         val sub_end = sub_start + sub_size
 
         if sub_type == DEBUG_S_FILECHKSMS:
@@ -344,11 +360,14 @@ pub fn cv_extract_string_table(subsection_data: [u8]) -> [u8]:
         val sub_type = _read_u32_at(subsection_data, pos)
         val sub_size = _read_u32_at(subsection_data, pos + 4)
         val sub_start = pos + 8
+        if sub_size < 0 or sub_size > subsection_data.len() - sub_start:
+            break
 
         if sub_type == DEBUG_S_STRINGTABLE:
             var result: [u8] = []
             var i = sub_start
-            while i < sub_start + sub_size and i < subsection_data.len():
+            val sub_end = sub_start + sub_size
+            while i < sub_end:
                 result = result.push(subsection_data[i])
                 i = i + 1
             return result

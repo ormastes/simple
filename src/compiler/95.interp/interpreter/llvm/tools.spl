@@ -61,6 +61,143 @@ pub fn tool_probe_locations(base_name: text) -> [text]:
 val _TOOL_RUNS_MEMO_SCHEMA_V1 = "simple-tool-runs-stat-v2"
 val _TOOL_RUNS_RACY_MARGIN_NS_V1: i64 = 3000000000
 var _TOOL_RUNS_MEMO_OK_V1: Dict<text, bool> = {}
+var _TOOL_TARGET_MEMO_V1: Dict<text, bool> = {}
+
+fn _tool_target_memo_get_v1(key: text) -> i64:
+    val held = _find_tool_cache_lock_acquire()
+    val found = _TOOL_TARGET_MEMO_V1.contains_key(key)
+    val value = if found and _TOOL_TARGET_MEMO_V1[key]: 1 elif found: 0 else: -1
+    _find_tool_cache_lock_release(held)
+    value
+
+fn _tool_target_memo_put_v1(key: text, supported: bool) -> ():
+    if transient_array_scope_state_v1() != 0 or transient_session_heap_live_v1():
+        return
+    val held = _find_tool_cache_lock_acquire()
+    _TOOL_TARGET_MEMO_V1[key] = supported
+    _find_tool_cache_lock_release(held)
+
+pub fn llvm_target_arch_for_triple(triple: text) -> text:
+    """Map an LLVM target triple to its Registered Targets architecture token.
+
+    Returns "" when `triple` is empty so untargeted lookups stay unchanged.
+    """
+    val raw = triple.trim().to_lower()
+    if raw == "":
+        return ""
+    val parts = raw.split("-")
+    val arch_seg = parts[0]
+    if arch_seg == "":
+        return ""
+    if arch_seg.starts_with("riscv32"):
+        return "riscv32"
+    if arch_seg.starts_with("riscv64"):
+        return "riscv64"
+    if arch_seg.starts_with("thumbeb"):
+        return "thumbeb"
+    if arch_seg.starts_with("thumb"):
+        return "thumb"
+    if arch_seg.starts_with("armeb"):
+        return "armeb"
+    if arch_seg.starts_with("arm64_32"):
+        return "arm64_32"
+    if arch_seg.starts_with("aarch64_be"):
+        return "aarch64_be"
+    if arch_seg.starts_with("aarch64_32"):
+        return "aarch64_32"
+    if arch_seg.starts_with("aarch64") or arch_seg.starts_with("arm64"):
+        return "aarch64"
+    if arch_seg == "arm" or arch_seg.starts_with("armv"):
+        return "arm"
+    if arch_seg == "x86_64" or arch_seg == "amd64" or arch_seg == "x86-64":
+        return "x86-64"
+    if arch_seg == "i386" or arch_seg == "i486" or arch_seg == "i586" or arch_seg == "i686" or arch_seg == "x86":
+        return "x86"
+    if arch_seg.starts_with("wasm32"):
+        return "wasm32"
+    if arch_seg.starts_with("wasm64"):
+        return "wasm64"
+    if arch_seg.starts_with("powerpc64le") or arch_seg.starts_with("ppc64le"):
+        return "ppc64le"
+    if arch_seg.starts_with("powerpc64") or arch_seg.starts_with("ppc64"):
+        return "ppc64"
+    if arch_seg == "ppc" or arch_seg.starts_with("ppc32") or arch_seg.starts_with("powerpc"):
+        return "ppc32"
+    arch_seg
+
+# reason: pure LLVM target-probe parser exported for unit specs
+@allow(primitive_api)
+pub fn llvm_registered_targets_has_arch(output: text, target_arch: text) -> bool:
+    """Return true when clang -print-targets or llc --version lists `target_arch`."""
+    val want = target_arch.trim().to_lower()
+    if want == "":
+        return true
+    val norm = output.replace("\r", "").replace("\t", " ")
+    var in_targets = false
+    for line in norm.split("\n"):
+        val trimmed = line.trim()
+        if not in_targets:
+            if trimmed.to_lower().starts_with("registered targets:"):
+                in_targets = true
+            continue
+        if trimmed == "":
+            continue
+        if not trimmed.contains(" - "):
+            continue
+        val parts = trimmed.split(" ")
+        var tok = ""
+        for p in parts:
+            if p != "":
+                tok = p.to_lower()
+                break
+        if tok == want:
+            return true
+    false
+
+fn _tool_basename_lower(cmd: text) -> text:
+    val norm = cmd.replace("\\", "/").to_lower()
+    val slash = norm.rfind("/")
+    if slash >= 0 and slash + 1 < norm.byte_len():
+        norm.substring(slash + 1)
+    else:
+        norm
+
+fn _tool_target_probe_args(cmd: text) -> [text]:
+    if _tool_basename_lower(cmd).contains("clang"):
+        return ["-print-targets"]
+    ["--version"]
+
+fn _linux_versioned_llvm_tool_paths(base_name: text) -> [text]:
+    if base_name == "":
+        return []
+    [
+        "/usr/lib/llvm-23/bin/{base_name}",
+        "/usr/lib/llvm-22/bin/{base_name}",
+        "/usr/lib/llvm-21/bin/{base_name}",
+        "/usr/lib/llvm-20/bin/{base_name}",
+        "/usr/lib/llvm-19/bin/{base_name}",
+        "/usr/lib/llvm-18/bin/{base_name}",
+        "/usr/lib/llvm-17/bin/{base_name}",
+        "/usr/lib/llvm-16/bin/{base_name}",
+    ]
+
+fn _tool_supports_target(cmd: text, target_triple: text) -> bool:
+    val want = llvm_target_arch_for_triple(target_triple)
+    if want == "":
+        return true
+    val cache_disabled = (rt_env_get("SIMPLE_RT_OBJ_CACHE") ?? "") == "0" or (rt_env_get("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") == "1"
+    val norm = cmd.replace("\\", "/")
+    val (raw_sig, _mt_ns, _ct_ns) = if not cache_disabled: _tool_runs_stat_meta_v1(norm) else: ("", 0, 0)
+    val mem_key = if raw_sig != "": "{norm}\t{raw_sig}\t{want}" else: ""
+    if mem_key != "":
+        val cached = _tool_target_memo_get_v1(mem_key)
+        if cached >= 0:
+            return cached == 1
+    val (out, err, code) = process_run(cmd, _tool_target_probe_args(cmd))
+    val supported = code == 0 and llvm_registered_targets_has_arch(out + "\n" + err, want)
+    if not cache_disabled and mem_key != "":
+        _tool_target_memo_put_v1(mem_key, supported)
+    supported
 
 fn _tool_runs_memo_has_ok_v1(key: text) -> bool:
     val held = _find_tool_cache_lock_acquire()
@@ -568,6 +705,45 @@ pub fn find_tool_cache_commit_probe(key: text, outcome: ToolProbeOutcome) -> tex
     _find_tool_cache_lock_release(held)
     res
 
+fn _tool_cache_key_for_target(candidates: [text], target_triple: text) -> text:
+    val base = candidates.join(",")
+    val arch = llvm_target_arch_for_triple(target_triple)
+    if arch == "":
+        return base
+    "{base}|target={arch}"
+
+fn _find_tool_for_target(candidates: [text], target_triple: text) -> text:
+    val want_arch = llvm_target_arch_for_triple(target_triple)
+    if want_arch == "":
+        return _find_tool(candidates)
+    if native_tool_strict_requested_v1():
+        if candidates.len() == 0:
+            _set_last_tool_probe_diagnostic("strict tool resolution failed: empty candidates")
+            return ""
+        val name = candidates[candidates.len() - 1]
+        val role = if name == "clang": "cc" else: name
+        match native_tool_strict_resolve_v1(role):
+            Ok(path):
+                _clear_last_tool_probe_diagnostic_if_needed()
+                return path
+            Err(_):
+                _set_last_tool_probe_diagnostic("strict tool resolution failed for role: {role}")
+                return ""
+    val key = _tool_cache_key_for_target(candidates, target_triple)
+    val lookup = find_tool_cache_check(key)
+    if lookup.hit:
+        return lookup.path
+    val (outcome, unsupported) = _find_tool_discover_outcome_for_target(candidates, target_triple)
+    val resolved = find_tool_cache_commit_probe(key, outcome)
+    if resolved == "" and outcome.failed_candidates.len() == 0 and unsupported.len() > 0:
+        val joined = unsupported.join(", ")
+        _set_last_tool_probe_diagnostic("tool(s) lack target '{want_arch}': {joined} (candidates: {key})")
+    resolved
+
+pub fn find_tool_for_candidates_and_target(candidates: [text], target_triple: text) -> text:
+    """Resolve a tool candidate list requiring support for `target_triple`."""
+    _find_tool_for_target(candidates, target_triple)
+
 fn _find_tool(candidates: [text]) -> text:
     """Find a WORKING tool using platform-appropriate detection.
 
@@ -606,24 +782,33 @@ pub fn find_tool_for_candidates(candidates: [text]) -> text:
     """Public entrypoint to resolve a tool candidate list through _find_tool."""
     _find_tool(candidates)
 
-fn _probe_candidate_paths(paths: [text], require_file_exists: bool, prev_failed: [text]) -> ToolProbeOutcome:
+fn _probe_candidate_paths_for_target(paths: [text], require_file_exists: bool, prev_failed: [text], target_triple: text, prev_unsupported: [text]) -> (ToolProbeOutcome, [text]):
     var failed = prev_failed
+    var unsupported = prev_unsupported
+    val want_arch = llvm_target_arch_for_triple(target_triple)
     for path in paths:
         if path != "":
             val exists = if require_file_exists: file_exists(path) else: (file_exists(path) or _tool_path_is_absolute(path))
             if exists:
                 if _tool_runs(path):
-                    return ToolProbeOutcome(
-                        found_path: path,
-                        failed_candidates: [],
-                        had_existing_candidate: true
-                    )
-                failed = _append_unique_text(failed, path)
-    ToolProbeOutcome(
+                    if want_arch == "" or _tool_supports_target(path, target_triple):
+                        return (ToolProbeOutcome(
+                            found_path: path,
+                            failed_candidates: [],
+                            had_existing_candidate: true
+                        ), [])
+                    unsupported = _append_unique_text(unsupported, path)
+                else:
+                    failed = _append_unique_text(failed, path)
+    (ToolProbeOutcome(
         found_path: "",
         failed_candidates: failed,
-        had_existing_candidate: failed.len() > 0
-    )
+        had_existing_candidate: failed.len() > 0 or unsupported.len() > 0
+    ), unsupported)
+
+fn _probe_candidate_paths(paths: [text], require_file_exists: bool, prev_failed: [text]) -> ToolProbeOutcome:
+    val (outcome, _unsupported) = _probe_candidate_paths_for_target(paths, require_file_exists, prev_failed, "", [])
+    outcome
 
 fn _win_home_llvm_mingw_tool_dirs_v1() -> [text]:
     var home = (rt_env_get("USERPROFILE") ?? "").trim()
@@ -650,9 +835,11 @@ fn _win_home_llvm_mingw_tool_dirs_v1() -> [text]:
         dirs.push("{tc_root}/{n}/bin")
     dirs
 
-fn _find_tool_discover_outcome(candidates: [text]) -> ToolProbeOutcome:
-    """Uncached discovery body returning hit path or failed existing candidate(s)."""
+fn _find_tool_discover_outcome_for_target(candidates: [text], target_triple: text) -> (ToolProbeOutcome, [text]):
+    """Uncached discovery body returning hit path or failed/unsupported candidate(s)."""
     var failed: [text] = []
+    var unsupported: [text] = []
+    val want_arch = llvm_target_arch_for_triple(target_triple)
     val on_windows = host_os() == "windows"
     # Env-provided dirs first (see _env_tool_dirs docstring). With
     # SIMPLE_LLVM_BIN or SIMPLE_LLVM_MINGW_ROOT set and the tool present there,
@@ -667,10 +854,11 @@ fn _find_tool_discover_outcome(candidates: [text]) -> ToolProbeOutcome:
         for candidate in candidates:
             env_paths.push(dir + "/" + candidate)
             env_paths.push(dir + "/" + candidate + ".exe")
-    val env_res = _probe_candidate_paths(env_paths, true, failed)
+    val (env_res, env_unsup) = _probe_candidate_paths_for_target(env_paths, true, failed, target_triple, unsupported)
     if env_res.found_path != "":
-        return env_res
+        return (env_res, [])
     failed = env_res.failed_candidates
+    unsupported = env_unsup
 
     for candidate in candidates:
         # /usr/bin and the POSIX `command -v` probe are meaningless under
@@ -691,10 +879,11 @@ fn _find_tool_discover_outcome(candidates: [text]) -> ToolProbeOutcome:
         val on_path = backend_tool_on_path([candidate])
         if _tool_path_is_absolute(on_path):
             step_paths.push(on_path)
-        val step_res = _probe_candidate_paths(step_paths, false, failed)
+        val (step_res, step_unsup) = _probe_candidate_paths_for_target(step_paths, false, failed, target_triple, unsupported)
         if step_res.found_path != "":
-            return step_res
+            return (step_res, [])
         failed = step_res.failed_candidates
+        unsupported = step_unsup
 
         # Windows fallback: `where` can list several installs and the FIRST
         # can be broken (mingw64 llc missing its own DLLs) while a later one
@@ -710,10 +899,11 @@ fn _find_tool_discover_outcome(candidates: [text]) -> ToolProbeOutcome:
                     val p = line.replace("\r", "").trim()
                     if p != "":
                         where_paths.push(p)
-                val where_res = _probe_candidate_paths(where_paths, false, failed)
+                val (where_res, where_unsup) = _probe_candidate_paths_for_target(where_paths, false, failed, target_triple, unsupported)
                 if where_res.found_path != "":
-                    return where_res
+                    return (where_res, [])
                 failed = where_res.failed_candidates
+                unsupported = where_unsup
 
     if on_windows:
         var win_home_paths: [text] = []
@@ -721,25 +911,42 @@ fn _find_tool_discover_outcome(candidates: [text]) -> ToolProbeOutcome:
             for candidate in candidates:
                 win_home_paths.push(dir + "/" + candidate + ".exe")
                 win_home_paths.push(dir + "/" + candidate)
-        val win_home_res = _probe_candidate_paths(win_home_paths, true, failed)
+        val (win_home_res, win_home_unsup) = _probe_candidate_paths_for_target(win_home_paths, true, failed, target_triple, unsupported)
         if win_home_res.found_path != "":
-            return win_home_res
+            return (win_home_res, [])
         failed = win_home_res.failed_candidates
+        unsupported = win_home_unsup
+    elif want_arch != "" and candidates.len() > 0:
+        # Debian/Ubuntu install versioned LLVM under /usr/lib/llvm-<ver>/bin
+        # and do not always symlink /usr/bin/llc-<ver>. Probe those prefixes
+        # when selecting a tool for an explicit target triple.
+        val linux_base = candidates[candidates.len() - 1]
+        val (linux_res, linux_unsup) = _probe_candidate_paths_for_target(_linux_versioned_llvm_tool_paths(linux_base), true, failed, target_triple, unsupported)
+        if linux_res.found_path != "":
+            return (linux_res, [])
+        failed = linux_res.failed_candidates
+        unsupported = linux_unsup
 
     # Homebrew keg-only fallback (macOS): probe absolute prefixes for the
     # unversioned tool name (last candidate in the fallback chain).
     if candidates.len() > 0:
         val base_name = candidates[candidates.len() - 1]
-        val brew_res = _probe_candidate_paths(tool_probe_locations(base_name), true, failed)
+        val (brew_res, brew_unsup) = _probe_candidate_paths_for_target(tool_probe_locations(base_name), true, failed, target_triple, unsupported)
         if brew_res.found_path != "":
-            return brew_res
+            return (brew_res, [])
         failed = brew_res.failed_candidates
+        unsupported = brew_unsup
 
-    ToolProbeOutcome(
+    (ToolProbeOutcome(
         found_path: "",
         failed_candidates: failed,
-        had_existing_candidate: failed.len() > 0
-    )
+        had_existing_candidate: failed.len() > 0 or unsupported.len() > 0
+    ), unsupported)
+
+fn _find_tool_discover_outcome(candidates: [text]) -> ToolProbeOutcome:
+    """Uncached discovery body returning hit path or failed existing candidate(s)."""
+    val (outcome, _unsupported) = _find_tool_discover_outcome_for_target(candidates, "")
+    outcome
 
 fn _find_tool_discover(candidates: [text]) -> text:
     """Uncached discovery body of _find_tool (non-strict path only)."""
@@ -761,6 +968,10 @@ fn find_llc() -> text:
     Bootstrap-safe: Returns text (not text?) with "" for not found.
     """
     _find_tool(llc_probe_candidates())
+
+pub fn find_llc_for_target(target_triple: text) -> text:
+    """Find an llc binary supporting `target_triple` (or any runnable llc when empty)."""
+    _find_tool_for_target(llc_probe_candidates(), target_triple)
 
 pub fn find_llvm_as() -> text:
     """Find the LLVM textual-IR assembler for replayable bitcode debugging."""
@@ -787,6 +998,10 @@ fn find_clang() -> text:
     Bootstrap-safe: Returns text (not text?) with "" for not found.
     """
     _find_tool(clang_probe_candidates())
+
+pub fn find_clang_for_target(target_triple: text) -> text:
+    """Find a clang binary supporting `target_triple` (or any runnable clang when empty)."""
+    _find_tool_for_target(clang_probe_candidates(), target_triple)
 
 # ============================================================================
 # WASM Tool Discovery

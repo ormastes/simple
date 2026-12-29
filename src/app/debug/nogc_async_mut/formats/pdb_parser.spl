@@ -76,18 +76,22 @@ pub fn _read_i32_at(data: [u8], offset: i64) -> i64:
         return u - 0x100000000
     u
 
+val PDB_MAX_STR_LEN: i64 = 65536
+val PDB_MAX_MODULES: i64 = 65536
+
 fn _read_cstr_at(data: [u8], offset: i64) -> (text, i64):
-    if offset < 0:
-        return ("", 0)
-    var result = ""
+    if offset < 0 or offset >= data.len():
+        return ("", offset)
+    var parts: [text] = []
     var pos = offset
     while pos < data.len():
         val b = data[pos]
         pos = pos + 1
         if b == 0:
             break
-        result = result + text.from_char_code(b)
-    (result, pos)
+        if parts.len() < PDB_MAX_STR_LEN:
+            parts.push(text.from_char_code(b))
+    (parts.join(""), pos)
 
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
 pub fn _parse_dbi_header(dbi_data: [u8]) -> Result<DbiHeader, text>:
@@ -113,10 +117,15 @@ pub fn _parse_dbi_header(dbi_data: [u8]) -> Result<DbiHeader, text>:
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
 pub fn _parse_module_infos(dbi_data: [u8], mod_info_size: i64) -> [DbiModuleInfo]:
     var modules: [DbiModuleInfo] = []
+    if mod_info_size <= 0 or DBI_HEADER_SIZE > dbi_data.len():
+        return modules
     var pos = DBI_HEADER_SIZE
-    val end_pos = DBI_HEADER_SIZE + mod_info_size
+    val max_size = dbi_data.len() - DBI_HEADER_SIZE
+    val clamped_size = if mod_info_size < max_size: mod_info_size else: max_size
+    val end_pos = DBI_HEADER_SIZE + clamped_size
 
-    while pos + 64 <= end_pos and pos + 64 <= dbi_data.len():
+    while pos + 64 <= end_pos and pos + 64 <= dbi_data.len() and modules.len() < PDB_MAX_MODULES:
+        val step_start = pos
         val sym_stream = _read_u16_at(dbi_data, pos + 34)
         val sym_byte_size = _read_u32_at(dbi_data, pos + 36)
         val c11_byte_size = _read_u32_at(dbi_data, pos + 40)
@@ -141,6 +150,8 @@ pub fn _parse_module_infos(dbi_data: [u8], mod_info_size: i64) -> [DbiModuleInfo
             c11_byte_size: c11_byte_size,
             c13_byte_size: c13_byte_size,
         ))
+        if pos <= step_start:
+            break
 
     modules
 
@@ -191,7 +202,8 @@ class PdbParser:
                 continue
 
             val sig = _read_u32_at(mod_data, 0)
-            val sym_end = 4 + mod_info.sym_byte_size - 4
+            val sym_len = if mod_info.sym_byte_size >= 4: mod_info.sym_byte_size else: 4
+            val sym_end = if sym_len <= mod_data.len(): sym_len else: mod_data.len()
 
             var sym_data: [u8] = []
             var sd_i = 4
@@ -218,9 +230,16 @@ class PdbParser:
                         comp_unit_index: mod_idx,
                     ))
 
-            val c13_start = 4 + mod_info.sym_byte_size - 4 + mod_info.c11_byte_size
-            val c13_end = c13_start + mod_info.c13_byte_size
-            if c13_end <= mod_data.len() and mod_info.c13_byte_size > 0:
+            val has_c13_bounds = (
+                mod_info.c11_byte_size >= 0 and
+                mod_info.c13_byte_size > 0 and
+                sym_len <= mod_data.len() and
+                mod_info.c11_byte_size <= mod_data.len() - sym_len and
+                mod_info.c13_byte_size <= mod_data.len() - sym_len - mod_info.c11_byte_size
+            )
+            if has_c13_bounds:
+                val c13_start = sym_len + mod_info.c11_byte_size
+                val c13_end = c13_start + mod_info.c13_byte_size
                 var c13_data: [u8] = []
                 var ci = c13_start
                 while ci < c13_end and ci < mod_data.len():
