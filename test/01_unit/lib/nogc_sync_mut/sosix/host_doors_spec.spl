@@ -1,0 +1,72 @@
+# @cover src/lib/nogc_sync_mut/sosix/memory_map.spl
+# @cover src/lib/nogc_sync_mut/sffi/memory_map_host.spl
+# @cover src/lib/nogc_sync_mut/sosix/env_read.spl
+# @cover src/lib/nogc_sync_mut/sosix/nano_clock.spl
+# @cover src/lib/nogc_sync_mut/sosix/window_winit_buffer.spl
+"""
+# SOSIX doors: memory mapping, environment, frame clock
+
+The hosted window manager reaches the host only through SOSIX. These doors have
+no window behind them, so a plain test process can use them.
+"""
+use std.spec.*
+use std.nogc_sync_mut.sosix.memory_map.{sosix_memory_map, sosix_memory_protect, sosix_memory_unmap}
+use std.nogc_sync_mut.sosix.env_read.{env_get, env_get_nullable}
+use std.nogc_sync_mut.sosix.nano_clock.{time_now_nanos}
+use std.nogc_sync_mut.sosix.window_winit_buffer.{
+    sosix_window_buffer_get_pixels,
+    sosix_window_buffer_save_bmp,
+    sosix_window_save_pixels_bmp
+}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.platform.{temp_dir}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes, file_delete, platform_name}
+
+describe "SOSIX doors without a window":
+    it "maps, protects and releases a page and reports a failure":
+        if platform_name() == "linux":
+            # Anonymous and private, readable and writable (Linux flag bits: PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=0x22).
+            val address = sosix_memory_map(0, 4096, 3, 0x22, -1, 0)
+            expect(address).to_be_greater_than(0)
+            expect(sosix_memory_protect(address, 4096, 1)).to_equal(0)
+            expect(sosix_memory_unmap(address, 4096)).to_equal(0)
+            # A mapping of no bytes is refused.
+            expect(sosix_memory_map(0, 0, 3, 0x22, -1, 0)).to_be_less_than(0)
+
+    it "tells an absent name from a present one":
+        expect(env_get("SIMPLE_NO_SUCH_NAME_FOR_THIS_TEST")).to_equal("")
+        expect(env_get_nullable("SIMPLE_NO_SUCH_NAME_FOR_THIS_TEST") ?? "absent").to_equal("absent")
+        expect(env_get_nullable("PATH") ?? "absent").to_equal(env_get("PATH"))
+
+    it "has a clock that does not run backwards":
+        val first = time_now_nanos()
+        expect(first).to_be_greater_than(0)
+        expect(time_now_nanos()).to_be_greater_than(first - 1)
+
+    it "writes pixels as a BMP file and refuses a wrong extent":
+        val path = "{temp_dir()}/host_doors_spec_{getpid()}.bmp"
+        expect(sosix_window_save_pixels_bmp(path, 2, 1, [0xFFFF0000u32, 0xFF0000FFu32])).to_equal(true)
+        val bytes = file_read_bytes(path)
+        # 54 bytes of header, then blue, green, red of each pixel and two bytes of padding.
+        expect(bytes.len()).to_equal(62)
+        expect([bytes[54], bytes[56], bytes[57], bytes[59]]).to_equal([0u8, 255u8, 255u8, 0u8])
+        file_delete(path)
+        expect(sosix_window_save_pixels_bmp(path, 3, 1, [0u32])).to_equal(false)
+        expect(sosix_window_save_pixels_bmp(path, 0, 1, [])).to_equal(false)
+        expect(sosix_window_save_pixels_bmp(path, -1, 1, [])).to_equal(false)
+        expect(sosix_window_save_pixels_bmp(path, 1, 0, [])).to_equal(false)
+        expect(sosix_window_save_pixels_bmp(path, 1, -2, [])).to_equal(false)
+        expect(sosix_window_save_pixels_bmp(path, 32768, 1, [])).to_equal(false)
+        expect(sosix_window_save_pixels_bmp(path, 1, 32768, [])).to_equal(false)
+
+    it "validates buffer handle and extents before reading pixels or saving BMP":
+        val path = "{temp_dir()}/host_doors_invalid_spec_{getpid()}.bmp"
+        expect(sosix_window_buffer_get_pixels(0, 2, 2).len()).to_equal(0)
+        expect(sosix_window_buffer_get_pixels(1, 0, 2).len()).to_equal(0)
+        expect(sosix_window_buffer_get_pixels(1, 2, 0).len()).to_equal(0)
+        expect(sosix_window_buffer_get_pixels(1, 100000, 100000).len()).to_equal(0)
+        expect(sosix_window_buffer_save_bmp(0, 2, 2, path)).to_equal(false)
+        expect(sosix_window_buffer_save_bmp(1, 0, 2, path)).to_equal(false)
+        expect(sosix_window_buffer_save_bmp(1, 2, -1, path)).to_equal(false)
+        expect(sosix_window_buffer_save_bmp(1, 32768, 1, path)).to_equal(false)
+        expect(sosix_window_buffer_save_bmp(1, 100000, 100000, path)).to_equal(false)
