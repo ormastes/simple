@@ -20,12 +20,13 @@ owner and received the same edit so the two do not diverge (see G7).
   carries only dimensions; nothing walks `DrawingDocument.layers`, applies
   `opacity`/`visible`/`blend_mode`. Unblock: add `flatten(doc) -> [i64]` on the
   compositor reusing `blend_normal`/`blend_multiply`.
-- **G2 — Screen and 10 more modes unimplemented.** `BlendMode` (`src/lib/common/drawing/document.spl:12`)
+- **G2 — closed 2026-12-29 by #21972** (all 13 modes; `paint_blend_modes_spec.spl`).
+  Before: Screen and 10 more modes were unimplemented. `BlendMode` (`src/lib/common/drawing/document.spl:12`)
   declares 13 modes, the compositor implements 2. The only 8-bit screen,
   `src/lib/common/color/blend.spl:51`, truncated before subtracting (244 vs
   243); fix-implemented-verification-pending 2026-12-13: it now rounds once, and
   `test/01_unit/lib/common/drawing/layered_raster_screen_gap_spec.spl` is green on the seed.
-  Still open: W3C 10.1 formulas in the compositor, rounded once.
+  The W3C formulas are now used and rounded once.
 - **G3 — pixel format mismatch.** Document says "Flat ARGB" (`document.spl:55`);
   compositor packs RGBA (`compositor.spl:49`). Unblock: pick one layout in the
   owner and convert at the boundary.

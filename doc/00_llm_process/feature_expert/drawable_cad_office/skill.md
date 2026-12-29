@@ -5,7 +5,7 @@
 - Open defects: `doc/08_tracking/bug/drawable_cad_office_lane_findings_2026-12-29.md`
 
 ## Where things live
-Paths below arrive with the PR named; check that it is merged.
+Each path came with the PR named.
 
 | Topic | Path | PR |
 |---|---|---|
@@ -13,13 +13,21 @@ Paths below arrive with the PR named; check that it is merged.
 | Paint strokes, files, PNG | `src/lib/nogc_sync_mut/drawing/` (the async directory only re-exports it) | #21886 |
 | Diagram edit session, layout, SVG | `src/lib/editor/services/sdn_graph*.spl` | #21883 |
 | Viewport leases and admission | `src/lib/editor/extensions/viewport_{lease,admission}.spl` | #21887 |
-| 3D contacts, inertia, broadphase | `src/lib/nogc_async_mut/engine/physics/` | #21888 |
+| 3D contacts, inertia, broadphase, breakage | `src/lib/nogc_async_mut/engine/physics/` | #21888, #22000 |
 | Reference PBR renderer | `src/lib/nogc_async_mut/engine/render/reference_renderer3d.spl` | #21889 |
 | Live Windows ConPTY spec | `test/03_system/app/llm_caret/feature/caret_windows_conpty_pane_spec.spl` | #21885 |
 | CAD/CAM application | repository `ormastes/simple-engineering` | its #2 |
+| Diagram documents in the IDE | repository `ormastes/simple-ide` | its #42 |
 
 ## Traps
 - `f()?.field` on a `Result` hides the `Err`; write `(f()?).field`.
+- A stale seal on `config/build/carbon_lib_packs.sdn` is the usual reason a green
+  branch fails the required check: merge release, take its file, bump your packs
+  once, reseal.
+- A merge that replaces your own commits with release's versions fails the rewind
+  gate. Commit the same tree once on the release tip.
+- Native build of code that uses a value read through an untyped global or a
+  nested field needs a typed local (`val x: f64 = ...`) before `.abs()`.
 - `substring` counts bytes, `len()` and `s[a..b]` count characters.
 - Return `Ok(())`, not `Ok(nil)`; the nil gate rejects the second.
 - Making a function `pub` can leave a stale row in

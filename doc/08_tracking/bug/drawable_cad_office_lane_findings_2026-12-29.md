@@ -1,6 +1,6 @@
 # Defects found by the drawable/CAD/Office lanes and not fixed there (2026-12-29)
 
-**Status:** items 1-9 and 12 fixed; 10, 11 and 13-15 open (after the second round,
+**Status:** items 1-9 and 12 fixed; 10, 11 and 13-16 open (after the second round,
 2026-12-29). Found while implementing
 `doc/03_plan/app/drawable_cad_office/replan_2026-12-29.md`. Items 1-6 were
 confirmed by reading `release/1.0.0` at `26cd118c5cb`. The fixes brought
@@ -58,22 +58,28 @@ specs. Items 7-9 rested wholly or partly on lane reports. Items 10-11 were repro
     `"aößz".substring(1, 4)` returns `ö` and half a character;
     `"aößz"[1..4]` returns `ößz`. Reproduced in the same run. See also
     `zip_text_helpers_drop_non_ascii_2026-12-28.md`, "Related".
-12. **The HIR interpreter of rc.88 lacks `text.ord()` and `text.to_f64()`.**
+12. **The HIR interpreter of rc.87 lacks `text.ord()` and `text.to_f64()`.**
     Fixed for the next release in #21937; until then use `char_code_at(0)` and
     `to_float()`.
 13. **The released interpreter needs very much memory.** Specs of
     simple-engineering that build a part or a toolpath pass 16 GB within three
     minutes, some even with a single example, while an empty spec peaks at
     1.5 GB. Built natively, the bracket script uses 29 MB.
-14. **`std.spec` does not build natively with rc.88.** `expect(x).to_equal(y)`
+14. **`std.spec` does not build natively with rc.87.** `expect(x).to_equal(y)`
     ends with "unresolved method call: to_equal", and example blocks with
     "cannot materialize lambda for its declared function slot". With a bare
     `use std.spec` even `it` is unresolved, so `simple test --mode=native` falls
     back to the interpreter. simple-engineering converts its specs instead
     (`scripts/native_specs.shs`).
-15. **The test-db lane of `simple test` fails with rc.88.**
+15. **The test-db lane of `simple test` fails with rc.87.**
     `test_db_lane_main.spl` calls `rt_hostname`, which has no binding there. The
     run prints a warning and the verdict is not affected.
 
 Three more reports from the engineering lane did not reproduce in the first run:
 `Result.map`, array `.slice` in a nested call and `"é".split("")` all worked.
+
+16. **2D restitution has no effect with two or more velocity iterations.**
+    `world2d.spl` and `solver/tgs_solver.spl` take the bounce from the current
+    speed in every iteration, so the second one cancels it. Found by reading; the
+    same defect was reproduced and fixed in the 3D world. Fix: take the bounce
+    once, before the first impulse, and recheck the 2D game specs.
