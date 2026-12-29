@@ -30,6 +30,11 @@ A field is now proven by its declared type (`field_read_declared_type_v1`), also
 its owner is a call, an element or another field, read through the optional layer
 the source narrowed. A field that is not a declared number proves nothing.
 
+Second change: an operand declared `i64?` counts as a number in arithmetic, which
+unwraps it (`(r.opt + 1).to_i64()`, `(a + 1).to_i64()` with `a: i64?`; both gave 0).
+Alone it still proves nothing. A generic field behind an optional is open:
+`native_generic_field_arithmetic_behind_optional_to_int_2026-12-30`.
+
 ## Related forms that were wrong in 1.0.0-rc.89
 
 rc.89 was cut from main and lacks the release fixes. On the release tip these are
