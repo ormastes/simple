@@ -406,8 +406,10 @@ fn _engine2d_font_batch_has_lcd_cell(batch: FontRenderBatch) -> bool:
             return true
     false
 
+# `dst` is only read; `mut` keeps compiled callers that release `dst` afterwards
+# from cloning the quad readback buffer.
 fn engine2d_lcd_quad_composite(atlas_pixels: [u32], atlas_width: i32, atlas_x: i32, atlas_y: i32,
-                               width: i32, height: i32, color: u32, dst: [u32]) -> [u32]:
+                               width: i32, height: i32, color: u32, mut dst: [u32]) -> [u32]:
     val count = width.to_i64() * height.to_i64()
     if width <= 0 or height <= 0 or dst.len() != count:
         return []
@@ -622,7 +624,9 @@ fn _engine2d_blend_a8_opaque(color: u32, coverage: u32, dst: u32) -> u32:
     val out_b = (((color & 0xFFu32).to_i64() * sc) >> 8) + (((dst & 0xFFu32).to_i64() * ds) >> 8)
     0xFF000000u32 | (out_r.to_u32() << 16) | (out_g.to_u32() << 8) | out_b.to_u32()
 
-fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64, bg: u32,
+# `cells` and `dst` are only read; `mut` keeps compiled `_draw_glyph_quad_memo`
+# from cloning them before releasing them right after the call.
+fn _engine2d_glyph_quad_patch(composed: [u32], mut cells: [u32], mut dst: [u32], w: i64, bg: u32,
                               color: u32, kind_lcd: bool, preblend: bool) -> [u32]:
     val n = composed.len()
     var out: [u32] = [0u32; n]
@@ -650,6 +654,10 @@ fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64,
                 val d = dst[i]
                 if d != bg:
                     if (d >> 24) != 0xFFu32:
+                        unsafe(capabilities: [ffi]):
+                            heap_release_sole_u32_array(out)
+                            heap_release_sole_u32_array(bg_row)
+                            heap_release_sole_u32_array(row_buf)
                         return []
                     val cell = cells[i]
                     if kind_lcd:
@@ -678,6 +686,9 @@ fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64,
                         out[i] = if coverage == 0u32: d else: _engine2d_blend_a8_opaque(color, coverage, d)
                 i = i + 1
         row_at = row_at + w
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_u32_array(bg_row)
+        heap_release_sole_u32_array(row_buf)
     out
 
 # One gray glyph quad composited over an opaque `bg`, pixel for pixel what

@@ -10,7 +10,7 @@
 - `central` stays the default, but it now fails with a typed capability error until MIN-C exists. `ssecd` has a broker library but no listener (`src/app/ssecd/main.spl:43-54`).
 - MIN-C on Linux waits for new isolation and for removal of the embedded Python launcher (`src/lib/nogc_sync_mut/sosix/linux/containment_v1.spl:238-294,451-454`).
 - `pipeline_runner_spec` on 2026-12-28 passed 7 of 8. The `native-container` example does not run in the interpreter until a missing binding is released ([record](../../../08_tracking/bug/interp_file_atomic_write_mode_unbound_2026-12-28.md)). The previous record was FAIL 6/8 (`doc/03_plan/agent_tasks/orchestrator_native_qual_diag_20261204.md:279`).
-- Native Ed25519 is measured: sign p95 5.7 ms, verify p95 21 ms ([S0 result](../simple_ci_components/10_kms.md#s0-measurement-2026-12-28)).
+- Native Ed25519 is measured: sign p95 1.7 ms, verify p95 14.9 ms ([result](../simple_ci_components/10_kms.md#after-the-2026-12-29-speedup)).
 
 Deliver one installed Linux x86-64 workflow that accepts a local candidate, reproduces a known loader failure, executes the fixed candidate, and records evidence that can be checked offline. It arrives in two slices. MIN-C adds independently verifiable signed evidence: a reviewer must be able to recover the exact input bytes, protected test, execution host and signing host from a job ID. All names introduced below are proposed contracts. This document defines the shared minimum for every app and library.
 
@@ -214,7 +214,7 @@ A is MIN-A and C is MIN-C. An advisory subset that passes does not pass the test
 
 **Performance experiment.** Measure an empty task, the loader check, a full compiler build and a large-output job at 1, 4 and 16 concurrent jobs on pinned hardware. Separate queue, reservation, snapshot, fetch, container setup, payload, sealing/upload, signing, verification, audit and publication. Report cold and warm p50, p95, p99, maximum RSS, CPU time, bytes sent and retained, failures and rejected grants. Compare equal security profiles with and without connection reuse, prefetch and streamed hashing. Record 30 cold observations and at least 1,000 warm operations per latency-critical signing configuration, retaining distribution and sample size.
 
-Target warm **p95 under 100 ms** from finalized evidence at SCI through verified central signature and durable audit acknowledgement on a LAN. Target warm local 1A broker p95 under 2 ms for a small manifest, excluding the signature: one Ed25519 signature alone takes 4.8 ms today ([S0 result](../simple_ci_components/10_kms.md#s0-measurement-2026-12-28)). Report 1B by hardware model. These are engineering goals, unmeasured until the benchmarks run. Time to the first actionable failure is separate from time to an eligible gate. Never remove verification, isolation or durability to hit a threshold.
+Target warm **p95 under 100 ms** from finalized evidence at SCI through verified central signature and durable audit acknowledgement on a LAN. Target warm local 1A broker p95 under 2 ms for a small manifest. One Ed25519 signature takes 1.2 ms of that at p50 and up to 1.7 ms at p95 ([result](../simple_ci_components/10_kms.md#after-the-2026-12-29-speedup)). Report 1B by hardware model. These are engineering goals, unmeasured until the benchmarks run. Time to the first actionable failure is separate from time to an eligible gate. Never remove verification, isolation or durability to hit a threshold.
 
 ## 8. Definition of done
 

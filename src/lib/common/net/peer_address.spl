@@ -7,12 +7,27 @@ use std.common.net.addr.{ip_addr_parse, ip_addr_to_bytes}
 
 # For logs: the address without its port, otherwise unchanged.
 pub fn peer_host(address: text) -> text:
-    # A port follows "]:" or the only colon; an IPv6 address alone has more.
+    # A port follows "]:" on a bracketed IPv6 literal, or the only colon on IPv4/host.
     val parts = address.split(":")
-    if parts.len() == 2 or address.contains("]:"):
-        parts[0:parts.len() - 1].join(":")
-    else:
-        address
+    if parts.len() == 2 and not parts[0].contains("[") and not parts[0].contains("]"):
+        return parts[0]
+    if address.starts_with("["):
+        val n = address.byte_len()
+        var i: i64 = 1
+        while i + 1 < n:
+            if (address.byte_at(i) as i64) == 93 and (address.byte_at(i + 1) as i64) == 58:
+                var j = i + 2
+                var extra_colon = false
+                while j < n:
+                    if (address.byte_at(j) as i64) == 58:
+                        extra_colon = true
+                        break
+                    j = j + 1
+                if not extra_colon:
+                    return address.slice(0, i + 1)
+                break
+            i = i + 1
+    address
 
 # True for an address that only this machine has: 127.0.0.0/8, also behind an
 # IPv6 socket, and ::1. Never for a name: it can resolve to another address.
@@ -33,12 +48,35 @@ pub fn peer_limit_key(address: text) -> text:
         return "{bytes_to_hex(bytes[0:8])}/64"
     "{bytes[0]}.{bytes[1]}.{bytes[2]}.{bytes[3]}"
 
+fn _valid_ipv6_zone(zone: text) -> bool:
+    val n = zone.byte_len()
+    if n == 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = zone.byte_at(i) as i64
+        if b <= 32 or b >= 127 or b == 37 or b == 91 or b == 93:
+            return false
+        i = i + 1
+    true
+
 # The IP address in its one form, however it is written: 4 bytes, also for
 # ::ffff:a.b.c.d, or 16. Empty when there is none.
 pub fn peer_ip_bytes(address: text) -> [u8]:
     val host = peer_host(address)
-    val bare = if host.starts_with("[") and host.ends_with("]"): host[1:host.len() - 1] else: host
-    match ip_addr_parse(bare.split("%")[0]):
+    val bracketed = host.starts_with("[") and host.ends_with("]")
+    val bare = if bracketed: host[1:host.len() - 1] else: host
+    if bracketed and not bare.contains(":"):
+        return []
+    var ip_text = bare
+    if bare.contains("%"):
+        if not bare.contains(":"):
+            return []
+        val zone_parts = bare.split("%")
+        if zone_parts.len() != 2 or not _valid_ipv6_zone(zone_parts[1]):
+            return []
+        ip_text = zone_parts[0]
+    match ip_addr_parse(ip_text):
         case Err(_): []
         case Ok(ip):
             val bytes = ip_addr_to_bytes(ip)
@@ -52,11 +90,14 @@ pub struct AddrPort:
 
 # Unsigned decimal from byte `start` to the end; -1 when it is no port.
 fn _port_at(address: text, start: i64) -> i64:
-    if start >= address.byte_len():
+    val n = address.byte_len()
+    if start >= n:
+        return -1
+    if n - start > 1 and (address.byte_at(start) as i64) == 48:
         return -1
     var port = 0
     var i = start
-    while i < address.byte_len():
+    while i < n:
         val digit = (address.byte_at(i) as i64) - 48
         if digit < 0 or digit > 9:
             return -1

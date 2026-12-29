@@ -56,11 +56,14 @@ use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array, heap_release_sole
 use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
 use std.gc_async_mut.gpu.engine2d.glass_draw_log.{engine2d_glass_draw_log_add}
 use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
+    ENGINE2D_GLASS_MAX_WORK_PIXELS,
     Engine2dGlassExecutionResult,
     Engine2dGlassMaterialConfig,
     engine2d_glass_execution_cpu,
     engine2d_glass_execution_on_device,
     engine2d_glass_execution_unavailable,
+    engine2d_glass_material_sample_window,
+    engine2d_draw_ir_glass_material_own_plane,
     engine2d_draw_ir_glass_material_pixels
 }
 use std.common.gpu.font_atlas_composite.{font_atlas_subrect_pixels, font_destination_origin}
@@ -1176,26 +1179,31 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, command: DrawIrComm
             print "[engine2d-glass] not-composited reason=device-glass-state-unknown"
         return Engine2dDrawIrGlassOutcome(
             engine: eng, composited: false, execution: device_execution)
-    val glass_snapshot = eng.read_pixels()
-    val pixels = engine2d_draw_ir_glass_material_pixels(glass_snapshot, config)
-    # On a host-memory backend the snapshot is a fresh copy
-    # (`_sw_snapshot_buffer`) that the glass filter only reads and never
-    # returns, so this call is its only holder. CUDA's `read_pixels` is fresh
-    # too: a new download whose copy (never the array) refreshes the host
-    # mirror, or a `_sw_snapshot_buffer` of the mirror; and its `draw_image`
-    # copies the pixels to a host staging buffer or into the mirror. Without
-    # the release the JIT kept two frames per cuda GUI frame
-    # (cuda_gui_frame_memory_spec). Other backends' `read_pixels` are not
-    # proven fresh here and keep theirs.
     val glass_backend = eng.backend_name()
     val glass_frames_sole = (glass_backend == "cpu" or
         glass_backend == "cpu_simd" or glass_backend == "software" or
         glass_backend == "cuda" or glass_backend == "baremetal" or
         glass_backend == "directx")
-    if glass_frames_sole:
-        unsafe(capabilities: [ffi]):
-            heap_release_sole_u32_array(glass_snapshot)
     val expected_glass_pixels = glass_w.to_i64() * glass_h.to_i64()
+    var pixels: [u32] = []
+    if glass_frames_sole:
+        # Read only the glass rectangle and filter it in place: avoids both a
+        # full-screen readback copy and the second region copy inside
+        # `engine2d_draw_ir_glass_material_pixels`.
+        if expected_glass_pixels > 0 and expected_glass_pixels <= ENGINE2D_GLASS_MAX_WORK_PIXELS:
+            var glass_region = eng.read_pixels_region_raw(glass_x, glass_y, glass_w, glass_h)
+            if glass_region.len() == expected_glass_pixels:
+                pixels = engine2d_draw_ir_glass_material_own_plane(
+                    glass_region, engine2d_glass_material_sample_window(config))
+                if pixels.len() == 0:
+                    unsafe(capabilities: [ffi]):
+                        heap_release_sole_u32_array(glass_region)
+            else:
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(glass_region)
+    else:
+        val glass_snapshot = eng.read_pixels()
+        pixels = engine2d_draw_ir_glass_material_pixels(glass_snapshot, config)
     if pixels.len() != expected_glass_pixels:
         if cap_is_contract_len:
             print "[engine2d-glass] not-composited reason=cpu-glass-pixels len={pixels.len()} expected={expected_glass_pixels}"
@@ -1207,7 +1215,7 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, command: DrawIrComm
     eng.draw_image(glass_x, glass_y, glass_w, glass_h, pixels)
     engine2d_glass_draw_log_add("cpu-scalar-glass-v1", command.component_id, glass_x, glass_y, glass_w, glass_h, realized_blur, radius)
     if glass_frames_sole:
-        # `pixels` is the filter's fresh `output`; these backends'
+        # `pixels` is the single sole-owned glass region buffer; these backends'
         # `draw_image` copies its rows into the surface and keeps nothing.
         unsafe(capabilities: [ffi]):
             heap_release_sole_u32_array(pixels)
@@ -1746,7 +1754,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
         glass_execution: engine2d_glass_execution_unavailable(
             "glass-material-fallback-painted")
     )
-fn engine2d_resolved_draw_ir_image(image_uri: text, width: i32, height: i32, pixels: [u32]) -> Engine2dResolvedDrawIrImage:
+fn engine2d_resolved_draw_ir_image(image_uri: text, width: i32, height: i32, mut pixels: [u32]) -> Engine2dResolvedDrawIrImage:
     var opaque = (
         width > 0 and height > 0 and
         pixels.len() == width.to_i64() * height.to_i64())

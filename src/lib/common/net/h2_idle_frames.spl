@@ -4,6 +4,23 @@
 # of an answer taken between them.
 
 val H2_IDLE_PERIOD_MS: i64 = 10000
+val H2_IDLE_MAX_I64: i64 = 9223372036854775807
+
+fn _elapsed_at_least(start: i64, now: i64, threshold: i64) -> bool:
+    if now <= start:
+        return false
+    if now < 0 or start >= 0:
+        return now - start >= threshold
+    if start <= -threshold:
+        return true
+    now >= threshold + start
+
+fn _saturating_add_i64(left: i64, right: i64) -> i64:
+    if right <= 0:
+        return left
+    if left >= H2_IDLE_MAX_I64 - right:
+        return H2_IDLE_MAX_I64
+    left + right
 
 class H2IdleFrames:
     max_frames: i64
@@ -22,14 +39,16 @@ class H2IdleFrames:
         # A clock that steps back does not forget the frames.
         if now < self.period_start:
             self.period_start = now
-        if now - self.period_start >= H2_IDLE_PERIOD_MS:
+        if _elapsed_at_least(self.period_start, now, H2_IDLE_PERIOD_MS):
             self.period_start = now
             self.frames = 0
-        self.frames = self.frames + 1
+        if self.frames < H2_IDLE_MAX_I64:
+            self.frames = self.frames + 1
 
     me take_back():
         """The frame counted last was not idle."""
-        self.frames = self.frames - 1
+        if self.frames > 0:
+            self.frames = self.frames - 1
 
     me restart():
         """A request was answered."""
@@ -37,8 +56,10 @@ class H2IdleFrames:
 
     me sent(count: i64):
         """`count` bytes of an answer went out. A real part of it is work, a few bytes are not."""
-        self.connection_bytes = self.connection_bytes + count
-        self.stream_bytes = self.stream_bytes + count
+        if count <= 0:
+            return
+        self.connection_bytes = _saturating_add_i64(self.connection_bytes, count)
+        self.stream_bytes = _saturating_add_i64(self.stream_bytes, count)
         if count >= 1024:
             self.frames = 0
 
