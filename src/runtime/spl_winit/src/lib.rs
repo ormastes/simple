@@ -1908,6 +1908,8 @@ pub extern "C" fn rt_winit_event_loop_new() -> i64 {
     }));
     match built {
         Ok(Ok(event_loop)) => {
+            #[cfg(target_os = "macos")]
+            open_files::install();
             PUMP.with(|cell| {
                 *cell.borrow_mut() = Some(PumpState {
                     loop_id,
@@ -5084,3 +5086,4 @@ mod sffi_contract_tests {
 }
 
 mod clipboard;
+mod open_files;

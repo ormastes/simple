@@ -151,6 +151,16 @@ there. `src/app/office/` here is a frozen copy.
   `slides/deck_templates.spl` holds the slide templates.
 - Findings: `doc/08_tracking/bug/office_desktop_compiler_findings_2026-12-28.md`.
 - std mail gaps: `doc/08_tracking/bug/std_smtp_helpers_incomplete_2026-12-28.md`.
+- The Mac app packs one program (`office_cli/main.spl`); window, Finder and
+  `simple-calc --mode=` all start it. Finder sends files as
+  `application:openURLs:`, never argv: read `GuiRenderer.take_opened_file()`.
+- Link it with `--runtime-bundle core-c-bootstrap`, or `rt_tls_client_*` is
+  undefined. Without OpenSSL headers those functions only return an error, so
+  Mail cannot reach a server.
+- Decode a generic channel value with `channel_try_recv_by_id<i64>` and
+  `unwrap()`; untyped it arrives tagged (113 as 904) in compiled code.
+- Remote edits need `snapshot_revision`; read numbers from JSON with
+  `extract_json_int_text`, since `extract_json_field` returns "" for them.
 
 ## Phone app (Android, iOS)
 
