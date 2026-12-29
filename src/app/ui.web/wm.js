@@ -12831,10 +12831,16 @@ class SimpleWindowManager {
   }
 
   _embeddedHostWindowHtml(payload) {
-    const url = payload.url || '';
+    const url = String(payload.url || '').trim();
     if (url && !url.startsWith('/')) {
-      const safeUrl = _escapeAttr(url);
-      return `<iframe src="${safeUrl}" style="display:block;width:100%;height:100%;border:0;background:transparent;" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`;
+      const lower = url.toLowerCase();
+      const isHttp = lower.startsWith('https://') || lower.startsWith('http://');
+      const isDataHtml = lower.startsWith('data:text/html');
+      if (isHttp || isDataHtml) {
+        const safeUrl = _escapeAttr(url);
+        const sandbox = isDataHtml ? 'allow-scripts allow-forms' : 'allow-scripts allow-forms allow-popups';
+        return `<iframe src="${safeUrl}" style="display:block;width:100%;height:100%;border:0;background:transparent;" sandbox="${sandbox}"></iframe>`;
+      }
     }
     const title = _escapeHtml(payload.title || payload.app_id || 'Simple App');
     const appId = _escapeHtml(payload.app_id || '');
@@ -13096,14 +13102,13 @@ class SimpleWindowManager {
 
     const nextNames = [];
     if (rootAttrs) {
-      const probe = document.createElement('span');
-      probe.innerHTML = `<span ${rootAttrs}></span>`;
-      const source = probe.firstElementChild;
-      if (source) {
-        Array.from(source.attributes).forEach((attr) => {
-          root.setAttribute(attr.name, attr.value);
-          nextNames.push(attr.name);
-        });
+      const attrRe = /(data-wm-[a-z0-9-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+      let match;
+      while ((match = attrRe.exec(rootAttrs)) !== null) {
+        const name = match[1].toLowerCase();
+        const value = match[2] !== undefined ? match[2] : (match[3] || '');
+        root.setAttribute(name, value);
+        nextNames.push(name);
       }
     }
 

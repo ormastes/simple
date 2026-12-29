@@ -65,18 +65,79 @@ fn text_contains(haystack: text, needle: text) -> bool:
 # HTML Widget Rendering
 # =========================================================================
 
+val MAX_HTML_RENDER_DEPTH: i32 = 128
+
+fn _is_safe_img_src(url: text) -> bool:
+    """Allow http(s), relative paths, and base64 raster data URIs; reject javascript:/vbscript:/SVG data."""
+    val trimmed = url.trim()
+    if trimmed == "":
+        return false
+    val lower = trimmed.to_lower()
+    # Reject control characters / whitespace inside scheme prefix
+    for ch in trimmed.split(""):
+        if ch == "\n" or ch == "\r" or ch == "\t" or ch == "\u{0000}":
+            return false
+    if lower.starts_with("https://") or lower.starts_with("http://"):
+        return true
+    if lower.starts_with("/") or lower.starts_with("./") or lower.starts_with("../"):
+        return true
+    if lower.starts_with("data:image/png;base64,") or lower.starts_with("data:image/jpeg;base64,") or lower.starts_with("data:image/gif;base64,") or lower.starts_with("data:image/webp;base64,"):
+        return true
+    return false
+
+fn _safe_css_token(value: text) -> text:
+    """Restrict CSS class tokens (e.g., status, icon-id) to [A-Za-z0-9_-]."""
+    var parts: [text] = []
+    for ch in value.split(""):
+        if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_" or ch == "-":
+            parts.push(ch)
+    parts.join("")
+
+fn _safe_flex_value(value: text) -> text:
+    """Restrict CSS flex shorthand values to safe chars (digits, space, '.', '-', '%', letters)."""
+    var parts: [text] = []
+    for ch in value.split(""):
+        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == " " or ch == "." or ch == "-" or ch == "%"
+        if ok:
+            parts.push(ch)
+    parts.join("").trim()
+
+fn _ancestor_contains(ancestors: [text], node_id: text) -> bool:
+    if node_id == "":
+        return false
+    for existing in ancestors:
+        if existing == node_id:
+            return true
+    return false
+
+fn _with_ancestor(ancestors: [text], node_id: text) -> [text]:
+    var next: [text] = []
+    for existing in ancestors:
+        next.push(existing)
+    if node_id != "":
+        next.push(node_id)
+    next
+
 pub fn render_html_widget(node: WidgetNode, state: UIState) -> text:
     """Render a widget to an HTML string."""
+    var visited: [text] = []
+    return _render_html_widget_inner(node, state, 0, visited)
+
+fn _render_html_widget_inner(node: WidgetNode, state: UIState, depth: i32, visited: [text]) -> text:
+    if depth > MAX_HTML_RENDER_DEPTH or _ancestor_contains(visited, node.id):
+        return ""
+    val next_visited = _with_ancestor(visited, node.id)
+    val next_depth = depth + 1
     val is_focused = node.id == state.focused_id
     val focus_class = if is_focused: " focused" else: ""
 
     match node.kind_name():
         "vbox" =>
-            return render_html_vbox(node, state, focus_class)
+            return render_html_vbox(node, state, focus_class, next_depth, next_visited)
         "hbox" =>
-            return render_html_hbox(node, state, focus_class)
+            return render_html_hbox(node, state, focus_class, next_depth, next_visited)
         "panel" =>
-            return render_html_panel(node, state, focus_class)
+            return render_html_panel(node, state, focus_class, next_depth, next_visited)
         "text" =>
             return render_html_text(node, focus_class)
         "list" =>
@@ -92,7 +153,7 @@ pub fn render_html_widget(node: WidgetNode, state: UIState) -> text:
         "input" =>
             return render_html_input(node, focus_class)
         "tabs" =>
-            return render_html_tabs(node, state, focus_class)
+            return render_html_tabs(node, state, focus_class, next_depth, next_visited)
         "button" =>
             return render_html_button(node, focus_class)
         "checkbox" =>
@@ -108,15 +169,15 @@ pub fn render_html_widget(node: WidgetNode, state: UIState) -> text:
         "divider" =>
             return render_html_divider(node)
         "dialog" =>
-            return render_html_dialog(node, state, focus_class)
+            return render_html_dialog(node, state, focus_class, next_depth, next_visited)
         "tooltip" =>
             return render_html_tooltip(node, focus_class)
         "tree" =>
-            return render_html_tree_widget(node, state, focus_class)
+            return render_html_tree_widget(node, state, focus_class, next_depth, next_visited)
         "treenode" =>
-            return render_html_tree_node(node, state)
+            return render_html_tree_node(node, state, next_depth, next_visited)
         "scroll" =>
-            return render_html_scroll(node, state, focus_class)
+            return render_html_scroll(node, state, focus_class, next_depth, next_visited)
         "textarea" =>
             return render_html_textarea(node, focus_class)
         "heading" =>
@@ -125,11 +186,11 @@ pub fn render_html_widget(node: WidgetNode, state: UIState) -> text:
             return render_html_text(node, focus_class)
         # iOS widgets
         "navigation_bar" =>
-            return render_html_navigation_bar(node, state, focus_class)
+            return render_html_navigation_bar(node, state, focus_class, next_depth, next_visited)
         "tab_bar" =>
             return render_html_tab_bar(node, state, focus_class)
         "card" =>
-            return render_html_card(node, state, focus_class)
+            return render_html_card(node, state, focus_class, next_depth, next_visited)
         "switch" =>
             return render_html_switch(node, focus_class)
         "segmented_control" =>
@@ -138,11 +199,11 @@ pub fn render_html_widget(node: WidgetNode, state: UIState) -> text:
             return render_html_search_bar(node, focus_class)
         # Glass / workspace shell widgets
         "glass_title_bar" =>
-            return render_html_glass_title_bar(node, state, focus_class)
+            return render_html_glass_title_bar(node, state, focus_class, next_depth, next_visited)
         "sidebar" =>
-            return render_html_sidebar(node, state, focus_class)
+            return render_html_sidebar(node, state, focus_class, next_depth, next_visited)
         "command_bar" =>
-            return render_html_command_bar(node, state, focus_class)
+            return render_html_command_bar(node, state, focus_class, next_depth, next_visited)
         "workspace_tabs" =>
             return render_html_workspace_tabs(node, focus_class)
         "command_palette" =>
@@ -150,11 +211,11 @@ pub fn render_html_widget(node: WidgetNode, state: UIState) -> text:
         "toast" =>
             return render_html_toast(node, focus_class)
         "sheet_modal" =>
-            return render_html_sheet_modal(node, state, focus_class)
+            return render_html_sheet_modal(node, state, focus_class, next_depth, next_visited)
         "context_menu" =>
             return render_html_context_menu(node, focus_class)
         "inspector" =>
-            return render_html_inspector(node, state, focus_class)
+            return render_html_inspector(node, state, focus_class, next_depth, next_visited)
         "utility_rail" =>
             return render_html_utility_rail(node, focus_class)
         "status_chip" =>
@@ -163,17 +224,25 @@ pub fn render_html_widget(node: WidgetNode, state: UIState) -> text:
             return render_html_selection_pill(node, focus_class)
         "empty_state" =>
             return render_html_empty_state(node, focus_class)
+        _ =>
+            return ""
 
-fn render_html_tree_widget(node: WidgetNode, state: UIState, focus_class: text) -> text:
+fn render_html_tree_widget(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
     """Render a tree widget to HTML."""
-    var children_html = ""
+    val node_id = html_escape_core(node.id)
+    var parts: [text] = []
     for child in node.children():
-        children_html = "{children_html}{render_html_tree_node(child, state)}"
-    return "<div class=\"widget-tree{focus_class}\" id=\"{node.id}\"><ul class=\"tree-root\">{children_html}</ul></div>"
+        parts.push(render_html_tree_node(child, state, depth, visited))
+    val children_html = parts.join("")
+    return "<div class=\"widget-tree{focus_class}\" id=\"{node_id}\"><ul class=\"tree-root\">{children_html}</ul></div>"
 
-fn render_html_tree_node(node: WidgetNode, state: UIState) -> text:
-    """Render a treenode to HTML recursively."""
-    val label = node.get_prop("label")
+fn render_html_tree_node(node: WidgetNode, state: UIState, depth: i32, visited: [text]) -> text:
+    """Render a treenode to HTML recursively with depth & cycle guards."""
+    if depth > MAX_HTML_RENDER_DEPTH or _ancestor_contains(visited, node.id):
+        return ""
+    val next_visited = _with_ancestor(visited, node.id)
+    val node_id = html_escape_core(node.id)
+    val label = html_escape_core(node.get_prop("label"))
     val expanded = node.get_prop("expanded")
     val has_children = node.child_count() > 0
     val exp_class = if has_children and expanded == "true": " expanded" elif has_children: " collapsed" else: " leaf"
@@ -181,22 +250,25 @@ fn render_html_tree_node(node: WidgetNode, state: UIState) -> text:
     var toggle_html = ""
     if has_children:
         val toggle_marker = if expanded == "true": "\u{25bc}" else: "\u{25b6}"
-        toggle_html = "<span class=\"tree-toggle\" id=\"ui_action_toggle_{node.id}\" data-action=\"toggle_{node.id}\">{toggle_marker}</span>"
+        toggle_html = "<span class=\"tree-toggle\" id=\"ui_action_toggle_{node_id}\" data-action=\"toggle_{node_id}\">{toggle_marker}</span>"
 
     var children_html = ""
     if has_children and expanded == "true":
-        var child_items = ""
+        var child_parts: [text] = []
         for child in node.children():
-            child_items = "{child_items}{render_html_tree_node(child, state)}"
+            child_parts.push(render_html_tree_node(child, state, depth + 1, next_visited))
+        val child_items = child_parts.join("")
         children_html = "<ul>{child_items}</ul>"
 
     return "<li class=\"tree-node{exp_class}\">{toggle_html}<span class=\"tree-label\">{label}</span>{children_html}</li>"
 
-fn render_html_vbox(node: WidgetNode, state: UIState, focus_class: text) -> text:
-    var children_html = ""
+fn render_html_vbox(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
+    val node_id = html_escape_core(node.id)
+    var parts: [text] = []
     for child in node.children():
-        children_html = "{children_html}{render_html_widget(child, state)}"
-    val flex_prop = node.get_prop("flex")
+        parts.push(_render_html_widget_inner(child, state, depth, visited))
+    val children_html = parts.join("")
+    val flex_prop = _safe_flex_value(node.get_prop("flex"))
     var style = "display: flex; flex-direction: column; gap: 12px; min-width: 0; min-height: 0;"
     if node.id == "root":
         style = "{style} overflow: hidden;"
@@ -204,13 +276,15 @@ fn render_html_vbox(node: WidgetNode, state: UIState, focus_class: text) -> text
         style = "{style} flex: {flex_prop};"
     else:
         style = "{style} flex: 1;"
-    return "<div class=\"layout-vbox{focus_class}\" id=\"{node.id}\" style=\"{style}\">{children_html}</div>"
+    return "<div class=\"layout-vbox{focus_class}\" id=\"{node_id}\" style=\"{style}\">{children_html}</div>"
 
-fn render_html_hbox(node: WidgetNode, state: UIState, focus_class: text) -> text:
-    var children_html = ""
+fn render_html_hbox(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
+    val node_id = html_escape_core(node.id)
+    var parts: [text] = []
     for child in node.children():
-        children_html = "{children_html}{render_html_widget(child, state)}"
-    val flex_prop = node.get_prop("flex")
+        parts.push(_render_html_widget_inner(child, state, depth, visited))
+    val children_html = parts.join("")
+    val flex_prop = _safe_flex_value(node.get_prop("flex"))
     var style = "display: flex; flex-direction: row; gap: 12px; min-width: 0; min-height: 0;"
     # A row that keeps the size of its content has nothing to cut off but shadows.
     if (flex_prop != "" and flex_prop != "none") or node.id == "main_hbox":
@@ -219,16 +293,17 @@ fn render_html_hbox(node: WidgetNode, state: UIState, focus_class: text) -> text
         style = "{style} flex: {flex_prop};"
     else:
         style = "{style} flex: 1;"
-    return "<div class=\"layout-hbox{focus_class}\" id=\"{node.id}\" style=\"{style}\">{children_html}</div>"
+    return "<div class=\"layout-hbox{focus_class}\" id=\"{node_id}\" style=\"{style}\">{children_html}</div>"
 
-fn render_html_panel(node: WidgetNode, state: UIState, focus_class: text) -> text:
+fn render_html_panel(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
     val node_id = html_escape_core(node.id)
     val title = html_escape_core(node.get_prop("title"))
-    var children_html = ""
+    var child_parts: [text] = []
     for child in node.children():
-        children_html = "{children_html}{render_html_widget(child, state)}"
+        child_parts.push(_render_html_widget_inner(child, state, depth, visited))
+    val children_html = child_parts.join("")
 
-    val flex_prop = node.get_prop("flex")
+    val flex_prop = _safe_flex_value(node.get_prop("flex"))
     val width_prop = node.get_prop("width")
     val height_prop = node.get_prop("height")
     var style = ""
@@ -240,12 +315,16 @@ fn render_html_panel(node: WidgetNode, state: UIState, focus_class: text) -> tex
             val w_px = w * 8
             val min_w_px = w * 7
             style = "width: {w_px}px; min-width: {min_w_px}px; flex: none;"
+        elif w > 0:
+            style = "width: {w}px; flex: none;"
         else:
-            style = "width: {width_prop}px; flex: none;"
+            style = "flex: 1;"
     else:
         style = "flex: 1;"
     if height_prop != "":
-        style = "{style} height: {height_prop}em;"
+        val h = html_int_or(height_prop, 0)
+        if h > 0:
+            style = "{style} height: {h}em;"
 
     val layout_name = node.layout_name()
     val layout_class = if layout_name == "hbox": "layout-hbox" elif layout_name == "grid": "layout-grid" else: "layout-vbox"
@@ -266,48 +345,52 @@ fn render_html_text(node: WidgetNode, focus_class: text) -> text:
     return "<div class=\"widget-text{focus_class}\" id=\"{node_id}\">{escaped_display}</div>"
 
 fn render_html_list(node: WidgetNode, state: UIState, focus_class: text) -> text:
+    val node_id = html_escape_core(node.id)
     val sel_str = node.get_prop("selected_index")
     var sel_idx = -1
     if sel_str != "":
         sel_idx = html_int_or(sel_str, -1)
-    var items_html = ""
+    var parts: [text] = []
     var idx = 0
     for child in node.children():
-        val label = child.get_prop("label")
+        val label = html_escape_core(child.get_prop("label"))
         val item_class = if idx == sel_idx: "list-item selected" else: "list-item"
         # Prefix indicator matching TUI's "> " for selected items, in its own span:
         # a theme that marks the selected row itself hides it (.list-marker).
         val prefix = if idx == sel_idx: "<span class=\"list-marker\" aria-hidden=\"true\">\u{25b8} </span>" else: ""
-        items_html = "{items_html}<li class=\"{item_class}\" id=\"ui_action_select_{node.id}_{idx}\" data-index=\"{idx}\" data-action=\"select_{node.id}_{idx}\">{prefix}{label}</li>"
+        parts.push("<li class=\"{item_class}\" id=\"ui_action_select_{node_id}_{idx}\" data-index=\"{idx}\" data-action=\"select_{node_id}_{idx}\">{prefix}{label}</li>")
         idx = idx + 1
-    return "<ul class=\"widget-list{focus_class}\" id=\"{node.id}\">{items_html}</ul>"
+    val items_html = parts.join("")
+    return "<ul class=\"widget-list{focus_class}\" id=\"{node_id}\">{items_html}</ul>"
 
 fn render_html_table(node: WidgetNode, state: UIState, focus_class: text) -> text:
+    val node_id = html_escape_core(node.id)
     val header_str = node.get_prop("headers")
     val sort_col = node.get_prop("sort_column")
     val sort_dir = node.get_prop("sort_dir")
     val filter_text = node.get_prop("filter_text")
 
     # Filter input above table
-    var filter_html = "<input class=\"table-filter\" placeholder=\"Filter...\" data-action=\"filter_{node.id}\" />"
+    val filter_html = "<input class=\"table-filter\" placeholder=\"Filter...\" data-action=\"filter_{node_id}\" />"
 
     # Build thead
     var thead_html = ""
     if header_str != "":
-        var headers = split_by_pipe(header_str)
-        var th_html = ""
+        val headers = split_by_pipe(header_str)
+        var th_parts: [text] = []
         var hi = 0
         for hdr in headers:
             val indicator = if sort_col == "{hi}":
                 if sort_dir == "desc": " \u{25bc}" else: " \u{25b2}"
             else:
                 ""
-            th_html = "{th_html}<th id=\"ui_action_sort_col_{hi}\" data-action=\"sort_col_{hi}\">{hdr}{indicator}</th>"
+            th_parts.push("<th id=\"ui_action_sort_col_{hi}\" data-action=\"sort_col_{hi}\">{html_escape_core(hdr)}{indicator}</th>")
             hi = hi + 1
+        val th_html = th_parts.join("")
         thead_html = "<thead><tr>{th_html}</tr></thead>"
 
     # Build tbody
-    var tbody_html = ""
+    var row_parts: [text] = []
     for child in node.children():
         val label = child.get_prop("label")
         if label != "":
@@ -316,61 +399,71 @@ fn render_html_table(node: WidgetNode, state: UIState, focus_class: text) -> tex
                 pass_dn
             else:
                 val cells = split_by_pipe(label)
-                var td_html = ""
+                var td_parts: [text] = []
                 for cell in cells:
-                    td_html = "{td_html}<td>{cell}</td>"
-                tbody_html = "{tbody_html}<tr>{td_html}</tr>"
+                    td_parts.push("<td>{html_escape_core(cell)}</td>")
+                val td_html = td_parts.join("")
+                row_parts.push("<tr>{td_html}</tr>")
 
-    return "{filter_html}<table class=\"widget-table{focus_class}\" id=\"{node.id}\">{thead_html}<tbody>{tbody_html}</tbody></table>"
+    val tbody_html = row_parts.join("")
+    return "{filter_html}<table class=\"widget-table{focus_class}\" id=\"{node_id}\">{thead_html}<tbody>{tbody_html}</tbody></table>"
 
 fn render_html_progress(node: WidgetNode, focus_class: text) -> text:
+    val node_id = html_escape_core(node.id)
     val value_str = node.get_prop("value")
-    val value = if value_str != "": value_str else: "0"
-    val label = node.get_prop("label")
+    val raw_val = if value_str != "": html_int_or(value_str, 0) else: 0
+    val value = if raw_val < 0: 0 elif raw_val > 100: 100 else: raw_val
+    val label = html_escape_core(node.get_prop("label"))
     val label_html = if label != "": "<div class=\"widget-text\" style=\"font-size:12px;margin-bottom:4px;\">{label}</div>" else: ""
-    return "{label_html}<div class=\"widget-progress{focus_class}\" id=\"{node.id}\"><div class=\"progress-track\"><div class=\"progress-bar\" style=\"width: {value}%\"></div></div><span class=\"progress-label\">{value}%</span></div>"
+    return "{label_html}<div class=\"widget-progress{focus_class}\" id=\"{node_id}\"><div class=\"progress-track\"><div class=\"progress-bar\" style=\"width: {value}%\"></div></div><span class=\"progress-label\">{value}%</span></div>"
 
 pub fn render_html_menubar(node: WidgetNode, state: UIState) -> text:
-    var items_html = ""
+    val node_id = html_escape_core(node.id)
+    var item_parts: [text] = []
     for child in node.children():
         val is_separator = child.get_prop("is_separator")
         val has_submenu = child.get_prop("has_submenu")
-        val label = child.get_prop("label")
+        val label = html_escape_core(child.get_prop("label"))
         if is_separator == "true":
-            items_html = "{items_html}<span class=\"menu-separator\">|</span>"
+            item_parts.push("<span class=\"menu-separator\">|</span>")
         elif has_submenu == "true":
-            var submenu_html = ""
+            var sub_parts: [text] = []
             for sub_child in child.children():
-                val sub_label = sub_child.get_prop("label")
-                val sub_action = sub_child.get_prop("action")
+                val sub_label = html_escape_core(sub_child.get_prop("label"))
+                val sub_action = html_escape_core(sub_child.get_prop("action"))
                 val is_sep = sub_child.get_prop("is_separator")
                 if is_sep == "true":
-                    submenu_html = "{submenu_html}<div class=\"menu-separator\"></div>"
+                    sub_parts.push("<div class=\"menu-separator\"></div>")
                 else:
-                    submenu_html = "{submenu_html}<div class=\"submenu-item\" data-action=\"{sub_action}\">{sub_label}</div>"
-            items_html = "{items_html}<div class=\"menu-item has-submenu\">{label}<div class=\"menu-submenu\">{submenu_html}</div></div>"
+                    sub_parts.push("<div class=\"submenu-item\" data-action=\"{sub_action}\">{sub_label}</div>")
+            val submenu_html = sub_parts.join("")
+            item_parts.push("<div class=\"menu-item has-submenu\">{label}<div class=\"menu-submenu\">{submenu_html}</div></div>")
         else:
-            items_html = "{items_html}<span class=\"menu-item\">{label}</span>"
-    return "<div class=\"widget-menubar\" id=\"{node.id}\">{items_html}</div>"
+            item_parts.push("<span class=\"menu-item\">{label}</span>")
+    val items_html = item_parts.join("")
+    return "<div class=\"widget-menubar\" id=\"{node_id}\">{items_html}</div>"
 
 fn render_html_statusbar(node: WidgetNode, state: UIState) -> text:
-    val left_text = expand_template(node.get_prop("left"), state)
-    val right_text = expand_template(node.get_prop("right"), state)
-    return "<div class=\"widget-statusbar\" id=\"{node.id}\"><span class=\"status-left\">{left_text}</span><span class=\"status-right\">{right_text}</span></div>"
+    val node_id = html_escape_core(node.id)
+    val left_text = html_escape_core(expand_template(node.get_prop("left"), state))
+    val right_text = html_escape_core(expand_template(node.get_prop("right"), state))
+    return "<div class=\"widget-statusbar\" id=\"{node_id}\"><span class=\"status-left\">{left_text}</span><span class=\"status-right\">{right_text}</span></div>"
 
 # Inline colours in this file are theme tokens with the previous literal as the
 # fallback: a package that defines the token restyles the state, and one that
 # does not renders exactly as before (doc/05_design/theme_pro_four_config.md).
 fn html_input_focus_attrs(node_id: text, focus_class: text) -> text:
+    val safe_id = html_escape_core(node_id)
     if focus_class != "":
-        return " data-target-id=\"{node_id}\" data-focused=\"true\" style=\"border: var(--ui-input-focused-border, 2px solid #38bdf8); outline: var(--ui-input-focused-outline, none);\""
-    return " data-target-id=\"{node_id}\""
+        return " data-target-id=\"{safe_id}\" data-focused=\"true\" style=\"border: var(--ui-input-focused-border, 2px solid #38bdf8); outline: var(--ui-input-focused-outline, none);\""
+    return " data-target-id=\"{safe_id}\""
 
 fn render_html_input(node: WidgetNode, focus_class: text) -> text:
+    val node_id = html_escape_core(node.id)
     val placeholder = html_escape_core(node.get_prop("placeholder"))
     val value = html_escape_core(node.get_prop("value"))
     val is_error = node.get_prop("error") == "true"
-    val error_msg = node.get_prop("error_message")
+    val error_msg = html_escape_core(node.get_prop("error_message"))
     val is_readonly = node.get_prop("readonly") == "true"
     val is_disabled = node.get_prop("disabled") == "true"
     val is_required = node.get_prop("required") == "true"
@@ -381,30 +474,34 @@ fn render_html_input(node: WidgetNode, focus_class: text) -> text:
     val focus_attrs = html_input_focus_attrs(node.id, focus_class)
     val required_span = if is_required: "<span class=\"required-indicator\">*</span>" else: ""
     val error_span = if is_error and error_msg != "": "<span class=\"error-message\">{error_msg}</span>" else: ""
-    return "<input class=\"widget-input{focus_class}{error_class}\" id=\"{node.id}\" value=\"{value}\" placeholder=\"{placeholder}\"{focus_attrs}{readonly_attr}{disabled_attr}{required_attr} />{required_span}{error_span}"
+    return "<input class=\"widget-input{focus_class}{error_class}\" id=\"{node_id}\" value=\"{value}\" placeholder=\"{placeholder}\"{focus_attrs}{readonly_attr}{disabled_attr}{required_attr} />{required_span}{error_span}"
 
-fn render_html_tabs(node: WidgetNode, state: UIState, focus_class: text) -> text:
+fn render_html_tabs(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
+    val node_id = html_escape_core(node.id)
     val active_idx_str = node.get_prop("active_index")
     val active_idx = html_int_or(active_idx_str, 0)
-    var tabs_html = ""
+    var tab_parts: [text] = []
     var active_panel_html = ""
     var idx = 0
     for child in node.children():
-        val label = child.get_prop("label")
+        val label = html_escape_core(child.get_prop("label"))
         val active_class = if idx == active_idx: " active" else: ""
-        tabs_html = "{tabs_html}<span class=\"tab-item{active_class}\" id=\"ui_action_tab_{node.id}_{idx}\" data-index=\"{idx}\" data-action=\"tab_{node.id}_{idx}\">{label}</span>"
+        tab_parts.push("<span class=\"tab-item{active_class}\" id=\"ui_action_tab_{node_id}_{idx}\" data-index=\"{idx}\" data-action=\"tab_{node_id}_{idx}\">{label}</span>")
         if idx == active_idx:
             if child.child_count() > 0 or child.get_prop("content") != "":
                 var panel_body = ""
                 if child.child_count() > 0:
+                    var body_parts: [text] = []
                     for sub in child.children():
-                        panel_body = "{panel_body}{render_html_widget(sub, state)}"
+                        body_parts.push(_render_html_widget_inner(sub, state, depth, visited))
+                    panel_body = body_parts.join("")
                 else:
-                    val content = child.get_prop("content")
+                    val content = html_escape_core(child.get_prop("content"))
                     panel_body = "<div class=\"widget-text\">{content}</div>"
-                active_panel_html = "<div class=\"tab-panel\" id=\"{node.id}_panel\" style=\"padding: 8px 12px;\">{panel_body}</div>"
+                active_panel_html = "<div class=\"tab-panel\" id=\"{node_id}_panel\" style=\"padding: 8px 12px;\">{panel_body}</div>"
         idx = idx + 1
-    return "<div class=\"widget-tabs{focus_class}\" id=\"{node.id}\">{tabs_html}</div>{active_panel_html}"
+    val tabs_html = tab_parts.join("")
+    return "<div class=\"widget-tabs{focus_class}\" id=\"{node_id}\">{tabs_html}</div>{active_panel_html}"
 
 # =========================================================================
 # New HTML Widget Renderers
@@ -426,7 +523,7 @@ fn render_html_button(node: WidgetNode, focus_class: text) -> text:
     val node_id = html_escape_core(node.id)
     val label = html_escape_core(node.get_prop("label"))
     val action = html_escape_core(node.get_prop("action"))
-    val icon_id = html_escape_core(node.get_prop("icon-id"))
+    val icon_id = _safe_css_token(node.get_prop("icon-id"))
     val disabled = node.get_prop("disabled") == "true"
     val pressed = node.get_prop("ui_pressed") == "true"
     val click_count = html_escape_core(node.get_prop("click_count"))
@@ -449,18 +546,20 @@ fn render_html_button(node: WidgetNode, focus_class: text) -> text:
     return "<button type=\"button\" class=\"widget-button{focus_class}{with_icon_class}{active_class}{variant_class}\" id=\"{node_id}\" data-action=\"{action}\"{count_attr}{pressed_style}{disabled_attr}>{icon_html}{label}</button>"
 
 fn render_html_checkbox(node: WidgetNode, focus_class: text) -> text:
-    val label = node.get_prop("label")
+    val node_id = html_escape_core(node.id)
+    val label = html_escape_core(node.get_prop("label"))
     val checked = node.get_prop("checked")
     val is_disabled = node.get_prop("disabled") == "true"
     val checked_class = if checked == "true": " checked" else: ""
     val disabled_class = if is_disabled: " disabled" else: ""
     val check_mark = if checked == "true": "\u{2713}" else: ""
-    return "<div class=\"widget-checkbox{checked_class}{disabled_class}{focus_class}\" id=\"{node.id}\" data-action=\"toggle_{node.id}\"><div class=\"check-box\">{check_mark}</div><span>{label}</span></div>"
+    return "<div class=\"widget-checkbox{checked_class}{disabled_class}{focus_class}\" id=\"{node_id}\" data-action=\"toggle_{node_id}\"><div class=\"check-box\">{check_mark}</div><span>{label}</span></div>"
 
 fn render_html_radio(node: WidgetNode, focus_class: text) -> text:
     """Render a radio-button group. Children are the selectable options; the
     `selected_index` prop marks the active one. Clicking an option emits
     `select_{group}_{idx}` so the host can update the selection."""
+    val node_id = html_escape_core(node.id)
     val is_disabled = node.get_prop("disabled") == "true"
     val disabled_class = if is_disabled: " disabled" else: ""
     val sel_str = node.get_prop("selected_index")
@@ -468,24 +567,27 @@ fn render_html_radio(node: WidgetNode, focus_class: text) -> text:
 
     # Single radio (no children): render one labelled option keyed off `checked`.
     if node.children().length() == 0:
-        val label = node.get_prop("label")
+        val label = html_escape_core(node.get_prop("label"))
         val checked = node.get_prop("checked") == "true"
         val checked_class = if checked: " checked" else: ""
         val dot = if checked: "<div class=\"radio-dot\"></div>" else: ""
-        return "<div class=\"widget-radio{checked_class}{disabled_class}{focus_class}\" id=\"{node.id}\" data-action=\"select_{node.id}\"><div class=\"radio-mark\">{dot}</div><span>{label}</span></div>"
+        return "<div class=\"widget-radio{checked_class}{disabled_class}{focus_class}\" id=\"{node_id}\" data-action=\"select_{node_id}\"><div class=\"radio-mark\">{dot}</div><span>{label}</span></div>"
 
-    var options_html = ""
+    var opt_parts: [text] = []
     var idx = 0
     for child in node.children():
-        val label = child.get_prop("label")
+        val child_id = html_escape_core(child.id)
+        val label = html_escape_core(child.get_prop("label"))
         val selected = idx == sel_idx
         val checked_class = if selected: " checked" else: ""
         val dot = if selected: "<div class=\"radio-dot\"></div>" else: ""
-        options_html = "{options_html}<div class=\"widget-radio-option{checked_class}\" id=\"{child.id}\" data-action=\"select_{node.id}_{idx}\"><div class=\"radio-mark\">{dot}</div><span>{label}</span></div>"
+        opt_parts.push("<div class=\"widget-radio-option{checked_class}\" id=\"{child_id}\" data-action=\"select_{node_id}_{idx}\"><div class=\"radio-mark\">{dot}</div><span>{label}</span></div>")
         idx = idx + 1
-    return "<div class=\"widget-radio-group{disabled_class}{focus_class}\" id=\"{node.id}\" role=\"radiogroup\">{options_html}</div>"
+    val options_html = opt_parts.join("")
+    return "<div class=\"widget-radio-group{disabled_class}{focus_class}\" id=\"{node_id}\" role=\"radiogroup\">{options_html}</div>"
 
 fn render_html_dropdown(node: WidgetNode, focus_class: text) -> text:
+    val node_id = html_escape_core(node.id)
     val is_disabled = node.get_prop("disabled") == "true"
     val disabled_attr = if is_disabled: " disabled" else: ""
     val is_open = node.get_prop("open") == "true"
@@ -494,27 +596,32 @@ fn render_html_dropdown(node: WidgetNode, focus_class: text) -> text:
     val hov_str = node.get_prop("hovered_index")
     val hov_idx = html_int_or(hov_str, -1)
     val val_prop = node.get_prop("value")
-    var options_html = ""
-    var popup_items_html = ""
+    var option_parts: [text] = []
+    var popup_parts: [text] = []
     var idx = 0
     for child in node.children():
-        val label = child.get_prop("label")
-        val selected = if val_prop != "" and sel_str == "": label == val_prop else: idx == sel_idx
+        val child_id = html_escape_core(child.id)
+        val raw_label = child.get_prop("label")
+        val label = html_escape_core(raw_label)
+        val selected = if val_prop != "" and sel_str == "": raw_label == val_prop else: idx == sel_idx
         val selected_attr = if selected: " selected" else: ""
-        options_html = "{options_html}<option{selected_attr}>{label}</option>"
+        option_parts.push("<option{selected_attr}>{label}</option>")
         if is_open:
             val item_active = selected or idx == hov_idx
             val item_cls = if item_active: "widget-dropdown-item selected" else: "widget-dropdown-item"
             val item_bg = if idx == hov_idx: "background: var(--ui-dropdown-item-hover-background, #0284c7); color: var(--ui-dropdown-item-hover-text, #ffffff);" elif selected: "background: var(--ui-dropdown-item-selected-background, #1e3a5f); color: var(--ui-dropdown-item-selected-text, #7dd3fc);" else: "background: transparent; color: var(--ui-dropdown-item-text, #e2e8f0);"
-            popup_items_html = "{popup_items_html}<div class=\"{item_cls}\" id=\"{child.id}\" data-index=\"{idx}\" style=\"padding: var(--ui-dropdown-item-padding, 4px 8px); border-radius: var(--ui-dropdown-item-radius, 4px); font-size: var(--ui-dropdown-item-font-size, 12px); {item_bg}\">{label}</div>"
+            popup_parts.push("<div class=\"{item_cls}\" id=\"{child_id}\" data-index=\"{idx}\" style=\"padding: var(--ui-dropdown-item-padding, 4px 8px); border-radius: var(--ui-dropdown-item-radius, 4px); font-size: var(--ui-dropdown-item-font-size, 12px); {item_bg}\">{label}</div>")
         idx = idx + 1
     val open_attr = if is_open: " data-open=\"true\"" else: ""
-    val select_html = "<select class=\"widget-dropdown{focus_class}\" id=\"{node.id}\"{open_attr}{disabled_attr}>{options_html}</select>"
+    val options_html = option_parts.join("")
+    val select_html = "<select class=\"widget-dropdown{focus_class}\" id=\"{node_id}\"{open_attr}{disabled_attr}>{options_html}</select>"
     if is_open:
-        return "<div class=\"widget-dropdown-wrap\" id=\"{node.id}_wrap\" style=\"position: relative; display: inline-block;\">{select_html}<div class=\"widget-dropdown-popup\" id=\"{node.id}_popup\" style=\"position: absolute; left: 0; top: 100%; min-width: 140px; background: var(--ui-dropdown-popup-background, #0f172a); border: var(--ui-dropdown-popup-border, 1px solid #38bdf8); border-radius: var(--ui-dropdown-popup-radius, 8px); padding: var(--ui-dropdown-popup-padding, 4px); z-index: 200;\">{popup_items_html}</div></div>"
+        val popup_items_html = popup_parts.join("")
+        return "<div class=\"widget-dropdown-wrap\" id=\"{node_id}_wrap\" style=\"position: relative; display: inline-block;\">{select_html}<div class=\"widget-dropdown-popup\" id=\"{node_id}_popup\" style=\"position: absolute; left: 0; top: 100%; min-width: 140px; background: var(--ui-dropdown-popup-background, #0f172a); border: var(--ui-dropdown-popup-border, 1px solid #38bdf8); border-radius: var(--ui-dropdown-popup-radius, 8px); padding: var(--ui-dropdown-popup-padding, 4px); z-index: 200;\">{popup_items_html}</div></div>"
     return select_html
 
 fn render_html_textfield(node: WidgetNode, focus_class: text) -> text:
+    val node_id = html_escape_core(node.id)
     val value = html_escape_core(node.get_prop("value"))
     val placeholder = html_escape_core(node.get_prop("placeholder"))
     val is_readonly = node.get_prop("readonly") == "true"
@@ -524,301 +631,325 @@ fn render_html_textfield(node: WidgetNode, focus_class: text) -> text:
     val disabled_attr = if is_disabled: " disabled" else: ""
     val error_class = if is_error: " error" else: ""
     val focus_attrs = html_input_focus_attrs(node.id, focus_class)
-    return "<input type=\"text\" class=\"widget-textfield{focus_class}{error_class}\" id=\"{node.id}\" value=\"{value}\" placeholder=\"{placeholder}\"{focus_attrs}{readonly_attr}{disabled_attr} />"
+    return "<input type=\"text\" class=\"widget-textfield{focus_class}{error_class}\" id=\"{node_id}\" value=\"{value}\" placeholder=\"{placeholder}\"{focus_attrs}{readonly_attr}{disabled_attr} />"
 
 fn render_html_image(node: WidgetNode, focus_class: text) -> text:
-    val src = node.get_prop("src")
-    val alt = node.get_prop("alt")
-    return "<img class=\"widget-image{focus_class}\" id=\"{node.id}\" src=\"{src}\" alt=\"{alt}\" />"
+    val node_id = html_escape_core(node.id)
+    val raw_src = node.get_prop("src")
+    val safe_src = if _is_safe_img_src(raw_src): html_escape_core(raw_src.trim()) else: ""
+    val alt = html_escape_core(node.get_prop("alt"))
+    return "<img class=\"widget-image{focus_class}\" id=\"{node_id}\" src=\"{safe_src}\" alt=\"{alt}\" />"
 
 fn render_html_divider(node: WidgetNode) -> text:
-    return "<hr class=\"widget-divider\" id=\"{node.id}\" />"
+    val node_id = html_escape_core(node.id)
+    return "<hr class=\"widget-divider\" id=\"{node_id}\" />"
 
-fn render_html_dialog(node: WidgetNode, state: UIState, focus_class: text) -> text:
-    val title = node.get_prop("title")
-    var children_html = ""
+fn render_html_dialog(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
+    val node_id = html_escape_core(node.id)
+    val title = html_escape_core(node.get_prop("title"))
+    var child_parts: [text] = []
     for child in node.children():
-        children_html = "{children_html}{render_html_widget(child, state)}"
+        child_parts.push(_render_html_widget_inner(child, state, depth, visited))
+    val children_html = child_parts.join("")
     if node.get_prop("internal_window") == "true":
         val wx = html_int_or(node.get_prop("x"), 40)
         val wy = html_int_or(node.get_prop("y"), 40)
         val ww = html_int_or(node.get_prop("width"), 240)
         val wh = html_int_or(node.get_prop("height"), 140)
         val wz = html_int_or(node.get_prop("z_order"), 10)
-        return "<div class=\"widget-dialog widget-internal-window{focus_class}\" id=\"{node.id}\" data-internal-window=\"true\" style=\"position: fixed; left: {wx}px; top: {wy}px; width: {ww}px; height: {wh}px; z-index: {wz}; margin: 0; background: var(--ui-internal-window-background, #162033); border: var(--ui-internal-window-border, 1px solid #38bdf8); border-radius: var(--ui-internal-window-radius, 10px); overflow: hidden;\"><div class=\"dialog-title\" id=\"{node.id}_titlebar\" style=\"padding: var(--ui-internal-window-title-padding, 5px 10px); background: var(--ui-internal-window-title-background, #1e3a5f); color: var(--ui-internal-window-title-text, #f8fafc); font-weight: bold;\">{title}</div><div class=\"dialog-content\" style=\"padding: var(--ui-internal-window-content-padding, 8px 10px);\">{children_html}</div></div>"
-    return "<div class=\"widget-dialog-overlay\"><div class=\"widget-dialog{focus_class}\" id=\"{node.id}\"><div class=\"dialog-title\">{title}</div><div class=\"dialog-content\">{children_html}</div></div></div>"
+        return "<div class=\"widget-dialog widget-internal-window{focus_class}\" id=\"{node_id}\" data-internal-window=\"true\" style=\"position: fixed; left: {wx}px; top: {wy}px; width: {ww}px; height: {wh}px; z-index: {wz}; margin: 0; background: var(--ui-internal-window-background, #162033); border: var(--ui-internal-window-border, 1px solid #38bdf8); border-radius: var(--ui-internal-window-radius, 10px); overflow: hidden;\"><div class=\"dialog-title\" id=\"{node_id}_titlebar\" style=\"padding: var(--ui-internal-window-title-padding, 5px 10px); background: var(--ui-internal-window-title-background, #1e3a5f); color: var(--ui-internal-window-title-text, #f8fafc); font-weight: bold;\">{title}</div><div class=\"dialog-content\" style=\"padding: var(--ui-internal-window-content-padding, 8px 10px);\">{children_html}</div></div>"
+    return "<div class=\"widget-dialog-overlay\"><div class=\"widget-dialog{focus_class}\" id=\"{node_id}\"><div class=\"dialog-title\">{title}</div><div class=\"dialog-content\">{children_html}</div></div></div>"
 
 pub fn render_html_tooltip(node: WidgetNode, focus_class: text) -> text:
-    val content = node.get_prop("content")
-    val target = node.get_prop("target")
-    return "<div class=\"widget-tooltip{focus_class}\" id=\"{node.id}\" data-target=\"{target}\"><span class=\"tooltip-trigger\">[?]</span><span class=\"tooltip-content\">{content}</span></div>"
+    val node_id = html_escape_core(node.id)
+    val content = html_escape_core(node.get_prop("content"))
+    val target = html_escape_core(node.get_prop("target"))
+    return "<div class=\"widget-tooltip{focus_class}\" id=\"{node_id}\" data-target=\"{target}\"><span class=\"tooltip-trigger\">[?]</span><span class=\"tooltip-content\">{content}</span></div>"
 
-fn render_html_scroll(node: WidgetNode, state: UIState, focus_class: text) -> text:
+fn render_html_scroll(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
     """Render a scrollable container as a clipped div shifted by scroll_offset."""
+    val node_id = html_escape_core(node.id)
     val max_h_str = node.get_prop("max_height")
     val h_str = node.get_prop("height")
     val raw_h_str = if max_h_str != "": max_h_str else: h_str
     val max_h_raw = html_int_or(raw_h_str, 0)
-    val scroll_offset = html_int_or(node.get_prop("scroll_offset"), 0)
+    val raw_offset = html_int_or(node.get_prop("scroll_offset"), 0)
+    val scroll_offset = if raw_offset < 0: 0 else: raw_offset
     var style_attr = "overflow: hidden; overflow-y: auto; flex-shrink: 0;"
     if raw_h_str != "" and max_h_raw > 0:
         val max_h_px = if max_h_str != "" and max_h_raw <= 40: max_h_raw * 22 else: max_h_raw
         style_attr = "max-height:{max_h_px}px; height:{max_h_px}px; overflow: hidden; overflow-y: auto; flex-shrink: 0;"
-    var children_html = ""
+    var child_parts: [text] = []
     for child in node.children():
-        children_html = "{children_html}{render_html_widget(child, state)}"
+        child_parts.push(_render_html_widget_inner(child, state, depth, visited))
+    var children_html = child_parts.join("")
     if scroll_offset > 0:
         children_html = "<div class=\"widget-scroll-inner\" style=\"margin-top: -{scroll_offset}px;\">{children_html}</div>"
-    return "<div class=\"widget-scroll{focus_class}\" id=\"{node.id}\" data-scroll-offset=\"{scroll_offset}\" style=\"{style_attr}\">{children_html}</div>"
+    return "<div class=\"widget-scroll{focus_class}\" id=\"{node_id}\" data-scroll-offset=\"{scroll_offset}\" style=\"{style_attr}\">{children_html}</div>"
 
 fn render_html_textarea(node: WidgetNode, focus_class: text) -> text:
     """Render a multi-line textarea."""
+    val node_id = html_escape_core(node.id)
     val value = html_escape_core(node.get_prop("value"))
     val placeholder = html_escape_core(node.get_prop("placeholder"))
-    val rows = node.get_prop("rows")
+    val rows_raw = html_int_or(node.get_prop("rows"), 4)
+    val rows = if rows_raw < 1: 4 elif rows_raw > 200: 200 else: rows_raw
     val is_readonly = node.get_prop("readonly") == "true"
     val is_disabled = node.get_prop("disabled") == "true"
     val is_error = node.get_prop("error") == "true"
-    val rows_attr = if rows != "": " rows=\"{rows}\"" else: " rows=\"4\""
+    val rows_attr = " rows=\"{rows}\""
     val readonly_attr = if is_readonly: " readonly" else: ""
     val disabled_attr = if is_disabled: " disabled" else: ""
     val error_class = if is_error: " error" else: ""
     val focus_attrs = html_input_focus_attrs(node.id, focus_class)
-    return "<textarea class=\"widget-textarea{focus_class}{error_class}\" id=\"{node.id}\" placeholder=\"{placeholder}\"{focus_attrs}{rows_attr}{readonly_attr}{disabled_attr}>{value}</textarea>"
+    return "<textarea class=\"widget-textarea{focus_class}{error_class}\" id=\"{node_id}\" placeholder=\"{placeholder}\"{focus_attrs}{rows_attr}{readonly_attr}{disabled_attr}>{value}</textarea>"
 
 fn render_html_heading(node: WidgetNode, focus_class: text) -> text:
     """Render a heading element."""
+    val node_id = html_escape_core(node.id)
     val content = node.get_prop("content")
     val label = node.get_prop("label")
-    val display = if content != "": content else: label
+    val display = html_escape_core(if content != "": content else: label)
     val level = node.get_prop("level")
     val tag = if level == "1": "h1" elif level == "2": "h2" elif level == "3": "h3" else: "h2"
-    return "<{tag} class=\"widget-heading{focus_class}\" id=\"{node.id}\">{display}</{tag}>"
+    return "<{tag} class=\"widget-heading{focus_class}\" id=\"{node_id}\">{display}</{tag}>"
 
 # =========================================================================
 # iOS Widget HTML Renderers
 # =========================================================================
 
-fn render_html_navigation_bar(node: WidgetNode, state: UIState, focus_class: text) -> text:
+fn render_html_navigation_bar(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
     """Render an iOS-style navigation bar."""
-    val title = node.get_prop("title")
+    val node_id = html_escape_core(node.id)
+    val title = html_escape_core(node.get_prop("title"))
     val large_title = node.get_prop("large_title")
     val title_class = if large_title == "true": "nav-title nav-title-large" else: "nav-title"
 
-    var left_html = ""
-    var right_html = ""
+    var left_parts: [text] = []
+    var right_parts: [text] = []
     val children = node.children()
     # First child = left items container, second = title (skip), third = right items container
     if children.len() >= 1:
         val left_container = children[0]
         for child in left_container.children():
-            left_html = "{left_html}{render_html_widget(child, state)}"
+            left_parts.push(_render_html_widget_inner(child, state, depth, visited))
     if children.len() >= 3:
         val right_container = children[2]
         for child in right_container.children():
-            right_html = "{right_html}{render_html_widget(child, state)}"
+            right_parts.push(_render_html_widget_inner(child, state, depth, visited))
 
-    var html = "<nav class=\"widget-navigation-bar{focus_class}\" id=\"{node.id}\">"
-    html = "{html}<div class=\"nav-left\">{left_html}</div>"
-    html = "{html}<div class=\"{title_class}\">{title}</div>"
-    html = "{html}<div class=\"nav-right\">{right_html}</div>"
-    html = "{html}</nav>"
-    return html
+    return [
+        "<nav class=\"widget-navigation-bar{focus_class}\" id=\"{node_id}\">",
+        "<div class=\"nav-left\">", left_parts.join(""), "</div>",
+        "<div class=\"{title_class}\">{title}</div>",
+        "<div class=\"nav-right\">", right_parts.join(""), "</div>",
+        "</nav>"
+    ].join("")
 
 fn render_html_tab_bar(node: WidgetNode, state: UIState, focus_class: text) -> text:
     """Render an iOS-style bottom tab bar."""
+    val node_id = html_escape_core(node.id)
     val active_str = node.get_prop("active_index")
     var active_idx = 0
     if active_str != "":
         active_idx = html_int_or(active_str, 0)
 
-    var items_html = ""
+    var item_parts: [text] = []
     var idx = 0
     for child in node.children():
         val icon = child.get_prop("icon")
-        val label = child.get_prop("label")
-        val badge = child.get_prop("badge")
+        val label = html_escape_core(child.get_prop("label"))
+        val badge = html_escape_core(child.get_prop("badge"))
         val active_class = if idx == active_idx: " tab-bar-item-active" else: ""
         var badge_html = ""
         if badge != "" and badge != "0":
             badge_html = "<span class=\"tab-bar-badge\">{badge}</span>"
-        items_html = "{items_html}<div class=\"tab-bar-item{active_class}\" data-action=\"tab_{node.id}_{idx}\">"
-        items_html = "{items_html}<span class=\"tab-bar-icon\">{html_icon(icon)}{badge_html}</span>"
-        items_html = "{items_html}<span class=\"tab-bar-label\">{label}</span>"
-        items_html = "{items_html}</div>"
+        item_parts.push("<div class=\"tab-bar-item{active_class}\" data-action=\"tab_{node_id}_{idx}\"><span class=\"tab-bar-icon\">{html_icon(icon)}{badge_html}</span><span class=\"tab-bar-label\">{label}</span></div>")
         idx = idx + 1
 
-    return "<div class=\"widget-tab-bar{focus_class}\" id=\"{node.id}\">{items_html}</div>"
+    val items_html = item_parts.join("")
+    return "<div class=\"widget-tab-bar{focus_class}\" id=\"{node_id}\">{items_html}</div>"
 
-fn render_html_card(node: WidgetNode, state: UIState, focus_class: text) -> text:
+fn render_html_card(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
     """Render an iOS-style card."""
-    val title = node.get_prop("title")
-    val subtitle = node.get_prop("subtitle")
+    val node_id = html_escape_core(node.id)
+    val title = html_escape_core(node.get_prop("title"))
+    val subtitle = html_escape_core(node.get_prop("subtitle"))
 
     var header_html = ""
     if title != "":
-        header_html = "<div class=\"card-header\"><div class=\"card-title\">{title}</div>"
-        if subtitle != "":
-            header_html = "{header_html}<div class=\"card-subtitle\">{subtitle}</div>"
-        header_html = "{header_html}</div>"
+        val sub_html = if subtitle != "": "<div class=\"card-subtitle\">{subtitle}</div>" else: ""
+        header_html = "<div class=\"card-header\"><div class=\"card-title\">{title}</div>{sub_html}</div>"
 
-    var content_html = ""
+    var content_parts: [text] = []
     for child in node.children():
-        content_html = "{content_html}{render_html_widget(child, state)}"
+        content_parts.push(_render_html_widget_inner(child, state, depth, visited))
 
-    val flex_prop = node.get_prop("flex")
-    var style = ""
-    if flex_prop != "":
-        style = " style=\"flex: {flex_prop};\""
+    val flex_prop = _safe_flex_value(node.get_prop("flex"))
+    val style = if flex_prop != "": " style=\"flex: {flex_prop};\"" else: ""
 
-    return "<div class=\"widget-card{focus_class}\" id=\"{node.id}\"{style}>{header_html}<div class=\"card-content\">{content_html}</div></div>"
+    val content_html = content_parts.join("")
+    return "<div class=\"widget-card{focus_class}\" id=\"{node_id}\"{style}>{header_html}<div class=\"card-content\">{content_html}</div></div>"
 
 fn render_html_switch(node: WidgetNode, focus_class: text) -> text:
     """Render an iOS-style toggle switch."""
-    val label = node.get_prop("label")
+    val node_id = html_escape_core(node.id)
+    val label = html_escape_core(node.get_prop("label"))
     val on_val = node.get_prop("on")
     val disabled = node.get_prop("disabled")
-    val action = node.get_prop("action")
+    val action = html_escape_core(node.get_prop("action"))
     val on_class = if on_val == "true": " switch-on" else: ""
     val dis_class = if disabled == "true": " disabled" else: ""
 
-    var html = "<div class=\"widget-switch{on_class}{dis_class}{focus_class}\" id=\"{node.id}\" data-action=\"{action}\">"
-    html = "{html}<span class=\"switch-label\">{label}</span>"
-    html = "{html}<div class=\"switch-track\"><div class=\"switch-thumb\"></div></div>"
-    html = "{html}</div>"
-    return html
+    return "<div class=\"widget-switch{on_class}{dis_class}{focus_class}\" id=\"{node_id}\" data-action=\"{action}\"><span class=\"switch-label\">{label}</span><div class=\"switch-track\"><div class=\"switch-thumb\"></div></div></div>"
 
 fn render_html_segmented_control(node: WidgetNode, focus_class: text) -> text:
     """Render an iOS-style segmented control."""
+    val node_id = html_escape_core(node.id)
     val active_str = node.get_prop("active_index")
     var active_idx = 0
     if active_str != "":
         active_idx = html_int_or(active_str, 0)
 
-    var items_html = ""
+    var item_parts: [text] = []
     var idx = 0
     for child in node.children():
-        val label = child.get_prop("label")
+        val label = html_escape_core(child.get_prop("label"))
         val active_class = if idx == active_idx: " segment-active" else: ""
-        items_html = "{items_html}<div class=\"segment-item{active_class}\" data-action=\"segment_{node.id}_{idx}\">{label}</div>"
+        item_parts.push("<div class=\"segment-item{active_class}\" data-action=\"segment_{node_id}_{idx}\">{label}</div>")
         idx = idx + 1
 
-    return "<div class=\"widget-segmented-control{focus_class}\" id=\"{node.id}\">{items_html}</div>"
+    val items_html = item_parts.join("")
+    return "<div class=\"widget-segmented-control{focus_class}\" id=\"{node_id}\">{items_html}</div>"
 
 fn render_html_search_bar(node: WidgetNode, focus_class: text) -> text:
     """Render an iOS-style search bar."""
+    val node_id = html_escape_core(node.id)
     val placeholder = html_escape_core(node.get_prop("placeholder"))
     val value = html_escape_core(node.get_prop("value"))
     val show_cancel = node.get_prop("show_cancel")
 
-    var html = "<div class=\"widget-search-bar{focus_class}\" id=\"{node.id}\">"
-    html = "{html}<span class=\"search-icon\">\u{1F50D}</span>"
-    html = "{html}<input class=\"search-input\" type=\"text\" placeholder=\"{placeholder}\" value=\"{value}\" data-action=\"change_{node.id}\" />"
-    if show_cancel == "true":
-        html = "{html}<button class=\"search-cancel\" data-action=\"cancel_{node.id}\">Cancel</button>"
-    html = "{html}</div>"
-    return html
+    val cancel_html = if show_cancel == "true": "<button class=\"search-cancel\" data-action=\"cancel_{node_id}\">Cancel</button>" else: ""
+    return "<div class=\"widget-search-bar{focus_class}\" id=\"{node_id}\"><span class=\"search-icon\">\u{1F50D}</span><input class=\"search-input\" type=\"text\" placeholder=\"{placeholder}\" value=\"{value}\" data-action=\"change_{node_id}\" />{cancel_html}</div>"
 
 # =========================================================================
 # Glass / Workspace Shell HTML Renderers
 # =========================================================================
 
-fn render_html_glass_title_bar(node: WidgetNode, state: UIState, focus_class: text) -> text:
+fn render_html_glass_title_bar(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
     """Render a glass title bar: a title plus optional control children."""
-    val title = node.get_prop("title")
-    var children_html = ""
+    val node_id = html_escape_core(node.id)
+    val title = html_escape_core(node.get_prop("title"))
+    var parts: [text] = []
     for child in node.children():
-        children_html = "{children_html}{render_html_widget(child, state)}"
-    return "<div class=\"widget-glass-title-bar{focus_class}\" id=\"{node.id}\"><div class=\"titlebar-title\">{title}</div>{children_html}</div>"
+        parts.push(_render_html_widget_inner(child, state, depth, visited))
+    val children_html = parts.join("")
+    return "<div class=\"widget-glass-title-bar{focus_class}\" id=\"{node_id}\"><div class=\"titlebar-title\">{title}</div>{children_html}</div>"
 
-fn render_html_sidebar(node: WidgetNode, state: UIState, focus_class: text) -> text:
+fn render_html_sidebar(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
     """Render a sidebar navigation container; children are nav entries."""
-    var children_html = ""
+    val node_id = html_escape_core(node.id)
+    var parts: [text] = []
     for child in node.children():
-        children_html = "{children_html}{render_html_widget(child, state)}"
-    return "<div class=\"widget-sidebar{focus_class}\" id=\"{node.id}\">{children_html}</div>"
+        parts.push(_render_html_widget_inner(child, state, depth, visited))
+    val children_html = parts.join("")
+    return "<div class=\"widget-sidebar{focus_class}\" id=\"{node_id}\">{children_html}</div>"
 
-fn render_html_command_bar(node: WidgetNode, state: UIState, focus_class: text) -> text:
+fn render_html_command_bar(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
     """Render a command bar container; children are command buttons/inputs."""
-    var children_html = ""
+    val node_id = html_escape_core(node.id)
+    var parts: [text] = []
     for child in node.children():
-        children_html = "{children_html}{render_html_widget(child, state)}"
-    return "<div class=\"widget-command-bar{focus_class}\" id=\"{node.id}\">{children_html}</div>"
+        parts.push(_render_html_widget_inner(child, state, depth, visited))
+    val children_html = parts.join("")
+    return "<div class=\"widget-command-bar{focus_class}\" id=\"{node_id}\">{children_html}</div>"
 
 fn render_html_workspace_tabs(node: WidgetNode, focus_class: text) -> text:
     """Render workspace tabs; the `active_index` prop marks the active tab and
     each tab emits `ws_tab_{id}_{idx}` on click."""
+    val node_id = html_escape_core(node.id)
     val active_idx_str = node.get_prop("active_index")
     val active_idx = html_int_or(active_idx_str, 0)
-    var tabs_html = ""
+    var tab_parts: [text] = []
     var idx = 0
     for child in node.children():
-        val label = child.get_prop("label")
+        val label = html_escape_core(child.get_prop("label"))
         val active_class = if idx == active_idx: " active" else: ""
-        tabs_html = "{tabs_html}<div class=\"ws-tab{active_class}\" data-action=\"ws_tab_{node.id}_{idx}\">{label}</div>"
+        tab_parts.push("<div class=\"ws-tab{active_class}\" data-action=\"ws_tab_{node_id}_{idx}\">{label}</div>")
         idx = idx + 1
-    return "<div class=\"widget-workspace-tabs{focus_class}\" id=\"{node.id}\">{tabs_html}</div>"
+    val tabs_html = tab_parts.join("")
+    return "<div class=\"widget-workspace-tabs{focus_class}\" id=\"{node_id}\">{tabs_html}</div>"
 
 fn render_html_command_palette(node: WidgetNode, focus_class: text) -> text:
     """Render a command palette: a search input plus a results list. Each result
     child carries `label` (+ optional `action`)."""
-    val placeholder = node.get_prop("placeholder")
-    var results_html = ""
+    val node_id = html_escape_core(node.id)
+    val placeholder = html_escape_core(node.get_prop("placeholder"))
+    var result_parts: [text] = []
     for child in node.children():
-        val label = child.get_prop("label")
-        val action = child.get_prop("action")
-        results_html = "{results_html}<div class=\"palette-item\" data-action=\"{action}\">{label}</div>"
-    return "<div class=\"widget-command-palette{focus_class}\" id=\"{node.id}\"><input class=\"palette-input\" placeholder=\"{placeholder}\" data-action=\"palette_input_{node.id}\" /><div class=\"palette-results\">{results_html}</div></div>"
+        val label = html_escape_core(child.get_prop("label"))
+        val action = html_escape_core(child.get_prop("action"))
+        result_parts.push("<div class=\"palette-item\" data-action=\"{action}\">{label}</div>")
+    val results_html = result_parts.join("")
+    return "<div class=\"widget-command-palette{focus_class}\" id=\"{node_id}\"><input class=\"palette-input\" placeholder=\"{placeholder}\" data-action=\"palette_input_{node_id}\" /><div class=\"palette-results\">{results_html}</div></div>"
 
 fn render_html_toast(node: WidgetNode, focus_class: text) -> text:
     """Render a toast notification. `status` (info|success|warning|error) selects
     the variant; message text comes from `message` or `label`."""
+    val node_id = html_escape_core(node.id)
     val message = node.get_prop("message")
     val label = node.get_prop("label")
-    val display = if message != "": message else: label
-    val status = node.get_prop("status")
+    val display = html_escape_core(if message != "": message else: label)
+    val status = _safe_css_token(node.get_prop("status"))
     val status_class = if status != "": " {status}" else: ""
-    return "<div class=\"widget-toast{status_class}{focus_class}\" id=\"{node.id}\">{display}</div>"
+    return "<div class=\"widget-toast{status_class}{focus_class}\" id=\"{node_id}\">{display}</div>"
 
-fn render_html_sheet_modal(node: WidgetNode, state: UIState, focus_class: text) -> text:
+fn render_html_sheet_modal(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
     """Render a bottom-sheet modal: drag handle, title, and content children."""
-    val title = node.get_prop("title")
-    var children_html = ""
+    val node_id = html_escape_core(node.id)
+    val title = html_escape_core(node.get_prop("title"))
+    var parts: [text] = []
     for child in node.children():
-        children_html = "{children_html}{render_html_widget(child, state)}"
-    return "<div class=\"widget-sheet-modal{focus_class}\" id=\"{node.id}\"><div class=\"sheet-handle\"></div><div class=\"sheet-title\">{title}</div><div class=\"sheet-content\">{children_html}</div></div>"
+        parts.push(_render_html_widget_inner(child, state, depth, visited))
+    val children_html = parts.join("")
+    return "<div class=\"widget-sheet-modal{focus_class}\" id=\"{node_id}\"><div class=\"sheet-handle\"></div><div class=\"sheet-title\">{title}</div><div class=\"sheet-content\">{children_html}</div></div>"
 
 fn render_html_context_menu(node: WidgetNode, focus_class: text) -> text:
     """Render a context menu; each child carries `label` (+ optional `action`),
     or `is_separator=true` for a divider."""
-    var items_html = ""
+    val node_id = html_escape_core(node.id)
+    var item_parts: [text] = []
     for child in node.children():
         val is_sep = child.get_prop("is_separator")
         if is_sep == "true":
-            items_html = "{items_html}<div class=\"context-separator\"></div>"
+            item_parts.push("<div class=\"context-separator\"></div>")
         else:
-            val label = child.get_prop("label")
-            val action = child.get_prop("action")
-            items_html = "{items_html}<div class=\"context-item\" data-action=\"{action}\">{label}</div>"
-    return "<div class=\"widget-context-menu{focus_class}\" id=\"{node.id}\">{items_html}</div>"
+            val label = html_escape_core(child.get_prop("label"))
+            val action = html_escape_core(child.get_prop("action"))
+            item_parts.push("<div class=\"context-item\" data-action=\"{action}\">{label}</div>")
+    val items_html = item_parts.join("")
+    return "<div class=\"widget-context-menu{focus_class}\" id=\"{node_id}\">{items_html}</div>"
 
-fn render_html_inspector(node: WidgetNode, state: UIState, focus_class: text) -> text:
+fn render_html_inspector(node: WidgetNode, state: UIState, focus_class: text, depth: i32, visited: [text]) -> text:
     """Render an inspector/detail panel with a title and content children."""
-    val title = node.get_prop("title")
-    var children_html = ""
+    val node_id = html_escape_core(node.id)
+    val title = html_escape_core(node.get_prop("title"))
+    var parts: [text] = []
     for child in node.children():
-        children_html = "{children_html}{render_html_widget(child, state)}"
+        parts.push(_render_html_widget_inner(child, state, depth, visited))
     val title_html = if title != "": "<div class=\"inspector-title\">{title}</div>" else: ""
-    return "<div class=\"widget-inspector{focus_class}\" id=\"{node.id}\">{title_html}<div class=\"inspector-content\">{children_html}</div></div>"
+    val children_html = parts.join("")
+    return "<div class=\"widget-inspector{focus_class}\" id=\"{node_id}\">{title_html}<div class=\"inspector-content\">{children_html}</div></div>"
 
 fn render_html_utility_rail(node: WidgetNode, focus_class: text) -> text:
     """Render a vertical utility rail of icon buttons; `active_index` marks the
     active one and each emits `rail_{id}_{idx}` on click. An entry with a
     picture also carries its name: for assistive technology, and as hidden text
     that the native renderer shows (native_web_fallback_css)."""
+    val node_id = html_escape_core(node.id)
     val active_idx_str = node.get_prop("active_index")
     val active_idx = html_int_or(active_idx_str, -1)
-    var icons_html = ""
+    var icon_parts: [text] = []
     var idx = 0
     for child in node.children():
         val icon = child.get_prop("icon")
@@ -830,40 +961,45 @@ fn render_html_utility_rail(node: WidgetNode, focus_class: text) -> text:
             display = "{display}<span class=\"rail-label\" hidden>{name}</span>"
             name_attrs = " role=\"button\" aria-label=\"{name}\""
         val active_class = if idx == active_idx: " active" else: ""
-        icons_html = "{icons_html}<div class=\"rail-icon{active_class}\" data-action=\"rail_{node.id}_{idx}\"{name_attrs}>{display}</div>"
+        icon_parts.push("<div class=\"rail-icon{active_class}\" data-action=\"rail_{node_id}_{idx}\"{name_attrs}>{display}</div>")
         idx = idx + 1
-    return "<div class=\"widget-utility-rail{focus_class}\" id=\"{node.id}\">{icons_html}</div>"
+    val icons_html = icon_parts.join("")
+    return "<div class=\"widget-utility-rail{focus_class}\" id=\"{node_id}\">{icons_html}</div>"
 
 fn render_html_status_chip(node: WidgetNode, focus_class: text) -> text:
     """Render an inline status chip. `status` (info|success|warning|error)
     selects the color variant."""
-    val label = node.get_prop("label")
-    val status = node.get_prop("status")
+    val node_id = html_escape_core(node.id)
+    val label = html_escape_core(node.get_prop("label"))
+    val status = _safe_css_token(node.get_prop("status"))
     val status_class = if status != "": " {status}" else: ""
-    return "<span class=\"widget-status-chip{status_class}{focus_class}\" id=\"{node.id}\">{label}</span>"
+    return "<span class=\"widget-status-chip{status_class}{focus_class}\" id=\"{node_id}\">{label}</span>"
 
 fn render_html_selection_pill(node: WidgetNode, focus_class: text) -> text:
     """Render a selection pill group; `selected_index` marks the active option
     and each pill emits `pill_{id}_{idx}` on click."""
+    val node_id = html_escape_core(node.id)
     val sel_str = node.get_prop("selected_index")
     val sel_idx = html_int_or(sel_str, 0)
-    var pills_html = ""
+    var pill_parts: [text] = []
     var idx = 0
     for child in node.children():
-        val label = child.get_prop("label")
+        val label = html_escape_core(child.get_prop("label"))
         val active_class = if idx == sel_idx: " active" else: ""
-        pills_html = "{pills_html}<div class=\"pill-item{active_class}\" data-action=\"pill_{node.id}_{idx}\">{label}</div>"
+        pill_parts.push("<div class=\"pill-item{active_class}\" data-action=\"pill_{node_id}_{idx}\">{label}</div>")
         idx = idx + 1
-    return "<div class=\"widget-selection-pill{focus_class}\" id=\"{node.id}\">{pills_html}</div>"
+    val pills_html = pill_parts.join("")
+    return "<div class=\"widget-selection-pill{focus_class}\" id=\"{node_id}\">{pills_html}</div>"
 
 fn render_html_empty_state(node: WidgetNode, focus_class: text) -> text:
     """Render an empty-state placeholder: optional icon, a title, and subtitle."""
-    val title = node.get_prop("title")
-    val subtitle = node.get_prop("subtitle")
+    val node_id = html_escape_core(node.id)
+    val title = html_escape_core(node.get_prop("title"))
+    val subtitle = html_escape_core(node.get_prop("subtitle"))
     val icon = node.get_prop("icon")
     val icon_html = if icon != "": "<div class=\"empty-icon\">{html_icon(icon)}</div>" else: ""
     val sub_html = if subtitle != "": "<div class=\"empty-subtitle\">{subtitle}</div>" else: ""
-    return "<div class=\"widget-empty-state{focus_class}\" id=\"{node.id}\">{icon_html}<div class=\"empty-title\">{title}</div>{sub_html}</div>"
+    return "<div class=\"widget-empty-state{focus_class}\" id=\"{node_id}\">{icon_html}<div class=\"empty-title\">{title}</div>{sub_html}</div>"
 
 # =========================================================================
 # Full HTML Tree Render

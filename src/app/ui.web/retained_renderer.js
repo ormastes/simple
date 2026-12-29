@@ -20,7 +20,7 @@ const KIND_MAP = {
 };
 
 function _makeElement(kind) {
-  const factory = KIND_MAP[kind];
+  const factory = Object.prototype.hasOwnProperty.call(KIND_MAP, kind) ? KIND_MAP[kind] : null;
   if (factory) return factory();
   const el = document.createElement('div');
   el.className = `wm-widget wm-kind-${kind}`;
@@ -242,6 +242,20 @@ export class RetainedRenderer {
     }
   }
 
+  _deleteSubtreeIds(el) {
+    if (!el) return;
+    if (el.dataset && el.dataset.canonicalId) {
+      this.nodes.delete(el.dataset.canonicalId);
+    }
+    if (el.querySelectorAll) {
+      el.querySelectorAll('[data-canonical-id]').forEach((desc) => {
+        if (desc.dataset && desc.dataset.canonicalId) {
+          this.nodes.delete(desc.dataset.canonicalId);
+        }
+      });
+    }
+  }
+
   // { op:"remove_child", parent:"surf#wid", index:N }
   _opRemoveChild(p) {
     const parentEl = this.nodes.get(p.parent);
@@ -250,9 +264,8 @@ export class RetainedRenderer {
     const idx = p.index ?? -1;
     if (idx >= 0 && idx < children.length) {
       const removed = children[idx];
-      const cid = removed.dataset.canonicalId;
+      this._deleteSubtreeIds(removed);
       this._animateRemoveElement(removed);
-      if (cid) this.nodes.delete(cid);
     }
   }
 
@@ -261,6 +274,7 @@ export class RetainedRenderer {
     const old = this.nodes.get(p.id);
     if (!old) return;
     const el = this._materializeNode(p.node);
+    this._deleteSubtreeIds(old);
     old.replaceWith(el);
     this.nodes.delete(p.id);
   }
