@@ -1,0 +1,124 @@
+use std.spec.{describe, it, expect}
+use app.browser.browser_types.{BrowserFlag}
+use app.browser_qual.paired_chrome_rank_and_render_credit.{
+    EvidenceRowInput, FailureObservation, FeatureDrawIrCreditInput,
+    scrub_sensitive_evidence_text, format_immutable_evidence_row_sdn,
+    reduce_failure_earliest_divergence, evaluate_feature_draw_ir_render_credit
+}
+use app.browser_qual.corpus_cas_v1.{compute_tile_signatures_135_v1}
+use app.browser_qual.composited_motion_oracle_v1.{analyze_loop_autocorr_v1}
+use app.browser_qual.phase_three_backlog_screener.{summarize_phase_three_backlog}
+use app.browser_qual.vulkan_live_qual_gate.{evaluate_country_slot_ledger}
+use app.browser_qual.perf_paired_runner_v1.{DomSparseEditCounterV1}
+use app.browser_qual.js_event_loop_and_input_conformance.{
+    BrowserEventLoopScheduler, DomEventNode, DomEventListener, DomComposedEvent,
+    dispatch_composed_event, LiveJsFixtureProof, ProofFamilyResult, JsAndRepoProofReport,
+    format_js_event_loop_report_sdn
+}
+use app.browser_qual.aqua_contact_sheet_and_a11y_audit.{audit_aqua_multiscale_chrome}
+
+describe "browser_qual hardening":
+    it "scrubs sensitive tokens and escapes SDN delimiters in evidence rows":
+        val raw = "GET /?token=secret123 Cookie: sid=abc Authorization: Bearer tok999"
+        val scrubbed = scrub_sensitive_evidence_text(raw)
+        expect(scrubbed.contains("secret123")).to_equal(false)
+        expect(scrubbed.contains("sid=abc")).to_equal(false)
+        expect(scrubbed.contains("tok999")).to_equal(false)
+        val row = EvidenceRowInput(
+            build_id: "b\"1\nfake: true", slot_id: "s1", region: "US", rank: 1,
+            journey_id: "j1", attempt: 1, engine: "simple", cache_state: "cold",
+            paint_mode: "gpu", frame_id: "f1", url: "https://example.com/?key=abc",
+            live_verdict: "PASS", replay_verdict: "PASS", stage_outcomes: "ok",
+            critical_resource_outcomes: "ok", event_trace: "t1",
+            exception_fingerprint: "none", headers_summary: "Cookie: x=1",
+            screenshot_path: "", diff_path: "", reference_status: "ok",
+            issue_id: "", owner: "qa", timestamp_ms: 100
+        )
+        val formatted = format_immutable_evidence_row_sdn(row)
+        expect(formatted.sdn_row).to_contain("b\\\"1\\nfake: true")
+        expect(formatted.scrubbed_url.contains("abc")).to_equal(false)
+
+    it "deduplicates failure reduction groups and escapes root signatures":
+        val o1 = FailureObservation(
+            slot_id: "s1", region: "US", registrable_origin: "a.test",
+            live_verdict: "PRODUCT_FAIL", replay_verdict: "PASS",
+            missing_resource_failed: BrowserFlag.On, script_dependency_failed: BrowserFlag.Off,
+            dom_mutation_failed: BrowserFlag.Off, style_layout_failed: BrowserFlag.Off,
+            hit_test_failed: BrowserFlag.Off, gpu_present_failed: BrowserFlag.Off,
+            root_signature: "err\"line\nnext"
+        )
+        val o2 = FailureObservation(
+            slot_id: "s1", region: "US", registrable_origin: "a.test",
+            live_verdict: "PRODUCT_FAIL", replay_verdict: "PASS",
+            missing_resource_failed: BrowserFlag.On, script_dependency_failed: BrowserFlag.Off,
+            dom_mutation_failed: BrowserFlag.Off, style_layout_failed: BrowserFlag.Off,
+            hit_test_failed: BrowserFlag.Off, gpu_present_failed: BrowserFlag.Off,
+            root_signature: "err\"line\nnext"
+        )
+        val report = reduce_failure_earliest_divergence([o1, o2])
+        expect(report.group_count).to_equal(1)
+        expect(report.groups[0].affected_slot_count).to_equal(1)
+        expect(report.sdn_summary).to_contain("err\\\"line\\nnext")
+
+    it "rejects negative draw_ir metrics before subtraction":
+        val inp = FeatureDrawIrCreditInput(
+            feature_id: "f1", fixture_id: "fx1", source_revision: "rev1",
+            witness_scene_payload: "w", witness_sha256: "a",
+            control_scene_payload: "c", control_sha256: "b",
+            witness_draw_ops: -1, control_draw_ops: 5,
+            witness_ink_pixels: 0, control_ink_pixels: 0
+        )
+        val verdict = evaluate_feature_draw_ir_render_credit(inp)
+        expect(verdict.verdict).to_equal("FAIL_INVALID_METRICS")
+        expect(verdict.draw_ops_delta).to_equal(0)
+
+    it "guards tile signature overflow and negative country ledger counts":
+        expect(compute_tile_signatures_135_v1([], 100000, 100000).len()).to_equal(0)
+        val ledger = evaluate_country_slot_ledger(-1, 0, 0, 0, 0, [], [], [], [], [], [])
+        expect(ledger.verdict).to_equal("FAIL_NEGATIVE_SLOT_COUNT")
+
+    it "detects large-amplitude periodic loops without fixed error sentinel":
+        val base: i64 = 1000000000000
+        val samples = [base, base + 500000000000, base + 1000000000000, base + 500000000000,
+                       base, base + 500000000000, base + 1000000000000, base + 500000000000,
+                       base, base + 500000000000, base + 1000000000000, base + 500000000000,
+                       base, base + 500000000000, base + 1000000000000, base + 500000000000]
+        val ac = analyze_loop_autocorr_v1(samples, 16)
+        expect(ac.status).to_equal("PASS")
+        expect(ac.detected_period_samples).to_equal(4)
+
+    it "summarizes phase three backlog counts accurately with Dict dedup":
+        val summary = summarize_phase_three_backlog()
+        expect(summary.total_bugs).to_equal(41)
+        expect(summary.open_bugs).to_equal(16)
+        expect(summary.verification_pending_bugs).to_equal(25)
+        expect(summary.shared_dependency_bugs).to_equal(2)
+        expect(summary.total_todos).to_equal(47)
+
+    it "clamps negative dirty node counts and bounds event loop frames":
+        var counter = DomSparseEditCounterV1.zero()
+        counter.record_localized_mutation(-5)
+        expect(counter.dirty_nodes_touched).to_equal(0)
+        var sched = BrowserEventLoopScheduler.new(1, 16)
+        val res = sched.run_until_idle(0)
+        expect(res.status).to_equal("PASS")
+        val path = [DomEventNode(node_id: "root", is_shadow_boundary: BrowserFlag.Off, retarget_id: "")]
+        val listeners = [DomEventListener(listener_id: "once-1", node_id: "root", event_type: "click", use_capture: BrowserFlag.Off, once: BrowserFlag.On, passive: BrowserFlag.Off, action: "")]
+        val ev = DomComposedEvent(event_type: "click", bubbles: BrowserFlag.On, cancelable: BrowserFlag.On, composed: BrowserFlag.On)
+        val disp = dispatch_composed_event(path, listeners, ev)
+        expect(disp.removed_once_listener_ids.len()).to_equal(1)
+        expect(disp.remaining_listeners.len()).to_equal(0)
+        val report = JsAndRepoProofReport(
+            schema: "s", overall_ok: true, status: "PASS",
+            live_js: LiveJsFixtureProof(positive_ok: true, positive_title: "t\"x\ny", positive_rendered_ok: true, positive_compute_ok: true, negative_exception_ok: true, negative_error_message: "", exception_fingerprint: "fp"),
+            families: [ProofFamilyResult(family_id: "f", ok: true, status: "PASS", visible_mutation_count: 1, unsupported_dependencies: [], detail: "d\n\"z")],
+            sdn: ""
+        )
+        val sdn = format_js_event_loop_report_sdn(report)
+        expect(sdn).to_contain("t\\\"x\\ny")
+        expect(sdn).to_contain("d\\n\\\"z")
+
+    it "rejects excessive DPI scale in multiscale chrome audit":
+        val ms = audit_aqua_multiscale_chrome([999999])
+        expect(ms.ok).to_equal(false)
+        expect(ms.desktop_grid_ok).to_equal(false)

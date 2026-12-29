@@ -12,10 +12,36 @@ pub class LlmRuntimeServeLifecycleResult:
     command_preview: text
     evidence_jsonl: text
 
+fn _has_ctl_or_nul(value: text) -> bool:
+    for b in value.bytes():
+        val c = b as i64
+        if c < 32 or c == 127:
+            return true
+    false
+
+fn _unsafe_serve_arg(manifest: LlmRuntimeManifest) -> text:
+    val model = manifest.base_model.trim()
+    if model.starts_with("-") or _has_ctl_or_nul(model):
+        return "invalid_base_model"
+    val mem_frac = manifest.memory_fraction_static.trim()
+    if mem_frac != "" and (mem_frac.starts_with("-") or _has_ctl_or_nul(mem_frac)):
+        return "invalid_memory_fraction"
+    for adapter in manifest.lora_adapters:
+        val name = adapter.name.trim()
+        val path = adapter.path.trim()
+        if _has_ctl_or_nul(name) or name.contains(",") or name.contains("="):
+            return "invalid_adapter_entry"
+        if _has_ctl_or_nul(path) or path.contains(",") or path.contains("="):
+            return "invalid_adapter_entry"
+    ""
+
 pub fn llm_runtime_start_vllm_serve(manifest: LlmRuntimeManifest) -> LlmRuntimeServeLifecycleResult:
     val plan = llm_runtime_static_serve_plan(manifest)
     if plan.status != "planned":
         return _lifecycle_result("not_started", plan.reason, -1, "not_started", plan.binary, plan.command_preview)
+    val bad_arg = _unsafe_serve_arg(manifest)
+    if bad_arg != "":
+        return _lifecycle_result("not_started", bad_arg, -1, "not_started", plan.binary, plan.command_preview)
     val pid = process_spawn_async(plan.binary, _serve_args(manifest))
     _serve_lifecycle_from_pid(pid, plan.binary, plan.command_preview)
 

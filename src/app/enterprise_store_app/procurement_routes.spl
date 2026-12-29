@@ -39,7 +39,7 @@ use std.nogc_sync_mut.enterprise_procurement.procurement.{
     proc_requisition_create, proc_requisition_approve,
     proc_po_create, proc_receive, proc_invoice_record
 }
-use app.enterprise_store_app.web_common.{esc, form_value, form_int, secured, deny}
+use app.enterprise_store_app.web_common.{esc, form_value, form_int, safe_nonneg_int, secured, deny}
 
 # proc_supplier_name resolves a supplier's display name ("" when unknown).
 fn proc_supplier_name(store: EnterpriseStore, tenant_id: text, supplier_id: text) -> text:
@@ -61,7 +61,7 @@ fn proc_open_po_count(store: EnterpriseStore, tenant_id: text) -> i64:
         if sqlite_row_get(row, "tenant_id") != tenant_id:
             continue
         val po_id = sqlite_row_get(row, "po_id")
-        if proc_po_received(store, tenant_id, po_id) < int(sqlite_row_get(row, "qty")):
+        if proc_po_received(store, tenant_id, po_id) < safe_nonneg_int(sqlite_row_get(row, "qty")):
             open = open + 1
     open
 
@@ -71,40 +71,47 @@ fn proc_payable_total_safe(store: EnterpriseStore, tenant_id: text) -> i64:
     proc_payable_total(store, tenant_id)
 
 fn page_open_pos(store: EnterpriseStore, tenant_id: text) -> text:
-    var body = "<h1>Open Purchase Orders</h1><ul class=\"open-pos\">"
+    var suppliers: Dict<text, text> = {}
+    if store_migration_applied(store, "proc_001_suppliers"):
+        for srow in store_rows(store, "proc_suppliers", "id, tenant_id, supplier_id, name"):
+            if sqlite_row_get(srow, "tenant_id") == tenant_id:
+                suppliers[sqlite_row_get(srow, "supplier_id")] = sqlite_row_get(srow, "name")
+    var parts: [text] = ["<h1>Open Purchase Orders</h1><ul class=\"open-pos\">"]
     if store_migration_applied(store, "proc_003_po_rows"):
         for row in store_rows(store, "proc_po_rows", "id, tenant_id, po_id, req_id, supplier_id, sku, qty, unit_cost_cents"):
             if sqlite_row_get(row, "tenant_id") != tenant_id:
                 continue
             val po_id = sqlite_row_get(row, "po_id")
-            val ordered = int(sqlite_row_get(row, "qty"))
+            val ordered = safe_nonneg_int(sqlite_row_get(row, "qty"))
             val received = proc_po_received(store, tenant_id, po_id)
             if received >= ordered:
                 continue
             val invoiced = proc_po_invoiced(store, tenant_id, po_id)
             val supplier_id = sqlite_row_get(row, "supplier_id")
-            val supplier = proc_supplier_name(store, tenant_id, supplier_id)
-            body = body + "<li data-po=\"" + esc(po_id) + "\">"
-            body = body + "<span class=\"po-id\">" + esc(po_id) + "</span>"
-            body = body + " — <span class=\"po-supplier\">" + esc(supplier) + "</span>"
-            body = body + " — <span class=\"po-sku\">" + esc(sqlite_row_get(row, "sku")) + "</span>"
-            body = body + " — ordered <span class=\"po-ordered\">" + esc("{ordered}") + "</span>"
-            body = body + " — received <span class=\"po-received\">" + esc("{received}") + "</span>"
-            body = body + " — invoiced <span class=\"po-invoiced\">" + esc("{invoiced}") + "</span>"
-            body = body + "</li>"
-    body + "</ul>"
+            val supplier = suppliers.get(supplier_id) ?? ""
+            parts.push("<li data-po=\"" + esc(po_id) + "\">")
+            parts.push("<span class=\"po-id\">" + esc(po_id) + "</span>")
+            parts.push(" — <span class=\"po-supplier\">" + esc(supplier) + "</span>")
+            parts.push(" — <span class=\"po-sku\">" + esc(sqlite_row_get(row, "sku")) + "</span>")
+            parts.push(" — ordered <span class=\"po-ordered\">" + esc("{ordered}") + "</span>")
+            parts.push(" — received <span class=\"po-received\">" + esc("{received}") + "</span>")
+            parts.push(" — invoiced <span class=\"po-invoiced\">" + esc("{invoiced}") + "</span>")
+            parts.push("</li>")
+    parts.push("</ul>")
+    parts.join("")
 
 # page_reconcile renders the three-way (ordered/received/invoiced) report the
 # library produces as a machine-readable data line, as escaped key/value rows.
 fn page_reconcile(store: EnterpriseStore, tenant_id: text) -> text:
-    var body = "<h1>Procurement Reconciliation</h1><ul class=\"reconcile\">"
+    var parts: [text] = ["<h1>Procurement Reconciliation</h1><ul class=\"reconcile\">"]
     if store_migration_applied(store, "proc_003_po_rows"):
         for field in proc_reconcile(store, tenant_id).split(";"):
             val kv = field.split("=")
             if kv.len() != 2:
                 continue
-            body = body + "<li>" + esc(kv[0]) + ": <span class=\"" + esc(kv[0]) + "\">" + esc(kv[1]) + "</span></li>"
-    body + "</ul>"
+            parts.push("<li>" + esc(kv[0]) + ": <span class=\"" + esc(kv[0]) + "\">" + esc(kv[1]) + "</span></li>")
+    parts.push("</ul>")
+    parts.join("")
 
 fn command_page(reason: text, detail: text) -> HttpResponse:
     secured(HttpResponse.html("<p class=\"result\">" + esc(reason) + ": " + esc(detail) + "</p>"))
