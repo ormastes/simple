@@ -1590,6 +1590,24 @@ impl MirLowering:
             case _: ()
         true
 
+    me field_read_declared_type_v1(base: HirExpr, field_name: text) -> HirType?:
+        """Declared type of `base.field_name`, also when the owner is itself
+        read from a call, an element or another field (`r.unwrap().inner.big`)."""
+        if val direct = self.declared_field_hir_type(base, field_name):
+            return Some(direct)
+        var owner = self.method_call_receiver_declared_type_v1(base)
+        if owner.is_none():
+            match base.kind:
+                case HirExprKind.Field(outer_base, outer_name, _): owner = self.field_read_declared_type_v1(outer_base, outer_name)
+                case _: ()
+        if val owner_type = owner:
+            # A field read is well typed only after the source narrowed the owner.
+            val record_type: HirType = match owner_type.kind:
+                case HirTypeKind.Optional(narrowed_owner): narrowed_owner
+                case _: owner_type
+            return self.declared_field_hir_type_of_owner(record_type, field_name)
+        None
+
     me builtin_numeric_expr_kind(expr: HirExpr) -> i64:
         """Numeric kind PROVEN from the expression itself: a declared/inferred
         HIR type, a numeric literal, or arithmetic / a builtin numeric method
@@ -1653,12 +1671,22 @@ impl MirLowering:
                             numeric_kind = 1
                         else:
                             numeric_kind = 2
+            case Field(field_base, field_name, _):
+                # `r.big + 1` with `r: Ref?` narrowed by the source: the declared
+                # field type is the only proof, the loaded word has none.
+                if val field_type = self.field_read_declared_type_v1(field_base, field_name):
+                    numeric_kind = self.builtin_numeric_kind_of_hir(field_type)
             case Cast(cast_inner, cast_target):
                 # `x as u64` / the desugared suffix literal `5u64`.
                 numeric_kind = self.builtin_numeric_kind_of_hir(cast_target)
             case Index(index_base, _):
                 # An element of a DECLARED numeric array (`xs[0]` on `[i64]`).
-                if val index_base_type = self.enum_match_expr_type(index_base):
+                var index_container = self.enum_match_expr_type(index_base)
+                if index_container.is_none():
+                    match index_base.kind:
+                        case HirExprKind.Field(list_base, list_name, _): index_container = self.field_read_declared_type_v1(list_base, list_name)
+                        case _: ()
+                if val index_base_type = index_container:
                     match index_base_type.kind:
                         case HirTypeKind.Array(index_elem, _): numeric_kind = self.builtin_numeric_kind_of_hir(index_elem)
                         case HirTypeKind.Slice(index_slice_elem): numeric_kind = self.builtin_numeric_kind_of_hir(index_slice_elem)
