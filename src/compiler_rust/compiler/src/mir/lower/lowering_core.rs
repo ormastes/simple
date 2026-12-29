@@ -4970,9 +4970,12 @@ impl<'a> MirLowerer<'a> {
                         None
                     };
                     if let Some(other) = nil_other {
-                        if (self.is_tagged_optional_slot(other.ty)
+                        if ((self.is_tagged_optional_slot(other.ty)
                             || matches!(other.ty, TypeId::F32 | TypeId::F64))
-                            && self.leaf_expr_ok(other, param, call_tree)
+                            && self.leaf_expr_ok(other, param, call_tree))
+                            || self
+                                .exists_check_value_struct_subject(other)
+                                .is_some_and(|subj| self.leaf_presence_arg_ok(subj, param, call_tree))
                         {
                             return true;
                         }
@@ -5067,7 +5070,13 @@ impl<'a> MirLowerer<'a> {
                         | "rt_array_len"
                         | "rt_value_is_array"
                         | "rt_panic"
-                ) && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree))
+                ) && args.iter().all(|a| {
+                    if name == "rt_is_present" {
+                        self.leaf_presence_arg_ok(a, param, call_tree)
+                    } else {
+                        self.leaf_expr_ok(a, param, call_tree)
+                    }
+                })
             }
             HirExprKind::MethodCall { receiver, method, args, .. } => {
                 let builtin_receiver = receiver.ty == TypeId::STRING
@@ -5181,6 +5190,31 @@ impl<'a> MirLowerer<'a> {
                 })
             }
             _ => false,
+        }
+    }
+
+    /// True when `expr` is safe to inspect by a pure bool-returning presence
+    /// probe (`rt_is_present` or `exists_check == Nil`) without an entry copy
+    /// of `param`: the probe never stores, mutates, returns, or escapes the
+    /// value, and reads only the runtime tag/header word.
+    fn leaf_presence_arg_ok(
+        &self,
+        expr: &HirExpr,
+        param: usize,
+        call_tree: Option<&CallTreeReadOnlyCtx<'_>>,
+    ) -> bool {
+        match &expr.kind {
+            HirExprKind::Local(idx) if *idx == param => true,
+            HirExprKind::FieldAccess { receiver, .. } => {
+                self.leaf_presence_arg_ok(receiver, param, call_tree)
+            }
+            HirExprKind::Index { receiver, index } => {
+                self.is_builtin_operand(receiver.ty)
+                    && self.is_builtin_operand(index.ty)
+                    && self.leaf_presence_arg_ok(receiver, param, call_tree)
+                    && self.leaf_expr_ok(index, param, call_tree)
+            }
+            _ => self.leaf_expr_ok(expr, param, call_tree),
         }
     }
 
