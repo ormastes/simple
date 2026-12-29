@@ -9,8 +9,9 @@ use crate::codegen::common_backend::{enum_runtime_module_name_from_path, module_
 use crate::incremental::SourceInfo;
 use crate::pipeline::execution::runtime_bundle_env_lock_for_tests as runtime_bundle_env_lock;
 use super::linker::{
-    add_extra_link_objects, freestanding_boot_dir, is_boot_c_translation_unit, minimal_boot_asm_source_allowed,
-    minimal_boot_source_allowed, split_extra_link_objects, validate_extra_link_objects,
+    add_extra_link_objects, boot_c_optimisation_flags, freestanding_boot_dir, is_boot_c_translation_unit,
+    minimal_boot_asm_source_allowed, minimal_boot_source_allowed, split_extra_link_objects,
+    validate_extra_link_objects,
 };
 use super::tools::{find_compiler_rt_builtins, find_hosted_runtime_rlib};
 use simple_simd::{host_cpu_config, reset_host_cpu_config_cache_for_tests, HostCpuConfig, SimdTier};
@@ -144,6 +145,26 @@ fn source_defines_callable(path: &Path, name: &str) -> bool {
         matches!(item, simple_parser::ast::Node::Function(def)
             if def.name == name && !def.body.statements.is_empty())
     })
+}
+
+#[test]
+fn x86_64_boot_c_is_optimised_without_trusting_undefined_behaviour() {
+    use simple_common::target::TargetArch;
+    let flags = boot_c_optimisation_flags(TargetArch::X86_64);
+    assert_eq!(
+        flags,
+        [
+            "-O2",
+            "-fno-builtin",
+            "-fno-strict-aliasing",
+            "-fwrapv",
+            "-fno-delete-null-pointer-checks"
+        ]
+    );
+    // The other kernels' boot C has not been checked at any other level.
+    for arch in [TargetArch::Aarch64, TargetArch::Riscv64, TargetArch::Riscv32, TargetArch::X86] {
+        assert!(boot_c_optimisation_flags(arch).is_empty());
+    }
 }
 
 #[test]
