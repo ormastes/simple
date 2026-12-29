@@ -1,0 +1,196 @@
+# Purpose and audience: executable regression evidence for web/text/net/mcp hardening.
+# @req REQ-SSPEC-UNIT
+# @cover src/lib/common/web/host_policy.spl,src/lib/common/web/data_url.spl,src/lib/common/web/dom.spl,src/lib/common/web/public_suffix.spl,src/lib/common/web/browser_renderer_history_protocol.spl,src/lib/common/web/browser_renderer_protocol.spl,src/lib/common/text/text.spl,src/lib/common/text/utf8_decode.spl,src/lib/nogc_async_mut/mcp/helpers.spl,src/lib/nogc_async_mut/mcp/helpers_compat.spl
+
+use std.spec.*
+use std.spec.step
+use std.common.web.host_policy.{is_ip_host_literal}
+use std.common.web.data_url.{browser_data_url_decode}
+use std.common.web.dom.{WebDomTree}
+use std.common.web.public_suffix.{is_public_suffix, registrable_domain}
+use std.common.web.browser_renderer_history_protocol.{
+    browser_renderer_history_proposal_encode,
+    browser_renderer_history_proposal_decode
+}
+use std.common.web.browser_renderer_protocol.{
+    BrowserRendererMessage,
+    browser_renderer_bookmark_snapshot_decode,
+    browser_renderer_frame_encode_with_witness
+}
+use std.common.string_core.{bytes_to_text}
+use std.common.text.adapters.{text_from_str}
+use std.common.text.utf8_decode.{utf8_decode_one}
+use std.nogc_async_mut.mcp.helpers.{
+    escape_json,
+    jp,
+    extract_json_string_v2,
+    extract_json_value,
+    extract_arguments_dict as mcp_extract_arguments_dict,
+    extract_arg
+}
+use std.nogc_async_mut.mcp.helpers_compat.{
+    extract_arguments_dict as compat_extract_arguments_dict,
+    list_spl_files,
+    read_file_safe,
+    make_log_notification,
+    make_progress_notification,
+    make_resource_updated_notification,
+    make_tool_schema
+}
+use std.common.ui.draw_ir.{draw_ir_composition}
+
+describe "common.web.host_policy hardening":
+    it "detects dotted-hex and mixed numeric IPv4 literals without matching DNS names":
+        step("verify IP literal detection for hex/mixed IPv4 and DNS hosts")
+        expect(is_ip_host_literal("127.0.0.1")).to_equal(true)
+        expect(is_ip_host_literal("0x7f000001")).to_equal(true)
+        expect(is_ip_host_literal("0x7f.0.0.1")).to_equal(true)
+        expect(is_ip_host_literal("127.0x0.0.0x1")).to_equal(true)
+        expect(is_ip_host_literal("0x7f.0.0.1.")).to_equal(true)
+        expect(is_ip_host_literal("0177.0.0.1")).to_equal(true)
+        expect(is_ip_host_literal("[::1]")).to_equal(true)
+        expect(is_ip_host_literal("0xdead.example.com")).to_equal(false)
+        expect(is_ip_host_literal("example.com")).to_equal(false)
+        expect(is_ip_host_literal("0x.1")).to_equal(false)
+        expect(is_ip_host_literal("")).to_equal(false)
+
+describe "common.web.data_url hardening":
+    it "decodes non-ASCII headers byte-exactly and rejects control characters in headers":
+        step("verify byte-exact comma and ;base64 handling")
+        val non_ascii = browser_data_url_decode("data:text/plain;charset=utf-8é,hello").unwrap()
+        expect(non_ascii.mime).to_equal("text/plain;charset=utf-8é")
+        expect(bytes_to_text(non_ascii.body)).to_equal("hello")
+        val b64 = browser_data_url_decode("data:text/plain;charset=utf-8é;base64,aGVsbG8=").unwrap()
+        expect(b64.mime).to_equal("text/plain;charset=utf-8é")
+        expect(bytes_to_text(b64.body)).to_equal("hello")
+        expect(browser_data_url_decode("data:text/plain\r\nX-Injected:1,hi").is_none()).to_equal(true)
+        expect(browser_data_url_decode("data:text/plain\0bad,hi").is_none()).to_equal(true)
+
+describe "common.web.dom hardening":
+    it "prevents cycles, root reparenting, duplicate parent edges, and duplicate class index entries":
+        step("verify DOM tree invariants on append_child and repeated set_attribute")
+        var dom = WebDomTree.empty()
+        val a = dom.create_element("div")
+        val b = dom.create_element("span")
+        val c = dom.create_element("p")
+        dom.append_child(0, a.element_id)
+        dom.append_child(a.element_id, b.element_id)
+        # Self cycle and ancestor cycle must be ignored
+        dom.append_child(a.element_id, a.element_id)
+        dom.append_child(b.element_id, a.element_id)
+        # Document root cannot be reparented
+        dom.append_child(a.element_id, 0)
+        expect(dom._nodes[a.element_id].parent_id).to_equal(0)
+        expect(dom._nodes[0].parent_id).to_equal(-1)
+        # Reparenting b under c detaches b from a
+        dom.append_child(0, c.element_id)
+        dom.append_child(c.element_id, b.element_id)
+        expect(dom._nodes[b.element_id].parent_id).to_equal(c.element_id)
+        expect(dom._nodes[a.element_id].children.len()).to_equal(0)
+        expect(dom._nodes[c.element_id].children.len()).to_equal(1)
+        # Repeated class assignment must not duplicate index bucket entries
+        dom.set_attribute(a.element_id, "class", "card")
+        dom.set_attribute(a.element_id, "class", "card")
+        dom.set_attribute(a.element_id, "class", "card active")
+        expect(dom._class_index["card"].len()).to_equal(1)
+
+describe "common.web.public_suffix hardening":
+    it "handles IDNA domains without mixing codepoint and byte indices":
+        step("verify public suffix lookup and registrable domain on IDNA host")
+        expect(is_public_suffix("公司.cn")).to_equal(true)
+        expect(registrable_domain("shop.公司.cn")).to_equal("shop.公司.cn")
+        expect(registrable_domain("www.shop.公司.cn")).to_equal("shop.公司.cn")
+        expect(registrable_domain("city.kawasaki.jp")).to_equal("city.kawasaki.jp")
+
+describe "browser renderer protocol hardening":
+    it "rejects oversized/tab-flooded history proposals and preserves valid round-trip":
+        step("verify history proposal decode guards before split")
+        val valid = browser_renderer_history_proposal_encode(
+            "N", "O", "", "https://example.com/", "cap-token-1", 0, ["https://example.com/"]
+        ).unwrap()
+        val decoded = browser_renderer_history_proposal_decode(valid)
+        expect(decoded.ok).to_equal(true)
+        expect(decoded.resolved_url).to_equal("https://example.com/")
+        var tab_flood = "SBRHJ1"
+        var i = 0
+        while i < 80:
+            tab_flood = tab_flood + "\t"
+            i = i + 1
+        expect(browser_renderer_history_proposal_decode(tab_flood).ok).to_equal(false)
+        expect(browser_renderer_history_proposal_decode(valid + "\n").ok).to_equal(false)
+
+    it "rejects non-hex/non-ASCII material digests and oversized bookmark snapshots":
+        step("verify digest byte validation and bookmark payload cap")
+        val empty_comp = draw_ir_composition("html-layout", "simple-web-html-layout", "auto", [])
+        val bad_digest = browser_renderer_frame_encode_with_witness(
+            empty_comp, 1, 1, 1, -1, 1,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeé",
+            0, ""
+        )
+        expect(bad_digest.ok).to_equal(false)
+        var huge = "SBB1\t0"
+        var j = 0
+        while j < 18:
+            huge = huge + huge
+            j = j + 1
+        val bad_bm = browser_renderer_bookmark_snapshot_decode(
+            BrowserRendererMessage(kind: "bookmark-snapshot", generation: 1, request_id: 1, payload: huge)
+        )
+        expect(bad_bm.ok).to_equal(false)
+
+describe "common.text and utf8_decode hardening":
+    it "computes len_codepoints, cp_at, and slice_codepoints accurately across mixed UTF-8":
+        step("verify O(1)-space codepoint ops and single-pass slicing")
+        val t = text_from_str("a한😀b")
+        expect(t.len_codepoints()).to_equal(4)
+        expect(t.cp_at(-1)).to_equal(-1)
+        expect(t.cp_at(0)).to_equal(97)
+        expect(t.cp_at(1)).to_equal(0xD55C)
+        expect(t.cp_at(2)).to_equal(0x1F600)
+        expect(t.cp_at(3)).to_equal(98)
+        expect(t.cp_at(4)).to_equal(-1)
+        expect(t.slice_codepoints(1, 3).len_bytes()).to_equal(7)
+        expect(t.slice_codepoints(-2, 2).len_bytes()).to_equal(4)
+        expect(t.slice_codepoints(3, 1).len_bytes()).to_equal(0)
+        # Overflow-safe bounds check in utf8_decode_one
+        expect(utf8_decode_one([0xE2, 0x82, 0xAC], 9223372036854775806)).to_equal([-1, 0])
+
+describe "nogc_async_mut.mcp.helpers hardening":
+    it "escapes all JSON control characters and keys":
+        step("verify RFC 8259 control escaping and jp key escaping")
+        expect(escape_json("a\0b\nc\"d\\e")).to_equal("a\\u0000b\\nc\\\"d\\\\e")
+        expect(jp("k\"1", "1")).to_equal("\"k\\\"1\":1")
+
+    it "extracts JSON fields strictly using byte offsets and whitespace skipping":
+        step("verify extract_json_string_v2, extract_json_value, extract_arguments_dict, extract_arg")
+        expect(extract_json_string_v2("{{\"a\": 123, \"b\": \"wrong\"}}", "a")).to_equal("")
+        expect(extract_json_string_v2("{{\"a\": \"hi\\\"there\"}}", "a")).to_equal("hi\\\"there")
+        expect(extract_arg("{{\"a\": \"x\\\"y\"}}", "a")).to_equal("x\\\"y")
+        expect(extract_json_value("{{\"msg\": \"a,b}}\"}}", "msg")).to_equal("\"a,b}}\"")
+        expect(extract_json_value("[{{\"a\": 1}}]", "a")).to_equal("1")
+        expect(mcp_extract_arguments_dict("{{\"arguments\": null, \"other\": {{\"x\": 1}}}}")).to_equal("{{}}")
+        expect(mcp_extract_arguments_dict("{{\"arguments\": {{\"k\": \"v}}1\"}}}}")).to_equal("{{\"k\": \"v}}1\"}}")
+
+describe "nogc_async_mut.mcp.helpers_compat hardening":
+    it "rejects unsafe list_spl_files/read_file_safe inputs":
+        step("verify shell flag/control rejection")
+        expect(list_spl_files("")).to_contain("Invalid directory")
+        expect(list_spl_files("-exec")).to_contain("Invalid directory")
+        expect(list_spl_files("src\n;id")).to_contain("Invalid directory")
+        expect(read_file_safe("a\0b")).to_contain("invalid file path")
+
+    it "does not double-escape strings and uses prop_desc in make_tool_schema":
+        step("verify single-escaping in notifications and tool schema")
+        expect(make_log_notification("info", "a\"b", "log\"1")).to_contain("\"data\":\"a\\\"b\"")
+        expect(make_log_notification("info", "a\"b", "log\"1")).to_contain("\"logger\":\"log\\\"1\"")
+        expect(make_progress_notification("t1", 1, 2, "p\"m")).to_contain("\"message\":\"p\\\"m\"")
+        expect(make_resource_updated_notification("file:///a\"b")).to_contain("\"uri\":\"file:///a\\\"b\"")
+        val schema = make_tool_schema("t", "TOOL_DESC", "arg", "PROP_DESC", true, true, false, true)
+        expect(schema).to_contain("\"description\":\"TOOL_DESC\"")
+        expect(schema).to_contain("\"arg\":{\"type\":\"string\",\"description\":\"PROP_DESC\"}")
+
+    it "parses quoted braces and commas inside extract_arguments_dict":
+        step("verify string- and escape-aware compat extract_arguments_dict")
+        val args = compat_extract_arguments_dict("{{\"params\": {{\"arguments\": {{\"a\": \"x,y}}z\", \"b\": \"ok\"}}}}}}")
+        expect(args["a"]).to_equal("x,y}}z")
+        expect(args["b"]).to_equal("ok")
