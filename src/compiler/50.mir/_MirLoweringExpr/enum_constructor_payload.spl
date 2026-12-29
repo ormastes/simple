@@ -34,6 +34,45 @@ use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
 use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
 use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 
+fn _ecp_unsuffixed_int_lit_value_v1(expr: HirExpr) -> i64?:
+    match expr.kind:
+        case HirExprKind.IntLit(v, suffix):
+            if suffix.is_none(): Some(v) else: None
+        case HirExprKind.Unary(HirUnaryOp.Neg, operand):
+            match operand.kind:
+                case HirExprKind.IntLit(v, suffix):
+                    if suffix.is_none(): Some(0 - v) else: None
+                case _: None
+        case _: None
+
+fn _ecp_is_unsuffixed_float_lit_v1(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.FloatLit(_, suffix): suffix.is_none()
+        case HirExprKind.FloatLexeme(_, suffix): suffix.is_none()
+        case HirExprKind.Unary(HirUnaryOp.Neg, operand): _ecp_is_unsuffixed_float_lit_v1(operand)
+        case _: false
+
+fn _ecp_unsuffixed_int_fits_v1(lit_val: i64, target: HirType) -> bool:
+    match target.kind:
+        case HirTypeKind.Int(bits, signed):
+            if signed:
+                if bits == 8: lit_val >= -128 and lit_val <= 127
+                elif bits == 16: lit_val >= -32768 and lit_val <= 32767
+                elif bits == 32: lit_val >= -2147483648 and lit_val <= 2147483647
+                else: true
+            else:
+                if lit_val < 0: false
+                elif bits == 8: lit_val <= 255
+                elif bits == 16: lit_val <= 65535
+                elif bits == 32: lit_val <= 4294967295
+                else: true
+        case _: false
+
+fn _ecp_unsuffixed_float_fits_v1(target: HirType) -> bool:
+    match target.kind:
+        case HirTypeKind.Float(_): true
+        case _: false
+
 # Private inline helpers are module-owned; wildcard imports cannot supply a
 # linkable definition from expr_dispatch or switch_operators_calls.
 @unsafe(reason: "raw tagged-enum discriminant projection ABI", capabilities: [ffi])
@@ -1283,6 +1322,10 @@ impl MirLowering:
         # call boundaries, so reject those (and any direct param that fails to
         # resolve concretely) to avoid decoding an unencoded raw payload.
         var bound: Dict<text, HirType> = {}
+        var bound_unsuffixed_int: Dict<text, bool> = {}
+        var bound_int_min: Dict<text, i64> = {}
+        var bound_int_max: Dict<text, i64> = {}
+        var bound_unsuffixed_float: Dict<text, bool> = {}
         var index = 0
         while index < args.len() and index < call_param_types.len():
             val call_arg: HirCallArg = args[index]
@@ -1303,8 +1346,19 @@ impl MirLowering:
                                             val ecand: HirType = enum_bindings[name]
                                             if self.hir_type_mentions_type_param(ecand, self.symbols): return result
                                             if bound.has(name):
-                                                if not hir_types_equal(bound[name], ecand): return result
-                                            bound[name] = ecand
+                                                if hir_types_equal(bound[name], ecand):
+                                                    bound_unsuffixed_int[name] = false
+                                                    bound_unsuffixed_float[name] = false
+                                                elif (bound_unsuffixed_int.get(name) ?? false) and _ecp_unsuffixed_int_fits_v1(bound_int_min[name], ecand) and _ecp_unsuffixed_int_fits_v1(bound_int_max[name], ecand):
+                                                    bound[name] = ecand
+                                                    bound_unsuffixed_int[name] = false
+                                                elif (bound_unsuffixed_float.get(name) ?? false) and _ecp_unsuffixed_float_fits_v1(ecand):
+                                                    bound[name] = ecand
+                                                    bound_unsuffixed_float[name] = false
+                                                else:
+                                                    return result
+                                            else:
+                                                bound[name] = ecand
                     case _: ()
                 if not encoded_direct_enum: return result
                 index = index + 1
@@ -1312,6 +1366,9 @@ impl MirLowering:
             val slot_param = self.erased_encoded_slot_param_v1(declared_param)
             if slot_param != "" and names.contains(slot_param) and source_locals.contains(index) and not call_arg.has_name:
                 val arg_local = LocalId(id: source_locals[index])
+                val param_is_bare_tp = self.hir_type_is_bare_type_param(declared_param)
+                val cand_int_lit = if param_is_bare_tp: _ecp_unsuffixed_int_lit_value_v1(call_arg.value) else: None
+                val cand_is_float_lit = param_is_bare_tp and _ecp_is_unsuffixed_float_lit_v1(call_arg.value)
                 var actual = self.construct_field_source_hir_type(call_arg.value, arg_local, call_arg.value.span)
                 match actual.kind:
                     case HirTypeKind.Error | HirTypeKind.Infer(_, _):
@@ -1324,9 +1381,44 @@ impl MirLowering:
                     match candidate.kind:
                         case HirTypeKind.Error | HirTypeKind.Infer(_, _): return result
                         case _: ()
+                    val cand_is_unsuffixed_int = cand_int_lit.is_some() and match candidate.kind:
+                        case HirTypeKind.Int(64, true): true
+                        case _: false
+                    val cand_is_unsuffixed_float = cand_is_float_lit and match candidate.kind:
+                        case HirTypeKind.Float(64): true
+                        case _: false
                     if bound.has(slot_param):
-                        if not hir_types_equal(bound[slot_param], candidate): return result
-                    bound[slot_param] = candidate
+                        val prev_bound: HirType = bound[slot_param]
+                        if hir_types_equal(prev_bound, candidate):
+                            if bound_unsuffixed_int.get(slot_param) ?? false:
+                                if val lv = cand_int_lit:
+                                    if lv < bound_int_min[slot_param]: bound_int_min[slot_param] = lv
+                                    if lv > bound_int_max[slot_param]: bound_int_max[slot_param] = lv
+                                else:
+                                    bound_unsuffixed_int[slot_param] = false
+                            if (bound_unsuffixed_float.get(slot_param) ?? false) and not cand_is_unsuffixed_float:
+                                bound_unsuffixed_float[slot_param] = false
+                        elif (bound_unsuffixed_int.get(slot_param) ?? false) and _ecp_unsuffixed_int_fits_v1(bound_int_min[slot_param], candidate) and _ecp_unsuffixed_int_fits_v1(bound_int_max[slot_param], candidate):
+                            bound[slot_param] = candidate
+                            bound_unsuffixed_int[slot_param] = false
+                        elif cand_is_unsuffixed_int and _ecp_unsuffixed_int_fits_v1(cand_int_lit ?? 0, prev_bound):
+                            ()
+                        elif (bound_unsuffixed_float.get(slot_param) ?? false) and _ecp_unsuffixed_float_fits_v1(candidate):
+                            bound[slot_param] = candidate
+                            bound_unsuffixed_float[slot_param] = false
+                        elif cand_is_unsuffixed_float and _ecp_unsuffixed_float_fits_v1(prev_bound):
+                            ()
+                        else:
+                            return result
+                    else:
+                        bound[slot_param] = candidate
+                        if cand_is_unsuffixed_int:
+                            val lv = cand_int_lit ?? 0
+                            bound_unsuffixed_int[slot_param] = true
+                            bound_int_min[slot_param] = lv
+                            bound_int_max[slot_param] = lv
+                        elif cand_is_unsuffixed_float:
+                            bound_unsuffixed_float[slot_param] = true
             index = index + 1
         for name in names:
             if not bound.has(name): return result
