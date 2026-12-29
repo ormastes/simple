@@ -5,6 +5,7 @@ use std.gc_async_mut.http.url.{url_decode}
 
 val MAX_QUERY_PARAMS: i64 = 1024
 val MAX_COOKIES: i64 = 256
+val MAX_MULTIPART_BOUNDARY_BYTES: i64 = 256
 
 fn _has_control_bytes(value: text) -> bool:
     val n = value.byte_len()
@@ -48,19 +49,16 @@ fn _is_cookie_attr_safe(value: text) -> bool:
 
 # Parse HTTP request line: "GET /path HTTP/1.1"
 fn parse_request_line(line: text) -> list:
-    if _has_control_bytes(line):
+    if line.byte_len() == 0 or _has_control_bytes(line):
         return ["", "", ""]
     var parts = line.split(" ")
-    var method = ""
-    var path = "/"
-    var version = "HTTP/1.1"
-
-    if parts.length() >= 1:
-        method = parts[0]
-    if parts.length() >= 2:
-        path = parts[1]
-    if parts.length() >= 3:
-        version = parts[2]
+    if parts.length() != 3:
+        return ["", "", ""]
+    val method = parts[0]
+    val path = parts[1]
+    val version = parts[2]
+    if method == "" or path == "" or version == "":
+        return ["", "", ""]
 
     [method, path, version]
 
@@ -187,6 +185,8 @@ fn parse_multipart_boundary(content_type: text) -> text:
         boundary = boundary.trim()
         if boundary.byte_len() >= 2 and boundary.starts_with("\"") and boundary.ends_with("\""):
             boundary = boundary.substring(1, boundary.byte_len() - 1)
+        if boundary.byte_len() > MAX_MULTIPART_BOUNDARY_BYTES or boundary.contains(" "):
+            return ""
 
     boundary
 
@@ -247,9 +247,10 @@ fn parse_cookies(cookie_header: text) -> list:
 
         if eq_idx > 0:
             var name = pair.substring(0, eq_idx)
-            var vstart = eq_idx + 1
-            var value = pair.substring(vstart, pair.byte_len())
-            cookies.append([name, value])
+            if _is_token_name(name):
+                var vstart = eq_idx + 1
+                var value = pair.substring(vstart, pair.byte_len())
+                cookies.append([name, value])
 
         i = i + 1
 
@@ -347,7 +348,9 @@ fn parse_bearer_token(auth_header: text) -> text:
     var bearer_prefix = "Bearer "
     if auth_header.starts_with(bearer_prefix):
         var token_start = bearer_prefix.length()
-        token = auth_header.substring(token_start, auth_header.byte_len())
+        val candidate = auth_header.substring(token_start, auth_header.byte_len())
+        if not _has_control_bytes(candidate) and not candidate.contains(" "):
+            token = candidate
 
     token
 
