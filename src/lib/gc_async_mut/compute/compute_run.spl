@@ -18,7 +18,7 @@ val COMPUTE_BLOCK_SIZE = 256
 fn compute_grid_for(n: i64) -> i64:
     if n <= 0:
         return 0
-    (n + COMPUTE_BLOCK_SIZE - 1) / COMPUTE_BLOCK_SIZE
+    ((n - 1) / COMPUTE_BLOCK_SIZE) + 1
 
 fn target_is_device_backend(target: ExecTarget) -> bool:
     val b = target.backend
@@ -51,25 +51,50 @@ fn cpu_transform_scale_f32(data: [f32], factor: f32) -> [f32]:
 # built module this runs the kernel on-device. (`grid_dim`/`block_dim` are named to
 # avoid the `block`/`grid` soft-keyword parser trip — see bug doc.)
 fn gpu_transform_scale_f32(data: [f32], factor: f32, grid_dim: i64, block_dim: i64) -> Result<[f32], GpuError>:
-    gpu_init()?
     val n = data.len()
+    if n <= 0:
+        return Ok([])
+    gpu_init()?
     val d_in = gpu_alloc_f32(n)?
-    val d_out = gpu_alloc_f32(n)?
-    gpu_upload_f32(d_in, data)?
+    val d_out_res = gpu_alloc_f32(n)
+    val d_out = match d_out_res:
+        case Ok(ptr): ptr
+        case Err(e):
+            gpu_free(d_in)
+            return Err(e)
+    val up_res = gpu_upload_f32(d_in, data)
+    if up_res.is_err():
+        gpu_free(d_in)
+        gpu_free(d_out)
+        return Err(up_res.unwrap_err())
     # Load the precompiled kernel module (CUDA source -> PTX is a build step; see
     # gpu_compute_algorithm_kernels.spl + portable_compute_compile_plan). Absent here
     # => Err => CPU fallback. This is the hardware-integration boundary.
-    val gpu_mod = GpuModule.load_file("build/gpu/compute/scale_u32.ptx")?
+    val mod_res = GpuModule.load_file("build/gpu/compute/scale_u32.ptx")
+    val gpu_mod = match mod_res:
+        case Ok(m): m
+        case Err(e):
+            gpu_free(d_in)
+            gpu_free(d_out)
+            return Err(e)
     val config = GpuLaunchConfig(grid_x: grid_dim, grid_y: 1, grid_z: 1, block_x: block_dim, block_y: 1, block_z: 1)
     # TODO(hardware): pack [d_out, d_in, factor, n] into the kernel arg buffer per the
     # device ABI and pass its address; requires a CUDA device to validate the packing.
     val args_ptr = compute_pack_scale_args(d_out, d_in, factor, n)
-    gpu_launch(gpu_mod, "scale_u32", config, args_ptr)?
-    gpu_sync()?
-    val out = gpu_download_f32(d_out, n)?
-    gpu_free(d_in)?
-    gpu_free(d_out)?
-    Ok(out)
+    val launch_res = gpu_launch(gpu_mod, "scale_u32", config, args_ptr)
+    if launch_res.is_err():
+        gpu_free(d_in)
+        gpu_free(d_out)
+        return Err(launch_res.unwrap_err())
+    val sync_res = gpu_sync()
+    if sync_res.is_err():
+        gpu_free(d_in)
+        gpu_free(d_out)
+        return Err(sync_res.unwrap_err())
+    val out_res = gpu_download_f32(d_out, n)
+    gpu_free(d_in)
+    gpu_free(d_out)
+    out_res
 
 # Packs kernel arguments. Returns 0 (null) until validated against a real device ABI;
 # gpu_launch then reports an error and the runner falls back to the CPU oracle — never
