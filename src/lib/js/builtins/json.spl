@@ -3,6 +3,8 @@
 
 use std.js.types.js_types.{JsValue, JsObject, JsProperty}
 
+val MAX_JSON_DEPTH: i64 = 128
+
 fn _json_skip_ws(source: text, pos: i64) -> i64:
     var i = pos
     while i < source.len():
@@ -40,35 +42,40 @@ fn _json_number_end(source: text, pos: i64) -> i64:
     if i == pos:
         return -1
     val candidate = source.slice(pos, i)
-    if candidate.parse_f64() == nil:
+    if candidate.parse_f64() == None:
         return -1
     i
 
-fn _json_value_end(source: text, pos_in: i64) -> i64:
+fn _json_value_end(source: text, pos_in: i64, depth: i64) -> i64:
+    if depth > MAX_JSON_DEPTH:
+        return -1
     val pos = _json_skip_ws(source, pos_in)
     if pos >= source.len():
         return -1
+    val rem = source.len() - pos
     val ch = source.slice(pos, pos + 1)
     if ch == "\"":
         return _json_string_end(source, pos)
-    if source.slice(pos, source.byte_len()).starts_with("true"):
+    if rem >= 4 and source.slice(pos, pos + 4) == "true":
         return pos + 4
-    if source.slice(pos, source.byte_len()).starts_with("false"):
+    if rem >= 5 and source.slice(pos, pos + 5) == "false":
         return pos + 5
-    if source.slice(pos, source.byte_len()).starts_with("null"):
+    if rem >= 4 and source.slice(pos, pos + 4) == "null":
         return pos + 4
     if ch == "[":
-        return _json_array_end(source, pos)
+        return _json_array_end(source, pos, depth + 1)
     if ch == "{":
-        return _json_object_end(source, pos)
+        return _json_object_end(source, pos, depth + 1)
     _json_number_end(source, pos)
 
-fn _json_array_end(source: text, pos: i64) -> i64:
+fn _json_array_end(source: text, pos: i64, depth: i64) -> i64:
+    if depth > MAX_JSON_DEPTH:
+        return -1
     var i = _json_skip_ws(source, pos + 1)
     if i < source.len() and source.slice(i, i + 1) == "]":
         return i + 1
     while i < source.len():
-        val value_end = _json_value_end(source, i)
+        val value_end = _json_value_end(source, i, depth)
         if value_end < 0:
             return -1
         i = _json_skip_ws(source, value_end)
@@ -79,7 +86,9 @@ fn _json_array_end(source: text, pos: i64) -> i64:
         i = _json_skip_ws(source, i + 1)
     -1
 
-fn _json_object_end(source: text, pos: i64) -> i64:
+fn _json_object_end(source: text, pos: i64, depth: i64) -> i64:
+    if depth > MAX_JSON_DEPTH:
+        return -1
     var i = _json_skip_ws(source, pos + 1)
     if i < source.len() and source.slice(i, i + 1) == "}":
         return i + 1
@@ -91,7 +100,7 @@ fn _json_object_end(source: text, pos: i64) -> i64:
         if i >= source.len() or source.slice(i, i + 1) != ":":
             return -1
         i = _json_skip_ws(source, i + 1)
-        val value_end = _json_value_end(source, i)
+        val value_end = _json_value_end(source, i, depth)
         if value_end < 0:
             return -1
         i = _json_skip_ws(source, value_end)
@@ -227,7 +236,7 @@ fn json_is_valid(text: text) -> bool:
     val s = text.trim()
     if s == "":
         return false
-    val end = _json_value_end(s, 0)
+    val end = _json_value_end(s, 0, 0)
     end == s.len()
 
 fn json_parse(text: text) -> JsValue:
@@ -242,7 +251,7 @@ fn json_parse(text: text) -> JsValue:
         return JsValue.Undefined
     # Number
     val maybe_num = s.parse_f64()
-    if maybe_num != nil:
+    if maybe_num != None:
         return JsValue.Number(maybe_num!)
     # String — decode escapes per RFC 8259 (was: raw quote-strip via
     # slice(1, len-1), which decoded nothing and, because len() is bytes
@@ -262,12 +271,31 @@ fn _json_escape_string(s: text) -> text:
     """Escape special characters so s is valid inside a JSON string
     literal (parity with std.common.json's serializer). Non-ASCII stays
     raw UTF-8, which RFC 8259 permits."""
-    var out = s.replace("\\", "\\\\")
-    out = out.replace("\"", "\\\"")
-    out = out.replace("\n", "\\n")
-    out = out.replace("\t", "\\t")
-    out = out.replace("\r", "\\r")
-    out
+    val hex = "0123456789abcdef"
+    var parts: [text] = []
+    for ch in s.chars():
+        val code = ch.char_code_at(0)
+        if ch == "\\":
+            parts.push("\\\\")
+        elif ch == "\"":
+            parts.push("\\\"")
+        elif ch == "\b":
+            parts.push("\\b")
+        elif ch == "\f":
+            parts.push("\\f")
+        elif ch == "\n":
+            parts.push("\\n")
+        elif ch == "\t":
+            parts.push("\\t")
+        elif ch == "\r":
+            parts.push("\\r")
+        elif code >= 0 and code < 32:
+            val hi = (code >> 4) & 15
+            val lo = code & 15
+            parts.push("\\u00" + hex[hi:hi + 1] + hex[lo:lo + 1])
+        else:
+            parts.push(ch)
+    parts.join("")
 
 fn json_stringify(v: JsValue) -> text:
     match v:
