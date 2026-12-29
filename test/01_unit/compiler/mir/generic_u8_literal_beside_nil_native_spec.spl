@@ -1,0 +1,110 @@
+# @tag:native
+# Generic calls mixing a concrete narrow scalar (u8/u16/i32/f32) with an
+# unsuffixed numeric literal beside nil must keep the concrete scalar type so
+# the tagged result decodes cleanly instead of leaking `3 << 3 = 24`
+# (native_u8_argument_with_plain_literal_beside_nil_times_eight_2026-12-24).
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val HELPERS = """fn pick<T>(a: T, b: T, n: text) -> T:
+    if n == "a": a else: b
+
+fn mk<T>(a: T, b: T, first: bool) -> T?:
+    if first: Some(a) else: Some(b)
+
+"""
+
+describe "generic narrow scalar with unsuffixed literal beside nil":
+    it "keeps u8 for pick(b: 9, a: v, n: 'a') beside nil (typed and untyped)":
+        val src = HELPERS + """fn main() -> i64:
+    val v: u8 = 3
+    val c = 1 < 2
+    val r_typed: u8? = if c: pick(b: 9, a: v, n: "a") else: nil
+    print(r_typed ?? 0u8)
+    val r_typed_b: u8? = if c: pick(b: 9, a: v, n: "b") else: nil
+    print(r_typed_b ?? 0u8)
+    val r_untyped = if c: pick(b: 9, a: v, n: "a") else: nil
+    if val x = r_untyped:
+        print(x)
+    val r_rev: u8? = if c: pick(a: v, b: 9, n: "a") else: nil
+    print(r_rev ?? 0u8)
+    val r_pos1: u8? = if c: pick(9, v, "b") else: nil
+    print(r_pos1 ?? 0u8)
+    val r_pos2: u8? = if c: pick(v, 9, "a") else: nil
+    print(r_pos2 ?? 0u8)
+    0
+"""
+        expect(native_program_output(src, "u8_lit_beside_nil_pick")).to_equal("3\n9\n3\n3\n3\n3\n")
+
+    it "keeps u16, i32 (including negative literal), and f32 beside nil":
+        val src = HELPERS + """fn main() -> i64:
+    val c = 1 < 2
+    val vu16: u16 = 300
+    val ru16: u16? = if c: pick(b: 9, a: vu16, n: "a") else: nil
+    print(ru16 ?? 0u16)
+    val vi32: i32 = 7
+    val ri32: i32? = if c: pick(b: -1, a: vi32, n: "a") else: nil
+    print(ri32 ?? 0i32)
+    val ri32_neg: i32? = if c: pick(b: -1, a: vi32, n: "b") else: nil
+    print(ri32_neg ?? 0i32)
+    val vf32: f32 = 2.5
+    val rf32: f32? = if c: pick(b: 1.5, a: vf32, n: "a") else: nil
+    val got_f32 = rf32 ?? 0.0f32
+    print(if got_f32 > 2.0f32 and got_f32 < 3.0f32: "f32-ok" else: "f32-bad")
+    0
+"""
+        expect(native_program_output(src, "narrow_scalars_lit_beside_nil")).to_equal("300\n7\n-1\nf32-ok\n")
+
+    it "decodes mk<T>(a: T, b: T) -> T? with named and positional unsuffixed literals":
+        val src = HELPERS + """fn main() -> i64:
+    val v: u8 = 3
+    val o1 = mk(b: 9, a: v, first: true)
+    print(o1 ?? 0u8)
+    val o2 = mk(b: 9, a: v, first: false)
+    print(o2 ?? 0u8)
+    val o3 = mk(9, v, false)
+    print(o3 ?? 0u8)
+    val o4 = mk(v, 9, true)
+    print(o4 ?? 0u8)
+    val vi32: i32 = 5
+    val o5 = mk(b: -2, a: vi32, first: false)
+    print(o5 ?? 0i32)
+    0
+"""
+        expect(native_program_output(src, "mk_option_u8_lit")).to_equal("3\n9\n3\n3\n-2\n")
+
+    it "handles pick with u8 and unsuffixed literal in arithmetic and comparison":
+        val src = HELPERS + """fn main() -> i64:
+    val v: u8 = 3
+    val a = pick(b: 9, a: v, n: "a")
+    val b = pick(b: 9, a: v, n: "b")
+    print(a + b)
+    0
+"""
+        expect(native_program_output(src, "u8_lit_arith")).to_equal("12\n")
+
+    it "resolves mk<T>(a: T, b: T) -> T? with named unsuffixed literal inside optional join and array":
+        val src = HELPERS + """fn main() -> i64:
+    val v: u8 = 3
+    val c = 1 < 2
+    val xs = [mk(b: 9, a: v, first: true), 7]
+    print(xs[0] ?? 0u8)
+    print(xs[1] ?? 0u8)
+    val joined = if c: mk(b: 9, a: v, first: true) else: nil
+    print(joined ?? 0u8)
+    0
+"""
+        expect(native_program_output(src, "mk_option_named_lit_join")).to_equal("3\n7\n3\n")
+
+    it "preserves negative literal sign when combined with signed i32 and does not wrap -1 as u8":
+        val src = HELPERS + """fn main() -> i64:
+    val vi: i32 = 4
+    val a = pick(b: -1, a: vi, n: "b")
+    print(a + 10i32)
+    val vu: u8 = 3
+    val neg_u8 = pick(b: -1, a: vu, n: "b")
+    val as_i64: i64 = neg_u8
+    print(as_i64)
+    0
+"""
+        expect(native_program_output(src, "neg_lit_sign_check")).to_equal("9\n-1\n")
