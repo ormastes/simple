@@ -21,6 +21,10 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{
     web_style_cascade_memo_misses}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
     web_argb}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{compute_styles_with_buckets}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{simple_web_configure_media_preferences}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rule_index.{build_rule_buckets}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{css_layout_unit_device_scale_set}
 
 fn _items(n: i32) -> text:
     var lis: [text] = []
@@ -59,6 +63,28 @@ fn _first_item_style(styles, nodes):
             return styles[i]
         i = i + 1
     renderer_default_style()
+
+# One style pass that keeps its memo: "<misses> <width> <left padding> <colour>
+# <underlined>" of the first element with class "item".
+fn _kept_pass(html: text, width: i32, keep: bool) -> text:
+    val nodes = parse_html(html)
+    val rules = extract_css_vw(html, width, false)
+    var entries: [text] = []
+    var counts: [i64] = []
+    var cpu_nodes: [i32] = []
+    var solid_nodes: [i32] = []
+    val styles = compute_styles_with_buckets(
+        nodes, rules, build_child_index(nodes), false, false, entries, counts,
+        cpu_nodes, solid_nodes, width, 600, build_rule_buckets(rules, false), [], keep)
+    val st = _first_item_style(styles, nodes)
+    "{web_style_cascade_memo_misses()} {st.width_px} {st.pad_l} {st.fg} {st.text_decoration_underline}"
+
+fn _kept_page(rule: text, item: text, size: i32) -> text:
+    "<!doctype html><html><head><style>.item {{ {rule} }}</style></head><body>" +
+        "<div style=\"font-size: {size}px\">{item}</div></body></html>"
+
+fn _after_misses(answer: text) -> text:
+    answer.slice(answer.index_of(" ") ?? 0, answer.len())
 
 describe "web style cascade declaration parse-once":
     it "AC-1: one shared declaration block is parsed once for 60 same-base nodes", \:
@@ -171,3 +197,52 @@ describe "web style cascade declaration parse-once":
                     mismatches = mismatches + 1
             i = i + 1
         expect(mismatches).to_equal(0)
+
+    it "AC-4: a pass that keeps its memo applies nothing again for an unchanged page and all of it for a changed one", \:
+        val rule = "width: 5em; padding: 1vw; color: #334455"
+        val item = "<b class=\"item\" style=\"padding-left: 7px\">x</b>"
+        val page = _kept_page(rule, item, 16)
+        web_style_cascade_memo_reset()
+        val first = _kept_pass(page, 800, true)
+        expect(first).to_start_with("2 80 7 ")
+        expect(_kept_pass(page, 800, true)).to_equal("0" + _after_misses(first))
+        # Another text is no input of a style.
+        expect(_kept_pass(page.replace(">x<", ">y<"), 800, true)).to_equal("0" + _after_misses(first))
+
+        step("Change one input at a time; each answer is that of a pass that keeps nothing")
+        val changed = [
+            _kept_page(rule, item, 20), _kept_page("width: 6em; padding: 1vw; color: #334455", item, 16),
+            _kept_page(rule, "<b class=\"item\" style=\"padding-left: 8px\">x</b>", 16),
+            _kept_page(rule, "<i class=\"item\" style=\"padding-left: 7px\">x</i>", 16),
+            _kept_page(rule, "<b class=\"item\" align=\"right\" style=\"padding-left: 7px\">x</b>", 16),
+            _kept_page("width: 5em", "<a class=\"item\" href=\"/x\">x</a>", 16),
+            _kept_page("width: 5em", "<a class=\"item\">x</a>", 16),
+            page.replace("<!doctype html>", "")]
+        for html in changed:
+            val kept = _kept_pass(html, 800, true)
+            expect(kept.starts_with("0 ")).to_equal(false)
+            expect(_kept_pass(html, 800, true)).to_equal("0" + _after_misses(kept))
+            web_style_cascade_memo_reset()
+            expect(_after_misses(_kept_pass(html, 800, false))).to_equal(_after_misses(kept))
+            val _again = _kept_pass(page, 800, true)
+
+        step("The window, the device scale and the media preferences are inputs too")
+        expect(_kept_pass(page, 400, true)).to_start_with("2 ")
+        css_layout_unit_device_scale_set(2)
+        expect(_kept_pass(page, 800, true)).to_start_with("2 ")
+        css_layout_unit_device_scale_set(1)
+        expect(_kept_pass(page, 800, true)).to_start_with("0 ")
+        val _dark = simple_web_configure_media_preferences("dark", "no-preference")
+        expect(_kept_pass(page, 800, true)).to_start_with("2 ")
+        val _light = simple_web_configure_media_preferences("light", "no-preference")
+
+    it "AC-5: the kept memo starts empty again when a page left too much", \:
+        web_style_cascade_memo_reset()
+        var items: [text] = []
+        var i = 0
+        while i < 300:
+            items.push("<b class=\"item\" style=\"padding-left: {i}px\">x</b>")
+            i = i + 1
+        val large = _kept_page("width: 5em", items.join(""), 16)
+        expect(_kept_pass(large, 800, true)).to_start_with("301 ")
+        expect(_kept_pass(large, 800, true)).to_start_with("301 ")
